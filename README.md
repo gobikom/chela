@@ -789,10 +789,11 @@ CLI read, or an approved text or filesystem utility. Shell wrappers, environment
 redirects are denied on mentioning lines except `>/dev/null`, `2>/dev/null`, `&>/dev/null`,
 `2>&1`, and `1>&2`; input redirects from files are allowed. GitHub CLI downloads and
 file-output options (`-O`, `--output`, `-D`, `--dir`) are not allowlisted, nor is
-`git archive -o`. Words that name a `.git` path component, and Git's global `--git-dir` and
-`--work-tree` options, are denied on such lines because they let an allowed command such as
-`checkout` or `clone` write hooks or configuration. Expect denials for ordinary mixes such as `git status && cargo test`: run
-them as separate commands. To commit a multiline message, write it to a file and use
+`git archive -o`, nor are `git apply`, `git am`, `--unsafe-paths`, or `gh auth status -t`.
+Words that name a `.git`, `.gitconfig`, `.gitmodules` or `.gitattributes` path component,
+and Git's global `--git-dir` and `--work-tree` options, are denied on such lines; this blocks
+the common ways to write hooks or configuration but not all of them (see below). Expect
+denials for ordinary mixes such as `git status && cargo test`: run them as separate commands. To commit a multiline message, write it to a file and use
 `git commit -F <file>` instead of command substitution.
 
 A denial returns `irreversible_requires_human:<action>` to the model and records policy ID
@@ -805,7 +806,11 @@ allowlisted Git command then runs, for example through `core.fsmonitor`, `core.p
 merge strategy. It does not inspect host environment or external configuration. It does not
 detect text built at run time with no literal Git/gh name after quote removal and glob
 matching, such as `$'\x67it'`, `g$''it`, `g$()it`, `g{i,}t` or `{g,x}it`, or tools that
-reach GitHub without those names (`hub`, `curl` to the API).
+reach GitHub without those names (`hub`, `curl` to the API). It does not detect a directory
+in the repository, or one created earlier or by a `git clone` in the same line, that is shaped
+like a Git directory (`HEAD`, `objects/`, `refs/`, `config`): Git treats it as a repository,
+and its configuration runs on `git -C <dir> fetch` or `ls-remote`. A follow-up change
+hardens the Git environment of supervised children against these configuration paths.
 Ordinary sessions, non-command tools, and foreign workers (`exec-claude`) are not covered.
 Supervisor approval for these actions comes in P5-c2b.
 

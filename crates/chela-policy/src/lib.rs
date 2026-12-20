@@ -1977,8 +1977,8 @@ fn glob_name_char(c: char) -> bool {
 // scanned too (bash runs `!(...)` as a subshell). None: a `[` never closes or
 // a group is unbalanced. States are the target prefix lengths matched so far.
 fn glob_could_name(text: &str, target: &[u8], prefix: bool) -> Option<bool> {
-    let end = 1u8 << target.len();
-    let step = |states: u8, any: bool, c: char| {
+    let end = 1u16 << target.len();
+    let step = |states: u16, any: bool, c: char| {
         let mut next = if prefix { states & end } else { 0 };
         for (i, &byte) in target.iter().enumerate() {
             if states & (1 << i) != 0 && (any || c.eq_ignore_ascii_case(&char::from(byte))) {
@@ -1987,8 +1987,8 @@ fn glob_could_name(text: &str, target: &[u8], prefix: bool) -> Option<bool> {
         }
         next
     };
-    let star = |states: u8| (0..target.len()).fold(states, |s, _| s | s << 1) & ((end << 1) - 1);
-    let (mut states, mut pending, mut found, mut open) = (1u8, 0u8, false, false);
+    let star = |states: u16| (0..target.len()).fold(states, |s, _| s | s << 1) & ((end << 1) - 1);
+    let (mut states, mut pending, mut found, mut open) = (1u16, 0u16, false, false);
     let mut groups = Vec::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -2026,15 +2026,20 @@ fn glob_could_name(text: &str, target: &[u8], prefix: bool) -> Option<bool> {
     (!open && groups.is_empty()).then_some(found)
 }
 
-// A `.git` path component lets an allowlisted command (`checkout` with another
+// A `.git` (or Git config/attributes/modules file) path component lets an allowlisted command (`checkout` with another
 // work tree, `clone`, `worktree add`) plant hooks or config. Without dotglob,
 // only a glob containing a literal `.` can match it.
 fn names_git_dir(word: &str) -> bool {
-    word.split(|c| !glob_name_char(c))
-        .any(|piece| piece.eq_ignore_ascii_case(".git"))
-        || (word.contains('.')
-            && word.contains(['*', '?', '[', '('])
-            && glob_could_name(word, b".git", false) != Some(false))
+    let names: [&[u8]; 4] = [b".git", b".gitconfig", b".gitmodules", b".gitattributes"];
+    word.split(|c| !glob_name_char(c)).any(|piece| {
+        names
+            .iter()
+            .any(|name| piece.as_bytes().eq_ignore_ascii_case(name))
+    }) || (word.contains('.')
+        && word.contains(['*', '?', '[', '('])
+        && names
+            .iter()
+            .any(|name| glob_could_name(word, name, false) != Some(false)))
 }
 
 fn git_exec_name(program: &str) -> bool {
@@ -2086,7 +2091,7 @@ pub fn irreversible_action(tool: &str, input: &Value) -> Option<&'static str> {
 }
 
 // Local work and reads (fetch/pull/clone may use the network).
-const GIT_LOCAL: &str = "status log diff show rev-parse rev-list ls-files ls-tree ls-remote cat-file blame grep describe shortlog merge-base name-rev for-each-ref show-ref branch tag stash worktree remote config fetch pull add rm mv restore checkout switch commit reset merge rebase cherry-pick revert clean apply am format-patch notes reflog init clone archive range-diff whatchanged count-objects fsck gc help version var check-ignore check-attr";
+const GIT_LOCAL: &str = "status log diff show rev-parse rev-list ls-files ls-tree ls-remote cat-file blame grep describe shortlog merge-base name-rev for-each-ref show-ref branch tag stash worktree remote config fetch pull add rm mv restore checkout switch commit reset merge rebase cherry-pick revert clean format-patch notes reflog init clone archive range-diff whatchanged count-objects fsck gc help version var check-ignore check-attr";
 
 // Utilities permitted on lines that mention Git/gh.
 const SAFE_TEXT: &str = "echo printf cat ls head tail wc cd pwd test [ true false basename dirname realpath readlink mkdir touch grep egrep fgrep cut tr jq diff which";
@@ -2188,9 +2193,16 @@ fn git_option_unproven(sub: &str, word: &ShellWord) -> bool {
         if key.is_empty() {
             return false;
         }
-        return ["upload-pack", "receive-pack", "exec", "template", "output"]
-            .iter()
-            .any(|flag| flag.starts_with(key) || key.starts_with(flag))
+        return [
+            "upload-pack",
+            "receive-pack",
+            "exec",
+            "template",
+            "output",
+            "unsafe-paths",
+        ]
+        .iter()
+        .any(|flag| flag.starts_with(key) || key.starts_with(flag))
             || (matches!(sub, "clone" | "submodule")
                 && ("config".starts_with(key) || key.starts_with("config")))
             || (sub == "grep" && "open-files-in-pager".starts_with(key))
@@ -2220,6 +2232,7 @@ const GH_READ: &[(&str, &[&str])] = &[
 ];
 
 fn gh_irreversible_action(mut args: &[&str]) -> Option<&'static str> {
+    let all = args;
     if args.iter().any(|arg| {
         let key = arg.split('=').next().unwrap_or(arg);
         matches!(key, "--" | "--web" | "--show-token" | "--output" | "--dir")
@@ -2255,6 +2268,14 @@ fn gh_irreversible_action(mut args: &[&str]) -> Option<&'static str> {
     let sub = next_word(&mut args);
     match (command, sub) {
         ("pr", Some("merge")) => Some("gh_pr_merge"),
+        // `gh auth status -t` prints the token like `--show-token`.
+        ("auth", _)
+            if all
+                .iter()
+                .any(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('t')) =>
+        {
+            Some("gh_unproven")
+        }
         ("release", Some("create" | "delete" | "edit" | "upload")) => Some("gh_release"),
         ("repo", Some("delete")) => Some("gh_repo_delete"),
         _ if GH_READ
@@ -3441,6 +3462,79 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn p5c2b1_round_three() {
+        let patch = r"printf '%s' 'diff --git a/evil/HEAD b/evil/HEAD\nnew file mode 100644\n--- /dev/null\n+++ b/evil/HEAD\n@@ -0,0 +1,1 @@\n+ref: refs/heads/main\n'";
+        let home = r"printf '%s' 'diff --git a/../home/.gitconfig b/../home/.gitconfig\nnew file mode 100644\n--- /dev/null\n+++ b/../home/.gitconfig\n@@ -0,0 +1,2 @@\n+[core]\n+fsmonitor = x\n'";
+        let cases = [
+            ("R3-1", "gh auth status -t".to_string(), true),
+            ("R3-1", "gh auth status -a -t".into(), true),
+            (
+                "R3-1",
+                "gh auth status --hostname github.com -t".into(),
+                true,
+            ),
+            ("R3-1", "gh auth status -at".into(), true),
+            ("R3-1", "gh auth status".into(), false),
+            ("R3-1", "gh auth status --hostname github.com".into(), false),
+            (
+                "R3-2",
+                format!("{patch} | git apply && git -C evil fetch o"),
+                true,
+            ),
+            (
+                "R3-2",
+                format!("{patch} | git am && git -C evil fetch o"),
+                true,
+            ),
+            (
+                "R3-2",
+                "gh pr diff 1 --patch | git apply && git -C evil fetch o".into(),
+                true,
+            ),
+            ("R3-2", "git apply x.patch".into(), true),
+            ("R3-2", "git am x.mbox".into(), true),
+            (
+                "R3-2",
+                format!("{home} | git apply --unsafe-paths && git status"),
+                true,
+            ),
+            ("R3-2", "git status --unsafe-paths".into(), true),
+            ("R3-3", "git checkout evil -- .GITCONFIG".into(), true),
+            (
+                "R3-3",
+                "git restore --source=evil -- .gitattributes".into(),
+                true,
+            ),
+            ("R3-3", "git add .gitmodules".into(), true),
+            ("R3-3", "git checkout evil -- .gitconf?g".into(), true),
+            ("R3-3", "git add .gita*".into(), true),
+            ("R3-3", "git add .gitignore".into(), false),
+            // Documented residual (git-dir lookalike from cloned content): pinned allowed.
+            (
+                "R3-4",
+                "git clone u r && git -C r/pwn fetch o".into(),
+                false,
+            ),
+            (
+                "R3-4",
+                "git clone u r && cd r/pwn && git fetch o".into(),
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (item, command, expect_denied) in &cases {
+            for tool in super::COMMAND_TOOLS {
+                let result =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                if result.is_some() != *expect_denied {
+                    failures.push(format!("{item}: {tool} {command:?}: {result:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     #[test]
     fn p5c2b1_round_two() {
         // Every Critical/Important string from both round-2 reports, verbatim.
