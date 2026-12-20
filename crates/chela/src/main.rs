@@ -105,7 +105,7 @@ USAGE:
     chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat]  # approve a gate-blocked task (re-queues it)
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
     chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--quiet]
-    chela orchestrate --report BATCH_ID
+    chela orchestrate --report BATCH_ID [--json]
     chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude] [--claude-bin <abs path>] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
                           # fail-closed child ceiling: no MCP-discovered tools, no msg_send
                           # exec-claude runs claude -p unconfined with AllowAll, regardless of startup policy; chela gates dispatch and accept only (I6). Refuses foreign budget/run caps and confinement.

@@ -49,19 +49,27 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"i
         chela_context::store::ensure_schema(&db).unwrap();
         db
     }
-    fn run(&self, args: &[&str]) -> (i32, String, String) {
+    fn command(&self) -> Command {
         let binary = std::env::var_os("P7A_BASE_BINARY")
             .unwrap_or_else(|| env!("CARGO_BIN_EXE_chela").into());
-        let stdout = self.path("stdout");
-        let stderr = self.path("stderr");
-        let mut child = Command::new(binary)
-            .args(args)
-            .env_clear()
+        let mut cmd = Command::new(binary);
+        self.configure(&mut cmd);
+        cmd
+    }
+    fn configure(&self, cmd: &mut Command) {
+        cmd.env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.path("home"))
             .env("CHELA_HOME", self.path("chela-home"))
             .env("TMPDIR", self.path("tmp"))
-            .current_dir(&self.cwd)
+            .current_dir(&self.cwd);
+    }
+    fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let stdout = self.path("stdout");
+        let stderr = self.path("stderr");
+        let mut child = self
+            .command()
+            .args(args)
             .stdout(File::create(&stdout).unwrap())
             .stderr(File::create(&stderr).unwrap())
             .spawn()
@@ -134,6 +142,378 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus>
             None => std::thread::sleep(Duration::from_millis(15)),
         }
     }
+}
+
+// Absolute deadlines and file-backed output keep hangs and orphaned pipe writers
+// from blocking the acceptance harness. Each driver owns its process group.
+struct Driver {
+    child: Child,
+    stderr: PathBuf,
+    stdout: PathBuf,
+}
+
+impl Driver {
+    fn spawn(sb: &Sandbox, cmd: &mut Command) -> Self {
+        use std::os::unix::process::CommandExt;
+        let stdout = sb.path("acceptance.stdout");
+        let stderr = sb.path("acceptance.stderr");
+        let child = cmd
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(File::create(&stdout).unwrap())
+            .stderr(File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap();
+        Self {
+            child,
+            stderr,
+            stdout,
+        }
+    }
+
+    fn finish(mut self, deadline: Instant) -> (i32, String, String) {
+        let status = wait_with_timeout(
+            &mut self.child,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .unwrap_or_else(|| {
+            panic!(
+                "acceptance timed out: {}",
+                fs::read_to_string(&self.stderr).unwrap()
+            )
+        });
+        (
+            status.code().unwrap(),
+            fs::read_to_string(&self.stdout).unwrap(),
+            fs::read_to_string(&self.stderr).unwrap(),
+        )
+    }
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            // SAFETY: this is the process group created for this child.
+            unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn five_tasks(sb: &Sandbox) {
+    sb.file(
+        &(1..=5)
+            .map(|n| format!(r#"{{"key":"t{n}","spec":{{"prompt":"t{n}"}}}}"#))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+}
+
+fn foreign_args(sb: &Sandbox) -> [&str; 7] {
+    [
+        "orchestrate",
+        "--batch",
+        sb.batch.to_str().unwrap(),
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        sb.bin.to_str().unwrap(),
+    ]
+}
+
+fn no_legacy_roots(sb: &Sandbox, err: &str) {
+    for rel in [
+        ".task-state",
+        "cwd/.task-state",
+        "home/.task-state",
+        "home/.task-state/ping-reply",
+        "home/.config/soul-orchestra",
+        "home/repos/agents",
+        ".gg-replies",
+        "cwd/.gg-replies",
+        "home/.gg-replies",
+    ] {
+        assert!(!sb.path(rel).exists(), "unexpected legacy path: {rel}");
+    }
+    assert!(!err.contains("ping-reply mailbox is off"));
+}
+
+#[test]
+fn orchestrate_acceptance_five_tasks_kill_restart() {
+    use std::os::unix::process::ExitStatusExt;
+    let sb = Sandbox::new();
+    five_tasks(&sb);
+    let script = fs::read_to_string(&sb.bin).unwrap().replace(
+        "/bin/cat >/dev/null",
+        r#"prompt=$(/bin/cat)
+if [ "$prompt" = t3 ] && [ ! -e "${0%/*}/t3.pid" ]; then
+    printf '%s\n' "$$" > "${0%/*}/t3.pid.tmp"
+    /bin/mv "${0%/*}/t3.pid.tmp" "${0%/*}/t3.pid"
+    exec /bin/sleep 120
+fi"#,
+    );
+    fs::write(&sb.bin, script).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut first = Driver::spawn(&sb, sb.command().args(foreign_args(&sb)));
+    let first_err = || fs::read_to_string(&first.stderr).unwrap();
+    let pid_file = sb.path("t3.pid");
+    let pid: i32 = loop {
+        if let Ok(raw) = fs::read_to_string(&pid_file) {
+            let pid = raw.trim().parse::<i32>().unwrap();
+            assert!(pid > 1);
+            break pid;
+        }
+        assert!(
+            first.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "t3 did not start: {}",
+            first_err()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let before = sb.rows();
+    first.child.kill().unwrap();
+    assert_eq!(first.child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    // SAFETY: the private pid file identifies the inert stub, which execs sleep
+    // without changing PID. On Linux it may already have received parent-death SIGKILL.
+    if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+    assert_eq!(
+        before
+            .iter()
+            .find(|r| r.dedupe_key.as_deref() == Some("t3"))
+            .unwrap()
+            .status,
+        TaskStatus::Running
+    );
+    no_legacy_roots(&sb, &first_err());
+    let (code, out, err) =
+        Driver::spawn(&sb, sb.command().args(foreign_args(&sb))).finish(deadline);
+    let rows = sb.rows();
+    assert_eq!(rows.len(), 5);
+    for row in rows {
+        let events = ledger::events(&sb.db(), row.id).unwrap();
+        let transitions: Vec<_> = events.iter().filter(|e| e.kind.is_none()).collect();
+        let terminal: Vec<_> = transitions
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.to_status,
+                    TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled
+                )
+            })
+            .collect();
+        assert_eq!(
+            terminal.len(),
+            1,
+            "task {:?} must have one terminal transition: {events:?}; {out}; {err}",
+            row.dedupe_key
+        );
+        assert_eq!(terminal[0].to_status, TaskStatus::Done);
+        if row.dedupe_key.as_deref() == Some("t3") {
+            assert!(
+                transitions
+                    .windows(2)
+                    .any(|w| w[0].from_status == Some(TaskStatus::Running)
+                        && w[0].to_status == TaskStatus::Queued
+                        && w[1].from_status == Some(TaskStatus::Queued)
+                        && w[1].to_status == TaskStatus::Leased
+                        && w[1].attempt == 2),
+                "{events:?}"
+            );
+            assert_eq!(row.attempt, 2);
+        } else {
+            assert_eq!(row.attempt, 1);
+        }
+    }
+    assert_eq!(code, 0, "{err}");
+    line(&err, "[chela] orchestrate rel: 5/5 done · 0 failed · 0 cancelled · 0 waiting · 0 stuck · 0 active · 0 queued");
+    no_legacy_roots(&sb, &err);
+}
+
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux and strace")]
+#[test]
+fn orchestrate_acceptance_trace() {
+    if !cfg!(target_os = "linux") {
+        eprintln!(
+            "SKIP orchestrate_acceptance_trace: requires Linux (host is {})",
+            std::env::consts::OS
+        );
+        return;
+    }
+    let strace = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .map(|p| p.join("strace"))
+        .find(|p| p.is_file());
+    let Some(strace) = strace else {
+        eprintln!("SKIP orchestrate_acceptance_trace: strace not found on PATH");
+        return;
+    };
+    let sb = Sandbox::new();
+    five_tasks(&sb);
+    let trace = sb.path("trace");
+    let chela = sb.command();
+    let mut cmd = Command::new(strace);
+    sb.configure(&mut cmd);
+    cmd.args([
+        "-f",
+        "-e",
+        "trace=openat,stat,newfstatat,access,mkdir",
+        "-o",
+    ])
+    .arg(&trace)
+    .arg(chela.get_program())
+    .args(foreign_args(&sb));
+    let (code, _, err) =
+        Driver::spawn(&sb, &mut cmd).finish(Instant::now() + Duration::from_secs(60));
+    assert_eq!(code, 0, "{err}");
+    line(&err, "[chela] orchestrate rel: 5/5 done · 0 failed · 0 cancelled · 0 waiting · 0 stuck · 0 active · 0 queued");
+    assert_eq!(
+        sb.rows()
+            .iter()
+            .filter(|row| row.status == TaskStatus::Done)
+            .count(),
+        5
+    );
+    let trace = fs::read_to_string(trace).unwrap();
+    assert!(
+        trace.contains("openat(") && trace.contains("sessions.db"),
+        "trace did not observe the ledger"
+    );
+    for path in ["task-state", "ping-reply", "soul-orchestra", "gg-replies"] {
+        assert!(!trace.contains(path), "legacy path in trace: {path}");
+    }
+    no_legacy_roots(&sb, &err);
+}
+
+#[test]
+fn orchestrate_acceptance_native() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let sb = Sandbox::new();
+    let defs = sb.cwd.join(".claude/agents");
+    fs::create_dir_all(&defs).unwrap();
+    fs::write(defs.join("writer.md"), "---\nname: writer\ndescription: Writer fixture\ntools: Bash, done\nmodel: sonnet\n---\nUse the fixture tool only.\n").unwrap();
+    let git = sb.cwd.join("git");
+    fs::write(&git, "#!/bin/sh\nprintf 'stub only\\n' > ran.txt\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        sb.path("chela-home/config.json"),
+        r#"{"sandbox":{"preset":"workspace-write"}}"#,
+    )
+    .unwrap();
+    sb.file(r#"{"key":"native","spec":{"agent":{"subagent_type":"writer","description":"fixture","prompt":"Use the fixture tool"}}}"#);
+
+    // Like approval_e2e's provider, answer with an inert bash request, then done.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let stop = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let ((code, out, err), bodies) = std::thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let mut bodies = Vec::new();
+            while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(conn) => conn,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(e) => panic!("mock accept: {e}"),
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let body = String::from_utf8(body).unwrap();
+                let finished = body.contains(r#""type":"tool_result""#);
+                bodies.push(body);
+                let (name, id, input) = if finished {
+                    ("done", "toolu_done", serde_json::json!({"summary":"fixture complete"}))
+                } else {
+                    ("bash", "toolu_fixture", serde_json::json!({"command":"./git push local-fixture topic"}))
+                };
+                let block = serde_json::json!({"type":"tool_use","id":id,"name":name,"input":{}});
+                let delta = serde_json::json!({"type":"input_json_delta","partial_json":input.to_string()});
+                let reason = "tool_use";
+                let sse = format!("event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"mock\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mock\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{block}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{delta}}}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{reason}\",\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n");
+                write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{sse}").unwrap();
+            }
+            bodies
+        });
+        let run = Driver::spawn(
+            &sb,
+            sb.command()
+                .args(["orchestrate", "--batch"])
+                .arg(&sb.batch)
+                .env("CHELA_MODEL", "claude-opus-5")
+                .env("CLAUDE_CONFIG_HOME", sb.path("no-claude-store"))
+                .env("ANTHROPIC_BASE_URL", url)
+                .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+                .env("GIT_CEILING_DIRECTORIES", &sb.cwd),
+        )
+        .finish(deadline);
+        stop.store(true, Ordering::Relaxed);
+        (run, server.join().unwrap())
+    });
+    assert!(!sb.cwd.join("ran.txt").exists());
+    assert_eq!(
+        code,
+        7,
+        "{out}\n{err}\nmock requests: {}\nresult: {:?}",
+        bodies.len(),
+        sb.rows().first().and_then(|r| r.result_json.as_deref())
+    );
+    let mut rows = sb.rows();
+    assert_eq!(rows.len(), 1);
+    let row = rows.pop().unwrap();
+    assert_eq!(row.status, TaskStatus::Blocked);
+    assert!(row
+        .reason
+        .unwrap()
+        .starts_with("awaiting_approval:gate:irreversible:"));
+    assert!(out.contains("irreversible git_push ./git push local-fixture topic"));
+    assert!(bodies
+        .iter()
+        .any(|b| b.contains("irreversible_requires_human:git_push")));
+    let id = row.id.to_string();
+    let (code, _, err) = sb.run(&["tasks", "deny", &id, "--reason", "fixture"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = sb.run(&["orchestrate", "--batch", sb.batch.to_str().unwrap()]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.contains("gate_denied:"));
+    let events = ledger::events(&sb.db(), row.id).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind.as_deref() == Some("dispatch_started"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind.is_none() && e.to_status == TaskStatus::Failed)
+            .count(),
+        1
+    );
+    no_legacy_roots(&sb, &err);
 }
 
 const A: &str = r#"{"key":"a","spec":{"prompt":"one"}}"#;
@@ -639,6 +1019,33 @@ fn orchestrate_scope_line_and_labels() {
         let (code, report, err) = sb.run(&["orchestrate", "--report", "rel"]);
         assert_eq!(code, 0, "{err}");
         assert!(report.contains("dispatch d-old (unknown)"));
+        let id = id.to_string();
+        let (code, show, err) = sb.run(&["tasks", "show", &id]);
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            show.lines()
+                .any(|s| s.ends_with(&format!("worker={worker}"))),
+            "{show}"
+        );
+        assert!(
+            show.lines().any(|s| s.ends_with("worker=unknown")),
+            "{show}"
+        );
+        let (code, show, err) = sb.run(&["tasks", "show", &id, "--json"]);
+        assert_eq!(code, 0, "{err}");
+        let show: serde_json::Value = serde_json::from_str(&show).unwrap();
+        let labels: Vec<_> = show["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.get("worker"))
+            .collect();
+        assert_eq!(labels, [worker, "unknown"]);
+        let (code, report, err) = sb.run(&["orchestrate", "--report", "rel", "--json"]);
+        assert_eq!(code, 0, "{err}");
+        let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(report["tasks"][0]["dispatches"][0]["worker"], worker);
+        assert_eq!(report["tasks"][0]["dispatches"][1]["worker"], "unknown");
     }
 }
 
@@ -859,6 +1266,55 @@ fn orchestrate_report_restart_safe() {
             && !fresh.contains("sk-ant-")
             && !fresh.contains("distractor")
     );
+    let (code, raw, err) = sb.run(&["orchestrate", "--report", "rel", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let view: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let tasks = view["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0]["id"], rows[0].id);
+    assert_eq!(tasks[1]["id"], rows[1].id);
+    assert_eq!(view["totals"]["reported_usd"], 0.04);
+    assert_eq!(
+        view["elapsed_ms"],
+        rows.iter().filter_map(|r| r.terminal_ms).max().unwrap()
+            - rows.iter().map(|r| r.created_ms).min().unwrap()
+    );
+    assert_eq!(
+        view["mail"],
+        "mail: not joined (no dispatch-correlated mail in this release)"
+    );
+    let first = &tasks[0]["dispatches"][0];
+    assert_eq!(first["id"], dispatch);
+    assert_eq!(
+        first["budget_observations"][0]["reported_actual_micros"],
+        40000
+    );
+    let second = tasks[1]["dispatches"].as_array().unwrap();
+    assert!(second
+        .iter()
+        .all(|d| d["budget_observations"] == serde_json::json!([]) && d["id"] != "d-other"));
+    let gate = |id: &str, event| {
+        second.iter().find(|d| d["id"] == id).unwrap()["gate_decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["event_id"] == event)
+            .unwrap()
+    };
+    assert_eq!(gate("d-review", denied)["decision"], "deny");
+    assert_eq!(gate("d-ask", approved)["decision"], "allow");
+    for absent in [
+        "sk-ant-",
+        "\\u001b",
+        "\u{202e}",
+        "distractor",
+        "lease_token",
+        "spec_json",
+        "result_json",
+        "payload_json",
+    ] {
+        assert!(!raw.contains(absent), "unexpected {absent} in {raw}");
+    }
     let (code, out, err) = sb.run(&["orchestrate", "--report", "unknown"]);
     line(&err, "chela orchestrate: no such batch unknown in this cwd");
     assert_eq!(code, 1);

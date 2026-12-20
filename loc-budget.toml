@@ -2111,7 +2111,8 @@ chela-tui = 3950
 # P5-c2b-2b adds 15 lines for authenticated irreversible approvals.
 # loc_bump P7-a: chela 22350 to 23114 after PR #242 round two.
 # P7-a also raises kernel 20410 to 20419 and tools 24532 to 24555.
-chela = 23114
+# loc_bump P7-b: chela 23114 to 23177 for the report and worker views.
+chela = 23177
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2503,8 +2504,8 @@ chela = 23114
 # PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 [total]
-# loc_bump P7-a: total 112885 to 113681, measured by scripts/loc-gate.sh.
-max = 113681
+# loc_bump P7-b: total 113681 to 113744 measured by scripts/loc-gate.sh.
+max = 113744
 
 [production_budget_history]
 # PR 239 fix round 1: total 112662 to 112677, measured by scripts/loc-gate.sh.
