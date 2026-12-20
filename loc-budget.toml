@@ -2120,7 +2120,8 @@ chela-tui = 3950
 # loc_bump P7-a: chela 22350 to 23114 after PR #242 round two.
 # P7-a also raises kernel 20410 to 20419 and tools 24532 to 24555.
 # loc_bump P7-b: chela 23117 at merged main parent 55cc87c8 to 23180 (+63) at 9882b4dd for the report and worker views.
-chela = 23180
+# loc_bump fu-small (chela#255 chela#256): chela 23180 to 23421 (+241) for tasks cancel and the batch driver lock, measured by scripts/loc-gate.sh. No cap lowered.
+chela = 23421
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2513,9 +2514,12 @@ chela = 23180
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 # chela epic 43 P5-d review round 1: total 113074 to 113131, measured by scripts/loc-gate.sh.
 [total]
+# fu-policy resync after #261 merged with origin/main c1515163: total 114655 to 114837, this PR adds 182 over its base 114414. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+max = 114837
 # loc_bump fu-policy PR1 chela#244 chela#249: total 114414 at origin/main a56b3ef to 114596 (+182), all in chela-policy, measured by scripts/loc-gate.sh. No cap lowered.
-max = 114596
 # Previous: loc_bump P7-b total 114351 at merged main parent 55cc87c8 to 114414 (+63) at 9882b4dd.
+# loc_bump fu-small: total 114414 to 114655 (+241), the chela row only, measured by scripts/loc-gate.sh. No cap lowered.
+# loc_bump P7-b: total 114351 at merged main parent 55cc87c8 to 114414 (+63) at 9882b4dd, measured by scripts/loc-gate.sh. No cap lowered.
 # Historical pre-P5-d P7-b measurement: 113681 at 9317fb17 to 113744 at dea50e11.
 # sync main 9317fb17 (P7-a) merged with origin/main 9317fb17: total 113681 to 114351, this PR adds 670 over its base 112885. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # Review rounds 2–5: 113131 to 113168, 113326, 113543, then 113555 (+12 in chela-policy).

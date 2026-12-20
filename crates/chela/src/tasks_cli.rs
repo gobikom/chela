@@ -1,4 +1,4 @@
-//! `chela tasks list|show|approve|deny` — the task ledger view (chela#1388 P1-b) and human
+//! `chela tasks list|show|approve|deny|cancel` — the task ledger view (chela#1388 P1-b) and human
 //! gate verdicts (chela#43 P5-c1).
 //!
 //! Invariant T-RO: `list` and `show` open the store read-only (never created, written or
@@ -58,6 +58,12 @@ enum Command {
         actor: Option<String>,
         reason: String,
     },
+    Cancel {
+        id: i64,
+        actor: Option<String>,
+        reason: Option<String>,
+        force: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +72,7 @@ enum Mode {
     Show,
     Approve,
     Deny,
+    Cancel,
 }
 
 impl TasksOptions {
@@ -76,18 +83,18 @@ impl TasksOptions {
             Some("show") => Mode::Show,
             Some("approve") => Mode::Approve,
             Some("deny") => Mode::Deny,
+            Some("cancel") => Mode::Cancel,
             Some(_) => return Err("unknown tasks command".to_string()),
-            None => {
-                return Err(
-                    "tasks requires `list`, `show <id>`, `approve <id>` or `deny <id>`".to_string(),
-                )
-            }
+            None => return Err(
+                "tasks requires `list`, `show <id>`, `approve <id>`, `deny <id>` or `cancel <id>`"
+                    .to_string(),
+            ),
         };
         let positional = !matches!(mode, Mode::List);
         let (mut status, mut batch_id, mut queue, mut limit) = (None, None, None, 50);
         let (mut id, mut all_cwd, mut json, mut actor, mut reason) =
             (None, false, false, None, None);
-        let mut repeat = false;
+        let (mut repeat, mut force) = (false, false);
         let mut seen: Vec<&str> = Vec::new();
         let mut rest = args[1..].iter();
         while let Some(arg) = rest.next() {
@@ -106,10 +113,11 @@ impl TasksOptions {
                 Mode::List => matches!(flag, "--status" | "--batch" | "--queue" | "--limit"),
                 Mode::Show => false,
                 Mode::Approve => flag == "--actor",
-                Mode::Deny => matches!(flag, "--actor" | "--reason"),
+                Mode::Deny | Mode::Cancel => matches!(flag, "--actor" | "--reason"),
             };
             let bool_ok = flag == "--all-cwd"
                 || (mode == Mode::Approve && flag == "--repeat")
+                || (mode == Mode::Cancel && flag == "--force")
                 || (matches!(mode, Mode::List | Mode::Show) && flag == "--json");
             if !takes_value && !bool_ok {
                 return Err("unknown tasks flag".to_string());
@@ -122,6 +130,7 @@ impl TasksOptions {
                 "--all-cwd" => all_cwd = true,
                 "--json" => json = true,
                 "--repeat" => repeat = true,
+                "--force" => force = true,
                 _ => {
                     let value = rest
                         .next()
@@ -163,6 +172,12 @@ impl TasksOptions {
                 id: id.ok_or("deny requires a task id")?,
                 actor,
                 reason: reason.unwrap_or_else(|| "denied by human".to_string()),
+            },
+            Mode::Cancel => Command::Cancel {
+                id: id.ok_or("cancel requires a task id")?,
+                actor,
+                reason,
+                force,
             },
         };
         Ok(Self {
@@ -396,6 +411,70 @@ pub(crate) fn irreversible_approval_check<'a>(
     Ok(())
 }
 
+/// The store read-write without CREATE (a vanished store is an error, never a fresh empty
+/// file) plus the ledger-table check; every failure is reported on `err`.
+fn open_ledger_rw(
+    db_path: &Path,
+    redactor: &SecretRedactor,
+    err: &mut dyn Write,
+) -> Option<rusqlite::Connection> {
+    let say = |err: &mut dyn Write, msg: &str| say(redactor, err, msg);
+    // Read-write without CREATE: a store that vanished is an error, never a fresh empty file.
+    let db = match rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(db) => db,
+        Err(e) => {
+            say(
+                err,
+                &format!("chela tasks: could not open the session store for writing: {e}"),
+            );
+            return None;
+        }
+    };
+    if let Err(e) = db.busy_timeout(std::time::Duration::from_millis(5_000)) {
+        say(
+            err,
+            &format!("chela tasks: could not open the session store for writing: {e}"),
+        );
+        return None;
+    }
+    match ledger_tables(&db) {
+        Ok([false, false]) => {
+            say(
+                err,
+                &format!("chela tasks: no task ledger in {}", db_path.display()),
+            );
+            return None;
+        }
+        Ok([tasks, events]) if !(tasks && events) => {
+            let missing = if tasks {
+                "ledger_events"
+            } else {
+                "ledger_tasks"
+            };
+            say(
+                err,
+                &format!(
+                    "chela tasks: incomplete task ledger in {}: no {missing} table",
+                    db_path.display()
+                ),
+            );
+            return None;
+        }
+        Err(e) => {
+            say(
+                err,
+                &format!("chela tasks: could not read the task ledger: {e}"),
+            );
+            return None;
+        }
+        Ok(_) => {}
+    }
+    Some(db)
+}
+
 /// `chela tasks approve <id>` / `deny <id>`: append one human `gate_decision` event, then
 /// unblock the task (`blocked` -> `queued`). Nothing is written unless the task is blocked
 /// with an `awaiting_approval:gate:{dispatch|accept|irreversible}:<dispatch_id>` reason
@@ -416,59 +495,9 @@ fn run_decision(
     err: &mut dyn Write,
 ) -> ExitCode {
     let say = |err: &mut dyn Write, msg: &str| say(redactor, err, msg);
-    // Read-write without CREATE: a store that vanished is an error, never a fresh empty file.
-    let mut db = match rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
-        Ok(db) => db,
-        Err(e) => {
-            say(
-                err,
-                &format!("chela tasks: could not open the session store for writing: {e}"),
-            );
-            return ExitCode::TaskFailed;
-        }
-    };
-    if let Err(e) = db.busy_timeout(std::time::Duration::from_millis(5_000)) {
-        say(
-            err,
-            &format!("chela tasks: could not open the session store for writing: {e}"),
-        );
+    let Some(mut db) = open_ledger_rw(db_path, redactor, err) else {
         return ExitCode::TaskFailed;
-    }
-    match ledger_tables(&db) {
-        Ok([false, false]) => {
-            say(
-                err,
-                &format!("chela tasks: no task ledger in {}", db_path.display()),
-            );
-            return ExitCode::TaskFailed;
-        }
-        Ok([tasks, events]) if !(tasks && events) => {
-            let missing = if tasks {
-                "ledger_events"
-            } else {
-                "ledger_tasks"
-            };
-            say(
-                err,
-                &format!(
-                    "chela tasks: incomplete task ledger in {}: no {missing} table",
-                    db_path.display()
-                ),
-            );
-            return ExitCode::TaskFailed;
-        }
-        Err(e) => {
-            say(
-                err,
-                &format!("chela tasks: could not read the task ledger: {e}"),
-            );
-            return ExitCode::TaskFailed;
-        }
-        Ok(_) => {}
-    }
+    };
     let (id, allow, actor_arg, reason_arg, repeat) = match &options.command {
         Command::Approve { id, actor, repeat } => (*id, true, actor.as_deref(), None, *repeat),
         Command::Deny { id, actor, reason } => {
@@ -695,6 +724,127 @@ fn run_decision(
     }
 }
 
+/// `chela tasks cancel <id> [--reason T] [--actor N] [--force]` (chela#255): recover a task
+/// stuck in a non-terminal state with one `Ledger::cancel` (status change and audit event in
+/// one transaction; actor `human:<actor>`, detail = the sanitized reason).
+/// `queued` and `blocked` are always cancellable; `leased`/`running` only when the lease
+/// has expired (`lease_expires_ms <= now`) or under `--force` (a missing expiry is not
+/// proof of death, so it needs `--force` too). A forced live worker stops at the
+/// supervisor's next ownership check. `done`/`failed` are refused; `cancelled` is a no-op.
+/// The liveness read and the cancel are separate statements (like approve and `unblock`):
+/// a heartbeat in between makes the cancel behave like `--force`.
+fn run_cancel(
+    options: &TasksOptions,
+    db_path: &Path,
+    cwd: &str,
+    redactor: &SecretRedactor,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    use chela_context::ledger::LedgerClock;
+    let say = |err: &mut dyn Write, msg: &str| say(redactor, err, msg);
+    let Command::Cancel {
+        id,
+        actor,
+        reason,
+        force,
+    } = &options.command
+    else {
+        return ExitCode::Internal;
+    };
+    let Some(mut db) = open_ledger_rw(db_path, redactor, err) else {
+        return ExitCode::TaskFailed;
+    };
+    let read = |db: &rusqlite::Connection| ledger::get(db, *id);
+    let row = match read(&db) {
+        Ok(Some(row)) if options.all_cwd || row.cwd == cwd => row,
+        Ok(_) => {
+            say(err, "chela tasks: no such task in this cwd (use --all-cwd)");
+            return ExitCode::TaskFailed;
+        }
+        Err(e) => {
+            say(
+                err,
+                &format!("chela tasks: could not read the task ledger: {e}"),
+            );
+            return ExitCode::TaskFailed;
+        }
+    };
+    let was = row.status;
+    let mut forced = false;
+    match was {
+        TaskStatus::Cancelled => {
+            let line = format!("task {id} is already cancelled");
+            let _ = writeln!(out, "{}", redactor.one_line_safe(&line));
+            return ExitCode::Clean;
+        }
+        TaskStatus::Done | TaskStatus::Failed => {
+            say(
+                err,
+                &format!("chela tasks: task {id} is already {was}; nothing to cancel"),
+            );
+            return ExitCode::TaskFailed;
+        }
+        TaskStatus::Leased | TaskStatus::Running => {
+            let now = SystemClock.now_ms().unwrap_or(0);
+            if !row.lease_expires_ms.is_some_and(|expires| expires <= now) {
+                forced = true;
+                if !*force {
+                    let owner = row.lease_owner.as_deref().unwrap_or("unknown");
+                    let until = row.lease_expires_ms.map_or_else(
+                        || "has no recorded expiry".to_string(),
+                        |e| format!("is live for another {}s", ((e - now) / 1000).max(0)),
+                    );
+                    say(
+                        err,
+                        &format!("chela tasks: task {id} is {was} (owner {owner}; the lease {until}); pass --force to cancel it anyway"),
+                    );
+                    return ExitCode::TaskFailed;
+                }
+            }
+        }
+        TaskStatus::Queued | TaskStatus::Blocked => {}
+    }
+    let by = sanitize_reason(&format!(
+        "human:{}",
+        resolve_actor(actor.as_deref(), redactor)
+    ));
+    let why = reason.as_deref().unwrap_or("cancelled by human");
+    let why = sanitize_reason(&redactor.one_line_safe(&sanitize_reason(why)));
+    let detail = if forced {
+        format!("forced (live lease): {why}")
+    } else {
+        why
+    };
+    if let Err(e) = Ledger::new(&mut db, &SystemClock).cancel(*id, &by, &detail) {
+        let now = read(&db).ok().flatten().map(|r| r.status);
+        let msg = match (&e, now) {
+            (LedgerError::InvalidTransition { .. } | LedgerError::AlreadyTerminal, Some(now)) => {
+                format!("chela tasks: task {id} is now {now}; not cancelled")
+            }
+            _ => format!("chela tasks: could not cancel the task: {e}"),
+        };
+        say(err, &msg);
+        return ExitCode::TaskFailed;
+    }
+    let note = if forced {
+        ", forced) — its worker stops at the supervisor's next lease check"
+    } else {
+        ")"
+    };
+    let line = format!("cancelled task {id} (was {was}{note}");
+    match writeln!(out, "{}", redactor.one_line_safe(&line)) {
+        Ok(()) => ExitCode::Clean,
+        Err(e) => {
+            say(
+                err,
+                &format!("chela tasks: could not write the output: {e}"),
+            );
+            ExitCode::Internal
+        }
+    }
+}
+
 pub fn run_with(
     options: &TasksOptions,
     db_path: &Path,
@@ -708,6 +858,9 @@ pub fn run_with(
         let msg = format!("chela tasks: no session store at {}", db_path.display());
         say(err, &msg);
         return ExitCode::TaskFailed;
+    }
+    if matches!(&options.command, Command::Cancel { .. }) {
+        return run_cancel(options, db_path, cwd, redactor, out, err);
     }
     if matches!(
         &options.command,
@@ -736,9 +889,10 @@ pub fn run_with(
             match &options.command {
                 Command::List { .. } if options.json => Ok("[]".to_string()),
                 Command::List { .. } => return ExitCode::Clean,
-                Command::Show(_) | Command::Approve { .. } | Command::Deny { .. } => {
-                    return ExitCode::TaskFailed
-                }
+                Command::Show(_)
+                | Command::Approve { .. }
+                | Command::Deny { .. }
+                | Command::Cancel { .. } => return ExitCode::TaskFailed,
             }
         }
         Ok([tasks, events]) if !(tasks && events) => {
@@ -783,8 +937,8 @@ pub fn run_with(
                 }
                 Err(e) => Err(e),
             },
-            Command::Approve { .. } | Command::Deny { .. } => {
-                unreachable!("handled by run_decision")
+            Command::Approve { .. } | Command::Deny { .. } | Command::Cancel { .. } => {
+                unreachable!("handled by run_decision or run_cancel")
             }
         },
     };
@@ -3062,5 +3216,57 @@ mod tests {
         assert!(!db.exists(), "the store was created");
         assert!(String::from_utf8_lossy(&err).contains("could not open the session store"));
         let _ = fs::remove_dir_all(&home);
+    }
+
+    // chela#255: `tasks cancel` parsing.
+    fn parse_args(a: &[&str]) -> Result<TasksOptions, String> {
+        TasksOptions::parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn parse_cancel_accepts_force_reason_actor_all_cwd() {
+        let o = parse_args(&[
+            "cancel",
+            "7",
+            "--force",
+            "--reason",
+            "r",
+            "--actor",
+            "a",
+            "--all-cwd",
+        ])
+        .unwrap();
+        let shown = format!("{o:?}");
+        assert!(
+            shown.contains("force: true") && shown.contains("id: 7"),
+            "{shown}"
+        );
+        assert!(parse_args(&["cancel", "7"]).is_ok());
+    }
+
+    #[test]
+    fn parse_cancel_requires_id() {
+        assert_eq!(
+            parse_args(&["cancel"]).unwrap_err(),
+            "cancel requires a task id"
+        );
+        assert!(parse_args(&["cancel", "x"]).is_err());
+    }
+
+    #[test]
+    fn parse_force_only_on_cancel() {
+        assert!(parse_args(&["cancel", "1", "--force"]).is_ok());
+        for mode in ["approve", "deny", "show"] {
+            assert!(parse_args(&[mode, "1", "--force"]).is_err(), "{mode}");
+        }
+        assert!(parse_args(&["cancel", "1", "--repeat"]).is_err());
+        assert!(parse_args(&["cancel", "1", "--json"]).is_err());
+    }
+
+    #[test]
+    fn parse_cancel_duplicate_flag_rejected() {
+        assert!(parse_args(&["cancel", "1", "--force"]).is_ok());
+        assert!(parse_args(&["cancel", "1", "--force", "--force"]).is_err());
+        assert!(parse_args(&["cancel", "1", "--reason", "a", "--reason", "b"]).is_err());
     }
 }

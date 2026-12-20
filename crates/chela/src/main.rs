@@ -54,6 +54,7 @@ macro_rules! elog {
     }};
 }
 
+mod batch_lock;
 mod intent_nudge;
 #[cfg(unix)]
 mod interactive_signals;
@@ -104,6 +105,7 @@ USAGE:
     chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
     chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat]  # approve a gate-blocked task (re-queues it)
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
+    chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]  # cancel a stuck task (live lease needs --force)
     chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--quiet]
     chela orchestrate --report BATCH_ID [--json]
     chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude] [--claude-bin <abs path>] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
