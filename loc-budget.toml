@@ -2109,8 +2109,9 @@ chela-tui = 3950
 # PR #213 round 4: exact merged production count.
 # PR 235 adds 41 lines for the one-shot writer and task CLI; round one changes tests only.
 # P5-c2b-2b adds 15 lines for authenticated irreversible approvals.
-# loc_bump P7-a: chela 22350 to 23116, kernel 20410 to 20419, tools 24532 to 24551.
-chela = 23116
+# loc_bump P7-a: chela 22350 to 23121 (including 5 lines for PR #242 R1 report and parser fixes).
+# P7-a also raises kernel 20410 to 20419 and tools 24532 to 24551.
+chela = 23121
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2502,8 +2503,8 @@ chela = 23116
 # PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 [total]
-# loc_bump P7-a: total 112885 to 113679, measured by scripts/loc-gate.sh.
-max = 113679
+# loc_bump P7-a: total 112885 to 113684, measured by scripts/loc-gate.sh.
+max = 113684
 
 [production_budget_history]
 # PR 239 fix round 1: total 112662 to 112677, measured by scripts/loc-gate.sh.

@@ -64,10 +64,10 @@ impl OrchestrateOptions {
                 let worker = flags
                     .remove("--worker")
                     .map_or(WorkerChoice::InProcess, WorkerChoice::from_name);
-                let bin = flags.remove("--claude-bin").map(PathBuf::from);
-                worker
-                    .validate_bin(bin.as_deref())
-                    .map_err(|e| format!("chela orchestrate: {e}"))?;
+                let usage = |e| format!("chela orchestrate: {e}");
+                let bin = flags.remove("--claude-bin").map(WorkerChoice::parse_bin);
+                let bin = bin.transpose().map_err(usage)?;
+                worker.validate_bin(bin.is_some()).map_err(usage)?;
                 Self::Batch {
                     path: path.into(),
                     worker,
@@ -565,7 +565,9 @@ impl BatchReport {
                 .result_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .and_then(|mut v| serde_json::from_value::<CostSummary>(v["cost"].take()).ok());
+                .and_then(|v| {
+                    CostSummary::deserialize(v.get("cost").filter(|c| c.is_object())?).ok()
+                });
             let partial = cost.as_ref().is_none_or(|c| {
                 c.usd.is_none() || c.unpriced_calls > 0 || c.usage_missing_calls > 0
             });
@@ -602,7 +604,8 @@ impl BatchReport {
                 let worker = if d["launched"] == true { text(&d["worker"]) } else { "not launched" };
                 writeln!(out, "  dispatch {} ({worker}) attempt {} · budget: {}", text(&d["id"]), number(&d["attempt"]), text(&d["budget"]))?;
                 for g in items(&d["gate_decisions"]) {
-                    writeln!(out, "    gate {} {} (by {})", text(&g["point"]), text(&g["decision"]), text(&g["by"]))?;
+                    let human_id = if g["human"] == true { format!(" · human event {}", g["event_id"]) } else { String::new() };
+                    writeln!(out, "    gate {} {} (by {}){human_id}", text(&g["point"]), text(&g["decision"]), text(&g["by"]))?;
                     if let Some(command) = g["command"].as_str() {
                         writeln!(out, "      irreversible {} {command} (sha256 {})", text(&g["action"]), text(&g["command_sha256"]))?;
                     }
@@ -1095,6 +1098,53 @@ mod tests {
             &mut CancelOnIdle(&token),
         );
         assert_eq!(exit, SupervisorExit::Signal);
+    }
+
+    #[test]
+    fn snapshot_overflow_cannot_settle() {
+        let f = Fixture::new();
+        let mut db = f.db();
+        let mut ledger = Ledger::new(&mut db, &SystemClock);
+        let queue = f.scope().queue();
+        for i in 0..1000 {
+            let id = ledger
+                .submit(
+                    &NewTask {
+                        cwd: f.cwd.clone(),
+                        queue: queue.clone(),
+                        batch_id: Some("batch".into()),
+                        dedupe_key: Some(i.to_string()),
+                        spec_json: "{}".into(),
+                        max_attempts: 1,
+                    },
+                    "test",
+                )
+                .unwrap()
+                .id;
+            ledger.cancel(id, "test", "fixture terminal").unwrap();
+        }
+        let mut observer = f.observer();
+        observer.db = Some(f.db());
+        let mut err = Vec::new();
+        for read in 1..=5 {
+            let exit = observer.after_tick(&TickOutcome::Idle, &mut err);
+            assert_eq!(
+                exit,
+                (read == 5).then_some(SupervisorExit::Code(ExitCode::Internal)),
+                "read {read}"
+            );
+            assert!(observer.report.is_none(), "read {read} published a report");
+        }
+        assert_eq!(ExitCode::Internal.code(), 10);
+        assert_eq!(
+            String::from_utf8(err)
+                .unwrap()
+                .matches(
+                    "status read failed: queue orchestrate:batch exceeds the complete read limit"
+                )
+                .count(),
+            5
+        );
     }
 
     #[test]

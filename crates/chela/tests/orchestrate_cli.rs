@@ -507,6 +507,121 @@ fn orchestrate_quiet_keeps_scope() {
 }
 
 #[test]
+fn supervisor_run_rejects_relative_bin_before_unpaired_nudge() {
+    let sb = Sandbox::new();
+    let (code, out, err) = sb.run(&[
+        "supervisor",
+        "run",
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        "relative/claude",
+        "--nudge-max",
+        "1",
+    ]);
+    line(
+        &err,
+        "chela supervisor: exec-claude refused: --claude-bin must be an absolute path",
+    );
+    assert_eq!(code, 2);
+    assert!(out.is_empty() && !sb.db_path().exists());
+}
+
+#[test]
+fn orchestrate_failed_dispatch_progress_says_finished() {
+    let sb = Sandbox::new();
+    let script = fs::read_to_string(&sb.bin).unwrap().replace(
+        r#""subtype":"success","is_error":false"#,
+        r#""subtype":"error_during_execution","is_error":true"#,
+    );
+    fs::write(&sb.bin, script).unwrap();
+    sb.file(r#"{"key":"bad","spec":{"prompt":"fail"},"max_attempts":1}"#);
+    let (code, out, err) = sb.drive(&[]);
+    let row = &sb.rows()[0];
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(row.status, TaskStatus::Failed);
+    assert!(out.contains(&format!("bad #{} failed", row.id)), "{out}");
+    line(
+        &err,
+        &format!("[chela] supervisor: task {} finished", row.id),
+    );
+}
+
+#[test]
+fn orchestrate_report_ignores_non_object_results() {
+    let mut outputs = Vec::new();
+    for result in [
+        r#""raw-string-marker""#,
+        "8675309123",
+        r#"["raw-array-marker"]"#,
+        "null",
+    ] {
+        let sb = Sandbox::new();
+        sb.file(A);
+        let cwd = sb.cwd.to_str().unwrap();
+        let id = {
+            let mut db = sb.db();
+            let mut ledger = Ledger::new(&mut db, &SystemClock);
+            let id = ledger
+                .submit(
+                    &NewTask {
+                        cwd: cwd.into(),
+                        queue: "orchestrate:rel".into(),
+                        batch_id: Some("rel".into()),
+                        dedupe_key: Some("a".into()),
+                        spec_json: r#"{"prompt":"one"}"#.into(),
+                        max_attempts: 5,
+                    },
+                    "test",
+                )
+                .unwrap()
+                .id;
+            let leased = ledger
+                .lease_next(cwd, "orchestrate:rel", "test", 30_000)
+                .unwrap()
+                .unwrap();
+            ledger.start(&leased.lease).unwrap();
+            ledger
+                .complete(
+                    &leased.lease,
+                    ledger::Outcome::Done {
+                        result_json: result.into(),
+                    },
+                )
+                .unwrap();
+            id
+        };
+        let fresh = sb.run(&["orchestrate", "--report", "rel"]);
+        let rerun = sb.drive(&[]);
+        assert!(!sb.path("spawned").exists());
+        outputs.push((result, id, fresh, rerun));
+    }
+    let failures: Vec<_> = outputs
+        .iter()
+        .flat_map(|(result, _, fresh, rerun)| {
+            [
+                (result, "--report", fresh.0, &fresh.2),
+                (result, "--batch", rerun.0, &rerun.2),
+            ]
+        })
+        .filter(|(_, _, code, _)| *code != 0)
+        .collect();
+    assert!(failures.is_empty(), "unexpected exits: {failures:?}");
+    for (result, id, fresh, rerun) in outputs {
+        assert_eq!(fresh.1, rerun.1);
+        for (_, out, err) in [fresh, rerun] {
+            assert!(out.contains(&format!("a #{id} done")), "{out}");
+            assert!(out.contains("reported usd unknown (partial)"), "{out}");
+            let marker = result.trim_matches(['[', ']', '"']);
+            assert!(
+                !out.contains(marker) && !err.contains(marker),
+                "{out}\n{err}"
+            );
+        }
+    }
+}
+
+#[test]
 fn orchestrate_report_restart_safe() {
     let sb = Sandbox::new();
     let (code, out, err) = sb.run(&["orchestrate", "--report", "rel"]);
@@ -557,7 +672,11 @@ fn orchestrate_report_restart_safe() {
             "test",
         )
         .unwrap();
-    ledger.append_event(rows[1].id, EventKind::GateDecision, r#"{"point":"accept","decision":"deny","by":"human:op","human":true,"approves_dispatch_id":"d-review"}"#, Some("d-other"), "deny", "op").unwrap();
+    let ledger::Appended::Appended { id: denied } = ledger.append_event(rows[1].id, EventKind::GateDecision, r#"{"point":"accept","decision":"deny","by":"human:op","human":true,"approves_dispatch_id":"d-review"}"#, Some("d-other"), "deny", "op").unwrap() else { panic!("new denial") };
+    let ledger::Appended::Appended { id: approved } = ledger.append_event(rows[1].id, EventKind::GateDecision, r#"{"point":"irreversible","decision":"allow","by":"human:op","human":true,"approves_dispatch_id":"d-ask"}"#, Some("d-other"), "approve", "op").unwrap() else { panic!("new approval") };
+    ledger.append_event(rows[1].id, EventKind::GateDecision,
+        &format!(r#"{{"point":"irreversible","decision":"allow","by":"grant","consumed_human_event":{approved}}}"#),
+        Some("d-retry"), "grant", "test").unwrap();
     ledger.append_event(rows[1].id, EventKind::GateDecision,
         r#"{"point":"irreversible","decision":"need_human","command":"hostile\u001b\u202esk-ant-0123456789abcdefghijklmnopqrstuvwxyz"}"#,
         Some("d-review"), "hostile", "test").unwrap();
@@ -569,10 +688,17 @@ fn orchestrate_report_restart_safe() {
         .unwrap();
     assert!(first.contains("budget observation complete: reported actual micros 40000"));
     assert!(!second.contains("40000"));
-    assert!(
-        second.contains("dispatch d-review (not launched)")
-            && second.contains("gate accept deny (by human:op)")
+    assert!(second.contains("dispatch d-review (not launched)"));
+    line(
+        second,
+        &format!("    gate accept deny (by human:op) · human event {denied}"),
     );
+    line(
+        second,
+        &format!("    gate irreversible allow (by human:op) · human event {approved}"),
+    );
+    line(second, &format!("      consumed human event {approved}"));
+    assert_eq!(second.matches("consumed human event ").count(), 1);
     assert!(!second.contains("dispatch d-other"));
     assert!(second.contains("mail: not joined (no dispatch-correlated mail in this release)"));
     assert!(second.contains("irreversible unknown hostile"));

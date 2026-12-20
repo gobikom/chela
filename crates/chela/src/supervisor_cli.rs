@@ -111,13 +111,13 @@ impl SupervisorCliOptions {
                 "--nudge-after-secs" => { nudge_after_secs = Some(value.parse::<u64>().ok().filter(|n| (1..=86_400).contains(n)).ok_or("nudge-after-secs must be an integer 1..=86400")?); }
                 "--nudge-max" => { nudge_max = Some(value.parse::<u32>().ok().filter(|n| (1..=100).contains(n)).ok_or("nudge-max must be an integer 1..=100")?); }
                 "--worker" => worker = WorkerChoice::from_name(value),
-                "--claude-bin" => claude_bin = Some(PathBuf::from(value)),
+                "--claude-bin" => claude_bin = Some(WorkerChoice::parse_bin(value)?),
                 _ => unreachable!(),
             }
         }
         if nudge_after_secs.is_some() != nudge_max.is_some() { return Err("--nudge-after-secs and --nudge-max must be given together".to_string()); }
         if queue.starts_with(ORCHESTRATE_PREFIX) { return Err("chela supervisor: queue prefix orchestrate: is reserved for chela orchestrate".into()); }
-        worker.validate_bin(claude_bin.as_deref())?;
+        worker.validate_bin(claude_bin.is_some())?;
         Ok(Self { cwd, queue, worker, claude_bin, once, max_tasks, idle_exit_secs, poll_ms, nudge_after_secs, nudge_max })
     }
 
@@ -134,13 +134,16 @@ impl WorkerChoice {
         match name { "in-process" => Self::InProcess, "exec-claude" => Self::ExecClaude, _ => Self::Named(name.into()) }
     }
 
-    pub(crate) fn validate_bin(&self, bin: Option<&std::path::Path>) -> Result<(), String> {
-        if let Some(path) = bin {
-            if !path.is_absolute() { return Err("--claude-bin must be an absolute path".into()); }
-            if !path.is_file() { return Err("--claude-bin must be an existing file".into()); }
-        }
-        if *self == Self::ExecClaude && bin.is_none() { return Err("--worker exec-claude requires --claude-bin".into()); }
-        if bin.is_some() && *self != Self::ExecClaude { return Err("--claude-bin requires --worker exec-claude".into()); }
+    pub(crate) fn parse_bin(value: &str) -> Result<PathBuf, String> {
+        let path = PathBuf::from(value);
+        if !path.is_absolute() { return Err("--claude-bin must be an absolute path".into()); }
+        if !path.is_file() { return Err("--claude-bin must be an existing file".into()); }
+        Ok(path)
+    }
+
+    pub(crate) fn validate_bin(&self, has_bin: bool) -> Result<(), String> {
+        if *self == Self::ExecClaude && !has_bin { return Err("--worker exec-claude requires --claude-bin".into()); }
+        if has_bin && *self != Self::ExecClaude { return Err("--claude-bin requires --worker exec-claude".into()); }
         Ok(())
     }
 
@@ -682,7 +685,7 @@ pub(crate) fn run_loop<W: Worker>(options: &SupervisorCliOptions, mut conn: rusq
             }
             Ok(terminal) => {
                 let (id, label) = match terminal {
-                    TickOutcome::Completed(id) => (id, "completed"),
+                    TickOutcome::Completed(id) => (id, "finished"),
                     TickOutcome::Refused(id) => (id, "refused"),
                     TickOutcome::Blocked(id) => (id, "blocked"),
                     TickOutcome::Lost(id) => (id, "lost"),
@@ -1259,7 +1262,7 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         let row = get(&db, id).unwrap().unwrap();
         assert_eq!(row.status, TaskStatus::Done);
-        assert!(text.contains(&format!("task {id} completed")), "{text}");
+        assert!(text.contains(&format!("task {id} finished")), "{text}");
     }
 
     // ---- T4 ----
@@ -1469,7 +1472,7 @@ mod tests {
         let row = get(&db, id).unwrap().unwrap();
         assert_eq!(row.status, TaskStatus::Failed);
         assert_eq!(row.reason.as_deref(), Some("stopped"));
-        assert!(text.contains(&format!("task {id} completed")), "{text}");
+        assert!(text.contains(&format!("task {id} finished")), "{text}");
     }
 
     // ---- T8 ----
@@ -1514,7 +1517,7 @@ mod tests {
         assert_eq!(get(&db, bad).unwrap().unwrap().status, TaskStatus::Failed);
         assert_eq!(get(&db, good).unwrap().unwrap().status, TaskStatus::Done);
         assert!(text.contains(&format!("task {bad} refused")), "{text}");
-        assert!(text.contains(&format!("task {good} completed")), "{text}");
+        assert!(text.contains(&format!("task {good} finished")), "{text}");
     }
 
     // ---- T9 ----
@@ -1967,13 +1970,13 @@ mod tests {
             );
             assert_eq!(*line, want, "{text}");
         }
-        assert!(text.contains(&format!("task {id} completed")), "{text}");
+        assert!(text.contains(&format!("task {id} finished")), "{text}");
     }
 
     // ---- P6-e2a T7 ----
 
     #[test]
-    fn p6e2a_t7_no_flags_no_nudge_events_or_lines_and_stderr_matches_main() {
+    fn p6e2a_t7_no_flags_no_nudge_events_or_lines() {
         let worker = FakeWorker::new("fake").script(FakeDispatch::result(&stalled(8), completed()));
         let (exit, text, id, path, _dir) = run_nudge_script("p6e2a-t7", "", worker);
         assert_eq!(exit, SupervisorExit::Code(ExitCode::Clean), "{text}");
@@ -1986,8 +1989,8 @@ mod tests {
             !text.contains("nudged"),
             "no nudge line without flags: {text}"
         );
-        // The same script on main (no nudge policy) prints only the completed line.
-        assert_eq!(text, format!("[chela] supervisor: task {id} completed\n"));
+        // Without a nudge policy, only the finished line is printed.
+        assert_eq!(text, format!("[chela] supervisor: task {id} finished\n"));
     }
 
     // ---- P6-e2a T8 ----
@@ -2113,7 +2116,7 @@ mod tests {
             format!("[chela] supervisor: task {id} nudged (n=1, outcome=unsupported)"),
             "{text}"
         );
-        assert!(text.contains(&format!("task {id} completed")), "{text}");
+        assert!(text.contains(&format!("task {id} finished")), "{text}");
     }
 
     // ---- P4-c3 (#196): --worker / --claude-bin parsing ----
