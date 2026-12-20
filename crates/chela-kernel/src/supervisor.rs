@@ -532,13 +532,9 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     /// evaluated once per active dispatch and recorded as one `gate_decision` ledger
     /// event keyed `gate:<point>:<dispatch_id>`.
     ///
-    /// A human verdict recorded in the ledger by `chela tasks approve|deny` for this task
-    /// and point is consumed once before the gates are asked: the `gate_decision` row
-    /// records its event id as `consumed_human_event`, and a later re-lease asks the gates
-    /// again. At the Accept point an approval applies to the re-run's Done result: the
-    /// block lost the earlier worker result, the operator's `unblock` queues the task, and
-    /// the next dispatch runs the worker again; the approval is consumed when that re-run's
-    /// result is accepted.
+    /// A human Allow is one-shot and records its event id as `consumed_human_event`.
+    /// A Deny on the latest gate block remains a veto. Accept review saves the completed
+    /// result and resolves that exact dispatch's result without rerunning the worker.
     #[must_use]
     pub fn with_gate(mut self, gate: Composed) -> Self {
         self.gate = gate;
@@ -1269,6 +1265,9 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                 }
                 Ok(match pending {
                     PendingWrite::Complete { refused: true, .. } => TickOutcome::Refused(task_id),
+                    PendingWrite::ResolvedAccept(Outcome::Failed { .. }) => {
+                        TickOutcome::Refused(task_id)
+                    }
                     PendingWrite::Complete { refused: false, .. }
                     | PendingWrite::ResolvedAccept(_) => TickOutcome::Completed(task_id),
                     PendingWrite::Block { lost: true, .. } => TickOutcome::Lost(task_id),
@@ -1293,7 +1292,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         Ok(TickOutcome::Lost(task_id))
     }
 
-    /// A grant-bearing completion is saved atomically with its Accept block. Re-leasing
+    /// A completion is saved atomically with its Accept block. Re-leasing
     /// that block resolves the saved result, never dispatches or asks the gates again.
     fn resume_retained_accept(
         &mut self,
@@ -1386,9 +1385,10 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     /// `consumed_human_event`. Malformed rows are ignored; a malformed decision on an
     /// otherwise matching human event fails closed as a Deny.
     ///
-    /// Allows must name the latest supervisor-authenticated block at their own point.
-    /// Denies at the latest gate block still veto the task across points. An Allow
-    /// already recorded for a retained Accept result may finish only that same result.
+    /// Allows must name the latest block overall (the latest Irreversible block for that
+    /// point) and be backed by a supervisor ask. Denies at the latest gate block still
+    /// veto across points. An Allow already recorded for a retained Accept result may
+    /// finish only that same result.
     /// An irreversible Allow becomes a grant for a later process, not a report-time verdict.
     fn human_verdict(
         &self,
@@ -1440,7 +1440,11 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             .filter(|e| e.kind.is_none() && e.to_status == TaskStatus::Blocked)
             .filter_map(|e| e.detail.as_deref().and_then(parse_gate_block_reason));
         let latest = blocks.next();
-        let own = latest.into_iter().chain(blocks).find(|(p, _)| *p == token);
+        let own = if point == GatePoint::Irreversible {
+            latest.into_iter().chain(blocks).find(|(p, _)| *p == token)
+        } else {
+            latest.filter(|(p, _)| *p == token)
+        };
         // A block must have been asked for by a supervisor, not a human event.
         let asked = |(point, dispatch): (&str, &str)| {
             parsed.iter().any(|(_, payload)| {
@@ -1682,9 +1686,10 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             Some(cache) => (cache.verdict, cache.consumed_human_event),
             None => {
                 let human = match point {
-                    GatePoint::Dispatch | GatePoint::Accept => {
-                        self.human_verdict(task_id, point)?
+                    GatePoint::Accept => {
+                        self.lookup_human_verdict(task_id, point, Some(&dispatch_id))?
                     }
+                    GatePoint::Dispatch => self.human_verdict(task_id, point)?,
                     GatePoint::Irreversible => None,
                 };
                 let (verdict, consumed) = match human {
@@ -1736,16 +1741,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             "dispatch_id": dispatch_id.as_str(),
             "task_id": task_id,
         });
-        if point == GatePoint::Accept
-            && decision == "need_human"
-            && self
-                .active
-                .as_ref()
-                .expect("active")
-                .job
-                .irreversible_grant
-                .is_some()
-        {
+        if point == GatePoint::Accept && decision == "need_human" {
             payload["retained_result"] = serde_json::Value::Bool(true);
         }
         if let Some(event_id) = consumed_human_event {
@@ -1794,7 +1790,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     /// Map the Accept verdict onto a pending `Done` completion: `Allow` leaves it as is,
     /// `Deny(r)` turns it into `Failed { reason: "gate_denied:<r>" }` keeping the original
     /// `result_json`, and `NeedHuman` blocks the task until a human approves.
-    fn apply_accept_verdict(&mut self, pending: PendingWrite, verdict: Verdict) -> PendingWrite {
+    fn apply_accept_verdict(&self, pending: PendingWrite, verdict: Verdict) -> PendingWrite {
         let json = match &pending {
             PendingWrite::Complete {
                 outcome: Outcome::Done { result_json },
@@ -1814,16 +1810,9 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             GateDecision::NeedHuman(_) => {
                 let job = &self.active.as_ref().expect("active").job;
                 let reason = format!("awaiting_approval:gate:accept:{}", job.dispatch_id);
-                if job.irreversible_grant.is_some() {
-                    PendingWrite::BlockWithResult {
-                        reason,
-                        result_json: json,
-                    }
-                } else {
-                    PendingWrite::Block {
-                        reason,
-                        lost: false,
-                    }
+                PendingWrite::BlockWithResult {
+                    reason,
+                    result_json: json,
                 }
             }
         }
@@ -5162,12 +5151,16 @@ pub(crate) mod tests {
             row.reason.as_deref(),
             Some(format!("awaiting_approval:gate:accept:{dispatch_id}").as_str())
         );
-        assert_eq!(row.result_json, None);
+        assert_eq!(
+            row.result_json,
+            Some(result_json(&result(WorkerStatus::Completed, "done", "ok")))
+        );
         assert_eq!(dispatches(&sup.worker), 1);
         assert_eq!(transitions(&ev), ["queued", "leased", "running", "blocked"]);
         let payloads = gate_payloads(&db2, id);
         assert_eq!(payloads.len(), 2);
         assert_eq!(payloads[1]["point"], "accept");
+        assert_eq!(payloads[1]["retained_result"], true);
         assert_eq!(payloads[1]["decision"], "need_human");
         assert_eq!(payloads[1]["reason"], "review");
         assert_eq!(payloads[1]["by"], "acc-human");
@@ -5521,6 +5514,222 @@ pub(crate) mod tests {
             .irreversible_grant
             .clone()
             .expect("issued grant")
+    }
+
+    fn r3_report_push() -> WorkerResult {
+        let mut report = result(WorkerStatus::Completed, "done", "needs approval");
+        report.irreversible_requests.push(IrreversibleRequest {
+            tool: "bash".into(),
+            action: "git_push".into(),
+            command: "git push origin topic".into(),
+            approvable: true,
+            unapprovable_reason: None,
+        });
+        report
+    }
+
+    fn r3_approve_push(sup: &mut Supervisor<'_, FakeWorker>, observer: &Connection, id: i64) {
+        let dispatch = blocked_dispatch(&task_row(observer, id), "irreversible");
+        let request = gate_payloads(observer, id)
+            .into_iter()
+            .find(|p| p["point"] == "irreversible" && p["dispatch_id"] == dispatch)
+            .unwrap();
+        let approval = serde_json::json!({
+            "human": true, "decision": "allow", "point": "irreversible", "approves_dispatch_id": dispatch,
+            "tool": request["tool"], "action": request["action"], "command_sha256": request["command_sha256"],
+        });
+        sup.ledger
+            .append_event(
+                id,
+                EventKind::GateDecision,
+                &approval.to_string(),
+                Some(&dispatch),
+                &format!("gate:human:irreversible:{dispatch}"),
+                "human:test",
+            )
+            .unwrap();
+        sup.ledger.unblock(id, "human:test").unwrap();
+    }
+
+    #[test]
+    fn p5c2b2b_stale_accept_does_not_accept_granted_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "stale-accept");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 5);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let completed = result(WorkerStatus::Completed, "done", "grant-bearing completion");
+        let mut ledger = Ledger::new(&mut db, &clock);
+        // Seed a pre-round-three ordinary Accept block: its result was discarded.
+        let lease = ledger
+            .lease_next(&cwd, "q", "fixture", TTL)
+            .unwrap()
+            .unwrap()
+            .lease;
+        ledger.start(&lease).unwrap();
+        ledger
+            .append_event_held(
+                &lease,
+                EventKind::GateDecision,
+                r#"{"point":"accept","decision":"need_human","dispatch_id":"legacy"}"#,
+                Some("legacy"),
+                "gate:accept:legacy",
+                "fixture",
+            )
+            .unwrap();
+        ledger
+            .block(&lease, "awaiting_approval:gate:accept:legacy")
+            .unwrap();
+        let worker = FakeWorker::new("fake")
+            .script(FakeDispatch::result(&[], r3_report_push()))
+            .script(FakeDispatch::result(&[], completed.clone()));
+        let (gate, calls) =
+            StubGate::per_point("review", Answer::Allow, Answer::NeedHuman("review")).counted();
+        let mut sup = Supervisor::new(ledger, &ceiling, worker, cfg(&cwd, "q"), &cadence)
+            .unwrap()
+            .with_gate(composed(vec![gate]));
+        let observer = open(&path);
+        let stale = record_human_verdict(&mut sup, id, "accept", "legacy", "allow", "", "alice");
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        r3_approve_push(&mut sup, &observer, id);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let job = &sup.active.as_ref().unwrap().job;
+        assert!(job.irreversible_grant.is_some());
+        let granted = job.dispatch_id.as_str().to_owned();
+        let before = calls.load(Ordering::SeqCst);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+        let row = task_row(&observer, id);
+        assert_eq!(blocked_dispatch(&row, "accept"), granted);
+        assert_eq!(row.result_json, Some(result_json(&completed)));
+        assert!(!gate_payloads(&observer, id)
+            .iter()
+            .any(|p| p["consumed_human_event"] == stale));
+    }
+
+    // P4–P6 and malformed audit evidence: isolated ledger fixtures exercise each
+    // retained path without launching real workers or requiring a live provider.
+    fn retained_accept_case(mode: &str) {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, mode);
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let mut ledger = Ledger::new(&mut db, &clock);
+        let lease = ledger
+            .lease_next(&cwd, "q", "fixture", TTL)
+            .unwrap()
+            .unwrap()
+            .lease;
+        ledger.start(&lease).unwrap();
+        let saved = result_json(&result(WorkerStatus::Completed, "done", "retained bytes"));
+        let reason = "awaiting_approval:gate:accept:original";
+        let append = |ledger: &mut Ledger<'_>, key: &str, p: serde_json::Value| {
+            ledger
+                .append_event(
+                    id,
+                    EventKind::GateDecision,
+                    &p.to_string(),
+                    Some("original"),
+                    key,
+                    "fixture",
+                )
+                .unwrap()
+        };
+        append(
+            &mut ledger,
+            "ask",
+            json!({"point":"accept", "dispatch_id":"original",
+            "decision":"need_human", "retained_result": mode != "human_marker"}),
+        );
+        if mode == "human_marker" {
+            append(
+                &mut ledger,
+                "fake-marker",
+                json!({"point":"accept", "dispatch_id":"original",
+                "decision":"need_human", "human":true, "retained_result":true}),
+            );
+        }
+        ledger.block_with_result(&lease, reason, &saved).unwrap();
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(&[], r3_report_push()));
+        let mut sup = Supervisor::new(ledger, &ceiling, worker, cfg(&cwd, "q"), &cadence).unwrap();
+        let observer = open(&path);
+        match mode {
+            "deny" => {
+                record_human_verdict(&mut sup, id, "accept", "original", "deny", "no", "alice");
+            }
+            "foreign_consumption" | "other_dispatch" => {
+                let event =
+                    record_human_verdict(&mut sup, id, "accept", "original", "allow", "", "alice");
+                if mode == "other_dispatch" {
+                    assert!(sup
+                        .lookup_human_verdict(id, GatePoint::Accept, Some("other"))
+                        .unwrap()
+                        .is_none());
+                    return;
+                }
+                append(
+                    &mut sup.ledger,
+                    "foreign-consumption",
+                    json!({"point":"dispatch", "decision":"allow",
+                    "retained_accept_dispatch_id":"original", "consumed_human_event":event}),
+                );
+            }
+            _ => sup.ledger.unblock(id, "operator").unwrap(),
+        }
+        let outcome = sup.tick().unwrap();
+        let row = task_row(&observer, id);
+        if mode == "human_marker" {
+            assert_eq!(
+                outcome,
+                TickOutcome::Dispatched(id),
+                "a human row cannot mark a result for Accept"
+            );
+            return;
+        }
+        if mode == "deny" {
+            assert_eq!(row.status, TaskStatus::Failed);
+            assert_eq!(row.reason.as_deref(), Some("gate_denied:human:no"));
+            assert_eq!(outcome, TickOutcome::Refused(id));
+        } else {
+            assert_eq!(outcome, TickOutcome::Blocked(id));
+            assert_eq!(blocked_dispatch(&row, "accept"), "original");
+        }
+        assert_eq!(dispatches(&sup.worker), 0);
+        assert_eq!(row.result_json.as_deref(), Some(saved.as_str()));
+    }
+
+    #[test]
+    fn p5c2b2b_retained_deny_refuses() {
+        retained_accept_case("deny");
+    }
+
+    #[test]
+    fn p5c2b2b_retained_without_verdict_reblocks() {
+        retained_accept_case("no_verdict");
+    }
+
+    #[test]
+    fn p5c2b2b_retained_marker_must_not_be_human() {
+        retained_accept_case("human_marker");
+    }
+
+    #[test]
+    fn p5c2b2b_retained_retry_requires_accept_consumption() {
+        retained_accept_case("foreign_consumption");
+    }
+
+    #[test]
+    fn p5c2b2b_retained_allow_must_name_original_dispatch() {
+        retained_accept_case("other_dispatch");
     }
 
     #[test]
@@ -6396,27 +6605,13 @@ pub(crate) mod tests {
         let db2 = open(&path);
         let old = blocked_dispatch(&task_row(&db2, id), "accept");
         let event_id = record_human_verdict(&mut sup, id, "dispatch", &old, "allow", "", "alice");
-        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            3,
-            "Dispatch must ask the gate"
-        );
         assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            4,
-            "Accept must ask the gates, not reuse the dispatch event"
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "no new gate evaluation");
         let db3 = open(&path);
         let row = task_row(&db3, id);
         assert_eq!(row.status, TaskStatus::Blocked);
-        assert!(row
-            .reason
-            .as_deref()
-            .unwrap()
-            .starts_with("awaiting_approval:gate:accept:"));
-        assert_eq!(dispatches(&sup.worker), 2);
+        assert_eq!(blocked_dispatch(&row, "accept"), old);
+        assert_eq!(dispatches(&sup.worker), 1);
         let rows = gate_rows(&db3, id);
         let dispatch_rows: Vec<serde_json::Value> = rows
             .iter()
@@ -6429,11 +6624,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// T5 / b7: an accept-point approval applies to the re-run's Done result: the first
-    /// result is lost with the block, the task re-runs, and the second Done is committed
-    /// without asking the gate at Accept.
+    /// An ordinary Accept approval resolves only the original dispatch's saved result.
     #[test]
-    fn p5c1_t5_accept_approval_applies_to_rerun() {
+    fn p5c1_t5_accept_approval_applies_to_original_dispatch() {
         let dir = tempfile::tempdir().unwrap();
         let path = db_file(&dir, "p5c1-t5");
         let mut db = open(&path);
@@ -6466,33 +6659,29 @@ pub(crate) mod tests {
         assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
         let db2 = open(&path);
         let blocked_row = task_row(&db2, id);
-        assert_eq!(blocked_row.result_json, None, "the first result was lost");
+        assert!(blocked_row.result_json.is_some());
         let old = blocked_dispatch(&blocked_row, "accept");
         let event_id = record_human_verdict(&mut sup, id, "accept", &old, "allow", "", "alice");
-        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
-        assert_eq!(calls.load(Ordering::SeqCst), 3, "re-run's Dispatch asked");
         assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            3,
-            "Accept used the approval, not the gate"
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "no new gate evaluation");
         let db3 = open(&path);
         let row = task_row(&db3, id);
         assert_eq!(row.status, TaskStatus::Done);
         assert_eq!(row.attempt, 1);
         let stored: WorkerResult =
             serde_json::from_str(row.result_json.as_deref().expect("result")).unwrap();
-        assert_eq!(stored.summary, "second");
-        assert_eq!(dispatches(&sup.worker), 2);
+        assert_eq!(row.result_json, blocked_row.result_json);
+        assert_eq!(stored.summary, "first");
+        assert_eq!(dispatches(&sup.worker), 1);
         let ev = ledger::events(&db3, id).unwrap();
         let want = [
             "queued", "leased", "running", "blocked", "queued", "leased", "running", "done",
         ];
         assert_eq!(transitions(&ev), want);
         let rows = gate_rows(&db3, id);
-        assert_eq!(rows.len(), 5);
-        let last: serde_json::Value = serde_json::from_str(&rows[4].2).unwrap();
+        assert_eq!(rows.len(), 4);
+        let last: serde_json::Value = serde_json::from_str(&rows[3].2).unwrap();
+        assert_eq!(last["dispatch_id"], old);
         assert_eq!(last["point"], "accept");
         assert_eq!(last["decision"], "allow");
         assert_eq!(last["reason"], "");
@@ -6564,10 +6753,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Row 2 (P5-c1 fix round 2): a human Deny recorded at the Accept point blocks the
-    /// next re-dispatch: at the Dispatch point any unconsumed human Deny for the task,
-    /// whatever its point, refuses it with `gate_denied:human:<reason>`, is consumed, and
-    /// the worker never runs again.
+    /// An Accept Deny refuses the saved result without dispatching another worker.
     #[test]
     fn p5c1_r2_t2_accept_deny_blocks_redispatch() {
         let dir = tempfile::tempdir().unwrap();
@@ -6610,7 +6796,7 @@ pub(crate) mod tests {
         assert_eq!(
             calls.load(Ordering::SeqCst),
             2,
-            "the Dispatch deny replaced the gate call"
+            "resolving the saved result does not ask the gates"
         );
         assert_eq!(dispatches(&sup.worker), 1, "no second worker dispatch");
         let db3 = open(&path);
@@ -6623,7 +6809,8 @@ pub(crate) mod tests {
         );
         let rows = gate_rows(&db3, id);
         let last: serde_json::Value = serde_json::from_str(&rows.last().unwrap().2).unwrap();
-        assert_eq!(last["point"], "dispatch");
+        assert_eq!(last["point"], "accept");
+        assert_eq!(last["dispatch_id"], old);
         assert_eq!(last["decision"], "deny");
         assert_eq!(last["reason"], "human:not-now");
         assert_eq!(last["by"], "human:bob");

@@ -51,6 +51,7 @@ enum Command {
     Approve {
         id: i64,
         actor: Option<String>,
+        repeat: bool,
     },
     Deny {
         id: i64,
@@ -86,6 +87,7 @@ impl TasksOptions {
         let (mut status, mut batch_id, mut queue, mut limit) = (None, None, None, 50);
         let (mut id, mut all_cwd, mut json, mut actor, mut reason) =
             (None, false, false, None, None);
+        let mut repeat = false;
         let mut seen: Vec<&str> = Vec::new();
         let mut rest = args[1..].iter();
         while let Some(arg) = rest.next() {
@@ -107,6 +109,7 @@ impl TasksOptions {
                 Mode::Deny => matches!(flag, "--actor" | "--reason"),
             };
             let bool_ok = flag == "--all-cwd"
+                || (mode == Mode::Approve && flag == "--repeat")
                 || (matches!(mode, Mode::List | Mode::Show) && flag == "--json");
             if !takes_value && !bool_ok {
                 return Err("unknown tasks flag".to_string());
@@ -118,6 +121,7 @@ impl TasksOptions {
             match flag {
                 "--all-cwd" => all_cwd = true,
                 "--json" => json = true,
+                "--repeat" => repeat = true,
                 _ => {
                     let value = rest
                         .next()
@@ -153,6 +157,7 @@ impl TasksOptions {
             Mode::Approve => Command::Approve {
                 id: id.ok_or("approve requires a task id")?,
                 actor,
+                repeat,
             },
             Mode::Deny => Command::Deny {
                 id: id.ok_or("deny requires a task id")?,
@@ -328,6 +333,52 @@ fn gate_asked_human(
     }))
 }
 
+/// A grant is recorded before launch. Require a later dispatch-start fact as well;
+/// the ledger cannot prove that the child actually ran the command.
+fn irreversible_repeat(
+    events: &[ledger::EventRow],
+    rows: &[ledger::PayloadEventRow],
+    request: &Value,
+) -> bool {
+    let approvals: std::collections::HashSet<_> = rows
+        .iter()
+        .filter_map(|row| {
+            let p: Value = serde_json::from_str(&row.payload_json).ok()?;
+            (p["human"] == true
+                && p["point"] == "irreversible"
+                && p["decision"] == "allow"
+                && ["tool", "action", "command_sha256"]
+                    .into_iter()
+                    .all(|field| p[field] == request[field]))
+            .then_some(row.id)
+        })
+        .collect();
+    rows.iter().any(|row| {
+        let Ok(p) = serde_json::from_str::<Value>(&row.payload_json) else {
+            return false;
+        };
+        if p["human"] == true
+            || p["point"] != "irreversible_grant"
+            || p["decision"] != "allow"
+            || !p["consumed_human_event"]
+                .as_i64()
+                .is_some_and(|id| id < row.id && approvals.contains(&id))
+        {
+            return false;
+        }
+        let dispatch = events
+            .iter()
+            .find(|e| e.id == row.id)
+            .and_then(|e| e.dispatch_id.as_deref());
+        dispatch.is_some()
+            && events.iter().any(|e| {
+                e.id > row.id
+                    && e.kind.as_deref() == Some("dispatch_started")
+                    && e.dispatch_id.as_deref() == dispatch
+            })
+    })
+}
+
 fn irreversible_approval_check<'a>(
     request: &'a Value,
     visible_command: Option<&str>,
@@ -424,10 +475,10 @@ fn run_decision(
         }
         Ok(_) => {}
     }
-    let (id, allow, actor_arg, reason_arg) = match &options.command {
-        Command::Approve { id, actor } => (*id, true, actor.as_deref(), None),
+    let (id, allow, actor_arg, reason_arg, repeat) = match &options.command {
+        Command::Approve { id, actor, repeat } => (*id, true, actor.as_deref(), None, *repeat),
         Command::Deny { id, actor, reason } => {
-            (*id, false, actor.as_deref(), Some(reason.as_str()))
+            (*id, false, actor.as_deref(), Some(reason.as_str()), false)
         }
         _ => return ExitCode::Internal,
     };
@@ -533,6 +584,26 @@ fn run_decision(
             return ExitCode::TaskFailed;
         }
     } else {
+        if irreversible_allow && !repeat {
+            let prior = ledger.events(id).and_then(|events| {
+                let rows = ledger.events_for(id, EventKind::GateDecision)?;
+                Ok(irreversible_repeat(&events, &rows, &asked))
+            });
+            match prior {
+                Ok(false) => {}
+                Ok(true) => {
+                    say(err, "chela tasks: repeat irreversible request; pass --repeat to approve it again");
+                    return ExitCode::TaskFailed;
+                }
+                Err(e) => {
+                    say(
+                        err,
+                        &format!("chela tasks: could not read the task ledger: {e}"),
+                    );
+                    return ExitCode::TaskFailed;
+                }
+            }
+        }
         if !was_blocked {
             say(
                 err,
@@ -782,6 +853,30 @@ fn show_text(
     now: i64,
 ) -> Result<String, ledger::LedgerError> {
     let events = ledger::events(db, t.id)?;
+    let irreversible = if t.status == TaskStatus::Blocked {
+        if let GateBlock::Irreversible(dispatch) =
+            parse_gate_block(t.reason.as_deref().unwrap_or(""))
+        {
+            let rows = ledger::events_of_kind(db, t.id, EventKind::GateDecision)?;
+            rows.iter()
+                .rev()
+                .filter_map(|row| serde_json::from_str::<Value>(&row.payload_json).ok())
+                .find(|p| {
+                    p["point"] == "irreversible"
+                        && p["decision"] == "need_human"
+                        && p["dispatch_id"] == dispatch
+                        && p["human"] != true
+                })
+                .map(|p| {
+                    let repeat = p["approvable"] == true && irreversible_repeat(&events, &rows, &p);
+                    (p, repeat)
+                })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if json {
         let events: Vec<Value> = events
             .iter()
@@ -799,7 +894,11 @@ fn show_text(
                 })
             })
             .collect();
-        return Ok(json!({ "task": task_json(t, r, true), "events": events }).to_string());
+        let mut view = json!({ "task": task_json(t, r, true), "events": events });
+        if irreversible.as_ref().is_some_and(|(_, repeat)| *repeat) {
+            view["irreversible_repeat"] = Value::Bool(true);
+        }
+        return Ok(view.to_string());
     }
     let mut lines = vec![
         format!(
@@ -821,40 +920,29 @@ fn show_text(
         format!("result: {}", opt(r, &t.result_json)),
         format!("events: {}", events.len()),
     ];
-    if t.status == TaskStatus::Blocked {
-        if let GateBlock::Irreversible(dispatch) =
-            parse_gate_block(t.reason.as_deref().unwrap_or(""))
-        {
-            let request = ledger::events_of_kind(db, t.id, EventKind::GateDecision)?
-                .into_iter()
-                .rev()
-                .filter_map(|row| serde_json::from_str::<Value>(&row.payload_json).ok())
-                .find(|p| {
-                    p["point"] == "irreversible"
-                        && p["decision"] == "need_human"
-                        && p["dispatch_id"] == dispatch
-                        && p["human"] != true
-                });
-            if let Some(p) = request {
-                let action = p["action"].as_str().unwrap_or("-");
-                let visible = p["command"].as_str().map(|cmd| r.one_line_safe(cmd));
-                let suffix = match irreversible_approval_check(&p, visible.as_deref()) {
-                    Ok(()) => {
-                        let digest = p["command_sha256"].as_str().expect("validated digest");
-                        format!(" (sha256 {})", &digest[..12])
-                    }
-                    Err(reason) => format!(
-                        " (not approvable: {})",
-                        r.one_line_safe(&sanitize_reason(reason))
-                    ),
-                };
-                lines.push(format!(
-                    "irreversible request: {} {}{suffix}",
-                    r.one_line_safe(action),
-                    visible.as_deref().unwrap_or("-")
-                ));
+    if let Some((p, is_repeat)) = irreversible {
+        let repeat = if is_repeat {
+            " [repeat: approval requires --repeat]"
+        } else {
+            ""
+        };
+        let action = p["action"].as_str().unwrap_or("-");
+        let visible = p["command"].as_str().map(|cmd| r.one_line_safe(cmd));
+        let suffix = match irreversible_approval_check(&p, visible.as_deref()) {
+            Ok(()) => {
+                let digest = p["command_sha256"].as_str().expect("validated digest");
+                format!(" (sha256 {})", &digest[..12])
             }
-        }
+            Err(reason) => format!(
+                " (not approvable: {})",
+                r.one_line_safe(&sanitize_reason(reason))
+            ),
+        };
+        lines.push(format!(
+            "irreversible request: {} {}{suffix}{repeat}",
+            r.one_line_safe(action),
+            visible.as_deref().unwrap_or("-")
+        ));
     }
     for e in &events {
         let from = e.from_status.map_or("-", TaskStatus::as_str);
@@ -1800,6 +1888,95 @@ mod tests {
     }
 
     #[test]
+    fn p5c2b2b_cli_repeat_requires_explicit_flag() {
+        let (home, db, id) = blocked_with(
+            "p5c2b2b-repeat",
+            &a(),
+            "awaiting_approval:gate:irreversible:d-9",
+            false,
+        );
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        let mut ledger = Ledger::new(&mut conn, &SystemClock);
+        let digest = "a".repeat(64);
+        let mut append = |kind, dispatch: &str, key: &str, payload: Value| {
+            ledger
+                .append_event(
+                    id,
+                    kind,
+                    &payload.to_string(),
+                    Some(dispatch),
+                    key,
+                    "supervisor",
+                )
+                .unwrap()
+        };
+        append(
+            EventKind::GateDecision,
+            "d-9",
+            "gate:irreversible:d-9",
+            json!({
+                "point":"irreversible", "decision":"need_human", "dispatch_id":"d-9", "approvable":true,
+                "tool":"bash", "action":"git_push", "command":"git push origin topic", "command_sha256":digest,
+            }),
+        );
+        // A, then B, then the current request for A again (review probe P2b).
+        for (ask, used, sha) in [
+            ("d-1", "d-2", digest.clone()),
+            ("d-2", "d-3", "b".repeat(64)),
+        ] {
+            let ledger::Appended::Appended { id: event_id } = append(
+                EventKind::GateDecision,
+                ask,
+                &format!("gate:human:irreversible:{ask}"),
+                json!({
+                    "human":true, "point":"irreversible", "decision":"allow", "approves_dispatch_id":ask,
+                    "tool":"bash", "action":"git_push", "command_sha256":sha,
+                }),
+            ) else {
+                panic!("new approval")
+            };
+            append(
+                EventKind::GateDecision,
+                used,
+                &format!("gate:irreversible_grant:{used}"),
+                json!({
+                    "point":"irreversible_grant", "decision":"allow", "consumed_human_event":event_id, "approves_dispatch_id":ask,
+                }),
+            );
+            append(
+                EventKind::DispatchStarted,
+                used,
+                &format!("dispatch_started:{used}"),
+                json!({"dispatch_id":used}),
+            );
+        }
+        let (code, out, err) = run_args(&db, &a(), &format!("show {id}"));
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        let (code, _, err) = run_args(&db, &a(), &format!("approve {id}"));
+        assert_eq!(
+            code,
+            ExitCode::TaskFailed,
+            "repeat approved without --repeat"
+        );
+        assert!(err.contains("--repeat"), "{err}");
+        assert!(out.contains("repeat"), "{out}");
+        assert_eq!(
+            ledger::get(&conn, id).unwrap().unwrap().status,
+            TaskStatus::Blocked
+        );
+        assert!(!gate_events(&db, id)
+            .iter()
+            .any(|(key, ..)| key == "gate:human:irreversible:d-9"));
+        let (code, _, err) = run_args(&db, &a(), &format!("approve {id} --repeat"));
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(
+            ledger::get(&conn, id).unwrap().unwrap().status,
+            TaskStatus::Queued
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn p5c2b2b_cli_refuses_command_changed_by_display_redaction() {
         use sha2::{Digest, Sha256};
         let (home, db, id) = blocked_with(
@@ -2493,7 +2670,7 @@ mod tests {
                 payload["approves_dispatch_id"],
                 first.0.rsplit(':').next().unwrap()
             );
-            let (code, _, err) = run_args(&dbp, &cwd, &approve_cmd);
+            let (code, _, err) = run_args(&dbp, &cwd, &format!("{approve_cmd} --repeat"));
             assert_eq!(code, ExitCode::Clean, "{err}");
             assert_eq!(
                 gate_events(&dbp, id)

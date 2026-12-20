@@ -3922,8 +3922,13 @@ where
                         if request.approvable
                             // Only ordinary Bash input may accompany the approved text.
                             && parsed.as_object().is_some_and(|fields| {
-                                fields.keys().all(|key| matches!(key.as_str(),
-                                    "command" | "timeout" | "description" | "run_in_background"))
+                                fields.iter().all(|(key, value)| match key.as_str() {
+                                    "command" => value.is_string(),
+                                    "timeout" => value.is_u64(),
+                                    "description" => value.is_string(),
+                                    "run_in_background" => value.is_boolean(),
+                                    _ => false,
+                                })
                             })
                             && self.irreversible_grant.as_ref().is_some_and(|grant| {
                                 grant.tool == tool_name
@@ -22246,6 +22251,36 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             assert!(matches!(
                 runtime
                     .decide_with_approval("bash", input.to_string(), None)
+                    .0,
+                PolicyDecision::Allow
+            ));
+            assert!(runtime.irreversible_grant.is_none());
+        }
+
+        #[test]
+        fn p5c2b2b_child_rejects_invalid_bash_grant_types() {
+            let grant = crate::supervisor::tests::issued_test_grant(PUSH);
+            let mut runtime = gate_runtime(vec![], true);
+            runtime.irreversible_grant = Some(grant.clone());
+            for bad in [
+                serde_json::json!({"timeout": "x"}),
+                serde_json::json!({"timeout": -1}),
+                serde_json::json!({"description": 1}),
+                serde_json::json!({"run_in_background": "false"}),
+            ] {
+                let mut input = bad;
+                input["command"] = serde_json::json!(PUSH);
+                assert_irreversible(
+                    runtime
+                        .decide_with_approval("bash", input.to_string(), None)
+                        .0,
+                );
+                assert_eq!(runtime.irreversible_grant.as_ref(), Some(&grant));
+            }
+            let valid = serde_json::json!({"command": PUSH, "timeout": 1000, "description": "approved", "run_in_background": false});
+            assert!(matches!(
+                runtime
+                    .decide_with_approval("bash", valid.to_string(), None)
                     .0,
                 PolicyDecision::Allow
             ));

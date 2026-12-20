@@ -711,7 +711,7 @@ ledger prints `no task ledger in <path>`: exit 0 for `list` (`[]` with `--json`)
 Any other failure (unreadable cwd, half-present ledger, a read or write error) exits non-zero
 with the failing step and its redacted cause on stderr.
 
-`chela tasks approve <id> [--actor NAME] [--all-cwd]` and `chela tasks deny <id> [--reason TEXT]
+`chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat]` and `chela tasks deny <id> [--reason TEXT]
 [--actor NAME] [--all-cwd]` open the store read-write (no schema creation) and act on a task
 blocked at a gate point (`awaiting_approval:gate:<point>:<dispatch_id>`, where `<point>`
 is `dispatch`, `accept`, or `irreversible`). They record one human `gate_decision` ledger event
@@ -722,11 +722,12 @@ cwd unless `--all-cwd` is given, as for `show`. The first verdict wins: a later 
 verdict is refused (exit 1, no write) and does not re-queue the task; repeating the same
 verdict is idempotent (`already re-queued`). The blocked-state check and `unblock` are
 separate statements (no wrapping transaction): `unblock` itself is guarded on `blocked`, and
-the supervisor applies an approval only when it names the dispatch id of the latest block
-at that approval's own point. For example, a later Dispatch block does not supersede an
-Irreversible approval. A Dispatch approval lets the worker launch. An Accept approval accepts
-the saved result without relaunching if the completed dispatch carried an irreversible grant;
-otherwise it applies to the rerun's Done result. A denial of the latest gate block fails the task
+the supervisor checks that Dispatch and Accept approvals name the dispatch ID of the latest
+block across all gate points. Irreversible approvals match the latest Irreversible block:
+a later Dispatch block does not supersede them. A Dispatch approval lets the worker launch.
+Accept approval resolves only the result saved for the approved dispatch, without launching
+another worker. An older Accept block with no saved result cannot approve a rerun's result.
+A denial of the latest gate block fails the task
 with `gate_denied:human:<reason>` without launching a worker. Any other status or blocked
 reason is refused with no write. Irreversible approval authorizes one exact command in a later dispatch.
 
@@ -741,9 +742,9 @@ reason is refused with no write. Irreversible approval authorizes one exact comm
 verdict แรกชนะ verdict ที่ขัดแย้งถูกปฏิเสธโดยไม่เขียนอะไร reason ผ่านตัวกรองแสดงผลก่อนบันทึก
 และการตรวจสถานะ blocked กับการ `unblock` เป็นคนละคำสั่ง (ไม่มี transaction ครอบ) โดย `unblock`
 ถูกตรวจ `blocked` เอง ใช้ได้กับ gate `dispatch`, `accept` และ `irreversible` โดยการอนุมัติต้องระบุ dispatch id
-ของ block ล่าสุดที่ gate เดียวกัน เช่น Dispatch block ที่มาทีหลังไม่ลบล้างการอนุมัติ Irreversible
-ถ้า dispatch ที่เสร็จแล้วได้รับ irreversible grant การอนุมัติ Accept จะรับผลที่บันทึกไว้โดยไม่รัน worker ซ้ำ
-กรณีอื่นการอนุมัติ Accept ใช้กับผล Done จากการรันใหม่ การปฏิเสธ block ล่าสุดทำให้งานล้มเหลวโดยไม่เปิด worker
+ของ block ล่าสุดจากทุก gate สำหรับ Dispatch และ Accept ส่วน Irreversible ใช้ block ล่าสุดของ gate นั้น
+เช่น Dispatch block ที่มาทีหลังไม่ลบล้างการอนุมัติ Irreversible การอนุมัติ Accept ใช้ได้เฉพาะผลที่บันทึกไว้
+ของ dispatch ที่อนุมัติโดยไม่รัน worker ซ้ำ การปฏิเสธ block ล่าสุดทำให้งานล้มเหลวโดยไม่เปิด worker
 
 ## Supervisor run
 
@@ -821,8 +822,14 @@ For an eligible request such as `git push`, the supervisor blocks the task. Insp
 exact command with `chela tasks show <id>`, then run `chela tasks approve <id>` or
 `chela tasks deny <id> --reason ...`. `--actor` is recorded, not authenticated. Approval is
 one-shot and bound to the new dispatch, tool, action and SHA-256 of the exact command.
-Only `command`, `timeout`, `description` and `run_in_background` may accompany a granted
-Bash call; extra fields cause refusal without spending the child-side grant.
+Only `command` (string), `timeout` (unsigned integer), `description` (string) and
+`run_in_background` (boolean) may accompany a granted Bash call. Extra fields or invalid
+value types cause refusal without spending the child-side grant.
+One approval covers one command in one rerun of the whole task. If a previous dispatch
+of this task started with a grant for the same tool, action and command digest, `tasks show`
+marks the request as a repeat (`irreversible_repeat: true` with `--json`). The ledger cannot
+prove the command actually ran. Approving a repeat may run it again, so `tasks approve`
+refuses a new repeat approval unless you explicitly pass `--repeat`.
 Unproven commands, `monitor_start`, and commands that need redaction or normalization
 cannot be approved. `gh pr merge` remains denied by ordinary policy. An approved push still
 runs under the hardened supervised Git environment: the credential helper is cleared and

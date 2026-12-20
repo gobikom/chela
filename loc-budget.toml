@@ -470,7 +470,7 @@
 # PR 235 round two adds 5 lines for printable ASCII approval and the classifier re-check.
 # P5-c2b-2b adds 168 lines for holder-guarded consumption and exact child grants.
 # PR 239 round two retains granted results for Accept and limits Bash grant input keys.
-chela-kernel = 20416
+chela-kernel = 20410
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -2109,7 +2109,7 @@ chela-tui = 3950
 # PR #213 round 4: exact merged production count.
 # PR 235 adds 41 lines for the one-shot writer and task CLI; round one changes tests only.
 # P5-c2b-2b adds 15 lines for authenticated irreversible approvals.
-chela = 22263
+chela = 22350
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2501,8 +2501,8 @@ chela = 22263
 # PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 [total]
-# PR 239 fix round 2: total 112677 to 112804, measured by scripts/loc-gate.sh.
-max = 112804
+# PR 239 fix round 3: total 112804 to 112885, measured by scripts/loc-gate.sh.
+max = 112885
 
 [production_budget_history]
 # PR 239 fix round 1: total 112662 to 112677, measured by scripts/loc-gate.sh.
