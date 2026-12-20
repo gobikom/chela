@@ -1533,13 +1533,13 @@ impl Sandbox {
     /// A stub `gh`: logs argv and env, then prints `gh-<N>.json` (exit 3 when there is none).
     fn gh(&self) -> PathBuf {
         let gh = self.path("gh");
-        fs::write(&gh, "#!/bin/sh\nd=\"${0%/*}\"\n{ echo \"argv: $*\"; /usr/bin/env; } >> \"$d/gh.log\"\nf=\"$d/gh-$3.json\"\n[ -f \"$f\" ] || exit 3\n/bin/cat \"$f\"\n").unwrap();
+        fs::write(&gh, "#!/bin/sh\nd=\"${0%/*}\"\n{ echo \"argv: $*\"; /usr/bin/env; } >> \"$d/gh.log\"\nf=\"$d/gh-${2##*/}.json\"\n[ -f \"$f\" ] || exit 3\n/bin/cat \"$f\"\n").unwrap();
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
         gh
     }
     fn issue(&self, n: u64, title: &str, body: &str, assoc: &str) {
         let url = format!("https://github.com/o/r/issues/{n}");
-        let v = serde_json::json!({"number": n, "title": title, "body": body, "state": "OPEN", "url": url, "authorAssociation": assoc});
+        let v = serde_json::json!({"number": n, "title": title, "body": body, "state": "open", "html_url": url, "author_association": assoc, "pull_request": null});
         fs::write(self.path(&format!("gh-{n}.json")), v.to_string()).unwrap();
     }
     fn gh_calls(&self) -> usize {
@@ -1659,7 +1659,7 @@ fn orchestrate_issues_fetch_refusals_write_nothing() {
     let n = |i: u64| sb.path(&format!("gh-{i}.json"));
     sb.issue(1, "ok", "ok", "OWNER"); // the good first issue must not be submitted alone
     type Plant<'a> = Box<dyn Fn() + 'a>;
-    let cases: [(&str, Plant); 8] = [
+    let cases: [(&str, Plant); 10] = [
         (
             "gh failed (exit 3)",
             Box::new(|| {
@@ -1673,19 +1673,33 @@ fn orchestrate_issues_fetch_refusals_write_nothing() {
         (
             "different issue",
             Box::new(|| {
-                fs::write(n(2), serde_json::json!({"number":9,"title":"t","body":"b","state":"OPEN","url":"https://github.com/o/r/issues/2","authorAssociation":"OWNER"}).to_string()).unwrap()
+                fs::write(n(2), serde_json::json!({"number":9,"title":"t","body":"b","state":"open","html_url":"https://github.com/o/r/issues/2","author_association":"OWNER"}).to_string()).unwrap()
             }),
         ),
         (
             "different issue",
             Box::new(|| {
-                fs::write(n(2), serde_json::json!({"number":2,"title":"t","body":"b","state":"OPEN","url":"https://github.com/other/repo/issues/2","authorAssociation":"OWNER"}).to_string()).unwrap()
+                fs::write(n(2), serde_json::json!({"number":2,"title":"t","body":"b","state":"open","html_url":"https://github.com/other/repo/issues/2","author_association":"OWNER"}).to_string()).unwrap()
             }),
         ),
         (
             "not open",
             Box::new(|| {
-                fs::write(n(2), serde_json::json!({"number":2,"title":"t","body":"b","state":"CLOSED","url":"https://github.com/o/r/issues/2","authorAssociation":"OWNER"}).to_string()).unwrap()
+                fs::write(n(2), serde_json::json!({"number":2,"title":"t","body":"b","state":"closed","html_url":"https://github.com/o/r/issues/2","author_association":"OWNER"}).to_string()).unwrap()
+            }),
+        ),
+        (
+            "pull request, not an issue",
+            Box::new(|| {
+                let pr = serde_json::json!({"number":2,"title":"t","body":"b","state":"open","html_url":"https://github.com/o/r/issues/2","author_association":"OWNER","pull_request":{"url":"https://api.github.com/repos/o/r/pulls/2"}});
+                fs::write(n(2), pr.to_string()).unwrap()
+            }),
+        ),
+        (
+            "not OWNER, MEMBER or COLLABORATOR",
+            Box::new(|| {
+                let no_assoc = serde_json::json!({"number":2,"title":"t","body":"b","state":"open","html_url":"https://github.com/o/r/issues/2"});
+                fs::write(n(2), no_assoc.to_string()).unwrap()
             }),
         ),
         (
@@ -1923,12 +1937,7 @@ fn orchestrate_issues_gh_gets_only_its_allow_listed_env_and_a_bad_gate_file_stop
         String::from_utf8_lossy(&output.stderr)
     );
     let log = fs::read_to_string(sb.path("gh.log")).unwrap();
-    assert!(
-        log.contains(
-            "argv: issue view 1 -R o/r --json number,title,body,state,url,authorAssociation"
-        ),
-        "{log}"
-    );
+    assert!(log.contains("argv: api repos/o/r/issues/1"), "{log}");
     assert!(
         log.contains("GH_TOKEN=tok") && log.contains("PATH=/usr/bin:/bin") && log.contains("HOME="),
         "{log}"

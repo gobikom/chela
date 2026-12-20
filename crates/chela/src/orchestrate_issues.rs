@@ -13,7 +13,6 @@ const GH_OUT_MAX: usize = 1024 * 1024;
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
 const TITLE_MAX: usize = 200;
 const BODY_MAX: usize = 16 * 1024;
-const FIELDS: &str = "number,title,body,state,url,authorAssociation";
 /// The only variables `gh` inherits: its own auth and config locations.
 const GH_ENV: [&str; 6] = [
     "HOME",
@@ -77,11 +76,13 @@ struct Raw {
     title: String,
     body: Option<String>,
     state: String,
-    url: String,
-    #[serde(rename = "authorAssociation")]
-    association: Option<String>,
+    html_url: String,
+    author_association: Option<String>,
+    /// Present (non-null) on a pull request: the issues endpoint lists those too.
+    pull_request: Option<serde_json::Value>,
 }
 
+#[derive(Debug)]
 pub(crate) struct Issue {
     pub number: u64,
     pub title: String,
@@ -89,25 +90,18 @@ pub(crate) struct Issue {
     pub association: String,
 }
 
-/// One `gh issue view`, fully checked. Errors name the issue number and a fixed reason only:
+/// One `gh api repos/OWNER/NAME/issues/N`, fully checked. Errors name the issue number and a fixed reason only:
 /// never `gh`'s stderr and never issue text.
 pub(crate) fn fetch(gh: &Path, repo: &str, n: u64, allow_external: bool) -> Result<Issue, String> {
     let fail = |why: &str| format!("issue #{n}: {why}");
     let mut cmd = Command::new(gh);
-    cmd.args([
-        "issue",
-        "view",
-        &n.to_string(),
-        "-R",
-        repo,
-        "--json",
-        FIELDS,
-    ])
-    .env_clear()
-    .env("PATH", "/usr/bin:/bin")
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    // `gh issue view --json` has no author association field; the REST issue does.
+    cmd.args(["api", &format!("repos/{repo}/issues/{n}")])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     for key in GH_ENV {
         if let Some(value) = std::env::var_os(key) {
             cmd.env(key, value);
@@ -158,9 +152,12 @@ pub(crate) fn fetch(gh: &Path, repo: &str, n: u64, allow_external: bool) -> Resu
     }
     let raw: Raw = serde_json::from_slice(&bytes)
         .map_err(|_| fail("gh output is not the expected issue JSON"))?;
+    if raw.pull_request.is_some() {
+        return Err(fail("this is a pull request, not an issue"));
+    }
     let prefix = format!("https://github.com/{repo}/issues/{n}");
     let own_url = raw
-        .url
+        .html_url
         .strip_prefix(&prefix)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']));
     if raw.number != n || !own_url {
@@ -168,10 +165,10 @@ pub(crate) fn fetch(gh: &Path, repo: &str, n: u64, allow_external: bool) -> Resu
             "gh returned a different issue (transferred or mismatched)",
         ));
     }
-    if raw.state != "OPEN" {
+    if !raw.state.eq_ignore_ascii_case("open") {
         return Err(fail("the issue is not open"));
     }
-    let association = raw.association.unwrap_or_default();
+    let association = raw.author_association.unwrap_or_default();
     if !allow_external && !TEAM.contains(&association.as_str()) {
         return Err(fail("the author is not OWNER, MEMBER or COLLABORATOR; pass --allow-external-author to run it anyway"));
     }
@@ -310,6 +307,22 @@ mod tests {
         assert!(p.len() < BODY_MAX + 1024);
         let short = prompt("o/r", &issue("fine")).unwrap();
         assert!(!short.contains("truncated"));
+    }
+
+    /// Read-only call to the real `gh` (needs auth and network): `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "calls the real gh against github.com"]
+    fn real_gh_api_issue_parses() {
+        let gh = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.is_file())
+            .expect("a gh binary");
+        let issue = fetch(gh, "gobikom/chela", 253, true).unwrap();
+        assert_eq!(issue.number, 253);
+        assert!(!issue.association.is_empty());
+        let pr = fetch(gh, "gobikom/chela", 267, true).unwrap_err();
+        assert!(pr.contains("pull request"), "{pr}");
     }
 
     #[test]

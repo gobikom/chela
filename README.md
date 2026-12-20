@@ -854,7 +854,7 @@ chela orchestrate --issues 253,254 --repo OWNER/NAME --batch-id ID --gh-bin /abs
   --worker exec-claude --claude-bin /abs/claude        # or: --agent NAME for in-process
 ```
 
-Instead of a JSON file, chela fetches 1–50 distinct issues with `gh issue view N -R OWNER/NAME`
+Instead of a JSON file, chela fetches 1–50 distinct issues with `gh api repos/OWNER/NAME/issues/N`
 (`--gh-bin` is an absolute path; chela opens no sockets and reads no tokens). `gh` runs with a
 cleared environment that keeps only `HOME`, `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST`,
 `GH_ENTERPRISE_TOKEN` and `XDG_CONFIG_HOME`, a 1 MiB output cap and a 30 s limit. Each issue becomes
@@ -869,7 +869,7 @@ one task with key `issue-N` and 3 attempts; the key, attempts and worker come on
   instruction that says the text is untrusted. The nonce hashes the final text, so the body cannot
   contain its own closing marker. This is structure, not a promise that a model will ignore hostile
   text; the capability ceiling and gates still decide what a worker may do.
-- **All or nothing.** Every issue is checked (number and URL match the request, state `OPEN`, author)
+- **All or nothing.** Every issue is checked (number and URL match the request, state `open`, not a pull request, author)
   before anything is written; one failure exits `2` with the issue number and a fixed reason, no `gh`
   stderr and no issue text.
 - **Resume without fetching.** Once the batch exists in the ledger, a rerun with the same issue
