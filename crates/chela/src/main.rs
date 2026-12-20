@@ -5742,6 +5742,10 @@ fn apply_cwd_and_pin(
     Ok(())
 }
 
+fn narrow_child_tools(allowed: &mut BTreeSet<String>, wanted: &[String]) {
+    allowed.retain(|name| wanted.contains(name) && name != chela_tools::agent_defs::AGENT_TOOL);
+}
+
 fn build_runtime_with_emitter(
     options: CommonOptions,
     emitter: Option<StreamEmitter>,
@@ -6183,7 +6187,7 @@ fn build_runtime_with_emitter(
     // chela#750: `--tools` only ever narrows, and only after MCP names are in `allowed`
     // (else they would leak into a restricted child). `agent` is never kept.
     if let Some(wanted) = &options.tools {
-        allowed.retain(|name| wanted.contains(name) && name != chela_tools::agent_defs::AGENT_TOOL);
+        narrow_child_tools(&mut allowed, wanted);
         eprintln!(
             "[tools] restricted to: {}",
             allowed.iter().cloned().collect::<Vec<_>>().join(", ")
@@ -23969,6 +23973,16 @@ mod p3b1b_ceiling_tests {
         }
         markers.sort_unstable();
         assert_eq!(markers, ["with_budget_uncapped(", "with_run_cap("]);
+    }
+
+    #[test]
+    fn p5d_t1b_b12_final_roster_narrows() {
+        // The narrowing seam receives MCP names after registry discovery.
+        let mut allowed = set(&["agent", "agent_send", "bash", "mcp__inert__probe"]);
+        assert!(allowed.contains("mcp__inert__probe"), "unrestricted roster");
+        let wanted = ["agent", "agent_send", "bash"].map(str::to_owned);
+        narrow_child_tools(&mut allowed, &wanted);
+        assert_eq!(allowed, set(&["agent_send", "bash"]));
     }
 
     /// Every tool the parent registers reaches the ceiling unchanged (no normalisation or

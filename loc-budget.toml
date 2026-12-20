@@ -470,7 +470,8 @@
 # PR 235 round two adds 5 lines for printable ASCII approval and the classifier re-check.
 # P5-c2b-2b adds 168 lines for holder-guarded consumption and exact child grants.
 # PR 239 round two retains granted results for Accept and limits Bash grant input keys.
-chela-kernel = 20419
+# chela epic 43 P5-d: native delegation backstop and agent launch approval records, 20410 to 20425.
+chela-kernel = 20434
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1334,7 +1335,12 @@ chela-store = 597
 # PR #229 round three: exact +21 for gh auth token flags, git apply and am, Git config file names.
 # PR #229 round four: exact +3 for bare-name command words on mentioning lines.
 # PR #236 round one: 3179 to 3181 to refuse separate Git metadata directories.
-chela-policy = 3181
+# chela epic 43 P5-d review round 1: scanner fixes, 3352 to 3409.
+# Review round 2: structural eligibility and evidence fixes, 3409 to 3446.
+# Review round 3: ASCII approval allowlist and evidence normalization, 3446 to 3604.
+# Review round 4: bounded lexical evidence hardening, 3604 to 3821.
+# Review round 5: fail-closed index and shell option evidence, 3821 to 3833.
+chela-policy = 3833
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 # 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
 # 1850 -> 2150 (chela#517): 17 kernel+UX improvements — B1 bash description display,
@@ -2109,9 +2115,10 @@ chela-tui = 3950
 # PR #213 round 4: exact merged production count.
 # PR 235 adds 41 lines for the one-shot writer and task CLI; round one changes tests only.
 # P5-c2b-2b adds 15 lines for authenticated irreversible approvals.
+# chela epic 43 P5-d: extract existing child roster narrowing for testing, 22350 to 22353.
 # loc_bump P7-a: chela 22350 to 23114 after PR #242 round two.
 # P7-a also raises kernel 20410 to 20419 and tools 24532 to 24555.
-chela = 23114
+chela = 23117
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2502,9 +2509,12 @@ chela = 23114
 # PR #229 round three: total 111790 to 111811, all 21 lines in chela-policy.
 # PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
+# chela epic 43 P5-d review round 1: total 113074 to 113131, measured by scripts/loc-gate.sh.
 [total]
+# sync main 9317fb17 (P7-a) merged with origin/main 9317fb17: total 113681 to 114351, this PR adds 670 over its base 112885. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+max = 114351
+# Review rounds 2–5: 113131 to 113168, 113326, 113543, then 113555 (+12 in chela-policy).
 # loc_bump P7-a: total 112885 to 113681, measured by scripts/loc-gate.sh.
-max = 113681
 
 [production_budget_history]
 # PR 239 fix round 1: total 112662 to 112677, measured by scripts/loc-gate.sh.
