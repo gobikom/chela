@@ -98,15 +98,16 @@ const ALLOWED_CHILD_FLAGS: [&str; 4] = [
 ];
 
 /// The env keys a caller may set: the live launch's operational keys (subagent.rs `run_parsed_if`)
-/// plus P6-e2b `CHELA_SESSION_ID_FILE` (the ExecWorker child's session-id file). A caller cannot
-/// set any other key, nor remove or clear any.
-const ALLOWED_CHILD_ENV: [&str; 6] = [
+/// plus the ExecWorker session-id file and the supervisor's one-shot irreversible grant.
+/// A caller cannot set any other key, nor remove or clear any.
+const ALLOWED_CHILD_ENV: [&str; 7] = [
     "CHELA_EVENT_LOG",
     "CHELA_SUBAGENT_FULL_TEXT",
     "CHELA_PARENT_CALL_ID",
     "CHELA_AGENT_ID",
     "CHELA_SESSION_NAME",
     "CHELA_SESSION_ID_FILE",
+    crate::worker::IRREVERSIBLE_GRANT_ENV,
 ];
 
 /// Inherited env that grants a capability (a fetch carve-out, commands run on `done` or after an
@@ -1632,6 +1633,7 @@ impl PreparedSpawn {
 
         let mut cmd = Command::new(program);
         cmd.args(&req.args).args(&self.argv);
+        cmd.env_remove(crate::worker::IRREVERSIBLE_GRANT_ENV);
         cmd.envs(req.env);
         let inherited = std::env::vars_os().map(|(k, _)| k);
         let carriers = inherited.filter(|k| {
@@ -2917,6 +2919,7 @@ mod tests {
                     .chain(denied.iter().map(|k| (*k).to_owned()))
                     .map(|k| (k, None)),
             );
+            want_env.insert(crate::worker::IRREVERSIBLE_GRANT_ENV.into(), None);
             want_env.extend(PINNED_CHILD_ENV.map(|k| (k.to_owned(), parent(k))));
             want_env.extend(session.map(|s| (PARENT_SESSION_ENV.into(), Some(s.into()))));
             want_env.extend([(SUBAGENT_ENV.into(), Some("1".into()))]);

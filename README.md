@@ -711,10 +711,10 @@ ledger prints `no task ledger in <path>`: exit 0 for `list` (`[]` with `--json`)
 Any other failure (unreadable cwd, half-present ledger, a read or write error) exits non-zero
 with the failing step and its redacted cause on stderr.
 
-`chela tasks approve <id> [--actor NAME] [--all-cwd]` and `chela tasks deny <id> [--reason TEXT]
+`chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat]` and `chela tasks deny <id> [--reason TEXT]
 [--actor NAME] [--all-cwd]` open the store read-write (no schema creation) and act on a task
-blocked at a gate point (`awaiting_approval:gate:dispatch:<id>`
-or `awaiting_approval:gate:accept:<id>`). They record one human `gate_decision` ledger event
+blocked at a gate point (`awaiting_approval:gate:<point>:<dispatch_id>`, where `<point>`
+is `dispatch`, `accept`, or `irreversible`). They record one human `gate_decision` ledger event
 (idempotency key `gate:human:<point>:<blocked dispatch id>`, actor/reason sanitized and
 capped at 200 bytes, both the reason and the actor passed through the display redactor,
 actor defaulting to `$USER` then `operator`) and re-queue the task. The task must belong to the current canonical
@@ -722,14 +722,14 @@ cwd unless `--all-cwd` is given, as for `show`. The first verdict wins: a later 
 verdict is refused (exit 1, no write) and does not re-queue the task; repeating the same
 verdict is idempotent (`already re-queued`). The blocked-state check and `unblock` are
 separate statements (no wrapping transaction): `unblock` itself is guarded on `blocked`, and
-the supervisor applies a verdict only when it names the dispatch id of the task's most
-recent gate block, so a stale verdict stays unconsumed and is never applied.
-The supervisor consumes the verdict once at that point without asking the gates: an approval
-lets the dispatch proceed (at the Accept point it applies to the re-run's Done result after
-the block lost the earlier result); a denial fails the task with
-`gate_denied:human:<reason>`, at the Dispatch point for any unconsumed human denial
-whatever point it was recorded at. Any other status or blocked reason is refused with no
-write, and irreversible-point approval is not supported yet (P5-c2).
+the supervisor checks that Dispatch and Accept approvals name the dispatch ID of the latest
+block across all gate points. Irreversible approvals match the latest Irreversible block:
+a later Dispatch block does not supersede them. A Dispatch approval lets the worker launch.
+Accept approval resolves only the result saved for the approved dispatch, without launching
+another worker. An older Accept block with no saved result cannot approve a rerun's result.
+A denial of the latest gate block fails the task
+with `gate_denied:human:<reason>` without launching a worker. Any other status or blocked
+reason is refused with no write. Irreversible approval authorizes one exact command in a later dispatch.
 
 ภาษาไทย — `chela tasks list` และ `show` อ่าน task ledger ใน `sessions.db` แบบอ่านอย่างเดียว (ไม่สร้าง ไม่เขียน
 ไม่ล็อก) `list` แสดงงานละบรรทัด ใหม่สุดก่อน (ค่าเริ่มต้น 50) `show` เพิ่ม spec ผลลัพธ์ และ event
@@ -741,7 +741,10 @@ write, and irreversible-point approval is not supported yet (P5-c2).
 กับหนึ่ง transition `blocked` เป็น `queued` โดยมีขอบเขต cwd เดียวกับ `show` เว้นแต่ใส่ `--all-cwd`
 verdict แรกชนะ verdict ที่ขัดแย้งถูกปฏิเสธโดยไม่เขียนอะไร reason ผ่านตัวกรองแสดงผลก่อนบันทึก
 และการตรวจสถานะ blocked กับการ `unblock` เป็นคนละคำสั่ง (ไม่มี transaction ครอบ) โดย `unblock`
-ถูกตรวจ `blocked` เอง และ supervisor ใช้ verdict เฉพาะที่ระบุ dispatch id ของ gate block ล่าสุด
+ถูกตรวจ `blocked` เอง ใช้ได้กับ gate `dispatch`, `accept` และ `irreversible` โดยการอนุมัติต้องระบุ dispatch id
+ของ block ล่าสุดจากทุก gate สำหรับ Dispatch และ Accept ส่วน Irreversible ใช้ block ล่าสุดของ gate นั้น
+เช่น Dispatch block ที่มาทีหลังไม่ลบล้างการอนุมัติ Irreversible การอนุมัติ Accept ใช้ได้เฉพาะผลที่บันทึกไว้
+ของ dispatch ที่อนุมัติโดยไม่รัน worker ซ้ำ การปฏิเสธ block ล่าสุดทำให้งานล้มเหลวโดยไม่เปิด worker
 
 ## Supervisor run
 
@@ -815,7 +818,30 @@ like a Git directory (`HEAD`, `objects/`, `refs/`, `config`): Git treats it as a
 and its configuration runs on `git -C <dir> fetch` or `ls-remote`. A follow-up change
 hardens the Git environment of supervised children against some of these configuration paths (#233).
 Ordinary sessions, non-command tools, and foreign workers (`exec-claude`) are not covered.
-Supervisor approval for these actions comes in P5-c2b.
+For an eligible request such as `git push`, the supervisor blocks the task. Inspect the
+exact command with `chela tasks show <id>`, then run `chela tasks approve <id>` or
+`chela tasks deny <id> --reason ...`. `--actor` is recorded, not authenticated. Approval is
+one-shot and bound to the new dispatch, tool, action and SHA-256 of the exact command.
+Only `command` (string), `timeout` (unsigned integer), `description` (string) and
+`run_in_background` (boolean) may accompany a granted Bash call. Extra fields or invalid
+value types cause refusal without spending the child-side grant.
+One approval covers one command in one rerun of the whole task. If a previous dispatch
+of this task started with a grant for the same tool, action and command digest, `tasks show`
+marks the request as a repeat (`irreversible_repeat: true` with `--json`). The ledger cannot
+prove the command actually ran. Approving a repeat may run it again, so `tasks approve`
+refuses a new repeat approval unless you explicitly pass `--repeat`.
+Unproven commands, `monitor_start`, and commands that need redaction or normalization
+cannot be approved. `gh pr merge` remains denied by ordinary policy. An approved push still
+runs under the hardened supervised Git environment: the credential helper is cleared and
+terminal prompts are disabled. An HTTPS push that needs the helper therefore fails, and the
+approval is still spent because the child takes it before running the command.
+
+A crash or launch failure after consumption burns the approval; a child that exits before
+writing a result can lose its report. Exact text does not bind command effects (for example,
+scripts, aliases or variables). Agent-tool grandchildren, nested chela launched from shell,
+and foreign workers do not participate in this approval protocol. The single-use guarantee
+assumes operator-configured launchers (such as hooks, MCP or LSP servers) do not forward the
+approval context to another Chela process.
 
 ### Git environment for supervised commands
 

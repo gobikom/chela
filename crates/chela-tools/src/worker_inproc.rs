@@ -200,6 +200,7 @@ impl Worker for InProcessWorker {
         // token next to it (launch refusal and wait), so cancelling that stops this child too.
         let cancel = CancellationToken::new();
         let call_id = job.call_id();
+        let irreversible_grant = job.irreversible_grant.clone();
         let ctx = Arc::clone(&self.ctx);
         let per_call = cancel.clone();
         let progress = Arc::new(AtomicU64::new(0));
@@ -207,7 +208,14 @@ impl Worker for InProcessWorker {
         let thread = std::thread::Builder::new()
             .name(format!("chela-worker-{}", job.task_id))
             .spawn(move || {
-                ctx.run_granted(&call_id, agent, grant, per_call, Some(&thread_progress))
+                ctx.run_granted(
+                    &call_id,
+                    agent,
+                    grant,
+                    per_call,
+                    Some(&thread_progress),
+                    irreversible_grant.as_ref(),
+                )
             })
             .map_err(|e| WorkerError::Spawn(e.to_string()))?;
         let id = self.next;
@@ -336,6 +344,7 @@ mod tests {
             attempt: 1,
             dispatch_id: DispatchId::mint(),
             spec_json: spec.to_owned(),
+            irreversible_grant: None,
         }
     }
 
@@ -412,6 +421,30 @@ JSON
                 assert_eq!(report["command"], "git push origin topic");
             }
         }
+    }
+
+    #[test]
+    fn p5c2b2b_inproc_child_gets_exact_grant() {
+        use chela_kernel::worker::IrreversibleGrant;
+        let f = Fixture::new("irreversible-env", &format!("{}\nprintf '%s\\n%s' \"$CHELA_PARENT_CALL_ID\" \"$CHELA_IRREVERSIBLE_GRANT\" > \"$(dirname \"$0\")/grant\"", writes("ok")));
+        let mut job = job_for(1, &spec_for(CALL));
+        let grant = IrreversibleGrant {
+            v: 1,
+            call_id: job.call_id(),
+            tool: "bash".into(),
+            action: "git_push".into(),
+            sha256: "1".repeat(64),
+        };
+        job.irreversible_grant = Some(grant.clone());
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job);
+        assert_eq!(
+            wait_result(&mut worker, &handle).status,
+            WorkerStatus::Completed
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.dir.join("grant")).unwrap(),
+            format!("{}\n{}", job.call_id(), grant.render())
+        );
     }
 
     #[test]

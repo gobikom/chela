@@ -75,6 +75,45 @@ pub struct Job {
     pub attempt: i64,
     pub dispatch_id: DispatchId,
     pub spec_json: String,
+    pub irreversible_grant: Option<IrreversibleGrant>,
+}
+
+pub const IRREVERSIBLE_GRANT_ENV: &str = "CHELA_IRREVERSIBLE_GRANT";
+
+/// The call id is not secret. Replay protection is ledger consumption plus a take-once slot.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IrreversibleGrant {
+    pub v: u8,
+    pub call_id: String,
+    pub tool: String,
+    pub action: String,
+    pub sha256: String,
+}
+
+impl IrreversibleGrant {
+    #[must_use]
+    pub fn render(&self) -> String {
+        serde_json::to_string(self).expect("grant contains only JSON primitives")
+    }
+
+    pub(crate) fn read(parent: Option<&std::ffi::OsStr>, encoded: Option<&str>) -> Option<Self> {
+        let parent = parent?.to_str()?;
+        let grant: Self = serde_json::from_str(encoded?).ok()?;
+        (parent.starts_with(LEDGER_CALL_ID_PREFIX)
+            && grant.v == 1
+            && grant.call_id == parent
+            && valid_command_digest(&grant.sha256))
+        .then_some(grant)
+    }
+}
+
+#[must_use]
+pub fn valid_command_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Prefix shared by ledger dispatch call IDs and their consumers.
@@ -607,6 +646,7 @@ mod tests {
             attempt: 1,
             dispatch_id: DispatchId::mint(),
             spec_json: r#"{"task":1}"#.into(),
+            irreversible_grant: None,
         }
     }
 

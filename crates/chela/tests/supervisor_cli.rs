@@ -213,6 +213,7 @@ fn f219_one_shot_legacy_root_parity_and_ledger_worker_startup() {
         attempt: 1,
         dispatch_id: chela_kernel::DispatchId::mint(),
         spec_json: "{}".into(),
+        irreversible_grant: None,
     }
     .call_id();
     let out = worker.run_env(

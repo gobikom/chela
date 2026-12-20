@@ -26,6 +26,7 @@ use chela_kernel::capability::{
 use chela_kernel::interrupt::CancellationToken;
 #[cfg(unix)]
 use chela_kernel::interrupt::TERM_GRACE;
+use chela_kernel::worker::{IrreversibleGrant, IRREVERSIBLE_GRANT_ENV};
 use chela_kernel::{RuntimeError, ToolError};
 use chela_providers::process_group::TrackedGroup;
 use serde::Deserialize;
@@ -900,6 +901,44 @@ fn ran_result(
         persisted: false,
     };
     result.capped()
+}
+
+fn zero_exit_status(
+    supervised: bool,
+    requests: &[IrreversibleRequest],
+    status: Option<&str>,
+) -> WorkerStatus {
+    if supervised && !requests.is_empty() && status == Some(WorkerStatus::Stopped.as_str()) {
+        WorkerStatus::Stopped
+    } else {
+        WorkerStatus::Completed
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn p5c2b2b_stopped_requires_supervision_and_reports() {
+    let report = IrreversibleRequest {
+        tool: "bash".into(),
+        action: "git_push".into(),
+        command: "git push origin topic".into(),
+        approvable: true,
+        unapprovable_reason: None,
+    };
+    for (supervised, reports, expected) in [
+        (true, std::slice::from_ref(&report), WorkerStatus::Stopped),
+        (true, &[][..], WorkerStatus::Completed),
+        (
+            false,
+            std::slice::from_ref(&report),
+            WorkerStatus::Completed,
+        ),
+    ] {
+        assert_eq!(
+            zero_exit_status(supervised, reports, Some("stopped")),
+            expected
+        );
+    }
 }
 
 fn read_child_result(path: &Path) -> std::io::Result<String> {
@@ -1809,8 +1848,10 @@ impl SubagentContext {
         approved: bool,
         spent: &mut Option<f64>,
     ) -> Result<String, ToolError> {
-        self.run_parsed_with(supported, call_id, input, approved, spent, None, None, None)
-            .tool
+        self.run_parsed_with(
+            supported, call_id, input, approved, spent, None, None, None, None,
+        )
+        .tool
     }
 
     /// The one shared run body (chela#43 P3-d1): the agent-tool path ([`Self::run_blocking`]
@@ -1833,6 +1874,7 @@ impl SubagentContext {
         grant: Option<Granted>,
         per_call: Option<&CancellationToken>,
         progress: Option<&AtomicU64>,
+        irreversible_grant: Option<&IrreversibleGrant>,
     ) -> RunOut {
         // The gate charged the spawn budget before this point: every refusal below, on
         // whichever path, keeps that charge and says so (chela#132).
@@ -1930,7 +1972,7 @@ impl SubagentContext {
             ("--model", model.clone().into()),
             ("--system-prompt-file", system_file.into_os_string()),
         ];
-        let env = vec![
+        let mut env = vec![
             ("CHELA_EVENT_LOG".into(), "1".into()),
             (
                 "CHELA_SUBAGENT_FULL_TEXT".into(),
@@ -1940,6 +1982,9 @@ impl SubagentContext {
             ("CHELA_AGENT_ID".into(), child_agent_id.clone().into()),
             ("CHELA_SESSION_NAME".into(), child_agent_id.clone().into()),
         ];
+        if let Some(grant) = irreversible_grant {
+            env.push((IRREVERSIBLE_GRANT_ENV.into(), grant.render().into()));
+        }
         let req = child_request(&self.chela_bin, flags, env, stderr);
 
         if let Some((_, error)) = self.launch_refusal(per_call) {
@@ -2449,14 +2494,7 @@ impl SubagentContext {
         out.push_str(summary.trim());
         // R1-8: a zero-exit ledger child can stop without completing. Keep the
         // legacy success mapping for ordinary subagents and results without reports.
-        let status = if supervised
-            && !irreversible_requests.is_empty()
-            && result.status.as_deref() == Some(WorkerStatus::Stopped.as_str())
-        {
-            WorkerStatus::Stopped
-        } else {
-            WorkerStatus::Completed
-        };
+        let status = zero_exit_status(supervised, &irreversible_requests, result.status.as_deref());
         ran_out(
             Ok(out),
             status,
@@ -2493,6 +2531,7 @@ impl SubagentContext {
         grant: Granted,
         cancel: CancellationToken,
         progress: Option<&AtomicU64>,
+        irreversible_grant: Option<&IrreversibleGrant>,
     ) -> InprocOutcome {
         let began = Instant::now();
         let task_id = worker_task_id(&input.prompt);
@@ -2524,6 +2563,7 @@ impl SubagentContext {
                         Some(grant),
                         Some(&cancel),
                         progress,
+                        irreversible_grant,
                     )
                     .inproc
                 }
@@ -8581,7 +8621,14 @@ pub(crate) mod tests {
             "the one admit carved the whole allowance"
         );
         let expected = allowed_for(def, grant.tools()).0;
-        let out = ctx.run_granted("ledger-i2", input, grant, CancellationToken::new(), None);
+        let out = ctx.run_granted(
+            "ledger-i2",
+            input,
+            grant,
+            CancellationToken::new(),
+            None,
+            None,
+        );
         let result = match out {
             InprocOutcome::Ran(result) => result,
             other => panic!("expected Ran(Completed), got {other:?}"),
@@ -8637,6 +8684,7 @@ pub(crate) mod tests {
                 grant,
                 CancellationToken::new(),
                 None,
+                None,
             );
             assert!(
                 matches!(out, InprocOutcome::Ran(_)),
@@ -8670,6 +8718,7 @@ pub(crate) mod tests {
             grant,
             CancellationToken::new(),
             None,
+            None,
         );
         assert_eq!(out, InprocOutcome::Proposed(7));
         assert_eq!(probe.rows.lock().unwrap().len(), 1, "one proposal recorded");
@@ -8692,7 +8741,7 @@ pub(crate) mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
         let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
-        let out = ctx.run_granted("ledger-refused", input, grant, cancel, None);
+        let out = ctx.run_granted("ledger-refused", input, grant, cancel, None, None);
         assert_eq!(out, InprocOutcome::Refused("interrupted".to_string()));
         assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before);
         assert!(!f.dir.join("argv").exists(), "no child spawned");
@@ -8717,7 +8766,7 @@ pub(crate) mod tests {
             wait_for_file(&pid_path);
             trigger.cancel();
         });
-        let out = ctx.run_granted("ledger-cancel", input, grant, cancel, None);
+        let out = ctx.run_granted("ledger-cancel", input, grant, cancel, None, None);
         waiter.join().expect("cancel trigger thread");
         match out {
             InprocOutcome::Ran(result) => {
@@ -8768,6 +8817,7 @@ pub(crate) mod tests {
                 grant,
                 CancellationToken::new(),
                 None,
+                None,
             );
             assert_eq!(out, InprocOutcome::Refused(expect.to_string()));
             assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before);
@@ -8800,7 +8850,14 @@ pub(crate) mod tests {
         let input: AgentInput = serde_json::from_str(&call_for("bg", BG).2).expect("input");
         let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
         let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
-        let out = ctx.run_granted("ledger-bg", input, grant, CancellationToken::new(), None);
+        let out = ctx.run_granted(
+            "ledger-bg",
+            input,
+            grant,
+            CancellationToken::new(),
+            None,
+            None,
+        );
         assert_eq!(
             out,
             InprocOutcome::Refused(
@@ -8847,7 +8904,14 @@ pub(crate) mod tests {
             c.approval_tools = ["bash".to_string()].into();
         });
         let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
-        let out = ctx.run_granted("ledger-m3", input, grant, CancellationToken::new(), None);
+        let out = ctx.run_granted(
+            "ledger-m3",
+            input,
+            grant,
+            CancellationToken::new(),
+            None,
+            None,
+        );
         assert_eq!(out, InprocOutcome::Proposed(7));
         assert_eq!(probe.rows.lock().unwrap().len(), 1, "one proposal recorded");
         assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before);
@@ -8873,6 +8937,7 @@ pub(crate) mod tests {
             input2,
             grant2,
             CancellationToken::new(),
+            None,
             None,
         );
         assert!(
@@ -8903,6 +8968,7 @@ pub(crate) mod tests {
             input,
             grant,
             CancellationToken::new(),
+            None,
             None,
         );
         let result = match out {
@@ -8942,13 +9008,14 @@ pub(crate) mod tests {
                 grant_s,
                 CancellationToken::new(),
                 None,
+                None,
             )
         });
         let waiter = std::thread::spawn(move || {
             wait_for_file(&pid_path);
             trigger.cancel();
         });
-        let out_c = ctx_c.run_granted("ledger-cancelled", input_c, grant_c, cancel_c, None);
+        let out_c = ctx_c.run_granted("ledger-cancelled", input_c, grant_c, cancel_c, None, None);
         waiter.join().expect("cancel trigger thread");
         let out_s = sibling.join().expect("sibling thread");
         match out_c {

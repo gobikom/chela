@@ -110,6 +110,8 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
 enum Parent {
     /// One `agent` call (the input given), then a closing text.
     One,
+    /// As `One`, with a presence-only launch environment probe in both processes.
+    GrantEnvProbe,
     /// Two `agent` calls in ONE assistant message, then a closing text.
     Two,
     /// One background `agent` call, then text with no tool call, then (once the
@@ -210,7 +212,12 @@ fn mock(
                     }
                 }
                 let reply = match (parent, parent_mode, results) {
-                    (true, Parent::One | Parent::Mail, 0) => tool_call_sse("agent", &agent_input),
+                    (true, Parent::One | Parent::GrantEnvProbe | Parent::Mail, 0) => {
+                        tool_call_sse("agent", &agent_input)
+                    }
+                    (false, Parent::GrantEnvProbe, 0) => {
+                        tool_call_sse("read_file", &json!({"file_path": "probe.txt"}))
+                    }
                     // #122 R2 + chela#129: the framing line AND the whole mail block (header,
                     // sender, nonce, body, matching footer) travel in the mail message itself.
                     (true, Parent::Mail, _) if mail_block_present(&body) => {
@@ -312,6 +319,25 @@ fn run(tag: &str, mode: Parent, agent_input: Value, child_delay: Duration) -> Ru
     )
     .expect("definition");
     let url = mock(mode, agent_input, child_delay, None, None, None);
+    let probe = matches!(mode, Parent::GrantEnvProbe);
+    if probe {
+        // Bash tools scrub the key themselves, so sample startup inheritance via
+        // an operator hook, which preserves CHELA_*; write only a presence flag.
+        let script = format!(
+            "cat >/dev/null; if [ \"${{{}+x}}\" = x ]; then echo present; else echo absent; fi > \"probe-$CHELA_TOOL.txt\"",
+            chela_kernel::worker::IRREVERSIBLE_GRANT_ENV,
+        );
+        std::fs::write(root.join("work/probe.txt"), "read target").unwrap();
+        std::fs::write(
+            root.join("chela-home/config.json"),
+            json!({"hooks": {"PreToolUse": [
+                {"tool": "agent", "command": ["/bin/sh", "-c", &script]},
+                {"tool": "read_file", "command": ["/bin/sh", "-c", &script]}
+            ]}})
+            .to_string(),
+        )
+        .unwrap();
+    }
     // A one-shot keeps a session store (the children's mailbox) only with `--result`.
     let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
     std::fs::set_permissions(root.join("home"), private).expect("chmod");
@@ -325,7 +351,8 @@ fn run(tag: &str, mode: Parent, agent_input: Value, child_delay: Duration) -> Ru
         "--system-prompt-file",
         prompt.as_str(),
     ]);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_chela"));
+    command
         .args([
             "-p",
             "go",
@@ -349,9 +376,14 @@ fn run(tag: &str, mode: Parent, agent_input: Value, child_delay: Duration) -> Ru
         .env("ANTHROPIC_BASE_URL", url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn chela");
+        .stderr(Stdio::piped());
+    if probe {
+        command.env(
+            chela_kernel::worker::IRREVERSIBLE_GRANT_ENV,
+            "inert-sentinel",
+        );
+    }
+    let mut child = command.spawn().expect("spawn chela");
     let deadline = Instant::now() + LIMIT;
     let mut stdout = child.stdout.take().expect("stdout");
     let mut stderr = child.stderr.take().expect("stderr");
@@ -423,6 +455,25 @@ fn alive(pid: u32) -> bool {
 
 fn cleanup(root: &Path) {
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn p5c2b2b_agent_tool_grandchild_has_no_grant_env() {
+    let run = run(
+        "grant-env",
+        Parent::GrantEnvProbe,
+        json!({"subagent_type": "rev", "description": "review", "prompt": "read probe"}),
+        Duration::ZERO,
+    );
+    let result = run.parent_tool_result();
+    assert_eq!(result["is_error"], false, "{result}");
+    let read = |tool| {
+        std::fs::read_to_string(run.root.join(format!("work/probe-{tool}.txt")))
+            .unwrap_or_else(|e| panic!("missing {tool} probe: {e}; {}", run.stdout))
+    };
+    assert_eq!(read("agent").trim(), "present", "parent probe");
+    assert_eq!(read("read_file").trim(), "absent", "grandchild probe");
+    cleanup(&run.root);
 }
 
 #[test]

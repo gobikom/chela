@@ -14,7 +14,7 @@ use chela_context::worker_result::{
 };
 use chela_context::WorkerStatus;
 use chela_kernel::capability::{Enforces, ForeignKind};
-use chela_kernel::worker::Job;
+use chela_kernel::worker::{Job, IRREVERSIBLE_GRANT_ENV};
 use serde::Deserialize;
 
 /// The most bytes a `--result` file may hold before it is refused as undecodable.
@@ -347,6 +347,9 @@ impl ExecKind for ChelaPrint {
             ("CHELA_AGENT_ID".to_owned(), OsString::from(&call_id)),
             ("CHELA_SESSION_NAME".to_owned(), OsString::from(call_id)),
         ];
+        if let Some(grant) = &job.irreversible_grant {
+            env.push((IRREVERSIBLE_GRANT_ENV.into(), grant.render().into()));
+        }
         if self.session_id_file() {
             env.push((
                 "CHELA_SESSION_ID_FILE".to_owned(),

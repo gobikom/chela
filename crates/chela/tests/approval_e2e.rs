@@ -242,6 +242,135 @@ fn p5c2b2a_one_shot_writer_saves_supervised_policy_report() {
     }
 }
 
+#[test]
+fn p5c2b2b_chela_print_child_honours_grant_once() {
+    use chela_kernel::worker::{DispatchId, IrreversibleGrant, Job, IRREVERSIBLE_GRANT_ENV};
+    use chela_tools::exec_kind::{ChelaPrint, ExecKind, ExecPaths, ExecSpec};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    let home = dir.join("chela-home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        r#"{"sandbox":{"preset":"workspace-write"}}"#,
+    )
+    .unwrap();
+    // A private stub is the only executable named in the provider's command.
+    let stub = dir.join("git");
+    std::fs::write(&stub, "#!/bin/sh\nprintf 'ran\\n' >> ran.txt\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let command = "./git push local-fixture topic";
+    let paths = ExecPaths {
+        prompt_file: dir.join("prompt"),
+        result_file: dir.join("result.json"),
+        stdout_file: dir.join("stdout"),
+        stderr_file: dir.join("stderr"),
+        session_id_file: dir.join("session-id"),
+    };
+    let spec = ExecSpec {
+        caps: None,
+        prompt: "local fixture".into(),
+        model: Some("claude-opus-5".into()),
+    };
+    std::fs::write(&paths.prompt_file, &spec.prompt).unwrap();
+    let kind = ChelaPrint::new(PathBuf::from(env!("CARGO_BIN_EXE_chela")));
+    let mut job = Job {
+        task_id: 1,
+        attempt: 1,
+        dispatch_id: DispatchId::mint(),
+        spec_json: "{}".into(),
+        irreversible_grant: None,
+    };
+    for granted in [false, true] {
+        if granted {
+            job.dispatch_id = DispatchId::mint();
+            job.irreversible_grant = Some(IrreversibleGrant {
+                v: 1,
+                call_id: job.call_id(),
+                tool: "bash".into(),
+                action: "git_push".into(),
+                sha256: format!("{:x}", Sha256::digest(command.as_bytes())),
+            });
+        }
+        let invocation = kind.invocation(&spec, &paths, &job);
+        assert!(invocation
+            .env
+            .iter()
+            .any(|(key, value)| key == "CHELA_PARENT_CALL_ID"
+                && value == std::ffi::OsStr::new(&job.call_id())));
+        assert_eq!(
+            invocation
+                .env
+                .iter()
+                .find(|(key, _)| key == IRREVERSIBLE_GRANT_ENV)
+                .map(|(_, v)| v.to_str().unwrap()),
+            job.irreversible_grant
+                .as_ref()
+                .map(IrreversibleGrant::render)
+                .as_deref()
+        );
+        let bash = bash_call_sse(command);
+        let script = format!("{bash}\u{1e}{}", bash.replace("toolu_1", "toolu_2"));
+        let bodies = Arc::default();
+        let url = mock_provider_with(script, Arc::clone(&bodies));
+        let mut child = Command::new(kind.program());
+        child
+            .current_dir(&dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &dir)
+            .env("CHELA_HOME", &home)
+            .env("TMPDIR", &dir)
+            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("ANTHROPIC_BASE_URL", url)
+            .env("GIT_CEILING_DIRECTORIES", &dir)
+            .envs(invocation.env)
+            .args(["--tools", "bash", "--policy", "allow-all"]);
+        for (flag, value) in invocation.flags {
+            child.arg(flag).arg(value);
+        }
+        let output = child.stdin(Stdio::null()).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bodies = bodies.lock().unwrap();
+        let last: Value = serde_json::from_str(bodies.last().unwrap()).unwrap();
+        let results: Vec<_> = last["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .filter(|b| b["type"] == "tool_result")
+            .collect();
+        assert_eq!(results.len(), 2);
+        let denied = "irreversible_requires_human:git_push";
+        assert_eq!(results[0]["tool_use_id"], "toolu_1");
+        assert_eq!(results[0]["content"][0]["text"] == denied, !granted);
+        assert_eq!(results[1]["tool_use_id"], "toolu_2");
+        assert_eq!(results[1]["content"][0]["text"], denied);
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(&paths.result_file).unwrap()).unwrap();
+        assert_eq!(saved["irreversible_requests"].as_array().unwrap().len(), 1);
+        if granted {
+            assert_eq!(
+                std::fs::read_to_string(dir.join("ran.txt")).ok().as_deref(),
+                Some("ran\n"),
+                "the real child must execute exactly once"
+            );
+        } else {
+            assert!(
+                !dir.join("ran.txt").exists(),
+                "no grant must not run the command"
+            );
+        }
+    }
+}
+
 /// The mock with `first` as the reply to a request without a tool_result; every
 /// request body is kept in `bodies`. `first` may script several replies joined by
 /// `\u{1e}`: request n (n tool_results so far) gets reply n, later ones text.

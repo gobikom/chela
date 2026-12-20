@@ -468,7 +468,9 @@
 # chela#233: scrub the launcher-only shell startup flag from rendered child environments.
 # PR 235 initial reporting adds 244 lines; round one keeps the blocked result on human deny, adding 28.
 # PR 235 round two adds 5 lines for printable ASCII approval and the classifier re-check.
-chela-kernel = 20120
+# P5-c2b-2b adds 168 lines for holder-guarded consumption and exact child grants.
+# PR 239 round two retains granted results for Accept and limits Bash grant input keys.
+chela-kernel = 20410
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -894,7 +896,8 @@ chela-kernel = 20120
 # PR #236 round three: 24398 to 24444 for the launcher env overlay and interactive diff pin.
 # PR 235 initial transport adds 13 lines; round one preserves typed blocks and bounds result files, adding 42.
 # PR 235 round two adds 9 lines to preserve stopped status for reporting children.
-chela-tools = 24508
+# P5-c2b-2b adds 24 lines to carry grants through Chela worker launchers.
+chela-tools = 24532
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1242,7 +1245,8 @@ chela-providers = 12616
 # 11840 -> 11912 (chela#182 P5-b follow-ups, Refs #43, loc_bump): exact +72, ledger.rs holder-guarded append_event_held sharing the append_event validation and dedupe body via the private EventWrite struct. Measured via scripts/loc-gate.sh. No cap lowered.
 # 11912 -> 11920 (P4-e, Refs #43): carve generation accessor and reporting-only USD conversion.
 # PR 235 adds 54 lines for the report wire type and ledger storage; round one is net zero.
-chela-context = 11974
+# P5-c2b-2b adds 17 lines to share report deduplication.
+chela-context = 11991
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2104,7 +2108,8 @@ chela-tui = 3950
 # PR 213 round 3: measured merge adds 104 lines to main for supervisor preflight.
 # PR #213 round 4: exact merged production count.
 # PR 235 adds 41 lines for the one-shot writer and task CLI; round one changes tests only.
-chela = 22234
+# P5-c2b-2b adds 15 lines for authenticated irreversible approvals.
+chela = 22350
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2496,10 +2501,14 @@ chela = 22234
 # PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 [total]
-# sync main 2e46bcb merged with origin/main 2e46bcb0: total 112250 to 112438, this PR adds 188 over its base 111814. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 112438
+# PR 239 fix round 3: total 112804 to 112885, measured by scripts/loc-gate.sh.
+max = 112885
 
 [production_budget_history]
+# PR 239 fix round 1: total 112662 to 112677, measured by scripts/loc-gate.sh.
+# sync main d3f9a17 merged with origin/main d3f9a178: total 112438 to 112662, this PR adds 224 over its base 112250. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# P5-c2b-2b adds 224 production lines for irreversible approvals, 112250 to 112474.
+# sync main 2e46bcb merged with origin/main 2e46bcb0: total 112250 to 112438, this PR adds 188 over its base 111814. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # Earlier production budget notes.
 # PR #236 round three adds 46 production lines for the launcher env overlay and interactive diff pin.
 # PR 235 round two adds 14 production lines, bringing the total from 112236 to 112250.
