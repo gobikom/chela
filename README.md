@@ -820,7 +820,10 @@ exact command with `chela tasks show <id>`, then run `chela tasks approve <id>` 
 `chela tasks deny <id> --reason ...`. `--actor` is recorded, not authenticated. Approval is
 one-shot and bound to the new dispatch, tool, action and SHA-256 of the exact command.
 Unproven commands, `monitor_start`, and commands that need redaction or normalization
-cannot be approved. `gh pr merge` remains denied by ordinary policy.
+cannot be approved. `gh pr merge` remains denied by ordinary policy. An approved push still
+runs under the hardened supervised Git environment: the credential helper is cleared and
+terminal prompts are disabled. An HTTPS push that needs the helper therefore fails, and the
+approval is still spent because the child takes it before running the command.
 
 A crash or launch failure after consumption burns the approval; a child that exits before
 writing a result can lose its report. Exact text does not bind command effects (for example,

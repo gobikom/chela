@@ -10,8 +10,8 @@
 //! with the same cwd scope unless `--all-cwd`.
 //! The blocked-state check and the `unblock` are separate statements (no wrapping
 //! transaction; P5-c1 r2): `unblock` itself is guarded on `blocked`, and the supervisor
-//! applies a human verdict only for the dispatch id of the task's latest gate block, so a
-//! verdict written across a re-block names the old dispatch id and is never applied.
+//! applies human verdicts only to the latest applicable block; a Dispatch block does not
+//! invalidate an approval for the latest irreversible block.
 //! A first human verdict wins: a conflicting later verdict is refused with no write.
 //! A verdict is accepted only for a block a supervisor `need_human` gate decision asked for
 //! (same point and dispatch id); a worker-forged block is refused with no write.
@@ -328,6 +328,29 @@ fn gate_asked_human(
     }))
 }
 
+fn irreversible_approval_check<'a>(
+    request: &'a Value,
+    visible_command: Option<&str>,
+) -> Result<(), &'a str> {
+    if request["approvable"] != true {
+        return Err(request["unapprovable_reason"]
+            .as_str()
+            .unwrap_or("invalid_request"));
+    }
+    if visible_command.is_none() || visible_command != request["command"].as_str() {
+        return Err("command_not_safe_to_display_verbatim");
+    }
+    if !request["command_sha256"]
+        .as_str()
+        .is_some_and(chela_kernel::worker::valid_command_digest)
+        || request["action"].as_str().is_none()
+        || request["tool"] != "bash"
+    {
+        return Err("invalid_request");
+    }
+    Ok(())
+}
+
 /// `chela tasks approve <id>` / `deny <id>`: append one human `gate_decision` event, then
 /// unblock the task (`blocked` -> `queued`). Nothing is written unless the task is blocked
 /// with an `awaiting_approval:gate:{dispatch|accept|irreversible}:<dispatch_id>` reason
@@ -337,8 +360,8 @@ fn gate_asked_human(
 /// The first verdict wins: an existing human event for the same point and dispatch with a
 /// different decision is refused (exit 1) and the task is not unblocked. TOCTOU note
 /// (P5-c1 r2): the blocked-state check and `unblock` are not one transaction; `unblock` is
-/// itself guarded on `blocked`, and the supervisor applies a verdict only for the dispatch
-/// id of the task's latest gate block, so a verdict left across a re-block is never applied.
+/// itself guarded on `blocked`, and the supervisor matches verdicts to the dispatch id of
+/// the latest applicable block (irreversible blocks for irreversible grants).
 fn run_decision(
     options: &TasksOptions,
     db_path: &Path,
@@ -474,25 +497,20 @@ fn run_decision(
         }
     };
     let irreversible_allow = allow && point == "irreversible";
-    if irreversible_allow
-        && (asked["approvable"] != true
-            || !asked["command_sha256"]
-                .as_str()
-                .is_some_and(chela_kernel::worker::valid_command_digest)
-            || asked["action"].as_str().is_none()
-            || asked["tool"] != "bash")
-    {
-        let reason = asked["unapprovable_reason"]
+    if irreversible_allow {
+        let visible = asked["command"]
             .as_str()
-            .unwrap_or("invalid_request");
-        say(
-            err,
-            &format!(
-                "chela tasks: irreversible request not approvable: {}",
-                sanitize_reason(reason)
-            ),
-        );
-        return ExitCode::TaskFailed;
+            .map(|cmd| redactor.one_line_safe(cmd));
+        if let Err(reason) = irreversible_approval_check(&asked, visible.as_deref()) {
+            say(
+                err,
+                &format!(
+                    "chela tasks: irreversible request not approvable: {}",
+                    redactor.one_line_safe(&sanitize_reason(reason))
+                ),
+            );
+            return ExitCode::TaskFailed;
+        }
     }
     let existing = match existing_human_decision(&ledger, id, point, dispatch_id) {
         Ok(existing) => existing,
@@ -818,26 +836,23 @@ fn show_text(
                         && p["human"] != true
                 });
             if let Some(p) = request {
-                if let (Some(action), Some(command)) = (p["action"].as_str(), p["command"].as_str())
-                {
-                    let visible = r.one_line_safe(command);
-                    let suffix = if p["approvable"] == true && visible == command {
-                        p["command_sha256"]
-                            .as_str()
-                            .and_then(|s| s.get(..12))
-                            .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
-                            .map_or_else(String::new, |s| format!(" (sha256 {s})"))
-                    } else {
-                        let reason = p["unapprovable_reason"]
-                            .as_str()
-                            .unwrap_or("command_not_safe_to_display_verbatim");
-                        format!(" (not approvable: {})", r.one_line_safe(reason))
-                    };
-                    lines.push(format!(
-                        "irreversible request: {} {visible}{suffix}",
-                        r.one_line_safe(action)
-                    ));
-                }
+                let action = p["action"].as_str().unwrap_or("-");
+                let visible = p["command"].as_str().map(|cmd| r.one_line_safe(cmd));
+                let suffix = match irreversible_approval_check(&p, visible.as_deref()) {
+                    Ok(()) => {
+                        let digest = p["command_sha256"].as_str().expect("validated digest");
+                        format!(" (sha256 {})", &digest[..12])
+                    }
+                    Err(reason) => format!(
+                        " (not approvable: {})",
+                        r.one_line_safe(&sanitize_reason(reason))
+                    ),
+                };
+                lines.push(format!(
+                    "irreversible request: {} {}{suffix}",
+                    r.one_line_safe(action),
+                    visible.as_deref().unwrap_or("-")
+                ));
             }
         }
     }
@@ -1784,6 +1799,67 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
+    #[test]
+    fn p5c2b2b_cli_refuses_command_changed_by_display_redaction() {
+        use sha2::{Digest, Sha256};
+        let (home, db, id) = blocked_with(
+            "p5c2b2b-display",
+            &a(),
+            "awaiting_approval:gate:irreversible:d-9",
+            false,
+        );
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        let command = format!("git push origin {SECRET}");
+        let digest = format!("{:x}", Sha256::digest(command.as_bytes()));
+        let payload = json!({"point":"irreversible", "decision":"need_human", "dispatch_id":"d-9",
+            "tool":"bash", "action":"git_push", "command":command, "approvable":true,
+            "command_sha256":digest});
+        Ledger::new(&mut conn, &SystemClock)
+            .append_event(
+                id,
+                EventKind::GateDecision,
+                &payload.to_string(),
+                Some("d-9"),
+                "gate:irreversible:d-9",
+                "supervisor",
+            )
+            .unwrap();
+        let show = format!("show {id}");
+        let mut unmasked = Vec::new();
+        assert_eq!(
+            run_with(
+                &parse(&show).unwrap(),
+                &db,
+                &a(),
+                &SecretRedactor::new(&Default::default()),
+                &mut unmasked,
+                &mut Vec::new()
+            ),
+            ExitCode::Clean
+        );
+        let unmasked = String::from_utf8(unmasked).unwrap();
+        assert!(unmasked.contains(&format!("{command} (sha256 {})", &digest[..12])));
+        let (code, out, err) = run_args(&db, &a(), &show);
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        let reason = "not approvable: command_not_safe_to_display_verbatim";
+        assert!(out.contains(reason), "{out}");
+        assert!(!out.contains(SECRET));
+        assert!(!out.contains(&digest[..12]));
+        let (code, _, err) = run_args(&db, &a(), &format!("approve {id}"));
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert!(err.contains(reason), "{err}");
+        assert!(gate_events(&db, id).is_empty());
+        assert_eq!(
+            ledger::get(&conn, id).unwrap().unwrap().status,
+            TaskStatus::Blocked
+        );
+        assert_eq!(
+            run_args(&db, &a(), &format!("deny {id}")).0,
+            ExitCode::Clean
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
     /// T10 / b6: a repeated approve is idempotent (one event, one unblock) and a retry after
     /// the event was written but the unblock failed re-queues once.
     #[test]
@@ -2068,14 +2144,31 @@ mod tests {
                 None,
             )),
             true,
+            false,
+        );
+    }
+
+    #[test]
+    fn p5c2b2b_cli_irreversible_approval_survives_dispatch_block() {
+        approval_round_trip(
+            Some((
+                report_request("git_push", "git push origin topic", None),
+                None,
+            )),
+            true,
+            true,
         );
     }
 
     fn cli_deny_then_refuse(report: Option<(Value, Option<&str>)>) {
-        approval_round_trip(report, false);
+        approval_round_trip(report, false, false);
     }
 
-    fn approval_round_trip(report: Option<(Value, Option<&str>)>, approve: bool) {
+    fn approval_round_trip(
+        report: Option<(Value, Option<&str>)>,
+        approve: bool,
+        block_dispatch: bool,
+    ) {
         use chela_kernel::capability::{Capabilities, Ceiling, Enforces, Granted, PolicyLevel};
         use chela_kernel::gate::{Composed, Gate, GateCtx, GateDecision, GateError, GatePoint};
         use chela_kernel::supervisor::{Supervisor, SupervisorConfig, TickOutcome};
@@ -2092,24 +2185,31 @@ mod tests {
         struct E2eGate {
             ask_at: GatePoint,
             calls: Arc<AtomicUsize>,
+            block_dispatch: bool,
         }
         impl Gate for E2eGate {
             fn id(&self) -> &str {
                 "e2e-human"
             }
             fn decide(&self, ctx: &GateCtx<'_>) -> Result<GateDecision, GateError> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(if ctx.point == self.ask_at {
-                    GateDecision::NeedHuman("ask".into())
-                } else {
-                    GateDecision::Allow
-                })
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(
+                    if ctx.point == self.ask_at
+                        || (self.block_dispatch && ctx.point == GatePoint::Dispatch && call >= 2)
+                    {
+                        GateDecision::NeedHuman("ask".into())
+                    } else {
+                        GateDecision::Allow
+                    },
+                )
             }
         }
         struct E2eWorker {
             expect_grant: bool,
             request: Option<Value>,
             dispatches: Arc<AtomicUsize>,
+            finish_on_grant: bool,
+            granted: bool,
         }
         impl Worker for E2eWorker {
             type Handle = ();
@@ -2121,15 +2221,21 @@ mod tests {
             }
             fn dispatch(&mut self, job: &Job, _grant: Granted) -> Result<(), WorkerError> {
                 let dispatch = self.dispatches.fetch_add(1, Ordering::SeqCst);
+                self.granted = job.irreversible_grant.is_some();
                 if let Some(grant) = &job.irreversible_grant {
                     assert_eq!(grant.call_id, job.call_id());
                     assert_eq!(grant.action, "git_push");
                     assert_eq!(grant.tool, "bash");
+                    use sha2::{Digest, Sha256};
+                    assert_eq!(
+                        grant.sha256,
+                        format!("{:x}", Sha256::digest(b"git push origin topic"))
+                    );
                     assert_eq!(
                         dispatch, 1,
                         "the first and third attempts must not carry a grant"
                     );
-                } else if self.expect_grant && dispatch == 1 {
+                } else if self.expect_grant && !self.finish_on_grant && dispatch == 1 {
                     panic!("the approved retry must carry a grant");
                 }
                 Ok(())
@@ -2146,7 +2252,7 @@ mod tests {
                     "exit_code": 0, "summary": "ok", "artifacts": [], "decisions": [], "pending": [],
                     "chain_depth": 0, "context_pct_at_exit": 0, "cost": chela_context::worker_result::CostSummary::ZERO,
                     "duration_secs": 0.0, "truncated": false, "persisted": false,
-                    "irreversible_requests": self.request.iter().flat_map(|request| [
+                    "irreversible_requests": self.request.iter().filter(|_| !(self.finish_on_grant && self.granted)).flat_map(|request| [
                         request.clone(),
                         json!({"tool":"monitor_start", "action":"git_push", "command":"git push origin second", "approvable":true}),
                     ]).collect::<Vec<_>>()
@@ -2204,11 +2310,14 @@ mod tests {
                 GatePoint::Dispatch
             },
             calls: Arc::clone(&gate_calls),
+            block_dispatch,
         };
         let worker = E2eWorker {
             expect_grant: approve,
             request: report.as_ref().map(|(request, _)| request.clone()),
             dispatches: Arc::clone(&dispatches),
+            finish_on_grant: block_dispatch,
+            granted: false,
         };
         let cadence = ZeroCadence;
         let conf = SupervisorConfig {
@@ -2295,6 +2404,63 @@ mod tests {
             let approve_cmd = format!("approve {id} --actor alice");
             let (code, _, err) = run_args(&dbp, &cwd, &approve_cmd);
             assert_eq!(code, ExitCode::Clean, "{err}");
+            if block_dispatch {
+                for retry in 0..3 {
+                    if retry > 0 {
+                        assert_eq!(run_args(&dbp, &cwd, &approve_cmd).0, ExitCode::Clean);
+                    }
+                    assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+                    let row = ledger::get(&conn, id).unwrap().unwrap();
+                    assert!(row
+                        .reason
+                        .unwrap()
+                        .starts_with("awaiting_approval:gate:dispatch:"));
+                    assert_eq!(dispatches.load(Ordering::SeqCst), retry + 1);
+                    let grants: i64 = conn.query_row(
+                        "SELECT count(*) FROM ledger_events WHERE task_id = ?1 AND idempotency_key LIKE 'gate:irreversible_grant:%'", [id], |row| row.get(0),
+                    ).unwrap();
+                    assert_eq!(
+                        grants, 0,
+                        "blocked Dispatch must not consume an irreversible approval"
+                    );
+                    let (code, out, err) = run_args(&dbp, &cwd, &approve_cmd);
+                    assert_eq!(code, ExitCode::Clean, "{err}");
+                    assert!(out.contains("(dispatch)"), "{out}");
+                    assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+                    if sup.tick().unwrap() == TickOutcome::Completed(id) {
+                        break;
+                    }
+                }
+                let row = ledger::get(&conn, id).unwrap().unwrap();
+                assert_eq!(
+                    row.status,
+                    TaskStatus::Done,
+                    "terminal reason: {:?}",
+                    row.reason
+                );
+                assert_eq!(dispatches.load(Ordering::SeqCst), 2);
+                let payloads: Vec<Value> =
+                    ledger::events_of_kind(&conn, id, EventKind::GateDecision)
+                        .unwrap()
+                        .into_iter()
+                        .map(|e| serde_json::from_str(&e.payload_json).unwrap())
+                        .collect();
+                let grants: Vec<_> = payloads
+                    .iter()
+                    .filter(|p| p["point"] == "irreversible_grant")
+                    .collect();
+                assert_eq!(grants.len(), 1);
+                let approval = payloads
+                    .iter()
+                    .find(|p| p["point"] == "irreversible" && p["human"] == true)
+                    .unwrap();
+                assert_eq!(
+                    grants[0]["approves_dispatch_id"],
+                    approval["approves_dispatch_id"]
+                );
+                let _ = fs::remove_dir_all(&home);
+                return;
+            }
             conn.execute_batch(
                 "CREATE TRIGGER fail_started BEFORE INSERT ON ledger_events
                 WHEN NEW.kind = 'dispatch_started' BEGIN SELECT RAISE(ABORT, 'retry'); END;",

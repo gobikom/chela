@@ -1287,7 +1287,8 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     /// otherwise matching human event fails closed as a Deny.
     ///
     /// A verdict counts only if its `approves_dispatch_id` equals the dispatch id of the
-    /// task's most recent `awaiting_approval:gate:` block from the ledger history;
+    /// task's most recent `awaiting_approval:gate:` block from the ledger history (the most
+    /// recent irreversible block when looking up a grant, regardless of later ordinary blocks);
     /// otherwise it is ignored, stays unconsumed and is never applied. That block must also
     /// have a supervisor `gate_decision` row with `decision == "need_human"` for the same
     /// point and dispatch id, or nothing counts. A human Allow is point-scoped (its `point`
@@ -1328,12 +1329,13 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             .ledger
             .events(task_id)
             .map_err(SupervisorError::Ledger)?;
+        let token = point_token(point);
         let Some((block_point, latest_dispatch_id)) = history
             .iter()
             .rev()
             .filter(|e| e.kind.is_none() && e.to_status == TaskStatus::Blocked)
-            .find_map(|e| e.detail.as_deref().and_then(parse_gate_block_reason))
-            .map(|(point, dispatch_id)| (point.to_owned(), dispatch_id.to_owned()))
+            .filter_map(|e| e.detail.as_deref().and_then(parse_gate_block_reason))
+            .find(|(block_point, _)| point != GatePoint::Irreversible || *block_point == token)
         else {
             return Ok(None);
         };
@@ -1344,8 +1346,8 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                 let text = |key: &str| p.get(key).and_then(serde_json::Value::as_str);
                 p.get("human").and_then(serde_json::Value::as_bool) != Some(true)
                     && text("decision") == Some("need_human")
-                    && text("point") == Some(block_point.as_str())
-                    && text("dispatch_id") == Some(latest_dispatch_id.as_str())
+                    && text("point") == Some(block_point)
+                    && text("dispatch_id") == Some(latest_dispatch_id)
             })
         });
         if !asked {
@@ -1355,7 +1357,6 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             .iter()
             .filter_map(|(_, payload)| payload.as_ref()?.get("consumed_human_event")?.as_i64())
             .collect();
-        let token = point_token(point);
         let mut allow: Option<(Verdict, i64)> = None;
         for (id, payload) in parsed.iter().rev() {
             let Some(payload) = payload else { continue };
@@ -1365,7 +1366,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             if payload
                 .get("approves_dispatch_id")
                 .and_then(serde_json::Value::as_str)
-                != Some(latest_dispatch_id.as_str())
+                != Some(latest_dispatch_id)
             {
                 continue;
             }
@@ -1722,7 +1723,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::capability::{Capabilities, Enforces, PolicyLevel};
     use crate::gate::{Gate, GateCtx, GateDecision, GateError, GatePoint};
@@ -5329,6 +5330,225 @@ mod tests {
         assert_eq!(payloads[1]["decision"], "need_human");
         assert_eq!(payloads[1]["gate_decision"], "allow");
         assert_eq!(payloads[1]["command"], "git push origin topic");
+    }
+
+    /// Issue a real grant from an inert fake-worker report and a matching ledger approval.
+    pub(crate) fn issued_test_grant(command: &str) -> IrreversibleGrant {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "issued-grant");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let mut report = result(WorkerStatus::Completed, "done", "ok");
+        report
+            .irreversible_requests
+            .push(chela_context::worker_result::IrreversibleRequest {
+                tool: "bash".into(),
+                action: "git_push".into(),
+                command: command.into(),
+                approvable: true,
+                unapprovable_reason: None,
+            });
+        let worker = FakeWorker::new("fake")
+            .script(FakeDispatch::result(&[], report))
+            .script(FakeDispatch::result(
+                &[],
+                result(WorkerStatus::Completed, "done", "ok"),
+            ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        let conn = open(&path);
+        let dispatch = blocked_dispatch(&task_row(&conn, id), "irreversible");
+        let request = gate_payloads(&conn, id)
+            .into_iter()
+            .find(|p| p["point"] == "irreversible")
+            .unwrap();
+        let approval = serde_json::json!({
+            "human": true, "decision": "allow", "point": "irreversible", "approves_dispatch_id": dispatch,
+            "tool": request["tool"], "action": request["action"], "command_sha256": request["command_sha256"],
+        });
+        sup.ledger
+            .append_event(
+                id,
+                EventKind::GateDecision,
+                &approval.to_string(),
+                Some(&dispatch),
+                &format!("gate:human:irreversible:{dispatch}"),
+                "human:test",
+            )
+            .unwrap();
+        sup.ledger.unblock(id, "human:test").unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        sup.active
+            .as_ref()
+            .unwrap()
+            .job
+            .irreversible_grant
+            .clone()
+            .expect("issued grant")
+    }
+
+    #[test]
+    fn p5c2b2b_grant_checks_ledger_evidence_and_duplicate_write() {
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        let command = "git push origin topic";
+        let digest = format!("{:x}", Sha256::digest(command.as_bytes()));
+        for case in [
+            "control",
+            "not approvable",
+            "human digest",
+            "human tool",
+            "human action",
+            "stored bytes",
+            "older request",
+            "newer block",
+            "tool",
+            "duplicate",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = db_file(&dir, "grant-evidence");
+            let mut db = open(&path);
+            let clock = TestClock::new(1_000);
+            let cwd = cwd_for(&dir);
+            let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+            let ceiling = ceiling();
+            let cadence = FakeCadence::new(0);
+            let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+                &[],
+                result(WorkerStatus::Completed, "done", "ok"),
+            ));
+            let mut sup = Supervisor::new(
+                Ledger::new(&mut db, &clock),
+                &ceiling,
+                worker,
+                cfg(&cwd, "q"),
+                &cadence,
+            )
+            .unwrap();
+            let append =
+                |sup: &mut Supervisor<'_, FakeWorker>, key: &str, payload: serde_json::Value| {
+                    sup.ledger
+                        .append_event(
+                            id,
+                            EventKind::GateDecision,
+                            &payload.to_string(),
+                            None,
+                            key,
+                            "test",
+                        )
+                        .unwrap();
+                };
+            let block = |sup: &mut Supervisor<'_, FakeWorker>, dispatch: &str| {
+                let lease = sup
+                    .ledger
+                    .lease_next(&cwd, "q", "sup", TTL)
+                    .unwrap()
+                    .unwrap()
+                    .lease;
+                sup.ledger.start(&lease).unwrap();
+                sup.ledger
+                    .block(
+                        &lease,
+                        &format!("awaiting_approval:gate:irreversible:{dispatch}"),
+                    )
+                    .unwrap();
+            };
+            block(&mut sup, "approved");
+            let tool = if case == "tool" {
+                "monitor_start"
+            } else {
+                "bash"
+            };
+            let request = |dispatch, bytes| {
+                json!({"point":"irreversible", "decision":"need_human", "dispatch_id":dispatch,
+                "approvable":case != "not approvable", "tool":tool, "action":"git_push", "command":bytes,
+                "command_sha256":digest})
+            };
+            let stored = if case == "stored bytes" || case == "older request" {
+                "git push origin different"
+            } else {
+                command
+            };
+            append(&mut sup, "ask", request("approved", stored));
+            if case == "older request" {
+                // Append a valid late row for an older dispatch so a lookup without the
+                // dispatch filter picks it instead of the invalid matching request.
+                append(&mut sup, "older-ask", request("older", command));
+            }
+            let human_digest = if case == "human digest" {
+                "0".repeat(64)
+            } else {
+                digest.clone()
+            };
+            let human_tool = if case == "human tool" {
+                "monitor_start"
+            } else {
+                tool
+            };
+            let human_action = if case == "human action" {
+                "gh_pr_merge"
+            } else {
+                "git_push"
+            };
+            append(
+                &mut sup,
+                "human",
+                json!({"point":"irreversible", "decision":"allow", "human":true,
+                "approves_dispatch_id":"approved", "tool":human_tool, "action":human_action, "command_sha256":human_digest}),
+            );
+            sup.ledger.unblock(id, "test").unwrap();
+            if case == "newer block" {
+                block(&mut sup, "newer");
+                append(&mut sup, "newer-ask", request("newer", command));
+                sup.ledger.unblock(id, "test").unwrap();
+            }
+            let observer = open(&path);
+            if case == "duplicate" {
+                // Pause before the grant path to learn the new dispatch ID; the seeded
+                // key deliberately has no consumption marker, so we reach Duplicate.
+                observer.execute_batch("CREATE TRIGGER fail_gate BEFORE INSERT ON ledger_events WHEN NEW.kind = 'gate_decision' BEGIN SELECT RAISE(ABORT, 'retry'); END;").unwrap();
+                assert!(matches!(sup.tick(), Err(SupervisorError::Ledger(_))));
+                observer.execute_batch("DROP TRIGGER fail_gate").unwrap();
+                let dispatch = sup.active.as_ref().unwrap().job.dispatch_id.to_string();
+                append(
+                    &mut sup,
+                    &format!("gate:irreversible_grant:{dispatch}"),
+                    json!({"point":"irreversible_grant"}),
+                );
+            }
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id), "{case}");
+            assert_eq!(
+                sup.active
+                    .as_ref()
+                    .unwrap()
+                    .job
+                    .irreversible_grant
+                    .is_some(),
+                case == "control",
+                "{case}"
+            );
+            assert_eq!(
+                gate_payloads(&observer, id)
+                    .iter()
+                    .filter(|p| p["point"] == "irreversible_grant"
+                        && p.get("consumed_human_event").is_some())
+                    .count(),
+                usize::from(case == "control"),
+                "{case}"
+            );
+        }
     }
 
     #[test]

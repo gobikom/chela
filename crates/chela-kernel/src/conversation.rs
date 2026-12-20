@@ -22134,27 +22134,61 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         fn p5c2b2b_child_grant_is_exact_and_one_shot() {
             use crate::worker::IrreversibleGrant;
             use sha2::{Digest, Sha256};
-            let mut grant = IrreversibleGrant {
-                v: 1,
-                call_id: "ledger-1-d".into(),
-                tool: "bash".into(),
-                action: "git_push".into(),
-                sha256: format!("{:x}", Sha256::digest(PUSH.as_bytes())),
-            };
+            let grant = crate::supervisor::tests::issued_test_grant(PUSH);
             let read = |id: Option<&str>, text: &str| {
                 IrreversibleGrant::read(id.map(std::ffi::OsStr::new), Some(text))
             };
             let encoded = grant.render();
-            assert!(read(Some("ledger-1-other"), &encoded).is_none());
-            assert!(read(None, &encoded).is_none());
-            assert!(read(Some("ledger-1-d"), "{}").is_none());
-            let mut runtime = gate_runtime(vec![], true);
-            runtime.irreversible_grant = read(Some("ledger-1-d"), &encoded);
-            assert_irreversible(
-                runtime
-                    .decide_with_approval("bash", bash(&format!("{PUSH}-other")), None)
-                    .0,
+            assert!(
+                read(Some("ledger-1-other"), &encoded).is_none(),
+                "call ID mismatch"
             );
+            assert!(read(None, &encoded).is_none());
+            assert!(read(Some(&grant.call_id), "{}").is_none());
+            let parsed = read(Some(&grant.call_id), &encoded).expect("matching call ID");
+            for (field, candidate, command) in [
+                (
+                    "tool",
+                    IrreversibleGrant {
+                        tool: "monitor_start".into(),
+                        ..parsed.clone()
+                    },
+                    PUSH,
+                ),
+                (
+                    "action",
+                    IrreversibleGrant {
+                        action: "gh_pr_merge".into(),
+                        ..parsed.clone()
+                    },
+                    PUSH,
+                ),
+                ("digest", parsed.clone(), "git push origin different"),
+            ] {
+                let mut runtime = gate_runtime(vec![], true);
+                runtime.irreversible_grant = Some(candidate.clone());
+                let decision = runtime.decide_with_approval("bash", bash(command), None).0;
+                assert!(
+                    matches!(decision, PolicyDecision::Deny { ref policy_id, .. } if policy_id == IRREVERSIBLE),
+                    "{field} mismatch: {decision:?}"
+                );
+                assert_eq!(
+                    runtime.irreversible_grant,
+                    Some(candidate),
+                    "{field} mismatch must not consume"
+                );
+            }
+            let mut ordinary = gate_runtime(vec![], false);
+            ordinary.irreversible_grant = Some(parsed.clone());
+            assert!(matches!(
+                ordinary.decide_with_approval("bash", bash(PUSH), None).0,
+                PolicyDecision::Allow
+            ));
+            assert!(ordinary.take_irreversible_requests().is_empty());
+            assert_eq!(ordinary.irreversible_grant, Some(parsed.clone()));
+
+            let mut runtime = gate_runtime(vec![], true);
+            runtime.irreversible_grant = Some(parsed.clone());
             assert_irreversible(
                 runtime
                     .decide_with_approval("monitor_start", bash(PUSH), None)
@@ -22165,24 +22199,24 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 PolicyDecision::Allow
             ));
             assert_irreversible(runtime.decide_with_approval("bash", bash(PUSH), None).0);
-            assert_eq!(runtime.take_irreversible_requests().len(), 3);
-            grant.action = "gh_pr_merge".into();
-            grant.sha256 = format!("{:x}", Sha256::digest(b"gh pr merge 1"));
-            runtime.irreversible_grant = Some(grant.clone());
+            assert_eq!(runtime.take_irreversible_requests().len(), 2);
+            let policy_denied = IrreversibleGrant {
+                action: "gh_pr_merge".into(),
+                sha256: format!("{:x}", Sha256::digest(b"gh pr merge 1")),
+                ..parsed
+            };
+            runtime.irreversible_grant = Some(policy_denied.clone());
             assert!(
                 matches!(runtime.decide_with_approval("bash", bash("gh pr merge 1"), None).0,
                 PolicyDecision::Deny { policy_id, .. } if policy_id != IRREVERSIBLE)
             );
             assert!(runtime.take_irreversible_requests().is_empty());
-            grant.call_id = "toolu-child".into();
-            assert!(read(Some("toolu-child"), &grant.render()).is_none());
-            let mut ordinary = gate_runtime(vec![], false);
-            ordinary.irreversible_grant = Some(grant);
-            ordinary.decide_with_approval("bash", bash(PUSH), None);
-            assert!(
-                ordinary.irreversible_grant.is_some(),
-                "ordinary child must not use the grant"
-            );
+            assert_eq!(runtime.irreversible_grant, Some(policy_denied.clone()));
+            let nonledger = IrreversibleGrant {
+                call_id: "toolu-child".into(),
+                ..policy_denied
+            };
+            assert!(read(Some("toolu-child"), &nonledger.render()).is_none());
         }
 
         #[test]

@@ -469,7 +469,7 @@
 # PR 235 initial reporting adds 244 lines; round one keeps the blocked result on human deny, adding 28.
 # PR 235 round two adds 5 lines for printable ASCII approval and the classifier re-check.
 # P5-c2b-2b adds 168 lines for holder-guarded consumption and exact child grants.
-chela-kernel = 20288
+chela-kernel = 20289
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -2108,7 +2108,7 @@ chela-tui = 3950
 # PR #213 round 4: exact merged production count.
 # PR 235 adds 41 lines for the one-shot writer and task CLI; round one changes tests only.
 # P5-c2b-2b adds 15 lines for authenticated irreversible approvals.
-chela = 22249
+chela = 22263
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2500,12 +2500,13 @@ chela = 22249
 # PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 [total]
-# sync main d3f9a17 merged with origin/main d3f9a178: total 112438 to 112662, this PR adds 224 over its base 112250. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 112662
-# P5-c2b-2b adds 224 production lines for irreversible approvals, 112250 to 112474.
-# sync main 2e46bcb merged with origin/main 2e46bcb0: total 112250 to 112438, this PR adds 188 over its base 111814. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# PR 239 fix round 1: total 112662 to 112677, measured by scripts/loc-gate.sh.
+max = 112677
 
 [production_budget_history]
+# sync main d3f9a17 merged with origin/main d3f9a178: total 112438 to 112662, this PR adds 224 over its base 112250. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# P5-c2b-2b adds 224 production lines for irreversible approvals, 112250 to 112474.
+# sync main 2e46bcb merged with origin/main 2e46bcb0: total 112250 to 112438, this PR adds 188 over its base 111814. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # Earlier production budget notes.
 # PR #236 round three adds 46 production lines for the launcher env overlay and interactive diff pin.
 # PR 235 round two adds 14 production lines, bringing the total from 112236 to 112250.
