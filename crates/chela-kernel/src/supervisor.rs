@@ -424,6 +424,8 @@ fn validate_irreversible_requests(result: &mut WorkerResult) -> bool {
                     | "gh_api_write"
                     | "git_unproven"
                     | "gh_unproven"
+                    | "agent_spawn"
+                    | "agent_spawn_unproven"
             )
         {
             invalid = true;
@@ -1740,6 +1742,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             "by": verdict.by.clone(),
             "dispatch_id": dispatch_id.as_str(),
             "task_id": task_id,
+            "chain": [],
         });
         if point == GatePoint::Accept && decision == "need_human" {
             payload["retained_result"] = serde_json::Value::Bool(true);
@@ -5331,6 +5334,7 @@ pub(crate) mod tests {
             "by",
             "dispatch_id",
             "task_id",
+            "chain",
         ]);
         for (index, point) in ["dispatch", "accept"].into_iter().enumerate() {
             assert_eq!(rows[index].0, format!("gate:{point}:{dispatch_id}"));
@@ -5435,6 +5439,7 @@ pub(crate) mod tests {
         assert_eq!(seen[0].point, GatePoint::Dispatch);
         assert_eq!(seen[1].point, GatePoint::Irreversible);
         assert_eq!(seen[1].action, "git_push");
+        assert!(seen.iter().all(|ctx| ctx.chain_len == 0));
         assert_eq!(seen[1].dispatch_id.as_deref(), Some(dispatch_id));
         let row = ledger::get(&db2, id).unwrap().unwrap();
         assert_eq!(
@@ -5449,8 +5454,26 @@ pub(crate) mod tests {
         assert_eq!(payloads[1]["command"], "git push origin topic");
     }
 
+    #[test]
+    fn p5d_t3_t7a_supervisor_grant() {
+        use sha2::{Digest, Sha256};
+        let command = "chela -p x";
+        let grant = issued_test_grant_for(command, "agent_spawn");
+        assert_eq!(grant.tool, "bash");
+        assert_eq!(grant.action, "agent_spawn");
+        assert_eq!(
+            grant.sha256,
+            format!("{:x}", Sha256::digest(command.as_bytes()))
+        );
+    }
+
     /// Issue a real grant from an inert fake-worker report and a matching ledger approval.
     pub(crate) fn issued_test_grant(command: &str) -> IrreversibleGrant {
+        issued_test_grant_for(command, "git_push")
+    }
+
+    fn issued_test_grant_for(command: &str, action: &str) -> IrreversibleGrant {
+        use sha2::{Digest, Sha256};
         let dir = tempfile::tempdir().unwrap();
         let path = db_file(&dir, "issued-grant");
         let mut db = open(&path);
@@ -5464,7 +5487,7 @@ pub(crate) mod tests {
             .irreversible_requests
             .push(chela_context::worker_result::IrreversibleRequest {
                 tool: "bash".into(),
-                action: "git_push".into(),
+                action: action.into(),
                 command: command.into(),
                 approvable: true,
                 unapprovable_reason: None,
@@ -5484,13 +5507,33 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
-        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        let outcome = sup.tick().unwrap();
         let conn = open(&path);
-        let dispatch = blocked_dispatch(&task_row(&conn, id), "irreversible");
         let request = gate_payloads(&conn, id)
             .into_iter()
             .find(|p| p["point"] == "irreversible")
-            .unwrap();
+            .expect("irreversible audit row");
+        assert!(
+            request.get("invalid_irreversible_request").is_none(),
+            "invalid report: {request}"
+        );
+        assert_eq!(outcome, TickOutcome::Blocked(id));
+        let row = task_row(&conn, id);
+        let dispatch = blocked_dispatch(&row, "irreversible");
+        let saved: serde_json::Value = serde_json::from_str(&row.result_json.unwrap()).unwrap();
+        let reports = saved["irreversible_requests"].as_array().unwrap();
+        assert_eq!(reports.len(), 1);
+        for stage in [&reports[0], &request] {
+            assert_eq!(stage["tool"], "bash");
+            assert_eq!(stage["action"], action);
+            assert_eq!(stage["command"], command);
+            assert_eq!(stage["approvable"], true);
+        }
+        assert_eq!(request["decision"], "need_human");
+        assert_eq!(
+            request["command_sha256"],
+            format!("{:x}", Sha256::digest(command.as_bytes()))
+        );
         let approval = serde_json::json!({
             "human": true, "decision": "allow", "point": "irreversible", "approves_dispatch_id": dispatch,
             "tool": request["tool"], "action": request["action"], "command_sha256": request["command_sha256"],
@@ -5507,13 +5550,10 @@ pub(crate) mod tests {
             .unwrap();
         sup.ledger.unblock(id, "human:test").unwrap();
         assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
-        sup.active
-            .as_ref()
-            .unwrap()
-            .job
-            .irreversible_grant
-            .clone()
-            .expect("issued grant")
+        let job = &sup.active.as_ref().unwrap().job;
+        let grant = job.irreversible_grant.clone().expect("issued grant");
+        assert_eq!(grant.call_id, job.call_id());
+        grant
     }
 
     fn r3_report_push() -> WorkerResult {
@@ -6397,7 +6437,14 @@ pub(crate) mod tests {
         assert_eq!(human["human"], true);
         assert_eq!(human["by"], "human:alice");
         assert_eq!(human["approves_dispatch_id"], blocked.as_str());
+        let fresh: serde_json::Value = serde_json::from_str(&rows[0].2).unwrap();
+        assert!(human.get("chain").is_none());
         let supervisor: serde_json::Value = serde_json::from_str(&rows[2].2).unwrap();
+        assert_eq!(
+            [&fresh["chain"], &supervisor["chain"]],
+            [&serde_json::json!([]); 2],
+            "fresh and human-consuming gate audit chains"
+        );
         assert_eq!(supervisor["decision"], "allow");
         assert_eq!(supervisor["by"], "human:alice");
         assert_eq!(
@@ -6690,7 +6737,7 @@ pub(crate) mod tests {
     }
 
     /// T6 / b8: with no human event the supervisor is unchanged from P5-b: the same two
-    /// `gate_decision` rows with the same six payload keys and no human fields.
+    /// `gate_decision` rows with the root chain and no human fields.
     #[test]
     fn p5c1_t6_no_human_event_unchanged() {
         let dir = tempfile::tempdir().unwrap();
@@ -6728,6 +6775,7 @@ pub(crate) mod tests {
             "by",
             "dispatch_id",
             "task_id",
+            "chain",
         ]);
         for (index, point) in ["dispatch", "accept"].into_iter().enumerate() {
             let p: serde_json::Value = serde_json::from_str(&rows[index].2).unwrap();

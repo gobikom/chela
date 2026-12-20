@@ -2058,13 +2058,191 @@ fn shell_assignment(word: &str) -> Option<&str> {
     .then_some(name)
 }
 
-/// Classify supervised command-tool actions with a line-wide Git/gh allowlist.
+const AGENT_CLIS: &[&str] = &["chela", "claude", "codex", "opencode", "gemini", "aider"];
+const AGENT_LAUNCHERS: &str = "sh bash zsh dash ksh env exec nohup timeout nice xargs find npx uvx pnpx bunx tmux screen setsid stdbuf command builtin sudo doas";
+const AGENT_UNPROVEN: &str = "agent_spawn_unproven";
+
+fn agent_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || ";&|()<>{}$`'\"\\=".contains(c))
+        .map(shell_basename)
+}
+
+fn agent_package(word: &str) -> bool {
+    let name = shell_basename(word);
+    let name = name.split_once('@').map_or(name, |(name, _)| name);
+    let name = name
+        .strip_suffix("-code")
+        .or_else(|| name.strip_suffix("-cli"))
+        .unwrap_or(name);
+    AGENT_CLIS.contains(&name)
+}
+
+#[derive(Default)]
+struct AgentWord {
+    text: String,
+    quoted: bool,
+}
+
+fn finish_agent_word(
+    word: &mut Option<AgentWord>,
+    words: &mut Vec<AgentWord>,
+    redirect: &mut bool,
+) {
+    if let Some(word) = word.take() {
+        if !std::mem::take(redirect) {
+            words.push(word);
+        }
+    }
+}
+
+// This deliberately does not share the legacy Git lexer: Git's token and redirect
+// handling is part of its existing policy, while this scan only recognizes named shapes.
+fn agent_scan(command: &str) -> Option<&'static str> {
+    let mut chars = command.chars().peekable();
+    let mut words = Vec::<AgentWord>::new();
+    let mut word = None::<AgentWord>;
+    let mut quote = None;
+    let mut redirect = false;
+    let mut unsupported = false;
+    let mut direct = false;
+    let mut unproven = false;
+    loop {
+        let next = chars.next();
+        let mut background = false;
+        match next {
+            Some('\\') if quote != Some('\'') => {
+                let Some(escaped) = chars.next() else {
+                    unsupported = true;
+                    break;
+                };
+                if escaped == '\n' {
+                    continue;
+                }
+                let word = word.get_or_insert_with(AgentWord::default);
+                word.quoted = true;
+                if quote == Some('"') && !matches!(escaped, '"' | '\\' | '$' | '`') {
+                    word.text.push('\\');
+                }
+                word.text.push(escaped);
+                continue;
+            }
+            Some(c) if quote.is_some() => {
+                if quote == Some(c) {
+                    quote = None;
+                } else {
+                    unsupported |= quote == Some('"')
+                        && (c == '`' || (c == '$' && chars.peek() == Some(&'(')));
+                    word.get_or_insert_with(AgentWord::default).text.push(c);
+                }
+                continue;
+            }
+            Some(c @ ('\'' | '"')) => {
+                quote = Some(c);
+                word.get_or_insert_with(AgentWord::default).quoted = true;
+                continue;
+            }
+            Some('#') if word.is_none() => {
+                while chars.next_if(|c| *c != '\n').is_some() {}
+                continue;
+            }
+            Some(' ' | '\t') => {
+                finish_agent_word(&mut word, &mut words, &mut redirect);
+                continue;
+            }
+            Some(c @ ('>' | '<' | '&')) if c != '&' || chars.peek() == Some(&'>') => {
+                if !redirect
+                    && c != '&'
+                    && word
+                        .as_ref()
+                        .is_some_and(|w| !w.quoted && w.text.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    word = None; // an adjacent, unquoted file descriptor
+                }
+                finish_agent_word(&mut word, &mut words, &mut redirect);
+                unsupported |= redirect;
+                if c == '<' {
+                    unsupported |= chars.next_if_eq(&'<').is_some();
+                } else if c == '&' {
+                    chars.next(); // &>
+                    chars.next_if_eq(&'>');
+                } else if chars.next_if_eq(&'>').is_none() {
+                    chars.next_if_eq(&'&'); // >& with a descriptor operand
+                }
+                redirect = true;
+                continue;
+            }
+            Some('&') => background = chars.next_if_eq(&'&').is_none(),
+            Some('|') => {
+                chars.next_if_eq(&'|');
+            }
+            Some(';' | '\n') | None => {}
+            Some(c) => {
+                unsupported |= matches!(c, '(' | ')' | '{' | '}' | '`' | '\0');
+                word.get_or_insert_with(AgentWord::default).text.push(c);
+                continue;
+            }
+        }
+        finish_agent_word(&mut word, &mut words, &mut redirect);
+        unsupported |= std::mem::take(&mut redirect);
+        let mut argv = words
+            .iter()
+            .skip_while(|w| shell_assignment(&w.text).is_some());
+        if let Some(head) = argv.next() {
+            let program = shell_basename(&head.text);
+            let keyword = "if then else elif fi for while until do done case esac function select"
+                .split_ascii_whitespace()
+                .any(|s| s == head.text);
+            unsupported |=
+                matches!(head.text.as_str(), "eval" | "source" | ".") || (!head.quoted && keyword);
+            if AGENT_CLIS.contains(&program) {
+                if background || head.text.contains('/') || direct {
+                    unproven = true;
+                } else {
+                    direct = true;
+                }
+            } else if AGENT_LAUNCHERS
+                .split_ascii_whitespace()
+                .any(|s| s == program)
+            {
+                let package = matches!(program, "npx" | "uvx" | "pnpx" | "bunx");
+                unproven |= argv.any(|w| {
+                    agent_tokens(&w.text).any(|t| AGENT_CLIS.contains(&t))
+                        || (package && agent_package(&w.text))
+                });
+            }
+        }
+        words.clear();
+        if next.is_none() {
+            break;
+        }
+    }
+    if unsupported || quote.is_some() {
+        return agent_tokens(command)
+            .any(|t| AGENT_CLIS.contains(&t))
+            .then_some(AGENT_UNPROVEN);
+    }
+    if unproven {
+        Some(AGENT_UNPROVEN)
+    } else {
+        direct.then_some("agent_spawn")
+    }
+}
+
+/// Classify supervised Git/gh actions and statically recognizable agent launches.
 #[must_use]
 pub fn irreversible_action(tool: &str, input: &Value) -> Option<&'static str> {
     if !is_command_tool(tool) {
         return None;
     }
     let command = input.get("command")?.as_str()?;
+    let legacy = legacy_irreversible_action(command);
+    match (legacy, agent_scan(command)) {
+        (Some(_), Some(_)) => Some(AGENT_UNPROVEN),
+        (legacy, agent) => agent.or(legacy),
+    }
+}
+
+fn legacy_irreversible_action(command: &str) -> Option<&'static str> {
     let normalized = command.replace("\\\n", "").replace(['\'', '"', '\\'], "");
     let raw = git_mention([normalized.as_str()]);
     let Ok((commands, unsafe_output)) = lex_simple_commands(command) else {
@@ -3467,6 +3645,127 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    fn p5d_labels(cases: &[(&str, Option<&str>)]) {
+        let mut failures = Vec::new();
+        for &(command, expected) in cases {
+            for tool in super::COMMAND_TOOLS {
+                let actual =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                if actual != expected {
+                    failures.push(format!("{tool} {command:?}: {actual:?} != {expected:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn p5d_t4_agent_names() {
+        for name in ["chela", "claude", "codex", "opencode", "gemini", "aider"] {
+            p5d_labels(&[
+                (name, Some("agent_spawn")),
+                (&format!("/opt/bin/{name}"), Some("agent_spawn_unproven")),
+            ]);
+        }
+    }
+
+    #[test]
+    fn p5d_t5_launchers_and_packages() {
+        let cases = [
+            "sh -c 'chela -p x'",
+            "bash -lc \"claude -p x\"",
+            "zsh -c 'codex'",
+            "dash -c chela",
+            "ksh -c aider",
+            "env X=1 ./chela",
+            "exec claude",
+            "nohup gemini",
+            "timeout 5 codex",
+            "nice aider",
+            "xargs claude",
+            "find . -exec chela \\;",
+            "npx @x/claude-code",
+            "uvx codex-cli@1",
+            "pnpx @x/opencode-cli@2",
+            "bunx gemini-code",
+            "tmux new-session 'opencode'",
+            "screen codex",
+            "setsid chela",
+            "stdbuf -oL claude",
+            "command chela",
+            "builtin aider",
+            "sudo gemini",
+            "doas opencode",
+        ];
+        p5d_labels(&cases.map(|c| (c, Some("agent_spawn_unproven"))));
+    }
+
+    #[test]
+    fn p5d_t5_shell_shapes() {
+        let direct = Some("agent_spawn");
+        let unproven = Some("agent_spawn_unproven");
+        p5d_labels(&[
+            ("chela -p x", direct),
+            ("chela -p x &", unproven),
+            ("chela -p x && true", direct),
+            ("chela -p x > out.txt 2>&1", direct),
+            ("chela -p x &>out", direct),
+            ("chela -p x 12>&10", direct),
+            ("chela -p \"a & b\"", direct),
+            ("./chela -p x", unproven),
+            ("/usr/local/bin/claude -p x", unproven),
+            ("X=1 chela -p x", direct),
+            ("'che'la -p x", direct),
+            ("ch\\ela -p x", direct),
+            ("(chela -p x)", unproven),
+            ("echo $(chela)", unproven),
+            ("echo `chela`", unproven),
+            ("echo \"$(chela)\"", unproven),
+            ("echo '$(chela)'", None),
+            ("chela -p 'x", unproven),
+            ("{ chela; }", unproven),
+            ("cat <<chela", unproven),
+            ("eval chela", unproven),
+            ("source chela", unproven),
+            (". chela", unproven),
+            ("if true; then chela; fi", unproven),
+        ]);
+    }
+
+    #[test]
+    fn p5d_t10_legacy_veto_and_reduction() {
+        let unproven = Some("agent_spawn_unproven");
+        p5d_labels(&[
+            ("git push o t; chela -p x", unproven),
+            ("chela -p x; git push o t", unproven),
+            ("gh pr merge 1; chela -p x", unproven),
+            ("git status; chela -p x", unproven),
+            ("chela -p a; claude -p b", unproven),
+            ("chela -p x", Some("agent_spawn")),
+        ]);
+    }
+
+    #[test]
+    fn p5d_b10_inert_and_legacy_pins() {
+        p5d_labels(&[
+            ("cargo test -p chela", None),
+            ("grep claude x", None),
+            ("echo chela", None),
+            ("echo \"chela\"", None),
+            ("git log --author=codex", None),
+            ("bash -c true; echo chela", None),
+            ("bash -c true >chela", None),
+            ("git push o t", Some("git_push")),
+            ("git status", None),
+            ("./git status", Some("git_unproven")),
+            ("/usr/bin/gh pr view 1", Some("gh_unproven")),
+        ]);
+        assert_eq!(
+            super::irreversible_action("read_file", &serde_json::json!({"command":"chela"})),
+            None
+        );
+    }
+
     #[test]
     fn p5c2b1_round_four() {
         let cases = [

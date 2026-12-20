@@ -838,10 +838,26 @@ approval is still spent because the child takes it before running the command.
 
 A crash or launch failure after consumption burns the approval; a child that exits before
 writing a result can lose its report. Exact text does not bind command effects (for example,
-scripts, aliases or variables). Agent-tool grandchildren, nested chela launched from shell,
-and foreign workers do not participate in this approval protocol. The single-use guarantee
-assumes operator-configured launchers (such as hooks, MCP or LSP servers) do not forward the
-approval context to another Chela process.
+scripts, aliases or variables). The single-use guarantee assumes operator-configured launchers
+(such as hooks, MCP or LSP servers) do not forward the approval context to another Chela process.
+
+#### Agent launches in supervised children
+
+For an otherwise policy-allowed model tool call at the `bash`, `monitor_start` or skill-`run` boundary of a ledger-supervised worker, chela detects the lexical agent-launch shapes listed in R2-2 and turns them into an Irreversible request. Only the single bare direct shape is approvable. Shapes not listed in R2-2 are residuals, even when an agent name is visible: other shell grammar, expansions, interpreter payloads, unmodelled launchers, renamed binaries and worker-written scripts. An approval lets one eligible `bash` invocation run whose command text, tool and action match exactly. It does not bind other JSON fields such as timeout or description, the binary's identity, or the number of processes. The native delegation tools `agent`, `agent_send` and `msg_send` are refused for supervised workers.
+
+R2-2 recognizes `chela`, `claude`, `codex`, `opencode`, `gemini` and `aider`. One
+foreground bare command word is `agent_spawn`. A path-qualified or background launch,
+multiple direct launches, or an agent name as an argument to a recognized launcher
+(such as `env`, `bash -c`, `timeout`, `xargs` or `npx`) is `agent_spawn_unproven`.
+So are listed unsupported shell forms with an agent token and lines with both an
+agent signal and a Git/gh action. Inert arguments on non-launchers, such as
+`cargo test -p chela`, are not agent launches. `monitor_start` cannot receive a grant.
+
+An approved nested agent runs **unsupervised**. Foreign workers are gated only at
+Dispatch and Accept (I6). Human-approved proposal replay and operator-configured MCP
+server startup or explicitly allowed MCP tools are outside this check. Root gate audit
+rows emitted by `record_gate` include `chain: []`; older rows missing the key can be
+interpreted the same way. Nested supervised trees and parent gate routing are not supported.
 
 ### Git environment for supervised commands
 

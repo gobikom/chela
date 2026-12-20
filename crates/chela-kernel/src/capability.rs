@@ -2558,6 +2558,21 @@ mod tests {
     }
 
     #[test]
+    fn p5d_t1_native_render_without_mailbox() {
+        let mut p = parent();
+        p.tools = set(&["bash", "agent", "msg_send"]);
+        p.session_id = None;
+        let g = admit(p, &Request::default()).unwrap();
+        let rendered = g.render();
+        let pair = rendered
+            .argv()
+            .windows(2)
+            .find(|pair| pair[0] == "--tools")
+            .expect("native --tools");
+        assert_eq!(cli_tools(&pair[1]), set(&["bash"]));
+    }
+
+    #[test]
     fn fix1_rendered_tools_round_trip_through_the_child_cli_parser() {
         let held = ["bash", "read_file", "x,agent", " msg_send", "a b", "Agent"];
         for session in [None, Some("Y".to_owned())] {

@@ -2337,6 +2337,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn p5d_t7c_cli_agent_repeat() {
+        approval_round_trip(
+            Some((report_request("agent_spawn", "chela -p x", None), None)),
+            true,
+            false,
+        );
+    }
+
+    #[test]
+    fn p5d_t11_cli_unproven_agent() {
+        cli_deny_then_refuse(Some((
+            report_request("agent_spawn_unproven", "timeout 5 chela -p x", None),
+            Some("unproven_action"),
+        )));
+    }
+
     fn cli_deny_then_refuse(report: Option<(Value, Option<&str>)>) {
         approval_round_trip(report, false, false);
     }
@@ -2401,12 +2418,16 @@ mod tests {
                 self.granted = job.irreversible_grant.is_some();
                 if let Some(grant) = &job.irreversible_grant {
                     assert_eq!(grant.call_id, job.call_id());
-                    assert_eq!(grant.action, "git_push");
+                    let report = self.request.as_ref().unwrap();
+                    assert_eq!(grant.action, report["action"]);
                     assert_eq!(grant.tool, "bash");
                     use sha2::{Digest, Sha256};
                     assert_eq!(
                         grant.sha256,
-                        format!("{:x}", Sha256::digest(b"git push origin topic"))
+                        format!(
+                            "{:x}",
+                            Sha256::digest(report["command"].as_str().unwrap().as_bytes())
+                        )
                     );
                     assert_eq!(
                         dispatch, 1,
@@ -2429,10 +2450,11 @@ mod tests {
                     "exit_code": 0, "summary": "ok", "artifacts": [], "decisions": [], "pending": [],
                     "chain_depth": 0, "context_pct_at_exit": 0, "cost": chela_context::worker_result::CostSummary::ZERO,
                     "duration_secs": 0.0, "truncated": false, "persisted": false,
-                    "irreversible_requests": self.request.iter().filter(|_| !(self.finish_on_grant && self.granted)).flat_map(|request| [
-                        request.clone(),
-                        json!({"tool":"monitor_start", "action":"git_push", "command":"git push origin second", "approvable":true}),
-                    ]).collect::<Vec<_>>()
+                    "irreversible_requests": self.request.iter().filter(|_| !(self.finish_on_grant && self.granted)).flat_map(|request| {
+                        let secondary = (request["action"] != "agent_spawn" && request["action"] != "agent_spawn_unproven").then(||
+                            json!({"tool":"monitor_start", "action":"git_push", "command":"git push origin second", "approvable":true}));
+                        std::iter::once(request.clone()).chain(secondary)
+                    }).collect::<Vec<_>>()
                 })).unwrap())
             }
         }
@@ -2529,8 +2551,11 @@ mod tests {
             let action = request["action"].as_str().unwrap();
             let saved_json: Value = serde_json::from_str(saved.as_deref().unwrap()).unwrap();
             let requests = saved_json["irreversible_requests"].as_array().unwrap();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[1]["command"], "git push origin second");
+            let agent = matches!(action, "agent_spawn" | "agent_spawn_unproven");
+            assert_eq!(requests.len(), if agent { 1 } else { 2 });
+            if !agent {
+                assert_eq!(requests[1]["command"], "git push origin second");
+            }
             let events = gate_events(&dbp, id);
             let payload = ledger::events_of_kind(&conn, id, EventKind::GateDecision)
                 .unwrap()
@@ -2571,10 +2596,13 @@ mod tests {
                 assert!(!out.contains(child_reason), "{out}");
             }
             if let Some(reason) = reason {
-                let (code, _, err) = run_args(&dbp, &cwd, &format!("approve {id} --actor alice"));
-                assert_eq!(code, ExitCode::TaskFailed);
-                assert!(err.contains(&format!("not approvable: {reason}")), "{err}");
-                assert_eq!(gate_events(&dbp, id), events, "approve must write no event");
+                for flag in ["", " --repeat"] {
+                    let (code, _, err) =
+                        run_args(&dbp, &cwd, &format!("approve {id} --actor alice{flag}"));
+                    assert_eq!(code, ExitCode::TaskFailed);
+                    assert!(err.contains(&format!("not approvable: {reason}")), "{err}");
+                    assert_eq!(gate_events(&dbp, id), events, "approve must write no event");
+                }
             }
         }
         if approve {
@@ -2658,6 +2686,7 @@ mod tests {
             ).unwrap();
             let payload: Value = serde_json::from_str(&consumed).unwrap();
             assert_eq!(payload["point"], "irreversible_grant");
+            assert!(payload.get("chain").is_none());
             let human_id: i64 = conn
                 .query_row(
                     "SELECT id FROM ledger_events WHERE task_id = ?1 AND idempotency_key = ?2",
@@ -2669,6 +2698,14 @@ mod tests {
             assert_eq!(
                 payload["approves_dispatch_id"],
                 first.0.rsplit(':').next().unwrap()
+            );
+            let (code, _, err) = run_args(&dbp, &cwd, &approve_cmd);
+            assert_eq!(code, ExitCode::TaskFailed, "{err}");
+            assert!(err.contains("--repeat"), "{err}");
+            assert_eq!(
+                gate_events(&dbp, id),
+                events,
+                "plain repeat must write no event"
             );
             let (code, _, err) = run_args(&dbp, &cwd, &format!("{approve_cmd} --repeat"));
             assert_eq!(code, ExitCode::Clean, "{err}");
