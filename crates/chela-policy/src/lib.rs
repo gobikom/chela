@@ -2206,6 +2206,8 @@ fn git_option_unproven(sub: &str, word: &ShellWord) -> bool {
         ]
         .iter()
         .any(|flag| flag.starts_with(key) || key.starts_with(flag))
+            || (matches!(sub, "init" | "clone")
+                && ("separate-git-dir".starts_with(key) || key.starts_with("separate-git-dir")))
             || (matches!(sub, "clone" | "submodule")
                 && ("config".starts_with(key) || key.starts_with("config")))
             || (sub == "grep" && "open-files-in-pager".starts_with(key))
@@ -3773,6 +3775,51 @@ mod tests {
                             failures.push(format!("{item}: {tool} {command:?}: {result:?}"));
                         }
                     }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn e236_refuses_separate_git_dir() {
+        let cases = [
+            ("git init work", None),
+            ("git clone source work", None),
+            (
+                "git init --separate-git-dir metadata work",
+                Some("git_unproven"),
+            ),
+            (
+                "git init --separate-git-dir=metadata work",
+                Some("git_unproven"),
+            ),
+            (
+                "git init --separate-git=metadata work",
+                Some("git_unproven"),
+            ),
+            (
+                "git clone --separate-git-dir metadata source work",
+                Some("git_unproven"),
+            ),
+            (
+                "git clone --separate-git-dir=metadata source work",
+                Some("git_unproven"),
+            ),
+            (
+                "git clone --separate-git=metadata source work",
+                Some("git_unproven"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for tool in super::COMMAND_TOOLS {
+            for (command, expected) in cases {
+                let actual =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                if actual != expected {
+                    failures.push(format!(
+                        "{tool}: {command}: expected {expected:?}, got {actual:?}"
+                    ));
                 }
             }
         }

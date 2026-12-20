@@ -813,7 +813,7 @@ reach GitHub without those names (`hub`, `curl` to the API). It does not detect 
 in the repository, or one created earlier or by a `git clone` in the same line, that is shaped
 like a Git directory (`HEAD`, `objects/`, `refs/`, `config`): Git treats it as a repository,
 and its configuration runs on `git -C <dir> fetch` or `ls-remote`. A follow-up change
-hardens the Git environment of supervised children against these configuration paths (#233).
+hardens the Git environment of supervised children against some of these configuration paths (#233).
 Ordinary sessions, non-command tools, and foreign workers (`exec-claude`) are not covered.
 For an eligible request such as `git push`, the supervisor blocks the task. Inspect the
 exact command with `chela tasks show <id>`, then run `chela tasks approve <id>` or
@@ -826,6 +826,33 @@ A crash or launch failure after consumption burns the approval; a child that exi
 writing a result can lose its report. Exact text does not bind command effects (for example,
 scripts, aliases or variables). Agent-tool grandchildren, nested chela launched from shell,
 and foreign workers do not participate in this approval protocol.
+
+### Git environment for supervised commands
+
+`bash` and `monitor_start` skip login profiles and remove relative and empty `PATH` entries
+for ledger-supervised children. Git 2.38 or later is required for the complete hardening,
+including refusal of implicit bare-repository discovery. If Chela cannot verify that version
+for system Git, it attaches a one-time launch note that may not be delivered if launch fails.
+Any Git selected through `PATH` must also meet the minimum.
+Chela disables filesystem hooks via `core.hooksPath` and overrides fsmonitor, pager, editor,
+SSH, and credential helper settings. It disables automatic signing (`commit.gpgsign`,
+`tag.gpgsign`, `push.gpgSign`), pins `gpg.program`, `gpg.openpgp.program`, `gpg.ssh.program`,
+and `gpg.x509.program`, and sets `gpg.ssh.defaultKeyCommand` to an empty value. The
+`interactive.diffFilter` setting is pinned to the pass-through `cat` so `git add -p` still works
+with color enabled.
+The classifier refuses `--separate-git-dir` for `git init` and `git clone`.
+Local file and plain-path transports, `git://`, and `ext` are refused; only HTTPS, HTTP,
+and SSH transports are allowed. No operator Git identity is imported: Git still needs an
+identity supplied by the repository or environment for commits.
+
+This is defense in depth, not a Git sandbox. In-tree attributes are honored. The environment
+overrides do not neutralize `.git/info/attributes` or repo-local external diff, textconv,
+filter, merge driver, submodule update, and alias settings. Repo-local config-based hooks
+(`hook.<name>.command`), help viewers (`man.<tool>.cmd` and `browser.<tool>.cmd`),
+archive format commands (`tar.<fmt>.command`), and per-token trailer commands
+(`trailer.<token>.cmd`) also remain in effect.
+The command-text classifier remains responsible for rejecting Git config overrides on the
+command line. Tools that do not invoke Git are outside this hardening.
 
 ### Foreign Claude workers
 
