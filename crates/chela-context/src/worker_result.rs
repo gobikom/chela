@@ -272,14 +272,10 @@ impl WorkerResult {
         .capped()
     }
 
+    /// Cap general result fields. The supervisor validates and caps irreversible reports
+    /// separately, since redaction and validation must see the original wire data.
     #[must_use]
     pub fn capped(mut self) -> Self {
-        self.truncated |= self.irreversible_requests.len() > IRREVERSIBLE_REQUEST_MAX;
-        self.irreversible_requests
-            .truncate(IRREVERSIBLE_REQUEST_MAX);
-        for request in &mut self.irreversible_requests {
-            self.truncated |= request.cap_command();
-        }
         let (s, cut) = truncate_at_char_boundary(&self.summary, SUMMARY_MAX);
         if cut {
             self.summary = s.to_string();

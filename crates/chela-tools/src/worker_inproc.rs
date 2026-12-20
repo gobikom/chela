@@ -414,6 +414,24 @@ JSON
         }
     }
 
+    #[test]
+    fn p5c2b2a_inproc_rejects_oversized_result_as_a_whole() {
+        // Valid JSON plus trailing whitespace: parsing alone would accept it.
+        let f = Fixture::new(
+            "p5c2b2a-oversized",
+            &format!(
+                "{}\nprintf '%{}s' '' >> \"$R\"",
+                writes("oversized"),
+                crate::exec_kind::RESULT_MAX
+            ),
+        );
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(1, &spec_for(CALL)));
+        let result = wait_result(&mut worker, &handle);
+        assert_eq!(result.status, WorkerStatus::Error);
+        assert_eq!(result.exit_reason, "result_unreadable");
+        assert!(result.irreversible_requests.is_empty());
+    }
+
     /// T2: a running child is `Alive{progressed: true}` and `collect` is `NotReady`.
     #[test]
     fn t2_running_child_reports_alive_and_not_ready() {
@@ -667,6 +685,109 @@ JSON
         assert_eq!(row.reason.as_deref(), Some("awaiting_approval:7"));
         assert_eq!(probe.rows.lock().unwrap().len(), 1, "one proposal recorded");
         assert!(!f.dir.join("argv").exists(), "no child spawned");
+    }
+
+    #[test]
+    fn p5c2b2a_inproc_supervisor_preserves_blocked_and_validates_full_report() {
+        let duplicate = serde_json::json!({"tool":"bash", "action":"git_push", "command":"git push local first", "approvable":true});
+        let mut reports = vec![duplicate; 9];
+        let command = format!(
+            "git push https://user:{}R1-canary@example.invalid topic",
+            "Q".repeat(512)
+        );
+        reports.push(serde_json::json!({"tool":"bash", "action":"git_push", "command":command, "approvable":true}));
+        for n in 0..8 {
+            reports.push(serde_json::json!({"tool":"bash", "action":"git_push", "command":format!("git push local topic-{n}")}));
+        }
+        for (child_status, exit_code, has_report, blocked) in [
+            ("blocked", chela_transport::ExitCode::Blocked, true, true),
+            ("error", chela_transport::ExitCode::Blocked, true, false),
+            ("blocked", chela_transport::ExitCode::Internal, true, false),
+            ("blocked", chela_transport::ExitCode::Blocked, false, false),
+        ] {
+            let wire = serde_json::json!({"status":child_status, "exit_reason":"no_progress", "summary":"test child",
+                "irreversible_requests": if has_report { reports.as_slice() } else { &[] }});
+            let fixture = Fixture::new(
+                "p5c2b2a-inproc-blocked",
+                &format!(
+                    r#"
+                while [ $# -gt 0 ]; do [ "$1" = --result ] && R="$2"; shift; done
+                cat > "$R" <<'JSON'
+{wire}
+JSON
+                exit {}"#,
+                    exit_code.code()
+                ),
+            );
+            let ctx = Arc::new(fixture.ctx());
+            let work = tempfile::tempdir().unwrap();
+            let cwd = canonical_cwd(work.path()).unwrap().as_str().to_owned();
+            let mut db = Connection::open_in_memory().unwrap();
+            ensure_schema(&db).unwrap();
+            let clock = TestClock::new(1_000_000);
+            let mut ledger = Ledger::new(&mut db, &clock);
+            let task_id = ledger
+                .submit(
+                    &NewTask {
+                        cwd: cwd.clone(),
+                        queue: "q".into(),
+                        dedupe_key: None,
+                        batch_id: None,
+                        spec_json: spec_for(CALL),
+                        max_attempts: 3,
+                    },
+                    "tester",
+                )
+                .unwrap()
+                .id;
+            let cfg = SupervisorConfig {
+                cwd,
+                queue: "q".into(),
+                owner: "test".into(),
+                lease_ttl_ms: 120_000,
+                heartbeat_every_ms: 30_000,
+            };
+            let worker = InProcessWorker::new(Arc::clone(&ctx));
+            let mut sup = Supervisor::new(ledger, &ctx.ceiling, worker, cfg, &ZeroCadence).unwrap();
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(task_id));
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let outcome = loop {
+                let out = sup.tick().unwrap();
+                if !matches!(out, TickOutcome::Waiting | TickOutcome::Renewed) {
+                    break out;
+                }
+                assert!(Instant::now() < deadline, "supervisor did not settle");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            drop(sup);
+            let row = get(&db, task_id).unwrap().unwrap();
+            let saved: WorkerResult =
+                serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
+            if blocked {
+                assert_eq!(outcome, TickOutcome::Blocked(task_id));
+                assert!(row
+                    .reason
+                    .unwrap()
+                    .starts_with("awaiting_approval:gate:irreversible:"));
+                assert_eq!(saved.status, WorkerStatus::Blocked);
+                assert_eq!(saved.irreversible_requests.len(), 8);
+                assert!(saved.truncated);
+                let redacted = &saved.irreversible_requests[1];
+                assert!(!redacted.approvable);
+                assert!(
+                    !redacted.command.contains('Q'),
+                    "no partial credential: {redacted:?}"
+                );
+                assert_eq!(
+                    saved.irreversible_requests[7].command,
+                    "git push local topic-5"
+                );
+            } else {
+                assert_eq!(outcome, TickOutcome::Completed(task_id));
+                assert_eq!(row.status, TaskStatus::Failed);
+                assert_eq!(saved.status, WorkerStatus::Error);
+            }
+        }
     }
 
     /// T12: a bad spec or an unknown top-level field is `WorkerError::Spec` and spawns

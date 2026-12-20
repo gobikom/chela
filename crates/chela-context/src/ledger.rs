@@ -1139,6 +1139,11 @@ impl<'a> Ledger<'a> {
         events_of_kind(self.db, task_id, kind)
     }
 
+    /// The current task row, if it still exists.
+    pub fn task(&self, task_id: i64) -> Result<Option<TaskRow>, LedgerError> {
+        get(self.db, task_id)
+    }
+
     /// The task's events, oldest first, transitions and typed facts (see [`events`]); empty
     /// for an unknown id. Read-only.
     pub fn events(&self, task_id: i64) -> Result<Vec<EventRow>, LedgerError> {
@@ -4770,6 +4775,46 @@ mod tests {
         let max = format!("\"{}\"", "x".repeat(MAX_RESULT_BYTES - 2));
         let d = Outcome::Done { result_json: max };
         lg(&mut db, &clock).complete(&l, d).unwrap();
+    }
+
+    #[test]
+    fn p5c2b2a_block_with_result_is_atomic_and_holder_guarded() {
+        let mut db = open("block-result");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        let result = r#"{"summary":"saved"}"#;
+        let before = state(&db, l.task_id);
+        let big = format!("\"{}\"", "x".repeat(MAX_RESULT_BYTES));
+        is(
+            lg(&mut db, &clock).block_with_result(&l, "gate", &big),
+            "InvalidSpec",
+        );
+        let forged = Lease {
+            token: "0".repeat(32),
+            ..l.clone()
+        };
+        is(
+            lg(&mut db, &clock).block_with_result(&forged, "gate", result),
+            "StaleLease",
+        );
+        assert_eq!(state(&db, l.task_id), before);
+        lg(&mut db, &clock)
+            .block_with_result(&l, "gate", result)
+            .unwrap();
+        let (row, events) = state(&db, l.task_id);
+        assert_eq!(row.status, TaskStatus::Blocked);
+        assert_eq!(row.result_json.as_deref(), Some(result));
+        assert_eq!(row.lease_token, None);
+        assert_eq!(events.last().unwrap().detail.as_deref(), Some("gate"));
+        lg(&mut db, &clock)
+            .cancel(l.task_id, "operator", "stop")
+            .unwrap();
+        let before = state(&db, l.task_id);
+        is(
+            lg(&mut db, &clock).block_with_result(&l, "gate", result),
+            "AlreadyTerminal",
+        );
+        assert_eq!(state(&db, l.task_id), before);
     }
 
     #[test]

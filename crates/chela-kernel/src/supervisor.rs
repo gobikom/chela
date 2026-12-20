@@ -650,11 +650,19 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     /// Record a refusal of the active job as a pending `failed` completion (no worker ran,
     /// the attempt is not refunded) and commit it.
     fn refuse_active(&mut self, reason: String) -> Result<TickOutcome, SupervisorError> {
+        self.refuse_active_with_result(reason, None)
+    }
+
+    fn refuse_active_with_result(
+        &mut self,
+        reason: String,
+        result_json: Option<String>,
+    ) -> Result<TickOutcome, SupervisorError> {
         let active = self.active.as_mut().expect("active");
         active.pending = Some(PendingWrite::Complete {
             outcome: Outcome::Failed {
                 reason,
-                result_json: None,
+                result_json,
             },
             refused: true,
         });
@@ -707,7 +715,28 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             Ok(verdict) => match verdict.decision {
                 GateDecision::Allow => {}
                 GateDecision::Deny(reason) => {
-                    return self.refuse_active(format!("gate_denied:{reason}"));
+                    let authenticated_human = self
+                        .active
+                        .as_ref()
+                        .expect("active")
+                        .gate_dispatch
+                        .as_ref()
+                        .is_some_and(|cache| cache.consumed_human_event.is_some());
+                    let saved = if authenticated_human {
+                        self.ledger
+                            .task(task_id)
+                            .map_err(SupervisorError::Ledger)?
+                            .filter(|row| {
+                                row.reason
+                                    .as_deref()
+                                    .and_then(parse_gate_block_reason)
+                                    .is_some_and(|(point, _)| point == "irreversible")
+                            })
+                            .and_then(|row| row.result_json)
+                    } else {
+                        None
+                    };
+                    return self.refuse_active_with_result(format!("gate_denied:{reason}"), saved);
                 }
                 GateDecision::NeedHuman(_) => {
                     let dispatch_id = self
@@ -1347,7 +1376,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                     serde_json::from_str::<serde_json::Value>(&row.payload_json).is_ok_and(|p| {
                         p["point"] == "irreversible"
                             && p["decision"] == "need_human"
-                            && p["human"] != true
+                            // Exclude the current dispatch if its event committed on an earlier tick.
                             && p["dispatch_id"] != dispatch
                     })
                 })
@@ -5184,6 +5213,50 @@ mod tests {
         assert_eq!(payloads[1]["decision"], "need_human");
         assert_eq!(payloads[1]["gate_decision"], "allow");
         assert_eq!(payloads[1]["command"], "git push origin topic");
+    }
+
+    #[test]
+    fn p5c2b2a_invalid_only_report_is_ignored_before_accept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "invalid-only");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let mut wire = serde_json::to_value(result(WorkerStatus::Completed, "done", "ok")).unwrap();
+        wire["irreversible_requests"] = serde_json::json!([
+            {"tool":"bash", "action":"not_in_classifier", "command":"fixture", "approvable":true}
+        ]);
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+            &[],
+            serde_json::from_value(wire).unwrap(),
+        ));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+        let observer = open(&path);
+        let row = task_row(&observer, id);
+        assert_eq!(row.status, TaskStatus::Done);
+        let saved: WorkerResult = serde_json::from_str(&row.result_json.unwrap()).unwrap();
+        assert!(saved.irreversible_requests.is_empty());
+        let payloads = gate_payloads(&observer, id);
+        assert_eq!(payloads[1]["point"], "irreversible");
+        assert_eq!(payloads[1]["decision"], "ignored");
+        assert_eq!(payloads[1]["invalid_irreversible_request"], true);
+        assert_eq!(payloads[2]["point"], "accept");
+        assert!(sup
+            .human_verdict(id, GatePoint::Dispatch)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

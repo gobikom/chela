@@ -902,8 +902,29 @@ fn ran_result(
     result.capped()
 }
 
+fn read_child_result(path: &Path) -> std::io::Result<String> {
+    use crate::exec_kind::{open_result_file, read_bounded, RESULT_MAX};
+    use std::io::{Error, ErrorKind};
+
+    // Reject the whole file rather than forwarding a partially processed command.
+    let file = open_result_file(path)?;
+    let kind = file.metadata()?.file_type();
+    if !kind.is_file() {
+        return Err(Error::from(if kind.is_dir() {
+            ErrorKind::IsADirectory
+        } else {
+            ErrorKind::InvalidData
+        }));
+    }
+    let bytes = read_bounded(file, RESULT_MAX)?
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "result file exceeds byte limit"))?;
+    String::from_utf8(bytes).map_err(|err| Error::new(ErrorKind::InvalidData, err))
+}
+
 #[derive(Deserialize)]
 struct ChildResult {
+    #[serde(default)]
+    status: Option<String>,
     #[serde(default)]
     irreversible_requests: Vec<IrreversibleRequest>,
     // The one-shot --result writer already puts the structured turn error here.
@@ -2067,7 +2088,7 @@ impl SubagentContext {
         // After the wait: the child creates its log during startup, so a lookup right
         // after spawn would usually find nothing.
         let child_log = find_child_log(&self.logs(), &child_agent_id, pid, spawned_at);
-        let result_read = std::fs::read_to_string(&result_path);
+        let result_read = read_child_result(&result_path);
         let result: Option<ChildResult> = match &result_read {
             Ok(text) => match serde_json::from_str(text) {
                 Ok(result) => Some(result),
@@ -2258,6 +2279,29 @@ impl SubagentContext {
                     String::new(),
                     None,
                     false,
+                );
+            }
+            // Keep ordinary tool-call error handling, but let the ledger supervisor
+            // evaluate a report from a child whose typed block agrees with its exit.
+            if exit_code == chela_transport::ExitCode::Blocked.code()
+                && result.as_ref().is_some_and(|r| {
+                    r.status.as_deref() == Some(WorkerStatus::Blocked.as_str())
+                        && !irreversible_requests.is_empty()
+                })
+            {
+                let blocked = result.as_ref().expect("typed blocked result");
+                finish(status);
+                return ran_out(
+                    Err(ToolError::new(format!("child {detail}"))),
+                    WorkerStatus::Blocked,
+                    result_reason
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or("blocked")
+                        .to_owned(),
+                    exit_code,
+                    blocked.summary.clone(),
+                    None,
+                    blocked.truncated,
                 );
             }
             if exited && result_reason.is_none_or(str::is_empty) && !matches!(events, Some(Ok(_))) {
