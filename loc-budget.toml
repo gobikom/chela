@@ -465,9 +465,10 @@
 # PR 213 round 3: measured merge adds one line to main for the pinned-budget diagnostic.
 # 19506 -> 19642 (P4-e, Refs #43): carve view and bounded, terminal-first budget observation retries.
 # #226 R1: shared ledger call-ID prefix and formatted dispatch ID constructor (+5).
+# chela#233: scrub the launcher-only shell startup flag from rendered child environments.
 # PR 235 initial reporting adds 244 lines; round one keeps the blocked result on human deny, adding 28.
 # PR 235 round two adds 5 lines for printable ASCII approval and the classifier re-check.
-chela-kernel = 20119
+chela-kernel = 20120
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -889,9 +890,11 @@ chela-kernel = 20119
 # PR #212 round 2: 24233 to 24256 for the bounded final event-log drain.
 # PR #212 round 3: 24256 to 24266 for the fixed end offset on the final drain.
 # PR #213 round 4: exact merged production count, seven below the prior cap.
+# chela#233: 133 production lines for supervised Git environment and shell startup.
+# PR #236 round three: 24398 to 24444 for the launcher env overlay and interactive diff pin.
 # PR 235 initial transport adds 13 lines; round one preserves typed blocks and bounds result files, adding 42.
 # PR 235 round two adds 9 lines to preserve stopped status for reporting children.
-chela-tools = 24323
+chela-tools = 24508
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1326,7 +1329,8 @@ chela-store = 597
 # 3105 -> 3155 (sync main 94ad9a2): main lowered this row to measured 2730; this PR adds 425 over its base, measured 3155.
 # PR #229 round three: exact +21 for gh auth token flags, git apply and am, Git config file names.
 # PR #229 round four: exact +3 for bare-name command words on mentioning lines.
-chela-policy = 3179
+# PR #236 round one: 3179 to 3181 to refuse separate Git metadata directories.
+chela-policy = 3181
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 # 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
 # 1850 -> 2150 (chela#517): 17 kernel+UX improvements — B1 bash description display,
@@ -2492,11 +2496,13 @@ chela = 22234
 # PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 [total]
-# PR 235 round two adds 14 production lines, bringing the total from 112236 to 112250.
-max = 112250
+# sync main 2e46bcb merged with origin/main 2e46bcb0: total 112250 to 112438, this PR adds 188 over its base 111814. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+max = 112438
 
 [production_budget_history]
 # Earlier production budget notes.
+# PR #236 round three adds 46 production lines for the launcher env overlay and interactive diff pin.
+# PR 235 round two adds 14 production lines, bringing the total from 112236 to 112250.
 # P5-c2b-2a adds irreversible request reporting and denial, 111814 to 112166.
 # sync main 94ad9a2 merged with origin/main 94ad9a22: total 111365 to 111790, this PR adds 425 over its base 111115. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # sync main 9a240f9 merged with origin/main 9a240f99: total 111115 to 111503, this PR adds 388 over its base 111063. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
