@@ -28,7 +28,7 @@ use crate::tasks_cli::{
 const FILE_MAX: u64 = 1024 * 1024;
 const MAIL: &str = "mail: not joined (no dispatch-correlated mail in this release)";
 const FOREIGN_SCOPE: &str = "chela gates dispatch and result acceptance only; tool calls inside the Claude harness are not gated by chela";
-const NATIVE_SCOPE: &str = "chela gates dispatch, result acceptance, and the Git/GitHub CLI command lines it recognizes in bash/monitor_start (a command-text check; see README \"Irreversible actions\")";
+const NATIVE_SCOPE: &str = "chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in bash/monitor_start (a command-text check); it checks agent launches lexically in bash, monitor_start, and skill run, and refuses native delegation tools in supervised children (see README \"Irreversible actions in supervised children\")";
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum OrchestrateOptions {
@@ -40,6 +40,7 @@ pub(crate) enum OrchestrateOptions {
     },
     Report {
         id: String,
+        json: bool,
     },
 }
 
@@ -49,7 +50,7 @@ impl OrchestrateOptions {
         let mut args = args.iter().map(String::as_str);
         while let Some(flag) = args.next() {
             let value = match flag {
-                "--quiet" => "",
+                "--quiet" | "--json" => "",
                 "--batch" | "--report" | "--worker" | "--claude-bin" => args
                     .next()
                     .filter(|v| !v.is_empty() && (flag == "--report" || !v.starts_with("--")))
@@ -76,7 +77,10 @@ impl OrchestrateOptions {
                     quiet: flags.remove("--quiet").is_some(),
                 }
             }
-            (None, Some(id)) if valid_id(id) => Self::Report { id: id.into() },
+            (None, Some(id)) if valid_id(id) => Self::Report {
+                id: id.into(),
+                json: flags.remove("--json").is_some(),
+            },
             _ => return Err("chela orchestrate: specify --batch FILE or --report BATCH_ID".into()),
         };
         if !flags.is_empty() {
@@ -567,13 +571,19 @@ impl BatchReport {
                 report.usd = Some(report.usd.unwrap_or_default() + usd);
             }
             let approval = request.as_ref().and_then(|p| {
-                let denied = first_human_decision(&rows, p["point"].as_str()?, p["dispatch_id"].as_str()?) == Some("deny");
+                let verdict = first_human_decision(&rows, p["point"].as_str()?, p["dispatch_id"].as_str()?);
                 let command = p["command"].as_str().map(|s| r.one_line_safe(s));
                 let irreversible = p["point"] == "irreversible";
-                let refusal = if denied { Some("a human deny verdict is already recorded") } else if irreversible { irreversible_approval_check(p, command.as_deref()).err() } else { None };
-                let repeat = irreversible && refusal.is_none() && irreversible_repeat(&events, &rows, p);
+                let refusal = match verdict {
+                    Some("deny") => Some("a human deny verdict is already recorded"),
+                    Some("malformed") => Some("the recorded human verdict is malformed"),
+                    _ if irreversible => irreversible_approval_check(p, command.as_deref()).err(),
+                    _ => None,
+                };
+                let repeat = verdict.is_none() && irreversible && refusal.is_none() && irreversible_repeat(&events, &rows, p);
                 let id = task.id;
-                Some(json!({"review": format!("chela tasks show {id}"), "deny": format!("chela tasks deny {id} --reason \"<why>\""), "denied": denied,
+                Some(json!({"review": format!("chela tasks show {id}"), "verdict": verdict,
+                    "deny": matches!(verdict, None | Some("deny")).then(|| format!("chela tasks deny {id} --reason \"<why>\"")),
                     "approve": refusal.is_none().then(|| format!("chela tasks approve {id}{}", if repeat { " --repeat" } else { "" })),
                     "not_approvable": refusal.map(|s| safe_reason(r, s))}))
             });
@@ -582,6 +592,34 @@ impl BatchReport {
                 "latest_reason": task.reason.as_deref().map(|s| safe_reason(r, s)), "latest_reported_cost": cost, "cost_partial": partial}));
         }
         Ok(report)
+    }
+
+    fn render_json(&self, out: &mut dyn Write) -> std::io::Result<()> {
+        let mut scope = serde_json::Map::new();
+        if self.native {
+            scope.insert("in-process".into(), json!(NATIVE_SCOPE));
+        }
+        if self.foreign {
+            scope.insert("exec-claude".into(), json!(FOREIGN_SCOPE));
+        }
+        let Counts {
+            done,
+            failed,
+            cancelled,
+            waiting,
+            stuck,
+            active,
+            queued,
+        } = self.counts;
+        let view = json!({
+            "batch_id": self.id, "tasks": self.tasks, "elapsed_ms": self.elapsed_ms,
+            "mail": MAIL, "gate_scope": scope,
+            "totals": {"done":done, "failed":failed, "cancelled":cancelled, "waiting":waiting,
+                "stuck":stuck, "active":active, "queued":queued,
+                "reported_usd":self.usd, "cost_partial":self.partial},
+        });
+        serde_json::to_writer(&mut *out, &view)?;
+        writeln!(out)
     }
 
     #[rustfmt::skip] // Keep the formatting calls together within the LOC budget.
@@ -620,8 +658,10 @@ impl BatchReport {
                 writeln!(out, "  review: {}", text(&a["review"]))?;
                 if let Some(cmd) = a["approve"].as_str() { writeln!(out, "  approve: {cmd}")?; }
                 else { writeln!(out, "  (not approvable: {})", text(&a["not_approvable"]))?; }
-                let recovery = if a["denied"] == true { " (recovery)" } else { "" };
-                writeln!(out, "  deny{recovery}: {}", text(&a["deny"]))?;
+                if let Some(cmd) = a["deny"].as_str() {
+                    let recovery = if a["verdict"] == "deny" { " (recovery)" } else { "" };
+                    writeln!(out, "  deny{recovery}: {cmd}")?;
+                }
             }
         }
         let Counts { done, failed, cancelled, waiting, stuck, active, queued } = self.counts;
@@ -649,7 +689,7 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
     let mut err = std::io::stderr();
     let mut out = std::io::stdout().lock();
     let pattern = SecretRedactor::new(&HashMap::new());
-    let (report, exit, redactor) = match options {
+    let (report, exit, redactor, json) = match options {
         OrchestrateOptions::Batch {
             path,
             worker,
@@ -680,18 +720,25 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
             if exit == SupervisorExit::Signal {
                 return exit;
             }
-            (hooks.report, exit, hooks.redactor)
+            (hooks.report, exit, hooks.redactor, false)
         }
-        OrchestrateOptions::Report { id } => {
+        OrchestrateOptions::Report { id, json } => {
             let r = chela_kernel::secrets::load_secrets(None).map_or(pattern, |s| s.redactor);
             match report_only(&SessionStore::default_path(), &id, &r, &mut err) {
-                Ok(report) => (Some(report), SupervisorExit::Code(ExitCode::Clean), r),
+                Ok(report) => (Some(report), SupervisorExit::Code(ExitCode::Clean), r, json),
                 Err(exit) => return exit,
             }
         }
     };
-    if let Err(e) = report.map(|report| report.render(&mut out)).transpose() {
-        return diagnostic(&mut err, &redactor, ExitCode::Internal, &e.to_string());
+    if let Some(report) = report {
+        let rendered = if json {
+            report.render_json(&mut out)
+        } else {
+            report.render(&mut out)
+        };
+        if let Err(e) = rendered {
+            return diagnostic(&mut err, &redactor, ExitCode::Internal, &e.to_string());
+        }
     }
     exit
 }
@@ -955,6 +1002,28 @@ mod tests {
             assert!(gate_request(&f.db(), &row).unwrap().is_some());
             assert_eq!(f.dispatches.load(SeqCst), 1);
         }
+    }
+
+    #[test]
+    fn report_after_recorded_allow_offers_only_approval_recovery() {
+        let f = Fixture::new();
+        assert_eq!(f.drive("gate").0, SupervisorExit::Code(ExitCode::Blocked));
+        let mut db = f.db();
+        let row = ledger::get(&db, 1).unwrap().unwrap();
+        let request = gate_request(&db, &row).unwrap().unwrap();
+        let dispatch = request["dispatch_id"].as_str().unwrap();
+        // Model the durable verdict having committed before the separate unblock.
+        Ledger::new(&mut db, &SystemClock).append_event(1, EventKind::GateDecision,
+            &json!({"point":"irreversible", "decision":"allow", "human":true, "approves_dispatch_id":dispatch}).to_string(),
+            Some(dispatch), "allow", "operator").unwrap();
+        let snapshot = Snapshot::read(vec![row], &db).unwrap();
+        let report = BatchReport::read(&db, "rel", &snapshot, &f.observer().redactor).unwrap();
+        let mut out = Vec::new();
+        report.render(&mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(!out.contains("chela tasks deny 1"), "{out}");
+        assert!(out.contains("chela tasks approve 1"), "{out}");
+        assert!(report.tasks[0]["approval"]["deny"].is_null());
     }
 
     #[test]

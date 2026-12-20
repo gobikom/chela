@@ -746,20 +746,147 @@ verdict แรกชนะ verdict ที่ขัดแย้งถูกปฏ
 เช่น Dispatch block ที่มาทีหลังไม่ลบล้างการอนุมัติ Irreversible การอนุมัติ Accept ใช้ได้เฉพาะผลที่บันทึกไว้
 ของ dispatch ที่อนุมัติโดยไม่รัน worker ซ้ำ การปฏิเสธ block ล่าสุดทำให้งานล้มเหลวโดยไม่เปิด worker
 
-## Batch orchestration
+## Orchestrator mode
 
-`chela orchestrate --batch FILE` validates and submits a JSON batch in the current directory,
-then drives the supervisor until the batch settles. `chela orchestrate --report BATCH_ID`
-renders the recorded report without running workers. Exit codes for `--batch`: 0 all done,
-1 failed/cancelled or stuck (or startup refusal), 2 invalid input, 7 waiting on a gate,
-10 internal error, and 130 interrupted. After an approval or denial, rerun the same file to resume.
-The `orchestrate:` queue prefix is reserved; concurrent drivers of the same batch are unsupported.
+Use `chela orchestrate --batch FILE` from the project directory. A batch is identified by
+its canonical working directory and `batch_id`; use that same directory for reports and
+`tasks` commands. Intake validates the whole file before submitting tasks atomically.
+
+```json
+{"batch_id":"docs-pass","max_attempts":3,"tasks":[
+  {"key":"readme","spec":{"agent":{"subagent_type":"general-purpose","description":"readme","prompt":"Proofread README.md"}}}
+]}
+```
+
+The file is at most 1 MiB, with 1–500 tasks and at most 64 KiB per spec. Batch IDs and
+unique task keys use 1–64 ASCII letters, digits, dots, underscores or hyphens. Unknown
+file and task fields are rejected; `max_attempts` defaults to 3 and can be overridden
+per task (1–100). The default worker is `in-process`; native agent definitions are resolved
+at dispatch. For `--worker exec-claude --claude-bin /absolute/path/to/claude` or
+`--worker NAME`, use specs such as `{"prompt":"Summarise CHANGELOG.md","model":"sonnet"}`.
+Named workers are loaded from `$HOME/.chela/workers.toml`, not `$CHELA_HOME`.
+
+Rerun the same file with the same worker to resume a batch. Changing membership,
+attempt limits or even whitespace inside a recorded spec requires a new batch ID.
+Worker binding checks dispatch history only: the worker can change before the first
+dispatch, and editing a named worker's binary or model affects undispatched work.
+Dispatch is one at a time **per process**; concurrent drivers of one batch are unsupported,
+not rejected. Exactly-once evidence concerns terminal **ledger transitions**, not external
+effects: reclaiming an expired lease can run the worker again.
+
+The batch emits progress on stderr, and a ledger report on stdout when settled.
+`--quiet` suppresses progress only. A settled batch has no active or runnable queued
+work. Batch exit codes, in order of precedence where conditions overlap:
+
+| Exit | Meaning |
+| --- | --- |
+| `130` | Interrupted by a terminal signal. |
+| `2` | Usage/input error, membership/spec/worker mismatch, or unknown named worker. |
+| `1` | Startup failure or foreign-worker preflight refusal (before intake). |
+| `7` | Settled with a gate waiting for a human, even if another task failed or is stuck. |
+| `1` | Settled with a stuck, failed, or cancelled task and no gate wait. |
+| `0` | All tasks done. |
+| `10` | Internal error, including five consecutive status read failures or an empty scope after intake. |
+
+For a gate wait, review with `chela tasks show ID`, then follow the report's applicable
+hint: `chela tasks approve ID` (add `--repeat` when requested) or
+`chela tasks deny ID --reason "why"`. The first recorded verdict wins; if it's already
+recorded but requeue did not finish, retry that verdict, not the opposite. Rerun the same
+batch file to resume. `stuck` means no actionable gate or no runnable attempts left;
+it is not a terminal transition and this release provides no CLI recovery.
+
+`chela orchestrate --report BATCH_ID [--json]` reads the same ledger projection without
+starting workers; it can show active work too. Exit `0` means rendered, `1` means missing
+store/batch or read failure, `2` means invalid arguments or a queue-scope conflict, and
+`10` means output/render failure.
+Reported cost is from the latest result, not lifetime spend; unknown costs make the total
+partial. Elapsed time is the ledger span once all tasks are terminal. `tasks show` labels
+`dispatch_started` rows with the selected worker (`unknown` for older rows); this records
+an attempt, not proof a child launched.
+
+JSON fields (optional values are `null`):
+
+- `batch_id`, `elapsed_ms`, `mail`, `gate_scope` (sentences keyed by worker kind), and
+  `totals` (`done`, `failed`, `cancelled`, `waiting`, `stuck`, `active`, `queued`,
+  `reported_usd`, `cost_partial`).
+- `tasks`: `id`, `key`, `status`, `attempt`, `max_attempts`, `dispatches`, `approval`,
+  `latest_reason`, `latest_reported_cost`, `cost_partial`. Cost contains `usd`,
+  `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`,
+  `unpriced_calls`, and `usage_missing_calls`. Zero-valued cache and call counters
+  are omitted.
+- Dispatches: `id`, `attempt`, `worker`, `launched` (a start row exists), `gate_decisions`,
+  `budget` (availability), and best-effort `budget_observations` (`event_id`, `phase`,
+  `carved_micros`, `reported_actual_micros`, `partial`, `overrun_micros`). Gate decisions
+  contain `event_id`, `point`, `decision`, `by`, `actor`, `human`, `reason`,
+  `consumed_human_event`, `approves_dispatch_id`, `action`, `command`, and `command_sha256`.
+  Gate events are attributed by dispatch ID, not attempt number.
+- `approval`: `review`, `approve`, `deny`, `not_approvable`, and `verdict`. A missing
+  command is not an offered action. Raw specs, results, event payloads and lease tokens
+  are not part of this report.
+
+**Gate scope.** For `in-process`, chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in `bash`/`monitor_start` (a command-text check); it checks agent launches lexically in `bash`, `monitor_start`, and skill `run`, and refuses native delegation tools in supervised children (see [Irreversible actions in supervised children](#irreversible-actions-in-supervised-children)). For `exec-claude` and named foreign workers, chela gates dispatch and result acceptance only, not tool calls inside Claude.
+
+### Partial acceptance and outstanding PRD amendments
+
+These claims are partial pending approval of the #219 amendment list:
+
+1. No `--issues` intake; generate the JSON file outside chela.
+2. Restart is verified against a ledger-only report; mail is not joined, and the X6 dispatch-correlated adapter bridge is absent.
+3. The worker catalog is under `$HOME/.chela`, not `$CHELA_HOME`.
+4. Compaction belongs to P6 conversation tests; the orchestrate loop has no conversation to compact.
+5. Path tracing is Linux/`strace` only. Inherited exceptions include a native child's `models.lastgood.yaml`, the default `agents_dir`, and the foreign child's non-isolated HOME.
+6. Native irreversible approval is only partially sampled: the loopback fixture reaches a gate wait (exit `7`), then denial and resume fail the task (exit `1`) without another dispatch. It does not prove approval across native configurations.
+7. There is no CLI recovery for `stuck`, and no `tasks cancel` command.
+8. Concurrent drivers of one batch are unsupported, not rejected.
+9. Worker binding uses dispatch history only; catalog edits affect undispatched work.
+10. I3 parent-chain and custom-gate behavior are not re-proven; custom-gate wiring is not built here.
+11. I5 is inherited only; mail is a notification channel, not task state.
+
+Other limits: no TUI, task-follow mode, parallel dispatch within a driver, or `tasks submit`.
+Duplicate keys inside `caps` keep the last value, as in dispatch. Reported budget observations
+are best effort and unavailable inside the foreign harness.
+
+### Partial acceptance index
+
+Inherited tests below are pinned to `9317fb174ea78f58d0c15607816b8eebba3c58b6` (P7-a).
+The process tests sample behavior; this is not a full I1–I6 acceptance claim.
+
+| Area | Evidence |
+| --- | --- |
+| I1 | `orchestrate_acceptance_five_tasks_kill_restart`: five inert tasks, with SIGKILL and reclaim/re-lease of task 3; one terminal transition per task. `orchestrate_report_restart_safe` is the amended ledger-only restart test. |
+| I2 | `p4c3_t6_paid_budget_config_refuses_exec_claude`, `p4c3_t7_host_policy_paid_budget_refuses_exec_claude`, `p4c3_t8_budget_env_key_refuses_exec_claude`, `p4c3_t9_confinement_required_refuses_exec_claude`, `p4c3_t15_config_task_budget_usd_refuses_exec_claude`, `p4c3_t16_config_budget_max_output_tokens_refuses_exec_claude`; capability tests `p4c1_t5_foreign_restricted_tools_narrowed`, `p4c1_t16_narrow_tools_call_refuses_foreign`, `p4c1_t18_foreign_run_budget_env_refused`. |
+| I3 | `t03_one_deny_wins`, `t04_deny_beats_need_human`, `t05_need_human_beats_allow`, `t06_error_is_deny_with_gate_id`, `t07_panic_is_deny_and_does_not_unwind`, `p5b_t9_panicking_gate_refuses`; the separate conversation approval timeout is covered by `an_undecided_plan_times_out_unapproved`. `gate_wait_exit_7`, `deny_resume_terminal_no_relaunch`, `approve_resume_done_with_grant` use an injected worker. `orchestrate_acceptance_native` is a separate loopback process sample. P5-d is not in this base; parent-chain/custom-gate behavior is not re-proven. |
+| I4 | `orchestrate_acceptance_five_tasks_kill_restart` checks absence of legacy roots in a fresh sandbox. `orchestrate_acceptance_trace` is a manual Linux check requiring `strace`; Linux trace evidence is still outstanding. The static guard is `crates/chela/tests/i4_no_legacy_coupling.rs`. |
+| I5 | Inherited: `send_duplicate_reuses`, `crash_points`, `b10_failed_turn_no_ack_then_next_turn_delivers`, `b31_b32_b33_compaction_drop_or_keep`. |
+| I6 | `orchestrate_scope_line_and_labels`, `orchestrate_quiet_keeps_scope`, `dispatch_started_records_worker_kind`, `dispatch_started_records_worker_label`. Labels describe selected workers; scope messages do not prove every tool call is gated. |
+| P6 compaction/digest | Inherited: `shadow_payload_carries_sanitized_digest`, `shadow_request_and_session_identical_to_off`, `digest_error_does_not_block_compaction`, `held_write_lock_does_not_stall_digest_or_compaction`, `on_appends_framed_digest_block_to_request_tail`. No forced compaction in P7. |
+
+Run the manual trace on Linux with `strace` on `PATH`:
+
+```sh
+cargo test -p chela --test orchestrate_cli orchestrate_acceptance_trace -- --ignored --exact
+```
+
+The test is ignored by default on every platform; an explicit run fails if its
+prerequisites are missing. P5-d (`55cc87c8`) is the merged main parent, separate from
+the P7-a evidence pin above.
+
+Relevant merges on that base: P2 `d589b12` (dedupe), `a22708c` (drain/compaction),
+`ca7fc1d` (child mail); P4 `1f8847b` (admission), `4120be1` (exec worker), `30f725a`
+(foreign supervisor), `9a240f9` (legacy-root isolation); P5 `14d6cea` (composition),
+`3690b3a` (supervisor gates), `035748e` (human verdict), `69f95ed` (irreversible gate),
+`2e46bcb` (report/block), `92cd5ee` (exact-command grant); P6 `e64d496` (digest),
+`82936af` (compaction), `d6fd50e` (prompt digest), `d81b3f8` (ledger watch).
 
 ## Supervisor run
 
 ```bash
-chela supervisor run [--cwd DIR] [--queue NAME] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
+chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
 ```
+
+The `orchestrate:` queue prefix is reserved for `chela orchestrate`; `supervisor run` rejects it.
+The default worker is `in-process`; `--claude-bin` is required for the built-in `exec-claude`
+worker and not allowed with other choices.
 
 `chela supervisor run` drives `Supervisor::tick` with `InProcessWorker`: it leases tasks from the
 task ledger (`sessions.db`) for `--cwd` (canonicalized and made the process cwd and session root

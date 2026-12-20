@@ -852,6 +852,18 @@ fn show_text(
     now: i64,
 ) -> Result<String, ledger::LedgerError> {
     let events = ledger::events(db, t.id)?;
+    let workers: std::collections::HashMap<_, _> =
+        ledger::events_of_kind(db, t.id, EventKind::DispatchStarted)?
+            .into_iter()
+            .map(|row| {
+                let payload = serde_json::from_str(&row.payload_json).unwrap_or_default();
+                (row.id, worker_label(&payload, r))
+            })
+            .collect();
+    let dispatch_worker = |e: &ledger::EventRow| {
+        (e.kind.as_deref() == Some("dispatch_started"))
+            .then(|| workers.get(&e.id).map_or("unknown", String::as_str))
+    };
     let irreversible = if t.status == TaskStatus::Blocked {
         if let Some(p) = gate_request(db, t)?.filter(|p| p["point"] == "irreversible") {
             let rows = ledger::events_of_kind(db, t.id, EventKind::GateDecision)?;
@@ -867,7 +879,7 @@ fn show_text(
         let events: Vec<Value> = events
             .iter()
             .map(|e| {
-                json!({
+                let mut view = json!({
                     "id": e.id,
                     "kind": e.kind.as_deref().map(|k| r.one_line_safe(k)),
                     "from_status": e.from_status.map(TaskStatus::as_str),
@@ -877,7 +889,11 @@ fn show_text(
                     "detail": e.detail.as_deref().map(|d| r.one_line_safe(d)),
                     "dispatch_id": e.dispatch_id.as_deref().map(|d| r.one_line_safe(d)),
                     "at_ms": e.at_ms,
-                })
+                });
+                if let Some(worker) = dispatch_worker(e) {
+                    view["worker"] = json!(worker);
+                }
+                view
             })
             .collect();
         let mut view = json!({ "task": task_json(t, r, true), "events": events });
@@ -932,8 +948,9 @@ fn show_text(
     }
     for e in &events {
         let from = e.from_status.map_or("-", TaskStatus::as_str);
+        let worker = dispatch_worker(e).map_or_else(String::new, |s| format!(" worker={s}"));
         lines.push(format!(
-            "  {}  {}  {from}->{}  attempt {}  {}  {}  {} ago",
+            "  {}  {}  {from}->{}  attempt {}  {}  {}  {} ago{worker}",
             e.id,
             opt(r, &e.kind),
             e.to_status,
