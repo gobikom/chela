@@ -64,6 +64,7 @@ mod logs;
 mod mcp_cli;
 mod msg;
 mod orchestrate_cli;
+mod orchestrate_issues;
 mod outcome;
 mod sessions;
 mod supervisor_cli;
@@ -107,6 +108,7 @@ USAGE:
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
     chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]  # cancel a stuck task (live lease needs --force)
     chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--quiet]
+    chela orchestrate --issues N,N --repo OWNER/NAME --batch-id ID --gh-bin ABS [--agent NAME] [--allow-external-author] [--worker ...] [--claude-bin ABS] [--gate-file ABS] [--quiet]
     chela orchestrate --report BATCH_ID [--json]
     chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude] [--claude-bin <abs path>] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
                           # fail-closed child ceiling: no MCP-discovered tools, no msg_send

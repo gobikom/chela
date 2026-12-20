@@ -2974,10 +2974,14 @@ pub(crate) fn install_mailbox_locked(db: &Connection) -> Result<Vec<String>> {
     match mail_drift(db)? {
         None => Ok(notes),
         Some((false, _)) => Err(mail_conflict("mailbox table mail_messages is missing")),
-        Some((true, stale)) => Err(mail_conflict(&format!(
-            "mailbox {} {} does not match its expected SQL after install",
-            stale[0].1, stale[0].0
-        ))),
+        Some((true, stale)) => {
+            let (name, kind) = stale
+                .first()
+                .map_or(("mail_dispatch", "table"), |s| (s.0, s.1));
+            Err(mail_conflict(&format!(
+                "mailbox {kind} {name} does not match its expected SQL after install"
+            )))
+        }
     }
 }
 
@@ -2985,7 +2989,8 @@ pub(crate) fn install_mailbox_locked(db: &Connection) -> Result<Vec<String>> {
 /// fine). The conflicting object is left in place.
 fn check_mail_objects(db: &Connection) -> Result<()> {
     let indexes = MAIL_INDEXES.iter().map(|(n, _)| (*n, "index"));
-    for (name, kind) in std::iter::once(("mail_messages", "table")).chain(indexes) {
+    let tables = [("mail_messages", "table"), ("mail_dispatch", "table")];
+    for (name, kind) in tables.into_iter().chain(indexes) {
         let q = "SELECT type FROM sqlite_master WHERE name=?1 COLLATE NOCASE AND type<>'trigger'";
         let found = db
             .query_row(q, [name], |r| r.get::<_, String>(0))
@@ -3050,6 +3055,16 @@ pub(crate) fn mail_drift(db: &Connection) -> Result<Option<MailDrift>> {
             "mailbox table mail_messages does not match its expected v{MAIL_TABLE_VERSION} \
              definition"
         )));
+    }
+    // A wrong-shaped side table is a named conflict too (#267 A-L1); it is never rebuilt.
+    let side_want = MAIL_DISPATCH_TABLE.replacen("CREATE TABLE IF NOT EXISTS", "CREATE TABLE", 1);
+    let side_sql = rows
+        .iter()
+        .find(|(t, n, _)| t == "table" && n.eq_ignore_ascii_case("mail_dispatch"));
+    if side_sql.is_some_and(|(_, _, sql)| sql.trim_end() != side_want.trim_end()) {
+        return Err(mail_conflict(
+            "mailbox table mail_dispatch does not match its expected definition",
+        ));
     }
     let stale: Vec<_> = MAIL_INDEXES
         .iter()

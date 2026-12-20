@@ -472,7 +472,8 @@
 # PR 239 round two retains granted results for Accept and limits Bash grant input keys.
 # chela epic 43 P5-d: native delegation backstop and agent launch approval records, 20410 to 20425.
 # 20434 -> 20666 (chela#257 PR3a, Refs #43, loc_bump): exact +232, gate_rules.rs RuleGate and strict loader, gate.rs IRREVERSIBLE_ACTIONS const. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 20666
+# 20666 -> 20673 (chela#253 PR3c, Refs #43, loc_bump): +7, sanitize_text keeps newline and tab for fenced issue text and sanitize_reason wraps it. Measured by scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 20673
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1250,7 +1251,8 @@ chela-providers = 12616
 # PR 235 adds 54 lines for the report wire type and ledger storage; round one is net zero.
 # P5-c2b-2b adds 17 lines to share report deduplication.
 # 11991 -> 12074 (chela#254 PR3b, Refs #43, loc_bump): +83, the mail_dispatch side table, the same-transaction stamp in mailbox::send, and the dispatch_mail reader. Measured by scripts/loc-gate.sh. No cap lowered.
-chela-context = 12074
+# 12074 -> 12089 (chela#253 PR3c, Refs #43, loc_bump): +15, the mail_dispatch name and shape guard from the #267 review. Measured by scripts/loc-gate.sh. No cap lowered.
+chela-context = 12089
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2126,7 +2128,8 @@ chela-tui = 3950
 # loc_bump fu-small (chela#255 chela#256): chela 23180 to 23421 (+241) for tasks cancel and the batch driver lock, measured by scripts/loc-gate.sh. No cap lowered.
 # 23421 -> 23452 (chela#257 PR3a, Refs #43, loc_bump): exact +31, orchestrate --gate-file parse and start line, supervisor_cli gate field and with_gate wiring. Measured via scripts/loc-gate.sh. No cap lowered.
 # 23452 -> 23479 (chela#254 PR3b, Refs #43, loc_bump): +27, the report joins mail rows by dispatch id. Measured by scripts/loc-gate.sh. No cap lowered.
-chela = 23479
+# 23479 -> 23885 (chela#253 PR3c, Refs #43, loc_bump): +406, the new orchestrate_issues.rs module (gh fetch, fence, spec builder) and the --issues parse and intake in orchestrate_cli.rs. Measured by scripts/loc-gate.sh. No cap lowered.
+chela = 23885
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2519,8 +2522,9 @@ chela = 23479
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 # chela epic 43 P5-d review round 1: total 113074 to 113131, measured by scripts/loc-gate.sh.
 [total]
+# loc_bump PR3c (chela#253, Refs #43): total 115308 to 115736 (+428: chela +406, chela-context +15, chela-kernel +7), measured by scripts/loc-gate.sh. No cap lowered.
+max = 115736
 # fu-orch-mail resync after #260 merged with origin/main 279229d9: total 115192 to 115308, this PR adds 116 over its base 114918. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 115308
 # loc_bump PR3b (chela#254, Refs #43): total 114918 to 115034 (+116: chela-context +83, chela +27, chela-tools +6), measured by scripts/loc-gate.sh. No cap lowered.
 # loc_bump fu-policy PR1 on origin/main 099d888: total 114918 to 115192 (+274), all in chela-policy, measured by scripts/loc-gate.sh. No cap lowered.
 # loc_bump PR3a (chela#257, Refs #43): total 114655 to 114918, measured by scripts/loc-gate.sh. No cap lowered.

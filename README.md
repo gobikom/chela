@@ -847,6 +847,37 @@ JSON fields (optional values are `null`):
 
 **Gate scope.** For `in-process`, chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in `bash`/`monitor_start` (a command-text check); it checks agent launches lexically in `bash`, `monitor_start`, and skill `run`, and refuses native delegation tools in supervised children (see [Irreversible actions in supervised children](#irreversible-actions-in-supervised-children)). For `exec-claude` and named foreign workers, chela gates dispatch and result acceptance only, not tool calls inside Claude.
 
+### Issue intake
+
+```
+chela orchestrate --issues 253,254 --repo OWNER/NAME --batch-id ID --gh-bin /abs/gh \
+  --worker exec-claude --claude-bin /abs/claude        # or: --agent NAME for in-process
+```
+
+Instead of a JSON file, chela fetches 1–50 distinct issues with `gh issue view N -R OWNER/NAME`
+(`--gh-bin` is an absolute path; chela opens no sockets and reads no tokens). `gh` runs with a
+cleared environment that keeps only `HOME`, `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST`,
+`GH_ENTERPRISE_TOKEN` and `XDG_CONFIG_HOME`, a 1 MiB output cap and a 30 s limit. Each issue becomes
+one task with key `issue-N` and 3 attempts; the key, attempts and worker come only from the command line.
+
+- **Team authors only by default.** An issue whose author association is not `OWNER`, `MEMBER` or
+  `COLLABORATOR` is refused; `--allow-external-author` admits it. Anyone can open an issue on a
+  public repository, so the override means you accept their text reaching a worker.
+- **Issue text is data.** The title and body are sanitised (control, bidi and invisible
+  characters become spaces), capped (title 200 bytes, body 16 KiB with a `[truncated N bytes]`
+  marker) and placed between `<<<ISSUE-TEXT nonce` / `ISSUE-TEXT nonce>>>` markers under a chela-owned
+  instruction that says the text is untrusted. The nonce hashes the final text, so the body cannot
+  contain its own closing marker. This is structure, not a promise that a model will ignore hostile
+  text; the capability ceiling and gates still decide what a worker may do.
+- **All or nothing.** Every issue is checked (number and URL match the request, state `OPEN`, author)
+  before anything is written; one failure exits `2` with the issue number and a fixed reason, no `gh`
+  stderr and no issue text.
+- **Resume without fetching.** Once the batch exists in the ledger, a rerun with the same issue
+  numbers rebuilds it from the recorded specs (`using recorded snapshot (no fetch)`); edited issues
+  and a failing `gh` change nothing. A different issue set is the usual membership error.
+- `--agent NAME` (the subagent type) is required with the in-process worker and refused with others.
+  A `--gate-file` that cannot be loaded stops the run before any `gh` call.
+
 ### Operator gate file
 
 `chela orchestrate --batch FILE --gate-file /absolute/path/rules.toml` adds your own rules to
@@ -872,8 +903,8 @@ sha256>`, and `chain` stays `[]` because orchestrate is the root of the gate cha
 
 Items 1–5 and 7–11 are **amended (approved 2026-12-20, see [#219](https://github.com/gobikom/chela/issues/219))**. Approval records the revised scope; it does not close the linked follow-ups.
 
-1. No `--issues` intake; generate the JSON file outside chela. Follow-up: [#253](https://github.com/gobikom/chela/issues/253).
-2. Restart is verified by a fresh-process report that joins task, dispatch, budget observation and mail rows by dispatch id (`orchestrate_report_restart_x7_contract`, `orchestrate_report_mail_absent_on_old_store`). The mail join reads the `mail_dispatch` side table, written in the same transaction as the mail row; bodies and dedupe keys are never read. **The one producer is the supervisor nudge, and no `chela orchestrate` or `supervisor run` path reaches it today** (batch runs leave the nudge off), so a real batch reports `mail: 0 rows joined` until a producer is wired. The inbound X6 adapter bridge (an adapter's message arriving as dispatch-correlated mail) is not built. Follow-up for the bridge: tracked separately; join scope: [#254](https://github.com/gobikom/chela/issues/254).
+1. `--issues` intake is built as team-only by default ([Issue intake](#issue-intake)); there is no other tracker intake. Tracked in [#253](https://github.com/gobikom/chela/issues/253).
+2. Restart is verified by a fresh-process report that joins task, dispatch, budget observation and mail rows by dispatch id (`orchestrate_report_restart_x7_contract`, `orchestrate_report_mail_absent_on_old_store`). The mail join reads the `mail_dispatch` side table, written in the same transaction as the mail row; bodies and dedupe keys are never read. **The one producer is the supervisor nudge, and no `chela orchestrate` or `supervisor run` path reaches it today** (batch runs leave the nudge off), so a real batch reports `mail: 0 rows joined` until a producer is wired. The inbound X6 adapter bridge (an adapter's message arriving as dispatch-correlated mail) is not built. Bridge follow-up: [#266](https://github.com/gobikom/chela/issues/266); join scope: [#254](https://github.com/gobikom/chela/issues/254).
 3. The worker catalog is under `$HOME/.chela`, not `$CHELA_HOME`.
 4. Compaction belongs to P6 conversation tests; the orchestrate loop has no conversation to compact.
 5. Path tracing is Linux/`strace` only. Inherited exceptions include a native child's `models.lastgood.yaml`, the default `agents_dir`, and the foreign child's non-isolated HOME. Linux B2 trace follow-up: [#250](https://github.com/gobikom/chela/issues/250).

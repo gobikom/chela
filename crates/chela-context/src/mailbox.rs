@@ -1659,6 +1659,36 @@ NN state='bogus'";
         assert!(!v1.contains("dispatch"), "{v1}");
     }
 
+    /// #267 A-M1/A-L1: a view or a wrong-shaped table named `mail_dispatch` is a named install
+    /// error (never a panic), and the object is left in place.
+    #[test]
+    fn mail_dispatch_name_conflicts_are_named_errors() {
+        for (plant, kind) in [
+            ("CREATE VIEW mail_dispatch AS SELECT 1", "view"),
+            ("CREATE INDEX mail_dispatch ON mail_messages(id)", "index"),
+        ] {
+            let db = mem();
+            batch(&db, &format!("DROP TABLE mail_dispatch; {plant}"));
+            let e = install_err(&db);
+            assert!(
+                e.contains("mail_dispatch") && e.contains(kind),
+                "{kind}: {e}"
+            );
+            assert!(db.is_autocommit());
+        }
+        let db = mem();
+        batch(
+            &db,
+            "DROP TABLE mail_dispatch; CREATE TABLE mail_dispatch (x TEXT)",
+        );
+        let e = install_err(&db);
+        assert!(e.contains("mail_dispatch does not match"), "{e}");
+        assert_eq!(
+            object_sql(&db, "mail_dispatch"),
+            "CREATE TABLE mail_dispatch (x TEXT)"
+        );
+    }
+
     /// #254 M-2: the side row is written in the send transaction; a dedupe reuse, a refused
     /// send and an invalid dispatch id leave no extra row.
     #[test]
