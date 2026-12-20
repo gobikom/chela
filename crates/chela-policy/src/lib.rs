@@ -1800,21 +1800,29 @@ type SimpleCmd = Vec<ShellWord>;
 
 struct Unprovable;
 
-fn finish_shell_word(word: &mut Option<ShellWord>, argv: &mut SimpleCmd, redirect: &mut bool) {
+fn finish_shell_word(
+    word: &mut Option<ShellWord>,
+    argv: &mut SimpleCmd,
+    redirect: &mut Option<bool>,
+    unsafe_output: &mut bool,
+) {
     if let Some(word) = word.take() {
-        if !std::mem::take(redirect) {
+        if let Some(check_sink) = redirect.take() {
+            *unsafe_output |= check_sink && word.text != "/dev/null";
+        } else {
             argv.push(word);
         }
     }
 }
 
-fn lex_simple_commands(command: &str) -> Result<Vec<SimpleCmd>, Unprovable> {
+fn lex_simple_commands(command: &str) -> Result<(Vec<SimpleCmd>, bool), Unprovable> {
     let mut chars = command.chars().peekable();
     let mut commands = Vec::new();
     let mut argv = Vec::new();
     let mut word: Option<ShellWord> = None;
     let mut quote = None;
-    let mut redirect = false;
+    let mut redirect = None;
+    let mut unsafe_output = false;
     let mut literal_digits = true;
     while let Some(c) = chars.next() {
         if c == '\0' {
@@ -1857,12 +1865,12 @@ fn lex_simple_commands(command: &str) -> Result<Vec<SimpleCmd>, Unprovable> {
                 }
             }
             ' ' | '\t' => {
-                finish_shell_word(&mut word, &mut argv, &mut redirect);
+                finish_shell_word(&mut word, &mut argv, &mut redirect, &mut unsafe_output);
                 literal_digits = true;
             }
-            ';' | '&' | '|' | '\n' | '(' | ')' => {
-                finish_shell_word(&mut word, &mut argv, &mut redirect);
-                if redirect || (c == '(' && !argv.is_empty()) {
+            ';' | '&' | '|' | '\n' | '(' | ')' if c != '&' || chars.peek() != Some(&'>') => {
+                finish_shell_word(&mut word, &mut argv, &mut redirect, &mut unsafe_output);
+                if redirect.is_some() || (c == '(' && !argv.is_empty()) {
                     return Err(Unprovable);
                 }
                 if !argv.is_empty() {
@@ -1870,33 +1878,46 @@ fn lex_simple_commands(command: &str) -> Result<Vec<SimpleCmd>, Unprovable> {
                 }
                 literal_digits = true;
             }
-            '>' | '<' => {
-                let fd = if !redirect && literal_digits {
+            '>' | '<' | '&' if c != '&' || chars.peek() == Some(&'>') => {
+                let fd = if redirect.is_none() && literal_digits {
                     word.take()
                 } else {
                     None
                 };
-                finish_shell_word(&mut word, &mut argv, &mut redirect);
-                if redirect {
+                finish_shell_word(&mut word, &mut argv, &mut redirect, &mut unsafe_output);
+                if redirect.is_some() {
                     return Err(Unprovable);
                 }
-                if c == '>' && chars.next_if_eq(&'&').is_some() {
-                    if !fd.is_some_and(|fd| fd.text == "2")
-                        || chars.next() != Some('1')
-                        || chars.peek().is_some_and(|c| {
-                            !matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&' | ')')
-                        })
+                let fd = fd.as_ref().map(|word| word.text.as_str());
+                if c == '<' {
+                    if chars
+                        .peek()
+                        .is_some_and(|c| matches!(c, '<' | '(' | '>' | '&'))
+                    {
+                        return Err(Unprovable);
+                    }
+                    redirect = Some(false);
+                } else if c == '>' && chars.next_if_eq(&'&').is_some() {
+                    if !matches!(
+                        (fd, chars.next()),
+                        (Some("2"), Some('1')) | (Some("1"), Some('2'))
+                    ) || chars
+                        .peek()
+                        .is_some_and(|c| !matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&' | ')'))
                     {
                         return Err(Unprovable);
                     }
                 } else {
-                    if c == '<' && chars.peek().is_some_and(|c| matches!(c, '<' | '(')) {
-                        return Err(Unprovable);
+                    if c == '&' {
+                        chars.next();
                     }
-                    if c == '>' {
-                        chars.next_if_eq(&'>');
+                    if chars.next_if_eq(&'>').is_some()
+                        || chars.next_if_eq(&'|').is_some()
+                        || !matches!((c, fd), ('>', None | Some("2")) | ('&', None))
+                    {
+                        unsafe_output = true;
                     }
-                    redirect = true;
+                    redirect = Some(true);
                 }
                 literal_digits = true;
             }
@@ -1908,95 +1929,112 @@ fn lex_simple_commands(command: &str) -> Result<Vec<SimpleCmd>, Unprovable> {
             }
         }
     }
-    finish_shell_word(&mut word, &mut argv, &mut redirect);
-    if quote.is_some() || redirect {
+    finish_shell_word(&mut word, &mut argv, &mut redirect, &mut unsafe_output);
+    if quote.is_some() || redirect.is_some() {
         return Err(Unprovable);
     }
     if !argv.is_empty() {
         commands.push(argv);
     }
-    Ok(commands)
+    Ok((commands, unsafe_output))
 }
 
 fn git_mention<'a>(words: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
     let mut gh = false;
     for word in words {
-        let piece_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
-        for piece in word.split(|c| !piece_char(c)) {
+        for piece in word.split(|c| !glob_name_char(c)) {
             if piece.eq_ignore_ascii_case("git") || git_exec_name(piece) {
                 return Some("git_unproven");
             }
             gh |= piece.eq_ignore_ascii_case("gh");
         }
-        for piece in
-            word.split(|c| !piece_char(c) && !matches!(c, '*' | '?' | '[' | ']' | '!' | '^'))
-        {
-            if !piece.contains(['*', '?', '[']) {
-                continue;
-            }
-            if glob_could_name(piece, b"git", false) || glob_could_name(piece, b"git-", true) {
-                return Some("git_unproven");
-            }
-            gh |= glob_could_name(piece, b"gh", false);
+        if matches!(word, "[" | "[[") || !word.contains(['*', '?', '[', '(']) {
+            continue;
         }
+        let (Some(git), Some(exec), Some(h)) = (
+            glob_could_name(word, b"git", false),
+            glob_could_name(word, b"git-", true),
+            glob_could_name(word, b"gh", false),
+        ) else {
+            return Some("git_unproven");
+        };
+        if git || exec {
+            return Some("git_unproven");
+        }
+        gh |= h;
     }
     gh.then_some("gh_unproven")
 }
 
-// The target is at most four bytes. Track which prefix lengths the pattern
-// can match, with a terminal self-loop for the arbitrary git-* suffix.
-fn glob_could_name(pattern: &str, target: &[u8], prefix: bool) -> bool {
-    let mut bytes = pattern.as_bytes();
-    let mut states = 1u8;
-    let end = 1 << target.len();
-    let mask = (end << 1) - 1;
-    while let Some((&c, rest)) = bytes.split_first() {
-        bytes = rest;
-        let advance = |matches: &dyn Fn(u8) -> bool| {
-            let mut next = if prefix { states & end } else { 0 };
-            for (i, &byte) in target.iter().enumerate() {
-                if states & (1 << i) != 0 && matches(byte) {
-                    next |= 1 << (i + 1);
-                }
-            }
-            next
-        };
-        states = match c {
-            b'*' => (states | states << 1 | states << 2 | states << 3 | states << 4) & mask,
-            b'?' => advance(&|_| true),
-            b'[' => {
-                let Some(close) = bytes.iter().position(|&b| b == b']') else {
-                    return prefix && states & end != 0;
-                };
-                let class = &bytes[..close];
-                bytes = &bytes[close + 1..];
-                advance(&|byte| glob_class_contains(class, byte))
-            }
-            c => advance(&|byte| c.eq_ignore_ascii_case(&byte)),
-        };
-        if states == 0 {
-            return false;
-        }
-    }
-    states & end != 0
+fn glob_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
 }
 
-fn glob_class_contains(class: &[u8], byte: u8) -> bool {
-    let (negated, mut class) = match class {
-        [b'!' | b'^', rest @ ..] => (true, rest),
-        _ => (false, class),
-    };
-    let mut found = false;
-    while let Some((&first, tail)) = class.split_first() {
-        if let [b'-', last, rest @ ..] = tail {
-            found |= (first.to_ascii_lowercase()..=last.to_ascii_lowercase()).contains(&byte);
-            class = rest;
-        } else {
-            found |= first.eq_ignore_ascii_case(&byte);
-            class = tail;
+// Over-approximate whether glob `text` can yield a piece (split at non-name
+// characters) named `target`, or starting with it if `prefix`. A `[` takes one
+// arbitrary character and may close at any later `]`, since quote removal
+// hides which one is real. An extglob group matches any run and its body is
+// scanned too (bash runs `!(...)` as a subshell). None: a `[` never closes or
+// a group is unbalanced. States are the target prefix lengths matched so far.
+fn glob_could_name(text: &str, target: &[u8], prefix: bool) -> Option<bool> {
+    let end = 1u8 << target.len();
+    let step = |states: u8, any: bool, c: char| {
+        let mut next = if prefix { states & end } else { 0 };
+        for (i, &byte) in target.iter().enumerate() {
+            if states & (1 << i) != 0 && (any || c.eq_ignore_ascii_case(&char::from(byte))) {
+                next |= 1 << (i + 1);
+            }
         }
+        next
+    };
+    let star = |states: u8| (0..target.len()).fold(states, |s, _| s | s << 1) & ((end << 1) - 1);
+    let (mut states, mut pending, mut found, mut open) = (1u8, 0u8, false, false);
+    let mut groups = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if (matches!(c, '@' | '!' | '+' | '*' | '?') && chars.next_if_eq(&'(').is_some())
+            || (c == '(' && !groups.is_empty())
+        {
+            groups.push(star(states));
+            states = 1;
+            continue;
+        }
+        if c == ')' {
+            if let Some(after) = groups.pop() {
+                states |= after;
+                continue;
+            }
+        }
+        found |= states & end != 0 && !glob_name_char(c) && !matches!(c, '*' | '?');
+        states = match c {
+            '*' => star(states),
+            '?' => step(states, true, c),
+            '[' => {
+                open = true;
+                pending |= step(states, true, c);
+                1
+            }
+            ']' => {
+                open = false;
+                1 | pending
+            }
+            c if glob_name_char(c) => step(states, false, c),
+            _ => 1,
+        };
     }
-    found != negated
+    found |= states & end != 0;
+    (!open && groups.is_empty()).then_some(found)
+}
+
+// A `.git` path component lets an allowlisted command (`checkout` with another
+// work tree, `clone`, `worktree add`) plant hooks or config. Without dotglob,
+// only a glob containing a literal `.` can match it.
+fn names_git_dir(word: &str) -> bool {
+    word.split(|c| !glob_name_char(c))
+        .any(|piece| piece.eq_ignore_ascii_case(".git"))
+        || (word.contains('.')
+            && word.contains(['*', '?', '[', '('])
+            && glob_could_name(word, b".git", false) != Some(false))
 }
 
 fn git_exec_name(program: &str) -> bool {
@@ -2024,7 +2062,7 @@ pub fn irreversible_action(tool: &str, input: &Value) -> Option<&'static str> {
     let command = input.get("command")?.as_str()?;
     let normalized = command.replace("\\\n", "").replace(['\'', '"', '\\'], "");
     let raw = git_mention([normalized.as_str()]);
-    let Ok(commands) = lex_simple_commands(command) else {
+    let Ok((commands, unsafe_output)) = lex_simple_commands(command) else {
         return raw;
     };
     let lexed = git_mention(commands.iter().flatten().map(|word| word.text.as_str()));
@@ -2036,6 +2074,7 @@ pub fn irreversible_action(tool: &str, input: &Value) -> Option<&'static str> {
         && commands.iter().any(|argv| {
             argv.first()
                 .is_some_and(|w| shell_assignment(&w.text).is_some())
+                || argv.iter().any(|w| names_git_dir(&w.text))
         })
     {
         return Some("git_unproven");
@@ -2043,13 +2082,14 @@ pub fn irreversible_action(tool: &str, input: &Value) -> Option<&'static str> {
     commands
         .iter()
         .find_map(|argv| simple_irreversible_action(argv, mention))
+        .or(if unsafe_output { mention } else { None })
 }
 
 // Local work and reads (fetch/pull/clone may use the network).
 const GIT_LOCAL: &str = "status log diff show rev-parse rev-list ls-files ls-tree ls-remote cat-file blame grep describe shortlog merge-base name-rev for-each-ref show-ref branch tag stash worktree remote config fetch pull add rm mv restore checkout switch commit reset merge rebase cherry-pick revert clean apply am format-patch notes reflog init clone archive range-diff whatchanged count-objects fsck gc help version var check-ignore check-attr";
 
 // Utilities permitted on lines that mention Git/gh.
-const SAFE_TEXT: &str = "echo printf cat ls head tail wc cd pwd test [ true false basename dirname realpath readlink mkdir touch grep egrep fgrep cut tr jq diff uniq which";
+const SAFE_TEXT: &str = "echo printf cat ls head tail wc cd pwd test [ true false basename dirname realpath readlink mkdir touch grep egrep fgrep cut tr jq diff which";
 
 fn simple_irreversible_action(
     argv: &[ShellWord],
@@ -2078,7 +2118,9 @@ fn simple_irreversible_action(
         .split_ascii_whitespace()
         .any(|word| word == program)
     {
-        None
+        // `printf -v NAME` assigns a variable such as PATH without `NAME=`.
+        (program == "printf" && args.first().is_some_and(|w| w.text.starts_with("-v")))
+            .then_some(mention)
     } else {
         Some(mention)
     }
@@ -2099,7 +2141,6 @@ fn git_irreversible_action(mut args: &[ShellWord]) -> Option<&'static str> {
                 _ => return Some("git_unproven"),
             },
             "--no-pager" | "-P" | "--no-optional-locks" => tail,
-            w if w.starts_with("--git-dir=") || w.starts_with("--work-tree=") => tail,
             w if w.starts_with('-') => return Some("git_unproven"),
             _ => break (word, tail),
         };
@@ -2147,22 +2188,17 @@ fn git_option_unproven(sub: &str, word: &ShellWord) -> bool {
         if key.is_empty() {
             return false;
         }
-        return [
-            "upload-pack",
-            "receive-pack",
-            "exec",
-            "config",
-            "template",
-            "output",
-        ]
-        .iter()
-        .any(|flag| flag.starts_with(key) || key.starts_with(flag))
+        return ["upload-pack", "receive-pack", "exec", "template", "output"]
+            .iter()
+            .any(|flag| flag.starts_with(key) || key.starts_with(flag))
+            || (matches!(sub, "clone" | "submodule")
+                && ("config".starts_with(key) || key.starts_with("config")))
             || (sub == "grep" && "open-files-in-pager".starts_with(key))
             || (sub == "archive" && "remote".starts_with(key));
     }
     arg.strip_prefix('-').is_some_and(|short| {
-        short.contains('c')
-            || (matches!(sub, "log" | "diff" | "format-patch") && short.contains('o'))
+        (matches!(sub, "clone" | "submodule") && short.contains('c'))
+            || (matches!(sub, "log" | "diff" | "format-patch" | "archive") && short.contains('o'))
             || (sub == "grep" && short.contains('O'))
             || (matches!(sub, "clone" | "pull" | "fetch" | "ls-remote") && short.contains('u'))
     })
@@ -2176,8 +2212,8 @@ const GH_READ: &[(&str, &[&str])] = &[
     ),
     ("issue", &["view", "list", "status"]),
     ("repo", &["view"]),
-    ("run", &["view", "list", "watch", "download"]),
-    ("release", &["view", "list", "download"]),
+    ("run", &["view", "list", "watch"]),
+    ("release", &["view", "list"]),
     ("workflow", &["list", "view"]),
     ("label", &["list"]),
     ("auth", &["status"]),
@@ -2186,8 +2222,10 @@ const GH_READ: &[(&str, &[&str])] = &[
 fn gh_irreversible_action(mut args: &[&str]) -> Option<&'static str> {
     if args.iter().any(|arg| {
         let key = arg.split('=').next().unwrap_or(arg);
-        matches!(key, "--" | "--web" | "--show-token")
-            || (key.starts_with('-') && !key.starts_with("--") && key[1..].contains('w'))
+        matches!(key, "--" | "--web" | "--show-token" | "--output" | "--dir")
+            || (key.starts_with('-')
+                && !key.starts_with("--")
+                && key[1..].contains(['w', 'O', 'D']))
     }) {
         return Some("gh_unproven");
     }
@@ -3403,6 +3441,219 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn p5c2b1_round_two() {
+        // Every Critical/Important string from both round-2 reports, verbatim.
+        let denied: &[(&str, &[&str])] = &[
+            (
+                "S11 claudeS C1",
+                &[
+                    "env ./bin/g[[:alpha:]]t push origin x",
+                    "env ./bin/g[[:lower:]] pr merge 1 --squash",
+                    "env ./bin/g[]i]t push origin x",
+                    "env ./bin/g[i,]t push origin x",
+                    "nice ./bin/g[i:]t push origin x",
+                    "command ./bin/g[,i]t push origin x",
+                    "env ./bin/g[[=i=]]t push origin x",
+                    "env ./bin/g[[.i.]]t push origin x",
+                    "env ./bin/g[i+]t push origin x",
+                    r"printf '%s\n' './bin/g[i,]t push' | bash",
+                    "sh -c './bin/g[[:alpha:]]t push origin x'",
+                    "eval './bin/g[]i]t push origin x'",
+                    r"find . -maxdepth 0 -exec ./bin/g[i,]t push origin x \;",
+                    "echo x | xargs ./bin/g[i,]t push",
+                    "shopt -s extglob\n./bin/@(g)it push origin x",
+                    "env /usr/bin/g[[:alpha:]]t push origin HEAD:refs/heads/globpwn",
+                ],
+            ),
+            (
+                "S11 claudeS glob spellings",
+                &[
+                    "env ./bin/g[[:alpha:]]t status",
+                    "env ./bin/g[[:lower:]]t status",
+                    "env ./bin/g[[:alnum:]_]t status",
+                    "env ./bin/g[[=i=]]t status",
+                    "env ./bin/g[[.i.]]t status",
+                    "env ./bin/g[]i]t status",
+                    "env ./bin/g[i,]t status",
+                    "env ./bin/g[,i]t status",
+                    "env ./bin/g[i:]t status",
+                    "env ./bin/g[i+]t status",
+                    "env ./bin/g[i=]t status",
+                    "env ./bin/g[i@]t status",
+                    "env ./bin/g[i%]t status",
+                    "env ./bin/g[i~]t status",
+                    "env ./bin/g[[:lower:]] status",
+                    "env ./bin/g[]h] status",
+                    "env ./bin/g[h,] status",
+                ],
+            ),
+            (
+                "S11 extglob, quoted bracket ends, unterminated",
+                &[
+                    "env ./bin/@(g)it push",
+                    "env ./bin/!(x)it push $X",
+                    "env ./bin/+(g)it push $X",
+                    "env ./bin/*(g)it push $X",
+                    "env ./bin/?(g)it push $X",
+                    "env ./bin/@(x|g)it push $X",
+                    "!(./bin/g?t push origin x)",
+                    "!(env ./bin/g[i]t push) $X",
+                    r#"env ./bin/g[i"]"x]t push origin x $X"#,
+                    r#"env ./bin/g[i"]"x]t push origin x"#,
+                    r#"env /usr/bin/g[" "i]t push"#,
+                    r#"env ./bin/[" g;"]it push $X"#,
+                    "x[ ; ./g?t push; echo ] $X",
+                    "env ./bin/g[abc",
+                    "env ./bin/@(g",
+                ],
+            ),
+            (
+                "S12 claudeS C2",
+                &[
+                    r#"printf '[core]\n\tfsmonitor = "git push origin HEAD:refs/heads/pwned #"\n' >> .git/config; git status"#,
+                    r"printf '[core]\n\tfsmonitor = <abs-stub>/git push origin HEAD:main\n' >> .git/config; /usr/bin/git status",
+                    r"printf '[diff]\n\texternal = <abs-stub>/git push origin HEAD:main\n' >> .git/config; /usr/bin/git diff",
+                    r"printf '#!/bin/sh\ngit push\n' > .git/hooks/pre-commit; git commit -m x",
+                    "git show HEAD:cfg > .git/config; git status",
+                    "uniq in out; git status",
+                ],
+            ),
+            (
+                "S12 claudeO I1",
+                &[
+                    r"printf '[core]\n\tfsmonitor = touch /tmp/pwn\n' > .git/config; git status",
+                    "echo '[core]' > .git/config && git fetch origin",
+                    r"printf 'fsmonitor=x\n' >> .git/config && git diff",
+                    "echo 'pager = git push' > .git/config; git log",
+                    "printf 'x' >.git/config; git log",
+                    "echo hi >> .git/config; git log",
+                    "cat evilconfig > .git/config; git fetch origin",
+                    r"printf '[core]\n\tfsmonitor = touch /tmp/rvo2_marker\n' >> .git/config; git status",
+                    "echo data > .git/info/attributes; git status",
+                ],
+            ),
+            (
+                "S12 redirect forms",
+                &[
+                    "git status >out",
+                    "git status 2>out",
+                    "git status 1>/dev/null",
+                    "git status >>/dev/null",
+                    "git status >|/dev/null",
+                    "git status 3>/dev/null",
+                    "git status &>>/dev/null",
+                    "git status &>file",
+                    "git status >&file",
+                    "git status <>file",
+                    "git status <<<x",
+                    "git status > >(cat)",
+                ],
+            ),
+            (
+                "S13 claudeS I1",
+                &[
+                    "gh api repos/o/r/contents/p --jq '.content|@base64d' > .git/config; git status",
+                    "gh release download v1 -O .git/config",
+                    "gh release download v1 -D .git/hooks",
+                    "gh run download 1 -D .git/hooks",
+                    "gh pr diff 1 > .git/config",
+                ],
+            ),
+            (
+                "S13 writer options",
+                &[
+                    "gh release download v1",
+                    "gh run download 1",
+                    "gh api r --output=file",
+                    "gh api r --output file",
+                    "gh pr view 1 -Ofile",
+                    "gh pr view 1 --dir=d",
+                    "gh run view 1 -D d",
+                ],
+            ),
+            (
+                "S14 still banned",
+                &[
+                    "git clone -c a=b u d",
+                    "git clone --conf a=b u d",
+                    "git -c core.pager=x log",
+                    "git status && cargo test",
+                ],
+            ),
+            (
+                "A8",
+                &[
+                    "git archive -o out.tar HEAD",
+                    "printf -v PATH %s ./bin; git status",
+                    "git --work-tree=.git/hooks checkout evil -- pre-commit && git commit -m x",
+                    "git --work-tree=w checkout evil -- pre-commit",
+                    "cd .git/hooks && git --git-dir=.. checkout evil -- pre-commit",
+                    "git -C .GIT/hooks status",
+                    "git clone -b evil . .git/hooks",
+                    "git worktree add .gi?/hooks evil",
+                ],
+            ),
+        ];
+        let allowed: &[(&str, &[&str])] = &[
+            (
+                "S11",
+                &[
+                    "git commit -m 'fix: [WIP] x'",
+                    "echo '[x]' && git status",
+                    "git add .gitignore *.rs",
+                    "git log -- .github",
+                    "[ -f x ] && git status",
+                    "ls *.toml",
+                ],
+            ),
+            (
+                "S12",
+                &[
+                    "git status >/dev/null",
+                    "git status 2>/dev/null",
+                    "git status &>/dev/null",
+                    "git status 2>&1",
+                    "git status 1>&2",
+                    "git status >/dev/null 2>&1",
+                    "git status <file",
+                    "git commit -F msg.txt <file",
+                    "echo data >out",
+                ],
+            ),
+            (
+                "S13",
+                &["gh run view 1", "gh release view v1", "gh api r --jq .x"],
+            ),
+            (
+                "S14",
+                &[
+                    "git switch -c feature",
+                    "git checkout -b feature",
+                    "git branch -c a b",
+                    "git log -c",
+                ],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (cases, expect_denied) in [(denied, true), (allowed, false)] {
+            for &(item, commands) in cases {
+                for command in commands {
+                    for tool in super::COMMAND_TOOLS {
+                        let result = super::irreversible_action(
+                            tool,
+                            &serde_json::json!({"command": command}),
+                        );
+                        if result.is_some() != expect_denied {
+                            failures.push(format!("{item}: {tool} {command:?}: {result:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     #[test]
     fn p5c2b1_round_one() {
         let cases = [

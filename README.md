@@ -778,18 +778,33 @@ MCP-discovered tool names and `msg_send` are not included.
 ### Irreversible actions in supervised children
 
 In ledger-supervised sessions, `bash` and `monitor_start` check the entire command line
-for Git or GitHub CLI names, including quote-split names and matching globs. When the line
+for Git or GitHub CLI names, including quote-split names and globs that could match them.
+Glob matching over-approximates: any bracket expression (POSIX classes included) counts as
+one arbitrary character that may close at any later `]`, an extglob group such as `@(...)`
+counts as any text, and an unclosed bracket or group counts as a mention. When the line
 mentions either, every simple command must be a supported Git operation, a supported GitHub
-CLI read, or an approved text or filesystem utility. Shell wrappers, environment assignments,
-and unrecognized shell syntax on such lines are denied. To commit a multiline message, write
-it to a file and use `git commit -F <file>` instead of command substitution.
+CLI read, or an approved text or filesystem utility. Shell wrappers, environment assignments
+(including `printf -v`), and unrecognized shell syntax on such lines are denied. Output
+redirects are denied on mentioning lines except `>/dev/null`, `2>/dev/null`, `&>/dev/null`,
+`2>&1`, and `1>&2`; input redirects from files are allowed. GitHub CLI downloads and
+file-output options (`-O`, `--output`, `-D`, `--dir`) are not allowlisted, nor is
+`git archive -o`. Words that name a `.git` path component, and Git's global `--git-dir` and
+`--work-tree` options, are denied on such lines because they let an allowed command such as
+`checkout` or `clone` write hooks or configuration. Expect denials for ordinary mixes such as `git status && cargo test`: run
+them as separate commands. To commit a multiline message, write it to a file and use
+`git commit -F <file>` instead of command substitution.
 
 A denial returns `irreversible_requires_human:<action>` to the model and records policy ID
 `gate.irreversible`, even if normal policy or session approval would allow the call.
 
-This is a command-text check, not a shell sandbox. It does not inspect scripts or hooks
-written by the child, host environment or configuration set outside the child, or runtime
-construction that has no recognizable Git/gh text after quote removal and glob matching.
+This is a command-text check, not a shell sandbox. It inspects one command line at a time.
+It cannot see a file the child wrote in an earlier command (a hook, `.git/config`,
+`~/.gitconfig`, `.git/info/attributes`, a script or a helper on `PATH`) that a later
+allowlisted Git command then runs, for example through `core.fsmonitor`, `core.pager` or a
+merge strategy. It does not inspect host environment or external configuration. It does not
+detect text built at run time with no literal Git/gh name after quote removal and glob
+matching, such as `$'\x67it'`, `g$''it`, `g$()it`, `g{i,}t` or `{g,x}it`, or tools that
+reach GitHub without those names (`hub`, `curl` to the API).
 Ordinary sessions, non-command tools, and foreign workers (`exec-claude`) are not covered.
 Supervisor approval for these actions comes in P5-c2b.
 
