@@ -28,7 +28,7 @@ use crate::tasks_cli::{
 const FILE_MAX: u64 = 1024 * 1024;
 const MAIL: &str = "mail: not joined (no dispatch-correlated mail in this release)";
 const FOREIGN_SCOPE: &str = "chela gates dispatch and result acceptance only; tool calls inside the Claude harness are not gated by chela";
-const NATIVE_SCOPE: &str = "chela gates dispatch, result acceptance, and the Git/GitHub CLI command lines it recognizes in bash/monitor_start (a command-text check; see README \"Irreversible actions\")";
+const NATIVE_SCOPE: &str = "chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in bash/monitor_start (a command-text check); it checks agent launches lexically in bash, monitor_start, and skill run, and refuses native delegation tools in supervised children (see README \"Irreversible actions in supervised children\")";
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum OrchestrateOptions {

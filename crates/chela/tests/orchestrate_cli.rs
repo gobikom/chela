@@ -192,10 +192,38 @@ impl Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
             // SAFETY: this is the process group created for this child.
             unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
             let _ = self.child.wait();
+        }
+    }
+}
+
+struct RestartStub<'a>(&'a Sandbox);
+
+impl Drop for RestartStub<'_> {
+    fn drop(&mut self) {
+        // The driver has been stopped and reaped. A stub that publishes its
+        // PID after this point sees the missing marker and exits without sleeping.
+        let _ = fs::remove_dir(self.0.path("t3.live"));
+        let Ok(raw) = fs::read_to_string(self.0.path("t3.pid")) else {
+            return;
+        };
+        let Ok(pid) = raw.trim().parse::<i32>() else {
+            return;
+        };
+        if pid <= 1 {
+            return;
+        }
+        // SAFETY: only the inert fixture in the private sandbox writes this
+        // marker. ExecWorker starts it in a new process group with PGID = PID.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        // The stub is a grandchild. After driver SIGKILL its adoptive parent
+        // reaps it; wait for the group to disappear without hanging on unwind.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(-pid, 0) } == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
         }
     }
 }
@@ -247,21 +275,25 @@ fn orchestrate_acceptance_five_tasks_kill_restart() {
         "/bin/cat >/dev/null",
         r#"prompt=$(/bin/cat)
 if [ "$prompt" = t3 ] && [ ! -e "${0%/*}/t3.pid" ]; then
-    printf '%s\n' "$$" > "${0%/*}/t3.pid.tmp"
-    /bin/mv "${0%/*}/t3.pid.tmp" "${0%/*}/t3.pid"
+    printf '%s\n' "$$" > "${0%/*}/t3.pid.tmp" || exit 1
+    /bin/mv "${0%/*}/t3.pid.tmp" "${0%/*}/t3.pid" || exit 1
+    [ -d "${0%/*}/t3.live" ] || exit 1
     exec /bin/sleep 120
 fi"#,
     );
     fs::write(&sb.bin, script).unwrap();
     let deadline = Instant::now() + Duration::from_secs(120);
+    // Drop order matters: stop and reap the driver before checking the stub marker.
+    fs::create_dir(sb.path("t3.live")).unwrap();
+    let stub = RestartStub(&sb);
     let mut first = Driver::spawn(&sb, sb.command().args(foreign_args(&sb)));
     let first_err = || fs::read_to_string(&first.stderr).unwrap();
     let pid_file = sb.path("t3.pid");
-    let pid: i32 = loop {
+    loop {
         if let Ok(raw) = fs::read_to_string(&pid_file) {
             let pid = raw.trim().parse::<i32>().unwrap();
             assert!(pid > 1);
-            break pid;
+            break;
         }
         assert!(
             first.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
@@ -269,18 +301,11 @@ fi"#,
             first_err()
         );
         std::thread::sleep(Duration::from_millis(20));
-    };
+    }
     let before = sb.rows();
     first.child.kill().unwrap();
     assert_eq!(first.child.wait().unwrap().signal(), Some(libc::SIGKILL));
-    // SAFETY: the private pid file identifies the inert stub, which execs sleep
-    // without changing PID. On Linux it may already have received parent-death SIGKILL.
-    if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
-    }
+    drop(stub);
     assert_eq!(
         before
             .iter()
@@ -334,25 +359,45 @@ fi"#,
     no_legacy_roots(&sb, &err);
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux and strace")]
-#[test]
-fn orchestrate_acceptance_trace() {
-    if !cfg!(target_os = "linux") {
-        eprintln!(
-            "SKIP orchestrate_acceptance_trace: requires Linux (host is {})",
-            std::env::consts::OS
-        );
-        return;
+fn trace_strace(host: &str, path: &std::ffi::OsStr) -> Result<PathBuf, String> {
+    if host != "linux" {
+        return Err(format!("requires Linux (host is {host})"));
     }
-    let strace = std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .map(|p| p.join("strace"))
-        .find(|p| p.is_file());
-    let Some(strace) = strace else {
-        eprintln!("SKIP orchestrate_acceptance_trace: strace not found on PATH");
-        return;
-    };
+    std::env::split_paths(path)
+        .map(|dir| dir.join("strace"))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .ok_or_else(|| "executable strace not found on PATH".into())
+}
+
+#[test]
+fn trace_preconditions_reject_unsupported_hosts_and_missing_strace() {
+    let sb = Sandbox::new();
+    let path = sb.root.path().as_os_str();
+    assert_eq!(
+        trace_strace("macos", path).unwrap_err(),
+        "requires Linux (host is macos)"
+    );
+    let missing = "executable strace not found on PATH";
+    assert_eq!(trace_strace("linux", path).unwrap_err(), missing);
+    let fake = sb.path("strace");
+    File::create(&fake).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(trace_strace("linux", path).unwrap_err(), missing);
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(trace_strace("linux", path).unwrap(), fake);
+}
+
+#[test]
+#[ignore = "requires Linux and strace; run with --ignored"]
+fn orchestrate_acceptance_trace() {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let strace = trace_strace(std::env::consts::OS, &path)
+        .unwrap_or_else(|reason| panic!("orchestrate_acceptance_trace: {reason}"))
+        .canonicalize()
+        .unwrap();
     let sb = Sandbox::new();
     five_tasks(&sb);
     let trace = sb.path("trace");
@@ -982,6 +1027,30 @@ fn orchestrate_task_refusal_durable() {
             .is_empty()
     );
     assert!(!sb.path("spawned").exists());
+}
+
+#[test]
+fn orchestrate_report_native_scope() {
+    let sb = Sandbox::new();
+    let id = sb.seed(&sb.cwd, "orchestrate:rel", "rel");
+    Ledger::new(&mut sb.db(), &SystemClock)
+        .append_event(
+            id,
+            EventKind::DispatchStarted,
+            r#"{"attempt":1,"worker":"in-process"}"#,
+            Some("d-native"),
+            "start",
+            "test",
+        )
+        .unwrap();
+    let scope = "chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in bash/monitor_start (a command-text check); it checks agent launches lexically in bash, monitor_start, and skill run, and refuses native delegation tools in supervised children (see README \"Irreversible actions in supervised children\")";
+    let (code, out, err) = sb.run(&["orchestrate", "--report", "rel"]);
+    assert_eq!(code, 0, "{err}");
+    line(&out, &format!("gate scope (in-process): {scope}"));
+    let (code, out, err) = sb.run(&["orchestrate", "--report", "rel", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["gate_scope"]["in-process"], scope);
 }
 
 #[test]
