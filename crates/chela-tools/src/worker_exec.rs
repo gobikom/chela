@@ -28,7 +28,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use chela_context::ledger::SystemClock;
-use chela_context::mailbox::{self, MailError, MailStore, NewMail};
+use chela_context::mailbox::{self, DispatchRef, MailError, MailStore, NewMail};
 use chela_context::worker_result::{CostSummary, WorkerResult};
 use chela_context::WorkerStatus;
 use chela_kernel::capability::{
@@ -823,6 +823,11 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
                 "[supervisor nudge {n}] no progress seen recently. Continue the task, or finish and report your result.",
                 n = ctx.n
             ),
+            // #254: the report joins this mail to its dispatch by this stamp.
+            dispatch: Some(DispatchRef {
+                dispatch_id: ctx.dispatch_id.to_string(),
+                seq: ctx.n,
+            }),
         };
         let sent = MailStore::open_writer(&store_path)
             .and_then(|mut db| mailbox::send(db.conn(), &SystemClock, &mail));
@@ -3008,6 +3013,39 @@ mod tests {
             Some(format!("nudge:{}:1", job.dispatch_id).as_str())
         );
         assert_eq!(row.state, mailbox::MailState::Pending);
+        stop_and_reap(&mut worker, &handle, &f);
+    }
+
+    /// #254 M-5: the nudge mail is stamped with its dispatch id and `n` in the `mail_dispatch`
+    /// side table; a repeated nudge adds no second stamp.
+    #[test]
+    fn nudge_mail_carries_dispatch_ref() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
+        let f = Fixture::new("p6e2b-254", ALIVE_CHILD);
+        let mut worker = worker_for(&f, None);
+        let job = job(254, &spec("look", None));
+        let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
+        let cwd = slot_cwd(&worker, &handle);
+        let parent = SessionStore::open_or_create(&home.path().join("sessions.db"), "m", &cwd)
+            .expect("store");
+        std::fs::write(session_id_path(&worker, &handle), parent.session_id()).expect("id");
+        let ctx = nudge_ctx(&job, 3, 1500);
+        assert_eq!(worker.nudge(&handle, &ctx), NudgeOutcome::Delivered);
+        assert_eq!(worker.nudge(&handle, &ctx), NudgeOutcome::Delivered);
+        let db_path = home.path().join("sessions.db");
+        let row = only_mail_row(&db_path);
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let q = "SELECT mail_id, dispatch_id, seq FROM mail_dispatch";
+        let stamps: Vec<(i64, String, i64)> = db
+            .prepare(q)
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(stamps, [(row.id, job.dispatch_id.to_string(), 3)]);
         stop_and_reap(&mut worker, &handle, &f);
     }
 
