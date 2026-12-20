@@ -161,7 +161,8 @@ const PINNED_BUDGET_ENV: [&str; 7] = [
     "CHELA_PAID_BUDGET_WARN_PERCENT",
 ];
 
-fn pinned_budget_env() -> impl Iterator<Item = &'static str> {
+/// The fixed, ordered budget keys used by foreign admission (also for key-only diagnostics).
+pub fn pinned_budget_env() -> impl Iterator<Item = &'static str> {
     PINNED_BUDGET_ENV.into_iter()
 }
 
