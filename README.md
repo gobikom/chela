@@ -866,7 +866,9 @@ non-launchers, such as `cargo test -p chela`, are not agent launches.
 
 This is a lexical Bash check, not an OS execution boundary. Residuals include plain
 `/bin/sh` grammar, other shell expansions, interpreter payloads such as `echo '…' | bash`,
-unmodelled launchers such as `cargo run -p chela`, renamed binaries and worker-written scripts.
+agent names supplied to `xargs` on stdin, command aliases installed with `hash -p`,
+unmodelled launchers such as `cargo run -p chela`, `caffeinate` and `script`, renamed
+binaries, and worker-written scripts.
 
 The legacy Git/gh check can veto approval even when those names appear only in an agent
 prompt. Put that prompt in a file or leave Git/gh words off the launch line. Other

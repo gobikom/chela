@@ -1339,7 +1339,8 @@ chela-store = 597
 # Review round 2: structural eligibility and evidence fixes, 3409 to 3446.
 # Review round 3: ASCII approval allowlist and evidence normalization, 3446 to 3604.
 # Review round 4: bounded lexical evidence hardening, 3604 to 3821.
-chela-policy = 3821
+# Review round 5: fail-closed index and shell option evidence, 3821 to 3833.
+chela-policy = 3833
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 # 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
 # 1850 -> 2150 (chela#517): 17 kernel+UX improvements — B1 bash description display,
@@ -2508,8 +2509,8 @@ chela = 22353
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 # chela epic 43 P5-d review round 1: total 113074 to 113131, measured by scripts/loc-gate.sh.
 [total]
-# Review rounds 2–4: 113131 to 113168, then 113326, then 113543 (+217 in chela-policy).
-max = 113543
+# Review rounds 2–5: 113131 to 113168, 113326, 113543, then 113555 (+12 in chela-policy).
+max = 113555
 
 [production_budget_history]
 # PR 239 fix round 1: total 112662 to 112677, measured by scripts/loc-gate.sh.

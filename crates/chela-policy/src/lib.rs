@@ -2465,7 +2465,7 @@ fn finish_agent_word(
             *evidence |= hit;
         }
         if !std::mem::take(redirect) {
-            *leading &= agent_assignment(&word.text);
+            *leading = *leading && !word.quoted && agent_assignment(&word.text);
             words.push(word);
         }
     }
@@ -2497,7 +2497,12 @@ fn launcher_agent_evidence(program: &str, argv: &[AgentWord]) -> bool {
         {
             return true;
         }
-        payload_next = shell_seen && arg.text == "-c";
+        // Long options and the command-string operand itself are not short flags.
+        payload_next = !payload_next
+            && shell_seen
+            && arg.text.strip_prefix('-').is_some_and(|flags| {
+                flags.contains('c') && flags.bytes().all(|b| b.is_ascii_alphabetic())
+            });
         shell_seen |= shell(&arg.text);
     }
     payloads().any(|w| has_agent_token(w) || (package && agent_tokens(w).any(agent_package)))
@@ -2526,9 +2531,12 @@ fn agent_evidence(command: &str) -> bool {
     let mut evidence = false;
     let mut brace_expansion = false;
     let mut leading = true;
+    let index_separator = |c| " \t\n;|&<>()".contains(c);
     let mut index_depth = 0_usize;
     loop {
         let next = chars.next();
+        // Never let absorbed separators suppress the whole-line evidence pass.
+        unsupported |= index_depth > 0 && next.is_some_and(index_separator);
         match next {
             Some('\\') if quote != Some('\'') => {
                 let word = word.get_or_insert_with(AgentWord::default);
@@ -2538,6 +2546,7 @@ fn agent_evidence(command: &str) -> bool {
                     word.text.push('\\');
                     continue;
                 };
+                unsupported |= index_depth > 0 && index_separator(escaped);
                 if quote == Some('"') && !matches!(escaped, '"' | '\\' | '$' | '`') {
                     word.text.push('\\');
                 }
@@ -2616,6 +2625,8 @@ fn agent_evidence(command: &str) -> bool {
                     &mut brace_expansion,
                 );
                 unsupported |= redirect;
+                // A redirection target is not a leading assignment word.
+                leading = false;
                 match c {
                     '<' => {
                         unsupported |= chars.next_if(|c| matches!(c, '<' | '&' | '>')) == Some('<')
@@ -2643,7 +2654,8 @@ fn agent_evidence(command: &str) -> bool {
                 unsupported |= matches!(c, '`' | '\0')
                     || (c == '$' && matches!(chars.peek(), Some('(' | '{')));
                 let word = word.get_or_insert_with(AgentWord::default);
-                if c == '[' && leading && !redirect && agent_identifier(&word.text) {
+                if c == '[' && leading && !redirect && !word.quoted && agent_identifier(&word.text)
+                {
                     index_depth = 1;
                 }
                 word.glob |= matches!(c, '*' | '?' | '[');
@@ -2674,7 +2686,7 @@ fn agent_evidence(command: &str) -> bool {
         leading = true;
         if let Some((head, args)) = argv.split_first() {
             let program = shell_basename(&head.text);
-            let keyword = "if then else elif fi for while until do done case esac in function select ! time coproc { } eval source ."
+            let keyword = "if then else elif fi for while until do done case esac in function select ! time coproc { } eval source . trap"
                 .split_ascii_whitespace()
                 .any(|s| s.eq_ignore_ascii_case(&head.text));
             unsupported |= keyword;
@@ -4483,6 +4495,27 @@ mod tests {
     }
 
     #[test]
+    fn p5d_r7_shell_short_options() {
+        p5d_expect_unproven(&[
+            "bash -lc 'ch?la -p x'",
+            "env bash -lc 'ch?la -p x'",
+            "bash -ec 'ch?la -p x'",
+            "sh -xc 'ch?la -p x'",
+            "BASH -cl 'ch?la -p x'",
+        ]);
+        p5d_expect_unproven(&[
+            "bash -c 'ch?la -p x'",
+            "bash -ec 'chela -p x'",
+            "sh -xc 'c{h,x}ela -p x'",
+        ]);
+        p5d_labels(&[
+            ("bash -l 'ch?la -p x'", None),
+            ("bash --norc 'ch?la -p x'", None),
+            ("bash -lc true 'ch?la -p x'", None),
+        ]);
+    }
+
+    #[test]
     fn p5d_r6_time_launcher() {
         p5d_expect_unproven(&["/usr/bin/time chela -p x", "/usr/bin/time -l claude -p x"]);
     }
@@ -4495,6 +4528,44 @@ mod tests {
             "A[1 + 1]=x chela -p x",
             "A[k;]=1 chela -p x",
             "X=1 A[B[a | b]; c]+=x chela -p x",
+        ]);
+    }
+
+    #[test]
+    fn p5d_r7_index_boundaries() {
+        p5d_expect_unproven(&[
+            "'A'[;chela -p x;]=$HOME",
+            r"\A[;claude -p x;]=$HOME",
+            r#""A"[ ; codex exec y ; ]=$HOME"#,
+            "B+=1 'A'[;chela -p x;]=$HOME",
+            "'X'=1 A[;chela -p x;]=$HOME",
+            "'A'[;chela -p x;]=1 <&3",
+            "'A'[;chela -p x;]=1 >&3",
+            "'A'[;env chela -p x;]=$HOME",
+            "'A'[;./chela -p x;]=$HOME",
+            "'A'[;timeout 5 claude -p x;]=$HOME",
+            "'A'[;chela -p x &]=$HOME",
+            ">f A[;chela -p x;]=$HOME",
+            "'A'[;chela -p x;]=1",
+            "'A'[;env chela -p x;]=1",
+            "'A'[;./chela -p x;]=1",
+            "'A'[;timeout 5 claude -p x;]=1",
+            "'A'[;chela -p x &]=1",
+            "A[;chela -p x;]=1",
+            "B+=1 A[\nchela -p x\n]=1",
+        ]);
+    }
+
+    #[test]
+    fn p5d_r7_trap_evidence() {
+        p5d_expect_unproven(&["trap 'chela -p x' EXIT"]);
+        p5d_labels(&[
+            ("trap 'echo done' EXIT", None),
+            ("echo chela | xargs -I{} {} -p x", None),
+            ("printf chela | xargs -I% % -p x", None),
+            ("hash -p ./bin/chela ls; ls -p x", None),
+            ("caffeinate chela -p x", None),
+            ("script -q /dev/null chela -p x", None),
         ]);
     }
 
