@@ -779,6 +779,7 @@ mod tests {
             summary: summary.into(),
             artifacts: Vec::new(),
             decisions: Vec::new(),
+            irreversible_requests: Vec::new(),
             pending: Vec::new(),
             git: None,
             chain_depth: 0,

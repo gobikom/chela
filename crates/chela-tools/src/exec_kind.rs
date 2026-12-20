@@ -288,6 +288,7 @@ fn decode_claude_stream(exit: Option<i32>, stdout: &Path) -> Result<WorkerResult
         summary,
         artifacts: Vec::new(),
         decisions: Vec::new(),
+        irreversible_requests: Vec::new(),
         pending: Vec::new(),
         git: None,
         chain_depth: 0,
@@ -394,7 +395,7 @@ impl ExecKind for ChelaPrint {
 
 /// Read at most `cap` bytes from `reader`: `None` when it holds more (never reads past
 /// `cap + 1` bytes, so a file that grows or a special file can not fill memory).
-fn read_bounded(reader: impl Read, cap: usize) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_bounded(reader: impl Read, cap: usize) -> std::io::Result<Option<Vec<u8>>> {
     let mut buf = Vec::new();
     reader.take(cap as u64 + 1).read_to_end(&mut buf)?;
     Ok((buf.len() <= cap).then_some(buf))
@@ -403,7 +404,7 @@ fn read_bounded(reader: impl Read, cap: usize) -> std::io::Result<Option<Vec<u8>
 /// Open the child-written result file without ever blocking or following a symlink: the child
 /// controls this path, so `O_NOFOLLOW` refuses a symlink and `O_NONBLOCK` makes opening a FIFO
 /// with no writer return at once (the caller then refuses it as not a regular file).
-fn open_result_file(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_result_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

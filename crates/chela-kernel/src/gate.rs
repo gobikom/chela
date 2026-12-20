@@ -2,10 +2,10 @@
 //! the fail-closed wrapper at the dispatch, accept-result and irreversible-action
 //! points (PRD row 5, decisions 5 and 7 of `epic43-finish-plan.md`).
 //!
-//! Callers: the Supervisor consults the gates at its Dispatch and Accept points
-//! through [`Composed`] (P5-b). No production caller asks for
-//! [`GatePoint::Irreversible`] yet, and the in-process `agent` spawn is not wired
-//! (P5-d pending).
+//! Callers: the Supervisor consults the gates at Dispatch, Accept and when a worker
+//! reports an irreversible denial. A gate Allow on such a report is recorded but
+//! still blocks; only a human CLI approval can authorize a future grant (P5-c2b-2b).
+//! The in-process `agent` spawn is not wired (P5-d pending).
 //!
 //! **Contract for implementors:** [`Gate::decide`] is synchronous, pure and
 //! non-blocking. It runs inline on the dispatch/accept path; a gate that blocks
@@ -209,7 +209,8 @@ impl Composed {
         Self::new(Vec::new())
     }
 
-    /// Gates whose explicit `Allow` may approve an `Irreversible` point.
+    /// Gates whose explicit `Allow` can change the recorded irreversible verdict.
+    /// This does not authorize a grant; that requires human CLI approval.
     #[must_use]
     pub fn with_irreversible_approvers(mut self, approvers: &[&str]) -> Self {
         self.irreversible_approvers = approvers.iter().map(|id| (*id).to_string()).collect();
@@ -325,6 +326,26 @@ pub fn sanitize_reason(reason: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+pub(crate) fn sanitize_irreversible_request(
+    request: &mut chela_context::worker_result::IrreversibleRequest,
+    redactor: &chela_context::redactor::SecretRedactor,
+) {
+    // R1-3: only printable ASCII is eligible, so printable Unicode lookalikes cannot
+    // make an approvable command appear to contain different text. Still redact for display.
+    let non_ascii = !request.command.bytes().all(|b| (0x20..=0x7e).contains(&b));
+    let displayed = redactor.one_line_safe(&request.command);
+    let changed = displayed != request.command;
+    request.command = displayed;
+    let capped = request.cap_command();
+    if non_ascii {
+        request.approvable = false;
+        request.unapprovable_reason = Some("non_ascii".into());
+    } else if changed && !capped {
+        request.approvable = false;
+        request.unapprovable_reason = Some("command_redacted_or_normalized".into());
+    }
 }
 
 /// Variation selectors are removed rather than spaced, preserving the base and other

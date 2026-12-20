@@ -35,8 +35,8 @@ use crate::agent_defs::{allowed_for, resolve_model, AgentDef, AgentRegistry};
 use crate::budget::{Kind, ProactiveBudget};
 use crate::spawn_gate::{decide, Chosen, Decision, Down, GateInput};
 use chela_context::worker_result::{
-    task_id_for, truncate_at_char_boundary, CostSummary, WorkerResult, WorkerStatus, SUMMARY_MAX,
-    WORKER_RESULT_SCHEMA,
+    task_id_for, truncate_at_char_boundary, CostSummary, IrreversibleRequest, WorkerResult,
+    WorkerStatus, SUMMARY_MAX, WORKER_RESULT_SCHEMA,
 };
 
 /// A child with no tool_call / tool_result / turn_end / message event for this long is killed.
@@ -875,6 +875,7 @@ fn ran_result(
     cost: CostSummary,
     duration_secs: f64,
     truncated: bool,
+    irreversible_requests: Vec<IrreversibleRequest>,
 ) -> WorkerResult {
     let (exit_reason, reason_cut) = truncate_at_char_boundary(&exit_reason, SUMMARY_MAX);
     let truncated = truncated || reason_cut;
@@ -888,6 +889,7 @@ fn ran_result(
         summary,
         artifacts: full.into_iter().collect(),
         decisions: Vec::new(),
+        irreversible_requests,
         pending: Vec::new(),
         git: None,
         chain_depth: 0,
@@ -900,8 +902,31 @@ fn ran_result(
     result.capped()
 }
 
+fn read_child_result(path: &Path) -> std::io::Result<String> {
+    use crate::exec_kind::{open_result_file, read_bounded, RESULT_MAX};
+    use std::io::{Error, ErrorKind};
+
+    // Reject the whole file rather than forwarding a partially processed command.
+    let file = open_result_file(path)?;
+    let kind = file.metadata()?.file_type();
+    if !kind.is_file() {
+        return Err(Error::from(if kind.is_dir() {
+            ErrorKind::IsADirectory
+        } else {
+            ErrorKind::InvalidData
+        }));
+    }
+    let bytes = read_bounded(file, RESULT_MAX)?
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "result file exceeds byte limit"))?;
+    String::from_utf8(bytes).map_err(|err| Error::new(ErrorKind::InvalidData, err))
+}
+
 #[derive(Deserialize)]
 struct ChildResult {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    irreversible_requests: Vec<IrreversibleRequest>,
     // The one-shot --result writer already puts the structured turn error here.
     #[serde(default)]
     exit_reason: Option<String>,
@@ -1835,6 +1860,7 @@ impl SubagentContext {
         };
         // The ledger path's grant is the supervisor's sealed admit (one admit, one carve);
         // the agent-tool path admits here, as before.
+        let supervised = grant.is_some();
         let grant = match grant {
             Some(grant) => grant,
             None => match self.ceiling.admit(&Request::default()) {
@@ -2032,6 +2058,7 @@ impl SubagentContext {
                         child_cost_summary(None),
                         started.elapsed().as_secs_f64(),
                         false,
+                        Vec::new(),
                     ),
                 );
             }
@@ -2062,7 +2089,7 @@ impl SubagentContext {
         // After the wait: the child creates its log during startup, so a lookup right
         // after spawn would usually find nothing.
         let child_log = find_child_log(&self.logs(), &child_agent_id, pid, spawned_at);
-        let result_read = std::fs::read_to_string(&result_path);
+        let result_read = read_child_result(&result_path);
         let result: Option<ChildResult> = match &result_read {
             Ok(text) => match serde_json::from_str(text) {
                 Ok(result) => Some(result),
@@ -2109,6 +2136,10 @@ impl SubagentContext {
         } else {
             child_cost_summary(None)
         };
+        let irreversible_requests = result
+            .as_ref()
+            .filter(|_| exited_itself)
+            .map_or_else(Vec::new, |r| r.irreversible_requests.clone());
         let duration_secs = started.elapsed().as_secs_f64();
         let ran_out = |tool: Result<String, ToolError>,
                        status: WorkerStatus,
@@ -2129,6 +2160,7 @@ impl SubagentContext {
                     typed_cost.clone(),
                     duration_secs,
                     truncated,
+                    irreversible_requests.clone(),
                 ),
             )
         };
@@ -2248,6 +2280,29 @@ impl SubagentContext {
                     String::new(),
                     None,
                     false,
+                );
+            }
+            // Keep ordinary tool-call error handling, but let the ledger supervisor
+            // evaluate a report from a child whose typed block agrees with its exit.
+            if exit_code == chela_transport::ExitCode::Blocked.code()
+                && result.as_ref().is_some_and(|r| {
+                    r.status.as_deref() == Some(WorkerStatus::Blocked.as_str())
+                        && !irreversible_requests.is_empty()
+                })
+            {
+                let blocked = result.as_ref().expect("typed blocked result");
+                finish(status);
+                return ran_out(
+                    Err(ToolError::new(format!("child {detail}"))),
+                    WorkerStatus::Blocked,
+                    result_reason
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or("blocked")
+                        .to_owned(),
+                    exit_code,
+                    blocked.summary.clone(),
+                    None,
+                    blocked.truncated,
                 );
             }
             if exited && result_reason.is_none_or(str::is_empty) && !matches!(events, Some(Ok(_))) {
@@ -2392,11 +2447,19 @@ impl SubagentContext {
         }
         out.push('\n');
         out.push_str(summary.trim());
-        // Exited normally (the plan's P3-d1 table): `Completed`, the child's own exit
-        // reason when it gave one (else "done"), full text in `artifacts`.
+        // R1-8: a zero-exit ledger child can stop without completing. Keep the
+        // legacy success mapping for ordinary subagents and results without reports.
+        let status = if supervised
+            && !irreversible_requests.is_empty()
+            && result.status.as_deref() == Some(WorkerStatus::Stopped.as_str())
+        {
+            WorkerStatus::Stopped
+        } else {
+            WorkerStatus::Completed
+        };
         ran_out(
             Ok(out),
-            WorkerStatus::Completed,
+            status,
             result
                 .exit_reason
                 .filter(|r| !r.is_empty())
@@ -2481,6 +2544,7 @@ impl SubagentContext {
                 child_cost_summary(None),
                 began.elapsed().as_secs_f64(),
                 false,
+                Vec::new(),
             ))
         })
     }

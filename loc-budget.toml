@@ -465,7 +465,9 @@
 # PR 213 round 3: measured merge adds one line to main for the pinned-budget diagnostic.
 # 19506 -> 19642 (P4-e, Refs #43): carve view and bounded, terminal-first budget observation retries.
 # #226 R1: shared ledger call-ID prefix and formatted dispatch ID constructor (+5).
-chela-kernel = 19842
+# PR 235 initial reporting adds 244 lines; round one keeps the blocked result on human deny, adding 28.
+# PR 235 round two adds 5 lines for printable ASCII approval and the classifier re-check.
+chela-kernel = 20119
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -887,7 +889,9 @@ chela-kernel = 19842
 # PR #212 round 2: 24233 to 24256 for the bounded final event-log drain.
 # PR #212 round 3: 24256 to 24266 for the fixed end offset on the final drain.
 # PR #213 round 4: exact merged production count, seven below the prior cap.
-chela-tools = 24259
+# PR 235 initial transport adds 13 lines; round one preserves typed blocks and bounds result files, adding 42.
+# PR 235 round two adds 9 lines to preserve stopped status for reporting children.
+chela-tools = 24323
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1234,7 +1238,8 @@ chela-providers = 12616
 # 11838 -> 11840 (chela#43 P6-e1, Refs #43, loc_bump): exact +2, ledger.rs EventKind::Nudge and as_str arm. Measured via scripts/loc-gate.sh. No cap lowered.
 # 11840 -> 11912 (chela#182 P5-b follow-ups, Refs #43, loc_bump): exact +72, ledger.rs holder-guarded append_event_held sharing the append_event validation and dedupe body via the private EventWrite struct. Measured via scripts/loc-gate.sh. No cap lowered.
 # 11912 -> 11920 (P4-e, Refs #43): carve generation accessor and reporting-only USD conversion.
-chela-context = 11920
+# PR 235 adds 54 lines for the report wire type and ledger storage; round one is net zero.
+chela-context = 11974
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2094,7 +2099,8 @@ chela-tui = 3950
 # 21964 -> 22026 (P4-d, Refs #43): named worker preflight and dispatch model default.
 # PR 213 round 3: measured merge adds 104 lines to main for supervisor preflight.
 # PR #213 round 4: exact merged production count.
-chela = 22193
+# PR 235 adds 41 lines for the one-shot writer and task CLI; round one changes tests only.
+chela = 22234
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2484,9 +2490,15 @@ chela = 22193
 # PR #229 round two: total 111503 to 111540, all 37 lines in chela-policy.
 # PR #229 round three: total 111790 to 111811, all 21 lines in chela-policy.
 # PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
+# PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 [total]
+# PR 235 round two adds 14 production lines, bringing the total from 112236 to 112250.
+max = 112250
+
+[production_budget_history]
+# Earlier production budget notes.
+# P5-c2b-2a adds irreversible request reporting and denial, 111814 to 112166.
 # sync main 94ad9a2 merged with origin/main 94ad9a22: total 111365 to 111790, this PR adds 425 over its base 111115. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 111814
 # sync main 9a240f9 merged with origin/main 9a240f99: total 111115 to 111503, this PR adds 388 over its base 111063. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # Production LOC counted by scripts/loc-gate.sh.
 # sync main 86c8d08 merged with origin/main 86c8d081: total 110906 to 111186, this PR adds 280 over its base 110675. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
