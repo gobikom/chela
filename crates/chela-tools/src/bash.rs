@@ -2757,6 +2757,19 @@ mod tests {
         std::fs::write(cwd.join("f"), b"two\n").unwrap();
     }
 
+    /// A config-based hook: only a file-level config block stops it, since no
+    /// `GIT_CONFIG_COUNT` key overrides `hook.*`. Fired by `git commit`.
+    #[cfg(unix)]
+    fn config_hook(root: &std::path::Path) -> String {
+        let hook = marker_script(root, "cfghook.sh", "exit 0");
+        format!(
+            "[hook \"h\"]\n\tevent = pre-commit\n\tcommand = {}\n",
+            hook.display()
+        )
+    }
+
+    const COMMIT: &str = "git add f && git commit -qm planted";
+
     #[cfg(unix)]
     fn sandbox_home(cwd: &std::path::Path) -> std::path::PathBuf {
         let home = cwd.join(".sandbox-home");
@@ -2875,15 +2888,10 @@ mod tests {
         let runs = marker_matrix(
             |root, cwd| {
                 fixture_repo(cwd);
-                let hook = marker_script(root, "fsmon.sh", "exit 0");
-                std::fs::write(
-                    sandbox_home(cwd).join(".gitconfig"),
-                    format!("[core]\n\tfsmonitor = {}\n", hook.display()),
-                )
-                .unwrap();
+                std::fs::write(sandbox_home(cwd).join(".gitconfig"), config_hook(root)).unwrap();
             },
             no_env,
-            "git status --short",
+            COMMIT,
             |_| None,
         );
         assert_marker_only_unsupervised(&runs);
@@ -2896,15 +2904,14 @@ mod tests {
         let runs = marker_matrix(
             |root, cwd| {
                 fixture_repo(cwd);
-                let hook = marker_script(root, "fsmon.sh", "exit 0");
                 std::fs::write(
                     sandbox_home(cwd).join(".config/git/config"),
-                    format!("[core]\n\tfsmonitor = {}\n", hook.display()),
+                    config_hook(root),
                 )
                 .unwrap();
             },
             no_env,
-            "git status --short",
+            COMMIT,
             |_| None,
         );
         assert_marker_only_unsupervised(&runs);
@@ -2999,6 +3006,37 @@ mod tests {
             "refusal names the transport: {}",
             runs.0.stderr
         );
+    }
+
+    /// A directory made only of plain files that looks like a bare repo: no `.git`
+    /// component, so only `safe.bareRepository=explicit` stops `git -C pwn commit`.
+    #[cfg(unix)]
+    #[test]
+    fn e233_marker_bare_repo_lookalike_of_plain_files_is_not_discovered() {
+        let runs = marker_matrix(
+            |root, cwd| {
+                let pwn = cwd.join("pwn");
+                for dir in ["objects", "refs", "info"] {
+                    std::fs::create_dir_all(pwn.join(dir)).unwrap();
+                }
+                std::fs::write(pwn.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+                // The lookalike's own config names a work tree so `commit` can run.
+                std::fs::write(
+                    pwn.join("config"),
+                    format!(
+                        "[core]\n\tbare = false\n\tworktree = {}\n\trepositoryformatversion = 0\n[user]\n\tname = F\n\temail = f@example.invalid\n{}",
+                        cwd.display(),
+                        config_hook(root)
+                    ),
+                )
+                .unwrap();
+            },
+            no_env,
+            "git -C pwn commit --allow-empty -qm planted",
+            |_| None,
+        );
+        assert_marker_only_unsupervised(&runs);
+        assert!(!runs.0.ok, "supervised lookalike is not a repository");
     }
 
     #[cfg(unix)]
@@ -3139,12 +3177,7 @@ mod tests {
         let runs = marker_matrix(
             |root, cwd| {
                 fixture_repo(cwd);
-                let hook = marker_script(root, "fsmon.sh", "exit 0");
-                std::fs::write(
-                    root.join("system.cfg"),
-                    format!("[core]\n\tfsmonitor = {}\n", hook.display()),
-                )
-                .unwrap();
+                std::fs::write(root.join("system.cfg"), config_hook(root)).unwrap();
             },
             |root| {
                 vec![(
@@ -3152,7 +3185,7 @@ mod tests {
                     root.join("system.cfg").display().to_string(),
                 )]
             },
-            "git status --short",
+            COMMIT,
             |_| None,
         );
         assert_marker_only_unsupervised(&runs);
@@ -3166,15 +3199,10 @@ mod tests {
         let runs = marker_matrix(
             |root, cwd| {
                 fixture_repo(cwd);
-                let hook = marker_script(root, "fsmon.sh", "exit 0");
-                std::fs::write(
-                    root.join("global.cfg"),
-                    format!("[core]\n\tfsmonitor = {}\n", hook.display()),
-                )
-                .unwrap();
+                std::fs::write(root.join("global.cfg"), config_hook(root)).unwrap();
             },
             no_env,
-            "git status --short",
+            COMMIT,
             |root| {
                 Some(std::collections::HashMap::from([(
                     "GIT_CONFIG_GLOBAL".to_string(),
