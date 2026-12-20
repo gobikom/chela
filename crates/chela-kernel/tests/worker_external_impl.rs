@@ -154,6 +154,7 @@ fn external_implementor_drives_one_result() {
         attempt: 1,
         dispatch_id: DispatchId::mint(),
         spec_json: "{}".into(),
+        irreversible_grant: None,
     };
     let handle = worker.dispatch(&job, grant).expect("dispatch");
 

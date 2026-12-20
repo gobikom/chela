@@ -729,7 +729,7 @@ lets the dispatch proceed (at the Accept point it applies to the re-run's Done r
 the block lost the earlier result); a denial fails the task with
 `gate_denied:human:<reason>`, at the Dispatch point for any unconsumed human denial
 whatever point it was recorded at. Any other status or blocked reason is refused with no
-write, and irreversible-point approval is not supported yet (P5-c2).
+write. Irreversible approval instead authorizes one exact command in a later dispatch.
 
 ภาษาไทย — `chela tasks list` และ `show` อ่าน task ledger ใน `sessions.db` แบบอ่านอย่างเดียว (ไม่สร้าง ไม่เขียน
 ไม่ล็อก) `list` แสดงงานละบรรทัด ใหม่สุดก่อน (ค่าเริ่มต้น 50) `show` เพิ่ม spec ผลลัพธ์ และ event
@@ -815,7 +815,17 @@ like a Git directory (`HEAD`, `objects/`, `refs/`, `config`): Git treats it as a
 and its configuration runs on `git -C <dir> fetch` or `ls-remote`. A follow-up change
 hardens the Git environment of supervised children against these configuration paths (#233).
 Ordinary sessions, non-command tools, and foreign workers (`exec-claude`) are not covered.
-Supervisor approval for these actions comes in P5-c2b.
+For an eligible request such as `git push`, the supervisor blocks the task. Inspect the
+exact command with `chela tasks show <id>`, then run `chela tasks approve <id>` or
+`chela tasks deny <id> --reason ...`. `--actor` is recorded, not authenticated. Approval is
+one-shot and bound to the new dispatch, tool, action and SHA-256 of the exact command.
+Unproven commands, `monitor_start`, and commands that need redaction or normalization
+cannot be approved. `gh pr merge` remains denied by ordinary policy.
+
+A crash or launch failure after consumption burns the approval; a child that exits before
+writing a result can lose its report. Exact text does not bind command effects (for example,
+scripts, aliases or variables). Agent-tool grandchildren, nested chela launched from shell,
+and foreign workers do not participate in this approval protocol.
 
 ### Foreign Claude workers
 

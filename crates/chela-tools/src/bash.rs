@@ -2354,6 +2354,7 @@ mod tests {
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
             "CHELA_HOME",
+            "CHELA_IRREVERSIBLE_GRANT",
             "CLAUDE_CONFIG_HOME",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "TAVILY_API_KEY",
@@ -2373,10 +2374,11 @@ mod tests {
 
         let real_home = std::env::var("HOME").unwrap_or_default();
         let output = execute_bash(input(
-            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
                 \"${ANTHROPIC_API_KEY-unset}\" \
                 \"${ANTHROPIC_AUTH_TOKEN-unset}\" \
                 \"${CHELA_HOME-unset}\" \
+                \"${CHELA_IRREVERSIBLE_GRANT-unset}\" \
                 \"${CLAUDE_CONFIG_HOME-unset}\" \
                 \"${CLAUDE_CODE_OAUTH_TOKEN-unset}\" \
                 \"${TAVILY_API_KEY-unset}\" \
@@ -2398,11 +2400,12 @@ mod tests {
         }
 
         let fields = output.stdout.split('|').collect::<Vec<_>>();
-        assert_eq!(fields.len(), 13, "unexpected output: {:?}", output.stdout);
+        assert_eq!(fields.len(), 14, "unexpected output: {:?}", output.stdout);
         for (index, name) in [
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
             "CHELA_HOME",
+            "CHELA_IRREVERSIBLE_GRANT",
             "CLAUDE_CONFIG_HOME",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "TAVILY_API_KEY",
@@ -2423,7 +2426,7 @@ mod tests {
             );
         }
 
-        let child_home = fields[12];
+        let child_home = fields[13];
         assert!(
             child_home.ends_with(".sandbox-home"),
             "HOME must be pinned into the workspace, got {child_home:?}"

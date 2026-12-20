@@ -20,7 +20,8 @@
 //! policy applies: `Irreversible` needs a human, `Dispatch`/`Accept` allow. With
 //! gates present an `Irreversible` `Allow` additionally needs an explicit `Allow`
 //! from a gate named in the allowlist passed to
-//! [`Composed::with_irreversible_approvers`].
+//! [`Composed::with_irreversible_approvers`]. That only changes the recorded verdict;
+//! a grant requires a human CLI approval.
 //!
 //! Reasons may later carry agent-influenced text, so every reason — and every
 //! [`Verdict::by`] (gate id, approver id or `"default"`) — is sanitized to one
@@ -335,6 +336,7 @@ pub(crate) fn sanitize_irreversible_request(
     // R1-3: only printable ASCII is eligible, so printable Unicode lookalikes cannot
     // make an approvable command appear to contain different text. Still redact for display.
     let non_ascii = !request.command.bytes().all(|b| (0x20..=0x7e).contains(&b));
+    let whitespace = request.command.trim() != request.command || request.command.contains("   ");
     let displayed = redactor.one_line_safe(&request.command);
     let changed = displayed != request.command;
     request.command = displayed;
@@ -342,9 +344,22 @@ pub(crate) fn sanitize_irreversible_request(
     if non_ascii {
         request.approvable = false;
         request.unapprovable_reason = Some("non_ascii".into());
+    } else if whitespace && request.approvable {
+        request.approvable = false;
+        request.unapprovable_reason = Some("whitespace".into());
     } else if changed && !capped {
         request.approvable = false;
         request.unapprovable_reason = Some("command_redacted_or_normalized".into());
+    }
+    if request.approvable {
+        let reason = match (request.tool.as_str(), request.action.as_str()) {
+            ("monitor_start", _) => "unsupported_tool",
+            (_, "git_unproven" | "gh_unproven") => "unproven_action",
+            (_, "gh_pr_merge") => "policy_denied",
+            _ => return,
+        };
+        request.approvable = false;
+        request.unapprovable_reason = Some(reason.into());
     }
 }
 

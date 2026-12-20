@@ -310,33 +310,29 @@ fn existing_human_decision(
     }))
 }
 
-/// Whether the ledger has a supervisor `gate_decision` row (not a human event) with
-/// `decision == "need_human"` for this point and dispatch id: the only authentic source of
-/// an `awaiting_approval:gate:<point>:<dispatch_id>` block.
+/// Find the supervisor's `need_human` row for the exact point and dispatch.
 fn gate_asked_human(
     ledger: &Ledger<'_>,
     task_id: i64,
     point: &str,
     dispatch_id: &str,
-) -> Result<bool, LedgerError> {
+) -> Result<Option<Value>, LedgerError> {
     let rows = ledger.events_for(task_id, EventKind::GateDecision)?;
-    Ok(rows.iter().any(|row| {
-        let Ok(p) = serde_json::from_str::<Value>(&row.payload_json) else {
-            return false;
-        };
-        let text = |key: &str| p.get(key).and_then(Value::as_str);
-        p.get("human").and_then(Value::as_bool) != Some(true)
-            && text("decision") == Some("need_human")
-            && text("point") == Some(point)
-            && text("dispatch_id") == Some(dispatch_id)
+    Ok(rows.iter().rev().find_map(|row| {
+        let p: Value = serde_json::from_str(&row.payload_json).ok()?;
+        (p["human"] != true
+            && p["decision"] == "need_human"
+            && p["point"] == point
+            && p["dispatch_id"] == dispatch_id)
+            .then_some(p)
     }))
 }
 
 /// `chela tasks approve <id>` / `deny <id>`: append one human `gate_decision` event, then
 /// unblock the task (`blocked` -> `queued`). Nothing is written unless the task is blocked
 /// with an `awaiting_approval:gate:{dispatch|accept|irreversible}:<dispatch_id>` reason
-/// (irreversible is deny-only in 2a), or the exact same
-/// verdict is already recorded: an idempotent re-run that re-queues nothing).
+/// (irreversible approval requires an approvable request and digest). Repeating the same
+/// recorded verdict is idempotent.
 ///
 /// The first verdict wins: an existing human event for the same point and dispatch with a
 /// different decision is refused (exit 1) and the task is not unblocked. TOCTOU note
@@ -440,13 +436,6 @@ fn run_decision(
     }
     let (point, dispatch_id) = match parse_gate_block(row.reason.as_deref().unwrap_or("")) {
         GateBlock::Point { point, dispatch_id } => (point, dispatch_id),
-        GateBlock::Irreversible(_) if allow => {
-            say(
-                err,
-                "chela tasks: approving an irreversible block lands in P5-c2b-2b",
-            );
-            return ExitCode::TaskFailed;
-        }
         GateBlock::Irreversible(dispatch_id) => ("irreversible", dispatch_id),
         GateBlock::Other => {
             say(
@@ -465,9 +454,9 @@ fn run_decision(
         .unwrap_or_default();
     let mut ledger = Ledger::new(&mut db, &SystemClock);
     let decision = if allow { "allow" } else { "deny" };
-    match gate_asked_human(&ledger, id, point, dispatch_id) {
-        Ok(true) => {}
-        Ok(false) => {
+    let asked = match gate_asked_human(&ledger, id, point, dispatch_id) {
+        Ok(Some(asked)) => asked,
+        Ok(None) => {
             say(
                 err,
                 &format!(
@@ -483,6 +472,27 @@ fn run_decision(
             );
             return ExitCode::TaskFailed;
         }
+    };
+    let irreversible_allow = allow && point == "irreversible";
+    if irreversible_allow
+        && (asked["approvable"] != true
+            || !asked["command_sha256"]
+                .as_str()
+                .is_some_and(chela_kernel::worker::valid_command_digest)
+            || asked["action"].as_str().is_none()
+            || asked["tool"] != "bash")
+    {
+        let reason = asked["unapprovable_reason"]
+            .as_str()
+            .unwrap_or("invalid_request");
+        say(
+            err,
+            &format!(
+                "chela tasks: irreversible request not approvable: {}",
+                sanitize_reason(reason)
+            ),
+        );
+        return ExitCode::TaskFailed;
     }
     let existing = match existing_human_decision(&ledger, id, point, dispatch_id) {
         Ok(existing) => existing,
@@ -512,7 +522,7 @@ fn run_decision(
             );
             return ExitCode::TaskFailed;
         }
-        let payload = json!({
+        let mut payload = json!({
             "point": point,
             "decision": decision,
             "reason": reason,
@@ -520,8 +530,13 @@ fn run_decision(
             "human": true,
             "approves_dispatch_id": dispatch_id,
             "task_id": id,
-        })
-        .to_string();
+        });
+        if irreversible_allow {
+            for key in ["tool", "action", "command_sha256"] {
+                payload[key] = asked[key].clone();
+            }
+        }
+        let payload = payload.to_string();
         let key = format!("gate:human:{point}:{dispatch_id}");
         let appended = ledger.append_event(
             id,
@@ -1677,7 +1692,7 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
-    /// Approve is unavailable in 2a; deny needs an authentic report-time gate row.
+    /// Both verdicts need an authentic report-time gate row.
     #[test]
     fn p5c2b2a_cli_rejects_approve_and_unauthenticated_deny() {
         let (home, db, id) = blocked_with(
@@ -1690,12 +1705,12 @@ mod tests {
             let (code, out, err) = run_args(&db, &a(), &line);
             assert_eq!(code, ExitCode::TaskFailed, "{line}");
             assert!(out.is_empty());
-            let expected = if line.starts_with("approve") {
-                "chela tasks: approving an irreversible block lands in P5-c2b-2b"
-            } else {
-                "no supervisor gate decision asking a human for irreversible dispatch d-9"
-            };
-            assert!(err.contains(expected), "{err}");
+            assert!(
+                err.contains(
+                    "no supervisor gate decision asking a human for irreversible dispatch d-9"
+                ),
+                "{err}"
+            );
         }
         assert!(gate_events(&db, id).is_empty());
         let row = ledger::get(&rusqlite::Connection::open(&db).unwrap(), id)
@@ -1706,7 +1721,7 @@ mod tests {
     }
 
     #[test]
-    fn p5c2b2a_cli_shows_and_denies_the_current_request() {
+    fn p5c2b2b_cli_show_and_approve_exact_request() {
         let (home, db, id) = blocked_with(
             "p5c2b2a-show",
             &a(),
@@ -1742,15 +1757,26 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("git push origin stale"));
-        let (code, out, err) = run_args(&db, &a(), &format!("deny {id} --reason no"));
-        assert_eq!(code, ExitCode::Clean, "{err}");
-        assert!(out.contains("(irreversible) — re-queued"));
+        for _ in 0..2 {
+            let (code, out, err) = run_args(&db, &a(), &format!("approve {id}"));
+            assert_eq!(code, ExitCode::Clean, "{err}");
+            assert!(out.contains("(irreversible) "), "{out}");
+        }
+        let (code, _, err) = run_args(&db, &a(), &format!("deny {id} --reason no"));
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert!(err.contains("a human allow verdict"), "{err}");
         let human = gate_events(&db, id)
             .into_iter()
             .find(|(key, ..)| key == "gate:human:irreversible:d-9")
             .unwrap();
         let payload: Value = serde_json::from_str(&human.2).unwrap();
-        assert_eq!(payload["decision"], "deny");
+        assert_eq!(payload["decision"], "allow");
+        assert_eq!(payload["action"], "git_push");
+        assert_eq!(
+            payload["command_sha256"],
+            "0123456789ab0000000000000000000000000000000000000000000000000000"
+        );
+        assert_eq!(gate_events(&db, id).len(), 1);
         assert_eq!(
             ledger::get(&conn, id).unwrap().unwrap().status,
             TaskStatus::Queued
@@ -1933,6 +1959,83 @@ mod tests {
     }
 
     #[test]
+    fn p5c2b2b_cli_approve_refuses_ineligible_shapes() {
+        for (tool, action, command, reason) in [
+            (
+                "bash",
+                "git_unproven",
+                "git unknown".to_owned(),
+                Some("unproven_action"),
+            ),
+            (
+                "bash",
+                "git_unproven",
+                "git push origin $(printf topic)".into(),
+                Some("unproven_action"),
+            ),
+            (
+                "monitor_start",
+                "git_push",
+                "git push origin topic".into(),
+                Some("unsupported_tool"),
+            ),
+            (
+                "bash",
+                "git_push",
+                "git push origin a\x7f".into(),
+                Some("non_ascii"),
+            ),
+            (
+                "bash",
+                "git_push",
+                "git\tpush origin a".into(),
+                Some("non_ascii"),
+            ),
+            (
+                "bash",
+                "git_push",
+                "git push origin a\x1b".into(),
+                Some("non_ascii"),
+            ),
+            (
+                "bash",
+                "git_push",
+                " git push origin a".into(),
+                Some("whitespace"),
+            ),
+            (
+                "bash",
+                "git_push",
+                "git push origin a ".into(),
+                Some("whitespace"),
+            ),
+            (
+                "bash",
+                "git_push",
+                "git   push origin a".into(),
+                Some("whitespace"),
+            ),
+            ("bash", "git_push", "git  push origin a".into(), None),
+            (
+                "bash",
+                "git_push",
+                format!("git push origin {}", "x".repeat(496)),
+                None,
+            ),
+            (
+                "bash",
+                "git_push",
+                format!("git push origin {}", "x".repeat(497)),
+                Some("command_too_long"),
+            ),
+        ] {
+            let mut request = report_request(action, &command, None);
+            request["tool"] = json!(tool);
+            cli_deny_then_refuse(Some((request, reason)));
+        }
+    }
+
+    #[test]
     fn p5c2b2a_cli_rejects_mismatched_action() {
         for (action, command) in [("gh_release", "git push origin topic"), ("git_push", "")] {
             cli_deny_then_refuse(Some((
@@ -1957,7 +2060,22 @@ mod tests {
             "approvable":child_reason.is_none(), "unapprovable_reason":child_reason})
     }
 
+    #[test]
+    fn p5c2b2b_cli_grant_survives_retry_and_next_block_can_be_approved() {
+        approval_round_trip(
+            Some((
+                report_request("git_push", "git push origin topic", None),
+                None,
+            )),
+            true,
+        );
+    }
+
     fn cli_deny_then_refuse(report: Option<(Value, Option<&str>)>) {
+        approval_round_trip(report, false);
+    }
+
+    fn approval_round_trip(report: Option<(Value, Option<&str>)>, approve: bool) {
         use chela_kernel::capability::{Capabilities, Ceiling, Enforces, Granted, PolicyLevel};
         use chela_kernel::gate::{Composed, Gate, GateCtx, GateDecision, GateError, GatePoint};
         use chela_kernel::supervisor::{Supervisor, SupervisorConfig, TickOutcome};
@@ -1989,6 +2107,7 @@ mod tests {
             }
         }
         struct E2eWorker {
+            expect_grant: bool,
             request: Option<Value>,
             dispatches: Arc<AtomicUsize>,
         }
@@ -2000,8 +2119,19 @@ mod tests {
             fn enforces(&self) -> Enforces {
                 Enforces::ALL
             }
-            fn dispatch(&mut self, _job: &Job, _grant: Granted) -> Result<(), WorkerError> {
-                self.dispatches.fetch_add(1, Ordering::SeqCst);
+            fn dispatch(&mut self, job: &Job, _grant: Granted) -> Result<(), WorkerError> {
+                let dispatch = self.dispatches.fetch_add(1, Ordering::SeqCst);
+                if let Some(grant) = &job.irreversible_grant {
+                    assert_eq!(grant.call_id, job.call_id());
+                    assert_eq!(grant.action, "git_push");
+                    assert_eq!(grant.tool, "bash");
+                    assert_eq!(
+                        dispatch, 1,
+                        "the first and third attempts must not carry a grant"
+                    );
+                } else if self.expect_grant && dispatch == 1 {
+                    panic!("the approved retry must carry a grant");
+                }
                 Ok(())
             }
             fn heartbeat(&mut self, _h: &()) -> Liveness {
@@ -2076,6 +2206,7 @@ mod tests {
             calls: Arc::clone(&gate_calls),
         };
         let worker = E2eWorker {
+            expect_grant: approve,
             request: report.as_ref().map(|(request, _)| request.clone()),
             dispatches: Arc::clone(&dispatches),
         };
@@ -2153,13 +2284,61 @@ mod tests {
             if let Some(child_reason) = request["unapprovable_reason"].as_str() {
                 assert!(!out.contains(child_reason), "{out}");
             }
-            let (code, _, err) = run_args(&dbp, &cwd, &format!("approve {id} --actor alice"));
-            assert_ne!(code, ExitCode::Clean);
-            assert!(
-                err.contains("approving an irreversible block lands in P5-c2b-2b"),
-                "{err}"
+            if let Some(reason) = reason {
+                let (code, _, err) = run_args(&dbp, &cwd, &format!("approve {id} --actor alice"));
+                assert_eq!(code, ExitCode::TaskFailed);
+                assert!(err.contains(&format!("not approvable: {reason}")), "{err}");
+                assert_eq!(gate_events(&dbp, id), events, "approve must write no event");
+            }
+        }
+        if approve {
+            let approve_cmd = format!("approve {id} --actor alice");
+            let (code, _, err) = run_args(&dbp, &cwd, &approve_cmd);
+            assert_eq!(code, ExitCode::Clean, "{err}");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_started BEFORE INSERT ON ledger_events
+                WHEN NEW.kind = 'dispatch_started' BEGIN SELECT RAISE(ABORT, 'retry'); END;",
+            )
+            .unwrap();
+            assert!(sup.tick().is_err());
+            assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+            conn.execute_batch("DROP TRIGGER fail_started").unwrap();
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+            let events = gate_events(&dbp, id);
+            let first = events
+                .iter()
+                .find(|e| e.0.starts_with("gate:human:irreversible:"))
+                .unwrap();
+            let consumed: String = conn.query_row(
+                "SELECT payload_json FROM ledger_events WHERE task_id = ?1 AND idempotency_key LIKE 'gate:irreversible_grant:%'", [id], |row| row.get(0),
+            ).unwrap();
+            let payload: Value = serde_json::from_str(&consumed).unwrap();
+            assert_eq!(payload["point"], "irreversible_grant");
+            let human_id: i64 = conn
+                .query_row(
+                    "SELECT id FROM ledger_events WHERE task_id = ?1 AND idempotency_key = ?2",
+                    rusqlite::params![id, first.0],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(payload["consumed_human_event"], human_id);
+            assert_eq!(
+                payload["approves_dispatch_id"],
+                first.0.rsplit(':').next().unwrap()
             );
-            assert_eq!(gate_events(&dbp, id), events, "approve must write no event");
+            let (code, _, err) = run_args(&dbp, &cwd, &approve_cmd);
+            assert_eq!(code, ExitCode::Clean, "{err}");
+            assert_eq!(
+                gate_events(&dbp, id)
+                    .iter()
+                    .filter(|e| e.0.starts_with("gate:human:irreversible:"))
+                    .count(),
+                2
+            );
+            drop(sup);
+            let _ = fs::remove_dir_all(&home);
+            return;
         }
         let (code, out, err) = run_args(
             &dbp,

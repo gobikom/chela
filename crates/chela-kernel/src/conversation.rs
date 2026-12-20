@@ -2930,6 +2930,7 @@ pub struct ConversationRuntime<C, T> {
     tool_executor: T,
     policy_engine: Box<dyn PolicyEngine>,
     ledger_supervised: bool,
+    irreversible_grant: Option<crate::worker::IrreversibleGrant>,
     irreversible_requests: Vec<chela_context::worker_result::IrreversibleRequest>,
     /// chela#651 P1b: the human channel, shared with the `agent/` bridge. Empty
     /// (every mode but `--approval-channel`) it is `PolicyEngine::check` — never wait.
@@ -3238,14 +3239,19 @@ where
         // initialise from it rather than starting fresh.
         let task_state = session.task_state.clone();
         let turn_base_len = system_prompt.len();
+        let parent = std::env::var_os("CHELA_PARENT_CALL_ID");
         Self {
             session,
             api_client,
             tool_executor,
             policy_engine: policy_engine.into(),
             irreversible_requests: Vec::new(),
-            ledger_supervised: ledger_supervised(
-                std::env::var_os("CHELA_PARENT_CALL_ID").as_deref(),
+            ledger_supervised: ledger_supervised(parent.as_deref()),
+            irreversible_grant: crate::worker::IrreversibleGrant::read(
+                parent.as_deref(),
+                std::env::var(crate::worker::IRREVERSIBLE_GRANT_ENV)
+                    .ok()
+                    .as_deref(),
             ),
             approvals: std::sync::Arc::default(),
             hook_engine: None,
@@ -3899,27 +3905,32 @@ where
         {
             if let Ok(parsed) = serde_json::from_str(&input) {
                 if let Some(action) = chela_policy::irreversible_action(tool_name, &parsed) {
-                    use chela_context::worker_result::{
-                        IrreversibleRequest, IRREVERSIBLE_REQUEST_MAX,
-                    };
-                    if self.irreversible_requests.len() < IRREVERSIBLE_REQUEST_MAX {
-                        if let Some(command) =
-                            parsed.get("command").and_then(serde_json::Value::as_str)
+                    if let Some(command) = parsed.get("command").and_then(serde_json::Value::as_str)
+                    {
+                        let mut request = chela_context::worker_result::IrreversibleRequest {
+                            tool: tool_name.into(),
+                            action: action.into(),
+                            command: command.into(),
+                            approvable: true,
+                            unapprovable_reason: None,
+                        };
+                        let redactor = self.tool_executor.display_redactor().unwrap_or_else(|| {
+                            chela_context::redactor::SecretRedactor::new(&Default::default())
+                        });
+                        crate::gate::sanitize_irreversible_request(&mut request, &redactor);
+                        use sha2::{Digest, Sha256};
+                        if request.approvable
+                            && self.irreversible_grant.as_ref().is_some_and(|grant| {
+                                grant.tool == tool_name
+                                    && grant.action == action
+                                    && grant.sha256
+                                        == format!("{:x}", Sha256::digest(command.as_bytes()))
+                            })
                         {
-                            let mut request = IrreversibleRequest {
-                                tool: tool_name.into(),
-                                action: action.into(),
-                                command: command.into(),
-                                approvable: true,
-                                unapprovable_reason: None,
-                            };
-                            let redactor = self.tool_executor.display_redactor()
-                                .unwrap_or_else(|| chela_context::redactor::SecretRedactor::new(&Default::default()));
-                            crate::gate::sanitize_irreversible_request(&mut request, &redactor);
-                            if !self.irreversible_requests.contains(&request) {
-                                self.irreversible_requests.push(request);
-                            }
+                            self.irreversible_grant.take();
+                            return (decision, input);
                         }
+                        request.record(&mut self.irreversible_requests);
                     }
                     return (
                         PolicyDecision::Deny {
@@ -22062,8 +22073,9 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         #[test]
         fn p5c2b2a_child_report_only_records_safe_policy_denials() {
             let mut runtime = gate_runtime(vec![], true);
+            assert_irreversible(runtime.decide_with_approval("bash", bash(PUSH), None).0);
+            assert!(runtime.irreversible_requests[0].approvable);
             for (tool, command) in [
-                ("bash", PUSH.to_owned()),
                 ("bash", PUSH.to_owned()),
                 (
                     "monitor_start",
@@ -22080,9 +22092,9 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 ));
             }
             let reports = runtime.take_irreversible_requests();
-            assert_eq!(reports.len(), 5);
+            assert_eq!(reports.len(), 4);
             assert_eq!(reports[0].command, PUSH);
-            assert!(reports[0].approvable);
+            assert_eq!(reports[0].unapprovable_reason.as_deref(), Some("non_ascii"));
             assert_eq!(reports[1].tool, "monitor_start");
             assert!(!reports[1].command.contains(CANARY));
             assert!(reports[1..]
@@ -22116,6 +22128,78 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             let reports = runtime.take_irreversible_requests();
             let captured: Vec<_> = reports.iter().map(|r| r.command.as_str()).collect();
             assert_eq!(captured, commands[..8]);
+        }
+
+        #[test]
+        fn p5c2b2b_child_grant_is_exact_and_one_shot() {
+            use crate::worker::IrreversibleGrant;
+            use sha2::{Digest, Sha256};
+            let mut grant = IrreversibleGrant {
+                v: 1,
+                call_id: "ledger-1-d".into(),
+                tool: "bash".into(),
+                action: "git_push".into(),
+                sha256: format!("{:x}", Sha256::digest(PUSH.as_bytes())),
+            };
+            let read = |id: Option<&str>, text: &str| {
+                IrreversibleGrant::read(id.map(std::ffi::OsStr::new), Some(text))
+            };
+            let encoded = grant.render();
+            assert!(read(Some("ledger-1-other"), &encoded).is_none());
+            assert!(read(None, &encoded).is_none());
+            assert!(read(Some("ledger-1-d"), "{}").is_none());
+            let mut runtime = gate_runtime(vec![], true);
+            runtime.irreversible_grant = read(Some("ledger-1-d"), &encoded);
+            assert_irreversible(
+                runtime
+                    .decide_with_approval("bash", bash(&format!("{PUSH}-other")), None)
+                    .0,
+            );
+            assert_irreversible(
+                runtime
+                    .decide_with_approval("monitor_start", bash(PUSH), None)
+                    .0,
+            );
+            assert!(matches!(
+                runtime.decide_with_approval("bash", bash(PUSH), None).0,
+                PolicyDecision::Allow
+            ));
+            assert_irreversible(runtime.decide_with_approval("bash", bash(PUSH), None).0);
+            assert_eq!(runtime.take_irreversible_requests().len(), 3);
+            grant.action = "gh_pr_merge".into();
+            grant.sha256 = format!("{:x}", Sha256::digest(b"gh pr merge 1"));
+            runtime.irreversible_grant = Some(grant.clone());
+            assert!(
+                matches!(runtime.decide_with_approval("bash", bash("gh pr merge 1"), None).0,
+                PolicyDecision::Deny { policy_id, .. } if policy_id != IRREVERSIBLE)
+            );
+            assert!(runtime.take_irreversible_requests().is_empty());
+            grant.call_id = "toolu-child".into();
+            assert!(read(Some("toolu-child"), &grant.render()).is_none());
+            let mut ordinary = gate_runtime(vec![], false);
+            ordinary.irreversible_grant = Some(grant);
+            ordinary.decide_with_approval("bash", bash(PUSH), None);
+            assert!(
+                ordinary.irreversible_grant.is_some(),
+                "ordinary child must not use the grant"
+            );
+        }
+
+        #[test]
+        fn p5c2b2b_child_dedupes_safe_and_normalized_observations() {
+            let mut runtime = gate_runtime(vec![], true);
+            let prefix = "git push origin ";
+            let exact = format!("{prefix}{}", "x".repeat(512 - prefix.len()));
+            for command in [exact.clone(), format!("{exact}x")] {
+                assert_irreversible(runtime.decide_with_approval("bash", bash(&command), None).0);
+            }
+            let requests = runtime.take_irreversible_requests();
+            assert_eq!(requests.len(), 1);
+            assert!(!requests[0].approvable);
+            assert_eq!(
+                requests[0].unapprovable_reason.as_deref(),
+                Some("command_too_long")
+            );
         }
 
         #[test]

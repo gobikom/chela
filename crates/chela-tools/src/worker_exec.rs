@@ -974,6 +974,7 @@ mod tests {
             attempt: 1,
             dispatch_id: DispatchId::mint(),
             spec_json: spec_json.to_owned(),
+            irreversible_grant: None,
         }
     }
 
@@ -1948,6 +1949,7 @@ mod tests {
         "CHELA_SUBAGENT",
         "CHELA_EVENT_LOG",
         "CHELA_PARENT_CALL_ID",
+        "CHELA_IRREVERSIBLE_GRANT",
     ];
 
     fn clear_foreign_env() -> EnvRestore {
@@ -2149,9 +2151,15 @@ mod tests {
             let ceiling = foreign_ceiling(&program, true, false);
             let grant = ceiling.admit(&Request::default()).expect("admit");
             let mut worker = foreign_worker(&f);
-            let handle = worker
-                .dispatch(&job(5, &spec("look at this", model)), grant)
-                .expect("dispatch");
+            let mut job = job(5, &spec("look at this", model));
+            job.irreversible_grant = Some(chela_kernel::worker::IrreversibleGrant {
+                v: 1,
+                call_id: job.call_id(),
+                tool: "bash".into(),
+                action: "git_push".into(),
+                sha256: "1".repeat(64),
+            });
+            let handle = worker.dispatch(&job, grant).expect("dispatch");
             let result = wait_result(&mut worker, &handle);
             assert_eq!(result.status, WorkerStatus::Completed, "{tag}: {result:?}");
             assert_eq!(result.exit_reason, "done", "{tag}: {result:?}");
@@ -2181,6 +2189,7 @@ mod tests {
                 "CHELA_TASK_BUDGET_USD",
                 "CHELA_EVENT_LOG",
                 "CHELA_PARENT_CALL_ID",
+                "CHELA_IRREVERSIBLE_GRANT",
                 // chela#43 P4-c3 / #196 M2: a foreign child gets no parent-pid watch key.
                 "CHELA_SUBAGENT_PARENT_PID",
             ] {

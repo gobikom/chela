@@ -48,11 +48,11 @@
 use crate::capability::{CarveView, Ceiling, Granted, Request};
 use crate::gate::{sanitize_reason, Composed, GateCtx, GateDecision, GatePoint, Verdict};
 use crate::worker::{
-    CadenceClock, Collected, DispatchId, Job, Liveness, NudgeCtx, NudgeOutcome, Worker,
-    WorkerError, WorkerResult,
+    CadenceClock, Collected, DispatchId, IrreversibleGrant, Job, Liveness, NudgeCtx, NudgeOutcome,
+    Worker, WorkerError, WorkerResult,
 };
-use chela_context::ledger::{EventKind, Lease, Ledger, LedgerError, Outcome, TaskStatus};
-use chela_context::worker_result::{IrreversibleRequest, IRREVERSIBLE_REQUEST_MAX};
+use chela_context::ledger::{Appended, EventKind, Lease, Ledger, LedgerError, Outcome, TaskStatus};
+use chela_context::worker_result::IrreversibleRequest;
 use chela_context::WorkerStatus;
 use std::collections::{HashSet, VecDeque};
 use std::io::Write;
@@ -431,7 +431,13 @@ fn validate_irreversible_requests(result: &mut WorkerResult) -> bool {
         // Never store arbitrary child-supplied reason text.
         request.unapprovable_reason = match request.unapprovable_reason.as_deref() {
             Some(
-                reason @ ("command_too_long" | "non_ascii" | "command_redacted_or_normalized"),
+                reason @ ("command_too_long"
+                | "non_ascii"
+                | "command_redacted_or_normalized"
+                | "whitespace"
+                | "unsupported_tool"
+                | "unproven_action"
+                | "policy_denied"),
             ) if !request.approvable => Some(reason.into()),
             _ => (!request.approvable).then(|| "child_did_not_mark_approvable".into()),
         };
@@ -445,16 +451,7 @@ fn validate_irreversible_requests(result: &mut WorkerResult) -> bool {
             request.approvable = false;
             request.unapprovable_reason = Some("action_mismatch".into());
         }
-        if let Some(prior) = kept.iter_mut().find(|r| {
-            r.tool == request.tool && r.action == request.action && r.command == request.command
-        }) {
-            if !request.approvable {
-                prior.approvable = false;
-                prior.unapprovable_reason = request.unapprovable_reason;
-            }
-        } else if kept.len() < IRREVERSIBLE_REQUEST_MAX {
-            kept.push(request);
-        } else {
+        if !request.record(&mut kept) {
             result.truncated = true;
         }
     }
@@ -607,6 +604,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             attempt: i64::from(leased.lease.attempt),
             dispatch_id: DispatchId::mint(),
             spec_json: leased.spec_json,
+            irreversible_grant: None,
         };
         self.active = Some(Active {
             job,
@@ -766,6 +764,44 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                 return self.drop_undispatched(task_id);
             }
             Err(e) => return Err(e),
+        }
+        // The job on Active caches the grant across a transient dispatch_started failure.
+        if self
+            .active
+            .as_ref()
+            .expect("active")
+            .job
+            .irreversible_grant
+            .is_none()
+        {
+            match self.irreversible_grant(task_id) {
+                Ok(Some((grant, event_id, approved))) => {
+                    let active = self.active.as_mut().expect("active");
+                    let dispatch = active.job.dispatch_id.as_str();
+                    let payload = serde_json::json!({
+                        "point": "irreversible_grant", "decision": "allow",
+                        "consumed_human_event": event_id, "task_id": task_id,
+                        "approves_dispatch_id": approved,
+                    });
+                    match self.ledger.append_event_held(
+                        &lease,
+                        EventKind::GateDecision,
+                        &payload.to_string(),
+                        Some(dispatch),
+                        &format!("gate:irreversible_grant:{dispatch}"),
+                        &self.cfg.owner,
+                    ) {
+                        Ok(Appended::Appended { .. }) => {
+                            active.job.irreversible_grant = Some(grant)
+                        }
+                        Ok(Appended::Duplicate { .. }) => {}
+                        Err(e) if ownership_loss(&e) => return self.drop_undispatched(task_id),
+                        Err(e) => return Err(SupervisorError::Ledger(e)),
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => return Err(e),
+            }
         }
         let (dispatch_id, attempt) = {
             let active = self.active.as_ref().expect("active");
@@ -1257,7 +1293,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     /// point and dispatch id, or nothing counts. A human Allow is point-scoped (its `point`
     /// must be `point`) and one-shot; any human Deny for the task, whatever its point, is
     /// returned first and is never consumed (a Deny never leads to a dispatch or Done).
-    /// A future irreversible Allow is for a later process, not a report-time verdict.
+    /// An irreversible Allow becomes a grant for a later process, not a report-time verdict.
     fn human_verdict(
         &self,
         task_id: i64,
@@ -1352,7 +1388,10 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             };
             if matches!(decision, GateDecision::Allow) {
                 // Only an Allow is one-shot; a Deny applies on every lease.
-                if consumed.contains(id) {
+                if consumed.contains(id)
+                    || ((block_point == "irreversible" || token == "irreversible")
+                        && block_point != token)
+                {
                     continue;
                 }
                 if payload.get("point").and_then(serde_json::Value::as_str) == Some(token)
@@ -1365,6 +1404,74 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             return Ok(Some((Verdict { decision, by }, *id)));
         }
         Ok(allow)
+    }
+
+    fn irreversible_grant(
+        &self,
+        task_id: i64,
+    ) -> Result<Option<(IrreversibleGrant, i64, String)>, SupervisorError> {
+        let Some((
+            Verdict {
+                decision: GateDecision::Allow,
+                ..
+            },
+            event_id,
+        )) = self.human_verdict(task_id, GatePoint::Irreversible)?
+        else {
+            return Ok(None);
+        };
+        let rows = self
+            .ledger
+            .events_for(task_id, EventKind::GateDecision)
+            .map_err(SupervisorError::Ledger)?;
+        let payloads: Vec<serde_json::Value> = rows
+            .iter()
+            .filter_map(|row| serde_json::from_str(&row.payload_json).ok())
+            .collect();
+        let Some(human) = rows
+            .iter()
+            .find(|row| row.id == event_id)
+            .and_then(|row| serde_json::from_str::<serde_json::Value>(&row.payload_json).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(request) = payloads.iter().rev().find(|p| {
+            p["point"] == "irreversible"
+                && p["decision"] == "need_human"
+                && p["human"] != true
+                && p["dispatch_id"] == human["approves_dispatch_id"]
+        }) else {
+            return Ok(None);
+        };
+        let call_id = self.active.as_ref().expect("active").job.call_id();
+        use sha2::{Digest, Sha256};
+        let grant = (|| {
+            let digest = request["command_sha256"].as_str()?;
+            let command = request["command"].as_str()?;
+            let tool = request["tool"].as_str()?;
+            let action = request["action"].as_str()?;
+            let approved = human["approves_dispatch_id"].as_str()?.to_owned();
+            (request["approvable"] == true
+                && tool == "bash"
+                && request["action"] == human["action"]
+                && request["tool"] == human["tool"]
+                && request["command_sha256"] == human["command_sha256"]
+                && digest == format!("{:x}", Sha256::digest(command.as_bytes())))
+            .then(|| {
+                (
+                    IrreversibleGrant {
+                        v: 1,
+                        call_id,
+                        tool: tool.into(),
+                        action: action.into(),
+                        sha256: digest.into(),
+                    },
+                    event_id,
+                    approved,
+                )
+            })
+        })();
+        Ok(grant)
     }
 
     fn report_irreversible(
@@ -5222,6 +5329,100 @@ mod tests {
         assert_eq!(payloads[1]["decision"], "need_human");
         assert_eq!(payloads[1]["gate_decision"], "allow");
         assert_eq!(payloads[1]["command"], "git push origin topic");
+    }
+
+    #[test]
+    fn p5c2b2b_irreversible_verdict_is_point_dispatch_and_consumption_bound() {
+        use serde_json::json;
+        let mut db = Connection::open_in_memory().unwrap();
+        ensure_schema(&db).unwrap();
+        let clock = TestClock::new(1_000);
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            FakeWorker::new("fake"),
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let lease = sup
+            .ledger
+            .lease_next(&cwd, "q", "sup", TTL)
+            .unwrap()
+            .unwrap()
+            .lease;
+        sup.ledger.start(&lease).unwrap();
+        sup.ledger
+            .block(&lease, "awaiting_approval:gate:irreversible:d2")
+            .unwrap();
+        let append =
+            |sup: &mut Supervisor<'_, FakeWorker>, key: &str, payload: serde_json::Value| {
+                let Appended::Appended { id: event_id } = sup
+                    .ledger
+                    .append_event(
+                        id,
+                        EventKind::GateDecision,
+                        &payload.to_string(),
+                        Some("d2"),
+                        key,
+                        "test",
+                    )
+                    .unwrap()
+                else {
+                    panic!("duplicate")
+                };
+                event_id
+            };
+        append(
+            &mut sup,
+            "ask",
+            json!({"point":"irreversible", "decision":"need_human", "dispatch_id":"d2"}),
+        );
+        for (point, dispatch) in [("irreversible", "d1"), ("dispatch", "d2"), ("accept", "d2")] {
+            append(
+                &mut sup,
+                &format!("{point}:{dispatch}"),
+                json!({"human":true,"point":point,
+                "decision":"allow","approves_dispatch_id":dispatch}),
+            );
+        }
+        assert!(sup
+            .human_verdict(id, GatePoint::Irreversible)
+            .unwrap()
+            .is_none());
+        assert!(sup
+            .human_verdict(id, GatePoint::Dispatch)
+            .unwrap()
+            .is_none());
+        assert!(sup.human_verdict(id, GatePoint::Accept).unwrap().is_none());
+        let event_id = append(
+            &mut sup,
+            "allow",
+            json!({"human":true,"point":"irreversible",
+            "decision":"allow","approves_dispatch_id":"d2"}),
+        );
+        assert_eq!(
+            sup.human_verdict(id, GatePoint::Irreversible)
+                .unwrap()
+                .unwrap()
+                .1,
+            event_id
+        );
+        append(
+            &mut sup,
+            "gate:irreversible_grant:d3",
+            json!({"point":"irreversible_grant",
+            "decision":"allow","consumed_human_event":event_id}),
+        );
+        assert!(sup
+            .human_verdict(id, GatePoint::Irreversible)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

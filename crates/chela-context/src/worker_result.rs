@@ -166,6 +166,24 @@ pub struct IrreversibleRequest {
 }
 
 impl IrreversibleRequest {
+    /// Insert up to the report cap, merging observations by displayed command identity.
+    /// When either observation is not approvable, retain that restriction.
+    pub fn record(self, requests: &mut Vec<Self>) -> bool {
+        if let Some(prior) = requests
+            .iter_mut()
+            .find(|r| r.tool == self.tool && r.action == self.action && r.command == self.command)
+        {
+            if !self.approvable {
+                *prior = self;
+            }
+        } else if requests.len() < IRREVERSIBLE_REQUEST_MAX {
+            requests.push(self);
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// Call only after redaction, so the cap cannot retain a partial secret.
     pub fn cap_command(&mut self) -> bool {
         if self.command.len() <= IRREVERSIBLE_COMMAND_MAX {
