@@ -97,18 +97,17 @@ const IGNORED_FALSE_NOTE: &str =
 
 /// Names of the variables this process would leak to a child, for the hardening step,
 /// plus the shell startup-injection variables (chela#893).
-fn env_keys_to_scrub() -> Vec<std::ffi::OsString> {
-    std::env::vars_os()
-        .map(|(key, _)| key)
-        .filter(|key| {
-            let name = key.to_string_lossy();
-            SCRUBBED_ENV_KEYS.contains(&name.as_ref())
-                || SCRUBBED_ENV_PREFIXES
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
-        })
-        .chain(chela_policy::child_env::startup_injection_keys())
-        .collect()
+fn env_keys_to_scrub(keys: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    keys.filter(|key| {
+        let name = key.to_string_lossy();
+        SCRUBBED_ENV_KEYS.contains(&name.as_ref())
+            || SCRUBBED_ENV_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            || chela_policy::child_env::STARTUP_INJECTION_KEYS.contains(&name.as_ref())
+            || name.starts_with(chela_policy::child_env::STARTUP_INJECTION_PREFIX)
+    })
+    .collect()
 }
 
 /// Strip credential-bearing vars and pin `HOME`/`TMPDIR` into the workspace.
@@ -139,9 +138,12 @@ fn env_keys_to_scrub() -> Vec<std::ffi::OsString> {
 /// This is a scrub-list, not an allowlist: `PATH` and friends still pass through because
 /// `sh -lc` needs them. A full allowlist belongs with the v1 policy engine.
 macro_rules! harden_env {
-    ($command:expr, $cwd:expr, $background:expr) => {{
+    ($command:expr, $cwd:expr, $background:expr, $inherited:expr) => {{
         let real_home = std::env::var("HOME").unwrap_or_default();
-        for key in env_keys_to_scrub() {
+        let keys = env::vars_os()
+            .map(|(key, _)| key)
+            .chain($inherited.iter().map(|(key, _)| (*key).into()));
+        for key in env_keys_to_scrub(keys) {
             $command.env_remove(key);
         }
         prepare_sandbox_dirs($cwd, $background);
@@ -1858,6 +1860,7 @@ fn supervised_git_env(
         ("core.hooksPath", "/dev/null"),
         ("core.attributesFile", "/dev/null"),
         ("core.pager", "cat"),
+        ("interactive.diffFilter", ""),
         ("core.editor", "true"),
         ("sequence.editor", "true"),
         ("credential.helper", ""),
@@ -1955,7 +1958,49 @@ pub(crate) fn prepare_command(
     tmux_socket: Option<&str>,
     background: Option<&crate::subagent::Background>,
 ) -> Command {
-    let supervised = env::var_os("CHELA_PARENT_CALL_ID").is_some_and(|id| {
+    prepare_command_with_env(
+        command,
+        cwd,
+        sandbox_status,
+        create_dirs,
+        extra_env,
+        notes,
+        tmux_socket,
+        background,
+        &[],
+    )
+}
+
+// Apply fixture values at the inherited layer, before either hardening or operator overrides.
+#[allow(clippy::too_many_arguments)]
+fn prepare_command_with_env(
+    command: &str,
+    cwd: &std::path::Path,
+    sandbox_status: &SandboxStatus,
+    create_dirs: bool,
+    extra_env: Option<&HashMap<String, String>>,
+    notes: &mut Vec<String>,
+    tmux_socket: Option<&str>,
+    background: Option<&crate::subagent::Background>,
+    inherited: &[(&str, Option<&str>)],
+) -> Command {
+    let apply_inherited = |command: &mut Command| {
+        for (key, value) in inherited {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+    };
+    let call_id = inherited
+        .iter()
+        .rev()
+        .find(|(key, _)| *key == "CHELA_PARENT_CALL_ID")
+        .map_or_else(
+            || env::var_os("CHELA_PARENT_CALL_ID"),
+            |(_, value)| value.map(std::ffi::OsString::from),
+        );
+    let supervised = call_id.is_some_and(|id| {
         id.as_encoded_bytes()
             .starts_with(chela_kernel::LEDGER_CALL_ID_PREFIX.as_bytes())
     });
@@ -1977,6 +2022,7 @@ pub(crate) fn prepare_command(
         // The one host-side constructor (chela#903): every launcher mode is cleared and rebuilt
         // by `isolate_launcher_env`, which also sets cwd `/`.
         let mut prepared = base_command(launcher.program);
+        apply_inherited(&mut prepared);
         prepared.args(launcher.args);
         // The fixed PATH is for host-side code only: the command keeps its own, which
         // `isolate_launcher_env` carries (chela#902).
@@ -1987,7 +2033,7 @@ pub(crate) fn prepare_command(
                 .filter(|(key, _)| key != "PATH")
                 .map(|(key, value)| (key, value)),
         );
-        harden_env!(prepared, cwd, background);
+        harden_env!(prepared, cwd, background, inherited);
         if let Some(extra) = extra_env {
             prepared.envs(extra);
         }
@@ -2026,8 +2072,9 @@ pub(crate) fn prepare_command(
         (crate::sandbox::user_shell(), &["-lc"])
     };
     let mut prepared = Command::new(shell);
+    apply_inherited(&mut prepared);
     prepared.args(args).arg(command).current_dir(cwd);
-    harden_env!(prepared, cwd, background);
+    harden_env!(prepared, cwd, background, inherited);
     if let Some(extra) = extra_env {
         prepared.envs(extra);
     }
@@ -2477,38 +2524,16 @@ mod tests {
 
     #[cfg(unix)]
     fn supervised_fixture(test: impl FnOnce(&std::path::Path)) {
-        supervised_fixture_with_env(&[], test);
+        let dir = tempfile::tempdir().unwrap();
+        test(&dir.path().canonicalize().unwrap());
     }
 
     #[cfg(unix)]
-    fn supervised_fixture_with_env(keys: &[&str], test: impl FnOnce(&std::path::Path)) {
-        let _lock = crate::test_env_lock();
-        struct Restore<'a>(Vec<(&'a str, Option<std::ffi::OsString>)>);
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                for (key, val) in &self.0 {
-                    match val {
-                        Some(val) => std::env::set_var(key, val),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-        }
-        let _restore = Restore(
-            keys.iter()
-                .copied()
-                .chain(["CHELA_PARENT_CALL_ID", "GIT_CONFIG_PARAMETERS"])
-                .map(|key| (key, std::env::var_os(key)))
-                .collect(),
-        );
-        let dir = tempfile::tempdir().unwrap();
-        for key in keys {
-            std::env::set_var(key, "inherited-fixture");
-        }
-        std::env::set_var("CHELA_PARENT_CALL_ID", "ledger-1-test");
-        std::env::set_var("GIT_CONFIG_PARAMETERS", "'test.fixture'='inherited'");
-        test(&dir.path().canonicalize().unwrap());
-    }
+    const LEDGER_FIXTURE: (&str, Option<&str>) = ("CHELA_PARENT_CALL_ID", Some("ledger-1-test"));
+
+    #[cfg(unix)]
+    const ORDINARY_FIXTURE: (&str, Option<&str>) =
+        ("CHELA_PARENT_CALL_ID", Some("ordinary-1-test"));
 
     #[cfg(unix)]
     #[test]
@@ -2535,9 +2560,9 @@ mod tests {
                 std::fs::write(home.join(name), "export E233_PROFILE_READ=fixture\n").unwrap();
             }
             let extra = std::collections::HashMap::from([("E233_PROFILE_READ".into(), "".into())]);
-            let run = || {
+            let run = |call_id| {
                 let mut notes = Vec::new();
-                let out = super::prepare_command(
+                let out = super::prepare_command_with_env(
                     "printf 'ran:%s' \"${E233_PROFILE_READ-}\"",
                     cwd,
                     &status,
@@ -2546,6 +2571,7 @@ mod tests {
                     &mut notes,
                     None,
                     None,
+                    &[call_id],
                 )
                 .output()
                 .unwrap();
@@ -2556,9 +2582,12 @@ mod tests {
                 );
                 out.stdout
             };
-            let supervised = run();
-            std::env::set_var("CHELA_PARENT_CALL_ID", "ordinary-1-test");
-            assert_eq!(run(), b"ran:fixture", "ordinary shell reads its profile");
+            let supervised = run(LEDGER_FIXTURE);
+            assert_eq!(
+                run(ORDINARY_FIXTURE),
+                b"ran:fixture",
+                "ordinary shell reads its profile"
+            );
             assert_eq!(supervised, b"ran:", "supervised shell skips its profile");
         });
     }
@@ -2586,14 +2615,14 @@ mod tests {
             "PS4",
             "BASH_FUNC_e233%%",
         ];
-        supervised_fixture_with_env(&removed, |cwd| {
+        supervised_fixture(|cwd| {
             let base_extra = std::collections::HashMap::from([
                 ("GIT_CONFIG_GLOBAL".into(), "fixture".into()),
                 ("GIT_CONFIG_COUNT".into(), "0".into()),
                 ("PATH".into(), ":relative:/usr/bin:/bin".into()),
             ]);
-            let prepare = |extra, preset| {
-                super::prepare_command(
+            let prepare = |extra, preset, inherited: &[(&str, Option<&str>)]| {
+                super::prepare_command_with_env(
                     ":",
                     cwd,
                     &super::preset_sandbox_status(cwd, preset),
@@ -2602,12 +2631,16 @@ mod tests {
                     &mut Vec::new(),
                     None,
                     None,
+                    inherited,
                 )
             };
-            let inherited = prepare(Some(&base_extra), None);
+            let inherited_env: Vec<_> = std::iter::once(LEDGER_FIXTURE)
+                .chain(removed.map(|key| (key, Some("inherited-fixture"))))
+                .collect();
+            let inherited = prepare(Some(&base_extra), None, &inherited_env);
             let mut extra = base_extra.clone();
             extra.extend(removed.map(|key| (key.into(), "extra-fixture".into())));
-            let supervised = prepare(Some(&extra), None);
+            let supervised = prepare(Some(&extra), None, &[LEDGER_FIXTURE]);
             let effective = |cmd: &std::process::Command, key: &str| {
                 cmd.get_envs()
                     .find(|(name, _)| *name == key)
@@ -2630,13 +2663,13 @@ mod tests {
                 assert_eq!(effective(&supervised, key), Some(Some(val.into())), "{key}");
             }
             for key in removed {
-                assert_eq!(effective(&supervised, key), Some(None), "extra: {key}");
                 // Inherited exported functions are already scrubbed by harden_env!.
                 assert_eq!(effective(&inherited, key), Some(None), "inherited: {key}");
+                assert_eq!(effective(&supervised, key), Some(None), "extra: {key}");
             }
             let preset = SandboxPreset::WorkspaceWrite;
             if super::preset_sandbox_status(cwd, Some(preset)).filesystem_active {
-                let confined = prepare(Some(&extra), Some(preset));
+                let confined = prepare(Some(&extra), Some(preset), &inherited_env);
                 for (key, val) in exported {
                     assert_eq!(
                         effective(&confined, &format!("CHELA_INNER_{key}")),
@@ -2691,8 +2724,9 @@ mod tests {
             ] {
                 assert_eq!(config.get(key).map(String::as_str), Some(val), "{key}");
             }
+            let parent_env: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
             let effective_env = |cmd: &std::process::Command| {
-                let mut env: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
+                let mut env = parent_env.clone();
                 for (key, value) in cmd.get_envs() {
                     if let Some(value) = value {
                         env.insert(key.to_owned(), value.to_owned());
@@ -2702,11 +2736,14 @@ mod tests {
                 }
                 env
             };
-            std::env::remove_var("CHELA_PARENT_CALL_ID");
-            let baseline = prepare(Some(&base_extra), None);
+            let ordinary_env = ("GIT_CONFIG_PARAMETERS", Some("'test.fixture'='inherited'"));
+            let baseline = prepare(
+                Some(&base_extra),
+                None,
+                &[("CHELA_PARENT_CALL_ID", None), ordinary_env],
+            );
             let baseline_env = effective_env(&baseline);
-            std::env::set_var("CHELA_PARENT_CALL_ID", "ordinary-1-test");
-            let ordinary = prepare(Some(&base_extra), None);
+            let ordinary = prepare(Some(&base_extra), None, &[ORDINARY_FIXTURE, ordinary_env]);
             assert!(
                 effective_env(&ordinary) == baseline_env,
                 "ordinary child environment changed"
@@ -2719,7 +2756,10 @@ mod tests {
                 effective(&ordinary, "GIT_CONFIG_GLOBAL"),
                 Some(Some("fixture".into()))
             );
-            assert_eq!(effective(&ordinary, "GIT_CONFIG_PARAMETERS"), None);
+            assert_eq!(
+                effective(&ordinary, "GIT_CONFIG_PARAMETERS"),
+                Some(Some("'test.fixture'='inherited'".into()))
+            );
             assert_eq!(
                 effective(&ordinary, "PATH"),
                 Some(Some(":relative:/usr/bin:/bin".into()))
@@ -2734,7 +2774,7 @@ mod tests {
             use std::process::Command;
             let status = super::preset_sandbox_status(cwd, None);
             let command = |script: &str| {
-                super::prepare_command(
+                super::prepare_command_with_env(
                     script,
                     cwd,
                     &status,
@@ -2743,6 +2783,7 @@ mod tests {
                     &mut Vec::new(),
                     None,
                     None,
+                    &[LEDGER_FIXTURE],
                 )
             };
             let mut launch = command("git add sample.txt && git diff --cached && git commit -qm fixture && git status --short && git log -1 -p");
@@ -2801,9 +2842,9 @@ mod tests {
             let confined = super::preset_sandbox_status(cwd, Some(SandboxPreset::WorkspaceWrite));
             if confined.filesystem_active {
                 let mut notes = Vec::new();
-                let out = super::prepare_command(
+                let out = super::prepare_command_with_env(
                     "test \"$GIT_CONFIG_GLOBAL\" = /dev/null && test -z \"${CHELA_SANDBOX_NO_LOGIN-}\"",
-                    cwd, &confined, true, None, &mut notes, None, None,
+                    cwd, &confined, true, None, &mut notes, None, None, &[LEDGER_FIXTURE],
                 ).output().unwrap();
                 assert!(
                     out.status.success(),
@@ -2920,45 +2961,26 @@ mod tests {
             "GIT_EDITOR",
             "XDG_CONFIG_HOME",
         ];
-        let _lock = crate::test_env_lock();
-        struct Restore(Vec<(String, Option<std::ffi::OsString>)>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                for (key, val) in &self.0 {
-                    match val {
-                        Some(val) => std::env::set_var(key, val),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-        }
-        let run = |call_id: &str| {
+        let run = |call_id| {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
             let cwd = root.join("work");
             std::fs::create_dir_all(&cwd).unwrap();
             setup(&root, &cwd);
             let extras = env(&root);
-            let mut saved: Vec<_> = CLEARED
+            let inherited: Vec<_> = CLEARED
                 .iter()
-                .map(|key| (key.to_string(), std::env::var_os(key)))
+                .map(|&key| (key, None))
+                .chain(
+                    extras
+                        .iter()
+                        .map(|(key, value)| (*key, Some(value.as_str()))),
+                )
+                .chain([call_id])
                 .collect();
-            saved.extend(
-                extras
-                    .iter()
-                    .map(|(key, _)| (key.to_string(), std::env::var_os(key))),
-            );
-            let _restore = Restore(saved);
-            for key in CLEARED {
-                std::env::remove_var(key);
-            }
-            for (key, val) in &extras {
-                std::env::set_var(key, val);
-            }
-            std::env::set_var("CHELA_PARENT_CALL_ID", call_id);
             let status = super::preset_sandbox_status(&cwd, None);
             let extra = extra(&root);
-            let out = super::prepare_command(
+            let out = super::prepare_command_with_env(
                 script,
                 &cwd,
                 &status,
@@ -2967,6 +2989,7 @@ mod tests {
                 &mut Vec::new(),
                 None,
                 None,
+                &inherited,
             )
             .output()
             .unwrap();
@@ -2977,7 +3000,7 @@ mod tests {
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             }
         };
-        (run("ledger-1-d"), run("ordinary-1-d"))
+        (run(LEDGER_FIXTURE), run(ORDINARY_FIXTURE))
     }
 
     /// The common assertion: supervised leaves no marker, the control does.
@@ -3199,6 +3222,30 @@ mod tests {
         assert_eq!(
             runs.0.stdout, "",
             "supervised signing helper must be pinned empty"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e233_interactive_diff_filter_is_pinned() {
+        let (supervised, ordinary) = marker_matrix(
+            |_, cwd| {
+                fixture_git(cwd, &["init", "-q"]);
+                fixture_git(
+                    cwd,
+                    &["config", "interactive.diffFilter", "fixture-diff-filter"],
+                );
+            },
+            no_env,
+            "/usr/bin/git config --get interactive.diffFilter",
+            |_| None,
+        );
+        assert!(ordinary.ok, "{}", ordinary.stderr);
+        assert_eq!(ordinary.stdout, "fixture-diff-filter\n");
+        assert!(supervised.ok, "{}", supervised.stderr);
+        assert_eq!(
+            supervised.stdout, "\n",
+            "supervised diff filter must be pinned empty"
         );
     }
 
