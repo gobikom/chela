@@ -62,6 +62,7 @@ mod logs;
 #[cfg(unix)]
 mod mcp_cli;
 mod msg;
+mod orchestrate_cli;
 mod outcome;
 mod sessions;
 mod supervisor_cli;
@@ -103,6 +104,8 @@ USAGE:
     chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
     chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat]  # approve a gate-blocked task (re-queues it)
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
+    chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--quiet]
+    chela orchestrate --report BATCH_ID
     chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude] [--claude-bin <abs path>] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
                           # fail-closed child ceiling: no MCP-discovered tools, no msg_send
                           # exec-claude runs claude -p unconfined with AllowAll, regardless of startup policy; chela gates dispatch and accept only (I6). Refuses foreign budget/run caps and confinement.
@@ -493,6 +496,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::Sessions(options)) => exit(sessions::run(options)),
         Ok(Cli::Tasks(options)) => exit(tasks_cli::run(options)),
+        Ok(Cli::OrchestrateBatch(options)) => orchestrate_cli::run(options).process_exit(),
         Ok(Cli::Supervisor(options)) => supervisor_cli::run(options).process_exit(),
         Ok(Cli::Msg(options)) => exit(msg::run(options)),
         Ok(Cli::Store(cmd)) => exit(run_store(cmd)),
@@ -577,6 +581,13 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             )
         }
         Err(message) => {
+            if args.first().is_some_and(|arg| arg == "orchestrate")
+                || (args.first().is_some_and(|arg| arg == "supervisor")
+                    && message.starts_with("chela supervisor: queue prefix "))
+            {
+                eprintln!("{message}");
+                return exit(ExitCode::PolicyBlock);
+            }
             if args.first().is_some_and(|arg| arg == "supervisor")
                 && args
                     .windows(2)
@@ -1019,6 +1030,7 @@ enum Cli {
     Tasks(tasks_cli::TasksOptions),
     /// chela#43 P4-w: `chela supervisor run` drives `Supervisor::tick` with `InProcessWorker`.
     Supervisor(supervisor_cli::SupervisorCliOptions),
+    OrchestrateBatch(orchestrate_cli::OrchestrateOptions),
     /// chela#43 P2-c1: operator mailbox; list/show read-only, send/cancel via the mailbox API.
     Msg(msg::MsgOptions),
     Store(StoreSubcommand),
@@ -1177,6 +1189,11 @@ impl Cli {
         }
         if args[0] == "tasks" {
             return Ok(Self::Tasks(tasks_cli::TasksOptions::parse(&args[1..])?));
+        }
+        if args[0] == "orchestrate" {
+            return Ok(Self::OrchestrateBatch(
+                orchestrate_cli::OrchestrateOptions::parse(&args[1..])?,
+            ));
         }
         if args[0] == "supervisor" {
             return Ok(Self::Supervisor(
