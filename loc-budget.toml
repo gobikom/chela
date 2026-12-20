@@ -1340,8 +1340,8 @@ chela-store = 597
 # Review round 3: ASCII approval allowlist and evidence normalization, 3446 to 3604.
 # Review round 4: bounded lexical evidence hardening, 3604 to 3821.
 # Review round 5: fail-closed index and shell option evidence, 3821 to 3833.
-# loc_bump fu-policy PR1 (chela#244 chela#249): chela-policy 3833 to 4015, exact +182 over origin/main a56b3ef (+161 at 4614c077, +21 in fix round 1), measured via scripts/loc-gate.sh. No cap lowered.
-chela-policy = 4015
+# loc_bump fu-policy PR1 (chela#244 chela#249): chela-policy 3833 to 4093, exact +260 over origin/main a56b3ef (+182 at 424547b9, +78 in fix round 2), measured via scripts/loc-gate.sh. No cap lowered.
+chela-policy = 4093
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 # 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
 # 1850 -> 2150 (chela#517): 17 kernel+UX improvements — B1 bash description display,
@@ -2514,8 +2514,8 @@ chela = 23421
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 # chela epic 43 P5-d review round 1: total 113074 to 113131, measured by scripts/loc-gate.sh.
 [total]
-# fu-policy resync after #261 merged with origin/main c1515163: total 114655 to 114837, this PR adds 182 over its base 114414. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 114837
+# fu-policy PR1 fix round 2 on origin/main c1515163: total 114655 to 114915 (+260), all in chela-policy, measured via scripts/loc-gate.sh. No cap lowered.
+max = 114915
 # loc_bump fu-policy PR1 chela#244 chela#249: total 114414 at origin/main a56b3ef to 114596 (+182), all in chela-policy, measured by scripts/loc-gate.sh. No cap lowered.
 # Previous: loc_bump P7-b total 114351 at merged main parent 55cc87c8 to 114414 (+63) at 9882b4dd.
 # loc_bump fu-small: total 114414 to 114655 (+241), the chela row only, measured by scripts/loc-gate.sh. No cap lowered.

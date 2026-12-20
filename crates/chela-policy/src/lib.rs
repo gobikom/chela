@@ -2059,7 +2059,7 @@ fn shell_assignment(word: &str) -> Option<&str> {
 }
 
 const AGENT_CLIS: &[&str] = &["chela", "claude", "codex", "opencode", "gemini", "aider"];
-const AGENT_LAUNCHERS: &str = "sh bash zsh dash ksh env exec nohup timeout time nice xargs find npx uvx pnpx bunx tmux screen setsid stdbuf command builtin sudo doas caffeinate script gtimeout unbuffer ionice chrt taskset flock arch systemd-run";
+const AGENT_LAUNCHERS: &str = "sh bash zsh dash ksh mksh env exec nohup timeout time nice xargs find npx uvx pnpx bunx tmux screen setsid stdbuf command builtin sudo doas caffeinate script gtimeout unbuffer ionice chrt taskset flock arch systemd-run";
 // (program, subcommands that run a named program, operands are package names)
 const SUBCOMMAND_LAUNCHERS: &[(&str, &[&str], bool)] = &[
     ("cargo", &["run", "r"], false),
@@ -2481,7 +2481,7 @@ fn finish_agent_word(
 }
 
 fn shell_word(word: &str) -> bool {
-    ["sh", "bash", "zsh", "dash", "ksh"]
+    ["sh", "bash", "zsh", "dash", "ksh", "mksh"]
         .iter()
         .any(|s| s.eq_ignore_ascii_case(shell_basename(word)))
 }
@@ -2493,39 +2493,92 @@ fn agent_launcher(program: &str) -> bool {
 }
 
 struct ShellArgs {
-    command_string: Option<usize>,
+    payload: Payload,
     reads_stdin: bool,
 }
 
-// Words after a shell word `shell`: options, then the first operand, which is the
-// command string under `-c` and otherwise a script. Everything after the operand and
-// after `--` is positional. `-o`/`+o` (and `-O`/`+O` except in zsh, where they take
-// no argument) and `--rcfile`/`--init-file` take an argument, but never a word that
-// starts with `-` or `+`, and an option name must look like a name: a glob or spaced
-// payload after `ksh -o` or `zsh -O` stays the command string (fail closed).
+enum Payload {
+    // The prefix was proven: only this word (if any) is a command string.
+    Word(Option<usize>),
+    // The prefix is ambiguous: every word from here on is scanned as a command string.
+    From(usize),
+}
+
+// Option letters shell_args recognises; any other letter, digit or symbol is ambiguous.
+const SHELL_OPTION_LETTERS: &str = "abcefhiklmnoprstuvxBCDEHIOPTV";
+const SHELL_LONG_OPTIONS: &[&str] = &[
+    "--norc",
+    "--noprofile",
+    "--posix",
+    "--login",
+    "--restricted",
+    "--verbose",
+    "--noediting",
+    "--debugger",
+];
+
+// A word that no shell expansion can turn into other words or options.
+fn plain_shell_word(word: &AgentWord) -> bool {
+    let text = word.text.as_str();
+    !text.is_empty()
+        && !text.contains(['$', '`'])
+        && (word.quoted
+            || text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./:@%+,=-".contains(&b)))
+}
+
+// Words after a shell word. The command-string role is dropped from later words only
+// when every word walked past is unambiguous: a recognised option cluster of known
+// letters (no digits), `-o`/`+o` (and `-O`/`+O` except in zsh) with a name argument,
+// `--rcfile`/`--init-file` with a path argument, a recognised long option, or a lone
+// `--` in option position; then the first operand is the command string under `-c`
+// (also for ksh93, which runs its first operand) and everything after it is positional.
+// Anything else (a lone `-` or `+`, digits, unknown letters or long options, a missing or
+// dash-led option argument, an expansion) is ambiguous: every word from there on is
+// scanned, as the pre-#244 scan did, and stdin is assumed to be read.
 fn shell_args(shell: &str, args: &[AgentWord]) -> ShellArgs {
-    let zsh = shell_basename(shell).eq_ignore_ascii_case("zsh");
-    let ksh = shell_basename(shell).eq_ignore_ascii_case("ksh");
+    let name = shell_basename(shell);
+    let (zsh, ksh) = (
+        name.eq_ignore_ascii_case("zsh"),
+        name.eq_ignore_ascii_case("ksh"),
+    );
+    let ambiguous = |at| ShellArgs {
+        payload: Payload::From(at),
+        reads_stdin: true,
+    };
     let (mut c, mut s, mut ended) = (false, false, false);
-    let mut pending = std::collections::VecDeque::<bool>::new(); // true: a file name
+    let mut pending = std::collections::VecDeque::<bool>::new(); // true: a path argument
     for (i, word) in args.iter().enumerate() {
         let text = word.text.as_str();
-        if let Some(&file) = pending.front() {
-            let ok = !text.starts_with(['-', '+'])
-                && (file || text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-            if ok && !text.is_empty() {
-                pending.pop_front();
-                continue;
+        if let Some(path) = pending.pop_front() {
+            let ok = if path {
+                plain_shell_word(word) && !text.starts_with(['-', '+'])
+            } else {
+                text.as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    && text
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            };
+            if !ok {
+                return ambiguous(i);
             }
-            pending.clear();
+            continue;
         }
-        if !ended && matches!(text, "--" | "-") {
+        if !ended && text == "--" {
             ended = true;
-        } else if let Some(flags) = text
-            .strip_prefix(['-', '+'])
-            .filter(|f| !ended && !f.is_empty())
-        {
-            if flags.bytes().all(|b| b.is_ascii_alphabetic()) {
+        } else if !ended && text.starts_with(['-', '+']) {
+            let flags = &text[1..];
+            if text == "--rcfile" || text == "--init-file" {
+                pending.push_back(true);
+            } else if SHELL_LONG_OPTIONS.contains(&text) {
+            } else if !flags.is_empty()
+                && flags
+                    .bytes()
+                    .all(|b| SHELL_OPTION_LETTERS.as_bytes().contains(&b))
+            {
                 c |= flags.contains('c');
                 s |= flags.contains('s');
                 pending.extend(
@@ -2534,20 +2587,50 @@ fn shell_args(shell: &str, args: &[AgentWord]) -> ShellArgs {
                         .filter(|&b| b == b'o' || (b == b'O' && !zsh))
                         .map(|_| false),
                 );
-            } else if matches!(text, "--rcfile" | "--init-file") {
-                pending.push_back(true);
+            } else {
+                return ambiguous(i);
             }
-        } else {
-            // ksh93 also runs its first operand as a command string.
+        } else if plain_shell_word(word) {
             return ShellArgs {
-                command_string: (c || ksh).then_some(i),
+                payload: Payload::Word((c || ksh).then_some(i)),
                 reads_stdin: s,
             };
+        } else {
+            return ambiguous(i);
         }
     }
-    ShellArgs {
-        command_string: None,
-        reads_stdin: s || !c,
+    if pending.is_empty() {
+        ShellArgs {
+            payload: Payload::Word(None),
+            reads_stdin: s || !c,
+        }
+    } else {
+        ambiguous(args.len())
+    }
+}
+
+// Which words of a simple command are scanned as shell command strings.
+struct PayloadWords {
+    words: Vec<bool>,
+    from: Option<usize>,
+}
+
+impl PayloadWords {
+    fn arm(&mut self, offset: usize, args: ShellArgs) {
+        match args.payload {
+            Payload::Word(word) => {
+                if let Some(slot) = word.and_then(|j| self.words.get_mut(offset + j)) {
+                    *slot = true;
+                }
+            }
+            Payload::From(at) => {
+                self.from = Some(self.from.map_or(offset + at, |f| f.min(offset + at)));
+            }
+        }
+    }
+
+    fn contains(&self, i: usize) -> bool {
+        self.from.is_some_and(|f| i >= f) || self.words.get(i) == Some(&true)
     }
 }
 
@@ -2561,13 +2644,16 @@ fn launcher_agent_evidence(program: &str, argv: &[AgentWord], force_package: boo
     let package = force_package
         || package_launcher(program)
         || payloads().any(|w| agent_tokens(w).any(package_launcher));
-    // Index of the command-string operand of the latest shell word, if any.
-    let mut command_string = shell_word(program)
-        .then(|| shell_args(program, argv).command_string)
-        .flatten();
+    let mut command_strings = PayloadWords {
+        words: vec![false; argv.len()],
+        from: None,
+    };
+    if shell_word(program) {
+        command_strings.arm(0, shell_args(program, argv));
+    }
     for (i, (arg, normalized)) in argv.iter().zip(&normalized).enumerate() {
         if (arg.glob && agent_glob(&arg.text))
-            || (command_string == Some(i)
+            || (command_strings.contains(i)
                 && normalized
                     .split_ascii_whitespace()
                     .any(|word| word.contains(['*', '?', '[']) && agent_glob(word)))
@@ -2575,10 +2661,8 @@ fn launcher_agent_evidence(program: &str, argv: &[AgentWord], force_package: boo
         {
             return true;
         }
-        if command_string != Some(i) && shell_word(&arg.text) {
-            command_string = shell_args(&arg.text, &argv[i + 1..])
-                .command_string
-                .map(|j| i + 1 + j);
+        if shell_word(&arg.text) {
+            command_strings.arm(i + 1, shell_args(&arg.text, &argv[i + 1..]));
         }
     }
     payloads().any(|w| has_agent_token(w) || (package && agent_tokens(w).any(agent_package)))
@@ -2670,14 +2754,14 @@ fn stdin_names_run(words: &[AgentWord], repl: Option<&str>, depth: u8) -> bool {
         return true;
     }
     if shell_word(program) {
-        return shell_args(program, rest)
-            .command_string
-            .and_then(|j| rest.get(j))
-            .is_some_and(|w| {
+        return match shell_args(program, rest).payload {
+            Payload::Word(word) => word.and_then(|j| rest.get(j)).is_some_and(|w| {
                 let text = normalize_agent_text(&w.text);
                 let first = text.split_ascii_whitespace().next().unwrap_or("");
                 is_repl(first) || first.starts_with('$')
-            });
+            }),
+            Payload::From(_) => true,
+        };
     }
     if depth >= 4 || !wrapper_launcher(program) {
         return false;
@@ -4771,6 +4855,213 @@ mod tests {
             "bash -lc 'chela -p x'",
             "bash ./check.sh -lc 'chela -p x'",
         ]);
+    }
+
+    #[test]
+    fn fu_244_ambiguous_prefix_keeps_scanning() {
+        // Real shells run the payload in each of these; main flagged them.
+        p5d_expect_unproven(&[
+            "bash + -c 'ch?la -p x'",
+            "sh + -c 'ch?la -p x'",
+            "dash + -c 'ch?la -p x'",
+            "bash -c + -c 'ch?la -p x'",
+            "bash -x + -c 'ch?la -p x'",
+            "env bash + -c 'ch?la -p x'",
+            "bash --rcfile - -c 'ch?la -p x'",
+            "bash --rcfile -- -c 'ch?la -p x'",
+            "bash --init-file -- -xc 'ch?la -p x'",
+            "bash --init-file - -c 'ch?la -p x'",
+            "sh --rcfile + -c 'ch?la -p x'",
+            "bash --rcfile - -x -c 'ch?la -p x'",
+            "ksh -o - -c 'ch?la -p x'",
+            "ksh +o - -c 'ch?la -p x'",
+            "ksh -co - -c 'ch?la -p x'",
+            "ksh -o - -x -c 'ch?la -p x'",
+            "ksh -o - -oc 'ch?la -p x'",
+            "env ksh -eo - -ec 'ch?la -p x'",
+            "bash -o '' -c 'ch?la -p x'",
+            "bash '' -lc 'ch?la -p x'",
+            "bash -o -- -c 'ch?la -p x'",
+            "bash -o -o pipefail -c 'ch?la -p x'",
+            "bash --unknown-option -c 'ch?la -p x'",
+            "bash -Z -c 'ch?la -p x'",
+            "bash $FLAGS -c 'ch?la -p x'",
+            "bash \"$X\" -c 'ch?la -p x'",
+            "bash ./x* -c 'ch?la -p x'",
+            "bash ~/x.sh -lc 'ch?la -p x'",
+            "bash - -c 'ch?la -p x'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_digit_clusters_arm_c() {
+        p5d_expect_unproven(&[
+            "zsh -c1 'ch?la -p x'",
+            "zsh -1c 'ch?la -p x'",
+            "zsh +c1 'ch?la -p x'",
+            "zsh -c0 'ch?la -p x'",
+            "bash -c9 'ch?la -p x'",
+            "bash +c 'ch?la -p x'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_shell_names_case_and_mksh() {
+        p5d_labels(&[
+            ("ZSH -Oc true 'ch?la -p x'", None),
+            ("Zsh -O extglob ./x.sh -lc 'ch?la -p x'", None),
+            ("mksh -o pipefail ./x.sh -lc 'ch?la -p x'", None),
+        ]);
+        p5d_expect_unproven(&[
+            "KSH 'ch?la -p x'",
+            "Ksh -oc 'ch?la -p x'",
+            "mksh -c 'ch?la -p x'",
+            "MKSH -o -c 'ch?la -p x'",
+            "/bin/ksh 'ch?la -p x'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_stdin_flag_with_c() {
+        p5d_expect_unproven(&[
+            "echo chela | bash -sc",
+            "echo chela | bash -sc 'cat'",
+            "echo chela | bash -cs",
+        ]);
+    }
+
+    // Every sequence of up to three words from this alphabet, then a glob payload.
+    // A sequence may return None only when the independent oracle below proves the
+    // payload positional; nothing may ever be approvable.
+    #[test]
+    fn fu_244_exhaustive_prefix_enumeration() {
+        const ALPHABET: [&str; 31] = [
+            "-c",
+            "-o",
+            "-O",
+            "+o",
+            "+O",
+            "-",
+            "--",
+            "+",
+            "-x",
+            "-xc",
+            "-cx",
+            "-oc",
+            "-co",
+            "-Oc",
+            "-cO",
+            "--rcfile",
+            "--init-file",
+            "pipefail",
+            "./x.sh",
+            "-s",
+            "-i",
+            "-c1",
+            "-l",
+            "-lc",
+            "-e",
+            "+x",
+            "+c",
+            "-sc",
+            "-O1",
+            "--norc",
+            "x1",
+        ];
+        const PAYLOAD: &str = "'ch?la -p x'";
+        // Some(true) when the payload is provably not a command string.
+        fn positional(shell: &str, seq: &[&str]) -> bool {
+            let base = shell.rsplit('/').next().unwrap().to_ascii_lowercase();
+            let (zsh, ksh) = (base == "zsh", base == "ksh");
+            let name = |w: &str| {
+                !w.is_empty()
+                    && !w.starts_with(['-', '+', '.'])
+                    && w.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            };
+            let mut words: Vec<&str> = seq.to_vec();
+            words.push(PAYLOAD);
+            let (mut c, mut pending, mut ended) = (false, Vec::<bool>::new(), false);
+            for (i, w) in words.iter().enumerate() {
+                if let Some(path) = pending.pop() {
+                    let ok = if path {
+                        !w.starts_with(['-', '+'])
+                    } else {
+                        name(w)
+                    };
+                    if !ok {
+                        return false;
+                    }
+                    continue;
+                }
+                if !ended && *w == "--" {
+                    ended = true;
+                } else if !ended && w.starts_with(['-', '+']) {
+                    let f = &w[1..];
+                    if matches!(*w, "--rcfile" | "--init-file") {
+                        pending.push(true);
+                    } else if *w == "--norc" {
+                    } else if !f.is_empty()
+                        && f.bytes()
+                            .all(|b| b"cxsilo".contains(&b) || (b == b'O' || b == b'e'))
+                    {
+                        c |= f.contains('c');
+                        for b in f.bytes() {
+                            if b == b'o' || (b == b'O' && !zsh) {
+                                pending.push(false);
+                            }
+                        }
+                    } else {
+                        return false; // lone - or +, digits, unknown option
+                    }
+                } else {
+                    // The first operand: the command string under -c (or for ksh).
+                    return i < words.len() - 1 || !(c || ksh);
+                }
+            }
+            pending.is_empty()
+        }
+        let shells = ["bash", "sh", "dash", "zsh", "ksh", "mksh", "/bin/bash"];
+        let mut failures = Vec::new();
+        let mut seqs: Vec<Vec<&str>> = vec![vec![]];
+        for _ in 0..3 {
+            let next: Vec<Vec<&str>> = seqs
+                .iter()
+                .filter(|s| s.len() == seqs.iter().map(Vec::len).max().unwrap())
+                .flat_map(|s| {
+                    ALPHABET.iter().map(move |w| {
+                        let mut t = s.clone();
+                        t.push(w);
+                        t
+                    })
+                })
+                .collect();
+            seqs.extend(next);
+        }
+        assert_eq!(seqs.len(), 1 + 31 + 31 * 31 + 31 * 31 * 31);
+        for shell in shells {
+            for seq in &seqs {
+                let command = format!("{shell} {} {PAYLOAD}", seq.join(" "));
+                let want = if positional(shell, seq) {
+                    None
+                } else {
+                    Some("agent_spawn_unproven")
+                };
+                let tool = super::COMMAND_TOOLS[0];
+                let got =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                assert_ne!(got, Some("agent_spawn"), "{command:?}");
+                if got != want {
+                    failures.push(format!("{command:?}: {got:?} != {want:?}"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} mismatches, first: {}",
+            failures.len(),
+            failures[..failures.len().min(20)].join("\n")
+        );
     }
 
     #[test]

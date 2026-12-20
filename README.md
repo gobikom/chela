@@ -1025,13 +1025,20 @@ one stage of a pipeline whose later stage is a shell reading commands from stdin
 (`echo 'chela -p x' | bash`); `xargs` in such a pipeline when its command word, or the word after its wrappers, is the
 replacement string or `$0`, or when only wrappers (`xargs env`) are given, so stdin
 supplies the program (a bare `xargs`, which runs `echo`, is not flagged); and
-`hash -p` with an agent name on either side. A shell option grammar decides what a
-recognised shell treats as its command string: the argument of `-o`/`+o` (and of `-O`/`+O`
-except in zsh, where they take none) and of `--rcfile`/`--init-file` is skipped, but only
-when it is a plain option name (or a file name for the two long options) that does not
-start with `-` or `+`; for zsh `-O`, ksh `-o` and anything unclear the following word
-stays the command string, and for `ksh` the first operand is scanned as a command string too (ksh93 runs it as one). A later `-lc` after the script operand, after `--` or after
-the command string is positional and not scanned. The evidence
+`hash -p` with an agent name on either side. After a recognised shell (`sh`, `bash`, `dash`, `zsh`, `ksh`, `mksh`), command-string
+scanning is switched off for later words only when the whole prefix is unambiguous: option
+clusters of known letters (no digits), `-o`/`+o` (and `-O`/`+O`, except in zsh where they
+take none) followed by an option name (`[A-Za-z0-9_][A-Za-z0-9_.-]*`),
+`--rcfile`/`--init-file` followed by a plain path that does not start with `-` or `+`, a few
+known long options (`--norc`, `--posix`, …), or a lone `--`, followed by a plain operand
+(no `$`, backtick, glob or brace). Then the operand is the command string under `-c` (and
+for `ksh`, whose ksh93 runs it, always) and every later word, such as a `-lc` after a script
+operand, after `--` or after the command string, is positional and not scanned. Any other
+word before that point makes the prefix ambiguous: a lone `-` or `+`, digits in a cluster,
+an unknown letter or long option, an option without a name or with a dash-led argument, an
+empty or expanded word. Every word from the first ambiguous one on is then scanned as a
+command string, so these shapes stay unproven as before, or
+stricter. The evidence
 check also covers package names, bounded literal and brace expansions, and possible
 glob matches in command words or launcher arguments. Unsupported grammar (including
 unquoted `${…}`) uses a conservative line-wide check. Inert arguments on simple
