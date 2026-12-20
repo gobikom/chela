@@ -1320,7 +1320,8 @@ chela-store = 597
 # PR 213 round 3: production rows use measured values rather than unused headroom.
 # 3105 -> 3155 (sync main 94ad9a2): main lowered this row to measured 2730; this PR adds 425 over its base, measured 3155.
 # PR #229 round three: exact +21 for gh auth token flags, git apply and am, Git config file names.
-chela-policy = 3176
+# PR #229 round four: exact +3 for bare-name command words on mentioning lines.
+chela-policy = 3179
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 # 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
 # 1850 -> 2150 (chela#517): 17 kernel+UX improvements — B1 bash description display,
@@ -2482,9 +2483,10 @@ chela = 22193
 # PR #229 round one: total 111343 to 111451, all 108 lines in chela-policy.
 # PR #229 round two: total 111503 to 111540, all 37 lines in chela-policy.
 # PR #229 round three: total 111790 to 111811, all 21 lines in chela-policy.
+# PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
 [total]
 # sync main 94ad9a2 merged with origin/main 94ad9a22: total 111365 to 111790, this PR adds 425 over its base 111115. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 111811
+max = 111814
 # sync main 9a240f9 merged with origin/main 9a240f99: total 111115 to 111503, this PR adds 388 over its base 111063. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # Production LOC counted by scripts/loc-gate.sh.
 # sync main 86c8d08 merged with origin/main 86c8d081: total 110906 to 111186, this PR adds 280 over its base 110675. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

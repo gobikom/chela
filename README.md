@@ -792,7 +792,9 @@ file-output options (`-O`, `--output`, `-D`, `--dir`) are not allowlisted, nor i
 `git archive -o`, nor are `git apply`, `git am`, `--unsafe-paths`, or `gh auth status -t`.
 Words that name a `.git`, `.gitconfig`, `.gitmodules` or `.gitattributes` path component,
 and Git's global `--git-dir` and `--work-tree` options, are denied on such lines; this blocks
-the common ways to write hooks or configuration but not all of them (see below). Expect
+the common ways to write hooks or configuration but not all of them (see below). Git, gh
+and the approved utilities must be bare names resolved through `PATH`: a path-qualified
+command such as `./git`, `r/cat` or even `/usr/bin/git` is denied on such lines. Expect
 denials for ordinary mixes such as `git status && cargo test`: run them as separate commands. To commit a multiline message, write it to a file and use
 `git commit -F <file>` instead of command substitution.
 
@@ -801,7 +803,8 @@ A denial returns `irreversible_requires_human:<action>` to the model and records
 
 This is a command-text check, not a shell sandbox. It inspects one command line at a time.
 It cannot see a file the child wrote in an earlier command (a hook, `.git/config`,
-`~/.gitconfig`, `.git/info/attributes`, a script or a helper on `PATH`) that a later
+`~/.gitconfig`, the XDG global config `~/.config/git/config` (#233), `.git/info/attributes`, a
+script or a helper on `PATH`) that a later
 allowlisted Git command then runs, for example through `core.fsmonitor`, `core.pager` or a
 merge strategy. It does not inspect host environment or external configuration. It does not
 detect text built at run time with no literal Git/gh name after quote removal and glob

@@ -2110,7 +2110,9 @@ fn simple_irreversible_action(
     }
     let mention = mention?;
     let program = shell_basename(&command.text);
-    if program.eq_ignore_ascii_case("git") {
+    // Only a bare name resolves through PATH; `r/git` or `./cat` runs a repo file.
+    let qualified = command.text.contains('/');
+    let action = if program.eq_ignore_ascii_case("git") {
         git_irreversible_action(args)
     } else if program.eq_ignore_ascii_case("gh") {
         if args.iter().any(|w| w.glob) {
@@ -2128,7 +2130,8 @@ fn simple_irreversible_action(
             .then_some(mention)
     } else {
         Some(mention)
-    }
+    };
+    action.or(qualified.then_some(mention))
 }
 
 fn git_irreversible_action(mut args: &[ShellWord]) -> Option<&'static str> {
@@ -3462,6 +3465,34 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn p5c2b1_round_four() {
+        let cases = [
+            ("git clone SRC r && r/git status", true),
+            ("./git status", true),
+            ("git clone SRC r && ./r/cat x", true),
+            ("git clone SRC r && cd r && ./git status", true),
+            ("/usr/bin/git status", true),
+            ("git status; ./r/ls", true),
+            ("/usr/bin/gh pr view 1", true),
+            ("git status", false),
+            ("git status; cat x", false),
+            ("cat x", false),
+            ("./r/cat x", false),
+        ];
+        let mut failures = Vec::new();
+        for (command, expect_denied) in cases {
+            for tool in super::COMMAND_TOOLS {
+                let result =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                if result.is_some() != expect_denied {
+                    failures.push(format!("R4: {tool} {command:?}: {result:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     #[test]
     fn p5c2b1_round_three() {
         let patch = r"printf '%s' 'diff --git a/evil/HEAD b/evil/HEAD\nnew file mode 100644\n--- /dev/null\n+++ b/evil/HEAD\n@@ -0,0 +1,1 @@\n+ref: refs/heads/main\n'";
