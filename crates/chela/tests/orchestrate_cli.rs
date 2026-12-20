@@ -279,6 +279,152 @@ fn orchestrate_batch_rejects_invalid_files() {
     assert!(out.is_empty() && !sb.db_path().exists());
 }
 
+macro_rules! positional_refusal {
+    ($name:ident, $json:literal, $native:literal, $diagnostic:literal) => {
+        #[test]
+        fn $name() {
+            let sb = Sandbox::new();
+            fs::write(&sb.batch, $json).unwrap();
+            let result = if $native {
+                sb.run(&["orchestrate", "--batch", sb.batch.to_str().unwrap()])
+            } else {
+                sb.drive(&[])
+            };
+            let (code, out, err) = result;
+            assert!(
+                code == 2
+                    && out.is_empty()
+                    && !sb.db_path().exists()
+                    && !sb.path("spawned").exists()
+                    && err.contains($diagnostic),
+                "code={code}, store={}, spawn={}, stdout={out:?}, stderr={err:?}",
+                sb.db_path().exists(),
+                sb.path("spawned").exists(),
+            );
+        }
+    };
+}
+
+positional_refusal!(
+    orchestrate_rejects_positional_batch,
+    r#"["rel",3,[{"key":"a","spec":{"prompt":"ok"}}]]"#,
+    false,
+    "batch must be a JSON object"
+);
+positional_refusal!(
+    orchestrate_rejects_positional_task,
+    r#"{"batch_id":"rel","tasks":[["a",{"prompt":"ok"},3]]}"#,
+    false,
+    "task must be a JSON object"
+);
+positional_refusal!(
+    orchestrate_rejects_positional_spec,
+    r#"{"batch_id":"rel","tasks":[{"key":"a","spec":[null,"ok",null]}]}"#,
+    false,
+    "task a: spec must be a JSON object"
+);
+positional_refusal!(
+    orchestrate_rejects_positional_native_agent,
+    r#"{"batch_id":"rel","tasks":[{"key":"a","spec":{"agent":["test","test","test",false,null,null,null]}}]}"#,
+    true,
+    "task a: agent must be a JSON object"
+);
+
+#[test]
+fn orchestrate_report_round_trips_leading_hyphens() {
+    let sb = Sandbox::new();
+    fs::write(
+        &sb.batch,
+        format!(r#"{{"batch_id":"--release","tasks":[{A}]}}"#),
+    )
+    .unwrap();
+    let (code, report, err) = sb.drive(&[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(report.contains("== report --release =="));
+    let (code, fresh, err) = sb.run(&["orchestrate", "--report", "--release"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(fresh, report);
+    assert_eq!(fs::read_to_string(sb.path("spawned")).unwrap(), "spawn\n");
+}
+
+#[test]
+fn orchestrate_report_denial_recovery() {
+    let sb = Sandbox::new();
+    let id = sb.seed(&sb.cwd, "orchestrate:rel", "rel");
+    let mut db = sb.db();
+    let mut ledger = Ledger::new(&mut db, &SystemClock);
+    let leased = ledger
+        .lease_next(sb.cwd.to_str().unwrap(), "orchestrate:rel", "test", 30_000)
+        .unwrap()
+        .unwrap();
+    ledger.start(&leased.lease).unwrap();
+    ledger
+        .block(&leased.lease, "awaiting_approval:gate:dispatch:d-verdict")
+        .unwrap();
+    ledger
+        .append_event(
+            id,
+            EventKind::GateDecision,
+            r#"{"point":"dispatch","dispatch_id":"d-verdict","decision":"need_human","by":"gate"}"#,
+            Some("d-verdict"),
+            "ask",
+            "test",
+        )
+        .unwrap();
+    let (code, report, err) = sb.run(&["orchestrate", "--report", "rel"]);
+    assert_eq!(code, 0, "{err}");
+    line(&report, &format!("  approve: chela tasks approve {id}"));
+    for (key, draft) in [
+        (
+            "other-point",
+            r#"{"point":"accept","decision":"allow","human":true,"approves_dispatch_id":"d-verdict"}"#,
+        ),
+        (
+            "other-dispatch",
+            r#"{"point":"dispatch","decision":"allow","human":true,"approves_dispatch_id":"d-other"}"#,
+        ),
+        (
+            "deny",
+            r#"{"point":"dispatch","decision":"deny","by":"human:op","human":true,"approves_dispatch_id":"d-verdict"}"#,
+        ),
+    ] {
+        ledger
+            .append_event(
+                id,
+                EventKind::GateDecision,
+                draft,
+                Some("d-verdict"),
+                key,
+                "op",
+            )
+            .unwrap();
+    }
+    let (code, report, err) = sb.run(&["orchestrate", "--report", "rel"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!report.contains("chela tasks approve"), "{report}");
+    assert!(report.contains("gate dispatch deny (by human:op)"));
+    line(
+        &report,
+        &format!("  deny (recovery): chela tasks deny {id} --reason \"<why>\""),
+    );
+    assert_eq!(sb.rows()[0].status, TaskStatus::Blocked);
+    let before = ledger
+        .events_for(id, EventKind::GateDecision)
+        .unwrap()
+        .len();
+    let (code, _, err) = sb.run(&["tasks", "deny", &id.to_string(), "--reason", "recover"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(sb.rows()[0].status, TaskStatus::Queued);
+    assert_eq!(
+        ledger
+            .events_for(id, EventKind::GateDecision)
+            .unwrap()
+            .len(),
+        before
+    );
+    assert!(!sb.path("spawned").exists());
+}
+
 #[test]
 fn orchestrate_batch_valid_control() {
     let sb = Sandbox::new();
@@ -394,6 +540,12 @@ fn orchestrate_rerun_idempotent_membership_binding() {
         "chela orchestrate: queue orchestrate:rel holds rows that are not in this batch file",
     );
     assert_eq!(code, 2);
+    let (code, out, err) = sb.run(&["orchestrate", "--report", "rel"]);
+    assert_eq!((code, out.as_str()), (2, ""), "{err}");
+    line(
+        &err,
+        "chela orchestrate: queue orchestrate:rel holds rows from outside batch rel",
+    );
 }
 
 #[test]

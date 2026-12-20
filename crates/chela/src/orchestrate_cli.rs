@@ -21,7 +21,8 @@ use crate::supervisor_cli::{
     self, LoopHooks, SupervisorCliOptions, SupervisorExit, WorkerChoice, ORCHESTRATE_PREFIX,
 };
 use crate::tasks_cli::{
-    gate_request, irreversible_approval_check, irreversible_repeat, worker_label,
+    first_human_decision, gate_request, irreversible_approval_check, irreversible_repeat,
+    worker_label,
 };
 
 const FILE_MAX: u64 = 1024 * 1024;
@@ -51,7 +52,7 @@ impl OrchestrateOptions {
                 "--quiet" => "",
                 "--batch" | "--report" | "--worker" | "--claude-bin" => args
                     .next()
-                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                    .filter(|v| !v.is_empty() && (flag == "--report" || !v.starts_with("--")))
                     .ok_or_else(|| format!("chela orchestrate: {flag} requires a value"))?,
                 _ => return Err("chela orchestrate: unknown argument".into()),
             };
@@ -90,7 +91,20 @@ impl OrchestrateOptions {
 struct Batch {
     batch_id: String,
     max_attempts: Option<u32>,
+    #[serde(deserialize_with = "decode_tasks")]
     tasks: Vec<BatchTask>,
+}
+
+fn decode_tasks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BatchTask>, D::Error> {
+    Vec::<&RawValue>::deserialize(d)?
+        .into_iter()
+        .map(|raw| {
+            if !raw.get().starts_with('{') {
+                return Err(serde::de::Error::custom("task must be a JSON object"));
+            }
+            serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -114,6 +128,9 @@ fn load_batch(path: &Path, worker: &WorkerChoice) -> Result<Batch, String> {
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > FILE_MAX {
         return Err("file exceeds 1 MiB".into());
+    }
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err("batch must be a JSON object".into());
     }
     let batch: Batch = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if !valid_id(&batch.batch_id) {
@@ -144,6 +161,9 @@ fn load_batch(path: &Path, worker: &WorkerChoice) -> Result<Batch, String> {
         }
         if task.spec.get().len() > 64 * 1024 {
             return Err(error("spec exceeds 64 KiB"));
+        }
+        if !task.spec.get().starts_with('{') {
+            return Err(error("spec must be a JSON object"));
         }
         validate(task.spec.get()).map_err(|e| error(&e))?;
     }
@@ -184,12 +204,10 @@ impl Scope<'_> {
     fn submit(&self, db: &mut Connection, batch: &Batch, label: &str) -> Result<(), String> {
         let keys: BTreeSet<_> = batch.tasks.iter().map(|task| task.key.as_str()).collect();
         let old = self.rows(db)?;
-        let old_keys = self.keys(&old).ok_or_else(|| {
-            format!(
-                "queue {} holds rows that are not in this batch file",
-                self.queue()
-            )
-        })?;
+        let queue = self.queue();
+        let old_keys = self
+            .keys(&old)
+            .ok_or_else(|| format!("queue {queue} holds rows that are not in this batch file"))?;
         if !old.is_empty() && old_keys != keys {
             let differences = |a: &BTreeSet<&str>, b: &BTreeSet<&str>| {
                 a.difference(b).copied().collect::<Vec<_>>().join(",")
@@ -202,10 +220,10 @@ impl Scope<'_> {
             ));
         }
         for row in &old {
-            for event in payloads(db, row.id, EventKind::DispatchStarted)
+            for event in ledger::events_of_kind(db, row.id, EventKind::DispatchStarted)
                 .map_err(|e| e.to_string())?
-                .into_values()
             {
+                let event: Value = serde_json::from_str(&event.payload_json).unwrap_or_default();
                 if let Some(previous) = event["worker"]
                     .as_str()
                     .filter(|v| *v != "unknown" && *v != label)
@@ -283,10 +301,10 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn read(scope: &Scope<'_>, db: &Connection) -> Result<Self, String> {
+    fn read(rows: Vec<TaskRow>, db: &Connection) -> Result<Self, String> {
         let mut counts = Counts::default();
         let mut tasks = Vec::new();
-        for task in scope.rows(db)? {
+        for task in rows {
             let request = if task.status == TaskStatus::Blocked {
                 gate_request(db, &task).map_err(|e| e.to_string())?
             } else {
@@ -342,10 +360,14 @@ impl LoopHooks for Observer {
         self.redactor = r.clone();
         self.cwd = cwd.into();
         self.db = Some(db);
+        let scope_note = if label.starts_with("exec-claude") {
+            FOREIGN_SCOPE
+        } else {
+            NATIVE_SCOPE
+        };
         let _ = writeln!(
             err,
-            "[chela] orchestrate {id}: worker {label} — gate scope: {}",
-            gate_scope(label)
+            "[chela] orchestrate {id}: worker {label} — gate scope: {scope_note}"
         );
         self.after_tick(&TickOutcome::Waiting, err)
             .map_or(Ok(()), Err)
@@ -357,18 +379,15 @@ impl LoopHooks for Observer {
         let scope = Scope { cwd: &self.cwd, id };
         let read = || {
             let txn = db.unchecked_transaction().map_err(|e| e.to_string())?;
-            let snapshot = Snapshot::read(&scope, &txn)?;
+            let snapshot = Snapshot::read(scope.rows(&txn)?, &txn)?;
             let exit = matches!(outcome, TickOutcome::Idle)
                 .then(|| snapshot.counts.settled())
                 .flatten();
-            let report = if exit.is_some() && !snapshot.tasks.is_empty() {
-                Some(
-                    BatchReport::read(&txn, id, &snapshot, &self.redactor)
-                        .map_err(|e| e.to_string())?,
-                )
-            } else {
-                None
-            };
+            let report = exit
+                .filter(|_| !snapshot.tasks.is_empty())
+                .map(|_| BatchReport::read(&txn, id, &snapshot, &self.redactor))
+                .transpose()
+                .map_err(|e| e.to_string())?;
             Ok::<_, String>((snapshot, exit, report))
         };
         let (snapshot, exit, report) = match read() {
@@ -396,29 +415,27 @@ impl LoopHooks for Observer {
             snapshot.counts.progress(id, snapshot.tasks.len(), err);
         }
         self.previous = Some(snapshot.counts);
-        if let Some(code) = exit {
-            if code != ExitCode::Blocked {
-                for (task, status, _) in snapshot
-                    .tasks
-                    .iter()
-                    .filter(|(_, status, _)| *status == "stuck")
-                {
-                    let reason = safe_reason(
-                        &self.redactor,
-                        task.reason.as_deref().unwrap_or("attempts exhausted"),
-                    );
-                    let state = if task.status == TaskStatus::Blocked {
-                        "blocked"
-                    } else {
-                        status
-                    };
-                    let _ = writeln!(err, "orchestrate {id}: stuck: task {} {state} ({reason}) and no gate approval can resolve it", task.id);
-                }
+        let code = exit?;
+        if code != ExitCode::Blocked {
+            for (task, _, _) in snapshot
+                .tasks
+                .iter()
+                .filter(|(_, status, _)| *status == "stuck")
+            {
+                let reason = safe_reason(
+                    &self.redactor,
+                    task.reason.as_deref().unwrap_or("attempts exhausted"),
+                );
+                let state = if task.status == TaskStatus::Blocked {
+                    "blocked"
+                } else {
+                    "stuck"
+                };
+                let _ = writeln!(err, "orchestrate {id}: stuck: task {} {state} ({reason}) and no gate approval can resolve it", task.id);
             }
-            self.report = report;
-            return Some(SupervisorExit::Code(code));
         }
-        None
+        self.report = report;
+        Some(SupervisorExit::Code(code))
     }
 }
 
@@ -436,28 +453,13 @@ fn diagnostic(
     SupervisorExit::Code(code)
 }
 
-fn gate_scope(label: &str) -> &'static str {
-    if label.starts_with("exec-claude") {
-        FOREIGN_SCOPE
-    } else {
-        NATIVE_SCOPE
-    }
-}
-
-fn payloads(
-    db: &Connection,
-    id: i64,
-    kind: EventKind,
-) -> Result<std::collections::BTreeMap<i64, Value>, LedgerError> {
-    Ok(ledger::events_of_kind(db, id, kind)?
-        .into_iter()
+fn payloads(rows: &[ledger::PayloadEventRow]) -> HashMap<i64, Value> {
+    rows.iter()
         .map(|e| {
-            (
-                e.id,
-                serde_json::from_str(&e.payload_json).unwrap_or_default(),
-            )
+            let payload = serde_json::from_str(&e.payload_json).unwrap_or_default();
+            (e.id, payload)
         })
-        .collect())
+        .collect()
 }
 
 struct BatchReport {
@@ -489,32 +491,21 @@ impl BatchReport {
             native: false,
         };
         let tasks = &snapshot.tasks;
-        if let Some(last) = tasks
-            .iter()
-            .map(|(task, _, _)| task.terminal_ms)
-            .try_fold(0, |max, ms| ms.map(|ms| max.max(ms)))
-        {
-            report.elapsed_ms = tasks
-                .iter()
-                .map(|(task, _, _)| task.created_ms)
-                .min()
-                .map(|first| last.saturating_sub(first));
-        }
+        let first = tasks.iter().map(|(task, _, _)| task.created_ms).min();
+        let last = tasks.iter().try_fold(0, |max, (task, _, _)| {
+            task.terminal_ms.map(|ms| max.max(ms))
+        });
+        report.elapsed_ms = last
+            .zip(first)
+            .map(|(last, first)| last.saturating_sub(first));
         for (task, status, request) in tasks {
             let pick = |p: &Value, key| r.one_line_safe(p[key].as_str().unwrap_or("unknown"));
             let events = ledger::events(db, task.id)?;
-            let starts = payloads(db, task.id, EventKind::DispatchStarted)?;
-            let budgets = payloads(db, task.id, EventKind::BudgetObservation)?;
-            let rows = ledger::events_of_kind(db, task.id, EventKind::GateDecision)?;
-            let gates: HashMap<_, Value> = rows
-                .iter()
-                .map(|e| {
-                    (
-                        e.id,
-                        serde_json::from_str(&e.payload_json).unwrap_or_default(),
-                    )
-                })
-                .collect();
+            let payloads_for = |kind| ledger::events_of_kind(db, task.id, kind);
+            let starts = payloads(&payloads_for(EventKind::DispatchStarted)?);
+            let budgets = payloads(&payloads_for(EventKind::BudgetObservation)?);
+            let rows = payloads_for(EventKind::GateDecision)?;
+            let gates = payloads(&rows);
             // Preserve raw IDs for joins; sanitize only when projecting to the view.
             let mut dispatches = Vec::<(&str, Option<&Value>, Vec<Value>, Vec<Value>)>::new();
             for e in &events {
@@ -575,15 +566,16 @@ impl BatchReport {
             if let Some(usd) = cost.as_ref().and_then(|c| c.usd) {
                 report.usd = Some(report.usd.unwrap_or_default() + usd);
             }
-            let approval = request.as_ref().map(|p| {
+            let approval = request.as_ref().and_then(|p| {
+                let denied = first_human_decision(&rows, p["point"].as_str()?, p["dispatch_id"].as_str()?) == Some("deny");
                 let command = p["command"].as_str().map(|s| r.one_line_safe(s));
                 let irreversible = p["point"] == "irreversible";
-                let not_approvable = irreversible.then(|| irreversible_approval_check(p, command.as_deref()).err()).flatten().map(|s| safe_reason(r, s));
-                let repeat = irreversible && not_approvable.is_none() && irreversible_repeat(&events, &rows, p);
+                let refusal = if denied { Some("a human deny verdict is already recorded") } else if irreversible { irreversible_approval_check(p, command.as_deref()).err() } else { None };
+                let repeat = irreversible && refusal.is_none() && irreversible_repeat(&events, &rows, p);
                 let id = task.id;
-                json!({"review": format!("chela tasks show {id}"), "deny": format!("chela tasks deny {id} --reason \"<why>\""),
-                    "approve": not_approvable.is_none().then(|| format!("chela tasks approve {id}{}", if repeat { " --repeat" } else { "" })),
-                    "not_approvable": not_approvable})
+                Some(json!({"review": format!("chela tasks show {id}"), "deny": format!("chela tasks deny {id} --reason \"<why>\""), "denied": denied,
+                    "approve": refusal.is_none().then(|| format!("chela tasks approve {id}{}", if repeat { " --repeat" } else { "" })),
+                    "not_approvable": refusal.map(|s| safe_reason(r, s))}))
             });
             report.tasks.push(json!({"id": task.id, "key": r.one_line_safe(task.dedupe_key.as_deref().unwrap_or("unknown")), "status": status,
                 "attempt": task.attempt, "max_attempts": task.max_attempts, "dispatches": dispatches, "approval": approval,
@@ -595,6 +587,7 @@ impl BatchReport {
     #[rustfmt::skip] // Keep the formatting calls together within the LOC budget.
     fn render(&self, out: &mut dyn Write) -> std::io::Result<()> {
         writeln!(out, "== report {} ==", self.id)?;
+        let partial = |yes| if yes { " (partial)" } else { "" };
         fn text(v: &Value) -> &str { v.as_str().unwrap_or("unknown") }
         fn number(v: &Value) -> String { v.as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()) }
         fn items(v: &Value) -> impl Iterator<Item = &Value> { v.as_array().into_iter().flatten() }
@@ -627,7 +620,8 @@ impl BatchReport {
                 writeln!(out, "  review: {}", text(&a["review"]))?;
                 if let Some(cmd) = a["approve"].as_str() { writeln!(out, "  approve: {cmd}")?; }
                 else { writeln!(out, "  (not approvable: {})", text(&a["not_approvable"]))?; }
-                writeln!(out, "  deny: {}", text(&a["deny"]))?;
+                let recovery = if a["denied"] == true { " (recovery)" } else { "" };
+                writeln!(out, "  deny{recovery}: {}", text(&a["deny"]))?;
             }
         }
         let Counts { done, failed, cancelled, waiting, stuck, active, queued } = self.counts;
@@ -650,13 +644,6 @@ fn usd(n: Option<f64>) -> String {
         },
     )
 }
-fn partial(yes: bool) -> &'static str {
-    if yes {
-        " (partial)"
-    } else {
-        ""
-    }
-}
 
 pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
     let mut err = std::io::stderr();
@@ -672,12 +659,9 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
             let batch = match load_batch(&path, &worker) {
                 Ok(batch) => batch,
                 Err(e) => {
-                    return diagnostic(
-                        &mut err,
-                        &pattern,
-                        ExitCode::PolicyBlock,
-                        &format!("{}: {e}", path.display()),
-                    )
+                    let path = path.display();
+                    let msg = format!("{path}: {e}");
+                    return diagnostic(&mut err, &pattern, ExitCode::PolicyBlock, &msg);
                 }
             };
             let options = SupervisorCliOptions::for_batch(&batch.batch_id, worker, bin);
@@ -700,41 +684,54 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
         }
         OrchestrateOptions::Report { id } => {
             let r = chela_kernel::secrets::load_secrets(None).map_or(pattern, |s| s.redactor);
-            let report = report_only(&SessionStore::default_path(), &id, &r);
-            match report {
+            match report_only(&SessionStore::default_path(), &id, &r, &mut err) {
                 Ok(report) => (Some(report), SupervisorExit::Code(ExitCode::Clean), r),
-                Err(error) => return diagnostic(&mut err, &r, ExitCode::TaskFailed, &error),
+                Err(exit) => return exit,
             }
         }
     };
-    if let Some(report) = report {
-        if let Err(e) = report.render(&mut out) {
-            return diagnostic(&mut err, &redactor, ExitCode::Internal, &e.to_string());
-        }
+    if let Err(e) = report.map(|report| report.render(&mut out)).transpose() {
+        return diagnostic(&mut err, &redactor, ExitCode::Internal, &e.to_string());
     }
     exit
 }
 
-fn report_only(path: &Path, id: &str, r: &SecretRedactor) -> Result<BatchReport, String> {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let cwd = ledger::canonical_cwd(&cwd).map_err(|e| e.to_string())?;
+fn report_only(
+    path: &Path,
+    id: &str,
+    r: &SecretRedactor,
+    err: &mut dyn Write,
+) -> Result<BatchReport, SupervisorExit> {
+    let mut fail = |msg: String| diagnostic(err, r, ExitCode::TaskFailed, &msg);
+    let cwd = std::env::current_dir().map_err(|e| fail(e.to_string()))?;
+    let cwd = ledger::canonical_cwd(&cwd).map_err(|e| fail(e.to_string()))?;
     let scope = Scope {
         cwd: cwd.as_str(),
         id,
     };
     if !path.is_file() {
-        return Err(format!("no session store at {}", path.display()));
+        let path = path.display();
+        return Err(fail(format!("no session store at {path}")));
     }
-    let db = open_read_only(path).map_err(|e| e.to_string())?;
-    let txn = db.unchecked_transaction().map_err(|e| e.to_string())?;
-    if !ledger::tables_present(&txn).map_err(|e| e.to_string())? {
-        return Err(format!("no complete task ledger in {}", path.display()));
+    let db = open_read_only(path).map_err(|e| fail(e.to_string()))?;
+    let txn = db
+        .unchecked_transaction()
+        .map_err(|e| fail(e.to_string()))?;
+    if !ledger::tables_present(&txn).map_err(|e| fail(e.to_string()))? {
+        let path = path.display();
+        return Err(fail(format!("no complete task ledger in {path}")));
     }
-    let snapshot = Snapshot::read(&scope, &txn)?;
-    if snapshot.tasks.is_empty() {
-        return Err(format!("no such batch {id} in this cwd"));
+    let rows = scope.rows(&txn).map_err(&mut fail)?;
+    if rows.is_empty() {
+        return Err(fail(format!("no such batch {id} in this cwd")));
     }
-    BatchReport::read(&txn, id, &snapshot, r).map_err(|e| e.to_string())
+    if rows.iter().any(|row| row.batch_id.as_deref() != Some(id)) {
+        let queue = scope.queue();
+        let msg = format!("queue {queue} holds rows from outside batch {id}");
+        return Err(diagnostic(err, r, ExitCode::PolicyBlock, &msg));
+    }
+    let snapshot = Snapshot::read(rows, &txn).map_err(&mut fail)?;
+    BatchReport::read(&txn, id, &snapshot, r).map_err(|e| fail(e.to_string()))
 }
 
 #[cfg(test)]
@@ -991,7 +988,7 @@ mod tests {
                 .len(),
             1
         );
-        let gates = payloads(&f.db(), 1, EventKind::GateDecision).unwrap();
+        let gates = payloads(&ledger::events_of_kind(&f.db(), 1, EventKind::GateDecision).unwrap());
         let verdict = gates.values().find(|v| v["human"] == true).unwrap();
         assert_eq!(
             verdict["approves_dispatch_id"].as_str(),

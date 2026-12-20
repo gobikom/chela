@@ -289,30 +289,21 @@ fn resolve_actor(arg: Option<&str>, redactor: &SecretRedactor) -> String {
     }
 }
 
-/// The decision recorded on an existing human verdict event for this exact point and blocked
-/// dispatch (`allow`, `deny` or `malformed`), or `None` when none exists. A read error is
-/// returned, never read as "no verdict".
-fn existing_human_decision(
-    ledger: &Ledger<'_>,
-    task_id: i64,
+/// First human verdict for the exact point and dispatch; rows are in ledger order.
+pub(crate) fn first_human_decision(
+    rows: &[ledger::PayloadEventRow],
     point: &str,
     dispatch_id: &str,
-) -> Result<Option<String>, LedgerError> {
-    let rows = ledger.events_for(task_id, EventKind::GateDecision)?;
-    Ok(rows.iter().find_map(|row| {
-        let payload = serde_json::from_str::<Value>(&row.payload_json).ok()?;
-        (payload.get("human").and_then(Value::as_bool) == Some(true)
-            && payload.get("point").and_then(Value::as_str) == Some(point)
-            && payload.get("approves_dispatch_id").and_then(Value::as_str) == Some(dispatch_id))
-        .then(|| {
-            match payload.get("decision").and_then(Value::as_str) {
+) -> Option<&'static str> {
+    rows.iter().find_map(|row| {
+        let p: Value = serde_json::from_str(&row.payload_json).ok()?;
+        (p["human"] == true && p["point"] == point && p["approves_dispatch_id"] == dispatch_id)
+            .then(|| match p["decision"].as_str() {
                 Some("allow") => "allow",
                 Some("deny") => "deny",
                 _ => "malformed",
-            }
-            .to_owned()
-        })
-    }))
+            })
+    })
 }
 
 /// Find the supervisor's `need_human` row for the exact point and dispatch.
@@ -566,7 +557,12 @@ fn run_decision(
         }
     }
     let mut ledger = Ledger::new(&mut db, &SystemClock);
-    let existing = match existing_human_decision(&ledger, id, point, dispatch_id) {
+    let read_verdict = |ledger: &Ledger<'_>| {
+        ledger
+            .events_for(id, EventKind::GateDecision)
+            .map(|rows| first_human_decision(&rows, point, dispatch_id))
+    };
+    let existing = match read_verdict(&ledger) {
         Ok(existing) => existing,
         Err(e) => {
             say(
@@ -642,7 +638,7 @@ fn run_decision(
             Ok(ledger::Appended::Appended { .. }) => {}
             Ok(ledger::Appended::Duplicate { .. }) => {
                 // A concurrent command won the key: the first verdict wins too.
-                let recorded = match existing_human_decision(&ledger, id, point, dispatch_id) {
+                let recorded = match read_verdict(&ledger) {
                     Ok(recorded) => recorded,
                     Err(e) => {
                         say(
@@ -652,7 +648,7 @@ fn run_decision(
                         return ExitCode::TaskFailed;
                     }
                 };
-                let recorded = recorded.as_deref().unwrap_or("malformed");
+                let recorded = recorded.unwrap_or("malformed");
                 if recorded != decision {
                     say(
                         err,

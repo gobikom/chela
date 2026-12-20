@@ -897,7 +897,7 @@ chela-kernel = 20419
 # PR 235 initial transport adds 13 lines; round one preserves typed blocks and bounds result files, adding 42.
 # PR 235 round two adds 9 lines to preserve stopped status for reporting children.
 # P5-c2b-2b adds 24 lines to carry grants through Chela worker launchers.
-chela-tools = 24551
+chela-tools = 24555
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2109,9 +2109,9 @@ chela-tui = 3950
 # PR #213 round 4: exact merged production count.
 # PR 235 adds 41 lines for the one-shot writer and task CLI; round one changes tests only.
 # P5-c2b-2b adds 15 lines for authenticated irreversible approvals.
-# loc_bump P7-a: chela 22350 to 23121 (including 5 lines for PR #242 R1 report and parser fixes).
-# P7-a also raises kernel 20410 to 20419 and tools 24532 to 24551.
-chela = 23121
+# loc_bump P7-a: chela 22350 to 23114 after PR #242 round two.
+# P7-a also raises kernel 20410 to 20419 and tools 24532 to 24555.
+chela = 23114
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2503,8 +2503,8 @@ chela = 23121
 # PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 [total]
-# loc_bump P7-a: total 112885 to 113684, measured by scripts/loc-gate.sh.
-max = 113684
+# loc_bump P7-a: total 112885 to 113681, measured by scripts/loc-gate.sh.
+max = 113681
 
 [production_budget_history]
 # PR 239 fix round 1: total 112662 to 112677, measured by scripts/loc-gate.sh.

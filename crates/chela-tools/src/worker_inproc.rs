@@ -40,6 +40,10 @@ struct WorkerSpec {
 /// Check the supervised spec without resolving agent definitions or starting a child.
 pub fn validate_spec_json(json: &str) -> Result<(), String> {
     let WorkerSpec { caps, agent } = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let spec: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    if !spec["agent"].is_object() {
+        return Err("agent must be a JSON object".into());
+    }
     crate::subagent::validate_input(&agent).map_err(|e| e.to_string())?;
     if agent.run_in_background {
         return Err("run_in_background is not supported by the supervisor".into());
