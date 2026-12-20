@@ -39,6 +39,20 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 /// character, so a multi-byte character near the boundary is dropped whole.
 pub const REASON_MAX_BYTES: usize = 200;
 
+/// The action tokens a worker may report for an irreversible request. The supervisor accepts only
+/// these, and operator gate rules (`gate_rules`) may name only these.
+pub const IRREVERSIBLE_ACTIONS: [&str; 9] = [
+    "git_push",
+    "gh_pr_merge",
+    "gh_release",
+    "gh_repo_delete",
+    "gh_api_write",
+    "git_unproven",
+    "gh_unproven",
+    "agent_spawn",
+    "agent_spawn_unproven",
+];
+
 /// The point in a task's life at which a gate is consulted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GatePoint {

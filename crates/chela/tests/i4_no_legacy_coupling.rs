@@ -9,6 +9,7 @@ fn i4_no_legacy_coupling() {
         "chela-context/src/mailbox.rs",
         "chela-kernel/src/conversation/inbound.rs",
         "chela-kernel/src/gate.rs",
+        "chela-kernel/src/gate_rules.rs",
         "chela-kernel/src/supervisor.rs",
         "chela-kernel/src/worker.rs",
         "chela-tools/src/exec_kind.rs",
