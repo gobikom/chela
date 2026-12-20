@@ -288,6 +288,7 @@ fn decode_claude_stream(exit: Option<i32>, stdout: &Path) -> Result<WorkerResult
         summary,
         artifacts: Vec::new(),
         decisions: Vec::new(),
+        irreversible_requests: Vec::new(),
         pending: Vec::new(),
         git: None,
         chain_depth: 0,

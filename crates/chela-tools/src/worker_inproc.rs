@@ -96,6 +96,7 @@ pub(crate) fn synthetic_result(
         summary,
         artifacts: Vec::new(),
         decisions: Vec::new(),
+        irreversible_requests: Vec::new(),
         pending: Vec::new(),
         git: None,
         chain_depth: 0,
@@ -387,6 +388,30 @@ mod tests {
         assert_eq!(r.summary, full.chars().take(500).collect::<String>());
         assert!(r.truncated, "{r:?}");
         assert_eq!(r.cost.usd, Some(0.5), "the exited child's cost report");
+    }
+
+    #[test]
+    fn p5c2b2a_inproc_transports_only_a_normally_exited_childs_report() {
+        for suffix in ["", "\nkill -KILL $$"] {
+            let f = Fixture::new(
+                "p5c2b2a-report",
+                &format!(
+                    r#"
+                while [ $# -gt 0 ]; do [ "$1" = --result ] && R="$2"; shift; done
+                cat > "$R" <<'JSON'
+                {{"summary":"ok","irreversible_requests":[{{"tool":"bash","action":"git_push","command":"git push origin topic","approvable":true}}]}}
+JSON
+                {suffix}"#
+                ),
+            );
+            let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(1, &spec_for(CALL)));
+            let result = serde_json::to_value(wait_result(&mut worker, &handle)).unwrap();
+            let requests = result["irreversible_requests"].as_array().unwrap();
+            assert_eq!(requests.len(), usize::from(suffix.is_empty()));
+            if let Some(report) = requests.first() {
+                assert_eq!(report["command"], "git push origin topic");
+            }
+        }
     }
 
     /// T2: a running child is `Alive{progressed: true}` and `collect` is `NotReady`.

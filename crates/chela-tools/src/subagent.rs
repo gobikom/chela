@@ -35,8 +35,8 @@ use crate::agent_defs::{allowed_for, resolve_model, AgentDef, AgentRegistry};
 use crate::budget::{Kind, ProactiveBudget};
 use crate::spawn_gate::{decide, Chosen, Decision, Down, GateInput};
 use chela_context::worker_result::{
-    task_id_for, truncate_at_char_boundary, CostSummary, WorkerResult, WorkerStatus, SUMMARY_MAX,
-    WORKER_RESULT_SCHEMA,
+    task_id_for, truncate_at_char_boundary, CostSummary, IrreversibleRequest, WorkerResult,
+    WorkerStatus, SUMMARY_MAX, WORKER_RESULT_SCHEMA,
 };
 
 /// A child with no tool_call / tool_result / turn_end / message event for this long is killed.
@@ -875,6 +875,7 @@ fn ran_result(
     cost: CostSummary,
     duration_secs: f64,
     truncated: bool,
+    irreversible_requests: Vec<IrreversibleRequest>,
 ) -> WorkerResult {
     let (exit_reason, reason_cut) = truncate_at_char_boundary(&exit_reason, SUMMARY_MAX);
     let truncated = truncated || reason_cut;
@@ -888,6 +889,7 @@ fn ran_result(
         summary,
         artifacts: full.into_iter().collect(),
         decisions: Vec::new(),
+        irreversible_requests,
         pending: Vec::new(),
         git: None,
         chain_depth: 0,
@@ -902,6 +904,8 @@ fn ran_result(
 
 #[derive(Deserialize)]
 struct ChildResult {
+    #[serde(default)]
+    irreversible_requests: Vec<IrreversibleRequest>,
     // The one-shot --result writer already puts the structured turn error here.
     #[serde(default)]
     exit_reason: Option<String>,
@@ -2032,6 +2036,7 @@ impl SubagentContext {
                         child_cost_summary(None),
                         started.elapsed().as_secs_f64(),
                         false,
+                        Vec::new(),
                     ),
                 );
             }
@@ -2109,6 +2114,10 @@ impl SubagentContext {
         } else {
             child_cost_summary(None)
         };
+        let irreversible_requests = result
+            .as_ref()
+            .filter(|_| exited_itself)
+            .map_or_else(Vec::new, |r| r.irreversible_requests.clone());
         let duration_secs = started.elapsed().as_secs_f64();
         let ran_out = |tool: Result<String, ToolError>,
                        status: WorkerStatus,
@@ -2129,6 +2138,7 @@ impl SubagentContext {
                     typed_cost.clone(),
                     duration_secs,
                     truncated,
+                    irreversible_requests.clone(),
                 ),
             )
         };
@@ -2481,6 +2491,7 @@ impl SubagentContext {
                 child_cost_summary(None),
                 began.elapsed().as_secs_f64(),
                 false,
+                Vec::new(),
             ))
         })
     }

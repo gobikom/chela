@@ -761,6 +761,24 @@ impl<'a> Ledger<'a> {
         self.step(s, &[&reason])
     }
 
+    /// Holder: block with a worker result, atomically under the same lease.
+    pub fn block_with_result(
+        &mut self,
+        l: &Lease,
+        reason: &str,
+        result_json: &str,
+    ) -> Result<(), LedgerError> {
+        check_result(result_json)?;
+        let mut s = Step::holder(
+            l,
+            "'leased','running'",
+            TaskStatus::Blocked,
+            ", reason=?5, result_json=?6",
+        );
+        s.detail = Some(reason);
+        self.step(s, &[&reason, &result_json])
+    }
+
     /// `blocked` → `queued`, giving the blocked attempt back (a block waits on a gate, it is not
     /// a failed run), so a task blocked at `max_attempts` is leasable again.
     pub fn unblock(&mut self, id: i64, actor: &str) -> Result<(), LedgerError> {

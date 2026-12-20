@@ -8268,6 +8268,7 @@ fn run_one_shot_with_lifetime(
                     prompt: &prompt_for_result,
                     cwd: &cwd_now,
                 });
+                result.irreversible_requests = runtime.take_irreversible_requests();
                 result.chain_depth = chain_depth;
                 if report
                     .as_ref()

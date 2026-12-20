@@ -151,6 +151,37 @@ impl CostSummary {
     };
 }
 
+pub const IRREVERSIBLE_REQUEST_MAX: usize = 8;
+const IRREVERSIBLE_COMMAND_MAX: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrreversibleRequest {
+    pub tool: String,
+    pub action: String,
+    pub command: String,
+    #[serde(default)]
+    pub approvable: bool,
+    #[serde(default)]
+    pub unapprovable_reason: Option<String>,
+}
+
+impl IrreversibleRequest {
+    /// Call only after redaction, so the cap cannot retain a partial secret.
+    pub fn cap_command(&mut self) -> bool {
+        if self.command.len() <= IRREVERSIBLE_COMMAND_MAX {
+            return false;
+        }
+        let mut end = IRREVERSIBLE_COMMAND_MAX;
+        while !self.command.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.command.truncate(end);
+        self.approvable = false;
+        self.unapprovable_reason = Some("command_too_long".into());
+        true
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerResult {
     pub schema: u32,
@@ -162,6 +193,8 @@ pub struct WorkerResult {
     pub summary: String,
     pub artifacts: Vec<String>,
     pub decisions: Vec<String>,
+    #[serde(default)]
+    pub irreversible_requests: Vec<IrreversibleRequest>,
     pub pending: Vec<String>,
     pub git: Option<GitState>,
     pub chain_depth: u32,
@@ -226,6 +259,7 @@ impl WorkerResult {
             summary: r.summary,
             artifacts: vec![],
             decisions: vec![],
+            irreversible_requests: Vec::new(),
             pending: r.pending,
             git: git_state_from_cwd(&std::env::current_dir().unwrap_or_default()),
             chain_depth: 0,
@@ -240,6 +274,12 @@ impl WorkerResult {
 
     #[must_use]
     pub fn capped(mut self) -> Self {
+        self.truncated |= self.irreversible_requests.len() > IRREVERSIBLE_REQUEST_MAX;
+        self.irreversible_requests
+            .truncate(IRREVERSIBLE_REQUEST_MAX);
+        for request in &mut self.irreversible_requests {
+            self.truncated |= request.cap_command();
+        }
         let (s, cut) = truncate_at_char_boundary(&self.summary, SUMMARY_MAX);
         if cut {
             self.summary = s.to_string();
@@ -398,6 +438,17 @@ pub fn task_id_for(prompt: &str, cwd: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn p5c2b2a_t15_old_result_defaults_requests() {
+        let mut old = serde_json::to_value(sample_result()).unwrap();
+        old.as_object_mut().unwrap().remove("irreversible_requests");
+        let decoded: WorkerResult = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap()["irreversible_requests"],
+            serde_json::json!([])
+        );
+    }
+
     fn sample_result() -> WorkerResult {
         WorkerResult {
             schema: WORKER_RESULT_SCHEMA,
@@ -409,6 +460,7 @@ mod tests {
             summary: "short summary".to_string(),
             artifacts: vec![],
             decisions: vec![],
+            irreversible_requests: Vec::new(),
             pending: vec![],
             git: Some(GitState {
                 branch: "main".to_string(),
