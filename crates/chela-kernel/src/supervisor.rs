@@ -416,18 +416,7 @@ fn validate_irreversible_requests(result: &mut WorkerResult) -> bool {
     let mut kept: Vec<IrreversibleRequest> = Vec::new();
     for mut request in std::mem::take(&mut result.irreversible_requests) {
         if !chela_policy::is_command_tool(&request.tool)
-            || !matches!(
-                request.action.as_str(),
-                "git_push"
-                    | "gh_pr_merge"
-                    | "gh_release"
-                    | "gh_repo_delete"
-                    | "gh_api_write"
-                    | "git_unproven"
-                    | "gh_unproven"
-                    | "agent_spawn"
-                    | "agent_spawn_unproven"
-            )
+            || !crate::gate::IRREVERSIBLE_ACTIONS.contains(&request.action.as_str())
         {
             invalid = true;
             continue;
