@@ -387,7 +387,9 @@ fn trace_preconditions_reject_unsupported_hosts_and_missing_strace() {
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(trace_strace("linux", path).unwrap_err(), missing);
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(trace_strace("linux", path).unwrap(), fake);
+    // The sandbox PATH spells the temp dir as given (`/var`); the fixture is canonical.
+    let found = trace_strace("linux", path).unwrap();
+    assert_eq!(found.canonicalize().unwrap(), fake.canonicalize().unwrap());
 }
 
 #[test]

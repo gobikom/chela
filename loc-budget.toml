@@ -2120,8 +2120,9 @@ chela-tui = 3950
 # loc_bump P7-a: chela 22350 to 23114 after PR #242 round two.
 # P7-a also raises kernel 20410 to 20419 and tools 24532 to 24555.
 # loc_bump P7-b: chela 23117 at merged main parent 55cc87c8 to 23180 (+63) at 9882b4dd for the report and worker views.
-# 23180 -> 23211 (chela#257 PR3a, Refs #43, loc_bump): exact +31, orchestrate --gate-file parse and start line, supervisor_cli gate field and with_gate wiring. Measured via scripts/loc-gate.sh. No cap lowered.
-chela = 23211
+# loc_bump fu-small (chela#255 chela#256): chela 23180 to 23421 (+241) for tasks cancel and the batch driver lock, measured by scripts/loc-gate.sh. No cap lowered.
+# 23421 -> 23452 (chela#257 PR3a, Refs #43, loc_bump): exact +31, orchestrate --gate-file parse and start line, supervisor_cli gate field and with_gate wiring. Measured via scripts/loc-gate.sh. No cap lowered.
+chela = 23452
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2514,8 +2515,9 @@ chela = 23211
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 # chela epic 43 P5-d review round 1: total 113074 to 113131, measured by scripts/loc-gate.sh.
 [total]
-# loc_bump PR3a (chela#257, Refs #43): total 114414 to 114677, measured by scripts/loc-gate.sh. No cap lowered.
-max = 114677
+# loc_bump PR3a (chela#257, Refs #43): total 114655 to 114918, measured by scripts/loc-gate.sh. No cap lowered.
+max = 114918
+# loc_bump fu-small: total 114414 to 114655 (+241), the chela row only, measured by scripts/loc-gate.sh. No cap lowered.
 # loc_bump P7-b: total 114351 at merged main parent 55cc87c8 to 114414 (+63) at 9882b4dd, measured by scripts/loc-gate.sh. No cap lowered.
 # Historical pre-P5-d P7-b measurement: 113681 at 9317fb17 to 113744 at dea50e11.
 # sync main 9317fb17 (P7-a) merged with origin/main 9317fb17: total 113681 to 114351, this PR adds 670 over its base 112885. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

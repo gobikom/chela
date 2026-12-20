@@ -344,6 +344,8 @@ struct Observer {
     previous: Option<Counts>,
     failures: u8,
     report: Option<BatchReport>,
+    /// The batch driver lock (chela#256), held until the process ends.
+    lock: Option<File>,
 }
 
 impl LoopHooks for Observer {
@@ -357,6 +359,22 @@ impl LoopHooks for Observer {
     ) -> Result<(), SupervisorExit> {
         let id = &self.batch.batch_id;
         let scope = Scope { cwd, id };
+        // One driver per batch, taken before any ledger write (chela#256).
+        let home = self.path.parent().unwrap_or(Path::new("."));
+        match crate::batch_lock::acquire(home, cwd, id) {
+            Ok((file, _)) => self.lock = Some(file),
+            Err(crate::batch_lock::LockError::Busy(lock)) => {
+                let msg = format!(
+                    "another chela orchestrate is driving batch {id} (lock {}); not driving",
+                    lock.display()
+                );
+                return Err(diagnostic(err, r, ExitCode::PolicyBlock, &msg));
+            }
+            Err(crate::batch_lock::LockError::Io(e)) => {
+                let msg = format!("cannot take the batch driver lock: {e}");
+                return Err(diagnostic(err, r, ExitCode::TaskFailed, &msg));
+            }
+        }
         let db =
             Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e.to_string()))?;
@@ -743,6 +761,7 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
                 previous: None,
                 failures: 0,
                 report: None,
+                lock: None,
             };
             let exit = supervisor_cli::run_hooked(options, &mut hooks);
             if exit == SupervisorExit::Signal {
@@ -869,6 +888,7 @@ mod tests {
                 previous: None,
                 failures: 0,
                 report: None,
+                lock: None,
             }
         }
         fn drive(&self, mode: &'static str) -> (SupervisorExit, String, String) {
