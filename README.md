@@ -783,10 +783,10 @@ work. Batch exit codes, in order of precedence where conditions overlap:
 | `130` | Interrupted by a terminal signal. |
 | `2` | Usage/input error, membership/spec/worker mismatch, or unknown named worker. |
 | `1` | Startup failure or foreign-worker preflight refusal (before intake). |
+| `10` | Internal error, including five consecutive status read failures or an empty scope after intake. A report write or render failure after settlement also returns `10`, overriding the settled exit code. |
 | `7` | Settled with a gate waiting for a human, even if another task failed or is stuck. |
 | `1` | Settled with a stuck, failed, or cancelled task and no gate wait. |
 | `0` | All tasks done. |
-| `10` | Internal error, including five consecutive status read failures or an empty scope after intake. |
 
 For a gate wait, review with `chela tasks show ID`, then follow the report's applicable
 hint: `chela tasks approve ID` (add `--repeat` when requested) or
@@ -826,36 +826,37 @@ JSON fields (optional values are `null`):
 
 **Gate scope.** For `in-process`, chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in `bash`/`monitor_start` (a command-text check); it checks agent launches lexically in `bash`, `monitor_start`, and skill `run`, and refuses native delegation tools in supervised children (see [Irreversible actions in supervised children](#irreversible-actions-in-supervised-children)). For `exec-claude` and named foreign workers, chela gates dispatch and result acceptance only, not tool calls inside Claude.
 
-### Partial acceptance and outstanding PRD amendments
+### Approved PRD amendments and sampled evidence
 
-These claims are partial pending approval of the #219 amendment list:
+Items 1–5 and 7–11 are **amended (approved 2026-12-20, see [#219](https://github.com/gobikom/chela/issues/219))**. Approval records the revised scope; it does not close the linked follow-ups.
 
-1. No `--issues` intake; generate the JSON file outside chela.
-2. Restart is verified against a ledger-only report; mail is not joined, and the X6 dispatch-correlated adapter bridge is absent.
+1. No `--issues` intake; generate the JSON file outside chela. Follow-up: [#253](https://github.com/gobikom/chela/issues/253).
+2. Restart is verified against a ledger-only report; mail is not joined, and the X6 dispatch-correlated adapter bridge is absent. Follow-up: [#254](https://github.com/gobikom/chela/issues/254).
 3. The worker catalog is under `$HOME/.chela`, not `$CHELA_HOME`.
 4. Compaction belongs to P6 conversation tests; the orchestrate loop has no conversation to compact.
-5. Path tracing is Linux/`strace` only. Inherited exceptions include a native child's `models.lastgood.yaml`, the default `agents_dir`, and the foreign child's non-isolated HOME.
-6. Native irreversible approval is only partially sampled: the loopback fixture reaches a gate wait (exit `7`), then denial and resume fail the task (exit `1`) without another dispatch. It does not prove approval across native configurations.
-7. There is no CLI recovery for `stuck`, and no `tasks cancel` command.
-8. Concurrent drivers of one batch are unsupported, not rejected.
+5. Path tracing is Linux/`strace` only. Inherited exceptions include a native child's `models.lastgood.yaml`, the default `agents_dir`, and the foreign child's non-isolated HOME. Linux B2 trace follow-up: [#250](https://github.com/gobikom/chela/issues/250).
+6. **Not an amendment.** B3 observed the native irreversible gate-wait branch: the loopback fixture reaches a gate wait (exit `7`), then denial and resume fail the task (exit `1`) without another dispatch. It does not prove approval across native configurations.
+7. There is no CLI recovery for `stuck`, and no `tasks cancel` command. Follow-up: [#255](https://github.com/gobikom/chela/issues/255).
+8. Concurrent drivers of one batch are unsupported, not rejected. Follow-up: [#256](https://github.com/gobikom/chela/issues/256).
 9. Worker binding uses dispatch history only; catalog edits affect undispatched work.
-10. I3 parent-chain and custom-gate behavior are not re-proven; custom-gate wiring is not built here.
+10. I3 parent-chain and custom-gate behavior are not re-proven; custom-gate wiring is not built here. Follow-up: [#257](https://github.com/gobikom/chela/issues/257).
 11. I5 is inherited only; mail is a notification channel, not task state.
 
 Other limits: no TUI, task-follow mode, parallel dispatch within a driver, or `tasks submit`.
 Duplicate keys inside `caps` keep the last value, as in dispatch. Reported budget observations
 are best effort and unavailable inside the foreign harness.
 
-### Partial acceptance index
+### Acceptance index
 
 Inherited tests below are pinned to `9317fb174ea78f58d0c15607816b8eebba3c58b6` (P7-a).
+The index reflects the scope **amended (approved 2026-12-20, see [#219](https://github.com/gobikom/chela/issues/219))**.
 The process tests sample behavior; this is not a full I1–I6 acceptance claim.
 
 | Area | Evidence |
 | --- | --- |
 | I1 | `orchestrate_acceptance_five_tasks_kill_restart`: five inert tasks, with SIGKILL and reclaim/re-lease of task 3; one terminal transition per task. `orchestrate_report_restart_safe` is the amended ledger-only restart test. |
 | I2 | `p4c3_t6_paid_budget_config_refuses_exec_claude`, `p4c3_t7_host_policy_paid_budget_refuses_exec_claude`, `p4c3_t8_budget_env_key_refuses_exec_claude`, `p4c3_t9_confinement_required_refuses_exec_claude`, `p4c3_t15_config_task_budget_usd_refuses_exec_claude`, `p4c3_t16_config_budget_max_output_tokens_refuses_exec_claude`; capability tests `p4c1_t5_foreign_restricted_tools_narrowed`, `p4c1_t16_narrow_tools_call_refuses_foreign`, `p4c1_t18_foreign_run_budget_env_refused`. |
-| I3 | `t03_one_deny_wins`, `t04_deny_beats_need_human`, `t05_need_human_beats_allow`, `t06_error_is_deny_with_gate_id`, `t07_panic_is_deny_and_does_not_unwind`, `p5b_t9_panicking_gate_refuses`; the separate conversation approval timeout is covered by `an_undecided_plan_times_out_unapproved`. `gate_wait_exit_7`, `deny_resume_terminal_no_relaunch`, `approve_resume_done_with_grant` use an injected worker. `orchestrate_acceptance_native` is a separate loopback process sample. P5-d is not in this base; parent-chain/custom-gate behavior is not re-proven. |
+| I3 | `t03_one_deny_wins`, `t04_deny_beats_need_human`, `t05_need_human_beats_allow`, `t06_error_is_deny_with_gate_id`, `t07_panic_is_deny_and_does_not_unwind`, `p5b_t9_panicking_gate_refuses`; the separate conversation approval timeout is covered by `an_undecided_plan_times_out_unapproved`. `gate_wait_exit_7`, `deny_resume_terminal_no_relaunch`, `approve_resume_done_with_grant` use an injected worker. `orchestrate_acceptance_native` is the separate B3 loopback sample of the gate-wait branch (item 6, not an amendment). P5-d is merged separately from the P7-a evidence pin; parent-chain/custom-gate behavior is not re-proven (item 10, [#257](https://github.com/gobikom/chela/issues/257)). |
 | I4 | `orchestrate_acceptance_five_tasks_kill_restart` checks absence of legacy roots in a fresh sandbox. `orchestrate_acceptance_trace` is a manual Linux check requiring `strace`; Linux trace evidence is still outstanding. The static guard is `crates/chela/tests/i4_no_legacy_coupling.rs`. |
 | I5 | Inherited: `send_duplicate_reuses`, `crash_points`, `b10_failed_turn_no_ack_then_next_turn_delivers`, `b31_b32_b33_compaction_drop_or_keep`. |
 | I6 | `orchestrate_scope_line_and_labels`, `orchestrate_quiet_keeps_scope`, `dispatch_started_records_worker_kind`, `dispatch_started_records_worker_label`. Labels describe selected workers; scope messages do not prove every tool call is gated. |
@@ -888,13 +889,14 @@ The `orchestrate:` queue prefix is reserved for `chela orchestrate`; `supervisor
 The default worker is `in-process`; `--claude-bin` is required for the built-in `exec-claude`
 worker and not allowed with other choices.
 
-`chela supervisor run` drives `Supervisor::tick` with `InProcessWorker`: it leases tasks from the
-task ledger (`sessions.db`) for `--cwd` (canonicalized and made the process cwd and session root
-before children, sandbox and ledger resolve) and `--queue` (default `default`; 1..=256 bytes),
-runs each through the same `SubagentContext`/ceiling the interactive path computes for subagents,
-and exits 0 on a normal exit, 130 on a terminal signal (SIGTERM/SIGINT; an active dispatch gets a
-30 s grace), 2 on invalid arguments or supervisor loop configuration, 1 on startup failures
-(including invalid file or environment config), and 10 on an internal error.
+`chela supervisor run` drives `Supervisor::tick` and leases tasks from the task ledger
+(`sessions.db`) for `--cwd` (canonicalized and made the process cwd and session root before
+children, sandbox and ledger resolve) and `--queue` (default `default`; 1..=256 bytes).
+With `in-process`, it uses `InProcessWorker` and the same `SubagentContext`/ceiling the
+interactive path computes for subagents. `exec-claude` and named workers use the foreign
+worker path. The command exits 0 on a normal exit, 130 on a terminal signal (SIGTERM/SIGINT;
+an active dispatch gets a 30 s grace), 2 on invalid arguments or supervisor loop configuration,
+1 on startup failures (including invalid file or environment config), and 10 on an internal error.
 `--once` stops after the first outcome (or an empty queue), `--max-tasks N` (1..=10000), and
 `--idle-exit-secs S` (1..=86400) stop the loop; `--poll-ms MS` (50..=60000) is the idle poll.
 `--nudge-after-secs S` (1..=86400) and `--nudge-max N` (1..=100) must be given together: either
