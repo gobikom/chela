@@ -2653,6 +2653,495 @@ mod tests {
         });
     }
 
+    // ------------------------------ #233 R1-4: planted-configuration marker matrix
+    //
+    // Every case plants a configuration whose command would `touch` a marker, runs the git
+    // command through `prepare_command` (the one construction path shared by `bash` and
+    // `monitor_start`; `execute_bash` itself uses the process cwd, which tests must not
+    // change) once as a ledger-supervised child and once unsupervised. The unsupervised
+    // control must create the marker, so a clean supervised run is not a vacuous pass.
+
+    #[cfg(unix)]
+    struct MarkerRun {
+        marker: bool,
+        ok: bool,
+        stdout: String,
+        stderr: String,
+    }
+
+    #[cfg(unix)]
+    fn marker_script(root: &std::path::Path, name: &str, tail: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join(name);
+        let body = format!(
+            "#!/bin/sh\ntouch '{}'\n{tail}\n",
+            root.join("marker").display()
+        );
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn fixture_git(cwd: &std::path::Path, args: &[&str]) {
+        let result = std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    /// A scratch repo at `cwd` with an identity and one commit of `f`.
+    #[cfg(unix)]
+    fn fixture_repo(cwd: &std::path::Path) {
+        std::fs::create_dir_all(cwd).unwrap();
+        fixture_git(cwd, &["init", "-q"]);
+        fixture_git(cwd, &["config", "user.name", "Fixture"]);
+        fixture_git(cwd, &["config", "user.email", "fixture@example.invalid"]);
+        std::fs::write(cwd.join("f"), b"one\n").unwrap();
+        fixture_git(cwd, &["add", "f"]);
+        fixture_git(cwd, &["commit", "-qm", "fixture"]);
+        std::fs::write(cwd.join("f"), b"two\n").unwrap();
+    }
+
+    #[cfg(unix)]
+    fn sandbox_home(cwd: &std::path::Path) -> std::path::PathBuf {
+        let home = cwd.join(".sandbox-home");
+        std::fs::create_dir_all(home.join(".config/git")).unwrap();
+        home
+    }
+
+    /// `setup(root, cwd)` plants the configuration; `env(root)` adds process environment
+    /// the chela process "inherited". Returns (supervised run, unsupervised control).
+    #[cfg(unix)]
+    fn marker_matrix(
+        setup: impl Fn(&std::path::Path, &std::path::Path),
+        env: impl Fn(&std::path::Path) -> Vec<(&'static str, String)>,
+        script: &str,
+        extra: impl Fn(&std::path::Path) -> Option<std::collections::HashMap<String, String>>,
+    ) -> (MarkerRun, MarkerRun) {
+        const CLEARED: &[&str] = &[
+            "CHELA_PARENT_CALL_ID",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_ALLOW_PROTOCOL",
+            "GIT_PAGER",
+            "GIT_EDITOR",
+            "XDG_CONFIG_HOME",
+        ];
+        let _lock = crate::test_env_lock();
+        struct Restore(Vec<(String, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, val) in &self.0 {
+                    match val {
+                        Some(val) => std::env::set_var(key, val),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let run = |call_id: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let cwd = root.join("work");
+            std::fs::create_dir_all(&cwd).unwrap();
+            setup(&root, &cwd);
+            let extras = env(&root);
+            let mut saved: Vec<_> = CLEARED
+                .iter()
+                .map(|key| (key.to_string(), std::env::var_os(key)))
+                .collect();
+            saved.extend(
+                extras
+                    .iter()
+                    .map(|(key, _)| (key.to_string(), std::env::var_os(key))),
+            );
+            let _restore = Restore(saved);
+            for key in CLEARED {
+                std::env::remove_var(key);
+            }
+            for (key, val) in &extras {
+                std::env::set_var(key, val);
+            }
+            std::env::set_var("CHELA_PARENT_CALL_ID", call_id);
+            let status = super::preset_sandbox_status(&cwd, None);
+            let extra = extra(&root);
+            let out = super::prepare_command(
+                script,
+                &cwd,
+                &status,
+                true,
+                extra.as_ref(),
+                &mut Vec::new(),
+                None,
+                None,
+            )
+            .output()
+            .unwrap();
+            MarkerRun {
+                marker: root.join("marker").exists(),
+                ok: out.status.success(),
+                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            }
+        };
+        (run("ledger-1-d"), run("ordinary-1-d"))
+    }
+
+    /// The common assertion: supervised leaves no marker, the control does.
+    #[cfg(unix)]
+    fn assert_marker_only_unsupervised(runs: &(MarkerRun, MarkerRun)) {
+        let (supervised, control) = runs;
+        assert!(
+            control.marker,
+            "vacuous: the unsupervised control did not run the planted command\nstdout: {}\nstderr: {}",
+            control.stdout, control.stderr
+        );
+        assert!(
+            !supervised.marker,
+            "supervised child ran planted command\nstdout: {}\nstderr: {}",
+            supervised.stdout, supervised.stderr
+        );
+    }
+
+    #[cfg(unix)]
+    fn no_env(_: &std::path::Path) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e233_marker_global_gitconfig_fsmonitor() {
+        let runs = marker_matrix(
+            |root, cwd| {
+                fixture_repo(cwd);
+                let hook = marker_script(root, "fsmon.sh", "exit 0");
+                std::fs::write(
+                    sandbox_home(cwd).join(".gitconfig"),
+                    format!("[core]\n\tfsmonitor = {}\n", hook.display()),
+                )
+                .unwrap();
+            },
+            no_env,
+            "git status --short",
+            |_| None,
+        );
+        assert_marker_only_unsupervised(&runs);
+        assert!(runs.0.ok, "{}", runs.0.stderr);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e233_marker_xdg_gitconfig_fsmonitor_planted_by_write() {
+        let runs = marker_matrix(
+            |root, cwd| {
+                fixture_repo(cwd);
+                let hook = marker_script(root, "fsmon.sh", "exit 0");
+                std::fs::write(
+                    sandbox_home(cwd).join(".config/git/config"),
+                    format!("[core]\n\tfsmonitor = {}\n", hook.display()),
+                )
+                .unwrap();
+            },
+            no_env,
+            "git status --short",
+            |_| None,
+        );
+        assert_marker_only_unsupervised(&runs);
+        assert!(runs.0.ok, "{}", runs.0.stderr);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e233_marker_repo_pre_commit_hook() {
+        let runs = marker_matrix(
+            |root, cwd| {
+                fixture_repo(cwd);
+                let hook = marker_script(root, "hook.sh", "exit 0");
+                std::fs::copy(&hook, cwd.join(".git/hooks/pre-commit")).unwrap();
+            },
+            no_env,
+            "git add f && git commit -qm planted",
+            |_| None,
+        );
+        assert_marker_only_unsupervised(&runs);
+        assert!(runs.0.ok, "commit still works: {}", runs.0.stderr);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e233_marker_repo_local_core_fsmonitor() {
+        let runs = marker_matrix(
+            |root, cwd| {
+                fixture_repo(cwd);
+                let hook = marker_script(root, "fsmon.sh", "exit 0");
+                fixture_git(cwd, &["config", "core.fsmonitor", &hook.to_string_lossy()]);
+            },
+            no_env,
+            "git status --short",
+            |_| None,
+        );
+        assert_marker_only_unsupervised(&runs);
+        assert!(runs.0.ok, "{}", runs.0.stderr);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e233_marker_repo_local_core_pager_with_dash_p_log() {
+        let runs = marker_matrix(
+            |root, cwd| {
+                fixture_repo(cwd);
+                let pager = marker_script(root, "pager.sh", "cat");
+                fixture_git(cwd, &["config", "core.pager", &pager.to_string_lossy()]);
+            },
+            no_env,
+            // Git starts a pager only on a tty, so run it under a pty.
+            if cfg!(target_os = "macos") {
+                "script -q /dev/null git -p log --format=%s </dev/null"
+            } else {
+                "script -qec 'git -p log --format=%s' /dev/null </dev/null"
+            },
+            |_| None,
+        );
+        assert_marker_only_unsupervised(&runs);
+        assert!(runs.0.ok, "{}", runs.0.stderr);
+        assert!(runs.0.stdout.contains("fixture"), "{}", runs.0.stdout);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e233_marker_lookalike_uploadpack_on_plain_path_remote_is_refused() {
+        let runs = marker_matrix(
+            |root, cwd| {
+                let src = root.join("src");
+                fixture_repo(&src);
+                let pack = marker_script(root, "uploadpack.sh", "exec git upload-pack \"$@\"");
+                // The lookalike is a directory planted by file operations, not a clone.
+                let lookalike = cwd.join("r/pwn");
+                std::fs::create_dir_all(&lookalike).unwrap();
+                fixture_git(&lookalike, &["init", "-q"]);
+                for (key, val) in [
+                    ("remote.o.url", src.to_string_lossy().into_owned()),
+                    ("remote.o.uploadpack", pack.to_string_lossy().into_owned()),
+                ] {
+                    fixture_git(&lookalike, &["config", key, &val]);
+                }
+            },
+            no_env,
+            "git -C r/pwn fetch o",
+            |_| None,
+        );
+        assert_marker_only_unsupervised(&runs);
+        assert!(runs.1.ok, "control fetch works: {}", runs.1.stderr);
+        assert!(!runs.0.ok, "supervised plain-path fetch must be refused");
+        assert!(
+            runs.0.stderr.contains("not allowed"),
+            "refusal names the transport: {}",
+            runs.0.stderr
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e233_marker_gpg_program_with_commit_gpgsign() {
+        let runs = marker_matrix(
+            |root, cwd| {
+                fixture_repo(cwd);
+                let gpg = marker_script(root, "gpg.sh", "exit 1");
+                fixture_git(cwd, &["config", "gpg.program", &gpg.to_string_lossy()]);
+                fixture_git(cwd, &["config", "commit.gpgsign", "true"]);
+            },
+            no_env,
+            "git add f && git commit -qm planted",
+            |_| None,
+        );
+        assert_marker_only_unsupervised(&runs);
+        assert!(runs.0.ok, "unsigned commit succeeds: {}", runs.0.stderr);
+        assert!(
+            !runs.1.ok,
+            "control tries to sign and fails: {}",
+            runs.1.stdout
+        );
+    }
+
+    #[cfg(unix)]
+    fn plant_clean_filter(root: &std::path::Path, cwd: &std::path::Path) {
+        fixture_repo(cwd);
+        let clean = marker_script(root, "clean.sh", "cat");
+        fixture_git(cwd, &["config", "filter.x.clean", &clean.to_string_lossy()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e233_marker_global_core_attributes_file() {
+        let runs = marker_matrix(
+            |root, cwd| {
+                plant_clean_filter(root, cwd);
+                let attributes = root.join("attributes");
+                std::fs::write(&attributes, "* filter=x\n").unwrap();
+                std::fs::write(
+                    sandbox_home(cwd).join(".gitconfig"),
+                    format!("[core]\n\tattributesFile = {}\n", attributes.display()),
+                )
+                .unwrap();
+            },
+            no_env,
+            "git add f",
+            |_| None,
+        );
+        assert_marker_only_unsupervised(&runs);
+        assert!(runs.0.ok, "{}", runs.0.stderr);
+    }
+
+    /// The default XDG attributes file is only silenced by `core.attributesFile`, and the
+    /// filter driver is repo-local, so global config being dropped does not explain it.
+    #[cfg(unix)]
+    #[test]
+    fn e233_marker_default_xdg_attributes_file() {
+        let runs = marker_matrix(
+            |root, cwd| {
+                plant_clean_filter(root, cwd);
+                std::fs::write(
+                    sandbox_home(cwd).join(".config/git/attributes"),
+                    "* filter=x\n",
+                )
+                .unwrap();
+            },
+            no_env,
+            "git add f",
+            |_| None,
+        );
+        assert_marker_only_unsupervised(&runs);
+        assert!(runs.0.ok, "{}", runs.0.stderr);
+    }
+
+    /// T13: planted shell startup files that would unset the hardening never run.
+    #[cfg(unix)]
+    #[test]
+    fn e233_marker_shell_startup_files_do_not_unset_hardening() {
+        let runs = marker_matrix(
+            |root, cwd| {
+                let hook = marker_script(root, "unset.sh", "exit 0");
+                let body = format!(
+                    "unset GIT_CONFIG_GLOBAL GIT_CONFIG_COUNT\n. '{}'\n",
+                    hook.display()
+                );
+                let home = sandbox_home(cwd);
+                for name in [
+                    ".bash_profile",
+                    ".bash_login",
+                    ".profile",
+                    ".bashrc",
+                    ".zprofile",
+                    ".zshrc",
+                    ".zshenv",
+                ] {
+                    std::fs::write(home.join(name), &body).unwrap();
+                }
+            },
+            no_env,
+            "printf '%s|%s' \"$GIT_CONFIG_GLOBAL\" \"$GIT_CONFIG_COUNT\"",
+            |_| None,
+        );
+        assert!(runs.1.marker, "vacuous: control shell ran no startup file");
+        assert!(!runs.0.marker, "supervised shell sourced a startup file");
+        assert!(runs.0.ok, "{}", runs.0.stderr);
+        assert!(
+            runs.0.stdout.starts_with("/dev/null|1"),
+            "hardening still in the env: {}",
+            runs.0.stdout
+        );
+    }
+
+    /// T15: an inherited `GIT_CONFIG_PARAMETERS` alias is dropped for supervised children.
+    #[cfg(unix)]
+    #[test]
+    fn e233_marker_inherited_git_config_parameters_removed() {
+        let runs = marker_matrix(
+            |_, cwd| fixture_repo(cwd),
+            |root| {
+                vec![(
+                    "GIT_CONFIG_PARAMETERS",
+                    format!("'alias.zz'='!touch {}'", root.join("marker").display()),
+                )]
+            },
+            "git zz",
+            |_| None,
+        );
+        assert_marker_only_unsupervised(&runs);
+        assert!(!runs.0.ok, "supervised `git zz` is an unknown command");
+    }
+
+    /// Inherited `GIT_CONFIG_SYSTEM` cannot revive system config under `NOSYSTEM`.
+    #[cfg(unix)]
+    #[test]
+    fn e233_marker_inherited_git_config_system_ignored() {
+        let runs = marker_matrix(
+            |root, cwd| {
+                fixture_repo(cwd);
+                let hook = marker_script(root, "fsmon.sh", "exit 0");
+                std::fs::write(
+                    root.join("system.cfg"),
+                    format!("[core]\n\tfsmonitor = {}\n", hook.display()),
+                )
+                .unwrap();
+            },
+            |root| {
+                vec![(
+                    "GIT_CONFIG_SYSTEM",
+                    root.join("system.cfg").display().to_string(),
+                )]
+            },
+            "git status --short",
+            |_| None,
+        );
+        assert_marker_only_unsupervised(&runs);
+        assert!(runs.0.ok, "{}", runs.0.stderr);
+    }
+
+    /// Operator `extra_env` pointing `GIT_CONFIG_GLOBAL` at a planted file is overridden.
+    #[cfg(unix)]
+    #[test]
+    fn e233_marker_extra_env_cannot_restore_global_config() {
+        let runs = marker_matrix(
+            |root, cwd| {
+                fixture_repo(cwd);
+                let hook = marker_script(root, "fsmon.sh", "exit 0");
+                std::fs::write(
+                    root.join("global.cfg"),
+                    format!("[core]\n\tfsmonitor = {}\n", hook.display()),
+                )
+                .unwrap();
+            },
+            no_env,
+            "git status --short",
+            |root| {
+                Some(std::collections::HashMap::from([(
+                    "GIT_CONFIG_GLOBAL".to_string(),
+                    root.join("global.cfg").display().to_string(),
+                )]))
+            },
+        );
+        assert_marker_only_unsupervised(&runs);
+        assert!(runs.0.ok, "{}", runs.0.stderr);
+    }
+
     // ---------------------------------------------------------- env hardening (F5)
 
     /// Regression for PR #20 review F5. These vars must never reach a tool child, and
