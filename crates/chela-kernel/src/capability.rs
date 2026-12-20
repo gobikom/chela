@@ -78,12 +78,13 @@ pub const DEFAULT_SUBAGENT_BUDGET_SHARE: f64 = 0.25;
 
 /// Env the rendered launch data lists for removal, since each can undo a narrowed grant (the
 /// sandbox ones steer mounts and filesystem mode). `spawn_with` applies it.
-const SCRUBBED_ENV: [&str; 5] = [
+const SCRUBBED_ENV: [&str; 6] = [
     "CHELA_TRUSTED_PATHS",
     "CHELA_POLICY_OVERRIDE",
     "CHELA_SANDBOX_ALLOWED_MOUNTS",
     "CHELA_SANDBOX_FILESYSTEM_MODE",
     "CHELA_SANDBOX_INNER_NAMES",
+    "CHELA_SANDBOX_NO_LOGIN",
 ];
 
 /// The flags a caller may pass, each with one value: exactly what the live `agent` launch
@@ -2223,6 +2224,7 @@ mod tests {
             "CHELA_SANDBOX_ALLOWED_MOUNTS",
             "CHELA_SANDBOX_FILESYSTEM_MODE",
             "CHELA_SANDBOX_INNER_NAMES",
+            "CHELA_SANDBOX_NO_LOGIN",
         ];
         assert_eq!(&SCRUBBED_ENV[..], &required[..]);
         for session in [None, Some("Y".to_owned())] {
@@ -3071,7 +3073,7 @@ mod tests {
         // Spelled out, not read from the lists under test.
         let denied: Vec<&str> = "CHELA_TRUSTED_PATHS CHELA_POLICY_OVERRIDE \
             CHELA_SANDBOX_ALLOWED_MOUNTS CHELA_SANDBOX_FILESYSTEM_MODE CHELA_SANDBOX_INNER_NAMES \
-            CHELA_ALLOW_PRIVATE_FETCH CHELA_VERIFY_COMMANDS CHELA_TEST_AFTER_EDIT CHELA_BIN \
+            CHELA_SANDBOX_NO_LOGIN CHELA_ALLOW_PRIVATE_FETCH CHELA_VERIFY_COMMANDS CHELA_TEST_AFTER_EDIT CHELA_BIN \
             CHELA_SUBAGENT_PARENT_PID CHELA_INNER_LD_PRELOAD"
             .split_whitespace()
             .collect();

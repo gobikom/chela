@@ -465,7 +465,8 @@
 # PR 213 round 3: measured merge adds one line to main for the pinned-budget diagnostic.
 # 19506 -> 19642 (P4-e, Refs #43): carve view and bounded, terminal-first budget observation retries.
 # #226 R1: shared ledger call-ID prefix and formatted dispatch ID constructor (+5).
-chela-kernel = 19842
+# chela#233: scrub the launcher-only shell startup flag from rendered child environments.
+chela-kernel = 19843
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -887,7 +888,8 @@ chela-kernel = 19842
 # PR #212 round 2: 24233 to 24256 for the bounded final event-log drain.
 # PR #212 round 3: 24256 to 24266 for the fixed end offset on the final drain.
 # PR #213 round 4: exact merged production count, seven below the prior cap.
-chela-tools = 24259
+# chela#233: 133 production lines for supervised Git environment and shell startup.
+chela-tools = 24392
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2485,8 +2487,9 @@ chela = 22193
 # PR #229 round three: total 111790 to 111811, all 21 lines in chela-policy.
 # PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
 [total]
+# chela#233: exact 134 production lines added in chela-tools and chela-kernel.
+max = 111948
 # sync main 94ad9a2 merged with origin/main 94ad9a22: total 111365 to 111790, this PR adds 425 over its base 111115. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 111814
 # sync main 9a240f9 merged with origin/main 9a240f99: total 111115 to 111503, this PR adds 388 over its base 111063. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # Production LOC counted by scripts/loc-gate.sh.
 # sync main 86c8d08 merged with origin/main 86c8d081: total 110906 to 111186, this PR adds 280 over its base 110675. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

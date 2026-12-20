@@ -1831,12 +1831,112 @@ pub(crate) fn sandbox_status_for_test(
     )
 }
 
-/// chela#610: shared with `monitor_start` — same sandbox construction, cwd, env
-/// hardening, and unsandboxed `bash -lc` (or `sh -lc` without bash) as `bash`.
+fn supervised_path(extra: Option<&HashMap<String, String>>) -> std::ffi::OsString {
+    let path = extra
+        .and_then(|vars| vars.get("PATH"))
+        .map(std::ffi::OsString::from)
+        .or_else(|| env::var_os("PATH"))
+        .unwrap_or_default();
+    let paths: Vec<_> = env::split_paths(&path)
+        .filter(|path| path.is_absolute())
+        .collect();
+    if paths.is_empty() {
+        std::ffi::OsString::from("/usr/bin:/bin")
+    } else {
+        env::join_paths(paths).expect("rejoining unchanged PATH entries")
+    }
+}
+
+fn supervised_git_env(
+    command: &mut Command,
+    path: &std::ffi::OsStr,
+    extra: Option<&HashMap<String, String>>,
+) {
+    const CONFIG: &[(&str, &str)] = &[
+        ("core.fsmonitor", "false"),
+        ("core.hooksPath", "/dev/null"),
+        ("core.attributesFile", "/dev/null"),
+        ("core.pager", "cat"),
+        ("core.editor", "true"),
+        ("sequence.editor", "true"),
+        ("credential.helper", ""),
+        ("core.askPass", ""),
+        ("core.sshCommand", "ssh"),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
+        ("push.gpgSign", "false"),
+        ("gpg.program", "gpg"),
+        ("gpg.openpgp.program", "gpg"),
+        ("gpg.ssh.program", "ssh-keygen"),
+        ("gpg.x509.program", "gpgsm"),
+    ];
+    command.env("PATH", path).envs([
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_ATTR_NOSYSTEM", "1"),
+        ("GIT_ALLOW_PROTOCOL", "https:http:ssh"),
+        ("GIT_PAGER", "cat"),
+        ("GIT_EDITOR", "true"),
+        ("GIT_SEQUENCE_EDITOR", "true"),
+        ("GIT_SSH_COMMAND", "ssh"),
+        ("GIT_NO_LAZY_FETCH", "1"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+    ]);
+    command.env("GIT_CONFIG_COUNT", CONFIG.len().to_string());
+    for (index, (key, value)) in CONFIG.iter().enumerate() {
+        command.env(format!("GIT_CONFIG_KEY_{index}"), key);
+        command.env(format!("GIT_CONFIG_VALUE_{index}"), value);
+    }
+    for key in [
+        "GIT_EXTERNAL_DIFF",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_EXEC_PATH",
+        "GIT_TEMPLATE_DIR",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_ATTR_SOURCE",
+        "GIT_CONFIG",
+    ]
+    .into_iter()
+    .chain(chela_policy::child_env::STARTUP_INJECTION_KEYS)
+    .chain(
+        extra
+            .into_iter()
+            .flat_map(|vars| vars.keys())
+            .map(String::as_str)
+            .filter(|key| key.starts_with(chela_policy::child_env::STARTUP_INJECTION_PREFIX)),
+    ) {
+        command.env_remove(key);
+    }
+}
+
+#[cfg(unix)]
+fn warn_old_supervised_git(notes: &mut Vec<String>) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        // Never run a Git found on the model command's PATH in the host process.
+        let version = crate::sandbox::host_command("/usr/bin/git").arg("--version")
+            .output().ok().filter(|out| out.status.success())
+            .and_then(|out| {
+                let text = std::str::from_utf8(&out.stdout).ok()?;
+                let mut parts = text.strip_prefix("git version ")?.split('.');
+                Some((parts.next()?.parse::<u32>().ok()?, parts.next()?.parse::<u32>().ok()?))
+            });
+        if !version.is_some_and(|v| v >= (2, 32)) {
+            notes.push("chela: could not verify system Git 2.32 or later; older Git may ignore supervised configuration overrides".into());
+        }
+    });
+}
+
+/// chela#610: shared with `monitor_start` — same sandbox construction, cwd, and env
+/// hardening. Unsupervised commands keep the existing login shell.
 ///
-/// `extra_env` (operator secrets) is applied here, after `harden_env!`, so the launcher
-/// isolation sees the final environment. `notes` collects what the caller must show the
-/// user: a refused launcher, an ignored launcher-reserved variable (chela#902).
+/// `extra_env` (operator secrets) is applied after `harden_env!`, but before supervised
+/// Git and shell-startup overrides. `notes` collects launcher refusals and warnings.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_command(
     command: &str,
@@ -1848,13 +1948,25 @@ pub(crate) fn prepare_command(
     tmux_socket: Option<&str>,
     background: Option<&crate::subagent::Background>,
 ) -> Command {
+    let supervised = env::var_os("CHELA_PARENT_CALL_ID").is_some_and(|id| {
+        id.as_encoded_bytes()
+            .starts_with(chela_kernel::LEDGER_CALL_ID_PREFIX.as_bytes())
+    });
+    let path = supervised.then(|| supervised_path(extra_env));
+    #[cfg(unix)]
+    if supervised {
+        warn_old_supervised_git(notes);
+    }
     if create_dirs {
         prepare_sandbox_dirs(cwd, background);
     }
 
     if let Some(launcher) = build_os_sandbox_command(command, cwd, sandbox_status, tmux_socket) {
         notes.extend(launcher.refusal.clone());
-        let trusted = launcher.env.clone();
+        let mut trusted = launcher.env.clone();
+        if supervised {
+            trusted.push(("CHELA_SANDBOX_NO_LOGIN".into(), "1".into()));
+        }
         // The one host-side constructor (chela#903): every launcher mode is cleared and rebuilt
         // by `isolate_launcher_env`, which also sets cwd `/`.
         let mut prepared = base_command(launcher.program);
@@ -1886,6 +1998,9 @@ pub(crate) fn prepare_command(
                 prepared.env("GH_TOKEN", token);
             }
         }
+        if let Some(path) = &path {
+            supervised_git_env(&mut prepared, path, extra_env);
+        }
         notes.extend(isolate_launcher_env(&mut prepared, &trusted, extra_env));
         // SAFETY: `clear_signal_mask` makes one async-signal-safe call.
         #[cfg(unix)]
@@ -1895,11 +2010,22 @@ pub(crate) fn prepare_command(
         return prepared;
     }
 
-    let mut prepared = Command::new(crate::sandbox::user_shell());
-    prepared.arg("-lc").arg(command).current_dir(cwd);
+    let (shell, args): (&str, &[&str]) = if let Some(path) = &path {
+        match crate::sandbox::user_shell_from(Some(path)) {
+            "bash" => ("bash", &["--noprofile", "--norc", "-c"]),
+            _ => ("/bin/sh", &["-c"]),
+        }
+    } else {
+        (crate::sandbox::user_shell(), &["-lc"])
+    };
+    let mut prepared = Command::new(shell);
+    prepared.args(args).arg(command).current_dir(cwd);
     harden_env!(prepared, cwd, background);
     if let Some(extra) = extra_env {
         prepared.envs(extra);
+    }
+    if let Some(path) = &path {
+        supervised_git_env(&mut prepared, path, extra_env);
     }
     // SAFETY: `clear_signal_mask` makes one async-signal-safe call.
     #[cfg(unix)]
@@ -2340,6 +2466,191 @@ mod tests {
                 .is_some_and(|s| s.filesystem_active);
             assert_eq!(confined, sandboxed && confinable, "sandboxed={sandboxed}");
         }
+    }
+
+    #[cfg(unix)]
+    fn supervised_fixture(test: impl FnOnce(&std::path::Path)) {
+        let _lock = crate::test_env_lock();
+        struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, val) in [
+                    ("CHELA_PARENT_CALL_ID", &self.0),
+                    ("GIT_CONFIG_PARAMETERS", &self.1),
+                ] {
+                    match val {
+                        Some(val) => std::env::set_var(key, val),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(
+            std::env::var_os("CHELA_PARENT_CALL_ID"),
+            std::env::var_os("GIT_CONFIG_PARAMETERS"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("CHELA_PARENT_CALL_ID", "ledger-1-test");
+        std::env::set_var("GIT_CONFIG_PARAMETERS", "'test.fixture'='inherited'");
+        test(&dir.path().canonicalize().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e233_git_env_overrides_extra_and_inherited_env() {
+        supervised_fixture(|cwd| {
+            let extra = std::collections::HashMap::from([
+                ("GIT_CONFIG_GLOBAL".into(), "fixture".into()),
+                ("GIT_CONFIG_COUNT".into(), "0".into()),
+                ("PATH".into(), ":relative:/usr/bin:/bin".into()),
+            ]);
+            let prepare = || {
+                super::prepare_command(
+                    "true",
+                    cwd,
+                    &super::preset_sandbox_status(cwd, None),
+                    true,
+                    Some(&extra),
+                    &mut Vec::new(),
+                    None,
+                    None,
+                )
+            };
+            let supervised = prepare();
+            let effective = |cmd: &std::process::Command, key: &str| {
+                cmd.get_envs()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, val)| val.map(|v| v.to_string_lossy().into_owned()))
+            };
+            for (key, val) in [
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_ALLOW_PROTOCOL", "https:http:ssh"),
+                ("PATH", "/usr/bin:/bin"),
+                ("GIT_NO_LAZY_FETCH", "1"),
+                ("GIT_SEQUENCE_EDITOR", "true"),
+            ] {
+                assert_eq!(effective(&supervised, key), Some(Some(val.into())), "{key}");
+            }
+            assert_eq!(effective(&supervised, "GIT_CONFIG_PARAMETERS"), Some(None));
+            let count: usize = effective(&supervised, "GIT_CONFIG_COUNT")
+                .flatten()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let config: std::collections::HashMap<_, _> = (0..count)
+                .map(|index| {
+                    (
+                        effective(&supervised, &format!("GIT_CONFIG_KEY_{index}"))
+                            .flatten()
+                            .unwrap(),
+                        effective(&supervised, &format!("GIT_CONFIG_VALUE_{index}"))
+                            .flatten()
+                            .unwrap(),
+                    )
+                })
+                .collect();
+            for (key, val) in [
+                ("core.fsmonitor", "false"),
+                ("core.hooksPath", "/dev/null"),
+                ("core.attributesFile", "/dev/null"),
+                ("core.pager", "cat"),
+                ("core.editor", "true"),
+                ("sequence.editor", "true"),
+                ("core.askPass", ""),
+                ("credential.helper", ""),
+                ("core.sshCommand", "ssh"),
+                ("commit.gpgsign", "false"),
+                ("tag.gpgsign", "false"),
+                ("push.gpgSign", "false"),
+                ("gpg.program", "gpg"),
+                ("gpg.openpgp.program", "gpg"),
+                ("gpg.ssh.program", "ssh-keygen"),
+                ("gpg.x509.program", "gpgsm"),
+            ] {
+                assert_eq!(config.get(key).map(String::as_str), Some(val), "{key}");
+            }
+            std::env::set_var("CHELA_PARENT_CALL_ID", "ordinary-1-test");
+            let ordinary = prepare();
+            assert_eq!(
+                effective(&ordinary, "GIT_CONFIG_GLOBAL"),
+                Some(Some("fixture".into()))
+            );
+            assert_eq!(effective(&ordinary, "GIT_CONFIG_PARAMETERS"), None);
+            assert_eq!(
+                effective(&ordinary, "PATH"),
+                Some(Some(":relative:/usr/bin:/bin".into()))
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e233_supervised_shell_is_not_login_and_git_still_works() {
+        supervised_fixture(|cwd| {
+            use std::process::Command;
+            let status = super::preset_sandbox_status(cwd, None);
+            let command = |script: &str| {
+                super::prepare_command(
+                    script,
+                    cwd,
+                    &status,
+                    true,
+                    None,
+                    &mut Vec::new(),
+                    None,
+                    None,
+                )
+            };
+            let mut launch = command("git add sample.txt && git diff --cached && git commit -qm fixture && git status --short && git log -1 -p");
+            let args: Vec<_> = launch.get_args().collect();
+            assert!(!args.iter().any(|arg| *arg == "-lc"), "{args:?}");
+            assert!(args.iter().any(|arg| *arg == "-c"), "{args:?}");
+            let fixture_git = |args: &[&str]| {
+                let result = Command::new("/usr/bin/git")
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .current_dir(cwd)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            };
+            fixture_git(&["init", "-q"]);
+            fixture_git(&["config", "user.name", "Fixture"]);
+            fixture_git(&["config", "user.email", "fixture@example.invalid"]);
+            std::fs::write(cwd.join(".gitattributes"), "sample.txt text eol=lf\n").unwrap();
+            std::fs::write(cwd.join("sample.txt"), b"sample\r\n").unwrap();
+            let out = launch.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("+sample\n"));
+
+            let confined = super::preset_sandbox_status(cwd, Some(SandboxPreset::WorkspaceWrite));
+            if confined.filesystem_active {
+                let mut notes = Vec::new();
+                let out = super::prepare_command(
+                    "test \"$GIT_CONFIG_GLOBAL\" = /dev/null && test -z \"${CHELA_SANDBOX_NO_LOGIN-}\"",
+                    cwd, &confined, true, None, &mut notes, None, None,
+                ).output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "{notes:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            } else {
+                eprintln!("confined leg unavailable: {:?}", confined.fallback_reason);
+            }
+        });
     }
 
     // ---------------------------------------------------------- env hardening (F5)

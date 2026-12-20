@@ -490,6 +490,8 @@ exec "$__chela_unshare" --user --map-root-user --mount "$__chela_sh" -c "$__chel
 const INNER_SCRIPT: &str = r#"set -euf
 __chela_ws="$1"
 __chela_program="$2"
+__chela_no_login=${CHELA_SANDBOX_NO_LOGIN-}
+unset CHELA_SANDBOX_NO_LOGIN
 __chela_shell=$(command -v bash 2>/dev/null) || __chela_shell=""
 if [ -z "$__chela_shell" ]; then
     echo "chela: bash is not in the sandbox root; this command runs under sh" >&2
@@ -513,6 +515,13 @@ if [ "${CHELA_INNER_PATH+set}" = set ]; then
 fi
 unset CHELA_INNER_PATH
 cd "$__chela_ws"
+if [ "$__chela_no_login" = 1 ]; then
+    case "$__chela_shell" in
+        */bash) exec "$__chela_shell" --noprofile --norc -c "$__chela_program" ;;
+        */zsh) exec "$__chela_shell" -f -c "$__chela_program" ;;
+        *) exec /bin/sh -c "$__chela_program" ;;
+    esac
+fi
 exec "$__chela_shell" -lc "$__chela_program"
 "#;
 
@@ -1977,7 +1986,7 @@ fn host_passthrough_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
 /// confinement (the launcher is rebuilt through [`isolate_launcher_env`], the same rules).
 /// Cleared environment, then the allowlist and the fixed `PATH`, and `/` as cwd: the
 /// workspace is attacker-writable and the loader searches the cwd.
-fn host_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+pub(crate) fn host_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = base_command(program);
     command
         .env_clear()
@@ -2044,6 +2053,7 @@ pub(crate) fn launcher_env(
         }
         if name.starts_with(CARRIER_PREFIX)
             || name.starts_with(PRELUDE_RESERVED_PREFIX)
+            || name == "CHELA_SANDBOX_NO_LOGIN"
             || name == CARRIED_NAMES_VAR
         {
             notes.push(format!(
@@ -2249,7 +2259,7 @@ pub(crate) fn user_shell() -> &'static str {
 
 /// [`user_shell`] for an explicit `PATH` value, so the choice is testable without
 /// mutating the process environment.
-fn user_shell_from(path: Option<&std::ffi::OsStr>) -> &'static str {
+pub(crate) fn user_shell_from(path: Option<&std::ffi::OsStr>) -> &'static str {
     // An executable regular file only: a 0644 `bash` would fail the spawn with EACCES
     // instead of falling back to sh (review R1). Off unix there are no mode bits to read.
     let is_exec = |file: PathBuf| {

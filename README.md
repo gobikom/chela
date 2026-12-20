@@ -813,9 +813,26 @@ reach GitHub without those names (`hub`, `curl` to the API). It does not detect 
 in the repository, or one created earlier or by a `git clone` in the same line, that is shaped
 like a Git directory (`HEAD`, `objects/`, `refs/`, `config`): Git treats it as a repository,
 and its configuration runs on `git -C <dir> fetch` or `ls-remote`. A follow-up change
-hardens the Git environment of supervised children against these configuration paths (#233).
+hardens the Git environment of supervised children against some of these configuration paths (#233).
 Ordinary sessions, non-command tools, and foreign workers (`exec-claude`) are not covered.
 Supervisor approval for these actions comes in P5-c2b.
+
+### Git environment for supervised commands
+
+`bash` and `monitor_start` skip login profiles and remove relative and empty `PATH` entries
+for ledger-supervised children. Git 2.32 or later is required for the system and global
+configuration overrides. Chela warns once if it cannot verify that version for system Git;
+any Git selected through `PATH` must also meet the minimum. The tool environment overrides
+hook, fsmonitor, pager, editor, SSH, and signing settings and disables credential helpers.
+Local file and plain-path transports, `git://`, and `ext` are refused; only HTTPS, HTTP,
+and SSH transports are allowed. No operator Git identity is imported: Git still needs an
+identity supplied by the repository or environment for commits.
+
+This is defense in depth, not a Git sandbox. In-tree attributes are honored, and metadata
+such as `.git/info/attributes` and repo-local external diff, textconv, filter, merge driver,
+submodule update, and alias settings are not neutralized by these environment overrides.
+The command-text classifier remains responsible for rejecting Git config overrides on the
+command line. Tools that do not invoke Git are outside this hardening.
 
 ### Foreign Claude workers
 
