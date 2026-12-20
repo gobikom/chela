@@ -2497,16 +2497,29 @@ struct ShellArgs {
     reads_stdin: bool,
 }
 
-// Words after a shell word: options (`o`/`O`, `--rcfile`, `--init-file` take an
-// argument), then the first operand, which is the command string under `-c` and
-// otherwise a script. Everything after the operand and after `--` is positional.
-fn shell_args(args: &[AgentWord]) -> ShellArgs {
-    let (mut skip, mut c, mut s, mut ended) = (0_usize, false, false, false);
+// Words after a shell word `shell`: options, then the first operand, which is the
+// command string under `-c` and otherwise a script. Everything after the operand and
+// after `--` is positional. `-o`/`+o` (and `-O`/`+O` except in zsh, where they take
+// no argument) and `--rcfile`/`--init-file` take an argument, but never a word that
+// starts with `-` or `+`, and an option name must look like a name: a glob or spaced
+// payload after `ksh -o` or `zsh -O` stays the command string (fail closed).
+fn shell_args(shell: &str, args: &[AgentWord]) -> ShellArgs {
+    let zsh = shell_basename(shell).eq_ignore_ascii_case("zsh");
+    let ksh = shell_basename(shell).eq_ignore_ascii_case("ksh");
+    let (mut c, mut s, mut ended) = (false, false, false);
+    let mut pending = std::collections::VecDeque::<bool>::new(); // true: a file name
     for (i, word) in args.iter().enumerate() {
         let text = word.text.as_str();
-        if skip > 0 {
-            skip -= 1;
-        } else if !ended && matches!(text, "--" | "-") {
+        if let Some(&file) = pending.front() {
+            let ok = !text.starts_with(['-', '+'])
+                && (file || text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+            if ok && !text.is_empty() {
+                pending.pop_front();
+                continue;
+            }
+            pending.clear();
+        }
+        if !ended && matches!(text, "--" | "-") {
             ended = true;
         } else if let Some(flags) = text
             .strip_prefix(['-', '+'])
@@ -2515,13 +2528,19 @@ fn shell_args(args: &[AgentWord]) -> ShellArgs {
             if flags.bytes().all(|b| b.is_ascii_alphabetic()) {
                 c |= flags.contains('c');
                 s |= flags.contains('s');
-                skip += flags.bytes().filter(|b| matches!(b, b'o' | b'O')).count();
+                pending.extend(
+                    flags
+                        .bytes()
+                        .filter(|&b| b == b'o' || (b == b'O' && !zsh))
+                        .map(|_| false),
+                );
             } else if matches!(text, "--rcfile" | "--init-file") {
-                skip += 1;
+                pending.push_back(true);
             }
         } else {
+            // ksh93 also runs its first operand as a command string.
             return ShellArgs {
-                command_string: c.then_some(i),
+                command_string: (c || ksh).then_some(i),
                 reads_stdin: s,
             };
         }
@@ -2544,7 +2563,7 @@ fn launcher_agent_evidence(program: &str, argv: &[AgentWord], force_package: boo
         || payloads().any(|w| agent_tokens(w).any(package_launcher));
     // Index of the command-string operand of the latest shell word, if any.
     let mut command_string = shell_word(program)
-        .then(|| shell_args(argv).command_string)
+        .then(|| shell_args(program, argv).command_string)
         .flatten();
     for (i, (arg, normalized)) in argv.iter().zip(&normalized).enumerate() {
         if (arg.glob && agent_glob(&arg.text))
@@ -2557,7 +2576,9 @@ fn launcher_agent_evidence(program: &str, argv: &[AgentWord], force_package: boo
             return true;
         }
         if command_string != Some(i) && shell_word(&arg.text) {
-            command_string = shell_args(&argv[i + 1..]).command_string.map(|j| i + 1 + j);
+            command_string = shell_args(&arg.text, &argv[i + 1..])
+                .command_string
+                .map(|j| i + 1 + j);
         }
     }
     payloads().any(|w| has_agent_token(w) || (package && agent_tokens(w).any(agent_package)))
@@ -2597,7 +2618,7 @@ fn wrapper_launcher(program: &str) -> bool {
 // Does a stage whose stdin comes from an earlier pipeline stage run that stdin as commands?
 fn stdin_exec_stage(program: &str, args: &[AgentWord]) -> bool {
     if shell_word(program) {
-        return shell_args(args).reads_stdin;
+        return shell_args(program, args).reads_stdin;
     }
     if program.eq_ignore_ascii_case("xargs") {
         return xargs_stdin_exec(args);
@@ -2606,7 +2627,7 @@ fn stdin_exec_stage(program: &str, args: &[AgentWord]) -> bool {
         && args
             .iter()
             .position(|w| shell_word(&w.text))
-            .is_some_and(|i| shell_args(&args[i + 1..]).reads_stdin)
+            .is_some_and(|i| shell_args(&args[i].text, &args[i + 1..]).reads_stdin)
 }
 
 // xargs appends stdin words to its command: they run when nothing real follows the
@@ -2649,7 +2670,7 @@ fn stdin_names_run(words: &[AgentWord], repl: Option<&str>, depth: u8) -> bool {
         return true;
     }
     if shell_word(program) {
-        return shell_args(rest)
+        return shell_args(program, rest)
             .command_string
             .and_then(|j| rest.get(j))
             .is_some_and(|w| {
@@ -4709,6 +4730,36 @@ mod tests {
     }
 
     #[test]
+    fn fu_244_zsh_ksh_option_args_stay_scanned() {
+        // zsh -O/+O and an optional ksh -o argument must not swallow the `-c` payload.
+        p5d_expect_unproven(&[
+            "zsh -Oc 'ch?la -p x'",
+            "zsh -O -c 'ch?la -p x'",
+            "zsh -cO 'ch?la -p x'",
+            "zsh +Oc 'ch?la -p x'",
+            "zsh +O -c 'ch?la -p x'",
+            "zsh -B -D -O -c 'ch?la -p x'",
+            "ksh -o -c 'ch?la -p x'",
+            "ksh +o -c 'ch?la -p x'",
+            "ksh -oc 'ch?la -p x'",
+            "env zsh -Oc 'ch?la -p x'",
+            // ksh93 runs its first operand as a command string.
+            "ksh 'ch?la -p x'",
+            "ksh 'ch?la -p x' -xc 'echo hi'",
+            "bash -o -c 'ch?la -p x'",
+            "sh -O -c 'ch?la -p x'",
+        ]);
+        // Genuine option names are still consumed.
+        p5d_labels(&[
+            ("zsh -o pipefail ./x.sh -lc 'ch?la -p x'", None),
+            ("ksh -o pipefail ./x.sh -lc 'ch?la -p x'", None),
+            // zsh -O takes no argument: `true` is the command string here.
+            ("zsh -Oc true 'ch?la -p x'", None),
+            ("ksh 'echo hi' -xc 'ch?la -p x'", None),
+        ]);
+    }
+
+    #[test]
     fn fu_244_option_args_guard() {
         p5d_expect_unproven(&[
             "bash -o pipefail -c 'ch?la -p x'",
@@ -4743,6 +4794,10 @@ mod tests {
         p5d_expect_unproven(&[
             "bash ./check.sh ch?la",
             "bash ./check.sh bash -lc 'ch?la -p x'",
+            // New launchers scan every argument, like time and nice.
+            "caffeinate -i cargo test -p chela",
+            "arch -arm64 cargo test -p chela",
+            "gtimeout 60 cargo test -p chela",
         ]);
     }
 
@@ -4753,6 +4808,9 @@ mod tests {
             "echo chela | sudo bash",
             "printf 'claude\\n' | env bash -s",
             "echo chela |& bash",
+            "echo chela |&bash",
+            "echo chela | bash -s -- a b",
+            "echo chela | bash -s x",
             "echo chela | tee x | bash",
             "echo codex | bash -x",
             "echo chela | /bin/sh",
@@ -4821,6 +4879,12 @@ mod tests {
             "yarn dlx claude-code",
             "bun x opencode",
             "pipx run aider",
+            "npm exec @anthropic-ai/claude-code",
+            "npm x @x/opencode-cli",
+            "yarn exec @x/claude-code",
+            "bun x @x/claude-code",
+            "pipx run claude-code",
+            "pnpm exec @x/aider-ai",
         ]);
     }
 
@@ -4854,6 +4918,9 @@ mod tests {
             ("hash ls", None),
             ("hash -t ls", None),
             ("hash -p ./x ls", None),
+            ("hash chela", None),
+            ("hash -r chela", None),
+            ("hash -t claude", None),
             ("caffeinate -i cargo build", None),
             ("script -q /dev/null make", None),
             ("echo chela | bash script.sh", None),

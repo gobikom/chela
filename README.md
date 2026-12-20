@@ -997,15 +997,20 @@ Unproven shapes include path-qualified and mixed-case launches, assignment prefi
 command lists, quoted or escaped command names, and agent names passed to recognized
 launchers in the same simple command (such as `env`, `bash -c`, `time`, `timeout`,
 `xargs`, `npx`, `caffeinate`, `script`, `gtimeout`, `unbuffer`, `ionice`, `chrt`,
-`taskset`, `flock`, `arch` or `systemd-run`), and to `cargo run`, `npm exec`,
-`pnpm exec|dlx`, `yarn exec|dlx`, `bun x` or `pipx run`. Also unproven: an agent name in
+`taskset`, `flock`, `arch` or `systemd-run`), and to `cargo run|r`, `npm exec|x`,
+`pnpm exec|dlx`, `yarn exec|dlx`, `bun x` or `pipx run`. Like `time` and `nice`, these
+launchers scan every argument, so `caffeinate -i cargo test -p chela` is unproven too. Also unproven: an agent name in
 one stage of a pipeline whose later stage is a shell reading commands from stdin
-(`echo 'chela -p x' | bash`); `xargs` in such a pipeline when the replacement string,
-`$0` or nothing at all follows its wrappers, so stdin supplies the program; and
-`hash -p` with an agent name on either side. An exact shell option grammar decides what
-a recognised shell treats as its command string: option arguments (`-o`, `-O`,
-`--rcfile`, `--init-file`) are skipped, and a later `-lc` after the script operand, after
-`--` or after the command string is positional and not scanned. The evidence
+(`echo 'chela -p x' | bash`); `xargs` in such a pipeline when its command word, or the word after its wrappers, is the
+replacement string or `$0`, or when only wrappers (`xargs env`) are given, so stdin
+supplies the program (a bare `xargs`, which runs `echo`, is not flagged); and
+`hash -p` with an agent name on either side. A shell option grammar decides what a
+recognised shell treats as its command string: the argument of `-o`/`+o` (and of `-O`/`+O`
+except in zsh, where they take none) and of `--rcfile`/`--init-file` is skipped, but only
+when it is a plain option name (or a file name for the two long options) that does not
+start with `-` or `+`; for zsh `-O`, ksh `-o` and anything unclear the following word
+stays the command string, and for `ksh` the first operand is scanned as a command string too (ksh93 runs it as one). A later `-lc` after the script operand, after `--` or after
+the command string is positional and not scanned. The evidence
 check also covers package names, bounded literal and brace expansions, and possible
 glob matches in command words or launcher arguments. Unsupported grammar (including
 unquoted `${…}`) uses a conservative line-wide check. Inert arguments on simple
