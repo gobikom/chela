@@ -1337,7 +1337,8 @@ chela-store = 597
 # PR #236 round one: 3179 to 3181 to refuse separate Git metadata directories.
 # chela epic 43 P5-d review round 1: scanner fixes, 3352 to 3409.
 # Review round 2: structural eligibility and evidence fixes, 3409 to 3446.
-chela-policy = 3446
+# Review round 3: ASCII approval allowlist and evidence normalization, 3446 to 3604.
+chela-policy = 3604
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 # 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
 # 1850 -> 2150 (chela#517): 17 kernel+UX improvements — B1 bash description display,
@@ -2506,8 +2507,8 @@ chela = 22353
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 # chela epic 43 P5-d review round 1: total 113074 to 113131, measured by scripts/loc-gate.sh.
 [total]
-# Review round 2: total 113131 to 113168, measured by scripts/loc-gate.sh.
-max = 113168
+# Review round 2: total 113131 to 113168; round 3: 113168 to 113326 (+158 in chela-policy).
+max = 113326
 
 [production_budget_history]
 # PR 239 fix round 1: total 112662 to 112677, measured by scripts/loc-gate.sh.

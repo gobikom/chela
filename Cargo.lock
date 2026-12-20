@@ -277,6 +277,7 @@ name = "chela-policy"
 version = "1.55.0"
 dependencies = [
  "libc",
+ "regex",
  "serde",
  "serde_json",
  "windows-sys 0.61.2",

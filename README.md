@@ -843,28 +843,29 @@ scripts, aliases or variables). The single-use guarantee assumes operator-config
 
 #### Agent launches in supervised children
 
-For an otherwise policy-allowed model tool call at the `bash`, `monitor_start` or skill-`run` boundary of a ledger-supervised worker, chela detects lexical agent-launch evidence and turns it into an Irreversible request. An approval lets one eligible `bash` invocation run whose command text, tool and action match exactly. It does not bind other JSON fields such as timeout or description, the binary's identity, or the number of processes. The native delegation tools `agent`, `agent_send` and `msg_send` are refused for supervised workers.
+For an otherwise policy-allowed model tool call at the `bash`, `monitor_start` or skill-`run` boundary of a ledger-supervised worker, chela detects the lexical agent-launch shapes listed in R2-2 and turns them into an Irreversible request. Only the single bare direct shape is approvable. Shapes not listed in R2-2 are residuals, even when an agent name is visible: other shell grammar, expansions, interpreter payloads, unmodelled launchers, renamed binaries and worker-written scripts. An approval lets one eligible `bash` invocation run whose command text, tool and action match exactly. It does not bind other JSON fields such as timeout or description, the binary's identity, or the number of processes. The native delegation tools `agent`, `agent_send` and `msg_send` are refused for supervised workers.
 
-`agent_spawn` requires one simple command with a bare, unquoted, unescaped command
-name (`chela`, `claude`, `codex`, `opencode`, `gemini` or `aider`). Plain leading
-assignments and basic redirections with literal operands are allowed. Lists, pipelines,
-backgrounding, unquoted shell expansions, unsupported grammar, and a Git/gh classifier
-hit all make agent evidence `agent_spawn_unproven`. For example, both
-`'chela' -p x; echo ${HOME}` and `chela -p x; echo ${HOME}` are unproven even though
-the second command is unrelated. `monitor_start` cannot receive a grant.
+`agent_spawn` requires a single command with a bare lowercase name (`chela`, `claude`,
+`codex`, `opencode`, `gemini` or `aider`). Tokens are separated by ASCII spaces. Arguments
+must be plain words or printable ASCII single-quoted literals; leading assignments must
+be plain `NAME=value` tokens. Redirects must be self-contained literal tokens, such as
+`<in`, `<&3`, `>out`, `>>out`, `2>&1` or `3>log`. Lists, double quotes, comments and
+fd-qualified input redirects are never eligible. `monitor_start` cannot receive a grant.
 
 Path-qualified launches and agent names in arguments to recognized launchers (such as
-`env`, `bash -c`, `timeout`, `xargs` or `npx`) are unproven. Unsupported grammar uses a
-line-wide evidence check, including normalized package names. Inert arguments on simple
-non-launchers, such as `cargo test -p chela`, are not agent launches. This is a lexical
-check, not an execution boundary: computed names, unmodelled launchers, renamed binaries,
-interpreter payloads and worker-written scripts may still escape detection.
+`env`, `bash -c`, `timeout`, `xargs` or `npx`) are unproven. In general, a launcher-led or
+unsupported-grammar line that names an agent anywhere is blocked for a human. Unsupported
+grammar (including unquoted `${…}`) uses a line-wide evidence check, including normalized
+package names. Inert arguments on simple non-launchers, such as `cargo test -p chela`, are
+not agent launches. The recognizer models Bash, not plain `/bin/sh` grammar; it is not an
+OS execution boundary. `cargo run -p chela` is an example of an unmodelled launcher.
 
 The legacy Git/gh check can veto approval even when those names appear only in an agent
 prompt. Put that prompt in a file or leave Git/gh words off the launch line. Other
 accepted conservative cases include `timeout 600 cargo test -p chela`, `command -v claude`,
-`time cargo test -p chela`, `grep $'chela\t' f`, `echo $'chela\n'` and
-`find ./chela -name x`: these are unproven even though they do not launch an agent.
+`time cargo test -p chela`, `grep $'chela\t' f`, `echo $'chela\n'`,
+`find ./chela -name x`, and `grep -F ${PATTERN:-foo; claude is a label} README.md`:
+these are unproven even though they do not launch an agent.
 
 An approved nested agent runs **unsupervised**. Foreign workers are gated only at
 Dispatch and Accept (I6). Human-approved proposal replay and operator-configured MCP

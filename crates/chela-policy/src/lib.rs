@@ -2068,33 +2068,116 @@ fn agent_tokens(text: &str) -> impl Iterator<Item = &str> {
 }
 
 fn normalize_agent_text(text: &str) -> String {
-    text.replace("\\\n", "")
-        .replace("$'", "'")
+    text.replace("$'", "'")
         .replace("$\"", "\"")
         .replace(['\'', '"', '\\'], "")
 }
 
-fn has_agent_token(text: &str) -> bool {
-    agent_tokens(text).any(|t| AGENT_CLIS.contains(&t))
+fn agent_name(program: &str) -> bool {
+    AGENT_CLIS
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(program))
 }
 
-fn agent_assignment(word: &str) -> Option<bool> {
-    let (prefix, _) = word.split_once('=')?;
-    let prefix = prefix.strip_suffix('+').unwrap_or(prefix);
-    let (name, indexed) = if let Some((name, index)) = prefix.split_once('[') {
-        if !index.ends_with(']') {
-            return None;
+fn has_agent_token(text: &str) -> bool {
+    agent_tokens(text).any(agent_name)
+}
+
+fn agent_assignment(word: &str) -> bool {
+    let mut brackets = 0_usize;
+    let Some((equals, _)) = word.char_indices().find(|&(_, c)| match c {
+        '[' => {
+            brackets += 1;
+            false
         }
-        (name, true)
+        ']' => {
+            brackets = brackets.saturating_sub(1);
+            false
+        }
+        '=' => brackets == 0,
+        _ => false,
+    }) else {
+        return false;
+    };
+    let prefix = &word[..equals];
+    let prefix = prefix.strip_suffix('+').unwrap_or(prefix);
+    let name = if let Some((name, index)) = prefix.split_once('[') {
+        if !index.ends_with(']') {
+            return false;
+        }
+        name
     } else {
-        (prefix, false)
+        prefix
     };
     let mut chars = name.chars();
-    (chars
+    chars
         .next()
         .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
-        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric()))
-    .then_some(indexed)
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+fn plain_agent_word(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./:=@%+,-".contains(&b))
+}
+
+fn literal_agent_redirect(token: &str) -> bool {
+    if let Some(fd) = token.strip_prefix("<&") {
+        return !fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(file) = token
+        .strip_prefix(">>")
+        .or_else(|| token.strip_prefix(['<', '>']))
+    {
+        return plain_agent_word(file);
+    }
+    let Some((fd, rest)) = token.split_once('>') else {
+        return false;
+    };
+    !fd.is_empty()
+        && fd.bytes().all(|b| b.is_ascii_digit())
+        && rest.strip_prefix('&').map_or_else(
+            || plain_agent_word(rest),
+            |target| !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()),
+        )
+}
+
+// Approval grammar is deliberately independent of the evidence lexer.
+fn eligible_agent_command(mut command: &str) -> bool {
+    let mut found_head = false;
+    loop {
+        command = command.trim_start_matches(' ');
+        if command.is_empty() {
+            return found_head;
+        }
+        if let Some(body) = command.strip_prefix('\'') {
+            let Some((literal, rest)) = body.split_once('\'') else {
+                return false;
+            };
+            if !found_head
+                || !literal.bytes().all(|b| (b' '..=b'~').contains(&b))
+                || !(rest.is_empty() || rest.starts_with(' '))
+            {
+                return false;
+            }
+            command = rest;
+            continue;
+        }
+        let end = command.find(' ').unwrap_or(command.len());
+        let token = &command[..end];
+        command = &command[end..];
+        if !found_head {
+            if AGENT_CLIS.contains(&token) {
+                found_head = true;
+            } else if !plain_agent_word(token) || shell_assignment(token).is_none() {
+                return false;
+            }
+        } else if !plain_agent_word(token) && !literal_agent_redirect(token) {
+            return false;
+        }
+    }
 }
 
 fn package_launcher(word: &str) -> bool {
@@ -2106,41 +2189,125 @@ fn agent_package(word: &str) -> bool {
     let name = name.split_once('@').map_or(name, |(name, _)| name);
     let name = ["-code", "-cli", "-ai", "-chat"]
         .iter()
-        .find_map(|suffix| name.strip_suffix(suffix))
+        .find_map(|suffix| {
+            let split = name.len().checked_sub(suffix.len())?;
+            name.get(split..)?
+                .eq_ignore_ascii_case(suffix)
+                .then(|| &name[..split])
+        })
         .unwrap_or(name);
-    AGENT_CLIS.contains(&name)
+    agent_name(name)
+}
+
+// Operate before lexer lookahead so a continuation cannot hide a quote opener,
+// substitution or reserved word. Preserve quoted literals and comment bodies.
+fn agent_continuations(command: &str) -> std::borrow::Cow<'_, str> {
+    if !command.contains("\\\n") {
+        return command.into();
+    }
+    let mut out = String::with_capacity(command.len());
+    let mut chars = command.chars().peekable();
+    let (mut quote, mut ansi, mut dollar, mut boundary) = (None, false, false, true);
+    while let Some(c) = chars.next() {
+        if c == '\\' && (ansi || quote != Some('\'')) {
+            if !ansi && chars.next_if_eq(&'\n').is_some() {
+                continue;
+            }
+            out.push(c);
+            out.extend(chars.next());
+        } else if quote.is_none() && boundary && c == '#' {
+            out.push(c);
+            while let Some(c) = chars.next_if(|c| *c != '\n') {
+                out.push(c);
+            }
+        } else {
+            out.push(c);
+            if quote == Some(c) {
+                quote = None;
+                ansi = false;
+            } else if quote.is_none() && matches!(c, '\'' | '"') {
+                quote = Some(c);
+                ansi = c == '\'' && dollar;
+            }
+            dollar = quote.is_none() && c == '$';
+            boundary = quote.is_none() && " \t\n;&|()<>".contains(c);
+            continue;
+        }
+        dollar = false;
+        boundary = false;
+    }
+    out.into()
+}
+
+// This is an extra evidence spelling, not an evaluator. Decode only the
+// bounded hex/octal forms and preserve token boundaries for other escapes.
+fn decode_agent_ansi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut body = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => break,
+            '\\' => {
+                let (radix, limit, mut value) = match chars.next() {
+                    Some('x') => (16, 2, 0),
+                    Some(c @ '0'..='7') => (8, 2, c.to_digit(8).unwrap_or_default()),
+                    _ => {
+                        body.push(' ');
+                        continue;
+                    }
+                };
+                for _ in 0..limit {
+                    let Some(digit) = chars.peek().and_then(|c| c.to_digit(radix)) else {
+                        break;
+                    };
+                    chars.next();
+                    value = value * radix + digit;
+                }
+                body.push(char::from(value as u8));
+            }
+            _ => body.push(c),
+        }
+    }
+    body
+}
+
+fn fallback_agent_text(command: &str) -> String {
+    let mut expanded = String::with_capacity(command.len());
+    let mut chars = command.chars().peekable();
+    let mut parameters = 0_usize;
+    while let Some(c) = chars.next() {
+        match c {
+            '$' if chars.next_if_eq(&'\'').is_some() => {
+                expanded.push_str(&decode_agent_ansi(&mut chars))
+            }
+            '$' if chars.next_if_eq(&'{').is_some() => {
+                parameters += 1;
+                expanded.push(' ');
+            }
+            '}' if parameters > 0 => {
+                parameters -= 1;
+                expanded.push(' ');
+            }
+            ':' | '-' | '+' | '=' | '?' | '#' | '%' | '/' if parameters > 0 => expanded.push(' '),
+            _ => expanded.push(c),
+        }
+    }
+    expanded
 }
 
 #[derive(Default)]
 struct AgentWord {
     text: String,
     quoted: bool,
-    first_quote: Option<usize>,
-}
-
-impl AgentWord {
-    fn mark_quoted(&mut self) {
-        self.quoted = true;
-        self.first_quote.get_or_insert(self.text.len());
-    }
+    braces: Vec<bool>,
 }
 
 fn finish_agent_word(
     word: &mut Option<AgentWord>,
     words: &mut Vec<AgentWord>,
-    redirect: &mut Option<bool>,
-    eligible: &mut bool,
+    redirect: &mut bool,
 ) {
     if let Some(word) = word.take() {
-        if let Some(descriptor) = redirect.take() {
-            *eligible &= !word.quoted
-                && !word.text.is_empty()
-                && if descriptor {
-                    word.text.bytes().all(|b| b.is_ascii_digit())
-                } else {
-                    !word.text.contains(['*', '?', '[', ']', '~'])
-                };
-        } else {
+        if !std::mem::take(redirect) {
             words.push(word);
         }
     }
@@ -2158,40 +2325,28 @@ fn launcher_agent_evidence(program: &str, argv: &[AgentWord]) -> bool {
     payloads().any(|w| has_agent_token(w) || (package && agent_tokens(w).any(agent_package)))
 }
 
-// Separate evidence gathering from the whole-line approval shape. The legacy
-// Git lexer has its own token and redirect behavior and is not used here.
-fn agent_scan(command: &str) -> Option<&'static str> {
-    let command = command.trim();
+// The legacy Git lexer keeps its own token and redirect behavior.
+fn agent_evidence(command: &str) -> bool {
+    let command = agent_continuations(command);
     let mut chars = command.chars().peekable();
     let mut words = Vec::<AgentWord>::new();
     let mut word = None::<AgentWord>;
     let mut quote = None;
-    let mut redirect = None;
+    let mut redirect = false;
     let mut unsupported = false;
-    let mut eligible = true;
     let mut evidence = false;
+    let mut brace_expansion = false;
     loop {
         let next = chars.next();
         match next {
             Some('\\') if quote != Some('\'') => {
+                let word = word.get_or_insert_with(AgentWord::default);
+                word.quoted = true;
                 let Some(escaped) = chars.next() else {
                     unsupported = true;
-                    let word = word.get_or_insert_with(AgentWord::default);
-                    word.mark_quoted();
                     word.text.push('\\');
                     continue;
                 };
-                if quote.is_none() {
-                    eligible &= !";\n&|$`(){}".contains(escaped);
-                }
-                if escaped == '\n' {
-                    if let Some(word) = &mut word {
-                        word.mark_quoted();
-                    }
-                    continue;
-                }
-                let word = word.get_or_insert_with(AgentWord::default);
-                word.mark_quoted();
                 if quote == Some('"') && !matches!(escaped, '"' | '\\' | '$' | '`') {
                     word.text.push('\\');
                 }
@@ -2208,86 +2363,91 @@ fn agent_scan(command: &str) -> Option<&'static str> {
                 }
                 continue;
             }
-            Some('$') if chars.peek().is_some_and(|c| matches!(c, '\'' | '"')) => {
+            Some('$') if chars.next_if_eq(&'\'').is_some() => {
                 unsupported = true;
-                continue; // The next iteration opens the quote without adding the '$' to the word.
+                let word = word.get_or_insert_with(AgentWord::default);
+                word.quoted = true;
+                word.text.push_str(&decode_agent_ansi(&mut chars));
+                continue;
+            }
+            Some('$') if chars.peek() == Some(&'"') => {
+                unsupported = true;
+                continue;
             }
             Some(c @ ('\'' | '"')) => {
                 quote = Some(c);
-                word.get_or_insert_with(AgentWord::default).mark_quoted();
+                word.get_or_insert_with(AgentWord::default).quoted = true;
                 continue;
             }
             Some('#') if word.is_none() => {
-                while let Some(c) = chars.next_if(|c| *c != '\n') {
-                    eligible &= !";&|$`(){}".contains(c);
-                }
+                while chars.next_if(|c| *c != '\n').is_some() {}
                 continue;
             }
             Some(' ' | '\t') => {
-                finish_agent_word(&mut word, &mut words, &mut redirect, &mut eligible);
+                finish_agent_word(&mut word, &mut words, &mut redirect);
                 continue;
             }
             Some(c @ ('>' | '<' | '&')) if c != '&' || chars.peek() == Some(&'>') => {
-                let fd = redirect.is_none()
+                if !redirect
                     && c != '&'
                     && word.as_ref().is_some_and(|w| {
                         !w.quoted
                             && !w.text.is_empty()
                             && w.text.bytes().all(|b| b.is_ascii_digit())
-                    });
-                if fd {
+                    })
+                {
                     word = None;
                 }
-                finish_agent_word(&mut word, &mut words, &mut redirect, &mut eligible);
-                unsupported |= redirect.is_some();
-                let suffix = match c {
-                    '<' => chars.next_if(|c| matches!(c, '<' | '&' | '>')),
-                    '>' => chars.next_if(|c| matches!(c, '>' | '&' | '|')),
+                finish_agent_word(&mut word, &mut words, &mut redirect);
+                unsupported |= redirect;
+                match c {
+                    '<' => {
+                        unsupported |= chars.next_if(|c| matches!(c, '<' | '&' | '>')) == Some('<')
+                    }
+                    '>' => {
+                        chars.next_if(|c| matches!(c, '>' | '&' | '|'));
+                    }
                     _ => {
                         chars.next(); // &>
                         chars.next_if_eq(&'>');
-                        None
                     }
-                };
-                unsupported |= c == '<' && suffix == Some('<');
-                eligible &= match (c, suffix) {
-                    ('>' | '<', None) | ('<', Some('&')) => true,
-                    ('>', Some('>')) => !fd,
-                    ('>', Some('&')) => fd,
-                    _ => false,
-                };
-                redirect = Some(suffix == Some('&'));
+                }
+                redirect = true;
                 continue;
             }
             Some('&') => {
                 chars.next_if_eq(&'&');
-                eligible = false;
             }
             Some('|') => {
                 chars.next_if(|c| matches!(c, '|' | '&'));
-                eligible = false;
             }
             Some('(' | ')') => unsupported = true,
-            Some(';' | '\n') => eligible = false,
-            None => {}
+            Some(';' | '\n') | None => {}
             Some(c) => {
-                eligible &= !"${}".contains(c);
-                unsupported |= matches!(c, '`' | '\0') || (c == '$' && chars.peek() == Some(&'('));
-                word.get_or_insert_with(AgentWord::default).text.push(c);
+                unsupported |= matches!(c, '`' | '\0')
+                    || (c == '$' && matches!(chars.peek(), Some('(' | '{')));
+                let word = word.get_or_insert_with(AgentWord::default);
+                match c {
+                    '{' => word.braces.push(false),
+                    ',' => {
+                        if let Some(comma) = word.braces.last_mut() {
+                            *comma = true;
+                        }
+                    }
+                    '}' => brace_expansion |= word.braces.pop() == Some(true),
+                    _ => {}
+                }
+                word.text.push(c);
                 continue;
             }
         }
-        finish_agent_word(&mut word, &mut words, &mut redirect, &mut eligible);
-        unsupported |= redirect.take().is_some();
+        finish_agent_word(&mut word, &mut words, &mut redirect);
+        unsupported |= std::mem::take(&mut redirect);
         let mut argv = words.as_slice();
         while let Some((assignment, rest)) = argv.split_first() {
-            let Some(indexed) = agent_assignment(&assignment.text) else {
+            if !agent_assignment(&assignment.text) {
                 break;
-            };
-            eligible &= !indexed
-                && assignment
-                    .first_quote
-                    .is_none_or(|i| assignment.text[..i].contains('='));
+            }
             argv = rest;
         }
         if let Some((head, args)) = argv.split_first() {
@@ -2295,17 +2455,14 @@ fn agent_scan(command: &str) -> Option<&'static str> {
             let keyword = "if then else elif fi for while until do done case esac in function select ! time coproc { }"
                 .split_ascii_whitespace()
                 .any(|s| s == head.text);
-            unsupported |=
-                matches!(head.text.as_str(), "eval" | "source" | ".") || (!head.quoted && keyword);
-            if AGENT_CLIS.contains(&program) {
+            unsupported |= matches!(head.text.as_str(), "eval" | "source" | ".") || keyword;
+            if agent_name(program) {
                 evidence = true;
-                eligible &= !head.quoted && head.text == program;
             } else if AGENT_LAUNCHERS
                 .split_ascii_whitespace()
                 .any(|s| s == program)
             {
                 evidence |= launcher_agent_evidence(program, args);
-                eligible = false;
             }
         }
         words.clear();
@@ -2313,19 +2470,21 @@ fn agent_scan(command: &str) -> Option<&'static str> {
             break;
         }
     }
-    if unsupported || quote.is_some() {
-        // Check the whole line, not just argv0: unsupported syntax can hide
-        // command boundaries and package names from the simple-command scan.
-        return (evidence
-            || agent_tokens(command).any(agent_package)
-            || agent_tokens(&normalize_agent_text(command)).any(agent_package))
-        .then_some(AGENT_UNPROVEN);
-    }
-    evidence.then_some(if eligible {
-        "agent_spawn"
-    } else {
-        AGENT_UNPROVEN
-    })
+    evidence
+        || ((unsupported || brace_expansion || quote.is_some()) && {
+            // Preserve raw matches while trying the extra evidence spellings.
+            let expanded = fallback_agent_text(&command);
+            let normalized = normalize_agent_text(&expanded);
+            agent_tokens(&command).any(agent_package)
+                || agent_tokens(&normalize_agent_text(&command)).any(agent_package)
+                || agent_tokens(&normalized).any(agent_package)
+                || (brace_expansion
+                    && (normalized
+                        .split(',')
+                        .any(|part| agent_tokens(part).any(agent_package))
+                        || agent_tokens(&normalized.replace(['{', '}', ','], ""))
+                            .any(agent_package)))
+        })
 }
 
 /// Classify supervised Git/gh actions and statically recognizable agent launches.
@@ -2336,7 +2495,12 @@ pub fn irreversible_action(tool: &str, input: &Value) -> Option<&'static str> {
     }
     let command = input.get("command")?.as_str()?;
     let legacy = legacy_irreversible_action(command);
-    match (legacy, agent_scan(command)) {
+    let agent = if eligible_agent_command(command) {
+        Some("agent_spawn")
+    } else {
+        agent_evidence(command).then_some(AGENT_UNPROVEN)
+    };
+    match (legacy, agent) {
         (Some(_), Some(_)) => Some(AGENT_UNPROVEN),
         (legacy, agent) => agent.or(legacy),
     }
@@ -3808,10 +3972,12 @@ mod tests {
             ("chela -p x", direct),
             ("chela -p x &", unproven),
             ("chela -p x && true", unproven),
-            ("chela -p x > out.txt 2>&1", direct),
+            ("chela -p x >out.txt 2>&1", direct),
+            ("chela -p x > out.txt 2>&1", unproven),
             ("chela -p x &>out", unproven),
             ("chela -p x 12>&10", direct),
-            ("chela -p \"a & b\"", direct),
+            ("chela -p \"a & b\"", unproven),
+            ("chela -p 'a & b'", direct),
             ("./chela -p x", unproven),
             ("/usr/local/bin/claude -p x", unproven),
             ("X=1 chela -p x", direct),
@@ -3840,6 +4006,7 @@ mod tests {
             ("chela -p x; git push o t", unproven),
             ("gh pr merge 1; chela -p x", unproven),
             ("git status; chela -p x", unproven),
+            ("chela -p 'review git push flow'", unproven),
             ("chela -p a; claude -p b", unproven),
             ("chela -p x", Some("agent_spawn")),
         ]);
@@ -3913,12 +4080,175 @@ mod tests {
             ("'A'=b chela -p x", unproven),
             ("chela -p x", direct),
             ("X=1 chela -p x", direct),
-            ("A+=b chela -p x", direct),
-            ("chela -p x > out.txt 2>&1", direct),
-            ("chela -p \"a & b\"", direct),
+            ("A+=b chela -p x", unproven),
+            ("chela -p x >out.txt 2>&1", direct),
+            ("chela -p x > out.txt 2>&1", unproven),
+            ("chela -p \"a & b\"", unproven),
+            ("chela -p 'a & b'", direct),
             ("chela -p x <&3", direct),
-            (" \tchela -p x <in >>out 3>log 12>&10\n", direct),
+            (" \tchela -p x <in >>out 3>log 12>&10\n", unproven),
+            ("  chela -p x <in >>out 3>log 12>&10  ", direct),
         ]);
+    }
+
+    #[test]
+    fn p5d_r5_parameter_expansion() {
+        let u = Some("agent_spawn_unproven");
+        p5d_labels(&[
+            ("bash -c ${X:-true;chela}", u),
+            ("bash -c a${X:-;}chela", u),
+            ("nohup sh -c ${X:-true;codex} &", u),
+            (r"find . -exec sh -c ${X:-x;chela} \;", u),
+            ("bash -c ${X:-chela}", u),
+            ("timeout 5 ${X:-chela}", u),
+            ("grep -F ${PATTERN:-foo; claude is a label} README.md", u),
+            ("echo ${HOME}", None),
+            ("grep -E chela{1} README.md", None),
+            ("cargo test -p chela", None),
+        ]);
+    }
+
+    #[test]
+    fn p5d_r5_case_and_redirects() {
+        let u = Some("agent_spawn_unproven");
+        p5d_labels(&[
+            ("Chela -p x", u),
+            ("bash -c 'CLAUDE -p x'", u),
+            ("npx @x/CLAUDE-CODE@1", u),
+            ("chela -p x 3<in", u),
+            ("chela -p x 0<in", u),
+            ("chela -p x 3<&4", u),
+            ("chela -p x <&3", Some("agent_spawn")),
+        ]);
+    }
+
+    #[test]
+    fn p5d_r5_continuations() {
+        // These are classifier inputs only, never executed.
+        let cases = [
+            "chela -p \"$\\\n(touch /tmp/p)\"",
+            "chela -p \"$\\\n(claude -p y)\"",
+            "chela -p \"$\\\n(codex exec y)\" > out.txt 2>&1",
+            "chela -p \"$\\\n\\\n(id)\"",
+            "chela -p \"x$\\\n((1+1))\"",
+            "X=\"$\\\n(id)\" chela -p x",
+            "chela -p x > out \"$\\\n(id)\"",
+            "aider \"$\\\n(\"",
+            "time\\\n chela -p x",
+            "t\\\nime chela -p x",
+            "time\\\n -p chela -p x",
+            "true && time\\\n chela -p x",
+            "!\\\n chela -p x",
+            "true | !\\\n chela -p x",
+            "coproc\\\n chela -p x",
+            "co\\\nproc chela -p x",
+            "w\\\nhile chela; d\\\no :; d\\\none",
+            "u\\\nntil chela; d\\\no :; d\\\none",
+            "i\\\nf chela; t\\\nhen :; f\\\ni",
+            "f\\\nor i in 1; d\\\no chela; d\\\none",
+            "s\\\nelect i in 1; d\\\no chela; d\\\none",
+            "'time' chela",
+            r"\time chela",
+            "c$\\\n'h'ela -p x",
+            "c$\\\n\"h\"ela -p x",
+            "chel$\\\n'a' -p x",
+            "c$\\\n\\\n'h'ela -p x",
+            "$\\\n'chela' -p x",
+            "env c$\\\n'h'ela",
+            "bash -c c$\\\n'h'ela",
+            "timeout 5 cl$\\\n'aude' -p x",
+            "npx @anthropic-ai/cl$\\\n'aude'-code",
+            "echo # comment\\\nchela -p x",
+        ];
+        p5d_labels(&cases.map(|c| (c, Some("agent_spawn_unproven"))));
+    }
+
+    #[test]
+    fn p5d_r5_indexed_and_literal_expansions() {
+        let cases = [
+            "A[a=b]=c chela -p x",
+            "A[a=b]+=c chela -p x",
+            r#"A["k=v"]=c chela -p x"#,
+            "{chela,} -p x",
+            "chela{,} -p x",
+            "c{h,}ela -p x",
+            "{chela,true} -p x",
+            r"$'\x63hela' -p x",
+            r"$'\143hela' -p x",
+            r"env $'\x63hela'",
+        ];
+        p5d_labels(&cases.map(|c| (c, Some("agent_spawn_unproven"))));
+    }
+
+    #[test]
+    fn p5d_r5_allowlist_oracle() {
+        let word = r"[A-Za-z0-9_./:=@%+,\-]";
+        let redirect =
+            format!(r"(?:>{word}+|>>{word}+|<{word}+|[0-9]+>{word}+|[0-9]+>&[0-9]+|<&[0-9]+)");
+        let oracle = regex::Regex::new(&format!(
+            r"\A *(?:[A-Za-z_][A-Za-z0-9_]*={word}* +)*(?:chela|claude|codex|opencode|gemini|aider)(?: +(?:{word}+|'[\x20-\x26\x28-\x7e]*'|{redirect}))* *\z"
+        )).unwrap();
+        let check = |command: &str| {
+            let expected =
+                oracle.is_match(command) && super::legacy_irreversible_action(command).is_none();
+            for tool in super::COMMAND_TOOLS {
+                let actual =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                assert_eq!(
+                    actual == Some("agent_spawn"),
+                    expected,
+                    "{tool}: {command:?}"
+                );
+            }
+        };
+        for command in [
+            "chela -p x",
+            "X=1 chela -p x",
+            "  X=  aider   ''  ",
+            "chela -p 'a & b'",
+            "chela -p \"a & b\"",
+            "chela -p x # &",
+            "chela -p x # a comment",
+            "\u{a0}chela -p x",
+            "\u{0b}chela -p x",
+            "\u{0c}chela -p x",
+            "chela -p x >out >>out <in 2>&1 3>out 4>&5 <&3",
+            "chela > out",
+            "chela >out",
+            "chela -p 'review git push flow'",
+            "A+=b chela -p x",
+            "chela -p '\t'",
+        ] {
+            check(command);
+        }
+        let mut state = 0x52e9_2870_ab26_3b04_u64;
+        let mut pick = |n: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 32) as usize) % n
+        };
+        let alphabet: Vec<_> = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:=@%+,- '$`#;&|(){}*?[]~!<>\"\\\n\t\r\0\u{a0}\u{0b}\u{0c}é".chars().collect();
+        let tokens = [
+            "X=", "_X=v", "X+=v", "-p", "x", "  ", "'p & q'", "''", "2>&1", "3>&42", ">f", ">>f",
+            "<f", "<&8", "git", "#", "\t", "\n",
+        ];
+        let heads = [
+            "chela", "claude", "codex", "opencode", "gemini", "aider", "Chela", "./chela", "echo",
+        ];
+        for _ in 0..20_000 {
+            let mut line = ["", " ", "  X=v ", "A+=v ", "X='v' "][pick(5)].to_owned();
+            line.push_str(heads[pick(heads.len())]);
+            for _ in 0..pick(7) {
+                line.push(' ');
+                if pick(2) == 0 {
+                    line.push_str(tokens[pick(tokens.len())]);
+                } else {
+                    for _ in 0..pick(12) {
+                        line.push(alphabet[pick(alphabet.len())]);
+                    }
+                }
+            }
+            check(&line);
+        }
     }
 
     #[test]
@@ -4016,8 +4346,14 @@ mod tests {
     fn p5d_r3_braces_and_redirects() {
         p5d_labels(&[
             ("grep -E chela{1} README.md", None),
-            ("grep -F 'chela' README.md; echo ${HOME}", None),
-            ("git log --author=codex; echo ${HOME}", Some("git_unproven")),
+            (
+                "grep -F 'chela' README.md; echo ${HOME}",
+                Some("agent_spawn_unproven"),
+            ),
+            (
+                "git log --author=codex; echo ${HOME}",
+                Some("agent_spawn_unproven"),
+            ),
             ("{ chela -p x; }", Some("agent_spawn_unproven")),
             ("cargo build -p chela >| build.log", None),
             ("grep chela 0<&3", None),
@@ -4048,7 +4384,7 @@ mod tests {
             "uvx aider-chat",
         ];
         p5d_labels(&commands.map(|command| (command, Some("agent_spawn_unproven"))));
-        p5d_labels(&[("A+=b chela -p x", Some("agent_spawn"))]);
+        p5d_labels(&[("A+=b chela -p x", Some("agent_spawn_unproven"))]);
     }
 
     #[test]
