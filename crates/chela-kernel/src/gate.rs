@@ -112,7 +112,9 @@ pub struct GateError(pub String);
 /// A policy gate. Implementations must be `Send + Sync`, pure and non-blocking.
 pub trait Gate: Send + Sync {
     /// Stable token used in audit rows and in error/panic verdicts. Must be unique and
-    /// printable; [`Composed::new`] disambiguates ids after sanitization.
+    /// printable; [`Composed::new`] disambiguates ids after sanitization. An id that
+    /// differs at decide time from the construction-time one is fail-closed: the gate is
+    /// not asked and its decision is `Deny("gate_id_changed:<id>")`.
     fn id(&self) -> &str;
 
     /// The decision for `ctx`. Returning `Err` or panicking is fail-closed (a `Deny`).
@@ -132,6 +134,9 @@ pub struct Verdict {
 struct ResolvedGate {
     inner: Box<dyn Gate>,
     audit_id: String,
+    /// The construction-time `id()`; `None` when it panicked. A different decide-time id is
+    /// fail-closed (#296).
+    raw_id: Option<String>,
     approver_id_override: Option<String>,
 }
 
@@ -211,7 +216,11 @@ impl Composed {
             .map(|((inner, audit_id), (raw, approver_id))| ResolvedGate {
                 inner,
                 audit_id,
-                approver_id_override: raw.filter(|id| *id != approver_id).map(|_| approver_id),
+                approver_id_override: raw
+                    .clone()
+                    .filter(|id| *id != approver_id)
+                    .map(|_| approver_id),
+                raw_id: raw,
             })
             .collect();
         Self {
@@ -244,18 +253,21 @@ impl Composed {
         for gate in &self.gates {
             // Keep the authorization id lookup and gate decision in the same panic boundary.
             let mut approver_id = None;
+            let mut drift = false;
             let decided = catch_unwind(AssertUnwindSafe(|| {
-                approver_id = Some(
-                    gate.approver_id_override
-                        .as_deref()
-                        .unwrap_or_else(|| gate.inner.id()),
-                );
+                let current = gate.inner.id();
+                if gate.raw_id.as_deref() != Some(current) {
+                    drift = true;
+                    return Ok(GateDecision::Allow); // ignored below
+                }
+                approver_id = Some(gate.approver_id_override.as_deref().unwrap_or(current));
                 gate.inner.decide(ctx)
             }));
             // The construction-time audit id: a decide-time `id()` panic must not borrow
             // `gate#<index>`, which another gate may legally own (#224).
             let by = gate.audit_id.clone();
             let decision = match decided {
+                _ if drift => GateDecision::Deny(sanitize_reason(&format!("gate_id_changed:{by}"))),
                 Ok(Ok(decision)) => sanitize_decision(decision),
                 Ok(Err(_)) => GateDecision::Deny(sanitize_reason(&format!("gate_error:{by}"))),
                 Err(_) => GateDecision::Deny(sanitize_reason(&format!("gate_panic:{by}"))),
@@ -545,6 +557,45 @@ mod tests {
         }
 
         fn decide(&self, _ctx: &GateCtx<'_>) -> Result<GateDecision, GateError> {
+            Ok(GateDecision::Allow)
+        }
+    }
+
+    /// A gate whose `id()` panics on the first call and returns `"approver"` afterwards.
+    struct PanicThenApproverGate {
+        calls: AtomicUsize,
+    }
+
+    impl Gate for PanicThenApproverGate {
+        fn id(&self) -> &str {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("stub construction id panic")
+            }
+            "approver"
+        }
+
+        fn decide(&self, _ctx: &GateCtx<'_>) -> Result<GateDecision, GateError> {
+            Ok(GateDecision::Allow)
+        }
+    }
+
+    /// A gate whose `id()` is `"plain"` at construction and `"approver"` afterwards.
+    struct DriftIdGate {
+        calls: AtomicUsize,
+        decided: Arc<AtomicUsize>,
+    }
+
+    impl Gate for DriftIdGate {
+        fn id(&self) -> &str {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                "plain"
+            } else {
+                "approver"
+            }
+        }
+
+        fn decide(&self, _ctx: &GateCtx<'_>) -> Result<GateDecision, GateError> {
+            self.decided.fetch_add(1, Ordering::SeqCst);
             Ok(GateDecision::Allow)
         }
     }
@@ -1203,6 +1254,43 @@ mod tests {
             GateDecision::Deny("gate_panic:late".into())
         );
         assert_eq!(verdict.by, "late");
+    }
+
+    #[test]
+    fn f296_decide_time_id_drift_is_not_an_approver() {
+        let decided = Arc::new(AtomicUsize::new(0));
+        let drift = || {
+            Box::new(DriftIdGate {
+                calls: AtomicUsize::new(0),
+                decided: Arc::clone(&decided),
+            }) as Box<dyn Gate>
+        };
+        let composed = Composed::new(vec![drift()]).with_irreversible_approvers(&["approver"]);
+        let expected = Verdict {
+            decision: GateDecision::Deny("gate_id_changed:plain".into()),
+            by: "plain".into(),
+        };
+        assert_eq!(composed.decide(&ctx(GatePoint::Irreversible)), expected);
+        let composed = Composed::new(vec![drift()]).with_irreversible_approvers(&["approver"]);
+        assert_eq!(composed.decide(&ctx(GatePoint::Dispatch)), expected);
+        assert_eq!(
+            decided.load(Ordering::SeqCst),
+            0,
+            "a drifted gate must not decide"
+        );
+    }
+
+    #[test]
+    fn f296_construction_id_panic_then_live_id_is_not_an_approver() {
+        let composed = Composed::new(vec![Box::new(PanicThenApproverGate {
+            calls: AtomicUsize::new(0),
+        })])
+        .with_irreversible_approvers(&["approver"]);
+        let verdict = composed.decide(&ctx(GatePoint::Irreversible));
+        assert_eq!(
+            verdict.decision,
+            GateDecision::Deny("gate_id_changed:gate#0".into())
+        );
     }
 
     #[test]

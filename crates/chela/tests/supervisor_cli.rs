@@ -591,6 +591,44 @@ fn f222_mailbox_warning_masks_credential_shaped_home() {
     }
 }
 
+/// chela#295: the symlink target (here credential-shaped) is not part of the warning.
+#[test]
+fn f295_mailbox_warning_hides_credential_shaped_target() {
+    let sb = Sandbox::new("f295-mailbox-target");
+    let target = sb.0.join("real-token=F295T");
+    std::fs::create_dir_all(&target).unwrap();
+    let link = sb.0.join("linkhome");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let out = sb
+        .cmd(&[
+            "-p",
+            "test",
+            "--model",
+            "claude-sonnet-4-6",
+            "--system-prompt-file",
+            "absent.md",
+            "--output-format",
+            "stream-json",
+        ])
+        .env("HOME", &link)
+        .env("ANTHROPIC_API_KEY", "synthetic-offline-fixture")
+        .output()
+        .unwrap();
+    let err = stderr_text(&out);
+    let mailbox: Vec<&str> = err
+        .lines()
+        .filter(|l| l.contains("[mailbox] WARNING"))
+        .collect();
+    assert_eq!(mailbox.len(), 1, "{err}");
+    assert!(mailbox[0].contains("$HOME"), "{}", mailbox[0]);
+    assert!(
+        mailbox[0].contains("is not its own real path:"),
+        "{}",
+        mailbox[0]
+    );
+    assert!(!err.contains("F295T"), "{err}");
+}
+
 fn assert_refused(out: &Output, sandbox: &Sandbox, want: &str) {
     let err = stderr_text(out);
     assert_eq!(out.status.code(), Some(1), "exit code; stderr: {err}");
@@ -987,6 +1025,33 @@ fn named_entry(bin: &Path) -> String {
 
 fn run_named(sb: &Sandbox) -> Output {
     sb.run(&["supervisor", "run", "--worker", "named", "--once"])
+}
+
+/// chela#295: the parse error masks a credential-shaped HOME as `$HOME`.
+#[test]
+fn f295_workers_error_masks_credential_shaped_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("f295-workers-home");
+    let home = sb.0.join("token=F295W");
+    let dir = home.join(".chela");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = dir.join("workers.toml");
+    std::fs::write(&file, "[[worker]]\nname = 'x\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let out = sb
+        .cmd(&["supervisor", "run", "--worker", "named", "--once"])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    let err = stderr_text(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("invalid config at $HOME/.chela/workers.toml"),
+        "{err}"
+    );
+    assert!(!err.contains("F295W"), "{err}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("F295W"));
 }
 
 fn workers_error(sb: &Sandbox, want: &str) {

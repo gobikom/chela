@@ -1190,11 +1190,10 @@ pub fn establish_mailbox_root(lexical: &Path) -> Result<PathBuf, String> {
     }
     match existing.canonicalize() {
         Ok(real) if real == existing => {}
-        Ok(real) => {
+        Ok(_) => {
             return Err(format!(
-                "{} is not its own real path ({}): a symlinked component in HOME",
-                existing.display(),
-                real.display()
+                "{} is not its own real path: a symlinked component in HOME",
+                existing.display()
             ))
         }
         Err(e) => return Err(format!("cannot resolve {}: {e}", existing.display())),
@@ -1205,9 +1204,8 @@ pub fn establish_mailbox_root(lexical: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("cannot resolve {}: {e}", lexical.display()))?;
     if real != lexical {
         return Err(format!(
-            "{} is not its own real path ({}): a symlinked or `..` component in HOME",
-            lexical.display(),
-            real.display()
+            "{} is not its own real path: a symlinked or `..` component in HOME",
+            lexical.display()
         ));
     }
     match fs::symlink_metadata(lexical) {
