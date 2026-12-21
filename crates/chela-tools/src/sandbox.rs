@@ -5478,11 +5478,23 @@ mod tests {
             .expect("child should run")
     }
 
+    /// Skip like the other confinement tests, but with `CHELA_B285_MUST_RUN=1` (set it on the
+    /// Linux host that is supposed to confine) a skip is a failure, so it cannot pass as a run.
+    #[cfg(target_os = "linux")]
+    fn skip_b285(name: &str) -> bool {
+        let skipped = skip_unless_confinement_supported(name);
+        assert!(
+            !(skipped && std::env::var_os("CHELA_B285_MUST_RUN").is_some()),
+            "{name} was skipped but CHELA_B285_MUST_RUN is set"
+        );
+        skipped
+    }
+
     /// B1/B2: the confined child reads the common dir and cannot write it, in both modes.
     #[cfg(target_os = "linux")]
     #[test]
     fn b285_confined_worktree_reads_common_ro() {
-        if skip_unless_confinement_supported("b285_confined_worktree_reads_common_ro") {
+        if skip_b285("b285_confined_worktree_reads_common_ro") {
             return;
         }
         for mode in [
@@ -5509,11 +5521,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn b285_prelude_refuses_swapped_common() {
-        if skip_unless_confinement_supported("b285_prelude_refuses_swapped_common") {
+        if skip_b285("b285_prelude_refuses_swapped_common") {
             return;
         }
         let f = linux_worktree("swap");
-        let marker = f.base.join("ran");
+        // Inside the workspace, the one dir the launcher binds writable: a write elsewhere
+        // exits 0 in the child and never reaches the host.
+        let marker = f.ws.join("ran");
         let command = format!("touch '{}'", marker.display());
         let launcher = worktree_launcher(&f, FilesystemIsolationMode::WorkspaceOnly, &command);
         let ok = run_launcher(&launcher);
