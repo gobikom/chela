@@ -1046,7 +1046,7 @@ CLI read, or an approved text or filesystem utility. `cp`, `mv`, `rm` and `ln` c
 approved only where the sole mention is a glob, never beside a literal git/gh name, and only
 if no glob word can expand to a name starting with `-` (a planted `--target-directory=...`
 file): the word must begin with a literal character other than `-` (`cp a ./*`, `rm -f src/*`,
-`cp a a*`, `cp 'a[' b`) or follow a `--` marker (`cp -- a *`). Bare `cp a *`, `rm -f *` and
+`cp a a*`, `cp 'a[' b`) or follow a `--` marker that is not itself the value of `-t`, `-S` or another value-taking option (`cp -- a *`; `cp -t -- *` stays denied). Bare `cp a *`, `rm -f *` and
 `cp a *.rs` stay denied. The same rule covers an unclosed `[`; `make *` and `tar czf x *` stay denied because a planted file
 name can inject their options. Shell wrappers, environment assignments
 (including `printf -v`), and unrecognized shell syntax on such lines are denied. Output
@@ -1063,7 +1063,9 @@ with `.git` or is `gitconfig`, no `GIT~1` short name, and no git/gh piece such a
 and the rest keep the redirect denied. Never redirect beside another command, and `gh`
 redirects stay denied. Such a line can still plant a file that looks like a git directory
 or config (for example `git show <rev>:cfg > d/config`); a later command that uses it is the
-config-driven residual tracked by #233.
+config-driven residual tracked by #233. Relative targets such as `config`, `hooks/x`, `HEAD` or
+`info/exclude` are allowed too; they matter only when the cwd is a bare repository or git
+directory (the same residual).
 Input redirects from files are allowed. `fetch` accepts an unquoted refspec glob whose word
 starts `refs/` or `+refs/` (`git fetch origin +refs/heads/*:refs/heads/*`), but only at a refspec
 position: after the repository and before any option, never as the repository itself. `@{N}`, `@{-N}`,

@@ -3358,8 +3358,9 @@ fn pathspec_from_file(word: &str) -> bool {
 
 // Whether `prev` is an option whose value is the next word (`-F`, `-c`, `--author`, ...).
 fn takes_value(prev: &str) -> bool {
-    const LONG: [&str; 16] = [
+    const LONG: [&str; 17] = [
         "file",
+        "ref",
         "reuse-message",
         "reedit-message",
         "template",
@@ -3439,15 +3440,31 @@ const SAFE_TEXT: &str = "echo printf cat ls head tail wc cd pwd test [ true fals
 const GLOB_INERT: &str = "cp mv rm ln";
 
 // A glob word may expand to a name starting with `-` (an option such as `--target-directory=`),
-// unless it begins with a literal non-`-` character or follows a `--` marker.
+// unless it begins with a literal non-`-` character or follows a `--` marker. A `--` that is
+// the value of a value-taking option (`cp -t -- *`) is not a marker.
 fn option_safe_globs(args: &[ShellWord]) -> bool {
-    let mut after_dashes = false;
+    const LONG: [&str; 4] = ["target-directory", "suffix", "sparse", "no-preserve"];
+    let (mut after_dashes, mut expect_value) = (false, false);
     args.iter().all(|w| {
         let safe = after_dashes
             || !w.glob
             || w.text
                 .starts_with(|c: char| !matches!(c, '-' | '*' | '?' | '[' | '(' | '+' | '@' | '!'));
-        after_dashes |= w.text == "--";
+        if after_dashes {
+            return safe;
+        }
+        if std::mem::take(&mut expect_value) {
+            return safe;
+        }
+        if w.text == "--" {
+            after_dashes = true;
+        } else if let Some(long) = w.text.strip_prefix("--") {
+            // Any abbreviation of a value-taking long option, without `=`, takes the next word.
+            expect_value = !long.contains('=') && LONG.iter().any(|o| o.starts_with(long));
+        } else if let Some(short) = w.text.strip_prefix('-') {
+            // The first value letter takes the rest of the cluster; a last one takes the next word.
+            expect_value = short.find(['t', 'S']).is_some_and(|i| i + 1 == short.len());
+        }
         safe
     })
 }
@@ -6907,6 +6924,38 @@ mod tests {
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    // fuB2 round 2: `--` as an option value is not the end-of-options marker; `--ref`; a stem
+    // the glob matcher cannot decide still counts as a possible GIT~1 name.
+    #[test]
+    fn p5c2b1_fub2_round2() {
+        let denied = Some("git_unproven");
+        p5d_labels(&[
+            ("cp -t -- *", denied),
+            ("cp -S -- *", denied),
+            ("cp --target-directory -- *", denied),
+            ("cp --targ -- *", denied),
+            ("cp --suffix -- *", denied),
+            ("cp -rt -- *", denied),
+            ("cp -Tt -- *", denied),
+            ("mv -t -- *", denied),
+            ("mv -S -- *", denied),
+            ("ln -t -- *", denied),
+            ("cp -t -- -- *", None),
+            ("cp -- a *", None),
+            ("cp -t dir -- a *", None),
+            ("cp --target-directory=dir -- *", None),
+            ("cp --target-directory dir -- *", None),
+            ("cp -rt dir -- *", None),
+            ("cp -tr -- *", None),
+            ("rm -- *", None),
+            ("rm -f -- *", None),
+            ("git notes add --ref -m .git/x", denied),
+            ("git notes add --ref r -m .git/x", None),
+            ("git add G[~1/x", denied),
+            ("git add @(GI)T~1/x", denied),
+        ]);
     }
 
     // fuB2 (chela#234): over-match fixes and the GIT~1 / --pathspec-from-file tightening.

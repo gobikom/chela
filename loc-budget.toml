@@ -1352,7 +1352,8 @@ chela-store = 597
 # loc_bump fu-policy PR1 (chela#244 chela#249): chela-policy 3833 to 4107, exact +274 over origin/main 099d888, measured via scripts/loc-gate.sh. No cap lowered.
 # loc_bump fuB1 (chela#265): chela-policy 4107 to 4298, exact +191 over origin/main 08c67f1, env -S split modelling, measured via scripts/loc-gate.sh. No cap lowered.
 # loc_bump fuB2 (chela#234): chela-policy 4298 to 4512, exact +214 over origin/main a107109, the git/gh classifier over-match fixes, measured via scripts/loc-gate.sh. No cap lowered.
-chela-policy = 4512
+# fuB2 fix round 2 (chela#234): chela-policy 4512 to 4529, exact +17, `--` as an option value is not a marker (option_safe_globs) and `--ref`, measured via scripts/loc-gate.sh. No cap lowered.
+chela-policy = 4529
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 # 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
 # 1850 -> 2150 (chela#517): 17 kernel+UX improvements — B1 bash description display,
