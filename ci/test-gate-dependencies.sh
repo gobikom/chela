@@ -34,10 +34,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO=$(pwd)
-SHIM=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gatedeps.XXXXXX")
-TOOL_SHIM=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gatedeps.XXXXXX")
-PROBE_TREE=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gatedeps.XXXXXX")
-LOC_FIXTURE=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gatedeps.XXXXXX")
+# #63: children (and their bare `mktemp -d`) use the same scratch base as this harness,
+# so on the goko runner nothing lands in /tmp, where the host cleaner runs.
+export TMPDIR="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+SHIM=$(mktemp -d "$TMPDIR/gatedeps.XXXXXX")
+TOOL_SHIM=$(mktemp -d "$TMPDIR/gatedeps.XXXXXX")
+PROBE_TREE=$(mktemp -d "$TMPDIR/gatedeps.XXXXXX")
+LOC_FIXTURE=$(mktemp -d "$TMPDIR/gatedeps.XXXXXX")
 # One cleanup, registered once. The previous form reassigned `trap` four times as new
 # temporaries appeared, so each new resource depended on every later reassignment being
 # remembered — and an early `exit` between two of them leaked whatever had not been added yet.
@@ -921,6 +924,16 @@ else
   echo "  which would make every 'hard-fails' result above meaningless."
   exit 1
 fi
+
+# #63 self-check: a child's bare `mktemp -d` lands under the scratch base (TMPDIR), not /tmp.
+# The probe lives in $PROBE_TREE (not scripts/ or ci/), so enumeration is unaffected.
+TMP_PROBE="$PROBE_TREE/tmpdir-probe.sh"
+printf '#!/usr/bin/env bash\nset -eu\nd=$(mktemp -d)\nrmdir "$d"\nprintf "%%s" "$(cd "$(dirname "$d")" && pwd -P)"\n' > "$TMP_PROBE"
+chmod 0700 "$TMP_PROBE"
+want=$(cd "$TMPDIR" && pwd -P)
+got=$(PYTHONPATH="$SHIM" PATH="$TOOL_SHIM:$PATH" "$TMP_PROBE") || { echo "GATE-DEPS FAILED: tmpdir probe could not run"; exit 2; }
+[ "$got" = "$want" ] || { echo "GATE-DEPS FAIL: a child's bare mktemp -d lands in $got, not the scratch base $want"; exit 1; }
+echo "GATE-DEPS ok:   a child's bare mktemp -d lands under the scratch base"
 
 # Declared versus examined. `checked + skipped` must account for every enumerated script bar
 # this harness itself; if it does not, the loop above silently stopped short of the list it
