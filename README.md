@@ -971,6 +971,38 @@ JSON fields (optional values are `null`):
 
 **Gate scope.** For `in-process`, chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in `bash`/`monitor_start` (a command-text check); it checks agent launches lexically in `bash`, `monitor_start`, and skill `run`, and refuses native delegation tools in supervised children (see [Irreversible actions in supervised children](#irreversible-actions-in-supervised-children)). For `exec-claude` and named foreign workers, chela gates dispatch and result acceptance only, not tool calls inside Claude.
 
+### From an interactive session
+
+In a plain `chela --interactive` session (Linux and macOS), a typed `/orchestrate` line starts
+and manages a batch without leaving the prompt. The batch is a detached `chela orchestrate`
+child, so the session is never blocked and nothing runs in-process.
+
+- `/orchestrate --batch FILE [flags]` or `/orchestrate --issues N,... --repo OWNER/NAME --batch-id ID --gh-bin PATH [flags]`
+  takes exactly the `chela orchestrate` flags (including `--max-parallel`), validated by the
+  same parser. Arguments split on whitespace, so a path with spaces is not supported;
+  `--report` is refused (use `status`). The typed line is the consent: one line prints the
+  batch id, worker, task count, pid and log path. A batch already driven elsewhere is refused
+  before spawning (the child still takes the real lock).
+- `/orchestrate status` lists the batches this session started; `/orchestrate status ID` prints
+  the read-only report of any batch in this directory.
+- `/orchestrate stop ID` sends `SIGTERM` to the process group of a batch this session started
+  (never to any other pid); the batch stops after its grace period and exits `130`. A second `stop` on a batch already
+  signalled sends nothing (a second signal would force the child to exit at once).
+- A finished batch prints `[orchestrate] batch ID exited N` before the next line you type; until
+  then it stays an unreaped process (at most one per started batch). Run files in
+  `orchestrate-runs/` are not pruned.
+
+The child runs in its own session, with this session's environment minus the same startup and
+grant keys every supervised child loses, and no `CHELA_INPUT_EVENTS`; nothing is added. Its
+stdout and stderr go to `orchestrate-runs/` next to `sessions.db` (directory `0700`, files
+`0600`). It outlives `/exit`: `/exit` lists the running batches and `kill -TERM -PID` stops one.
+A session started with `--sandbox`, `--policy`, `--profile`, `--mcp`, `--no-gh`,
+`--no-user-instructions`, `--proactive` or under an attended parent refuses `/orchestrate`, because the batch builds its worker context from
+configuration defaults and would be wider than the session; run `chela orchestrate` from a
+shell instead. A `--batch` path must be a regular file. A wake turn or a pasted text with any line break is never read as this command. Replies
+go to stderr, so `chela-tui` does not show them yet; there is no `/tasks` command yet, so gate
+decisions still use `chela tasks approve|deny` in a shell.
+
 ### Issue intake
 
 ```
@@ -1053,7 +1085,7 @@ Items 1–5 and 7–11 are **amended (approved 2026-12-20, see [#219](https://gi
 10. Custom-gate wiring is built as an operator rule file ([Operator gate file](#operator-gate-file)) and I3 composition is re-proven through `chela orchestrate` (`orchestrate_gate_*`). Orchestrate is the root of the chain (`chain` is `[]`); nested supervised trees and parent-supplied gates remain unsupported. Tracked in [#257](https://github.com/gobikom/chela/issues/257).
 11. I5 is inherited only; mail is a notification channel, not task state.
 
-Other limits: no TUI, task-follow mode, per-task worktrees, or `tasks submit`. `chela supervisor run` has no `--max-parallel`.
+Other limits: `/orchestrate` replies are not shown in `chela-tui` yet; no task-follow mode, per-task worktrees, or `tasks submit`. `chela supervisor run` has no `--max-parallel`.
 Duplicate keys inside `caps` keep the last value, as in dispatch. Reported budget observations
 are best effort and unavailable inside the foreign harness.
 

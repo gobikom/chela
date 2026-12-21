@@ -2198,7 +2198,8 @@ chela-tui = 3950
 # 24516 -> 24603 (chela#80, synced over #282, Refs #43): forced-exit bounded writes and accounting, main + PR delta. Measured via scripts/loc-gate.sh.
 # 24603 -> 24640 (chela#307 items 1-3, synced over #80, Refs #43): process-group lifecycle with the pidfd-verified sweep, main + PR delta. Measured via scripts/loc-gate.sh.
 # 24640 -> 24667 (chela#145 items 2 7 9 10a, synced over #307, Refs #43): budget drift notice, typed BudgetCause, startup unenforced-budget warning on both paths. Measured via scripts/loc-gate.sh.
-chela = 24667
+# 24667 -> 25016 (chela#281 part a, synced over #145, Refs #43): /orchestrate start status stop in the plain REPL with session-narrowing refusals, main + PR delta. Measured via scripts/loc-gate.sh.
+chela = 25016
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

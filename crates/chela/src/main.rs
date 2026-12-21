@@ -65,6 +65,7 @@ mod mcp_cli;
 mod msg;
 mod orchestrate_cli;
 mod orchestrate_issues;
+mod orchestrate_repl;
 mod outcome;
 mod sessions;
 mod supervisor_cli;
@@ -8594,6 +8595,24 @@ fn warn_on_binary_version_mismatch() {
 }
 
 #[cfg(unix)]
+/// chela#281: whether this session is narrower than a plain `chela orchestrate`, whose batch
+/// builds its worker context from configuration defaults and so would be wider than the session.
+/// Flags that only widen (`--trusted-path`, `--allow-tmux`, `--gh-token-file`) are not listed.
+fn orchestrate_restricted(o: &CommonOptions) -> bool {
+    o.sandbox_preset.is_some()
+        || o.policy.is_some()
+        || o.profile.is_some()
+        || o.tools.is_some()
+        || o.mcp_allowlist.is_some()
+        || o.approval_parent_tools.is_some()
+        || o.sandbox_gh.enabled == Some(false)
+        || o.no_user_instructions
+        || o.proactive
+        || o.unattended_idle_min.is_some()
+        || o.hermetic.is_some()
+}
+
+#[cfg(unix)]
 fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#651 P1a: framed input is a different loop entirely (reader
     // thread, demux, spools). Plain-line mode falls through UNCHANGED — the
@@ -8656,6 +8675,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             elog!("{}", intent_nudge::unrecognised_warning(&value));
         }
     }
+    let orchestrate_restricted = orchestrate_restricted(&options);
     let bundle = match build_runtime(options) {
         Ok(b) => b,
         Err(code) => {
@@ -9078,6 +9098,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#1349: lines the REPL received but never dispatched because `/exit` was typed
     // during the turn; reported once after the loop.
     let mut not_run: Vec<String> = Vec::new();
+    let mut orchestrate_runs = orchestrate_repl::Runs::new(orchestrate_restricted);
     loop {
         // chela#827 PR-A review (round 1): the signal collector dying (sigwait
         // error or panic) would otherwise go undetected, leaving chela
@@ -9270,6 +9291,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 unattended.is_some(),
             ),
         );
+        for notice in orchestrate_runs.poll() {
+            orchestrate_repl::say(&secret_redactor, &notice);
+        }
         let prompt = match action {
             LineAction::Skip => continue,
             LineAction::Quit => {
@@ -9488,6 +9512,17 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             };
             let redact = |t: &str| secret_redactor.redact(t);
             eprintln!("{}", proposals::command(arg, u, run, redact));
+            if let Some(ref renderer) = text_renderer {
+                lock_renderer(renderer).render_prompt_block();
+            }
+            continue;
+        }
+        // chela#281: `/orchestrate` starts, lists and stops detached batches; human lines only.
+        if let Some(arg) = orchestrate_repl::command_line(trimmed, wake_source.is_some()) {
+            orchestrate_repl::say(
+                &secret_redactor,
+                &orchestrate_runs.command(arg, &secret_redactor),
+            );
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_prompt_block();
             }
@@ -10151,6 +10186,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     for note in not_run_exit_lines(not_run) {
         note_above_block(text_renderer.as_deref(), &note);
     }
+    for notice in orchestrate_runs.exit_notice() {
+        orchestrate_repl::say(&secret_redactor, &notice);
+    }
     // S2 (chela#1360): every loop break lands here; drain notes the renderer still holds
     // before the process ends (a forced `_exit` has its own flush hook).
     if let Some(ref renderer) = text_renderer {
@@ -10381,6 +10419,7 @@ fn input_kind(
                 || skills_prefix
                 || (proactive && proactive_arg(t).is_some())
                 || (unattended && proposals::proposals_arg(t).is_some())
+                || orchestrate_repl::command_line(t, false).is_some()
             {
                 InputKind::Command
             } else {
@@ -18861,6 +18900,55 @@ truncated-stream gap"
         assert_eq!(outcome, TaskOutcome::AuthExpired);
         assert_eq!(state.expect("state").goal, "goal-auth");
         assert!(!super::is_retryable_outcome(TaskOutcome::PolicyDenied));
+    }
+
+    /// chela#281 round 1 (review A M1/L1/L5): every session-narrowing flag refuses `/orchestrate`;
+    /// plain and widening-only sessions do not.
+    #[test]
+    fn orchestrate_refused_for_every_narrowing_flag() {
+        let opts = |flags: &[&str]| {
+            let argv: Vec<String> = std::iter::once("--interactive")
+                .chain(flags.iter().copied())
+                .map(String::from)
+                .collect();
+            match Cli::parse_with_arm(&argv, &mut None, |_, _| Ok(())) {
+                Ok(Cli::Interactive(o)) => o,
+                other => panic!("{flags:?}: {other:?}"),
+            }
+        };
+        let narrowing: [&[&str]; 9] = [
+            &["--sandbox", "read-only"],
+            &["--policy", "allow-all"],
+            &["--profile", "plan"],
+            &["--mcp", "none"],
+            &["--no-gh"],
+            &["--no-user-instructions"],
+            &["--approval-parent-tools", "bash"],
+            &["--proactive"],
+            &["--proactive", "--unattended"],
+        ];
+        for flags in narrowing {
+            assert!(super::orchestrate_restricted(&opts(flags)), "{flags:?}");
+        }
+        for flags in [&[][..], &["--trusted-path", "/tmp"], &["--verbose"]] {
+            assert!(!super::orchestrate_restricted(&opts(flags)), "{flags:?}");
+        }
+    }
+
+    /// chela#281 T2: `/orchestrate …` is a command for `input_taken`; a paste or a near-miss is a turn.
+    #[test]
+    fn t2_input_kind_names_orchestrate_a_command() {
+        let kind = |line: &str| super::input_kind(&classify_line(line), false, false);
+        for line in [
+            "/orchestrate",
+            "/orchestrate status",
+            "/orchestrate stop rel --x",
+        ] {
+            assert_eq!(kind(line), chela_transport::InputKind::Command, "{line}");
+        }
+        for line in ["/orchestratex", "/orchestrate a\nb", "do /orchestrate"] {
+            assert_eq!(kind(line), chela_transport::InputKind::Turn, "{line}");
+        }
     }
 
     /// chela#1013 (B10): every classified line maps to one `input_taken.kind`.
