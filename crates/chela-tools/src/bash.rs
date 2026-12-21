@@ -2030,6 +2030,7 @@ pub(crate) fn prepare_command(
 
     if let Some(launcher) = build_os_sandbox_command(command, cwd, sandbox_status, tmux_socket) {
         notes.extend(launcher.refusal.clone());
+        notes.extend(launcher.notes.iter().cloned());
         let mut trusted = launcher.env.clone();
         if supervised {
             trusted.push(("CHELA_SANDBOX_NO_LOGIN".into(), "1".into()));
