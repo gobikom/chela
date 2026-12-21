@@ -232,10 +232,19 @@ fn t9_stop_signals_only_a_session_child_and_exit_lists_survivors() {
     repl.until_file("started");
     repl.say("/orchestrate stop rel");
     repl.wait_for("SIGTERM");
+    // A second stop must send nothing: a second SIGTERM makes the child exit 143 at once.
+    repl.say("/orchestrate stop rel");
+    repl.wait_for("already stopping");
     // The child's own 30 s grace for an active dispatch applies before it exits 130.
     repl.wait_until("[orchestrate] batch rel exited 130", |r| {
         let _ = writeln!(r.stdin.as_ref().unwrap(), "/orchestrate status");
     });
+    assert!(!repl.text().contains("exited 143"), "{}", repl.text());
+    // A finished batch is not signalled again.
+    repl.say("/orchestrate stop rel");
+    repl.wait_for("no running batch rel");
+    repl.say("/orchestrate status rel extra");
+    repl.wait_for("usage: /orchestrate");
 }
 
 #[test]
@@ -279,4 +288,32 @@ fn t11_report_is_refused_and_bad_flags_do_not_spawn() {
     repl.wait_for("[orchestrate] unknown argument");
     assert_eq!(spawned(&repl), 0);
     assert!(!repl.p("chela-home/orchestrate-runs").exists());
+}
+
+#[test]
+fn a_fifo_batch_path_does_not_block_the_repl() {
+    let mut repl = Repl::new(&[]);
+    let fifo = repl.p("fifo.json");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    repl.say(&format!("/orchestrate --batch {}", fifo.display()));
+    repl.wait_for("not a regular file");
+    repl.say("/orchestrate status");
+    repl.wait_for("no batch was started by this session");
+    assert_eq!(spawned(&repl), 0);
+}
+
+#[test]
+fn every_narrowing_flag_refuses_end_to_end() {
+    for flags in [
+        &["--no-gh"][..],
+        &["--no-user-instructions"],
+        &["--profile", "plan"],
+    ] {
+        let mut repl = Repl::new(flags);
+        let line = repl.start_line("rel", "");
+        repl.say(&line);
+        repl.wait_for("cannot inherit");
+        assert_eq!(spawned(&repl), 0, "{flags:?}");
+    }
 }

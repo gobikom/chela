@@ -156,6 +156,10 @@ impl OrchestrateOptions {
         };
         let (id, what) = match source {
             Source::File(path) => {
+                // A FIFO or device would block the REPL thread in the read below.
+                if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+                    return Err(format!("{}: not a regular file", path.display()));
+                }
                 let b = load_batch(path, worker).map_err(|e| format!("{}: {e}", path.display()))?;
                 (b.batch_id, format!("{} tasks", b.tasks.len()))
             }

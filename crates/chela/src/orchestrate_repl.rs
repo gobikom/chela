@@ -7,7 +7,11 @@ use chela_context::redactor::SecretRedactor;
 pub(crate) fn command_line(trimmed: &str, wake: bool) -> Option<&str> {
     let rest = trimmed.strip_prefix("/orchestrate")?;
     let word = rest.is_empty() || rest.starts_with(char::is_whitespace);
-    (!wake && !trimmed.contains('\n') && word).then(|| rest.trim())
+    // One typed line: no line break of any kind (\r, \x0b, \x0c, U+0085, U+2028, U+2029).
+    let one_line = !trimmed
+        .chars()
+        .any(|c| c.is_control() && c != '\t' || matches!(c, '\u{2028}' | '\u{2029}'));
+    (!wake && one_line && word).then(|| rest.trim())
 }
 
 /// The one place a reply is shown. The plain REPL prints it; PR-281b routes it to the
@@ -65,6 +69,8 @@ mod imp {
         log: PathBuf,
         exit: Option<String>,
         announced: bool,
+        /// SIGTERM already sent: a second one makes the child exit at once.
+        stopped: bool,
     }
 
     /// The batches this session started. Children are reaped only here, on the REPL thread,
@@ -204,13 +210,23 @@ mod imp {
 
         fn stop(&mut self, id: &str) -> String {
             self.refresh();
-            let Some(run) = self.runs.iter().find(|r| r.id == id && r.exit.is_none()) else {
+            let Some(run) = self
+                .runs
+                .iter_mut()
+                .find(|r| r.id == id && r.exit.is_none())
+            else {
                 return format!("[orchestrate] no running batch {id} was started by this session");
             };
+            if run.stopped {
+                return format!("[orchestrate] batch {id} is already stopping; a second signal would force it, so none was sent");
+            }
             let pgid = i32::try_from(run.pid).unwrap_or(0);
             // SAFETY: the child is this process's unreaped session leader (pid == pgid).
             match pgid > 1 && unsafe { libc::kill(-pgid, libc::SIGTERM) } == 0 {
-                true => format!("[orchestrate] sent SIGTERM to batch {id} (pid {pgid}); it stops after its grace period"),
+                true => {
+                    run.stopped = true;
+                    format!("[orchestrate] sent SIGTERM to batch {id} (pid {pgid}); it stops after its grace period")
+                }
                 false => format!("[orchestrate] could not signal batch {id}"),
             }
         }
@@ -270,6 +286,7 @@ mod imp {
                 log,
                 exit: None,
                 announced: false,
+                stopped: false,
             });
             Ok(format!("[orchestrate] started batch {id} (pid {pid}): {summary}; log {shown}; /orchestrate status {id} | /orchestrate stop {id}"))
         }
@@ -379,6 +396,10 @@ mod tests {
         assert_eq!(arg("/orchestrate   stop  rel ", false), Some("stop  rel"));
         assert_eq!(arg("/orchestratex", false), None);
         assert_eq!(arg("/orchestrate\nstatus", false), None);
+        for sep in ['\r', '\x0b', '\x0c', '\u{85}', '\u{2028}', '\u{2029}'] {
+            let line = format!("/orchestrate a{sep}b");
+            assert_eq!(command_line(&line, false), None, "{sep:?}");
+        }
         assert_eq!(arg("run /orchestrate", false), None);
         assert_eq!(arg("/orchestrate --batch f.json", true), None);
     }

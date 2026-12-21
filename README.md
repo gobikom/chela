@@ -986,17 +986,20 @@ child, so the session is never blocked and nothing runs in-process.
 - `/orchestrate status` lists the batches this session started; `/orchestrate status ID` prints
   the read-only report of any batch in this directory.
 - `/orchestrate stop ID` sends `SIGTERM` to the process group of a batch this session started
-  (never to any other pid); the batch stops after its grace period and exits `130`.
-- A finished batch prints `[orchestrate] batch ID exited N` before the next line you type.
+  (never to any other pid); the batch stops after its grace period and exits `130`. A second `stop` on a batch already
+  signalled sends nothing (a second signal would force the child to exit at once).
+- A finished batch prints `[orchestrate] batch ID exited N` before the next line you type; until
+  then it stays an unreaped process (at most one per started batch). Run files in
+  `orchestrate-runs/` are not pruned.
 
 The child runs in its own session, with this session's environment minus the same startup and
 grant keys every supervised child loses, and no `CHELA_INPUT_EVENTS`; nothing is added. Its
 stdout and stderr go to `orchestrate-runs/` next to `sessions.db` (directory `0700`, files
 `0600`). It outlives `/exit`: `/exit` lists the running batches and `kill -TERM -PID` stops one.
-A session started with `--sandbox`, `--policy`, `--profile`, `--tools`, `--mcp` or under an
-attended parent refuses `/orchestrate`, because the batch builds its worker context from
+A session started with `--sandbox`, `--policy`, `--profile`, `--mcp`, `--no-gh`,
+`--no-user-instructions`, `--proactive` or under an attended parent refuses `/orchestrate`, because the batch builds its worker context from
 configuration defaults and would be wider than the session; run `chela orchestrate` from a
-shell instead. A wake turn or a pasted multi-line text is never read as this command. Replies
+shell instead. A `--batch` path must be a regular file. A wake turn or a pasted text with any line break is never read as this command. Replies
 go to stderr, so `chela-tui` does not show them yet; there is no `/tasks` command yet, so gate
 decisions still use `chela tasks approve|deny` in a shell.
 

@@ -2190,7 +2190,8 @@ chela-tui = 3950
 # 24139 -> 24440 (chela#282, Refs #43): max-parallel flag parse and wiring, the new supervisor_pool module with its round-robin pool loop, and the per-slot worker and connection setup in both worker arms. Measured via scripts/loc-gate.sh.
 # 24440 -> 24516 (chela#282 round 1, Refs #43): pool tick order with active slots first, the expired-lease and budget-carve waits before an idle slot ticks, and the pool's own ledger connection. Measured via scripts/loc-gate.sh.
 # 24516 -> 24833 (chela#281, Refs #43): the /orchestrate REPL command (start, status, stop, exit notice) in orchestrate_repl.rs with its main.rs dispatch, input_kind and restriction wiring, and start_summary and report_text in orchestrate_cli.rs. Measured via scripts/loc-gate.sh.
-chela = 24833
+# 24833 -> 24864 (chela#281 round 1, Refs #43): the orchestrate_restricted predicate with more narrowing flags, the already-stopping guard, the regular-file check and the line-break check. Measured via scripts/loc-gate.sh.
+chela = 24864
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

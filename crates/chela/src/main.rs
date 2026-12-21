@@ -8527,6 +8527,23 @@ fn warn_on_binary_version_mismatch() {
 }
 
 #[cfg(unix)]
+/// chela#281: whether this session is narrower than a plain `chela orchestrate`, whose batch
+/// builds its worker context from configuration defaults and so would be wider than the session.
+/// Flags that only widen (`--trusted-path`, `--allow-tmux`, `--gh-token-file`) are not listed.
+fn orchestrate_restricted(o: &CommonOptions) -> bool {
+    o.sandbox_preset.is_some()
+        || o.policy.is_some()
+        || o.profile.is_some()
+        || o.tools.is_some()
+        || o.mcp_allowlist.is_some()
+        || o.approval_parent_tools.is_some()
+        || o.sandbox_gh.enabled == Some(false)
+        || o.no_user_instructions
+        || o.proactive
+        || o.unattended_idle_min.is_some()
+        || o.hermetic.is_some()
+}
+
 fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#651 P1a: framed input is a different loop entirely (reader
     // thread, demux, spools). Plain-line mode falls through UNCHANGED — the
@@ -8589,13 +8606,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             elog!("{}", intent_nudge::unrecognised_warning(&value));
         }
     }
-    // chela#281: a batch cannot inherit CLI restrictions, so a restricted session refuses it.
-    let orchestrate_restricted = options.sandbox_preset.is_some()
-        || options.policy.is_some()
-        || options.profile.is_some()
-        || options.tools.is_some()
-        || options.mcp_allowlist.is_some()
-        || options.approval_parent_tools.is_some();
+    let orchestrate_restricted = orchestrate_restricted(&options);
     let bundle = match build_runtime(options) {
         Ok(b) => b,
         Err(code) => {
@@ -18822,7 +18833,39 @@ truncated-stream gap"
         assert!(!super::is_retryable_outcome(TaskOutcome::PolicyDenied));
     }
 
-    /// chela#1013 (B10): every classified line maps to one `input_taken.kind`.
+    /// chela#281 round 1 (review A M1/L1/L5): every session-narrowing flag refuses `/orchestrate`;
+    /// plain and widening-only sessions do not.
+    #[test]
+    fn orchestrate_refused_for_every_narrowing_flag() {
+        let opts = |flags: &[&str]| {
+            let argv: Vec<String> = std::iter::once("--interactive")
+                .chain(flags.iter().copied())
+                .map(String::from)
+                .collect();
+            match Cli::parse_with_arm(&argv, &mut None, |_, _| Ok(())) {
+                Ok(Cli::Interactive(o)) => o,
+                other => panic!("{flags:?}: {other:?}"),
+            }
+        };
+        let narrowing: [&[&str]; 9] = [
+            &["--sandbox", "read-only"],
+            &["--policy", "allow-all"],
+            &["--profile", "plan"],
+            &["--mcp", "none"],
+            &["--no-gh"],
+            &["--no-user-instructions"],
+            &["--approval-parent-tools", "bash"],
+            &["--proactive"],
+            &["--proactive", "--unattended"],
+        ];
+        for flags in narrowing {
+            assert!(super::orchestrate_restricted(&opts(flags)), "{flags:?}");
+        }
+        for flags in [&[][..], &["--trusted-path", "/tmp"], &["--verbose"]] {
+            assert!(!super::orchestrate_restricted(&opts(flags)), "{flags:?}");
+        }
+    }
+
     /// chela#281 T2: `/orchestrate …` is a command for `input_taken`; a paste or a near-miss is a turn.
     #[test]
     fn t2_input_kind_names_orchestrate_a_command() {
@@ -18839,6 +18882,7 @@ truncated-stream gap"
         }
     }
 
+    /// chela#1013 (B10): every classified line maps to one `input_taken.kind`.
     #[test]
     fn input_kind_names_turns_commands_skips_and_quits() {
         use chela_transport::InputKind;
