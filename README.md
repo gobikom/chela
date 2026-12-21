@@ -88,8 +88,9 @@ The `cargo test` step of CI is `scripts/ci-test.sh`, and its runner depends on w
 and takes the threaded branch off the hosted runner. `tools/prepush-fast.sh` runs `cargo test --locked`
 (`--workspace`, or `-p <crate>` for the crates the branch touches).
 
-Push stays threaded on purpose: a shared-process run is the only CI run that catches a test that
-leaks process state into another. A pull request can therefore pass under nextest while `main`
+Push keeps the threaded run because goko is provisioned by hand and keeps the proven runner
+(`scripts/ci-test.sh`). A side effect: a shared-process run is the only CI run that catches a
+test that leaks process state into another. A pull request can therefore pass under nextest while `main`
 catches a race. A test that changes process environment (`set_var`/`remove_var`) must hold under
 both runners: take the crate's `test_env_lock` and restore the variable with a drop guard, or run
 the check in a child process with the variables set on the child `Command` only. Never a bare
@@ -119,7 +120,7 @@ overrides the config. An `extra_env` that sets `GIT_CONFIG_COUNT` or `GIT_CONFIG
 also drop the no-fallback guard on unsupervised paths. With no `git.author`, the child environment is unchanged. This is
 attribution, not a security boundary: a command can still set `GIT_AUTHOR_*` itself.
 The author is applied by the `ChelaToolExecutor` tool path (`with_git_author`). The library entry
-points `chela_tools::execute_bash` and `Monitor::start` do not apply `git.author`: they pass no
+points `chela_tools::bash::execute_bash` and `chela_tools::monitor::Monitor::start` do not apply `git.author`: they pass no
 author, so their children keep the unchanged environment. An inherited `GIT_CONFIG_COUNT` above
 1024, or one that does not parse as a number, is not trusted: the block is rebuilt from index 0 with
 only `user.useConfigOnly`, so inherited `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` entries are dropped
@@ -1024,7 +1025,7 @@ The process tests sample behavior; this is not a full I1–I6 acceptance claim.
 Run the manual trace on Linux with `strace` on `PATH`:
 
 ```sh
-CHELA_TRACE_DUMP=<file> cargo test -p chela --test orchestrate_cli orchestrate_acceptance_trace -- --ignored --exact
+CHELA_TRACE_DUMP=/abs/path/trace.txt cargo test -p chela --test orchestrate_cli orchestrate_acceptance_trace -- --ignored --exact
 ```
 
 The test is ignored by default on every platform; an explicit run fails if its
@@ -1044,14 +1045,16 @@ paths, summarized here with the random temp dir as `<tmp>` and the process id as
 <tmp>/tmp/chela-subagent-<pid>-{0..4}/{prompt.md,stderr.log,stdout.log}
 ```
 
-The other paths are reads that are not sandbox paths: `/dev/null`, `/dev/urandom`,
+The other paths are outside the sandbox: `/dev/null`, `/dev/urandom`,
 `/etc/ld.so.cache`, `/etc/ld.so.preload`, `libc.so.6`, `libgcc_s.so.1` and `libm.so.6` under
 `/lib/x86_64-linux-gnu`, `/proc/self/{cgroup,fd,maps}`, the cgroup `cpu.max` reads
 (`/sys/fs/cgroup/cpu.max`, `/sys/fs/cgroup/user.slice/cpu.max`,
 `/sys/fs/cgroup/user.slice/user-1000.slice/cpu.max` and
 `.../user-1000.slice/<session>.scope/cpu.max`), `/tmp` itself, and `.`.
 
-Observation: in this run every written path is under the test's own temp dir. The list is the
+Observation: in this run every path outside system locations (`/dev`, `/etc`, `/lib`, `/proc`,
+`/sys`, `/tmp` itself and `.`) is under the test's own temp dir. The dump records each traced
+call's first path argument only, so it does not separate reads from writes. The list is the
 paths the traced process tree opened or touched in one run, not a proof for other inputs.
 
 Relevant merges on that base: P2 `d589b12` (dedupe), `a22708c` (drain/compaction),
