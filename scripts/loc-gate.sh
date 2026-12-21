@@ -93,12 +93,33 @@ if [ "${#BUDGET[@]}" -eq 0 ]; then
   echo "LOC-GATE FAIL: no budgets parsed from loc-budget.toml — nothing could be enforced"
   exit 1
 fi
+# chela#283: a hosted pull_request run checks out only refs/pull/N/merge at depth 1, so no
+# origin/<base> ref exists, yet HEAD^1 of that merge commit is the base. Prints "HEAD^1" when this
+# is such a run (mirrors merge_diff in ci-selftest-scope.sh) and the parent can be had, else
+# nothing. Best effort: a failed fetch leaves "base unavailable"; it never changes pass or fail.
+merge_parent_ref() {
+  local sha parents
+  [ "${GITHUB_ACTIONS:-}" = true ] && [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || return 0
+  sha=$(git rev-parse HEAD 2>/dev/null) || return 0
+  [ -n "${GITHUB_SHA:-}" ] && [ "$sha" = "$GITHUB_SHA" ] || return 0
+  parents=$(git cat-file commit HEAD 2>/dev/null | awk '/^$/ {exit} /^parent / {n++} END {print n+0}') || return 0
+  [ "$parents" = 2 ] || return 0
+  if ! git cat-file -e 'HEAD^1^{commit}' 2>/dev/null; then
+    git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 fetch --no-tags --quiet --depth=2 origin "$sha" \
+      > /dev/null 2>&1 || true
+  fi
+  if git cat-file -e 'HEAD^1^{commit}' 2>/dev/null; then echo 'HEAD^1'; fi
+  return 0
+}
 # Prints the "sum of caps: base B -> head H (+D)" line. Base = merge-base of HEAD and the first
-# resolvable ref of: $LOC_GATE_BASE_REF, origin/$GITHUB_BASE_REF, origin/main. Always prints one
-# line and returns 0; the caller must treat it as display only.
+# resolvable ref of: $LOC_GATE_BASE_REF, origin/$GITHUB_BASE_REF, the PR merge commit's first
+# parent, origin/main. Always prints one line and returns 0; the caller must treat it as display
+# only.
 base_delta_line() { # $1 = head sum
   local head=$1 ref="" cand mb body base=0 line k v n=0
-  for cand in "${LOC_GATE_BASE_REF:-}" "${GITHUB_BASE_REF:+origin/$GITHUB_BASE_REF}" origin/main; do
+  for cand in "${LOC_GATE_BASE_REF:-}" "${GITHUB_BASE_REF:+origin/$GITHUB_BASE_REF}" @merge-parent origin/main; do
+    [ -n "$cand" ] || continue
+    [ "$cand" != @merge-parent ] || cand=$(merge_parent_ref)
     [ -n "$cand" ] || continue
     if git rev-parse --verify --quiet "$cand^{commit}" > /dev/null 2>&1; then ref=$cand; break; fi
   done
