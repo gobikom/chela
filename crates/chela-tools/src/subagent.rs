@@ -2658,7 +2658,7 @@ impl SubagentContext {
             let stalled = last_progress.elapsed() >= self.stall;
             if cancelled || capped.is_some() || stalled {
                 let note = terminate(child, pgid);
-                if matches!(child.try_wait(), Ok(Some(_))) {
+                if leader_gone(child) {
                     guard.mark_reaped();
                 }
                 drop(group);
@@ -2863,6 +2863,11 @@ impl PanicKillGuard {
     pub(crate) fn mark_reaped(&self) {
         self.reaped.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_reaped(&self) -> bool {
+        self.reaped.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl Drop for PanicKillGuard {
@@ -2963,10 +2968,36 @@ pub(crate) fn terminate(child: &mut Child, _pgid: i32) -> Option<String> {
     kill_and_reap(child)
 }
 
+/// The leader is reaped (by us or, on ECHILD, elsewhere): its pid and pgid may be reused,
+/// so a [`PanicKillGuard`] must be marked reaped (chela#296).
+#[cfg(unix)]
+pub(crate) fn leader_gone(child: &mut Child) -> bool {
+    match child.try_wait() {
+        Ok(status) => status.is_some(),
+        Err(error) => error.raw_os_error() == Some(libc::ECHILD),
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn leader_gone(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(Some(_)))
+}
+
 /// SIGTERM the group, [`TERM_GRACE`] for it to exit, then SIGKILL only if the group is
 /// still alive, then a bounded reap. The note names a kill error or a leader still running.
 #[cfg(unix)]
 pub(crate) fn terminate(child: &mut Child, pgid: i32) -> Option<String> {
+    // chela#296: a leader reaped elsewhere (ECHILD) may have freed `-pgid` for reuse, so
+    // no signal goes to it. Probe before SIGTERM, and again in every poll below.
+    let gone = |error: &std::io::Error| {
+        (error.raw_os_error() == Some(libc::ECHILD))
+            .then(|| format!("wait failed: {error}; reaped elsewhere, group not signalled"))
+    };
+    if let Err(error) = child.try_wait() {
+        if let Some(note) = gone(&error) {
+            return Some(note);
+        }
+    }
     let mut errors = Vec::new();
     if let Some(error) = signal_group(pgid, libc::SIGTERM) {
         errors.push(error);
@@ -2978,6 +3009,9 @@ pub(crate) fn terminate(child: &mut Child, pgid: i32) -> Option<String> {
             Ok(Some(_)) => reaped = true,
             Ok(None) => std::thread::sleep(POLL),
             Err(error) => {
+                if let Some(note) = gone(&error) {
+                    return Some(note);
+                }
                 errors.push(format!("wait failed: {error}"));
                 break;
             }
@@ -4917,6 +4951,80 @@ pub(crate) mod tests {
         let note = note.unwrap_or_default();
         assert!(!note.contains("not reaped"), "{note}");
         assert!(!alive(&pid.to_string()), "child survived");
+    }
+
+    /// chela#296: the leader was reaped behind std's back, so its pgid may be reused. No
+    /// signal may reach `-pgid`; the straggler stands in for a reused group. It records any
+    /// SIGTERM in `termed` and (when `ignore_term`) survives it, so SIGTERM and SIGKILL are
+    /// told apart.
+    #[cfg(unix)]
+    fn terminate_after_echild(ignore_term: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (ready, termed) = (dir.path().join("ready"), dir.path().join("termed"));
+        let on_term = if ignore_term {
+            format!("touch '{}'", termed.display())
+        } else {
+            format!("touch '{}'; exit 0", termed.display())
+        };
+        let script = format!(
+            "( trap \"{on_term}\" TERM; touch '{}'; while :; do sleep 0.05; done ) & \
+             while [ ! -e '{}' ]; do sleep 0.01; done; exit 0",
+            ready.display(),
+            ready.display()
+        );
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd.spawn().expect("spawn");
+        let pid = child.id() as i32;
+        let mut status = 0;
+        // SAFETY: reaps the leader this test spawned; it exits on its own once `ready` exists.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        let note = terminate(&mut child, pid);
+        std::thread::sleep(Duration::from_millis(300)); // let a stray signal land
+                                                        // SAFETY: probe, then clean up the straggler this test spawned, before any assert.
+        let alive = unsafe { libc::kill(-pid, 0) } == 0;
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        assert!(!termed.exists(), "terminate sent SIGTERM after ECHILD");
+        assert!(alive, "terminate signalled a group after ECHILD");
+        assert!(note.unwrap_or_default().contains("reaped elsewhere"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f296_leader_gone_covers_exited_reaped_elsewhere_and_running() {
+        let spawn = |script: &str| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", script]);
+            cmd.spawn().expect("spawn")
+        };
+        let mut running = spawn("sleep 30");
+        assert!(!leader_gone(&mut running));
+        let _ = running.kill();
+        let _ = running.wait();
+        assert!(leader_gone(&mut running), "reaped by std");
+        let mut elsewhere = spawn("exit 0");
+        let pid = elsewhere.id() as i32;
+        let mut status = 0;
+        // SAFETY: reaps the child this test spawned.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(leader_gone(&mut elsewhere), "ECHILD means reaped elsewhere");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f296_terminate_after_echild_sends_no_sigkill() {
+        // The straggler ignores TERM, so only a SIGKILL could end it.
+        terminate_after_echild(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f296_terminate_after_echild_sends_no_sigterm() {
+        terminate_after_echild(false);
     }
 
     /// chela#1173 (C3): a later fatal with a non-string message keeps the earlier string.
