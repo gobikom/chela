@@ -61,6 +61,18 @@ pub mod defaults {
 const MAX_OVERRIDE_BYTES: u64 = 65_536;
 
 fn load_prompt(name: &str, default: &str, project_root: Option<&Path>) -> String {
+    load_prompt_with(name, default, project_root, &mut |line| eprintln!("{line}"))
+}
+
+/// [`load_prompt`] with the diagnostics handed to `emit`. chela#307: a diagnostic names an
+/// override as `.chela/prompt/<name>.md` (the project's) or under `$CHELA_HOME` / `$HOME`,
+/// never by the host's absolute path.
+fn load_prompt_with(
+    name: &str,
+    default: &str,
+    project_root: Option<&Path>,
+    emit: &mut dyn FnMut(String),
+) -> String {
     let project_dir = project_root.map_or_else(
         || std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         Path::to_path_buf,
@@ -69,7 +81,8 @@ fn load_prompt(name: &str, default: &str, project_root: Option<&Path>) -> String
         .join(".chela")
         .join("prompt")
         .join(format!("{name}.md"));
-    if let Some(content) = try_read_override(&project_path, name) {
+    let shown = format!(".chela/prompt/{name}.md");
+    if let Some(content) = read_override(&project_path, name, &shown, emit) {
         return content;
     }
     let home = std::env::var_os(crate::config::CHELA_HOME_ENV)
@@ -77,44 +90,40 @@ fn load_prompt(name: &str, default: &str, project_root: Option<&Path>) -> String
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".chela")));
     if let Some(base) = home {
         let user_path = base.join("prompt").join(format!("{name}.md"));
-        if let Some(content) = try_read_override(&user_path, name) {
+        let shown = crate::config::shown_config_path(&user_path);
+        if let Some(content) = read_override(&user_path, name, &shown, emit) {
             return content;
         }
     }
     default.to_string()
 }
 
-fn try_read_override(path: &Path, name: &str) -> Option<String> {
+fn read_override(
+    path: &Path,
+    name: &str,
+    shown: &str,
+    emit: &mut dyn FnMut(String),
+) -> Option<String> {
     if let Ok(meta) = fs::metadata(path) {
         if meta.len() > MAX_OVERRIDE_BYTES {
-            eprintln!(
-                "[prompt] WARNING: override '{}' at {} is {} bytes (>{}B) — ignoring",
-                name,
-                path.display(),
+            emit(format!(
+                "[prompt] WARNING: override '{name}' at {shown} is {} bytes (>{MAX_OVERRIDE_BYTES}B) — ignoring",
                 meta.len(),
-                MAX_OVERRIDE_BYTES,
-            );
+            ));
             return None;
         }
     }
     match fs::read_to_string(path) {
         Ok(content) if !content.trim().is_empty() => {
-            eprintln!(
-                "[prompt] override loaded: '{}' from {}",
-                name,
-                path.display()
-            );
+            emit(format!("[prompt] override loaded: '{name}' from {shown}"));
             Some(content.trim_end().to_string())
         }
         Ok(_) => None,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
-            eprintln!(
-                "[prompt] WARNING: override '{}' at {} unreadable: {} — using next fallback",
-                name,
-                path.display(),
-                e,
-            );
+            emit(format!(
+                "[prompt] WARNING: override '{name}' at {shown} unreadable: {e} — using next fallback"
+            ));
             None
         }
     }
@@ -731,6 +740,14 @@ fn read_regular_instruction(path: &Path) -> std::io::Result<Option<String>> {
     Ok(Some(content))
 }
 
+/// chela#307: the oversized-instruction line names the file under `$CHELA_HOME` / `$HOME`.
+fn oversized_warning(path: &Path, chars: usize) -> String {
+    format!(
+        "[prompt] WARNING: {} is {chars} chars — only the first {MAX_INSTRUCTION_FILE_CHARS} will be included. Consider trimming this file.",
+        crate::config::shown_config_path(path),
+    )
+}
+
 fn read_context_file(path: PathBuf, regular_only: bool) -> std::io::Result<Option<ContextFile>> {
     let content = if regular_only {
         read_regular_instruction(&path)
@@ -740,12 +757,7 @@ fn read_context_file(path: PathBuf, regular_only: bool) -> std::io::Result<Optio
     match content {
         Ok(Some(content)) if !content.trim().is_empty() => {
             if is_oversized_instruction(&content) {
-                eprintln!(
-                    "[prompt] WARNING: {} is {} chars — only the first {} will be included. Consider trimming this file.",
-                    path.display(),
-                    content.chars().count(),
-                    MAX_INSTRUCTION_FILE_CHARS,
-                );
+                eprintln!("{}", oversized_warning(&path, content.chars().count()));
             }
             Ok(Some(ContextFile { path, content }))
         }
@@ -2268,6 +2280,77 @@ mod tests {
         restore_global_claude(orig_claude);
         fs::remove_dir_all(root).expect("cleanup");
         assert_eq!(result, "overridden");
+    }
+
+    /// chela#307 (Low): the override diagnostics name the file as `.chela/prompt/<name>.md`,
+    /// never the project's absolute root.
+    #[test]
+    fn f307_override_warning_masks_path() {
+        let _lock = env_lock();
+        let orig_claude = suppress_global_claude();
+        let orig_chela = suppress_chela_home();
+        let root = temp_dir();
+        let dir = root.join(".chela/prompt");
+        fs::create_dir_all(&dir).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let run = |name: &str| {
+            let mut lines = Vec::new();
+            let loaded = super::load_prompt_with(name, "default", Some(root.as_path()), &mut |l| {
+                lines.push(l)
+            });
+            (loaded, lines.join("\n"))
+        };
+        fs::write(dir.join("big.md"), vec![b'x'; 65_537]).unwrap();
+        let (loaded, big) = run("big");
+        // An unreadable override: a directory where the file should be.
+        fs::create_dir_all(dir.join("bad.md")).unwrap();
+        let (_, bad) = run("bad");
+        fs::write(dir.join("ok.md"), "hi").unwrap();
+        let (_, ok) = run("ok");
+        restore_chela_home(orig_chela);
+        restore_global_claude(orig_claude);
+        fs::remove_dir_all(&root).expect("cleanup");
+        assert_eq!(loaded, "default");
+        assert!(
+            big.contains("override 'big' at .chela/prompt/big.md is 65537 bytes"),
+            "{big}"
+        );
+        assert!(
+            bad.contains("override 'bad' at .chela/prompt/bad.md unreadable"),
+            "{bad}"
+        );
+        assert!(
+            ok.contains("override loaded: 'ok' from .chela/prompt/ok.md"),
+            "{ok}"
+        );
+        for line in [&big, &bad, &ok] {
+            assert!(!line.contains(&root_s), "absolute root leaked: {line}");
+        }
+    }
+
+    /// chela#307 (Low): the oversized-instruction line shows the file under `$HOME`.
+    #[test]
+    fn f307_oversized_instruction_warning_masks_path() {
+        let _lock = crate::test_env_lock();
+        let home = temp_dir().join("api_key=F307B");
+        let file = home.join("proj/CLAUDE.md");
+        let prev = std::env::var_os("HOME");
+        let prev_chela = std::env::var_os(crate::config::CHELA_HOME_ENV);
+        std::env::set_var("HOME", &home);
+        std::env::remove_var(crate::config::CHELA_HOME_ENV);
+        let line = super::oversized_warning(&file, 99_999);
+        match prev {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        if let Some(v) = prev_chela {
+            std::env::set_var(crate::config::CHELA_HOME_ENV, v);
+        }
+        assert!(
+            line.contains("$HOME/proj/CLAUDE.md is 99999 chars"),
+            "{line}"
+        );
+        assert!(!line.contains("F307B"), "{line}");
     }
 
     #[test]

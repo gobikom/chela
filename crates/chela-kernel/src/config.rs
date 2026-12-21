@@ -52,12 +52,37 @@ const DEFAULT_MAX_ITERATIONS: usize = 10_000;
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 32_000;
 const DEFAULT_MAX_VERIFY_ATTEMPTS: u32 = 5;
 
-#[derive(Debug)]
 pub enum ConfigError {
     Io(std::io::Error),
     Parse { path: PathBuf, message: String },
     Field { key: &'static str, message: String },
     McpField(String, Option<&'static str>, String),
+}
+
+/// chela#307: `{:?}` of a parse error names its path like `Display` does (`$HOME/...`), never
+/// the host spelling.
+impl std::fmt::Debug for ConfigError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => f.debug_tuple("Io").field(error).finish(),
+            Self::Parse { path, message } => f
+                .debug_struct("Parse")
+                .field("path", &shown_config_path(path))
+                .field("message", message)
+                .finish(),
+            Self::Field { key, message } => f
+                .debug_struct("Field")
+                .field("key", key)
+                .field("message", message)
+                .finish(),
+            Self::McpField(server, key, message) => f
+                .debug_tuple("McpField")
+                .field(server)
+                .field(key)
+                .field(message)
+                .finish(),
+        }
+    }
 }
 
 impl Display for ConfigError {
@@ -84,7 +109,7 @@ impl Display for ConfigError {
 
 /// #295: a config path names its root as `$CHELA_HOME` or `$HOME` (longest whole-component
 /// prefix), never the host spelling; a path under neither shows only its file name.
-fn shown_config_path(path: &Path) -> String {
+pub(crate) fn shown_config_path(path: &Path) -> String {
     let chela = std::env::var_os(CHELA_HOME_ENV)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
@@ -2304,6 +2329,34 @@ mod tests {
         assert_eq!(actual, path);
         assert!(message.contains("line 2, column "), "{message}");
         assert!(!message.contains("private-marker"), "{message}");
+    }
+
+    /// chela#307 (Low): `{:?}` of a parse error shows `$HOME/...` like `Display`, never the
+    /// host spelling of HOME.
+    #[test]
+    fn f307_config_error_debug_masks_path() {
+        let base = temp_home("f307");
+        let home = base.join("api_key=F307A");
+        let path = home.join(".chela/config.json");
+        let home_s = home.to_str().unwrap().to_owned();
+        let error = super::ConfigError::Parse {
+            path,
+            message: "expected value".into(),
+        };
+        let debug = with_env(&[("HOME", Some(&home_s)), (CHELA_HOME_ENV, None)], || {
+            format!("{error:?}")
+        });
+        assert!(debug.contains("$HOME/.chela/config.json"), "{debug}");
+        assert!(!debug.contains("F307A"), "{debug}");
+        assert!(!debug.contains(base.to_str().unwrap()), "{debug}");
+        let field = super::ConfigError::Field {
+            key: "model",
+            message: "bad".into(),
+        };
+        assert!(
+            format!("{field:?}").contains("Field"),
+            "other variants stay"
+        );
     }
 
     /// chela#295: the parse error names its file under `$CHELA_HOME` / `$HOME`, never by the

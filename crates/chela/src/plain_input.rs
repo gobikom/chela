@@ -692,7 +692,7 @@ fn write_restore_sequence(w: &mut impl Write) -> std::io::Result<()> {
 /// caret-notation mitigation stays on while idle and is cleared per turn by
 /// [`BusyEcho::begin`], so a paste typed while idle cannot drive the
 /// terminal through the kernel's own echo. The saved termios registers here
-/// for [`restore_tty_best_effort`].
+/// for [`restore_tty_with`] (the drop, best-effort and forced restores).
 pub(crate) fn enable_paste_mode() -> Result<(), String> {
     if !stdin_is_tty()
         || SAVED_TERMIOS
@@ -710,14 +710,22 @@ pub(crate) fn enable_paste_mode() -> Result<(), String> {
     if !claim_tty(t, &tty_set) {
         return Err("tcsetattr failed".to_string());
     }
-    let mut stderr = std::io::stderr();
     // chela#876 review R2 (silent-failure pass): a failed enable write means
     // the terminal never enters mode 2004 — every multi-line paste silently
     // degrades to one-prompt-per-line. Surface it; do not fail startup.
-    if let Err(error) = write_enable_sequence(&mut stderr) {
-        elog!("chela: bracketed paste could not be enabled ({error}); multi-line pastes arrive line-by-line");
+    // chela#80 item 5: the write and the report are bounded like the restore's, so a
+    // wedged terminal cannot hold startup (the signal thread is already running).
+    if !sequence_bounded(
+        chela_policy::bounded_stderr::stderr_writer(),
+        RESTORE_WRITE_WAIT,
+        write_enable_sequence,
+        |error| ENABLE_FAILED.replace("{}", &error.to_string()),
+    ) {
+        chela_policy::bounded_stderr::bounded_stderr_line(
+            &ENABLE_FAILED.replace("{}", "the terminal did not take the write in time"),
+            RESTORE_WRITE_WAIT,
+        );
     }
-    let _ = stderr.flush();
     Ok(())
 }
 
@@ -745,36 +753,66 @@ fn claim_tty(saved: libc::termios, apply: &dyn Fn(&libc::termios) -> bool) -> bo
     true
 }
 
-/// chela#1438: longest a forced exit waits for the restore escape write.
+/// chela#1438: longest a forced exit waits for the restore escape write (chela#80 item 5:
+/// and startup for the enable write).
 const RESTORE_WRITE_WAIT: Duration = chela_policy::bounded_stderr::FORCE_EXIT_STDERR_WAIT;
 
-/// Write the mode-2004-off bytes on a helper thread and wait at most `wait`; false when
-/// the writer stalled or the thread failed to spawn (the thread is then abandoned).
-fn restore_sequence_bounded<W: Write + Send + 'static>(mut w: W, wait: Duration) -> bool {
+/// The enable-failure report; `{}` is the reason (an io error with its errno, or a stall).
+const ENABLE_FAILED: &str =
+    "chela: bracketed paste could not be enabled ({}); multi-line pastes arrive line-by-line";
+
+/// Write a mode-2004 sequence on a helper thread and wait at most `wait`; false when the
+/// writer stalled or the thread failed to spawn (the thread is then abandoned). A write
+/// error is reported through `failure` on the same caller-resolved writer, never the real
+/// stderr directly (chela#60 M2); a spawn failure through the bounded line (chela#80
+/// item 11).
+fn sequence_bounded<W: Write + Send + 'static>(
+    mut w: W,
+    wait: Duration,
+    write_sequence: fn(&mut W) -> std::io::Result<()>,
+    failure: fn(&std::io::Error) -> String,
+) -> bool {
     let (done, finished) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().spawn(move || {
-        // chela#876 review R2 (silent-failure pass): a failed restore write leaves the
-        // terminal in mode 2004 — the user's shell then receives bracket markers around
-        // every future paste. Same errno-style warning as the tcsetattr failure, on the
-        // same caller-resolved writer, never the real stderr directly (chela#60 M2).
-        if let Err(error) = write_restore_sequence(&mut w) {
-            let _ = writeln!(w, "chela: could not restore bracketed-paste mode ({error}); run `reset` if pastes echo escape text");
+        if let Err(error) = write_sequence(&mut w) {
+            let _ = writeln!(w, "{}", failure(&error));
         }
         let _ = w.flush();
         let _ = done.send(());
     });
-    spawned.is_ok() && finished.recv_timeout(wait).is_ok()
+    match spawned {
+        Ok(_) => finished.recv_timeout(wait).is_ok(),
+        Err(error) => {
+            chela_policy::bounded_stderr::bounded_stderr_line(
+                &format!("chela: could not start the terminal-sequence writer ({error})"),
+                wait,
+            );
+            false
+        }
+    }
+}
+
+/// [`sequence_bounded`] for the mode-2004-off bytes. chela#876 review R2 (silent-failure
+/// pass): a failed restore write leaves the terminal in mode 2004 — the user's shell then
+/// receives bracket markers around every future paste, so the failure is reported with
+/// its errno, like the tcsetattr failure.
+fn restore_sequence_bounded<W: Write + Send + 'static>(w: W, wait: Duration) -> bool {
+    sequence_bounded(w, wait, write_restore_sequence, |error| {
+        format!("chela: could not restore bracketed-paste mode ({error}); run `reset` if pastes echo escape text")
+    })
 }
 
 /// Restore whatever [`enable_paste_mode`] changed (mode 2004 off, saved
-/// termios back). Idempotent, best-effort on purpose: it runs on drop and
-/// right before the force-exit `_exit`s, where a failed restore must not
-/// turn a shutdown into a panic.
+/// termios back). Idempotent, best-effort on purpose: it runs on drop, where a
+/// failed restore must not turn a shutdown into a panic. The force-exit `_exit`s
+/// call [`restore_tty_forced`] instead.
 pub(crate) fn restore_tty_best_effort() {
     restore_tty_with(&tty_set, false);
 }
 
-/// The forced-exit restore: never waits more than ~100 ms on another termios change.
+/// The forced-exit restore: never waits more than ~100 ms on another termios change, and at
+/// most 600 ms in all with a stalled stderr (lock 100 + escape 200 + lock 100 + one report
+/// line 200). chela#80 item 7: it reports a restore that ran without the lock.
 pub(crate) fn restore_tty_forced() {
     restore_tty_with(&tty_set, true);
 }
@@ -783,7 +821,9 @@ pub(crate) fn restore_tty_forced() {
 /// bounded (chela#1444 I1) and made outside [`TTY_LOCK`]; a restore that finds another one
 /// RESTORING (chela#1444 M4), or a forced one that cannot get the lock in time, still does
 /// its own idempotent apply from the kept copy. A failed apply publishes RESTORE_FAILED, so
-/// the next restorer retries it (chela#60 item 4).
+/// the next restorer retries it (chela#60 item 4). A forced restore that ran without the
+/// lock leaves the state as it found it (the process is exiting) and says so, in the same
+/// bounded line as a failed apply (chela#80 item 7).
 pub(crate) fn restore_tty_with(apply: &dyn Fn(&libc::termios) -> bool, forced: bool) {
     let tty = tty_lock(forced);
     let locked = tty.is_some();
@@ -814,6 +854,13 @@ pub(crate) fn restore_tty_with(apply: &dyn Fn(&libc::termios) -> bool, forced: b
     // restore leaves ECHOCTL cleared.
     let failed = saved.is_some_and(|t| !apply(&t));
     let errno = std::io::Error::last_os_error();
+    let mut report = Vec::new();
+    if !locked {
+        report.push("chela: terminal restore ran without the tty lock".to_string());
+    }
+    if failed {
+        report.push(format!("chela: could not restore terminal settings ({errno}); run `reset` if the terminal misbehaves"));
+    }
     if first {
         let done = if failed {
             TTY_RESTORE_FAILED
@@ -823,11 +870,9 @@ pub(crate) fn restore_tty_with(apply: &dyn Fn(&libc::termios) -> bool, forced: b
         TTY_STATE.store(done, Ordering::SeqCst);
     }
     drop(tty);
-    if failed {
-        chela_policy::bounded_stderr::bounded_stderr_line(
-            &format!("chela: could not restore terminal settings ({errno}); run `reset` if the terminal misbehaves"),
-            RESTORE_WRITE_WAIT,
-        );
+    // One bounded line for both reports, so the worst case stays one 200 ms write.
+    if !report.is_empty() {
+        chela_policy::bounded_stderr::bounded_stderr_line(&report.join("\n"), RESTORE_WRITE_WAIT);
     }
 }
 
@@ -858,6 +903,40 @@ pub(crate) fn test_reset_tty() {
     TTY_STATE.store(TTY_NOT_OWNED, Ordering::SeqCst);
 }
 
+/// Test support: holds [`TTY_LOCK`] on another thread until dropped, so a forced restore
+/// meets a lock it cannot take (chela#80 item 4, item 7).
+#[cfg(test)]
+pub(crate) struct TtyLockHold {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    holder: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_hold_tty_lock() -> TtyLockHold {
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _guard = TTY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = held.send(());
+        let _ = released.recv_timeout(Duration::from_secs(10));
+    });
+    holding.recv().expect("the holder took TTY_LOCK");
+    TtyLockHold {
+        release: Some(release),
+        holder: Some(holder),
+    }
+}
+
+#[cfg(test)]
+impl Drop for TtyLockHold {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if let Some(holder) = self.holder.take() {
+            let _ = holder.join();
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct StalledWriter(pub(crate) Duration);
 
@@ -874,8 +953,8 @@ impl Write for StalledWriter {
 
 /// Held for the whole `run_interactive` so a normal exit, `/exit`, EOF, a
 /// stdin error or an unwind through the REPL all restore the tty (plan case
-/// 10); the signal force-exit paths call [`restore_tty_best_effort`]
-/// directly, since `_exit` runs no destructors.
+/// 10); the signal force-exit paths call [`restore_tty_forced`] directly, since `_exit`
+/// runs no destructors.
 pub(crate) struct TtyRestoreOnDrop;
 
 impl Drop for TtyRestoreOnDrop {
@@ -2612,6 +2691,113 @@ mod tests {
             applied.get(),
             Some(0o17),
             "it still applied the saved termios"
+        );
+    }
+
+    /// Test support: records every write, then stalls (zero stall = a plain recorder).
+    #[derive(Clone)]
+    struct Recorder(Arc<Mutex<Vec<u8>>>, Duration);
+
+    impl Write for Recorder {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            std::thread::sleep(self.1);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Recorder {
+        fn install(stall: Duration) -> Self {
+            let me = Self(Arc::default(), stall);
+            let factory = me.clone();
+            chela_policy::bounded_stderr::set_stderr_for_tests(Some(std::rc::Rc::new(move || {
+                Box::new(factory.clone())
+            })));
+            me
+        }
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// chela#80 item 7: a forced restore that cannot take TTY_LOCK in time still applies the
+    /// saved termios, and now says so on the bounded writer; one that gets the lock is silent.
+    #[test]
+    fn forced_restore_without_the_tty_lock_reports_it() {
+        let _lock = tty_test_lock();
+        let _tty = TtyFixture::new();
+        let line = "chela: terminal restore ran without the tty lock";
+        test_seed_tty(0o17);
+        let recorder = Recorder::install(Duration::ZERO);
+        let hold = test_hold_tty_lock();
+        let applied = std::cell::Cell::new(false);
+        restore_tty_with(
+            &|_| {
+                applied.set(true);
+                true
+            },
+            true,
+        );
+        drop(hold);
+        assert!(applied.get(), "it still applied the saved termios");
+        assert!(
+            recorder.text().contains(line),
+            "the bounded writer never saw the report: {:?}",
+            recorder.text()
+        );
+        test_seed_tty(0o17);
+        let quiet = Recorder::install(Duration::ZERO);
+        restore_tty_with(&|_| true, true);
+        assert!(
+            !quiet.text().contains(line),
+            "a restore that held the lock must not report: {:?}",
+            quiet.text()
+        );
+    }
+
+    /// chela#80 item 5: the enable sequence goes through the caller-resolved bounded writer.
+    #[test]
+    fn enable_paste_mode_writes_through_the_bounded_writer() {
+        let _lock = tty_test_lock();
+        let _tty = TtyFixture::new();
+        let recorder = Recorder::install(Duration::ZERO);
+        FAKE_TTY.with(|f| f.set(Some(0)));
+        let enabled = enable_paste_mode();
+        FAKE_TTY.with(|f| f.set(None));
+        assert!(enabled.is_ok());
+        assert!(
+            recorder.text().contains("\x1b[?2004h"),
+            "the bounded writer never saw the enable sequence: {:?}",
+            recorder.text()
+        );
+    }
+
+    /// chela#80 item 5: a stalled terminal cannot hold startup past the bound, and the
+    /// failure is reported on the bounded writer.
+    #[test]
+    fn enable_paste_mode_on_a_stalled_terminal_returns_within_the_bound() {
+        let _lock = tty_test_lock();
+        let _tty = TtyFixture::new();
+        let recorder = Recorder::install(Duration::from_secs(3));
+        FAKE_TTY.with(|f| f.set(Some(0)));
+        let started = Instant::now();
+        let enabled = enable_paste_mode();
+        let elapsed = started.elapsed();
+        FAKE_TTY.with(|f| f.set(None));
+        assert!(enabled.is_ok(), "a stalled enable must not fail startup");
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "enable took {elapsed:?} on a stalled terminal"
+        );
+        assert!(
+            recorder
+                .text()
+                .contains("chela: bracketed paste could not be enabled"),
+            "the bounded writer never saw the report: {:?}",
+            recorder.text()
         );
     }
 

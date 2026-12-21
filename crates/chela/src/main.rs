@@ -4760,41 +4760,79 @@ fn startup_mailbox_root(
             .and_then(|ts| mailbox_root_from(Some(ts), None))
             .and_then(|lexical| establish_mailbox_root(&lexical))
     } else {
-        let home = std::env::var_os("HOME");
-        mailbox_root_from(None, home.as_deref())
-            .and_then(|lexical| establish_mailbox_root(&lexical))
-            .map_err(|cause| mask_home(&cause, home.as_deref()))
+        home_mailbox_root(std::env::var_os("HOME").as_deref())
     }
+}
+
+/// The non-hermetic mailbox root from one read of HOME (passed in: no env here), its failure
+/// cause masked so neither HOME nor an ancestor of it is spelled out (#222.2, chela#307).
+fn home_mailbox_root(home: Option<&std::ffi::OsStr>) -> Result<std::path::PathBuf, String> {
+    chela_tools::file_ops::mailbox_root_from(None, home)
+        .and_then(|lexical| chela_tools::file_ops::establish_mailbox_root(&lexical))
+        .map_err(|cause| mask_home(&cause, home))
 }
 
 /// #222.2: the cause names paths under HOME; HOME's own spelling (as set, and lexically
 /// normalized) shows as `$HOME`. Only whole path-prefix matches are replaced.
+/// chela#307: a whole-token strict ancestor of HOME (the deepest existing directory above a
+/// HOME that is missing or symlinked) shows as `$HOME (missing)` when it does not exist and `$HOME (ancestor)` when it does; a token ends at the end,
+/// a space, `)` or `:`, never `/`, so a different child of the ancestor is left alone.
 fn mask_home(cause: &str, home: Option<&std::ffi::OsStr>) -> String {
     let Some(home) = home.filter(|h| !h.is_empty()) else {
         return cause.to_owned();
     };
     let lexical: std::path::PathBuf = std::path::Path::new(home).components().collect();
-    let mut spellings = vec![
-        home.to_string_lossy().into_owned(),
-        lexical.to_string_lossy().into_owned(),
-    ];
-    spellings.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    spellings
-        .into_iter()
-        .filter(|s| !s.is_empty() && s != "/")
+    let spellings = |paths: Vec<std::borrow::Cow<'_, str>>| {
+        let mut out: Vec<String> = paths
+            .into_iter()
+            .map(std::borrow::Cow::into_owned)
+            .filter(|s| !s.is_empty() && s != "/")
+            .collect();
+        out.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        out.dedup();
+        out
+    };
+    let replace = |text: String, spelling: &str, ends: &[char], with: &str| {
+        let (mut out, mut rest) = (String::new(), text.as_str());
+        while let Some(i) = rest.find(spelling) {
+            let before = rest[..i].chars().last();
+            let after = rest[i + spelling.len()..].chars().next();
+            let whole = matches!(before, None | Some(' ' | '(' | '\'' | '"'))
+                && after.is_none_or(|c| ends.contains(&c));
+            out.push_str(&rest[..i]);
+            out.push_str(if whole { with } else { spelling });
+            rest = &rest[i + spelling.len()..];
+        }
+        out + rest
+    };
+    let home_spellings = spellings(vec![home.to_string_lossy(), lexical.to_string_lossy()]);
+    let masked = home_spellings
+        .iter()
         .fold(cause.to_owned(), |text, spelling| {
-            let (mut out, mut rest) = (String::new(), text.as_str());
-            while let Some(i) = rest.find(&spelling) {
-                let before = rest[..i].chars().last();
-                let after = rest[i + spelling.len()..].chars().next();
-                let whole = matches!(before, None | Some(' ' | '('))
-                    && matches!(after, None | Some('/' | ')' | ' ' | ':'));
-                out.push_str(&rest[..i]);
-                out.push_str(if whole { "$HOME" } else { &spelling });
-                rest = &rest[i + spelling.len()..];
-            }
-            out + rest
-        })
+            replace(text, spelling, &['/', ')', ' ', ':'], "$HOME")
+        });
+    let mut ancestors: Vec<String> = Vec::new();
+    for path in [std::path::Path::new(home), lexical.as_path()] {
+        ancestors.extend(
+            path.ancestors()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned()),
+        );
+    }
+    let ancestors = spellings(ancestors.iter().map(|a| a.as_str().into()).collect());
+    ancestors.iter().fold(masked, |text, spelling| {
+        let wording = if std::fs::symlink_metadata(spelling).is_ok() {
+            "$HOME (ancestor)"
+        } else {
+            "$HOME (missing)"
+        };
+        replace(
+            text,
+            spelling,
+            &[')', ' ', ':', ',', ';', '\'', '"'],
+            wording,
+        )
+    })
 }
 
 /// chela#131 A1 (M6): the one startup warning for a mailbox that is off, naming the cause.
@@ -21720,6 +21758,60 @@ truncated-stream gap"
         assert_eq!(crate::mask_home(cause, None), cause);
         assert_eq!(crate::mask_home(cause, Some(&os(""))), cause);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// chela#307 item 2: HOME is missing and an ancestor of it is a symlink, so the cause names
+    /// that ancestor. It shows as `$HOME (ancestor)` (it exists), never as the host path.
+    #[test]
+    fn m307_mailbox_ancestor_above_home_masked() {
+        let base = tempfile_home().canonicalize().expect("canonical");
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).expect("real");
+        let link = base.join("token=X");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        let home = link.join("home");
+        let cause = crate::home_mailbox_root(Some(home.as_os_str())).expect_err("off");
+        assert_eq!(
+            cause,
+            "$HOME (ancestor) is not its own real path: a symlinked component in HOME"
+        );
+        assert!(!cause.contains("token=X"), "{cause}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// chela#307 item 2: only a whole token is an ancestor; a sibling path under it is not.
+    #[test]
+    fn m307_ancestor_token_boundary() {
+        let os = |s: &str| std::ffi::OsString::from(s);
+        let home = os("/T/a/token=X/home");
+        assert_eq!(
+            crate::mask_home("/T/a/token=X is odd", Some(&home)),
+            "$HOME (missing) is odd",
+            "control: the whole token is masked"
+        );
+        assert_eq!(
+            crate::mask_home(
+                "cannot resolve /T/a/token=X, '/T/a/token=X': x",
+                Some(&home)
+            ),
+            "cannot resolve $HOME (missing), '$HOME (missing)': x",
+            "punctuation ends a token"
+        );
+        assert_eq!(
+            crate::mask_home("/T/a/token=X/other is odd (/T/a/token=X/home)", Some(&home)),
+            "/T/a/token=X/other is odd ($HOME)",
+            "a different child of the ancestor is left alone"
+        );
+        assert_eq!(
+            crate::mask_home("/T/a/token=XY is odd", Some(&home)),
+            "/T/a/token=XY is odd",
+            "a longer name is not the ancestor"
+        );
+        assert_eq!(
+            crate::mask_home("/ is odd", Some(&home)),
+            "/ is odd",
+            "the root is never masked"
+        );
     }
 
     #[test]
