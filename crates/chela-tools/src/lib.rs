@@ -751,6 +751,7 @@ pub(crate) fn execute_tool(
     allow_private_fetch: bool,
     confinement: Option<&ConfinementContext>,
     background: Option<&subagent::Background>,
+    git_author: Option<&chela_kernel::config::GitAuthor>,
 ) -> Result<(RenderedOutput, ContentWitness), String> {
     let max_chars = budgets.for_tool(name);
     // chela#934: every file tool resolves against this one context (bash never sees it).
@@ -765,7 +766,7 @@ pub(crate) fn execute_tool(
                     &SandboxGh::default(),
                     &SandboxTmux::default(),
                     background,
-                    None,
+                    git_author,
                 )
             })
             .map(not_file_scoped),
@@ -2943,6 +2944,7 @@ impl ToolExecutor for ChelaToolExecutor {
                 self.allow_private_fetch,
                 self.confinement.as_ref(),
                 background,
+                self.git_author.as_ref(),
             )
         };
 
@@ -8109,6 +8111,7 @@ mod tests {
                 false,
                 None,
                 None,
+                None,
             )
             .expect_err("dropped tools must not be dispatchable");
             assert!(error.contains("unsupported tool"), "{dropped}: {error}");
@@ -8122,6 +8125,7 @@ mod tests {
             &json!({ "summary": "fixed the parser" }),
             &ToolOutputBudgets::default(),
             false,
+            None,
             None,
             None,
         )
@@ -8140,6 +8144,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .expect_err("missing path must be rejected");
         assert!(error.contains("path"), "{error}");
@@ -8152,6 +8157,7 @@ mod tests {
             &json!({ "path": "/tmp/x", "bogus": true }),
             &ToolOutputBudgets::default(),
             false,
+            None,
             None,
             None,
         )
@@ -8168,6 +8174,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .expect_err("unknown field must be rejected");
         assert!(error.contains("unknown field"), "{error}");
@@ -8180,6 +8187,7 @@ mod tests {
             &json!({ "pattern": "x", "bogus": 1 }),
             &ToolOutputBudgets::default(),
             false,
+            None,
             None,
             None,
         )

@@ -903,7 +903,7 @@ chela-kernel = 20736
 # P5-c2b-2b adds 24 lines to carry grants through Chela worker launchers.
 # 24555 -> 24561 (chela#254 PR3b, Refs #43, loc_bump): +6, the nudge stamps its dispatch id (DispatchRef) and msg_send sets dispatch None. Measured by scripts/loc-gate.sh. No cap lowered.
 # 24561 -> 24629 (chela#210, Refs #43, loc_bump): +68, apply_git_author and the git_author plumbing through prepare_command, execute_bash and monitor_start. Measured by scripts/loc-gate.sh. No cap lowered.
-chela-tools = 24629
+chela-tools = 24635
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2525,8 +2525,9 @@ chela = 23883
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 # chela epic 43 P5-d review round 1: total 113074 to 113131, measured by scripts/loc-gate.sh.
 [total]
+# loc_bump chela#210 fix1 (Refs #43): total 115865 to 115871 (+6: chela-tools +6, the inherited count cap and the git_author argument of execute_tool), measured by scripts/loc-gate.sh. No cap lowered.
+max = 115871
 # loc_bump chela#210 (Refs #43): total 115733 to 115865 (+132: chela-kernel +63, chela-tools +68, chela +1), measured by scripts/loc-gate.sh. No cap lowered.
-max = 115865
 # loc_bump PR3c (chela#253, Refs #43): total 115308 to 115733 (+425: chela +403, chela-context +15, chela-kernel +7), measured by scripts/loc-gate.sh. No cap lowered.
 # fu-orch-mail resync after #260 merged with origin/main 279229d9: total 115192 to 115308, this PR adds 116 over its base 114918. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # loc_bump PR3b (chela#254, Refs #43): total 114918 to 115034 (+116: chela-context +83, chela +27, chela-tools +6), measured by scripts/loc-gate.sh. No cap lowered.

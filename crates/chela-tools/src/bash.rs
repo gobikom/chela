@@ -1856,6 +1856,9 @@ fn supervised_path(extra: Option<&HashMap<String, String>>) -> std::ffi::OsStrin
 }
 
 const USE_CONFIG_ONLY: &str = "user.useConfigOnly";
+/// Largest inherited `GIT_CONFIG_COUNT` worth scanning. Anything above (or unparseable) is
+/// not trusted: the block is rebuilt from index 0 so the guard is applied exactly once.
+const MAX_INHERITED_GIT_CONFIG: usize = 1024;
 
 /// chela#210: `harden_env!` hides `~/.gitconfig`, so git would invent `user@hostname`.
 /// With an operator author, set only the author, and add `user.useConfigOnly=true` so a
@@ -1873,6 +1876,7 @@ fn apply_git_author(command: &mut Command, author: Option<&chela_kernel::config:
     };
     let count = effective(command, "GIT_CONFIG_COUNT")
         .and_then(|raw| raw.parse::<usize>().ok())
+        .filter(|count| *count <= MAX_INHERITED_GIT_CONFIG)
         .unwrap_or(0);
     let existing = (0..count).find(|index| {
         effective(command, &format!("GIT_CONFIG_KEY_{index}")).as_deref() == Some(USE_CONFIG_ONLY)
@@ -3170,6 +3174,32 @@ mod tests {
             assert_eq!(env["CHELA_INNER_GIT_AUTHOR_EMAIL"], "chela@example.invalid");
             assert!(env["CHELA_SANDBOX_INNER_NAMES"].contains("GIT_AUTHOR_NAME"));
         });
+    }
+
+    /// An absurd or malformed inherited `GIT_CONFIG_COUNT` is not scanned (it once took
+    /// seconds, or never returned): the guard is applied once, from index 0.
+    #[cfg(unix)]
+    #[test]
+    fn fu210_huge_inherited_config_count_is_capped() {
+        for raw in [
+            "18446744073709551615",
+            "20000000",
+            "1025",
+            "not-a-number",
+            "-1",
+        ] {
+            let mut command = std::process::Command::new("/usr/bin/true");
+            command.env("GIT_CONFIG_COUNT", raw);
+            let author = fu210_author();
+            let started = std::time::Instant::now();
+            super::apply_git_author(&mut command, Some(&author));
+            assert!(started.elapsed().as_secs() < 2, "{raw}: too slow");
+            let env = fu210_env(&command);
+            assert_eq!(env["GIT_CONFIG_COUNT"], "1", "{raw}");
+            assert_eq!(env["GIT_CONFIG_KEY_0"], "user.useConfigOnly", "{raw}");
+            assert_eq!(env["GIT_CONFIG_VALUE_0"], "true", "{raw}");
+            assert_eq!(env["GIT_AUTHOR_NAME"], "chela", "{raw}");
+        }
     }
 
     #[cfg(unix)]

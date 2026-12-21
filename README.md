@@ -76,8 +76,12 @@ or not, supervised or not) and `monitor_start` gets `GIT_AUTHOR_NAME` and `GIT_A
 Only the author is set. The committer stays the operator: it comes from the repo-local
 `user.name`/`user.email` or from `GIT_COMMITTER_*`. chela also adds `user.useConfigOnly=true`
 to the child's `GIT_CONFIG_*` block, so a missing committer identity makes `git commit`
-fail rather than fall back to `user@hostname`. A `GIT_AUTHOR_*` value in a call's `extra_env`
-overrides the config. With no `git.author`, the child environment is unchanged. This is
+fail rather than fall back to `user@hostname`. The same setting also makes `merge`, `rebase`,
+`cherry-pick`, `stash` and `tag -a` fail when no committer identity is configured. The config
+overrides a `GIT_AUTHOR_*` inherited from chela's own environment, but a `GIT_AUTHOR_*` value
+in an operator-configured `extra_env` (the operator's secrets injection, not model-controlled)
+overrides the config. An `extra_env` that sets `GIT_CONFIG_COUNT` or `GIT_CONFIG_KEY_n` can
+also drop the no-fallback guard on unsupervised paths. With no `git.author`, the child environment is unchanged. This is
 attribution, not a security boundary: a command can still set `GIT_AUTHOR_*` itself.
 Commits are attributed to chela so the history shows which changes the harness made.
 
