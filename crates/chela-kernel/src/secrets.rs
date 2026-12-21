@@ -737,12 +737,35 @@ mod tests {
         }
     }
 
+    /// Restores `XDG_CONFIG_HOME` on drop, also when the test panics.
+    struct XdgGuard(Option<std::ffi::OsString>);
+
+    impl Drop for XdgGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+        }
+    }
+
     #[test]
     fn no_default_config_is_noop() {
-        // When no config path is given AND no default config exists, returns empty
-        std::env::set_var("XDG_CONFIG_HOME", "/tmp/nonexistent-xdg-test-dir");
-        let result = load_secrets(None).unwrap();
-        assert!(result.env_vars.is_empty());
-        assert!(result.redactor.is_empty());
+        // chela#279: under the crate env lock, and the variable is put back afterwards.
+        let _lock = crate::test_env_lock();
+        let before = std::env::var_os("XDG_CONFIG_HOME");
+        {
+            let _restore = XdgGuard(before.clone());
+            // When no config path is given AND no default config exists, returns empty
+            std::env::set_var("XDG_CONFIG_HOME", "/tmp/nonexistent-xdg-test-dir");
+            let result = load_secrets(None).unwrap();
+            assert!(result.env_vars.is_empty());
+            assert!(result.redactor.is_empty());
+        }
+        assert_eq!(
+            std::env::var_os("XDG_CONFIG_HOME"),
+            before,
+            "XDG_CONFIG_HOME leaked"
+        );
     }
 }

@@ -4760,19 +4760,48 @@ mod bux_goldens {
                 path.display()
             )
         });
-        if expected != actual {
-            let (e, a): (Vec<&str>, Vec<&str>) =
-                (expected.lines().collect(), actual.lines().collect());
-            let at = (0..e.len().max(a.len()))
-                .find(|&i| e.get(i) != a.get(i))
-                .unwrap_or(0);
-            panic!(
-                "golden {name} differs at line {}:\n  expected: {:?}\n  actual:   {:?}\n(CHELA_UPDATE_GOLDEN=1 rewrites it)",
-                at + 1,
-                e.get(at),
-                a.get(at)
-            );
+        if let Err(msg) = compare_golden(name, &expected, &actual) {
+            panic!("{msg}");
         }
+    }
+
+    /// chela#284: a Windows checkout (`core.autocrlf=true`) turns the golden files into CRLF;
+    /// `actual` never has a `\r`, so compare with the checkout's line endings normalised.
+    fn compare_golden(name: &str, expected: &str, actual: &str) -> Result<(), String> {
+        let expected = expected.replace("\r\n", "\n");
+        if expected == actual {
+            return Ok(());
+        }
+        let (e, a): (Vec<&str>, Vec<&str>) = (expected.lines().collect(), actual.lines().collect());
+        let Some(at) = (0..e.len().max(a.len())).find(|&i| e.get(i) != a.get(i)) else {
+            return Err(format!(
+                "golden {name} differs only in line endings or trailing bytes:\n  expected: {expected:?}\n  actual:   {actual:?}\n(CHELA_UPDATE_GOLDEN=1 rewrites it)"
+            ));
+        };
+        Err(format!(
+            "golden {name} differs at line {}:\n  expected: {:?}\n  actual:   {:?}\n(CHELA_UPDATE_GOLDEN=1 rewrites it)",
+            at + 1,
+            e.get(at),
+            a.get(at)
+        ))
+    }
+
+    #[test]
+    fn crlf_checkout_of_a_golden_still_matches() {
+        assert_eq!(compare_golden("x", "a\r\nb\r\n", "a\nb\n"), Ok(()));
+    }
+
+    #[test]
+    fn byte_only_difference_is_named() {
+        let err = compare_golden("x", "a\n", "a \n").unwrap_err();
+        assert!(err.contains("differs at line 1"), "{err}");
+        let err = compare_golden("x", "a\n", "a\n\n\n").unwrap_err();
+        assert!(err.contains("differs at line 2"), "{err}");
+        let err = compare_golden("x", "a", "a\n").unwrap_err();
+        assert!(
+            err.contains("only in line endings or trailing bytes"),
+            "{err}"
+        );
     }
 
     const SIZES: [(u16, u16); 2] = [(80, 24), (120, 40)];
