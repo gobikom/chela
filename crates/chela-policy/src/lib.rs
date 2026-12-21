@@ -1800,29 +1800,64 @@ type SimpleCmd = Vec<ShellWord>;
 
 struct Unprovable;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Redirect {
+    Input,
+    Sink,
+    File,
+}
+
+#[derive(Default)]
+struct Sinks {
+    unsafe_output: bool,
+    files: Vec<String>,
+}
+
+// A plain `>` target that is literal (unquoted, glob-free, no `~`, no `/dev/`) is kept in
+// `files` for the one-command rule; any other target but /dev/null is an unsafe output.
 fn finish_shell_word(
     word: &mut Option<ShellWord>,
     argv: &mut SimpleCmd,
-    redirect: &mut Option<bool>,
-    unsafe_output: &mut bool,
+    redirect: &mut Option<Redirect>,
+    quoted: &mut bool,
+    sinks: &mut Sinks,
 ) {
     if let Some(word) = word.take() {
-        if let Some(check_sink) = redirect.take() {
-            *unsafe_output |= check_sink && word.text != "/dev/null";
-        } else {
-            argv.push(word);
+        match redirect.take() {
+            None => argv.push(word),
+            Some(Redirect::Input) => {}
+            Some(_) if word.text == "/dev/null" => {}
+            Some(Redirect::File)
+                if !*quoted
+                    && !word.glob
+                    && !word.text.starts_with('~')
+                    && !word.text.starts_with("/dev/") =>
+            {
+                sinks.files.push(word.text);
+            }
+            Some(_) => sinks.unsafe_output = true,
         }
     }
+    *quoted = false;
 }
 
-fn lex_simple_commands(command: &str) -> Result<(Vec<SimpleCmd>, bool), Unprovable> {
+// `@{N}`, `@{-N}`, `@{u}`, `@{upstream}` and `@{push}` carry no `,` or `..`, so bash does not
+// brace-expand them (a `{` opens a group only at the start of a command).
+fn reflog_selector(body: &str) -> bool {
+    let digits = body.strip_prefix('-').unwrap_or(body);
+    matches!(body, "u" | "upstream" | "push")
+        || (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn lex_simple_commands(command: &str) -> Result<(Vec<SimpleCmd>, Sinks), Unprovable> {
     let mut chars = command.chars().peekable();
     let mut commands = Vec::new();
     let mut argv = Vec::new();
     let mut word: Option<ShellWord> = None;
     let mut quote = None;
     let mut redirect = None;
-    let mut unsafe_output = false;
+    let mut sinks = Sinks::default();
+    let mut quoted = false;
     let mut literal_digits = true;
     while let Some(c) = chars.next() {
         if c == '\0' {
@@ -1840,6 +1875,7 @@ fn lex_simple_commands(command: &str) -> Result<(Vec<SimpleCmd>, bool), Unprovab
             }
             word.get_or_insert_default().text.push(next);
             literal_digits = false;
+            quoted = true;
             continue;
         }
         if let Some(q) = quote {
@@ -1856,7 +1892,20 @@ fn lex_simple_commands(command: &str) -> Result<(Vec<SimpleCmd>, bool), Unprovab
             '\'' | '"' => {
                 word.get_or_insert_default();
                 literal_digits = false;
+                quoted = true;
                 quote = Some(c);
+            }
+            '{' if word.as_ref().is_some_and(|w| w.text.ends_with('@')) => {
+                let body: String = chars.clone().take_while(|&c| c != '}').collect();
+                let len = body.chars().count();
+                if chars.clone().nth(len) != Some('}') || !reflog_selector(&body) {
+                    return Err(Unprovable);
+                }
+                chars.by_ref().take(len + 1).for_each(drop);
+                word.get_or_insert_default()
+                    .text
+                    .push_str(&format!("{{{body}}}"));
+                literal_digits = false;
             }
             '$' | '`' | '{' | '}' => return Err(Unprovable),
             '#' if word.is_none() => {
@@ -1865,11 +1914,11 @@ fn lex_simple_commands(command: &str) -> Result<(Vec<SimpleCmd>, bool), Unprovab
                 }
             }
             ' ' | '\t' => {
-                finish_shell_word(&mut word, &mut argv, &mut redirect, &mut unsafe_output);
+                finish_shell_word(&mut word, &mut argv, &mut redirect, &mut quoted, &mut sinks);
                 literal_digits = true;
             }
             ';' | '&' | '|' | '\n' | '(' | ')' if c != '&' || chars.peek() != Some(&'>') => {
-                finish_shell_word(&mut word, &mut argv, &mut redirect, &mut unsafe_output);
+                finish_shell_word(&mut word, &mut argv, &mut redirect, &mut quoted, &mut sinks);
                 if redirect.is_some() || (c == '(' && !argv.is_empty()) {
                     return Err(Unprovable);
                 }
@@ -1884,7 +1933,7 @@ fn lex_simple_commands(command: &str) -> Result<(Vec<SimpleCmd>, bool), Unprovab
                 } else {
                     None
                 };
-                finish_shell_word(&mut word, &mut argv, &mut redirect, &mut unsafe_output);
+                finish_shell_word(&mut word, &mut argv, &mut redirect, &mut quoted, &mut sinks);
                 if redirect.is_some() {
                     return Err(Unprovable);
                 }
@@ -1896,7 +1945,7 @@ fn lex_simple_commands(command: &str) -> Result<(Vec<SimpleCmd>, bool), Unprovab
                     {
                         return Err(Unprovable);
                     }
-                    redirect = Some(false);
+                    redirect = Some(Redirect::Input);
                 } else if c == '>' && chars.next_if_eq(&'&').is_some() {
                     if !matches!(
                         (fd, chars.next()),
@@ -1913,11 +1962,15 @@ fn lex_simple_commands(command: &str) -> Result<(Vec<SimpleCmd>, bool), Unprovab
                     }
                     if chars.next_if_eq(&'>').is_some()
                         || chars.next_if_eq(&'|').is_some()
-                        || !matches!((c, fd), ('>', None | Some("2")) | ('&', None))
+                        || !matches!((c, fd), ('>', None | Some("1" | "2")) | ('&', None))
                     {
-                        unsafe_output = true;
+                        sinks.unsafe_output = true;
                     }
-                    redirect = Some(true);
+                    redirect = Some(if c == '>' {
+                        Redirect::File
+                    } else {
+                        Redirect::Sink
+                    });
                 }
                 literal_digits = true;
             }
@@ -1929,17 +1982,18 @@ fn lex_simple_commands(command: &str) -> Result<(Vec<SimpleCmd>, bool), Unprovab
             }
         }
     }
-    finish_shell_word(&mut word, &mut argv, &mut redirect, &mut unsafe_output);
+    finish_shell_word(&mut word, &mut argv, &mut redirect, &mut quoted, &mut sinks);
     if quote.is_some() || redirect.is_some() {
         return Err(Unprovable);
     }
     if !argv.is_empty() {
         commands.push(argv);
     }
-    Ok((commands, unsafe_output))
+    Ok((commands, sinks))
 }
 
-fn git_mention<'a>(words: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
+// `globs` false reports only literal git/gh pieces, not what a glob could expand to.
+fn git_mention<'a>(words: impl IntoIterator<Item = &'a str>, globs: bool) -> Option<&'static str> {
     let mut gh = false;
     for word in words {
         for piece in word.split(|c| !glob_name_char(c)) {
@@ -1948,7 +2002,7 @@ fn git_mention<'a>(words: impl IntoIterator<Item = &'a str>) -> Option<&'static 
             }
             gh |= piece.eq_ignore_ascii_case("gh");
         }
-        if matches!(word, "[" | "[[") || !word.contains(['*', '?', '[', '(']) {
+        if !globs || matches!(word, "[" | "[[") || !word.contains(['*', '?', '[', '(']) {
             continue;
         }
         let (Some(git), Some(exec), Some(h)) = (
@@ -2031,15 +2085,29 @@ fn glob_could_name(text: &str, target: &[u8], prefix: bool) -> Option<bool> {
 // only a glob containing a literal `.` can match it.
 fn names_git_dir(word: &str) -> bool {
     let names: [&[u8]; 4] = [b".git", b".gitconfig", b".gitmodules", b".gitattributes"];
-    word.split(|c| !glob_name_char(c)).any(|piece| {
-        names
-            .iter()
-            .any(|name| piece.as_bytes().eq_ignore_ascii_case(name))
-    }) || (word.contains('.')
-        && word.contains(['*', '?', '[', '('])
-        && names
-            .iter()
-            .any(|name| glob_could_name(word, name, false) != Some(false)))
+    // Windows 8.3 short names (`GIT~1`) reach the same files; digits may be globbed.
+    let short = word.split(['/', '\\']).any(|part| {
+        part.rsplit_once('~').is_some_and(|(stem, num)| {
+            !num.is_empty()
+                && num
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || "*?[]-!^".contains(c))
+                && [&b"git"[..], b"gitcon", b"gitmod", b"gitatt"]
+                    .iter()
+                    .any(|name| glob_could_name(stem, name, false) != Some(false))
+        })
+    });
+    short
+        || word.split(|c| !glob_name_char(c)).any(|piece| {
+            names
+                .iter()
+                .any(|name| piece.as_bytes().eq_ignore_ascii_case(name))
+        })
+        || (word.contains('.')
+            && word.contains(['*', '?', '[', '('])
+            && names
+                .iter()
+                .any(|name| glob_could_name(word, name, false) != Some(false)))
 }
 
 fn git_exec_name(program: &str) -> bool {
@@ -3032,11 +3100,14 @@ pub fn irreversible_action(tool: &str, input: &Value) -> Option<&'static str> {
 
 fn legacy_irreversible_action(command: &str) -> Option<&'static str> {
     let normalized = command.replace("\\\n", "").replace(['\'', '"', '\\'], "");
-    let raw = git_mention([normalized.as_str()]);
-    let Ok((commands, unsafe_output)) = lex_simple_commands(command) else {
+    let raw = git_mention([normalized.as_str()], true);
+    let Ok((commands, sinks)) = lex_simple_commands(command) else {
         return raw;
     };
-    let lexed = git_mention(commands.iter().flatten().map(|word| word.text.as_str()));
+    let words = || commands.iter().flatten().map(|word| word.text.as_str());
+    let lexed = git_mention(words(), true);
+    let glob_only = git_mention([normalized.as_str()], false).is_none()
+        && git_mention(words(), false).is_none();
     let mention = match (raw, lexed) {
         (Some("git_unproven"), _) | (_, Some("git_unproven")) => Some("git_unproven"),
         _ => raw.or(lexed),
@@ -3045,15 +3116,72 @@ fn legacy_irreversible_action(command: &str) -> Option<&'static str> {
         && commands.iter().any(|argv| {
             argv.first()
                 .is_some_and(|w| shell_assignment(&w.text).is_some())
-                || argv.iter().any(|w| names_git_dir(&w.text))
+                || names_git_path(argv)
+                || argv.iter().any(|w| pathspec_from_file(&w.text))
         })
     {
         return Some("git_unproven");
     }
+    // `git <local> > file`: one command, so the line cannot plant a file and also run Git on it.
+    let file_ok = sinks.files.iter().all(|f| {
+        commands.len() == 1
+            && commands[0][0].text == "git"
+            && !names_git_dir(f)
+            && git_mention([f.as_str()], true).is_none()
+    });
     commands
         .iter()
-        .find_map(|argv| simple_irreversible_action(argv, mention))
-        .or(if unsafe_output { mention } else { None })
+        .find_map(|argv| simple_irreversible_action(argv, mention, glob_only))
+        .or(if sinks.unsafe_output || !file_ok {
+            mention
+        } else {
+            None
+        })
+}
+
+// `--pathspec-from-file` (or an abbreviation) reads pathspecs from a file the line may have planted.
+fn pathspec_from_file(word: &str) -> bool {
+    word.strip_prefix("--").is_some_and(|long| {
+        let key = long.split('=').next().unwrap_or(long);
+        !key.is_empty() && "pathspec-from-file".starts_with(key)
+    })
+}
+
+// names_git_dir over a command's words, except the single value of `-m`/`-am`/`--message`
+// (or `--message=…`) before any `--`: a commit message is text, not a path.
+fn names_git_path(argv: &[ShellWord]) -> bool {
+    let mut words = argv.iter().map(|w| w.text.as_str());
+    let text_sub = words.next().is_some_and(|p| p == "git") && {
+        let rest: Vec<&str> = words.clone().collect();
+        let sub = rest
+            .iter()
+            .position(|w| !matches!(*w, "--no-pager" | "-P" | "--no-optional-locks"));
+        sub.is_some_and(|i| {
+            matches!(rest[i], "commit" | "tag" | "merge")
+                || (matches!(rest[i], "stash" | "notes")
+                    && rest.get(i + 1) == Some(&if rest[i] == "stash" { "push" } else { "add" }))
+        })
+    };
+    let mut after_dashes = false;
+    let mut skip = false;
+    for w in argv.iter().map(|w| w.text.as_str()) {
+        let message = text_sub && !after_dashes;
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        after_dashes |= w == "--";
+        if message && w.starts_with("--message=") {
+            continue;
+        }
+        if message && matches!(w, "-m" | "-am" | "--message") {
+            skip = true;
+            continue;
+        }
+        if names_git_dir(w) {
+            return true;
+        }
+    }
+    false
 }
 
 // Local work and reads (fetch/pull/clone may use the network).
@@ -3062,9 +3190,13 @@ const GIT_LOCAL: &str = "status log diff show rev-parse rev-list ls-files ls-tre
 // Utilities permitted on lines that mention Git/gh.
 const SAFE_TEXT: &str = "echo printf cat ls head tail wc cd pwd test [ true false basename dirname realpath readlink mkdir touch grep egrep fgrep cut tr jq diff which";
 
+// Programs with no exec option, allowed where only a glob (not a literal git/gh) is the mention.
+const GLOB_INERT: &str = "cp mv rm ln";
+
 fn simple_irreversible_action(
     argv: &[ShellWord],
     mention: Option<&'static str>,
+    glob_only: bool,
 ) -> Option<&'static str> {
     let assignments = argv
         .iter()
@@ -3089,6 +3221,7 @@ fn simple_irreversible_action(
         Some("git_unproven")
     } else if SAFE_TEXT
         .split_ascii_whitespace()
+        .chain(GLOB_INERT.split_ascii_whitespace().filter(|_| glob_only))
         .any(|word| word == program)
     {
         // `printf -v NAME` assigns a variable such as PATH without `NAME=`.
@@ -3154,7 +3287,8 @@ fn git_irreversible_action(mut args: &[ShellWord]) -> Option<&'static str> {
 
 fn git_option_unproven(sub: &str, word: &ShellWord) -> bool {
     let arg = word.text.as_str();
-    if arg.contains("::") || (word.glob && sub != "add") {
+    let refspec = sub == "fetch" && (arg.starts_with("refs/") || arg.starts_with("+refs/"));
+    if arg.contains("::") || (word.glob && sub != "add" && !refspec) {
         return true;
     }
     if let Some(long) = arg.strip_prefix("--") {
@@ -5918,9 +6052,6 @@ mod tests {
             (
                 "S12 redirect forms",
                 &[
-                    "git status >out",
-                    "git status 2>out",
-                    "git status 1>/dev/null",
                     "git status >>/dev/null",
                     "git status >|/dev/null",
                     "git status 3>/dev/null",
@@ -6142,7 +6273,7 @@ mod tests {
             ),
             ("S8", "git ls-remote origin", None),
             ("S8", "git commit -F message.txt", None),
-            ("S8", "git show HEAD@{1}", Some("git_unproven")),
+            ("S8", "git show HEAD@{1}", None),
             ("S8", "git status; echo $?", Some("git_unproven")),
             (
                 "S8",
@@ -6364,6 +6495,99 @@ mod tests {
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    // fuB2 (chela#234): over-match fixes and the GIT~1 / --pathspec-from-file tightening.
+    // N = new allow, D = stays denied, P = pin, F = new deny.
+    #[test]
+    fn p5c2b1_fub2_boundaries() {
+        p5d_labels(&[
+            ("cp a *", None),
+            ("cp src/* dst/", None),
+            ("rm -f *", None),
+            ("mv a *", None),
+            ("ln -s * x", None),
+            ("make *", Some("git_unproven")),
+            ("tar czf x *", Some("git_unproven")),
+            ("cp a * && sh x", Some("git_unproven")),
+            ("env *", Some("agent_spawn_unproven")),
+            ("./cp a *", Some("git_unproven")),
+            ("cp a * .git/", Some("git_unproven")),
+            ("A=1 cp a *", Some("git_unproven")),
+            ("cp a *; git push o x", Some("git_unproven")),
+            ("cp a * > f", Some("git_unproven")),
+            ("foo *.rs", Some("git_unproven")),
+            ("git fetch origin +refs/heads/*:refs/heads/*", None),
+            ("git fetch origin refs/tags/*:refs/tags/*", None),
+            ("git fetch origin '+refs/heads/*:refs/heads/*'", None),
+            ("git fetch origin *", Some("git_unproven")),
+            ("git fetch o -*", Some("git_unproven")),
+            ("git pull o +refs/heads/*:x", Some("git_unproven")),
+            (
+                "git fetch --upload-pack=h o +refs/heads/*:refs/heads/*",
+                Some("git_unproven"),
+            ),
+            ("git fetch o refs/heads/*::x", Some("git_unproven")),
+            ("git fetch o x*:refs/heads/*", Some("git_unproven")),
+            ("git diff 1>/dev/null", None),
+            ("git diff > f", None),
+            ("git status 2>out", None),
+            ("git status >out", None),
+            ("git log > out.txt", None),
+            ("git show HEAD@{1}", None),
+            ("git rev-parse @{u}", None),
+            ("git log @{-1}", None),
+            ("git log @{upstream}..HEAD", None),
+            ("git log @{push}", None),
+            ("git diff > .git/config", Some("git_unproven")),
+            ("git show x:c > GIT~1/config", Some("git_unproven")),
+            (
+                "git show x:c > d/config && git -C d fetch o",
+                Some("git_unproven"),
+            ),
+            ("echo c > d/config; git status", Some("git_unproven")),
+            ("git diff >> f", Some("git_unproven")),
+            ("git diff > *", Some("git_unproven")),
+            ("git show x:c > ~/.config/git/config", Some("git_unproven")),
+            ("gh pr view 1 --json state > pr.json", Some("gh_unproven")),
+            ("git log HEAD@{1,2}", Some("git_unproven")),
+            ("git log ${x}", Some("git_unproven")),
+            (r#"git commit -m "$(cat msg)""#, Some("git_unproven")),
+            ("git diff 3>f", Some("git_unproven")),
+            ("git diff > f; git status", Some("git_unproven")),
+            ("git diff > 'f'", Some("git_unproven")),
+            ("git diff > ~/x", Some("git_unproven")),
+            ("git diff &> f", Some("git_unproven")),
+            ("git log HEAD@{x}", Some("git_unproven")),
+            ("git log HEAD@{}", Some("git_unproven")),
+            ("echo git > f", Some("git_unproven")),
+            ("git push o x > f", Some("git_push")),
+            (r#"git commit -m "fix .git/ paths""#, None),
+            (r#"git commit -am "x .git/y""#, None),
+            (r#"git commit --message=".git/ docs""#, None),
+            (r#"git stash push -m "x .git/y""#, None),
+            ("git checkout -m .git/hooks/x", Some("git_unproven")),
+            ("git commit -m msg .git/x", Some("git_unproven")),
+            ("git commit -Fm .git/x", Some("git_unproven")),
+            ("git stash push -m x -- .git/y", Some("git_unproven")),
+            ("cp 'a[' b", None),
+            ("echo g[t push | tr '[' i | sh", Some("git_unproven")),
+            (r#"echo "fix [WIP" && cargo test"#, Some("git_unproven")),
+            ("git -C .git commit -m x", Some("git_unproven")),
+            ("git status && ./cat", Some("git_unproven")),
+            (
+                "git checkout evil -- GIT~1/hooks/post-checkout",
+                Some("git_unproven"),
+            ),
+            ("git add git~1/config", Some("git_unproven")),
+            ("git restore --source=e -- GITCON~1", Some("git_unproven")),
+            ("git checkout e -- G?T~1/hooks/x", Some("git_unproven")),
+            ("git add --pathspec-from-file=list", Some("git_unproven")),
+            ("git add --pathspec-from-file list", Some("git_unproven")),
+            (r#"git checkout e -- "a\GITMOD~1\x""#, Some("git_unproven")),
+            ("git log -1 HEAD~1", None),
+            ("git show gitlab~1", None),
+        ]);
     }
 
     #[test]
