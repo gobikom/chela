@@ -1,8 +1,0 @@
-cargo:rerun-if-changed=build.rs
-cargo:rerun-if-changed=build_version.rs
-cargo:rerun-if-env-changed=CHELA_BUILD_SHA
-cargo:rerun-if-changed=/Users/620655/Documents/GitHub/chela-pub/.git/worktrees/chela-fuH2b/HEAD
-cargo:rerun-if-changed=/Users/620655/Documents/GitHub/chela-pub/.git/worktrees/chela-fuH2b/commondir
-cargo:rerun-if-changed=/Users/620655/Documents/GitHub/chela-pub/.git/worktrees/chela-fuH2b/../../refs/heads/fix/fuH2b-group-lifecycle
-cargo:rerun-if-changed=/Users/620655/Documents/GitHub/chela-pub/.git/worktrees/chela-fuH2b/../../packed-refs
-cargo:rustc-env=CHELA_BUILD_VERSION=1.60.0+7aae927
