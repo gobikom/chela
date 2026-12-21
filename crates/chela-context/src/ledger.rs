@@ -3218,9 +3218,42 @@ mod tests {
     /// A real, canonical directory named `name` under the temp dir (chela#112: intake and every
     /// scheduling read resolve the cwd, so a test cwd has to exist).
     fn cwd_dir(name: &str) -> String {
-        let dir = std::env::temp_dir().join("chela-ledger-cwd").join(name);
+        // chela#279: unique per process, so concurrent test binaries (nextest) never share a
+        // path. Not per test thread: a test shares one cwd with its helper threads by name.
+        // Explicit mode: CI runs under umask 0002.
+        let dir = std::env::temp_dir()
+            .join(format!("chela-ledger-cwd-{}", std::process::id()))
+            .join(name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .unwrap();
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir_all(&dir).unwrap();
         canonical_cwd(&dir).unwrap().as_str().to_string()
+    }
+
+    /// chela#279: the test cwd root is per process (no fixed `/tmp` path shared by concurrent
+    /// test binaries) and owner-only whatever the umask. Red on main: the root was the fixed
+    /// `chela-ledger-cwd`, created with the umask.
+    #[cfg(unix)]
+    #[test]
+    fn test_cwd_root_is_per_process_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::path::PathBuf::from(cwd_dir("mode"));
+        let root = dir.parent().unwrap();
+        let expected = format!("chela-ledger-cwd-{}", std::process::id());
+        assert!(
+            root.file_name().is_some_and(|n| n == expected.as_str()),
+            "{root:?}"
+        );
+        let mode = std::fs::metadata(root).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
     }
 
     /// The [`CanonCwd`] of [`cwd_dir`]`(name)`.

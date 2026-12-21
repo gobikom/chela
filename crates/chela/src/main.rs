@@ -747,7 +747,20 @@ fn warn_model_registry(message: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr(), "[chela] {message}");
 }
 
+/// `CHELA_MODEL_REGISTRY`, trimmed and non-empty (a test thread can pin it away, see `tests`).
+fn model_registry_env() -> Option<String> {
+    #[cfg(test)]
+    if tests::registry_lookup_pinned() {
+        return None;
+    }
+    non_empty_env("CHELA_MODEL_REGISTRY")
+}
+
 fn model_registry_home() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(home) = tests::pinned_registry_home() {
+        return home;
+    }
     non_empty_env("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| non_empty_env("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
@@ -760,11 +773,7 @@ fn resolve_models(
     fallbacks: &mut Vec<String>,
     flag: Option<&std::path::Path>,
 ) -> Result<Option<Registry>, String> {
-    let lookup = model_registry::locate(
-        flag,
-        non_empty_env("CHELA_MODEL_REGISTRY"),
-        model_registry_home(),
-    );
+    let lookup = model_registry::locate(flag, model_registry_env(), model_registry_home());
     let missing = matches!(lookup, Lookup::Missing);
     let registry = match lookup {
         Lookup::ExplicitMissing(path) => {
@@ -2510,17 +2519,14 @@ fn run_models_status(json: bool, model: Option<String>, fallbacks: Vec<String>) 
         eprintln!("chela: could not load model configuration");
         return 10;
     };
-    let (registry, registry_status) = match model_registry::locate(
-        None,
-        non_empty_env("CHELA_MODEL_REGISTRY"),
-        model_registry_home(),
-    ) {
-        Lookup::Missing | Lookup::ExplicitMissing(_) => (None, "missing"),
-        Lookup::Found(path) => match model_registry::load(&path) {
-            Ok(registry) => (Some(registry), "ok"),
-            Err(_) => (None, "invalid"),
-        },
-    };
+    let (registry, registry_status) =
+        match model_registry::locate(None, model_registry_env(), model_registry_home()) {
+            Lookup::Missing | Lookup::ExplicitMissing(_) => (None, "missing"),
+            Lookup::Found(path) => match model_registry::load(&path) {
+                Ok(registry) => (Some(registry), "ok"),
+                Err(_) => (None, "invalid"),
+            },
+        };
     let strip_prefix = |id: String| match id.strip_prefix(chela_providers::CHELA_MODEL_PREFIX) {
         Some(id) => id.to_owned(),
         None => id,
@@ -6938,6 +6944,7 @@ fn build_runtime_with_emitter(
     .with_max_iterations(config.loop_config().max_iterations)
     .with_max_retries(config.loop_config().max_retries)
     .with_verify_config(config.verify_config().clone())
+    .with_git_author(config.git_author().cloned())
     // chela#1346: keep the nudge text the session may add so a crossing `/model`
     // switch can rebuild the model-mode guidance sections exactly.
     .with_intent_nudge((options.intent_nudge && !hermetic).then_some(intent_nudge::INTENT_NUDGE))
@@ -13253,24 +13260,90 @@ mod tests {
     use chela_kernel::{RuntimeError, TaskOutcome, TaskState, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
 
+    thread_local! {
+        /// chela#279: this test thread's pinned registry home (see `sandbox_registry_lookup`).
+        static PINNED_REGISTRY_HOME: std::cell::RefCell<Option<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn pinned_registry_home() -> Option<std::path::PathBuf> {
+        PINNED_REGISTRY_HOME.with(|home| home.borrow().clone())
+    }
+
+    pub(super) fn registry_lookup_pinned() -> bool {
+        PINNED_REGISTRY_HOME.with(|home| home.borrow().is_some())
+    }
+
     /// `Cli::parse` now does the contract §4 default-registry filesystem lookup; on a host
     /// where that file exists (this feature's own target hosts, §2) tests asserting
-    /// `registry: None` would fail — CI was only green because CI containers lack it. Pin
-    /// `XDG_CONFIG_HOME` to an empty scratch dir once, and clear `CHELA_MODEL_REGISTRY`.
+    /// `registry: None` would fail — CI was only green because CI containers lack it. Pin the
+    /// lookup home to an empty scratch dir and ignore `CHELA_MODEL_REGISTRY`, for THIS test
+    /// thread only (chela#279: the former process-wide `set_var` raced every other test's
+    /// `getenv`, and the env-locked tests that change `XDG_CONFIG_HOME`).
     fn sandbox_registry_lookup() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let scratch =
-                std::env::temp_dir().join(format!("chela-test-xdg-{}", std::process::id()));
-            std::fs::create_dir_all(&scratch).expect("scratch xdg dir");
-            std::env::set_var("XDG_CONFIG_HOME", &scratch);
-            std::env::remove_var("CHELA_MODEL_REGISTRY");
-        });
+        if registry_lookup_pinned() {
+            return;
+        }
+        let scratch = std::env::temp_dir().join(format!("chela-test-xdg-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).expect("scratch xdg dir");
+        // Explicit mode: CI runs under umask 0002.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700))
+                .expect("scratch xdg mode");
+        }
+        PINNED_REGISTRY_HOME.with(|home| *home.borrow_mut() = Some(scratch));
     }
 
     fn args(list: &[&str]) -> Vec<String> {
         sandbox_registry_lookup();
         list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// chela#279: `args()` pins the registry lookup for its own thread and never touches the
+    /// process environment. The planted values are set on a child process only; red on main,
+    /// where `args()` removed `CHELA_MODEL_REGISTRY` and set `XDG_CONFIG_HOME` process-wide.
+    #[test]
+    fn args_pins_the_registry_lookup_without_touching_the_process_env() {
+        let planted =
+            std::env::temp_dir().join(format!("chela-279-planted-{}", std::process::id()));
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::args_registry_pin_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("CHELA_MODEL_REGISTRY", &planted)
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success()
+                && stdout.contains("1 passed")
+                && stdout.contains(&format!(
+                    "registry-env-seen={:?}",
+                    planted.to_str().unwrap()
+                )),
+            "child failed or did not run: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Body of the test above. Valid in a normal run too (the env is only compared with itself).
+    #[test]
+    fn args_registry_pin_child() {
+        let registry = std::env::var_os("CHELA_MODEL_REGISTRY");
+        let xdg = std::env::var_os("XDG_CONFIG_HOME");
+        println!(
+            "registry-env-seen={:?}",
+            registry.as_ref().and_then(|v| v.to_str()).unwrap_or("")
+        );
+        assert!(Cli::parse(&args(&["-p", "x"])).is_ok());
+        assert_eq!(std::env::var_os("CHELA_MODEL_REGISTRY"), registry);
+        assert_eq!(std::env::var_os("XDG_CONFIG_HOME"), xdg);
     }
 
     /// chela#651 P1b (review r1 #688): the composite forwards `on_approval_request`
@@ -17563,11 +17636,18 @@ truncated-stream gap"
 
     #[test]
     fn process_start_parent_call_id_reads_the_env_var() {
-        std::env::set_var("CHELA_PARENT_CALL_ID", "toolu_42");
-        assert_eq!(super::parent_call_id().as_deref(), Some("toolu_42"));
-        std::env::set_var("CHELA_PARENT_CALL_ID", "");
-        assert_eq!(super::parent_call_id(), None);
-        std::env::remove_var("CHELA_PARENT_CALL_ID");
+        // chela#279: under the env lock, restored on drop (was a bare set/remove, which also
+        // left a caller's own value deleted).
+        let _lock = test_env_lock();
+        {
+            let _id = EnvVarGuard::set_str("CHELA_PARENT_CALL_ID", "toolu_42");
+            assert_eq!(super::parent_call_id().as_deref(), Some("toolu_42"));
+        }
+        {
+            let _id = EnvVarGuard::set_str("CHELA_PARENT_CALL_ID", "");
+            assert_eq!(super::parent_call_id(), None);
+        }
+        let _id = EnvVarGuard::unset("CHELA_PARENT_CALL_ID");
         assert_eq!(super::parent_call_id(), None);
     }
 

@@ -2129,15 +2129,27 @@ fn reap_bounded(child: &mut std::process::Child, grace: std::time::Duration) -> 
 /// chela#675: the command is its own process group and, when `token` is
 /// installed and cancelled, is torn down like the bash tool's tree
 /// (group SIGTERM → [`TERM_GRACE`] → SIGKILL) instead of running on.
-fn run_verify_command(
+/// chela#280: `git_author` is the operator's `git.author`; the child gets the same author
+/// and `user.useConfigOnly` as a bash-tool child (see `GitAuthor::apply_to`).
+fn run_verify_command_as(
     command: &str,
     token: Option<&crate::interrupt::CancellationToken>,
+    git_author: Option<&crate::config::GitAuthor>,
 ) -> VerifyCommandResult {
     run_verify_command_if(
         chela_policy::process_registry::process_tree_supervision_supported(),
         command,
         token,
+        git_author,
     )
+}
+
+#[cfg(test)]
+fn run_verify_command(
+    command: &str,
+    token: Option<&crate::interrupt::CancellationToken>,
+) -> VerifyCommandResult {
+    run_verify_command_as(command, token, None)
 }
 
 /// chela#1178 T4: the pre-spawn gate. When the OS cannot supervise the process tree the
@@ -2147,11 +2159,12 @@ fn run_verify_command_if(
     supported: bool,
     command: &str,
     token: Option<&crate::interrupt::CancellationToken>,
+    git_author: Option<&crate::config::GitAuthor>,
 ) -> VerifyCommandResult {
     if !supported {
         return verify_refused();
     }
-    spawn_verify_command(command, token)
+    spawn_verify_command(command, token, git_author)
 }
 
 #[cfg(test)]
@@ -2177,6 +2190,7 @@ fn verify_refused() -> VerifyCommandResult {
 fn spawn_verify_command(
     _command: &str,
     _token: Option<&crate::interrupt::CancellationToken>,
+    _git_author: Option<&crate::config::GitAuthor>,
 ) -> VerifyCommandResult {
     verify_refused()
 }
@@ -2185,6 +2199,7 @@ fn spawn_verify_command(
 fn spawn_verify_command(
     command: &str,
     token: Option<&crate::interrupt::CancellationToken>,
+    git_author: Option<&crate::config::GitAuthor>,
 ) -> VerifyCommandResult {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
@@ -2204,6 +2219,10 @@ fn spawn_verify_command(
     // chela#1288 F6: a repo-configured command, not a provider client: no provider key, as for
     // bash. GH_TOKEN/GITHUB_TOKEN stay: verify commands may run gh (unsandboxed bash keeps them).
     chela_policy::child_env::scrub_credentials_std(&mut cmd);
+    // chela#280: after the scrub, so nothing removes it.
+    if let Some(author) = git_author {
+        author.apply_to(&mut cmd);
+    }
     #[cfg(test)]
     VERIFY_SPAWNS.with(|n| n.set(n.get() + 1));
     let mut child = match cmd.spawn() {
@@ -3026,6 +3045,8 @@ pub struct ConversationRuntime<C, T> {
     session_store: Option<SessionStore>,
     /// chela#287: operator-configured verify-before-done settings.
     verify_config: crate::config::VerifyConfig,
+    /// chela#280: the operator's `git.author`, applied to verify / `test_after_edit` children.
+    git_author: Option<crate::config::GitAuthor>,
     /// agent-devops#1382: registry prices and windows; `None` keeps the builtin table.
     model_table: Option<std::sync::Arc<chela_context::ModelTable>>,
     /// chela#287: how many times verify failed in the current turn.
@@ -3291,6 +3312,7 @@ where
             completed_tasks: Vec::new(),
             session_store: None,
             verify_config: crate::config::VerifyConfig::default(),
+            git_author: None,
             model_table: None,
             verify_attempt_count: 0,
             memory_config: crate::config::MemoryConfig::default(),
@@ -4225,6 +4247,13 @@ where
         );
     }
 
+    /// chela#280: the operator's `git.author`, applied to verify and `test_after_edit` children.
+    #[must_use]
+    pub fn with_git_author(mut self, author: Option<crate::config::GitAuthor>) -> Self {
+        self.git_author = author;
+        self
+    }
+
     /// chela#287: configure verify-before-done gate.
     #[must_use]
     pub fn with_verify_config(mut self, config: crate::config::VerifyConfig) -> Self {
@@ -4331,7 +4360,8 @@ where
                 break;
             }
             self.observer.on_verify_command(cmd);
-            let result = run_verify_command(cmd, self.interrupt_token.as_ref());
+            let result =
+                run_verify_command_as(cmd, self.interrupt_token.as_ref(), self.git_author.as_ref());
             if result.refused {
                 // chela#1178 T4: refused before spawn. A failed attempt (it counts), never an
                 // interrupt: no turn stopped and retrying `done` cannot make it pass.
@@ -7493,7 +7523,11 @@ where
                             notes: String::new(),
                         }
                     } else {
-                        run_verify_command(test_cmd, self.interrupt_token.as_ref())
+                        run_verify_command_as(
+                            test_cmd,
+                            self.interrupt_token.as_ref(),
+                            self.git_author.as_ref(),
+                        )
                     };
                     let test_output = if test_result.refused {
                         format!(
@@ -11099,13 +11133,13 @@ mod tests {
     #[test]
     fn a_verify_command_is_refused_with_zero_spawns_when_supervision_is_unsupported() {
         let before = super::VERIFY_SPAWNS.with(std::cell::Cell::get);
-        let result = super::run_verify_command_if(false, "true", None);
+        let result = super::run_verify_command_if(false, "true", None, None);
         assert!(result.refused && !result.cancelled && result.return_code.is_none());
         assert!(result.stderr.contains("refused"));
         assert_eq!(super::VERIFY_SPAWNS.with(std::cell::Cell::get), before);
         #[cfg(unix)]
         {
-            let ran = super::run_verify_command_if(true, "true", None);
+            let ran = super::run_verify_command_if(true, "true", None, None);
             assert!(!ran.cancelled);
             assert_eq!(super::VERIFY_SPAWNS.with(std::cell::Cell::get), before + 1);
         }
@@ -11481,6 +11515,120 @@ mod tests {
             !marker.exists(),
             "the verify command sourced the planted BASH_ENV"
         );
+    }
+
+    /// chela#280: clears the git identity variables a CI or dev host may export, restoring
+    /// them on drop. Held together with `test_env_lock`.
+    struct GitEnvClear(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl GitEnvClear {
+        fn new() -> Self {
+            let keys = [
+                "GIT_AUTHOR_NAME",
+                "GIT_AUTHOR_EMAIL",
+                "GIT_COMMITTER_NAME",
+                "GIT_COMMITTER_EMAIL",
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_GLOBAL",
+            ];
+            let saved = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+            for key in keys {
+                std::env::remove_var(key);
+            }
+            Self(saved)
+        }
+    }
+
+    impl Drop for GitEnvClear {
+        fn drop(&mut self) {
+            for (key, value) in self.0.drain(..) {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    fn chela_author() -> crate::config::GitAuthor {
+        crate::config::GitAuthor::parse("chela <chela@example.invalid>").expect("author")
+    }
+
+    /// chela#280: the configured `git.author` reaches the verify child exactly as it reaches a
+    /// bash-tool child, with `user.useConfigOnly=true` in the `GIT_CONFIG_*` block. Without
+    /// an author nothing is added. Red on main: `run_verify_command_as` does not exist.
+    #[cfg(unix)]
+    #[test]
+    fn verify_child_gets_the_configured_git_author() {
+        let _guard = crate::test_env_lock();
+        let _git = GitEnvClear::new();
+        let author = chela_author();
+        let result = super::run_verify_command_as("env", None, Some(&author));
+        let env: std::collections::HashMap<&str, &str> = result
+            .stdout
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .collect();
+        assert_eq!(
+            env.get("GIT_AUTHOR_NAME"),
+            Some(&"chela"),
+            "{}",
+            result.stdout
+        );
+        assert_eq!(env.get("GIT_AUTHOR_EMAIL"), Some(&"chela@example.invalid"));
+        let count: usize = env["GIT_CONFIG_COUNT"].parse().expect("count");
+        let index = (0..count)
+            .find(|i| {
+                env.get(format!("GIT_CONFIG_KEY_{i}").as_str()) == Some(&"user.useConfigOnly")
+            })
+            .expect("useConfigOnly key present");
+        assert_eq!(count, index + 1, "block rebuilt exactly once");
+        assert_eq!(
+            env.get(format!("GIT_CONFIG_VALUE_{index}").as_str()),
+            Some(&"true")
+        );
+
+        let none = super::run_verify_command_as("env", None, None);
+        assert!(
+            !none
+                .stdout
+                .lines()
+                .any(|l| l.starts_with("GIT_AUTHOR_NAME=")),
+            "no author configured, none applied: {}",
+            none.stdout
+        );
+    }
+
+    /// chela#280: a verify command that commits is authored by `git.author`; the committer is
+    /// the repo-local identity (useConfigOnly refuses an invented one).
+    #[cfg(unix)]
+    #[test]
+    fn verify_commit_is_authored_by_config() {
+        let _guard = crate::test_env_lock();
+        let _git = GitEnvClear::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Op"]);
+        git(&["config", "user.email", "op@example.invalid"]);
+        let command = format!(
+            "cd '{}' && git commit --allow-empty -qm v && git log -1 --format='%an <%ae>|%cn'",
+            repo.display()
+        );
+        let author = chela_author();
+        let result = super::run_verify_command_as(&command, None, Some(&author));
+        assert!(result.return_code.is_none(), "{}", result.stderr);
+        assert_eq!(result.stdout.trim(), "chela <chela@example.invalid>|Op");
     }
 
     /// chela#1288 F6: provider API keys never reach a verify / test_after_edit child, while an
@@ -21228,6 +21376,45 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
 
             assert_eq!(summary.iterations, 1, "done accepted on first try");
             assert_eq!(summary.ended, TurnEnd::Done);
+        }
+
+        /// chela#280: the runtime threads `with_git_author` into the `verify_commands` gate: the
+        /// same command passes with the builder and blocks `done` without it.
+        #[cfg(unix)]
+        #[test]
+        fn runtime_verify_gate_runs_as_the_configured_author() {
+            let _guard = crate::test_env_lock();
+            let _git = super::GitEnvClear::new();
+            let config = || crate::config::VerifyConfig {
+                verify_before_done: true,
+                verify_commands: vec!["test \"$GIT_AUTHOR_NAME\" = chela".to_string()],
+                verify_require_all_acs: true,
+                max_verify_attempts: 5,
+                test_after_edit: None,
+            };
+            let build = |with_author: bool| {
+                let runtime = ConversationRuntime::new(
+                    Session::new(),
+                    DoneApi::success(),
+                    done_executor(),
+                    PermissionPolicy::allow_all(),
+                    vec!["system".to_string()],
+                )
+                .with_verify_config(config());
+                if with_author {
+                    runtime.with_git_author(Some(super::chela_author()))
+                } else {
+                    runtime
+                }
+            };
+            let accepted = build(true).run_turn("finish").expect("turn");
+            assert_eq!(accepted.ended, TurnEnd::Done);
+            let blocked = build(false).run_turn("finish").expect("turn");
+            assert_ne!(
+                blocked.ended,
+                TurnEnd::Done,
+                "no author: the gate must fail"
+            );
         }
 
         /// chela#675 review r3 (Important): the honesty markers on a

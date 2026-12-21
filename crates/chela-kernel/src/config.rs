@@ -311,7 +311,46 @@ impl GitAuthor {
             email: email.to_owned(),
         })
     }
+
+    /// chela#210/#280: `harden_env!` hides `~/.gitconfig`, so git would invent `user@hostname`.
+    /// Set only the author, and add `user.useConfigOnly=true` so a missing committer identity
+    /// is refused instead. Shared by the bash tool and the verify commands. Runs before any
+    /// caller `extra_env`, which wins. An inherited `GIT_CONFIG_COUNT` above
+    /// [`MAX_INHERITED_GIT_CONFIG`], or an unparseable one, is not trusted: the block is
+    /// rebuilt from index 0 so the guard is applied exactly once.
+    pub fn apply_to(&self, command: &mut std::process::Command) {
+        command
+            .env("GIT_AUTHOR_NAME", &self.name)
+            .env("GIT_AUTHOR_EMAIL", &self.email);
+        let effective = |command: &std::process::Command, key: &str| -> Option<String> {
+            match command.get_envs().find(|(name, _)| *name == key) {
+                Some((_, value)) => value.map(|v| v.to_string_lossy().into_owned()),
+                None => std::env::var(key).ok(),
+            }
+        };
+        let count = effective(command, "GIT_CONFIG_COUNT")
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .filter(|count| *count <= MAX_INHERITED_GIT_CONFIG)
+            .unwrap_or(0);
+        let existing = (0..count).find(|index| {
+            effective(command, &format!("GIT_CONFIG_KEY_{index}")).as_deref()
+                == Some(USE_CONFIG_ONLY)
+        });
+        let index = existing.unwrap_or(count);
+        command
+            .env(format!("GIT_CONFIG_KEY_{index}"), USE_CONFIG_ONLY)
+            .env(format!("GIT_CONFIG_VALUE_{index}"), "true")
+            .env(
+                "GIT_CONFIG_COUNT",
+                (index + usize::from(existing.is_none())).to_string(),
+            );
+    }
 }
+
+/// The git config key `apply_to` sets so a missing committer identity is refused.
+pub const USE_CONFIG_ONLY: &str = "user.useConfigOnly";
+/// Largest inherited `GIT_CONFIG_COUNT` worth scanning (see [`GitAuthor::apply_to`]).
+const MAX_INHERITED_GIT_CONFIG: usize = 1024;
 
 /// Operator-only GitHub access settings for filesystem-confined Bash.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

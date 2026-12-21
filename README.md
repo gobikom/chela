@@ -98,6 +98,7 @@ in an operator-configured `extra_env` (the operator's secrets injection, not mod
 overrides the config. An `extra_env` that sets `GIT_CONFIG_COUNT` or `GIT_CONFIG_KEY_n` can
 also drop the no-fallback guard on unsupervised paths. With no `git.author`, the child environment is unchanged. This is
 attribution, not a security boundary: a command can still set `GIT_AUTHOR_*` itself.
+The repo-configured verify commands (`verify_commands`, `test_after_edit`) run with the same author and `user.useConfigOnly` guard.
 Commits are attributed to chela so the history shows which changes the harness made.
 
 ## Sandbox configuration
