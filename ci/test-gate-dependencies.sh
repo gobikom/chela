@@ -168,11 +168,15 @@ ci/provision-toolchain.sh
 #   gate-rules-guard.sh       needs <base-ref> <head-ref>; pure bash + git (chela#417)
 #   bench-branch-check.sh     needs <files.tsv> <count> <branch>; pure bash + grep/tr (chela#647)
 #   ci-heavy.sh               needs a command; exercised by ci/test-local-gates.sh
+#   ci-test.sh                runs the workspace tests (cargo test / nextest): invoking it
+#                             would run the whole suite, not probe a dependency; exercised by
+#                             ci/test-ci-provision.sh (P15-P17)
 #   ci-selftest-scope.sh      needs a command (no-arg run is a usage error, exit 2); bash + git
 #                             + coreutils/awk; exercised by ci/test-ci-selftest-scope.sh (batch BCI)
 NOT_DEPENDENCY_TESTABLE="
 scripts/ci-heavy.sh
 scripts/ci-selftest-scope.sh
+scripts/ci-test.sh
 scripts/bench-separation-gate.sh
 scripts/gate-rules-guard.sh
 scripts/bench-branch-check.sh
