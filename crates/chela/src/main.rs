@@ -8582,6 +8582,7 @@ fn orchestrate_restricted(o: &CommonOptions) -> bool {
         || o.hermetic.is_some()
 }
 
+#[cfg(unix)]
 fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#651 P1a: framed input is a different loop entirely (reader
     // thread, demux, spools). Plain-line mode falls through UNCHANGED — the
