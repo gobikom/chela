@@ -3,7 +3,7 @@
 **The lean, learning agent harness.**
 
 chela replaces Claude Code / Codex CLI as the runtime for OpenClaw pool agents:
-a Rust kernel with CI-enforced LOC budgets (`loc-budget.toml`, total ceiling 57 512) that moves guardrails, task state, and
+a Rust kernel with CI-enforced LOC budgets (`loc-budget.toml`, total ceiling = the sum of the per-crate caps) that moves guardrails, task state, and
 verify-before-done from prompt prose into kernel code. Full rationale and
 architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
 

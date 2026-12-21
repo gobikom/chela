@@ -13,7 +13,7 @@
 # change when the counting was corrected to match — only the quantity measured did.
 # Excluded test LOC is reported per crate by the gate, so it stays observable.
 # A crate dir not listed here fails the gate (allowlist).
-# Comments between the budgets table header and the total table header must not contain an
+# Comments between the budgets table header and the next table header must not contain an
 # equals sign or a square bracket: scripts/loc-gate.sh reads every line in that region that
 # has an equals sign as a row (a non-numeric row fails the gate), and ci/test-loc-gate.sh
 # cuts that region at its first square bracket. Comments above the budgets table header must

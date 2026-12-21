@@ -939,6 +939,84 @@ if ! grep -q "^loc-gate: sum of caps 22, measured total 6$" <<<"$sum_output" \
   printf '%s\n' "$sum_output"; exit 1
 fi
 rm -rf "$SUM_TREE"
+# 7c. Header variants, duplicate rows, a stray `max =` line, and the base -> head delta line.
+expect_fail() { # $1 = label, $2 = tree, $3 = required message regex
+  local ec=0 out
+  out=$(cd "$2" && scripts/loc-gate.sh 2>&1) || ec=$?
+  if [ "$ec" -eq 0 ] || ! grep -Eq "$3" <<<"$out"; then
+    echo "SELF-TEST FAIL: $1 must fail with /$3/ (exit $ec), got:"
+    printf '%s\n' "$out"; exit 1
+  fi
+  rm -rf "$2"
+}
+# (A-L1) every spelling of the [total] header is refused, not just the literal one.
+for hdr in '[ total ]' '  [total]' $'\t[total]' '["total"]' '[total] # note'; do
+  T=$(derived_tree 'alpha = 10' alpha:3)
+  printf '\n%s\nmax = 10\n' "$hdr" >> "$T/loc-budget.toml"
+  expect_fail "a [total] header spelled '$hdr'" "$T" '\[total\] was removed'
+done
+# (A-L2) a duplicate crate row is refused and names the crate (the last row used to win).
+T=$(derived_tree 'alpha = 1\nalpha = 99999' alpha:3)
+expect_fail "a duplicate crate row (small first)" "$T" "crate 'alpha' has more than one row"
+T=$(derived_tree 'alpha = 99999\nalpha = 1' alpha:3)
+expect_fail "a duplicate crate row (large first)" "$T" "crate 'alpha' has more than one row"
+# (B-L3) an orphan `max =` line in [budgets] says max/[total] are gone, not "no directory".
+T=$(derived_tree 'alpha = 10\nmax = 115807' alpha:3)
+expect_fail "an orphan max line" "$T" "max and \[total\] no longer exist"
+T=$(derived_tree 'alpha = 10\nmax = 115807' alpha:3)
+orphan_out=$(cd "$T" && scripts/loc-gate.sh 2>&1 || true)
+if grep -q "no directory" <<<"$orphan_out"; then
+  echo "SELF-TEST FAIL: an orphan max line must not be reported as a missing directory, got:"
+  printf '%s\n' "$orphan_out"; exit 1
+fi
+rm -rf "$T"
+# (M1) base -> head delta: a git scratch tree whose base commit has caps 10+5=15 and whose head
+# has 10+9=19 prints "base 15 -> head 19 (+4)", also in the step summary; no base is a note only.
+git_tree() { # $1 = base body, $2 = head body, rest = crates
+  local base=$1 head=$2 tree; shift 2
+  tree=$(derived_tree "$base" "$@")
+  ( cd "$tree" && git init -q && git add -A \
+    && git -c user.name=t -c user.email=t@t commit -q -m base && git tag locbase \
+    && printf '[budgets]\n%b\n' "$head" > loc-budget.toml )
+  printf '%s' "$tree"
+}
+D_TREE=$(git_tree 'alpha = 10\nbeta = 5' 'alpha = 10\nbeta = 9' alpha:3 beta:2)
+D_SUM="$D_TREE/step-summary.md"
+d_out=$(cd "$D_TREE" && LOC_GATE_BASE_REF=locbase GITHUB_STEP_SUMMARY="$D_SUM" scripts/loc-gate.sh 2>&1) \
+  || { echo "SELF-TEST FAIL: a clean tree with a base must pass, got:"; printf '%s\n' "$d_out"; exit 1; }
+want="loc-gate: sum of caps: base 15 -> head 19 (+4)"
+if ! grep -qxF "$want" <<<"$d_out" || ! grep -qxF "$want" "$D_SUM"; then
+  echo "SELF-TEST FAIL: expected '$want' on stdout and in the step summary, got:"
+  printf '%s\n' "$d_out"; exit 1
+fi
+rm -rf "$D_TREE"
+# A lowered sum prints a minus sign.
+D_TREE=$(git_tree 'alpha = 10\nbeta = 5' 'alpha = 10\nbeta = 3' alpha:3 beta:2)
+d_out=$(cd "$D_TREE" && LOC_GATE_BASE_REF=locbase scripts/loc-gate.sh 2>&1 || true)
+if ! grep -qxF "loc-gate: sum of caps: base 15 -> head 13 (-2)" <<<"$d_out"; then
+  echo "SELF-TEST FAIL: a lowered sum must print (-2), got:"; printf '%s\n' "$d_out"; exit 1
+fi
+rm -rf "$D_TREE"
+# Info only, never a pass: a failing gate stays failing with the delta printed...
+D_TREE=$(git_tree 'alpha = 10\nbeta = 5' 'alpha = 10\nbeta = 1' alpha:3 beta:2)
+printf 'const X: u8 = 0;\nconst Y: u8 = 0;\n' >> "$D_TREE/crates/beta/src/lib.rs"
+d_ec=0
+d_out=$(cd "$D_TREE" && LOC_GATE_BASE_REF=locbase scripts/loc-gate.sh 2>&1) || d_ec=$?
+if [ "$d_ec" -eq 0 ] || ! grep -qxF "loc-gate: sum of caps: base 15 -> head 11 (-4)" <<<"$d_out"; then
+  echo "SELF-TEST FAIL: an over-cap crate must still fail (exit $d_ec) with the delta printed, got:"
+  printf '%s\n' "$d_out"; exit 1
+fi
+rm -rf "$D_TREE"
+# ...and a missing base prints the head sum, says so, and does not fail a clean tree.
+N_TREE=$(derived_tree 'alpha = 10\nbeta = 5' alpha:3 beta:2)
+n_ec=0
+n_out=$(cd "$N_TREE" && LOC_GATE_BASE_REF=no-such-ref scripts/loc-gate.sh 2>&1) || n_ec=$?
+if [ "$n_ec" -ne 0 ] || ! grep -q "^loc-gate: sum of caps: head 15 (base unavailable" <<<"$n_out"; then
+  echo "SELF-TEST FAIL: a missing base must be a note, not a failure (exit $n_ec), got:"
+  printf '%s\n' "$n_out"; exit 1
+fi
+rm -rf "$N_TREE"
+
 # The real tree: the printed sum must equal the sum of the real [budgets] rows.
 real_sum=$(python3 - <<'PY'
 import re

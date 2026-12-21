@@ -60,9 +60,32 @@ strip_value() { # drop an inline comment, surrounding quotes and whitespace
   raw=${raw//\"/}
   printf '%s' "$raw" | tr -d ' \t'
 }
+# The total is DERIVED: the sum of every [budgets] row cap (proposal Option A, chela#12). A
+# stored [total] duplicated that sum and was the one line every concurrent PR edited, so it is
+# gone. A stale branch that reintroduces it is refused rather than silently ignored. Every
+# header spelling TOML accepts for the same table is refused (`[ total ]`, an indented
+# `[total]`, a quoted `["total"]`), not just the literal one.
+if grep -Eq '^[[:space:]]*\[[[:space:]]*["'\'']?total["'\'']?[[:space:]]*\]' loc-budget.toml; then
+  echo "LOC-GATE FAIL: [total] was removed; the total is the sum of row caps"
+  echo "               (delete the [total] section from loc-budget.toml and bump only the crate row)"
+  exit 1
+fi
 while IFS='=' read -r k v; do
   k=$(echo "$k" | tr -d ' "'); v=$(strip_value "$v")
   [ -n "$k" ] || continue
+  if [ "$k" = max ]; then
+    # What a bad merge leaves behind when the [total] header is dropped but its `max =` line is
+    # kept: it would otherwise be read as a crate named "max" and reported as a missing directory.
+    echo "LOC-GATE FAIL: a 'max =' line in [budgets] — max and [total] no longer exist;"
+    echo "               the total is derived as the sum of row caps (delete the stray max line)"
+    exit 1
+  fi
+  if [ -n "${BUDGET[$k]+set}" ]; then
+    # An associative array overwrites silently, so the last duplicate row would win and the
+    # earlier cap would vanish from the sum without a trace.
+    echo "LOC-GATE FAIL: crate '$k' has more than one row in [budgets] — one cap per crate"
+    exit 1
+  fi
   numeric_or_die "$k" "$v" budgets
   BUDGET[$k]=$v
 done < <(sed -n '/^\[budgets\]/,/^\[/p' loc-budget.toml | grep '=')
@@ -70,14 +93,42 @@ if [ "${#BUDGET[@]}" -eq 0 ]; then
   echo "LOC-GATE FAIL: no budgets parsed from loc-budget.toml — nothing could be enforced"
   exit 1
 fi
-# The total is DERIVED: the sum of every [budgets] row cap (proposal Option A, chela#12). A
-# stored [total] duplicated that sum and was the one line every concurrent PR edited, so it is
-# gone. A stale branch that reintroduces it is refused rather than silently ignored.
-if grep -q '^\[total\]' loc-budget.toml; then
-  echo "LOC-GATE FAIL: [total] was removed; the total is the sum of row caps"
-  echo "               (delete the [total] section from loc-budget.toml and bump only the crate row)"
-  exit 1
-fi
+# Prints the "sum of caps: base B -> head H (+D)" line. Base = merge-base of HEAD and the first
+# resolvable ref of: $LOC_GATE_BASE_REF, origin/$GITHUB_BASE_REF, origin/main. Always prints one
+# line and returns 0; the caller must treat it as display only.
+base_delta_line() { # $1 = head sum
+  local head=$1 ref="" cand mb body base=0 line k v n=0
+  for cand in "${LOC_GATE_BASE_REF:-}" "${GITHUB_BASE_REF:+origin/$GITHUB_BASE_REF}" origin/main; do
+    [ -n "$cand" ] || continue
+    if git rev-parse --verify --quiet "$cand^{commit}" > /dev/null 2>&1; then ref=$cand; break; fi
+  done
+  if [ -z "$ref" ]; then
+    echo "loc-gate: sum of caps: head $head (base unavailable: no base ref found, shallow checkout?)"; return 0
+  fi
+  mb=$(git merge-base HEAD "$ref" 2>/dev/null) || mb=""
+  if [ -z "$mb" ]; then
+    echo "loc-gate: sum of caps: head $head (base unavailable: no merge-base with $ref)"; return 0
+  fi
+  body=$(git show "$mb:loc-budget.toml" 2>/dev/null) || body=""
+  if [ -z "$body" ]; then
+    echo "loc-gate: sum of caps: head $head (base unavailable: no loc-budget.toml at $ref)"; return 0
+  fi
+  while IFS= read -r line; do
+    k=${line%%=*}; v=${line#*=}; k=$(echo "$k" | tr -d ' "'); v=$(strip_value "$v")
+    [ -n "$k" ] || continue
+    if [[ ! "$v" =~ ^[0-9]{1,9}$ ]]; then
+      echo "loc-gate: sum of caps: head $head (base unavailable: unparseable row '$k' at $ref)"; return 0
+    fi
+    base=$((base + v)); n=$((n + 1))
+  done < <(printf '%s\n' "$body" | sed -n '/^\[budgets\]/,/^\[/p' | grep '=' || true)
+  if [ "$n" -eq 0 ]; then
+    echo "loc-gate: sum of caps: head $head (base unavailable: no rows at $ref)"; return 0
+  fi
+  local d=$((head - base)) sign=+
+  [ "$d" -ge 0 ] || { sign=-; d=$((-d)); }
+  echo "loc-gate: sum of caps: base $base -> head $head ($sign$d)"
+}
+
 TOTAL_MAX=0
 for k in "${!BUDGET[@]}"; do
   TOTAL_MAX=$((TOTAL_MAX + BUDGET[$k]))
@@ -250,8 +301,13 @@ if [ "$CRATES_SEEN" -eq 0 ] || [ "$TOTAL" -eq 0 ]; then
 fi
 SUM_LINE="loc-gate: sum of caps $TOTAL_MAX, measured total $TOTAL"
 echo "$SUM_LINE"
+# INFORMATION ONLY: the base -> head change in the sum of caps, which is the number the removed
+# `max =` diff line used to show the Merger (envelope_raise is measured on it). Nothing below
+# reads it, it cannot turn a failure into a pass, and an unresolvable base is a note, not a failure.
+DELTA_LINE=$(base_delta_line "$TOTAL_MAX" 2>/dev/null) || DELTA_LINE="loc-gate: sum of caps: head $TOTAL_MAX (base unavailable)"
+echo "$DELTA_LINE"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-  echo "$SUM_LINE" >> "$GITHUB_STEP_SUMMARY"
+  { echo "$SUM_LINE"; echo "$DELTA_LINE"; } >> "$GITHUB_STEP_SUMMARY" || true
 fi
 if [ "$UNCOUNTED" -ne 0 ]; then
   # Printing an "ok" total here would be the gate lying in the safe direction: the sum is
