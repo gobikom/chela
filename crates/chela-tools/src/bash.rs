@@ -2686,6 +2686,7 @@ mod tests {
         let extra =
             std::collections::HashMap::from([("PATH".to_string(), bin.display().to_string())]);
         let mut notes = Vec::new();
+        let _unforced = crate::sandbox::trust_unforced();
         let status = super::preset_sandbox_status(cwd, None);
         drop(super::prepare_command_with_env(
             "true",
@@ -2938,6 +2939,56 @@ mod tests {
                 "{lines:?}"
             );
         });
+    }
+
+    /// chela#314: a trust probe never sees another test's forced launcher refusal. A helper
+    /// thread holds the refusal forced while this thread runs the f302 body; the probe must
+    /// wait on `TRUST_LOCK` and report its own refusal, not the forced reason.
+    #[cfg(unix)]
+    #[test]
+    fn f314_trust_probe_is_not_seen_through_a_forced_refusal() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let forced = "chela#314 forced reason";
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let helper = {
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let _guard = crate::test_env_lock();
+                crate::sandbox::with_forced_launcher_refusal(forced, || {
+                    barrier.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                });
+            })
+        };
+        barrier.wait();
+        let open_dir = tempfile::tempdir().unwrap();
+        let open_root = open_dir.path().canonicalize().unwrap();
+        let open = open_root.join("open");
+        let bin = open.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        marker_script(&bin, "git", "echo 'git version 9.9.9'");
+        let chmod = |p: &std::path::Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        chmod(&open_root, 0o755);
+        chmod(&bin, 0o755);
+        chmod(&open, 0o777);
+        let owner = std::fs::metadata(&bin).unwrap().uid();
+        let work = tempfile::tempdir().unwrap();
+        let work_root = work.path().canonicalize().unwrap();
+        chmod(&work_root, 0o755);
+        let (background, inbox) = noted_background();
+        crate::sandbox::with_trusted_owner(owner, || {
+            super::warn_old_supervised_git(bin.as_os_str(), &work_root, Some(&background));
+        });
+        helper.join().unwrap();
+        let lines = warnings(&inbox);
+        assert!(
+            lines.len() == 1
+                && lines[0].contains(&open.display().to_string())
+                && !lines[0].contains(forced),
+            "{lines:?}"
+        );
     }
 
     /// A crafted file name must not reach the operator's terminal as raw control bytes (A-M2).
@@ -3250,14 +3301,31 @@ mod tests {
             .collect()
     }
 
+    /// chela#280: host git identity/config that would leak into the ordinary (unsupervised)
+    /// path. Applied through the thread-local overlay, so no process env is mutated.
     #[cfg(unix)]
-    fn fu210_run(
+    const FU210_HOST_SCRUB: &[(&str, Option<&str>)] = &[
+        ("GIT_COMMITTER_NAME", None),
+        ("GIT_COMMITTER_EMAIL", None),
+        ("GIT_CONFIG_GLOBAL", None),
+        ("GIT_CONFIG_COUNT", None),
+        ("GIT_CONFIG_PARAMETERS", None),
+        ("GIT_CONFIG_NOSYSTEM", Some("1")),
+    ];
+
+    #[cfg(unix)]
+    fn fu210_command(
         cwd: &std::path::Path,
         script: &str,
         author: Option<&chela_kernel::config::GitAuthor>,
         extra: Option<&std::collections::HashMap<String, String>>,
         inherited: &[(&str, Option<&str>)],
-    ) -> std::process::Output {
+    ) -> std::process::Command {
+        let scrubbed: Vec<(&str, Option<&str>)> = FU210_HOST_SCRUB
+            .iter()
+            .chain(inherited.iter())
+            .copied()
+            .collect();
         super::prepare_command_with_env(
             script,
             cwd,
@@ -3268,10 +3336,51 @@ mod tests {
             None,
             None,
             author,
-            inherited,
+            &scrubbed,
         )
-        .output()
-        .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn fu210_run(
+        cwd: &std::path::Path,
+        script: &str,
+        author: Option<&chela_kernel::config::GitAuthor>,
+        extra: Option<&std::collections::HashMap<String, String>>,
+        inherited: &[(&str, Option<&str>)],
+    ) -> std::process::Output {
+        fu210_command(cwd, script, author, extra, inherited)
+            .output()
+            .unwrap()
+    }
+
+    /// chela#280: the default-path fu210 commands drop a host's git identity and config.
+    #[cfg(unix)]
+    #[test]
+    fn fu210_default_path_tests_drop_host_git_identity() {
+        supervised_fixture(|cwd| {
+            let command = fu210_command(cwd, "true", None, None, &[ORDINARY_FIXTURE]);
+            let envs: std::collections::HashMap<_, _> = command
+                .get_envs()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_owned())))
+                .collect();
+            for key in [
+                "GIT_COMMITTER_NAME",
+                "GIT_COMMITTER_EMAIL",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_PARAMETERS",
+            ] {
+                assert_eq!(
+                    envs.get(key),
+                    Some(&None),
+                    "{key} must be removed: {envs:?}"
+                );
+            }
+            assert_eq!(
+                envs.get("GIT_CONFIG_NOSYSTEM").and_then(|v| v.as_deref()),
+                Some(std::ffi::OsStr::new("1"))
+            );
+        });
     }
 
     #[cfg(unix)]

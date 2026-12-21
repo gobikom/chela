@@ -2667,15 +2667,25 @@ mod tests {
         let root = root.canonicalize().expect("canonical workspace");
         let previous = std::env::current_dir().expect("cwd");
         std::env::set_current_dir(&root).expect("enter workspace");
-
-        let outcome = body(&root);
-
-        std::env::set_current_dir(previous).expect("restore cwd");
-        if std::fs::remove_dir_all(&root).is_err() {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            let _ = std::fs::remove_dir_all(&root);
+        // chela#313: restore the cwd and remove the workspace even when `body` panics.
+        struct Leave {
+            previous: PathBuf,
+            root: PathBuf,
         }
-        outcome
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.previous);
+                if std::fs::remove_dir_all(&self.root).is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    let _ = std::fs::remove_dir_all(&self.root);
+                }
+            }
+        }
+        let _leave = Leave {
+            previous,
+            root: root.clone(),
+        };
+        body(&root)
     }
 
     /// chela#546: COPY destinations from an explicit manifest path, for tests that

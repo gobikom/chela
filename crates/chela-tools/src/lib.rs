@@ -11609,18 +11609,16 @@ mod tests {
         // Discovery walks UP to the nearest .git — without one it escapes the
         // fixture and picks up this machine's real skills. A .git marker (plus
         // an empty .claude, created for symmetry) pins the walk to the fixture.
-        let dir = std::env::temp_dir().join(format!(
-            "chela-empty-skills-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos()
-        ));
+        // chela#313: a TempDir (unique, mode 0700, removed on drop even when a test panics).
+        let guard = tempfile::Builder::new()
+            .prefix("chela-empty-skills-")
+            .tempdir()
+            .expect("tempdir");
+        let dir = guard.path().to_path_buf();
         std::fs::create_dir_all(dir.join(".git")).expect("mkdir git");
         std::fs::create_dir_all(dir.join(".claude").join("commands")).expect("mkdir claude");
         let reg = chela_kernel::SkillRegistry::discover(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(guard);
         assert!(reg.is_empty(), "fixture must be empty");
         reg
     }
@@ -11664,14 +11662,11 @@ mod tests {
     #[test]
     fn filesystem_skill_overrides_builtin() {
         // chela#347 AC8: registry entry named "plan" wins over the built-in.
-        let dir = std::env::temp_dir().join(format!(
-            "chela-fs-skill-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos()
-        ));
+        let guard = tempfile::Builder::new()
+            .prefix("chela-fs-skill-")
+            .tempdir()
+            .expect("tempdir");
+        let dir = guard.path().to_path_buf();
         let commands = dir.join(".claude").join("commands");
         std::fs::create_dir_all(&commands).expect("mkdir");
         // A .git marker makes discovery treat dir as the project root.
@@ -11684,7 +11679,7 @@ mod tests {
             .prepare_skill(r#"{"skill":"plan"}"#)
             .expect("plan resolves");
         assert_eq!(prepared.raw_content, "CUSTOM PLAN SKILL BODY");
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(guard);
     }
 
     #[test]
@@ -13234,8 +13229,13 @@ mod bux4_milestone_tests {
 
     /// R3: a workspace root with `x`, `a/b`, `crates/x/y`, a symlink `inlink` to `x`, and a
     /// symlink `outside` to a crate outside the root (QA r3: a lexical check let it tick).
-    fn milestone_root() -> std::path::PathBuf {
-        let base = std::env::temp_dir().join(format!("chela-ms-{}", std::process::id()));
+    fn milestone_root() -> (tempfile::TempDir, std::path::PathBuf) {
+        // chela#313: a TempDir the caller holds, removed on drop even when a test panics.
+        let guard = tempfile::Builder::new()
+            .prefix("chela-ms-")
+            .tempdir()
+            .expect("tempdir");
+        let base = guard.path().to_path_buf();
         let (root, ext) = (base.join("root"), base.join("ext"));
         for d in ["x", "a/b", "crates/x/y"] {
             std::fs::create_dir_all(root.join(d)).expect("dir");
@@ -13248,7 +13248,7 @@ mod bux4_milestone_tests {
         for (link, to) in [("inlink", root.join("x")), ("outside", ext)] {
             let _ = std::os::unix::fs::symlink(to, root.join(link));
         }
-        root
+        (guard, root)
     }
 
     /// One row per rule; every row fails on main (the function is absent there).
@@ -13870,7 +13870,7 @@ mod bux4_milestone_tests {
             ("cd nested && cargo test", clean, OK, "", false, None),
             ("cd nested && gh pr checks 7", clean, CHECKS, "", false, None),
         ];
-        let root = milestone_root();
+        let (_guard, root) = milestone_root();
         for (cmd, status, stdout, stderr, interrupted, want) in rows {
             let o = out(stdout, stderr, interrupted);
             let got = crate::bash::milestone(cmd, Some(&root), status, &o);
