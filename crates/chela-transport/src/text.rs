@@ -448,12 +448,15 @@ pub fn flush_notes_shared(renderer: &Mutex<TextRenderer>) {
 
 /// Best-effort forced-exit flush: bound the caller's wait even if the terminal stalls. The
 /// helper upgrades, flushes and releases the renderer, so its destructor (a spinner join,
-/// stderr writes) never runs on the caller (chela#60 item 2).
+/// stderr writes) never runs on the caller (chela#60 item 2). chela#80 item 3: the note
+/// lines go to the bounded stderr writer resolved HERE, on the caller (a test override is
+/// thread-local, so the helper could not see it), and moved into the helper.
 pub fn flush_notes_weak_bounded(renderer: Weak<Mutex<TextRenderer>>, wait: Duration) -> bool {
+    let writer = chela_policy::bounded_stderr::stderr_writer();
     let (done, finished) = std::sync::mpsc::channel();
     let spawned = thread::Builder::new().spawn(move || {
         if let Some(renderer) = renderer.upgrade() {
-            flush_notes_shared(&renderer);
+            with_shared(&renderer, |r| r.drain_agent_notes_to(Some(writer)));
         }
         let _ = done.send(());
     });
@@ -726,9 +729,15 @@ impl TextRenderer {
     /// R2 I2: write the queued notes above the block, in order (also at the idle prompt
     /// and off a TTY: a diagnostic is never dropped).
     fn drain_agent_notes(&mut self) {
+        self.drain_agent_notes_to(None);
+    }
+
+    /// [`drain_agent_notes`](Self::drain_agent_notes) writing the note lines to `out` when
+    /// given (the forced-exit flush's bounded writer, chela#80 item 3).
+    fn drain_agent_notes_to(&mut self, out: Option<Box<dyn Write + Send>>) {
         let notes = self.take_agent_notes();
         if !notes.is_empty() {
-            self.write_notes(&notes);
+            self.write_notes_to(&notes, out);
         }
     }
 
@@ -1944,6 +1953,12 @@ impl TextRenderer {
 
     /// `write_note` for several lines under one lift and re-pin.
     fn write_notes(&mut self, notes: &[impl AsRef<str>]) {
+        self.write_notes_to(notes, None);
+    }
+
+    /// [`write_notes`](Self::write_notes) with the note lines going to `out` instead of the
+    /// terminal's stderr when given; the block lift and re-pin still use the terminal.
+    fn write_notes_to(&mut self, notes: &[impl AsRef<str>], out: Option<Box<dyn Write + Send>>) {
         let resume = self.running_spinner();
         self.stop_spinner();
         let left = self.take_prompt_left();
@@ -1951,7 +1966,7 @@ impl TextRenderer {
         if pinned {
             self.clear_status_block();
         }
-        let mut err = self.term(true);
+        let mut err = self.note_sink(out);
         for note in notes {
             let _ = writeln!(err, "{}", note.as_ref());
         }
@@ -1991,6 +2006,19 @@ impl TextRenderer {
     fn running_spinner(&self) -> Option<(String, Instant)> {
         (self.spinner_handle.is_some() && !self.spinner_stop.load(Ordering::Relaxed))
             .then(|| (self.spinner_label.clone(), self.spinner_started))
+    }
+
+    /// Where note lines go: `out` when given, else the terminal's stderr; in tests the fake
+    /// terminal still wins when installed.
+    fn note_sink(&self, out: Option<Box<dyn Write + Send>>) -> Box<dyn Write> {
+        #[cfg(test)]
+        if self.tty.is_some() {
+            return self.term(true);
+        }
+        match out {
+            Some(writer) => writer,
+            None => self.term(true),
+        }
     }
 
     /// The terminal: stdout, or stderr for notes; in tests the fake one when installed.

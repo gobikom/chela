@@ -97,9 +97,14 @@ pub(crate) fn collect_signals<F: Fn()>(
     loop {
         match wait() {
             Ok(signal) if guard.is_some() => {
-                elog!("chela: received signal {signal}; ending the session");
+                // chela#80 item 1: publish and cancel FIRST; the line is a bounded
+                // courtesy after, so a wedged terminal delays neither the session end nor
+                // the next sigwait (the second signal's forced exit).
                 seen.store(true, Ordering::SeqCst);
                 drop(guard.take()); // publish + cancel
+                force_exit_line(&format!(
+                    "chela: received signal {signal}; ending the session"
+                ));
             }
             Ok(signal) => {
                 force_exit_line(&format!(
@@ -110,7 +115,9 @@ pub(crate) fn collect_signals<F: Fn()>(
             }
             Err(libc::EINTR) => {}
             Err(error) => {
-                elog!("chela: sigwait failed ({error}); failing the session closed");
+                force_exit_line(&format!(
+                    "chela: sigwait failed ({error}); failing the session closed"
+                ));
                 return;
             }
         }
@@ -156,8 +163,13 @@ impl SignalThread {
                         // forced exit (they run in their own process groups).
                         chela_providers::process_group::kill_all();
                         // chela#876 PR-A: put the tty back before `_exit` —
-                        // destructors never run on this path.
-                        crate::plain_input::restore_tty_forced();
+                        // destructors never run on this path. chela#80 item 10: this
+                        // runs AFTER `kill_all` (whose failure report waits up to 200 ms)
+                        // on purpose. Session mode never calls `enable_paste_mode`, so
+                        // the tty state is NOT_OWNED and this restore returns at once;
+                        // the sweep report delays no terminal state. Whoever makes a
+                        // session path claim the tty must restore BEFORE the sweep report
+                        // (the plain path does); #307 reworks `kill_all` and this order.
                         // SAFETY: immediate process exit; no Rust state is relied on after it.
                         unsafe { libc::_exit(code) }
                     },
@@ -291,19 +303,16 @@ pub(crate) fn spawn_plain_signal_thread(
     let exited = Arc::new(AtomicBool::new(false));
     let cancel_token = token.clone();
     let last_int = Arc::new(std::sync::Mutex::new(None));
+    // chela#80 item 2: ONE off-thread, ordered hint sink for both entries (the signal loop
+    // and the stdin reader's terminal Ctrl-C), so neither ever waits on a stalled note.
+    let hint = off_thread_hint_sink(signal_hint_sink(queue));
     {
         // chela#950: terminal Ctrl-C (an in-band byte) takes the same decision
         // as an external SIGINT, on the reader, before later bytes are routed.
         let (token, running, last) = (token.clone(), turn_running.clone(), last_int.clone());
-        let interrupt_queue = Arc::clone(&queue);
+        let hint = Arc::clone(&hint);
         crate::plain_input::set_terminal_interrupt(Box::new(move || {
-            terminal_interrupt_hook(
-                &last,
-                &token,
-                &running,
-                &|line| interrupt_queue.note(line),
-                plain_force_exit,
-            );
+            terminal_interrupt_hook(&last, &token, &running, &*hint, plain_force_exit);
         }));
     }
     let guard = PlainSignalGuard {
@@ -327,7 +336,7 @@ pub(crate) fn spawn_plain_signal_thread(
                     }
                 },
                 plain_force_exit,
-                off_thread_hint_sink(signal_hint_sink(queue)),
+                hint,
             );
         })
         .map_err(|error| format!("spawn signal thread: {error}"))?;
@@ -407,12 +416,22 @@ fn plain_force_exit_sequence() {
 /// The sequence with the group sweep and the tty restore injectable: a test must not mark
 /// the process-wide registry as shutting down, nor reach the real terminal.
 ///
+/// The contract (chela#80 items 4 and 6): every step is bounded and there is NO shared
+/// deadline; the total is the sum of the bounds. The order is the signal line (200 ms,
+/// written by the caller), then here the renderer flush, the group sweep, the tty restore
+/// and last the sweep report. So on this path the signal line and the flush are waited on
+/// BEFORE the restore; what is promised is only that the restore never waits on the sweep
+/// report, and that no step is unbounded.
+///
 /// Worst case from the forced-exit decision to `_exit` (chela#60 M1), each step bounded:
-/// the signal line 200 ms (written by the caller), then here the renderer flush 200 ms,
-/// the restore 600 ms (TTY_LOCK wait 100 + escape write 200 + TTY_LOCK wait 100 +
-/// failed-apply line 200) and the sweep report 200 ms: 1.2 s in all, with a stalled
-/// stderr, a busy renderer, a held TTY_LOCK and a failed tcsetattr together. A stalled
-/// stderr alone costs 800 ms. The sweep itself sends signals only and does not wait.
+/// the signal line 200 ms, the renderer flush 200 ms, the restore 600 ms (TTY_LOCK wait
+/// 100 + escape write 200 + TTY_LOCK wait 100 + ONE report line 200, which carries both
+/// the lock-less and the failed-apply report) and the sweep report 200 ms: 1.2 s in all,
+/// with a stalled stderr, a busy renderer, a contended TTY_LOCK and a failed tcsetattr
+/// together (a lock held throughout skips the second wait: 1.1 s). A stalled stderr alone
+/// costs 800 ms. The sweep itself sends signals only and does not wait. The forced
+/// `tcsetattr` runs under TTY_LOCK without a timeout: it never blocks (TCSANOW), an
+/// assumption inherited from chela#78.
 fn plain_force_exit_sequence_with(sweep: &dyn Fn() -> Vec<String>, restore: &dyn Fn()) {
     // S2: drain queued notes while the tty is still valid; the only flush on every
     // forced-exit path (signal loop and terminal Ctrl-C).
@@ -484,38 +503,37 @@ fn signal_hint_sink(queue: Arc<crate::plain_input::InputQueue>) -> Arc<dyn Fn(&s
     Arc::new(move |line| queue.note_or(line, &force_exit_line))
 }
 
-/// chela#80 item 2: a note sink whose call only queues the line for an ordered helper
-/// thread, so a stalled note never blocks the caller.
+/// chela#80 item 2 (chela#60 item 3): a note sink whose call only queues the line, in order,
+/// for a `chela-hint` helper thread. A stalled note then never keeps the caller (the only
+/// signal thread, or the stdin reader) from its next signal or `0x03` and the forced exit.
 fn off_thread_hint_sink(note: Arc<dyn Fn(&str) + Send + Sync>) -> Arc<dyn Fn(&str) + Send + Sync> {
-    note
+    let (hints, queued) = std::sync::mpsc::channel::<String>();
+    let _ = std::thread::Builder::new()
+        .name("chela-hint".to_string())
+        .spawn(move || queued.iter().for_each(|line| note(&line)));
+    Arc::new(move |line| {
+        if hints.send(line.to_owned()).is_err() {
+            force_exit_line(line); // the helper did not spawn
+        }
+    })
 }
 
 /// Generic over the wait and the force-exit so a test can drive it without
 /// real signals or ending the test process. The forced exit flushes the renderer itself
-/// (once, in [`plain_force_exit_sequence_with`]).
+/// (once, in [`plain_force_exit_sequence_with`]). `hint` must never block its caller:
+/// production passes an [`off_thread_hint_sink`] (chela#80 item 2).
 fn plain_signal_loop_with(
     last_int: &std::sync::Mutex<Option<Instant>>,
     token: &CancellationToken,
     turn_running: &AtomicBool,
     mut wait: impl FnMut() -> Result<libc::c_int, libc::c_int>,
     force_exit: impl Fn(libc::c_int),
-    note: Arc<dyn Fn(&str) + Send + Sync>,
+    hint: Arc<dyn Fn(&str) + Send + Sync>,
 ) {
-    // chela#60 item 3: idle hints go, in order, to a helper thread, so a stalled one never
-    // keeps this (the only signal) thread from its next sigwait and the forced exit.
-    let (hints, queued) = std::sync::mpsc::channel::<String>();
-    let _ = std::thread::Builder::new()
-        .name("chela-hint".to_string())
-        .spawn(move || queued.iter().for_each(|line| note(&line)));
-    let hint = |line: &str| {
-        if hints.send(line.to_owned()).is_err() {
-            force_exit_line(line); // the helper did not spawn
-        }
-    };
     loop {
         match wait() {
             Ok(libc::SIGINT) => {
-                if sigint_is_second(last_int, token, turn_running, &hint) {
+                if sigint_is_second(last_int, token, turn_running, &*hint) {
                     force_exit(130);
                     return; // unreachable in production: force_exit always _exits
                 }
@@ -527,7 +545,9 @@ fn plain_signal_loop_with(
             }
             Err(libc::EINTR) => {}
             Err(error) => {
-                elog!("chela: sigwait failed ({error}); signal handling stopped");
+                force_exit_line(&format!(
+                    "chela: sigwait failed ({error}); signal handling stopped"
+                ));
                 return;
             }
         }
@@ -746,6 +766,11 @@ mod tests {
                     "{signal_line}: the override never saw {expected:?}; it saw {text:?}"
                 );
             }
+            // chela#80 item 9: the restore comes before the sweep report.
+            assert!(
+                text.find("\x1b[?2004l") < text.find("[chela] exit sweep"),
+                "{signal_line}: the sweep report came before the restore: {text:?}"
+            );
         }
     }
 
@@ -1300,12 +1325,12 @@ mod tests {
                 &turn_running,
                 || signals.next().unwrap_or(Err(libc::EINVAL)),
                 |code| forced.set(Some(code)),
-                Arc::new(move |_| {
+                off_thread_hint_sink(Arc::new(move |_| {
                     let _ = released
                         .lock()
                         .unwrap()
                         .recv_timeout(Duration::from_secs(5));
-                }),
+                })),
             );
             let _ = done.send(forced.get());
         });
@@ -1581,6 +1606,10 @@ mod tests {
                 "the override never saw {expected:?}; it saw {text:?}"
             );
         }
+        assert!(
+            text.find("\x1b[?2004l") < text.find("[chela] exit sweep"),
+            "the sweep report came before the restore: {text:?}"
+        );
     }
 
     /// chela#60 item 2: the forced-exit flush never runs the renderer's destructor on the
