@@ -36,7 +36,7 @@ const DEFAULT_QUEUE: &str = "default";
 /// `--poll-ms` default.
 const DEFAULT_POLL_MS: u64 = 500;
 /// The active tick cadence while a dispatch is running.
-const ACTIVE_SLICE: Duration = Duration::from_millis(50);
+pub(crate) const ACTIVE_SLICE: Duration = Duration::from_millis(50);
 /// The idle poll is sliced so a terminal signal is noticed within 50 ms.
 const IDLE_SLICE: Duration = Duration::from_millis(50);
 /// The grace period a cancelled loop gives an active dispatch to stop and commit.
@@ -45,7 +45,7 @@ const ACTIVE_GRACE: Duration = Duration::from_secs(30);
 const LEASE_TTL_MS: i64 = 30_000;
 const HEARTBEAT_EVERY_MS: i64 = 5_000;
 /// Exponential backoff on a transient ledger error: 100 ms doubling to 5 s.
-const BACKOFF_START_MS: u64 = 100;
+pub(crate) const BACKOFF_START_MS: u64 = 100;
 const BACKOFF_MAX_MS: u64 = 5_000;
 
 /// The exit of one `supervisor run` loop: a normal [`ExitCode`], or [`Self::Signal`] for a
@@ -77,7 +77,7 @@ pub(crate) enum WorkerChoice {
 /// The parsed `chela supervisor run` flags.
 #[derive(Debug, PartialEq, Clone)]
 #[rustfmt::skip] // compact: chela crate LOC budget
-pub(crate) struct SupervisorCliOptions { cwd: Option<String>, queue: String, worker: WorkerChoice, claude_bin: Option<PathBuf>, once: bool, max_tasks: Option<u32>, idle_exit_secs: Option<u64>, poll_ms: u64, nudge_after_secs: Option<u64>, nudge_max: Option<u32>, gate: Option<chela_kernel::gate_rules::RuleGate> }
+pub(crate) struct SupervisorCliOptions { cwd: Option<String>, queue: String, worker: WorkerChoice, claude_bin: Option<PathBuf>, once: bool, max_tasks: Option<u32>, idle_exit_secs: Option<u64>, pub(crate) poll_ms: u64, pub(crate) nudge_after_secs: Option<u64>, pub(crate) nudge_max: Option<u32>, pub(crate) gate: Option<chela_kernel::gate_rules::RuleGate>, parallel: u8 }
 
 #[rustfmt::skip] // compact: chela crate LOC budget
 impl SupervisorCliOptions {
@@ -119,13 +119,16 @@ impl SupervisorCliOptions {
         if nudge_after_secs.is_some() != nudge_max.is_some() { return Err("--nudge-after-secs and --nudge-max must be given together".to_string()); }
         if queue.starts_with(ORCHESTRATE_PREFIX) { return Err("chela supervisor: queue prefix orchestrate: is reserved for chela orchestrate".into()); }
         worker.validate_bin(claude_bin.is_some())?;
-        Ok(Self { cwd, queue, worker, claude_bin, once, max_tasks, idle_exit_secs, poll_ms, nudge_after_secs, nudge_max, gate: None })
+        Ok(Self { cwd, queue, worker, claude_bin, once, max_tasks, idle_exit_secs, poll_ms, nudge_after_secs, nudge_max, gate: None, parallel: 1 })
     }
 
     pub(crate) fn with_gate(mut self, rules: chela_kernel::gate_rules::RuleGate) -> Self { self.gate = Some(rules); self }
 
+    /// chela#282: `chela orchestrate --max-parallel N` (1 keeps the single-supervisor loop).
+    pub(crate) fn with_parallel(mut self, parallel: u8) -> Self { self.parallel = parallel; self }
+
     pub(crate) fn for_batch(id: &str, worker: WorkerChoice, claude_bin: Option<PathBuf>) -> Self {
-        Self { cwd: None, queue: format!("{ORCHESTRATE_PREFIX}{id}"), worker, claude_bin, once: false, max_tasks: None, idle_exit_secs: None, poll_ms: DEFAULT_POLL_MS, nudge_after_secs: None, nudge_max: None, gate: None }
+        Self { cwd: None, queue: format!("{ORCHESTRATE_PREFIX}{id}"), worker, claude_bin, once: false, max_tasks: None, idle_exit_secs: None, poll_ms: DEFAULT_POLL_MS, nudge_after_secs: None, nudge_max: None, gate: None, parallel: 1 }
     }
 }
 
@@ -166,14 +169,14 @@ fn hostname_or(fallback: &str) -> String {
 }
 
 /// The next ledger-error backoff: double up to 5 s.
-fn next_backoff(current_ms: u64) -> u64 {
+pub(crate) fn next_backoff(current_ms: u64) -> u64 {
     current_ms
         .saturating_mul(2)
         .clamp(BACKOFF_START_MS, BACKOFF_MAX_MS)
 }
 
 /// One supervisor stderr line, through the same display redactor as the sibling subcommands.
-fn say(stderr: &mut dyn Write, redactor: &SecretRedactor, message: &str) {
+pub(crate) fn say(stderr: &mut dyn Write, redactor: &SecretRedactor, message: &str) {
     let _ = writeln!(stderr, "{}", redactor.one_line_safe(message));
 }
 
@@ -188,14 +191,14 @@ fn load_redactor(stderr: &mut dyn Write) -> SecretRedactor {
 
 /// A terminal signal wins over every other exit condition (130).
 #[rustfmt::skip] // compact: chela crate LOC budget
-fn exit_for(token: &CancellationToken, exit: SupervisorExit) -> SupervisorExit {
+pub(crate) fn exit_for(token: &CancellationToken, exit: SupervisorExit) -> SupervisorExit {
     if token.is_cancelled() { SupervisorExit::Signal } else { exit }
 }
 
 /// Check cancellation before each tick: idle exits immediately with 130;
 /// an active dispatch gets the grace period before the worker is dropped and the loop exits.
 #[rustfmt::skip] // compact: chela crate LOC budget
-fn cancelled_signal(token: &CancellationToken, active: bool, grace_deadline: &mut Option<Instant>, grace: Duration, stderr: &mut dyn Write, redactor: &SecretRedactor) -> Option<SupervisorExit> {
+pub(crate) fn cancelled_signal(token: &CancellationToken, active: bool, grace_deadline: &mut Option<Instant>, grace: Duration, stderr: &mut dyn Write, redactor: &SecretRedactor) -> Option<SupervisorExit> {
     if !token.is_cancelled() { return None; }
     if !active { return Some(SupervisorExit::Signal); }
     let deadline = *grace_deadline.get_or_insert_with(|| Instant::now() + grace);
@@ -230,7 +233,7 @@ fn resolve_run_cwd(requested: Option<&str>) -> Result<String, String> {
 }
 
 /// Sleep up to `duration` (sliced at 50 ms), returning early when `token` is cancelled.
-fn sleep_cancellable(token: &CancellationToken, duration: Duration) {
+pub(crate) fn sleep_cancellable(token: &CancellationToken, duration: Duration) {
     let deadline = Instant::now() + duration;
     loop {
         if token.is_cancelled() {
@@ -357,7 +360,10 @@ pub(crate) fn run_hooked(mut options: SupervisorCliOptions, hooks: &mut dyn Loop
     };
     if let Err(exit) = hooks.before_loop(&mut conn, &cwd, &label, &redactor, &mut err) { return exit; }
     let ctx = Arc::new(ctx);
-    let worker = InProcessWorker::new(Arc::clone(&ctx));
+    let extra = match crate::supervisor_pool::extra_conns(&store, options.parallel) {
+        Ok(extra) => extra,
+        Err(error) => return terminate(&mut err, &redactor, ExitCode::TaskFailed, format!("chela supervisor: {error}")),
+    };
     let cfg = SupervisorConfig { cwd, queue: options.queue.clone(), owner: format!("chela-supervisor:{}:{}", hostname_or("host"), std::process::id()), lease_ttl_ms: LEASE_TTL_MS, heartbeat_every_ms: HEARTBEAT_EVERY_MS };
     let token = CancellationToken::new();
     let signals = match SignalHandle::install(&token) {
@@ -365,7 +371,12 @@ pub(crate) fn run_hooked(mut options: SupervisorCliOptions, hooks: &mut dyn Loop
         Err(message) => return terminate(&mut err, &redactor, ExitCode::Internal, format!("chela supervisor: {message}")),
     };
     let cadence = InstantClock::new();
-    let exit = run_loop(&options, conn, &ctx.ceiling, worker, cfg, &cadence, &token, &cadence, ACTIVE_GRACE, &redactor, &mut err, Some(label), hooks);
+    let exit = if options.parallel > 1 {
+        let workers = (0..options.parallel).map(|_| InProcessWorker::new(Arc::clone(&ctx))).collect();
+        crate::supervisor_pool::run_pool(&options, (conn, extra), &ctx.ceiling, workers, cfg, &cadence, &token, ACTIVE_GRACE, &redactor, &mut err, Some(label), hooks)
+    } else {
+        run_loop(&options, conn, &ctx.ceiling, InProcessWorker::new(Arc::clone(&ctx)), cfg, &cadence, &token, &cadence, ACTIVE_GRACE, &redactor, &mut err, Some(label), hooks)
+    };
     if exit == SupervisorExit::Signal { if let Some(code) = signals.signal_exit() { return code; } }
     exit
 }
@@ -594,9 +605,20 @@ fn run_exec_claude(
     if let Err(exit) = hooks.before_loop(&mut conn, cwd, &label, redactor, err) {
         return exit;
     }
-    let worker = ClaudeWorker {
-        inner: ExecWorker::new(ClaudeStream::new(bin)),
-        default_model,
+    let extra = match crate::supervisor_pool::extra_conns(&store, options.parallel) {
+        Ok(extra) => extra,
+        Err(error) => {
+            return terminate(
+                err,
+                redactor,
+                ExitCode::TaskFailed,
+                format!("chela supervisor: {error}"),
+            )
+        }
+    };
+    let worker = || ClaudeWorker {
+        inner: ExecWorker::new(ClaudeStream::new(bin.clone())),
+        default_model: default_model.clone(),
     };
     let cfg = SupervisorConfig {
         cwd: cwd.to_owned(),
@@ -622,21 +644,39 @@ fn run_exec_claude(
         }
     };
     let cadence = InstantClock::new();
-    let exit = run_loop(
-        options,
-        conn,
-        &ceiling,
-        worker,
-        cfg,
-        &cadence,
-        &token,
-        &cadence,
-        ACTIVE_GRACE,
-        redactor,
-        err,
-        Some(label),
-        hooks,
-    );
+    let exit = if options.parallel > 1 {
+        let workers = (0..options.parallel).map(|_| worker()).collect();
+        crate::supervisor_pool::run_pool(
+            options,
+            (conn, extra),
+            &ceiling,
+            workers,
+            cfg,
+            &cadence,
+            &token,
+            ACTIVE_GRACE,
+            redactor,
+            err,
+            Some(label),
+            hooks,
+        )
+    } else {
+        run_loop(
+            options,
+            conn,
+            &ceiling,
+            worker(),
+            cfg,
+            &cadence,
+            &token,
+            &cadence,
+            ACTIVE_GRACE,
+            redactor,
+            err,
+            Some(label),
+            hooks,
+        )
+    };
     if exit == SupervisorExit::Signal {
         if let Some(code) = signals.signal_exit() {
             return code;
@@ -1133,6 +1173,7 @@ mod tests {
                 nudge_after_secs: None,
                 nudge_max: None,
                 gate: None,
+                parallel: 1,
             }
         );
         let o = parse_line(
@@ -1153,6 +1194,7 @@ mod tests {
                 nudge_after_secs: None,
                 nudge_max: None,
                 gate: None,
+                parallel: 1,
             }
         );
         assert_eq!(parse_line("run --queue q1").unwrap().queue, "q1");
