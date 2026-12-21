@@ -929,7 +929,11 @@ chela-kernel = 20978
 # 24769 -> 24745 (chela#280, synced over #311): main value plus the PR delta -24, cap lowered to the measured value
 # 24745 -> 24751 (chela#312, Refs #43, loc_bump): exact +6 over origin/main 5cde1f3, the walk error mapper checks the pinned root first. Measured via scripts/loc-gate.sh. No cap lowered.
 # 24751 -> 24742 (chela#312, synced over #321): main measured 24736 after #321 (test-only cfg moved out of the count) plus the PR delta +6, cap lowered to the measured value
-chela-tools = 24742
+# 24742 -> 25167 (chela#59, Refs #43, loc_bump): exact +425 over origin/main d063da3, the subagent reap owner module and its wait, terminate and panic-guard routing. Measured via scripts/loc-gate.sh. No cap lowered.
+# 25167 -> 25137 (chela#59 round 1, Refs #43): exact -30 against the first head, the owner lock and state gate became one helper and the probe and bounded reap are shared with subagent.rs. Net +395 over origin/main d063da3. Measured via scripts/loc-gate.sh.
+# 25137 -> 25138 (chela#59 round 1, Refs #43): measured value at the round-1 head, net +396 over origin/main d063da3. Measured via scripts/loc-gate.sh.
+# 25138 -> 25341 (chela#285, synced over #326, Refs #43): main measured 25138 after #326 plus the PR delta +203 (sandbox_worktree.rs and the git common dir grant). Measured via scripts/loc-gate.sh.
+chela-tools = 25341
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1384,7 +1388,9 @@ chela-store = 597
 # fuB2 fix round 2 (chela#234): chela-policy 4512 to 4529, exact +17, `--` as an option value is not a marker (option_safe_globs) and `--ref`, measured via scripts/loc-gate.sh. No cap lowered.
 # loc_bump fuC3 (chela#240): chela-policy 4529 to 4534, exact +5 over origin/main b2bef79, harden_std removes the irreversible grant, measured via scripts/loc-gate.sh. No cap lowered.
 # 4534 -> 4541 (chela#294, Refs #43, loc_bump): exact +7 over origin/main 9aca31a, scrub_grant_std helper (shared by harden_std) and the policy-crate git twin call. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-policy = 4541
+# 4541 -> 4679 (chela#59, Refs #43, loc_bump): exact +138 over origin/main d063da3, the SweepTarget owner hook in the process registry, per-group sweep routing and the test-support signal recorder. Measured via scripts/loc-gate.sh. No cap lowered.
+# 4679 -> 4681 (chela#59 round 1, Refs #43): exact +2 against the first head, a cfg line on the unix only Arc import. Net +140 over origin/main d063da3. Measured via scripts/loc-gate.sh.
+chela-policy = 4681
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 # 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
 # 1850 -> 2150 (chela#517): 17 kernel+UX improvements — B1 bash description display,

@@ -137,6 +137,12 @@ Operator verify commands (`verify_commands` and `test_after_edit`) run outside t
 even with a confining preset. They receive no provider API keys; `GH_TOKEN`/`GITHUB_TOKEN` are
 passed so a verify command can run `gh`.
 
+When confined Bash runs in a linked git worktree and the worktree's registration validates
+(the gitfile, its back-pointer and `commondir` agree, and the common dir is a real git dir
+that is not HOME or an ancestor of HOME), the repository's common git dir is readable, read-only, so `git` can read
+history. `objects/info/alternates` targets are not granted. A common dir that holds the
+workspace, or sits at or above HOME, is never granted.
+
 `--trusted-path` roots (and the default `~/.task-state`) are readable and editable by every
 file tool (`read_file`, `read_files`, `edit_file`, `grep_search`, `glob_search`,
 `write_file`). Confined Bash does not get them. The operator preset alone decides whether
