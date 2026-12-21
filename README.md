@@ -883,13 +883,38 @@ Rerun the same file with the same worker to resume a batch. Changing membership,
 attempt limits or even whitespace inside a recorded spec requires a new batch ID.
 Worker binding checks dispatch history only: the worker can change before the first
 dispatch, and editing a named worker's binary or model affects undispatched work.
-Dispatch is one at a time **per process**. A second `chela orchestrate --batch` on the same
+Dispatch is one at a time per process unless you pass `--max-parallel` (below). A second `chela orchestrate --batch` on the same
 batch (canonical directory and `batch_id`) is refused before intake with exit `2` and
 `another chela orchestrate is driving batch ID (lock PATH); not driving`. The guard is an
 advisory `flock` on `orchestrate-locks/` next to `sessions.db`, held for the life of the
 process and released by the OS on exit or crash, so no lock goes stale. It assumes a local
 filesystem; other batches and `--report` are not affected. Exactly-once evidence concerns terminal **ledger transitions**, not external
 effects: reclaiming an expired lease can run the worker again.
+
+`--max-parallel N` (with `--batch` or `--issues`; an integer 1–8, default `1`) runs up to N
+tasks of one batch at once. Batches have no task dependencies, so any queued task is
+runnable and tasks are leased in ledger order. Each slot is a full supervisor with its own
+ledger connection and worker, ticked in turn from one thread, so admission, gate checks and
+a shared paid-budget carve stay serialized: N workers cannot overspend what one ceiling
+admits. `N` is a runtime choice like `--quiet`, not recorded in the ledger; a rerun uses the
+value you give it. A task that fails, is lost or crashes never cancels its siblings; the
+batch settles when every task settles, with the exit codes below. Without the flag (or with
+`--max-parallel 1`) the loop and its output are unchanged. With `N > 1`, stderr gets one
+`max parallel N` line (not under `--quiet`), and one warning when the working directory is
+inside a git work tree.
+
+- **Paid task budget.** Slots share one budget; each running task holds a carve. A task that
+  would be refused only because siblings hold the carves waits until one is released instead
+  of failing, so a batch that passes at `1` also passes at `N`. A budget that is genuinely
+  spent fails the task as it does at `1`.
+- **Shared checkout.** All workers run in the batch's working directory. Tasks that edit
+  files must be file-disjoint, or create their own branch or worktree in their prompt;
+  concurrent `git` commands in one checkout can collide on index locks.
+- **Resources.** N workers multiply CPU, memory and provider quota. Use `3` or fewer on one
+  machine. Tasks that push or open pull requests queue on the same CI runners, so use `2` or
+  fewer for them.
+- **Not this flag.** The older `chela --orchestrate --tasks FILE --max-parallel N` belongs to
+  a different command (markdown task files) and is unaffected.
 
 The batch emits progress on stderr, and a ledger report on stdout when settled.
 `--quiet` suppresses progress only. A settled batch has no active or runnable queued
@@ -1028,7 +1053,7 @@ Items 1–5 and 7–11 are **amended (approved 2026-12-20, see [#219](https://gi
 10. Custom-gate wiring is built as an operator rule file ([Operator gate file](#operator-gate-file)) and I3 composition is re-proven through `chela orchestrate` (`orchestrate_gate_*`). Orchestrate is the root of the chain (`chain` is `[]`); nested supervised trees and parent-supplied gates remain unsupported. Tracked in [#257](https://github.com/gobikom/chela/issues/257).
 11. I5 is inherited only; mail is a notification channel, not task state.
 
-Other limits: no TUI, task-follow mode, parallel dispatch within a driver, or `tasks submit`.
+Other limits: no TUI, task-follow mode, per-task worktrees, or `tasks submit`. `chela supervisor run` has no `--max-parallel`.
 Duplicate keys inside `caps` keep the last value, as in dispatch. Reported budget observations
 are best effort and unavailable inside the foreign harness.
 
