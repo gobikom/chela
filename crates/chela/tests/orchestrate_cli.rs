@@ -393,6 +393,32 @@ fn trace_preconditions_reject_unsupported_hosts_and_missing_strace() {
     assert_eq!(found.canonicalize().unwrap(), fake.canonicalize().unwrap());
 }
 
+/// The sorted, unique paths named by the quoted first argument of each traced call (`openat`
+/// also carries a leading `AT_FDCWD`), one per line.
+fn traced_paths(trace: &str) -> String {
+    let mut paths = std::collections::BTreeSet::new();
+    for line in trace.lines() {
+        let Some((_, rest)) = line.split_once('"') else {
+            continue;
+        };
+        if let Some((path, _)) = rest.split_once('"') {
+            paths.insert(path.to_string());
+        }
+    }
+    paths.into_iter().map(|p| p + "\n").collect()
+}
+
+#[test]
+fn trace_dump_lists_sorted_unique_paths() {
+    let trace = "101 openat(AT_FDCWD, \"/b/sessions.db\", O_RDONLY) = 3\n\
+                 102 stat(\"/a/x\", {st_mode=0}) = 0\n\
+                 102 openat(AT_FDCWD, \"/b/sessions.db\", O_RDWR) = 4\n\
+                 102 +++ exited with 0 +++\n\
+                 103 access(\"/c\", F_OK) = -1 ENOENT\n";
+    assert_eq!(traced_paths(trace), "/a/x\n/b/sessions.db\n/c\n");
+    assert_eq!(traced_paths(""), "");
+}
+
 #[test]
 #[ignore = "requires Linux and strace; run with --ignored"]
 fn orchestrate_acceptance_trace() {
@@ -418,6 +444,14 @@ fn orchestrate_acceptance_trace() {
     .args(foreign_args(&sb));
     let (code, _, err) =
         Driver::spawn(&sb, &mut cmd).finish(Instant::now() + Duration::from_secs(60));
+    // #250 item 3: write the evidence before any assertion on it, so a failing run keeps it.
+    if let Some(dump) = std::env::var_os("CHELA_TRACE_DUMP") {
+        fs::write(
+            dump,
+            traced_paths(&fs::read_to_string(&trace).unwrap_or_default()),
+        )
+        .unwrap();
+    }
     assert_eq!(code, 0, "{err}");
     line(&err, "[chela] orchestrate rel: 5/5 done · 0 failed · 0 cancelled · 0 waiting · 0 stuck · 0 active · 0 queued");
     assert_eq!(
@@ -1912,6 +1946,11 @@ fn orchestrate_issues_gh_gets_only_its_allow_listed_env_and_a_bad_gate_file_stop
     let output = sb
         .command()
         .env("GH_TOKEN", "tok")
+        .env("HTTPS_PROXY", "http://proxy.invalid:3128")
+        .env("no_proxy", "localhost")
+        .env("SSL_CERT_FILE", "/etc/ssl/ca.pem")
+        .env("GH_HOST", "ghe.invalid")
+        .env("GH_ENTERPRISE_TOKEN", "enterprise-leak")
         .env("AWS_SECRET_ACCESS_KEY", "leak")
         .args([
             "orchestrate",
@@ -1942,9 +1981,143 @@ fn orchestrate_issues_gh_gets_only_its_allow_listed_env_and_a_bad_gate_file_stop
         log.contains("GH_TOKEN=tok") && log.contains("PATH=/usr/bin:/bin") && log.contains("HOME="),
         "{log}"
     );
-    for leaked in ["AWS_SECRET", "CHELA_HOME", "TMPDIR"] {
+    for kept in [
+        "HTTPS_PROXY=http://proxy.invalid:3128",
+        "no_proxy=localhost",
+        "SSL_CERT_FILE=/etc/ssl/ca.pem",
+    ] {
+        assert!(log.contains(kept), "{kept} did not reach gh: {log}");
+    }
+    for leaked in [
+        "AWS_SECRET",
+        "CHELA_HOME",
+        "TMPDIR",
+        "GH_HOST",
+        "GH_ENTERPRISE_TOKEN",
+    ] {
         assert!(!log.contains(leaked), "{leaked} reached gh: {log}");
     }
+}
+
+#[test]
+fn orchestrate_issues_repo_matches_html_url_case_insensitively() {
+    let sb = Sandbox::new();
+    sb.issue(1, "one", "body", "OWNER");
+    let gh = sb.gh();
+    let (code, out, err) = sb.run(&[
+        "orchestrate",
+        "--issues",
+        "1",
+        "--repo",
+        "O/R",
+        "--batch-id",
+        "case",
+        "--gh-bin",
+        gh.to_str().unwrap(),
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        sb.bin.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        sb.spec_of("issue-1")["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("issue #1 of O/R."),
+        "the repo is kept as typed"
+    );
+}
+
+#[test]
+fn orchestrate_issues_report_fetched_lines_only_after_all_pass() {
+    let sb = Sandbox::new();
+    sb.issue(1, "ok", "ok", "OWNER");
+    let (code, out, err) = sb.issues("1,2", &[]); // #2 has no fixture: gh exits 3
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(err.contains("issue #2: gh failed"), "{err}");
+    assert!(
+        !err.contains("fetched #"),
+        "nothing was taken in, so nothing is reported as fetched: {err}"
+    );
+}
+
+#[test]
+fn orchestrate_issues_resume_warns_about_ignored_flags() {
+    let sb = Sandbox::new();
+    sb.issue(1, "one", "body", "OWNER");
+    let (code, out, err) = sb.issues("1", &[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        !err.contains("resume uses"),
+        "a first run has nothing to warn about: {err}"
+    );
+    // Same flags again: silent.
+    let (code, out, err) = sb.issues("1", &[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!err.contains("resume uses"), "{err}");
+    // A different --repo and an --allow-external-author that cannot take effect.
+    let gh = sb.gh();
+    let (code, out, err) = sb.run(&[
+        "orchestrate",
+        "--issues",
+        "1",
+        "--repo",
+        "other/repo",
+        "--batch-id",
+        "iss",
+        "--gh-bin",
+        gh.to_str().unwrap(),
+        "--allow-external-author",
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        sb.bin.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{out}{err}");
+    line(
+        &err,
+        "orchestrate: resume uses the recorded --repo (o/r); the new value other/repo is ignored",
+    );
+    line(
+        &err,
+        "orchestrate: resume uses the recorded --allow-external-author (not recorded); the new value true is ignored",
+    );
+    assert_eq!(sb.rows().len(), 1);
+    assert!(sb.spec_of("issue-1")["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("issue #1 of o/r."));
+}
+
+#[test]
+fn orchestrate_issues_over_cap_reports_the_cap_not_the_exit_status() {
+    let sb = Sandbox::new();
+    sb.issue(1, "ok", "ok", "OWNER");
+    // A gh that streams far more than the cap, so the reader stops and gh dies of SIGPIPE.
+    let gh = sb.path("flood");
+    fs::write(&gh, "#!/bin/sh\n/usr/bin/yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n").unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+    let (code, out, err) = sb.run(&[
+        "orchestrate",
+        "--issues",
+        "1",
+        "--repo",
+        "o/r",
+        "--batch-id",
+        "flood",
+        "--gh-bin",
+        gh.to_str().unwrap(),
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        sb.bin.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(
+        err.contains("issue #1: gh output exceeds 1 MiB") && !err.contains("exit 141"),
+        "{err}"
+    );
 }
 
 // ---- #257: operator gate file (`--gate-file`) ---------------------------------------------
@@ -2207,6 +2380,63 @@ fn orchestrate_gate_file_swap_applies_to_new_dispatches_only() {
         .map(|p| p["by"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(by, [first, second].into_iter().collect());
+}
+
+#[test]
+fn orchestrate_gate_file_resume_without_flag_warns() {
+    let sb = Sandbox::new();
+    sb.file(A);
+    let warning = "orchestrate: this batch used a gate file before; resuming without --gate-file applies the default gate to new dispatches";
+    // No gate file ever: a plain rerun stays quiet.
+    let (code, _, err) = sb.drive(&[]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = sb.drive(&[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("used a gate file before"), "{err}");
+
+    let sb = Sandbox::new();
+    sb.file(A);
+    let path = gate_file(
+        &sb,
+        "[[rule]]\npoint = \"irreversible\"\naction = \"git_push\"\ndecision = \"deny\"\n",
+    );
+    let (code, _, err) = gated(&sb, &path);
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("used a gate file before"), "{err}");
+    let (code, _, err) = sb.drive(&[]);
+    assert_eq!(code, 0, "behaviour is unchanged, only a warning: {err}");
+    line(&err, warning);
+    line(
+        &err,
+        "[chela] orchestrate rel: gate: default (no --gate-file)",
+    );
+}
+
+/// A-L2 (#264): rules apply to new decisions only. A human approval already recorded for a
+/// dispatch is honoured on resume even if the rule file now denies that point.
+#[test]
+fn orchestrate_gate_recorded_human_approval_outlives_a_later_deny_rule() {
+    let sb = Sandbox::new();
+    sb.file(A);
+    let path = gate_file(
+        &sb,
+        "[[rule]]\npoint = \"accept\"\ndecision = \"need_human\"\nreason = \"review results\"\n",
+    );
+    let (code, out, err) = gated(&sb, &path);
+    assert_eq!(code, 7, "{out}{err}");
+    let id = sb.rows()[0].id.to_string();
+    let (code, _, err) = sb.run(&["tasks", "approve", &id]);
+    assert_eq!(code, 0, "{err}");
+    gate_file(
+        &sb,
+        "[[rule]]\npoint = \"accept\"\ndecision = \"deny\"\nreason = \"now denied\"\n",
+    );
+    let (code, out, err) = gated(&sb, &path);
+    assert_eq!(code, 0, "the earlier human approval stands: {out}{err}");
+    assert!(
+        !out.contains("accept deny (by rules:"),
+        "the new rule must not re-decide an approved point: {out}"
+    );
 }
 
 #[test]
