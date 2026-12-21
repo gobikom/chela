@@ -1890,7 +1890,7 @@ mod tests {
             1_000_000,
         );
         let guard = Arc::new(TaskGuard::new(ledger, None, Some(10)));
-        guard.carve(Some(3)).unwrap().charge();
+        drop(guard.carve(Some(3)).unwrap().charge());
         let client = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
         let mut fb = wrapper(vec![client], vec![1], RecordingSleeper::default())
             .with_paid_budget(Some(guard.clone()));
@@ -1929,7 +1929,7 @@ mod tests {
             1_000_000,
         );
         let guard = Arc::new(TaskGuard::new(ledger, None, Some(10)));
-        guard.carve(Some(3)).unwrap().charge();
+        drop(guard.carve(Some(3)).unwrap().charge());
         let mut fb = FallbackApiClient::new("provider".into(), Box::new(FailsReset), "m".into())
             .with_paid_budget(Some(guard.clone()));
         fb.current_task_state = Some(TaskState::new("goal"));
