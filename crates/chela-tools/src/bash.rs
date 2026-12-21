@@ -802,6 +802,8 @@ pub(crate) fn execute_bash_with_gh(
     background: Option<&crate::subagent::Background>,
     git_author: Option<&chela_kernel::config::GitAuthor>,
 ) -> io::Result<BashCommandOutput> {
+    // chela#41: refuse before anything is created or spawned once the pinned root moved.
+    crate::user_read::session_root_check()?;
     let cwd = env::current_dir()?;
     let config = SandboxConfig::from_preset(preset);
     if config.enabled == Some(true) && input.dangerously_disable_sandbox == Some(true) {
@@ -968,6 +970,8 @@ async fn run_capped_if(
     // `$TMUX` was set at startup or launch and the grant matched it. So the #1307 invariant ("the
     // model cannot type into its own pane") does NOT hold while this opt-in, default-off
     // grant is active; the operator accepts that risk (see README).
+    // chela#41: the last check before the spawn (the launcher binds the workspace by path).
+    crate::user_read::session_root_check()?;
     #[cfg(unix)]
     // SAFETY: `detach_session` makes one async-signal-safe call.
     unsafe {
@@ -2093,6 +2097,8 @@ pub(crate) fn prepare_command(
     let mut prepared = Command::new(shell);
     apply_overlay(&mut prepared);
     prepared.args(args).arg(command).current_dir(cwd);
+    // chela#41: the child runs in the pinned root by handle, not by re-walking the path.
+    crate::user_read::pin_child_cwd(&mut prepared, cwd);
     harden_env!(prepared, cwd, background);
     apply_git_author(&mut prepared, git_author);
     if let Some(extra) = extra_env {

@@ -845,6 +845,8 @@ impl MonitorSupervisor {
             hex
         };
 
+        // chela#41: fail closed once the pinned session root moved.
+        crate::user_read::session_root_check().map_err(|e| format!("monitor_start: {e}"))?;
         let cwd = std::env::current_dir().map_err(|e| format!("monitor_start: cwd: {e}"))?;
         let timeout = input
             .timeout_secs
@@ -891,6 +893,7 @@ impl MonitorSupervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::user_read::session_root_check().map_err(|e| format!("monitor_start: {e}"))?;
         // chela#1307: own session and group (pgid == pid), no controlling terminal.
         #[cfg(unix)]
         // SAFETY: `detach_session` makes one async-signal-safe call.
