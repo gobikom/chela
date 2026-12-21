@@ -973,6 +973,13 @@ mod tests {
             }
         }
 
+        /// SIGKILLs the whole group `child` leads, then reaps `child`: nothing it spawned stays.
+        fn kill_group_and_reap(child: &mut Child) {
+            // SAFETY: signals the group of this test's own leader.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.wait();
+        }
+
         fn reap_elsewhere(pgid: i32) {
             let mut status = 0;
             // SAFETY: reaps the leader this test spawned; it exits on its own.
@@ -1078,14 +1085,13 @@ mod tests {
         fn s3_foreign_direct_child_untouched() {
             let dir = temp_dir();
             let (owner, group, pgid, grandchild) = leader_with_grandchild(dir.path());
-            let mut foreign = leader("sleep 300");
+            let mut foreign = leader("exec sleep 300");
             let foreign_pid = foreign.id() as i32;
             reap_elsewhere(pgid);
             let note = owner.terminate().unwrap_or_default();
             let killed = wait_dead(grandchild);
             let untouched = foreign.try_wait().expect("poll").is_none();
-            let _ = foreign.kill();
-            let _ = foreign.wait();
+            kill_group_and_reap(&mut foreign);
             cleanup(grandchild);
             assert!(killed, "control: the member must be killed: {note}");
             assert!(
@@ -1160,7 +1166,8 @@ mod tests {
         #[test]
         fn s8_no_zombie_of_ours_and_group_probe_semantics_hold() {
             let dir = temp_dir();
-            let mut other = leader("sleep 300");
+            // `exec`: the leader is the sleeper, so its group has exactly one member.
+            let mut other = leader("exec sleep 300");
             let other_pgid = other.id() as i32;
             let (owner, group, pgid, grandchild) = leader_with_grandchild(dir.path());
             reap_elsewhere(pgid);
@@ -1169,12 +1176,20 @@ mod tests {
             cleanup(grandchild);
             // SAFETY: signal 0 probes the group of this test's own sleeper.
             let live_probe = unsafe { libc::kill(-other_pgid, 0) };
-            let _ = other.kill();
-            let _ = other.wait();
+            kill_group_and_reap(&mut other);
             // SAFETY: as above; the group is empty once its only member is reaped.
-            let empty_probe = unsafe { libc::kill(-other_pgid, 0) };
+            let probe = || unsafe { libc::kill(-other_pgid, 0) };
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut empty_probe = probe();
+            let mut errno = std::io::Error::last_os_error().raw_os_error();
+            while empty_probe != -1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+                empty_probe = probe();
+                errno = std::io::Error::last_os_error().raw_os_error();
+            }
             assert_eq!(live_probe, 0);
             assert_eq!(empty_probe, -1, "a reaped group must probe as empty");
+            assert_eq!(errno, Some(libc::ESRCH));
             let zombies = our_zombies_in(pgid);
             assert!(zombies.is_empty(), "zombies of ours: {zombies:?}");
             drop(group);
@@ -1187,7 +1202,7 @@ mod tests {
                 Err(std::io::Error::from_raw_os_error(libc::EPERM))
             };
             let pgid = unsafe { libc::getpgrp() };
-            // Our own group has members (this test process), so the open is attempted.
+            // A group that does not exist has no candidates: no open, no limit.
             let swept = sweep(
                 pgid + 1_000_000,
                 Some(0),
@@ -1199,25 +1214,36 @@ mod tests {
                 swept.limit.is_none(),
                 "no candidates, so no open and no limit"
             );
-            let me = unsafe { libc::getpid() };
-            let own = read_stat(me).expect("own stat");
+            // A real candidate: our own leader in a fresh group, with a member (`sleep`) that
+            // started after it. The test process is no candidate: under nextest it leads its
+            // own group, and a group's leader is never swept as a member.
+            let dir = temp_dir();
+            let script = format!("sleep 300 & echo $! > '{}/m'; wait", dir.path().display());
+            let mut child = leader(&script);
+            let child_pgid = child.id() as i32;
+            let member = pid_in(&dir.path().join("m"));
+            let own = read_stat(child_pgid).expect("leader stat");
             let swept = sweep(
-                own.pgid,
-                Some(0),
+                child_pgid,
+                Some(own.start),
                 Duration::from_millis(50),
                 &denied,
                 &read_stat,
             );
-            let limit = swept.limit.expect("a denied pidfd_open is reported");
-            assert!(limit.contains("pidfd_open unavailable"), "{limit}");
+            let limit = swept.limit.clone();
             let swept = sweep(
-                own.pgid,
+                child_pgid,
                 None,
                 Duration::from_millis(50),
                 &pidfd_open,
                 &read_stat,
             );
-            assert!(swept.limit.expect("limit").contains("start time"));
+            let start_limit = swept.limit.clone();
+            kill_group_and_reap(&mut child);
+            cleanup(member);
+            let limit = limit.expect("a denied pidfd_open is reported");
+            assert!(limit.contains("pidfd_open unavailable"), "{limit}");
+            assert!(start_limit.expect("limit").contains("start time"));
         }
     }
 
