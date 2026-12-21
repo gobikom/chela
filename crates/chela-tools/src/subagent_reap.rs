@@ -29,7 +29,7 @@ use chela_policy::process_registry::{seam, signal};
 
 #[cfg(unix)]
 use super::POLL;
-use super::{reap_bounded, terminate_note, PollWait, REAP_GRACE};
+use super::{orphans, reap_bounded, terminate_note, PollWait, REAP_GRACE};
 
 /// What the owner knows about the leader. `Reaped` and `ReapedElsewhere` are final.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,27 +77,47 @@ pub(crate) struct ReapOwner {
     pid: u32,
     #[cfg_attr(not(unix), allow(dead_code))]
     pgid: i32,
+    /// chela#307: the leader's pidfd, opened while the leader is unreaped (its pid is pinned),
+    /// so "reaped elsewhere" never mistakes a reused pid for it. `None` before Linux 5.3.
+    #[cfg(target_os = "linux")]
+    pidfd: Option<std::os::fd::OwnedFd>,
+    /// The leader's `/proc` start time, read at spawn while it is unreaped: a group member
+    /// that started earlier cannot belong to this group (chela#307).
+    #[cfg(target_os = "linux")]
+    leader_start: Option<u64>,
+    /// The one orphan sweep, run right after the reap (chela#307): later callers get its result.
+    swept: Mutex<Option<(usize, Option<String>)>>,
     inner: Mutex<Inner>,
+}
+
+/// Why the leader is gone: we reaped it, or something else did (ECHILD).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gone {
+    Ours,
+    Elsewhere,
 }
 
 /// A non-consuming look at the leader (`waitid` with `WNOWAIT`): a zombie stays in place and
 /// keeps pinning its pgid.
 #[cfg(unix)]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(super) enum Peek {
     Running,
     Exited,
     Gone,
 }
 
-#[cfg(unix)]
-pub(super) fn peek(pid: u32) -> Peek {
+/// `waitid(WEXITED|WNOHANG|WNOWAIT)` on `(idtype, id)`; `Err` carries an errno other than
+/// ECHILD (which is `Gone`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn waitid_peek(idtype: libc::idtype_t, id: libc::id_t) -> Result<Peek, i32> {
     // SAFETY: an all-zero siginfo_t is a valid out-parameter; WNOHANG|WNOWAIT neither block
     // nor consume the child's status.
     let (rc, who) = unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         let rc = libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
+            idtype,
+            id,
             &mut info,
             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
         );
@@ -108,17 +128,30 @@ pub(super) fn peek(pid: u32) -> Peek {
         (rc, who)
     };
     if rc == -1 {
-        return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-            Peek::Gone
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return if errno == libc::ECHILD {
+            Ok(Peek::Gone)
         } else {
-            Peek::Running
+            Err(errno)
         };
     }
-    if who == 0 {
+    Ok(if who == 0 {
         Peek::Running
     } else {
         Peek::Exited
-    }
+    })
+}
+
+/// chela#307 (Low): `waitid` exists on Linux and macOS only; another unix target answers
+/// "running" and the ECHILD from `try_wait` still catches a leader reaped elsewhere.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn peek(pid: u32) -> Peek {
+    waitid_peek(libc::P_PID, pid as libc::id_t).unwrap_or(Peek::Running)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(super) fn peek(_pid: u32) -> Peek {
+    Peek::Running
 }
 
 impl Inner {
@@ -181,13 +214,19 @@ impl PollWait for OwnerPoll<'_> {
     }
 }
 
-/// The note for a leader reaped elsewhere (chela#296): its pgid may be reused, so nothing
-/// was signalled and descendants may survive.
-fn reaped_elsewhere_note() -> String {
-    format!(
-        "wait failed: {}; reaped elsewhere, group not signalled (descendants may survive)",
+/// The note for a leader reaped elsewhere (chela#296): its pgid may be reused, so no group
+/// signal was sent. `swept` says what the pidfd sweep (chela#307) reached.
+#[cfg(unix)]
+fn reaped_elsewhere_note(swept: &orphans::Swept) -> String {
+    let head = format!(
+        "wait failed: {}; reaped elsewhere, group not signalled",
         echild()
-    )
+    );
+    match (&swept.limit, swept.killed) {
+        (Some(limit), _) => format!("{head} (descendants may survive: {limit})"),
+        (None, 0) => head,
+        (None, killed) => format!("{head}; {killed} surviving group member(s) killed via pidfd"),
+    }
 }
 
 impl ReapOwner {
@@ -197,6 +236,11 @@ impl ReapOwner {
         Arc::new(Self {
             pid,
             pgid: pid as i32,
+            #[cfg(target_os = "linux")]
+            pidfd: orphans::linux::pidfd_open(pid as i32).ok(),
+            #[cfg(target_os = "linux")]
+            leader_start: orphans::linux::read_stat(pid as i32).map(|stat| stat.start),
+            swept: Mutex::new(None),
             inner: Mutex::new(Inner {
                 child,
                 state: LeaderState::Live,
@@ -226,18 +270,69 @@ impl ReapOwner {
     /// The one gate before any signal: locks, records a leader reaped behind our back, and
     /// hands the guard out only while the leader is unreaped. `Err` carries the note for a
     /// leader that is gone: `None` when we reaped it, the reaped-elsewhere note otherwise.
-    fn live(&self) -> Result<MutexGuard<'_, Inner>, Option<String>> {
+    fn live(&self) -> Result<MutexGuard<'_, Inner>, Gone> {
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut inner = self.lock();
         #[cfg(unix)]
-        if inner.state == LeaderState::Live && matches!(peek(self.pid), Peek::Gone) {
+        if inner.state == LeaderState::Live && matches!(self.peek_leader(), Peek::Gone) {
             inner.state = LeaderState::ReapedElsewhere;
         }
         match inner.state {
             LeaderState::Live => Ok(inner),
-            LeaderState::Reaped(_) => Err(None),
-            LeaderState::ReapedElsewhere => Err(Some(reaped_elsewhere_note())),
+            LeaderState::Reaped(_) => Err(Gone::Ours),
+            LeaderState::ReapedElsewhere => Err(Gone::Elsewhere),
         }
+    }
+
+    /// The leader as `waitid` sees it: through the pidfd where there is one, so a pid that
+    /// was reused by another child of ours is not taken for the leader (chela#307); by pid
+    /// on a kernel without `waitid(P_PIDFD)` (before 5.4).
+    #[cfg(unix)]
+    fn peek_leader(&self) -> Peek {
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = &self.pidfd {
+            use std::os::fd::AsRawFd;
+            if let Ok(seen) = waitid_peek(libc::P_PIDFD, fd.as_raw_fd() as libc::id_t) {
+                return seen;
+            }
+        }
+        peek(self.pid)
+    }
+
+    /// chela#307 item 1: once the leader is gone, kills what its group still holds, ONCE (a
+    /// later call returns the first result). Signals only pidfd-verified members (see
+    /// [`orphans`]), never `-pgid`, and never waits for a pid it did not spawn. Nothing to do
+    /// while the leader is unreaped: the group kill reaches the group then. Sleeps only here,
+    /// with no owner or registry lock held.
+    pub(crate) fn sweep_orphans(&self, grace: Duration) -> orphans::Swept {
+        #[cfg(unix)]
+        if self.live().is_err() {
+            let mut once = self.swept.lock().unwrap_or_else(PoisonError::into_inner);
+            let (killed, limit) = once.get_or_insert_with(|| {
+                #[cfg(target_os = "linux")]
+                let start = self.leader_start;
+                #[cfg(not(target_os = "linux"))]
+                let start = None;
+                let swept = orphans::sweep(self.pgid, start, grace);
+                (swept.killed, swept.limit)
+            });
+            return orphans::Swept {
+                killed: *killed,
+                limit: limit.clone(),
+            };
+        }
+        let _ = grace;
+        orphans::Swept {
+            killed: 0,
+            limit: None,
+        }
+    }
+
+    /// The note for a gone leader, after the orphan sweep: `None` when we reaped it.
+    #[cfg(unix)]
+    fn gone_note(&self, gone: Gone) -> Option<String> {
+        let swept = self.sweep_orphans(REAP_GRACE);
+        (gone == Gone::Elsewhere).then(|| reaped_elsewhere_note(&swept))
     }
 
     /// The wait loop's poll. `Err` with ECHILD once the leader was reaped elsewhere.
@@ -299,7 +394,7 @@ impl ReapOwner {
                 .then(|| format!("kill({sig}) failed: {error}"))
         };
         match self.live() {
-            Err(note) => return note,
+            Err(gone) => return self.gone_note(gone),
             Ok(_inner) => {
                 // A hook here runs with the owner lock held: it must not sweep inline.
                 seam("reap-owner-locked");
@@ -311,9 +406,9 @@ impl ReapOwner {
         let deadline = Instant::now() + TERM_GRACE;
         loop {
             match self.live() {
-                Err(None) => break,
-                Err(note) => return note,
-                Ok(_) if matches!(peek(self.pid), Peek::Exited) => break,
+                Err(Gone::Ours) => break,
+                Err(Gone::Elsewhere) => return self.gone_note(Gone::Elsewhere),
+                Ok(_) if matches!(self.peek_leader(), Peek::Exited) => break,
                 Ok(_) => {}
             }
             if Instant::now() >= deadline {
@@ -322,8 +417,8 @@ impl ReapOwner {
             std::thread::sleep(POLL);
         }
         match self.live() {
-            Err(Some(note)) => return Some(note),
-            Err(None) => {}
+            Err(Gone::Elsewhere) => return self.gone_note(Gone::Elsewhere),
+            Err(Gone::Ours) => {}
             // Live: the leader, running or zombie, still pins the pgid.
             Ok(_) => {
                 if signal(self.pgid, 0) && !signal(self.pgid, libc::SIGKILL) {
@@ -342,7 +437,13 @@ impl ReapOwner {
             // No lock held here, so a hook may sweep.
             seam("reap-owner-reaped");
         }
-        terminate_note(reaped, errors)
+        // The leader is reaped, so its group is no longer pinned: what it left behind is
+        // reached through pidfds only (chela#307), after the note's own errors are known.
+        let note = terminate_note(reaped, errors);
+        if reaped {
+            let _ = self.sweep_orphans(REAP_GRACE);
+        }
+        note
     }
 
     /// chela#1234/#59: the panic path. Kills the group and reaps the leader (bounded) unless
@@ -417,7 +518,7 @@ impl SweepTarget for ReapOwner {
     fn sweep_gone(&self) -> bool {
         #[cfg(unix)]
         if self.live().is_ok() {
-            if !matches!(peek(self.pid), Peek::Exited) {
+            if !matches!(self.peek_leader(), Peek::Exited) {
                 return false;
             }
             // Errors are not reported here: EPERM is what macOS answers for a group whose
@@ -829,6 +930,399 @@ mod tests {
             "signalled after ECHILD"
         );
         assert_eq!(owner.state(), LeaderState::ReapedElsewhere);
+        drop(group);
+    }
+
+    /// chela#307 item 1 fixtures. Linux only: pidfds and `/proc` stat exist there alone.
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::*;
+        use crate::subagent::orphans::linux::{pidfd_open, read_stat, sweep, Stat};
+
+        /// Gone for our purposes: reaped by init, or a zombie waiting for it.
+        fn dead(pid: i32) -> bool {
+            read_stat(pid).is_none_or(|stat| stat.zombie)
+        }
+
+        fn wait_dead(pid: i32) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !dead(pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            dead(pid)
+        }
+
+        fn pid_in(path: &Path) -> i32 {
+            wait_for(path);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    if let Ok(pid) = text.trim().parse() {
+                        return pid;
+                    }
+                }
+                assert!(Instant::now() < deadline, "no pid in {}", path.display());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn cleanup(pid: i32) {
+            if !dead(pid) {
+                // SAFETY: cleanup of this test's own sleeper when an assertion fails.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+
+        /// SIGKILLs the whole group `child` leads, then reaps `child`: nothing it spawned stays.
+        fn kill_group_and_reap(child: &mut Child) {
+            // SAFETY: signals the group of this test's own leader.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.wait();
+        }
+
+        fn reap_elsewhere(pgid: i32) {
+            let mut status = 0;
+            // SAFETY: reaps the leader this test spawned; it exits on its own.
+            assert_eq!(unsafe { libc::waitpid(pgid, &mut status, 0) }, pgid);
+        }
+
+        /// Our own zombie children in `pgid`: with no subreaper there is none after a run (the
+        /// leader leads it and was reaped, the members went to init).
+        fn our_zombies_in(pgid: i32) -> Vec<i32> {
+            let mut found = Vec::new();
+            for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+                let text =
+                    std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+                found.extend(
+                    text.split_whitespace()
+                        .filter_map(|p| p.parse::<i32>().ok())
+                        .filter(|p| read_stat(*p).is_some_and(|s| s.zombie && s.pgid == pgid)),
+                );
+            }
+            found
+        }
+
+        /// A leader that forks a `sleep 300` into its group and exits at once.
+        fn leader_with_grandchild(dir: &Path) -> (Arc<ReapOwner>, TrackedGroup, i32, i32) {
+            let script = format!("sleep 300 & echo $! > '{}/gc'; exit 0", dir.display());
+            let (owner, group, pgid) = owned(&script);
+            let grandchild = pid_in(&dir.join("gc"));
+            (owner, group, pgid, grandchild)
+        }
+
+        /// S1: the leader is reaped elsewhere; its grandchild is killed, and the note does not
+        /// say descendants may survive. No group signal is sent.
+        #[test]
+        fn s1_echild_descendant_is_killed() {
+            let dir = temp_dir();
+            let (owner, group, pgid, grandchild) = leader_with_grandchild(dir.path());
+            reap_elsewhere(pgid);
+            let note = owner.terminate().unwrap_or_default();
+            let gone = wait_dead(grandchild);
+            cleanup(grandchild);
+            assert!(gone, "the descendant survived: {note}");
+            assert!(!note.contains("may survive"), "{note}");
+            assert!(note.contains("reaped elsewhere"), "{note}");
+            assert!(
+                recorded_signals_for_tests(pgid).is_empty(),
+                "a group signal was sent after ECHILD"
+            );
+            drop(group);
+        }
+
+        /// S1 (normal exit, Q3): the owner reaps the leader itself; the member is killed by
+        /// the one sweep, and a second call returns the same result.
+        #[test]
+        fn s1_normal_exit_kills_surviving_members() {
+            let dir = temp_dir();
+            let (owner, group, pgid, grandchild) = leader_with_grandchild(dir.path());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while owner.try_reap().expect("reap").is_none() {
+                assert!(Instant::now() < deadline, "the leader never exited");
+                std::thread::sleep(POLL);
+            }
+            let swept = owner.sweep_orphans(REAP_GRACE);
+            let again = owner.sweep_orphans(REAP_GRACE);
+            let gone = wait_dead(grandchild);
+            cleanup(grandchild);
+            assert!(gone, "the member outlived its leader");
+            assert_eq!(swept.killed, 1);
+            assert!(swept.limit.is_none(), "{:?}", swept.limit);
+            assert_eq!(again.killed, 1, "the sweep runs once");
+            assert!(
+                recorded_signals_for_tests(pgid).is_empty(),
+                "a group signal followed the reap"
+            );
+            drop(group);
+        }
+
+        /// S2: a two-level chain; both levels are killed.
+        #[test]
+        fn s2_nested_descendants_reaped() {
+            let dir = temp_dir();
+            let d = dir.path().display();
+            let script = format!(
+                "sh -c \"sleep 300 & echo \\$! > '{d}/leaf'; wait\" & echo $! > '{d}/mid'; \
+                 while [ ! -s '{d}/leaf' ]; do sleep 0.02; done; exit 0"
+            );
+            let (owner, group, pgid) = owned(&script);
+            let (mid, leaf) = (
+                pid_in(&dir.path().join("mid")),
+                pid_in(&dir.path().join("leaf")),
+            );
+            reap_elsewhere(pgid);
+            let note = owner.terminate().unwrap_or_default();
+            let (m, l) = (wait_dead(mid), wait_dead(leaf));
+            cleanup(mid);
+            cleanup(leaf);
+            assert!(m, "the middle level survived: {note}");
+            assert!(l, "the leaf survived: {note}");
+            drop(group);
+        }
+
+        /// S3: our own direct child that leads its own group is never signalled.
+        #[test]
+        fn s3_foreign_direct_child_untouched() {
+            let dir = temp_dir();
+            let (owner, group, pgid, grandchild) = leader_with_grandchild(dir.path());
+            let mut foreign = leader("exec sleep 300");
+            let foreign_pid = foreign.id() as i32;
+            reap_elsewhere(pgid);
+            let note = owner.terminate().unwrap_or_default();
+            let killed = wait_dead(grandchild);
+            let untouched = foreign.try_wait().expect("poll").is_none();
+            kill_group_and_reap(&mut foreign);
+            cleanup(grandchild);
+            assert!(killed, "control: the member must be killed: {note}");
+            assert!(
+                untouched,
+                "a foreign direct child {foreign_pid} was signalled"
+            );
+            drop(group);
+        }
+
+        /// S4: the stat read after `pidfd_open` disagrees (a reused pid, simulated): no signal.
+        #[test]
+        fn s4_pidfd_verification_skips_mismatch() {
+            let dir = temp_dir();
+            let (owner, group, pgid, grandchild) = leader_with_grandchild(dir.path());
+            let start = owner.leader_start;
+            reap_elsewhere(pgid);
+            let lying = move |pid: i32| {
+                read_stat(pid).map(|stat| Stat {
+                    pgid: pgid + 1,
+                    ..stat
+                })
+            };
+            let swept = sweep(pgid, start, Duration::from_millis(300), &pidfd_open, &lying);
+            let skipped = !dead(grandchild);
+            let control = sweep(pgid, start, Duration::from_secs(1), &pidfd_open, &read_stat);
+            let gone = wait_dead(grandchild);
+            cleanup(grandchild);
+            assert!(skipped, "a mismatching stat was still signalled");
+            assert_eq!(swept.killed, 0);
+            assert_eq!(control.killed, 1, "control: the real stat matches");
+            assert!(gone);
+            drop((owner, group));
+        }
+
+        /// S5: a process that started before the leader cannot be a member (a reused pgid):
+        /// skipped, then killed once the leader start is early enough (control).
+        #[test]
+        fn s5_member_older_than_leader_is_skipped() {
+            let dir = temp_dir();
+            let (owner, group, pgid, grandchild) = leader_with_grandchild(dir.path());
+            let start = owner.leader_start.expect("leader start");
+            reap_elsewhere(pgid);
+            let late = sweep(
+                pgid,
+                Some(u64::MAX),
+                Duration::from_millis(300),
+                &pidfd_open,
+                &read_stat,
+            );
+            let skipped = !dead(grandchild);
+            let control = sweep(
+                pgid,
+                Some(start),
+                Duration::from_secs(1),
+                &pidfd_open,
+                &read_stat,
+            );
+            let gone = wait_dead(grandchild);
+            cleanup(grandchild);
+            assert!(
+                skipped && late.killed == 0,
+                "an older process was signalled"
+            );
+            assert_eq!(control.killed, 1);
+            assert!(gone);
+            drop((owner, group));
+        }
+
+        /// S8: no subreaper. After a subagent run no zombie of ours lingers, and a direct child
+        /// in another group keeps the `kill(-pgid, 0)` "group is empty" semantics the bash tool
+        /// and the MCP sweep rely on.
+        #[test]
+        fn s8_no_zombie_of_ours_and_group_probe_semantics_hold() {
+            let dir = temp_dir();
+            // `exec`: the leader is the sleeper, so its group has exactly one member.
+            let mut other = leader("exec sleep 300");
+            let other_pgid = other.id() as i32;
+            let (owner, group, pgid, grandchild) = leader_with_grandchild(dir.path());
+            reap_elsewhere(pgid);
+            let _ = owner.terminate();
+            assert!(wait_dead(grandchild));
+            cleanup(grandchild);
+            // SAFETY: signal 0 probes the group of this test's own sleeper.
+            let live_probe = unsafe { libc::kill(-other_pgid, 0) };
+            kill_group_and_reap(&mut other);
+            // SAFETY: as above; the group is empty once its only member is reaped.
+            let probe = || unsafe { libc::kill(-other_pgid, 0) };
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut empty_probe = probe();
+            let mut errno = std::io::Error::last_os_error().raw_os_error();
+            while empty_probe != -1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+                empty_probe = probe();
+                errno = std::io::Error::last_os_error().raw_os_error();
+            }
+            assert_eq!(live_probe, 0);
+            assert_eq!(empty_probe, -1, "a reaped group must probe as empty");
+            assert_eq!(errno, Some(libc::ESRCH));
+            let zombies = our_zombies_in(pgid);
+            assert!(zombies.is_empty(), "zombies of ours: {zombies:?}");
+            drop(group);
+        }
+
+        /// S6 (Linux part): an unusable `pidfd_open` or an unreadable leader start is a limit.
+        #[test]
+        fn s6_linux_limits_are_reported() {
+            let denied = |_: i32| -> std::io::Result<std::os::fd::OwnedFd> {
+                Err(std::io::Error::from_raw_os_error(libc::EPERM))
+            };
+            let pgid = unsafe { libc::getpgrp() };
+            // A group that does not exist has no candidates: no open, no limit.
+            let swept = sweep(
+                pgid + 1_000_000,
+                Some(0),
+                Duration::from_millis(50),
+                &denied,
+                &read_stat,
+            );
+            assert!(
+                swept.limit.is_none(),
+                "no candidates, so no open and no limit"
+            );
+            // A real candidate: our own leader in a fresh group, with a member (`sleep`) that
+            // started after it. The test process is no candidate: under nextest it leads its
+            // own group, and a group's leader is never swept as a member.
+            let dir = temp_dir();
+            let script = format!("sleep 300 & echo $! > '{}/m'; wait", dir.path().display());
+            let mut child = leader(&script);
+            let child_pgid = child.id() as i32;
+            let member = pid_in(&dir.path().join("m"));
+            let own = read_stat(child_pgid).expect("leader stat");
+            let swept = sweep(
+                child_pgid,
+                Some(own.start),
+                Duration::from_millis(50),
+                &denied,
+                &read_stat,
+            );
+            let limit = swept.limit.clone();
+            let swept = sweep(
+                child_pgid,
+                None,
+                Duration::from_millis(50),
+                &pidfd_open,
+                &read_stat,
+            );
+            let start_limit = swept.limit.clone();
+            kill_group_and_reap(&mut child);
+            cleanup(member);
+            let limit = limit.expect("a denied pidfd_open is reported");
+            assert!(limit.contains("pidfd_open unavailable"), "{limit}");
+            assert!(start_limit.expect("limit").contains("start time"));
+        }
+    }
+
+    /// chela#307 hygiene premise: every direct child of this process either shares our process
+    /// group or leads its own, so a zombie child that does neither is an adopted orphan. The
+    /// premise holds only while no code joins a child to a foreign group.
+    #[test]
+    fn s5_no_child_is_joined_to_a_foreign_group() {
+        fn scan(dir: &Path, hits: &mut Vec<String>) {
+            let needle = concat!("process", "_group(");
+            for entry in std::fs::read_dir(dir).expect("read_dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    scan(&path, hits);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    for (n, line) in text.lines().enumerate() {
+                        let code = line.trim_start();
+                        if code.starts_with("//") {
+                            continue;
+                        }
+                        let joins = code.contains(concat!("set", "pgid("))
+                            || code.contains(concat!("set", "pgrp("));
+                        let foreign = code.match_indices(needle).any(|(i, _)| {
+                            let before = code[..i].chars().last();
+                            if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                                return false;
+                            }
+                            let args = code[i + needle.len()..].split(')').next().unwrap_or("");
+                            let last = args.rsplit(',').next().unwrap_or("").trim();
+                            // `group` is the launch request's field: every caller sets 0.
+                            !matches!(last, "0" | "group")
+                        });
+                        if joins || foreign {
+                            hits.push(format!("{}:{}: {code}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut hits = Vec::new();
+        for entry in std::fs::read_dir(&crates).expect("crates dir").flatten() {
+            for sub in ["src", "tests"] {
+                let dir = entry.path().join(sub);
+                if dir.is_dir() {
+                    scan(&dir, &mut hits);
+                }
+            }
+        }
+        assert!(hits.is_empty(), "a child joins a foreign group: {hits:#?}");
+    }
+
+    /// S6: a sweep that could not run says why: descendants may survive. Same wording on
+    /// every unix.
+    #[test]
+    fn s6_sweep_limit_is_reported() {
+        let swept = orphans::Swept {
+            killed: 0,
+            limit: Some("pidfd_open unavailable: Operation not permitted".into()),
+        };
+        let note = reaped_elsewhere_note(&swept);
+        assert!(note.contains("descendants may survive"), "{note}");
+        assert!(note.contains("pidfd_open unavailable"), "{note}");
+    }
+
+    /// S7: macOS has no subreaper: a leader reaped elsewhere still gets no group signal and
+    /// the note states the limit.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn s7_macos_echild_documents_limit() {
+        let (owner, group, pgid) = owned("exit 0");
+        let mut status = 0;
+        // SAFETY: reaps the leader this test spawned.
+        assert_eq!(unsafe { libc::waitpid(pgid, &mut status, 0) }, pgid);
+        let note = owner.terminate().unwrap_or_default();
+        assert!(note.contains("descendants may survive"), "{note}");
+        assert!(note.contains("macOS: no subreaper"), "{note}");
+        assert!(recorded_signals_for_tests(pgid).is_empty());
         drop(group);
     }
 }

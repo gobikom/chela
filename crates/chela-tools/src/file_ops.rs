@@ -1228,12 +1228,8 @@ pub fn default_task_state_root(hermetic: Option<&Path>) -> (PathBuf, Option<Stri
     let (home, warning) = match chela_kernel::default_home() {
         Ok(home) => (home, None),
         Err(error) => {
-            let fallback =
-                std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
-            let warning = format!(
-                "[trusted_path] WARNING: cannot resolve the chela home ({error}); \
-                 using {fallback:?} as the parent of the default task-state root"
-            );
+            let (fallback, warning) =
+                task_state_fallback(&error, std::env::var_os("HOME").as_deref());
             (fallback, Some(warning))
         }
     };
@@ -1243,6 +1239,27 @@ pub fn default_task_state_root(hermetic: Option<&Path>) -> (PathBuf, Option<Stri
         .join(".task-state");
     let root = hermetic.map_or(root, |scratch| scratch.join("task-state"));
     (root, warning)
+}
+
+/// chela#307 (Low): the fallback parent (`$HOME`, else `/`) and the warning for it. The line
+/// names `$HOME` or `/`, never HOME's own spelling.
+fn task_state_fallback(
+    error: &dyn std::fmt::Display,
+    home: Option<&std::ffi::OsStr>,
+) -> (PathBuf, String) {
+    let shown = if home.is_some_and(|h| !h.is_empty()) {
+        "$HOME"
+    } else {
+        "/"
+    };
+    let warning = format!(
+        "[trusted_path] WARNING: cannot resolve the chela home ({error}); \
+         using {shown} as the parent of the default task-state root"
+    );
+    (
+        home.map_or_else(|| PathBuf::from("/"), PathBuf::from),
+        warning,
+    )
 }
 
 /// Resolve `path` and refuse anything that escapes the workspace.
@@ -5124,5 +5141,28 @@ mod tests {
             write_file("src/.gitignore", "x").expect(".gitignore stays writable");
             write_file("git/x", "x").expect("git/ stays writable");
         });
+    }
+
+    /// chela#307 (Low): the fallback warning names `$HOME` or `/`, not HOME's spelling.
+    #[test]
+    fn f307_task_state_warning_masks_home() {
+        let error = "no home";
+        let home = std::ffi::OsString::from("/srv/api_key=F307C/home");
+        let (root, line) = super::task_state_fallback(&error, Some(home.as_os_str()));
+        assert_eq!(
+            root,
+            PathBuf::from("/srv/api_key=F307C/home"),
+            "the root is unchanged"
+        );
+        assert!(line.contains("using $HOME as the parent"), "{line}");
+        assert!(!line.contains("F307C"), "{line}");
+        let (root, line) = super::task_state_fallback(&error, None);
+        assert_eq!(root, PathBuf::from("/"));
+        assert!(line.contains("using / as the parent"), "{line}");
+        let (_, line) = super::task_state_fallback(&error, Some(std::ffi::OsStr::new("")));
+        assert!(
+            line.contains("using / as the parent"),
+            "an empty HOME is not $HOME: {line}"
+        );
     }
 }
