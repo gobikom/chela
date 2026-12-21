@@ -16,9 +16,24 @@ use chela_tools::install_session_root;
 /// Embedded in the workspace path: it must never reach a refusal.
 pub const MARK: &str = "ROOTMARK4141";
 
+/// The one fixed refusal text; asserted exactly.
+pub const FIXED: &str = "the session root was renamed, replaced or removed after it was pinned";
+
+/// Content of the sentinel planted in a swapped-in directory. It contains "hello" so a
+/// stray edit of `hello` would change it.
+pub const SENTINEL: &str = "stand-in hello\n";
+
+/// Cleans up the temp tree and leaves the cwd even when an assertion fails.
 pub struct Scenario {
     pub base: PathBuf,
     pub ws: PathBuf,
+}
+
+impl Drop for Scenario {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(std::env::temp_dir());
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
 }
 
 /// A fresh canonical workspace holding `a.txt`, made the cwd and pinned as the session root.
@@ -39,9 +54,26 @@ impl Scenario {
         ConfinementContext::workspace_only().expect("ctx")
     }
 
-    pub fn finish(self) {
-        std::env::set_current_dir(std::env::temp_dir()).expect("leave");
-        let _ = std::fs::remove_dir_all(&self.base);
+    /// Plant a sentinel in the directory now standing at the old root path.
+    pub fn plant_sentinel(&self) {
+        std::fs::write(self.ws.join("a.txt"), SENTINEL).expect("sentinel");
+    }
+
+    /// The swapped-in directory was neither read into a result nor written: only the
+    /// sentinel is there, byte for byte (no new file, no `sub/`).
+    pub fn assert_standin_untouched(&self) {
+        let mut names: Vec<_> = std::fs::read_dir(&self.ws)
+            .expect("list the stand-in")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("a.txt")],
+            "stand-in changed"
+        );
+        let bytes = std::fs::read(self.ws.join("a.txt")).expect("sentinel");
+        assert_eq!(bytes, SENTINEL.as_bytes(), "the sentinel was written");
     }
 }
 
@@ -49,10 +81,7 @@ fn refused(what: &str, result: Result<(), std::io::Error>) {
     let error = result.expect_err(what);
     assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{what}: {error}");
     let text = error.to_string();
-    assert!(
-        text.contains("renamed, replaced or removed"),
-        "{what}: {text}"
-    );
+    assert_eq!(text, FIXED, "{what}");
     assert!(!text.contains(MARK), "{what} names the root: {text}");
 }
 

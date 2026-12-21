@@ -15,5 +15,4 @@ fn file_tools_work_while_the_pinned_root_is_intact() {
     write_file_with_ctx("sub/new.txt", "x", &ctx).expect("create under a new dir");
     write_file_with_ctx("a.txt", "y", &ctx).expect("overwrite");
     assert!(glob_search_with_ctx("*.txt", None, &ctx, None).is_ok());
-    s.finish();
 }

@@ -2038,6 +2038,8 @@ fn create_file_confined_with_ctx(
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::io::{AsRawFd, FromRawFd};
 
+    // chela#41: first, ahead of the cwd-relative vendor-manifest read below.
+    crate::user_read::session_root_check()?;
     let ctx = &ConfinementContext {
         root: ctx.root.clone(),
         trusted_paths: ctx.trusted_paths.clone(),
@@ -2132,6 +2134,7 @@ fn create_file_confined_with_ctx(
     path: &str,
     ctx: &ConfinementContext,
 ) -> io::Result<(File, PathBuf, bool)> {
+    crate::user_read::session_root_check()?; // chela#41, as the unix arm
     let ctx = &ConfinementContext {
         root: ctx.root.clone(),
         trusted_paths: ctx.trusted_paths.clone(),

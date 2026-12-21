@@ -9,10 +9,11 @@ fn file_tools_refuse_after_the_session_root_is_replaced_by_another_dir() {
     let before = s.ctx();
     std::fs::rename(&s.ws, s.base.join("away")).expect("rename the root");
     std::fs::create_dir(&s.ws).expect("stand-in");
-    std::fs::write(s.ws.join("a.txt"), "stand-in\n").expect("stand-in file");
+    s.plant_sentinel();
     assert_all_refused(&before);
+    s.assert_standin_untouched();
     // A context built afterwards from the stand-in cwd is refused too.
     std::env::set_current_dir(&s.ws).expect("cwd into the stand-in");
     assert_all_refused(&s.ctx());
-    s.finish();
+    s.assert_standin_untouched();
 }

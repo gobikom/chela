@@ -122,6 +122,9 @@ pub(crate) fn installed_session_root() -> Option<&'static PinnedRoot> {
 /// directory at the same path; otherwise a `PermissionDenied` with the fixed
 /// [`ROOT_CHANGED`] reason, which names no path. The user restarts chela.
 ///
+/// The gate sits in the shared resolver, so `await_reply`, `ping_reply` and the `agent_send`
+/// marker refuse the same way when the root moves (intended).
+///
 /// # Errors
 /// `PermissionDenied` once the pinned session root was renamed, replaced or removed.
 #[cfg(unix)]

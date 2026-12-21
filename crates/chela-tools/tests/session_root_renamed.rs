@@ -9,5 +9,4 @@ fn file_tools_refuse_after_the_session_root_is_renamed() {
     let ctx = s.ctx();
     std::fs::rename(&s.ws, s.base.join("away")).expect("rename the root");
     assert_all_refused(&ctx);
-    s.finish();
 }

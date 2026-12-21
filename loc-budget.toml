@@ -937,8 +937,8 @@ chela-kernel = 21041
 # 25137 -> 25138 (chela#59 round 1, Refs #43): measured value at the round-1 head, net +396 over origin/main d063da3. Measured via scripts/loc-gate.sh.
 # 25138 -> 25341 (chela#285, synced over #326, Refs #43): main measured 25138 after #326 plus the PR delta +203 (sandbox_worktree.rs and the git common dir grant). Measured via scripts/loc-gate.sh.
 # 25341 -> 25344 (chela#68 round 1, Refs #43): bash walk and agent_defs fallback comments. Measured via scripts/loc-gate.sh.
-# 25344 -> 25386 (chela#41, Refs #43): file tools fail closed when the pinned session root moved (session_root_check). Measured via scripts/loc-gate.sh.
-chela-tools = 25386
+# 25344 -> 25392 (chela#41, Refs #43): file tools fail closed when the pinned session root moved (session_root_check); the create paths check first. Measured via scripts/loc-gate.sh.
+chela-tools = 25392
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
