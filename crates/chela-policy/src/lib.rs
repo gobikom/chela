@@ -5938,6 +5938,94 @@ mod tests {
         p5d_expect_unproven(&["env -S '# chela'", "env -S 'bash -c \\c chela'"]);
     }
 
+    fn fu_265_words(texts: &[&str]) -> Vec<super::AgentWord> {
+        texts
+            .iter()
+            .map(|t| super::AgentWord {
+                text: (*t).to_string(),
+                glob: false,
+                quoted: false,
+                braces: Vec::new(),
+            })
+            .collect()
+    }
+
+    // A spliced argv only adds evidence: these are flagged only through the unspliced words
+    // (the splice turns `bash -c`/`bash -` into a script operand), so dropping the OR regresses them.
+    #[test]
+    fn fu_265_env_split_keeps_unspliced_evidence() {
+        p5d_expect_unproven(&[
+            "echo chela | env -Sbash bash - 'cargo test'",
+            "echo chela | xargs env -Sbash bash - 'cargo test'",
+            "env -Sbash bash -c 'ch?la -p x'",
+            "env -Sbash bash -c 'cargo test -p chela'",
+            "nice env -Sbash bash -c 'cargo test -p chela'",
+        ]);
+        // Launcher path: the splice makes `{}` the command and `ch?la` a plain operand, so only
+        // the unspliced argv still names the agent (flagged on main, must stay flagged).
+        p5d_expect_unproven(&[
+            "env -C bash -S '{}' 'ch?la'",
+            "nice env -C bash -S '{}' 'ch?la'",
+        ]);
+        let argv = fu_265_words(&["-C", "bash", "-S", "{}", "ch?la"]);
+        let spliced = super::env_split("env", &argv).unwrap().unwrap();
+        assert!(!super::launcher_words_evidence("env", &spliced, false));
+        assert!(super::launcher_agent_evidence("env", &argv, false));
+        // Stdin path: only the unspliced argv reads stdin.
+        let args = fu_265_words(&["-Sbash", "bash", "-"]);
+        assert!(super::stdin_exec_stage("env", &args));
+    }
+
+    // Split text that cannot be modelled must fail closed in the stdin paths too.
+    #[test]
+    fn fu_265_env_split_stdin_fails_closed() {
+        for split in ["${X}", "$X", "'unterminated", "# note"] {
+            let args = fu_265_words(&["-S", split]);
+            assert!(
+                matches!(super::env_split("env", &args), Some(None)),
+                "{split:?}"
+            );
+            assert!(super::stdin_exec_stage("env", &args), "stage {split:?}");
+            let named = fu_265_words(&["env", "-S", split]);
+            assert!(super::stdin_names_run(&named, None, 0), "run {split:?}");
+            let wrapped = fu_265_words(&["nice", "env", "-S", split]);
+            assert!(
+                super::stdin_names_run(&wrapped, None, 0),
+                "wrapped {split:?}"
+            );
+        }
+        // Missing -S argument.
+        assert!(super::stdin_exec_stage("env", &fu_265_words(&["-S"])));
+        assert!(super::stdin_names_run(
+            &fu_265_words(&["env", "-S"]),
+            None,
+            0
+        ));
+        p5d_expect_unproven(&[
+            "echo chela | env -S '${X}'",
+            "echo chela | xargs env -S '${X}'",
+            "echo chela | xargs env -S",
+            "echo chela | env -S '# cargo test'",
+            "echo chela | xargs env -S \"bash -c 'x\"",
+            "env -S '# cargo test'",
+        ]);
+    }
+
+    // Splice output is re-checked for stdin execution (xargs / bash -s behind env -S).
+    #[test]
+    fn fu_265_env_split_stdin_spliced_recursion() {
+        let cmd = fu_265_words(&["env", "-S", "{}"]);
+        assert!(super::stdin_names_run(&cmd, Some("{}"), 0));
+        let cmd = fu_265_words(&["env", "-S", "bash -c", "{}"]);
+        assert!(super::stdin_names_run(&cmd, Some("{}"), 0));
+        let args = fu_265_words(&["-S", "bash -s"]);
+        assert!(super::stdin_exec_stage("env", &args));
+        p5d_expect_unproven(&[
+            "echo chela | xargs -I{} env -S '{}' -p x",
+            "echo chela | xargs -I{} env -S 'bash -c' '{}'",
+        ]);
+    }
+
     #[test]
     fn p5d_r3_accepted_false_positives() {
         p5d_labels(&[
