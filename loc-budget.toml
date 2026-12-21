@@ -2129,7 +2129,8 @@ chela-tui = 3950
 # 23421 -> 23452 (chela#257 PR3a, Refs #43, loc_bump): exact +31, orchestrate --gate-file parse and start line, supervisor_cli gate field and with_gate wiring. Measured via scripts/loc-gate.sh. No cap lowered.
 # 23452 -> 23479 (chela#254 PR3b, Refs #43, loc_bump): +27, the report joins mail rows by dispatch id. Measured by scripts/loc-gate.sh. No cap lowered.
 # 23479 -> 23882 (chela#253 PR3c, Refs #43, loc_bump): +403, the new orchestrate_issues.rs module (gh fetch, fence, spec builder) and the --issues parse and intake in orchestrate_cli.rs. Measured by scripts/loc-gate.sh. No cap lowered.
-chela = 23882
+# 23882 -> 24004 (fuA2 batch, Refs #269 Refs #264 Refs #43, loc_bump): +122, gh process group kill and bounded reader join, resume warnings and gate-file resume warning in orchestrate_cli. Measured by scripts/loc-gate.sh. No cap lowered.
+chela = 24004
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2522,8 +2523,9 @@ chela = 23882
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 # chela epic 43 P5-d review round 1: total 113074 to 113131, measured by scripts/loc-gate.sh.
 [total]
+# loc_bump fuA2 (Refs #269 Refs #264 Refs #43): total 115733 to 115855 (+122, all in chela), measured by scripts/loc-gate.sh. No cap lowered.
+max = 115855
 # loc_bump PR3c (chela#253, Refs #43): total 115308 to 115733 (+425: chela +403, chela-context +15, chela-kernel +7), measured by scripts/loc-gate.sh. No cap lowered.
-max = 115733
 # fu-orch-mail resync after #260 merged with origin/main 279229d9: total 115192 to 115308, this PR adds 116 over its base 114918. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # loc_bump PR3b (chela#254, Refs #43): total 114918 to 115034 (+116: chela-context +83, chela +27, chela-tools +6), measured by scripts/loc-gate.sh. No cap lowered.
 # loc_bump fu-policy PR1 on origin/main 099d888: total 114918 to 115192 (+274), all in chela-policy, measured by scripts/loc-gate.sh. No cap lowered.
