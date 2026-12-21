@@ -29,6 +29,9 @@ use chela_kernel::interrupt::TERM_GRACE;
 use chela_kernel::worker::{IrreversibleGrant, IRREVERSIBLE_GRANT_ENV};
 use chela_kernel::{RuntimeError, ToolError};
 use chela_providers::process_group::TrackedGroup;
+#[path = "subagent_reap.rs"]
+mod reap;
+use reap::{ReapGuard, ReapOwner};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -2035,7 +2038,7 @@ impl SubagentContext {
         let spawned = launch.spawn_with(req, |s| spawn_with_retry(s, cancelled));
         // chela#149 A2 (D1): `child` holds the charged carve until this frame returns, after
         // the wait, so a task reset while it runs keeps the carve reserved.
-        let mut child = match spawned {
+        let child = match spawned {
             Ok(child) => child,
             Err(e) => {
                 end("error", None, None);
@@ -2068,19 +2071,20 @@ impl SubagentContext {
             }
         };
         let pid = child.id();
+        // chela#59: from the spawn on, ONE owner signals and reaps the leader.
+        let owner = ReapOwner::new(child);
         // chela#1440: from the spawn on, a panic in this frame must not orphan the child.
-        let mut panic_guard = PanicKillGuard::new(pid);
+        let mut panic_guard = ReapGuard::new(&owner);
         chela_policy::process_registry::seam("subagent-spawned");
         // Tracked from the spawn on, not from the wait (chela#1008): a one-shot exit's
         // sweep must not miss a child that is already running.
         // chela#1010: refused once shutdown has begun — the registration killed the
         // group; reap the leader and fail the call. The refusal text is
         // `shutdown_refusal()`, so the message equals `shutdown_error()`'s (chela#1212).
-        let group = match TrackedGroup::new(pid) {
+        let group = match TrackedGroup::with_owner(pid, ReapOwner::sweep_handle(&owner)) {
             Ok(group) => group,
             Err(refused) => {
-                let note = kill_and_reap(&mut child);
-                panic_guard.mark_reaped();
+                let note = owner.kill_and_reap();
                 end("error", None, None);
                 let message = with_note(
                     format!(
@@ -2121,12 +2125,11 @@ impl SubagentContext {
         );
         let outcome = self.wait(
             call_id,
-            &mut child,
+            &owner,
             cap,
             group,
             &child_agent_id,
             spawned_at,
-            &panic_guard,
             per_call,
             progress,
         );
@@ -2595,30 +2598,27 @@ impl SubagentContext {
         })
     }
 
-    // The guard is the eighth argument: it must reach the reap sites (chela#1444 I2).
     #[allow(clippy::too_many_arguments)]
     fn wait(
         &self,
         call_id: &str,
-        child: &mut Child,
+        owner: &ReapOwner,
         cap: Option<Duration>,
         group: TrackedGroup,
         child_agent_id: &str,
         spawned_at: SystemTime,
-        guard: &PanicKillGuard,
         per_call: Option<&CancellationToken>,
         progress_counter: Option<&AtomicU64>,
     ) -> Wait {
-        let pid = child.id();
-        let pgid = pid as i32;
+        let pid = owner.pid();
         let (logs, began) = (self.logs(), Instant::now());
         let (mut progress, mut last_progress, mut tick) =
             (Progress::new(child_agent_id, spawned_at), began, 0u32);
         loop {
-            match child.try_wait() {
+            match owner.try_reap() {
                 Ok(Some(status)) => {
-                    // chela#1444 I2: reaped — from here the pid is not ours to signal.
-                    guard.mark_reaped();
+                    // chela#1444 I2: reaped — the owner has recorded it, so from here no
+                    // path signals the pid.
                     chela_policy::process_registry::seam("subagent-reaped");
                     // Drain the snapshot of calls logged since the last poll before publishing the finish summary.
                     if let Some((tools, last)) = progress.finish(&logs, pid) {
@@ -2630,7 +2630,7 @@ impl SubagentContext {
                     return Wait::Exited(status);
                 }
                 Ok(None) => {}
-                Err(e) => return failed_wait(guard, &e),
+                Err(e) => return Wait::Failed(e.to_string()),
             }
             // Read per poll, not captured at build: the process-wide token (session
             // mode, or plain --interactive, chela#827 PR-A) is installed after this build (chela#750 review F2).
@@ -2657,10 +2657,7 @@ impl SubagentContext {
             let capped = cap.filter(|c| began.elapsed() >= *c);
             let stalled = last_progress.elapsed() >= self.stall;
             if cancelled || capped.is_some() || stalled {
-                let note = terminate(child, pgid);
-                if leader_gone(child) {
-                    guard.mark_reaped();
-                }
+                let note = owner.terminate();
                 drop(group);
                 return match capped {
                     _ if halted => Wait::Halted(note),
@@ -2924,6 +2921,7 @@ impl PanicKillGuard {
 }
 
 /// SIGKILL the leader and reap it within [`REAP_GRACE`]. `None` when that worked.
+#[cfg(not(unix))]
 fn kill_and_reap(child: &mut Child) -> Option<String> {
     let mut errors = Vec::new();
     if let Some(error) = child.kill().err() {
@@ -2983,32 +2981,11 @@ pub(crate) fn leader_gone(child: &mut Child) -> bool {
     matches!(child.try_wait(), Ok(Some(_)))
 }
 
-/// A failed `try_wait` in the subagent wait loop. ECHILD means the leader was reaped elsewhere,
-/// so the guard must not act on its possibly reused pid (chela#296).
-fn failed_wait(guard: &PanicKillGuard, error: &std::io::Error) -> Wait {
-    #[cfg(unix)]
-    if error.raw_os_error() == Some(libc::ECHILD) {
-        guard.mark_reaped();
-    }
-    Wait::Failed(error.to_string())
-}
-
 /// Probes the leader without reaping it: `waitid(WNOWAIT)` leaves a zombie in place, and a
 /// zombie still pins its pgid. True only on ECHILD, the leader reaped elsewhere (chela#296).
 #[cfg(unix)]
 fn leader_reaped_elsewhere(pid: u32) -> bool {
-    // SAFETY: an all-zero siginfo_t is a valid out-parameter; WNOHANG|WNOWAIT neither block
-    // nor consume the child's status.
-    let rc = unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+    matches!(reap::peek(pid), reap::Peek::Gone)
 }
 
 /// SIGTERM the group, [`TERM_GRACE`] for it to exit, then SIGKILL only if the group is
@@ -5144,19 +5121,67 @@ pub(crate) mod tests {
         assert!(note.contains("reaped elsewhere"), "{note}");
     }
 
-    /// Review B L3: an ECHILD from the subagent wait loop marks the guard reaped.
+    /// chela#59 R8: a cancelled `wait` ends the leader through the owner, which records
+    /// `Reaped`; the panic guard on that owner is then inert, and the group is unregistered.
     #[cfg(unix)]
     #[test]
-    fn f296_failed_wait_marks_guard_reaped_on_echild() {
-        // Disarmed: a failing assert must not let the guard signal a real pid on unwind.
-        let mut guard = PanicKillGuard::new(u32::MAX);
+    fn r8_wait_cancel_marks_reaped_via_owner() {
+        use chela_policy::process_registry::{is_tracked_for_tests, recorded_signals_for_tests};
+        let f = Fixture::new("r8", "true");
+        let ctx = f.ctx();
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let owner = ReapOwner::new(cmd.spawn().expect("spawn"));
+        let pgid = owner.pid() as i32;
+        let group = TrackedGroup::with_owner(owner.pid(), ReapOwner::sweep_handle(&owner)).unwrap();
+        let mut guard = ReapGuard::new(&owner);
+        let token = CancellationToken::new();
+        token.cancel();
+        let outcome = ctx.wait(
+            "c",
+            &owner,
+            None,
+            group,
+            "agent",
+            SystemTime::now(),
+            Some(&token),
+            None,
+        );
+        assert!(
+            matches!(outcome, Wait::Cancelled(None)),
+            "{:?}",
+            outcome_name(&outcome)
+        );
+        assert!(matches!(owner.state(), reap::LeaderState::Reaped(_)));
+        assert!(!is_tracked_for_tests(pgid), "the group is unregistered");
+        let signals = recorded_signals_for_tests(pgid).len();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _armed = ReapGuard::new(&owner);
+            panic!("fixture panic after the cancelled wait");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(
+            recorded_signals_for_tests(pgid).len(),
+            signals,
+            "guard acted"
+        );
         guard.disarm();
-        let other = std::io::Error::from_raw_os_error(libc::EINVAL);
-        assert!(matches!(failed_wait(&guard, &other), Wait::Failed(_)));
-        assert!(!guard.is_reaped());
-        let echild = std::io::Error::from_raw_os_error(libc::ECHILD);
-        assert!(matches!(failed_wait(&guard, &echild), Wait::Failed(_)));
-        assert!(guard.is_reaped());
+    }
+
+    #[cfg(unix)]
+    fn outcome_name(wait: &Wait) -> &'static str {
+        match wait {
+            Wait::Exited(_) => "Exited",
+            Wait::Stalled(_) => "Stalled",
+            Wait::CapReached(..) => "CapReached",
+            Wait::Cancelled(_) => "Cancelled",
+            Wait::Halted(_) => "Halted",
+            Wait::Failed(_) => "Failed",
+        }
     }
 
     #[cfg(unix)]
