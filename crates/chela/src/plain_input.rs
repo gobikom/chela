@@ -858,6 +858,40 @@ pub(crate) fn test_reset_tty() {
     TTY_STATE.store(TTY_NOT_OWNED, Ordering::SeqCst);
 }
 
+/// Test support: holds [`TTY_LOCK`] on another thread until dropped, so a forced restore
+/// meets a lock it cannot take (chela#80 item 4, item 7).
+#[cfg(test)]
+pub(crate) struct TtyLockHold {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    holder: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_hold_tty_lock() -> TtyLockHold {
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _guard = TTY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = held.send(());
+        let _ = released.recv_timeout(Duration::from_secs(10));
+    });
+    holding.recv().expect("the holder took TTY_LOCK");
+    TtyLockHold {
+        release: Some(release),
+        holder: Some(holder),
+    }
+}
+
+#[cfg(test)]
+impl Drop for TtyLockHold {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if let Some(holder) = self.holder.take() {
+            let _ = holder.join();
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct StalledWriter(pub(crate) Duration);
 
@@ -2612,6 +2646,113 @@ mod tests {
             applied.get(),
             Some(0o17),
             "it still applied the saved termios"
+        );
+    }
+
+    /// Test support: records every write, then stalls (zero stall = a plain recorder).
+    #[derive(Clone)]
+    struct Recorder(Arc<Mutex<Vec<u8>>>, Duration);
+
+    impl Write for Recorder {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            std::thread::sleep(self.1);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Recorder {
+        fn install(stall: Duration) -> Self {
+            let me = Self(Arc::default(), stall);
+            let factory = me.clone();
+            chela_policy::bounded_stderr::set_stderr_for_tests(Some(std::rc::Rc::new(move || {
+                Box::new(factory.clone())
+            })));
+            me
+        }
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// chela#80 item 7: a forced restore that cannot take TTY_LOCK in time still applies the
+    /// saved termios, and now says so on the bounded writer; one that gets the lock is silent.
+    #[test]
+    fn forced_restore_without_the_tty_lock_reports_it() {
+        let _lock = tty_test_lock();
+        let _tty = TtyFixture::new();
+        let line = "chela: terminal restore ran without the tty lock";
+        test_seed_tty(0o17);
+        let recorder = Recorder::install(Duration::ZERO);
+        let hold = test_hold_tty_lock();
+        let applied = std::cell::Cell::new(false);
+        restore_tty_with(
+            &|_| {
+                applied.set(true);
+                true
+            },
+            true,
+        );
+        drop(hold);
+        assert!(applied.get(), "it still applied the saved termios");
+        assert!(
+            recorder.text().contains(line),
+            "the bounded writer never saw the report: {:?}",
+            recorder.text()
+        );
+        test_seed_tty(0o17);
+        let quiet = Recorder::install(Duration::ZERO);
+        restore_tty_with(&|_| true, true);
+        assert!(
+            !quiet.text().contains(line),
+            "a restore that held the lock must not report: {:?}",
+            quiet.text()
+        );
+    }
+
+    /// chela#80 item 5: the enable sequence goes through the caller-resolved bounded writer.
+    #[test]
+    fn enable_paste_mode_writes_through_the_bounded_writer() {
+        let _lock = tty_test_lock();
+        let _tty = TtyFixture::new();
+        let recorder = Recorder::install(Duration::ZERO);
+        FAKE_TTY.with(|f| f.set(Some(0)));
+        let enabled = enable_paste_mode();
+        FAKE_TTY.with(|f| f.set(None));
+        assert!(enabled.is_ok());
+        assert!(
+            recorder.text().contains("\x1b[?2004h"),
+            "the bounded writer never saw the enable sequence: {:?}",
+            recorder.text()
+        );
+    }
+
+    /// chela#80 item 5: a stalled terminal cannot hold startup past the bound, and the
+    /// failure is reported on the bounded writer.
+    #[test]
+    fn enable_paste_mode_on_a_stalled_terminal_returns_within_the_bound() {
+        let _lock = tty_test_lock();
+        let _tty = TtyFixture::new();
+        let recorder = Recorder::install(Duration::from_secs(3));
+        FAKE_TTY.with(|f| f.set(Some(0)));
+        let started = Instant::now();
+        let enabled = enable_paste_mode();
+        let elapsed = started.elapsed();
+        FAKE_TTY.with(|f| f.set(None));
+        assert!(enabled.is_ok(), "a stalled enable must not fail startup");
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "enable took {elapsed:?} on a stalled terminal"
+        );
+        assert!(
+            recorder
+                .text()
+                .contains("chela: bracketed paste could not be enabled"),
+            "the bounded writer never saw the report: {:?}",
+            recorder.text()
         );
     }
 

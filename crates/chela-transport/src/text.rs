@@ -9349,6 +9349,44 @@ mod bux4_tests {
         );
     }
 
+    /// chela#80 item 3: the forced flush's helper thread writes the queued notes to the writer
+    /// the CALLER resolved (the bounded stderr writer, here the test override), not to the
+    /// real stderr it used to reach through `term(true)`.
+    #[test]
+    fn forced_flush_helper_writes_to_the_resolved_writer() {
+        #[derive(Clone)]
+        struct Recorder(Arc<Mutex<Vec<u8>>>);
+        impl Write for Recorder {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let recorder = Recorder(Arc::default());
+        let factory = recorder.clone();
+        chela_policy::bounded_stderr::set_stderr_for_tests(Some(std::rc::Rc::new(move || {
+            Box::new(factory.clone())
+        })));
+        let r = TextRenderer::new();
+        r.agent_note_inbox()
+            .lock()
+            .unwrap()
+            .push("resolved writer note".into());
+        let renderer = Arc::new(Mutex::new(r));
+        let completed = flush_notes_weak_bounded(Arc::downgrade(&renderer), Duration::from_secs(2));
+        chela_policy::bounded_stderr::set_stderr_for_tests(None);
+        assert!(completed);
+        let text = String::from_utf8_lossy(&recorder.0.lock().unwrap()).into_owned();
+        assert_eq!(
+            text.matches("resolved writer note").count(),
+            1,
+            "the resolved writer saw: {text:?}"
+        );
+    }
+
     /// S2 (chela#1360): a forced/idle exit flushes the queued agent notes through the
     /// shared renderer, once, in order.
     #[test]
