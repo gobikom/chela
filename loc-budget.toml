@@ -490,7 +490,8 @@
 # 20976 -> 21041 (chela#108, synced over #332, Refs #43): main measured 20976 plus the PR delta +65 (macOS pin_cwd byte compare and the fd_path helper). Measured via scripts/loc-gate.sh.
 # 21041 -> 21075 (chela#307 items 1-3, synced over #80, Refs #43): process-group lifecycle with the pidfd-verified sweep, main + PR delta. Measured via scripts/loc-gate.sh.
 # 21075 -> 21115 (chela#145 items 2 7 9 10a, synced over #307, Refs #43): budget drift notice, typed BudgetCause, startup unenforced-budget warning on both paths. Measured via scripts/loc-gate.sh.
-chela-kernel = 21115
+# 21115 -> 21153 (chela#145 items 8 10b, Refs #43): ReapReserve, a split reserve that frees the carve only on a confirmed reap and leaks otherwise. Measured via scripts/loc-gate.sh.
+chela-kernel = 21153
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -940,7 +941,8 @@ chela-kernel = 21115
 # 25138 -> 25341 (chela#285, synced over #326, Refs #43): main measured 25138 after #326 plus the PR delta +203 (sandbox_worktree.rs and the git common dir grant). Measured via scripts/loc-gate.sh.
 # 25341 -> 25344 (chela#68 round 1, Refs #43): bash walk and agent_defs fallback comments. Measured via scripts/loc-gate.sh.
 # 25344 -> 25648 (chela#307 items 1-3, synced over #80, Refs #43): process-group lifecycle with the pidfd-verified sweep, main + PR delta. Measured via scripts/loc-gate.sh.
-chela-tools = 25648
+# 25648 -> 25690 (chela#145 items 8 10b, Refs #43): the reap owner releases the reserve only on a confirmed reap and logs one line on a leak, a wait error ends the child through the owner. Measured via scripts/loc-gate.sh.
+chela-tools = 25690
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported

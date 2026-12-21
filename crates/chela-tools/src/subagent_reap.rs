@@ -20,7 +20,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
-use chela_kernel::capability::SpawnedChild;
+use chela_kernel::capability::{ReapReserve, SpawnedChild};
 #[cfg(unix)]
 use chela_kernel::interrupt::TERM_GRACE;
 use chela_policy::process_registry::SweepTarget;
@@ -40,11 +40,12 @@ pub(crate) enum LeaderState {
     ReapedElsewhere,
 }
 
-/// The child as spawned: a launch's [`SpawnedChild`] also carries the task-budget reserve,
-/// which is released when the owner (the last holder) is dropped, as it was with the child.
+/// The child as spawned: a launch's [`SpawnedChild`] also carries the task-budget reserve.
+/// The owner releases that reserve only on a confirmed reap (see [`ReapOwner`]'s `Drop`),
+/// never because the child was dropped (chela#145 item 8).
 pub(crate) enum Held {
     Plain(Child),
-    Spawned(SpawnedChild),
+    Spawned(Child, Option<ReapReserve>),
 }
 
 impl From<Child> for Held {
@@ -55,15 +56,22 @@ impl From<Child> for Held {
 
 impl From<SpawnedChild> for Held {
     fn from(child: SpawnedChild) -> Self {
-        Self::Spawned(child)
+        let (child, reserve) = child.into_parts();
+        Self::Spawned(child, Some(reserve))
     }
 }
 
 impl Held {
     fn child(&mut self) -> &mut Child {
         match self {
-            Self::Plain(child) => child,
-            Self::Spawned(child) => child,
+            Self::Plain(child) | Self::Spawned(child, _) => child,
+        }
+    }
+
+    fn take_reserve(&mut self) -> Option<ReapReserve> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Spawned(_, reserve) => reserve.take().filter(ReapReserve::is_charged),
         }
     }
 }
@@ -88,6 +96,31 @@ pub(crate) struct ReapOwner {
     /// The one orphan sweep, run right after the reap (chela#307): later callers get its result.
     swept: Mutex<Option<(usize, Option<String>)>>,
     inner: Mutex<Inner>,
+}
+
+/// chela#145 item 8 (I2-budget): the task-budget reserve is freed ONLY when the leader was
+/// reaped by us (`Reaped`, which carries the exit status). Any other end, a `waitpid` error,
+/// ECHILD (reaped elsewhere, no status) or an owner dropped while the leader is unreaped,
+/// leaves the child possibly still spending, so the reserve is leaked: the carve stays charged
+/// (fail closed) and ONE bounded line says so.
+impl Drop for ReapOwner {
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let Some(reserve) = inner.child.take_reserve() else {
+            return;
+        };
+        match inner.state {
+            LeaderState::Reaped(status) => reserve.release_reaped(status),
+            state => {
+                log_bounded(&format!(
+                    "[agents] subagent pid {} not confirmed reaped ({}): its task-budget reserve stays charged",
+                    self.pid,
+                    if state == LeaderState::Live { "still unreaped" } else { "reaped elsewhere" },
+                ));
+                drop(reserve); // leaks by design
+            }
+        }
+    }
 }
 
 /// Why the leader is gone: we reaped it, or something else did (ECHILD).
@@ -256,6 +289,11 @@ impl ReapOwner {
 
     pub(crate) fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Whether the leader is known gone (reaped by us or elsewhere); never signals.
+    pub(crate) fn is_gone(&self) -> bool {
+        self.live().is_err()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -478,8 +516,7 @@ impl ReapOwner {
     }
 }
 
-/// A diagnostic from a Drop during a panic: bounded, never panics.
-#[cfg(unix)]
+/// A diagnostic from a Drop: bounded, never panics.
 fn log_bounded(line: &str) {
     chela_policy::bounded_stderr::bounded_stderr_line(
         line,

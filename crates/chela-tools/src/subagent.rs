@@ -2636,6 +2636,14 @@ impl SubagentContext {
                 }
                 Ok(None) => {}
                 Err(e) => {
+                    // chela#145 item 8: any error other than a leader that is gone (ECHILD)
+                    // leaves the child possibly running, so end it through the owner rather
+                    // than return with it alive. The owner keeps the reserve charged unless
+                    // the reap is confirmed.
+                    if !owner.is_gone() {
+                        let note = owner.terminate();
+                        return Wait::Failed(with_note(e.to_string(), note));
+                    }
                     // ECHILD: reaped elsewhere. The group is still swept through pidfds.
                     let _ = owner.sweep_orphans(REAP_GRACE);
                     return Wait::Failed(e.to_string());
@@ -9391,5 +9399,133 @@ pub(crate) mod tests {
             "the session token stays uncancelled"
         );
         assert_reaped(&cancelled_f);
+    }
+
+    /// chela#145 items 8 and 10b: the reserve of a real subagent's carve.
+    #[cfg(unix)]
+    mod reserve {
+        use super::*;
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        use chela_kernel::capability::{Request, SpawnRequest, SpawnedChild};
+
+        fn guard(tag: &str) -> (tempfile::TempDir, Arc<TaskGuard>) {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let ledger = BudgetLedger::new(tmp.path().join(format!("{tag}.db")), 1_000_000);
+            (tmp, Arc::new(TaskGuard::new(ledger, None, Some(100))))
+        }
+
+        /// A real launch through the ceiling: the child holds a charged 50 carve.
+        fn spawn_carved(f: &Fixture, guard: &Arc<TaskGuard>) -> SpawnedChild {
+            let ceiling = fixture_ceiling(&f.dir, |_| {})
+                .with_budget(Arc::clone(guard), 0.5)
+                .0;
+            let prepared = ceiling.admit(&Request::default()).expect("admit").render();
+            let mut req = SpawnRequest::new(f.dir.join("fake-chela"));
+            req.stdin = Some(Stdio::null());
+            req.stdout = Some(Stdio::null());
+            req.stderr = Some(Stdio::null());
+            req.process_group = Some(0);
+            let spawned = prepared.spawn_with(req, |s| spawn_with_retry(s, || false));
+            spawned.expect("spawn")
+        }
+
+        fn kill_and_reap(pid: i32) {
+            // SAFETY: ends the test's own child group and reaps its leader.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::waitpid(pid, std::ptr::null_mut(), 0);
+            }
+        }
+
+        /// The missing coverage: a real subagent with a live child across a reset. The next
+        /// task cannot spend the carve while the child runs; it is freed when the run ends.
+        #[test]
+        fn live_child_keeps_its_carve_across_a_reset() {
+            let (_tmp, guard) = guard("live-reset");
+            let dir = tempfile::tempdir().expect("ready dir");
+            let ready = dir.path().join("ready");
+            let f = Fixture::new(
+                "reserve-live",
+                &format!("touch '{}'; sleep 30", ready.display()),
+            );
+            let mut ctx = f.ctx();
+            ctx.ceiling = fixture_ceiling(&f.dir, |_| {})
+                .with_budget(Arc::clone(&guard), 0.5)
+                .0;
+            let token = CancellationToken::new();
+            ctx.cancel = Some(token.clone());
+            std::thread::scope(|scope| {
+                let run = scope.spawn(|| ctx.run_blocking("c", CALL));
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !ready.exists() {
+                    assert!(Instant::now() < deadline, "the child never started");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(guard.reset().held_by_live_children, 50);
+                // The new task has 50 left, not a full cap, while the child runs.
+                assert_eq!(guard.remaining(), Some(50));
+                token.cancel();
+                let _ = run.join().expect("run thread");
+            });
+            assert_eq!(
+                guard.remaining(),
+                Some(100),
+                "freed after the confirmed reap"
+            );
+        }
+
+        /// A reserve is freed by a confirmed reap, and by nothing earlier.
+        #[test]
+        fn reserve_is_released_on_a_confirmed_reap_only() {
+            let (_tmp, guard) = guard("confirmed");
+            let f = Fixture::new("reserve-confirmed", "sleep 30");
+            let owner = ReapOwner::new(spawn_carved(&f, &guard));
+            guard.reset();
+            assert!(owner.terminate().is_none(), "the leader ends on SIGTERM");
+            assert!(matches!(owner.state(), reap::LeaderState::Reaped(_)));
+            assert_eq!(guard.remaining(), Some(50), "held while the owner lives");
+            drop(owner);
+            assert_eq!(guard.remaining(), Some(100));
+        }
+
+        /// A leader reaped elsewhere has no exit status for us: the reserve is leaked, so the
+        /// carve stays charged, through a reset as well.
+        #[test]
+        fn reserve_leaks_when_the_leader_was_reaped_elsewhere() {
+            let (_tmp, guard) = guard("elsewhere");
+            let f = Fixture::new("reserve-elsewhere", "exit 0");
+            let ctx = f.ctx();
+            let owner = ReapOwner::new(spawn_carved(&f, &guard));
+            let pid = owner.pid() as i32;
+            let group =
+                TrackedGroup::with_owner(owner.pid(), ReapOwner::sweep_handle(&owner)).unwrap();
+            // SAFETY: reaps the leader this test spawned.
+            assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+            let outcome = ctx.wait("c", &owner, None, group, "a", SystemTime::now(), None, None);
+            assert!(
+                matches!(outcome, Wait::Failed(_)),
+                "{}",
+                outcome_name(&outcome)
+            );
+            assert!(matches!(owner.state(), reap::LeaderState::ReapedElsewhere));
+            drop(owner);
+            assert_eq!(guard.remaining(), Some(50), "the carve stays charged");
+            assert_eq!(guard.reset().held_by_live_children, 50);
+            assert_eq!(guard.remaining(), Some(50), "and across a reset");
+        }
+
+        /// An owner dropped while its leader is unreaped (the child may still run) keeps the
+        /// carve charged across a reset.
+        #[test]
+        fn reserve_leaks_when_the_owner_drops_with_an_unreaped_leader() {
+            let (_tmp, guard) = guard("unreaped");
+            let f = Fixture::new("reserve-unreaped", "sleep 30");
+            let owner = ReapOwner::new(spawn_carved(&f, &guard));
+            let pid = owner.pid() as i32;
+            drop(owner);
+            assert_eq!(guard.reset().held_by_live_children, 50);
+            assert_eq!(guard.remaining(), Some(50));
+            kill_and_reap(pid);
+        }
     }
 }
