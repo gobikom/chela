@@ -228,6 +228,13 @@ jobs:
       # check names, events and draft guard are unchanged.
       - name: runs-on split self-test (CI-HOSTED)
         run: ci/test-runs-on-split.sh
+      # chela#272: the release workflow builds what users install. Its shape (tag-only triggers,
+      # literal hosted runners, no write token beyond attestations, SHA pins, no secrets, no
+      # cache) is pinned here, unscoped like the runs-on split above.
+      - name: release workflow shape self-test (chela#272)
+        run: ci/test-release-workflow.sh
+      - name: release-publish self-test (chela#272)
+        run: ci/test-release-publish.sh
       - name: ci-provision self-test (CI-HOSTED)
         run: ci/test-ci-provision.sh
       # On a pull_request whose merge diff touches no gate-bearing path, the harness skips
