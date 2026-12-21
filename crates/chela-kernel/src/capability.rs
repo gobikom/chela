@@ -3262,7 +3262,7 @@ mod tests {
         r
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn cwd_outside_roots_refused() {
         let _lock = crate::test_env_lock();
@@ -3356,7 +3356,7 @@ mod tests {
         assert_eq!(admit(p, &Request::default()).unwrap_err(), gone);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn cwd_under_symlinked_root_admitted() {
         let (_tmp, root, _) = base_dirs();
@@ -3448,7 +3448,7 @@ mod tests {
         (dir, got)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn cwd_swapped_between_check_and_exec_refused_or_pinned() {
         let _lock = crate::test_env_lock(); // chela#145 item 4: spawns a child
@@ -3493,6 +3493,26 @@ mod tests {
             }
         );
         assert!(nofollow, "{err}");
+    }
+
+    /// chela#108: a final symlink is never opened through (`O_NOFOLLOW`), and a plain
+    /// directory is pinned (a stub refusal fails the second half).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_pin_cwd_refuses_a_final_symlink() {
+        let (_tmp, root, outside) = base_dirs();
+        let link = root.join("final-link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let err = pin_cwd(&mut Command::new("x"), &link).unwrap_err();
+        let nofollow = matches!(
+            &err,
+            SpawnError::Cwd {
+                why: PathWhy::Unresolvable(_),
+                ..
+            }
+        );
+        assert!(nofollow, "{err}");
+        pin_cwd(&mut Command::new("x"), &root.join("sub")).expect("a real directory is pinned");
     }
 
     #[cfg(target_os = "linux")]
