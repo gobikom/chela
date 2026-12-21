@@ -18,6 +18,11 @@ impl Sandbox {
         for sub in ["home", "chela-home", "tmp", "cwd"] {
             std::fs::create_dir_all(root.join(sub)).expect("create sandbox dir");
         }
+        // Umask-independent: catalog bins live directly in the sandbox dir, and the
+        // bin-dir trust check refuses a group/world-writable directory.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod sandbox dir");
         Self(root.canonicalize().expect("canonical sandbox dir"))
     }
 
@@ -400,6 +405,192 @@ fn f184_refusal_does_not_create_roots_or_emit_other_warnings() {
     assert_eq!(stderr_text(&out).lines().collect::<Vec<_>>(), ["chela supervisor: exec-claude refused: unenforceable:foreign:run-budget (CHELA_RUN_BUDGET)"]);
 }
 
+const CLAMP_LINE: &str =
+    "[chela] WARNING: subagent_budget_share 5 clamped to 1 (allowed range (0, 1])";
+const SECRETS_NOTE: &str =
+    "chela supervisor: could not load registered secrets; continuing with pattern scrub";
+
+fn exec_claude_args(bin: &Path) -> Vec<String> {
+    [
+        "supervisor",
+        "run",
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        bin.to_str().unwrap(),
+        "--once",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn run_exec(sb: &Sandbox, bin: &Path, envs: &[(&str, &str)]) -> Output {
+    let args = exec_claude_args(bin);
+    sb.run_env(&args.iter().map(String::as_str).collect::<Vec<_>>(), envs)
+}
+
+fn lines(out: &Output) -> Vec<String> {
+    stderr_text(out).lines().map(String::from).collect()
+}
+
+fn broken_secrets(sb: &Sandbox) {
+    let dir = sb.0.join("home/.config/chela");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("secrets.json"), "{").unwrap();
+}
+
+const REFUSAL: &str =
+    "chela supervisor: exec-claude refused: unenforceable:foreign:run-budget (CHELA_RUN_BUDGET)";
+
+#[test]
+fn f222_refusal_drops_config_load_warning() {
+    let sb = Sandbox::new("f222-refusal-warn");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    std::fs::write(
+        sb.0.join("chela-home/config.json"),
+        r#"{"subagent_budget_share":5}"#,
+    )
+    .unwrap();
+    let out = run_exec(&sb, &bin, &[("CHELA_RUN_BUDGET", "65123")]);
+    assert_eq!(lines(&out), [REFUSAL]);
+}
+
+#[test]
+fn f222_host_policy_warning_dropped_on_refusal() {
+    let sb = Sandbox::new("f222-host-policy");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    let dir = sb.0.join("home/.chela");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        "[paid_budget]\npaid_budget_usd_per_period = 1.00\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sb.0.join("chela-home/config.json"),
+        r#"{"paid_budget_mode":"warn"}"#,
+    )
+    .unwrap();
+    let out = run_exec(&sb, &bin, &[]);
+    assert_eq!(
+        lines(&out),
+        ["chela supervisor: exec-claude refused: unenforceable:foreign:run-budget (paid_budget_usd_per_period)"]
+    );
+}
+
+#[test]
+fn f222_admitted_run_prints_config_warning_once() {
+    let sb = Sandbox::new("f222-admitted");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    std::fs::write(
+        sb.0.join("chela-home/config.json"),
+        r#"{"subagent_budget_share":5}"#,
+    )
+    .unwrap();
+    let out = run_exec(&sb, &bin, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert_eq!(lines(&out), [CLAMP_LINE]);
+}
+
+#[test]
+fn f222_config_error_prints_note_and_buffered_warnings() {
+    let sb = Sandbox::new("f222-config-error");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    broken_secrets(&sb);
+    std::fs::write(
+        sb.0.join("chela-home/config.json"),
+        r#"{"subagent_budget_share":5}"#,
+    )
+    .unwrap();
+    let out = run_exec(&sb, &bin, &[("CHELA_MAX_ITERATIONS", "0")]);
+    assert_eq!(out.status.code(), Some(1));
+    let got = lines(&out);
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!(
+        (got[0].as_str(), got[1].as_str()),
+        (SECRETS_NOTE, CLAMP_LINE)
+    );
+    assert!(got[2].starts_with("chela supervisor: config:"), "{got:?}");
+}
+
+#[test]
+fn f227_cwd_error_prints_secrets_note() {
+    let sb = Sandbox::new("f227-cwd");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    broken_secrets(&sb);
+    let missing = sb.0.join("missing");
+    let mut args = exec_claude_args(&bin);
+    args.extend(["--cwd".into(), missing.to_str().unwrap().into()]);
+    let out = sb.run(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(out.status.code(), Some(1));
+    let got = lines(&out);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0], SECRETS_NOTE);
+    assert!(got[1].starts_with("chela supervisor: "), "{got:?}");
+}
+
+#[test]
+fn f222_refusal_drops_secrets_note() {
+    let sb = Sandbox::new("f222-refusal-note");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    broken_secrets(&sb);
+    let out = run_exec(&sb, &bin, &[("CHELA_RUN_BUDGET", "65123")]);
+    assert_eq!(lines(&out), [REFUSAL]);
+}
+
+#[test]
+fn f222_refusal_with_warning_and_note_prints_only_the_refusal() {
+    let sb = Sandbox::new("f222-refusal-both");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    broken_secrets(&sb);
+    std::fs::write(
+        sb.0.join("chela-home/config.json"),
+        r#"{"subagent_budget_share":5}"#,
+    )
+    .unwrap();
+    let out = run_exec(&sb, &bin, &[("CHELA_RUN_BUDGET", "65123")]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(lines(&out), [REFUSAL]);
+}
+
+#[test]
+fn f222_mailbox_warning_masks_credential_shaped_home() {
+    let sb = Sandbox::new("f222-mailbox-home");
+    for name in [
+        "api_key=F222A",
+        "secret=F222B",
+        "user:pw@f222c",
+        &"a1b2c3d4".repeat(5),
+    ] {
+        let home = sb.0.join(name);
+        let _ = std::fs::remove_file(&home);
+        std::os::unix::fs::symlink(sb.0.join("home"), &home).unwrap();
+        let out = sb
+            .cmd(&[
+                "-p",
+                "test",
+                "--model",
+                "claude-sonnet-4-6",
+                "--system-prompt-file",
+                "absent.md",
+                "--output-format",
+                "stream-json",
+            ])
+            .env("HOME", &home)
+            .env("ANTHROPIC_API_KEY", "synthetic-offline-fixture")
+            .output()
+            .unwrap();
+        let err = stderr_text(&out);
+        let mailbox: Vec<&str> = err
+            .lines()
+            .filter(|l| l.contains("[mailbox] WARNING"))
+            .collect();
+        assert_eq!(mailbox.len(), 1, "{err}");
+        assert!(mailbox[0].contains("$HOME"), "{}", mailbox[0]);
+        assert!(!mailbox[0].contains(name), "{}", mailbox[0]);
+    }
+}
+
 fn assert_refused(out: &Output, sandbox: &Sandbox, want: &str) {
     let err = stderr_text(out);
     assert_eq!(out.status.code(), Some(1), "exit code; stderr: {err}");
@@ -779,9 +970,10 @@ fn p4c3_t10_exec_claude_completes_queued_task() {
 fn workers_file(sb: &Sandbox, contents: &str) -> PathBuf {
     let dir = sb.0.join("home/.chela");
     std::fs::create_dir_all(&dir).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.join("workers.toml");
     std::fs::write(&path, contents).unwrap();
-    use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     path
 }
@@ -951,6 +1143,26 @@ fn p4d_t7_bin_validation() {
         workers_file(&sb, &named_entry(&bin));
         workers_error(&sb, "worker bin");
     }
+    // #223: a group/world-writable bin, or a bin in such a directory, is refused.
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path, m: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    let loose = write_script(&sb, "loose-bin", "");
+    mode(&loose, 0o777);
+    workers_file(&sb, &named_entry(&loose));
+    workers_error(&sb, "worker bin must not be group- or world-writable");
+    let wide = sb.0.join("wide-dir");
+    std::fs::create_dir(&wide).unwrap();
+    let in_wide = wide.join("claude");
+    std::fs::write(&in_wide, "#!/bin/sh\n").unwrap();
+    mode(&in_wide, 0o755);
+    mode(&wide, 0o777);
+    workers_file(&sb, &named_entry(&in_wide));
+    workers_error(
+        &sb,
+        "worker bin directory must not be group- or world-writable",
+    );
 }
 
 #[test]
@@ -967,6 +1179,31 @@ fn p4d_t8_file_trust() {
     workers_error(&sb, "must be a regular file");
     std::fs::write(target, named_entry(&bin)).unwrap();
     workers_error(&sb, "must be a regular file");
+}
+
+#[test]
+fn f223_t8_dir_trust() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let sb = Sandbox::new("f223-t8");
+    let bin = write_script(&sb, "claude", MARKER_SCRIPT);
+    let path = workers_file(&sb, &named_entry(&bin));
+    let dir = sb.0.join("home/.chela");
+    let mode = |path: &Path, m: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    mode(&dir, 0o777);
+    workers_error(&sb, ".chela must not be group- or world-writable");
+    mode(&dir, 0o700);
+    mode(&path, 0o602);
+    workers_error(&sb, "workers.toml must not be group- or world-writable");
+    // A symlinked or dangling `.chela` is refused (exit 1), never "unknown worker".
+    let real = sb.0.join("dotfiles-chela");
+    std::fs::rename(&dir, &real).unwrap();
+    symlink(&real, &dir).unwrap();
+    workers_error(&sb, ".chela must be a real directory, not a symlink");
+    std::fs::remove_file(&dir).unwrap();
+    symlink(sb.0.join("nowhere"), &dir).unwrap();
+    workers_error(&sb, ".chela must be a real directory, not a symlink");
 }
 
 #[test]
@@ -1002,6 +1239,22 @@ fn p4d_t10_model_default() {
         &sb,
         &format!("{}model = 'operator-default'\n", named_entry(&bin)),
     );
+    // #223: the default-model rewrite is a strict parse — duplicate keys and unknown fields
+    // refuse the task (and never launch) rather than being rewritten leniently.
+    for spec in [
+        r#"{"prompt":"d","prompt":"e"}"#,
+        r#"{"prompt":"f","extra":1}"#,
+    ] {
+        let id = submit_task(&sb, spec);
+        let out = run_named(&sb);
+        assert!(out.status.success(), "{}", stderr_text(&out));
+        assert_eq!(
+            task_row(&sb, id).status,
+            chela_context::ledger::TaskStatus::Failed,
+            "{spec}"
+        );
+        assert!(!sb.0.join("args").exists(), "{spec}");
+    }
     for (spec, want) in [
         (r#"{"prompt":"a"}"#, "operator-default"),
         (r#"{"prompt":"b","model":"explicit"}"#, "explicit"),

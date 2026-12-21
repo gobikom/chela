@@ -4730,7 +4730,38 @@ fn startup_mailbox_root(
         let home = std::env::var_os("HOME");
         mailbox_root_from(None, home.as_deref())
             .and_then(|lexical| establish_mailbox_root(&lexical))
+            .map_err(|cause| mask_home(&cause, home.as_deref()))
     }
+}
+
+/// #222.2: the cause names paths under HOME; HOME's own spelling (as set, and lexically
+/// normalized) shows as `$HOME`. Only whole path-prefix matches are replaced.
+fn mask_home(cause: &str, home: Option<&std::ffi::OsStr>) -> String {
+    let Some(home) = home.filter(|h| !h.is_empty()) else {
+        return cause.to_owned();
+    };
+    let lexical: std::path::PathBuf = std::path::Path::new(home).components().collect();
+    let mut spellings = vec![
+        home.to_string_lossy().into_owned(),
+        lexical.to_string_lossy().into_owned(),
+    ];
+    spellings.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    spellings
+        .into_iter()
+        .filter(|s| !s.is_empty() && s != "/")
+        .fold(cause.to_owned(), |text, spelling| {
+            let (mut out, mut rest) = (String::new(), text.as_str());
+            while let Some(i) = rest.find(&spelling) {
+                let before = rest[..i].chars().last();
+                let after = rest[i + spelling.len()..].chars().next();
+                let whole = matches!(before, None | Some(' ' | '('))
+                    && matches!(after, None | Some('/' | ')' | ' ' | ':'));
+                out.push_str(&rest[..i]);
+                out.push_str(if whole { "$HOME" } else { &spelling });
+                rest = &rest[i + spelling.len()..];
+            }
+            out + rest
+        })
 }
 
 /// chela#131 A1 (M6): the one startup warning for a mailbox that is off, naming the cause.
@@ -21365,6 +21396,44 @@ truncated-stream gap"
         std::env::remove_var("HOME");
         assert!(off(false, false).contains("HOME is unset"));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// #222.2: the off cause (stderr warning and stored cause) names HOME as `$HOME`.
+    #[test]
+    fn f222_mailbox_cause_names_home_as_dollar_home() {
+        let _lock = test_env_lock();
+        let _guard = HomeGuard;
+        let base = tempfile_home().canonicalize().expect("canonical");
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).expect("real");
+        let link = base.join("api_key=S3CR3T");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        {
+            let _h = EnvVarGuard::set("HOME", &link);
+            let cause = crate::startup_mailbox_root(false, false, None).expect_err("off");
+            assert!(cause.contains("$HOME"), "{cause}");
+            assert!(!cause.contains("api_key=S3CR3T"), "{cause}");
+        }
+        {
+            let _h = EnvVarGuard::set_str("HOME", "secret=xyz");
+            let cause = crate::startup_mailbox_root(false, false, None).expect_err("off");
+            assert_eq!(cause, "HOME is not absolute ($HOME)");
+        }
+        let os = |s: &str| std::ffi::OsString::from(s);
+        let cause = "/home/x/.task-state is not its own real path (/real/y)";
+        assert_eq!(
+            crate::mask_home(cause, Some(&os("/h"))),
+            cause,
+            "partial component"
+        );
+        assert_eq!(
+            crate::mask_home(cause, Some(&os("/home/x/"))),
+            "$HOME/.task-state is not its own real path (/real/y)",
+            "trailing slash matches its lexical form"
+        );
+        assert_eq!(crate::mask_home(cause, None), cause);
+        assert_eq!(crate::mask_home(cause, Some(&os(""))), cause);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

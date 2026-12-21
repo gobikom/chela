@@ -22,9 +22,12 @@ impl Sandbox {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().canonicalize().unwrap();
+        // The stub bin lives here; pin the dir so the bin-dir trust check is umask-independent.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         for name in ["home/.chela", "chela-home", "tmp", "cwd"] {
             fs::create_dir_all(path.join(name)).unwrap();
         }
+        fs::set_permissions(path.join("home/.chela"), fs::Permissions::from_mode(0o700)).unwrap();
         let bin = path.join("stub");
         fs::write(&bin, r#"#!/bin/sh
 /bin/cat >/dev/null
@@ -115,6 +118,11 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"i
     fn named(&self) {
         let bin = self.bin.display();
         fs::write(self.path("home/.chela/workers.toml"), format!("[[worker]]\nname = 'a'\nkind = 'exec-claude'\nbin = {bin:?}\n[[worker]]\nname = 'b'\nkind = 'exec-claude'\nbin = {bin:?}\n")).unwrap();
+        fs::set_permissions(
+            self.path("home/.chela/workers.toml"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
     }
     fn seed(&self, cwd: &Path, queue: &str, batch: &str) -> i64 {
         Ledger::new(&mut self.db(), &SystemClock)

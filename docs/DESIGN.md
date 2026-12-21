@@ -1108,12 +1108,20 @@ The guarded epic files contain no task-state, soul-orchestra, or ping-reply logi
 of their own. The `i4_no_legacy_coupling` test checks literal strings, including
 comments, in the ledger, mail, supervisor, worker, gate, execution-kind, and
 CLI files it lists and their submodule directories. Files under `tests/` are excluded.
+It also bans the tokens `LegacyRoots::Include`, `task_state_root: Some` and
+`ping_reply_root: Some` in non-test `supervisor_cli.rs` (skipping only each
+`#[cfg(test)]` module's own block), and `task_state_root: Some` / `ping_reply_root: Some`
+in the named `main.rs` functions `resolve_startup_confinement`, `build_subagent_context`,
+`subagent_ceiling` and `foreign_supervisor_ceiling`; `supervisor_subagent_context` is
+scanned for all three tokens.
 
-Both `chela supervisor run` worker paths select `Exclude`: neither creates
+Both `chela supervisor run` worker paths select `LegacyRoots::Exclude`: neither creates
 `$HOME/.task-state` or its `ping-reply` mailbox, and in-process workers receive
 neither root. In-process supervisor startup inside a rendered subagent carrying
 a legacy task-state grant is intentionally refused. Ordinary one-shot and
-interactive startup still select `Include` and retain both roots. The foreign
+interactive startup still select `LegacyRoots::Include` and retain both roots.
+The rendered ledger-worker child also starts in `LegacyRoots::Exclude`, selected by its
+`ledger-` parent call id. The foreign
 exec-claude launcher removes both grant variables but does not isolate the
 child's `HOME`. `chela tasks` touches neither root.
 
