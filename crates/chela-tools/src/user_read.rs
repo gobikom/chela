@@ -66,6 +66,12 @@ impl PinnedRoot {
         }
         Ok(())
     }
+
+    /// [`Self::unchanged`] for the file tools: an `io::Error`, the same fixed reason.
+    fn check_unchanged(&self) -> std::io::Result<()> {
+        self.unchanged()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, ROOT_CHANGED))
+    }
 }
 
 /// The `root_changed` reason: fixed, so it names no server-side path.
@@ -109,6 +115,30 @@ pub(crate) fn installed_session_root() -> Option<&'static PinnedRoot> {
 #[cfg(not(unix))]
 pub(crate) fn installed_session_root() -> Option<&'static PinnedRoot> {
     None
+}
+
+/// chela#41: the file tools' fail-closed gate. `Ok` when no root is pinned (tests and
+/// legacy callers keep today's behaviour) or the pinned root is still the same
+/// directory at the same path; otherwise a `PermissionDenied` with the fixed
+/// [`ROOT_CHANGED`] reason, which names no path. The user restarts chela.
+///
+/// # Errors
+/// `PermissionDenied` once the pinned session root was renamed, replaced or removed.
+#[cfg(unix)]
+pub(crate) fn session_root_check() -> std::io::Result<()> {
+    match installed_session_root() {
+        None => Ok(()),
+        Some(root) => root.check_unchanged(),
+    }
+}
+
+/// Off unix nothing is pinned, so there is nothing to check.
+///
+/// # Errors
+/// Never.
+#[cfg(not(unix))]
+pub(crate) fn session_root_check() -> std::io::Result<()> {
+    Ok(())
 }
 
 /// chela#1433: no root was pinned at session start, so there is nothing to confine
