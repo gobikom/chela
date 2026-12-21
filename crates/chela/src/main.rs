@@ -16353,41 +16353,67 @@ mod tests {
     /// recorded handoff commit gets the same fail-closed check (exact diagnostics).
     #[test]
     fn a_resumed_session_with_a_handoff_commit_gets_the_head_check() {
+        fn check(parent: &std::path::Path) {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let dir = parent.join(format!("chela-resume-head-{}-{nanos}", std::process::id()));
+            std::fs::create_dir(&dir).expect("fresh dir");
+            let cwd = dir.display().to_string();
+            let store =
+                chela_context::store::SessionStore::open_or_create(&dir.join("s.db"), "m", &cwd)
+                    .expect("store");
+            assert_eq!(
+                super::resumed_handoff_head_check(&store, Ok(dir.clone())),
+                Ok(())
+            );
+            store
+                .mark_migrated(store.session_id(), "summary", Some("abc123"))
+                .expect("migrated");
+            // #56: the fixture is not itself a repository root. An ancestor `.git` (a stray
+            // empty `/tmp/.git`) may make the walk stop above it; HEAD is unreadable either way.
+            assert_ne!(
+                chela_context::repo_top_level(&dir).as_deref(),
+                Some(dir.as_path())
+            );
+            assert_eq!(
+                super::resumed_handoff_head_check(&store, Ok(dir.clone())),
+                Err(format!(
+                    "cannot read the git HEAD in {cwd} to verify handoff commit abc123: run from \
+                     inside the repository at that commit, or start a fresh run without --continue"
+                ))
+            );
+            assert_eq!(
+                super::resumed_handoff_head_check(&store, Err(std::io::Error::other("gone"))),
+                Err(
+                    "cannot resolve the working directory to verify handoff commit abc123: gone"
+                        .to_string()
+                )
+            );
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        check(&std::env::temp_dir());
+        // #56: the goko condition, reproduced under a scratch parent (never the real `/tmp`):
+        // an empty `.git` directory in an ancestor of the fixture.
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("chela-resume-head-{}-{nanos}", std::process::id()));
-        std::fs::create_dir(&dir).expect("fresh dir");
-        let cwd = dir.display().to_string();
-        let store =
-            chela_context::store::SessionStore::open_or_create(&dir.join("s.db"), "m", &cwd)
-                .expect("store");
-        assert_eq!(
-            super::resumed_handoff_head_check(&store, Ok(dir.clone())),
-            Ok(())
-        );
-        store
-            .mark_migrated(store.session_id(), "summary", Some("abc123"))
-            .expect("migrated");
-        assert_eq!(chela_context::repo_top_level(&dir), None);
-        assert_eq!(
-            super::resumed_handoff_head_check(&store, Ok(dir.clone())),
-            Err(format!(
-                "cannot read the git HEAD in {cwd} to verify handoff commit abc123: run from \
-                 inside the repository at that commit, or start a fresh run without --continue"
-            ))
-        );
-        assert_eq!(
-            super::resumed_handoff_head_check(&store, Err(std::io::Error::other("gone"))),
-            Err(
-                "cannot resolve the working directory to verify handoff commit abc123: gone"
-                    .to_string()
-            )
-        );
-        drop(store);
-        let _ = std::fs::remove_dir_all(&dir);
+        let scratch =
+            std::env::temp_dir().join(format!("chela-56-stray-{}-{nanos}", std::process::id()));
+        for d in [scratch.clone(), scratch.join(".git")] {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&d)
+                .expect("scratch dir");
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))
+                .expect("explicit mode (umask-proof)");
+        }
+        check(&scratch);
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// chela#1041/#1156 (B52): the REPL routes `/proactive` through `repl_command` (resume

@@ -91,6 +91,7 @@ or the merger instead of by the executor, during chela#545 and after it:
   session, moves the ORIGINAL. With no `loc-envelope.toml` no envelope binds. Never move code between crates to fit a cap. `[test_loc_baseline]` changes only through `ci/update-loc-baselines.sh
   --apply`, with the `# old -> new (chela#N): why` comment it asks for, and flagged in
   the PR for review.
+- Gate rules (`/gate`, `dev_process.*`) live in the agent's installed gate skill (e.g. `~/.claude/skills/gate/rules/`), not in this repo: no `.claude/` tree is tracked (`ci/test-vendored-skills.sh`).
 - Every new `*.rs` under `crates/*/src` needs a row in `vendor/MANIFEST.md` — for new
   code, `| crates/<crate>/src/<file>.rs | <purpose, no pipe characters> |` under
   "Written fresh" (`scripts/vendor-audit.sh` fails without it).
