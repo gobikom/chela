@@ -5042,7 +5042,37 @@ mod tests {
             "bash.rs: a launcher must come from base_command, not a new Command::new"
         );
         assert!(bash_production.contains("base_command(launcher.program)"));
-        std::env::set_var("CHELA_TEST_POISON_902", "1");
+        // chela#279: the poisoned variable is planted on a child process only (below), never
+        // on this one: `set_var` here raced every other test's `getenv`.
+        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "sandbox::tests::host_command_clears_a_poisoned_env_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("CHELA_TEST_POISON_902", "1")
+            .output()
+            .expect("child");
+        // "1 passed" proves the child test ran; the marker proves the poison reached it.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success()
+                && stdout.contains("1 passed")
+                && stdout.contains("poison-seen=Some(\"1\")"),
+            "child failed or did not run: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Body of the poison check in the test above. Valid in a normal run too (no poison, so it
+    /// only proves the fixed environment).
+    #[test]
+    fn host_command_clears_a_poisoned_env_child() {
+        println!(
+            "poison-seen={:?}",
+            std::env::var("CHELA_TEST_POISON_902").ok()
+        );
         let mut command = super::host_command("/usr/bin/env");
         assert_eq!(command.get_current_dir(), Some(Path::new("/")));
         let out = command.output().expect("env");

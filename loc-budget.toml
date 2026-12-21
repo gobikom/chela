@@ -481,7 +481,9 @@
 # 20902 -> 20888 (chela#300, Refs #43, synced over #304): exact -14, probe_ledger_digest calls LedgerError::safe_detail. Measured via scripts/loc-gate.sh. Cap lowered to the measured value.
 # 20902 -> 20904 (chela#294, Refs #43, loc_bump): exact +2 over origin/main 9aca31a, tmux_command in callback.rs routes the fake and real paths through scrub_grant_std. Measured via scripts/loc-gate.sh. No cap lowered.
 # 20888 -> 20890 (chela#294, synced over #305): main value plus the PR delta +2
-chela-kernel = 20890
+# 20888 -> 20950 (chela#280 chela#279, Refs #43, loc_bump): exact +62 over origin/main 165ef88, GitAuthor apply_to moved here from chela-tools bash.rs (a dependency move: tools depends on the kernel, the kernel cannot call tools) plus the runtime git_author field and with_git_author builder, and run_verify_command_as threading the author into the verify child. Measured 20888 at origin/main 165ef88 and 20950 at this head via scripts/loc-gate.sh. No cap lowered.
+# 20890 -> 20952 (chela#280, synced over #309): main value plus the PR delta +62
+chela-kernel = 20952
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -920,7 +922,10 @@ chela-kernel = 20890
 # 24748 -> 24749 (chela#69 chela#55, Refs #43, loc_bump): exact +1 over origin/main 9aca31a, block_in_place around the bridge call plus the PATH_CHANGED const net of the shorter refusal. Measured via scripts/loc-gate.sh. No cap lowered.
 # 24766 -> 24767 (chela#69 chela#55, synced over #305): main value plus the PR delta +1
 # 24768 -> 24769 (chela#69 chela#55, synced over #309): main value plus the PR delta +1
-chela-tools = 24769
+# 24766 -> 24742 (chela#280, Refs #43): apply_git_author moved into chela-kernel as GitAuthor::apply_to, bash.rs keeps a thin wrapper. Measured via scripts/loc-gate.sh. Cap lowered to the measured value.
+# 24768 -> 24744 (chela#280, synced over #309): main value plus the PR delta -24, cap lowered to the measured value
+# 24769 -> 24745 (chela#280, synced over #311): main value plus the PR delta -24, cap lowered to the measured value
+chela-tools = 24745
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2163,7 +2168,8 @@ chela-tui = 3950
 # 24005 -> 24045 (#222 #223 #231, Refs #43, loc_bump): exact +40, supervisor exec-claude deferred load warnings and cwd-error note, mask_home for the mailbox-off cause. Measured via scripts/loc-gate.sh. No cap lowered.
 # 24045 -> 24082 (chela#216.1): proactive watch fixed-text ledger error rendering
 # 24082 -> 24092 (chela#300, Refs #43, loc_bump): exact +10, the WatchTestHooks clock and sweep fault methods and fields in the ledger watch, net of ledger_error_text now calling safe_detail. Measured via scripts/loc-gate.sh. No cap lowered.
-chela = 24092
+# 24092 -> 24096 (chela#280 chela#279, Refs #43, loc_bump): exact +4, the with_git_author wiring line plus the cfg-test registry pin hooks in model_registry_home and model_registry_env, which the gate counts as production because an attribute on a statement is bodyless. Measured 24092 at origin/main 165ef88 and 24096 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 24096
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2567,6 +2573,7 @@ chela = 24092
 # P5-c2b-2a adds irreversible request reporting and denial, 111814 to 112166.
 # sync main 94ad9a2 merged with origin/main 94ad9a22: total 111365 to 111790, this PR adds 425 over its base 111115. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # sync main 9a240f9 merged with origin/main 9a240f99: total 111115 to 111503, this PR adds 388 over its base 111063. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# chela#280 chela#279 (Refs #43): total 116916 to 116958 (+42) over origin/main ce4b878, chela-kernel +62, chela-tools -24 (apply_git_author moved to the kernel, cap lowered to its measured value) and chela +4. Measured and recomputed via scripts/loc-gate.sh, sum of caps equals the measured total.
 # Production LOC counted by scripts/loc-gate.sh.
 # sync main 86c8d08 merged with origin/main 86c8d081: total 110906 to 111186, this PR adds 280 over its base 110675. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # Production LOC counted by scripts/loc-gate.sh.

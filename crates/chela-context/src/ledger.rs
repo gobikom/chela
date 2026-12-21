@@ -3215,12 +3215,137 @@ mod tests {
 
     // ---- P1-a1b: intake and reads ----
 
+    /// Creates `dir` (and parents) and sets owner-only mode explicitly, also on one that
+    /// already existed (a root left by a reused pid keeps its old mode otherwise).
+    fn make_private_dir(dir: &std::path::Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    /// Whether process `pid` exists (kill with signal 0; EPERM means it exists).
+    #[cfg(unix)]
+    fn pid_alive(pid: u32) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal 0 only checks for existence; no signal is delivered.
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+
+    /// chela#279 review: removes sibling `chela-ledger-cwd-<digits>` dirs under `tmp` whose
+    /// pid is dead and that this uid owns. The unsuffixed legacy name is never touched.
+    /// Errors are ignored.
+    #[cfg(unix)]
+    fn prune_dead_cwd_roots(tmp: &std::path::Path) {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(entries) = std::fs::read_dir(tmp) else {
+            return;
+        };
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(digits) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("chela-ledger-cwd-"))
+            else {
+                continue;
+            };
+            let Ok(pid) = digits.parse::<u32>() else {
+                continue;
+            };
+            if !digits.bytes().all(|b| b.is_ascii_digit()) || pid_alive(pid) {
+                continue;
+            }
+            let path = entry.path();
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && m.uid() == uid) {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn prune_dead_cwd_roots(_tmp: &std::path::Path) {}
+
+    /// chela#279 review: the prune removes a dead pid's root and keeps this process's, the
+    /// unsuffixed legacy dir and a non-numeric suffix. Red without the prune.
+    #[cfg(unix)]
+    #[test]
+    fn prune_removes_only_dead_pid_cwd_roots() {
+        let parent = std::env::temp_dir().join(format!(
+            "chela-prune-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        make_private_dir(&parent);
+        let parent = parent.as_path();
+        let own = format!("chela-ledger-cwd-{}", std::process::id());
+        let dead = format!("chela-ledger-cwd-{}", i32::MAX);
+        for name in [
+            own.as_str(),
+            dead.as_str(),
+            "chela-ledger-cwd",
+            "chela-ledger-cwd-x1",
+        ] {
+            std::fs::create_dir_all(parent.join(name).join("w")).unwrap();
+        }
+        assert!(!pid_alive(i32::MAX as u32));
+        prune_dead_cwd_roots(parent);
+        assert!(!parent.join(&dead).exists(), "dead pid root must be pruned");
+        for kept in [own.as_str(), "chela-ledger-cwd", "chela-ledger-cwd-x1"] {
+            assert!(parent.join(kept).exists(), "{kept} must be kept");
+        }
+        let _ = std::fs::remove_dir_all(parent);
+    }
+
     /// A real, canonical directory named `name` under the temp dir (chela#112: intake and every
     /// scheduling read resolve the cwd, so a test cwd has to exist).
     fn cwd_dir(name: &str) -> String {
-        let dir = std::env::temp_dir().join("chela-ledger-cwd").join(name);
-        std::fs::create_dir_all(&dir).unwrap();
+        // chela#279: unique per process, so concurrent test binaries (nextest) never share a
+        // path. Not per test thread: a test shares one cwd with its helper threads by name.
+        // Explicit mode: CI runs under umask 0002.
+        static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        let root = ROOT.get_or_init(|| {
+            let tmp = std::env::temp_dir();
+            prune_dead_cwd_roots(&tmp);
+            let root = tmp.join(format!("chela-ledger-cwd-{}", std::process::id()));
+            make_private_dir(&root);
+            root
+        });
+        let dir = root.join(name);
+        make_private_dir(&dir);
         canonical_cwd(&dir).unwrap().as_str().to_string()
+    }
+
+    /// chela#279: the test cwd root is per process (no fixed `/tmp` path shared by concurrent
+    /// test binaries) and owner-only whatever the umask. Red on main: the root was the fixed
+    /// `chela-ledger-cwd`, created with the umask.
+    #[cfg(unix)]
+    #[test]
+    fn test_cwd_root_is_per_process_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::path::PathBuf::from(cwd_dir("mode"));
+        let root = dir.parent().unwrap();
+        let expected = format!("chela-ledger-cwd-{}", std::process::id());
+        assert!(
+            root.file_name().is_some_and(|n| n == expected.as_str()),
+            "{root:?}"
+        );
+        let mode = std::fs::metadata(root).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
     }
 
     /// The [`CanonCwd`] of [`cwd_dir`]`(name)`.
