@@ -312,6 +312,25 @@ mod tests {
         assert!(dropped(&hardened_git_unprobed("git", Path::new("/"))));
     }
 
+    /// chela#294: the production part of this file builds a git child in exactly two
+    /// places, `plain_git` and `hardened_git_unprobed`, so a caller cannot go back to a
+    /// bare builder that keeps the grant.
+    #[test]
+    fn production_git_children_come_only_from_the_scrubbing_builders() {
+        let source = include_str!("git_cmd.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("source");
+        assert_ne!(
+            production.len(),
+            source.len(),
+            "test module marker not found"
+        );
+        let builders = production.matches("Command::new(").count();
+        assert_eq!(builders, 2, "a new git child builder must scrub the grant");
+    }
+
     use super::{
         attr_source_supported, diff_lines_since, error_suffix, git_error_tail, hardened_git,
         hardened_git_diff, hardened_git_unprobed, head_commit, parse_git_version, repo_top_level,
