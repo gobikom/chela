@@ -933,8 +933,9 @@ chela-kernel = 21012
 # 24742 -> 25167 (chela#59, Refs #43, loc_bump): exact +425 over origin/main d063da3, the subagent reap owner module and its wait, terminate and panic-guard routing. Measured via scripts/loc-gate.sh. No cap lowered.
 # 25167 -> 25137 (chela#59 round 1, Refs #43): exact -30 against the first head, the owner lock and state gate became one helper and the probe and bounded reap are shared with subagent.rs. Net +395 over origin/main d063da3. Measured via scripts/loc-gate.sh.
 # 25137 -> 25138 (chela#59 round 1, Refs #43): measured value at the round-1 head, net +396 over origin/main d063da3. Measured via scripts/loc-gate.sh.
-# 25138 -> 25503 (chela#307, Refs #43): exact +365 over origin/main 1df8389, the pidfd orphan sweep and subreaper module, the owner routing of it and the zombie hygiene pass, the waitid gate and the task-state warning mask. Measured via scripts/loc-gate.sh.
-chela-tools = 25503
+# 25138 -> 25341 (chela#285, synced over #326, Refs #43): main measured 25138 after #326 plus the PR delta +203 (sandbox_worktree.rs and the git common dir grant). Measured via scripts/loc-gate.sh.
+# 25341 -> 25706 (chela#307, synced over #325, Refs #43): main measured 25341 plus the PR delta +365 (pidfd orphan sweep and subreaper module, owner routing, zombie hygiene, waitid gate). Measured via scripts/loc-gate.sh.
+chela-tools = 25706
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
