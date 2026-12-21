@@ -387,13 +387,35 @@ mod tests {
     /// own `.claude` when TMPDIR is inside the workspace. The marker pins the
     /// walk so a fixture of 2 skills asserts 2, not 2 plus whatever the host
     /// happens to have installed.
-    fn test_dir(label: &str) -> PathBuf {
+    fn test_dir(label: &str) -> TestDir {
         let dir =
             std::env::temp_dir().join(format!("chela-skills-test-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         fs::write(dir.join(".git"), "gitdir-marker-for-tests\n").expect("write .git marker");
-        dir
+        TestDir(dir)
+    }
+
+    /// chela#313: removes the fixture on drop, so a panicking test leaves nothing behind.
+    struct TestDir(PathBuf);
+
+    impl std::ops::Deref for TestDir {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TestDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]

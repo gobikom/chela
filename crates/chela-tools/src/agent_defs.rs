@@ -448,11 +448,33 @@ mod tests {
         }
     }
 
-    fn scratch(tag: &str) -> PathBuf {
+    fn scratch(tag: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!("chela-750-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
-        dir
+        Scratch(dir)
+    }
+
+    /// chela#313: removes the fixture on drop, so a panicking test leaves nothing behind.
+    struct Scratch(PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for Scratch {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     // chela#760: built-in definitions.
@@ -598,7 +620,8 @@ mod tests {
     /// (printable caps at 80 chars; the path used to be capped from the front).
     #[test]
     fn a_long_project_path_still_names_the_broken_file() {
-        let root = scratch("long").join("p".repeat(100));
+        let _scratch = scratch("long");
+        let root = _scratch.join("p".repeat(100));
         write(&root.join(".git"), "keep", "");
         write(
             &root.join(".claude/agents"),

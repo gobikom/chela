@@ -1819,7 +1819,6 @@ struct TrustError {
 /// only set while `TRUST_LOCK` is held (`with_forced_launcher_refusal`), and every trust
 /// check in the crate funnels through [`trust_check`], so the status resolver, the
 /// launcher builder and the probe all agree on the refusal.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux-gated tests use it (chela#1008)
 #[cfg(test)]
 pub(crate) static TRUST_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(test)]
@@ -1840,6 +1839,15 @@ pub(crate) fn with_forced_launcher_refusal<T>(reason: &str, f: impl FnOnce() -> 
     out
 }
 
+/// chela#314: hold `TRUST_LOCK` so a trust verdict is never read while another test has the
+/// launcher refusal forced. Lock order is always ENV then TRUST, or TRUST alone; never call
+/// this from inside [`with_forced_launcher_refusal`] (the mutex is not reentrant).
+#[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn trust_unforced() -> std::sync::MutexGuard<'static, ()> {
+    TRUST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test seam (#302): the uid the trust check accepts as the owner. A test cannot create a
@@ -1849,7 +1857,8 @@ thread_local! {
 }
 
 /// Run `f` with the trust check accepting `uid` as the owner on this thread (#302).
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn with_trusted_owner<T>(uid: u32, f: impl FnOnce() -> T) -> T {
     struct Restore(u32);
     impl Drop for Restore {
@@ -1857,6 +1866,7 @@ pub(crate) fn with_trusted_owner<T>(uid: u32, f: impl FnOnce() -> T) -> T {
             TEST_TRUSTED_OWNER.with(|o| o.set(self.0));
         }
     }
+    let _unforced = trust_unforced();
     let _restore = Restore(TEST_TRUSTED_OWNER.with(|o| o.replace(uid)));
     f()
 }

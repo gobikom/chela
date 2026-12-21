@@ -2649,12 +2649,12 @@ mod tests {
 
     fn temp_db(name: &str) -> PathBuf {
         static N: AtomicI64 = AtomicI64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "chela-ledger-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        // chela#316: under the per-process private root, so the next run prunes it once the
+        // pid is dead and no directory is leaked into the shared temp dir.
+        let dir = test_root()
+            .join("db")
+            .join(format!("{name}-{}", N.fetch_add(1, Ordering::SeqCst)));
+        make_private_dir(&dir);
         dir.join("sessions.db")
     }
 
@@ -3311,21 +3311,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(parent);
     }
 
-    /// A real, canonical directory named `name` under the temp dir (chela#112: intake and every
-    /// scheduling read resolve the cwd, so a test cwd has to exist).
-    fn cwd_dir(name: &str) -> String {
-        // chela#279: unique per process, so concurrent test binaries (nextest) never share a
-        // path. Not per test thread: a test shares one cwd with its helper threads by name.
-        // Explicit mode: CI runs under umask 0002.
+    /// chela#279: the per-process private test root, unique per process so concurrent test
+    /// binaries (nextest) never share a path. Not per test thread: a test shares one cwd with
+    /// its helper threads by name. Explicit mode: CI runs under umask 0002. chela#316: test
+    /// databases and alias links live here too (`db/`, `alias-<n>`).
+    fn test_root() -> &'static std::path::Path {
         static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-        let root = ROOT.get_or_init(|| {
+        ROOT.get_or_init(|| {
             let tmp = std::env::temp_dir();
             prune_dead_cwd_roots(&tmp);
             let root = tmp.join(format!("chela-ledger-cwd-{}", std::process::id()));
             make_private_dir(&root);
             root
-        });
-        let dir = root.join(name);
+        })
+    }
+
+    /// A real, canonical directory named `name` under the temp dir (chela#112: intake and every
+    /// scheduling read resolve the cwd, so a test cwd has to exist).
+    fn cwd_dir(name: &str) -> String {
+        let dir = test_root().join(name);
         make_private_dir(&dir);
         canonical_cwd(&dir).unwrap().as_str().to_string()
     }
@@ -3345,6 +3349,25 @@ mod tests {
             "{root:?}"
         );
         let mode = std::fs::metadata(root).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+    }
+
+    /// chela#316: `temp_db` lives under the private per-process root, in an owner-only dir.
+    /// Red on main: it was `$TMPDIR/chela-ledger-<name>-<pid>-<n>` with the umask mode.
+    #[cfg(unix)]
+    #[test]
+    fn temp_db_lives_under_the_private_process_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let db = temp_db("x");
+        let parent = db.parent().unwrap();
+        let root = format!("chela-ledger-cwd-{}", std::process::id());
+        assert!(
+            parent
+                .ancestors()
+                .any(|a| a.file_name().is_some_and(|n| n == root.as_str())),
+            "{db:?}"
+        );
+        let mode = std::fs::metadata(parent).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "{mode:o}");
     }
 
@@ -4698,14 +4721,8 @@ mod tests {
         let id = add(&mut db, "{}", 3);
         take(&mut db, &clock);
         let canonical = std::path::PathBuf::from(cwd_dir("w"));
-        let link = std::env::temp_dir().join(format!(
-            "chela-ledger-alias-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        static ALIAS_N: AtomicI64 = AtomicI64::new(0);
+        let link = test_root().join(format!("alias-{}", ALIAS_N.fetch_add(1, Ordering::SeqCst)));
         std::os::unix::fs::symlink(&canonical, &link).unwrap();
         let alias = link.to_string_lossy().into_owned();
         assert_ne!(alias, canonical.to_string_lossy().as_ref());
@@ -7534,15 +7551,8 @@ mod tests {
     #[test]
     fn non_utf8_db_path_is_memoized() {
         use std::os::unix::ffi::OsStringExt;
-        let dir = std::env::temp_dir().join(format!(
-            "chela-ledger-nonutf8-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_root().join("nonutf8");
+        make_private_dir(&dir);
         let path = dir.join(std::ffi::OsString::from_vec(b"sessions-\xff.db".to_vec()));
         let db = Connection::open(&path).unwrap();
         ensure_schema(&db).unwrap();
