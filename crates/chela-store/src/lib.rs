@@ -433,12 +433,42 @@ mod tests {
     /// saw sibling refs; the helper must ignore them.
     #[test]
     fn test_store_is_isolated_from_a_shared_chela_home() {
+        // chela#279: CHELA_HOME is set on a child process only, never on this one.
         let shared = tempfile::tempdir().unwrap();
-        let prev_home = std::env::var_os("CHELA_HOME");
-        let prev_store = std::env::var_os("CHELA_STORE_DIR");
-        std::env::set_var("CHELA_HOME", shared.path());
-        std::env::remove_var("CHELA_STORE_DIR");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::test_store_isolation_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("CHELA_HOME", shared.path())
+            .env_remove("CHELA_STORE_DIR")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success()
+                && stdout.contains("1 passed")
+                && stdout.contains(&format!("chela-home-seen={:?}", shared.path())),
+            "child failed or did not run: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_dir(shared.path()).unwrap().count(),
+            0,
+            "the shared CHELA_HOME must not be written"
+        );
+    }
 
+    /// Body of the test above. Valid in a normal run too: the store stays under its tempdir.
+    #[test]
+    fn test_store_isolation_child() {
+        // Lets the parent tell that CHELA_HOME really reached the child (`--nocapture`).
+        println!(
+            "chela-home-seen={:?}",
+            std::env::var_os("CHELA_HOME").unwrap_or_default()
+        );
         let (dir, store) = test_store();
         let temp = dir.path().canonicalize().unwrap();
         let store_dir = store.store_dir.canonicalize().unwrap();
@@ -446,20 +476,5 @@ mod tests {
             store_dir.starts_with(&temp),
             "store escaped the test temp dir: {store_dir:?} is not under {temp:?}"
         );
-        assert_eq!(
-            std::fs::read_dir(shared.path())
-                .map(|entries| entries.count())
-                .unwrap_or(0),
-            0,
-            "the shared CHELA_HOME must not be written"
-        );
-
-        match prev_home {
-            Some(v) => std::env::set_var("CHELA_HOME", v),
-            None => std::env::remove_var("CHELA_HOME"),
-        }
-        if let Some(v) = prev_store {
-            std::env::set_var("CHELA_STORE_DIR", v);
-        }
     }
 }

@@ -211,9 +211,10 @@ mod tests {
         );
     }
 
+    /// chela#279: the planted variables live on a child `Command` only, so no other test in
+    /// this process (one that spawns bash, say) ever inherits a malformed `BASH_FUNC_cd%%`.
     #[test]
     fn startup_injection_keys_matches_prefix_and_exact() {
-        // The only test in this crate that touches the environment, so no lock is shared.
         let planted = [
             "BASH_FUNC_cd%%",
             "BASH_ENV",
@@ -223,24 +224,48 @@ mod tests {
             "BASHOPTS",
         ];
         let controls = ["BASH", "BASHOPTSX", "ENVIRONMENT"];
-        let saved: Vec<_> = planted
-            .iter()
-            .chain(controls.iter())
-            .map(|k| (*k, std::env::var_os(k)))
-            .collect();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "child_env::tests::startup_injection_child",
+            "--nocapture",
+            "--test-threads=1",
+        ]);
         for key in planted.iter().chain(controls.iter()) {
-            std::env::set_var(key, "x");
+            child.env(key, "x");
         }
+        let out = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success()
+                && stdout.contains("1 passed")
+                && stdout.contains("planted-env-seen"),
+            "child failed or did not run: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Body of the test above; runs for real only in the child, which has the planted keys.
+    #[test]
+    fn startup_injection_child() {
+        if std::env::var_os("BASH_FUNC_cd%%").is_none() {
+            return;
+        }
+        // Lets the parent tell a real run from a vacuous one (`--nocapture` keeps it).
+        println!("planted-env-seen");
+        let planted = [
+            "BASH_FUNC_cd%%",
+            "BASH_ENV",
+            "ENV",
+            "PS4",
+            "SHELLOPTS",
+            "BASHOPTS",
+        ];
+        let controls = ["BASH", "BASHOPTSX", "ENVIRONMENT"];
         let found: Vec<String> = startup_injection_keys()
             .into_iter()
             .map(|k| k.to_string_lossy().into_owned())
             .collect();
-        for (key, value) in saved {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
         for key in planted {
             assert!(
                 found.iter().any(|f| f == key),
