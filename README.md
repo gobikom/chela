@@ -1111,8 +1111,12 @@ exact command with `chela tasks show <id>`, then run `chela tasks approve <id>` 
 `chela tasks deny <id> --reason ...`. `--actor` is recorded, not authenticated. Approval is
 one-shot and bound to the new dispatch, tool, action and SHA-256 of the exact command.
 Only `command` (string), `timeout` (unsigned integer), `description` (string) and
-`run_in_background` (boolean) may accompany a granted Bash call. Extra fields or invalid
+`run_in_background` (boolean) may accompany a granted Bash call. An explicit JSON `null` for
+`timeout`, `description` or `run_in_background` is accepted as that field being absent; `null` for
+`command` or any other key is still refused. Extra fields or invalid
 value types cause refusal without spending the child-side grant.
+The grant environment variable (`CHELA_IRREVERSIBLE_GRANT`) is removed from hook, verify and MCP
+stdio children; an MCP server's own configured `env` is applied afterwards and still applies.
 One approval covers one command in one rerun of the whole task. If a previous dispatch
 of this task started with a grant for the same tool, action and command digest, `tasks show`
 marks the request as a repeat (`irreversible_repeat: true` with `--json`). The ledger cannot
@@ -1224,6 +1228,10 @@ SSH, and credential helper settings. It disables automatic signing (`commit.gpgs
 and `gpg.x509.program`, and sets `gpg.ssh.defaultKeyCommand` to an empty value. The
 `interactive.diffFilter` setting is pinned to the pass-through `cat` so `git add -p` still works
 with color enabled.
+System, global and XDG Git config are ignored for supervised children
+(`GIT_CONFIG_NOSYSTEM=1`; `GIT_CONFIG_GLOBAL=/dev/null`, which also replaces the XDG config), and
+so is the system attributes file (`GIT_ATTR_NOSYSTEM=1`); the global attributes file is pinned to
+`/dev/null`. For example, a system-wide Git LFS filter no longer applies.
 The classifier refuses `--separate-git-dir` for `git init` and `git clone`.
 Local file and plain-path transports, `git://`, and `ext` are refused; only HTTPS, HTTP,
 and SSH transports are allowed. No operator Git identity is imported: Git still needs an
@@ -1232,7 +1240,8 @@ identity supplied by the repository or environment for commits.
 This is defense in depth, not a Git sandbox. In-tree attributes are honored. The environment
 overrides do not neutralize `.git/info/attributes` or repo-local external diff, textconv,
 filter, merge driver, submodule update, and alias settings. Repo-local config-based hooks
-(`hook.<name>.command`), help viewers (`man.<tool>.cmd` and `browser.<tool>.cmd`),
+(`hook.<name>.command`), help viewers (`man.<tool>.cmd` and `browser.<tool>.cmd`, and likewise `man.<tool>.path` and
+`browser.<tool>.path`, which a repo-local value can point at a program that `git help -m` runs),
 archive format commands (`tar.<fmt>.command`), and per-token trailer commands
 (`trailer.<token>.cmd`) also remain in effect.
 The command-text classifier remains responsible for rejecting Git config overrides on the
@@ -1266,7 +1275,10 @@ The catalog is read only for named workers. On Unix, `$HOME/.chela` must be a re
 writable by group or others. `workers.toml` must be a regular file, not a symlink, with the same
 owner and mode rules. Each catalog `bin` (after symlink resolution) and its directory must be
 owned by the current user or root and not writable by group or others; for example, a `0775`
-`~/.local/bin` is refused until you run `chmod go-w` on it. Keep the host home and the configured
+`~/.local/bin` is refused until you run `chmod go-w` on it. The exact check is
+`mode & 0o022 != 0` (a group or other write bit) → refused, for `~/.chela`, `workers.toml`,
+each `bin` and its directory. A non-unix host refuses named workers outright
+(`workers.toml requires a unix host`). Keep the host home and the configured
 executable under operator control, outside child-writable directories.
 Only `exec-claude` entries are supported. Names are 1–32 lowercase ASCII letters, digits or
 hyphens, starting with a letter or digit, and cannot be built-in names. The executable must
@@ -1421,8 +1433,11 @@ digest cannot be made the field is `{"error": "<kind>"}` with a fixed kind (`no_
 `store`, `ledger`),
 so an absent field means only that the mode is off. A failure never blocks compaction; it is
 reported as a `ledger_digest_shadow_failed` notice and once per session on stderr. In `on` mode,
-`ledger_digest_failed` is emitted once per failure kind. Failure diagnostics omit ledger-derived
-text; database-open detail is redacted with registered secrets before it is capped, and other
+`ledger_digest_failed` is emitted once per failure kind. On the digest path (turn-start `on` block, compaction hook field,
+the stderr warning and both notes) failure diagnostics omit ledger-derived
+text; this fixed-text, kind-only rendering covers the digest only. The ledger watch's own
+diagnostics (probe failure, sweep failure, start-up error) do not use it yet and can still print
+the underlying error. Database-open detail is redacted with registered secrets before it is capped, and other
 SQLite failures report only the error code's description. A successful digest is reported as
 `ledger_digest_shadow` with its counts.
 
