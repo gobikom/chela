@@ -27,6 +27,10 @@
 #   P12    hosted, full (fix round 1, the Bus-error link): `df -h /`, then the unused SDKs are
 #          removed and docker images pruned, then `df -h /` again, and exactly
 #          CARGO_PROFILE_{DEV,TEST}_DEBUG=line-tables-only reach GITHUB_ENV.
+#   P12b/c a failing SDK removal fails the script; a failing docker prune is only a warning.
+#   P15-17 scripts/ci-test.sh (the `cargo test` step): hosted = pinned nextest download + sha256
+#          check + `nextest run --no-fail-fast` + `cargo test --doc`; a sha mismatch runs no cargo;
+#          self-hosted/local = plain `cargo test --workspace --locked`.
 #   P13    hosted, full, no GITHUB_ENV: refused before anything is removed.
 #   P10 also checks that --system removes nothing and exports nothing.
 #   P14    every workflow job that runs cargo has a provision step (scripts/ci-provision.sh or
@@ -206,6 +210,51 @@ if run P13-hosted-no-github-env 1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-
   elif grep -q '^::error::GITHUB_ENV is unset' <<<"$OUT"; then pass "P13-hosted-no-github-env: refused before any install or removal"
   else fail "P13: wrong message: $OUT"; fi
 fi
+
+
+# P15-P17: scripts/ci-test.sh, the `cargo test` step. Stubs: cargo and sha256sum log their call;
+# curl writes a real tarball holding a `cargo-nextest` member to the -o path.
+CT="$PWD/scripts/ci-test.sh"
+CTSTUBS="$SCRATCH/ct-stubs"
+mkdir -p "$CTSTUBS" "$SCRATCH/ct-tar" "$SCRATCH/ct-tmp"
+printf '#!/bin/sh\necho "cargo $*" >> "%s"\n' "$LOG" > "$CTSTUBS/cargo"
+printf '#!/bin/sh\necho "sha256sum $* $(cat)" >> "%s"\nexit "${STUB_SHA_EXIT:-0}"\n' "$LOG" > "$CTSTUBS/sha256sum"
+printf '#!/bin/sh\nwhile [ "$#" -gt 0 ]; do case "$1" in -o) out=$2; shift;; http*) url=$1;; esac; shift; done\necho "curl $url" >> "%s"\ncp "%s/n.tgz" "$out"\n' "$LOG" "$SCRATCH/ct-tar" > "$CTSTUBS/curl"
+chmod +x "$CTSTUBS"/*
+printf '#!/bin/sh\n' > "$SCRATCH/ct-tar/cargo-nextest"
+tar -czf "$SCRATCH/ct-tar/n.tgz" -C "$SCRATCH/ct-tar" cargo-nextest
+ct() { # ct <case> <want-exit> NAME=value...
+  local name=$1 want=$2 got=0
+  shift 2
+  CASES=$((CASES + 1))
+  : > "$LOG"
+  OUT=$(env -i PATH="$CTSTUBS:/usr/bin:/bin" HOME="$SCRATCH/home" RUNNER_TEMP="$SCRATCH/ct-tmp" "$@" bash "$CT" 2>&1) || got=$?
+  [ "$got" -eq "$want" ] || { fail "$name: exit $got, expected $want: $OUT"; return 1; }
+}
+PINVER=$(sed -n 's/^NEXTEST_VERSION=//p' "$CT")
+PINSHA=$(sed -n 's/^NEXTEST_SHA256=//p' "$CT")
+if ct P15-ci-test-hosted 0 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted; then
+  want="curl https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$PINVER/cargo-nextest-$PINVER-x86_64-unknown-linux-gnu.tar.gz
+sha256sum -c - $PINSHA  cargo-nextest-$PINVER-x86_64-unknown-linux-gnu.tar.gz
+cargo nextest --version
+cargo nextest run --workspace --locked --no-fail-fast
+cargo test --workspace --locked --doc"
+  if ! [[ "$PINVER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$PINSHA" =~ ^[0-9a-f]{64}$ ]]; then fail "P15: nextest pin is not an exact version plus a 64-hex sha256: '$PINVER' '$PINSHA'"
+  elif [ "$(cat "$LOG")" != "$want" ]; then fail "P15: calls were: $(cat "$LOG")"
+  else pass "P15-ci-test-hosted: pinned download, sha256 check, nextest run (no-fail-fast), doctests"; fi
+fi
+if ct P16-ci-test-sha-mismatch 1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted STUB_SHA_EXIT=1; then
+  if grep -q '^cargo ' "$LOG"; then fail "P16: ran cargo after a sha256 mismatch: $(cat "$LOG")"
+  elif grep -q '^::error::cargo-nextest .*sha256 mismatch' <<<"$OUT"; then pass "P16-ci-test-sha-mismatch: refused before any cargo command"
+  else fail "P16: wrong message: $OUT"; fi
+fi
+for arm in "self-hosted:GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted" "local:CT_LOCAL=1"; do
+  # shellcheck disable=SC2086
+  if ct "P17-ci-test-${arm%%:*}" 0 ${arm#*:}; then
+    if [ "$(cat "$LOG")" = "cargo test --workspace --locked" ]; then pass "P17-ci-test-${arm%%:*}: plain cargo test, no download"
+    else fail "P17 ${arm%%:*}: calls were: $(cat "$LOG")"; fi
+  fi
+done
 
 # P11: usage error.
 if run P11-bad-arg 2 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted -- --bogus; then
