@@ -1586,10 +1586,11 @@ impl PreparedSpawn {
     /// the program runs from the canonical path it was approved by. The cwd is opened as a
     /// directory fd at check time; the child `fchdir`s to it and re-reads its real path right
     /// before exec, failing with `ESTALE` unless it is still the checked path (Linux and
-    /// macOS; a cwd is refused on other systems). A root swapped between this check and the child's startup
-    /// is refused by the child itself ([`SUBAGENT_ENV`]: its roots must still be canonical and
-    /// have the [`ROOT_IDS_ENV`] identities taken here). The child stores the root strings and
-    /// never resolves them again, so a root replaced later refuses access, never widens it.
+    /// macOS; a cwd is refused on other systems). A root swapped between this check and the
+    /// child's startup is refused by the child itself ([`SUBAGENT_ENV`]: its roots must still
+    /// be canonical and have the [`ROOT_IDS_ENV`] identities taken here). The child stores the
+    /// root strings and never resolves them again, so a root replaced later refuses access,
+    /// never widens it.
     /// Remaining window: a cwd or program component renamed or retargeted after its check.
     ///
     /// # Errors

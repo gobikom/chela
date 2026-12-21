@@ -485,7 +485,8 @@
 # 20890 -> 20952 (chela#280, synced over #309): main value plus the PR delta +62
 # 20952 -> 20959 (chela#294, Refs #43, loc_bump): exact +7 over origin/main aa14055, trusted_worker_bin extracted from load_workers in config.rs and shared with --claude-bin (the catalog call site shrinks). Measured 20952 at origin/main aa14055 and 20959 at this head via scripts/loc-gate.sh. No cap lowered.
 # 20959 -> 20978 (chela#318, Refs #43, loc_bump): exact +19 over origin/main d063da3, trusted_worker_bin walks every ancestor of the canonical bin path (owner and no group or world write unless sticky). Measured 20959 at origin/main d063da3 and 20978 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 20978
+# 20978 -> 21052 (chela#108, Refs #43): macOS pin_cwd with F_GETPATH and a dev:ino check, plus the fd_path helper; the non-Linux stub narrows to other OSes. Measured via scripts/loc-gate.sh.
+chela-kernel = 21052
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
