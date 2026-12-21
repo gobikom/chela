@@ -4417,6 +4417,89 @@ mod tests {
         assert!(runs.0.ok, "{}", runs.0.stderr);
     }
 
+    // chela#237: inert twins of the config-hook tests above. They plant a plain value instead
+    // of a hook, so they run on Git without config-based hooks (#290 skips those loudly).
+
+    /// The planted value an unsupervised control reads and a supervised child must not.
+    #[cfg(unix)]
+    fn assert_inert_value_hidden(runs: &(MarkerRun, MarkerRun)) {
+        assert_eq!(runs.1.stdout, "v\n", "vacuous control: {}", runs.1.stderr);
+        assert_eq!(runs.0.stdout, "", "supervised child read the planted value");
+    }
+
+    #[cfg(unix)]
+    const FIXTURE_VALUE: &str = "[fixture]\n\tk = v\n";
+    #[cfg(unix)]
+    const READ_FIXTURE_VALUE: &str = "git config --get fixture.k";
+
+    #[cfg(unix)]
+    #[test]
+    fn e237_inert_xdg_gitconfig_not_read() {
+        let runs = marker_matrix(
+            |_, cwd| {
+                std::fs::write(sandbox_home(cwd).join(".config/git/config"), FIXTURE_VALUE)
+                    .unwrap();
+            },
+            no_env,
+            READ_FIXTURE_VALUE,
+            |_| None,
+        );
+        assert_inert_value_hidden(&runs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e237_inert_git_config_system_not_read() {
+        let runs = marker_matrix(
+            |root, _| std::fs::write(root.join("system.cfg"), FIXTURE_VALUE).unwrap(),
+            |root| {
+                vec![(
+                    "GIT_CONFIG_SYSTEM",
+                    root.join("system.cfg").display().to_string(),
+                )]
+            },
+            READ_FIXTURE_VALUE,
+            |_| None,
+        );
+        assert_inert_value_hidden(&runs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e237_inert_extra_env_global_not_read() {
+        let runs = marker_matrix(
+            |root, _| std::fs::write(root.join("global.cfg"), FIXTURE_VALUE).unwrap(),
+            no_env,
+            READ_FIXTURE_VALUE,
+            |root| {
+                Some(std::collections::HashMap::from([(
+                    "GIT_CONFIG_GLOBAL".to_string(),
+                    root.join("global.cfg").display().to_string(),
+                )]))
+            },
+        );
+        assert_inert_value_hidden(&runs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e237_inert_bare_lookalike_not_discovered() {
+        let runs = marker_matrix(
+            |_, cwd| {
+                let pwn = cwd.join("pwn");
+                for dir in ["objects", "refs"] {
+                    std::fs::create_dir_all(pwn.join(dir)).unwrap();
+                }
+                std::fs::write(pwn.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            },
+            no_env,
+            "git -C pwn rev-parse --git-dir",
+            |_| None,
+        );
+        assert!(runs.1.ok, "vacuous control: {}", runs.1.stderr);
+        assert!(!runs.0.ok, "supervised child discovered the lookalike");
+    }
+
     // ---------------------------------------------------------- env hardening (F5)
 
     /// Regression for PR #20 review F5. These vars must never reach a tool child, and
