@@ -31,6 +31,21 @@ architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
 | Post-Phase-1 hardening: gate-rules guard (#417), hardened git (#418), random tmp suffix (#421) | ✅ shipped (PRs #425/#428/#429) |
 | #412 Phase 2 — `--continue`, `--supervise` | ⏳ next |
 
+## Install
+
+chela builds from source with Rust. There are no release binaries yet (planned: [#272](https://github.com/gobikom/chela/issues/272)).
+
+1. **Prerequisites.** Install Rust through [rustup](https://rustup.rs). The workspace declares no minimum Rust version; CI builds with the pin in `ci/rust-toolchain.version` (currently 1.98.1), so a current stable toolchain is the safe choice. A C compiler is also needed, because the bundled SQLite is built from source (Xcode command line tools on macOS, `build-essential` or `gcc` on Linux).
+2. **Install.** The repository holds more than one binary package, so name the package:
+
+   ```sh
+   cargo install --git https://github.com/gobikom/chela --locked chela
+   ```
+
+   This puts `chela` in `~/.cargo/bin`; make sure that directory is on your `PATH`, then check with `chela --version`. The terminal UI is a separate, optional package: add `chela-tui` to the same command.
+3. **Sign in.** Run `chela login` for a Claude subscription, `chela login codex` for a ChatGPT Codex subscription, or `chela login grok`. Or skip signing in and set the API key of your provider as an environment variable, see [Providers and model selection](#providers-and-model-selection).
+4. **Update.** Run the same `cargo install` command again. Apps that drive chela, such as chela-app, check `chela --version` and ask for a newer one when they need it.
+
 ## Layout
 
 - `crates/` — kernel workspace stubs (budgets: `loc-budget.toml`, gate: `scripts/loc-gate.sh`)

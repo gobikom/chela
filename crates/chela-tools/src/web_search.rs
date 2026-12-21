@@ -1146,6 +1146,9 @@ reference</a>
     #[test]
     fn key_presence_empty_whitespace_is_absent() {
         // This tests the is_key_present logic — empty/whitespace = absent
+        // chela#279: crate env lock, and TestEnvVar restores the variable on drop.
+        let _lock = crate::test_env_lock();
+        let _unset = crate::TestEnvVar::set("__TEST_KEY_PRESENCE", "");
         std::env::remove_var("__TEST_KEY_PRESENCE");
         assert!(!is_key_present("__TEST_KEY_PRESENCE"));
         std::env::set_var("__TEST_KEY_PRESENCE", "");
@@ -1154,7 +1157,6 @@ reference</a>
         assert!(!is_key_present("__TEST_KEY_PRESENCE"));
         std::env::set_var("__TEST_KEY_PRESENCE", "real-key");
         assert!(is_key_present("__TEST_KEY_PRESENCE"));
-        std::env::remove_var("__TEST_KEY_PRESENCE");
     }
 
     // --- Status classification ---

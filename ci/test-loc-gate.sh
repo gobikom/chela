@@ -1016,6 +1016,49 @@ if [ "$n_ec" -ne 0 ] || ! grep -q "^loc-gate: sum of caps: head 15 (base unavail
   printf '%s\n' "$n_out"; exit 1
 fi
 rm -rf "$N_TREE"
+# (chela#283) A hosted pull_request run checks out only refs/pull/N/merge at depth 1: no
+# origin/<base> ref exists, but HEAD^1 of the merge commit IS the base. The gate fetches it.
+mr_tree() { # prints the clone's path; its HEAD is the merge commit, origin has no branch refs
+  local src clone sha
+  src=$(derived_tree 'alpha = 10\nbeta = 5' alpha:3 beta:2)
+  ( cd "$src" && git init -q -b main && git config uploadpack.allowReachableSHA1InWant true \
+    && git add -A && git -c user.name=t -c user.email=t@t commit -q -m base \
+    && git checkout -q -b side && printf '[budgets]\nalpha = 10\nbeta = 9\n' > loc-budget.toml \
+    && git -c user.name=t -c user.email=t@t commit -q -am head && git checkout -q main \
+    && git -c user.name=t -c user.email=t@t merge -q --no-ff -m merge side \
+    && git update-ref refs/pull/1/merge HEAD ) >/dev/null
+  clone=$(mktemp -d "${TMPDIR:-/tmp}/locgate-clone.XXXXXX")
+  ( cd "$clone" && git init -q && git remote add origin "file://$src" \
+    && git fetch -q --no-tags --depth="$1" origin refs/pull/1/merge && git checkout -q FETCH_HEAD ) >/dev/null
+  printf '%s %s' "$clone" "$src"
+}
+for depth in 1 2; do
+  read -r MR_CLONE MR_SRC <<<"$(mr_tree "$depth")"
+  mr_sha=$(cd "$MR_CLONE" && git rev-parse HEAD)
+  # A stub `timeout` records its call, so the 30 s bound on the fetch is proven, not assumed.
+  mr_bin="$MR_CLONE.bin"; mkdir -p "$mr_bin"
+  printf '#!/bin/bash\necho "$*" >> "%s/calls"\nshift\nexec "$@"\n' "$mr_bin" > "$mr_bin/timeout"
+  chmod +x "$mr_bin/timeout"
+  mr_out=$(cd "$MR_CLONE" && PATH="$mr_bin:$PATH" GITHUB_ACTIONS=true GITHUB_EVENT_NAME=pull_request \
+    GITHUB_BASE_REF=main GITHUB_SHA="$mr_sha" scripts/loc-gate.sh 2>&1) \
+    || { echo "SELF-TEST FAIL: a clean merge-ref checkout (depth $depth) must pass, got:"; printf '%s\n' "$mr_out"; exit 1; }
+  if ! grep -qxF "loc-gate: sum of caps: base 15 -> head 19 (+4)" <<<"$mr_out"; then
+    echo "SELF-TEST FAIL: a depth-$depth merge-ref checkout must print the base delta from HEAD^1, got:"
+    printf '%s\n' "$mr_out"; exit 1
+  fi
+  if [ "$depth" = 1 ] && ! grep -q "^30 git .*fetch" "$mr_bin/calls" 2>/dev/null; then
+    echo "SELF-TEST FAIL: the merge-parent fetch must run under 'timeout 30', calls: $(cat "$mr_bin/calls" 2>/dev/null)"
+    exit 1
+  fi
+  # Local behaviour is unchanged: the same checkout without Actions variables has no base.
+  loc_out=$(cd "$MR_CLONE" && env -u GITHUB_ACTIONS -u GITHUB_EVENT_NAME -u GITHUB_BASE_REF -u GITHUB_SHA \
+    scripts/loc-gate.sh 2>&1 || true)
+  if ! grep -q "^loc-gate: sum of caps: head 19 (base unavailable" <<<"$loc_out"; then
+    echo "SELF-TEST FAIL: outside Actions a merge-ref checkout must stay 'base unavailable', got:"
+    printf '%s\n' "$loc_out"; exit 1
+  fi
+  rm -rf "$MR_CLONE" "$MR_SRC" "$mr_bin"
+done
 
 # The real tree: the printed sum must equal the sum of the real [budgets] rows.
 real_sum=$(python3 - <<'PY'

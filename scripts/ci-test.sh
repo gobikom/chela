@@ -10,6 +10,12 @@
 #       goko is provisioned by hand and keeps the proven runner until nextest has run there;
 #       a local run needs no nextest install.
 #
+# The two runners differ: nextest runs every test in its own process, `cargo test` runs them
+# as threads of one process. Env-mutating tests (chela#279) must hold under both, so the rule:
+# a test that calls set_var/remove_var takes the crate's `test_env_lock` and restores the
+# variable with a drop guard, or runs the check in a child process (re-exec current_exe with
+# the variables set on the child `Command` only). Never a bare set_var.
+#
 # cargo-nextest is a prebuilt release binary pinned by exact version AND sha256 (never
 # `cargo install`: a 2-3 minute compile; never a floating "latest"; no third-party action).
 # To bump: take the new tag's x86_64-unknown-linux-gnu .tar.gz digest from
