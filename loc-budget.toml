@@ -2195,7 +2195,8 @@ chela-tui = 3950
 # 24516 -> 24603 (chela#80, synced over #282, Refs #43): forced-exit bounded writes and accounting, main + PR delta. Measured via scripts/loc-gate.sh.
 # 24603 -> 24640 (chela#307 items 1-3, synced over #80, Refs #43): process-group lifecycle with the pidfd-verified sweep, main + PR delta. Measured via scripts/loc-gate.sh.
 # 24640 -> 24988 (chela#281 part a, synced over #80 and #307, Refs #43): /orchestrate start status stop in the plain REPL with session-narrowing refusals, main + PR delta. Measured via scripts/loc-gate.sh.
-chela = 24988
+# 24988 -> 24989 (chela#281 part a delta fix, Refs #43): run_interactive keeps its unix-only attribute. Measured via scripts/loc-gate.sh.
+chela = 24989
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
