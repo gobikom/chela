@@ -1067,6 +1067,15 @@ pub struct CarveView {
     pub generation: u64,
 }
 
+/// chela#218: the one classifier behind `needs().paths` and `foreign_admissible_with`.
+/// A string that is not a known preset is restrictive (fail closed).
+fn sandbox_restricts(s: Option<&str>) -> bool {
+    s.is_some_and(|s| {
+        s.parse::<crate::config::SandboxPreset>()
+            .map_or(true, crate::config::SandboxPreset::restricts_filesystem)
+    })
+}
+
 impl Granted {
     #[must_use]
     pub fn carve_view(&self) -> Option<CarveView> {
@@ -1127,7 +1136,7 @@ impl Granted {
     /// | `programs` / `exe` | `tools` | a non-empty approved-program list or an unresolved binary restricts what the child may run. |
     /// | `trusted_paths` | `paths` | non-empty, or narrowed by the request even to empty (`paths_narrowed`). |
     /// | `task_state_root` / `ping_reply_root` | `paths` | a confinement root is held. |
-    /// | `sandbox` | `paths` | Any preset except `danger-full-access` needs filesystem isolation; `None` adds no restriction. |
+    /// | `sandbox` | `paths` | `sandbox_restricts` (shared with `foreign_admissible_with`): any preset that restricts the filesystem, or any string that is not a known preset, needs isolation; `None` and `danger-full-access` add none. |
     /// | `subscription_auth` | none | auth selection, not a capability restriction. |
     /// | `mailbox` | none | a parent channel, not a restriction (`render` adds `msg_send` to the bounded tool set). |
     /// | (no field today) | `network` | `Granted` carries no network-restriction field, so this stays false until one exists. |
@@ -1140,10 +1149,7 @@ impl Granted {
                 || !self.trusted_paths.is_empty()
                 || self.task_state_root.is_some()
                 || self.ping_reply_root.is_some()
-                || self
-                    .sandbox
-                    .as_deref()
-                    .is_some_and(|s| s != "danger-full-access"),
+                || sandbox_restricts(self.sandbox.as_deref()),
             network: false,
         }
     }
@@ -1191,10 +1197,7 @@ impl Granted {
         {
             return Err("paths");
         }
-        if matches!(
-            self.sandbox.as_deref(),
-            Some("read-only" | "workspace-write")
-        ) {
+        if sandbox_restricts(self.sandbox.as_deref()) {
             return Err("sandbox");
         }
         if !self.gh_flags.is_empty() || !self.tmux_flags.is_empty() {
@@ -4712,6 +4715,53 @@ mod tests {
             let needs = grant.needs();
             assert_eq!(needs.paths, paths, "{preset:?}");
             assert!(!needs.network, "{preset:?} is not network isolation");
+        }
+    }
+
+    fn sandbox_probe_grant(sandbox: Option<&str>) -> Granted {
+        let mut grant = budget_ceiling(&budget_guard(None), 0.5)
+            .with_unrestricted_tools()
+            .admit(&Request::default())
+            .unwrap();
+        grant.sandbox = sandbox.map(str::to_owned);
+        grant
+    }
+
+    /// chela#218 B1-B6: boundary cases of the shared sandbox classifier.
+    #[test]
+    fn fub3_sandbox_boundary_cases() {
+        for (sb, restricted) in [
+            (None, false),
+            (Some("danger-full-access"), false),
+            (Some("read-only"), true),
+            (Some("workspace-write"), true),
+            (Some("future-preset"), true),
+            (Some(""), true),
+            (Some("READ-ONLY"), true),
+            (Some("danger-full-access "), true),
+        ] {
+            let g = sandbox_probe_grant(sb);
+            assert_eq!(g.needs().paths, restricted, "needs {sb:?}");
+            let want = if restricted { Err("sandbox") } else { Ok(()) };
+            assert_eq!(g.foreign_admissible_with(&|_| None), want, "foreign {sb:?}");
+        }
+    }
+
+    /// chela#218 B7: needs() paths term and foreign `sandbox` refusal never drift.
+    #[test]
+    fn fub3_needs_and_foreign_agree_for_every_preset() {
+        let mut inputs: Vec<String> = crate::config::SandboxPreset::ALL
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect();
+        inputs.extend(["future-preset", "", "Read-Only", " read-only"].map(String::from));
+        for sb in inputs {
+            let g = sandbox_probe_grant(Some(&sb));
+            assert_eq!(
+                g.needs().paths,
+                g.foreign_admissible_with(&|_| None) == Err("sandbox"),
+                "{sb:?}"
+            );
         }
     }
 

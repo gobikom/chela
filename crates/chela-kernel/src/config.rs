@@ -195,6 +195,18 @@ pub enum SandboxPreset {
 }
 
 impl SandboxPreset {
+    /// Every preset, for exhaustive drift tests.
+    pub const ALL: [Self; 3] = [Self::ReadOnly, Self::WorkspaceWrite, Self::DangerFullAccess];
+
+    /// Whether this preset confines filesystem access (exhaustive: a new variant must classify).
+    #[must_use]
+    pub fn restricts_filesystem(self) -> bool {
+        match self {
+            Self::DangerFullAccess => false,
+            Self::ReadOnly | Self::WorkspaceWrite => true,
+        }
+    }
+
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -2043,6 +2055,26 @@ fn non_empty_env(key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// chela#218 B8: `SandboxPreset::ALL` lists every variant and round-trips through FromStr.
+    #[test]
+    fn fub3_sandbox_preset_all_is_complete() {
+        use super::SandboxPreset as P;
+        let mut seen = [false; 3];
+        for p in P::ALL {
+            // Exhaustive match: adding a variant breaks the build here until ALL is updated.
+            let i = match p {
+                P::ReadOnly => 0,
+                P::WorkspaceWrite => 1,
+                P::DangerFullAccess => 2,
+            };
+            assert!(!seen[i], "{p:?} listed twice");
+            seen[i] = true;
+            assert_eq!(p.as_str().parse::<P>(), Ok(p));
+            assert_eq!(p.restricts_filesystem(), p != P::DangerFullAccess);
+        }
+        assert!(seen.iter().all(|s| *s));
+    }
+
     #[test]
     fn p4d_t11_loader_reports_location_without_values() {
         let home = tempfile::tempdir().unwrap();
