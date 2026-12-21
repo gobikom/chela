@@ -29,6 +29,8 @@ use chela_kernel::interrupt::TERM_GRACE;
 use chela_kernel::worker::{IrreversibleGrant, IRREVERSIBLE_GRANT_ENV};
 use chela_kernel::{RuntimeError, ToolError};
 use chela_providers::process_group::TrackedGroup;
+#[path = "subagent_orphans.rs"]
+mod orphans;
 #[path = "subagent_reap.rs"]
 mod reap;
 use reap::{ReapGuard, ReapOwner};
@@ -2620,6 +2622,9 @@ impl SubagentContext {
                     // chela#1444 I2: reaped — the owner has recorded it, so from here no
                     // path signals the pid.
                     chela_policy::process_registry::seam("subagent-reaped");
+                    // chela#307 (Q3): the group must not outlive the leader. Kills and reaps
+                    // what it left behind through pidfds, never by `-pgid` (now reusable).
+                    let _ = owner.sweep_orphans(REAP_GRACE);
                     // Drain the snapshot of calls logged since the last poll before publishing the finish summary.
                     if let Some((tools, last)) = progress.finish(&logs, pid) {
                         if let Some(counter) = progress_counter {
@@ -2630,7 +2635,11 @@ impl SubagentContext {
                     return Wait::Exited(status);
                 }
                 Ok(None) => {}
-                Err(e) => return Wait::Failed(e.to_string()),
+                Err(e) => {
+                    // ECHILD: reaped elsewhere. The group is still swept through pidfds.
+                    let _ = owner.sweep_orphans(REAP_GRACE);
+                    return Wait::Failed(e.to_string());
+                }
             }
             // Read per poll, not captured at build: the process-wide token (session
             // mode, or plain --interactive, chela#827 PR-A) is installed after this build (chela#750 review F2).
@@ -2983,9 +2992,15 @@ pub(crate) fn leader_gone(child: &mut Child) -> bool {
 
 /// Probes the leader without reaping it: `waitid(WNOWAIT)` leaves a zombie in place, and a
 /// zombie still pins its pgid. True only on ECHILD, the leader reaped elsewhere (chela#296).
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn leader_reaped_elsewhere(pid: u32) -> bool {
     matches!(reap::peek(pid), reap::Peek::Gone)
+}
+
+/// Other unix targets have no `waitid` probe: `try_wait`'s ECHILD still catches the case.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn leader_reaped_elsewhere(_pid: u32) -> bool {
+    false
 }
 
 /// SIGTERM the group, [`TERM_GRACE`] for it to exit, then SIGKILL only if the group is
@@ -5181,6 +5196,47 @@ pub(crate) mod tests {
             Wait::Cancelled(_) => "Cancelled",
             Wait::Halted(_) => "Halted",
             Wait::Failed(_) => "Failed",
+        }
+    }
+
+    /// chela#307 (Low): `waitid` is defined on Linux and macOS only, so the probe and the owner's
+    /// `peek` are gated to those two; another unix target gets a stub that says "running".
+    /// EVERY definition of each is checked: the real one and the stub.
+    #[test]
+    fn f307_waitid_probe_gated_to_linux_and_macos() {
+        let real = "#[cfg(any(target_os = \"linux\", target_os = \"macos\"))]";
+        let stub = "#[cfg(all(unix, not(any(target_os = \"linux\", target_os = \"macos\"))))]";
+        for (name, src, defs) in [
+            (
+                "subagent.rs",
+                include_str!("subagent.rs"),
+                [
+                    "fn leader_reaped_elsewhere(pid: u32)",
+                    "fn leader_reaped_elsewhere(_pid: u32)",
+                ],
+            ),
+            (
+                "subagent_reap.rs",
+                include_str!("subagent_reap.rs"),
+                ["fn peek(pid: u32)", "fn peek(_pid: u32)"],
+            ),
+        ] {
+            for (def, gate) in defs.into_iter().zip([real, stub]) {
+                // A definition starts its line; the strings of this test are indented.
+                let starts = |prefix: &str| format!("\n{prefix}{def}");
+                let prod = [starts(""), starts("pub(super) ")];
+                let found: Vec<usize> = prod.iter().filter_map(|p| src.find(p.as_str())).collect();
+                assert_eq!(found.len(), 1, "{name}: {def} must be defined once");
+                let at = found[0] + 1;
+                let before = &src[..at];
+                let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+                let attr = before[..line_start]
+                    .trim_end()
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or("");
+                assert_eq!(attr.trim(), gate, "{name}: {def} has the wrong gate");
+            }
         }
     }
 
