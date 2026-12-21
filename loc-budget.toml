@@ -914,7 +914,8 @@ chela-kernel = 20950
 # 24692 -> 24718 (chela#296 chela#295, Refs #43, loc_bump): exact +26 over origin/main c62e4c1, subagent.rs terminate ECHILD pre-probe and leader_gone, worker_exec.rs echild seam, file_ops.rs mailbox message without the resolved target. Measured via scripts/loc-gate.sh. No cap lowered.
 # 24718 -> 24748 (chela#296 fix round 1, Refs #43, loc_bump): exact +30 over the previous head 9cba26d, non-reaping waitid pre-probe, failed_wait helper marking the guard reaped on ECHILD, and the longer terminate note and doc. Measured via scripts/loc-gate.sh. No cap lowered.
 # 24748 -> 24766 (chela#302, Refs #43, loc_bump, synced over #304): exact +18, the ancestor directory check split into ancestor_ok and check_ancestors in sandbox.rs, net of dropping the owner parameter (cfg(test) owner seam). Measured via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 24766
+# 24766 -> 24742 (chela#280, Refs #43): apply_git_author moved into chela-kernel as GitAuthor::apply_to, bash.rs keeps a thin wrapper. Measured via scripts/loc-gate.sh. Cap lowered to the measured value.
+chela-tools = 24742
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
