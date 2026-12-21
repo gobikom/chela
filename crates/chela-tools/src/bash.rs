@@ -4172,6 +4172,7 @@ mod tests {
                 std::fs::create_dir_all(&bin).unwrap();
                 // The macOS system Git shim depends on Xcode outside the sandbox: confined,
                 // use the resolved executable instead (as e233_color_patch_staging does).
+                #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
                 let mut real = std::path::PathBuf::from("/usr/bin/git");
                 #[cfg(target_os = "macos")]
                 if preset.is_some() {
