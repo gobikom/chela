@@ -3382,7 +3382,16 @@ mod tests {
                 COMMIT,
                 |_| None,
             );
-            runs.1.marker
+            let control = &runs.1;
+            // "Unsupported" only when the control commit itself succeeded: a commit that
+            // failed for any other reason must fail loudly, not skip (#237).
+            assert!(
+                control.marker || control.ok,
+                "config-hook probe: the control commit failed\nstdout: {}\nstderr: {}",
+                control.stdout,
+                control.stderr
+            );
+            control.marker
         })
     }
 
@@ -3392,7 +3401,7 @@ mod tests {
         if git_runs_config_hooks() {
             return false;
         }
-        let version = std::process::Command::new("git")
+        let version = std::process::Command::new("/usr/bin/git")
             .arg("--version")
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
