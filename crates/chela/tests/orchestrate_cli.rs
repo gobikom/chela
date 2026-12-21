@@ -25,6 +25,7 @@ impl Sandbox {
         for name in ["home/.chela", "chela-home", "tmp", "cwd"] {
             fs::create_dir_all(path.join(name)).unwrap();
         }
+        fs::set_permissions(path.join("home/.chela"), fs::Permissions::from_mode(0o700)).unwrap();
         let bin = path.join("stub");
         fs::write(&bin, r#"#!/bin/sh
 /bin/cat >/dev/null

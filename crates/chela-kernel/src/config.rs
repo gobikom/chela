@@ -668,13 +668,13 @@ fn apply_host_paid_budget(
     }
     if host.period_cap_micros.is_some() || policy.contains_key(PAID_BUDGET_KEYS[4].0) {
         if config.mode != host.mode {
-            eprintln!("[chela] paid_budget_mode overridden by host policy");
+            load_warning("[chela] paid_budget_mode overridden by host policy".into());
         }
         config.mode = host.mode;
     }
     if let Some(cap) = host.period_cap_micros {
         if config.period_cap_micros.is_some_and(|local| local > cap) {
-            eprintln!("[chela] paid budget override above host cap ignored");
+            load_warning("[chela] paid budget override above host cap ignored".into());
         }
         config.period_cap_micros =
             Some(config.period_cap_micros.map_or(cap, |local| local.min(cap)));
@@ -703,6 +703,102 @@ pub fn load_host_workers() -> Result<Workers, ConfigError> {
     load_workers(&home)
 }
 
+const REGULAR: &str = "workers.toml must be a regular file (no symlink, directory or special file)";
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FOREIGN_OWNER: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+/// Whether `uid` is the current uid; the test seam fails one labelled check at a time.
+#[cfg(unix)]
+#[cfg_attr(not(test), allow(unused_variables))] // `what` only labels the test seam
+fn owned_by_user(uid: u32, what: &str) -> bool {
+    #[cfg(test)]
+    if TEST_FOREIGN_OWNER.with(|f| f.get() == what) {
+        return false;
+    }
+    // SAFETY: getuid has no arguments or memory preconditions.
+    uid == unsafe { libc::getuid() }
+}
+
+/// Owner (current uid) and mode (no group/world write) check for `.chela` and `workers.toml`.
+#[cfg(unix)]
+fn trusted(meta: &std::fs::Metadata, what: &str) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if !owned_by_user(meta.uid(), what) {
+        return Err(format!("{what} must be owned by the current uid"));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!("{what} must not be group- or world-writable"));
+    }
+    Ok(())
+}
+
+/// Open `$HOME/.chela/workers.toml` through a handle on a trusted `.chela` directory.
+#[cfg(unix)]
+fn open_catalog(host_home: &Path) -> Result<Option<std::fs::File>, String> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let dir_path = host_home.join(".chela");
+    let dir = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&dir_path)
+    {
+        Ok(dir) => dir,
+        // A dangling symlink is not an absent directory.
+        Err(e)
+            if e.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(&dir_path).is_err() =>
+        {
+            return Ok(None);
+        }
+        Err(e)
+            if e.kind() == ErrorKind::NotFound
+                || matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) =>
+        {
+            return Err(".chela must be a real directory, not a symlink".into());
+        }
+        Err(_) => return Err("cannot open .chela".into()),
+    };
+    trusted(
+        &dir.metadata()
+            .map_err(|_| "cannot inspect .chela".to_string())?,
+        ".chela",
+    )?;
+    // SAFETY: a live directory fd and a NUL-terminated name.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c"workers.toml".as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            Some(libc::ELOOP) => Err(REGULAR.into()),
+            _ => Err("cannot open workers.toml".into()),
+        };
+    }
+    // SAFETY: a fresh descriptor from a successful openat, owned from here.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file
+        .metadata()
+        .map_err(|_| "cannot inspect opened workers.toml".to_string())?;
+    if !meta.is_file() {
+        return Err(REGULAR.into());
+    }
+    trusted(&meta, "workers.toml")?;
+    Ok(Some(file))
+}
+
+#[cfg(not(unix))]
+fn open_catalog(_: &Path) -> Result<Option<std::fs::File>, String> {
+    Err("workers.toml requires a unix host".into())
+}
+
 /// Read the operator's `$HOME/.chela/workers.toml`. A missing file is an empty catalog.
 pub fn load_workers(host_home: &Path) -> Result<Workers, ConfigError> {
     use std::io::Read;
@@ -711,44 +807,9 @@ pub fn load_workers(host_home: &Path) -> Result<Workers, ConfigError> {
         path: path.clone(),
         message,
     };
-    let regular = || error("workers.toml must be a regular file, not a symlink".into());
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Err(regular()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Workers::new()),
-        Err(_) => return Err(error("cannot inspect workers.toml".into())),
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let mut file = options
-        .open(&path)
-        .map_err(|_| error("cannot open workers.toml".into()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| error("cannot inspect opened workers.toml".into()))?;
-    if !metadata.is_file() {
-        return Err(regular());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: getuid has no arguments or memory preconditions.
-        if metadata.uid() != unsafe { libc::getuid() } {
-            return Err(error(
-                "workers.toml must be owned by the current uid".into(),
-            ));
-        }
-        if metadata.mode() & 0o022 != 0 {
-            return Err(error(
-                "workers.toml must not be group- or world-writable".into(),
-            ));
-        }
-    }
+    let Some(mut file) = open_catalog(host_home).map_err(error)? else {
+        return Ok(Workers::new());
+    };
     let mut contents = String::new();
     file.read_to_string(&mut contents)
         .map_err(|_| error("cannot read workers.toml as UTF-8".into()))?;
@@ -764,10 +825,8 @@ pub fn load_workers(host_home: &Path) -> Result<Workers, ConfigError> {
                 .map_or(1, |tail| String::from_utf8_lossy(tail).chars().count() + 1);
             error(format!("line {line}, column {column}: invalid TOML"))
         })?;
-    if let Some(key) = document.keys().filter(|key| key.as_str() != "worker").min() {
-        return Err(error(format!(
-            "unknown top-level key {key:?}; expected [[worker]]"
-        )));
+    if document.keys().any(|key| key.as_str() != "worker") {
+        return Err(error("unknown top-level key; expected [[worker]]".into()));
     }
     let mut workers = Workers::new();
     let Some(entries) = document.get("worker") else {
@@ -788,11 +847,11 @@ pub fn load_workers(host_home: &Path) -> Result<Workers, ConfigError> {
         let entry = entry
             .as_table()
             .ok_or_else(|| error("expected a [[worker]] table".into()))?;
-        if let Some(key) = entry
+        if entry
             .keys()
-            .find(|key| !matches!(key.as_str(), "name" | "kind" | "bin" | "model"))
+            .any(|key| !matches!(key.as_str(), "name" | "kind" | "bin" | "model"))
         {
-            return Err(error(format!("unknown worker key {key:?}")));
+            return Err(error("unknown worker key".into()));
         }
         let required = |key: &str| {
             entry
@@ -836,6 +895,23 @@ pub fn load_workers(host_home: &Path) -> Result<Workers, ConfigError> {
             if meta.mode() & 0o111 == 0 {
                 return Err(error("worker bin must be executable".into()));
             }
+            let parent = bin
+                .parent()
+                .ok_or_else(|| error("worker bin has no parent directory".into()))?
+                .metadata()
+                .map_err(|_| error("cannot inspect worker bin directory".into()))?;
+            for (meta, what) in [(&meta, "worker bin"), (&parent, "worker bin directory")] {
+                if meta.uid() != 0 && !owned_by_user(meta.uid(), what) {
+                    return Err(error(format!(
+                        "{what} must be owned by the current uid or root"
+                    )));
+                }
+                if meta.mode() & 0o022 != 0 {
+                    return Err(error(format!(
+                        "{what} must not be group- or world-writable"
+                    )));
+                }
+            }
         }
         let model = if entry.contains_key("model") {
             let model = required("model")?;
@@ -868,6 +944,25 @@ impl Default for MemoryConfig {
             recall_timeout_secs: 8,
             learn_timeout_secs: 5,
         }
+    }
+}
+
+thread_local! {
+    /// `Some` only while [`ChelaConfig::load_deferred`] runs: load warnings are kept, not printed.
+    static DEFERRED_WARNINGS: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// One load-time warning: printed now, or kept for a `load_deferred` caller.
+fn load_warning(message: String) {
+    if let Some(message) = DEFERRED_WARNINGS.with_borrow_mut(|kept| match kept {
+        Some(list) => {
+            list.push(message);
+            None
+        }
+        None => Some(message),
+    }) {
+        eprintln!("{message}");
     }
 }
 
@@ -952,6 +1047,27 @@ impl ChelaConfig {
         apply_host_paid_budget(&mut config.paid_budget, &host_home)?;
         config.paid_budget_host_home = Some(host_home);
         Ok(config)
+    }
+
+    /// [`Self::load`] with its load-time warnings returned instead of printed, for a caller that
+    /// may still refuse (a refusal prints only its fixed line). Warnings collected before an
+    /// error are returned with it.
+    pub fn load_deferred() -> (Result<Self, ConfigError>, Vec<String>) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                DEFERRED_WARNINGS.with_borrow_mut(|kept| *kept = None);
+            }
+        }
+        DEFERRED_WARNINGS.with_borrow_mut(|kept| *kept = Some(Vec::new()));
+        let _reset = Reset;
+        let result = Self::load();
+        (
+            result,
+            DEFERRED_WARNINGS
+                .with_borrow_mut(Option::take)
+                .unwrap_or_default(),
+        )
     }
 
     /// Apply one parsed `config.json`-shaped value on top of `self`. Public
@@ -1122,9 +1238,9 @@ impl ChelaConfig {
                 })?;
             let share = raw.min(1.0);
             if share != raw {
-                eprintln!(
+                load_warning(format!(
                     "[chela] WARNING: subagent_budget_share {raw} clamped to {share} (allowed range (0, 1])"
-                );
+                ));
             }
             self.subagent_budget_share = share;
         }
@@ -2079,7 +2195,7 @@ mod tests {
     fn p4d_t11_loader_reports_location_without_values() {
         let home = tempfile::tempdir().unwrap();
         assert!(super::load_workers(home.path()).unwrap().is_empty());
-        std::fs::create_dir(home.path().join(".chela")).unwrap();
+        make_chela_dir(home.path(), 0o700);
         let path = home.path().join(".chela/workers.toml");
         std::fs::write(&path, "[[worker]]\nname = 'private-marker\n").unwrap();
         let super::ConfigError::Parse {
@@ -2097,12 +2213,264 @@ mod tests {
     #[test]
     fn p4d_t11_loader_rejects_inline_array() {
         let home = tempfile::tempdir().unwrap();
-        std::fs::create_dir(home.path().join(".chela")).unwrap();
+        make_chela_dir(home.path(), 0o700);
         std::fs::write(home.path().join(".chela/workers.toml"), "worker = []\n").unwrap();
         assert!(super::load_workers(home.path())
             .unwrap_err()
             .to_string()
             .contains("[[worker]]"));
+    }
+
+    /// A temp home whose `.chela` has the given mode (umask-independent).
+    fn make_chela_dir(home: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = home.join(".chela");
+        if !dir.exists() {
+            std::fs::create_dir(&dir).unwrap();
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn catalog_home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        make_chela_dir(home.path(), 0o700);
+        home
+    }
+
+    fn write_catalog(home: &std::path::Path, contents: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = home.join(".chela/workers.toml");
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn load_err(home: &std::path::Path) -> String {
+        match super::load_workers(home).unwrap_err() {
+            super::ConfigError::Parse { message, .. } => message,
+            other => panic!("expected Parse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn f223_dir_symlink_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let real = home.path().join("dotfiles");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, home.path().join(".chela")).unwrap();
+        make_chela_dir(&real, 0o700);
+        assert!(load_err(home.path()).contains(".chela must be a real directory"));
+    }
+
+    #[test]
+    fn f223_dir_dangling_symlink_refused() {
+        let home = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(home.path().join("nowhere"), home.path().join(".chela"))
+            .unwrap();
+        assert!(load_err(home.path()).contains(".chela must be a real directory"));
+    }
+
+    #[test]
+    fn f223_dir_group_or_world_writable_refused() {
+        for mode in [0o720, 0o702] {
+            let home = catalog_home();
+            make_chela_dir(home.path(), mode);
+            assert!(
+                load_err(home.path()).contains(".chela must not be group- or world-writable"),
+                "{mode:o}"
+            );
+        }
+        for mode in [0o750, 0o705] {
+            let home = catalog_home();
+            make_chela_dir(home.path(), mode);
+            assert!(
+                super::load_workers(home.path()).unwrap().is_empty(),
+                "{mode:o}"
+            );
+        }
+    }
+
+    #[test]
+    fn f223_file_world_writable_0o602_refused() {
+        let home = catalog_home();
+        write_catalog(home.path(), "", 0o602);
+        assert!(load_err(home.path()).contains("workers.toml must not be group- or world-writable"));
+    }
+
+    #[test]
+    fn f223_non_regular_file_message() {
+        let home = catalog_home();
+        std::fs::create_dir(home.path().join(".chela/workers.toml")).unwrap();
+        let dir_message = load_err(home.path());
+        std::fs::remove_dir(home.path().join(".chela/workers.toml")).unwrap();
+        let fifo =
+            std::ffi::CString::new(home.path().join(".chela/workers.toml").to_str().unwrap())
+                .unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let fifo_message = load_err(home.path());
+        for message in [dir_message, fifo_message] {
+            assert!(
+                message.contains("workers.toml must be a regular file"),
+                "{message}"
+            );
+            assert!(!message.contains("not a symlink"), "{message}");
+        }
+    }
+
+    #[test]
+    fn f223_unknown_keys_not_echoed() {
+        let home = catalog_home();
+        write_catalog(home.path(), "F223_KEY_MARKER = 1\n", 0o600);
+        let top = load_err(home.path());
+        write_catalog(home.path(), "[[worker]]\nF223_KEY_MARKER = 1\n", 0o600);
+        let worker = load_err(home.path());
+        assert!(top.contains("unknown top-level key"), "{top}");
+        assert!(worker.contains("unknown worker key"), "{worker}");
+        assert!(!top.contains("F223_KEY_MARKER") && !worker.contains("F223_KEY_MARKER"));
+    }
+
+    #[test]
+    fn f223_bin_trust() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &std::path::Path, m: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let entry = |bin: &std::path::Path| {
+            format!(
+                "[[worker]]\nname = 'w'\nkind = 'exec-claude'\nbin = '{}'\n",
+                bin.display()
+            )
+        };
+        let root = tempfile::tempdir().unwrap();
+        let make_bin = |dir: &str, bin_mode: u32, dir_mode: u32| {
+            let dir = root.path().join(dir);
+            std::fs::create_dir(&dir).unwrap();
+            let bin = dir.join("claude");
+            std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+            mode(&bin, bin_mode);
+            mode(&dir, dir_mode);
+            bin
+        };
+        let home = catalog_home();
+        // 0o755 bin in a 0o700 dir is fine.
+        let good = make_bin("good", 0o755, 0o700);
+        write_catalog(home.path(), &entry(&good), 0o600);
+        assert!(super::load_workers(home.path()).unwrap().contains_key("w"));
+        // Group/world-writable bin.
+        let bad_bin = make_bin("badbin", 0o777, 0o700);
+        write_catalog(home.path(), &entry(&bad_bin), 0o600);
+        assert!(load_err(home.path()).contains("worker bin must not be group- or world-writable"));
+        // Bin in a group/world-writable dir.
+        let bad_dir = make_bin("baddir", 0o755, 0o777);
+        write_catalog(home.path(), &entry(&bad_dir), 0o600);
+        let message = load_err(home.path());
+        assert!(
+            message.contains("worker bin directory must not be group- or world-writable"),
+            "{message}"
+        );
+        mode(bad_dir.parent().unwrap(), 0o700);
+        // A symlink alias is judged by its canonical target.
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&bad_bin, &alias).unwrap();
+        write_catalog(home.path(), &entry(&alias), 0o600);
+        assert!(load_err(home.path()).contains("worker bin must not be group- or world-writable"));
+    }
+
+    /// Fails the labelled owner check for the closure's duration.
+    fn foreign_owner<T>(what: &'static str, body: impl FnOnce() -> T) -> T {
+        super::TEST_FOREIGN_OWNER.with(|f| f.set(what));
+        let out = body();
+        super::TEST_FOREIGN_OWNER.with(|f| f.set(""));
+        out
+    }
+
+    #[test]
+    fn f223_dir_owner_refused() {
+        let home = catalog_home();
+        let message = foreign_owner(".chela", || load_err(home.path()));
+        assert!(
+            message.contains(".chela must be owned by the current uid"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn f223_file_owner_refused() {
+        let home = catalog_home();
+        write_catalog(home.path(), "", 0o600);
+        let message = foreign_owner("workers.toml", || load_err(home.path()));
+        assert!(
+            message.contains("workers.toml must be owned by the current uid"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn f223_bin_owner_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions; root owners are accepted by design.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("claude");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home = catalog_home();
+        write_catalog(
+            home.path(),
+            &format!(
+                "[[worker]]\nname = 'w'\nkind = 'exec-claude'\nbin = '{}'\n",
+                bin.display()
+            ),
+            0o600,
+        );
+        for what in ["worker bin", "worker bin directory"] {
+            let message = foreign_owner(what, || load_err(home.path()));
+            assert!(
+                message.contains(&format!("{what} must be owned by the current uid or root")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn f222_load_deferred_collects_and_resets() {
+        let home = tempfile::tempdir().unwrap();
+        let chela_home = home.path().join("chela");
+        std::fs::create_dir(&chela_home).unwrap();
+        std::fs::write(
+            chela_home.join("config.json"),
+            r#"{"subagent_budget_share":5}"#,
+        )
+        .unwrap();
+        let (h, c) = (home.path().to_str().unwrap(), chela_home.to_str().unwrap());
+        let clamp = "[chela] WARNING: subagent_budget_share 5 clamped to 1 (allowed range (0, 1])";
+        with_env(&[("HOME", Some(h)), (CHELA_HOME_ENV, Some(c))], || {
+            let (result, warnings) = ChelaConfig::load_deferred();
+            result.unwrap();
+            assert_eq!(warnings, vec![clamp.to_string()]);
+            assert!(super::DEFERRED_WARNINGS.with_borrow(Option::is_none));
+        });
+        // Error path: warnings gathered before the error come back with it.
+        std::fs::write(
+            chela_home.join("config.json"),
+            r#"{"subagent_budget_share":5}"#,
+        )
+        .unwrap();
+        with_env(
+            &[
+                ("HOME", Some(h)),
+                (CHELA_HOME_ENV, Some(c)),
+                (MAX_ITERATIONS_ENV, Some("0")),
+            ],
+            || {
+                let (result, warnings) = ChelaConfig::load_deferred();
+                assert!(result.is_err());
+                assert_eq!(warnings, vec![clamp.to_string()]);
+                assert!(super::DEFERRED_WARNINGS.with_borrow(Option::is_none));
+            },
+        );
     }
 
     #[test]

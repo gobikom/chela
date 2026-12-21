@@ -330,11 +330,19 @@ pub(crate) fn run_hooked(mut options: SupervisorCliOptions, hooks: &mut dyn Loop
         resolve_run_cwd(options.cwd.as_deref())
     } {
         Ok(cwd) => cwd,
-        Err(error) => return terminate(&mut err, &redactor, ExitCode::TaskFailed, format!("chela supervisor: {error}")),
+        Err(error) => {
+            // A cwd error is not a refusal: the secrets note still prints (the in-process arm printed it above).
+            if foreign { let _ = err.write_all(&redactor_note); }
+            return terminate(&mut err, &redactor, ExitCode::TaskFailed, format!("chela supervisor: {error}"));
+        }
     };
     // chela#43 P4-c3 (#196): `--worker exec-claude` takes the dedicated foreign path; the
-    // default in-process arm below is unchanged (P4-w).
-    if foreign { return run_exec_claude(&options, &cwd, chela_kernel::ChelaConfig::load(), &redactor, &redactor_note, &mut err, default_model, label, hooks); }
+    // default in-process arm below is unchanged (P4-w). Config-load warnings are deferred with the note (#222).
+    if foreign {
+        let (config, warnings) = chela_kernel::ChelaConfig::load_deferred();
+        for warning in warnings { let _ = writeln!(redactor_note, "{warning}"); }
+        return run_exec_claude(&options, &cwd, config, &redactor, &redactor_note, &mut err, default_model, label, hooks);
+    }
     let (ctx, store) = match crate::supervisor_subagent_context(std::path::Path::new(&cwd), &redactor) {
         Ok(pair) => pair,
         Err(error) => return terminate(&mut err, &redactor, ExitCode::TaskFailed, format!("chela supervisor: {error}")),
@@ -465,7 +473,8 @@ impl Worker for ClaudeWorker {
 /// budget or run cap is configured (config, host policy or env), and the dedicated foreign
 /// ceiling admits the default request. Every refusal prints one `chela supervisor:` line
 /// naming fixed tokens only (never a config or env value) and returns `TaskFailed` before
-/// the loop. Config and host policy are read once at startup (`paid_budget_usd_per_period`,
+/// the loop. A refusal drops config-load warnings and the secrets note (`deferred`); both
+/// print after admission, or before a config error. Config and host policy are read once at startup (`paid_budget_usd_per_period`,
 /// `task_budget_usd`, `budget_max_output_tokens`); the `PINNED_BUDGET_ENV` keys are also
 /// re-checked per dispatch by `Worker::admit`.
 #[allow(clippy::too_many_arguments)]
@@ -474,7 +483,7 @@ fn run_exec_claude(
     cwd: &str,
     config: Result<chela_kernel::ChelaConfig, chela_kernel::config::ConfigError>,
     redactor: &SecretRedactor,
-    redactor_note: &[u8],
+    deferred: &[u8],
     err: &mut dyn Write,
     default_model: Option<String>,
     label: String,
@@ -496,12 +505,13 @@ fn run_exec_claude(
     let config = match config {
         Ok(config) => config,
         Err(error) => {
+            let _ = err.write_all(deferred);
             return terminate(
                 err,
                 redactor,
                 ExitCode::TaskFailed,
                 format!("chela supervisor: config: {error}"),
-            )
+            );
         }
     };
     if let Some(key) = confinement_key(&config) {
@@ -533,7 +543,7 @@ fn run_exec_claude(
     {
         return refuse(err, "confinement", None);
     }
-    let _ = err.write_all(redactor_note);
+    let _ = err.write_all(deferred);
     if let Err(error) = chela_tools::install_session_root() {
         say(
             err,
