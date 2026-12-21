@@ -1950,27 +1950,7 @@ fn trust_check_resolved(
                 real.display()
             )));
         }
-        // chela#302: a parent another user can write could swap the checked file.
-        for parent in real.ancestors().skip(1) {
-            let m = match parent.metadata() {
-                Ok(m) => m,
-                Err(e) => {
-                    return Err(TrustError {
-                        unchecked: true,
-                        message: format!("{}: {e}", parent.display()),
-                    })
-                }
-            };
-            if (m.uid() != owner && m.uid() != 0)
-                || (m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0)
-            {
-                return Err(refused(format!(
-                    "{} has a parent directory {} that is not root-owned or is writable by others",
-                    real.display(),
-                    parent.display()
-                )));
-            }
-        }
+        check_ancestors(&real, owner)?;
         return Ok((path, real));
     }
     match first_error {
@@ -1980,6 +1960,39 @@ fn trust_check_resolved(
         }),
         None => Err(refused(format!("`{name}` is not in {dirs:?}"))),
     }
+}
+
+/// chela#302: whether a directory above a trusted binary may stay: owned by the trusted owner
+/// or root, and not writable by group or others unless sticky (`/tmp`, the Nix store). A
+/// sticky directory is safe because its next child is itself checked, so another user cannot
+/// swap a root-owned child.
+#[cfg(unix)]
+fn ancestor_ok(uid: u32, mode: u32, owner: u32) -> bool {
+    (uid == owner || uid == 0) && (mode & 0o022 == 0 || mode & 0o1000 != 0)
+}
+
+/// Every ancestor of the canonical `real` up to `/` passes [`ancestor_ok`]; one that cannot be
+/// read is "could not check" (inconclusive), not a refusal.
+#[cfg(unix)]
+fn check_ancestors(real: &Path, owner: u32) -> Result<(), TrustError> {
+    use std::os::unix::fs::MetadataExt;
+    for parent in real.ancestors().skip(1) {
+        let m = parent.metadata().map_err(|e| TrustError {
+            unchecked: true,
+            message: format!("{}: {e}", parent.display()),
+        })?;
+        if !ancestor_ok(m.uid(), m.mode(), owner) {
+            return Err(TrustError {
+                unchecked: false,
+                message: format!(
+                    "{} has a parent directory {} that is not root-owned or is writable by others",
+                    real.display(),
+                    parent.display()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Refuses the run (chela#902): `bash` refuses with a typed `Err` naming this reason before
@@ -4745,6 +4758,8 @@ mod tests {
         let chmod = |path: &std::path::Path, mode| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
         };
+        // Explicit modes: tempfile honours the umask (0775 under 002), which the ancestor rule refuses.
+        chmod(&base, 0o755);
         chmod(&git, 0o755);
         chmod(&bin, 0o755);
         let me = std::fs::metadata(&base).expect("meta").uid();
@@ -4770,6 +4785,39 @@ mod tests {
         assert!(check().is_err(), "group-writable is refused");
         chmod(&open, 0o755);
         assert!(check().is_ok(), "{:?}", check());
+    }
+
+    /// chela#302: the ancestor rule, on synthetic uid and mode (no chown needed).
+    #[test]
+    fn f302_ancestor_ok_rule() {
+        let (me, root, other) = (1000, 0, 1234);
+        for (uid, mode, expected) in [
+            (root, 0o755, true),
+            (me, 0o755, true),
+            (me, 0o700, true),
+            (other, 0o755, false),
+            (other, 0o1777, false),
+            (root, 0o775, false),
+            (root, 0o777, false),
+            (root, 0o757, false),
+            (root, 0o1777, true),
+            (root, 0o1775, true),
+            (me, 0o2775, false),
+        ] {
+            assert_eq!(
+                super::ancestor_ok(uid, mode, me),
+                expected,
+                "uid {uid} mode {mode:o}"
+            );
+        }
+    }
+
+    /// chela#302: an ancestor that cannot be read is inconclusive, not a refusal.
+    #[test]
+    fn f302_unreadable_ancestor_is_unchecked() {
+        let e = super::check_ancestors(Path::new("/nonexistent-chela302/dir/bin"), 0)
+            .expect_err("missing ancestor");
+        assert!(e.unchecked, "{}", e.message);
     }
 
     /// The ownership check comes first for a normal user, so the workspace check is reached

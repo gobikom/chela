@@ -909,8 +909,8 @@ chela-kernel = 20848
 # 24561 -> 24629 (chela#210, Refs #43, loc_bump): +68, apply_git_author and the git_author plumbing through prepare_command, execute_bash and monitor_start. Measured by scripts/loc-gate.sh. No cap lowered.
 # loc_bump fuC3 (chela#240 chela#230): chela-tools 24635 to 24653, exact +18 over origin/main b2bef79, the ECHILD branch (reaped_elsewhere, no group signal) and its test seam, measured via scripts/loc-gate.sh. No cap lowered.
 # 24653 -> 24692 (chela#237): the trusted_binary_resolved_owned_by variant plus trust_check_resolved split, an owner-parameterised Git probe, and the escaped operator note, measured via scripts/loc-gate.sh. No cap lowered.
-# 24692 -> 24699 (chela#302, Refs #43, loc_bump): exact +7, the ancestor directory check in trust_check_resolved net of dropping the owner parameter (cfg(test) owner seam). Measured via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 24699
+# 24692 -> 24710 (chela#302, Refs #43, loc_bump): exact +18, the ancestor directory check split into ancestor_ok and check_ancestors in sandbox.rs, net of dropping the owner parameter (cfg(test) owner seam). Measured via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 24710
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported

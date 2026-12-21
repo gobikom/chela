@@ -2903,10 +2903,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn e237_git_probe_executes_the_checked_real_path() {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         supervised_fixture(|root| {
             let real_dir = tempfile::tempdir().unwrap();
             let real_dir = real_dir.path().canonicalize().unwrap();
+            // tempfile honours the umask; the ancestor rule refuses a 0775 parent.
+            std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             marker_script(
                 &real_dir,
                 "git",
@@ -2933,13 +2935,15 @@ mod tests {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         supervised_fixture(|root| {
             let open_dir = tempfile::tempdir().unwrap();
-            let open = open_dir.path().canonicalize().unwrap().join("open");
+            let open_root = open_dir.path().canonicalize().unwrap();
+            let open = open_root.join("open");
             let bin = open.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             marker_script(&bin, "git", "echo 'git version 9.9.9'");
             let chmod = |p: &std::path::Path, m| {
                 std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
             };
+            chmod(&open_root, 0o755);
             chmod(&bin, 0o755);
             chmod(&open, 0o777);
             let owner = std::fs::metadata(&bin).unwrap().uid();
@@ -4276,9 +4280,9 @@ mod tests {
     fn e237_minimal_path_without_cat_pass_through() {
         for preset in [None, Some(SandboxPreset::WorkspaceWrite)] {
             supervised_fixture(|cwd| {
+                let _guard = crate::test_env_lock();
                 let status = super::preset_sandbox_status(cwd, preset);
                 let name = format!("e237_minimal_path_without_cat_pass_through[{preset:?}]");
-                let _guard = crate::test_env_lock();
                 if preset.is_some() && skip_without_confinement(&name, &status) {
                     return;
                 }
