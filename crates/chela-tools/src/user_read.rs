@@ -278,12 +278,18 @@ pub(crate) fn read_user_file(
     check(&root.join(&relative))?;
 
     let io = |what: &str, e: std::io::Error| refuse("io", format!("{what} `{requested}`: {e}"));
-    let walk = |e: std::io::Error| match e.raw_os_error() {
-        Some(libc::ELOOP | libc::ENOTDIR) => refuse(
-            "symlink",
-            format!("`{requested}`: a path component is a symlink or not a directory"),
-        ),
-        _ => io("cannot open", e),
+    // chela#312: a moved root outranks any walk error.
+    let walk = |e: std::io::Error| {
+        pinned
+            .unchanged()
+            .err()
+            .unwrap_or_else(|| match e.raw_os_error() {
+                Some(libc::ELOOP | libc::ENOTDIR) => refuse(
+                    "symlink",
+                    format!("`{requested}`: a path component is a symlink or not a directory"),
+                ),
+                _ => io("cannot open", e),
+            })
     };
     // chela#1433: the walk starts at the pinned fd, never at the root's pathname.
     seam(Stage::Walk, &root.join(&relative));
@@ -768,6 +774,30 @@ mod tests {
                 }
             });
             assert_eq!(rule(&result), "read_file.root_changed", "{stage_at:?}");
+            let _ = std::fs::remove_dir_all(&away);
+        }
+    }
+
+    /// chela#312: a walk that fails after the root moved is `root_changed`, not `io`.
+    #[test]
+    fn a_failed_walk_after_a_root_rename_is_refused_as_root_changed() {
+        for (label, gone) in [("leaf", "sub/a.txt"), ("dir", "sub")] {
+            let r = root(&format!("walk-fail-{label}"));
+            let away = r.with_extension("away");
+            let _ = std::fs::remove_dir_all(&away);
+            let pinned = pin(&r);
+            let (result, _) = read_pinned(&pinned, "sub/a.txt", &mut |stage, _| {
+                if stage == Stage::Walk {
+                    std::fs::rename(&r, &away).expect("rename");
+                    let victim = away.join(gone);
+                    if victim.is_dir() {
+                        std::fs::remove_dir_all(victim).expect("rm dir");
+                    } else {
+                        std::fs::remove_file(victim).expect("rm file");
+                    }
+                }
+            });
+            assert_eq!(rule(&result), "read_file.root_changed", "{label}");
             let _ = std::fs::remove_dir_all(&away);
         }
     }

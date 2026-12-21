@@ -1311,6 +1311,9 @@ impl Cli {
             };
             match arg {
                 "-p" | "--prompt" => {
+                    if args.get(index + 1).is_some_and(|a| a == "--prompt-file") {
+                        return Err("-p/--prompt and --prompt-file are mutually exclusive".into());
+                    }
                     if args.get(index + 1).is_some_and(|arg| arg == "-")
                         && args.iter().any(|arg| arg == "--proactive")
                     {
@@ -1321,6 +1324,12 @@ impl Cli {
                     index += 2;
                 }
                 "--prompt-file" => {
+                    if args
+                        .get(index + 1)
+                        .is_some_and(|a| a == "-p" || a == "--prompt")
+                    {
+                        return Err("-p/--prompt and --prompt-file are mutually exclusive".into());
+                    }
                     prompt_file = Some(value("--prompt-file")?);
                     index += 2;
                 }
@@ -8141,6 +8150,10 @@ fn run_one_shot_with_lifetime(
             log_cache_hit_rate(&summary.usage, &model_for_pricing);
 
             if let Some(ref renderer) = text_renderer {
+                if let Some(text) = done_text_to_render(&summary) {
+                    lock_renderer(renderer)
+                        .render_message(&secret_redactor.redact_for_display(&text));
+                }
                 lock_renderer(renderer).render_turn_end(
                     stop_reason,
                     turn_cost,
@@ -11137,6 +11150,18 @@ fn note_above_block(renderer: Option<&Mutex<TextRenderer>>, note: &str) {
         Some(renderer) => lock_renderer(renderer).write_note(note),
         None => elog!("{note}"),
     }
+}
+
+/// chela#308: the closing `done` summary a one-shot text run still owes the reader.
+/// `None` when the turn did not end in `done`, or the text was already printed.
+fn done_text_to_render(summary: &chela_kernel::TurnSummary) -> Option<String> {
+    if summary.ended != TurnEnd::Done {
+        return None;
+    }
+    let text = summary.done_summary()?;
+    let text = text.trim();
+    (!text.is_empty() && summary.last_assistant_text(usize::MAX).as_deref() != Some(text))
+        .then(|| text.to_string())
 }
 
 pub(crate) fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static str {
@@ -16999,6 +17024,49 @@ truncated-stream gap"
     }
 
     #[test]
+    fn done_text_is_rendered_only_when_the_turn_ended_in_done_and_it_is_new() {
+        use chela_kernel::{ContentBlock, ConversationMessage, MessageRole};
+        let with = |blocks: Vec<ContentBlock>, ended| {
+            let mut s = summary(ended, false);
+            s.assistant_messages = vec![ConversationMessage {
+                id: 1,
+                origin: chela_context::MessageOrigin::Prompt,
+                mail_ids: Vec::new(),
+                role: MessageRole::Assistant,
+                blocks,
+                usage: None,
+            }];
+            s
+        };
+        let done = |summary: &str| ContentBlock::ToolUse {
+            id: "t".into(),
+            name: chela_kernel::DONE_TOOL.into(),
+            input: serde_json::json!({ "summary": summary }).to_string(),
+        };
+        let text = |t: &str| ContentBlock::Text { text: t.into() };
+        let only = with(vec![done(" all done ")], TurnEnd::Done);
+        assert_eq!(
+            crate::done_text_to_render(&only).as_deref(),
+            Some("all done")
+        );
+        let echoed = with(vec![text("all done"), done("all done")], TurnEnd::Done);
+        assert_eq!(crate::done_text_to_render(&echoed), None);
+        let other = with(vec![text("hi"), done("all done")], TurnEnd::Done);
+        assert_eq!(
+            crate::done_text_to_render(&other).as_deref(),
+            Some("all done")
+        );
+        assert_eq!(
+            crate::done_text_to_render(&with(vec![done("x")], TurnEnd::DoneFailed)),
+            None
+        );
+        assert_eq!(
+            crate::done_text_to_render(&with(vec![done("  ")], TurnEnd::Done)),
+            None
+        );
+    }
+
+    #[test]
     fn stop_reason_distinguishes_a_finished_turn_from_an_abandoned_one() {
         // The wire label a consumer grades on. Before this, both rows below read "done".
         assert_eq!(stop_reason_for(&summary(TurnEnd::Done, false)), "done");
@@ -17229,6 +17297,14 @@ truncated-stream gap"
         let file = path.to_str().unwrap();
         let both = Cli::parse(&args(&["-p", "y", "--prompt-file", file])).unwrap_err();
         assert!(both.contains("mutually exclusive"), "{both}");
+        // chela#308: the flag-looking next argument must not mask the real error.
+        for pair in [["-p", "--prompt-file"], ["--prompt-file", "-p"]] {
+            let swapped = Cli::parse(&args(&[pair[0], pair[1], file])).unwrap_err();
+            assert!(
+                swapped.contains("mutually exclusive"),
+                "{pair:?}: {swapped}"
+            );
+        }
         let interactive = Cli::parse(&args(&["--interactive", "--prompt-file", file])).unwrap_err();
         assert!(interactive.contains("mutually exclusive"), "{interactive}");
         std::fs::write(&path, "  \n").unwrap();
