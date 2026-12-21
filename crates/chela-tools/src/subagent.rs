@@ -2037,8 +2037,6 @@ impl SubagentContext {
                         .as_ref()
                         .is_some_and(|a| a.attendance.unattended()))
         };
-        // chela#307: the subreaper is set before the child can orphan anything.
-        orphans::prepare();
         let spawned = launch.spawn_with(req, |s| spawn_with_retry(s, cancelled));
         // chela#149 A2 (D1): `child` holds the charged carve until this frame returns, after
         // the wait, so a task reset while it runs keeps the carve reserved.
@@ -2663,9 +2661,6 @@ impl SubagentContext {
                 last_progress = Instant::now();
                 self.background.touch(call_id);
                 self.background.child_tools(call_id, tools, last);
-            }
-            if tick % SCAN_EVERY == 0 {
-                orphans::reap_stray_zombies();
             }
             tick = tick.wrapping_add(1);
             let capped = cap.filter(|c| began.elapsed() >= *c);
@@ -5204,43 +5199,48 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(unix)]
     /// chela#307 (Low): `waitid` is defined on Linux and macOS only, so the probe and the owner's
     /// `peek` are gated to those two; another unix target gets a stub that says "running".
+    /// EVERY definition of each is checked: the real one and the stub.
     #[test]
     fn f307_waitid_probe_gated_to_linux_and_macos() {
-        let gate = "#[cfg(any(target_os = \"linux\", target_os = \"macos\"))]";
-        for (name, src, def) in [
+        let real = "#[cfg(any(target_os = \"linux\", target_os = \"macos\"))]";
+        let stub = "#[cfg(all(unix, not(any(target_os = \"linux\", target_os = \"macos\"))))]";
+        for (name, src, defs) in [
             (
                 "subagent.rs",
                 include_str!("subagent.rs"),
-                "fn leader_reaped_elsewhere(pid: u32)",
+                [
+                    "fn leader_reaped_elsewhere(pid: u32)",
+                    "fn leader_reaped_elsewhere(_pid: u32)",
+                ],
             ),
             (
                 "subagent_reap.rs",
                 include_str!("subagent_reap.rs"),
-                "fn peek(pid: u32)",
+                ["fn peek(pid: u32)", "fn peek(_pid: u32)"],
             ),
         ] {
-            let at = src
-                .find(def)
-                .unwrap_or_else(|| panic!("{name}: {def} missing"));
-            let before = &src[..at];
-            let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-            let attr = before[..line_start]
-                .trim_end()
-                .rsplit('\n')
-                .next()
-                .unwrap_or("");
-            // `pub(super) ` precedes `fn` in the owner's declaration.
-            assert_eq!(
-                attr.trim(),
-                gate,
-                "{name}: {def} is not gated to linux and macos"
-            );
+            for (def, gate) in defs.into_iter().zip([real, stub]) {
+                // A definition starts its line; the strings of this test are indented.
+                let starts = |prefix: &str| format!("\n{prefix}{def}");
+                let prod = [starts(""), starts("pub(super) ")];
+                let found: Vec<usize> = prod.iter().filter_map(|p| src.find(p.as_str())).collect();
+                assert_eq!(found.len(), 1, "{name}: {def} must be defined once");
+                let at = found[0] + 1;
+                let before = &src[..at];
+                let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+                let attr = before[..line_start]
+                    .trim_end()
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or("");
+                assert_eq!(attr.trim(), gate, "{name}: {def} has the wrong gate");
+            }
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn f296_leader_gone_covers_exited_reaped_elsewhere_and_running() {
         let spawn = |script: &str| {

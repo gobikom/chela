@@ -1243,7 +1243,11 @@ fn task_state_fallback(
     error: &dyn std::fmt::Display,
     home: Option<&std::ffi::OsStr>,
 ) -> (PathBuf, String) {
-    let shown = if home.is_some() { "$HOME" } else { "/" };
+    let shown = if home.is_some_and(|h| !h.is_empty()) {
+        "$HOME"
+    } else {
+        "/"
+    };
     let warning = format!(
         "[trusted_path] WARNING: cannot resolve the chela home ({error}); \
          using {shown} as the parent of the default task-state root"
@@ -5123,5 +5127,10 @@ mod tests {
         let (root, line) = super::task_state_fallback(&error, None);
         assert_eq!(root, PathBuf::from("/"));
         assert!(line.contains("using / as the parent"), "{line}");
+        let (_, line) = super::task_state_fallback(&error, Some(std::ffi::OsStr::new("")));
+        assert!(
+            line.contains("using / as the parent"),
+            "an empty HOME is not $HOME: {line}"
+        );
     }
 }
