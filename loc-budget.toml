@@ -2130,7 +2130,8 @@ chela-tui = 3950
 # 23421 -> 23452 (chela#257 PR3a, Refs #43, loc_bump): exact +31, orchestrate --gate-file parse and start line, supervisor_cli gate field and with_gate wiring. Measured via scripts/loc-gate.sh. No cap lowered.
 # 23452 -> 23479 (chela#254 PR3b, Refs #43, loc_bump): +27, the report joins mail rows by dispatch id. Measured by scripts/loc-gate.sh. No cap lowered.
 # 23479 -> 23882 (chela#253 PR3c, Refs #43, loc_bump): +403, the new orchestrate_issues.rs module (gh fetch, fence, spec builder) and the --issues parse and intake in orchestrate_cli.rs. Measured by scripts/loc-gate.sh. No cap lowered.
-chela = 23882
+# 23882 -> 24004 (fuA2 batch, Refs #269 Refs #264 Refs #43, loc_bump): +122, gh process group kill and bounded reader join, resume warnings and gate-file resume warning in orchestrate_cli. Measured by scripts/loc-gate.sh. No cap lowered.
+chela = 24004
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

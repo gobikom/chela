@@ -393,8 +393,7 @@ fi
 # Product checks and the LOC gate stay unconditional: present, and never behind the wrapper.
 for want in 'run: cargo fmt --all --check' \
             'run: bash scripts/ci-heavy.sh cargo clippy --workspace --all-targets --locked -- -D warnings' \
-            'run: cargo check --workspace --all-targets --locked' \
-            'run: bash scripts/ci-heavy.sh cargo test --workspace --locked' \
+            'run: bash scripts/ci-heavy.sh bash scripts/ci-test.sh' \
             'run: scripts/loc-gate.sh'; do
   CASES=$((CASES + 1))
   if grep -qxE " +$(printf '%s' "$want" | sed 's/[][\.*^$+?(){}|]/\\&/g')" "$WORKFLOW"; then

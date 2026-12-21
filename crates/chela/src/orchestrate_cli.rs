@@ -267,6 +267,72 @@ fn validate_batch(batch: Batch, worker: &WorkerChoice) -> Result<Batch, String> 
     Ok(batch)
 }
 
+/// One stderr line saying a resume does not behave as this command line suggests. The behaviour
+/// itself never changes: the recorded batch wins.
+fn warn_resume_differs(err: &mut dyn Write, note: &str) {
+    let _ = writeln!(err, "orchestrate: {note}");
+}
+
+/// The flags of an `--issues` resume that disagree with the recorded spec: `--repo` and
+/// `--agent` are read back from it; `--allow-external-author` is not recorded, so passing it
+/// can only be ignored.
+fn resume_differences(recorded_spec: &str, i: &Issues) -> Vec<String> {
+    let spec: Value = serde_json::from_str(recorded_spec).unwrap_or_default();
+    let agent = spec["agent"]["subagent_type"].as_str();
+    let prompt = spec["agent"]["prompt"]
+        .as_str()
+        .or_else(|| spec["prompt"].as_str())
+        .unwrap_or_default();
+    let repo = prompt
+        .lines()
+        .next()
+        .and_then(|first| first.rsplit_once(" of "))
+        .map(|(_, repo)| repo.trim_end_matches('.'));
+    let note = |flag: &str, recorded: &str, new: &str| {
+        format!("resume uses the recorded {flag} ({recorded}); the new value {new} is ignored")
+    };
+    let mut out = Vec::new();
+    if let Some(repo) = repo.filter(|repo| !repo.eq_ignore_ascii_case(&i.repo)) {
+        out.push(note("--repo", repo, &i.repo));
+    }
+    if agent != i.agent.as_deref() {
+        out.push(note(
+            "--agent",
+            agent.unwrap_or("none"),
+            i.agent.as_deref().unwrap_or("none"),
+        ));
+    }
+    if i.allow_external {
+        out.push(note("--allow-external-author", "not recorded", "true"));
+    }
+    out
+}
+
+/// A-L3 (#264): did an earlier run of this batch decide with an operator rules file?
+fn gate_file_used_before(id: &str) -> bool {
+    let check = || -> Result<bool, String> {
+        let Some(rows) = recorded_rows(id)? else {
+            return Ok(false);
+        };
+        let db = open_read_only(&SessionStore::default_path()).map_err(|e| e.to_string())?;
+        for row in rows {
+            let events = ledger::events_of_kind(&db, row.id, EventKind::GateDecision)
+                .map_err(|e| e.to_string())?;
+            for event in events {
+                let payload: Value = serde_json::from_str(&event.payload_json).unwrap_or_default();
+                if payload["by"]
+                    .as_str()
+                    .is_some_and(|by| by.starts_with("rules:"))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+    check().unwrap_or(false)
+}
+
 /// #253: the batch for `--issues`. A batch already recorded in the ledger is rebuilt from its
 /// stored specs without any fetch; otherwise each issue is fetched, checked and fenced, and
 /// nothing is returned unless every one passed (all or nothing, before any ledger write).
@@ -303,6 +369,11 @@ fn intake(
             err,
             "[chela] orchestrate {id}: using recorded snapshot (no fetch)"
         );
+        if let Some(first) = rows.first() {
+            for note in resume_differences(&first.spec_json, i) {
+                warn_resume_differs(err, &safe_reason(r, &note));
+            }
+        }
         rows.into_iter()
             .map(|row| {
                 Ok(BatchTask {
@@ -314,22 +385,26 @@ fn intake(
             .collect::<Result<Vec<_>, String>>()?
     } else {
         let mut tasks = Vec::new();
+        let mut fetched = Vec::new();
         for &n in &i.numbers {
             let issue = orchestrate_issues::fetch(&i.gh_bin, &i.repo, n, i.allow_external)?;
             let prompt = orchestrate_issues::prompt(&i.repo, &issue)?;
             let spec = orchestrate_issues::spec(i.agent.as_deref(), n, &prompt);
             let title = safe_reason(r, &orchestrate_issues::clean_title(&issue.title));
-            let _ = writeln!(
-                err,
+            fetched.push(format!(
                 "[chela] orchestrate {id}: fetched #{n} \"{title}\" ({} bytes, author {})",
                 issue.body.len(),
                 safe_reason(r, &issue.association)
-            );
+            ));
             tasks.push(BatchTask {
                 key: format!("issue-{n}"),
                 spec: raw(spec)?,
                 max_attempts: None,
             });
+        }
+        // Reported only now that every issue passed: a refused intake took nothing in.
+        for line in fetched {
+            let _ = writeln!(err, "{line}");
         }
         tasks
     };
@@ -952,6 +1027,9 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
                         err,
                         "[chela] orchestrate {id}: gate: default (no --gate-file)"
                     );
+                    if gate_file_used_before(id) {
+                        warn_resume_differs(&mut err, "this batch used a gate file before; resuming without --gate-file applies the default gate to new dispatches");
+                    }
                 }
                 Some(Ok(rules)) => {
                     let (n, id_str) = (
@@ -1507,6 +1585,35 @@ mod tests {
                 .matches("status read failed:")
                 .count(),
             7
+        );
+    }
+
+    #[test]
+    fn resume_differences_read_the_recorded_repo_and_agent() {
+        let issues = |repo: &str, agent: Option<&str>, external| Issues {
+            numbers: vec![1],
+            repo: repo.into(),
+            batch_id: "b".into(),
+            gh_bin: "/bin/gh".into(),
+            agent: agent.map(Into::into),
+            allow_external: external,
+        };
+        let prompt = "You are working on GitHub issue #1 of o/r.\nmore";
+        let native = serde_json::json!({"agent": {"subagent_type": "writer", "description": "issue #1", "prompt": prompt}}).to_string();
+        let foreign = serde_json::json!({ "prompt": prompt }).to_string();
+        assert!(resume_differences(&native, &issues("O/r", Some("writer"), false)).is_empty());
+        assert!(resume_differences(&foreign, &issues("o/r", None, false)).is_empty());
+        assert_eq!(
+            resume_differences(&native, &issues("o/r", Some("editor"), false)),
+            ["resume uses the recorded --agent (writer); the new value editor is ignored"]
+        );
+        assert_eq!(
+            resume_differences(&foreign, &issues("o/x", Some("writer"), true)),
+            [
+                "resume uses the recorded --repo (o/r); the new value o/x is ignored",
+                "resume uses the recorded --agent (none); the new value writer is ignored",
+                "resume uses the recorded --allow-external-author (not recorded); the new value true is ignored",
+            ]
         );
     }
 }
