@@ -5,7 +5,7 @@
 //! mechanism without a passing probe refuses bash.
 
 use super::{
-    cached_probe, host_command, next_probe_dir, refused_launcher, run_probe, trust_check_owned_by,
+    cached_probe, host_command, next_probe_dir, refused_launcher, run_probe, trust_check,
     FilesystemIsolationMode, LinuxSandboxCommand, ProbeResult, ProbeState, SandboxRequest,
     SandboxStatus, CONFINEMENT_ARGV0, INNER_SCRIPT, PROBE_RETHROTTLE, PROBE_TIMEOUT,
     PROBE_WAIT_BOUND, TRUSTED_PATH,
@@ -75,7 +75,7 @@ pub(super) fn unsupported_reason() -> Option<String> {
 }
 
 fn probe() -> ProbeResult {
-    match trust_check_owned_by("sandbox-exec", &SANDBOX_EXEC_DIRS, None, 0) {
+    match trust_check("sandbox-exec", &SANDBOX_EXEC_DIRS, None) {
         Ok(bin) => probe_at(&bin, next_probe_dir(), &mut |c| run_probe(c, PROBE_TIMEOUT)),
         Err(e) => {
             let message = format!(
@@ -191,7 +191,7 @@ pub(super) fn build(
         return None;
     }
     Some(
-        match trust_check_owned_by("sandbox-exec", &SANDBOX_EXEC_DIRS, Some(cwd), 0) {
+        match trust_check("sandbox-exec", &SANDBOX_EXEC_DIRS, Some(cwd)) {
             Ok(bin) => build_at(&bin, command, cwd, status),
             Err(e) => refused_launcher(&e.message),
         },

@@ -280,6 +280,26 @@ impl LedgerError {
     }
 }
 
+impl LedgerError {
+    /// Fixed text for the failure, never a payload: the digest's `detail` and the watch's
+    /// stderr lines share it (chela#203, chela#216). An SQLite query error keeps only its code
+    /// (`Error code N: <fixed sqlite text>`), never its message.
+    #[must_use]
+    pub fn safe_detail(&self) -> String {
+        match self {
+            Self::UnreadableStatus { .. } | Self::UnreadableField { .. } => {
+                "ledger task data is unreadable".into()
+            }
+            Self::Inconsistent { .. } => "ledger data is inconsistent".into(),
+            Self::Store(StoreError::Sql(sql)) => sql.sqlite_error().map_or_else(
+                || "ledger digest could not be read".into(),
+                ToString::to_string,
+            ),
+            _ => "ledger digest could not be read".into(),
+        }
+    }
+}
+
 impl std::error::Error for LedgerError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -7597,5 +7617,63 @@ mod tests {
         clock.set(lease.expires_ms);
         is(held_ev(&mut db, &clock, &lease, "k"), "StaleLease");
         assert_eq!(all_events(&db), rows);
+    }
+
+    /// chela#300: `safe_detail` is the one fixed-text rendering of a ledger error (shared by
+    /// the digest and the watch's stderr lines): never a payload, and for an SQLite error only
+    /// its code.
+    #[test]
+    fn f300_safe_detail_is_fixed_text() {
+        let sql = |code| {
+            LedgerError::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                Some("F300LEAK sk-ant-api03-0123456789".into()),
+            ))
+        };
+        let cases = [
+            (
+                LedgerError::UnreadableField {
+                    task_id: 1,
+                    field: "F300LEAK",
+                    cause: "F300LEAK",
+                },
+                "ledger task data is unreadable",
+            ),
+            (
+                LedgerError::UnreadableStatus {
+                    task_id: 1,
+                    status: "F300LEAK".into(),
+                },
+                "ledger task data is unreadable",
+            ),
+            (
+                LedgerError::Inconsistent {
+                    task_id: 1,
+                    why: "F300LEAK",
+                },
+                "ledger data is inconsistent",
+            ),
+            (
+                sql(rusqlite::ffi::SQLITE_ERROR),
+                "Error code 1: SQL error or missing database",
+            ),
+            (
+                LedgerError::from(rusqlite::Error::QueryReturnedNoRows),
+                "ledger digest could not be read",
+            ),
+            (
+                LedgerError::InvalidSpec("F300LEAK".into()),
+                "ledger digest could not be read",
+            ),
+            (
+                LedgerError::Clock("F300LEAK"),
+                "ledger digest could not be read",
+            ),
+        ];
+        for (error, expected) in cases {
+            let detail = error.safe_detail();
+            assert_eq!(detail, expected, "{error:?}");
+            assert!(!detail.contains("LEAK"), "{detail}");
+        }
     }
 }

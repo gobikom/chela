@@ -1111,8 +1111,8 @@ fn probe_confinement() -> ProbeResult {
         return ProbeResult::Refused("filesystem confinement requires Linux".to_string());
     }
     let (unshare, sh) = match (
-        trust_check_owned_by("unshare", &TRUSTED_BIN_DIRS, None, 0),
-        trust_check_owned_by("sh", &TRUSTED_BIN_DIRS, None, 0),
+        trust_check("unshare", &TRUSTED_BIN_DIRS, None),
+        trust_check("sh", &TRUSTED_BIN_DIRS, None),
     ) {
         (Ok(unshare), Ok(sh)) => (unshare, sh),
         (Err(e), _) | (_, Err(e)) => {
@@ -1788,31 +1788,19 @@ pub(crate) fn trusted_binary(
     dirs: &[&str],
     workspace: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    trusted_binary_owned_by(name, dirs, workspace, 0)
+    trust_check(name, dirs, workspace).map_err(|e| e.message)
 }
 
-/// [`trusted_binary`] with the trusted owner as a parameter, so a test running as a normal
-/// user can reach the workspace check instead of stopping at the ownership check.
-fn trusted_binary_owned_by(
-    name: &str,
-    dirs: &[&str],
-    workspace: Option<&Path>,
-    owner: u32,
-) -> Result<PathBuf, String> {
-    trust_check_owned_by(name, dirs, workspace, owner).map_err(|e| e.message)
-}
-
-/// [`trusted_binary_owned_by`], but returns the canonical file that was trust-checked, not
+/// [`trusted_binary`], but returns the canonical file that was trust-checked, not
 /// the `dir/name` path that resolves to it. Execute THIS, never the unresolved path: a
 /// symlink swapped after the check would otherwise be followed on exec (chela#237).
 #[cfg(unix)]
-pub(crate) fn trusted_binary_resolved_owned_by(
+pub(crate) fn trusted_binary_resolved(
     name: &str,
     dirs: &[&str],
     workspace: Option<&Path>,
-    owner: u32,
 ) -> Result<PathBuf, String> {
-    trust_check_resolved(name, dirs, workspace, owner)
+    trust_check_resolved(name, dirs, workspace)
         .map(|(_, real)| real)
         .map_err(|e| e.message)
 }
@@ -1829,7 +1817,7 @@ struct TrustError {
 /// chela#910 T10 seam: tests force the launcher trust decision to fail so the refusal path
 /// is reachable on hosts where `/usr/bin/unshare` is root-owned and trusted. The override is
 /// only set while `TRUST_LOCK` is held (`with_forced_launcher_refusal`), and every trust
-/// check in the crate funnels through [`trust_check_owned_by`], so the status resolver, the
+/// check in the crate funnels through [`trust_check`], so the status resolver, the
 /// launcher builder and the probe all agree on the refusal.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux-gated tests use it (chela#1008)
 #[cfg(test)]
@@ -1852,6 +1840,27 @@ pub(crate) fn with_forced_launcher_refusal<T>(reason: &str, f: impl FnOnce() -> 
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam (#302): the uid the trust check accepts as the owner. A test cannot create a
+    /// root-owned file, so it trusts its own uid for the span of [`with_trusted_owner`].
+    /// Production has no way to name a non-root owner.
+    static TEST_TRUSTED_OWNER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with the trust check accepting `uid` as the owner on this thread (#302).
+#[cfg(all(test, unix))]
+pub(crate) fn with_trusted_owner<T>(uid: u32, f: impl FnOnce() -> T) -> T {
+    struct Restore(u32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_TRUSTED_OWNER.with(|o| o.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_TRUSTED_OWNER.with(|o| o.replace(uid)));
+    f()
+}
+
 /// chela#910 T10: the forced refusal, when set (only under [`TRUST_LOCK`]).
 #[cfg(test)]
 fn forced_launcher_refusal() -> Option<String> {
@@ -1864,11 +1873,10 @@ fn forced_launcher_refusal() -> Option<String> {
 /// chela#1178 T4: the launcher trust check reads unix owner and mode bits. Off unix there is
 /// nothing to trust a launcher by, so it refuses rather than accept an unchecked one.
 #[cfg(not(unix))]
-fn trust_check_owned_by(
+fn trust_check(
     name: &str,
     _dirs: &[&str],
     _workspace: Option<&Path>,
-    _owner: u32,
 ) -> Result<PathBuf, TrustError> {
     Err(TrustError {
         unchecked: false,
@@ -1877,13 +1885,8 @@ fn trust_check_owned_by(
 }
 
 #[cfg(unix)]
-fn trust_check_owned_by(
-    name: &str,
-    dirs: &[&str],
-    workspace: Option<&Path>,
-    owner: u32,
-) -> Result<PathBuf, TrustError> {
-    trust_check_resolved(name, dirs, workspace, owner).map(|(path, _)| path)
+fn trust_check(name: &str, dirs: &[&str], workspace: Option<&Path>) -> Result<PathBuf, TrustError> {
+    trust_check_resolved(name, dirs, workspace).map(|(path, _)| path)
 }
 
 /// The trust check; `Ok` is `(dir/name, canonical file that was checked)`.
@@ -1892,9 +1895,12 @@ fn trust_check_resolved(
     name: &str,
     dirs: &[&str],
     workspace: Option<&Path>,
-    owner: u32,
 ) -> Result<(PathBuf, PathBuf), TrustError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    #[cfg(test)]
+    let owner = TEST_TRUSTED_OWNER.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let owner = 0;
     #[cfg(test)]
     if let Some(reason) = forced_launcher_refusal() {
         return Err(TrustError {
@@ -1944,6 +1950,7 @@ fn trust_check_resolved(
                 real.display()
             )));
         }
+        check_ancestors(&real, owner)?;
         return Ok((path, real));
     }
     match first_error {
@@ -1953,6 +1960,39 @@ fn trust_check_resolved(
         }),
         None => Err(refused(format!("`{name}` is not in {dirs:?}"))),
     }
+}
+
+/// chela#302: whether a directory above a trusted binary may stay: owned by the trusted owner
+/// or root, and not writable by group or others unless sticky (`/tmp`, the Nix store). A
+/// sticky directory is safe because its next child is itself checked, so another user cannot
+/// swap a root-owned child.
+#[cfg(unix)]
+fn ancestor_ok(uid: u32, mode: u32, owner: u32) -> bool {
+    (uid == owner || uid == 0) && (mode & 0o022 == 0 || mode & 0o1000 != 0)
+}
+
+/// Every ancestor of the canonical `real` up to `/` passes [`ancestor_ok`]; one that cannot be
+/// read is "could not check" (inconclusive), not a refusal.
+#[cfg(unix)]
+fn check_ancestors(real: &Path, owner: u32) -> Result<(), TrustError> {
+    use std::os::unix::fs::MetadataExt;
+    for parent in real.ancestors().skip(1) {
+        let m = parent.metadata().map_err(|e| TrustError {
+            unchecked: true,
+            message: format!("{}: {e}", parent.display()),
+        })?;
+        if !ancestor_ok(m.uid(), m.mode(), owner) {
+            return Err(TrustError {
+                unchecked: false,
+                message: format!(
+                    "{} has a parent directory {} that is not root-owned or is writable by others",
+                    real.display(),
+                    parent.display()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Refuses the run (chela#902): `bash` refuses with a typed `Err` naming this reason before
@@ -3069,10 +3109,9 @@ mod tests {
         std::fs::create_dir_all(&root).expect("dir");
         std::os::unix::fs::symlink(root.join("unshare"), root.join("unshare")).expect("loop");
         let dir = root.display().to_string();
-        let unchecked =
-            super::trust_check_owned_by("unshare", &[dir.as_str()], None, 0).expect_err("loop");
-        let missing = super::trust_check_owned_by("unshare", &["/nonexistent-chela903"], None, 0)
-            .expect_err("missing");
+        let unchecked = super::trust_check("unshare", &[dir.as_str()], None).expect_err("loop");
+        let missing =
+            super::trust_check("unshare", &["/nonexistent-chela903"], None).expect_err("missing");
         let _ = std::fs::remove_dir_all(&root);
         assert!(unchecked.unchecked, "{}", unchecked.message);
         assert!(!missing.unchecked, "{}", missing.message);
@@ -4705,6 +4744,82 @@ mod tests {
         );
     }
 
+    /// chela#302: a parent directory another user can write lets that user swap the checked
+    /// file, so the trust check refuses it. A sticky directory (`/tmp`) is the exception.
+    #[test]
+    fn f302_trust_refuses_a_binary_under_a_writable_parent() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().canonicalize().expect("canon");
+        let (open, bin) = (base.join("open"), base.join("open/bin"));
+        std::fs::create_dir_all(&bin).expect("dirs");
+        let git = bin.join("git");
+        std::fs::write(&git, "#!/bin/sh\n").expect("write");
+        let chmod = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        // Explicit modes: tempfile honours the umask (0775 under 002), which the ancestor rule refuses.
+        chmod(&base, 0o755);
+        chmod(&git, 0o755);
+        chmod(&bin, 0o755);
+        let me = std::fs::metadata(&base).expect("meta").uid();
+        let dir = bin.display().to_string();
+        let check = || {
+            super::with_trusted_owner(me, || super::trusted_binary("git", &[dir.as_str()], None))
+        };
+        chmod(&open, 0o777);
+        let refused = check();
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("writable by others") && e.contains("open")),
+            "{refused:?}"
+        );
+        chmod(&open, 0o1777);
+        assert!(
+            check().is_ok(),
+            "a sticky parent is accepted: {:?}",
+            check()
+        );
+        chmod(&open, 0o775);
+        assert!(check().is_err(), "group-writable is refused");
+        chmod(&open, 0o755);
+        assert!(check().is_ok(), "{:?}", check());
+    }
+
+    /// chela#302: the ancestor rule, on synthetic uid and mode (no chown needed).
+    #[test]
+    fn f302_ancestor_ok_rule() {
+        let (me, root, other) = (1000, 0, 1234);
+        for (uid, mode, expected) in [
+            (root, 0o755, true),
+            (me, 0o755, true),
+            (me, 0o700, true),
+            (other, 0o755, false),
+            (other, 0o1777, false),
+            (root, 0o775, false),
+            (root, 0o777, false),
+            (root, 0o757, false),
+            (root, 0o1777, true),
+            (root, 0o1775, true),
+            (me, 0o2775, false),
+        ] {
+            assert_eq!(
+                super::ancestor_ok(uid, mode, me),
+                expected,
+                "uid {uid} mode {mode:o}"
+            );
+        }
+    }
+
+    /// chela#302: an ancestor that cannot be read is inconclusive, not a refusal.
+    #[test]
+    fn f302_unreadable_ancestor_is_unchecked() {
+        let e = super::check_ancestors(Path::new("/nonexistent-chela302/dir/bin"), 0)
+            .expect_err("missing ancestor");
+        assert!(e.unchecked, "{}", e.message);
+    }
+
     /// The ownership check comes first for a normal user, so the workspace check is reached
     /// by trusting the test's own uid: the same file is accepted outside the workspace and
     /// refused inside it, so the location alone decides.
@@ -4717,6 +4832,11 @@ mod tests {
         for dir in [ws.join("bin"), elsewhere.clone()] {
             std::fs::create_dir_all(&dir).expect("dir");
         }
+        // A parent writable by others is refused (#302), so set the modes explicitly instead of
+        // inheriting them from the umask.
+        for dir in [&root, &ws, &ws.join("bin"), &elsewhere] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
         for planted in [ws.join("bin/unshare"), elsewhere.join("unshare")] {
             std::fs::write(&planted, "#!/bin/sh\n").expect("write");
             std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755))
@@ -4726,8 +4846,12 @@ mod tests {
         let ws_canon = ws.canonicalize().expect("canon");
         let in_ws = ws.join("bin").display().to_string();
         let out = elsewhere.display().to_string();
-        let refused = super::trusted_binary_owned_by("unshare", &[in_ws.as_str()], Some(&ws), me);
-        let accepted = super::trusted_binary_owned_by("unshare", &[out.as_str()], Some(&ws), me);
+        let (refused, accepted) = super::with_trusted_owner(me, || {
+            (
+                super::trusted_binary("unshare", &[in_ws.as_str()], Some(&ws)),
+                super::trusted_binary("unshare", &[out.as_str()], Some(&ws)),
+            )
+        });
         let _ = (&ws_canon, std::fs::remove_dir_all(&root));
         assert!(
             refused
