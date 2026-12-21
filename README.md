@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo/chela.svg" width="96" alt="chela logo"></p>
+
 # chela 🦞
 
 **The lean, learning agent harness.**
@@ -57,6 +59,27 @@ python3 bench/run.py --tasks bench/tasks/batch1 --max-runs 2 --harness claude-co
 # caps + sandbox are code-enforced: --max-runs/--harness required, bwrap mandatory
 # for real harnesses (--no-sandbox is operator-only), verify runs network-off
 ```
+
+## Git commit author
+
+chela runs every bash child with `HOME` pinned to `<workspace>/.sandbox-home`, which hides
+your `~/.gitconfig`, so git would otherwise author commits as `<OS name> <user@hostname>`.
+Set the author in `config.json`:
+
+```json
+{"git": {"author": "chela <371166334+chela-harness@users.noreply.github.com>"}}
+```
+
+The value must be `Name <email>`: a non-empty name without `<`, `>` or control characters, and
+one `local@domain` email. Anything else fails at load. When set, every bash child (sandboxed
+or not, supervised or not) and `monitor_start` gets `GIT_AUTHOR_NAME` and `GIT_AUTHOR_EMAIL`.
+Only the author is set. The committer stays the operator: it comes from the repo-local
+`user.name`/`user.email` or from `GIT_COMMITTER_*`. chela also adds `user.useConfigOnly=true`
+to the child's `GIT_CONFIG_*` block, so a missing committer identity makes `git commit`
+fail rather than fall back to `user@hostname`. A `GIT_AUTHOR_*` value in a call's `extra_env`
+overrides the config. With no `git.author`, the child environment is unchanged. This is
+attribution, not a security boundary: a command can still set `GIT_AUTHOR_*` itself.
+Commits are attributed to chela so the history shows which changes the harness made.
 
 ## Sandbox configuration
 

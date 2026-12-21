@@ -6330,6 +6330,7 @@ fn build_runtime_with_emitter(
             .with_sandbox_preset(sandbox_preset)
             .with_sandbox_gh(sandbox_gh.clone())
             .with_sandbox_tmux(sandbox_tmux.clone())
+            .with_git_author(config.git_author().cloned())
             .with_confinement(confinement.clone())
             .with_content_store(content_store.clone())
             .with_redactor(secret_redactor.clone())

@@ -228,6 +228,50 @@ struct SandboxFileConfig {
     tmux: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitFileConfig {
+    author: Option<String>,
+}
+
+/// chela#210: the operator-configured commit author (`git.author`), already validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitAuthor {
+    pub name: String,
+    pub email: String,
+}
+
+impl GitAuthor {
+    /// Parse `Name <email>`. Control characters, angle brackets in the name, spaces or a
+    /// second `@` in the email, and trailing text after `>` are refused.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let raw = raw.trim();
+        if raw.chars().any(char::is_control) {
+            return Err("must not contain control characters".into());
+        }
+        let shape = "expected `Name <email>`";
+        let body = raw.strip_suffix('>').ok_or(shape)?;
+        let (name, email) = body.split_once('<').ok_or(shape)?;
+        let name = name.trim();
+        if name.is_empty() || name.contains('>') {
+            return Err(shape.into());
+        }
+        let mut parts = email.split('@');
+        let valid = matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(l), Some(d), None) if !l.is_empty() && !d.is_empty()
+        ) && !email.contains(['<', '>'])
+            && !email.contains(char::is_whitespace);
+        if !valid {
+            return Err("email must be `local@domain` with no spaces or brackets".into());
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            email: email.to_owned(),
+        })
+    }
+}
+
 /// Operator-only GitHub access settings for filesystem-confined Bash.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SandboxGh {
@@ -324,6 +368,7 @@ pub struct ChelaConfig {
     sandbox_preset: Option<SandboxPreset>,
     sandbox_gh: SandboxGh,
     sandbox_tmux: SandboxTmux,
+    git_author: Option<GitAuthor>,
     home: PathBuf,
     model: String,
     loop_config: LoopConfig,
@@ -823,6 +868,7 @@ impl ChelaConfig {
             sandbox_preset: None,
             sandbox_gh: SandboxGh::default(),
             sandbox_tmux: SandboxTmux::default(),
+            git_author: None,
             model: DEFAULT_MODEL.to_string(),
             loop_config: LoopConfig::default(),
             oauth: None,
@@ -1102,6 +1148,21 @@ impl ChelaConfig {
                 socket: parsed.tmux,
             };
         }
+        if let Some(git) = object.get("git") {
+            let field = |message: String| ConfigError::Field {
+                key: "git",
+                message,
+            };
+            if !git.is_object() {
+                return Err(field("must be an object".into()));
+            }
+            let parsed: GitFileConfig =
+                serde_json::from_value(git.clone()).map_err(|e| field(e.to_string()))?;
+            self.git_author = parsed
+                .author
+                .map(|raw| GitAuthor::parse(&raw).map_err(|e| field(format!("author: {e}"))))
+                .transpose()?;
+        }
         if let Some(tiers) = object.get("tool_tiers") {
             let obj = tiers.as_object().ok_or(ConfigError::Field {
                 key: "tool_tiers",
@@ -1351,6 +1412,12 @@ impl ChelaConfig {
     #[must_use]
     pub fn sandbox_tmux(&self) -> &SandboxTmux {
         &self.sandbox_tmux
+    }
+
+    /// chela#210: the configured commit author for bash children, if any.
+    #[must_use]
+    pub fn git_author(&self) -> Option<&GitAuthor> {
+        self.git_author.as_ref()
     }
 
     /// chela#290: whether `http_fetch` may reach private/loopback addresses.
@@ -2025,6 +2092,43 @@ mod tests {
                 .contains("conflicts"));
         }
         assert_eq!(token.clone().resolve(&SandboxGh::default()).unwrap(), token);
+    }
+
+    /// chela#210 T8: `git.author` parses to name + email; malformed values refuse at load.
+    #[test]
+    fn git_author_parses_and_rejects_malformed() {
+        let load = |value: serde_json::Value| {
+            let mut config =
+                ChelaConfig::defaults_in(std::path::PathBuf::from("/nonexistent-chela-home"));
+            config
+                .apply_file(&value, std::path::Path::new("config.json"))
+                .map(|()| config)
+        };
+        let ok = load(serde_json::json!({"git": {"author": " chela <chela@example.invalid> "}}))
+            .expect("valid author");
+        let author = ok.git_author().expect("set");
+        assert_eq!(
+            (author.name.as_str(), author.email.as_str()),
+            ("chela", "chela@example.invalid")
+        );
+        assert!(load(serde_json::json!({})).unwrap().git_author().is_none());
+        for bad in [
+            serde_json::json!({"git": {"author": ""}}),
+            serde_json::json!({"git": {"author": "chela chela@example.invalid"}}),
+            serde_json::json!({"git": {"author": "chela <a@b@example.invalid>"}}),
+            serde_json::json!({"git": {"author": "chela <a@example.invalid> extra"}}),
+            serde_json::json!({"git": {"author": "chela\n<a@example.invalid>"}}),
+            serde_json::json!({"git": {"author": "<a@example.invalid>"}}),
+            serde_json::json!({"git": {"author": "chela <a b@example.invalid>"}}),
+            serde_json::json!({"git": {"author": "chela <>"}}),
+            serde_json::json!({"git": {"autor": "chela <a@example.invalid>"}}),
+            serde_json::json!({"git": "chela <a@example.invalid>"}),
+        ] {
+            match load(bad.clone()) {
+                Err(ConfigError::Field { key: "git", .. }) => {}
+                other => panic!("{bad}: expected a `git` field error, got {other:?}"),
+            }
+        }
     }
 
     /// chela#899 3b.3b: `sandbox.tmux` parses, the flag wins over it, and unknown keys
