@@ -370,26 +370,40 @@ pub(crate) fn cancel_running_turn_or_hint(
     }
 }
 
-/// chela#80 item 10: everything the session-mode forced exit does before `_exit`.
-fn session_force_exit_sequence() {
-    session_force_exit_sequence_with(
-        &crate::plain_input::restore_tty_forced,
-        &chela_providers::process_group::kill_all,
-    );
+/// One step of the session-mode forced exit. Named variants, not two positional closures,
+/// so swapping the production order is a visible edit that a test pins (chela#80 item 10).
+enum SessionExitStep {
+    RestoreTty(fn()),
+    KillAll(fn()),
 }
 
-/// The session sequence with both steps injectable (a test must not kill the test
-/// process's groups nor reach the real terminal). The tty restore runs BEFORE the group
-/// sweep, as on the plain path: `kill_all` can wait on its failure report (up to 200 ms),
-/// and no waited diagnostic may delay putting the terminal back. Session mode never enables
-/// paste mode, so the restore is a no-op there (state NOT_OWNED); the order is for
+/// The production steps of the session forced exit, in order: the tty restore, then the
+/// group sweep.
+fn session_exit_steps() -> [SessionExitStep; 2] {
+    [
+        SessionExitStep::RestoreTty(crate::plain_input::restore_tty_forced),
+        SessionExitStep::KillAll(chela_providers::process_group::kill_all),
+    ]
+}
+
+/// chela#80 item 10: everything the session-mode forced exit does before `_exit`, in
+/// [`session_exit_steps`] order. The order is restore, then `kill_all`: `kill_all` can wait
+/// on its failure report (up to 200 ms), and that must not delay putting the terminal back.
+/// The full sequence from the second signal is: the second-signal line (bounded, 200 ms,
+/// written by the caller first), the tty restore, then `kill_all` (the sweep, then its
+/// report). This is not the plain path's shape (flush, sweep, restore, report); it only
+/// shares the rule that the restore never waits on the sweep report. Session mode never
+/// enables paste mode, so the restore is a no-op there (state NOT_OWNED); the order is for
 /// robustness should a session path ever claim the tty. The restore is bounded (TTY_LOCK
 /// waits of 100 ms and bounded writes) and lock-safe: a held lock is reported, never waited
 /// on. chela#651 P1a-int: no bash or agent tree outlives a forced exit (they run in their
 /// own process groups), so the sweep still runs on every forced exit.
-fn session_force_exit_sequence_with(restore: &dyn Fn(), kill_all: &dyn Fn()) {
-    restore();
-    kill_all();
+fn session_force_exit_sequence() {
+    for step in session_exit_steps() {
+        match step {
+            SessionExitStep::RestoreTty(run) | SessionExitStep::KillAll(run) => run(),
+        }
+    }
 }
 
 /// S2 (chela#1360): the renderer whose queued agent notes a forced exit flushes before
@@ -440,12 +454,13 @@ fn plain_force_exit_sequence() {
 /// report, and that no step is unbounded.
 ///
 /// Worst case from the forced-exit decision to `_exit` (chela#60 M1), each step bounded:
-/// the signal line 200 ms, the renderer flush 200 ms, the restore 600 ms (TTY_LOCK wait
+/// the signal line 200 ms, the renderer flush 200 ms plus one missed-flush line 200 ms (a
+/// stalled writer or a busy renderer; chela#80 item 11), the restore 600 ms (TTY_LOCK wait
 /// 100 + escape write 200 + TTY_LOCK wait 100 + ONE report line 200, which carries both
-/// the lock-less and the failed-apply report) and the sweep report 200 ms: 1.2 s in all,
+/// the lock-less and the failed-apply report) and the sweep report 200 ms: 1.4 s in all,
 /// with a stalled stderr, a busy renderer, a contended TTY_LOCK and a failed tcsetattr
-/// together (a lock held throughout skips the second wait: 1.1 s). A stalled stderr alone
-/// costs 800 ms. The sweep itself sends signals only and does not wait. The forced
+/// together (a lock held throughout skips the second wait: 1.3 s). A stalled stderr with no queued
+/// notes costs 800 ms. The sweep itself sends signals only and does not wait. The forced
 /// `tcsetattr` runs under TTY_LOCK without a timeout: it never blocks (TCSANOW), an
 /// assumption inherited from chela#78.
 fn plain_force_exit_sequence_with(sweep: &dyn Fn() -> Vec<String>, restore: &dyn Fn()) {
@@ -1688,15 +1703,21 @@ mod tests {
         }
     }
 
-    /// chela#80 item 10: the session forced exit puts the tty back BEFORE the group sweep,
-    /// whose failure report can wait; the same order as the plain path.
+    /// chela#80 item 10: the PRODUCTION session forced-exit steps put the tty back BEFORE
+    /// the group sweep, and are the real functions (not swapped or reverted).
     #[test]
-    fn session_force_exit_restores_the_tty_before_the_group_sweep() {
-        let order = std::cell::RefCell::new(Vec::new());
-        session_force_exit_sequence_with(&|| order.borrow_mut().push("restore"), &|| {
-            order.borrow_mut().push("kill_all")
-        });
-        assert_eq!(order.into_inner(), ["restore", "kill_all"]);
+    fn session_force_exit_production_steps_restore_before_the_group_sweep() {
+        let restore = crate::plain_input::restore_tty_forced as fn() as usize;
+        let kill_all = chela_providers::process_group::kill_all as fn() as usize;
+        let steps = session_exit_steps();
+        assert!(
+            matches!(&steps[0], SessionExitStep::RestoreTty(f) if *f as usize == restore),
+            "step 0 must be restore_tty_forced"
+        );
+        assert!(
+            matches!(&steps[1], SessionExitStep::KillAll(f) if *f as usize == kill_all),
+            "step 1 must be process_group::kill_all"
+        );
     }
 
     /// chela#80 item 11: a forced-exit flush that misses its bound says so in one bounded
@@ -1719,6 +1740,28 @@ mod tests {
             elapsed < Duration::from_millis(700),
             "the missed flush took {elapsed:?}"
         );
+        assert!(
+            recorder
+                .text()
+                .contains("chela: queued notes were not flushed before exit"),
+            "the override saw {:?}",
+            recorder.text()
+        );
+    }
+
+    /// chela#80 item 11: a renderer that stays busy loses the queued notes; the forced
+    /// exit reports it instead of treating the finished helper as success.
+    #[test]
+    fn a_busy_renderer_at_forced_exit_is_reported() {
+        let _lock = crate::plain_input::tty_test_lock();
+        let renderer = Arc::new(Mutex::new(TextRenderer::new()));
+        let _flush = ForceExitFlushReset::install(Some(Arc::downgrade(&renderer)));
+        let recorder = StalledRecorder::default();
+        recorder.install();
+        let held = renderer.lock().unwrap();
+        flush_force_exit_notes();
+        drop(held);
+        chela_policy::bounded_stderr::set_stderr_for_tests(None);
         assert!(
             recorder
                 .text()

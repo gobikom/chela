@@ -455,12 +455,16 @@ pub fn flush_notes_weak_bounded(renderer: Weak<Mutex<TextRenderer>>, wait: Durat
     let writer = chela_policy::bounded_stderr::stderr_writer();
     let (done, finished) = std::sync::mpsc::channel();
     let spawned = thread::Builder::new().spawn(move || {
-        if let Some(renderer) = renderer.upgrade() {
-            with_shared(&renderer, |r| r.drain_agent_notes_to(Some(writer)));
-        }
-        let _ = done.send(());
+        // chela#80 item 11: true only when the notes were drained and written (or the
+        // renderer is already gone, so nothing is queued); a renderer that stayed busy
+        // past `with_shared`'s ~100 ms leaves them queued, which the caller must report.
+        let delivered = match renderer.upgrade() {
+            Some(renderer) => with_shared(&renderer, |r| r.drain_agent_notes_to(Some(writer))),
+            None => true,
+        };
+        let _ = done.send(delivered);
     });
-    spawned.is_ok() && finished.recv_timeout(wait).is_ok()
+    spawned.is_ok() && finished.recv_timeout(wait).unwrap_or(false)
 }
 
 /// Run `f` on the shared renderer within ~100 ms; `false` if it was busy or `f` panicked.
