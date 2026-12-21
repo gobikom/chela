@@ -29,6 +29,7 @@ Rules:
 - NEVER read a file you already read this turn unless it was modified since
 - Compile/test after EVERY logical change group, not after every single edit
 - If a test fails, read the ERROR OUTPUT and fix the cause — don't retry the same approach
+- Do not add a `Co-authored-by` trailer for chela; commit attribution is configured by the operator.
 
 ## Tool Batching
 

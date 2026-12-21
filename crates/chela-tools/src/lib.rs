@@ -751,6 +751,7 @@ pub(crate) fn execute_tool(
     allow_private_fetch: bool,
     confinement: Option<&ConfinementContext>,
     background: Option<&subagent::Background>,
+    git_author: Option<&chela_kernel::config::GitAuthor>,
 ) -> Result<(RenderedOutput, ContentWitness), String> {
     let max_chars = budgets.for_tool(name);
     // chela#934: every file tool resolves against this one context (bash never sees it).
@@ -765,6 +766,7 @@ pub(crate) fn execute_tool(
                     &SandboxGh::default(),
                     &SandboxTmux::default(),
                     background,
+                    git_author,
                 )
             })
             .map(not_file_scoped),
@@ -869,9 +871,11 @@ fn run_bash(
     gh: &SandboxGh,
     tmux: &SandboxTmux,
     background: Option<&subagent::Background>,
+    git_author: Option<&chela_kernel::config::GitAuthor>,
 ) -> Result<RenderedOutput, String> {
     render(
-        &bash::execute_bash_with_gh(input, preset, gh, tmux, background).map_err(io_to_string)?,
+        &bash::execute_bash_with_gh(input, preset, gh, tmux, background, git_author)
+            .map_err(io_to_string)?,
         max_chars,
     )
 }
@@ -1893,6 +1897,8 @@ pub struct ChelaToolExecutor {
     sandbox_gh: SandboxGh,
     /// chela#899 3b.3b: the one tmux socket bound into confined bash/monitor runs.
     sandbox_tmux: SandboxTmux,
+    /// chela#210: operator-configured commit author injected into bash/monitor children.
+    git_author: Option<chela_kernel::config::GitAuthor>,
     /// chela#301: the run's confinement roots (workspace + operator-trusted
     /// paths), built once by the binary. `None` defers to the file primitives'
     /// workspace-only default at call time.
@@ -2074,6 +2080,13 @@ impl ChelaToolExecutor {
     #[must_use]
     pub fn with_sandbox_tmux(mut self, settings: SandboxTmux) -> Self {
         self.sandbox_tmux = settings;
+        self
+    }
+
+    /// chela#210: attribute commits made from bash/monitor children to this author.
+    #[must_use]
+    pub fn with_git_author(mut self, author: Option<chela_kernel::config::GitAuthor>) -> Self {
+        self.git_author = author;
         self
     }
 
@@ -2689,6 +2702,7 @@ impl ToolExecutor for ChelaToolExecutor {
                     self.sandbox_preset,
                     self.sandbox_tmux.clone(),
                     self.subagents.as_ref().map(|c| c.background.as_ref()),
+                    self.git_author.as_ref(),
                 )
                 .map_err(ToolError::new)?;
             let max_chars = self.budgets.for_tool(tool_name);
@@ -2916,6 +2930,7 @@ impl ToolExecutor for ChelaToolExecutor {
                         &self.sandbox_gh,
                         &self.sandbox_tmux,
                         background,
+                        self.git_author.as_ref(),
                     )
                 })
                 .map(not_file_scoped)
@@ -2929,6 +2944,7 @@ impl ToolExecutor for ChelaToolExecutor {
                 self.allow_private_fetch,
                 self.confinement.as_ref(),
                 background,
+                self.git_author.as_ref(),
             )
         };
 
@@ -3038,6 +3054,7 @@ impl ToolExecutor for ChelaToolExecutor {
             &self.sandbox_gh,
             &self.sandbox_tmux,
             self.subagents.as_ref().map(|c| c.background.as_ref()),
+            self.git_author.as_ref(),
         );
         // As the model's `bash`: anything may have moved, whatever the outcome,
         // so no cached result may be served as current after this (review r1).
@@ -8094,6 +8111,7 @@ mod tests {
                 false,
                 None,
                 None,
+                None,
             )
             .expect_err("dropped tools must not be dispatchable");
             assert!(error.contains("unsupported tool"), "{dropped}: {error}");
@@ -8107,6 +8125,7 @@ mod tests {
             &json!({ "summary": "fixed the parser" }),
             &ToolOutputBudgets::default(),
             false,
+            None,
             None,
             None,
         )
@@ -8125,6 +8144,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .expect_err("missing path must be rejected");
         assert!(error.contains("path"), "{error}");
@@ -8137,6 +8157,7 @@ mod tests {
             &json!({ "path": "/tmp/x", "bogus": true }),
             &ToolOutputBudgets::default(),
             false,
+            None,
             None,
             None,
         )
@@ -8153,6 +8174,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .expect_err("unknown field must be rejected");
         assert!(error.contains("unknown field"), "{error}");
@@ -8165,6 +8187,7 @@ mod tests {
             &json!({ "pattern": "x", "bogus": 1 }),
             &ToolOutputBudgets::default(),
             false,
+            None,
             None,
             None,
         )

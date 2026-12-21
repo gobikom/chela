@@ -4932,6 +4932,7 @@ mod tests {
                 &mut notes,
                 None,
                 None,
+                None,
             );
             assert_eq!(
                 command.get_current_dir(),

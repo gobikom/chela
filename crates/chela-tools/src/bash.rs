@@ -775,6 +775,7 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
         &SandboxGh::default(),
         &SandboxTmux::default(),
         None,
+        None,
     )
 }
 
@@ -789,6 +790,7 @@ pub(crate) fn execute_bash_with_preset(
         &SandboxGh::default(),
         &SandboxTmux::default(),
         None,
+        None,
     )
 }
 
@@ -798,6 +800,7 @@ pub(crate) fn execute_bash_with_gh(
     gh: &SandboxGh,
     tmux: &SandboxTmux,
     background: Option<&crate::subagent::Background>,
+    git_author: Option<&chela_kernel::config::GitAuthor>,
 ) -> io::Result<BashCommandOutput> {
     let cwd = env::current_dir()?;
     let config = SandboxConfig::from_preset(preset);
@@ -877,6 +880,7 @@ pub(crate) fn execute_bash_with_gh(
         cwd,
         tmux_socket,
         background,
+        git_author,
     ))
 }
 
@@ -1534,6 +1538,7 @@ async fn execute_bash_async(
     cwd: std::path::PathBuf,
     tmux_socket: Option<String>,
     background: Option<&crate::subagent::Background>,
+    git_author: Option<&chela_kernel::config::GitAuthor>,
 ) -> io::Result<BashCommandOutput> {
     // Secret env vars (`extra_env`) are injected AFTER harden_env scrubbed the dangerous
     // ones, inside `prepare_tokio_command`, so launcher isolation sees the final environment.
@@ -1547,6 +1552,7 @@ async fn execute_bash_async(
         &mut launch_notes,
         tmux_socket.as_deref(),
         background,
+        git_author,
     );
     // chela#910 finding 8: a refused launcher is a typed ERROR, not a command result. The
     // old stand-in ran `/bin/false` and returned `Ok` with exit 1 plus a note, which read
@@ -1849,10 +1855,47 @@ fn supervised_path(extra: Option<&HashMap<String, String>>) -> std::ffi::OsStrin
     }
 }
 
+const USE_CONFIG_ONLY: &str = "user.useConfigOnly";
+/// Largest inherited `GIT_CONFIG_COUNT` worth scanning. Anything above (or unparseable) is
+/// not trusted: the block is rebuilt from index 0 so the guard is applied exactly once.
+const MAX_INHERITED_GIT_CONFIG: usize = 1024;
+
+/// chela#210: `harden_env!` hides `~/.gitconfig`, so git would invent `user@hostname`.
+/// With an operator author, set only the author, and add `user.useConfigOnly=true` so a
+/// missing committer identity is refused instead. Runs before `extra_env`, which wins.
+fn apply_git_author(command: &mut Command, author: Option<&chela_kernel::config::GitAuthor>) {
+    let Some(author) = author else { return };
+    command
+        .env("GIT_AUTHOR_NAME", &author.name)
+        .env("GIT_AUTHOR_EMAIL", &author.email);
+    let effective = |command: &Command, key: &str| -> Option<String> {
+        match command.get_envs().find(|(name, _)| *name == key) {
+            Some((_, value)) => value.map(|v| v.to_string_lossy().into_owned()),
+            None => env::var(key).ok(),
+        }
+    };
+    let count = effective(command, "GIT_CONFIG_COUNT")
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .filter(|count| *count <= MAX_INHERITED_GIT_CONFIG)
+        .unwrap_or(0);
+    let existing = (0..count).find(|index| {
+        effective(command, &format!("GIT_CONFIG_KEY_{index}")).as_deref() == Some(USE_CONFIG_ONLY)
+    });
+    let index = existing.unwrap_or(count);
+    command
+        .env(format!("GIT_CONFIG_KEY_{index}"), USE_CONFIG_ONLY)
+        .env(format!("GIT_CONFIG_VALUE_{index}"), "true")
+        .env(
+            "GIT_CONFIG_COUNT",
+            (index + usize::from(existing.is_none())).to_string(),
+        );
+}
+
 fn supervised_git_env(
     command: &mut Command,
     path: &std::ffi::OsStr,
     extra: Option<&HashMap<String, String>>,
+    git_author: Option<&chela_kernel::config::GitAuthor>,
 ) {
     const CONFIG: &[(&str, &str)] = &[
         ("safe.bareRepository", "explicit"),
@@ -1891,6 +1934,12 @@ fn supervised_git_env(
     for (index, (key, value)) in CONFIG.iter().enumerate() {
         command.env(format!("GIT_CONFIG_KEY_{index}"), key);
         command.env(format!("GIT_CONFIG_VALUE_{index}"), value);
+    }
+    if git_author.is_some() {
+        // Re-append: the block above replaced whatever `apply_git_author` wrote.
+        command.env("GIT_CONFIG_COUNT", (CONFIG.len() + 1).to_string());
+        command.env(format!("GIT_CONFIG_KEY_{}", CONFIG.len()), USE_CONFIG_ONLY);
+        command.env(format!("GIT_CONFIG_VALUE_{}", CONFIG.len()), "true");
     }
     for key in [
         "GIT_EXTERNAL_DIFF",
@@ -1957,6 +2006,7 @@ pub(crate) fn prepare_command(
     notes: &mut Vec<String>,
     tmux_socket: Option<&str>,
     background: Option<&crate::subagent::Background>,
+    git_author: Option<&chela_kernel::config::GitAuthor>,
 ) -> Command {
     prepare_command_with_env(
         command,
@@ -1967,6 +2017,7 @@ pub(crate) fn prepare_command(
         notes,
         tmux_socket,
         background,
+        git_author,
         &[],
     )
 }
@@ -1982,6 +2033,7 @@ fn prepare_command_with_env(
     notes: &mut Vec<String>,
     tmux_socket: Option<&str>,
     background: Option<&crate::subagent::Background>,
+    git_author: Option<&chela_kernel::config::GitAuthor>,
     inherited: &[(&str, Option<&str>)],
 ) -> Command {
     let apply_inherited = |command: &mut Command| {
@@ -2034,6 +2086,7 @@ fn prepare_command_with_env(
                 .map(|(key, value)| (key, value)),
         );
         harden_env!(prepared, cwd, background, inherited);
+        apply_git_author(&mut prepared, git_author);
         if let Some(extra) = extra_env {
             prepared.envs(extra);
         }
@@ -2052,7 +2105,7 @@ fn prepare_command_with_env(
             }
         }
         if let Some(path) = &path {
-            supervised_git_env(&mut prepared, path, extra_env);
+            supervised_git_env(&mut prepared, path, extra_env, git_author);
         }
         notes.extend(isolate_launcher_env(&mut prepared, &trusted, extra_env));
         // SAFETY: `clear_signal_mask` makes one async-signal-safe call.
@@ -2075,11 +2128,12 @@ fn prepare_command_with_env(
     apply_inherited(&mut prepared);
     prepared.args(args).arg(command).current_dir(cwd);
     harden_env!(prepared, cwd, background, inherited);
+    apply_git_author(&mut prepared, git_author);
     if let Some(extra) = extra_env {
         prepared.envs(extra);
     }
     if let Some(path) = &path {
-        supervised_git_env(&mut prepared, path, extra_env);
+        supervised_git_env(&mut prepared, path, extra_env, git_author);
     }
     // SAFETY: `clear_signal_mask` makes one async-signal-safe call.
     #[cfg(unix)]
@@ -2099,6 +2153,7 @@ pub(crate) fn prepare_tokio_command(
     notes: &mut Vec<String>,
     tmux_socket: Option<&str>,
     background: Option<&crate::subagent::Background>,
+    git_author: Option<&chela_kernel::config::GitAuthor>,
 ) -> TokioCommand {
     if create_dirs {
         prepare_sandbox_dirs(cwd, background);
@@ -2114,6 +2169,7 @@ pub(crate) fn prepare_tokio_command(
         notes,
         tmux_socket,
         background,
+        git_author,
     ))
 }
 
@@ -2243,7 +2299,9 @@ mod tests {
         super::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(super::execute_bash_async(input, status, cwd, None, None))
+            .block_on(super::execute_bash_async(
+                input, status, cwd, None, None, None,
+            ))
     }
 
     #[test]
@@ -2571,6 +2629,7 @@ mod tests {
                     &mut notes,
                     None,
                     None,
+                    None,
                     &[call_id],
                 )
                 .output()
@@ -2629,6 +2688,7 @@ mod tests {
                     true,
                     extra,
                     &mut Vec::new(),
+                    None,
                     None,
                     None,
                     inherited,
@@ -2784,6 +2844,364 @@ mod tests {
         });
     }
 
+    /// chela#210: the operator-configured author used by the `git.author` tests.
+    #[cfg(unix)]
+    fn fu210_author() -> chela_kernel::config::GitAuthor {
+        chela_kernel::config::GitAuthor::parse("chela <chela@example.invalid>").unwrap()
+    }
+
+    #[cfg(unix)]
+    fn fu210_env(command: &std::process::Command) -> std::collections::BTreeMap<String, String> {
+        command
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+            .collect()
+    }
+
+    /// The `GIT_CONFIG_*` block as (key, value) pairs, in index order.
+    #[cfg(unix)]
+    fn fu210_block(env: &std::collections::BTreeMap<String, String>) -> Vec<(String, String)> {
+        let count: usize = env
+            .get("GIT_CONFIG_COUNT")
+            .map_or(0, |c| c.parse().unwrap());
+        (0..count)
+            .map(|i| {
+                (
+                    env[&format!("GIT_CONFIG_KEY_{i}")].clone(),
+                    env[&format!("GIT_CONFIG_VALUE_{i}")].clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn fu210_run(
+        cwd: &std::path::Path,
+        script: &str,
+        author: Option<&chela_kernel::config::GitAuthor>,
+        extra: Option<&std::collections::HashMap<String, String>>,
+        inherited: &[(&str, Option<&str>)],
+    ) -> std::process::Output {
+        super::prepare_command_with_env(
+            script,
+            cwd,
+            &super::preset_sandbox_status(cwd, None),
+            true,
+            extra,
+            &mut Vec::new(),
+            None,
+            None,
+            author,
+            inherited,
+        )
+        .output()
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn fu210_log(cwd: &std::path::Path, format: &str) -> String {
+        let out = std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(cwd)
+            .args(["log", "-1", &format!("--format={format}")])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// T1 + T4: an unsandboxed commit is authored by the configured identity while the
+    /// committer stays the repo-local operator identity (never invented).
+    #[cfg(unix)]
+    #[test]
+    fn fu210_unsandboxed_commit_author_is_configured_committer_is_not() {
+        supervised_fixture(|cwd| {
+            fixture_repo(cwd);
+            let author = fu210_author();
+            let out = fu210_run(cwd, COMMIT, Some(&author), None, &[ORDINARY_FIXTURE]);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(fu210_log(cwd, "%an <%ae>"), "chela <chela@example.invalid>");
+            assert_eq!(
+                fu210_log(cwd, "%cn <%ce>"),
+                "Fixture <fixture@example.invalid>"
+            );
+        });
+    }
+
+    /// T1 (supervised arm): same invariant through the supervised git environment.
+    #[cfg(unix)]
+    #[test]
+    fn fu210_supervised_commit_author_is_configured() {
+        supervised_fixture(|cwd| {
+            fixture_repo(cwd);
+            let author = fu210_author();
+            let out = fu210_run(cwd, COMMIT, Some(&author), None, &[LEDGER_FIXTURE]);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(fu210_log(cwd, "%an <%ae>"), "chela <chela@example.invalid>");
+            assert_eq!(
+                fu210_log(cwd, "%cn <%ce>"),
+                "Fixture <fixture@example.invalid>"
+            );
+        });
+    }
+
+    /// T5: with no repo-local identity git refuses; it never falls back to user@hostname.
+    #[cfg(unix)]
+    #[test]
+    fn fu210_no_committer_identity_is_refused_not_invented() {
+        for call_id in [ORDINARY_FIXTURE, LEDGER_FIXTURE] {
+            supervised_fixture(|cwd| {
+                std::fs::create_dir_all(cwd).unwrap();
+                fixture_git(cwd, &["init", "-q"]);
+                std::fs::write(cwd.join("f"), b"one\n").unwrap();
+                let author = fu210_author();
+                let out = fu210_run(cwd, COMMIT, Some(&author), None, &[call_id]);
+                assert!(
+                    !out.status.success(),
+                    "{call_id:?}: commit must be refused without a committer identity"
+                );
+                assert_eq!(fu210_log(cwd, "%H"), "", "{call_id:?}: no commit was made");
+            });
+        }
+    }
+
+    /// T3: the supervised block keeps the e233 pinned keys and gains `user.useConfigOnly`
+    /// exactly once, whatever the operator's `GIT_CONFIG_COUNT` said.
+    #[cfg(unix)]
+    #[test]
+    fn fu210_supervised_block_has_use_config_only_exactly_once() {
+        supervised_fixture(|cwd| {
+            let author = fu210_author();
+            let inherited_count = std::collections::HashMap::from([
+                ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
+                (
+                    "GIT_CONFIG_KEY_0".to_owned(),
+                    "user.useConfigOnly".to_owned(),
+                ),
+                ("GIT_CONFIG_VALUE_0".to_owned(), "false".to_owned()),
+            ]);
+            for extra in [None, Some(&inherited_count)] {
+                let on = super::prepare_command_with_env(
+                    ":",
+                    cwd,
+                    &super::preset_sandbox_status(cwd, None),
+                    true,
+                    extra,
+                    &mut Vec::new(),
+                    None,
+                    None,
+                    Some(&author),
+                    &[LEDGER_FIXTURE],
+                );
+                let off = super::prepare_command_with_env(
+                    ":",
+                    cwd,
+                    &super::preset_sandbox_status(cwd, None),
+                    true,
+                    extra,
+                    &mut Vec::new(),
+                    None,
+                    None,
+                    None,
+                    &[LEDGER_FIXTURE],
+                );
+                let (on, off) = (fu210_env(&on), fu210_env(&off));
+                assert_eq!(on["GIT_AUTHOR_NAME"], "chela");
+                assert_eq!(on["GIT_AUTHOR_EMAIL"], "chela@example.invalid");
+                let block = fu210_block(&on);
+                let hits: Vec<_> = block
+                    .iter()
+                    .filter(|(k, _)| k == "user.useConfigOnly")
+                    .collect();
+                assert_eq!(
+                    hits,
+                    [&("user.useConfigOnly".to_owned(), "true".to_owned())]
+                );
+                let pinned = fu210_block(&off);
+                assert!(pinned.iter().all(|(k, _)| k != "user.useConfigOnly"));
+                assert_eq!(
+                    block[..pinned.len()],
+                    pinned[..],
+                    "e233 pinned keys unchanged"
+                );
+                assert_eq!(block.len(), pinned.len() + 1);
+            }
+        });
+    }
+
+    /// Inherited-block compose: an inherited count=1 block is kept, the new key is index 1.
+    #[cfg(unix)]
+    #[test]
+    fn fu210_inherited_config_block_is_kept_and_appended_to() {
+        supervised_fixture(|cwd| {
+            let author = fu210_author();
+            let command = super::prepare_command_with_env(
+                ":",
+                cwd,
+                &super::preset_sandbox_status(cwd, None),
+                true,
+                None,
+                &mut Vec::new(),
+                None,
+                None,
+                Some(&author),
+                &[
+                    ORDINARY_FIXTURE,
+                    ("GIT_CONFIG_COUNT", Some("1")),
+                    ("GIT_CONFIG_KEY_0", Some("core.abbrev")),
+                    ("GIT_CONFIG_VALUE_0", Some("9")),
+                ],
+            );
+            let env = fu210_env(&command);
+            assert_eq!(env["GIT_CONFIG_COUNT"], "2");
+            assert_eq!(
+                fu210_block(&env),
+                [
+                    ("core.abbrev".to_owned(), "9".to_owned()),
+                    ("user.useConfigOnly".to_owned(), "true".to_owned()),
+                ]
+            );
+        });
+    }
+
+    /// T6: with no author configured the child env is exactly what main produced.
+    #[cfg(unix)]
+    #[test]
+    fn fu210_unset_author_leaves_the_env_unchanged() {
+        supervised_fixture(|cwd| {
+            for call_id in [ORDINARY_FIXTURE, LEDGER_FIXTURE] {
+                let command = super::prepare_command_with_env(
+                    ":",
+                    cwd,
+                    &super::preset_sandbox_status(cwd, None),
+                    true,
+                    None,
+                    &mut Vec::new(),
+                    None,
+                    None,
+                    None,
+                    &[call_id],
+                );
+                let env = fu210_env(&command);
+                assert!(!env.keys().any(|k| k.starts_with("GIT_AUTHOR_")), "{env:?}");
+                assert!(fu210_block(&env)
+                    .iter()
+                    .all(|(k, _)| k != "user.useConfigOnly"));
+                if call_id == ORDINARY_FIXTURE {
+                    assert!(!env.keys().any(|k| k.starts_with("GIT_CONFIG_")), "{env:?}");
+                }
+            }
+        });
+    }
+
+    /// T7: operator `extra_env` wins over the configured author.
+    #[cfg(unix)]
+    #[test]
+    fn fu210_extra_env_author_wins() {
+        supervised_fixture(|cwd| {
+            let author = fu210_author();
+            let extra = std::collections::HashMap::from([(
+                "GIT_AUTHOR_EMAIL".to_owned(),
+                "x@example.invalid".to_owned(),
+            )]);
+            let command = super::prepare_command_with_env(
+                ":",
+                cwd,
+                &super::preset_sandbox_status(cwd, None),
+                true,
+                Some(&extra),
+                &mut Vec::new(),
+                None,
+                None,
+                Some(&author),
+                &[ORDINARY_FIXTURE],
+            );
+            let env = fu210_env(&command);
+            assert_eq!(env["GIT_AUTHOR_EMAIL"], "x@example.invalid");
+            assert_eq!(env["GIT_AUTHOR_NAME"], "chela");
+        });
+    }
+
+    /// T2: sandboxed arm. On hosts with a filesystem sandbox the launcher carries the author
+    /// to the confined child; everywhere, `isolate_launcher_env` carries it by name.
+    #[cfg(unix)]
+    #[test]
+    fn fu210_sandboxed_launcher_carries_the_author() {
+        supervised_fixture(|cwd| {
+            let author = fu210_author();
+            let preset = SandboxPreset::WorkspaceWrite;
+            let status = super::preset_sandbox_status(cwd, Some(preset));
+            if status.filesystem_active {
+                let command = super::prepare_command_with_env(
+                    ":",
+                    cwd,
+                    &status,
+                    true,
+                    None,
+                    &mut Vec::new(),
+                    None,
+                    None,
+                    Some(&author),
+                    &[ORDINARY_FIXTURE],
+                );
+                let env = fu210_env(&command);
+                assert_eq!(env["CHELA_INNER_GIT_AUTHOR_NAME"], "chela");
+                assert_eq!(env["CHELA_INNER_GIT_AUTHOR_EMAIL"], "chela@example.invalid");
+                let names = &env["CHELA_SANDBOX_INNER_NAMES"];
+                assert!(names.contains("GIT_AUTHOR_NAME") && names.contains("GIT_AUTHOR_EMAIL"));
+            } else {
+                eprintln!(
+                    "filesystem confinement unavailable: {:?}",
+                    status.fallback_reason
+                );
+            }
+            // Host-independent: the carry mechanism itself.
+            let mut command = std::process::Command::new("/usr/bin/true");
+            super::apply_git_author(&mut command, Some(&author));
+            crate::sandbox::isolate_launcher_env(&mut command, &[], None);
+            let env = fu210_env(&command);
+            assert_eq!(env["CHELA_INNER_GIT_AUTHOR_NAME"], "chela");
+            assert_eq!(env["CHELA_INNER_GIT_AUTHOR_EMAIL"], "chela@example.invalid");
+            assert!(env["CHELA_SANDBOX_INNER_NAMES"].contains("GIT_AUTHOR_NAME"));
+        });
+    }
+
+    /// An absurd or malformed inherited `GIT_CONFIG_COUNT` is not scanned (it once took
+    /// seconds, or never returned): the guard is applied once, from index 0.
+    #[cfg(unix)]
+    #[test]
+    fn fu210_huge_inherited_config_count_is_capped() {
+        for raw in [
+            "18446744073709551615",
+            "20000000",
+            "1025",
+            "not-a-number",
+            "-1",
+        ] {
+            let mut command = std::process::Command::new("/usr/bin/true");
+            command.env("GIT_CONFIG_COUNT", raw);
+            let author = fu210_author();
+            let started = std::time::Instant::now();
+            super::apply_git_author(&mut command, Some(&author));
+            assert!(started.elapsed().as_secs() < 2, "{raw}: too slow");
+            let env = fu210_env(&command);
+            assert_eq!(env["GIT_CONFIG_COUNT"], "1", "{raw}");
+            assert_eq!(env["GIT_CONFIG_KEY_0"], "user.useConfigOnly", "{raw}");
+            assert_eq!(env["GIT_CONFIG_VALUE_0"], "true", "{raw}");
+            assert_eq!(env["GIT_AUTHOR_NAME"], "chela", "{raw}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn e233_supervised_shell_is_not_login_and_git_still_works() {
@@ -2798,6 +3216,7 @@ mod tests {
                     true,
                     None,
                     &mut Vec::new(),
+                    None,
                     None,
                     None,
                     &[LEDGER_FIXTURE],
@@ -2861,7 +3280,7 @@ mod tests {
                 let mut notes = Vec::new();
                 let out = super::prepare_command_with_env(
                     "test \"$GIT_CONFIG_GLOBAL\" = /dev/null && test -z \"${CHELA_SANDBOX_NO_LOGIN-}\"",
-                    cwd, &confined, true, None, &mut notes, None, None, &[LEDGER_FIXTURE],
+                    cwd, &confined, true, None, &mut notes, None, None, None, &[LEDGER_FIXTURE],
                 ).output().unwrap();
                 assert!(
                     out.status.success(),
@@ -3004,6 +3423,7 @@ mod tests {
                 true,
                 extra.as_ref(),
                 &mut Vec::new(),
+                None,
                 None,
                 None,
                 &inherited,
@@ -3317,6 +3737,7 @@ mod tests {
                         true,
                         Some(&extra),
                         &mut Vec::new(),
+                        None,
                         None,
                         None,
                         &[
