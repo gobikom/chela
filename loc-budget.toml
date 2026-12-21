@@ -487,7 +487,8 @@
 # 20959 -> 20978 (chela#318, Refs #43, loc_bump): exact +19 over origin/main d063da3, trusted_worker_bin walks every ancestor of the canonical bin path (owner and no group or world write unless sticky). Measured 20959 at origin/main d063da3 and 20978 at this head via scripts/loc-gate.sh. No cap lowered.
 # 20978 -> 20974 (chela#68, Refs #43): skills root walk uses chela_policy::repo_root. Measured via scripts/loc-gate.sh.
 # 20974 -> 20976 (chela#68 round 1, Refs #43): fallback comment at the skills root walk. Measured via scripts/loc-gate.sh.
-chela-kernel = 20976
+# 20976 -> 21041 (chela#108, synced over #332, Refs #43): main measured 20976 plus the PR delta +65 (macOS pin_cwd byte compare and the fd_path helper). Measured via scripts/loc-gate.sh.
+chela-kernel = 21041
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
