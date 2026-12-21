@@ -1783,7 +1783,11 @@ const TRUSTED_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// `name` from the first of `dirs` holding a root-owned, non-group/other-writable regular
 /// executable that does not resolve into `workspace`. `Err` is fail-closed: no `$PATH` fallback.
-fn trusted_binary(name: &str, dirs: &[&str], workspace: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn trusted_binary(
+    name: &str,
+    dirs: &[&str],
+    workspace: Option<&Path>,
+) -> Result<PathBuf, String> {
     trusted_binary_owned_by(name, dirs, workspace, 0)
 }
 

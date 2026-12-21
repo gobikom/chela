@@ -1972,21 +1972,48 @@ fn supervised_git_needs_warning(version: Option<(u32, u32)>) -> bool {
 }
 
 #[cfg(unix)]
-fn warn_old_supervised_git(notes: &mut Vec<String>) {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED.call_once(|| {
-        // Never run a Git found on the model command's PATH in the host process.
-        let version = crate::sandbox::host_command("/usr/bin/git").arg("--version")
-            .output().ok().filter(|out| out.status.success())
-            .and_then(|out| {
-                let text = std::str::from_utf8(&out.stdout).ok()?;
-                let mut parts = text.strip_prefix("git version ")?.split('.');
-                Some((parts.next()?.parse::<u32>().ok()?, parts.next()?.parse::<u32>().ok()?))
-            });
-        if supervised_git_needs_warning(version) {
-            notes.push("chela: could not verify system Git 2.38 or later; older Git may not support all supervised Git protections".into());
-        }
+fn parse_git_version(stdout: &[u8]) -> Option<(u32, u32)> {
+    let text = std::str::from_utf8(stdout)
+        .ok()?
+        .strip_prefix("git version ")?;
+    let mut parts = text.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// chela#237: an operator note, emitted here so a launcher refusal or spawn failure cannot
+/// drop it. Probes the first Git on the supervised PATH, once per distinct verdict.
+#[cfg(unix)]
+fn warn_old_supervised_git(
+    path: &std::ffi::OsStr,
+    cwd: &std::path::Path,
+    background: Option<&crate::subagent::Background>,
+) {
+    use std::sync::{Mutex, PoisonError};
+    static WARNED: Mutex<std::collections::BTreeSet<String>> =
+        Mutex::new(std::collections::BTreeSet::new());
+    // Run it on the host only if root-owned and outside the workspace (chela#900): the
+    // model command's PATH may name a Git it wrote itself. `Err` names why it was not run.
+    let dirs: Vec<_> = env::split_paths(path).collect();
+    let dirs: Vec<_> = dirs.iter().filter_map(|dir| dir.to_str()).collect();
+    let git = crate::sandbox::trusted_binary("git", &dirs, Some(cwd));
+    if !WARNED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(format!("{git:?}"))
+    {
+        return;
+    }
+    let version = git.as_ref().ok().and_then(|git| {
+        let out = crate::sandbox::host_command(git)
+            .arg("--version")
+            .output()
+            .ok()?;
+        parse_git_version(&out.stdout).filter(|_| out.status.success())
     });
+    if supervised_git_needs_warning(version) {
+        let at = git.map_or_else(|why| why, |git| git.display().to_string());
+        crate::emit_tool_path_note(background, format!("chela: could not verify Git 2.38 or later: {at}; older Git may not support all supervised Git protections"));
+    }
 }
 
 /// chela#610: shared with `monitor_start` — same sandbox construction, cwd, and env
@@ -2013,8 +2040,8 @@ pub(crate) fn prepare_command(
     });
     let path = supervised.then(|| supervised_path(extra_env));
     #[cfg(unix)]
-    if supervised {
-        warn_old_supervised_git(notes);
+    if let Some(path) = &path {
+        warn_old_supervised_git(path, cwd, background);
     }
     if create_dirs {
         prepare_sandbox_dirs(cwd, background);
@@ -2643,6 +2670,241 @@ mod tests {
         assert!(super::supervised_git_needs_warning(Some((2, 37))));
         assert!(!super::supervised_git_needs_warning(Some((2, 38))));
         assert!(super::supervised_git_needs_warning(None));
+    }
+
+    /// A `bin` dir holding an executable `git` (a user-owned script: never trusted).
+    #[cfg(unix)]
+    fn git_bin(root: &std::path::Path, git_tail: Option<&str>) -> std::path::PathBuf {
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        if let Some(tail) = git_tail {
+            marker_script(&bin, "git", tail);
+        }
+        bin
+    }
+
+    /// A `Background` with a display, and the inbox its operator notes land in.
+    #[cfg(unix)]
+    fn noted_background() -> (crate::subagent::Background, crate::subagent::NoteInbox) {
+        let inbox = crate::subagent::NoteInbox::default();
+        let background = crate::subagent::Background::default();
+        background.set_on_display(
+            std::sync::Arc::new(|_: crate::subagent::ChildEvent| {}),
+            inbox.clone(),
+        );
+        (background, inbox)
+    }
+
+    /// Prepare (not spawn) a supervised command whose PATH is `bin`; returns its notes.
+    #[cfg(unix)]
+    fn prepare_on_path(
+        cwd: &std::path::Path,
+        bin: &std::path::Path,
+        background: &crate::subagent::Background,
+    ) -> Vec<String> {
+        let extra =
+            std::collections::HashMap::from([("PATH".to_string(), bin.display().to_string())]);
+        let mut notes = Vec::new();
+        let status = super::preset_sandbox_status(cwd, None);
+        drop(super::prepare_command_with_env(
+            "true",
+            cwd,
+            &status,
+            true,
+            Some(&extra),
+            &mut notes,
+            None,
+            Some(background),
+            None,
+            &[LEDGER_FIXTURE],
+        ));
+        notes
+    }
+
+    #[cfg(unix)]
+    fn warnings(inbox: &crate::subagent::NoteInbox) -> Vec<String> {
+        inbox.lock().unwrap().clone()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e237_git_version_parse_classifies_old_unknown_sufficient() {
+        let warns =
+            |text: &[u8]| super::supervised_git_needs_warning(super::parse_git_version(text));
+        assert!(warns(b"git version 2.37.9\n"));
+        assert!(!warns(b"git version 2.38.0"));
+        assert!(!warns(b"git version 2.54.0 (Apple Git-157)"));
+        assert!(!warns(b"git version 3.0"));
+        assert!(warns(b""));
+        assert!(warns(b"hub version 1"));
+        assert!(warns(b"git version \xff\xfe"));
+    }
+
+    /// chela#237: a spawn failure used to drop the model note; the operator note is emitted
+    /// before launch, so it arrives anyway.
+    #[cfg(unix)]
+    #[test]
+    fn e237_git_warning_reaches_operator_when_spawn_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        supervised_fixture(|root| {
+            let bin = git_bin(root, Some("echo 'git version 9.9.9'"));
+            let shell = bin.join("bash");
+            std::fs::write(&shell, "#!/nonexistent/interp\n").unwrap();
+            std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut command = input("true");
+            command.extra_env = Some(std::collections::HashMap::from([(
+                "PATH".to_string(),
+                bin.display().to_string(),
+            )]));
+            let (background, inbox) = noted_background();
+            let status = super::preset_sandbox_status(root, None);
+            let _overlay = super::overlay_seam::set(&[LEDGER_FIXTURE]);
+            let result = super::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(super::execute_bash_async(
+                    command,
+                    status,
+                    root.to_path_buf(),
+                    None,
+                    Some(&background),
+                    None,
+                ));
+            assert!(result.is_err(), "the fixture shell cannot spawn");
+            let lines = warnings(&inbox);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains("could not verify"), "{lines:?}");
+            assert!(
+                lines[0].contains(&bin.join("git").display().to_string()),
+                "{lines:?}"
+            );
+        });
+    }
+
+    /// The launcher-refusal twin of the test above (Linux builds the launcher).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn e237_git_warning_reaches_operator_when_launcher_refuses() {
+        let _guard = crate::test_env_lock();
+        let saved = std::env::var_os("CHELA_REQUIRE_CONFINEMENT");
+        std::env::remove_var("CHELA_REQUIRE_CONFINEMENT");
+        let previous = crate::sandbox::force_probe_reason(Some(
+            "chela#237: filesystem confinement unavailable (launcher refused)",
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = git_bin(&root, Some("echo 'git version 9.9.9'"));
+        let (background, inbox) = noted_background();
+        let (error, spawns) =
+            crate::sandbox::with_forced_launcher_refusal("chela#237: launcher not trusted", || {
+                let mut command = input("printf nope");
+                command.extra_env = Some(std::collections::HashMap::from([(
+                    "PATH".to_string(),
+                    bin.display().to_string(),
+                )]));
+                let status =
+                    super::preset_sandbox_status(&root, Some(SandboxPreset::WorkspaceWrite));
+                let _overlay = super::overlay_seam::set(&[LEDGER_FIXTURE]);
+                let before = bash_spawn_count();
+                let error = super::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(super::execute_bash_async(
+                        command,
+                        status,
+                        root.clone(),
+                        None,
+                        Some(&background),
+                        None,
+                    ))
+                    .expect_err("a refused launcher is an Err");
+                (error, bash_spawn_count() - before)
+            });
+        if let Some(value) = saved {
+            std::env::set_var("CHELA_REQUIRE_CONFINEMENT", value);
+        }
+        crate::sandbox::restore_probe(previous);
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+        assert!(error
+            .to_string()
+            .contains(crate::sandbox::LAUNCHER_REFUSAL_PREFIX));
+        assert_eq!(spawns, 0);
+        let lines = warnings(&inbox);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("could not verify"), "{lines:?}");
+    }
+
+    /// Covers monitor too: its refusal and spawn-failure paths only drop `notes`.
+    #[cfg(unix)]
+    #[test]
+    fn e237_git_warning_is_emitted_by_prepare_not_by_launch() {
+        supervised_fixture(|root| {
+            let bin = git_bin(root, Some("echo 'git version 9.9.9'"));
+            let (background, inbox) = noted_background();
+            let notes = prepare_on_path(root, &bin, &background);
+            assert!(
+                !notes.iter().any(|n| n.contains("could not verify")),
+                "{notes:?}"
+            );
+            assert_eq!(warnings(&inbox).len(), 1, "{:?}", warnings(&inbox));
+            prepare_on_path(root, &bin, &background);
+            assert_eq!(warnings(&inbox).len(), 1, "dedupe per resolved git");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e237_git_probe_follows_supervised_path() {
+        supervised_fixture(|root| {
+            let bin = git_bin(root, Some("echo 'git version 9.9.9'"));
+            let (background, inbox) = noted_background();
+            prepare_on_path(root, &bin, &background);
+            let lines = warnings(&inbox);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].contains(&bin.join("git").display().to_string()),
+                "{lines:?}"
+            );
+            assert!(!lines[0].contains("/usr/bin/git"), "{lines:?}");
+        });
+    }
+
+    /// The model command's PATH can name a Git it wrote itself: never run it on the host.
+    #[cfg(unix)]
+    #[test]
+    fn e237_git_probe_never_executes_untrusted_git() {
+        supervised_fixture(|root| {
+            let bin = git_bin(root, Some("echo 'git version 9.9.9'"));
+            let (background, inbox) = noted_background();
+            prepare_on_path(root, &bin, &background);
+            assert!(!bin.join("marker").exists(), "the untrusted git ran");
+            let lines = warnings(&inbox);
+            assert!(
+                lines.len() == 1 && lines[0].contains("could not verify"),
+                "{lines:?}"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e237_git_probe_without_git_on_path_warns_unknown() {
+        supervised_fixture(|root| {
+            let bin = git_bin(root, None);
+            let (background, inbox) = noted_background();
+            prepare_on_path(root, &bin, &background);
+            let lines = warnings(&inbox);
+            assert!(
+                lines.len() == 1 && lines[0].contains("is not in"),
+                "{lines:?}"
+            );
+        });
     }
 
     #[cfg(unix)]
