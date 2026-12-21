@@ -926,7 +926,9 @@ chela-kernel = 20959
 # 24766 -> 24742 (chela#280, Refs #43): apply_git_author moved into chela-kernel as GitAuthor::apply_to, bash.rs keeps a thin wrapper. Measured via scripts/loc-gate.sh. Cap lowered to the measured value.
 # 24768 -> 24744 (chela#280, synced over #309): main value plus the PR delta -24, cap lowered to the measured value
 # 24769 -> 24745 (chela#280, synced over #311): main value plus the PR delta -24, cap lowered to the measured value
-chela-tools = 24745
+# 24745 -> 24751 (chela#312, Refs #43, loc_bump): exact +6 over origin/main 5cde1f3, the walk error mapper checks the pinned root first. Measured via scripts/loc-gate.sh. No cap lowered.
+# 24751 -> 24742 (chela#312, synced over #321): main measured 24736 after #321 (test-only cfg moved out of the count) plus the PR delta +6, cap lowered to the measured value
+chela-tools = 24742
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2171,7 +2173,8 @@ chela-tui = 3950
 # 24082 -> 24092 (chela#300, Refs #43, loc_bump): exact +10, the WatchTestHooks clock and sweep fault methods and fields in the ledger watch, net of ledger_error_text now calling safe_detail. Measured via scripts/loc-gate.sh. No cap lowered.
 # 24092 -> 24096 (chela#280 chela#279, Refs #43, loc_bump): exact +4, the with_git_author wiring line plus the cfg-test registry pin hooks in model_registry_home and model_registry_env, which the gate counts as production because an attribute on a statement is bodyless. Measured 24092 at origin/main 165ef88 and 24096 at this head via scripts/loc-gate.sh. No cap lowered.
 # 24096 -> 24115 (chela#294, Refs #43, loc_bump): exact +19 over origin/main aa14055, the --claude-bin trust refusal marker in parse_bin and the sanitised refusal lines in main.rs, net of the removed inline check. Measured 24096 at origin/main aa14055 and 24115 at this head via scripts/loc-gate.sh. No cap lowered.
-chela = 24115
+# 24115 -> 24139 (chela#308, Refs #43, loc_bump): exact +24 over origin/main 5cde1f3, the -p and --prompt-file mutual exclusion check and the done summary render in one-shot text mode. Measured via scripts/loc-gate.sh. No cap lowered.
+chela = 24139
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
