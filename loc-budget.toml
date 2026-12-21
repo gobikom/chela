@@ -919,9 +919,13 @@ chela-kernel = 20952
 # 24748 -> 24766 (chela#302, Refs #43, loc_bump, synced over #304): exact +18, the ancestor directory check split into ancestor_ok and check_ancestors in sandbox.rs, net of dropping the owner parameter (cfg(test) owner seam). Measured via scripts/loc-gate.sh. No cap lowered.
 # 24748 -> 24750 (chela#294, Refs #43, loc_bump): exact +2 over origin/main 9aca31a, tmux_command in agents.rs scrubs the grant. Measured via scripts/loc-gate.sh. No cap lowered.
 # 24766 -> 24768 (chela#294, synced over #305): main value plus the PR delta +2
+# 24748 -> 24749 (chela#69 chela#55, Refs #43, loc_bump): exact +1 over origin/main 9aca31a, block_in_place around the bridge call plus the PATH_CHANGED const net of the shorter refusal. Measured via scripts/loc-gate.sh. No cap lowered.
+# 24766 -> 24767 (chela#69 chela#55, synced over #305): main value plus the PR delta +1
+# 24768 -> 24769 (chela#69 chela#55, synced over #309): main value plus the PR delta +1
 # 24766 -> 24742 (chela#280, Refs #43): apply_git_author moved into chela-kernel as GitAuthor::apply_to, bash.rs keeps a thin wrapper. Measured via scripts/loc-gate.sh. Cap lowered to the measured value.
 # 24768 -> 24744 (chela#280, synced over #309): main value plus the PR delta -24, cap lowered to the measured value
-chela-tools = 24744
+# 24769 -> 24745 (chela#280, synced over #311): main value plus the PR delta -24, cap lowered to the measured value
+chela-tools = 24745
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported

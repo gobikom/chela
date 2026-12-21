@@ -702,7 +702,8 @@ impl Session {
         let url = mock_provider_with(first(&root), Arc::clone(&bodies));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
         cmd.args(["--interactive", "--input-format", "stream-json"]);
-        cmd.args(extra_args);
+        let root_str = root.to_str().expect("utf8 root");
+        cmd.args(extra_args.iter().map(|a| a.replace("{root}", root_str)));
         if approval_channel {
             cmd.arg("--approval-channel");
         }
@@ -1569,6 +1570,43 @@ fn a_session_dir_session_serves_a_written_file_under_its_pinned_root() {
     });
     assert_eq!(read["content"], "hello\n", "{read}");
     let (_, _, root) = session.finish(epoch, 3);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// chela#55 item 2: startup applies `--cwd` and THEN pins the session root, so the pin
+/// is the `--cwd` directory, not the directory chela was launched in. The agent writes
+/// `public.txt` under `{root}/ws`; the user's `read_file` serves it from there.
+/// A placement pin (startup was already right): mutants, pin before the chdir (the root
+/// is the launch dir, `read_file.io`) and no pin (`read_file.root_unpinned`).
+// Linux-only (chela#1008): the user's `read_file` frame needs the human channel, and
+// `--approval-channel` is refused off Linux (off it the read acks `no_human_channel`).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_session_root_is_the_cwd_flag_not_the_launch_dir() {
+    let first = |root: &Path| {
+        tool_call_sse(
+            "write_file",
+            &json!({"path": root.join("ws/public.txt"), "content": "hello\n"}),
+        )
+    };
+    let mut session = Session::start_full(
+        "cwd-pin",
+        first,
+        true,
+        &[],
+        &["--cwd", "{root}/ws"],
+        r#"{}"#,
+    );
+    session.send(json!({"type": "prompt", "id": "p1", "text": "write it"}));
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], false, "{result}");
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    session.send(json!({"type": "read_file", "id": "r1", "path": "public.txt"}));
+    let read = session.wait_for("read_file_result r1", |e| {
+        e["type"] == "read_file_result" && e["id"] == "r1"
+    });
+    assert_eq!(read["content"], "hello\n", "{read}");
+    let (_, _, root) = session.finish();
     let _ = std::fs::remove_dir_all(root);
 }
 

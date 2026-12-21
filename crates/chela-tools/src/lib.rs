@@ -3572,7 +3572,12 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
     }
 
     fn call_tool(&mut self, name: &str, input: &str) -> chela_kernel::BridgeCallResult {
-        let (result, tool_name, ran_input) = self.call_tool_inner(name, input);
+        // chela#69: an `agent/` turn calls this inside `Runtime::block_on` (multi-thread).
+        // bash, web_fetch, web_search and x_search build and block on their own runtime,
+        // which panics in a runtime context. `block_in_place` leaves it for the call (a
+        // plain call outside any runtime).
+        let (result, tool_name, ran_input) =
+            tokio::task::block_in_place(|| self.call_tool_inner(name, input));
         // chela#859: mirror the direct path (conversation.rs) — PostToolUse runs
         // on every call that yields a tool result (Ok, error, policy Deny), with
         // the input that actually ran (after an approval edit) and the output
@@ -8845,6 +8850,37 @@ mod tests {
             result,
             chela_kernel::BridgeCallResult::PolicyDenied { ref policy_id, .. } if policy_id == "tier.approval-required"
         ));
+    }
+
+    /// chela#69: an `agent/` turn drives the bridge inside the multi-thread
+    /// `Runtime::block_on`; bash builds its own runtime and used to panic there.
+    /// Also covers the sibling tools (web_search with an empty query), and the
+    /// outside-runtime control.
+    #[test]
+    fn p69_bridge_bash_inside_the_agent_runtime_does_not_panic() {
+        use chela_kernel::BridgeToolHandler;
+        let mut bridge = super::PolicyAwareBridge::new(
+            ChelaToolExecutor::new(),
+            Box::new(chela_policy::AllowAllPolicy),
+            None,
+        );
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let inside = rt.block_on(async { bridge.call_tool("bash", r#"{"command":"echo ok"}"#) });
+        assert!(
+            matches!(inside, chela_kernel::BridgeCallResult::Ok(ref o) if o.contains("ok")),
+            "{inside:?}"
+        );
+        let search = rt.block_on(async { bridge.call_tool("web_search", r#"{"query":""}"#) });
+        assert!(
+            matches!(search, chela_kernel::BridgeCallResult::ToolError(_)),
+            "{search:?}"
+        );
+        drop(rt);
+        let outside = bridge.call_tool("bash", r#"{"command":"echo ok"}"#);
+        assert!(
+            matches!(outside, chela_kernel::BridgeCallResult::Ok(ref o) if o.contains("ok")),
+            "{outside:?}"
+        );
     }
 
     #[test]
