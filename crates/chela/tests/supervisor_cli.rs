@@ -782,6 +782,44 @@ fn fue5b_claude_bin_world_writable_parent_refused() {
     assert_trust_refused(&out, GW_DIR, &given);
 }
 
+/// #318: the walk covers ancestors above the parent. `<home>/gp318/par/claude`, explicit modes.
+fn f318_run(sb: &Sandbox, gp_mode: u32) -> (Output, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod");
+    };
+    let home = sb.0.join("home");
+    mode(&home, 0o755);
+    let gp = home.join("gp318");
+    let par = gp.join("par");
+    std::fs::create_dir_all(&par).expect("mkdir");
+    mode(&par, 0o755);
+    let bin = par.join("claude");
+    std::fs::write(&bin, "#!/bin/sh\nexit 0\n").expect("write bin");
+    mode(&bin, 0o755);
+    mode(&gp, gp_mode);
+    let given = bin.to_str().expect("utf8").to_owned();
+    let args = trust_args(&given, false);
+    (
+        sb.run(&args.iter().map(String::as_str).collect::<Vec<_>>()),
+        given,
+    )
+}
+
+#[test]
+fn f318_claude_bin_walks_ancestors() {
+    let sb = Sandbox::new("f318-ok");
+    let (out, _) = f318_run(&sb, 0o755);
+    assert_eq!(out.status.code(), Some(0), "control: {}", stderr_text(&out));
+    let sb = Sandbox::new("f318-gw");
+    let (out, given) = f318_run(&sb, 0o775);
+    assert_trust_refused(
+        &out,
+        "the binary ancestor $HOME/gp318 must not be group- or world-writable",
+        &given,
+    );
+}
+
 #[test]
 fn fue5b_claude_bin_not_executable_refused() {
     let sb = Sandbox::new("fue5b-noexec");

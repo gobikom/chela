@@ -763,8 +763,8 @@ pub struct NamedWorker {
 pub type Workers = HashMap<String, NamedWorker>;
 
 /// Canonical path of an operator-named worker binary, after the catalog trust rule: a regular
-/// executable file; the binary and its parent (no further ancestors) owned by the current uid or
-/// root and not group- or world-writable. Used for catalog `bin` and `--claude-bin`; `what` labels
+/// executable file; the binary and its parent owned by the current uid or
+/// root and not group- or world-writable; every further ancestor up to `/` likewise (sticky exempt). Used for catalog `bin` and `--claude-bin`; `what` labels
 /// the messages and the test seam (`what`, and `what` + " directory" for the parent).
 pub fn trusted_worker_bin(bin: &Path, what: &str) -> Result<PathBuf, String> {
     let bin = bin
@@ -796,6 +796,25 @@ pub fn trusted_worker_bin(bin: &Path, what: &str) -> Result<PathBuf, String> {
             }
             if meta.mode() & 0o022 != 0 {
                 return Err(format!("{what} must not be group- or world-writable"));
+            }
+        }
+        // #318: every further ancestor up to `/` of the canonical path is owned by the current
+        // uid or root and not group- or world-writable unless sticky; unreadable fails closed.
+        for ancestor in bin.ancestors().skip(2) {
+            let label = format!("{what} ancestor");
+            let shown = shown_config_path(ancestor);
+            let meta = ancestor
+                .metadata()
+                .map_err(|_| format!("cannot inspect {label} {shown}"))?;
+            if meta.uid() != 0 && !owned_by_user(meta.uid(), &label) {
+                return Err(format!(
+                    "{label} {shown} must be owned by the current uid or root"
+                ));
+            }
+            if meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0 {
+                return Err(format!(
+                    "{label} {shown} must not be group- or world-writable"
+                ));
             }
         }
     }
@@ -2603,6 +2622,133 @@ mod tests {
                 format!("{what} must be owned by the current uid or root")
             );
         }
+    }
+
+    /// #318 fixture: `<root>/<gp>/par/claude` (0755 bin) with explicit modes (CI umask is 0002).
+    /// `root` is canonical so the walk sees the same ancestors the test names.
+    fn f318_chain(gp_mode: u32) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &std::path::Path, m: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let root = tempfile::tempdir().unwrap();
+        let canon = root.path().canonicalize().unwrap();
+        mode(&canon, 0o755);
+        let gp = canon.join("gp");
+        let par = gp.join("par");
+        std::fs::create_dir_all(&par).unwrap();
+        mode(&par, 0o755);
+        let bin = par.join("claude");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        mode(&bin, 0o755);
+        mode(&gp, gp_mode);
+        (root, gp, bin)
+    }
+
+    /// Runs the helper with HOME pinned (under the env lock) so the masked text is deterministic.
+    fn f318_walk(bin: &std::path::Path, home: &str) -> Result<std::path::PathBuf, String> {
+        with_env(&[("HOME", Some(home))], || {
+            super::trusted_worker_bin(bin, "the binary")
+        })
+    }
+
+    #[test]
+    fn f318_group_writable_grandparent_refused() {
+        let (_root, _gp, bin) = f318_chain(0o755);
+        f318_walk(&bin, "/nonexistent-home").expect("control: a 0755 chain is trusted");
+        let (_root, _gp, bin) = f318_chain(0o775);
+        let message = f318_walk(&bin, "/nonexistent-home").unwrap_err();
+        assert!(
+            message.starts_with("the binary ancestor ")
+                && message.ends_with(" must not be group- or world-writable"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn f318_world_writable_ancestor_refused() {
+        let (_root, _gp, bin) = f318_chain(0o755);
+        f318_walk(&bin, "/nonexistent-home").expect("control: a 0755 chain is trusted");
+        let (_root, _gp, bin) = f318_chain(0o757);
+        let message = f318_walk(&bin, "/nonexistent-home").unwrap_err();
+        assert!(message.contains("ancestor") && message.contains("group- or world-writable"));
+    }
+
+    #[test]
+    fn f318_sticky_ancestor_accepted() {
+        let (_root, _gp, bin) = f318_chain(0o775);
+        assert!(
+            f318_walk(&bin, "/nonexistent-home").is_err(),
+            "control: the same chain without sticky is refused"
+        );
+        let (_root, _gp, bin) = f318_chain(0o1777);
+        assert_eq!(
+            f318_walk(&bin, "/nonexistent-home").unwrap(),
+            bin.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn f318_foreign_owned_ancestor_refused() {
+        // SAFETY: geteuid has no preconditions; root owners are accepted by design.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (_root, _gp, bin) = f318_chain(0o755);
+        f318_walk(&bin, "/nonexistent-home").expect("control: a 0755 chain is trusted");
+        let message = foreign_owner("the binary ancestor", || {
+            f318_walk(&bin, "/nonexistent-home").unwrap_err()
+        });
+        assert!(
+            message.starts_with("the binary ancestor ")
+                && message.ends_with(" must be owned by the current uid or root"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn f318_walk_uses_canonical_path() {
+        let (root, gp, bin) = f318_chain(0o775);
+        let link = root.path().canonicalize().unwrap().join("link");
+        std::os::unix::fs::symlink(&gp, &link).unwrap();
+        let via_link = link.join("par/claude");
+        assert!(via_link.exists() && bin.exists());
+        let message = f318_walk(&via_link, "/nonexistent-home").unwrap_err();
+        assert!(message.contains("ancestor"), "{message}");
+        assert!(!message.contains("link"), "{message}");
+    }
+
+    #[test]
+    fn f318_ancestor_refusal_masks_home() {
+        let (root, _gp, bin) = f318_chain(0o775);
+        let home = root.path().canonicalize().unwrap();
+        let message = f318_walk(&bin, home.to_str().unwrap()).unwrap_err();
+        assert_eq!(
+            message,
+            "the binary ancestor $HOME/gp must not be group- or world-writable"
+        );
+        assert!(!message.contains(home.to_str().unwrap()), "{message}");
+    }
+
+    #[test]
+    fn f318_catalog_bin_walks_ancestors() {
+        let home = catalog_home();
+        let entry = |bin: &std::path::Path| {
+            format!(
+                "[[worker]]\nname = 'w'\nkind = 'exec-claude'\nbin = '{}'\n",
+                bin.display()
+            )
+        };
+        let (_root, _gp, ok_bin) = f318_chain(0o755);
+        write_catalog(home.path(), &entry(&ok_bin), 0o600);
+        assert!(super::load_workers(home.path()).unwrap().contains_key("w"));
+        let (_root, _gp, bad_bin) = f318_chain(0o775);
+        write_catalog(home.path(), &entry(&bad_bin), 0o600);
+        let message = load_err(home.path());
+        assert!(
+            message.contains("worker bin ancestor") && message.contains("group- or world-writable"),
+            "{message}"
+        );
     }
 
     #[test]
