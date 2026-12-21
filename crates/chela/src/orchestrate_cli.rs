@@ -143,6 +143,27 @@ impl OrchestrateOptions {
         Ok(parsed)
     }
 
+    /// chela#281: the batch id and a one-line summary of a start request, read the way the
+    /// child will read it. `--report` is not a start.
+    pub(crate) fn start_summary(&self) -> Result<(String, String), String> {
+        let Self::Batch { source, worker, .. } = self else {
+            return Err("use /orchestrate status ID, not --report".into());
+        };
+        let name = match worker {
+            WorkerChoice::InProcess => "in-process",
+            WorkerChoice::ExecClaude => "exec-claude",
+            WorkerChoice::Named(n) => n,
+        };
+        let (id, what) = match source {
+            Source::File(path) => {
+                let b = load_batch(path, worker).map_err(|e| format!("{}: {e}", path.display()))?;
+                (b.batch_id, format!("{} tasks", b.tasks.len()))
+            }
+            Source::Issues(i) => (i.batch_id.clone(), format!("{} issues", i.numbers.len())),
+        };
+        Ok((id, format!("worker {name}, {what}")))
+    }
+
     fn issues(
         list: &str,
         flags: &mut HashMap<&str, &str>,
@@ -1157,6 +1178,23 @@ fn report_only(
     }
     let snapshot = Snapshot::read(rows, &txn).map_err(&mut fail)?;
     BatchReport::read(&txn, id, &snapshot, r).map_err(|e| fail(e.to_string()))
+}
+
+/// chela#281: the text of `--report ID` for the REPL; the failure is the diagnostic text.
+pub(crate) fn report_text(id: &str, r: &SecretRedactor) -> Result<String, String> {
+    if !valid_id(id) {
+        return Err("batch id must match [A-Za-z0-9._-]{1,64}".into());
+    }
+    let mut err = Vec::new();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    match report_only(&SessionStore::default_path(), id, r, &mut err) {
+        Ok(report) => {
+            let mut out = Vec::new();
+            report.render(&mut out).map_err(|e| e.to_string())?;
+            Ok(text(&out))
+        }
+        Err(_) => Err(text(&err)),
+    }
 }
 
 #[cfg(test)]

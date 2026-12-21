@@ -1,0 +1,282 @@
+//! chela#281 PR-281a: `/orchestrate` start, status and stop in the plain REPL, driven against
+//! the real binary with a stub `claude` that blocks until a release file exists.
+#![cfg(unix)]
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Repl {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    root: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Repl {
+    fn new(extra: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["home", "chela-home", "tmp", "cwd"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let stub = root.join("stub");
+        fs::write(
+            &stub,
+            r#"#!/bin/sh
+/bin/cat >/dev/null
+d="${0%/*}"
+printf 'spawn\n' >> "$d/spawned"
+: > "$d/started"
+i=0
+while [ ! -e "$d/release" ] && [ "$i" -lt 600 ]; do /bin/sleep 0.05; i=$((i+1)); done
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"inert","total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"session_id":"stub"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut repl = Self {
+            child: Command::new("true").spawn().unwrap(),
+            stdin: None,
+            root,
+            _dir: dir,
+        };
+        repl.batch("rel");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+        cmd.arg("--interactive").args(["--output-format", "text"]);
+        cmd.args(extra)
+            .current_dir(repl.p("cwd"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", repl.p("home"))
+            .env("CHELA_HOME", repl.p("chela-home"))
+            .env("TMPDIR", repl.p("tmp"))
+            .env("CLAUDE_CONFIG_HOME", repl.p("no-claude-store"))
+            .env("CHELA_MODEL", "claude-opus-5")
+            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+            .stdin(Stdio::piped())
+            .stdout(File::create(repl.p("repl.out")).unwrap())
+            .stderr(File::create(repl.p("repl.err")).unwrap());
+        let _ = repl.child.wait();
+        repl.child = cmd.spawn().unwrap();
+        repl.stdin = repl.child.stdin.take();
+        repl
+    }
+    fn p(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+    fn batch(&self, id: &str) {
+        let body =
+            format!(r#"{{"batch_id":"{id}","tasks":[{{"key":"a","spec":{{"prompt":"one"}}}}]}}"#);
+        fs::write(self.p(&format!("{id}.json")), body).unwrap();
+    }
+    fn start_line(&self, id: &str, extra: &str) -> String {
+        format!(
+            "/orchestrate --batch {} --worker exec-claude --claude-bin {} {extra}",
+            self.p(&format!("{id}.json")).display(),
+            self.p("stub").display()
+        )
+    }
+    fn say(&mut self, line: &str) {
+        writeln!(self.stdin.as_mut().unwrap(), "{line}").unwrap();
+    }
+    fn text(&self) -> String {
+        let read = |n: &str| fs::read_to_string(self.p(n)).unwrap_or_default();
+        format!("{}\n{}", read("repl.out"), read("repl.err"))
+    }
+    fn wait_for(&self, needle: &str) -> String {
+        self.wait_until(needle, |_| ())
+    }
+    /// Polls the transcript (running `nudge` between looks) until it holds `needle`.
+    fn wait_until(&self, needle: &str, mut nudge: impl FnMut(&Self)) -> String {
+        let end = Instant::now() + Duration::from_secs(90);
+        loop {
+            let text = self.text();
+            if text.contains(needle) {
+                return text;
+            }
+            assert!(Instant::now() < end, "never saw {needle:?} in:\n{text}");
+            nudge(self);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    fn until_file(&self, name: &str) {
+        let end = Instant::now() + Duration::from_secs(90);
+        while !self.p(name).exists() {
+            assert!(Instant::now() < end, "no {name}:\n{}", self.text());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    fn quit(&mut self) {
+        let _ = writeln!(self.stdin.as_mut().unwrap(), "/exit");
+        self.stdin = None;
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Repl {
+    fn drop(&mut self) {
+        let _ = fs::write(self.p("release"), "");
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawned(repl: &Repl) -> usize {
+    fs::read_to_string(repl.p("spawned")).map_or(0, |s| s.lines().count())
+}
+
+#[test]
+fn t5_repl_stays_responsive_and_reports_completion() {
+    let mut repl = Repl::new(&[]);
+    let line = repl.start_line("rel", "--max-parallel 2");
+    repl.say(&line);
+    repl.wait_for("[orchestrate] started batch rel (pid ");
+    repl.until_file("started");
+    repl.say("/orchestrate status");
+    repl.wait_for("rel pid ");
+    repl.say("/orchestrate status rel");
+    repl.wait_for("== report rel ==");
+    let runs = repl.p("chela-home/orchestrate-runs");
+    assert_eq!(
+        fs::metadata(&runs).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let files: Vec<_> = fs::read_dir(&runs)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    for f in &files {
+        assert_eq!(
+            fs::metadata(f).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "{f:?}"
+        );
+    }
+    let log = files
+        .iter()
+        .find(|f| f.extension().is_some_and(|e| e == "log"))
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(90);
+    while !fs::read_to_string(log)
+        .unwrap_or_default()
+        .contains("max parallel 2")
+    {
+        assert!(
+            Instant::now() < end,
+            "--max-parallel 2 did not reach the child"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    fs::write(repl.p("release"), "").unwrap();
+    repl.wait_until("[orchestrate] batch rel exited 0", |r| {
+        let _ = writeln!(r.stdin.as_ref().unwrap(), "/orchestrate status");
+    });
+}
+
+#[test]
+fn t6_second_start_of_a_driven_batch_is_refused() {
+    let mut repl = Repl::new(&[]);
+    let file = repl.p("rel.json");
+    let mut driver = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args(["orchestrate", "--batch", file.to_str().unwrap()])
+        .args([
+            "--worker",
+            "exec-claude",
+            "--claude-bin",
+            repl.p("stub").to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", repl.p("home"))
+        .env("CHELA_HOME", repl.p("chela-home"))
+        .env("TMPDIR", repl.p("tmp"))
+        .current_dir(repl.p("cwd"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    repl.until_file("started");
+    let line = repl.start_line("rel", "");
+    repl.say(&line);
+    repl.wait_for("another chela orchestrate is driving batch rel");
+    assert!(!repl.p("chela-home/orchestrate-runs").exists());
+    assert_eq!(spawned(&repl), 1);
+    fs::write(repl.p("release"), "").unwrap();
+    let _ = driver.wait();
+}
+
+#[test]
+fn t8_a_restricted_session_refuses() {
+    let mut repl = Repl::new(&["--sandbox", "read-only"]);
+    let line = repl.start_line("rel", "");
+    repl.say(&line);
+    repl.wait_for("cannot inherit");
+    assert_eq!(spawned(&repl), 0);
+    assert!(!repl.p("chela-home/orchestrate-runs").exists());
+}
+
+#[test]
+fn t9_stop_signals_only_a_session_child_and_exit_lists_survivors() {
+    let mut repl = Repl::new(&[]);
+    repl.say("/orchestrate stop nope");
+    repl.wait_for("no running batch nope");
+    let line = repl.start_line("rel", "");
+    repl.say(&line);
+    repl.until_file("started");
+    repl.say("/orchestrate stop rel");
+    repl.wait_for("SIGTERM");
+    // The child's own 30 s grace for an active dispatch applies before it exits 130.
+    repl.wait_until("[orchestrate] batch rel exited 130", |r| {
+        let _ = writeln!(r.stdin.as_ref().unwrap(), "/orchestrate status");
+    });
+}
+
+#[test]
+fn t9b_exit_lists_running_batches_and_they_survive() {
+    let mut repl = Repl::new(&[]);
+    let line = repl.start_line("rel", "");
+    repl.say(&line);
+    repl.until_file("started");
+    repl.quit();
+    let text = repl.text();
+    assert!(
+        text.contains("still running") && text.contains("kill -TERM -"),
+        "{text}"
+    );
+    fs::write(repl.p("release"), "").unwrap();
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args(["orchestrate", "--report", "rel"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", repl.p("home"))
+            .env("CHELA_HOME", repl.p("chela-home"))
+            .current_dir(repl.p("cwd"))
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&out.stdout).contains("1 done") {
+            break;
+        }
+        assert!(Instant::now() < end, "the detached batch never finished");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn t11_report_is_refused_and_bad_flags_do_not_spawn() {
+    let mut repl = Repl::new(&[]);
+    repl.say("/orchestrate --report rel");
+    repl.wait_for("use /orchestrate status");
+    repl.say("/orchestrate --bogus");
+    repl.wait_for("[orchestrate] unknown argument");
+    assert_eq!(spawned(&repl), 0);
+    assert!(!repl.p("chela-home/orchestrate-runs").exists());
+}

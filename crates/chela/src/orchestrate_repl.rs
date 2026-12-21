@@ -1,0 +1,385 @@
+//! `/orchestrate` in the plain REPL (chela#281 PR-281a): start, status and stop a detached
+//! `chela orchestrate` child. The typed line is the consent; the grammar is the CLI's own
+//! (`OrchestrateOptions::parse`); the batch outlives the session and `/exit` says so.
+use chela_context::redactor::SecretRedactor;
+
+/// The argument of a one-line `/orchestrate[ <arg>]`; never for a wake turn.
+pub(crate) fn command_line(trimmed: &str, wake: bool) -> Option<&str> {
+    let rest = trimmed.strip_prefix("/orchestrate")?;
+    let word = rest.is_empty() || rest.starts_with(char::is_whitespace);
+    (!wake && !trimmed.contains('\n') && word).then(|| rest.trim())
+}
+
+/// The one place a reply is shown. The plain REPL prints it; PR-281b routes it to the
+/// `command_reply` event so chela-tui can show it.
+pub(crate) fn say(r: &SecretRedactor, text: &str) {
+    for line in text.lines() {
+        eprintln!("{}", r.one_line_safe(line));
+    }
+}
+
+#[cfg(unix)]
+pub(crate) use imp::Runs;
+
+#[cfg(not(unix))]
+pub(crate) struct Runs;
+
+#[cfg(not(unix))]
+impl Runs {
+    pub(crate) fn new(_restricted: bool) -> Self {
+        Self
+    }
+    pub(crate) fn poll(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    pub(crate) fn exit_notice(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    pub(crate) fn command(&mut self, _arg: &str, _r: &SecretRedactor) -> String {
+        "[orchestrate] /orchestrate is available on Linux and macOS only".into()
+    }
+}
+
+#[cfg(unix)]
+mod imp {
+    use std::fs::{DirBuilder, File, OpenOptions};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+
+    use chela_context::ledger::canonical_cwd;
+    use chela_context::redactor::SecretRedactor;
+    use chela_context::SessionStore;
+
+    use crate::batch_lock::{self, LockError};
+    use crate::orchestrate_cli::{report_text, OrchestrateOptions};
+
+    const USAGE: &str = "[orchestrate] usage: /orchestrate --batch FILE | --issues N,... --repo OWNER/NAME --batch-id ID --gh-bin PATH [flags] | status [ID] | stop ID";
+    const RESTRICTED: &str = "[orchestrate] this session runs with CLI restrictions the batch cannot inherit; run `chela orchestrate` from a shell";
+
+    struct Run {
+        id: String,
+        pid: u32,
+        child: Child,
+        log: PathBuf,
+        exit: Option<String>,
+        announced: bool,
+    }
+
+    /// The batches this session started. Children are reaped only here, on the REPL thread,
+    /// so a pid is signalled only while this struct still holds its unreaped `Child`.
+    pub(crate) struct Runs {
+        restricted: bool,
+        runs: Vec<Run>,
+    }
+
+    /// The child the REPL spawns: the typed argv under `orchestrate`, the REPL's cwd and env
+    /// minus the hardening removals (and the TUI-only `CHELA_INPUT_EVENTS`), in its own
+    /// session so a terminal signal to the REPL does not reach it. Nothing is added.
+    fn build_command(exe: &Path, args: &[String], cwd: &Path) -> Command {
+        let mut cmd = Command::new(exe);
+        cmd.arg("orchestrate").args(args).current_dir(cwd);
+        cmd.stdin(Stdio::null());
+        chela_policy::child_env::harden_std(&mut cmd);
+        cmd.env_remove("CHELA_INPUT_EVENTS");
+        // SAFETY: `setsid` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        cmd
+    }
+
+    fn create_private(path: &Path) -> std::io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW).open(path)
+    }
+
+    fn runs_dir(home: &Path) -> std::io::Result<PathBuf> {
+        let dir = home.join("orchestrate-runs");
+        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        let meta = std::fs::symlink_metadata(&dir)?;
+        let private = meta.mode() & 0o077 == 0 && meta.uid() == unsafe { libc::geteuid() };
+        if !meta.is_dir() || !private {
+            return Err(std::io::Error::other("not a private directory"));
+        }
+        Ok(dir)
+    }
+
+    fn describe(status: ExitStatus) -> String {
+        match (status.code(), status.signal()) {
+            (Some(0), _) => "exited 0 (clean)".into(),
+            (Some(7), _) => "exited 7 (blocked: a gate is waiting)".into(),
+            (Some(code), _) => format!("exited {code}"),
+            (None, signal) => format!("killed by signal {}", signal.unwrap_or(0)),
+        }
+    }
+
+    impl Runs {
+        pub(crate) fn new(restricted: bool) -> Self {
+            Self {
+                restricted,
+                runs: Vec::new(),
+            }
+        }
+
+        fn refresh(&mut self) {
+            for run in self.runs.iter_mut().filter(|r| r.exit.is_none()) {
+                match run.child.try_wait() {
+                    Ok(Some(status)) => run.exit = Some(describe(status)),
+                    Ok(None) => {}
+                    Err(e) => run.exit = Some(format!("state unknown ({e})")),
+                }
+            }
+        }
+
+        /// Notices for batches that finished since the last call; shown before the next line runs.
+        pub(crate) fn poll(&mut self) -> Vec<String> {
+            self.refresh();
+            let done = self
+                .runs
+                .iter_mut()
+                .filter(|r| r.exit.is_some() && !r.announced);
+            done.map(|r| {
+                r.announced = true;
+                let (id, exit) = (&r.id, r.exit.as_deref().unwrap_or_default());
+                format!("[orchestrate] batch {id} {exit} — /orchestrate status {id}")
+            })
+            .collect()
+        }
+
+        /// What `/exit` leaves behind: the batches keep running, and how to stop them.
+        pub(crate) fn exit_notice(&mut self) -> Vec<String> {
+            self.refresh();
+            let live = self.runs.iter().filter(|r| r.exit.is_none());
+            live.map(|r| {
+                let (id, pid) = (&r.id, r.pid);
+                format!("[orchestrate] batch {id} (pid {pid}) is still running; stop it with: kill -TERM -{pid}")
+            })
+            .collect()
+        }
+
+        pub(crate) fn command(&mut self, arg: &str, r: &SecretRedactor) -> String {
+            if self.restricted {
+                return RESTRICTED.into();
+            }
+            let words: Vec<String> = arg.split_whitespace().map(String::from).collect();
+            match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                [] | ["status", _, _, ..] | ["stop"] | ["stop", _, _, ..] => USAGE.into(),
+                ["status"] => self.list(),
+                ["status", id] => {
+                    report_text(id, r).unwrap_or_else(|e| format!("[orchestrate] status {id}: {e}"))
+                }
+                ["stop", id] => self.stop(id),
+                _ => self.start(&words).unwrap_or_else(|e| {
+                    format!(
+                        "[orchestrate] {}",
+                        e.trim_start_matches("chela orchestrate: ")
+                    )
+                }),
+            }
+        }
+
+        fn list(&mut self) -> String {
+            self.refresh();
+            let rows = self.runs.iter().map(|r| {
+                let state = r.exit.as_deref().unwrap_or("running");
+                format!(
+                    "[orchestrate] {} pid {} {state}; log {}",
+                    r.id,
+                    r.pid,
+                    r.log.display()
+                )
+            });
+            let rows: Vec<String> = rows.collect();
+            match rows.is_empty() {
+                true => "[orchestrate] no batch was started by this session".into(),
+                false => rows.join("\n"),
+            }
+        }
+
+        fn stop(&mut self, id: &str) -> String {
+            self.refresh();
+            let Some(run) = self.runs.iter().find(|r| r.id == id && r.exit.is_none()) else {
+                return format!("[orchestrate] no running batch {id} was started by this session");
+            };
+            let pgid = i32::try_from(run.pid).unwrap_or(0);
+            // SAFETY: the child is this process's unreaped session leader (pid == pgid).
+            match pgid > 1 && unsafe { libc::kill(-pgid, libc::SIGTERM) } == 0 {
+                true => format!("[orchestrate] sent SIGTERM to batch {id} (pid {pgid}); it stops after its grace period"),
+                false => format!("[orchestrate] could not signal batch {id}"),
+            }
+        }
+
+        fn start(&mut self, words: &[String]) -> Result<String, String> {
+            let (id, summary) = OrchestrateOptions::parse(words)?.start_summary()?;
+            self.refresh();
+            if let Some(run) = self.runs.iter().find(|r| r.id == id && r.exit.is_none()) {
+                return Err(format!(
+                    "batch {id} is already running in this session (pid {})",
+                    run.pid
+                ));
+            }
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let canon = canonical_cwd(&cwd).map_err(|e| e.to_string())?;
+            let canon = canon.as_str();
+            let store = SessionStore::default_path();
+            let home = store.parent().unwrap_or(Path::new("."));
+            // UX only: the child takes the real lock; a lost race is its exit 2.
+            match batch_lock::acquire(home, canon, &id) {
+                Ok(_) => {}
+                Err(LockError::Busy(lock)) => {
+                    let lock = lock.display();
+                    return Err(format!("another chela orchestrate is driving batch {id} (lock {lock}); not started"));
+                }
+                Err(LockError::Io(e)) => {
+                    return Err(format!("cannot take the batch driver lock: {e}"))
+                }
+            }
+            let dir =
+                runs_dir(home).map_err(|e| format!("cannot prepare the run directory: {e}"))?;
+            let lock = batch_lock::lock_path(home, canon, &id);
+            let stamp = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
+            let stem = format!(
+                "{}-{stamp}",
+                lock.file_stem().unwrap_or_default().to_string_lossy()
+            );
+            let (log, report) = (
+                dir.join(format!("{stem}.log")),
+                dir.join(format!("{stem}.report")),
+            );
+            let open = |p: &Path| {
+                create_private(p).map_err(|e| format!("cannot create {}: {e}", p.display()))
+            };
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let mut cmd = build_command(&exe, words, &cwd);
+            cmd.stdout(open(&report)?).stderr(open(&log)?);
+            let child = cmd
+                .spawn()
+                .map_err(|e| format!("cannot start chela orchestrate: {e}"))?;
+            let pid = child.id();
+            let shown = log.display().to_string();
+            self.runs.push(Run {
+                id: id.clone(),
+                pid,
+                child,
+                log,
+                exit: None,
+                announced: false,
+            });
+            Ok(format!("[orchestrate] started batch {id} (pid {pid}): {summary}; log {shown}; /orchestrate status {id} | /orchestrate stop {id}"))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn argv(line: &str) -> Vec<String> {
+            line.split_whitespace().map(String::from).collect()
+        }
+
+        /// T4: the spawn is the typed argv under `orchestrate`, the same cwd, and the env only
+        /// loses keys: the grant, the startup-injection keys, and the TUI-only input flag.
+        #[test]
+        fn t4_spawn_adds_nothing_and_removes_only_the_documented_keys() {
+            let line = "--issues 1,2 --repo o/n --batch-id b --gh-bin /bin/gh --worker exec-claude --claude-bin /bin/c --max-parallel 2 --quiet";
+            let (exe, cwd) = (Path::new("/bin/chela"), Path::new("/w"));
+            let cmd = build_command(exe, &argv(line), cwd);
+            let mut want = vec!["orchestrate".to_string()];
+            want.extend(argv(line));
+            let got: Vec<_> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(got, want);
+            assert_eq!(cmd.get_program(), exe);
+            assert_eq!(cmd.get_current_dir(), Some(cwd));
+            let mut removed: Vec<String> = cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    assert!(v.is_none(), "{k:?} was set");
+                    k.to_string_lossy().into_owned()
+                })
+                .collect();
+            let mut expect: Vec<String> = chela_policy::child_env::startup_injection_keys()
+                .iter()
+                .map(|k| k.to_string_lossy().into_owned())
+                .chain([
+                    "CHELA_IRREVERSIBLE_GRANT".into(),
+                    "CHELA_INPUT_EVENTS".into(),
+                ])
+                .collect();
+            removed.sort();
+            expect.sort();
+            expect.dedup();
+            assert_eq!(removed, expect);
+        }
+
+        /// T4: the child leads a new session of its own (pid == sid != the REPL's sid).
+        #[test]
+        fn t4_child_gets_its_own_session() {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().to_path_buf();
+            let stub = cwd.join("stub");
+            std::fs::write(&stub, "#!/bin/sh\n: > \"$PWD/up\"\nexec /bin/sleep 30\n").unwrap();
+            std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
+            let mut child = build_command(&stub, &[], &cwd).spawn().unwrap();
+            let pid = i32::try_from(child.id()).unwrap();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !cwd.join("up").exists() {
+                assert!(std::time::Instant::now() < end, "stub never ran");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // SAFETY: plain syscalls on a live child.
+            let (sid, mine) = unsafe { (libc::getsid(pid), libc::getsid(0)) };
+            let _ = child.kill();
+            let _ = child.wait();
+            assert_eq!(sid, pid);
+            assert_ne!(sid, mine);
+        }
+
+        /// 5A: the REPL grammar is the CLI's, including `--max-parallel` (chela#282).
+        #[test]
+        fn t5a_max_parallel_parses_like_the_cli() {
+            let ok = argv("--batch f.json --max-parallel 2");
+            assert!(OrchestrateOptions::parse(&ok).is_ok());
+            assert!(OrchestrateOptions::parse(&argv("--report rel"))
+                .unwrap()
+                .start_summary()
+                .is_err());
+        }
+
+        #[test]
+        fn restricted_sessions_refuse_every_form() {
+            let mut runs = Runs::new(true);
+            let r = SecretRedactor::new(&Default::default());
+            for arg in ["status", "stop x", "--batch f.json"] {
+                assert_eq!(runs.command(arg, &r), RESTRICTED);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::command_line;
+
+    /// T1/T3: only a one-line `/orchestrate` word, never a wake turn, never a paste.
+    #[test]
+    fn t1_t3_command_line_table() {
+        let arg = |t, wake| command_line(t, wake);
+        assert_eq!(arg("/orchestrate", false), Some(""));
+        assert_eq!(arg("/orchestrate status", false), Some("status"));
+        assert_eq!(arg("/orchestrate   stop  rel ", false), Some("stop  rel"));
+        assert_eq!(arg("/orchestratex", false), None);
+        assert_eq!(arg("/orchestrate\nstatus", false), None);
+        assert_eq!(arg("run /orchestrate", false), None);
+        assert_eq!(arg("/orchestrate --batch f.json", true), None);
+    }
+}
