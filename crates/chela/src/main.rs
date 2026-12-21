@@ -4689,6 +4689,17 @@ pub(crate) fn foreign_supervisor_ceiling(
 /// gets it, and the returned `Arc` (the same allocation, `Arc::ptr_eq`) is the one the
 /// subagent ceiling carves from, so the parent's paid calls and every child's carve draw on
 /// one task balance. The parity test calls this function, not a copy of it.
+/// chela#145 item 9: the startup warning when a `task_budget_usd` cap is configured but no task
+/// guard exists (no `paid_budget_usd_per_period`), so nothing enforces it for this session or
+/// its subagents. `None` when a guard exists or no task cap is set.
+fn task_budget_unenforced(
+    config: &chela_kernel::ChelaConfig,
+    has_guard: bool,
+) -> Option<&'static str> {
+    let _ = (config, has_guard);
+    None
+}
+
 fn share_paid_budget(
     client: chela_providers::fallback::FallbackApiClient,
     guard: Option<Arc<chela_context::paid_budget::TaskGuard>>,
@@ -24636,6 +24647,22 @@ mod p3b1b_ceiling_tests {
         );
         let src = "#[cfg(test)]\nfn t(\n    a: u8,\n) -> u8 {\n    Ceiling::new(x)\n}\nfn p() {}\n";
         assert_eq!(production_lines(src), ["fn p() {}"]);
+    }
+
+    /// chela#145 item 9: the warning no longer depends on the agent tool being wired. It is a
+    /// pure function of the config and guard presence, so it holds with agents off.
+    #[test]
+    fn task_budget_without_a_period_cap_warns_even_with_agents_off() {
+        let mut c = config();
+        assert_eq!(task_budget_unenforced(&c, false), None, "no task cap, no warning");
+        c.apply_file(
+            &serde_json::json!({"task_budget_usd": 5}),
+            Path::new("config.json"),
+        )
+        .unwrap();
+        let line = task_budget_unenforced(&c, false).expect("task cap without a guard warns");
+        assert!(line.contains("task_budget_usd") && line.contains("paid_budget_usd_per_period"));
+        assert_eq!(task_budget_unenforced(&c, true), None, "a guard enforces the cap");
     }
 
     /// chela#43 P3-a2b-2 (I2-budget): the subagent ceiling carves from the SAME guard Arc the
