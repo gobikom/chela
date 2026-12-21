@@ -300,7 +300,7 @@ pub enum CeilingViolation {
     BudgetExhausted,
     /// The task-budget guard refused a carve for a reason other than exhaustion (an amount
     /// it rejects, or a ledger failure); the text names the cause (chela#139 fix round 1, A1).
-    Budget(String),
+    Budget(BudgetCause),
     /// A trusted root the parent holds cannot bound anything (chela#1414).
     HeldRoot {
         why: HeldRootWhy,
@@ -369,11 +369,23 @@ pub enum BudgetCause {
     Other(String),
 }
 
+impl std::fmt::Display for BudgetCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidAmount => f.write_str("invalid amount"),
+            Self::Ledger(text) | Self::Other(text) => f.write_str(text),
+        }
+    }
+}
+
 impl CeilingViolation {
     /// The typed cause of a [`CeilingViolation::Budget`], `None` for every other violation.
     #[must_use]
     pub fn budget_cause(&self) -> Option<&BudgetCause> {
-        None
+        match self {
+            Self::Budget(cause) => Some(cause),
+            _ => None,
+        }
     }
 }
 
@@ -896,12 +908,18 @@ impl Ceiling {
 
 /// The ceiling violation for a task-budget guard error (chela#139 fix round 1, A1): the
 /// lock-side refusal (`TaskExhausted`) is `BudgetExhausted`; every other error (an amount the
-/// guard rejects, a ledger failure) keeps its cause as `CeilingViolation::Budget`.
+/// guard rejects, a ledger failure) keeps its cause as `CeilingViolation::Budget`, typed by
+/// [`BudgetCause`] (chela#145 item 7).
 fn carve_violation(error: chela_context::paid_budget::BudgetError) -> CeilingViolation {
     use chela_context::paid_budget::BudgetError;
     match error {
         BudgetError::TaskExhausted => CeilingViolation::BudgetExhausted,
-        other => CeilingViolation::Budget(other.to_string()),
+        BudgetError::InvalidAmount => CeilingViolation::Budget(BudgetCause::InvalidAmount),
+        e @ (BudgetError::UnsafePath(_)
+        | BudgetError::LedgerIo(..)
+        | BudgetError::Clock
+        | BudgetError::Storage(_)) => CeilingViolation::Budget(BudgetCause::Ledger(e.to_string())),
+        other => CeilingViolation::Budget(BudgetCause::Other(other.to_string())),
     }
 }
 
@@ -1460,6 +1478,11 @@ pub struct SpawnedChild {
 
 impl SpawnedChild {
     /// The child and its reserve, for a caller that tracks the child's end itself.
+    ///
+    /// Ownership (chela#145 item 10): splitting hands the caller the duty to keep the
+    /// [`ChildReserve`] alive until the child is reaped. Dropping it earlier frees the child's
+    /// carve while the child may still be spending, so a task reset would hand that allowance
+    /// to the next task (I2-budget).
     #[must_use]
     pub fn into_parts(self) -> (Child, Option<ChildReserve>) {
         (self.child, self.reserve)
@@ -4704,7 +4727,7 @@ mod tests {
             assert!(matches!(mapped, CeilingViolation::Budget(_)), "{mapped:?}");
             assert_ne!(mapped, CeilingViolation::BudgetExhausted);
         }
-        let text = CeilingViolation::Budget("invalid amount".into()).to_string();
+        let text = CeilingViolation::Budget(BudgetCause::InvalidAmount).to_string();
         assert!(text.contains("task budget carve refused"), "{text}");
         assert!(text.contains("invalid amount"), "{text}");
     }
@@ -4727,7 +4750,10 @@ mod tests {
             carve_violation(BudgetError::UnknownPricing).budget_cause(),
             Some(BudgetCause::Other(_))
         ));
-        assert_eq!(carve_violation(BudgetError::TaskExhausted).budget_cause(), None);
+        assert_eq!(
+            carve_violation(BudgetError::TaskExhausted).budget_cause(),
+            None
+        );
     }
 
     /// chela#139 fix round 1 (A1, strengthens B7): a competing carve that lands between the
