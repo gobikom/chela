@@ -1,6 +1,6 @@
 //! chela#893: the one shared hardening step for every child chela spawns to run a
 //! user- or config-provided command (bash, the sh fallback, monitor, hooks, MCP stdio and
-//! the verify command).
+//! the verify command); the git and tmux children use `scrub_grant_std` alone (chela#294).
 //!
 //! Two inherited states can hijack or deafen such a child. A shell reads startup-injection
 //! variables before it runs anything: `BASH_ENV` (sourced by non-interactive bash), `ENV`
@@ -132,6 +132,13 @@ pub fn clear_signal_mask() -> io::Result<()> {
     Ok(())
 }
 
+/// chela#294: drop the supervisor's one-shot grant from a child that is not the approved ledger
+/// child itself (git, tmux, hook, verify, MCP). `CHELA_PARENT_CALL_ID` stays (inherited by design);
+/// without the grant it authorises nothing.
+pub fn scrub_grant_std(command: &mut std::process::Command) {
+    command.env_remove(IRREVERSIBLE_GRANT_ENV);
+}
+
 /// Scrub the startup-injection variables and the irreversible grant, and clear the signal mask
 /// on a std `Command`.
 /// tokio callers use [`startup_injection_keys`] and `pre_exec(clear_signal_mask)` directly.
@@ -139,7 +146,7 @@ pub fn harden_std(command: &mut std::process::Command) {
     for key in startup_injection_keys() {
         command.env_remove(key);
     }
-    command.env_remove(IRREVERSIBLE_GRANT_ENV);
+    scrub_grant_std(command);
     #[cfg(unix)]
     // SAFETY: `clear_signal_mask` makes only async-signal-safe calls.
     unsafe {
@@ -150,6 +157,21 @@ pub fn harden_std(command: &mut std::process::Command) {
 #[cfg(test)]
 mod tests {
     use super::startup_injection_keys;
+
+    /// chela#294: the helper drops the grant and leaves the parent call id inherited.
+    #[test]
+    fn scrub_grant_std_removes_only_the_grant() {
+        let mut command = std::process::Command::new("true");
+        super::scrub_grant_std(&mut command);
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(envs
+            .iter()
+            .any(|(key, value)| *key == "CHELA_IRREVERSIBLE_GRANT" && value.is_none()));
+        assert!(
+            !envs.iter().any(|(key, _)| *key == "CHELA_PARENT_CALL_ID"),
+            "the parent call id stays inherited by design"
+        );
+    }
 
     /// chela#240: a hook / verify / MCP child never inherits the supervisor's one-shot grant.
     #[test]

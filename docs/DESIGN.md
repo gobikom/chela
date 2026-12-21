@@ -1124,6 +1124,7 @@ The rendered ledger-worker child also starts in `LegacyRoots::Exclude`, selected
 `ledger-` parent call id. The foreign
 exec-claude launcher removes both grant variables but does not isolate the
 child's `HOME`. `chela tasks` touches neither root.
+The harness's own git and tmux children drop the grant too (`scrub_grant_std`), and the agent-sdk `claude` child drops every `CHELA_*` variable.
 
 No compatibility adapter ships. The existing integrations are:
 

@@ -26,6 +26,7 @@
 //!   promisor remote (`uploadpack`/`ext::` commands). The env guard is what holds: repo config
 //!   can re-allow one protocol (`protocol.ext.allow`), the env overrides all config. None of
 //!   the callers needs a remote.
+//! - the supervisor's one-shot grant is removed from every git child (chela#294).
 //! - NOT done: blanking `GIT_CONFIG_GLOBAL/SYSTEM` (drops operator `safe.directory`; `-c` wins anyway).
 
 use std::collections::HashMap;
@@ -96,10 +97,17 @@ fn error_suffix(stderr: &[u8]) -> String {
     }
 }
 
+/// A plain `git` child (no hardening flags) that never inherits the supervisor's grant (chela#294).
+fn plain_git() -> Command {
+    let mut cmd = Command::new("git");
+    chela_policy::child_env::scrub_grant_std(&mut cmd);
+    cmd
+}
+
 fn git_version() -> Option<(u32, u32)> {
     static VERSION: OnceLock<Option<(u32, u32)>> = OnceLock::new();
     *VERSION.get_or_init(|| {
-        let out = Command::new("git").arg("--version").output().ok()?;
+        let out = plain_git().arg("--version").output().ok()?;
         parse_git_version(&String::from_utf8_lossy(&out.stdout))
     })
 }
@@ -136,7 +144,7 @@ fn empty_tree_for(top_level: &Path) -> &'static str {
     if let Some(oid) = cache.lock().ok().and_then(|c| c.get(top_level).copied()) {
         return oid;
     }
-    let out = Command::new("git")
+    let out = plain_git()
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -206,6 +214,7 @@ pub fn hardened_git_unprobed(program: impl AsRef<std::ffi::OsStr>, top_level: &P
     cmd.env_remove("GIT_ATTR_SOURCE");
     cmd.env("GIT_ALLOW_PROTOCOL", "");
     cmd.env("GIT_NO_LAZY_FETCH", "1");
+    chela_policy::child_env::scrub_grant_std(&mut cmd);
     cmd
 }
 
@@ -292,6 +301,17 @@ fn sum_numstat(text: &str) -> (u64, usize) {
 
 #[cfg(test)]
 mod tests {
+    /// chela#294: every harness git child drops the supervisor's one-shot grant.
+    #[test]
+    fn harness_git_children_drop_the_grant() {
+        let dropped = |cmd: &Command| {
+            cmd.get_envs()
+                .any(|(key, value)| key == "CHELA_IRREVERSIBLE_GRANT" && value.is_none())
+        };
+        assert!(dropped(&super::plain_git()));
+        assert!(dropped(&hardened_git_unprobed("git", Path::new("/"))));
+    }
+
     use super::{
         attr_source_supported, diff_lines_since, error_suffix, git_error_tail, hardened_git,
         hardened_git_diff, hardened_git_unprobed, head_commit, parse_git_version, repo_top_level,

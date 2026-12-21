@@ -478,7 +478,8 @@
 # 20748 -> 20760 (chela#224/#232/#240 fuC2, Refs #43, loc_bump): +12, Composed::decide uses the construction-time audit id, blank human `by` falls back to "human", resume_retained_accept uses start_resolution, the observation module doc. Measured by scripts/loc-gate.sh. No cap lowered.
 # 20760 -> 20862 (#222 #223 #231, Refs #43, loc_bump): exact +102, ChelaConfig::load_deferred with the deferred-warning buffer, workers.toml open through a trusted ~/.chela handle (openat), catalog bin owner and mode checks, non-unix refusal. Measured via scripts/loc-gate.sh. No cap lowered.
 # 20862 -> 20902 (chela#296 chela#295, Refs #43, loc_bump): exact +40 over origin/main c62e4c1, gate.rs decide-time Gate::id drift check (fail closed) and config.rs shown_config_path masking the parse error path. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 20902
+# 20902 -> 20904 (chela#294, Refs #43, loc_bump): exact +2 over origin/main 9aca31a, tmux_command in callback.rs routes the fake and real paths through scrub_grant_std. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 20904
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -911,7 +912,8 @@ chela-kernel = 20902
 # 24653 -> 24692 (chela#237): the trusted_binary_resolved_owned_by variant plus trust_check_resolved split, an owner-parameterised Git probe, and the escaped operator note, measured via scripts/loc-gate.sh. No cap lowered.
 # 24692 -> 24718 (chela#296 chela#295, Refs #43, loc_bump): exact +26 over origin/main c62e4c1, subagent.rs terminate ECHILD pre-probe and leader_gone, worker_exec.rs echild seam, file_ops.rs mailbox message without the resolved target. Measured via scripts/loc-gate.sh. No cap lowered.
 # 24718 -> 24748 (chela#296 fix round 1, Refs #43, loc_bump): exact +30 over the previous head 9cba26d, non-reaping waitid pre-probe, failed_wait helper marking the guard reaped on ECHILD, and the longer terminate note and doc. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 24748
+# 24748 -> 24750 (chela#294, Refs #43, loc_bump): exact +2 over origin/main 9aca31a, tmux_command in agents.rs scrubs the grant. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 24750
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1264,7 +1266,8 @@ chela-providers = 12616
 # 12074 -> 12089 (chela#253 PR3c, Refs #43, loc_bump): +15, the mail_dispatch name and shape guard from the #267 review. Measured by scripts/loc-gate.sh. No cap lowered.
 # 12089 -> 12163 (chela#262 fuA1, Refs #43, loc_bump): +74, Ledger::cancel_checked with the liveness guard inside the one UPDATE, CancelOutcome and LedgerError::LiveLease. Measured by scripts/loc-gate.sh. No cap lowered.
 # 12163 -> 12177 (chela#240 fuC2, Refs #43, loc_bump): +14, Ledger::start_resolution (give the attempt back) and reported_actual_micros returning Option. Measured by scripts/loc-gate.sh. No cap lowered.
-chela-context = 12177
+# 12177 -> 12185 (chela#294, Refs #43, loc_bump): exact +8 over origin/main 9aca31a, plain_git helper and the scrub call in hardened_git_unprobed in git_cmd.rs. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-context = 12185
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1362,7 +1365,8 @@ chela-store = 597
 # loc_bump fuB2 (chela#234): chela-policy 4298 to 4512, exact +214 over origin/main a107109, the git/gh classifier over-match fixes, measured via scripts/loc-gate.sh. No cap lowered.
 # fuB2 fix round 2 (chela#234): chela-policy 4512 to 4529, exact +17, `--` as an option value is not a marker (option_safe_globs) and `--ref`, measured via scripts/loc-gate.sh. No cap lowered.
 # loc_bump fuC3 (chela#240): chela-policy 4529 to 4534, exact +5 over origin/main b2bef79, harden_std removes the irreversible grant, measured via scripts/loc-gate.sh. No cap lowered.
-chela-policy = 4534
+# 4534 -> 4541 (chela#294, Refs #43, loc_bump): exact +7 over origin/main 9aca31a, scrub_grant_std helper (shared by harden_std) and the policy-crate git twin call. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-policy = 4541
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 # 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
 # 1850 -> 2150 (chela#517): 17 kernel+UX improvements — B1 bash description display,
