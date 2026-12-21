@@ -681,6 +681,26 @@ pub(crate) struct WatchTestHooks {
     sweep_error: AtomicBool,
 }
 
+impl WatchTestHooks {
+    /// `cfg!(test)`, not an attribute: `budget_exhausted_is_also_logged` reads the production
+    /// text up to the first cfg-test attribute in this file.
+    fn clock(&self, now_ms: Result<i64, LedgerError>) -> Result<i64, LedgerError> {
+        if cfg!(test) && self.clock_error.load(Ordering::SeqCst) {
+            return Err(LedgerError::Clock("F300LEAK injected clock"));
+        }
+        now_ms
+    }
+
+    fn sweep<T>(&self, outcome: Result<T, LedgerError>) -> Result<T, LedgerError> {
+        if cfg!(test) && self.sweep_error.load(Ordering::SeqCst) {
+            return Err(LedgerError::InvalidSpec(
+                "F300LEAK sk-ant-api03-0123456789".into(),
+            ));
+        }
+        outcome
+    }
+}
+
 /// A transient lock on the watch's writer (`BUSY`/`LOCKED`): retried after
 /// [`WATCH_BUSY_RETRY`], never the 300 s fault backoff (chela#43 P6-d fix round 2).
 fn ledger_busy(error: &LedgerError) -> bool {
@@ -819,14 +839,7 @@ pub(crate) fn spawn_ledger_watch(
                         if std::mem::replace(&mut pending_offer, false) {
                             thread_hub.offer(WakeSource::Ledger);
                         }
-                        let now_ms = clock.now_ms();
-                        #[cfg(test)]
-                        let now_ms = if thread_hooks.clock_error.load(Ordering::SeqCst) {
-                            Err(LedgerError::Clock("F300LEAK injected clock"))
-                        } else {
-                            now_ms
-                        };
-                        let action = match now_ms {
+                        let action = match thread_hooks.clock(clock.now_ms()) {
                             Ok(now_ms) => trigger.poll_with_activity(now, now_ms, activity, || {
                                 if thread_hooks.panic_probe.load(Ordering::SeqCst) {
                                     panic!("injected probe panic");
@@ -863,14 +876,7 @@ pub(crate) fn spawn_ledger_watch(
                                             &halt,
                                         )
                                     });
-                                #[cfg(test)]
-                                let outcome = if thread_hooks.sweep_error.load(Ordering::SeqCst) {
-                                    Err(LedgerError::InvalidSpec(
-                                        "F300LEAK sk-ant-api03-0123456789".into(),
-                                    ))
-                                } else {
-                                    outcome
-                                };
+                                let outcome = thread_hooks.sweep(outcome);
                                 let stopped = watch_stopped(
                                     &thread_stop,
                                     &thread_hub,
