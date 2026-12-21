@@ -40,9 +40,11 @@
 //! same-uid process is outside the trust boundary. fd-anchored roots: chela#115.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
 #[cfg(target_os = "linux")]
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::ffi::CString;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -1583,8 +1585,8 @@ impl PreparedSpawn {
     /// One canonical form: roots are canonical from admit, the cwd is matched canonically and
     /// the program runs from the canonical path it was approved by. The cwd is opened as a
     /// directory fd at check time; the child `fchdir`s to it and re-reads its real path right
-    /// before exec, failing with `ESTALE` unless it is still the checked path (Linux; a cwd is
-    /// refused on other systems). A root swapped between this check and the child's startup
+    /// before exec, failing with `ESTALE` unless it is still the checked path (Linux and
+    /// macOS; a cwd is refused on other systems). A root swapped between this check and the child's startup
     /// is refused by the child itself ([`SUBAGENT_ENV`]: its roots must still be canonical and
     /// have the [`ROOT_IDS_ENV`] identities taken here). The child stores the root strings and
     /// never resolves them again, so a root replaced later refuses access, never widens it.
@@ -1874,13 +1876,86 @@ fn pin_cwd(cmd: &mut Command, dir: &Path) -> Result<(), SpawnError> {
     Ok(())
 }
 
-/// Elsewhere the kernel cannot re-read a pinned directory's real path before exec, so a cwd
-/// is refused (fail closed; the live launch passes none).
-#[cfg(not(target_os = "linux"))]
+/// macOS: no `O_PATH` and no `/proc`, so the directory is opened for reading (a directory
+/// with only the search bit is refused, `PermissionDenied`: fail closed) and the kernel's own
+/// spelling of the fd, `F_GETPATH`, is the baseline. The parent also requires the fd to be the
+/// very directory it canonicalised (`dev:ino` of `fstat` equal to `stat` of `dir`), else
+/// `Outside`; the child `fchdir`s to the fd and re-reads `F_GETPATH` right before exec,
+/// failing with `ESTALE` unless it is byte-for-byte the baseline (a rename, replacement or
+/// deletion since the check changes it). A path longer than `PATH_MAX` makes `F_GETPATH`
+/// fail, so the spawn is refused. Only `fchdir`, `fcntl` and a byte compare run in the
+/// child, into a buffer allocated before the fork.
+#[cfg(target_os = "macos")]
+fn pin_cwd(cmd: &mut Command, dir: &Path) -> Result<(), SpawnError> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt};
+    let refuse = |why| SpawnError::Cwd {
+        path: dir.display().to_string(),
+        why,
+    };
+    let unresolvable = |e: std::io::Error| refuse(PathWhy::Unresolvable(e.kind()));
+    let path = CString::new(dir.as_os_str().as_bytes()).map_err(|e| unresolvable(e.into()))?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: a NUL-terminated path; the fd is owned from here on.
+    let fd = unsafe { libc::open(path.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(unresolvable(std::io::Error::last_os_error()));
+    }
+    // SAFETY: `fd` was just opened and nothing else owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut buf = vec![0_u8; libc::PATH_MAX as usize];
+    let want = fd_path(fd.as_raw_fd(), &mut buf)
+        .map_err(unresolvable)?
+        .to_vec();
+    let same =
+        |a: std::fs::Metadata, b: std::fs::Metadata| (a.dev(), a.ino()) == (b.dev(), b.ino());
+    let opened = std::fs::File::from(fd.try_clone().map_err(unresolvable)?)
+        .metadata()
+        .map_err(unresolvable)?;
+    let checked = std::fs::metadata(dir).map_err(unresolvable)?;
+    if !same(opened, checked) {
+        return Err(refuse(PathWhy::Outside));
+    }
+    // SAFETY: fchdir, fcntl and a byte compare into a buffer allocated before the fork; no
+    // allocation or lock in the child.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fchdir(fd.as_raw_fd()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if fd_path(fd.as_raw_fd(), &mut buf)? == want {
+                Ok(())
+            } else {
+                Err(std::io::Error::from_raw_os_error(libc::ESTALE))
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Any other OS: the kernel cannot re-read a pinned directory's real path before exec, so a
+/// cwd is refused (fail closed; the live launch passes none).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn pin_cwd(_cmd: &mut Command, dir: &Path) -> Result<(), SpawnError> {
     let why = PathWhy::Unresolvable(std::io::ErrorKind::Unsupported);
     let path = dir.display().to_string();
     Err(SpawnError::Cwd { path, why })
+}
+
+/// The kernel's path for the open directory `fd` (`F_GETPATH`), into `buf`: the OS error if it
+/// cannot be read. Async-signal-safe: `fcntl` and a scan for the NUL, no allocation.
+#[cfg(target_os = "macos")]
+fn fd_path(fd: std::os::fd::RawFd, buf: &mut [u8]) -> std::io::Result<&[u8]> {
+    buf.fill(0);
+    // SAFETY: F_GETPATH writes a NUL-terminated path of at most PATH_MAX bytes, and `buf` is
+    // at least that long.
+    if buf.len() < libc::PATH_MAX as usize
+        || unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Ok(&buf[..len])
 }
 
 /// The kernel's symlink-free path behind the `/proc` link `link`, into `buf`: the OS error if
