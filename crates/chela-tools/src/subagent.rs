@@ -29,6 +29,8 @@ use chela_kernel::interrupt::TERM_GRACE;
 use chela_kernel::worker::{IrreversibleGrant, IRREVERSIBLE_GRANT_ENV};
 use chela_kernel::{RuntimeError, ToolError};
 use chela_providers::process_group::TrackedGroup;
+#[path = "subagent_orphans.rs"]
+mod orphans;
 #[path = "subagent_reap.rs"]
 mod reap;
 use reap::{ReapGuard, ReapOwner};
@@ -2035,6 +2037,8 @@ impl SubagentContext {
                         .as_ref()
                         .is_some_and(|a| a.attendance.unattended()))
         };
+        // chela#307: the subreaper is set before the child can orphan anything.
+        orphans::prepare();
         let spawned = launch.spawn_with(req, |s| spawn_with_retry(s, cancelled));
         // chela#149 A2 (D1): `child` holds the charged carve until this frame returns, after
         // the wait, so a task reset while it runs keeps the carve reserved.
@@ -2620,6 +2624,9 @@ impl SubagentContext {
                     // chela#1444 I2: reaped — the owner has recorded it, so from here no
                     // path signals the pid.
                     chela_policy::process_registry::seam("subagent-reaped");
+                    // chela#307 (Q3): the group must not outlive the leader. Kills and reaps
+                    // what it left behind through pidfds, never by `-pgid` (now reusable).
+                    let _ = owner.sweep_orphans(REAP_GRACE);
                     // Drain the snapshot of calls logged since the last poll before publishing the finish summary.
                     if let Some((tools, last)) = progress.finish(&logs, pid) {
                         if let Some(counter) = progress_counter {
@@ -2630,7 +2637,11 @@ impl SubagentContext {
                     return Wait::Exited(status);
                 }
                 Ok(None) => {}
-                Err(e) => return Wait::Failed(e.to_string()),
+                Err(e) => {
+                    // ECHILD: reaped elsewhere. The group is still swept through pidfds.
+                    let _ = owner.sweep_orphans(REAP_GRACE);
+                    return Wait::Failed(e.to_string());
+                }
             }
             // Read per poll, not captured at build: the process-wide token (session
             // mode, or plain --interactive, chela#827 PR-A) is installed after this build (chela#750 review F2).
@@ -2652,6 +2663,9 @@ impl SubagentContext {
                 last_progress = Instant::now();
                 self.background.touch(call_id);
                 self.background.child_tools(call_id, tools, last);
+            }
+            if tick % SCAN_EVERY == 0 {
+                orphans::reap_stray_zombies();
             }
             tick = tick.wrapping_add(1);
             let capped = cap.filter(|c| began.elapsed() >= *c);
@@ -2983,9 +2997,15 @@ pub(crate) fn leader_gone(child: &mut Child) -> bool {
 
 /// Probes the leader without reaping it: `waitid(WNOWAIT)` leaves a zombie in place, and a
 /// zombie still pins its pgid. True only on ECHILD, the leader reaped elsewhere (chela#296).
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn leader_reaped_elsewhere(pid: u32) -> bool {
     matches!(reap::peek(pid), reap::Peek::Gone)
+}
+
+/// Other unix targets have no `waitid` probe: `try_wait`'s ECHILD still catches the case.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn leader_reaped_elsewhere(_pid: u32) -> bool {
+    false
 }
 
 /// SIGTERM the group, [`TERM_GRACE`] for it to exit, then SIGKILL only if the group is
@@ -5185,6 +5205,42 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    /// chela#307 (Low): `waitid` is defined on Linux and macOS only, so the probe and the owner's
+    /// `peek` are gated to those two; another unix target gets a stub that says "running".
+    #[test]
+    fn f307_waitid_probe_gated_to_linux_and_macos() {
+        let gate = "#[cfg(any(target_os = \"linux\", target_os = \"macos\"))]";
+        for (name, src, def) in [
+            (
+                "subagent.rs",
+                include_str!("subagent.rs"),
+                "fn leader_reaped_elsewhere(pid: u32)",
+            ),
+            (
+                "subagent_reap.rs",
+                include_str!("subagent_reap.rs"),
+                "fn peek(pid: u32)",
+            ),
+        ] {
+            let at = src
+                .find(def)
+                .unwrap_or_else(|| panic!("{name}: {def} missing"));
+            let before = &src[..at];
+            let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+            let attr = before[..line_start]
+                .trim_end()
+                .rsplit('\n')
+                .next()
+                .unwrap_or("");
+            // `pub(super) ` precedes `fn` in the owner's declaration.
+            assert_eq!(
+                attr.trim(),
+                gate,
+                "{name}: {def} is not gated to linux and macos"
+            );
+        }
+    }
+
     #[test]
     fn f296_leader_gone_covers_exited_reaped_elsewhere_and_running() {
         let spawn = |script: &str| {
