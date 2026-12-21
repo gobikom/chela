@@ -8232,6 +8232,10 @@ mod bux_goldens {
     /// step clock is frozen, so the header never depends on how fast the test runs.
     fn renderer(cols: usize) -> TextRenderer {
         let mut r = TextRenderer::with_settings(false, cols);
+        // Raw `io::stdout()` bypasses libtest's capture and floods the CI log (the run-summary
+        // sweep alone wrote ~77k lines); the fake tty swallows the bytes, goldens use
+        // `record_lines`.
+        r.tty = Some(Arc::new(Mutex::new(Vec::new())));
         r.record_lines();
         r.render_turn_start(1);
         r.turn_start = Instant::now().checked_sub(Duration::from_secs(90));
