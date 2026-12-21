@@ -1035,12 +1035,20 @@ mr_tree() { # prints the clone's path; its HEAD is the merge commit, origin has 
 for depth in 1 2; do
   read -r MR_CLONE MR_SRC <<<"$(mr_tree "$depth")"
   mr_sha=$(cd "$MR_CLONE" && git rev-parse HEAD)
-  mr_out=$(cd "$MR_CLONE" && GITHUB_ACTIONS=true GITHUB_EVENT_NAME=pull_request GITHUB_BASE_REF=main \
-    GITHUB_SHA="$mr_sha" scripts/loc-gate.sh 2>&1) \
+  # A stub `timeout` records its call, so the 30 s bound on the fetch is proven, not assumed.
+  mr_bin="$MR_CLONE.bin"; mkdir -p "$mr_bin"
+  printf '#!/bin/bash\necho "$*" >> "%s/calls"\nshift\nexec "$@"\n' "$mr_bin" > "$mr_bin/timeout"
+  chmod +x "$mr_bin/timeout"
+  mr_out=$(cd "$MR_CLONE" && PATH="$mr_bin:$PATH" GITHUB_ACTIONS=true GITHUB_EVENT_NAME=pull_request \
+    GITHUB_BASE_REF=main GITHUB_SHA="$mr_sha" scripts/loc-gate.sh 2>&1) \
     || { echo "SELF-TEST FAIL: a clean merge-ref checkout (depth $depth) must pass, got:"; printf '%s\n' "$mr_out"; exit 1; }
   if ! grep -qxF "loc-gate: sum of caps: base 15 -> head 19 (+4)" <<<"$mr_out"; then
     echo "SELF-TEST FAIL: a depth-$depth merge-ref checkout must print the base delta from HEAD^1, got:"
     printf '%s\n' "$mr_out"; exit 1
+  fi
+  if [ "$depth" = 1 ] && ! grep -q "^30 git .*fetch" "$mr_bin/calls" 2>/dev/null; then
+    echo "SELF-TEST FAIL: the merge-parent fetch must run under 'timeout 30', calls: $(cat "$mr_bin/calls" 2>/dev/null)"
+    exit 1
   fi
   # Local behaviour is unchanged: the same checkout without Actions variables has no base.
   loc_out=$(cd "$MR_CLONE" && env -u GITHUB_ACTIONS -u GITHUB_EVENT_NAME -u GITHUB_BASE_REF -u GITHUB_SHA \
@@ -1049,7 +1057,7 @@ for depth in 1 2; do
     echo "SELF-TEST FAIL: outside Actions a merge-ref checkout must stay 'base unavailable', got:"
     printf '%s\n' "$loc_out"; exit 1
   fi
-  rm -rf "$MR_CLONE" "$MR_SRC"
+  rm -rf "$MR_CLONE" "$MR_SRC" "$mr_bin"
 done
 
 # The real tree: the printed sum must equal the sum of the real [budgets] rows.

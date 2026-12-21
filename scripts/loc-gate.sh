@@ -105,8 +105,12 @@ merge_parent_ref() {
   parents=$(git cat-file commit HEAD 2>/dev/null | awk '/^$/ {exit} /^parent / {n++} END {print n+0}') || return 0
   [ "$parents" = 2 ] || return 0
   if ! git cat-file -e 'HEAD^1^{commit}' 2>/dev/null; then
-    git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 fetch --no-tags --quiet --depth=2 origin "$sha" \
-      > /dev/null 2>&1 || true
+    # Hard 30 s bound where `timeout` exists (a stalled connect or DNS is not covered by the
+    # http.lowSpeed* limits); macOS has none, and only runs outside Actions, which never get here.
+    local bound=()
+    if command -v timeout > /dev/null 2>&1; then bound=(timeout 30); fi
+    GIT_TERMINAL_PROMPT=0 ${bound[@]+"${bound[@]}"} git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 \
+      fetch --no-tags --quiet --depth=2 origin "$sha" > /dev/null 2>&1 || true
   fi
   if git cat-file -e 'HEAD^1^{commit}' 2>/dev/null; then echo 'HEAD^1'; fi
   return 0

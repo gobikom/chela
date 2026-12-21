@@ -446,6 +446,8 @@ mod tests {
             .env_remove("CHELA_STORE_DIR")
             .output()
             .unwrap();
+        // Guards a vacuous pass: "1 passed" proves the child test ran (not filtered out) and the
+        // marker line proves the planted env reached it.
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             out.status.success()

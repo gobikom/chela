@@ -4796,7 +4796,7 @@ mod bux_goldens {
         let err = compare_golden("x", "a\n", "a \n").unwrap_err();
         assert!(err.contains("differs at line 1"), "{err}");
         let err = compare_golden("x", "a\n", "a\n\n\n").unwrap_err();
-        assert!(err.contains("line"), "{err}");
+        assert!(err.contains("differs at line 2"), "{err}");
         let err = compare_golden("x", "a", "a\n").unwrap_err();
         assert!(
             err.contains("only in line endings or trailing bytes"),

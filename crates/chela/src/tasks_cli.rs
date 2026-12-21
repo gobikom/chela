@@ -1176,13 +1176,19 @@ mod tests {
     /// `ids` = done, failed, leased, queued, other-cwd; `token` is the leased row's.
     struct Seeded(PathBuf, PathBuf, [i64; 5], String);
 
+    thread_local! {
+        // One dir per test thread (chela#279: no fixed name shared across processes), removed
+        // when the test thread ends; stable for the whole test, so `a()` repeats its answer.
+        static CWD_ROOT: tempfile::TempDir = tempfile::tempdir().unwrap();
+    }
+
+    fn cwd_root() -> PathBuf {
+        CWD_ROOT.with(|d| d.path().to_path_buf())
+    }
+
     /// A real, canonical directory: the ledger resolves every cwd (chela#112).
     fn cdir(name: &str) -> String {
-        // Per process (chela#279): nextest runs each test in its own process, so a shared
-        // fixed name would be one directory for all of them.
-        let dir = std::env::temp_dir()
-            .join(format!("chela-tasks-cwd-{}", std::process::id()))
-            .join(name);
+        let dir = cwd_root().join(name);
         fs::create_dir_all(&dir).unwrap();
         fs::canonicalize(dir).unwrap().to_str().unwrap().to_string()
     }
@@ -1586,9 +1592,7 @@ mod tests {
 
     #[test]
     fn unresolvable_cwd_is_refused_not_scoped_raw() {
-        let gone = std::env::temp_dir()
-            .join(format!("chela-tasks-cwd-{}", std::process::id()))
-            .join("never-created-112");
+        let gone = cwd_root().join("never-created-112");
         let want = "chela tasks: cannot resolve the current directory: does not exist\n";
         assert_eq!(scope(Ok(gone.clone()), false), (None, want.to_string()));
         assert_eq!(scope(Ok(gone), true), (Some(String::new()), String::new()));

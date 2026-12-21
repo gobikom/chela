@@ -35,7 +35,7 @@ architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
 
 chela builds from source with Rust. There are no release binaries yet (planned: [#272](https://github.com/gobikom/chela/issues/272)).
 
-1. **Prerequisites.** Install Rust through [rustup](https://rustup.rs). The workspace declares no minimum Rust version; CI builds with the pin in `ci/rust-toolchain.version` (currently 1.98.1), so a current stable toolchain is the safe choice.
+1. **Prerequisites.** Install Rust through [rustup](https://rustup.rs). The workspace declares no minimum Rust version; CI builds with the pin in `ci/rust-toolchain.version` (currently 1.98.1), so a current stable toolchain is the safe choice. A C compiler is also needed, because the bundled SQLite is built from source (Xcode command line tools on macOS, `build-essential` or `gcc` on Linux).
 2. **Install.** The repository holds more than one binary package, so name the package:
 
    ```sh

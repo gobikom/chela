@@ -234,6 +234,8 @@ mod tests {
         for key in planted.iter().chain(controls.iter()) {
             child.env(key, "x");
         }
+        // Guards a vacuous pass: "1 passed" proves the child test ran (not filtered out) and the
+        // marker line proves the planted env reached it.
         let out = child.output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
