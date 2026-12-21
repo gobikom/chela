@@ -54,13 +54,8 @@ fn try_repo_top_level(cwd: &Path) -> Result<Option<PathBuf>, String> {
             cwd.display()
         )
     };
-    let mut dir = std::fs::canonicalize(cwd).map_err(unresolved)?;
-    while !dir.join(".git").try_exists().map_err(unresolved)? {
-        if !dir.pop() {
-            return Ok(None);
-        }
-    }
-    Ok(Some(dir))
+    let dir = std::fs::canonicalize(cwd).map_err(unresolved)?;
+    chela_policy::repo_root::find_repo_root(&dir).map_err(unresolved)
 }
 
 /// Format and invisible characters that must not ride in a one-line tail: soft hyphen, Arabic
@@ -653,6 +648,27 @@ mod tests {
             Some(repo.path().canonicalize().expect("canonical root"))
         );
         assert_eq!(repo_top_level(Path::new("/")), None);
+    }
+
+    #[test]
+    fn repo_top_level_skips_an_empty_dot_git() {
+        let repo = Repo::new("empty-dot-git");
+        let sub = repo.path().join("a/b");
+        std::fs::create_dir_all(sub.join(".git")).expect("empty nested .git");
+        assert_eq!(
+            repo_top_level(&sub),
+            Some(repo.path().canonicalize().expect("canonical root"))
+        );
+    }
+
+    #[test]
+    fn try_repo_top_level_skips_a_dot_git_file_without_gitdir() {
+        let repo = Repo::new("bad-gitfile");
+        let sub = repo.path().join("sub");
+        std::fs::create_dir(&sub).expect("mkdir");
+        std::fs::write(sub.join(".git"), "not a gitfile\n").expect("write");
+        let top = std::fs::canonicalize(repo.path()).expect("canonical");
+        assert_eq!(try_repo_top_level(&sub), Ok(Some(top)));
     }
 
     #[test]

@@ -11,6 +11,73 @@ pub mod propose;
 
 pub use propose::{ApprovalPass, Attendance, ProposalSink, ProposePolicy, PROPOSE_POLICY_ID};
 
+/// chela#68: one definition of "this directory is a repository root". A bare `.git` entry is not
+/// enough: an empty directory, a `HEAD`-only directory or a file without a `gitdir:` line is what
+/// git itself skips while discovering a repository, so a stray one must not pin the walk.
+pub mod repo_root {
+    use std::io::{self, Read};
+    use std::path::{Path, PathBuf};
+
+    /// `NotFound` is "absent", any other error is the caller's to report.
+    fn probe(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn is_dir(path: &Path) -> io::Result<bool> {
+        Ok(probe(path)?.is_some_and(|m| m.is_dir()))
+    }
+
+    /// True when `dir/.git` is a repository marker: a directory holding `HEAD` plus either
+    /// `objects/` and `refs/` or a `commondir` file (a linked-worktree gitdir), or a file whose
+    /// first line is `gitdir: <non-empty>`. The gitfile target is deliberately not stat-ed: a
+    /// worktree or submodule gitdir may sit outside a sandbox mount namespace.
+    ///
+    /// # Errors
+    /// Any I/O error other than `NotFound` while probing.
+    pub fn is_repo_marker(dir: &Path) -> io::Result<bool> {
+        let dot_git = dir.join(".git");
+        let Some(meta) = probe(&dot_git)? else {
+            return Ok(false);
+        };
+        if meta.is_dir() {
+            if probe(&dot_git.join("HEAD"))?.is_none() {
+                return Ok(false);
+            }
+            let layout = is_dir(&dot_git.join("objects"))? && is_dir(&dot_git.join("refs"))?;
+            return Ok(layout || probe(&dot_git.join("commondir"))?.is_some());
+        }
+        if !meta.is_file() {
+            return Ok(false);
+        }
+        let mut head = Vec::new();
+        std::fs::File::open(&dot_git)?
+            .take(4096)
+            .read_to_end(&mut head)?;
+        let line = head.split(|b| *b == b'\n').next().unwrap_or_default();
+        Ok(std::str::from_utf8(line)
+            .ok()
+            .and_then(|l| l.strip_prefix("gitdir:"))
+            .is_some_and(|rest| !rest.trim().is_empty()))
+    }
+
+    /// The nearest ancestor of `start` (itself included) whose `.git` is a repository marker.
+    ///
+    /// # Errors
+    /// The first I/O error [`is_repo_marker`] reports.
+    pub fn find_repo_root(start: &Path) -> io::Result<Option<PathBuf>> {
+        for dir in start.ancestors() {
+            if is_repo_marker(dir)? {
+                return Ok(Some(dir.to_path_buf()));
+            }
+        }
+        Ok(None)
+    }
+}
+
 // chela#1178 T4 PR-3: the Windows job object behind `process_registry`.
 #[cfg(windows)]
 pub mod windows_job;
@@ -4245,15 +4312,12 @@ fn is_committed_and_clean(path: &Path) -> bool {
         Err(_) => return false,
     };
     // Walk up, not `rev-parse`: it would run before `safe.directory` could be pinned to its root.
-    let mut root = match canonical.parent() {
-        Some(p) => p.to_path_buf(),
-        None => return false,
+    let Some(parent) = canonical.parent() else {
+        return false;
     };
-    while !root.join(".git").exists() {
-        if !root.pop() {
-            return false;
-        }
-    }
+    let Some(root) = repo_root::find_repo_root(parent).ok().flatten() else {
+        return false;
+    };
     let rel = match canonical.strip_prefix(&root) {
         Ok(r) => r.to_path_buf(),
         Err(_) => return false,
@@ -7368,6 +7432,145 @@ mod tests {
     #[test]
     fn process_tree_supervision_is_unsupported_off_unix() {
         assert!(!super::process_registry::process_tree_supervision_supported());
+    }
+
+    /// chela#68: a unique scratch dir under the OS temp dir, removed on drop.
+    struct RepoRootScratch(std::path::PathBuf);
+    impl RepoRootScratch {
+        fn new(label: &str) -> Self {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "chela-repo-root-{label}-{}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&dir).expect("fresh dir");
+            Self(dir)
+        }
+    }
+    impl Drop for RepoRootScratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn repo_root_rejects_an_empty_or_head_only_dot_git_dir() {
+        let s = RepoRootScratch::new("dir");
+        let dot = s.0.join(".git");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("absent"));
+        std::fs::create_dir(&dot).expect("mkdir");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("empty"));
+        std::fs::write(dot.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("head only"));
+        std::fs::create_dir(dot.join("objects")).expect("objects");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("no refs"));
+        std::fs::create_dir(dot.join("refs")).expect("refs");
+        assert!(super::repo_root::is_repo_marker(&s.0).expect("mini repo"));
+    }
+
+    #[test]
+    fn repo_root_accepts_a_linked_worktree_gitdir_with_commondir() {
+        let s = RepoRootScratch::new("commondir");
+        let dot = s.0.join(".git");
+        std::fs::create_dir(&dot).expect("mkdir");
+        std::fs::write(dot.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("head only"));
+        std::fs::write(dot.join("commondir"), "../..\n").expect("commondir");
+        assert!(super::repo_root::is_repo_marker(&s.0).expect("worktree gitdir"));
+    }
+
+    #[test]
+    fn repo_root_validates_a_dot_git_file_by_its_gitdir_line() {
+        let s = RepoRootScratch::new("file");
+        let dot = s.0.join(".git");
+        for (text, want) in [
+            ("gitdir: ../elsewhere\n", true),
+            ("gitdir: /does/not/exist", true),
+            ("", false),
+            ("gitdir:\n", false),
+            ("gitdir:   \n", false),
+            ("just some garbage\n", false),
+            ("\ngitdir: x\n", false),
+        ] {
+            std::fs::write(&dot, text).expect("write");
+            assert_eq!(
+                super::repo_root::is_repo_marker(&s.0).expect("probe"),
+                want,
+                "{text:?}"
+            );
+        }
+        std::fs::write(&dot, [0xff_u8, 0xfe, b'\n']).expect("write");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("non utf8"));
+    }
+
+    #[test]
+    fn repo_root_walk_skips_an_invalid_marker_and_finds_the_parent_repo() {
+        let s = RepoRootScratch::new("walk");
+        std::fs::write(s.0.join(".git"), "gitdir: ../x\n").expect("outer");
+        let inner = s.0.join("a/b");
+        std::fs::create_dir_all(inner.join(".git")).expect("empty inner");
+        assert_eq!(
+            super::repo_root::find_repo_root(&inner).expect("walk"),
+            Some(s.0.clone())
+        );
+        std::fs::remove_file(s.0.join(".git")).expect("rm");
+        std::fs::write(inner.join(".git/HEAD"), "x").expect("HEAD");
+        let found = super::repo_root::find_repo_root(&inner).expect("walk");
+        assert!(
+            found.as_ref().is_none_or(|p| !p.starts_with(&s.0)),
+            "no valid marker under the scratch dir: {found:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_root_follows_a_dot_git_symlink_and_a_head_symlink() {
+        let s = RepoRootScratch::new("symlink");
+        let real = s.0.join("real-gitdir");
+        std::fs::create_dir_all(real.join("objects")).expect("objects");
+        std::fs::create_dir_all(real.join("refs")).expect("refs");
+        std::fs::write(real.join("HEAD-target"), "ref: refs/heads/main\n").expect("target");
+        std::os::unix::fs::symlink(real.join("HEAD-target"), real.join("HEAD")).expect("HEAD");
+        let proj = s.0.join("proj");
+        std::fs::create_dir(&proj).expect("proj");
+        std::os::unix::fs::symlink(&real, proj.join(".git")).expect(".git link");
+        assert!(super::repo_root::is_repo_marker(&proj).expect("symlinked gitdir"));
+        let dangling = s.0.join("dangling");
+        std::fs::create_dir(&dangling).expect("dangling");
+        std::os::unix::fs::symlink(s.0.join("nowhere"), dangling.join(".git")).expect("link");
+        assert!(!super::repo_root::is_repo_marker(&dangling).expect("dangling"));
+    }
+
+    /// chela#68 guard: a nested empty `.git` directory must not become the root `git` is run in.
+    /// git itself skips such a directory, so this may already pass before the fix.
+    #[test]
+    fn committed_and_clean_ignores_an_empty_nested_dot_git() {
+        let s = RepoRootScratch::new("nested");
+        let root = s.0.clone();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::create_dir(root.join("sub")).expect("sub");
+        let file = root.join("sub/ok.json");
+        std::fs::write(&file, "{}\n").expect("seed");
+        git(&["add", "sub/ok.json"]);
+        git(&["commit", "--quiet", "-m", "init"]);
+        std::fs::create_dir(root.join("sub/.git")).expect("empty nested .git");
+        assert!(super::is_committed_and_clean(&file));
+        std::fs::write(&file, "{\"changed\":true}\n").expect("dirty");
+        assert!(!super::is_committed_and_clean(&file));
     }
 
     /// chela#651 P1c (K4): the user's read_file applies the #491/#517 secret

@@ -485,7 +485,8 @@
 # 20890 -> 20952 (chela#280, synced over #309): main value plus the PR delta +62
 # 20952 -> 20959 (chela#294, Refs #43, loc_bump): exact +7 over origin/main aa14055, trusted_worker_bin extracted from load_workers in config.rs and shared with --claude-bin (the catalog call site shrinks). Measured 20952 at origin/main aa14055 and 20959 at this head via scripts/loc-gate.sh. No cap lowered.
 # 20959 -> 20978 (chela#318, Refs #43, loc_bump): exact +19 over origin/main d063da3, trusted_worker_bin walks every ancestor of the canonical bin path (owner and no group or world write unless sticky). Measured 20959 at origin/main d063da3 and 20978 at this head via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 20978
+# 20978 -> 20974 (chela#68, Refs #43): skills root walk uses chela_policy::repo_root. Measured via scripts/loc-gate.sh.
+chela-kernel = 20974
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1285,7 +1286,8 @@ chela-providers = 12616
 # 12177 -> 12196 (chela#300, Refs #43, loc_bump): exact +19, LedgerError::safe_detail, the one fixed-text ledger error rendering shared by the digest and the watch stderr lines. Measured via scripts/loc-gate.sh. No cap lowered.
 # 12177 -> 12185 (chela#294, Refs #43, loc_bump): exact +8 over origin/main 9aca31a, plain_git helper and the scrub call in hardened_git_unprobed in git_cmd.rs. Measured via scripts/loc-gate.sh. No cap lowered.
 # 12196 -> 12204 (chela#294, synced over #305): main value plus the PR delta +8
-chela-context = 12204
+# 12204 -> 12199 (chela#68, Refs #43): walk uses chela_policy::repo_root. Measured via scripts/loc-gate.sh.
+chela-context = 12199
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1384,7 +1386,8 @@ chela-store = 597
 # fuB2 fix round 2 (chela#234): chela-policy 4512 to 4529, exact +17, `--` as an option value is not a marker (option_safe_globs) and `--ref`, measured via scripts/loc-gate.sh. No cap lowered.
 # loc_bump fuC3 (chela#240): chela-policy 4529 to 4534, exact +5 over origin/main b2bef79, harden_std removes the irreversible grant, measured via scripts/loc-gate.sh. No cap lowered.
 # 4534 -> 4541 (chela#294, Refs #43, loc_bump): exact +7 over origin/main 9aca31a, scrub_grant_std helper (shared by harden_std) and the policy-crate git twin call. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-policy = 4541
+# 4541 -> 4600 (chela#68, Refs #43): inline repo_root module (is_repo_marker, find_repo_root) and is_committed_and_clean walk. Measured via scripts/loc-gate.sh.
+chela-policy = 4600
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 # 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
 # 1850 -> 2150 (chela#517): 17 kernel+UX improvements — B1 bash description display,

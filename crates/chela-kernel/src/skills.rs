@@ -133,16 +133,12 @@ impl SkillRegistry {
     }
 }
 
-/// Find the project root (nearest directory containing `.git`), or fall back to `cwd`.
+/// Find the project root (nearest directory with a valid `.git` marker), or fall back to `cwd`.
 fn find_project_root(cwd: &Path) -> PathBuf {
-    let mut dir = Some(cwd);
-    while let Some(current) = dir {
-        if current.join(".git").exists() {
-            return current.to_path_buf();
-        }
-        dir = current.parent();
-    }
-    cwd.to_path_buf()
+    chela_policy::repo_root::find_repo_root(cwd)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| cwd.to_path_buf())
 }
 
 /// Verify a path resolves within the project root (symlink confinement).
@@ -392,7 +388,7 @@ mod tests {
             std::env::temp_dir().join(format!("chela-skills-test-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
-        fs::write(dir.join(".git"), "gitdir-marker-for-tests\n").expect("write .git marker");
+        fs::write(dir.join(".git"), "gitdir: ../x\n").expect("write .git marker");
         TestDir(dir)
     }
 
@@ -416,6 +412,18 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn discover_walks_past_an_empty_dot_git_dir() {
+        let dir = test_dir("empty-dot-git");
+        let commands = dir.join(".claude/commands");
+        fs::create_dir_all(&commands).unwrap();
+        fs::write(commands.join("plan.md"), "---\ndescription: d\n---\nbody").unwrap();
+        let sub = dir.join("sub");
+        fs::create_dir_all(sub.join(".git")).unwrap();
+        assert_eq!(find_project_root(&sub), *dir);
+        assert!(SkillRegistry::discover(&sub).skills.contains_key("plan"));
     }
 
     #[test]
