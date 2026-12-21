@@ -2150,6 +2150,8 @@ mod tests {
             /// A grant at dispatch `.0` consuming the `.1`-th human allow above.
             Grant(&'static str, usize),
             Start(&'static str),
+            /// A later non-start event (a gate decision) on that dispatch.
+            Later(&'static str),
         }
         let (a_sha, b_sha) = ("a".repeat(64), "b".repeat(64));
         let allow = |ask, action, sha: &str| Step::Allow(ask, action, sha.to_owned());
@@ -2167,6 +2169,15 @@ mod tests {
                 "granted, never started",
                 false,
                 vec![allow("d-1", "git_push", &a_sha), Step::Grant("d-2", 0)],
+            ),
+            (
+                "later event on the grant's dispatch is not a start",
+                false,
+                vec![
+                    allow("d-1", "git_push", &a_sha),
+                    Step::Grant("d-2", 0),
+                    Step::Later("d-2"),
+                ],
             ),
             (
                 "started, but another dispatch",
@@ -2252,6 +2263,14 @@ mod tests {
                             json!({
                                 "point":"irreversible_grant", "decision":"allow", "consumed_human_event":allows[of],
                             }),
+                        );
+                    }
+                    Step::Later(used) => {
+                        append(
+                            EventKind::GateDecision,
+                            used,
+                            &format!("gate:later:{used}"),
+                            json!({"point":"other", "decision":"allow"}),
                         );
                     }
                     Step::Start(used) => {

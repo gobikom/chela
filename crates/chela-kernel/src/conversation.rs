@@ -22496,14 +22496,13 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                         (
                             format!("{:?}", decision.0),
                             runtime.irreversible_grant.is_some(),
-                            runtime.take_irreversible_requests().len(),
+                            format!("{:?}", runtime.take_irreversible_requests()),
                         )
                     };
                     let mut with_null = serde_json::json!({ "command": PUSH });
                     with_null[key] = serde_json::Value::Null;
                     let null = outcome(with_null);
                     let absent = outcome(serde_json::json!({ "command": PUSH }));
-                    println!("p240 {key} supervised={supervised} granted={granted}: null={null:?} absent={absent:?}");
                     assert_eq!(
                         null, absent,
                         "{key} supervised={supervised} granted={granted}"
