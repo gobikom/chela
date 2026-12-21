@@ -2502,3 +2502,385 @@ fn orchestrate_gate_native_allow_rule_cannot_relax_irreversible() {
         "{irreversible:?}"
     );
 }
+
+// ---- chela#282: `--max-parallel N` ---------------------------------------------------------
+
+/// A stub that records `started.<prompt>` and then waits for the `release` file (60 s cap).
+fn holding_stub(sb: &Sandbox) {
+    let script = fs::read_to_string(&sb.bin).unwrap().replace(
+        "/bin/cat >/dev/null",
+        r#"prompt=$(/bin/cat)
+d=${0%/*}
+: > "$d/started.$prompt"
+n=0
+while [ ! -e "$d/release" ] && [ "$n" -lt 1200 ]; do /bin/sleep 0.05; n=$((n+1)); done"#,
+    );
+    fs::write(&sb.bin, script).unwrap();
+}
+
+fn started(sb: &Sandbox) -> usize {
+    fs::read_dir(sb.path(""))
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("started.")
+        })
+        .count()
+}
+
+fn wait_for(what: &str, driver: &mut Driver, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ready() {
+        assert!(
+            driver.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "{what}: {}",
+            fs::read_to_string(&driver.stderr).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn parallel_args<'a>(sb: &'a Sandbox, n: &'a str) -> Vec<&'a str> {
+    let mut args = foreign_args(sb).to_vec();
+    args.extend(["--max-parallel", n]);
+    args
+}
+
+/// T7: with `--max-parallel 3` three tasks overlap (all three stubs are running before any is
+/// released); with the default only one runs at a time.
+#[test]
+fn orchestrate_max_parallel_overlaps_tasks_and_default_serializes() {
+    let sb = Sandbox::new();
+    sb.file(&format!("{A},{B},{C}"));
+    holding_stub(&sb);
+    let mut driver = Driver::spawn(&sb, sb.command().args(parallel_args(&sb, "3")));
+    wait_for("three stubs running at once", &mut driver, || {
+        started(&sb) == 3
+    });
+    fs::write(sb.path("release"), "").unwrap();
+    let (code, out, err) = driver.finish(Instant::now() + Duration::from_secs(60));
+    assert_eq!(code, 0, "{out}{err}");
+    line(&err, "[chela] orchestrate rel: max parallel 3");
+    line(&err, "[chela] orchestrate rel: 3/3 done · 0 failed · 0 cancelled · 0 waiting · 0 stuck · 0 active · 0 queued");
+
+    let sb = Sandbox::new();
+    sb.file(&format!("{A},{B},{C}"));
+    holding_stub(&sb);
+    let mut driver = Driver::spawn(&sb, sb.command().args(foreign_args(&sb)));
+    wait_for("the first stub", &mut driver, || started(&sb) >= 1);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(started(&sb), 1, "the default runs one task at a time");
+    fs::write(sb.path("release"), "").unwrap();
+    let (code, out, err) = driver.finish(Instant::now() + Duration::from_secs(60));
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!err.contains("max parallel"), "{err}");
+}
+
+/// T8: `--max-parallel 1` is byte-identical to no flag (after normalising the sandbox root and
+/// the elapsed time).
+#[test]
+fn orchestrate_max_parallel_one_is_byte_identical_to_the_default() {
+    let run = |extra: &[&str]| {
+        let sb = Sandbox::new();
+        sb.file(&format!(
+            "{A},{B},{C},{}",
+            r#"{"key":"bad","spec":{"prompt":"x","caps":{"tools":["read_file"]}},"max_attempts":1}"#
+        ));
+        let (code, out, err) = sb.drive(extra);
+        let root = sb.path("").canonicalize().unwrap();
+        let root = root.to_str().unwrap().trim_end_matches('/');
+        let norm = |text: String| mask_run_noise(&text.replace(root, "<ROOT>"));
+        (code, norm(out), norm(err))
+    };
+    let base = run(&[]);
+    let one = run(&["--max-parallel", "1"]);
+    assert_eq!(base.0, 1);
+    assert_eq!(base, one);
+}
+
+/// Mask what differs between two runs of the same batch: dispatch ids and the elapsed span.
+fn mask_run_noise(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        let words: Vec<String> = line
+            .split(' ')
+            .scan(false, |after_elapsed, word| {
+                let hex = word.len() == 32 && word.bytes().all(|b| b.is_ascii_hexdigit());
+                let masked = if hex {
+                    "<DISPATCH>".to_string()
+                } else if *after_elapsed {
+                    "<N>".to_string()
+                } else {
+                    word.to_string()
+                };
+                *after_elapsed = word == "elapsed";
+                Some(masked)
+            })
+            .collect();
+        out.push_str(&words.join(" "));
+    }
+    out
+}
+
+/// T3 (process) and failure policy (decision 5A): a task that fails does not cancel its
+/// siblings; the exit stays 1.
+#[test]
+fn orchestrate_max_parallel_failed_task_does_not_cancel_siblings() {
+    let sb = Sandbox::new();
+    sb.file(&format!(
+        "{A},{B},{}",
+        r#"{"key":"bad","spec":{"prompt":"x","caps":{"tools":["read_file"]}},"max_attempts":1}"#
+    ));
+    let (code, out, err) = sb.drive(&["--max-parallel", "3"]);
+    assert_eq!(code, 1, "{out}{err}");
+    let statuses: Vec<_> = sb.rows().iter().map(|r| r.status).collect();
+    assert_eq!(
+        statuses.iter().filter(|s| **s == TaskStatus::Done).count(),
+        2,
+        "{statuses:?}: {err}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == TaskStatus::Failed)
+            .count(),
+        1
+    );
+    line(&err, "[chela] orchestrate rel: 2/3 done · 1 failed · 0 cancelled · 0 waiting · 0 stuck · 0 active · 0 queued");
+}
+
+/// T4: two concurrent gate waits exit 7 and are both listed; approving one and rerunning
+/// resumes only that task.
+#[test]
+fn orchestrate_max_parallel_two_gate_waits_resume_independently() {
+    let sb = Sandbox::new();
+    sb.file(&format!("{A},{B}"));
+    let path = gate_file(
+        &sb,
+        "[[rule]]\npoint = \"accept\"\ndecision = \"need_human\"\nreason = \"review results\"\n",
+    );
+    let drive = || sb.drive(&["--gate-file", path.to_str().unwrap(), "--max-parallel", "2"]);
+    let (code, out, err) = drive();
+    assert_eq!(code, 7, "{out}{err}");
+    let ids: Vec<String> = sb.rows().iter().map(|r| r.id.to_string()).collect();
+    assert_eq!(ids.len(), 2);
+    for id in &ids {
+        assert!(out.contains(&format!("chela tasks approve {id}")), "{out}");
+    }
+    let (code, _, err) = sb.run(&["tasks", "approve", &ids[0]]);
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = drive();
+    assert_eq!(code, 7, "the other task still waits: {out}{err}");
+    let by_id = |id: &str| {
+        sb.rows()
+            .into_iter()
+            .find(|r| r.id.to_string() == id)
+            .unwrap()
+            .status
+    };
+    assert_eq!(by_id(&ids[0]), TaskStatus::Done);
+    assert_eq!(by_id(&ids[1]), TaskStatus::Blocked);
+    let (code, _, err) = sb.run(&["tasks", "approve", &ids[1]]);
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = drive();
+    assert_eq!(code, 0, "{out}{err}");
+}
+
+/// Kills the process groups of the held stubs and removes the `live` marker on drop.
+struct HeldStubs<'a>(&'a Sandbox, &'static [&'static str]);
+
+impl Drop for HeldStubs<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(self.0.path("live"));
+        for name in self.1 {
+            let Ok(raw) = fs::read_to_string(self.0.path(&format!("pid.{name}"))) else {
+                continue;
+            };
+            let Ok(pid) = raw.trim().parse::<i32>() else {
+                continue;
+            };
+            if pid <= 1 {
+                continue;
+            }
+            // SAFETY: only the inert fixture in the private sandbox writes these markers; the
+            // exec worker starts each stub in its own process group (PGID = PID).
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while unsafe { libc::kill(-pid, 0) } == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    }
+}
+
+/// T6: kill the driver while three tasks are leased at `--max-parallel 3`, rerun: every task has
+/// exactly one terminal transition and the interrupted ones run a second attempt.
+#[test]
+fn orchestrate_max_parallel_three_kill_restart() {
+    use std::os::unix::process::ExitStatusExt;
+    let sb = Sandbox::new();
+    five_tasks(&sb);
+    let script = fs::read_to_string(&sb.bin).unwrap().replace(
+        "/bin/cat >/dev/null",
+        r#"prompt=$(/bin/cat)
+d=${0%/*}
+case "$prompt" in t1|t2|t3)
+    if [ ! -e "$d/pid.$prompt" ]; then
+        printf '%s\n' "$$" > "$d/pid.$prompt.tmp" || exit 1
+        /bin/mv "$d/pid.$prompt.tmp" "$d/pid.$prompt" || exit 1
+        [ -d "$d/live" ] || exit 1
+        exec /bin/sleep 120
+    fi;;
+esac"#,
+    );
+    fs::write(&sb.bin, script).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(150);
+    fs::create_dir(sb.path("live")).unwrap();
+    let stubs = HeldStubs(&sb, &["t1", "t2", "t3"]);
+    let mut first = Driver::spawn(&sb, sb.command().args(parallel_args(&sb, "3")));
+    wait_for("three leased stubs", &mut first, || {
+        ["t1", "t2", "t3"]
+            .iter()
+            .all(|n| sb.path(&format!("pid.{n}")).exists())
+    });
+    let before = sb.rows();
+    assert_eq!(
+        before
+            .iter()
+            .filter(|r| r.status == TaskStatus::Running)
+            .count(),
+        3,
+        "{before:?}"
+    );
+    first.child.kill().unwrap();
+    assert_eq!(first.child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    drop(stubs);
+    let (code, out, err) =
+        Driver::spawn(&sb, sb.command().args(parallel_args(&sb, "3"))).finish(deadline);
+    assert_eq!(code, 0, "{out}{err}");
+    let rows = sb.rows();
+    assert_eq!(rows.len(), 5);
+    for row in rows {
+        let events = ledger::events(&sb.db(), row.id).unwrap();
+        let terminal = events
+            .iter()
+            .filter(|e| {
+                e.kind.is_none()
+                    && matches!(
+                        e.to_status,
+                        TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled
+                    )
+            })
+            .count();
+        assert_eq!(terminal, 1, "task {:?}: {events:?}", row.dedupe_key);
+        assert_eq!(row.status, TaskStatus::Done);
+        let starts = ledger::events_of_kind(&sb.db(), row.id, EventKind::DispatchStarted)
+            .unwrap()
+            .len();
+        assert!(
+            starts as u32 <= row.attempt,
+            "{starts} starts, attempt {}",
+            row.attempt
+        );
+        let held = matches!(row.dedupe_key.as_deref(), Some("t1" | "t2" | "t3"));
+        assert_eq!(
+            row.attempt,
+            if held { 2 } else { 1 },
+            "{:?}",
+            row.dedupe_key
+        );
+    }
+}
+
+/// Decision 3A: at `--max-parallel > 1` inside a git work tree one warning line is printed; it
+/// stays when `--quiet` hides the info line, and is absent for the default and outside git.
+#[test]
+fn orchestrate_max_parallel_warns_once_in_a_git_work_tree() {
+    let warning = "[chela] orchestrate rel: warning: 2 tasks may run at once in one git checkout; keep them file-disjoint or have each task use its own branch or worktree";
+    let sb = Sandbox::new();
+    sb.file(A);
+    let (code, _, err) = sb.drive(&["--max-parallel", "2"]);
+    assert_eq!(code, 0, "{err}");
+    line(&err, "[chela] orchestrate rel: max parallel 2");
+    // The sandbox sits in TMPDIR; if that is itself inside a checkout the negative cases
+    // do not apply.
+    let outside = !sb.cwd.ancestors().any(|dir| dir.join(".git").exists());
+    assert!(!outside || !err.contains("warning:"), "no git tree: {err}");
+
+    let sb = Sandbox::new();
+    sb.file(A);
+    fs::create_dir(sb.cwd.join(".git")).unwrap();
+    let (code, _, err) = sb.drive(&["--max-parallel", "2"]);
+    assert_eq!(code, 0, "{err}");
+    line(&err, warning);
+    assert_eq!(err.matches("warning:").count(), 1, "{err}");
+
+    let sb = Sandbox::new();
+    sb.file(A);
+    fs::create_dir(sb.cwd.join(".git")).unwrap();
+    let (code, _, err) = sb.drive(&["--max-parallel", "2", "--quiet"]);
+    assert_eq!(code, 0, "{err}");
+    line(&err, warning);
+    assert!(!err.contains("max parallel 2"), "{err}");
+
+    let sb = Sandbox::new();
+    sb.file(A);
+    fs::create_dir(sb.cwd.join(".git")).unwrap();
+    let (code, _, err) = sb.drive(&[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("max parallel"), "{err}");
+    assert!(!err.contains("warning:"), "N = 1 never warns: {err}");
+}
+
+/// T1 (process): invalid values and combinations exit 2 before any ledger write.
+#[test]
+fn orchestrate_max_parallel_usage_errors_exit_2_before_any_work() {
+    let sb = Sandbox::new();
+    sb.file(A);
+    for bad in ["0", "9", "-1", "3x", "+3"] {
+        let (code, _, err) = sb.drive(&["--max-parallel", bad]);
+        assert_eq!(code, 2, "{bad}: {err}");
+        assert!(
+            err.contains("chela orchestrate: --max-parallel must be an integer 1..=8"),
+            "{bad}: {err}"
+        );
+    }
+    let (code, _, err) = sb.drive(&["--max-parallel", "2", "--max-parallel", "2"]);
+    assert_eq!(code, 2, "{err}");
+    let (code, _, err) = sb.run(&["orchestrate", "--report", "rel", "--max-parallel", "2"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(sb.rows().is_empty() && !sb.path("spawned").exists());
+}
+
+/// `--issues` takes the same flag: two stub issues run at `--max-parallel 2`, and a bad value
+/// exits 2 before any `gh` call.
+#[test]
+fn orchestrate_issues_max_parallel_runs_and_validates() {
+    let sb = Sandbox::new();
+    sb.issue(1, "first", "do the first thing", "OWNER");
+    sb.issue(2, "second", "do the second thing", "OWNER");
+    let (code, out, err) = sb.issues("1,2", &["--max-parallel", "9"]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(
+        err.contains("chela orchestrate: --max-parallel must be an integer 1..=8"),
+        "{err}"
+    );
+    assert_eq!(sb.gh_calls(), 0);
+    assert!(sb.rows().is_empty());
+    let (code, out, err) = sb.issues("1,2", &["--max-parallel", "2"]);
+    assert_eq!(code, 0, "{out}{err}");
+    line(&err, "[chela] orchestrate iss: max parallel 2");
+    let rows = sb.rows();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.status == TaskStatus::Done));
+    assert_eq!(
+        fs::read_to_string(sb.path("spawned"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}

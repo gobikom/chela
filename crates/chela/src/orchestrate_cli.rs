@@ -66,6 +66,8 @@ pub(crate) enum OrchestrateOptions {
         bin: Option<PathBuf>,
         quiet: bool,
         gate_file: Option<PathBuf>,
+        /// chela#282: concurrent supervisor slots, 1..=8 (1 = today's single loop).
+        max_parallel: u8,
     },
     Report {
         id: String,
@@ -81,7 +83,8 @@ impl OrchestrateOptions {
             let value = match flag {
                 "--quiet" | "--json" | "--allow-external-author" => "",
                 "--batch" | "--report" | "--worker" | "--claude-bin" | "--gate-file"
-                | "--issues" | "--repo" | "--batch-id" | "--gh-bin" | "--agent" => args
+                | "--issues" | "--repo" | "--batch-id" | "--gh-bin" | "--agent"
+                | "--max-parallel" => args
                     .next()
                     .filter(|v| !v.is_empty() && (flag == "--report" || !v.starts_with("--")))
                     .ok_or_else(|| format!("chela orchestrate: {flag} requires a value"))?,
@@ -119,6 +122,10 @@ impl OrchestrateOptions {
                         bin,
                         quiet: flags.remove("--quiet").is_some(),
                         gate_file: flags.remove("--gate-file").map(PathBuf::from),
+                        max_parallel: flags
+                            .remove("--max-parallel")
+                            .map_or(Ok(1), parse_parallel)
+                            .map_err(usage)?,
                     }
                 }
                 (None, Some(id), None) if valid_id(id) => Self::Report {
@@ -606,8 +613,26 @@ impl Snapshot {
     }
 }
 
+/// `--max-parallel N`: digits only, 1..=8.
+fn parse_parallel(value: &str) -> Result<u8, String> {
+    let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    value
+        .parse::<u8>()
+        .ok()
+        .filter(|n| digits && (1..=8).contains(n))
+        .ok_or_else(|| "--max-parallel must be an integer 1..=8".into())
+}
+
+/// Whether `cwd` or an ancestor holds a `.git` entry (a directory, or a file for a worktree).
+fn in_git_work_tree(cwd: &str) -> bool {
+    Path::new(cwd)
+        .ancestors()
+        .any(|dir| dir.join(".git").exists())
+}
+
 struct Observer {
     batch: Batch,
+    max_parallel: u8,
     path: PathBuf,
     cwd: String,
     quiet: bool,
@@ -665,6 +690,15 @@ impl LoopHooks for Observer {
             err,
             "[chela] orchestrate {id}: worker {label} — gate scope: {scope_note}"
         );
+        let n = self.max_parallel;
+        if n > 1 {
+            if !self.quiet {
+                let _ = writeln!(err, "[chela] orchestrate {id}: max parallel {n}");
+            }
+            if in_git_work_tree(cwd) {
+                let _ = writeln!(err, "[chela] orchestrate {id}: warning: {n} tasks may run at once in one git checkout; keep them file-disjoint or have each task use its own branch or worktree");
+            }
+        }
         self.after_tick(&TickOutcome::Waiting, err)
             .map_or(Ok(()), Err)
     }
@@ -1005,6 +1039,7 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
             bin,
             quiet,
             gate_file,
+            max_parallel,
         } => {
             let batch = match &source {
                 Source::File(path) => {
@@ -1016,7 +1051,8 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
                 Ok(batch) => batch,
                 Err(msg) => return diagnostic(&mut err, &pattern, ExitCode::PolicyBlock, &msg),
             };
-            let mut options = SupervisorCliOptions::for_batch(&batch.batch_id, worker, bin);
+            let mut options = SupervisorCliOptions::for_batch(&batch.batch_id, worker, bin)
+                .with_parallel(max_parallel);
             let id = &batch.batch_id;
             match gate_file
                 .as_deref()
@@ -1047,6 +1083,7 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
             }
             let mut hooks = Observer {
                 batch,
+                max_parallel,
                 path: SessionStore::default_path(),
                 cwd: String::new(),
                 quiet,
@@ -1174,6 +1211,7 @@ mod tests {
                     r#"{"batch_id":"batch", "tasks":[{"key":"a", "spec":{}}]}"#,
                 )
                 .unwrap(),
+                max_parallel: 1,
                 path: self.path(),
                 cwd: self.cwd.clone(),
                 quiet: false,
@@ -1314,6 +1352,52 @@ mod tests {
                 "chain_depth":0, "context_pct_at_exit":0, "cost":CostSummary::ZERO, "duration_secs":0,
                 "truncated":false, "persisted":false, "irreversible_requests":requests })).unwrap())
         }
+    }
+
+    fn parse(line: &str) -> Result<OrchestrateOptions, String> {
+        let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+        OrchestrateOptions::parse(&args)
+    }
+
+    /// chela#282 T1: `--max-parallel` is digits only, 1..=8, once, and batch/issues only.
+    #[test]
+    fn max_parallel_parses_only_one_to_eight() {
+        let parallel = |line: &str| match parse(line) {
+            Ok(OrchestrateOptions::Batch { max_parallel, .. }) => max_parallel,
+            other => panic!("{line}: {other:?}"),
+        };
+        assert_eq!(parallel("--batch f.json"), 1);
+        assert_eq!(parallel("--batch f.json --max-parallel 1"), 1);
+        assert_eq!(parallel("--batch f.json --max-parallel 3"), 3);
+        assert_eq!(parallel("--max-parallel 8 --batch f.json"), 8);
+        let fixed = "chela orchestrate: --max-parallel must be an integer 1..=8";
+        for bad in ["0", "9", "-1", "3x", "+3", "256", "1.5", "99999999999"] {
+            let line = format!("--batch f.json --max-parallel {bad}");
+            assert_eq!(parse(&line).unwrap_err(), fixed, "{bad}");
+        }
+        assert_eq!(
+            parse("--batch f.json --max-parallel").unwrap_err(),
+            "chela orchestrate: --max-parallel requires a value"
+        );
+        assert_eq!(
+            parse("--batch f.json --max-parallel 2 --max-parallel 2").unwrap_err(),
+            "chela orchestrate: duplicate flag --max-parallel"
+        );
+        assert_eq!(
+            parse("--report b --max-parallel 2").unwrap_err(),
+            "chela orchestrate: flags do not match the selected mode"
+        );
+    }
+
+    #[test]
+    fn git_work_tree_is_found_through_ancestors_and_worktree_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        // The temp dir may itself sit under a repository; only assert the positive cases.
+        std::fs::write(dir.path().join(".git"), "gitdir: elsewhere\n").unwrap();
+        assert!(in_git_work_tree(sub.to_str().unwrap()));
+        assert!(in_git_work_tree(dir.path().to_str().unwrap()));
     }
 
     #[test]
