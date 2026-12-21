@@ -1,8 +1,9 @@
 name: release
 # chela#272: release binaries for macOS and Linux, built and attested here, published by the
 # owner (tools/release-publish.sh). This workflow never creates a release and never holds a
-# write token: top-level `contents: read` (workflow-ref-write-gate Invariant 1), and only the
-# jobs that attest also get `id-token: write` and `attestations: write`. Signing is keyless
+# write token: top-level `contents: read` (workflow-ref-write-gate Invariant 1). Only the
+# `attest` job gets `id-token: write` and `attestations: write`; it compiles nothing and runs
+# no third-party build code, so build-time code cannot mint an attestation. Signing is keyless
 # (GitHub OIDC -> Sigstore), so the repo needs no secret.
 # Triggers: a pushed `vX.Y.Z` tag, or workflow_dispatch to rebuild an existing tag. A
 # dispatch must select that tag as its ref (`gh workflow run release.yml --ref vX.Y.Z -f
@@ -68,6 +69,12 @@ jobs:
             exit 1
           fi
           sha=$(git rev-parse "$TAG^{commit}")
+          # The attestation names GITHUB_SHA as the source digest; a tag moved since the
+          # trigger would build a commit the provenance does not name.
+          if [[ "$sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::$TAG now resolves to $sha but this run was triggered for $GITHUB_SHA"
+            exit 1
+          fi
           # Consistency check, not a boundary: this runs inside the tag's own workflow. The
           # boundary is who may create v* tags (repository tag ruleset) and the attestation.
           git fetch --no-tags origin main
@@ -93,11 +100,12 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     strategy:
       fail-fast: true
       matrix:
+        # Every binary is built on a runner that can run it, so every one is smoke-tested.
+        # macos-15-intel is the hosted Intel image; the Linux floor is the oldest hosted
+        # Ubuntu (glibc 2.35).
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
@@ -106,7 +114,7 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-15
           - target: x86_64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.verify.outputs.version }}
@@ -132,32 +140,24 @@ jobs:
           fi
           CHELA_BUILD_SHA="$SHA" cargo build --locked --profile dist --target "$TARGET" -p chela -p chela-tui
       # The binary must report exactly the version of the tag and commit it was built from.
-      # An x86_64 macOS binary built on arm64 runs under Rosetta when it is installed; the
-      # step says so when it is not.
+      # chela-tui has no flag that exits 0 without a terminal: with no tty it execs
+      # `$CHELA_BIN --interactive ...` (default `chela` from PATH). CHELA_BIN points it at the
+      # chela just built, so `chela-tui --help` runs both binaries and exits 0 only if both work.
       - name: Smoke test
         run: |
-          bin="target/$TARGET/dist"
+          bin="$PWD/target/$TARGET/dist"
           want="chela $VERSION+${SHA:0:7}"
-          run=()
-          if [[ "$TARGET" == x86_64-apple-darwin && "$(uname -m)" == arm64 ]]; then
-            if arch -x86_64 /usr/bin/true 2>/dev/null; then
-              run=(arch -x86_64)
-            else
-              echo "::notice::Rosetta is not installed on this runner; $TARGET is built but not run"
-              exit 0
-            fi
-          fi
-          got=$("${run[@]}" "$bin/chela" --version)
+          got=$("$bin/chela" --version)
           if [[ "$got" != "$want" ]]; then
             echo "::error::chela --version printed '$got', expected '$want'"
             exit 1
           fi
-          "${run[@]}" "$bin/chela-tui" --help > /dev/null
+          CHELA_BIN="$bin/chela" "$bin/chela-tui" --help < /dev/null > /dev/null
       - name: Package
         run: |
           mkdir dist-out
           python3 -I - <<'PY'
-          import gzip, io, os, subprocess, tarfile
+          import gzip, hashlib, io, os, subprocess, tarfile
           target, version, sha = os.environ["TARGET"], os.environ["VERSION"], os.environ["SHA"]
           name = f"chela-{version}-{target}"
           src = os.path.join("target", target, "dist")
@@ -185,23 +185,11 @@ jobs:
           with open(out, "wb") as handle:
               with gzip.GzipFile(filename="", mode="wb", fileobj=handle, mtime=epoch) as gz:
                   gz.write(raw.getvalue())
+          # The digest the attest job must find again on the tarball it downloads.
+          with open(out + ".sha256", "w") as handle:
+              handle.write(hashlib.sha256(open(out, "rb").read()).hexdigest() + "  " + name + ".tar.gz\n")
           PY
           ls -l dist-out
-      - name: Attest provenance
-        id: attest
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist-out/chela-*.tar.gz
-      - name: Keep the Sigstore bundle
-        env:
-          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
-        run: |
-          set -- dist-out/chela-*.tar.gz
-          if [[ $# -ne 1 || ! -f "$1" || ! -f "$BUNDLE" ]]; then
-            echo "::error::expected one tarball and one bundle"
-            exit 1
-          fi
-          cp "$BUNDLE" "$1.sigstore.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: chela-dist-${{ matrix.target }}
@@ -209,8 +197,11 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  checksums:
-    name: checksums and bundle
+  # The only job with id-token and attestations write. It runs no compiler and no checkout: it
+  # downloads what `build` uploaded, checks it against the digests `build` computed, writes
+  # SHA256SUMS and attests the four tarballs and SHA256SUMS.
+  attest:
+    name: checksums and attestations
     needs: [verify, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -220,14 +211,19 @@ jobs:
       attestations: write
     env:
       VERSION: ${{ needs.verify.outputs.version }}
+      SHA: ${{ needs.verify.outputs.sha }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: chela-dist-*
           path: release
           merge-multiple: true
-      - name: Write SHA256SUMS
+      - name: Check the artifacts and write SHA256SUMS
         run: |
+          if [[ "$SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::verified sha $SHA differs from the triggering sha $GITHUB_SHA"
+            exit 1
+          fi
           cd release
           want=(
             "chela-$VERSION-aarch64-apple-darwin.tar.gz"
@@ -236,10 +232,11 @@ jobs:
             "chela-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
           )
           for f in "${want[@]}"; do
-            if [[ ! -f "$f" || ! -f "$f.sigstore.json" ]]; then
-              echo "::error::missing $f or its bundle"
+            if [[ ! -f "$f" || ! -f "$f.sha256" ]]; then
+              echo "::error::missing $f or its digest"
               exit 1
             fi
+            sha256sum -c "$f.sha256"
           done
           if [[ $(find . -type f | wc -l) -ne $(( ${#want[@]} * 2 )) ]]; then
             echo "::error::unexpected files in the release set"
@@ -247,16 +244,56 @@ jobs:
             exit 1
           fi
           sha256sum "${want[@]}" > SHA256SUMS
+          if [[ $(wc -l < SHA256SUMS) -ne 4 ]]; then
+            echo "::error::SHA256SUMS must list exactly 4 tarballs"
+            exit 1
+          fi
           sha256sum -c SHA256SUMS
+          rm -- *.sha256
+      - name: Attest aarch64-apple-darwin
+        id: attest-aarch64-apple-darwin
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/chela-${{ needs.verify.outputs.version }}-aarch64-apple-darwin.tar.gz
+      - name: Attest aarch64-unknown-linux-gnu
+        id: attest-aarch64-unknown-linux-gnu
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/chela-${{ needs.verify.outputs.version }}-aarch64-unknown-linux-gnu.tar.gz
+      - name: Attest x86_64-apple-darwin
+        id: attest-x86_64-apple-darwin
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/chela-${{ needs.verify.outputs.version }}-x86_64-apple-darwin.tar.gz
+      - name: Attest x86_64-unknown-linux-gnu
+        id: attest-x86_64-unknown-linux-gnu
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/chela-${{ needs.verify.outputs.version }}-x86_64-unknown-linux-gnu.tar.gz
       - name: Attest SHA256SUMS
-        id: attest
+        id: attest-sums
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release/SHA256SUMS
-      - name: Keep the Sigstore bundle
+      - name: Keep the Sigstore bundles
         env:
-          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
-        run: cp "$BUNDLE" release/SHA256SUMS.sigstore.json
+          B_AARCH64_DARWIN: ${{ steps.attest-aarch64-apple-darwin.outputs.bundle-path }}
+          B_AARCH64_LINUX: ${{ steps.attest-aarch64-unknown-linux-gnu.outputs.bundle-path }}
+          B_X86_DARWIN: ${{ steps.attest-x86_64-apple-darwin.outputs.bundle-path }}
+          B_X86_LINUX: ${{ steps.attest-x86_64-unknown-linux-gnu.outputs.bundle-path }}
+          B_SUMS: ${{ steps.attest-sums.outputs.bundle-path }}
+        run: |
+          cd release
+          cp "$B_AARCH64_DARWIN" "chela-$VERSION-aarch64-apple-darwin.tar.gz.sigstore.json"
+          cp "$B_AARCH64_LINUX" "chela-$VERSION-aarch64-unknown-linux-gnu.tar.gz.sigstore.json"
+          cp "$B_X86_DARWIN" "chela-$VERSION-x86_64-apple-darwin.tar.gz.sigstore.json"
+          cp "$B_X86_LINUX" "chela-$VERSION-x86_64-unknown-linux-gnu.tar.gz.sigstore.json"
+          cp "$B_SUMS" SHA256SUMS.sigstore.json
+          if [[ $(find . -type f | wc -l) -ne 10 ]]; then
+            echo "::error::the release set must hold exactly 10 files"
+            find . -type f
+            exit 1
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: chela-${{ needs.verify.outputs.version }}-release

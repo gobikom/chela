@@ -5,11 +5,14 @@
 # no write token (scripts/workflow-ref-write-gate.sh Invariant 1). The owner runs this script
 # locally with their own `gh` login. Nothing is published unless every check passes:
 #   1. the run is the `release` workflow, finished successfully, on the tag itself;
+#   1b. the tag is annotated, its commit is on main, and that commit is the run's headSha (a tag
+#       deleted and re-pushed elsewhere after the run, or an off-main tag, is refused);
 #   2. no GitHub release for the tag exists yet;
 #   3. the downloaded artifact holds exactly 4 tarballs, 4 bundles, SHA256SUMS and its bundle;
 #   4. SHA256SUMS lists exactly the 4 tarballs and every checksum matches;
 #   5. `gh attestation verify` passes for each tarball and for SHA256SUMS, against its
-#      shipped .sigstore.json bundle, pinned to this repo's release.yml and refs/tags/<tag>.
+#      shipped .sigstore.json bundle, pinned to this repo's release.yml, refs/tags/<tag>, the
+#      tag's commit (--source-digest), and a GitHub-hosted runner (--deny-self-hosted-runners).
 # Then `gh release create <tag> --verify-tag` uploads the 10 files. The tag must already exist
 # on the remote (the owner pushed it, which started the run).
 #
@@ -35,13 +38,24 @@ if command -v shasum >/dev/null 2>&1; then SHA=(shasum -a 256); else SHA=(sha256
 fail() { echo "refusing: $*" >&2; exit 1; }
 
 # 1. The run.
-run=$(gh run view "$RUN_ID" -R "$REPO" --json workflowName,conclusion,headBranch,event \
-  --jq '[.workflowName, .conclusion, .headBranch, .event] | join(" ")') \
+run=$(gh run view "$RUN_ID" -R "$REPO" --json workflowName,conclusion,headBranch,event,headSha \
+  --jq '[.workflowName, .conclusion, .headBranch, .event, .headSha] | join(" ")') \
   || fail "cannot read run $RUN_ID"
-case "$run" in
+head_sha=${run##* }
+case "${run% *}" in
   "release success $TAG push"|"release success $TAG workflow_dispatch") ;;
-  *) fail "run $RUN_ID is '$run', want 'release success $TAG push|workflow_dispatch'" ;;
+  *) fail "run $RUN_ID is '$run', want 'release success $TAG push|workflow_dispatch <sha>'" ;;
 esac
+
+# 1b. The tag itself: annotated, pointing at the run's commit, on main.
+ref=$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha') || fail "cannot read tag $TAG"
+[ "${ref%% *}" = tag ] || fail "$TAG is not an annotated tag (ref points at a ${ref%% *})" # chk:tag-annotated
+tag_sha=$(gh api "repos/$REPO/git/tags/${ref##* }" --jq '.object.type + " " + .object.sha') || fail "cannot read tag object of $TAG"
+[ "${tag_sha%% *}" = commit ] || fail "$TAG does not point at a commit" # chk:tag-commit-type
+tag_sha=${tag_sha##* }
+[ "$tag_sha" = "$head_sha" ] || fail "$TAG points at $tag_sha but run $RUN_ID built $head_sha" # chk:tag-eq-headsha
+cmp=$(gh api "repos/$REPO/compare/main...$tag_sha" --jq .status) || fail "cannot compare $tag_sha with main"
+case "$cmp" in behind|identical) ;; *) fail "$tag_sha is not on main (compare says '$cmp')" ;; esac # chk:on-main
 
 # 2. No release yet.
 if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
@@ -67,20 +81,25 @@ expected:
 $want
 found:
 $have"
-for f in $have; do [ -f "$dir/$f" ] && [ ! -L "$dir/$f" ] || fail "$f is not a regular file"; done
+for f in $have; do { [ -f "$dir/$f" ] && [ ! -L "$dir/$f" ]; } || fail "$f is not a regular file"; done # chk:regular-files
 
 # 4. Checksums: SHA256SUMS names exactly the tarballs, and they match.
 listed=$(awk '{print $2}' "$dir/SHA256SUMS" | LC_ALL=C sort)
 expected=$(printf '%s\n' "${tarballs[@]}" | LC_ALL=C sort)
-[ "$listed" = "$expected" ] || fail "SHA256SUMS does not list exactly the 4 tarballs"
-(cd "$dir" && "${SHA[@]}" -c SHA256SUMS) || fail "a checksum does not match"
+[ "$listed" = "$expected" ] || fail "SHA256SUMS does not list exactly the 4 tarballs" # chk:sums-list
+(cd "$dir" && "${SHA[@]}" -c SHA256SUMS) || fail "a checksum does not match" # chk:sums-check
 
-# 5. Attestations.
-for f in "${tarballs[@]}" SHA256SUMS; do
-  gh attestation verify "$dir/$f" -R "$REPO" \
-    --bundle "$dir/$f.sigstore.json" \
-    --signer-workflow "$REPO/.github/workflows/release.yml" \
-    --source-ref "refs/tags/$TAG" >/dev/null \
+# 5. Attestations: the four tarballs and SHA256SUMS, each against its shipped bundle.
+verify_files=("${tarballs[@]}" SHA256SUMS) # chk:verify-all
+for f in ${verify_files[@]+"${verify_files[@]}"}; do
+  vargs=()
+  vargs+=(-R "$REPO") # chk:verify-repo
+  vargs+=(--bundle "$dir/$f.sigstore.json") # chk:verify-bundle
+  vargs+=(--signer-workflow "$REPO/.github/workflows/release.yml") # chk:verify-signer
+  vargs+=(--source-ref "refs/tags/$TAG") # chk:verify-source-ref
+  vargs+=(--source-digest "$tag_sha") # chk:verify-digest
+  vargs+=(--deny-self-hosted-runners) # chk:verify-hosted
+  gh attestation verify "$dir/$f" ${vargs[@]+"${vargs[@]}"} >/dev/null \
     || fail "attestation for $f does not verify"
 done
 

@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 # Self-test for tools/release-publish.sh (chela#272): a fake `gh` on PATH, no network.
-# The good path must call `gh release create --verify-tag` with the exact 10 files; every
-# refusal (bad run, existing release, extra/missing file, checksum mismatch, SHA256SUMS naming
-# something else, a failed attestation verify, a bad tag or run id) must publish nothing.
-# Pure bash + coreutils. Bash 3.2 compatible.
+# Part 1, the suite: the good path calls `gh release create --verify-tag` with the exact 10
+# files and runs exactly 5 `gh attestation verify` calls (4 tarballs + SHA256SUMS), each with
+# -R, --bundle, --signer-workflow, --source-ref, --source-digest and --deny-self-hosted-runners;
+# every refusal (bad run, lightweight tag, tag not at the run's commit, tag not on main,
+# existing release, extra/missing/symlinked file, checksum mismatch, SHA256SUMS naming
+# something else, a failed attestation on ANY one of the 5 files, a bad tag or run id) must
+# publish nothing.
+# Part 2, mutations: each check in the script is one line tagged `# chk:<name>`. The suite is
+# re-run against a copy with that one line removed (or weakened) and must then FAIL, so a
+# check that no test exercises cannot go unnoticed.
+# Pure bash + awk + coreutils. Bash 3.2 compatible.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SCRIPT=$PWD/tools/release-publish.sh
@@ -13,14 +20,16 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/rp-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/bin"
 LOG=$work/gh.log
+C=0123456789abcdef0123456789abcdef01234567   # the tag's commit in the fake world
 
 # The fake gh. Behaviour comes from FAKE_* variables; every call is logged.
 cat > "$work/bin/gh" <<'FAKE'
 #!/usr/bin/env bash
 echo "gh $*" >> "$FAKE_LOG"
 VERSION=${FAKE_VERSION:-1.2.3}
+C=0123456789abcdef0123456789abcdef01234567
 case "$1 $2" in
-  "run view") echo "${FAKE_RUN:-release success v$VERSION push}" ;;
+  "run view") echo "${FAKE_RUN:-release success v$VERSION push ${FAKE_HEADSHA:-$C}}" ;;
   "release view") [ "${FAKE_RELEASE_EXISTS:-0}" = 1 ] && exit 0 || exit 1 ;;
   "run download")
     while [ $# -gt 0 ]; do [ "$1" = -D ] && dir=$2; shift; done
@@ -28,63 +37,134 @@ case "$1 $2" in
       f="chela-$VERSION-$t.tar.gz"
       echo "payload $t" > "$dir/$f"; echo '{}' > "$dir/$f.sigstore.json"
     done
-    (cd "$dir" && sha256sum chela-*.tar.gz > SHA256SUMS 2>/dev/null || shasum -a 256 chela-*.tar.gz > SHA256SUMS)
+    (cd "$dir" && { sha256sum chela-*.tar.gz 2>/dev/null || shasum -a 256 chela-*.tar.gz; } > SHA256SUMS)
     echo '{}' > "$dir/SHA256SUMS.sigstore.json"
     case "${FAKE_DOWNLOAD:-ok}" in
       extra) echo x > "$dir/extra.txt" ;;
       missing) rm "$dir/chela-$VERSION-x86_64-apple-darwin.tar.gz.sigstore.json" ;;
       badsum) echo tampered > "$dir/chela-$VERSION-aarch64-apple-darwin.tar.gz" ;;
       shortsums) grep -v aarch64-apple "$dir/SHA256SUMS" > "$dir/s" && mv "$dir/s" "$dir/SHA256SUMS" ;;
+      symlink) rm "$dir/SHA256SUMS.sigstore.json"; echo '{}' > "$dir/real.json"; ln -s real.json "$dir/SHA256SUMS.sigstore.json"; rm "$dir/real.json"; echo '{}' > "$dir/../real.json"; rm "$dir/SHA256SUMS.sigstore.json"; ln -s ../real.json "$dir/SHA256SUMS.sigstore.json" ;;
+    esac ;;
+  "api repos/"*)
+    case "$2" in
+      */git/ref/tags/*) echo "${FAKE_TAGOBJ:-tag aaaa}" ;;
+      */git/tags/*) echo "${FAKE_TAGTYPE:-commit} ${FAKE_TAGCOMMIT:-$C}" ;;
+      */compare/*) echo "${FAKE_COMPARE:-behind}" ;;
+      *) exit 1 ;;
     esac ;;
   "attestation verify")
-    [ "${FAKE_ATTEST:-ok}" = fail ] && exit 1
-    case "$*" in *"--source-ref refs/tags/v$VERSION"*) ;; *) exit 1 ;; esac
-    case "$*" in *"--signer-workflow gobikom/chela/.github/workflows/release.yml"*) ;; *) exit 1 ;; esac
-    case "$*" in *"--bundle "*) ;; *) exit 1 ;; esac ;;
+    file=$3
+    case "$file" in *"${FAKE_ATTEST_FAIL_ON:-@none@}"*) exit 1 ;; esac
+    a="$*"
+    case "$a" in *" -R gobikom/chela"*) ;; *) exit 1 ;; esac
+    case "$a" in *"--bundle $file.sigstore.json"*) ;; *) exit 1 ;; esac
+    case "$a" in *"--source-ref refs/tags/v$VERSION"*) ;; *) exit 1 ;; esac
+    case "$a" in *"--signer-workflow gobikom/chela/.github/workflows/release.yml"*) ;; *) exit 1 ;; esac
+    case "$a" in *"--source-digest ${FAKE_TAGCOMMIT:-$C}"*) ;; *) exit 1 ;; esac
+    case "$a" in *"--deny-self-hosted-runners"*) ;; *) exit 1 ;; esac ;;
   "release create") : ;;
   *) exit 1 ;;
 esac
 FAKE
 chmod +x "$work/bin/gh"
 
-fails=0
-# case <name> <expect: ok|refuse> <env assignments...> -- <script args...>
-run_case() {
-  local name=$1 expect=$2; shift 2
-  : > "$LOG"
-  local envs=() rc=0
-  while [ "$1" != -- ]; do envs+=("$1"); shift; done; shift
-  PATH="$work/bin:$PATH" FAKE_LOG="$LOG" env ${envs[@]+"${envs[@]}"} "$SCRIPT" "$@" >"$work/out" 2>&1 || rc=$?
-  local created; created=$(grep -c '^gh release create' "$LOG" || true)
-  if [ "$expect" = ok ]; then
-    if [ "$rc" -ne 0 ] || [ "$created" -ne 1 ]; then echo "FAIL $name: rc=$rc created=$created"; cat "$work/out"; fails=$((fails+1)); return; fi
-  else
-    if [ "$rc" -eq 0 ] || [ "$created" -ne 0 ]; then echo "FAIL $name: expected a refusal, rc=$rc created=$created"; fails=$((fails+1)); return; fi
-  fi
-  echo "ok   $name"
+# suite <script> -> number of failing cases in $suite_fails (quiet unless VERBOSE=1)
+suite() {
+  local script=$1 fails=0 line n
+  say() { [ "${VERBOSE:-0}" = 1 ] && echo "$@" || true; }
+  # case <name> <ok|refuse> <env...> -- <args...>
+  run_case() {
+    local name=$1 expect=$2; shift 2
+    : > "$LOG"
+    local envs=() rc=0
+    while [ "$1" != -- ]; do envs+=("$1"); shift; done; shift
+    PATH="$work/bin:$PATH" FAKE_LOG="$LOG" env ${envs[@]+"${envs[@]}"} "$script" "$@" >"$work/out" 2>&1 || rc=$?
+    local created; created=$(grep -c '^gh release create' "$LOG" || true)
+    if [ "$expect" = ok ]; then
+      if [ "$rc" -ne 0 ] || [ "$created" -ne 1 ]; then say "FAIL $name: rc=$rc created=$created"; [ "${VERBOSE:-0}" = 1 ] && cat "$work/out"; fails=$((fails+1)); [ "${FAILFAST:-0}" = 1 ] && exit 1; return; fi
+    else
+      if [ "$rc" -eq 0 ] || [ "$created" -ne 0 ]; then say "FAIL $name: expected a refusal, rc=$rc created=$created"; fails=$((fails+1)); [ "${FAILFAST:-0}" = 1 ] && exit 1; return; fi
+    fi
+    say "ok   $name"
+  }
+  run_case "good run publishes" ok -- v1.2.3 42
+  line=$(grep '^gh release create' "$LOG" || true)
+  case "$line" in *"--verify-tag"*) ;; *) say "FAIL create without --verify-tag: $line"; fails=$((fails+1)) ;; esac
+  n=$(printf '%s\n' "$line" | tr ' ' '\n' | grep -c 'chela-1.2.3-.*tar.gz\|SHA256SUMS' || true)
+  [ "$n" -eq 10 ] || { say "FAIL create names $n files, want 10"; fails=$((fails+1)); }
+  n=$(grep -c '^gh attestation verify' "$LOG" || true)
+  [ "$n" -eq 5 ] || { say "FAIL $n attestation verify calls, want 5"; fails=$((fails+1)); }
+  for f in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-apple-darwin x86_64-unknown-linux-gnu; do
+    grep -q "^gh attestation verify .*chela-1.2.3-$f.tar.gz " "$LOG" || { say "FAIL no verify call for $f"; fails=$((fails+1)); }
+  done
+  grep -q '^gh attestation verify .*/SHA256SUMS ' "$LOG" || { say "FAIL no verify call for SHA256SUMS"; fails=$((fails+1)); }
+  run_case "--draft passes through" ok -- --draft v1.2.3 42
+  grep -q -- '--draft' "$LOG" || { say "FAIL --draft not passed"; fails=$((fails+1)); }
+
+  run_case "run is another workflow" refuse FAKE_RUN="ci success v1.2.3 push $C" -- v1.2.3 42
+  run_case "run failed" refuse FAKE_RUN="release failure v1.2.3 push $C" -- v1.2.3 42
+  run_case "run is on another tag" refuse FAKE_RUN="release success v1.2.2 push $C" -- v1.2.3 42
+  run_case "run has no headSha" refuse FAKE_RUN="release success v1.2.3 push" -- v1.2.3 42
+  run_case "tag is lightweight" refuse FAKE_TAGOBJ="commit $C" -- v1.2.3 42
+  run_case "tag points elsewhere than the run" refuse FAKE_TAGCOMMIT=ffffffffffffffffffffffffffffffffffffffff -- v1.2.3 42
+  run_case "tag object points at a tag, not a commit" refuse FAKE_TAGTYPE=tag -- v1.2.3 42
+  run_case "run built another commit" refuse FAKE_HEADSHA=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee -- v1.2.3 42
+  run_case "tag commit not on main (ahead)" refuse FAKE_COMPARE=ahead -- v1.2.3 42
+  run_case "tag commit not on main (diverged)" refuse FAKE_COMPARE=diverged -- v1.2.3 42
+  run_case "release already exists" refuse FAKE_RELEASE_EXISTS=1 -- v1.2.3 42
+  run_case "extra file in the artifact" refuse FAKE_DOWNLOAD=extra -- v1.2.3 42
+  run_case "a bundle is missing" refuse FAKE_DOWNLOAD=missing -- v1.2.3 42
+  run_case "a bundle is a symlink" refuse FAKE_DOWNLOAD=symlink -- v1.2.3 42
+  run_case "checksum mismatch" refuse FAKE_DOWNLOAD=badsum -- v1.2.3 42
+  run_case "SHA256SUMS lists too little" refuse FAKE_DOWNLOAD=shortsums -- v1.2.3 42
+  # An attestation failing on any ONE of the five files refuses the publish.
+  run_case "attestation fails on SHA256SUMS" refuse FAKE_ATTEST_FAIL_ON=SHA256SUMS -- v1.2.3 42
+  for t in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-apple-darwin x86_64-unknown-linux-gnu; do
+    run_case "attestation fails on $t" refuse FAKE_ATTEST_FAIL_ON="-$t.tar.gz" -- v1.2.3 42
+  done
+  run_case "bad tag" refuse -- 1.2.3 42
+  run_case "bad run id" refuse -- v1.2.3 4x2
+  run_case "missing args" refuse -- v1.2.3
+  suite_fails=$fails
 }
 
-run_case "good run publishes" ok -- v1.2.3 42
-# The create call carries --verify-tag, the tag, and exactly 10 files.
-line=$(grep '^gh release create' "$LOG")
-case "$line" in *"--verify-tag"*) ;; *) echo "FAIL create without --verify-tag: $line"; fails=$((fails+1)) ;; esac
-n=$(printf '%s\n' "$line" | tr ' ' '\n' | grep -c 'chela-1.2.3-.*tar.gz\|SHA256SUMS' || true)
-[ "$n" -eq 10 ] || { echo "FAIL create names $n files, want 10: $line"; fails=$((fails+1)); }
-run_case "--draft passes through" ok -- --draft v1.2.3 42
-grep -q -- '--draft' "$LOG" || { echo "FAIL --draft not passed"; fails=$((fails+1)); }
+VERBOSE=1 suite "$SCRIPT"
+if [ "$suite_fails" -ne 0 ]; then echo "RELEASE-PUBLISH FAIL: $suite_fails case(s)"; exit 1; fi
 
-run_case "run is another workflow" refuse FAKE_RUN="ci success v1.2.3 push" -- v1.2.3 42
-run_case "run failed" refuse FAKE_RUN="release failure v1.2.3 push" -- v1.2.3 42
-run_case "run is on another tag" refuse FAKE_RUN="release success v1.2.2 push" -- v1.2.3 42
-run_case "release already exists" refuse FAKE_RELEASE_EXISTS=1 -- v1.2.3 42
-run_case "extra file in the artifact" refuse FAKE_DOWNLOAD=extra -- v1.2.3 42
-run_case "a bundle is missing" refuse FAKE_DOWNLOAD=missing -- v1.2.3 42
-run_case "checksum mismatch" refuse FAKE_DOWNLOAD=badsum -- v1.2.3 42
-run_case "SHA256SUMS lists too little" refuse FAKE_DOWNLOAD=shortsums -- v1.2.3 42
-run_case "attestation verify fails" refuse FAKE_ATTEST=fail -- v1.2.3 42
-run_case "bad tag" refuse -- 1.2.3 42
-run_case "bad run id" refuse -- v1.2.3 4x2
-run_case "missing args" refuse -- v1.2.3
-
-if [ "$fails" -ne 0 ]; then echo "RELEASE-PUBLISH FAIL: $fails case(s)"; exit 1; fi
+# Part 2: mutations. name|replacement line ("" removes the check).
+mutations='tag-annotated|:
+tag-commit-type|:
+tag-eq-headsha|:
+on-main|:
+regular-files|:
+sums-list|:
+sums-check|:
+verify-all|verify_files=("${tarballs[@]}")
+verify-all|verify_files=("${tarballs[0]}" SHA256SUMS)
+verify-all|verify_files=("${tarballs[@]:1}" SHA256SUMS)
+verify-repo|:
+verify-bundle|:
+verify-signer|:
+verify-source-ref|:
+verify-digest|:
+verify-hosted|:'
+unset_fail=0
+while IFS='|' read -r name repl; do
+  [ -n "$name" ] || continue
+  grep -q "# chk:$name\$" "$SCRIPT" || { echo "RELEASE-PUBLISH FAIL: no line tagged chk:$name in the script"; exit 1; }
+  copy=$work/mutant.sh
+  awk -v m="# chk:$name\$" -v r="$repl" '$0 ~ m {print r; next} {print}' "$SCRIPT" > "$copy"
+  chmod +x "$copy"
+  # fail-fast in a subshell: the first red case is proof enough
+  if ( FAILFAST=1 suite "$copy"; [ "$suite_fails" -eq 0 ] ) </dev/null; then
+    echo "FAIL mutation: removing/weakening chk:$name ($repl) leaves the suite green"
+    unset_fail=$((unset_fail+1))
+  else
+    echo "ok   mutation chk:$name turns the suite red"
+  fi
+done <<EOF
+$mutations
+EOF
+[ "$unset_fail" -eq 0 ] || { echo "RELEASE-PUBLISH FAIL: $unset_fail mutation(s) not caught"; exit 1; }
 echo "release-publish self-test: ok"

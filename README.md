@@ -48,7 +48,7 @@ Each release on the [releases page](https://github.com/gobikom/chela/releases) c
 
 1. **Download** the tarball for your platform and `SHA256SUMS` into one directory.
 2. **Check the checksum:** `shasum -a 256 -c --ignore-missing SHA256SUMS`.
-3. **Optionally verify the build provenance** (needs the [GitHub CLI](https://cli.github.com)): `gh attestation verify <tarball> -R gobikom/chela`. It proves the tarball was built by this repository's `release.yml` workflow from the tagged commit.
+3. **Optionally verify the build provenance** (needs the [GitHub CLI](https://cli.github.com)): `gh attestation verify <tarball> -R gobikom/chela --signer-workflow gobikom/chela/.github/workflows/release.yml --source-ref refs/tags/v<version>`. It proves the tarball was built by this repository's `release.yml` workflow from that tag. Without `--signer-workflow` and `--source-ref` it only proves that some attested workflow of this repository built it.
 4. **Install:** `tar -xzf <tarball>`, then copy `chela` (and `chela-tui` if you want it) from the extracted folder to a directory on your `PATH`, for example `~/.local/bin`. Check with `chela --version`; it prints `chela <version>+<commit>`.
 
 Notes. The Linux binaries are built against glibc 2.35 (Ubuntu 22.04), so they need glibc 2.35 or newer. The macOS binaries are not signed or notarized. A file downloaded in a browser carries the quarantine flag, and Gatekeeper then refuses to run it; clear the flag on that one file with `xattr -d com.apple.quarantine chela` (a download with `curl` or `gh release download` does not get the flag). Do not turn Gatekeeper off. Apps that bundle chela, such as chela-app, sign the bundled binary with their own identity.
