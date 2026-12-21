@@ -2985,18 +2985,7 @@ pub(crate) fn leader_gone(child: &mut Child) -> bool {
 /// zombie still pins its pgid. True only on ECHILD, the leader reaped elsewhere (chela#296).
 #[cfg(unix)]
 fn leader_reaped_elsewhere(pid: u32) -> bool {
-    // SAFETY: an all-zero siginfo_t is a valid out-parameter; WNOHANG|WNOWAIT neither block
-    // nor consume the child's status.
-    let rc = unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+    matches!(reap::peek(pid), reap::Peek::Gone)
 }
 
 /// SIGTERM the group, [`TERM_GRACE`] for it to exit, then SIGKILL only if the group is

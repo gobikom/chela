@@ -82,7 +82,9 @@ pub mod process_registry {
     //! `chela_providers::process_group` re-exports it and adds the interrupt teardown.
 
     use std::io;
-    use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+    #[cfg(unix)]
+    use std::sync::Arc;
+    use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
     use std::time::{Duration, Instant};
 
     /// chela#59: the one owner of a subagent child's leader pid. A group registered
