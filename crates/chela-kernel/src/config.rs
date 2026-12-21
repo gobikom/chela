@@ -762,6 +762,46 @@ pub struct NamedWorker {
 
 pub type Workers = HashMap<String, NamedWorker>;
 
+/// Canonical path of an operator-named worker binary, after the catalog trust rule: a regular
+/// executable file; the binary and its parent (no further ancestors) owned by the current uid or
+/// root and not group- or world-writable. Used for catalog `bin` and `--claude-bin`; `what` labels
+/// the messages and the test seam (`what`, and `what` + " directory" for the parent).
+pub fn trusted_worker_bin(bin: &Path, what: &str) -> Result<PathBuf, String> {
+    let bin = bin
+        .canonicalize()
+        .map_err(|_| format!("cannot canonicalize {what}"))?;
+    let meta = bin
+        .metadata()
+        .map_err(|_| format!("cannot inspect {what}"))?;
+    if !meta.is_file() {
+        return Err(format!("{what} must be a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o111 == 0 {
+            return Err(format!("{what} must be executable"));
+        }
+        let parent = bin
+            .parent()
+            .ok_or_else(|| format!("{what} has no parent directory"))?
+            .metadata()
+            .map_err(|_| format!("cannot inspect {what} directory"))?;
+        for (meta, what) in [
+            (&meta, what.to_owned()),
+            (&parent, format!("{what} directory")),
+        ] {
+            if meta.uid() != 0 && !owned_by_user(meta.uid(), &what) {
+                return Err(format!("{what} must be owned by the current uid or root"));
+            }
+            if meta.mode() & 0o022 != 0 {
+                return Err(format!("{what} must not be group- or world-writable"));
+            }
+        }
+    }
+    Ok(bin)
+}
+
 /// Load the worker catalog from the same absolute `$HOME` as host paid-budget policy.
 pub fn load_host_workers() -> Result<Workers, ConfigError> {
     let home = home_env().ok_or_else(|| ConfigError::Field {
@@ -948,39 +988,7 @@ pub fn load_workers(host_home: &Path) -> Result<Workers, ConfigError> {
         if !bin.is_absolute() {
             return Err(error("worker bin must be absolute".into()));
         }
-        let bin = bin
-            .canonicalize()
-            .map_err(|_| error("cannot canonicalize worker bin".into()))?;
-        let meta = bin
-            .metadata()
-            .map_err(|_| error("cannot inspect worker bin".into()))?;
-        if !meta.is_file() {
-            return Err(error("worker bin must be a regular file".into()));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.mode() & 0o111 == 0 {
-                return Err(error("worker bin must be executable".into()));
-            }
-            let parent = bin
-                .parent()
-                .ok_or_else(|| error("worker bin has no parent directory".into()))?
-                .metadata()
-                .map_err(|_| error("cannot inspect worker bin directory".into()))?;
-            for (meta, what) in [(&meta, "worker bin"), (&parent, "worker bin directory")] {
-                if meta.uid() != 0 && !owned_by_user(meta.uid(), what) {
-                    return Err(error(format!(
-                        "{what} must be owned by the current uid or root"
-                    )));
-                }
-                if meta.mode() & 0o022 != 0 {
-                    return Err(error(format!(
-                        "{what} must not be group- or world-writable"
-                    )));
-                }
-            }
-        }
+        let bin = trusted_worker_bin(bin, "worker bin").map_err(error)?;
         let model = if entry.contains_key("model") {
             let model = required("model")?;
             // Mirror capability::validate_foreign_model; render_foreign still rechecks at dispatch.
@@ -2567,6 +2575,32 @@ mod tests {
             assert!(
                 message.contains(&format!("{what} must be owned by the current uid or root")),
                 "{message}"
+            );
+        }
+    }
+
+    /// `--claude-bin` shares the helper: its owner checks use the "the binary" labels.
+    #[test]
+    fn fue5b_trusted_worker_bin_owner_labels() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions; root owners are accepted by design.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("claude");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ok = super::trusted_worker_bin(&bin, "the binary").unwrap();
+        assert_eq!(ok, bin.canonicalize().unwrap());
+        for what in ["the binary", "the binary directory"] {
+            let message = foreign_owner(what, || {
+                super::trusted_worker_bin(&bin, "the binary").unwrap_err()
+            });
+            assert_eq!(
+                message,
+                format!("{what} must be owned by the current uid or root")
             );
         }
     }

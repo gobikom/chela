@@ -22,8 +22,8 @@ impl Sandbox {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().canonicalize().unwrap();
-        // The stub bin lives here; pin the dir so the bin-dir trust check is umask-independent.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        // The stub bin lives here; pin 0o755 on dir and bin so the --claude-bin trust check is umask-independent.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         for name in ["home/.chela", "chela-home", "tmp", "cwd"] {
             fs::create_dir_all(path.join(name)).unwrap();
         }
@@ -34,7 +34,7 @@ impl Sandbox {
 printf 'spawn\n' >> "${0%/*}/spawned"
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"inert","total_cost_usd":0.02,"usage":{"input_tokens":5,"output_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"session_id":"stub"}'
 "#).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         Self {
             root,
             cwd: path.join("cwd"),
