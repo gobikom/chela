@@ -4355,14 +4355,8 @@ fn subagent_ceiling(
             }
             ceiling
         }
-        None => {
-            // chela#149 A2: without `paid_budget_usd_per_period` no task guard exists, so a
-            // configured `task_budget_usd` caps neither this session nor its subagents.
-            if config.paid_budget().task_cap_micros.is_some() {
-                eprintln!("[agents] WARNING: task_budget_usd is set but paid_budget_usd_per_period is not: no task budget is enforced, subagents are uncapped");
-            }
-            ceiling
-        }
+        // The unenforced task cap is warned once at startup (chela#145 item 9), not here.
+        None => ceiling,
     };
     if !ceiling.dropped_tools().is_empty() {
         eprintln!("[agents] WARNING: discarded tool names that are not single CLI tokens; no subagent gets them");
@@ -4696,8 +4690,9 @@ fn task_budget_unenforced(
     config: &chela_kernel::ChelaConfig,
     has_guard: bool,
 ) -> Option<&'static str> {
-    let _ = (config, has_guard);
-    None
+    (!has_guard && config.paid_budget().task_cap_micros.is_some()).then_some(
+        "task_budget_usd is set but paid_budget_usd_per_period is not: no task budget is enforced, subagents are uncapped",
+    )
 }
 
 fn share_paid_budget(
@@ -6795,6 +6790,11 @@ fn build_runtime_with_emitter(
                 }),
         )
     });
+    // chela#149 A2, chela#145 item 9: without `paid_budget_usd_per_period` no task guard exists,
+    // so a configured `task_budget_usd` caps nothing, with or without the agent tool wired.
+    if let Some(line) = task_budget_unenforced(&config, paid_budget.is_some()) {
+        eprintln!("[chela] WARNING: {line}");
+    }
     let (api_client, subagent_budget) = share_paid_budget(
         chela_tools::fallback_client::wrap_with_fallback(
             api_client,
@@ -24654,7 +24654,11 @@ mod p3b1b_ceiling_tests {
     #[test]
     fn task_budget_without_a_period_cap_warns_even_with_agents_off() {
         let mut c = config();
-        assert_eq!(task_budget_unenforced(&c, false), None, "no task cap, no warning");
+        assert_eq!(
+            task_budget_unenforced(&c, false),
+            None,
+            "no task cap, no warning"
+        );
         c.apply_file(
             &serde_json::json!({"task_budget_usd": 5}),
             Path::new("config.json"),
@@ -24662,7 +24666,11 @@ mod p3b1b_ceiling_tests {
         .unwrap();
         let line = task_budget_unenforced(&c, false).expect("task cap without a guard warns");
         assert!(line.contains("task_budget_usd") && line.contains("paid_budget_usd_per_period"));
-        assert_eq!(task_budget_unenforced(&c, true), None, "a guard enforces the cap");
+        assert_eq!(
+            task_budget_unenforced(&c, true),
+            None,
+            "a guard enforces the cap"
+        );
     }
 
     /// chela#43 P3-a2b-2 (I2-budget): the subagent ceiling carves from the SAME guard Arc the
