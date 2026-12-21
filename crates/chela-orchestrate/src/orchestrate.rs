@@ -1596,7 +1596,7 @@ printf '%s' "$dir" > SEEN
         let fake = root.join("fake-chela");
         let script = r#"#!/bin/sh
 for a in "$@"; do printf '%s\0' "$a"; done >> ARGV
-printf '\n' >> ARGV
+printf '\036' >> ARGV
 result=""; prev=""; promptfile=""
 for a in "$@"; do
   case "$prev" in
@@ -1830,7 +1830,7 @@ exit LATER_EXIT
         let fake = root.join("fake-chela");
         let script = r#"#!/bin/sh
 for a in "$@"; do printf '%s\0' "$a"; done >> ARGV
-printf '\n' >> ARGV
+printf '\036' >> ARGV
 result=""; prev=""; promptfile=""
 for a in "$@"; do
   case "$prev" in
@@ -1973,7 +1973,7 @@ exit 1
         let fake = root.join("fake-chela");
         let script = r#"#!/bin/sh
 for a in "$@"; do printf '%s\0' "$a"; done >> ARGV
-printf '\n' >> ARGV
+printf '\036' >> ARGV
 result=""; prev=""; promptfile=""
 for a in "$@"; do
   case "$prev" in
@@ -2049,7 +2049,7 @@ exit 1
         let fake = root.join("fake-chela");
         let script = r#"#!/bin/sh
 for a in "$@"; do printf '%s\0' "$a"; done >> ARGV
-printf '\n' >> ARGV
+printf '\036' >> ARGV
 result=""; prev=""; promptfile=""
 for a in "$@"; do
   case "$prev" in
@@ -2178,6 +2178,89 @@ exit 1
             dirs.push(all.remove(0));
         }
         assert_ne!(dirs[0], dirs[1]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// chela#53: two tasks of one parallel group (`max_parallel: 2`) share one result root and
+    /// run at the same time. Each gets its own `<dedupe>/attempt-<nonce>` dir and finds its own
+    /// result there. The workers wait for each other, so the overlap is proven, not assumed.
+    #[cfg(unix)]
+    #[test]
+    fn orchestrate_parallel_tasks_use_disjoint_attempt_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fresh_root("a1-par");
+        let rendezvous = root.join("rendezvous");
+        std::fs::create_dir_all(&rendezvous).unwrap();
+        let fake = root.join("fake-chela");
+        let script = r#"#!/bin/sh
+result=""; prev=""; promptfile=""
+for a in "$@"; do
+  case "$prev" in
+    --result) result="$a" ;;
+    --prompt-file) promptfile="$a" ;;
+  esac
+  prev="$a"
+done
+if [ -n "$promptfile" ]; then
+  nonce=$(LC_ALL=C grep -ao 'DECISION:[0-9a-f]*:SKIP' "$promptfile" | head -1 | cut -d: -f2)
+  printf '{"summary":"DECISION:%s:SKIP"}' "$nonce" > "$result"
+  exit 0
+fi
+touch "RENDEZVOUS/$$"
+i=0
+while [ "$(ls RENDEZVOUS | wc -l)" -lt 2 ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+[ "$(ls RENDEZVOUS | wc -l)" -ge 2 ] && touch RENDEZVOUS/../met
+printf '{"session_id":"%s","cost":{"output_tokens":1}}' "$result" > "$result"
+exit 0
+"#
+        .replace("RENDEZVOUS", &rendezvous.display().to_string());
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tasks = root.join("tasks.md");
+        std::fs::write(
+            &tasks,
+            "## Parallel\n\n- [ ] first thing\n- [ ] second thing\n",
+        )
+        .unwrap();
+        let result_dir = root.join("results");
+        let parsed = parse_task_file(&tasks, &current_dir_string()).expect("tasks");
+        let dedupes: Vec<String> = parsed.groups[0]
+            .tasks
+            .iter()
+            .map(|t| t.dedupe_id.clone())
+            .collect();
+        assert_eq!(dedupes.len(), 2);
+        let args = OrchestrateArgs {
+            chela_bin: fake,
+            tasks_path: tasks,
+            result_dir: result_dir.clone(),
+            passthrough: vec!["--profile".into(), "plan".into()],
+            max_parallel: 2,
+            db_path: Some(root.join("runs.db")),
+            chela_home: None,
+            timeout_secs: None,
+        };
+        assert_eq!(run_orchestrate(args), 0);
+        assert!(
+            root.join("met").exists(),
+            "the two workers never overlapped"
+        );
+        let mut attempt_dirs = Vec::new();
+        for dedupe in &dedupes {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(result_dir.join(dedupe))
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            assert_eq!(found.len(), 1, "one attempt dir for {dedupe}: {found:?}");
+            let body = std::fs::read_to_string(found[0].join("result-0.json")).unwrap();
+            assert!(
+                body.contains(&found[0].join("result-0.json").display().to_string()),
+                "the result in {found:?} is not this task's own: {body}"
+            );
+            attempt_dirs.push(found.remove(0));
+        }
+        assert_ne!(attempt_dirs[0], attempt_dirs[1]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
