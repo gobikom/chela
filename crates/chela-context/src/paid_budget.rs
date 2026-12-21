@@ -2297,4 +2297,21 @@ mod tests {
         drop(running);
         assert_eq!(guard.balance().live_reserved, 0);
     }
+
+    /// chela#145 item 2: a clamp that really absorbs drift warns once (`budget_drift`); the
+    /// balanced drop of a healthy carve stays silent. Forcing `carved` to zero while two
+    /// carves are live makes both drops clamp: one warning, not two.
+    #[test]
+    fn carve_clamp_warns_once_on_drift() {
+        let db = Db::new();
+        let (guard, seen) = with_warnings(&db);
+        let healthy = guard.carve(Some(3)).unwrap();
+        drop(healthy);
+        assert!(seen.lock().unwrap().is_empty(), "a balanced drop is silent");
+        let (first, second) = (guard.carve(Some(3)).unwrap(), guard.carve(Some(3)).unwrap());
+        guard.balance.lock().unwrap().carved = 0;
+        drop(first);
+        drop(second);
+        assert_eq!(*seen.lock().unwrap(), ["budget_drift"]);
+    }
 }
