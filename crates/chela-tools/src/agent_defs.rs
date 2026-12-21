@@ -267,6 +267,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 fn project_root(cwd: &Path) -> PathBuf {
+    // An unreadable marker (Err) falls back to `cwd`: narrower than walking past it (chela#68).
     chela_policy::repo_root::find_repo_root(cwd)
         .ok()
         .flatten()
@@ -837,7 +838,6 @@ mod tests {
             .is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn project_root_skips_an_invalid_dot_git() {
         let root = scratch("invalid-git");
@@ -850,6 +850,7 @@ mod tests {
         assert_eq!(project_root(&bad), root.0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn project_symlink_outside_project_is_refused() {
         let root = scratch("link");

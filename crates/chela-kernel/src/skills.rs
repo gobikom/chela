@@ -55,7 +55,8 @@ pub struct SkillRegistry {
 impl SkillRegistry {
     /// Walk directories upward from `cwd` to the project root.
     ///
-    /// Stops at the nearest `.git` directory (project boundary) rather than
+    /// Stops at the nearest valid repository marker (a `.git` directory or a `gitdir:` gitfile,
+    /// see `chela_policy::repo_root`; project boundary) rather than
     /// walking to the filesystem root — prevents leaking skill files from
     /// parent directories outside the workspace.
     #[must_use]
@@ -135,6 +136,7 @@ impl SkillRegistry {
 
 /// Find the project root (nearest directory with a valid `.git` marker), or fall back to `cwd`.
 fn find_project_root(cwd: &Path) -> PathBuf {
+    // An unreadable marker (Err) falls back to `cwd`: narrower than walking past it (chela#68).
     chela_policy::repo_root::find_repo_root(cwd)
         .ok()
         .flatten()

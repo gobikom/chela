@@ -7677,6 +7677,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn repo_root_reports_an_unreadable_dot_git_as_err() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let s = RepoRootScratch::new("eacces");
+        let dot = s.0.join(".git");
+        std::fs::create_dir(&dot).expect("mkdir");
+        std::fs::set_permissions(&dot, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        // Root ignores the mode bits, so the probe would succeed.
+        let readable = std::fs::read_dir(&dot).is_ok();
+        let found = super::repo_root::find_repo_root(&s.0);
+        std::fs::set_permissions(&dot, std::fs::Permissions::from_mode(0o755)).expect("restore");
+        if readable {
+            return;
+        }
+        assert!(found.is_err(), "{found:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn repo_root_follows_a_dot_git_symlink_and_a_head_symlink() {
         let s = RepoRootScratch::new("symlink");
         let real = s.0.join("real-gitdir");
