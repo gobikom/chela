@@ -883,9 +883,13 @@ chela orchestrate --issues 253,254 --repo OWNER/NAME --batch-id ID --gh-bin /abs
 ```
 
 Instead of a JSON file, chela fetches 1–50 distinct issues with `gh api repos/OWNER/NAME/issues/N`
-(`--gh-bin` is an absolute path; chela opens no sockets and reads no tokens). `gh` runs with a
-cleared environment that keeps only `HOME`, `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST`,
-`GH_ENTERPRISE_TOKEN` and `XDG_CONFIG_HOME`, a 1 MiB output cap and a 30 s limit. Each issue becomes
+(`--gh-bin` is an absolute path; chela opens no sockets and reads no token itself; it forwards
+`GH_TOKEN`/`GITHUB_TOKEN` to `gh` when set). `gh` runs with a cleared environment that keeps only
+`HOME`, `GH_TOKEN`, `GITHUB_TOKEN`, `XDG_CONFIG_HOME`, the proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`,
+`NO_PROXY` and their lowercase forms) and the CA locations (`SSL_CERT_FILE`, `SSL_CERT_DIR`), in its own
+process group, with a 1 MiB output cap and a 30 s limit. On timeout the whole group is killed, so a
+grandchild that holds the output pipe cannot hang chela. `--repo` is matched against the issue URL
+without regard to case. Each issue becomes
 one task with key `issue-N` and 3 attempts; the key, attempts and worker come only from the command line.
 
 - **Team authors only by default.** An issue whose author association is not `OWNER`, `MEMBER` or
@@ -903,6 +907,11 @@ one task with key `issue-N` and 3 attempts; the key, attempts and worker come on
 - **Resume without fetching.** Once the batch exists in the ledger, a rerun with the same issue
   numbers rebuilds it from the recorded specs (`using recorded snapshot (no fetch)`); edited issues
   and a failing `gh` change nothing. A different issue set is the usual membership error.
+  The recorded values win for `--repo` and `--agent`; if the new command line differs, one stderr
+  line per flag says `orchestrate: resume uses the recorded <flag> (<recorded>); the new value <new> is
+  ignored`. `--allow-external-author` is not recorded, so passing it on a resume only produces that
+  warning. The `fetched #N` lines appear only after every issue passed. The batch driver lock needs
+  the working directory the supervisor resolves, so it is taken after intake, not before.
 - `--agent NAME` (the subagent type) is required with the in-process worker and refused with others.
   A `--gate-file` that cannot be loaded stops the run before any `gh` call.
 
@@ -926,6 +935,11 @@ points, actions or decisions, a symlink, another owner, a group- or world-writab
 than 64 KiB or 256 rules are refused with exit 2 and a `line N` message before any task is
 submitted. Gate decisions in the ledger and report name the file as `rules:<8 hex of its
 sha256>`, and `chain` stays `[]` because orchestrate is the root of the gate chain.
+
+Rules apply to new decisions only. A human approval already recorded for a dispatch is honoured
+even if a later rule file would deny that point, and resuming a batch that used a rule file without
+`--gate-file` prints `orchestrate: this batch used a gate file before; resuming without --gate-file
+applies the default gate to new dispatches` (the default gate then applies to new dispatches).
 
 ### Approved PRD amendments and sampled evidence
 

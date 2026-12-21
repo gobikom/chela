@@ -27,6 +27,10 @@
 #   P12    hosted, full (fix round 1, the Bus-error link): `df -h /`, then the unused SDKs are
 #          removed and docker images pruned, then `df -h /` again, and exactly
 #          CARGO_PROFILE_{DEV,TEST}_DEBUG=line-tables-only reach GITHUB_ENV.
+#   P12b/c a failing SDK removal fails the script; a failing docker prune is only a warning.
+#   P15-17 scripts/ci-test.sh (the `cargo test` step): hosted = pinned nextest download + sha256
+#          check + `nextest run --no-fail-fast` + `cargo test --doc`; a sha mismatch runs no cargo;
+#          self-hosted/local = plain `cargo test --workspace --locked`.
 #   P13    hosted, full, no GITHUB_ENV: refused before anything is removed.
 #   P10 also checks that --system removes nothing and exports nothing.
 #   P14    every workflow job that runs cargo has a provision step (scripts/ci-provision.sh or
@@ -164,20 +168,93 @@ fi
 # P12/P13: the disk and debug-info step.
 : > "$ENVF"
 if run P12-hosted-disk-and-debuginfo 0 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_ENV="$ENVF"; then
-  order=$( (grep -nE '^df -h /$|^sudo rm -rf |^docker image prune -af$' "$LOG" || true) | cut -d: -f2- | tr '\n' '|')
-  if [ "$order" != "df -h /|sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL|docker image prune -af|df -h /|" ]; then
+  # The removals and the prune run concurrently: their order is free, but the first df must
+  # precede all of them, the last df must follow all of them, and each runs exactly once.
+  order=$( (grep -nE '^df -h /$|^sudo rm -rf |^docker image prune -af$' "$LOG" || true) | cut -d: -f2- | awk '/^df -h \/$/ {print "df"; next} {print "x"}' | tr '\n' '|')
+  removed=$( (grep -E '^sudo rm -rf ' "$LOG" || true) | LC_ALL=C sort | tr '\n' '|')
+  if [ "$order" != "df|x|x|x|x|x|df|" ]; then
     fail "P12: cleanup calls or their order: '$order'"
+  elif [ "$removed" != "sudo rm -rf /opt/ghc|sudo rm -rf /opt/hostedtoolcache/CodeQL|sudo rm -rf /usr/local/lib/android|sudo rm -rf /usr/share/dotnet|" ]; then
+    fail "P12: removed paths: '$removed'"
+  elif ! grep -q '^docker image prune -af$' "$LOG"; then
+    fail "P12: docker images not pruned"
   elif [ "$(cat "$ENVF")" != "RUSTUP_TOOLCHAIN=$CHANNEL
 CARGO_PROFILE_DEV_DEBUG=line-tables-only
 CARGO_PROFILE_TEST_DEBUG=line-tables-only" ]; then fail "P12: GITHUB_ENV holds '$(cat "$ENVF")'"
   else pass "P12-hosted-disk-and-debuginfo: df, SDKs removed, docker pruned, df; line-tables-only exported"; fi
 fi
+# P12b: a failing removal still fails the script (concurrent rm keeps the old failure
+# behaviour); a failing docker prune stays a warning.
+cp "$STUBS/sudo" "$SCRATCH/sudo.ok"
+printf '#!/bin/sh\necho "sudo $*" >> "%s"\ncase "$*" in *android*) exit 1;; esac\n' "$LOG" > "$STUBS/sudo"
+: > "$ENVF"
+if run P12b-hosted-removal-fails 1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_ENV="$ENVF"; then
+  if grep -q '^::error::ci-provision: removing an unused SDK directory failed' <<<"$OUT" && ! grep -q 'line-tables-only' "$ENVF"; then
+    pass "P12b-hosted-removal-fails: one failed rm fails the script before exporting debug-info"
+  else fail "P12b: wrong message or env written: $OUT"; fi
+fi
+cp "$SCRATCH/sudo.ok" "$STUBS/sudo"
+chmod +x "$STUBS/sudo"
+printf '#!/bin/sh\necho "docker $*" >> "%s"\nexit 1\n' "$LOG" > "$STUBS/docker"
+: > "$ENVF"
+if run P12c-hosted-prune-fails 0 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_ENV="$ENVF"; then
+  if grep -q '^::warning::docker image prune failed' <<<"$OUT" && grep -q 'line-tables-only' "$ENVF"; then
+    pass "P12c-hosted-prune-fails: warning only, debug-info still exported"
+  else fail "P12c: wrong output: $OUT"; fi
+fi
+printf '#!/bin/sh\necho "docker $*" >> "%s"\n' "$LOG" > "$STUBS/docker"
+chmod +x "$STUBS/docker"
 if run P13-hosted-no-github-env 1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted; then
   if grep -q '^sudo rm \|^docker ' "$LOG"; then fail "P13: removed or pruned without GITHUB_ENV: $(cat "$LOG")"
   elif grep -q '^rustup ' "$LOG"; then fail "P13: installed a toolchain before refusing a missing GITHUB_ENV: $(cat "$LOG")"
   elif grep -q '^::error::GITHUB_ENV is unset' <<<"$OUT"; then pass "P13-hosted-no-github-env: refused before any install or removal"
   else fail "P13: wrong message: $OUT"; fi
 fi
+
+
+# P15-P17: scripts/ci-test.sh, the `cargo test` step. Stubs: cargo and sha256sum log their call;
+# curl writes a real tarball holding a `cargo-nextest` member to the -o path.
+CT="$PWD/scripts/ci-test.sh"
+CTSTUBS="$SCRATCH/ct-stubs"
+mkdir -p "$CTSTUBS" "$SCRATCH/ct-tar" "$SCRATCH/ct-tmp"
+printf '#!/bin/sh\necho "cargo $*" >> "%s"\n' "$LOG" > "$CTSTUBS/cargo"
+printf '#!/bin/sh\necho "sha256sum $* $(cat)" >> "%s"\nexit "${STUB_SHA_EXIT:-0}"\n' "$LOG" > "$CTSTUBS/sha256sum"
+printf '#!/bin/sh\nwhile [ "$#" -gt 0 ]; do case "$1" in -o) out=$2; shift;; http*) url=$1;; esac; shift; done\necho "curl $url" >> "%s"\ncp "%s/n.tgz" "$out"\n' "$LOG" "$SCRATCH/ct-tar" > "$CTSTUBS/curl"
+chmod +x "$CTSTUBS"/*
+printf '#!/bin/sh\n' > "$SCRATCH/ct-tar/cargo-nextest"
+tar -czf "$SCRATCH/ct-tar/n.tgz" -C "$SCRATCH/ct-tar" cargo-nextest
+ct() { # ct <case> <want-exit> NAME=value...
+  local name=$1 want=$2 got=0
+  shift 2
+  CASES=$((CASES + 1))
+  : > "$LOG"
+  OUT=$(env -i PATH="$CTSTUBS:/usr/bin:/bin" HOME="$SCRATCH/home" RUNNER_TEMP="$SCRATCH/ct-tmp" "$@" bash "$CT" 2>&1) || got=$?
+  [ "$got" -eq "$want" ] || { fail "$name: exit $got, expected $want: $OUT"; return 1; }
+}
+PINVER=$(sed -n 's/^NEXTEST_VERSION=//p' "$CT")
+PINSHA=$(sed -n 's/^NEXTEST_SHA256=//p' "$CT")
+if ct P15-ci-test-hosted 0 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted; then
+  want="curl https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$PINVER/cargo-nextest-$PINVER-x86_64-unknown-linux-gnu.tar.gz
+sha256sum -c - $PINSHA  cargo-nextest-$PINVER-x86_64-unknown-linux-gnu.tar.gz
+cargo nextest --version
+cargo nextest run --workspace --locked --no-fail-fast
+cargo test --workspace --locked --doc"
+  if ! [[ "$PINVER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$PINSHA" =~ ^[0-9a-f]{64}$ ]]; then fail "P15: nextest pin is not an exact version plus a 64-hex sha256: '$PINVER' '$PINSHA'"
+  elif [ "$(cat "$LOG")" != "$want" ]; then fail "P15: calls were: $(cat "$LOG")"
+  else pass "P15-ci-test-hosted: pinned download, sha256 check, nextest run (no-fail-fast), doctests"; fi
+fi
+if ct P16-ci-test-sha-mismatch 1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted STUB_SHA_EXIT=1; then
+  if grep -q '^cargo ' "$LOG"; then fail "P16: ran cargo after a sha256 mismatch: $(cat "$LOG")"
+  elif grep -q '^::error::cargo-nextest .*sha256 mismatch' <<<"$OUT"; then pass "P16-ci-test-sha-mismatch: refused before any cargo command"
+  else fail "P16: wrong message: $OUT"; fi
+fi
+for arm in "self-hosted:GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted" "local:CT_LOCAL=1"; do
+  # shellcheck disable=SC2086
+  if ct "P17-ci-test-${arm%%:*}" 0 ${arm#*:}; then
+    if [ "$(cat "$LOG")" = "cargo test --workspace --locked" ]; then pass "P17-ci-test-${arm%%:*}: plain cargo test, no download"
+    else fail "P17 ${arm%%:*}: calls were: $(cat "$LOG")"; fi
+  fi
+done
 
 # P11: usage error.
 if run P11-bad-arg 2 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted -- --bogus; then

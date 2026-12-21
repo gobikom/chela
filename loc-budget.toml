@@ -2133,7 +2133,8 @@ chela-tui = 3950
 # 23452 -> 23479 (chela#254 PR3b, Refs #43, loc_bump): +27, the report joins mail rows by dispatch id. Measured by scripts/loc-gate.sh. No cap lowered.
 # 23479 -> 23882 (chela#253 PR3c, Refs #43, loc_bump): +403, the new orchestrate_issues.rs module (gh fetch, fence, spec builder) and the --issues parse and intake in orchestrate_cli.rs. Measured by scripts/loc-gate.sh. No cap lowered.
 # 23882 -> 23883 (chela#210, Refs #43, loc_bump): +1, the with_git_author wiring in main.rs. Measured by scripts/loc-gate.sh. No cap lowered.
-chela = 23883
+# 23882 -> 24004 (fuA2 batch, Refs #269 Refs #264 Refs #43, loc_bump): +122, gh process group kill and bounded reader join, resume warnings and gate-file resume warning in orchestrate_cli. Measured by scripts/loc-gate.sh. No cap lowered.
+chela = 24005
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2526,10 +2527,13 @@ chela = 23883
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 # chela epic 43 P5-d review round 1: total 113074 to 113131, measured by scripts/loc-gate.sh.
 [total]
+# 210 merged with origin/main 8e55da18: total 115929 to 116067, this PR adds 138 over its base 115807. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+max = 116067
 # 210 merged with origin/main 9dba70e9: total 115807 to 115945, this PR adds 138 over its base 115733. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 115945
 # loc_bump chela#210 fix1 (Refs #43): total 115865 to 115871 (+6: chela-tools +6, the inherited count cap and the git_author argument of execute_tool), measured by scripts/loc-gate.sh. No cap lowered.
 # loc_bump chela#210 (Refs #43): total 115733 to 115865 (+132: chela-kernel +63, chela-tools +68, chela +1), measured by scripts/loc-gate.sh. No cap lowered.
+# A2 merged with origin/main 9dba70e9: total 115807 to 115929, this PR adds 122 over its base 115733. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# loc_bump fuA2 (Refs #269 Refs #264 Refs #43): total 115733 to 115855 (+122, all in chela), measured by scripts/loc-gate.sh. No cap lowered.
 # loc_bump fuA1 (chela#262, Refs #43): total 115733 to 115807 (+74, all chela-context: cancel_checked, the live-lease guard and LiveLease error), measured by scripts/loc-gate.sh. No cap lowered.
 # loc_bump PR3c (chela#253, Refs #43): total 115308 to 115733 (+425: chela +403, chela-context +15, chela-kernel +7), measured by scripts/loc-gate.sh. No cap lowered.
 # fu-orch-mail resync after #260 merged with origin/main 279229d9: total 115192 to 115308, this PR adds 116 over its base 114918. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.

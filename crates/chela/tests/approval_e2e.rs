@@ -179,6 +179,15 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[header_end..]).into_owned())
 }
 
+/// `--result` refuses a parent directory that others can write. `tempfile` creates it at
+/// `0777 & !umask`, so a runner with umask 002 (the self-hosted goko runner; hosted VMs use
+/// 022) got a group-writable dir and the child exited 10 before any provider call. Pin 0700
+/// so the test does not depend on the host umask.
+fn private_dir(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[test]
 fn p5c2b2a_one_shot_writer_saves_supervised_policy_report() {
     // The command runs from an empty temp dir with no repository or configured remote.
@@ -186,6 +195,7 @@ fn p5c2b2a_one_shot_writer_saves_supervised_policy_report() {
     for supervised in [true, false] {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().canonicalize().unwrap();
+        private_dir(&dir);
         let result = dir.join("worker-result.json");
         let bodies = Arc::default();
         let url = mock_provider_with(bash_call_sse(command), Arc::clone(&bodies));
@@ -217,8 +227,10 @@ fn p5c2b2a_one_shot_writer_saves_supervised_policy_report() {
         let output = child.stdin(Stdio::null()).output().unwrap();
         assert!(
             output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+            "status {:?}\nstderr: {}\nstdout: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
         );
         assert!(bodies
             .lock()
@@ -251,6 +263,7 @@ fn p5c2b2b_chela_print_child_honours_grant_once() {
 
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().canonicalize().unwrap();
+    private_dir(&dir);
     let home = dir.join("chela-home");
     std::fs::create_dir(&home).unwrap();
     std::fs::write(
@@ -335,8 +348,10 @@ fn p5c2b2b_chela_print_child_honours_grant_once() {
         let output = child.stdin(Stdio::null()).output().unwrap();
         assert!(
             output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+            "status {:?}\nstderr: {}\nstdout: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
         );
         let bodies = bodies.lock().unwrap();
         let last: Value = serde_json::from_str(bodies.last().unwrap()).unwrap();

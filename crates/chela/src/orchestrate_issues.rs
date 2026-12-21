@@ -11,16 +11,25 @@ use sha2::{Digest, Sha256};
 
 const GH_OUT_MAX: usize = 1024 * 1024;
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for the stdout reader after `gh` is gone.
+const READER_GRACE: Duration = Duration::from_secs(2);
 const TITLE_MAX: usize = 200;
 const BODY_MAX: usize = 16 * 1024;
-/// The only variables `gh` inherits: its own auth and config locations.
-const GH_ENV: [&str; 6] = [
+/// The only variables `gh` inherits: its own auth and config locations, plus the proxy and CA
+/// settings it needs to reach github.com. None of the extras is a credential.
+const GH_ENV: [&str; 12] = [
     "HOME",
     "GH_TOKEN",
     "GITHUB_TOKEN",
-    "GH_HOST",
-    "GH_ENTERPRISE_TOKEN",
     "XDG_CONFIG_HOME",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
 ];
 /// Author associations that are trusted by default; anything else needs the operator override.
 const TEAM: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
@@ -90,9 +99,36 @@ pub(crate) struct Issue {
     pub association: String,
 }
 
+/// The reader's bytes, or `None` if it failed or is still blocked after `grace` (it is then left
+/// to end on its own: a grandchild that kept the pipe open must not hang chela).
+fn join_bounded(
+    reader: std::thread::JoinHandle<std::io::Result<Vec<u8>>>,
+    grace: Duration,
+) -> Option<Vec<u8>> {
+    let start = Instant::now();
+    while !reader.is_finished() && start.elapsed() < grace {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if reader.is_finished() {
+        reader.join().ok()?.ok()
+    } else {
+        None
+    }
+}
+
 /// One `gh api repos/OWNER/NAME/issues/N`, fully checked. Errors name the issue number and a fixed reason only:
 /// never `gh`'s stderr and never issue text.
 pub(crate) fn fetch(gh: &Path, repo: &str, n: u64, allow_external: bool) -> Result<Issue, String> {
+    fetch_with_timeout(gh, repo, n, allow_external, GH_TIMEOUT)
+}
+
+fn fetch_with_timeout(
+    gh: &Path,
+    repo: &str,
+    n: u64,
+    allow_external: bool,
+    timeout: Duration,
+) -> Result<Issue, String> {
     let fail = |why: &str| format!("issue #{n}: {why}");
     let mut cmd = Command::new(gh);
     // `gh issue view --json` has no author association field; the REST issue does.
@@ -107,6 +143,8 @@ pub(crate) fn fetch(gh: &Path, repo: &str, n: u64, allow_external: bool) -> Resu
             cmd.env(key, value);
         }
     }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = cmd.spawn().map_err(|_| fail("gh could not be started"))?;
     let mut stdout = child
         .stdout
@@ -122,7 +160,7 @@ pub(crate) fn fetch(gh: &Path, repo: &str, n: u64, allow_external: bool) -> Resu
     });
     let start = Instant::now();
     let mut status = None;
-    while start.elapsed() < GH_TIMEOUT {
+    while start.elapsed() < timeout {
         status = child
             .try_wait()
             .map_err(|_| fail("gh could not be awaited"))?;
@@ -132,32 +170,43 @@ pub(crate) fn fetch(gh: &Path, repo: &str, n: u64, allow_external: bool) -> Resu
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let Some(status) = status else {
+    if status.is_none() {
+        // The leader is not reaped yet, so its group id is still ours. Kill the whole group: a
+        // grandchild holding stdout would otherwise outlive `gh` and keep the pipe open.
+        #[cfg(unix)]
+        // SAFETY: `killpg` takes plain integers and touches no memory.
+        unsafe {
+            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
         let _ = child.kill();
         let _ = child.wait();
+    }
+    let bytes = join_bounded(reader, READER_GRACE);
+    // The cap comes before the exit status: a capped reader makes `gh` die of SIGPIPE (141).
+    if bytes.as_ref().is_some_and(|b| b.len() > GH_OUT_MAX) {
+        return Err(fail("gh output exceeds 1 MiB"));
+    }
+    let Some(status) = status else {
         return Err(fail("gh timed out"));
     };
-    let bytes = reader
-        .join()
-        .map_err(|_| fail("gh output unreadable"))?
-        .map_err(|_| fail("gh output unreadable"))?;
+    let bytes = bytes.ok_or_else(|| fail("gh output unreadable"))?;
     if !status.success() {
         return Err(fail(&format!(
             "gh failed (exit {})",
             status.code().map_or("signal".into(), |c| c.to_string())
         )));
     }
-    if bytes.len() > GH_OUT_MAX {
-        return Err(fail("gh output exceeds 1 MiB"));
-    }
     let raw: Raw = serde_json::from_slice(&bytes)
         .map_err(|_| fail("gh output is not the expected issue JSON"))?;
     if raw.pull_request.is_some() {
         return Err(fail("this is a pull request, not an issue"));
     }
-    let prefix = format!("https://github.com/{repo}/issues/{n}");
+    // GitHub owner and repo names are case-insensitive; `repo` is kept as the operator typed it.
+    let prefix = format!("https://github.com/{repo}/issues/{n}").to_ascii_lowercase();
     let own_url = raw
         .html_url
+        .to_ascii_lowercase()
         .strip_prefix(&prefix)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']));
     if raw.number != n || !own_url {
@@ -310,19 +359,71 @@ mod tests {
     }
 
     /// Read-only call to the real `gh` (needs auth and network): `cargo test -- --ignored`.
+    /// Set `CHELA_REAL_GH_ISSUE=owner/name#N` to an open issue; the test skips when it is unset.
     #[test]
     #[ignore = "calls the real gh against github.com"]
     fn real_gh_api_issue_parses() {
+        let Some(target) = std::env::var("CHELA_REAL_GH_ISSUE").ok() else {
+            eprintln!("skipped: set CHELA_REAL_GH_ISSUE=owner/name#N to an open issue");
+            return;
+        };
+        let (repo, n) = target
+            .split_once('#')
+            .and_then(|(r, n)| Some((r, n.parse::<u64>().ok()?)))
+            .expect("CHELA_REAL_GH_ISSUE must look like owner/name#N");
         let gh = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"]
             .into_iter()
             .map(Path::new)
             .find(|p| p.is_file())
             .expect("a gh binary");
-        let issue = fetch(gh, "gobikom/chela", 253, true).unwrap();
-        assert_eq!(issue.number, 253);
+        let issue = fetch(gh, repo, n, true).unwrap();
+        assert_eq!(issue.number, n);
         assert!(!issue.association.is_empty());
-        let pr = fetch(gh, "gobikom/chela", 267, true).unwrap_err();
-        assert!(pr.contains("pull request"), "{pr}");
+    }
+
+    /// A `gh` that leaves a grandchild holding stdout, then hangs: the timeout must kill the whole
+    /// group and return, not wait for the pipe to close.
+    #[test]
+    #[cfg(unix)]
+    fn timeout_kills_the_group_and_does_not_wait_for_a_grandchild() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        let pid_file = dir.path().join("grandchild.pid");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nsleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let started = Instant::now();
+        let err = fetch_with_timeout(&gh, "o/r", 1, true, Duration::from_secs(1)).unwrap_err();
+        let took = started.elapsed();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(took < Duration::from_secs(4), "returned after {took:?}");
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .to_string();
+        let gone = (0..40).any(|_| {
+            let alive = Command::new("/bin/kill")
+                .args(["-0", &pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if alive {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            !alive
+        });
+        if !gone {
+            let _ = Command::new("/bin/kill").args(["-9", &pid]).status();
+        }
+        assert!(gone, "grandchild {pid} survived the timeout");
     }
 
     #[test]

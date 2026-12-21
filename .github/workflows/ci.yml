@@ -253,16 +253,17 @@ jobs:
       # or either root stops being gitignored. Unscoped, so a PR that re-adds one fails.
       - name: vendored-skills gate
         run: ci/test-vendored-skills.sh
-      # Before cargo check, because a formatting failure is the cheapest one to report and
+      # Before clippy, because a formatting failure is the cheapest one to report and
       # needs no build. The tree was swept fmt-clean in the same PR that added this step:
       # a gate without a sweep fails on its first run, and a sweep without a gate drifts
       # back within weeks (chela#30).
       - name: cargo fmt
         run: cargo fmt --all --check
+      # clippy type-checks exactly what `cargo check --workspace --all-targets --locked` does
+      # (same package, target and feature selection), so a separate cargo check step after
+      # it only repeated that work.
       - name: cargo clippy
         run: bash scripts/ci-heavy.sh cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: cargo check
-        run: cargo check --workspace --all-targets --locked
       - name: cargo test
         # This runner (`[self-hosted, goko]`, not GitHub's `ubuntu-latest` — that was
         # never what `runs-on:` above named) CAN create unprivileged user namespaces
@@ -277,7 +278,10 @@ jobs:
         # CI runs the confinement tests to completion instead of stepping over them.
         env:
           CHELA_REQUIRE_CONFINEMENT: "1"
-        run: bash scripts/ci-heavy.sh cargo test --workspace --locked
+        # scripts/ci-test.sh: on the hosted pull_request runner it installs the pinned
+        # cargo-nextest and runs `cargo nextest run --workspace --no-fail-fast` plus the
+        # doctests; on goko (push) and locally it is plain `cargo test --workspace --locked`.
+        run: bash scripts/ci-heavy.sh bash scripts/ci-test.sh
       - name: LOC gate
         run: scripts/loc-gate.sh
       - name: LOC gate self-test
