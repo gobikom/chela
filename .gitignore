@@ -56,3 +56,6 @@ AGENTS.md
 
 # prp-framework install.sh drops an absolute-path symlink here; chela CI (gates-wired) requires every scripts/*.sh to be a wired gate, so keep it untracked
 scripts/gen-ai-context.sh
+
+# Per-agent cargo target dirs (review/test runs) must never be committed.
+/target-*/
