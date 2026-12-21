@@ -656,7 +656,7 @@ mod retry_tests {
         let path = root.join("fake-chela");
         let script = r#"#!/bin/sh
 for a in "$@"; do printf '%s\0' "$a"; done >> ARGV
-printf '\n' >> ARGV
+printf '\036' >> ARGV
 result=""; prev=""
 for a in "$@"; do
   [ "$prev" = "--result" ] && result="$a"
@@ -874,7 +874,7 @@ exit 0
         // Link 0 writes result-0 and exits 5; link 1 writes NOTHING and exits 0.
         let script = r#"#!/bin/sh
 for a in "$@"; do printf '%s\0' "$a"; done >> ARGV
-printf '\n' >> ARGV
+printf '\036' >> ARGV
 result=""; prev=""
 for a in "$@"; do
   [ "$prev" = "--result" ] && result="$a"
@@ -934,7 +934,7 @@ exit 0
         let (count, bin) = (root.join("count"), root.join("fake-chela"));
         let script = r#"#!/bin/sh
 for a in "$@"; do printf '%s\0' "$a"; done >> ARGV
-printf '\n' >> ARGV
+printf '\036' >> ARGV
 exit 0
 "#
         .replace("ARGV", &argv.display().to_string());

@@ -725,14 +725,15 @@ fn run_decision(
 }
 
 /// `chela tasks cancel <id> [--reason T] [--actor N] [--force]` (chela#255): recover a task
-/// stuck in a non-terminal state with one `Ledger::cancel` (status change and audit event in
-/// one transaction; actor `human:<actor>`, detail = the sanitized reason).
+/// stuck in a non-terminal state with one `Ledger::cancel_checked` (status change and audit
+/// event in one transaction; actor `human:<actor>`, detail = the sanitized reason).
 /// `queued` and `blocked` are always cancellable; `leased`/`running` only when the lease
 /// has expired (`lease_expires_ms <= now`) or under `--force` (a missing expiry is not
 /// proof of death, so it needs `--force` too). A forced live worker stops at the
 /// supervisor's next ownership check. `done`/`failed` are refused; `cancelled` is a no-op.
-/// The liveness read and the cancel are separate statements (like approve and `unblock`):
-/// a heartbeat in between makes the cancel behave like `--force`.
+/// The liveness check is part of the cancel's own `UPDATE` (chela#262), so a heartbeat or a
+/// re-lease between the scope read and the cancel cannot turn it into a forced cancel; the
+/// loser of a concurrent double cancel sees `already cancelled` and exits 0.
 fn run_cancel(
     options: &TasksOptions,
     db_path: &Path,
@@ -771,7 +772,6 @@ fn run_cancel(
         }
     };
     let was = row.status;
-    let mut forced = false;
     match was {
         TaskStatus::Cancelled => {
             let line = format!("task {id} is already cancelled");
@@ -785,25 +785,7 @@ fn run_cancel(
             );
             return ExitCode::TaskFailed;
         }
-        TaskStatus::Leased | TaskStatus::Running => {
-            let now = SystemClock.now_ms().unwrap_or(0);
-            if !row.lease_expires_ms.is_some_and(|expires| expires <= now) {
-                forced = true;
-                if !*force {
-                    let owner = row.lease_owner.as_deref().unwrap_or("unknown");
-                    let until = row.lease_expires_ms.map_or_else(
-                        || "has no recorded expiry".to_string(),
-                        |e| format!("is live for another {}s", ((e - now) / 1000).max(0)),
-                    );
-                    say(
-                        err,
-                        &format!("chela tasks: task {id} is {was} (owner {owner}; the lease {until}); pass --force to cancel it anyway"),
-                    );
-                    return ExitCode::TaskFailed;
-                }
-            }
-        }
-        TaskStatus::Queued | TaskStatus::Blocked => {}
+        TaskStatus::Leased | TaskStatus::Running | TaskStatus::Queued | TaskStatus::Blocked => {}
     }
     let by = sanitize_reason(&format!(
         "human:{}",
@@ -811,22 +793,40 @@ fn run_cancel(
     ));
     let why = reason.as_deref().unwrap_or("cancelled by human");
     let why = sanitize_reason(&redactor.one_line_safe(&sanitize_reason(why)));
-    let detail = if forced {
-        format!("forced (live lease): {why}")
-    } else {
-        why
+    // Liveness is decided inside the cancel's own UPDATE, not from the read above.
+    let forced = match Ledger::new(&mut db, &SystemClock).cancel_checked(*id, &by, &why, *force) {
+        Ok(outcome) => outcome.was_live,
+        Err(e) => {
+            let now = read(&db).ok().flatten();
+            let msg = match (&e, now) {
+                (LedgerError::AlreadyTerminal, Some(r)) if r.status == TaskStatus::Cancelled => {
+                    let line = format!("task {id} is already cancelled");
+                    let _ = writeln!(out, "{}", redactor.one_line_safe(&line));
+                    return ExitCode::Clean;
+                }
+                (LedgerError::LiveLease { expires_ms }, now) => {
+                    let (status, owner) = now.map_or((was, None), |r| (r.status, r.lease_owner));
+                    let owner = owner.as_deref().unwrap_or("unknown");
+                    let until = match (*expires_ms, SystemClock.now_ms()) {
+                        (Some(e), Ok(now)) => {
+                            format!("is live for another {}s", ((e - now) / 1000).max(0))
+                        }
+                        (Some(_), Err(_)) => {
+                            "is live (expiry unknown: clock unavailable)".to_string()
+                        }
+                        (None, _) => "has no recorded expiry".to_string(),
+                    };
+                    format!("chela tasks: task {id} is {status} (owner {owner}; the lease {until}); pass --force to cancel it anyway")
+                }
+                (LedgerError::InvalidTransition { .. } | LedgerError::AlreadyTerminal, Some(r)) => {
+                    format!("chela tasks: task {id} is now {}; not cancelled", r.status)
+                }
+                _ => format!("chela tasks: could not cancel the task: {e}"),
+            };
+            say(err, &msg);
+            return ExitCode::TaskFailed;
+        }
     };
-    if let Err(e) = Ledger::new(&mut db, &SystemClock).cancel(*id, &by, &detail) {
-        let now = read(&db).ok().flatten().map(|r| r.status);
-        let msg = match (&e, now) {
-            (LedgerError::InvalidTransition { .. } | LedgerError::AlreadyTerminal, Some(now)) => {
-                format!("chela tasks: task {id} is now {now}; not cancelled")
-            }
-            _ => format!("chela tasks: could not cancel the task: {e}"),
-        };
-        say(err, &msg);
-        return ExitCode::TaskFailed;
-    }
     let note = if forced {
         ", forced) — its worker stops at the supervisor's next lease check"
     } else {

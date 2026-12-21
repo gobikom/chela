@@ -145,6 +145,11 @@ pub enum LedgerError {
         from: TaskStatus,
         to: TaskStatus,
     },
+    /// `cancel_checked` without force: the lease is live (`None`: no recorded expiry, which
+    /// counts as live). The row is untouched.
+    LiveLease {
+        expires_ms: Option<i64>,
+    },
     /// Intake: `id` is the task holding the dedupe key. `append_event`: `id` is the event
     /// holding the idempotency key under another kind.
     DedupeConflict {
@@ -193,6 +198,7 @@ impl Display for LedgerError {
             Self::InvalidTransition { from, to } => {
                 write!(f, "ledger: cannot move a task from {from} to {to}")
             }
+            Self::LiveLease { .. } => write!(f, "ledger: the task's lease is live"),
             Self::DedupeConflict { id } => write!(
                 f,
                 "ledger: key already used by row {id} with a different spec, batch, max_attempts or kind"
@@ -264,6 +270,7 @@ impl LedgerError {
             | Self::AlreadyTerminal
             | Self::StaleLease
             | Self::InvalidTransition { .. }
+            | Self::LiveLease { .. }
             | Self::DedupeConflict { .. }
             | Self::InvalidSpec(_)
             | Self::SpecTooLarge
@@ -822,6 +829,37 @@ impl<'a> Ledger<'a> {
         self.step(s, &[&reason])
     }
 
+    /// [`Ledger::cancel`] with the liveness check inside the one guarded `UPDATE` (chela#262).
+    /// Without `force`, a leased or running task is cancellable only when its lease has
+    /// expired at the clock sampled under the write lock; a live lease, or one with no recorded
+    /// expiry, is `LiveLease` and the row is untouched. `was_live` says the lease was live at
+    /// that instant; a forced cancel of a live row is recorded as `forced (live lease)` (or
+    /// `forced (no lease expiry)`) in the reason and the event detail.
+    pub fn cancel_checked(
+        &mut self,
+        id: i64,
+        actor: &str,
+        reason: &str,
+        force: bool,
+    ) -> Result<CancelOutcome, LedgerError> {
+        need(actor, "actor")?;
+        let tx = crate::store::write_transaction(self.db)?;
+        let now = self.clock.now_ms()?;
+        let live = snapshot(&tx, id)?.filter(|c| lease_is_live(c, now));
+        let was_live = live.is_some();
+        let text = match (&live, force) {
+            (Some(c), true) if c.expires.is_none() => format!("forced (no lease expiry): {reason}"),
+            (Some(_), true) => format!("forced (live lease): {reason}"),
+            _ => reason.to_owned(),
+        };
+        let from = "'queued','leased','running','blocked'";
+        let mut s = Step::new(id, None, from, TaskStatus::Cancelled, ", reason=?3");
+        (s.actor, s.detail) = (Some(actor), Some(text.as_str()));
+        s.guard = (!force).then_some(CANCEL_UNLESS_LIVE);
+        step_in(tx, now, s, &[&text])?;
+        Ok(CancelOutcome { was_live })
+    }
+
     /// Resolves every lease of `(cwd, queue)` expired at `now` (`lease_expires_ms <= now`), in
     /// one transaction: back to `queued` (attempt kept) while `attempt < max_attempts`, else
     /// terminal `failed` with `reason = 'lease_exhausted'`. One event per row. Fail-closed (#84):
@@ -1095,38 +1133,7 @@ impl<'a> Ledger<'a> {
     fn step(&mut self, s: Step<'_>, extra: &[&dyn ToSql]) -> Result<(), LedgerError> {
         let tx = crate::store::write_transaction(self.db)?;
         let now = self.clock.now_ms()?;
-        let cur = snapshot(&tx, s.id)?;
-        let mut sql = format!("UPDATE ledger_tasks SET status='{}', updated_ms=?2", s.to);
-        sql.push_str(s.set);
-        if s.to != TaskStatus::Running {
-            sql.push_str(", ");
-            sql.push_str(LEASE_CLEAR);
-        }
-        if s.to.is_terminal() {
-            sql.push_str(", terminal_ms=?2");
-        }
-        sql.push_str(&format!(" WHERE id=?1 AND status IN ({})", s.from));
-        let mut p: Vec<&dyn ToSql> = vec![&s.id, &now];
-        if let Some(l) = s.lease {
-            sql.push_str(HOLDER);
-            p.extend([&l.token as &dyn ToSql, &l.attempt]);
-        }
-        p.extend_from_slice(extra);
-        if tx.execute(&sql, p.as_slice())? != 1 {
-            return Err(classify(cur, s.lease, now, s.to));
-        }
-        // One row changed, so the snapshot exists.
-        let cur = cur.ok_or(LedgerError::NotFound)?;
-        let actor = match s.actor {
-            Some(a) => a.to_owned(),
-            None => cur.owner.ok_or(LedgerError::Inconsistent {
-                task_id: s.id,
-                why: "held row has no lease owner",
-            })?,
-        };
-        event(&tx, s.id, cur.status, &actor, s.detail, now)?;
-        tx.commit()?;
-        Ok(())
+        step_in(tx, now, s, extra)
     }
 
     /// The `kind` events of `task_id`, oldest first, with their payload and creation time;
@@ -1155,6 +1162,9 @@ impl<'a> Ledger<'a> {
 /// ledger clock sampled under the write lock. A lease is expired at `lease_expires_ms == now`.
 const HOLDER: &str = " AND lease_token=?3 AND attempt=?4 AND lease_expires_ms > ?2";
 const LEASE_CLEAR: &str = "lease_token=NULL, lease_owner=NULL, lease_expires_ms=NULL";
+/// `cancel_checked` without force: queued and blocked rows, or a lease expired at `?2`.
+const CANCEL_UNLESS_LIVE: &str =
+    " AND (status IN ('queued','blocked') OR lease_expires_ms IS NOT NULL AND lease_expires_ms <= ?2)";
 const MAX_RESULT_BYTES: usize = 256 * 1024;
 
 /// One row transition for [`Ledger::step`]; `set` holds extra `, col=?n` clauses.
@@ -1167,12 +1177,14 @@ struct Step<'s> {
     /// `None`: the row's lease owner.
     actor: Option<&'s str>,
     detail: Option<&'s str>,
+    /// An extra `AND ...` fragment for the `UPDATE`'s `WHERE`; only `cancel_checked` sets it.
+    guard: Option<&'static str>,
 }
 
 impl<'s> Step<'s> {
     /// A holder step when `actor` is `None` (the event names the lease owner), else holder-less.
     fn new(id: i64, lease: Option<&'s Lease>, from: &'s str, to: TaskStatus, set: &'s str) -> Self {
-        let (actor, detail) = (None, None);
+        let (actor, detail, guard) = (None, None, None);
         Self {
             id,
             lease,
@@ -1181,12 +1193,78 @@ impl<'s> Step<'s> {
             set,
             actor,
             detail,
+            guard,
         }
     }
 
     fn holder(l: &'s Lease, from: &'s str, to: TaskStatus, set: &'s str) -> Self {
         Self::new(l.task_id, Some(l), from, to, set)
     }
+}
+
+/// [`Ledger::step`] on an open write transaction at the ledger clock sampled under its lock.
+fn step_in(
+    tx: rusqlite::Transaction<'_>,
+    now: i64,
+    s: Step<'_>,
+    extra: &[&dyn ToSql],
+) -> Result<(), LedgerError> {
+    let cur = snapshot(&tx, s.id)?;
+    let mut sql = format!("UPDATE ledger_tasks SET status='{}', updated_ms=?2", s.to);
+    sql.push_str(s.set);
+    if s.to != TaskStatus::Running {
+        sql.push_str(", ");
+        sql.push_str(LEASE_CLEAR);
+    }
+    if s.to.is_terminal() {
+        sql.push_str(", terminal_ms=?2");
+    }
+    sql.push_str(&format!(" WHERE id=?1 AND status IN ({})", s.from));
+    let mut p: Vec<&dyn ToSql> = vec![&s.id, &now];
+    if let Some(l) = s.lease {
+        sql.push_str(HOLDER);
+        p.extend([&l.token as &dyn ToSql, &l.attempt]);
+    }
+    if let Some(g) = s.guard {
+        sql.push_str(g);
+    }
+    p.extend_from_slice(extra);
+    if tx.execute(&sql, p.as_slice())? != 1 {
+        let live = cur
+            .as_ref()
+            .filter(|c| s.guard.is_some() && lease_is_live(c, now))
+            .map(|c| c.expires);
+        return Err(match (classify(cur, s.lease, now, s.to), live) {
+            (LedgerError::InvalidTransition { .. }, Some(expires_ms)) => {
+                LedgerError::LiveLease { expires_ms }
+            }
+            (e, _) => e,
+        });
+    }
+    // One row changed, so the snapshot exists.
+    let cur = cur.ok_or(LedgerError::NotFound)?;
+    let actor = match s.actor {
+        Some(a) => a.to_owned(),
+        None => cur.owner.ok_or(LedgerError::Inconsistent {
+            task_id: s.id,
+            why: "held row has no lease owner",
+        })?,
+    };
+    event(&tx, s.id, cur.status, &actor, s.detail, now)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Leased or running with a lease that is unexpired at `now` or has no recorded expiry.
+fn lease_is_live(c: &Cur, now: i64) -> bool {
+    matches!(c.status, TaskStatus::Leased | TaskStatus::Running)
+        && !c.expires.is_some_and(|e| e <= now)
+}
+
+/// What a `cancel_checked` did: `was_live` is the lease state at the UPDATE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelOutcome {
+    pub was_live: bool,
 }
 
 /// The row's state as the guard sees it, read inside the mutator's transaction.
@@ -4958,6 +5036,131 @@ mod tests {
             );
             assert_eq!(state(&db, id), after);
         }
+    }
+
+    /// chela#262: the liveness check is inside the cancel's `UPDATE`.
+    #[test]
+    fn cancel_checked_live_lease_is_refused_until_forced() {
+        let mut db = open("cc-live");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock); // lease expires at 2_000
+        let before = state(&db, l.task_id);
+        let err = lg(&mut db, &clock).cancel_checked(l.task_id, "op", "stop", false);
+        assert!(
+            matches!(
+                err,
+                Err(LedgerError::LiveLease {
+                    expires_ms: Some(2_000)
+                })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(state(&db, l.task_id), before);
+        let out = lg(&mut db, &clock)
+            .cancel_checked(l.task_id, "op", "stop", true)
+            .unwrap();
+        assert!(out.was_live);
+        let (r, ev) = state(&db, l.task_id);
+        assert_eq!(r.status, TaskStatus::Cancelled);
+        assert_eq!(r.reason.as_deref(), Some("forced (live lease): stop"));
+        assert_eq!(
+            ev.last().unwrap().detail.as_deref(),
+            Some("forced (live lease): stop")
+        );
+    }
+
+    #[test]
+    fn cancel_checked_expired_lease_needs_no_force() {
+        let mut db = open("cc-expired");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        clock.set(2_000); // expired at == now
+        let out = lg(&mut db, &clock)
+            .cancel_checked(l.task_id, "op", "stop", false)
+            .unwrap();
+        assert!(!out.was_live);
+        let (r, ev) = state(&db, l.task_id);
+        assert_eq!(
+            (r.status, r.reason.as_deref()),
+            (TaskStatus::Cancelled, Some("stop"))
+        );
+        assert_eq!(ev.last().unwrap().detail.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn cancel_checked_null_expiry_is_live() {
+        let mut db = open("cc-null");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        db.execute(
+            "UPDATE ledger_tasks SET lease_expires_ms=NULL WHERE id=?1",
+            [l.task_id],
+        )
+        .unwrap();
+        let before = state(&db, l.task_id);
+        let err = lg(&mut db, &clock).cancel_checked(l.task_id, "op", "stop", false);
+        assert!(
+            matches!(err, Err(LedgerError::LiveLease { expires_ms: None })),
+            "{err:?}"
+        );
+        assert_eq!(state(&db, l.task_id), before);
+        let out = lg(&mut db, &clock)
+            .cancel_checked(l.task_id, "op", "stop", true)
+            .unwrap();
+        assert!(out.was_live);
+        let detail = state(&db, l.task_id).1.pop().unwrap().detail;
+        assert_eq!(detail.as_deref(), Some("forced (no lease expiry): stop"));
+    }
+
+    #[test]
+    fn cancel_checked_queued_blocked_and_terminal() {
+        let mut db = open("cc-states");
+        let clock = FakeClock::new(1_000);
+        let blocked = running(&mut db, &clock);
+        lg(&mut db, &clock).block(&blocked, "g").unwrap();
+        let queued = add(&mut db, "{}", 3);
+        for id in [queued, blocked.task_id] {
+            let out = lg(&mut db, &clock).cancel_checked(id, "op", "s", false);
+            assert!(!out.unwrap().was_live);
+            assert_eq!(row(&db, id).status, TaskStatus::Cancelled);
+        }
+        // `force=true` on the terminal row it just cancelled, and on a missing row.
+        assert!(matches!(
+            lg(&mut db, &clock).cancel_checked(queued, "op", "s", true),
+            Err(LedgerError::AlreadyTerminal)
+        ));
+        assert!(matches!(
+            lg(&mut db, &clock).cancel_checked(999, "op", "s", false),
+            Err(LedgerError::NotFound)
+        ));
+    }
+
+    /// The caller's earlier read says "expired"; a re-lease by another connection before the
+    /// cancel makes the lease live again, and the cancel must refuse.
+    #[test]
+    fn cancel_checked_refuses_a_lease_renewed_after_the_read() {
+        let path = temp_db("cc-release");
+        let mut reader = Connection::open(&path).unwrap();
+        ensure_schema(&reader).unwrap();
+        let mut other = Connection::open(&path).unwrap();
+        ensure_schema(&other).unwrap();
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut reader, &clock);
+        clock.set(5_000); // the lease (to 2_000) has expired
+        let seen = row(&reader, l.task_id);
+        assert!(seen.lease_expires_ms.is_some_and(|e| e <= 5_000));
+        // Another process reclaims and re-leases the task in between.
+        lg(&mut other, &clock)
+            .reclaim_expired(&cwd_dir("w"), "q", "sweeper")
+            .unwrap();
+        assert_eq!(row(&other, l.task_id).status, TaskStatus::Queued);
+        let again = take(&mut other, &clock);
+        lg(&mut other, &clock).start(&again.lease).unwrap();
+        let before = state(&reader, l.task_id);
+        let err = lg(&mut reader, &clock).cancel_checked(l.task_id, "op", "stop", false);
+        assert!(matches!(err, Err(LedgerError::LiveLease { .. })), "{err:?}");
+        assert_eq!(state(&reader, l.task_id), before);
+        assert_eq!(row(&reader, l.task_id).status, TaskStatus::Running);
     }
 
     #[test]
