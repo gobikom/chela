@@ -2145,7 +2145,8 @@ chela-tui = 3950
 # 23882 -> 23883 (chela#210, Refs #43, loc_bump): +1, the with_git_author wiring in main.rs. Measured by scripts/loc-gate.sh. No cap lowered.
 # 23882 -> 24004 (fuA2 batch, Refs #269 Refs #264 Refs #43, loc_bump): +122, gh process group kill and bounded reader join, resume warnings and gate-file resume warning in orchestrate_cli. Measured by scripts/loc-gate.sh. No cap lowered.
 # 24005 -> 24045 (#222 #223 #231, Refs #43, loc_bump): exact +40, supervisor exec-claude deferred load warnings and cwd-error note, mask_home for the mailbox-off cause. Measured via scripts/loc-gate.sh. No cap lowered.
-chela = 24045
+# 24045 -> 24082 (chela#216.1): proactive watch fixed-text ledger error rendering
+chela = 24082
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

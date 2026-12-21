@@ -13951,7 +13951,7 @@ mod tests {
     /// Only direct `io::stderr()` writes land there (the harness captures `eprintln!`), which
     /// is what the warning paths use; callers filter by a unique marker.
     #[cfg(unix)]
-    fn capture_fd2(f: impl FnOnce()) -> String {
+    pub(crate) fn capture_fd2(f: impl FnOnce()) -> String {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         /// Puts fd 2 back when dropped, also when `f` panics.
         struct Restore(libc::c_int);
@@ -23613,21 +23613,39 @@ mod p3b1b_ceiling_tests {
         ConfinementContext::with_trusted(roots.collect()).unwrap()
     }
 
+    /// chela#227.1: the dropped-tool warning, run for real in a child test process (libtest
+    /// swallows an in-process `eprintln!`), prints only its fixed line: a credential-shaped
+    /// dropped name never reaches stderr.
     #[test]
-    fn f213_dropped_tool_warning_uses_a_fixed_message() {
-        let body = include_str!("main.rs")
-            .split_once("\nfn subagent_ceiling(")
-            .unwrap()
-            .1;
-        let body = body.split_once("\n}\n").unwrap().0;
-        let warning = body
-            .lines()
-            .find(|line| line.contains("no subagent gets"))
+    fn f227_dropped_tool_warning_prints_only_the_fixed_line() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "p3b1b_ceiling_tests::f227_dropped_tool_warning_child",
+                "--nocapture",
+            ])
+            .env("CHELA_TEST_F227_CHILD", "1")
+            .output()
             .unwrap();
+        assert!(out.status.success(), "child failed: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
-            warning.trim(),
-            r#"eprintln!("[agents] WARNING: discarded tool names that are not single CLI tokens; no subagent gets them");"#
+            stderr.lines().collect::<Vec<_>>(),
+            ["[agents] WARNING: discarded tool names that are not single CLI tokens; no subagent gets them"]
         );
+        let all = format!("{stderr}{}", String::from_utf8_lossy(&out.stdout));
+        assert!(!all.contains("F227LEAK"), "{all}");
+    }
+
+    /// Child half: a no-op unless the parent set the env gate.
+    #[test]
+    fn f227_dropped_tool_warning_child() {
+        if std::env::var_os("CHELA_TEST_F227_CHILD").is_none() {
+            return;
+        }
+        let cred = format!("sk-ant-api03-F227LEAK{} x", "Q".repeat(24));
+        let ceiling = plain(&set(&["bash", &cred]));
+        assert_eq!(ceiling.dropped_tools(), [cred.as_str()]); // the warning branch ran
     }
 
     /// `subagent_ceiling` with the policy auto-detected allow-all, no roots and no gh, tmux or
