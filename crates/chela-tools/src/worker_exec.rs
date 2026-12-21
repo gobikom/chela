@@ -315,7 +315,7 @@ fn stop(
     #[cfg(test)]
     chela_policy::process_registry::seam("exec-worker-stop");
     let note = subagent::terminate(child, pgid);
-    if matches!(child.try_wait(), Ok(Some(_))) {
+    if subagent::leader_gone(child) {
         guard.mark_reaped();
     }
     note
@@ -474,6 +474,8 @@ fn supervise(
                 let note = if reaped_elsewhere(&error) {
                     guard.mark_reaped();
                     drop(group.take());
+                    #[cfg(test)]
+                    chela_policy::process_registry::seam("exec-worker-echild-handled");
                     None
                 } else {
                     stop(child, pgid, guard)
@@ -1039,6 +1041,8 @@ mod tests {
         }
         let stops = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&stops);
+        let handled = Arc::new(AtomicUsize::new(0));
+        let handled_counter = Arc::clone(&handled);
         let thread = std::thread::current().id();
         set_seam_for_tests(Some(Box::new(move |point| {
             if std::thread::current().id() != thread {
@@ -1055,13 +1059,20 @@ mod tests {
                 "exec-worker-stop" => {
                     counter.fetch_add(1, Ordering::SeqCst);
                 }
+                // chela#296: the group is unregistered before the branch returns, not only
+                // when `supervise` drops its argument.
+                "exec-worker-echild-handled" => {
+                    assert!(!is_tracked_for_tests(pgid), "group still tracked");
+                    handled_counter.fetch_add(1, Ordering::SeqCst);
+                }
                 _ => {}
             }
         })));
         let _hook = crate::subagent::tests::SeamPanicHook;
+        let mut guard = subagent::PanicKillGuard::new(pid);
         let ended = supervise(
             &mut child,
-            &mut subagent::PanicKillGuard::new(pid),
+            &mut guard,
             &job(1, "{}"),
             &paths,
             &logs,
@@ -1084,7 +1095,36 @@ mod tests {
             )
         );
         assert_eq!(stops.load(Ordering::SeqCst), 0, "stop() must not run");
+        assert_eq!(handled.load(Ordering::SeqCst), 1, "ECHILD branch ran once");
+        assert!(
+            guard.is_reaped(),
+            "guard must be marked reaped after ECHILD"
+        );
         assert!(!is_tracked_for_tests(pgid), "group stays unregistered");
+    }
+
+    /// chela#296: `stop` marks the guard reaped when the leader was reaped elsewhere (ECHILD),
+    /// so a panic cannot signal a reused pid.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn f296_stop_marks_guard_reaped_after_echild() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut status = 0;
+        // SAFETY: reaps our own child (blocking until it exits).
+        assert_eq!(
+            unsafe { libc::waitpid(pid as i32, &mut status, 0) },
+            pid as i32
+        );
+        let mut guard = subagent::PanicKillGuard::new(pid);
+        let note = stop(&mut child, pid as i32, &mut guard);
+        assert!(note.unwrap_or_default().contains("reaped elsewhere"));
+        assert!(guard.is_reaped());
     }
 
     fn worker_for(f: &Fixture, stall: Option<Duration>) -> ExecWorker<ChelaPrint> {

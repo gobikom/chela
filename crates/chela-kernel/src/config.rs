@@ -65,7 +65,11 @@ impl Display for ConfigError {
         match self {
             Self::Io(error) => write!(f, "{error}"),
             Self::Parse { path, message } => {
-                write!(f, "invalid config at {}: {message}", path.display())
+                write!(
+                    f,
+                    "invalid config at {}: {message}",
+                    shown_config_path(path)
+                )
             }
             Self::Field { key, message } => write!(f, "invalid config value for {key}: {message}"),
             Self::McpField(server, _, message) => {
@@ -76,6 +80,31 @@ impl Display for ConfigError {
             }
         }
     }
+}
+
+/// #295: a config path names its root as `$CHELA_HOME` or `$HOME` (longest whole-component
+/// prefix), never the host spelling; a path under neither shows only its file name.
+fn shown_config_path(path: &Path) -> String {
+    let chela = std::env::var_os(CHELA_HOME_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let mut roots: Vec<(&str, PathBuf)> = [("$CHELA_HOME", chela), ("$HOME", home_env())]
+        .into_iter()
+        .filter_map(|(name, root)| Some((name, root?)))
+        .collect();
+    roots.sort_by_key(|(_, root)| std::cmp::Reverse(root.components().count()));
+    roots
+        .iter()
+        .find_map(|(name, root)| {
+            let rest = path.strip_prefix(root).ok()?;
+            Some(format!("{name}/{}", rest.display()))
+        })
+        .unwrap_or_else(|| {
+            path.file_name().map_or_else(
+                || "<config>".into(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        })
 }
 
 impl std::error::Error for ConfigError {}
@@ -2209,6 +2238,67 @@ mod tests {
         assert_eq!(actual, path);
         assert!(message.contains("line 2, column "), "{message}");
         assert!(!message.contains("private-marker"), "{message}");
+    }
+
+    /// chela#295: the parse error names its file under `$CHELA_HOME` / `$HOME`, never by the
+    /// host spelling (which can carry a credential-shaped directory name).
+    #[test]
+    fn f295_parse_error_display_masks_home_roots() {
+        let base = temp_home("f295");
+        let home = base.join("api_key=F295A");
+        std::fs::create_dir_all(home.join(".chela")).unwrap();
+        let home_s = home.to_str().unwrap();
+        make_chela_dir(&home, 0o700);
+        let config = home.join(".chela/config.json");
+        std::fs::write(&config, "{ not json").unwrap();
+        chmod_file(&config);
+        let load = || super::ChelaConfig::load().unwrap_err().to_string();
+        // 1: default home, so the root is `$HOME`.
+        let shown = with_env(&[("HOME", Some(home_s)), (CHELA_HOME_ENV, None)], load);
+        assert!(
+            shown.contains("invalid config at $HOME/.chela/config.json:"),
+            "{shown}"
+        );
+        assert!(!shown.contains("F295A"), "{shown}");
+        // 2: an explicit `CHELA_HOME` under HOME: the longer root wins.
+        let chela = home.join("ch");
+        std::fs::create_dir_all(&chela).unwrap();
+        std::fs::write(chela.join("config.json"), "{ not json").unwrap();
+        let chela_s = chela.to_str().unwrap();
+        let shown = with_env(
+            &[("HOME", Some(home_s)), (CHELA_HOME_ENV, Some(chela_s))],
+            load,
+        );
+        assert!(
+            shown.contains("invalid config at $CHELA_HOME/config.json:"),
+            "{shown}"
+        );
+        assert!(!shown.contains("F295A"), "{shown}");
+        // 3: the host `workers.toml`.
+        let workers = home.join(".chela/workers.toml");
+        std::fs::write(&workers, "[[worker]]\nname = 'x\n").unwrap();
+        chmod_file(&workers);
+        let shown = with_env(&[("HOME", Some(home_s)), (CHELA_HOME_ENV, None)], || {
+            super::load_workers(&home).unwrap_err().to_string()
+        });
+        assert!(
+            shown.contains("invalid config at $HOME/.chela/workers.toml:"),
+            "{shown}"
+        );
+        assert!(!shown.contains("F295A"), "{shown}");
+        // 4: outside both roots only the file name is shown.
+        let shown = with_env(
+            &[("HOME", Some("/nonexistent-home")), (CHELA_HOME_ENV, None)],
+            || {
+                super::ConfigError::Parse {
+                    path: workers.clone(),
+                    message: "m".into(),
+                }
+                .to_string()
+            },
+        );
+        assert_eq!(shown, "invalid config at workers.toml: m");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

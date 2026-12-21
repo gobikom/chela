@@ -2630,7 +2630,7 @@ impl SubagentContext {
                     return Wait::Exited(status);
                 }
                 Ok(None) => {}
-                Err(e) => return Wait::Failed(e.to_string()),
+                Err(e) => return failed_wait(guard, &e),
             }
             // Read per poll, not captured at build: the process-wide token (session
             // mode, or plain --interactive, chela#827 PR-A) is installed after this build (chela#750 review F2).
@@ -2658,7 +2658,7 @@ impl SubagentContext {
             let stalled = last_progress.elapsed() >= self.stall;
             if cancelled || capped.is_some() || stalled {
                 let note = terminate(child, pgid);
-                if matches!(child.try_wait(), Ok(Some(_))) {
+                if leader_gone(child) {
                     guard.mark_reaped();
                 }
                 drop(group);
@@ -2863,6 +2863,11 @@ impl PanicKillGuard {
     pub(crate) fn mark_reaped(&self) {
         self.reaped.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_reaped(&self) -> bool {
+        self.reaped.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl Drop for PanicKillGuard {
@@ -2963,10 +2968,68 @@ pub(crate) fn terminate(child: &mut Child, _pgid: i32) -> Option<String> {
     kill_and_reap(child)
 }
 
+/// The leader is reaped (by us or, on ECHILD, elsewhere): its pid and pgid may be reused,
+/// so a [`PanicKillGuard`] must be marked reaped (chela#296).
+#[cfg(unix)]
+pub(crate) fn leader_gone(child: &mut Child) -> bool {
+    match child.try_wait() {
+        Ok(status) => status.is_some(),
+        Err(error) => error.raw_os_error() == Some(libc::ECHILD),
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn leader_gone(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(Some(_)))
+}
+
+/// A failed `try_wait` in the subagent wait loop. ECHILD means the leader was reaped elsewhere,
+/// so the guard must not act on its possibly reused pid (chela#296).
+fn failed_wait(guard: &PanicKillGuard, error: &std::io::Error) -> Wait {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ECHILD) {
+        guard.mark_reaped();
+    }
+    Wait::Failed(error.to_string())
+}
+
+/// Probes the leader without reaping it: `waitid(WNOWAIT)` leaves a zombie in place, and a
+/// zombie still pins its pgid. True only on ECHILD, the leader reaped elsewhere (chela#296).
+#[cfg(unix)]
+fn leader_reaped_elsewhere(pid: u32) -> bool {
+    // SAFETY: an all-zero siginfo_t is a valid out-parameter; WNOHANG|WNOWAIT neither block
+    // nor consume the child's status.
+    let rc = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+}
+
 /// SIGTERM the group, [`TERM_GRACE`] for it to exit, then SIGKILL only if the group is
 /// still alive, then a bounded reap. The note names a kill error or a leader still running.
+/// A leader reaped elsewhere (ECHILD) gets no signal at all, since its pgid may be reused,
+/// so descendants it left behind can survive (chela#296).
 #[cfg(unix)]
 pub(crate) fn terminate(child: &mut Child, pgid: i32) -> Option<String> {
+    // chela#296: a leader reaped elsewhere (ECHILD) may have freed `-pgid` for reuse, so
+    // no signal goes to it. Probe before SIGTERM without reaping, and again in every poll.
+    let gone = |error: &std::io::Error| {
+        (error.raw_os_error() == Some(libc::ECHILD)).then(|| {
+            format!(
+                "wait failed: {error}; reaped elsewhere, group not signalled \
+                 (descendants may survive)"
+            )
+        })
+    };
+    if leader_reaped_elsewhere(child.id()) {
+        return gone(&std::io::Error::from_raw_os_error(libc::ECHILD));
+    }
     let mut errors = Vec::new();
     if let Some(error) = signal_group(pgid, libc::SIGTERM) {
         errors.push(error);
@@ -2978,6 +3041,9 @@ pub(crate) fn terminate(child: &mut Child, pgid: i32) -> Option<String> {
             Ok(Some(_)) => reaped = true,
             Ok(None) => std::thread::sleep(POLL),
             Err(error) => {
+                if let Some(note) = gone(&error) {
+                    return Some(note);
+                }
                 errors.push(format!("wait failed: {error}"));
                 break;
             }
@@ -4917,6 +4983,214 @@ pub(crate) mod tests {
         let note = note.unwrap_or_default();
         assert!(!note.contains("not reaped"), "{note}");
         assert!(!alive(&pid.to_string()), "child survived");
+    }
+
+    /// SIGKILLs a process group on drop, so a failed assert cannot leak a straggler.
+    #[cfg(unix)]
+    struct GroupKill(i32);
+
+    #[cfg(unix)]
+    impl Drop for GroupKill {
+        fn drop(&mut self) {
+            // SAFETY: the group is one this test spawned.
+            unsafe { libc::kill(-self.0, libc::SIGKILL) };
+        }
+    }
+
+    /// Spawns a leader in its own group that starts a straggler (recording any SIGTERM in
+    /// `termed`, and surviving it when `ignore_term`), then runs `leader_tail`. Returns once
+    /// the straggler is ready.
+    #[cfg(unix)]
+    fn spawn_straggler_group(
+        dir: &Path,
+        ignore_term: bool,
+        leader_tail: &str,
+    ) -> (Child, GroupKill) {
+        let (ready, termed) = (dir.join("ready"), dir.join("termed"));
+        let on_term = if ignore_term {
+            format!("touch '{}'", termed.display())
+        } else {
+            format!("touch '{}'; exit 0", termed.display())
+        };
+        let script = format!(
+            "( trap \"{on_term}\" TERM; touch '{}'; while :; do sleep 0.05; done ) & \
+             while [ ! -e '{}' ]; do sleep 0.01; done; {leader_tail}",
+            ready.display(),
+            ready.display()
+        );
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let child = cmd.spawn().expect("spawn");
+        let kill = GroupKill(child.id() as i32);
+        (child, kill)
+    }
+
+    /// chela#296: the leader was reaped behind std's back, so its pgid may be reused. No
+    /// signal may reach `-pgid`; the straggler stands in for a reused group. It records any
+    /// SIGTERM in `termed` and (when `ignore_term`) survives it, so SIGTERM and SIGKILL are
+    /// told apart.
+    #[cfg(unix)]
+    fn terminate_after_echild(ignore_term: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, _kill) = spawn_straggler_group(dir.path(), ignore_term, "exit 0");
+        let pid = child.id() as i32;
+        let mut status = 0;
+        // SAFETY: reaps the leader this test spawned; it exits on its own once `ready` exists.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        let note = terminate(&mut child, pid);
+        std::thread::sleep(Duration::from_millis(300)); // let a stray signal land
+        let alive = unsafe { libc::kill(-pid, 0) } == 0;
+        assert!(
+            !dir.path().join("termed").exists(),
+            "terminate sent SIGTERM after ECHILD"
+        );
+        assert!(alive, "terminate signalled a group after ECHILD");
+        let note = note.unwrap_or_default();
+        assert!(note.contains("reaped elsewhere"), "{note}");
+        assert!(note.contains("descendants may survive"), "{note}");
+    }
+
+    /// Blocks until `pid` has exited, without reaping it.
+    #[cfg(unix)]
+    fn wait_for_zombie(pid: i32) {
+        // SAFETY: blocking WNOWAIT probe of a child this test spawned.
+        let rc = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(rc, 0);
+    }
+
+    /// The pre-probe must not reap: a zombie leader still pins its pgid, and reaping it
+    /// first would free the pgid before SIGTERM goes out (review A M2).
+    #[cfg(unix)]
+    #[test]
+    fn f296_pre_probe_does_not_reap_a_zombie_leader() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exit 0"]);
+        let mut child = cmd.spawn().expect("spawn");
+        wait_for_zombie(child.id() as i32);
+        assert!(
+            !leader_reaped_elsewhere(child.id()),
+            "a zombie is not reaped elsewhere"
+        );
+        assert!(
+            matches!(child.try_wait(), Ok(Some(_))),
+            "the probe consumed the zombie's status"
+        );
+    }
+
+    /// An exited, unreaped leader whose group still has a live straggler: `terminate` still
+    /// signals the group, since the zombie keeps the pgid unreusable.
+    #[cfg(unix)]
+    #[test]
+    fn f296_terminate_still_signals_the_group_of_a_zombie_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, _kill) = spawn_straggler_group(dir.path(), false, "exit 0");
+        let pid = child.id() as i32;
+        wait_for_zombie(pid);
+        let note = terminate(&mut child, pid);
+        // SIGTERM may land or the leader's reap may bring the SIGKILL first: either ends it.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while unsafe { libc::kill(-pid, 0) } == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            unsafe { libc::kill(-pid, 0) } != 0,
+            "the straggler was never signalled; note: {note:?}"
+        );
+        assert!(!note.unwrap_or_default().contains("reaped elsewhere"));
+    }
+
+    /// Review B M1: the leader is reaped elsewhere during the TERM grace. The poll-loop arm
+    /// must stop before SIGKILL, so the TERM-ignoring straggler survives. A helper thread
+    /// reaps the leader the moment it exits (waitid WNOWAIT, then waitpid); only a poll
+    /// landing inside that microsecond gap could reap first, which cannot fail the arm check
+    /// the wrong way except as a rare false red.
+    #[cfg(unix)]
+    #[test]
+    fn f296_terminate_stops_when_the_leader_is_reaped_during_the_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, _kill) =
+            spawn_straggler_group(dir.path(), true, "trap '' TERM; sleep 0.4; exit 0");
+        let pid = child.id() as i32;
+        while !dir.path().join("ready").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let reaper = std::thread::spawn(move || {
+            wait_for_zombie(pid);
+            let mut status = 0;
+            // SAFETY: reaps the leader this test spawned.
+            unsafe { libc::waitpid(pid, &mut status, 0) };
+        });
+        let note = terminate(&mut child, pid);
+        reaper.join().unwrap();
+        std::thread::sleep(Duration::from_millis(300)); // let a stray SIGKILL land
+        let alive = unsafe { libc::kill(-pid, 0) } == 0;
+        assert!(
+            alive,
+            "terminate SIGKILLed the group after the leader was reaped elsewhere"
+        );
+        let note = note.unwrap_or_default();
+        assert!(note.contains("reaped elsewhere"), "{note}");
+    }
+
+    /// Review B L3: an ECHILD from the subagent wait loop marks the guard reaped.
+    #[cfg(unix)]
+    #[test]
+    fn f296_failed_wait_marks_guard_reaped_on_echild() {
+        // Disarmed: a failing assert must not let the guard signal a real pid on unwind.
+        let mut guard = PanicKillGuard::new(u32::MAX);
+        guard.disarm();
+        let other = std::io::Error::from_raw_os_error(libc::EINVAL);
+        assert!(matches!(failed_wait(&guard, &other), Wait::Failed(_)));
+        assert!(!guard.is_reaped());
+        let echild = std::io::Error::from_raw_os_error(libc::ECHILD);
+        assert!(matches!(failed_wait(&guard, &echild), Wait::Failed(_)));
+        assert!(guard.is_reaped());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f296_leader_gone_covers_exited_reaped_elsewhere_and_running() {
+        let spawn = |script: &str| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", script]);
+            cmd.spawn().expect("spawn")
+        };
+        let mut running = spawn("sleep 30");
+        assert!(!leader_gone(&mut running));
+        let _ = running.kill();
+        let _ = running.wait();
+        assert!(leader_gone(&mut running), "reaped by std");
+        let mut elsewhere = spawn("exit 0");
+        let pid = elsewhere.id() as i32;
+        let mut status = 0;
+        // SAFETY: reaps the child this test spawned.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(leader_gone(&mut elsewhere), "ECHILD means reaped elsewhere");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f296_terminate_after_echild_sends_no_sigkill() {
+        // The straggler ignores TERM, so only a SIGKILL could end it.
+        terminate_after_echild(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f296_terminate_after_echild_sends_no_sigterm() {
+        terminate_after_echild(false);
     }
 
     /// chela#1173 (C3): a later fatal with a non-string message keeps the earlier string.
