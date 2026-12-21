@@ -7,6 +7,17 @@ version = "1.60.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
+# chela#272: the profile .github/workflows/release.yml builds distribution binaries with. It is
+# used by nothing else: the deploy build (cargo build --release) is unchanged. `panic` stays
+# "unwind" on purpose: chela-kernel turns a panicking gate into a Deny with catch_unwind
+# (gate.rs, test t07_panic_is_deny_and_does_not_unwind), and `panic = "abort"` would make that
+# a crash.
+[profile.dist]
+inherits = "release"
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+
 # Pinned to match the vendored claw-code snapshot (vendor/MANIFEST.md) so the
 # extracted code compiles against the dependency versions it was written for.
 [workspace.dependencies]
