@@ -585,6 +585,19 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             )
         }
         Err(message) => {
+            let bin_refusal = |tail: &str| {
+                // Only this flag's trust refusals: the operator path in them is sanitised here.
+                let mut note = Vec::new();
+                sessions::load_session_redactor(&mut note).one_line_safe(tail)
+            };
+            if args.first().is_some_and(|arg| arg == "orchestrate")
+                && message
+                    .strip_prefix("chela orchestrate: ")
+                    .is_some_and(|rest| rest.starts_with(supervisor_cli::BIN_REFUSED))
+            {
+                eprintln!("chela: {}", bin_refusal(&message));
+                return exit(ExitCode::PolicyBlock);
+            }
             if args.first().is_some_and(|arg| arg == "orchestrate")
                 || (args.first().is_some_and(|arg| arg == "supervisor")
                     && message.starts_with("chela supervisor: queue prefix "))
@@ -598,12 +611,17 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                     .any(|pair| pair[0] == "--worker" && pair[1] == "exec-claude")
                 && (matches!(
                     message.as_str(),
-                    "--worker exec-claude requires --claude-bin" | "--claude-bin requires a value"
-                ) || message.starts_with("--claude-bin must ")
-                    || message.starts_with("--claude-bin directory must "))
+                    "--worker exec-claude requires --claude-bin"
+                        | "--claude-bin requires a value"
+                        | "--claude-bin must be an absolute path"
+                        | "--claude-bin must be an existing file"
+                ) || message.starts_with(supervisor_cli::BIN_REFUSED))
             {
-                // Fixed text per reason; the trust refusals append the operator-given path.
-                eprintln!("chela supervisor: exec-claude refused: {message}");
+                // Fixed text per reason; the trust refusals carry the operator-given path.
+                eprintln!(
+                    "chela supervisor: exec-claude refused: {}",
+                    bin_refusal(&message)
+                );
                 return exit(ExitCode::PolicyBlock);
             }
             if matches!(args.first().map(String::as_str), Some("models" | "auth"))

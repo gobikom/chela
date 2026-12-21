@@ -129,6 +129,10 @@ impl SupervisorCliOptions {
     }
 }
 
+/// Marks a `--claude-bin` trust refusal (every `trusted_worker_bin` error); main prints only
+/// these through the redactor, as one line, with the operator-given path appended.
+pub(crate) const BIN_REFUSED: &str = "--claude-bin: ";
+
 pub(crate) const ORCHESTRATE_PREFIX: &str = "orchestrate:";
 
 #[rustfmt::skip]
@@ -141,7 +145,7 @@ impl WorkerChoice {
         let path = PathBuf::from(value);
         if !path.is_absolute() { return Err("--claude-bin must be an absolute path".into()); }
         if !path.is_file() { return Err("--claude-bin must be an existing file".into()); }
-        chela_kernel::config::trusted_worker_bin(&path, "--claude-bin").map_err(|e| format!("{e}: {value}"))
+        chela_kernel::config::trusted_worker_bin(&path, "the binary").map_err(|e| format!("{BIN_REFUSED}{e}: {value}"))
     }
 
     pub(crate) fn validate_bin(&self, has_bin: bool) -> Result<(), String> {

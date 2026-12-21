@@ -2170,7 +2170,8 @@ chela-tui = 3950
 # 24045 -> 24082 (chela#216.1): proactive watch fixed-text ledger error rendering
 # 24082 -> 24092 (chela#300, Refs #43, loc_bump): exact +10, the WatchTestHooks clock and sweep fault methods and fields in the ledger watch, net of ledger_error_text now calling safe_detail. Measured via scripts/loc-gate.sh. No cap lowered.
 # 24092 -> 24096 (chela#280 chela#279, Refs #43, loc_bump): exact +4, the with_git_author wiring line plus the cfg-test registry pin hooks in model_registry_home and model_registry_env, which the gate counts as production because an attribute on a statement is bodyless. Measured 24092 at origin/main 165ef88 and 24096 at this head via scripts/loc-gate.sh. No cap lowered.
-chela = 24096
+# 24096 -> 24115 (chela#294, Refs #43, loc_bump): exact +19 over origin/main aa14055, the --claude-bin trust refusal marker in parse_bin and the sanitised refusal lines in main.rs, net of the removed inline check. Measured 24096 at origin/main aa14055 and 24115 at this head via scripts/loc-gate.sh. No cap lowered.
+chela = 24115
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

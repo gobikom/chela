@@ -2579,7 +2579,7 @@ mod tests {
         }
     }
 
-    /// `--claude-bin` shares the helper: its owner checks use the `--claude-bin` labels.
+    /// `--claude-bin` shares the helper: its owner checks use the "the binary" labels.
     #[test]
     fn fue5b_trusted_worker_bin_owner_labels() {
         use std::os::unix::fs::PermissionsExt;
@@ -2592,11 +2592,11 @@ mod tests {
         std::fs::write(&bin, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let ok = super::trusted_worker_bin(&bin, "--claude-bin").unwrap();
+        let ok = super::trusted_worker_bin(&bin, "the binary").unwrap();
         assert_eq!(ok, bin.canonicalize().unwrap());
-        for what in ["--claude-bin", "--claude-bin directory"] {
+        for what in ["the binary", "the binary directory"] {
             let message = foreign_owner(what, || {
-                super::trusted_worker_bin(&bin, "--claude-bin").unwrap_err()
+                super::trusted_worker_bin(&bin, "the binary").unwrap_err()
             });
             assert_eq!(
                 message,
