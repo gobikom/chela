@@ -1569,7 +1569,8 @@ chela-policy = 4740
 # 9252 -> 9254 (chela#43 P6-b, loc_bump): exact +2, compact_notice_line names the ledger_digest_shadow and ledger_digest_shadow_failed notices instead of the generic warning line. Measured 9252 at origin/main e64d496b, 9254 at this head via scripts/loc-gate.sh.
 # 9254 -> 9256 (chela#43 P6-b fix round 1 for #119, loc_bump): exact +2, the notice-code docs name the two ledger digest codes. Measured 9254 at 53b8c2eb, 9256 at this head via scripts/loc-gate.sh.
 # 9256 -> 9280 (chela#80, synced over #282, Refs #43): forced-exit bounded writes and accounting, main + PR delta. Measured via scripts/loc-gate.sh.
-chela-transport = 9280
+# 9280 -> 9288 (chela#281 part b, Refs #43): Event::CommandReply and its type_name arm. Measured via scripts/loc-gate.sh.
+chela-transport = 9288
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -1579,7 +1580,8 @@ chela-rpc = 1177
 # TUI client. 4500 is the whole-crate cap for T1-T6, fixed in the approved plan (N1/D2 option A, นุด
 # 2026-10-09, chela#649). T1 itself measures far below it; the rest is drawn by T2-T6 under this same
 # cap, none of which may raise it without its own justification. The total table rose by exactly this C.
-chela-tui = 3950
+# 3950 -> 3959 (chela#281 part b, Refs #43): the command_reply transcript arm in events.rs. Measured via scripts/loc-gate.sh.
+chela-tui = 3959
 # 530 -> 545 (chela#181): CHELA_EVENT_LOG CLI wiring (build_emitter + the Event::Compact tee
 # in StreamObserver::on_compact). Path/timestamp resolution itself lives in chela-kernel and
 # the emitter tee in chela-transport, both far under budget — this is only the CLI glue that
@@ -2199,7 +2201,8 @@ chela-tui = 3950
 # 24603 -> 24640 (chela#307 items 1-3, synced over #80, Refs #43): process-group lifecycle with the pidfd-verified sweep, main + PR delta. Measured via scripts/loc-gate.sh.
 # 24640 -> 24667 (chela#145 items 2 7 9 10a, synced over #307, Refs #43): budget drift notice, typed BudgetCause, startup unenforced-budget warning on both paths. Measured via scripts/loc-gate.sh.
 # 24667 -> 25016 (chela#281 part a, synced over #145, Refs #43): /orchestrate start status stop in the plain REPL with session-narrowing refusals, main + PR delta. Measured via scripts/loc-gate.sh.
-chela = 25016
+# 25016 -> 25142 (chela#281 part b, Refs #43): /tasks passthrough child with bounded output, command_reply routing in say, input_kind arm. Measured via scripts/loc-gate.sh.
+chela = 25142
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

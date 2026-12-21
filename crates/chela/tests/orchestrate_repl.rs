@@ -18,6 +18,9 @@ struct Repl {
 
 impl Repl {
     fn new(extra: &[&str]) -> Self {
+        Self::in_format(extra, "text")
+    }
+    fn in_format(extra: &[&str], format: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         for name in ["home", "chela-home", "tmp", "cwd"] {
@@ -46,7 +49,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"i
         };
         repl.batch("rel");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
-        cmd.arg("--interactive").args(["--output-format", "text"]);
+        cmd.arg("--interactive").args(["--output-format", format]);
         cmd.args(extra)
             .current_dir(repl.p("cwd"))
             .env_clear()
@@ -316,4 +319,89 @@ fn every_narrowing_flag_refuses_end_to_end() {
         repl.wait_for("cannot inherit");
         assert_eq!(spawned(&repl), 0, "{flags:?}");
     }
+}
+
+fn gate_file(repl: &Repl) -> PathBuf {
+    let path = repl.p("rel.gate.toml");
+    fs::write(
+        &path,
+        "[[rule]]\npoint = \"accept\"\ndecision = \"need_human\"\nreason = \"review results\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    path
+}
+
+/// T7: the gate round trip from the REPL: a batch blocks on a human gate (exit 7), `/tasks list`
+/// and `/tasks show` see the blocked task in the real ledger, `/tasks approve` records the
+/// verdict, and the same `/orchestrate` line resumes to exit 0.
+#[test]
+fn t7_tasks_gate_round_trip() {
+    let mut repl = Repl::new(&[]);
+    fs::write(repl.p("release"), "").unwrap();
+    let gate = gate_file(&repl);
+    let line = repl.start_line("rel", &format!("--gate-file {}", gate.display()));
+    repl.say(&line);
+    repl.wait_until("[orchestrate] batch rel exited 7", |r| {
+        let _ = writeln!(r.stdin.as_ref().unwrap(), "/orchestrate status");
+    });
+    repl.say("/tasks list --status blocked");
+    repl.wait_for("blocked");
+    repl.say("/tasks show 1");
+    repl.wait_for("task 1");
+    repl.say("/tasks approve 1");
+    repl.wait_for("approved");
+    repl.say(&line);
+    repl.wait_until("[orchestrate] batch rel exited 0", |r| {
+        let _ = writeln!(r.stdin.as_ref().unwrap(), "/orchestrate status");
+    });
+    repl.say("/tasks list --status done");
+    repl.wait_for("done");
+}
+
+/// 6C: an unknown subcommand is passed through; the CLI's own error and its exit code show up.
+#[test]
+fn tasks_unknown_subcommand_shows_the_cli_error_and_exit_code() {
+    let mut repl = Repl::new(&[]);
+    repl.say("/tasks bogus");
+    repl.wait_for("unknown tasks command");
+    // The CLI exits 10 for a usage error; the REPL shows that code after its output.
+    repl.wait_for("[tasks] exited 10");
+    assert_eq!(spawned(&repl), 0);
+}
+
+/// Safety: a narrowed session may not approve (or even list) tasks it could not start.
+#[test]
+fn tasks_is_refused_in_a_restricted_session() {
+    let mut repl = Repl::new(&["--sandbox", "read-only"]);
+    repl.say("/tasks approve 1");
+    repl.wait_for("[tasks] this session runs with CLI restrictions");
+}
+
+/// T10 end to end: in stream-json mode the replies are `command_reply` events on stdout.
+#[test]
+fn stream_json_mode_carries_replies_as_command_reply_events() {
+    let mut repl = Repl::in_format(&[], "stream-json");
+    repl.say("/orchestrate status");
+    repl.say("/tasks bogus");
+    let text = repl.wait_for("unknown tasks command");
+    let events: Vec<serde_json::Value> = fs::read_to_string(repl.p("repl.out"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|v: &serde_json::Value| v["type"] == "command_reply")
+        .collect();
+    assert_eq!(events.len(), 2, "{text}");
+    assert_eq!(events[0]["command"], "orchestrate");
+    assert!(events[0]["lines"][0]
+        .as_str()
+        .unwrap()
+        .contains("no batch was started"));
+    assert_eq!(events[1]["command"], "tasks");
+    assert!(
+        !fs::read_to_string(repl.p("repl.err"))
+            .unwrap()
+            .contains("no batch was started"),
+        "stream-json replies must not also go to stderr"
+    );
 }

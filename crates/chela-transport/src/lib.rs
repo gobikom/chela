@@ -415,6 +415,13 @@ pub enum Event {
         path: String,
         errno: i32,
     },
+    /// chela#281 PR-281b: what a REPL slash command (`/orchestrate`, `/tasks`) answered, so a
+    /// client that never sees the child's stderr (chela-tui) can show it. Each line is already
+    /// redacted and one line long.
+    CommandReply {
+        command: String,
+        lines: Vec<String>,
+    },
     /// chela#651 P1d (K7): `propose_plan` put this plan to the human. A
     /// proposal answer must name `plan_id` AND echo `plan_hash`.
     PlanProposed {
@@ -836,6 +843,7 @@ impl Event {
             Self::UserShellResult { .. } => "user_shell_result",
             Self::ReadFileResult { .. } => "read_file_result",
             Self::SessionNote { .. } => "session_note",
+            Self::CommandReply { .. } => "command_reply",
             Self::PlanProposed { .. } => "plan_proposed",
             Self::PlanResolved { .. } => "plan_resolved",
             Self::PlanProgress { .. } => "plan_progress",
@@ -3201,6 +3209,23 @@ mod tests {
         assert_eq!(value["type"], "compact");
         assert_eq!(value["before_tokens"], 100);
         assert_eq!(value["after_tokens"], 50);
+    }
+
+    /// chela#281 PR-281b: a REPL command's reply is one `command_reply` event with its lines.
+    #[test]
+    fn command_reply_serialises_with_the_expected_shape() {
+        let (emitter, recorder) = emitter();
+        let event = Event::CommandReply {
+            command: "orchestrate".to_string(),
+            lines: vec!["first".to_string(), "second".to_string()],
+        };
+        assert_eq!(event.type_name(), "command_reply");
+        emitter.emit(&event).expect("emit");
+        let value: serde_json::Value =
+            serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
+        assert_eq!(value["type"], "command_reply");
+        assert_eq!(value["command"], "orchestrate");
+        assert_eq!(value["lines"], serde_json::json!(["first", "second"]));
     }
 
     /// chela#844 W3-2 round 2 (I2): the manual no-op/interrupted notice — the
