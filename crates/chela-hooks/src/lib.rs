@@ -1606,7 +1606,11 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut planted: Vec<&str> = chela_policy::child_env::CREDENTIAL_ENV_KEYS.to_vec();
-        planted.extend(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]);
+        planted.extend([
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CHELA_IRREVERSIBLE_GRANT",
+        ]);
         let control = "B49_HOOK_CONTROL";
         let saved: Vec<(&str, Option<std::ffi::OsString>)> = planted
             .iter()

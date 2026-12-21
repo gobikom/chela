@@ -3931,13 +3931,13 @@ where
                         crate::gate::sanitize_irreversible_request(&mut request, &redactor);
                         use sha2::{Digest, Sha256};
                         if request.approvable
-                            // Only ordinary Bash input may accompany the approved text.
+                            // Ordinary Bash input only; null counts as an absent optional field.
                             && parsed.as_object().is_some_and(|fields| {
                                 fields.iter().all(|(key, value)| match key.as_str() {
                                     "command" => value.is_string(),
-                                    "timeout" => value.is_u64(),
-                                    "description" => value.is_string(),
-                                    "run_in_background" => value.is_boolean(),
+                                    "timeout" => value.is_null() || value.is_u64(),
+                                    "description" => value.is_null() || value.is_string(),
+                                    "run_in_background" => value.is_null() || value.is_boolean(),
                                     _ => false,
                                 })
                             })
@@ -11503,7 +11503,11 @@ mod tests {
     fn verify_child_gets_no_provider_keys() {
         let _guard = crate::test_env_lock();
         let mut planted: Vec<&str> = chela_policy::child_env::CREDENTIAL_ENV_KEYS.to_vec();
-        planted.extend(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]);
+        planted.extend([
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CHELA_IRREVERSIBLE_GRANT",
+        ]);
         let control = "CHELA_F6_CONTROL";
         let saved: Vec<_> = planted
             .iter()
@@ -22470,6 +22474,86 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 PolicyDecision::Allow
             ));
             assert!(runtime.irreversible_grant.is_none());
+        }
+
+        /// chela#240.6: an explicit JSON null for an optional bash field is the field absent:
+        /// the same decision, grant consumption and recorded requests, in every runtime. A null
+        /// on any other key stays refused.
+        #[test]
+        fn p240_null_optional_bash_fields_are_absent() {
+            // (supervised, granted)
+            let runtimes = [(true, true), (true, false), (false, true)];
+            for key in ["timeout", "description", "run_in_background"] {
+                for (supervised, granted) in runtimes {
+                    let outcome = |input: serde_json::Value| {
+                        let mut runtime = gate_runtime(vec![], supervised);
+                        if granted {
+                            runtime.irreversible_grant =
+                                Some(crate::supervisor::tests::issued_test_grant(PUSH));
+                        }
+                        let decision =
+                            runtime.decide_with_approval("bash", input.to_string(), None);
+                        (
+                            format!("{:?}", decision.0),
+                            runtime.irreversible_grant.is_some(),
+                            format!("{:?}", runtime.take_irreversible_requests()),
+                        )
+                    };
+                    let mut with_null = serde_json::json!({ "command": PUSH });
+                    with_null[key] = serde_json::Value::Null;
+                    let null = outcome(with_null);
+                    let absent = outcome(serde_json::json!({ "command": PUSH }));
+                    assert_eq!(
+                        null, absent,
+                        "{key} supervised={supervised} granted={granted}"
+                    );
+                }
+            }
+            // The granted command ran through the grant for null, exactly as for absent.
+            let mut runtime = gate_runtime(vec![], true);
+            runtime.irreversible_grant = Some(crate::supervisor::tests::issued_test_grant(PUSH));
+            let input = serde_json::json!({"command": PUSH, "timeout": null});
+            assert!(matches!(
+                runtime
+                    .decide_with_approval("bash", input.to_string(), None)
+                    .0,
+                PolicyDecision::Allow
+            ));
+            assert!(runtime.irreversible_grant.is_none());
+            // Any other key, null or not, is still refused and the slot is kept.
+            let grant = crate::supervisor::tests::issued_test_grant(PUSH);
+            let mut runtime = gate_runtime(vec![], true);
+            runtime.irreversible_grant = Some(grant.clone());
+            let input = serde_json::json!({"command": PUSH, "dangerouslyDisableSandbox": null});
+            assert_irreversible(
+                runtime
+                    .decide_with_approval("bash", input.to_string(), None)
+                    .0,
+            );
+            assert_eq!(runtime.irreversible_grant.as_ref(), Some(&grant));
+            // `command: null` is no command at all: nothing to classify, the slot is untouched.
+            let input = serde_json::json!({"command": null});
+            let _ = runtime.decide_with_approval("bash", input.to_string(), None);
+            assert_eq!(runtime.irreversible_grant.as_ref(), Some(&grant));
+        }
+
+        /// chela#240.3: `gh pr merge` is never approvable at classification.
+        #[test]
+        fn p240_gh_pr_merge_is_policy_denied_at_classification() {
+            let mut request = chela_context::worker_result::IrreversibleRequest {
+                tool: "bash".into(),
+                action: "gh_pr_merge".into(),
+                command: "gh pr merge 1".into(),
+                approvable: true,
+                unapprovable_reason: None,
+            };
+            let redactor = chela_context::redactor::SecretRedactor::new(&Default::default());
+            crate::gate::sanitize_irreversible_request(&mut request, &redactor);
+            assert!(!request.approvable);
+            assert_eq!(
+                request.unapprovable_reason.as_deref(),
+                Some("policy_denied")
+            );
         }
 
         #[test]

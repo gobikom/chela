@@ -617,6 +617,36 @@ mod tests {
     use chela_context::WorkerStatus;
     use std::collections::{BTreeSet, HashSet};
 
+    /// chela#240: the policy scrub removes exactly the variable the supervisor sets.
+    #[test]
+    fn p240_grant_env_literal_matches_policy_scrub() {
+        assert_eq!(
+            IRREVERSIBLE_GRANT_ENV,
+            chela_policy::child_env::IRREVERSIBLE_GRANT_ENV
+        );
+    }
+
+    /// chela#240: the child reads a grant only when its digest is lowercase 64-hex.
+    #[test]
+    fn p240_grant_read_refuses_malformed_digest() {
+        let read = |sha256: &str| {
+            let grant = IrreversibleGrant {
+                v: 1,
+                call_id: "ledger-1-d".into(),
+                tool: "bash".into(),
+                action: "git_push".into(),
+                sha256: sha256.into(),
+            };
+            IrreversibleGrant::read(Some("ledger-1-d".as_ref()), Some(&grant.render()))
+        };
+        assert!(read(&"A".repeat(64)).is_none(), "upper-case digest");
+        assert!(read(&"a".repeat(63)).is_none(), "short digest");
+        assert!(
+            read(&"a".repeat(64)).is_some(),
+            "control: a valid digest reads"
+        );
+    }
+
     fn sample_result(summary: &str) -> WorkerResult {
         WorkerResult {
             schema: WORKER_RESULT_SCHEMA,
