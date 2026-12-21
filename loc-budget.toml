@@ -475,7 +475,8 @@
 # 20666 -> 20673 (chela#253 PR3c, Refs #43, loc_bump): +7, sanitize_text keeps newline and tab for fenced issue text and sanitize_reason wraps it. Measured by scripts/loc-gate.sh. No cap lowered.
 # 20673 -> 20736 (chela#210, Refs #43, loc_bump): +63, GitAuthor, git.author parse and validation, accessor. Measured by scripts/loc-gate.sh. No cap lowered.
 # 20736 -> 20748 (chela#218, Refs #43, loc_bump): exact +12, SandboxPreset::ALL/restricts_filesystem and the shared sandbox_restricts classifier. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 20748
+# 20748 -> 20760 (chela#224/#232/#240 fuC2, Refs #43, loc_bump): +12, Composed::decide uses the construction-time audit id, blank human `by` falls back to "human", resume_retained_accept uses start_resolution, the observation module doc. Measured by scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 20760
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -1256,7 +1257,8 @@ chela-providers = 12616
 # 11991 -> 12074 (chela#254 PR3b, Refs #43, loc_bump): +83, the mail_dispatch side table, the same-transaction stamp in mailbox::send, and the dispatch_mail reader. Measured by scripts/loc-gate.sh. No cap lowered.
 # 12074 -> 12089 (chela#253 PR3c, Refs #43, loc_bump): +15, the mail_dispatch name and shape guard from the #267 review. Measured by scripts/loc-gate.sh. No cap lowered.
 # 12089 -> 12163 (chela#262 fuA1, Refs #43, loc_bump): +74, Ledger::cancel_checked with the liveness guard inside the one UPDATE, CancelOutcome and LedgerError::LiveLease. Measured by scripts/loc-gate.sh. No cap lowered.
-chela-context = 12163
+# 12163 -> 12177 (chela#240 fuC2, Refs #43, loc_bump): +14, Ledger::start_resolution (give the attempt back) and reported_actual_micros returning Option. Measured by scripts/loc-gate.sh. No cap lowered.
+chela-context = 12177
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>

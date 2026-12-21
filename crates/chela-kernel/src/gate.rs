@@ -14,8 +14,9 @@
 //! **Fail-closed:** [`Composed::decide`] asks every gate (no short-circuit, so the
 //! audit trail can name them all), calls [`Gate::id`] inside the same
 //! `catch_unwind` as [`Gate::decide`], maps an `Err` to `Deny("gate_error:<id>")`
-//! and a panic to `Deny("gate_panic:<id>")` (a panicking `id` uses the fallback id
-//! `gate#<index>` and still consults the remaining gates), and the most severe
+//! and a panic to `Deny("gate_panic:<id>")` (a panicking `id` reports the gate's
+//! construction-time audit id, which is `gate#<index>` when `id` already panicked in
+//! [`Composed::new`], and still consults the remaining gates), and the most severe
 //! decision wins (ties go to the first gate in order). With no gates the default
 //! policy applies: `Irreversible` needs a human, `Dispatch`/`Accept` allow. With
 //! gates present an `Irreversible` `Allow` additionally needs an explicit `Allow`
@@ -240,7 +241,7 @@ impl Composed {
             return default_verdict(ctx.point);
         }
         let mut outcomes = Vec::with_capacity(self.gates.len());
-        for (index, gate) in self.gates.iter().enumerate() {
+        for gate in &self.gates {
             // Keep the authorization id lookup and gate decision in the same panic boundary.
             let mut approver_id = None;
             let decided = catch_unwind(AssertUnwindSafe(|| {
@@ -251,11 +252,9 @@ impl Composed {
                 );
                 gate.inner.decide(ctx)
             }));
-            let by = if approver_id.is_none() {
-                format!("gate#{index}")
-            } else {
-                gate.audit_id.clone()
-            };
+            // The construction-time audit id: a decide-time `id()` panic must not borrow
+            // `gate#<index>`, which another gate may legally own (#224).
+            let by = gate.audit_id.clone();
             let decision = match decided {
                 Ok(Ok(decision)) => sanitize_decision(decision),
                 Ok(Err(_)) => GateDecision::Deny(sanitize_reason(&format!("gate_error:{by}"))),
@@ -527,6 +526,25 @@ mod tests {
 
         fn decide(&self, _ctx: &GateCtx<'_>) -> Result<GateDecision, GateError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(GateDecision::Allow)
+        }
+    }
+
+    /// A gate whose `id()` works once (at construction) and panics on every later call.
+    struct LatePanicIdGate {
+        calls: AtomicUsize,
+    }
+
+    impl Gate for LatePanicIdGate {
+        fn id(&self) -> &str {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                "late"
+            } else {
+                panic!("stub late id panic")
+            }
+        }
+
+        fn decide(&self, _ctx: &GateCtx<'_>) -> Result<GateDecision, GateError> {
             Ok(GateDecision::Allow)
         }
     }
@@ -963,7 +981,7 @@ mod tests {
         assert_eq!(verdict.decision, GateDecision::Allow);
         assert_eq!(verdict.by, "approver#1");
 
-        // A panicking id() keeps the decide-time `gate#<index>` fallback.
+        // A panicking id() reports its construction-time audit id (`gate#0`).
         let composed = Composed::new(vec![Box::new(PanicIdGate {
             calls: Arc::new(AtomicUsize::new(0)),
         }) as Box<dyn Gate>]);
@@ -1158,6 +1176,33 @@ mod tests {
             ]));
             assert_eq!(composed.decide(&ctx(GatePoint::Dispatch)).by, "gate#1#0");
         }
+    }
+
+    #[test]
+    fn f224_decide_time_id_panic_keeps_construction_audit_id() {
+        let late = || {
+            Box::new(LatePanicIdGate {
+                calls: AtomicUsize::new(0),
+            }) as Box<dyn Gate>
+        };
+        // Another gate legally owns the name `gate#1`; the panic Deny stays with "late".
+        let mut list = gates(vec![StubGate::new("gate#1", Answer::Allow)]);
+        list.push(late());
+        let verdict = Composed::new(list).decide(&ctx(GatePoint::Dispatch));
+        assert_eq!(
+            verdict.decision,
+            GateDecision::Deny("gate_panic:late".into())
+        );
+        assert_eq!(verdict.by, "late");
+
+        // A gate whose id() panics at decide time is never an irreversible approver.
+        let composed = Composed::new(vec![late()]).with_irreversible_approvers(&["late"]);
+        let verdict = composed.decide(&ctx(GatePoint::Irreversible));
+        assert_eq!(
+            verdict.decision,
+            GateDecision::Deny("gate_panic:late".into())
+        );
+        assert_eq!(verdict.by, "late");
     }
 
     #[test]

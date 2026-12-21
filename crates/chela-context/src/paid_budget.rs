@@ -163,9 +163,11 @@ pub fn micros_to_usd(micros: i64) -> String {
 }
 
 /// Convert a reported observation, not an amount used for budget enforcement.
-/// Round half up for nonnegative USD and saturate at the integer limits.
-pub fn reported_actual_micros(usd: f64) -> i64 {
-    (usd.max(0.0) * 1_000_000.0).round() as i64
+/// Round half up for nonnegative USD and saturate at the integer limits; a non-finite
+/// amount (NaN, ±infinity) is unknown (`None`), never 0 or the integer limit.
+pub fn reported_actual_micros(usd: f64) -> Option<i64> {
+    usd.is_finite()
+        .then(|| (usd.max(0.0) * 1_000_000.0).round() as i64)
 }
 
 /// Post-reservation metadata, returned only after the transaction commits.
@@ -1948,6 +1950,16 @@ mod tests {
         assert_eq!(guard.balance.lock().unwrap().spent, 6);
         guard.reset();
         assert_eq!(guard.carve(None).unwrap().micros(), 10);
+    }
+
+    #[test]
+    fn f232_reported_actual_micros_non_finite_is_none() {
+        for usd in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(reported_actual_micros(usd), None);
+        }
+        assert_eq!(reported_actual_micros(1.25), Some(1_250_000));
+        assert_eq!(reported_actual_micros(-1.0), Some(0));
+        assert_eq!(reported_actual_micros(1e300), Some(i64::MAX));
     }
 
     #[test]

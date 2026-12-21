@@ -755,6 +755,7 @@ block across all gate points. Irreversible approvals match the latest Irreversib
 a later Dispatch block does not supersede them. A Dispatch approval lets the worker launch.
 Accept approval resolves only the result saved for the approved dispatch, without launching
 another worker. An older Accept block with no saved result cannot approve a rerun's result.
+Resolving a saved Accept result uses no attempt (it is given back as `unblock` does, so a resolved task may show the given-back attempt), so if the lease is lost before the terminal write, the task re-queues and the next lease finishes the same saved result instead of failing it `lease_exhausted`. A resolution whose terminal write keeps failing is retried after each lease expiry, with no worker launch, until it commits or the task is cancelled (`chela tasks cancel`).
 A denial of the latest gate block fails the task
 with `gate_denied:human:<reason>` without launching a worker. Any other status or blocked
 reason is refused with no write. Irreversible approval authorizes one exact command in a later dispatch.
@@ -786,6 +787,7 @@ verdict แรกชนะ verdict ที่ขัดแย้งถูกปฏ
 ของ block ล่าสุดจากทุก gate สำหรับ Dispatch และ Accept ส่วน Irreversible ใช้ block ล่าสุดของ gate นั้น
 เช่น Dispatch block ที่มาทีหลังไม่ลบล้างการอนุมัติ Irreversible การอนุมัติ Accept ใช้ได้เฉพาะผลที่บันทึกไว้
 ของ dispatch ที่อนุมัติโดยไม่รัน worker ซ้ำ การปฏิเสธ block ล่าสุดทำให้งานล้มเหลวโดยไม่เปิด worker
+การ resolve ผล Accept ที่บันทึกไว้ไม่ใช้ attempt (คืน attempt แบบเดียวกับ `unblock` จึงอาจเห็น attempt ที่คืนแล้วในงานที่ resolve เสร็จ) ถ้า lease หลุดก่อนเขียนสถานะสุดท้าย งานจะกลับเข้าคิวและ lease ถัดไปจบด้วยผลเดิมแทนการล้มเหลวเป็น `lease_exhausted` ถ้าการเขียนสถานะสุดท้ายยังล้มเหลวต่อเนื่อง จะลองใหม่ทุกครั้งที่ lease หมดอายุ (ไม่เปิด worker) จนสำเร็จหรือถูก `chela tasks cancel`
 ส่วน `cancel` ยกเลิกงานที่ค้างอยู่: `queued`/`blocked` ยกเลิกได้เสมอ ส่วน `leased`/`running` ต้อง lease หมดอายุแล้วหรือใส่ `--force` (บันทึกเป็น event โดยมี actor `human:<actor>`)
 
 ## Orchestrator mode
