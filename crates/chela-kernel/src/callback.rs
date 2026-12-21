@@ -769,10 +769,12 @@ thread_local! {
 /// The tmux program (a test may point this thread at a fake, `FAKE_TMUX`).
 fn tmux_command() -> std::process::Command {
     #[cfg(test)]
-    if let Some(fake) = FAKE_TMUX.with(|f| f.borrow().clone()) {
-        return std::process::Command::new(fake);
-    }
-    std::process::Command::new("tmux")
+    let fake = FAKE_TMUX.with(|f| f.borrow().clone());
+    #[cfg(not(test))]
+    let fake: Option<std::path::PathBuf> = None;
+    let mut cmd = std::process::Command::new(fake.as_deref().unwrap_or("tmux".as_ref()));
+    chela_policy::child_env::scrub_grant_std(&mut cmd);
+    cmd
 }
 
 /// tmux paste. Mirrors `ping_reply`'s inject: session-exists
@@ -850,6 +852,21 @@ mod tests {
 
     /// The off cause a test session without a mailbox root carries (chela#131 A1, M6).
     const NO_ROOT: &str = "HOME is unset (test)";
+
+    /// chela#294: the tmux inject child (real and fake path) drops the supervisor's grant.
+    #[test]
+    fn tmux_inject_children_drop_the_grant() {
+        let dropped = |cmd: &std::process::Command| {
+            cmd.get_envs()
+                .any(|(key, value)| key == "CHELA_IRREVERSIBLE_GRANT" && value.is_none())
+        };
+        FAKE_TMUX.with(|f| *f.borrow_mut() = None);
+        assert!(dropped(&tmux_command()));
+        FAKE_TMUX.with(|f| *f.borrow_mut() = Some(std::path::PathBuf::from("/nonexistent-fake")));
+        let fake_dropped = dropped(&tmux_command());
+        FAKE_TMUX.with(|f| *f.borrow_mut() = None);
+        assert!(fake_dropped);
+    }
 
     /// HOME-hermetic temp home; restores HOME on drop. Serialised by the
     /// kernel's existing test_env_lock at call sites (env mutation).

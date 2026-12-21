@@ -4235,6 +4235,7 @@ fn hardened_git(top_level: &Path) -> std::process::Command {
     cmd.arg("--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904");
     cmd.arg("--no-optional-locks");
     cmd.env_remove("GIT_EXTERNAL_DIFF");
+    crate::child_env::scrub_grant_std(&mut cmd);
     cmd
 }
 
@@ -4874,6 +4875,15 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// chela#294: the policy-crate git twin drops the supervisor's one-shot grant.
+    #[test]
+    fn twin_hardened_git_drops_the_grant() {
+        let cmd = super::hardened_git(std::path::Path::new("/"));
+        assert!(cmd
+            .get_envs()
+            .any(|(key, value)| key == "CHELA_IRREVERSIBLE_GRANT" && value.is_none()));
+    }
+
     fn p5d_labels(cases: &[(&str, Option<&str>)]) {
         let mut failures = Vec::new();
         for &(command, expected) in cases {

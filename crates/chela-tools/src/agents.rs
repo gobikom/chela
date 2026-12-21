@@ -60,7 +60,9 @@ pub(crate) fn tmux_command() -> std::io::Result<std::process::Command> {
     }
     #[cfg(test)]
     TMUX_LAUNCHES.with(|c| c.set(c.get() + 1));
-    Ok(std::process::Command::new("tmux"))
+    let mut cmd = std::process::Command::new("tmux");
+    chela_policy::child_env::scrub_grant_std(&mut cmd);
+    Ok(cmd)
 }
 
 /// One discoverable agent: a live tmux session plus whatever the agent YAML
@@ -959,6 +961,17 @@ fn extract_yaml_field(content: &str, key: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// chela#294: the agents/ping tmux child drops the supervisor's one-shot grant.
+    #[test]
+    #[cfg(unix)]
+    fn agent_tmux_children_drop_the_grant() {
+        FORCE_UNSUPPORTED.with(|f| f.set(false));
+        let cmd = tmux_command().expect("supported path hands out a command");
+        assert!(cmd
+            .get_envs()
+            .any(|(key, value)| key == "CHELA_IRREVERSIBLE_GRANT" && value.is_none()));
+    }
 
     // Every tmux-touching test holds `crate::test_env_lock()`: they share one
     // process-wide env with lib.rs's agent_send tests, whose private server
