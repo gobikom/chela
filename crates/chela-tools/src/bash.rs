@@ -286,6 +286,8 @@ pub(crate) fn milestone(
         if !resolved.starts_with(&root) {
             return None;
         }
+        // chela#68: deliberately left on the bare `.git` check, not `repo_root`. An empty nested
+        // `.git` stops this walk and the milestone does not tick: fail-safe.
         let mut dir = Some(resolved.as_path());
         let git = loop {
             let at = dir?;

@@ -40,9 +40,11 @@
 //! same-uid process is outside the trust boundary. fd-anchored roots: chela#115.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
 #[cfg(target_os = "linux")]
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::ffi::CString;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -1583,11 +1585,12 @@ impl PreparedSpawn {
     /// One canonical form: roots are canonical from admit, the cwd is matched canonically and
     /// the program runs from the canonical path it was approved by. The cwd is opened as a
     /// directory fd at check time; the child `fchdir`s to it and re-reads its real path right
-    /// before exec, failing with `ESTALE` unless it is still the checked path (Linux; a cwd is
-    /// refused on other systems). A root swapped between this check and the child's startup
-    /// is refused by the child itself ([`SUBAGENT_ENV`]: its roots must still be canonical and
-    /// have the [`ROOT_IDS_ENV`] identities taken here). The child stores the root strings and
-    /// never resolves them again, so a root replaced later refuses access, never widens it.
+    /// before exec, failing with `ESTALE` unless it is still the checked path (Linux and
+    /// macOS; a cwd is refused on other systems). A root swapped between this check and the
+    /// child's startup is refused by the child itself ([`SUBAGENT_ENV`]: its roots must still
+    /// be canonical and have the [`ROOT_IDS_ENV`] identities taken here). The child stores the
+    /// root strings and never resolves them again, so a root replaced later refuses access,
+    /// never widens it.
     /// Remaining window: a cwd or program component renamed or retargeted after its check.
     ///
     /// # Errors
@@ -1874,13 +1877,77 @@ fn pin_cwd(cmd: &mut Command, dir: &Path) -> Result<(), SpawnError> {
     Ok(())
 }
 
-/// Elsewhere the kernel cannot re-read a pinned directory's real path before exec, so a cwd
-/// is refused (fail closed; the live launch passes none).
-#[cfg(not(target_os = "linux"))]
+/// macOS: no `O_PATH` and no `/proc`, so the directory is opened for reading (a directory
+/// with only the search bit is refused, `PermissionDenied`: fail closed) and the kernel's own
+/// spelling of the fd, `F_GETPATH`, must equal the canonical `dir` byte for byte, as on Linux,
+/// else `Outside`: a `dir` or ancestor swapped between `check_cwd` and the open is refused.
+/// The child `fchdir`s to the fd and re-reads `F_GETPATH` right before exec, failing with
+/// `ESTALE` unless it is still those bytes (a rename or replacement since changes them). A
+/// path longer than `PATH_MAX` makes `F_GETPATH` fail, so the spawn is refused. Only `fchdir`,
+/// `fcntl` and a byte compare run in the child, into a buffer allocated before the fork.
+#[cfg(target_os = "macos")]
+fn pin_cwd(cmd: &mut Command, dir: &Path) -> Result<(), SpawnError> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::{ffi::OsStrExt, process::CommandExt};
+    let refuse = |why| SpawnError::Cwd {
+        path: dir.display().to_string(),
+        why,
+    };
+    let unresolvable = |e: std::io::Error| refuse(PathWhy::Unresolvable(e.kind()));
+    let want = dir.as_os_str().as_bytes().to_vec();
+    let path = CString::new(want.clone()).map_err(|e| unresolvable(e.into()))?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: a NUL-terminated path; the fd is owned from here on.
+    let fd = unsafe { libc::open(path.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(unresolvable(std::io::Error::last_os_error()));
+    }
+    // SAFETY: `fd` was just opened and nothing else owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut buf = vec![0_u8; libc::PATH_MAX as usize];
+    if fd_path(fd.as_raw_fd(), &mut buf).map_err(unresolvable)? != want {
+        return Err(refuse(PathWhy::Outside));
+    }
+    // SAFETY: fchdir, fcntl and a byte compare into a buffer allocated before the fork; no
+    // allocation or lock in the child.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fchdir(fd.as_raw_fd()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if fd_path(fd.as_raw_fd(), &mut buf)? == want {
+                Ok(())
+            } else {
+                Err(std::io::Error::from_raw_os_error(libc::ESTALE))
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Any other OS: the kernel cannot re-read a pinned directory's real path before exec, so a
+/// cwd is refused (fail closed; the live launch passes none).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn pin_cwd(_cmd: &mut Command, dir: &Path) -> Result<(), SpawnError> {
     let why = PathWhy::Unresolvable(std::io::ErrorKind::Unsupported);
     let path = dir.display().to_string();
     Err(SpawnError::Cwd { path, why })
+}
+
+/// The kernel's path for the open directory `fd` (`F_GETPATH`), into `buf`: the OS error if it
+/// cannot be read. Async-signal-safe: `fcntl` and a scan for the NUL, no allocation.
+#[cfg(target_os = "macos")]
+fn fd_path(fd: std::os::fd::RawFd, buf: &mut [u8]) -> std::io::Result<&[u8]> {
+    buf.fill(0);
+    // SAFETY: F_GETPATH writes a NUL-terminated path of at most PATH_MAX bytes, and `buf` is
+    // at least that long.
+    if buf.len() < libc::PATH_MAX as usize
+        || unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Ok(&buf[..len])
 }
 
 /// The kernel's symlink-free path behind the `/proc` link `link`, into `buf`: the OS error if
@@ -3262,7 +3329,7 @@ mod tests {
         r
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn cwd_outside_roots_refused() {
         let _lock = crate::test_env_lock();
@@ -3356,7 +3423,7 @@ mod tests {
         assert_eq!(admit(p, &Request::default()).unwrap_err(), gone);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn cwd_under_symlinked_root_admitted() {
         let (_tmp, root, _) = base_dirs();
@@ -3448,7 +3515,7 @@ mod tests {
         (dir, got)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn cwd_swapped_between_check_and_exec_refused_or_pinned() {
         let _lock = crate::test_env_lock(); // chela#145 item 4: spawns a child
@@ -3485,14 +3552,117 @@ mod tests {
         assert!(!out.exists(), "the child ran");
         // A final symlink is never opened through (O_NOFOLLOW): it does not resolve.
         let err = pin_cwd(&mut Command::new("x"), &root.join("sub")).unwrap_err();
-        let nofollow = matches!(
+        #[cfg(target_os = "macos")]
+        assert_nofollow(&err);
+        #[cfg(target_os = "linux")]
+        {
+            let nofollow = matches!(
+                &err,
+                SpawnError::Cwd {
+                    why: PathWhy::Unresolvable(_),
+                    ..
+                }
+            );
+            assert!(nofollow, "{err}");
+        }
+    }
+
+    /// chela#108: a final symlink is never opened through (`O_NOFOLLOW`), and a plain
+    /// directory is pinned (a stub refusal fails the second half).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_pin_cwd_refuses_a_final_symlink() {
+        let (_tmp, root, outside) = base_dirs();
+        let link = root.join("final-link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let err = pin_cwd(&mut Command::new("x"), &link).unwrap_err();
+        assert_nofollow(&err);
+        pin_cwd(&mut Command::new("x"), &root.join("sub")).expect("a real directory is pinned");
+    }
+
+    /// The refusal `O_NOFOLLOW|O_DIRECTORY` gives for a final symlink: it does not resolve as
+    /// a directory (`ENOTDIR` or `ELOOP`), and is neither the stub's `Unsupported` nor a
+    /// permission error.
+    #[cfg(target_os = "macos")]
+    fn assert_nofollow(err: &SpawnError) {
+        let SpawnError::Cwd {
+            why: PathWhy::Unresolvable(kind),
+            ..
+        } = err
+        else {
+            panic!("{err}");
+        };
+        let kind = format!("{kind:?}");
+        assert!(
+            kind == "NotADirectory" || kind == "FilesystemLoop",
+            "{err} ({kind})"
+        );
+    }
+
+    /// chela#108 round 1 (review A): an ancestor of the checked directory replaced by a
+    /// symlink out of the root after `check_cwd` and before the open must be refused, as on
+    /// Linux: the fd's `F_GETPATH` is not the canonical path.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_pin_cwd_refuses_an_ancestor_swapped_before_open() {
+        let (_tmp, root, outside) = base_dirs();
+        std::fs::create_dir_all(root.join("a/sub")).unwrap();
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        let checked = root.join("a/sub");
+        std::fs::rename(root.join("a"), root.join("a-old")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("a")).unwrap();
+        let err = pin_cwd(&mut Command::new("x"), &checked).unwrap_err();
+        let outside_why = matches!(
             &err,
             SpawnError::Cwd {
-                why: PathWhy::Unresolvable(_),
+                why: PathWhy::Outside,
                 ..
             }
         );
-        assert!(nofollow, "{err}");
+        assert!(outside_why, "{err}");
+    }
+
+    /// chela#108 round 1 (review B): macOS has no `O_PATH`, so a directory with only the
+    /// search bit cannot be pinned and the spawn is refused (fail closed).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_pin_cwd_refuses_a_search_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions. Root ignores the mode bits.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (_tmp, root, _outside) = base_dirs();
+        let dir = root.join("sub");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let got = pin_cwd(&mut Command::new("x"), &dir);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let denied = PathWhy::Unresolvable(std::io::ErrorKind::PermissionDenied);
+        let err = got.unwrap_err();
+        assert!(
+            matches!(&err, SpawnError::Cwd { why, .. } if *why == denied),
+            "{err}"
+        );
+    }
+
+    /// chela#108 round 1 (review A, low 2): a directory deleted after the pin never runs the
+    /// child. `std` runs its own path `chdir` before `pre_exec`, so the refusal is that
+    /// `ENOENT`; the child-side `ESTALE` for a deletion after that `chdir` is not reachable
+    /// from a test.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_pinned_cwd_deleted_before_exec_is_refused() {
+        let _lock = crate::test_env_lock(); // spawns a child
+        let (_tmp, root, outside) = base_dirs();
+        let out = outside.join("ran.txt");
+        let body = format!("echo ran > '{}'", out.display());
+        let at_sub = |r: &mut SpawnRequest| r.cwd = Some(root.join("sub"));
+        let gone = || std::fs::remove_dir(root.join("sub")).unwrap();
+        let (_d, got) = run_script(&body, at_sub, vec![root.clone()], gone);
+        let err = got.unwrap_err();
+        let missing = matches!(&err, SpawnError::Io(e) if e.kind() == std::io::ErrorKind::NotFound);
+        assert!(missing, "{err}");
+        assert!(!out.exists(), "the child ran");
     }
 
     #[cfg(target_os = "linux")]

@@ -126,6 +126,9 @@ EXTERNAL_TOOLS="jq yq"
 #                                ci/rust-toolchain.version and exports RUSTUP_TOOLCHAIN; a
 #                                no-arg run outside GitHub Actions is its no-op arm — no
 #                                third-party module (chela#146).
+#   test-release-publish.sh     bash + coreutils over a fake `gh` in a scratch dir; no python, no
+#                                network (chela#272). (ci/test-release-workflow.sh needs PyYAML
+#                                and hard-fails without it, so it is not listed.)
 #   test-ci-provision.sh         its self-test: bash + coreutils (sed, grep) over stubs in
 #                                scratch dirs; no python, no network, no sudo.
 NO_DEPS_ALLOWLIST="
@@ -155,6 +158,7 @@ ci/test-ci-selftest-scope.sh
 scripts/ci-provision.sh
 ci/test-ci-provision.sh
 ci/provision-toolchain.sh
+ci/test-release-publish.sh
 "
 # chela#876 PR-A: repro-busy-paste.sh is a repro TOOL, not a gate — it exits 0 by
 # design when any prerequisite (CHELA_REPRO=1 opt-in, tmux, a built CHELA_BIN) is
