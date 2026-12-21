@@ -693,9 +693,7 @@ impl WatchTestHooks {
 
     fn sweep<T>(&self, outcome: Result<T, LedgerError>) -> Result<T, LedgerError> {
         if cfg!(test) && self.sweep_error.load(Ordering::SeqCst) {
-            return Err(LedgerError::InvalidSpec(
-                "F300LEAK sk-ant-api03-0123456789".into(),
-            ));
+            return Err(LedgerError::InvalidSpec("F300LEAK-injected".into()));
         }
         outcome
     }

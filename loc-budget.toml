@@ -2149,8 +2149,8 @@ chela-tui = 3950
 # 23882 -> 24004 (fuA2 batch, Refs #269 Refs #264 Refs #43, loc_bump): +122, gh process group kill and bounded reader join, resume warnings and gate-file resume warning in orchestrate_cli. Measured by scripts/loc-gate.sh. No cap lowered.
 # 24005 -> 24045 (#222 #223 #231, Refs #43, loc_bump): exact +40, supervisor exec-claude deferred load warnings and cwd-error note, mask_home for the mailbox-off cause. Measured via scripts/loc-gate.sh. No cap lowered.
 # 24045 -> 24082 (chela#216.1): proactive watch fixed-text ledger error rendering
-# 24082 -> 24094 (chela#300, Refs #43, loc_bump): exact +12, the WatchTestHooks clock and sweep fault methods and fields in the ledger watch, net of ledger_error_text now calling safe_detail. Measured via scripts/loc-gate.sh. No cap lowered.
-chela = 24094
+# 24082 -> 24092 (chela#300, Refs #43, loc_bump): exact +10, the WatchTestHooks clock and sweep fault methods and fields in the ledger watch, net of ledger_error_text now calling safe_detail. Measured via scripts/loc-gate.sh. No cap lowered.
+chela = 24092
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
