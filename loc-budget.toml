@@ -942,7 +942,8 @@ chela-kernel = 21115
 # 25344 -> 25648 (chela#307 items 1-3, synced over #80, Refs #43): process-group lifecycle with the pidfd-verified sweep, main + PR delta. Measured via scripts/loc-gate.sh.
 # 25648 -> 25696 (chela#41 slice 1, synced over #307, Refs #43): file tools refuse once the pinned session root moved, main + PR delta. Measured via scripts/loc-gate.sh.
 # 25696 -> 25736 (chela#41 slice 2, Refs #43): bash and monitor refuse once the pinned session root moved, and the child cwd is entered by handle. Measured via scripts/loc-gate.sh.
-chela-tools = 25736
+# 25736 -> 25745 (chela#41 slice 2 round 1, Refs #43): pin_child_cwd_for seam and accurate residual TOCTOU comments. Measured via scripts/loc-gate.sh.
+chela-tools = 25745
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported

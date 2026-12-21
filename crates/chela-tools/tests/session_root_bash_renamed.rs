@@ -1,4 +1,5 @@
-//! chela#41: bash and monitor_start refuse once the pinned session root is renamed away.
+//! chela#41: bash refuses once the pinned session root is renamed away.
+//! monitor_start has its own binary: session_root_monitor_renamed.rs.
 #![cfg(unix)]
 mod session_root_support;
 use chela_tools::bash::{execute_bash, BashCommandInput};

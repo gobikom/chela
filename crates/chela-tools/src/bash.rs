@@ -802,7 +802,8 @@ pub(crate) fn execute_bash_with_gh(
     background: Option<&crate::subagent::Background>,
     git_author: Option<&chela_kernel::config::GitAuthor>,
 ) -> io::Result<BashCommandOutput> {
-    // chela#41: refuse before anything is created or spawned once the pinned root moved.
+    // chela#41: refuse once the pinned root moved at call time. Workspace dirs are created
+    // by path later in `prepare_command`, so a swap after this check can still get stray dirs.
     crate::user_read::session_root_check()?;
     let cwd = env::current_dir()?;
     let config = SandboxConfig::from_preset(preset);
@@ -970,7 +971,10 @@ async fn run_capped_if(
     // `$TMUX` was set at startup or launch and the grant matched it. So the #1307 invariant ("the
     // model cannot type into its own pane") does NOT hold while this opt-in, default-off
     // grant is active; the operator accepts that risk (see README).
-    // chela#41: the last check before the spawn (the launcher binds the workspace by path).
+    // chela#41: the last check before the spawn. Accepted residual TOCTOU, sandboxed runs
+    // only (the unsandboxed child enters the root by handle): the launcher still uses the
+    // path after this check. Linux: the `mount --bind "$workspace"` after the launcher
+    // prefix. macOS: `canonicalize`, the `-D WS=` value and the inner `cd "$1"`.
     crate::user_read::session_root_check()?;
     #[cfg(unix)]
     // SAFETY: `detach_session` makes one async-signal-safe call.
