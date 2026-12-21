@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use chela_context::ledger::{
     canonical_cwd, Ledger, LedgerClock, LedgerError, LedgerErrorKind, SystemClock,
 };
-use chela_context::store::{GoalRow, MailProbe, StoreError, StoreErrorKind};
+use chela_context::store::{GoalRow, MailProbe, StoreErrorKind};
 use chela_context::SessionStore;
 use chela_kernel::conversation::MailStatus;
 use chela_kernel::interrupt::CancellationToken;
@@ -675,6 +675,10 @@ pub(crate) struct WatchTestHooks {
     panics: std::sync::atomic::AtomicUsize,
     /// Test seam: when set, the probe closure panics (the panic-backoff test).
     panic_probe: AtomicBool,
+    /// Test seam: when set, the clock read fails (the clock-error stderr line, chela#300).
+    clock_error: AtomicBool,
+    /// Test seam: when set, the sweep fails with a payload-bearing error (the sweep `Err` line).
+    sweep_error: AtomicBool,
 }
 
 /// A transient lock on the watch's writer (`BUSY`/`LOCKED`): retried after
@@ -687,18 +691,7 @@ fn ledger_busy(error: &LedgerError) -> bool {
 /// conversation.rs `probe_ledger_digest`, chela#203): never a payload; an SQLite query error
 /// keeps only its code (`Error code N: <fixed sqlite text>`), never its message.
 fn ledger_error_text(error: &LedgerError) -> String {
-    let detail: String = match error {
-        LedgerError::UnreadableStatus { .. } | LedgerError::UnreadableField { .. } => {
-            "ledger task data is unreadable".into()
-        }
-        LedgerError::Inconsistent { .. } => "ledger data is inconsistent".into(),
-        LedgerError::Store(StoreError::Sql(sql)) => sql.sqlite_error().map_or_else(
-            || "ledger digest could not be read".into(),
-            ToString::to_string,
-        ),
-        _ => "ledger digest could not be read".into(),
-    };
-    format!("{}: {detail}", error.kind().as_str())
+    format!("{}: {}", error.kind().as_str(), error.safe_detail())
 }
 
 /// The watch's digest result with a fixed-text error (probe and clock-error arms, chela#216).
@@ -826,7 +819,14 @@ pub(crate) fn spawn_ledger_watch(
                         if std::mem::replace(&mut pending_offer, false) {
                             thread_hub.offer(WakeSource::Ledger);
                         }
-                        let action = match clock.now_ms() {
+                        let now_ms = clock.now_ms();
+                        #[cfg(test)]
+                        let now_ms = if thread_hooks.clock_error.load(Ordering::SeqCst) {
+                            Err(LedgerError::Clock("F300LEAK injected clock"))
+                        } else {
+                            now_ms
+                        };
+                        let action = match now_ms {
                             Ok(now_ms) => trigger.poll_with_activity(now, now_ms, activity, || {
                                 if thread_hooks.panic_probe.load(Ordering::SeqCst) {
                                     panic!("injected probe panic");
@@ -863,6 +863,14 @@ pub(crate) fn spawn_ledger_watch(
                                             &halt,
                                         )
                                     });
+                                #[cfg(test)]
+                                let outcome = if thread_hooks.sweep_error.load(Ordering::SeqCst) {
+                                    Err(LedgerError::InvalidSpec(
+                                        "F300LEAK sk-ant-api03-0123456789".into(),
+                                    ))
+                                } else {
+                                    outcome
+                                };
                                 let stopped = watch_stopped(
                                     &thread_stop,
                                     &thread_hub,
@@ -1453,6 +1461,7 @@ pub(crate) enum PlainInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chela_context::store::StoreError;
     use std::sync::mpsc;
 
     fn proactive(home: &Path, background: Option<Arc<Background>>) -> Proactive {
@@ -3851,6 +3860,65 @@ mod tests {
                 && l.contains("Error code 1811: A RAISE function within a trigger fired")),
             "{text}"
         );
+    }
+
+    /// chela#300: the clock-error arm prints its fixed `kind: detail` line end to end (the
+    /// formatter is unit-tested, the call site is not): the hub is disarmed at spawn, the fault
+    /// is injected, then the gate opens. Caveat: fd 2 is process-wide, so the positive check can
+    /// be met by another test's line; the absence of the marker is the binding one.
+    #[cfg(unix)]
+    #[test]
+    fn f300_ledger_watch_clock_error_prints_fixed_text() {
+        let (dir, store, cwd, _id) = watch_store(60_000);
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        let p = watch_proactive(dir.path(), Arc::clone(&hub));
+        let text = crate::tests::capture_fd2(|| {
+            let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+            std::thread::sleep(Duration::from_millis(50));
+            watch.hooks.clock_error.store(true, Ordering::SeqCst);
+            hub.arm();
+            wait_until("the clock-error poll", Duration::from_secs(2), || {
+                watch.hooks.polls.load(Ordering::SeqCst) > 0
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            drop(watch);
+        });
+        assert!(
+            text.contains(
+                "[chela] ledger watch probe failing: clock: ledger digest could not be read"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("F300LEAK"), "{text}");
+    }
+
+    /// chela#300: the whole-sweep `Err` arm (no fixture reaches it: a broken schema fails the
+    /// probe first) prints its fixed line end to end. Same caveat as the clock test.
+    #[cfg(unix)]
+    #[test]
+    fn f300_ledger_watch_sweep_err_prints_fixed_text() {
+        let (dir, store, cwd, _id) = watch_store(1);
+        std::thread::sleep(Duration::from_millis(10));
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        let p = watch_proactive(dir.path(), Arc::clone(&hub));
+        let text = crate::tests::capture_fd2(|| {
+            let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+            std::thread::sleep(Duration::from_millis(50));
+            watch.hooks.sweep_error.store(true, Ordering::SeqCst);
+            hub.arm();
+            wait_until("the failed sweep", Duration::from_secs(2), || {
+                watch.hooks.sweeps.load(Ordering::SeqCst) > 0
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            drop(watch);
+        });
+        assert!(
+            text.contains(
+                "chela: [proactive] ledger watch sweep failed: ledger: ledger digest could not be read"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("F300LEAK"), "{text}");
     }
 
     /// chela#216.1: the clock-error arm, the probe arm, the failed-queue line and the sweep

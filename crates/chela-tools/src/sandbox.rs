@@ -1897,9 +1897,10 @@ fn trust_check_resolved(
     workspace: Option<&Path>,
 ) -> Result<(PathBuf, PathBuf), TrustError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let owner = 0;
     #[cfg(test)]
     let owner = TEST_TRUSTED_OWNER.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let owner = 0;
     #[cfg(test)]
     if let Some(reason) = forced_launcher_refusal() {
         return Err(TrustError {
