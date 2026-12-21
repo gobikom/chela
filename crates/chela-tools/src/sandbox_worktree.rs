@@ -15,16 +15,22 @@ use std::path::{Path, PathBuf};
 const MAX_LINK_FILE: u64 = 4096;
 
 /// The content of a regular (never a symlink) file of at most [`MAX_LINK_FILE`] bytes, as one
-/// line. One trailing `\n` or `\r\n` is dropped, any other line break refuses.
+/// line. One trailing `\n` or `\r\n` is dropped, any other line break refuses. The file is
+/// opened ONCE with `O_NOFOLLOW | O_NONBLOCK` and judged by `fstat` on that fd, so a swap to a
+/// symlink or a FIFO between a check and the read cannot be followed or hang (chela#285 C1/L1).
 fn one_line(path: &Path) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.file_type().is_file() || meta.len() > MAX_LINK_FILE {
         return None;
     }
     let mut text = String::new();
-    fs::File::open(path)
-        .ok()?
-        .take(MAX_LINK_FILE + 1)
+    file.take(MAX_LINK_FILE + 1)
         .read_to_string(&mut text)
         .ok()?;
     let line = text.strip_suffix('\n').unwrap_or(&text);
@@ -40,8 +46,19 @@ fn is_dir_no_follow(path: &Path) -> bool {
 /// the canonical workspace and `home` the host HOME; without an absolute HOME the "not at or
 /// above HOME" check cannot run, so there is no grant (fail closed).
 pub(super) fn linked_worktree_common(ws: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    linked_worktree_common_with(ws, home, || ())
+}
+
+/// [`linked_worktree_common`] with a hook that runs right after the gitfile was read, so a test
+/// can swap `.git` at the one moment a race would.
+fn linked_worktree_common_with(
+    ws: &Path,
+    home: Option<&Path>,
+    after_gitfile_read: impl FnOnce(),
+) -> Option<PathBuf> {
     let dotgit = ws.join(".git");
     let line = one_line(&dotgit)?;
+    after_gitfile_read();
     let target = line.strip_prefix("gitdir: ").filter(|p| !p.is_empty())?;
     let g = ws.join(target).canonicalize().ok()?;
     let worktrees = g
@@ -53,7 +70,9 @@ pub(super) fn linked_worktree_common(ws: &Path, home: Option<&Path>) -> Option<P
     }
     // The back-pointer lives in a dir the agent cannot write, so it ties G to this workspace.
     let back = g.join(one_line(&g.join("gitdir"))?).canonicalize().ok()?;
-    if back != dotgit.canonicalize().ok()? {
+    // The LITERAL `<ws>/.git` (ws is canonical): canonicalizing it would follow a symlink the
+    // agent swapped in after the read and accept another worktree's back-pointer (C1).
+    if back != dotgit {
         return None;
     }
     // Without `commondir` git treats G as its own common dir, so there is nothing to grant.
@@ -225,13 +244,12 @@ pub(super) mod tests {
 
     #[test]
     fn b285_common_not_a_git_dir_refused() {
-        for missing in ["HEAD", "objects", "refs", "worktrees"] {
+        // `worktrees` has no case of its own: G is reached through it, so a C whose `worktrees`
+        // is not a real dir cannot get past the earlier G step, and no fixture can isolate it.
+        for missing in ["HEAD", "objects", "refs"] {
             let f = Fx::new(&format!("notgit-{missing}"));
             f.assert_valid();
-            if missing == "worktrees" {
-                // Removing it removes G too, so only the rest of the checks are left to see.
-                fs::rename(f.c.join("worktrees"), f.base.join("moved")).unwrap();
-            } else if missing == "HEAD" {
+            if missing == "HEAD" {
                 fs::remove_file(f.c.join("HEAD")).unwrap();
             } else {
                 fs::remove_dir(f.c.join(missing)).unwrap();
@@ -354,5 +372,58 @@ pub(super) mod tests {
         let f = Fx::named("hostile", "m \"x\") (allow file-write*)");
         f.assert_valid();
         assert_eq!(common_grant(&f.ws, Some(&f.home)).as_deref(), f.c.to_str());
+    }
+
+    /// C1: `.git` swapped for a symlink to ANOTHER worktree's valid `.git` right after the
+    /// gitfile was read must not be followed. Deterministic: the swap happens in the seam.
+    #[test]
+    fn b285_dotgit_swapped_to_another_worktrees_symlink_is_refused() {
+        let f = Fx::new("swap-victim");
+        // The victim: an unrelated linked worktree with its own valid registration.
+        let (v_c, v_ws) = (f.base.join("victim.git"), f.base.join("victim-ws"));
+        let v_g = v_c.join("worktrees").join("m");
+        for d in [&v_ws, &v_g, &v_c.join("objects"), &v_c.join("refs")] {
+            mkdir(d);
+        }
+        put(&v_c.join("HEAD"), "ref: refs/heads/main\n");
+        put(&v_ws.join(".git"), &format!("gitdir: {}\n", v_g.display()));
+        put(
+            &v_g.join("gitdir"),
+            &format!("{}\n", v_ws.join(".git").display()),
+        );
+        put(&v_g.join("commondir"), "../..\n");
+        // The agent's gitfile names the victim's registration.
+        f.dotgit(&format!("gitdir: {}\n", v_g.display()));
+        let swap = || {
+            fs::remove_file(f.ws.join(".git")).unwrap();
+            symlink(v_ws.join(".git"), f.ws.join(".git")).unwrap();
+        };
+        assert_eq!(
+            linked_worktree_common_with(&f.ws, Some(&f.home), swap),
+            None,
+            "a swap to a symlink must not yield the victim's common dir"
+        );
+        // Control: the same victim gitfile with no swap is also refused (back-pointer is the
+        // victim's, not ours), and a symlink at rest is refused up front.
+        f.dotgit(&format!("gitdir: {}\n", v_g.display()));
+        assert_eq!(f.grant(), None);
+        swap_back_and_check(&f, &v_ws);
+    }
+
+    fn swap_back_and_check(f: &Fx, v_ws: &Path) {
+        fs::remove_file(f.ws.join(".git")).unwrap();
+        symlink(v_ws.join(".git"), f.ws.join(".git")).unwrap();
+        assert_eq!(f.grant(), None, "a symlinked .git at rest");
+    }
+
+    /// L1: a FIFO at `.git` is refused without blocking.
+    #[test]
+    fn b285_fifo_dotgit_is_refused_without_hanging() {
+        let f = Fx::new("fifo");
+        f.assert_valid();
+        fs::remove_file(f.ws.join(".git")).unwrap();
+        let fifo = std::ffi::CString::new(f.ws.join(".git").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        assert_eq!(f.grant(), None);
     }
 }
