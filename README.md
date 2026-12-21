@@ -1237,7 +1237,9 @@ interpreted the same way. Nested supervised trees and parent gate routing are no
 for ledger-supervised children. Git 2.38 or later is required for the complete hardening,
 including refusal of implicit bare-repository discovery. Chela checks the first `git` on the
 supervised `PATH` and runs it on the host to read its version only if it is root-owned, not
-writable by group or others, and outside the workspace. If that Git is missing, untrusted or older
+writable by group or others, and outside the workspace, and every parent directory up to `/` is
+root-owned and not writable by group or others (a sticky directory such as `/tmp` is allowed); the
+launcher binaries (`unshare`, `sh`, `sandbox-exec`) get the same parent check. If that Git is missing, untrusted or older
 than 2.38, Chela sends a "could not verify Git 2.38 or later" note to the operator (stderr or the
 TUI note queue, not the model) once per resolved Git, before launch, so it is delivered even if
 the launch is refused or fails. A user-owned Git such as Homebrew's is never run and always gets
