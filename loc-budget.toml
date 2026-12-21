@@ -2569,7 +2569,7 @@ chela = 24096
 # P5-c2b-2a adds irreversible request reporting and denial, 111814 to 112166.
 # sync main 94ad9a2 merged with origin/main 94ad9a22: total 111365 to 111790, this PR adds 425 over its base 111115. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # sync main 9a240f9 merged with origin/main 9a240f99: total 111115 to 111503, this PR adds 388 over its base 111063. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-# chela#280 chela#279 (Refs #43): total 116897 to 116963, chela-kernel +62 and chela +4 over origin/main 165ef88. chela-tools measures 24742 against its 24766 cap, 24 below because apply_git_author moved to the kernel, and its cap is not lowered. Recomputed via scripts/loc-gate.sh.
+# chela#280 chela#279 (Refs #43): total 116916 to 116958 (+42) over origin/main ce4b878, chela-kernel +62, chela-tools -24 (apply_git_author moved to the kernel, cap lowered to its measured value) and chela +4. Measured and recomputed via scripts/loc-gate.sh, sum of caps equals the measured total.
 # Production LOC counted by scripts/loc-gate.sh.
 # sync main 86c8d08 merged with origin/main 86c8d081: total 110906 to 111186, this PR adds 280 over its base 110675. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
 # Production LOC counted by scripts/loc-gate.sh.

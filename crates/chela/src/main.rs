@@ -1757,7 +1757,7 @@ impl Cli {
         // does not carry --model-registry/CHELA_MODEL_REGISTRY (same drop-prone shape the
         // session_flag guard above exists for): reject rather than silently never resolve it.
         if (orchestrate || supervise)
-            && (model_registry_path.is_some() || std::env::var_os("CHELA_MODEL_REGISTRY").is_some())
+            && (model_registry_path.is_some() || model_registry_env().is_some())
         {
             return Err(
                 "--model-registry/CHELA_MODEL_REGISTRY is not forwarded to --orchestrate or --supervise child tasks"
