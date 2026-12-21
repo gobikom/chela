@@ -739,6 +739,19 @@ impl<'a> Ledger<'a> {
         self.step(Step::holder(l, "'leased'", TaskStatus::Running, ""), &[])
     }
 
+    /// Holder: `leased` → `running` for a retained Accept resolution (chela#240), giving the
+    /// attempt back as [`unblock`](Self::unblock) does: it resolves a saved result and launches
+    /// no worker, so a lease lost before its terminal write re-queues instead of exhausting.
+    /// Returns the lease for the decremented attempt; `l` is stale afterwards.
+    pub fn start_resolution(&mut self, l: &Lease) -> Result<Lease, LedgerError> {
+        let set = ", attempt=MAX(attempt-1, 0)";
+        self.step(Step::holder(l, "'leased'", TaskStatus::Running, set), &[])?;
+        Ok(Lease {
+            attempt: l.attempt.saturating_sub(1),
+            ..l.clone()
+        })
+    }
+
     /// Holder: extends the lease to `now + ttl_ms` and returns that expiry. No status change,
     /// so no event.
     pub fn heartbeat(&mut self, l: &Lease, ttl_ms: i64) -> Result<i64, LedgerError> {
@@ -4957,6 +4970,41 @@ mod tests {
         lg(&mut db, &clock).unblock(id, "op").unwrap();
         let again = take(&mut db, &clock).lease;
         assert_eq!((again.task_id, again.attempt), (id, 1));
+    }
+
+    #[test]
+    fn f240_start_resolution_gives_the_attempt_back() {
+        let mut db = open("f240");
+        let clock = FakeClock::new(1_000);
+        let id = add(&mut db, "{}", 1);
+        let l = take(&mut db, &clock).lease;
+        lg(&mut db, &clock).block(&l, "gate").unwrap();
+        lg(&mut db, &clock).unblock(id, "op").unwrap();
+        let l = take(&mut db, &clock).lease;
+        assert_eq!(l.attempt, 1);
+        let held = lg(&mut db, &clock).start_resolution(&l).unwrap();
+        assert_eq!((held.attempt, &held.token), (0, &l.token));
+        let (row_, ev) = state(&db, id);
+        assert_eq!((row_.status, row_.attempt), (TaskStatus::Running, 0));
+        let last = ev.last().unwrap();
+        assert_eq!((last.to_status, last.attempt), (TaskStatus::Running, 0));
+        // The old lease is stale; the new one is not a second `leased` -> `running`.
+        is(lg(&mut db, &clock).heartbeat(&l, TTL), "StaleLease");
+        is(
+            lg(&mut db, &clock).start_resolution(&held),
+            "InvalidTransition",
+        );
+        clock.advance(TTL);
+        let swept = lg(&mut db, &clock)
+            .reclaim_expired(&cwd_dir("w"), "q", "sweep")
+            .unwrap();
+        assert_eq!(
+            swept,
+            Reclaimed {
+                requeued: vec![id],
+                failed: vec![]
+            }
+        );
     }
 
     #[test]

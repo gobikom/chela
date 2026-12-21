@@ -3364,6 +3364,52 @@ mod tests {
         )
     }
 
+    /// Whether the git the controls run supports config-based hooks (`[hook "<name>"]`,
+    /// newer gits only; older gits silently ignore the section, so the unsupervised
+    /// control can never fire). Probed once through the very same `marker_matrix`
+    /// control path the tests use, so probe and tests agree on which git runs (#237).
+    #[cfg(unix)]
+    fn git_runs_config_hooks() -> bool {
+        static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *PROBE.get_or_init(|| {
+            let runs = marker_matrix(
+                |root, cwd| {
+                    fixture_repo(cwd);
+                    std::fs::write(sandbox_home(cwd).join(".gitconfig"), config_hook(root))
+                        .unwrap();
+                },
+                no_env,
+                COMMIT,
+                |_| None,
+            );
+            let control = &runs.1;
+            // "Unsupported" only when the control commit itself succeeded: a commit that
+            // failed for any other reason must fail loudly, not skip (#237).
+            assert!(
+                control.marker || control.ok,
+                "config-hook probe: the control commit failed\nstdout: {}\nstderr: {}",
+                control.stdout,
+                control.stderr
+            );
+            control.marker
+        })
+    }
+
+    /// True (after a loud note) when the config-hook control cannot fire on this git.
+    #[cfg(unix)]
+    fn skip_without_config_hooks(test: &str) -> bool {
+        if git_runs_config_hooks() {
+            return false;
+        }
+        let version = std::process::Command::new("/usr/bin/git")
+            .arg("--version")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_else(|e| format!("unknown: {e}"));
+        eprintln!("skip: {test}: this git ({version}) does not run config hooks (#237)");
+        true
+    }
+
     const COMMIT: &str = "git add f && git commit -qm planted";
 
     #[cfg(unix)]
@@ -3464,6 +3510,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn e233_marker_global_gitconfig_config_hook() {
+        if skip_without_config_hooks("e233_marker_global_gitconfig_config_hook") {
+            return;
+        }
         let runs = marker_matrix(
             |root, cwd| {
                 fixture_repo(cwd);
@@ -3480,6 +3529,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn e233_marker_xdg_gitconfig_config_hook_planted_by_write() {
+        if skip_without_config_hooks("e233_marker_xdg_gitconfig_config_hook_planted_by_write") {
+            return;
+        }
         let runs = marker_matrix(
             |root, cwd| {
                 fixture_repo(cwd);
@@ -3592,6 +3644,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn e233_marker_bare_repo_lookalike_of_plain_files_is_not_discovered() {
+        if skip_without_config_hooks(
+            "e233_marker_bare_repo_lookalike_of_plain_files_is_not_discovered",
+        ) {
+            return;
+        }
         let runs = marker_matrix(
             |root, cwd| {
                 let pwn = cwd.join("pwn");
@@ -3888,6 +3945,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn e233_marker_inherited_git_config_system_hook_ignored() {
+        if skip_without_config_hooks("e233_marker_inherited_git_config_system_hook_ignored") {
+            return;
+        }
         let runs = marker_matrix(
             |root, cwd| {
                 fixture_repo(cwd);
@@ -3910,6 +3970,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn e233_marker_extra_env_cannot_restore_global_config_hook() {
+        if skip_without_config_hooks("e233_marker_extra_env_cannot_restore_global_config_hook") {
+            return;
+        }
         let runs = marker_matrix(
             |root, cwd| {
                 fixture_repo(cwd);
