@@ -1990,14 +1990,28 @@ fn warn_old_supervised_git(
     cwd: &std::path::Path,
     background: Option<&crate::subagent::Background>,
 ) {
+    warn_old_supervised_git_owned_by(path, cwd, background, 0);
+}
+
+/// [`warn_old_supervised_git`] with the trusted owner as a parameter (a test cannot make a
+/// root-owned file).
+#[cfg(unix)]
+fn warn_old_supervised_git_owned_by(
+    path: &std::ffi::OsStr,
+    cwd: &std::path::Path,
+    background: Option<&crate::subagent::Background>,
+    owner: u32,
+) {
     use std::sync::{Mutex, PoisonError};
     static WARNED: Mutex<std::collections::BTreeSet<String>> =
         Mutex::new(std::collections::BTreeSet::new());
     // Run it on the host only if root-owned and outside the workspace (chela#900): the
     // model command's PATH may name a Git it wrote itself. `Err` names why it was not run.
+    // The checked file is the canonical one and that is what runs, so a symlink swapped
+    // after the check is never followed.
     let dirs: Vec<_> = env::split_paths(path).collect();
     let dirs: Vec<_> = dirs.iter().filter_map(|dir| dir.to_str()).collect();
-    let git = crate::sandbox::trusted_binary("git", &dirs, Some(cwd));
+    let git = crate::sandbox::trusted_binary_resolved_owned_by("git", &dirs, Some(cwd), owner);
     if !WARNED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2013,7 +2027,9 @@ fn warn_old_supervised_git(
         parse_git_version(&out.stdout).filter(|_| out.status.success())
     });
     if supervised_git_needs_warning(version) {
-        let at = git.map_or_else(|why| why, |git| git.display().to_string());
+        // Debug-quoted: a path or reason built from a crafted file name must not carry
+        // ESC/OSC bytes to the operator's terminal.
+        let at = git.map_or_else(|why| format!("{why:?}"), |git| format!("{git:?}"));
         crate::emit_tool_path_note(background, format!("chela: could not verify Git 2.38 or later: {at}; older Git may not support all supervised Git protections"));
     }
 }
@@ -2889,6 +2905,56 @@ mod tests {
             let lines = warnings(&inbox);
             assert!(
                 lines.len() == 1 && lines[0].contains("could not verify"),
+                "{lines:?}"
+            );
+        });
+    }
+
+    /// A user-owned symlink `git` on PATH must not be executed through the link: the file
+    /// that was trust-checked is the one that runs (A-M1, TOCTOU).
+    #[cfg(unix)]
+    #[test]
+    fn e237_git_probe_executes_the_checked_real_path() {
+        use std::os::unix::fs::MetadataExt;
+        supervised_fixture(|root| {
+            let real_dir = tempfile::tempdir().unwrap();
+            let real_dir = real_dir.path().canonicalize().unwrap();
+            marker_script(
+                &real_dir,
+                "git",
+                "echo \"$0\" > \"$(dirname \"$0\")/ran\"\necho 'git version 9.9.9'",
+            );
+            let bin = root.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::os::unix::fs::symlink(real_dir.join("git"), bin.join("git")).unwrap();
+            let owner = std::fs::metadata(&real_dir).unwrap().uid();
+            let (background, _inbox) = noted_background();
+            super::warn_old_supervised_git_owned_by(
+                bin.as_os_str(),
+                root,
+                Some(&background),
+                owner,
+            );
+            let ran = std::fs::read_to_string(real_dir.join("ran")).expect("the probe ran git");
+            assert_eq!(ran.trim(), real_dir.join("git").display().to_string());
+        });
+    }
+
+    /// A crafted file name must not reach the operator's terminal as raw control bytes (A-M2).
+    #[cfg(unix)]
+    #[test]
+    fn e237_git_note_escapes_control_bytes_in_paths() {
+        supervised_fixture(|root| {
+            let bin = root.join("bin\x1b]0;X\x07");
+            std::fs::create_dir_all(&bin).unwrap();
+            marker_script(&bin, "git", "echo 'git version 9.9.9'");
+            let (background, inbox) = noted_background();
+            prepare_on_path(root, &bin, &background);
+            let lines = warnings(&inbox);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains("could not verify"), "{lines:?}");
+            assert!(
+                !lines[0].contains('\x1b') && !lines[0].contains('\x07'),
                 "{lines:?}"
             );
         });
