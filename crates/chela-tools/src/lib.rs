@@ -11615,7 +11615,7 @@ mod tests {
             .tempdir()
             .expect("tempdir");
         let dir = guard.path().to_path_buf();
-        std::fs::create_dir_all(dir.join(".git")).expect("mkdir git");
+        std::fs::write(dir.join(".git"), "gitdir: x\n").expect("write .git");
         std::fs::create_dir_all(dir.join(".claude").join("commands")).expect("mkdir claude");
         let reg = chela_kernel::SkillRegistry::discover(&dir);
         drop(guard);
@@ -11670,7 +11670,7 @@ mod tests {
         let commands = dir.join(".claude").join("commands");
         std::fs::create_dir_all(&commands).expect("mkdir");
         // A .git marker makes discovery treat dir as the project root.
-        std::fs::create_dir_all(dir.join(".git")).expect("mkdir git");
+        std::fs::write(dir.join(".git"), "gitdir: x\n").expect("write .git");
         std::fs::write(commands.join("plan.md"), "CUSTOM PLAN SKILL BODY").expect("write");
         let reg = chela_kernel::SkillRegistry::discover(&dir);
         assert_eq!(reg.len(), 1, "one skill discovered");
