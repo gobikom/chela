@@ -1094,10 +1094,11 @@ A denial returns `irreversible_requires_human:<action>` to the model and records
 
 This is a command-text check, not a shell sandbox. It inspects one command line at a time.
 It cannot see a file the child wrote in an earlier command (a hook, `.git/config`,
-`~/.gitconfig`, the XDG global config `~/.config/git/config` (#233), `.git/info/attributes`, a
-script or a helper on `PATH`) that a later
+`.git/info/attributes`, a script or a helper on `PATH`) that a later
 allowlisted Git command then runs, for example through `core.fsmonitor`, `core.pager` or a
-merge strategy. It does not inspect host environment or external configuration. It does not
+merge strategy. Global config (`~/.gitconfig`, `~/.config/git/config`) is not on that list for
+supervised children, whose Git environment ignores it (see below); it still applies to a Git run
+outside that environment. It does not inspect host environment or external configuration. It does not
 detect text built at run time with no literal Git/gh name after quote removal and glob
 matching, such as `$'\x67it'`, `g$''it`, `g$()it`, `g{i,}t` or `{g,x}it`, or tools that
 reach GitHub without those names (`hub`, `curl` to the API). It does not detect a directory
@@ -1231,7 +1232,7 @@ with color enabled.
 System, global and XDG Git config are ignored for supervised children
 (`GIT_CONFIG_NOSYSTEM=1`; `GIT_CONFIG_GLOBAL=/dev/null`, which also replaces the XDG config), and
 so is the system attributes file (`GIT_ATTR_NOSYSTEM=1`); the global attributes file is pinned to
-`/dev/null`. For example, a system-wide Git LFS filter no longer applies.
+`/dev/null`. For example, a system-wide or global (e.g. `git lfs install`) Git LFS filter no longer applies.
 The classifier refuses `--separate-git-dir` for `git init` and `git clone`.
 Local file and plain-path transports, `git://`, and `ext` are refused; only HTTPS, HTTP,
 and SSH transports are allowed. No operator Git identity is imported: Git still needs an
@@ -1435,7 +1436,10 @@ so an absent field means only that the mode is off. A failure never blocks compa
 reported as a `ledger_digest_shadow_failed` notice and once per session on stderr. In `on` mode,
 `ledger_digest_failed` is emitted once per failure kind. On the digest path (turn-start `on` block, compaction hook field,
 the stderr warning and both notes) failure diagnostics omit ledger-derived
-text; this fixed-text, kind-only rendering covers the digest only. The ledger watch's own
+text. The model-visible turn-start text and the hook field are kind-only; the stderr warning and
+the two notes carry `kind: detail`, where the detail is a fixed phrase, a SQLite error-code
+description, or open-path detail redacted as below (never ledger row text), capped at 200
+characters. This covers the digest only. The ledger watch's own
 diagnostics (probe failure, sweep failure, start-up error) do not use it yet and can still print
 the underlying error. Database-open detail is redacted with registered secrets before it is capped, and other
 SQLite failures report only the error code's description. A successful digest is reported as
@@ -1476,8 +1480,8 @@ at most 64 queues per sweep, re-checked at least 5 s apart and at most 60 s apar
 the earliest lease expiry). WakeHub activity (a mail, background or timer offer, or an
 arm/disarm/pause gate change) also forces an early re-check, never sooner than the same 5 s
 floor or an active backoff; a probe error is logged once per failing transition and backs off
-300 s, and a sweep whose queues all fail with a non-lock error logs its failed count once per
-failing transition and backs off 300 s too (a clean sweep logs the recovery). A transient
+300 s, and a sweep whose queues all fail with a non-lock error logs its failed count and first
+underlying error once per failing transition and backs off 300 s too (a clean sweep logs the recovery). A transient
 database lock (`SQLITE_BUSY`/`LOCKED`) on the writer is contention, not a fault: it is retried
 after a short 1 s delay instead of the 300 s backoff. A panic in the thread is logged once per
 failing transition and also backs off 300 s and waits (never a hot loop; the recovery is logged
