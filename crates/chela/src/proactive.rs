@@ -701,6 +701,27 @@ fn ledger_error_text(error: &LedgerError) -> String {
     format!("{}: {detail}", error.kind().as_str())
 }
 
+/// The watch's digest result with a fixed-text error (probe and clock-error arms, chela#216).
+fn watch_digest_result(
+    digest: Result<chela_context::ledger::LedgerDigest, LedgerError>,
+) -> Result<chela_context::ledger::LedgerDigest, String> {
+    digest.map_err(|e| ledger_error_text(&e))
+}
+
+/// The "queue(s) failed" stderr line: fixed text for the first error (chela#216).
+fn queues_failed_line(failed: usize, first: Option<&LedgerError>) -> String {
+    let first = first.map_or_else(|| "unknown".to_string(), ledger_error_text);
+    format!("chela: [proactive] ledger watch: {failed} queue(s) failed: {first}")
+}
+
+/// The whole-sweep failure stderr line: fixed text (chela#216).
+fn sweep_failed_line(error: &LedgerError) -> String {
+    format!(
+        "chela: [proactive] ledger watch sweep failed: {}",
+        ledger_error_text(error)
+    )
+}
+
 /// The watch gate: a STOP file (or the latched hard STOP), a disarmed hub (`/proactive off`) or
 /// a paused hub closes it. While closed the thread neither probes, sweeps nor offers; it
 /// rechecks at the wake poll rate so it resumes when the gate opens (chela#43 P6-d fix).
@@ -793,127 +814,126 @@ pub(crate) fn spawn_ledger_watch(
             let mut pending_offer = false;
             while !thread_stop.load(Ordering::SeqCst) {
                 // A1 shape: a panic is logged and the loop goes on.
-                let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let now = Instant::now();
-                    if !watch_gate_open(&thread_hub, &home, session.as_deref(), &halt, now) {
-                        trigger = LedgerTrigger::default();
-                        activity = false;
-                        let _ = subscriber.wait(POLL);
-                        return;
-                    }
-                    if std::mem::replace(&mut pending_offer, false) {
-                        thread_hub.offer(WakeSource::Ledger);
-                    }
-                    let action = match clock.now_ms() {
-                        Ok(now_ms) => trigger.poll_with_activity(now, now_ms, activity, || {
-                            if thread_hooks.panic_probe.load(Ordering::SeqCst) {
-                                panic!("injected probe panic");
-                            }
-                            probe.digest(&canon, &clock).map_err(|e| ledger_error_text(&e))
-                        }),
-                        Err(error) => trigger.poll_with_activity(now, 0, activity, || {
-                            Err::<chela_context::ledger::LedgerDigest, _>(ledger_error_text(&error))
-                        }),
-                    };
-                    thread_hooks.polls.fetch_add(1, Ordering::SeqCst);
-                    activity = false;
-                    match action {
-                        TriggerAction::Wait(wait) => {
-                            activity = subscriber.wait(wait);
+                let tick =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let now = Instant::now();
+                        if !watch_gate_open(&thread_hub, &home, session.as_deref(), &halt, now) {
+                            trigger = LedgerTrigger::default();
+                            activity = false;
+                            let _ = subscriber.wait(POLL);
+                            return;
                         }
-                        TriggerAction::Sweep => {
-                            if watch_stopped(
-                                &thread_stop,
-                                &thread_hub,
-                                &home,
-                                session.as_deref(),
-                                &halt,
-                            ) {
-                                return;
-                            }
-                            let outcome = Ledger::new(&mut conn, &clock)
-                                .reclaim_expired_cwd_until(canon.as_str(), &actor, || {
-                                    watch_stopped(
-                                        &thread_stop,
-                                        &thread_hub,
-                                        &home,
-                                        session.as_deref(),
-                                        &halt,
-                                    )
-                                });
-                            let stopped = watch_stopped(
-                                &thread_stop,
-                                &thread_hub,
-                                &home,
-                                session.as_deref(),
-                                &halt,
-                            );
-                            match outcome {
-                                Ok(sweep) => {
-                                    let moved: usize = sweep
-                                        .queues
-                                        .iter()
-                                        .map(|(_, r)| r.requeued.len() + r.failed.len())
-                                        .sum();
-                                    if stopped {
-                                        // Gate closed mid-sweep: remember the change so it
-                                        // is offered once the gate re-opens.
-                                        pending_offer |=
-                                            moved > 0 && !thread_stop.load(Ordering::SeqCst);
-                                    } else if moved == 0
-                                        && sweep.failed_queues > 0
-                                        && sweep.first_error.as_ref().is_some_and(ledger_busy)
-                                    {
-                                        // Transient lock: short retry, not the fault backoff.
-                                        trigger.back_off(Instant::now(), WATCH_BUSY_RETRY);
-                                    } else {
-                                        if sweep.failed_queues > 0 {
-                                            if !sweep_failing {
-                                                let first = sweep
-                                                    .first_error
-                                                    .as_ref()
-                                                    .map_or_else(|| "unknown".to_string(), ledger_error_text);
-                                                elog!(
-                                                    "chela: [proactive] ledger watch: {} queue(s) failed: {first}",
-                                                    sweep.failed_queues
-                                                );
-                                                sweep_failing = true;
-                                            }
-                                            if moved == 0 {
-                                                trigger.back_off(Instant::now(), WATCH_BACKOFF);
-                                            }
-                                        } else if std::mem::replace(&mut sweep_failing, false) {
-                                            elog!("chela: [proactive] ledger watch sweep recovered");
-                                        }
-                                        if moved > 0 {
-                                            thread_hub.offer(WakeSource::Ledger);
-                                        }
-                                    }
+                        if std::mem::replace(&mut pending_offer, false) {
+                            thread_hub.offer(WakeSource::Ledger);
+                        }
+                        let action = match clock.now_ms() {
+                            Ok(now_ms) => trigger.poll_with_activity(now, now_ms, activity, || {
+                                if thread_hooks.panic_probe.load(Ordering::SeqCst) {
+                                    panic!("injected probe panic");
                                 }
-                                Err(error) => {
-                                    if !stopped {
-                                        if ledger_busy(&error) {
+                                watch_digest_result(probe.digest(&canon, &clock))
+                            }),
+                            Err(error) => trigger.poll_with_activity(now, 0, activity, || {
+                                watch_digest_result(Err(error))
+                            }),
+                        };
+                        thread_hooks.polls.fetch_add(1, Ordering::SeqCst);
+                        activity = false;
+                        match action {
+                            TriggerAction::Wait(wait) => {
+                                activity = subscriber.wait(wait);
+                            }
+                            TriggerAction::Sweep => {
+                                if watch_stopped(
+                                    &thread_stop,
+                                    &thread_hub,
+                                    &home,
+                                    session.as_deref(),
+                                    &halt,
+                                ) {
+                                    return;
+                                }
+                                let outcome = Ledger::new(&mut conn, &clock)
+                                    .reclaim_expired_cwd_until(canon.as_str(), &actor, || {
+                                        watch_stopped(
+                                            &thread_stop,
+                                            &thread_hub,
+                                            &home,
+                                            session.as_deref(),
+                                            &halt,
+                                        )
+                                    });
+                                let stopped = watch_stopped(
+                                    &thread_stop,
+                                    &thread_hub,
+                                    &home,
+                                    session.as_deref(),
+                                    &halt,
+                                );
+                                match outcome {
+                                    Ok(sweep) => {
+                                        let moved: usize = sweep
+                                            .queues
+                                            .iter()
+                                            .map(|(_, r)| r.requeued.len() + r.failed.len())
+                                            .sum();
+                                        if stopped {
+                                            // Gate closed mid-sweep: remember the change so it
+                                            // is offered once the gate re-opens.
+                                            pending_offer |=
+                                                moved > 0 && !thread_stop.load(Ordering::SeqCst);
+                                        } else if moved == 0
+                                            && sweep.failed_queues > 0
+                                            && sweep.first_error.as_ref().is_some_and(ledger_busy)
+                                        {
+                                            // Transient lock: short retry, not the fault backoff.
                                             trigger.back_off(Instant::now(), WATCH_BUSY_RETRY);
                                         } else {
-                                            if !sweep_failing {
+                                            if sweep.failed_queues > 0 {
+                                                if !sweep_failing {
+                                                    elog!(
+                                                        "{}",
+                                                        queues_failed_line(
+                                                            sweep.failed_queues,
+                                                            sweep.first_error.as_ref()
+                                                        )
+                                                    );
+                                                    sweep_failing = true;
+                                                }
+                                                if moved == 0 {
+                                                    trigger.back_off(Instant::now(), WATCH_BACKOFF);
+                                                }
+                                            } else if std::mem::replace(&mut sweep_failing, false) {
                                                 elog!(
-                                                    "chela: [proactive] ledger watch sweep failed: {}",
-                                                    ledger_error_text(&error)
-                                                );
-                                                sweep_failing = true;
+                                                "chela: [proactive] ledger watch sweep recovered"
+                                            );
                                             }
-                                            trigger.back_off(Instant::now(), WATCH_BACKOFF);
+                                            if moved > 0 {
+                                                thread_hub.offer(WakeSource::Ledger);
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        if !stopped {
+                                            if ledger_busy(&error) {
+                                                trigger.back_off(Instant::now(), WATCH_BUSY_RETRY);
+                                            } else {
+                                                if !sweep_failing {
+                                                    elog!("{}", sweep_failed_line(&error));
+                                                    sweep_failing = true;
+                                                }
+                                                trigger.back_off(Instant::now(), WATCH_BACKOFF);
+                                            }
                                         }
                                     }
                                 }
+                                if stopped {
+                                    return;
+                                }
+                                thread_hooks.sweeps.fetch_add(1, Ordering::SeqCst);
                             }
-                            if stopped {
-                                return;
-                            }
-                            thread_hooks.sweeps.fetch_add(1, Ordering::SeqCst);
                         }
-                    }
-                }));
+                    }));
                 if tick.is_err() {
                     activity = false;
                     thread_hooks.panics.fetch_add(1, Ordering::SeqCst);
@@ -3799,7 +3819,9 @@ mod tests {
     }
 
     /// chela#216.1: a failing sweep prints only the error kind and SQLite code, never the
-    /// message a trigger raised.
+    /// message a trigger raised. Caveat: fd 2 is process-wide, so the positive "Error code
+    /// 1811" check can be met by another test's line; the absence-of-marker check is the
+    /// binding one.
     #[cfg(unix)]
     #[test]
     fn f216_ledger_watch_sweep_failure_prints_only_kind_and_code() {
@@ -3829,5 +3851,32 @@ mod tests {
                 && l.contains("Error code 1811: A RAISE function within a trigger fired")),
             "{text}"
         );
+    }
+
+    /// chela#216.1: the clock-error arm, the probe arm, the failed-queue line and the sweep
+    /// `Err` line carry only fixed text, never a credential-shaped payload.
+    #[test]
+    fn f216_watch_stderr_formatters_omit_payload() {
+        let leak = || LedgerError::InvalidSpec("F216LEAK sk-ant-api03-0123456789".into());
+        assert!(leak().to_string().contains("F216LEAK"), "control");
+        let probe = watch_digest_result(Err(leak())).unwrap_err();
+        assert_eq!(probe, "ledger: ledger digest could not be read");
+        let queues = queues_failed_line(2, Some(&leak()));
+        assert_eq!(
+            queues,
+            "chela: [proactive] ledger watch: 2 queue(s) failed: ledger: ledger digest could not be read"
+        );
+        assert_eq!(
+            queues_failed_line(1, None),
+            "chela: [proactive] ledger watch: 1 queue(s) failed: unknown"
+        );
+        let sweep = sweep_failed_line(&leak());
+        assert_eq!(
+            sweep,
+            "chela: [proactive] ledger watch sweep failed: ledger: ledger digest could not be read"
+        );
+        for text in [&probe, &queues, &sweep] {
+            assert!(!text.contains("F216LEAK"), "{text}");
+        }
     }
 }
