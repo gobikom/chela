@@ -672,7 +672,7 @@ rm -rf "$DELTA_TREE"
 #     nobody can write a fixture around.
 #
 #     Dynamic whole-tree verification (chela#574): verify the gate produces a valid
-#     LOC-GATE ok line for every crate in [budgets] + [total], with prod ≤ budget.
+#     LOC-GATE ok line for every crate in [budgets] and for the derived total, with prod ≤ budget.
 #     Replaces pinned expect_line assertions that conflicted on every LOC-changing
 #     merge — see chela#574 for the 3-conflicts-per-day evidence.
 #
@@ -706,13 +706,10 @@ with open(budget_path) as f:
             m = re.match(r"^([a-z][a-z0-9-]*)\s*=\s*(\d+)", line)
             if m:
                 expected.add(m.group(1))
-        elif section == "total":
-            if re.match(r"^max\s*=\s*\d+", line):
-                expected.add("total")
 
 if not expected:
     print(
-        "SELF-TEST FAIL: no crates parsed from [budgets]/[total] in loc-budget.toml "
+        "SELF-TEST FAIL: no crates parsed from [budgets] in loc-budget.toml "
         "— dynamic check cannot run (malformed or missing sections?)",
         file=sys.stderr,
     )
@@ -747,7 +744,7 @@ if missing:
 # WARN only: the gate itself already hard-fails on unlisted crates (loc-gate.sh:191),
 # so an extra here means the gate output has a line the config reader doesn't know —
 # worth investigating but not blocking.
-extra = set(found) - expected
+extra = set(found) - expected - {"total"}  # the derived total line is not a crate
 if extra:
     print(
         f"SELF-TEST WARN: gate reported crates not in [budgets]: {', '.join(sorted(extra))}",
@@ -891,7 +888,71 @@ if ! grep -q "chela = 1 / $CHELA_BUDGET" <<<"$comment_output"; then
 fi
 rm -rf "$COMMENT_TREE"
 
+# 7b. The total is DERIVED as the sum of the [budgets] row caps (chela#12, proposal Option A).
+#     (a) a leftover [total] section must fail loudly, so a stale branch cannot reintroduce it;
+#     (b) a measured total above the sum of caps must fail;
+#     (c) the printed "sum of caps" must equal the sum of the rows, also in the step summary.
+derived_tree() { # $1 = budgets body ("name = cap" lines), $2.. = "name:lines" crates to create
+  local tree body=$1; shift
+  tree=$(new_scratch)
+  mkdir -p "$tree/scripts"
+  cp scripts/loc-gate.sh scripts/loc-count.py "$tree/scripts/"
+  printf '[budgets]\n%b\n' "$body" > "$tree/loc-budget.toml"
+  local spec n i
+  for spec in "$@"; do
+    mkdir -p "$tree/crates/${spec%%:*}/src"
+    : > "$tree/crates/${spec%%:*}/src/lib.rs"
+    n=${spec##*:}
+    for ((i = 0; i < n; i++)); do echo "const C$i: u8 = 0;" >> "$tree/crates/${spec%%:*}/src/lib.rs"; done
+  done
+  printf '%s' "$tree"
+}
+
+TOTAL_TREE=$(derived_tree 'alpha = 10\nbeta = 5' alpha:3 beta:2)
+printf '\n[total]\nmax = 15\n' >> "$TOTAL_TREE/loc-budget.toml"
+total_ec=0
+total_output=$(cd "$TOTAL_TREE" && scripts/loc-gate.sh 2>&1) || total_ec=$?
+if [ "$total_ec" -eq 0 ] || ! grep -q "\[total\] was removed; the total is the sum of row caps" <<<"$total_output"; then
+  echo "SELF-TEST FAIL: a leftover [total] section must fail with the removal message (exit $total_ec), got:"
+  printf '%s\n' "$total_output"; exit 1
+fi
+rm -rf "$TOTAL_TREE"
+
+OVER_TREE=$(derived_tree 'alpha = 1\nbeta = 1' alpha:5 beta:0)
+over_ec=0
+over_output=$(cd "$OVER_TREE" && scripts/loc-gate.sh 2>&1) || over_ec=$?
+if [ "$over_ec" -eq 0 ] || ! grep -q "LOC-GATE FAIL: total = 5 LOC > 2" <<<"$over_output" \
+   || ! grep -q "^loc-gate: sum of caps 2, measured total 5$" <<<"$over_output"; then
+  echo "SELF-TEST FAIL: a measured total over the sum of caps must fail (exit $over_ec), got:"
+  printf '%s\n' "$over_output"; exit 1
+fi
+rm -rf "$OVER_TREE"
+
+SUM_TREE=$(derived_tree 'alpha = 10\nbeta = 5\ngamma = 7' alpha:3 beta:2 gamma:1)
+SUMMARY_FILE="$SUM_TREE/step-summary.md"
+sum_output=$(cd "$SUM_TREE" && GITHUB_STEP_SUMMARY="$SUMMARY_FILE" scripts/loc-gate.sh 2>&1) \
+  || { echo "SELF-TEST FAIL: a clean derived-total tree must pass, got:"; printf '%s\n' "$sum_output"; exit 1; }
+if ! grep -q "^loc-gate: sum of caps 22, measured total 6$" <<<"$sum_output" \
+   || ! grep -q "^loc-gate: sum of caps 22, measured total 6$" "$SUMMARY_FILE" \
+   || ! grep -q "LOC-GATE ok:   total = 6 / 22" <<<"$sum_output"; then
+  echo "SELF-TEST FAIL: printed sum of caps must equal 10+5+7 and reach GITHUB_STEP_SUMMARY, got:"
+  printf '%s\n' "$sum_output"; exit 1
+fi
+rm -rf "$SUM_TREE"
+# The real tree: the printed sum must equal the sum of the real [budgets] rows.
+real_sum=$(python3 - <<'PY'
+import re
+body = open("loc-budget.toml").read().split("[budgets]", 1)[1].split("\n[", 1)[0]
+print(sum(int(m.group(1)) for m in re.finditer(r"^[A-Za-z0-9_-]+\s*=\s*(\d+)\s*$", body, re.M)))
+PY
+)
+real_output=$(scripts/loc-gate.sh 2>&1 || true)
+if ! grep -q "^loc-gate: sum of caps $real_sum, measured total [0-9]*$" <<<"$real_output"; then
+  echo "SELF-TEST FAIL: real tree must print 'sum of caps $real_sum', got:"
+  printf '%s\n' "$real_output" | tail -5; exit 1
+fi
+
 # 8. Clean tree must pass.
 cleanup
 scripts/loc-gate.sh > /dev/null
-echo "SELF-TEST ok: gate fails over-budget, missing-src, unreadable-source, empty tree, zero-total tree, a budgeted-crate-deleted tree, a missing counter, and a counter returning nonsense; counts blank-lines files as zero without claiming unreadable; still fails on PRODUCTION growth past budget while excluding the same volume inside cfg(test); handles nested mods, braces in strings and comments, cfg(test) on a bare fn, multiple cfg(test) blocks and lifetimes, each proven by its own fixture; counts an unrecognised cfg-with-test as production and says so; excludes a bodyless cfg(test) line-locally and says so, counts symlinked sources, rejects a non-numeric budget, fails an unreadable src/ DIRECTORY and an all-test crate, reports test-LOC growth against the baseline, and passes a clean tree"
+echo "SELF-TEST ok: gate fails over-budget, missing-src, unreadable-source, empty tree, zero-total tree, a budgeted-crate-deleted tree, a missing counter, and a counter returning nonsense; counts blank-lines files as zero without claiming unreadable; still fails on PRODUCTION growth past budget while excluding the same volume inside cfg(test); handles nested mods, braces in strings and comments, cfg(test) on a bare fn, multiple cfg(test) blocks and lifetimes, each proven by its own fixture; counts an unrecognised cfg-with-test as production and says so; excludes a bodyless cfg(test) line-locally and says so, counts symlinked sources, rejects a non-numeric budget, fails an unreadable src/ DIRECTORY and an all-test crate, reports test-LOC growth against the baseline, derives the total as the sum of row caps (rejects a leftover [total], fails a total over the sum, prints the sum), and passes a clean tree"

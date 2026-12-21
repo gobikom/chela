@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LOC gate: per-crate budgets + total + crate allowlist (loc-budget.toml).
+# LOC gate: per-crate budgets + total (sum of the row caps) + crate allowlist (loc-budget.toml).
 # Exit 1 on any violation. Counts non-blank .rs lines OUTSIDE `#[cfg(test)]` items.
 #
 # WHY TESTS ARE NOT COUNTED (chela#40, decided by นุด 2026-07-26).
@@ -70,8 +70,18 @@ if [ "${#BUDGET[@]}" -eq 0 ]; then
   echo "LOC-GATE FAIL: no budgets parsed from loc-budget.toml — nothing could be enforced"
   exit 1
 fi
-TOTAL_MAX=$(strip_value "$(grep -A2 '^\[total\]' loc-budget.toml | grep 'max' | cut -d= -f2)")
-numeric_or_die max "$TOTAL_MAX" total
+# The total is DERIVED: the sum of every [budgets] row cap (proposal Option A, chela#12). A
+# stored [total] duplicated that sum and was the one line every concurrent PR edited, so it is
+# gone. A stale branch that reintroduces it is refused rather than silently ignored.
+if grep -q '^\[total\]' loc-budget.toml; then
+  echo "LOC-GATE FAIL: [total] was removed; the total is the sum of row caps"
+  echo "               (delete the [total] section from loc-budget.toml and bump only the crate row)"
+  exit 1
+fi
+TOTAL_MAX=0
+for k in "${!BUDGET[@]}"; do
+  TOTAL_MAX=$((TOTAL_MAX + BUDGET[$k]))
+done
 
 # Recorded test LOC per crate. Excluded test code is not budgeted — that would be Option B,
 # which chela#40 declined because nobody has sized a second number — so growth is REPORTED
@@ -237,6 +247,11 @@ done
 if [ "$CRATES_SEEN" -eq 0 ] || [ "$TOTAL" -eq 0 ]; then
   echo "LOC-GATE FAIL: measured $CRATES_SEEN crate(s) totalling 0 LOC — nothing was counted"
   exit 1
+fi
+SUM_LINE="loc-gate: sum of caps $TOTAL_MAX, measured total $TOTAL"
+echo "$SUM_LINE"
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  echo "$SUM_LINE" >> "$GITHUB_STEP_SUMMARY"
 fi
 if [ "$UNCOUNTED" -ne 0 ]; then
   # Printing an "ok" total here would be the gate lying in the safe direction: the sum is

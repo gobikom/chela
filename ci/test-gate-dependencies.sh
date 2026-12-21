@@ -737,7 +737,7 @@ mod tests {
 }
 RS
 loc_fixture_budget() {  # $1 = test-LOC baseline for the probe crate
-  printf '[budgets]\nprobe = 1000\n\n[total]\nmax = 1000\n\n[test_loc_baseline]\nprobe = %s\n' "$1" \
+  printf '[budgets]\nprobe = 1000\n\n[test_loc_baseline]\nprobe = %s\n' "$1" \
     > "$LOC_FIXTURE/loc-budget.toml"
 }
 loc_fixture_budget 0

@@ -2521,19 +2521,6 @@ chela = 23882
 # PR #229 round four: total 111811 to 111814, all 3 lines in chela-policy.
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 # chela epic 43 P5-d review round 1: total 113074 to 113131, measured by scripts/loc-gate.sh.
-[total]
-# loc_bump PR3c (chela#253, Refs #43): total 115308 to 115733 (+425: chela +403, chela-context +15, chela-kernel +7), measured by scripts/loc-gate.sh. No cap lowered.
-max = 115733
-# fu-orch-mail resync after #260 merged with origin/main 279229d9: total 115192 to 115308, this PR adds 116 over its base 114918. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-# loc_bump PR3b (chela#254, Refs #43): total 114918 to 115034 (+116: chela-context +83, chela +27, chela-tools +6), measured by scripts/loc-gate.sh. No cap lowered.
-# loc_bump fu-policy PR1 on origin/main 099d888: total 114918 to 115192 (+274), all in chela-policy, measured by scripts/loc-gate.sh. No cap lowered.
-# loc_bump PR3a (chela#257, Refs #43): total 114655 to 114918, measured by scripts/loc-gate.sh. No cap lowered.
-# loc_bump fu-small: total 114414 to 114655 (+241), the chela row only, measured by scripts/loc-gate.sh. No cap lowered.
-# loc_bump P7-b: total 114351 at merged main parent 55cc87c8 to 114414 (+63) at 9882b4dd, measured by scripts/loc-gate.sh. No cap lowered.
-# Historical pre-P5-d P7-b measurement: 113681 at 9317fb17 to 113744 at dea50e11.
-# sync main 9317fb17 (P7-a) merged with origin/main 9317fb17: total 113681 to 114351, this PR adds 670 over its base 112885. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-# Review rounds 2–5: 113131 to 113168, 113326, 113543, then 113555 (+12 in chela-policy).
-# loc_bump P7-a: total 112885 to 113681, measured by scripts/loc-gate.sh.
 
 [production_budget_history]
 # PR 239 fix round 1: total 112662 to 112677, measured by scripts/loc-gate.sh.

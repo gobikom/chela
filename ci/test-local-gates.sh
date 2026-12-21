@@ -1219,7 +1219,7 @@ chmod +x "$DRIFTREPO/ci/needs-yaml.sh"
 printf 'pub fn probe() -> u32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn probe() {\n        assert_eq!(super::probe(), 1);\n    }\n}\n' \
   > "$DRIFTREPO/crates/probe/src/lib.rs"
 drift_budget() {  # drift_budget <test-LOC baseline>
-  printf '[budgets]\nprobe = 1000\n\n[total]\nmax = 1000\n\n[test_loc_baseline]\nprobe = %s\n' "$1" \
+  printf '[budgets]\nprobe = 1000\n\n[test_loc_baseline]\nprobe = %s\n' "$1" \
     > "$DRIFTREPO/loc-budget.toml"
 }
 drift_budget 0
