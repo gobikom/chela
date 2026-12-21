@@ -1900,8 +1900,10 @@ fn supervised_git_env(
         ("core.fsmonitor", "false"),
         ("core.hooksPath", "/dev/null"),
         ("core.attributesFile", "/dev/null"),
+        // Git treats a pager of exactly `cat` as "no pager" and never runs it, so these need no
+        // `cat` on the PATH. `interactive.diffFilter` is really executed: absolute (chela#237).
         ("core.pager", "cat"),
-        ("interactive.diffFilter", "cat"),
+        ("interactive.diffFilter", "/bin/cat"),
         ("core.editor", "true"),
         ("sequence.editor", "true"),
         ("credential.helper", ""),
@@ -2910,13 +2912,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn e233_confined_shell_skips_login_profiles() {
+        let _guard = crate::test_env_lock();
         supervised_fixture(|cwd| {
             let status = super::preset_sandbox_status(cwd, Some(SandboxPreset::WorkspaceWrite));
-            if !status.filesystem_active {
-                eprintln!(
-                    "filesystem confinement unavailable: {:?}",
-                    status.fallback_reason
-                );
+            if skip_without_confinement("e233_confined_shell_skips_login_profiles", &status) {
                 return;
             }
             let home = sandbox_home(cwd);
@@ -2960,6 +2959,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn e233_git_env_overrides_extra_and_inherited_env() {
+        let _guard = crate::test_env_lock();
         let removed = [
             "GIT_EXTERNAL_DIFF",
             "GIT_DIR",
@@ -3034,7 +3034,11 @@ mod tests {
                 assert_eq!(effective(&supervised, key), Some(None), "extra: {key}");
             }
             let preset = SandboxPreset::WorkspaceWrite;
-            if super::preset_sandbox_status(cwd, Some(preset)).filesystem_active {
+            let confinement = super::preset_sandbox_status(cwd, Some(preset));
+            if !skip_without_confinement(
+                "e233_git_env_overrides_extra_and_inherited_env",
+                &confinement,
+            ) {
                 let confined = prepare(Some(&extra), Some(preset), &inherited_env);
                 for (key, val) in exported {
                     assert_eq!(
@@ -3090,7 +3094,7 @@ mod tests {
                 ("core.hooksPath", "/dev/null"),
                 ("core.attributesFile", "/dev/null"),
                 ("core.pager", "cat"),
-                ("interactive.diffFilter", "cat"),
+                ("interactive.diffFilter", "/bin/cat"),
                 ("gpg.ssh.defaultKeyCommand", ""),
                 ("core.editor", "true"),
                 ("sequence.editor", "true"),
@@ -3447,7 +3451,7 @@ mod tests {
             let author = fu210_author();
             let preset = SandboxPreset::WorkspaceWrite;
             let status = super::preset_sandbox_status(cwd, Some(preset));
-            if status.filesystem_active {
+            if !skip_without_confinement("fu210_sandboxed_launcher_carries_the_author", &status) {
                 let command = super::prepare_command_with_env(
                     ":",
                     cwd,
@@ -3465,11 +3469,6 @@ mod tests {
                 assert_eq!(env["CHELA_INNER_GIT_AUTHOR_EMAIL"], "chela@example.invalid");
                 let names = &env["CHELA_SANDBOX_INNER_NAMES"];
                 assert!(names.contains("GIT_AUTHOR_NAME") && names.contains("GIT_AUTHOR_EMAIL"));
-            } else {
-                eprintln!(
-                    "filesystem confinement unavailable: {:?}",
-                    status.fallback_reason
-                );
             }
             // Host-independent: the carry mechanism itself.
             let mut command = std::process::Command::new("/usr/bin/true");
@@ -3582,7 +3581,10 @@ mod tests {
             );
 
             let confined = super::preset_sandbox_status(cwd, Some(SandboxPreset::WorkspaceWrite));
-            if confined.filesystem_active {
+            if !skip_without_confinement(
+                "e233_supervised_shell_is_not_login_and_git_still_works",
+                &confined,
+            ) {
                 let mut notes = Vec::new();
                 let out = super::prepare_command_with_env(
                     "test \"$GIT_CONFIG_GLOBAL\" = /dev/null && test -z \"${CHELA_SANDBOX_NO_LOGIN-}\"",
@@ -3593,8 +3595,6 @@ mod tests {
                     "{notes:?}: {}",
                     String::from_utf8_lossy(&out.stderr)
                 );
-            } else {
-                eprintln!("confined leg unavailable: {:?}", confined.fallback_reason);
             }
         });
     }
@@ -3716,6 +3716,19 @@ mod tests {
         true
     }
 
+    /// True (after a loud note) when this host cannot confine, so a confined leg cannot run.
+    #[cfg(unix)]
+    fn skip_without_confinement(test: &str, status: &super::SandboxStatus) -> bool {
+        if status.filesystem_active {
+            return false;
+        }
+        eprintln!(
+            "skip: {test}: filesystem confinement unavailable: {:?} (#237)",
+            status.fallback_reason
+        );
+        true
+    }
+
     const COMMIT: &str = "git add f && git commit -qm planted";
 
     #[cfg(unix)]
@@ -3727,6 +3740,9 @@ mod tests {
 
     /// `setup(root, cwd)` plants the configuration; `env(root)` adds process environment
     /// the chela process "inherited". Returns (supervised run, unsupervised control).
+    ///
+    /// Takes `test_env_lock` for both legs (the probe seam and the process env must not change
+    /// between them): never call it while holding that lock (it is not reentrant).
     #[cfg(unix)]
     fn marker_matrix(
         setup: impl Fn(&std::path::Path, &std::path::Path),
@@ -3734,6 +3750,7 @@ mod tests {
         script: &str,
         extra: impl Fn(&std::path::Path) -> Option<std::collections::HashMap<String, String>>,
     ) -> (MarkerRun, MarkerRun) {
+        let _guard = crate::test_env_lock();
         const CLEARED: &[&str] = &[
             "CHELA_PARENT_CALL_ID",
             "GIT_CONFIG_PARAMETERS",
@@ -4044,7 +4061,7 @@ mod tests {
         assert_eq!(ordinary.stdout, "fixture-diff-filter\n");
         assert!(supervised.ok, "{}", supervised.stderr);
         assert_eq!(
-            supervised.stdout, "cat\n",
+            supervised.stdout, "/bin/cat\n",
             "supervised diff filter must be a pass-through"
         );
     }
@@ -4052,6 +4069,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn e233_color_patch_staging() {
+        let _guard = crate::test_env_lock();
         for preset in [None, Some(SandboxPreset::WorkspaceWrite)] {
             for (mode, call_id) in [
                 ("ordinary", ORDINARY_FIXTURE),
@@ -4059,11 +4077,8 @@ mod tests {
             ] {
                 supervised_fixture(|cwd| {
                     let status = super::preset_sandbox_status(cwd, preset);
-                    if preset.is_some() && !status.filesystem_active {
-                        eprintln!(
-                            "patch staging confinement unavailable: {:?}",
-                            status.fallback_reason
-                        );
+                    let name = format!("e233_color_patch_staging[{mode}]");
+                    if preset.is_some() && skip_without_confinement(&name, &status) {
                         return;
                     }
                     fixture_repo(cwd);
@@ -4135,6 +4150,111 @@ mod tests {
                     assert_eq!(indexed.stdout, b"two\n", "{mode} {preset:?}: indexed bytes");
                 });
             }
+        }
+    }
+
+    /// chela#237: with no `cat` on the PATH, the colour `add -p` filter and a forced pager
+    /// still work: the filter is `/bin/cat`, and a pager of `cat` is never executed.
+    #[cfg(unix)]
+    #[test]
+    fn e237_minimal_path_without_cat_pass_through() {
+        for preset in [None, Some(SandboxPreset::WorkspaceWrite)] {
+            supervised_fixture(|cwd| {
+                let status = super::preset_sandbox_status(cwd, preset);
+                let name = format!("e237_minimal_path_without_cat_pass_through[{preset:?}]");
+                if preset.is_some() && skip_without_confinement(&name, &status) {
+                    return;
+                }
+                let _guard = crate::test_env_lock();
+                fixture_repo(cwd);
+                fixture_git(cwd, &["config", "color.ui", "always"]);
+                let bin = cwd.join("fixture-bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                // The macOS system Git shim depends on Xcode outside the sandbox: confined,
+                // use the resolved executable instead (as e233_color_patch_staging does).
+                let mut real = std::path::PathBuf::from("/usr/bin/git");
+                #[cfg(target_os = "macos")]
+                if preset.is_some() {
+                    let resolved = std::process::Command::new("/usr/bin/xcrun")
+                        .args(["--find", "git"])
+                        .output()
+                        .unwrap();
+                    assert!(resolved.status.success());
+                    real = std::str::from_utf8(&resolved.stdout)
+                        .unwrap()
+                        .trim_end()
+                        .into();
+                }
+                #[cfg(target_os = "macos")]
+                let linked = if preset.is_some() {
+                    std::fs::copy(&real, bin.join("git")).map(|_| ())
+                } else {
+                    std::os::unix::fs::symlink(&real, bin.join("git"))
+                };
+                #[cfg(not(target_os = "macos"))]
+                let linked = std::os::unix::fs::symlink(&real, bin.join("git"));
+                linked.unwrap();
+                let extra = std::collections::HashMap::from([(
+                    "PATH".to_string(),
+                    bin.display().to_string(),
+                )]);
+                // Git starts a pager only on a tty, so the last leg runs under a pty (the
+                // confined legs cannot open one: the pager sentinel is covered unconfined).
+                let pty = if preset.is_some() {
+                    ""
+                } else if cfg!(target_os = "macos") {
+                    "/usr/bin/script -q /dev/null git -p log --format=%s </dev/null"
+                } else {
+                    "/usr/bin/script -qec 'git -p log --format=%s' /dev/null </dev/null"
+                };
+                let script = format!(
+                    "if command -v cat >/dev/null; then exit 97; fi\n\
+                     printf 'y\\n' | git add -p -- f || exit 11\n\
+                     git var GIT_PAGER && git config --get interactive.diffFilter\n{pty}"
+                );
+                let out = super::prepare_command_with_env(
+                    &script,
+                    cwd,
+                    &status,
+                    true,
+                    Some(&extra),
+                    &mut Vec::new(),
+                    None,
+                    None,
+                    None,
+                    &[
+                        LEDGER_FIXTURE,
+                        ("GIT_CONFIG_GLOBAL", Some("/dev/null")),
+                        ("GIT_CONFIG_NOSYSTEM", Some("1")),
+                        ("GIT_CONFIG_COUNT", None),
+                        ("GIT_CONFIG_PARAMETERS", None),
+                    ],
+                )
+                .output()
+                .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert_ne!(out.status.code(), Some(97), "cat was on the PATH");
+                assert!(
+                    out.status.success(),
+                    "{preset:?} ({:?}): {stderr}\n{stdout}",
+                    out.status.code()
+                );
+                assert!(stdout.contains("\ncat\n/bin/cat\n"), "{preset:?}: {stdout}");
+                assert!(
+                    preset.is_some() || stdout.contains("fixture"),
+                    "{preset:?}: {stdout}"
+                );
+                let indexed = std::process::Command::new("/usr/bin/git")
+                    .env_clear()
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .current_dir(cwd)
+                    .args(["show", ":f"])
+                    .output()
+                    .unwrap();
+                assert_eq!(indexed.stdout, b"two\n", "{preset:?}: indexed bytes");
+            });
         }
     }
 
