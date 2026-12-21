@@ -911,7 +911,8 @@ chela-kernel = 20902
 # 24653 -> 24692 (chela#237): the trusted_binary_resolved_owned_by variant plus trust_check_resolved split, an owner-parameterised Git probe, and the escaped operator note, measured via scripts/loc-gate.sh. No cap lowered.
 # 24692 -> 24718 (chela#296 chela#295, Refs #43, loc_bump): exact +26 over origin/main c62e4c1, subagent.rs terminate ECHILD pre-probe and leader_gone, worker_exec.rs echild seam, file_ops.rs mailbox message without the resolved target. Measured via scripts/loc-gate.sh. No cap lowered.
 # 24718 -> 24748 (chela#296 fix round 1, Refs #43, loc_bump): exact +30 over the previous head 9cba26d, non-reaping waitid pre-probe, failed_wait helper marking the guard reaped on ECHILD, and the longer terminate note and doc. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 24748
+# 24748 -> 24749 (chela#69 chela#55, Refs #43, loc_bump): exact +1 over origin/main 9aca31a, block_in_place around the bridge call plus the PATH_CHANGED const net of the shorter refusal. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 24749
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
