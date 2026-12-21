@@ -391,6 +391,8 @@ pub fn grep_search_with_ctx(
     input: &GrepSearchInput,
     ctx: &ConfinementContext,
 ) -> io::Result<GrepSearchOutput> {
+    // chela#41: checked up front too, because the default base below never resolves.
+    crate::user_read::session_root_check()?;
     // An explicit path is confined by `normalize_path`; the default is the workspace root
     // itself, canonicalized so the walk below stays inside it.
     let base_path = input
@@ -555,6 +557,8 @@ fn glob_search_budgeted(
     budget: usize,
     background: Option<&crate::subagent::Background>,
 ) -> io::Result<GlobSearchOutput> {
+    // chela#41: checked up front: the walk below swallows per-component errors.
+    crate::user_read::session_root_check()?;
     let started = Instant::now();
     let base_dir = path
         .map(|p| normalize_path(p, ctx))
@@ -1807,6 +1811,11 @@ fn resolve_confined(
     tail: Tail,
 ) -> io::Result<(PathBuf, Vec<OsString>)> {
     use std::path::Component;
+    // chela#41: the one choke point every file-tool resolution goes through
+    // (normalize_path, resolve_in_single_root, split_in_single_root, create_dirs_confined,
+    // the glob walk and the confined-dir resolver). Fail closed if the pinned session
+    // root moved; allowed when none is pinned.
+    crate::user_read::session_root_check()?;
     let pieces = |path: &Path| -> Vec<OsString> {
         let parts = path.components().rev();
         parts.map(|part| part.as_os_str().to_owned()).collect()
@@ -1923,6 +1932,8 @@ fn open_confined(path: &str, ctx: &ConfinementContext) -> io::Result<(File, Path
     let checked = normalize_path(path, ctx)?;
     let file = File::open(&checked)?;
     verify_handle_matches_path(&file, &checked, ctx)?;
+    // chela#41: the root must still be the pinned one after the open, too.
+    crate::user_read::session_root_check()?;
     Ok((file, checked))
 }
 
@@ -2009,6 +2020,8 @@ fn open_confined_for_write(path: &str, ctx: &ConfinementContext) -> io::Result<(
     verify_handle_matches_path(&file, &checked, ctx)?;
     #[cfg(unix)]
     refuse_paid_budget_inode(&file.metadata()?, ctx)?;
+    // chela#41: the root must still be the pinned one after the open, too.
+    crate::user_read::session_root_check()?;
     Ok((file, checked))
 }
 
@@ -2042,6 +2055,8 @@ fn create_file_confined_with_ctx(
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::io::{AsRawFd, FromRawFd};
 
+    // chela#41: first, ahead of the cwd-relative vendor-manifest read below.
+    crate::user_read::session_root_check()?;
     let ctx = &ConfinementContext {
         root: ctx.root.clone(),
         trusted_paths: ctx.trusted_paths.clone(),
@@ -2136,6 +2151,7 @@ fn create_file_confined_with_ctx(
     path: &str,
     ctx: &ConfinementContext,
 ) -> io::Result<(File, PathBuf, bool)> {
+    crate::user_read::session_root_check()?; // chela#41, as the unix arm
     let ctx = &ConfinementContext {
         root: ctx.root.clone(),
         trusted_paths: ctx.trusted_paths.clone(),
@@ -2216,6 +2232,8 @@ fn create_dirs_confined(
     given: &str,
     ctx: &ConfinementContext,
 ) -> io::Result<(PathBuf, CreatedDirs)> {
+    // chela#41: first, so the fixed refusal is not wrapped into "cannot resolve parent <path>".
+    crate::user_read::session_root_check()?;
     let resolved = resolve_confined(parent, given, ctx, Tail::MayBeMissing);
     let (mut current, missing) = resolved.map_err(|error| match escaped(&error) {
         true => error,
@@ -2723,6 +2741,20 @@ mod tests {
     }
 
     // ---- chela#290: write_file ----------------------------------------------------------
+
+    /// chela#41: no session root is pinned in this test binary, so the gate allows and
+    /// the file tools behave as before.
+    #[test]
+    fn file_tools_unaffected_when_no_root_is_pinned() {
+        in_workspace("no-pin", |_root| {
+            assert!(crate::user_read::session_root_check().is_ok());
+            write_file("p.txt", "x\n").expect("write");
+            assert_eq!(
+                read_file("p.txt", None, None).expect("read").file.content,
+                "x"
+            );
+        });
+    }
 
     #[test]
     fn write_file_creates_a_new_file_and_reports_create() {
