@@ -33,7 +33,27 @@ architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
 
 ## Install
 
-chela builds from source with Rust. There are no release binaries yet (planned: [#272](https://github.com/gobikom/chela/issues/272)).
+chela ships prebuilt binaries for macOS and Linux with each release, or builds from source with Rust.
+
+### Prebuilt binaries (macOS, Linux)
+
+Each release on the [releases page](https://github.com/gobikom/chela/releases) carries one tarball per platform, `SHA256SUMS`, and a Sigstore bundle (`.sigstore.json`) next to every file. A tarball holds `chela`, `chela-tui`, the licenses and `NOTICE`.
+
+| Platform | Tarball |
+| --- | --- |
+| macOS, Apple silicon | `chela-<version>-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `chela-<version>-x86_64-apple-darwin.tar.gz` |
+| Linux, x86_64 | `chela-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux, arm64 | `chela-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+
+1. **Download** the tarball for your platform and `SHA256SUMS` into one directory.
+2. **Check the checksum:** `shasum -a 256 -c --ignore-missing SHA256SUMS`.
+3. **Optionally verify the build provenance** (needs the [GitHub CLI](https://cli.github.com)): `gh attestation verify <tarball> -R gobikom/chela`. It proves the tarball was built by this repository's `release.yml` workflow from the tagged commit.
+4. **Install:** `tar -xzf <tarball>`, then copy `chela` (and `chela-tui` if you want it) from the extracted folder to a directory on your `PATH`, for example `~/.local/bin`. Check with `chela --version`; it prints `chela <version>+<commit>`.
+
+Notes. The Linux binaries are built against glibc 2.35 (Ubuntu 22.04), so they need glibc 2.35 or newer. The macOS binaries are not signed or notarized. A file downloaded in a browser carries the quarantine flag, and Gatekeeper then refuses to run it; clear the flag on that one file with `xattr -d com.apple.quarantine chela` (a download with `curl` or `gh release download` does not get the flag). Do not turn Gatekeeper off. Apps that bundle chela, such as chela-app, sign the bundled binary with their own identity.
+
+### Build from source
 
 1. **Prerequisites.** Install Rust through [rustup](https://rustup.rs). The workspace declares no minimum Rust version; CI builds with the pin in `ci/rust-toolchain.version` (currently 1.98.1), so a current stable toolchain is the safe choice. A C compiler is also needed, because the bundled SQLite is built from source (Xcode command line tools on macOS, `build-essential` or `gcc` on Linux).
 2. **Install.** The repository holds more than one binary package, so name the package:
@@ -44,7 +64,7 @@ chela builds from source with Rust. There are no release binaries yet (planned: 
 
    This puts `chela` in `~/.cargo/bin`; make sure that directory is on your `PATH`, then check with `chela --version`. The terminal UI is a separate, optional package: add `chela-tui` to the same command.
 3. **Sign in.** Run `chela login` for a Claude subscription, `chela login codex` for a ChatGPT Codex subscription, or `chela login grok`. Or skip signing in and set the API key of your provider as an environment variable, see [Providers and model selection](#providers-and-model-selection).
-4. **Update.** Run the same `cargo install` command again. Apps that drive chela, such as chela-app, check `chela --version` and ask for a newer one when they need it.
+4. **Update.** Run the same `cargo install` command again (a prebuilt install: download the newer tarball and copy the binaries over). Apps that drive chela, such as chela-app, check `chela --version` and ask for a newer one when they need it.
 
 ## Layout
 
