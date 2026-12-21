@@ -164,14 +164,42 @@ fi
 # P12/P13: the disk and debug-info step.
 : > "$ENVF"
 if run P12-hosted-disk-and-debuginfo 0 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_ENV="$ENVF"; then
-  order=$( (grep -nE '^df -h /$|^sudo rm -rf |^docker image prune -af$' "$LOG" || true) | cut -d: -f2- | tr '\n' '|')
-  if [ "$order" != "df -h /|sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL|docker image prune -af|df -h /|" ]; then
+  # The removals and the prune run concurrently: their order is free, but the first df must
+  # precede all of them, the last df must follow all of them, and each runs exactly once.
+  order=$( (grep -nE '^df -h /$|^sudo rm -rf |^docker image prune -af$' "$LOG" || true) | cut -d: -f2- | awk '/^df -h \/$/ {print "df"; next} {print "x"}' | tr '\n' '|')
+  removed=$( (grep -E '^sudo rm -rf ' "$LOG" || true) | LC_ALL=C sort | tr '\n' '|')
+  if [ "$order" != "df|x|x|x|x|x|df|" ]; then
     fail "P12: cleanup calls or their order: '$order'"
+  elif [ "$removed" != "sudo rm -rf /opt/ghc|sudo rm -rf /opt/hostedtoolcache/CodeQL|sudo rm -rf /usr/local/lib/android|sudo rm -rf /usr/share/dotnet|" ]; then
+    fail "P12: removed paths: '$removed'"
+  elif ! grep -q '^docker image prune -af$' "$LOG"; then
+    fail "P12: docker images not pruned"
   elif [ "$(cat "$ENVF")" != "RUSTUP_TOOLCHAIN=$CHANNEL
 CARGO_PROFILE_DEV_DEBUG=line-tables-only
 CARGO_PROFILE_TEST_DEBUG=line-tables-only" ]; then fail "P12: GITHUB_ENV holds '$(cat "$ENVF")'"
   else pass "P12-hosted-disk-and-debuginfo: df, SDKs removed, docker pruned, df; line-tables-only exported"; fi
 fi
+# P12b: a failing removal still fails the script (concurrent rm keeps the old failure
+# behaviour); a failing docker prune stays a warning.
+cp "$STUBS/sudo" "$SCRATCH/sudo.ok"
+printf '#!/bin/sh\necho "sudo $*" >> "%s"\ncase "$*" in *android*) exit 1;; esac\n' "$LOG" > "$STUBS/sudo"
+: > "$ENVF"
+if run P12b-hosted-removal-fails 1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_ENV="$ENVF"; then
+  if grep -q '^::error::ci-provision: removing an unused SDK directory failed' <<<"$OUT" && ! grep -q 'line-tables-only' "$ENVF"; then
+    pass "P12b-hosted-removal-fails: one failed rm fails the script before exporting debug-info"
+  else fail "P12b: wrong message or env written: $OUT"; fi
+fi
+cp "$SCRATCH/sudo.ok" "$STUBS/sudo"
+chmod +x "$STUBS/sudo"
+printf '#!/bin/sh\necho "docker $*" >> "%s"\nexit 1\n' "$LOG" > "$STUBS/docker"
+: > "$ENVF"
+if run P12c-hosted-prune-fails 0 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_ENV="$ENVF"; then
+  if grep -q '^::warning::docker image prune failed' <<<"$OUT" && grep -q 'line-tables-only' "$ENVF"; then
+    pass "P12c-hosted-prune-fails: warning only, debug-info still exported"
+  else fail "P12c: wrong output: $OUT"; fi
+fi
+printf '#!/bin/sh\necho "docker $*" >> "%s"\n' "$LOG" > "$STUBS/docker"
+chmod +x "$STUBS/docker"
 if run P13-hosted-no-github-env 1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted; then
   if grep -q '^sudo rm \|^docker ' "$LOG"; then fail "P13: removed or pruned without GITHUB_ENV: $(cat "$LOG")"
   elif grep -q '^rustup ' "$LOG"; then fail "P13: installed a toolchain before refusing a missing GITHUB_ENV: $(cat "$LOG")"

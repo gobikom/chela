@@ -92,9 +92,26 @@ if [ -z "${GITHUB_ENV:-}" ] || [ "${GITHUB_ENV//[[:cntrl:]]/}" != "$GITHUB_ENV" 
 fi
 echo "ci-provision: disk before cleanup:"
 df -h /
-sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+# The removals are independent, so run them concurrently (rm of ~119 s serially) and check
+# each one's exit status: a failed removal still fails the script, as the single rm did, and
+# a failed docker prune is still only a warning.
+pids=()
+for sdk in /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; do
+  sudo rm -rf "$sdk" &
+  pids+=("$!")
+done
 if command -v docker >/dev/null 2>&1; then
-  docker image prune -af >/dev/null || echo "::warning::docker image prune failed (daemon down?); continuing without it"
+  { docker image prune -af >/dev/null || echo "::warning::docker image prune failed (daemon down?); continuing without it"; } &
+  prune_pid=$!
+fi
+rm_failed=0
+for pid in "${pids[@]}"; do
+  wait "$pid" || rm_failed=1
+done
+[ -z "${prune_pid:-}" ] || wait "$prune_pid" || true
+if [ "$rm_failed" -ne 0 ]; then
+  echo "::error::ci-provision: removing an unused SDK directory failed"
+  exit 1
 fi
 echo "ci-provision: disk after cleanup:"
 df -h /
