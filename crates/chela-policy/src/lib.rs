@@ -2451,7 +2451,7 @@ fn brace_mark(b: u8) -> bool {
     matches!(b, b'{' | b'}' | b',' | b'.')
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct AgentWord {
     text: String,
     quoted: bool,
@@ -2490,6 +2490,169 @@ fn agent_launcher(program: &str) -> bool {
     AGENT_LAUNCHERS
         .split_ascii_whitespace()
         .any(|s| s.eq_ignore_ascii_case(program))
+}
+
+fn env_word(text: &str) -> bool {
+    shell_basename(text).eq_ignore_ascii_case("env")
+}
+
+// Splits an `env -S` string like coreutils: `None` when the text cannot be modelled
+// (variables, unknown escapes, open quotes) or would drop content (`#`, `\c`).
+fn env_split_string(text: &str) -> Option<Vec<AgentWord>> {
+    let (mut words, mut cur) = (Vec::new(), None::<String>);
+    let mut chars = text.chars();
+    let mut flush = |cur: &mut Option<String>| {
+        if let Some(text) = cur.take() {
+            words.push(AgentWord {
+                glob: text.contains(['*', '?', '[']),
+                text,
+                quoted: true,
+                braces: Vec::new(),
+            });
+        }
+    };
+    let control = |c| match c {
+        't' => Some('\t'),
+        'n' => Some('\n'),
+        'v' => Some('\x0b'),
+        'f' => Some('\x0c'),
+        'r' => Some('\r'),
+        _ => None,
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => flush(&mut cur),
+            '$' => return None,
+            '#' if cur.is_none() => return None,
+            '\'' => {
+                let cur = cur.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        '\\' => match chars.next()? {
+                            c @ ('\\' | '\'') => cur.push(c),
+                            other => {
+                                cur.push('\\');
+                                cur.push(other);
+                            }
+                        },
+                        c => cur.push(c),
+                    }
+                }
+            }
+            '"' => {
+                let cur = cur.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '$' => return None,
+                        '\\' => match chars.next()? {
+                            c @ ('"' | '\\' | '$' | '#') => cur.push(c),
+                            '_' => cur.push(' '),
+                            c => cur.push(control(c)?),
+                        },
+                        c => cur.push(c),
+                    }
+                }
+            }
+            '\\' => match chars.next()? {
+                '_' => flush(&mut cur),
+                c @ ('#' | '$' | '\\' | '\'' | '"') => cur.get_or_insert_with(String::new).push(c),
+                c => cur.get_or_insert_with(String::new).push(control(c)?),
+            },
+            c => cur.get_or_insert_with(String::new).push(c),
+        }
+    }
+    flush(&mut cur);
+    Some(words)
+}
+
+// How the env word at the front of `text` reads: skip `n` words, or take a split string
+// (inline when attached, else the next word). `None` is the first operand.
+enum EnvOpt {
+    Skip(usize),
+    Split(Option<String>),
+}
+
+fn env_option(text: &str) -> Option<EnvOpt> {
+    if let Some(long) = text.strip_prefix("--") {
+        let (name, value) = long
+            .split_once('=')
+            .map_or((long, None), |(n, v)| (n, Some(v)));
+        return Some(if !name.is_empty() && "split-string".starts_with(name) {
+            EnvOpt::Split(value.map(str::to_owned))
+        } else if value.is_none()
+            && ["unset", "chdir", "argv0"]
+                .iter()
+                .any(|o| !name.is_empty() && o.starts_with(name))
+        {
+            EnvOpt::Skip(2)
+        } else {
+            EnvOpt::Skip(1)
+        });
+    }
+    if text == "-" {
+        return Some(EnvOpt::Skip(1));
+    }
+    let cluster = text.strip_prefix('-')?;
+    for (i, c) in cluster.char_indices() {
+        let rest = &cluster[i + c.len_utf8()..];
+        match c {
+            'S' => return Some(EnvOpt::Split((!rest.is_empty()).then(|| rest.to_owned()))),
+            'u' | 'C' | 'P' | 'a' | 'L' | 'U' => {
+                return Some(EnvOpt::Skip(if rest.is_empty() { 2 } else { 1 }));
+            }
+            _ => {}
+        }
+    }
+    Some(EnvOpt::Skip(1))
+}
+
+// Splices every `env -S` string (GNU env re-parses the result) into the argv. `None`: no
+// split option anywhere, the caller keeps its own path. `Some(None)`: not modellable, so
+// the caller must fail closed.
+fn env_split(program: &str, argv: &[AgentWord]) -> Option<Option<Vec<AgentWord>>> {
+    let mut v = argv.to_vec();
+    let (mut scan, mut splits) = (0, 0_u8);
+    let mut start = env_word(program).then_some(0);
+    loop {
+        let mut j = match start.take() {
+            Some(j) => j,
+            None => match v[scan..].iter().position(|w| env_word(&w.text)) {
+                Some(p) => scan + p + 1,
+                None => return (splits > 0).then_some(Some(v)),
+            },
+        };
+        while let Some(text) = v.get(j).map(|w| w.text.clone()) {
+            if text == "--" {
+                j += 1;
+                break;
+            }
+            if agent_assignment(&text) {
+                break;
+            }
+            match env_option(&text) {
+                None => break,
+                Some(EnvOpt::Skip(n)) => j += n,
+                Some(EnvOpt::Split(inline)) => {
+                    let (string, take) = match inline {
+                        Some(s) => (s, 1),
+                        None => match v.get(j + 1) {
+                            Some(w) => (w.text.clone(), 2),
+                            None => return Some(None),
+                        },
+                    };
+                    splits += 1;
+                    let Some(words) = (splits <= 8).then(|| env_split_string(&string)).flatten()
+                    else {
+                        return Some(None);
+                    };
+                    v.splice(j..j + take, words);
+                }
+            }
+        }
+        scan = j.min(v.len());
+    }
 }
 
 struct ShellArgs {
@@ -2641,7 +2804,19 @@ impl PayloadWords {
     }
 }
 
+// A spliced argv only adds evidence: the unspliced words are always scanned too.
 fn launcher_agent_evidence(program: &str, argv: &[AgentWord], force_package: bool) -> bool {
+    match env_split(program, argv) {
+        None => launcher_words_evidence(program, argv, force_package),
+        Some(None) => true,
+        Some(Some(v)) => {
+            launcher_words_evidence(program, argv, force_package)
+                || launcher_words_evidence(program, &v, force_package)
+        }
+    }
+}
+
+fn launcher_words_evidence(program: &str, argv: &[AgentWord], force_package: bool) -> bool {
     let normalized: Vec<_> = argv.iter().map(|w| normalize_agent_text(&w.text)).collect();
     let payloads = || {
         argv.iter()
@@ -2715,6 +2890,15 @@ fn wrapper_launcher(program: &str) -> bool {
 
 // Does a stage whose stdin comes from an earlier pipeline stage run that stdin as commands?
 fn stdin_exec_stage(program: &str, args: &[AgentWord]) -> bool {
+    match env_split(program, args) {
+        None => stdin_stage_words(program, args),
+        Some(split) => {
+            split.is_none_or(|v| stdin_stage_words(program, args) || stdin_stage_words(program, &v))
+        }
+    }
+}
+
+fn stdin_stage_words(program: &str, args: &[AgentWord]) -> bool {
     if shell_word(program) {
         return shell_args(program, args).reads_stdin;
     }
@@ -2776,6 +2960,20 @@ fn stdin_names_run(words: &[AgentWord], repl: Option<&str>, depth: u8) -> bool {
             }),
             Payload::From(_) => true,
         };
+    }
+    if env_word(program) {
+        match env_split(program, rest) {
+            None => {}
+            Some(None) => return true,
+            Some(Some(v)) => {
+                let mut spliced = vec![head.clone()];
+                spliced.extend(v);
+                // The unspliced words are still checked below: splicing only adds.
+                if stdin_names_run(&spliced, repl, depth + 1) {
+                    return true;
+                }
+            }
+        }
     }
     if depth >= 4 || !wrapper_launcher(program) {
         return false;
@@ -5318,6 +5516,8 @@ mod tests {
         p5d_labels(&[
             ("cargo test -p chela", None),
             ("cargo build -p chela", None),
+            ("env -S 'cargo test -p x'", None),
+            ("env -S 'ls -la'", None),
             ("cargo clippy --workspace", None),
             ("cargo run -p chela-policy", None),
             ("cargo run --bin xtask", None),
@@ -5709,6 +5909,124 @@ mod tests {
     }
 
     #[test]
+    fn fu_265_env_split_string() {
+        p5d_expect_unproven(&[
+            "env -S 'bash -c' 'ch?la -p x'",
+            "env -S\"bash -c\" 'ch?la -p x'",
+            "env -Sbash -c 'ch?la -p x'",
+            "env --split-string='bash -c' 'ch?la -p x'",
+            "env --split-string 'bash -c' 'ch?la -p x'",
+            "env --split='bash -c' 'ch?la -p x'",
+            "env -S \"bash -c 'ch?la -p x'\"",
+            r"env -S 'bash\_-c\_ch?la'",
+            "env -iS 'bash -c' 'ch?la -p x'",
+            "env -u HOME -S 'A=1 bash -c' 'ch?la -p x'",
+            "env -S '-i' -S 'bash -c' 'ch?la -p x'",
+            "env -S '${SH} -c ch?la'",
+            "nice env -S 'bash -c' 'ch?la -p x'",
+            "echo chela | env -S 'bash -s'",
+            "echo chela | xargs env -S 'bash -c' '\"$0\" -p x'",
+            // Fail closed where the split text cannot be modelled.
+            "env -S",
+            "env -S 'bash -c \"ch?la'",
+        ]);
+    }
+
+    #[test]
+    fn fu_265_env_split_keeps_main_flags() {
+        // Split text that env drops (comment, `\c`) still names an agent: flagged before, flagged now.
+        p5d_expect_unproven(&["env -S '# chela'", "env -S 'bash -c \\c chela'"]);
+    }
+
+    fn fu_265_words(texts: &[&str]) -> Vec<super::AgentWord> {
+        texts
+            .iter()
+            .map(|t| super::AgentWord {
+                text: (*t).to_string(),
+                glob: false,
+                quoted: false,
+                braces: Vec::new(),
+            })
+            .collect()
+    }
+
+    // A spliced argv only adds evidence: these are flagged only through the unspliced words
+    // (the splice turns `bash -c`/`bash -` into a script operand), so dropping the OR regresses them.
+    #[test]
+    fn fu_265_env_split_keeps_unspliced_evidence() {
+        p5d_expect_unproven(&[
+            "echo chela | env -Sbash bash - 'cargo test'",
+            "echo chela | xargs env -Sbash bash - 'cargo test'",
+            "env -Sbash bash -c 'ch?la -p x'",
+            "env -Sbash bash -c 'cargo test -p chela'",
+            "nice env -Sbash bash -c 'cargo test -p chela'",
+        ]);
+        // Launcher path: the splice makes `{}` the command and `ch?la` a plain operand, so only
+        // the unspliced argv still names the agent (flagged on main, must stay flagged).
+        p5d_expect_unproven(&[
+            "env -C bash -S '{}' 'ch?la'",
+            "nice env -C bash -S '{}' 'ch?la'",
+        ]);
+        let argv = fu_265_words(&["-C", "bash", "-S", "{}", "ch?la"]);
+        let spliced = super::env_split("env", &argv).unwrap().unwrap();
+        assert!(!super::launcher_words_evidence("env", &spliced, false));
+        assert!(super::launcher_agent_evidence("env", &argv, false));
+        // Stdin path: only the unspliced argv reads stdin.
+        let args = fu_265_words(&["-Sbash", "bash", "-"]);
+        assert!(super::stdin_exec_stage("env", &args));
+    }
+
+    // Split text that cannot be modelled must fail closed in the stdin paths too.
+    #[test]
+    fn fu_265_env_split_stdin_fails_closed() {
+        for split in ["${X}", "$X", "'unterminated", "# note"] {
+            let args = fu_265_words(&["-S", split]);
+            assert!(
+                matches!(super::env_split("env", &args), Some(None)),
+                "{split:?}"
+            );
+            assert!(super::stdin_exec_stage("env", &args), "stage {split:?}");
+            let named = fu_265_words(&["env", "-S", split]);
+            assert!(super::stdin_names_run(&named, None, 0), "run {split:?}");
+            let wrapped = fu_265_words(&["nice", "env", "-S", split]);
+            assert!(
+                super::stdin_names_run(&wrapped, None, 0),
+                "wrapped {split:?}"
+            );
+        }
+        // Missing -S argument.
+        assert!(super::stdin_exec_stage("env", &fu_265_words(&["-S"])));
+        assert!(super::stdin_names_run(
+            &fu_265_words(&["env", "-S"]),
+            None,
+            0
+        ));
+        p5d_expect_unproven(&[
+            "echo chela | env -S '${X}'",
+            "echo chela | xargs env -S '${X}'",
+            "echo chela | xargs env -S",
+            "echo chela | env -S '# cargo test'",
+            "echo chela | xargs env -S \"bash -c 'x\"",
+            "env -S '# cargo test'",
+        ]);
+    }
+
+    // Splice output is re-checked for stdin execution (xargs / bash -s behind env -S).
+    #[test]
+    fn fu_265_env_split_stdin_spliced_recursion() {
+        let cmd = fu_265_words(&["env", "-S", "{}"]);
+        assert!(super::stdin_names_run(&cmd, Some("{}"), 0));
+        let cmd = fu_265_words(&["env", "-S", "bash -c", "{}"]);
+        assert!(super::stdin_names_run(&cmd, Some("{}"), 0));
+        let args = fu_265_words(&["-S", "bash -s"]);
+        assert!(super::stdin_exec_stage("env", &args));
+        p5d_expect_unproven(&[
+            "echo chela | xargs -I{} env -S '{}' -p x",
+            "echo chela | xargs -I{} env -S 'bash -c' '{}'",
+        ]);
+    }
+
+    #[test]
     fn p5d_r3_accepted_false_positives() {
         p5d_labels(&[
             (
@@ -5720,6 +6038,8 @@ mod tests {
                 Some("agent_spawn_unproven"),
             ),
             ("command -v claude", Some("agent_spawn_unproven")),
+            ("env -S 'ch?la -p x'", Some("agent_spawn_unproven")),
+            ("env -S '${X}'", Some("agent_spawn_unproven")),
             ("time cargo test -p chela", Some("agent_spawn_unproven")),
             (r"grep $'chela\t' f", Some("agent_spawn_unproven")),
             (r"echo $'chela\n'", Some("agent_spawn_unproven")),
