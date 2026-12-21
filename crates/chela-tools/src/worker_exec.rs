@@ -312,6 +312,8 @@ fn stop(
     pgid: i32,
     guard: &mut subagent::PanicKillGuard,
 ) -> Option<String> {
+    #[cfg(test)]
+    chela_policy::process_registry::seam("exec-worker-stop");
     let note = subagent::terminate(child, pgid);
     if matches!(child.try_wait(), Ok(Some(_))) {
         guard.mark_reaped();
@@ -419,6 +421,17 @@ fn poll_exit(
     child.try_wait()
 }
 
+/// `waitid`/`waitpid` ECHILD: the leader is no longer this process's child.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reaped_elsewhere(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ECHILD)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn reaped_elsewhere(_: &std::io::Error) -> bool {
+    false
+}
+
 /// The wait loop of one spawned child: poll every [`subagent::POLL`]; stop on exit, cancel,
 /// an output cap or a stall. Work events and new watched-byte high-water marks reset only the
 /// stall timer; any caller-imposed overall run limit still applies.
@@ -456,7 +469,15 @@ fn supervise(
             }
             Ok(None) => {}
             Err(error) => {
-                let note = stop(child, pgid, guard);
+                // chela#230: ECHILD means the leader was reaped elsewhere, so its pid and group
+                // id may be reused: unregister the group and signal nothing.
+                let note = if reaped_elsewhere(&error) {
+                    guard.mark_reaped();
+                    drop(group.take());
+                    None
+                } else {
+                    stop(child, pgid, guard)
+                };
                 let summary = with_note(format!("waiting for the child failed: {error}"), note);
                 return stopped(job, WorkerStatus::Error, "wait_failed", summary);
             }
@@ -964,6 +985,106 @@ mod tests {
             Some((false, true)),
             "registry and leader state immediately before reap"
         );
+    }
+
+    /// chela#230 item 2: the leader reaped behind our back (ECHILD) stays `wait_failed`, but the
+    /// group is unregistered and `-pgid` is never signalled (the ids may already be reused).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn f230_echild_keeps_wait_failed_and_signals_nothing() {
+        // `false`: reaped between the exit check and the final wait; `true`: before the first wait.
+        for early in [false, true] {
+            echild_case(early);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn echild_case(early: bool) {
+        use chela_policy::process_registry::{is_tracked_for_tests, set_seam_for_tests};
+        use std::os::unix::process::CommandExt;
+        use std::sync::atomic::AtomicUsize;
+        let _lock = crate::SEAM_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let paths = ExecPaths {
+            prompt_file: file("prompt"),
+            result_file: file("result"),
+            stdout_file: file("stdout"),
+            stderr_file: file("stderr"),
+            session_id_file: file("session"),
+        };
+        let logs = Logs {
+            stdout: std::fs::File::create(file("stdout")).unwrap(),
+            stderr: std::fs::File::create(file("stderr")).unwrap(),
+            stream_stdout: None,
+        };
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let pgid = pid as i32;
+        let group = TrackedGroup::new(pid).unwrap();
+        assert!(is_tracked_for_tests(pgid));
+        if early {
+            let mut status = 0;
+            // SAFETY: reaps our own child (blocking until it exits).
+            assert_eq!(
+                unsafe { libc::waitpid(pid as i32, &mut status, 0) },
+                pid as i32
+            );
+        }
+        let stops = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&stops);
+        let thread = std::thread::current().id();
+        set_seam_for_tests(Some(Box::new(move |point| {
+            if std::thread::current().id() != thread {
+                return;
+            }
+            match point {
+                // Reap the leader behind std's back: the next wait reports ECHILD.
+                "exec-worker-before-reap" if !early => {
+                    let mut status = 0;
+                    // SAFETY: reaps our own exited child.
+                    let reaped = unsafe { libc::waitpid(pid as i32, &mut status, 0) };
+                    assert_eq!(reaped, pid as i32);
+                }
+                "exec-worker-stop" => {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        })));
+        let _hook = crate::subagent::tests::SeamPanicHook;
+        let ended = supervise(
+            &mut child,
+            &mut subagent::PanicKillGuard::new(pid),
+            &job(1, "{}"),
+            &paths,
+            &logs,
+            &CancellationToken::new(),
+            &AtomicU64::new(0),
+            Duration::from_secs(30),
+            None,
+            group,
+        );
+        let Ended::Stopped(result) = ended else {
+            panic!("expected a stopped outcome");
+        };
+        assert_eq!(result.status, WorkerStatus::Error);
+        assert_eq!(result.exit_reason, "wait_failed");
+        assert_eq!(
+            result.summary,
+            format!(
+                "waiting for the child failed: {}",
+                std::io::Error::from_raw_os_error(libc::ECHILD)
+            )
+        );
+        assert_eq!(stops.load(Ordering::SeqCst), 0, "stop() must not run");
+        assert!(!is_tracked_for_tests(pgid), "group stays unregistered");
     }
 
     fn worker_for(f: &Fixture, stall: Option<Duration>) -> ExecWorker<ChelaPrint> {

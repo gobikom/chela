@@ -386,6 +386,167 @@ fn p5c2b2b_chela_print_child_honours_grant_once() {
     }
 }
 
+/// chela#240.5: the real binary, end to end. `chela supervisor run` runs a writer whose `git
+/// push` is blocked for a human; `chela tasks approve` records the allow; the second run
+/// grants it, and the child executes the command exactly once. Nothing runs before approval.
+#[test]
+fn p240_supervisor_run_inproc_child_honours_grant_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    for name in ["home", "chela-home", "tmp", "cwd/.claude/agents"] {
+        std::fs::create_dir_all(base.join(name)).unwrap();
+    }
+    let cwd = base.join("cwd");
+    std::fs::write(
+        cwd.join(".claude/agents/writer.md"),
+        "---\nname: writer\ndescription: Writer fixture\ntools: Bash, done\nmodel: sonnet\n---\nUse the fixture tool only.\n",
+    )
+    .unwrap();
+    // A private stub is the only executable named in the provider's command.
+    let stub = cwd.join("git");
+    std::fs::write(&stub, "#!/bin/sh\nprintf 'ran\\n' >> ran.txt\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        base.join("chela-home/config.json"),
+        r#"{"sandbox":{"preset":"workspace-write"}}"#,
+    )
+    .unwrap();
+    let command = "./git push local-fixture topic";
+    let script = format!(
+        "{}\u{1e}{}",
+        bash_call_sse(command),
+        tool_call_sse("done", &json!({"summary": "fixture complete"}))
+            .replace("toolu_1", "toolu_2")
+    );
+    let bodies = Arc::default();
+    let url = mock_provider_with(script, Arc::clone(&bodies));
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args(args)
+            .current_dir(&cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", base.join("home"))
+            .env("CHELA_HOME", base.join("chela-home"))
+            .env("TMPDIR", base.join("tmp"))
+            .env("CHELA_MODEL", "claude-opus-5")
+            .env("CLAUDE_CONFIG_HOME", base.join("no-claude-store"))
+            .env("ANTHROPIC_BASE_URL", &url)
+            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("GIT_CEILING_DIRECTORIES", &cwd)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let db_path = base.join("chela-home/sessions.db");
+    let mut db = rusqlite::Connection::open(&db_path).unwrap();
+    chela_context::store::ensure_schema(&db).unwrap();
+    let id = chela_context::ledger::Ledger::new(&mut db, &chela_context::ledger::SystemClock)
+        .submit(
+            &chela_context::ledger::NewTask {
+                cwd: cwd.to_str().unwrap().to_owned(),
+                queue: "default".to_owned(),
+                dedupe_key: None,
+                batch_id: None,
+                spec_json: json!({"agent": {"subagent_type": "writer", "description": "fixture",
+                    "prompt": "Use the fixture tool"}})
+                .to_string(),
+                max_attempts: 3,
+            },
+            "tester",
+        )
+        .unwrap()
+        .id;
+    let row = || {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        chela_context::ledger::get(&db, id).unwrap().unwrap()
+    };
+
+    // First run: blocked for a human; the command has not run.
+    let (code, out, err) = run(&["supervisor", "run", "--once"]);
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(err.contains(&format!("task {id} blocked")), "{err}");
+    let blocked = row();
+    assert_eq!(blocked.status, chela_context::ledger::TaskStatus::Blocked);
+    assert!(
+        blocked
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("awaiting_approval:gate:irreversible:")),
+        "{:?}",
+        blocked.reason
+    );
+    assert!(!cwd.join("ran.txt").exists(), "ran before approval");
+    let (code, out, err) = run(&["tasks", "show", &id.to_string()]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains(&format!("irreversible request: git_push {command}")),
+        "{out}"
+    );
+
+    // One human approval, then the second run grants it and the child runs the command once.
+    let (code, out, err) = run(&["tasks", "approve", &id.to_string()]);
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    let (code, out, err) = run(&["supervisor", "run", "--once"]);
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(err.contains(&format!("task {id} finished")), "{err}");
+    assert_eq!(row().status, chela_context::ledger::TaskStatus::Done);
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("ran.txt")).ok().as_deref(),
+        Some("ran\n"),
+        "the granted command must run exactly once"
+    );
+
+    // Ledger: one grant consuming the human event, then a later dispatch_started for it.
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    let decisions = chela_context::ledger::events_of_kind(
+        &db,
+        id,
+        chela_context::ledger::EventKind::GateDecision,
+    )
+    .unwrap();
+    let payload = |row: &chela_context::ledger::PayloadEventRow| -> Value {
+        serde_json::from_str(&row.payload_json).unwrap()
+    };
+    let human = decisions
+        .iter()
+        .find(|row| payload(row)["human"] == true)
+        .expect("the human allow");
+    let grants: Vec<_> = decisions
+        .iter()
+        .filter(|row| payload(row)["point"] == "irreversible_grant")
+        .collect();
+    assert_eq!(grants.len(), 1, "exactly one grant");
+    assert_eq!(payload(grants[0])["consumed_human_event"], human.id);
+    let events = chela_context::ledger::events(&db, id).unwrap();
+    let granted_at = events.iter().find(|e| e.id == grants[0].id).unwrap();
+    let starts: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind.as_deref() == Some("dispatch_started"))
+        .collect();
+    assert_eq!(starts.len(), 2, "one start per run");
+    assert!(
+        starts
+            .iter()
+            .any(|e| e.id > grants[0].id && e.dispatch_id == granted_at.dispatch_id),
+        "no dispatch_started after the grant"
+    );
+    // The provider saw the block exactly once: the second run's command was granted.
+    let blocked_requests = bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|b| b.contains("irreversible_requires_human:git_push"))
+        .count();
+    assert_eq!(blocked_requests, 1);
+}
+
 /// The mock with `first` as the reply to a request without a tool_result; every
 /// request body is kept in `bodies`. `first` may script several replies joined by
 /// `\u{1e}`: request n (n tool_results so far) gets reply n, later ones text.

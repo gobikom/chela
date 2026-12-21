@@ -2139,6 +2139,216 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
+    /// chela#240.2: `irreversible_repeat` needs all three of a matching human allow, a grant
+    /// that consumed that exact approval, and a later `dispatch_started` for the grant's own
+    /// dispatch. Each case defeats exactly one; only the full chain asks for `--repeat`.
+    #[test]
+    fn p240_repeat_guard_negative_controls() {
+        enum Step {
+            /// A human allow for (action, sha), asked at dispatch `.0`.
+            Allow(&'static str, &'static str, String),
+            /// A grant at dispatch `.0` consuming the `.1`-th human allow above.
+            Grant(&'static str, usize),
+            Start(&'static str),
+        }
+        let (a_sha, b_sha) = ("a".repeat(64), "b".repeat(64));
+        let allow = |ask, action, sha: &str| Step::Allow(ask, action, sha.to_owned());
+        let cases = [
+            (
+                "positive control: the full chain",
+                true,
+                vec![
+                    allow("d-1", "git_push", &a_sha),
+                    Step::Grant("d-2", 0),
+                    Step::Start("d-2"),
+                ],
+            ),
+            (
+                "granted, never started",
+                false,
+                vec![allow("d-1", "git_push", &a_sha), Step::Grant("d-2", 0)],
+            ),
+            (
+                "started, but another dispatch",
+                false,
+                vec![
+                    allow("d-1", "git_push", &a_sha),
+                    Step::Grant("d-2", 0),
+                    Step::Start("d-3"),
+                ],
+            ),
+            (
+                "grant consumed an unrelated approval",
+                false,
+                vec![
+                    allow("d-1", "git_push", &a_sha),
+                    allow("d-x", "gh_release", &a_sha),
+                    Step::Grant("d-2", 1),
+                    Step::Start("d-2"),
+                ],
+            ),
+            (
+                "same tool and action, other digest",
+                false,
+                vec![
+                    allow("d-1", "git_push", &b_sha),
+                    Step::Grant("d-2", 0),
+                    Step::Start("d-2"),
+                ],
+            ),
+        ];
+        for (label, repeat, history) in cases {
+            let (home, db, id) = blocked_with(
+                "p240-repeat",
+                &a(),
+                "awaiting_approval:gate:irreversible:d-9",
+                false,
+            );
+            let mut conn = rusqlite::Connection::open(&db).unwrap();
+            let mut ledger = Ledger::new(&mut conn, &SystemClock);
+            let mut append = |kind, dispatch: &str, key: &str, payload: Value| {
+                ledger
+                    .append_event(
+                        id,
+                        kind,
+                        &payload.to_string(),
+                        Some(dispatch),
+                        key,
+                        "supervisor",
+                    )
+                    .unwrap()
+            };
+            append(
+                EventKind::GateDecision,
+                "d-9",
+                "gate:irreversible:d-9",
+                json!({
+                    "point":"irreversible", "decision":"need_human", "dispatch_id":"d-9", "approvable":true,
+                    "tool":"bash", "action":"git_push", "command":"git push origin topic", "command_sha256":a_sha,
+                }),
+            );
+            let mut allows = Vec::new();
+            for step in history {
+                match step {
+                    Step::Allow(ask, action, sha) => {
+                        let ledger::Appended::Appended { id: event_id } = append(
+                            EventKind::GateDecision,
+                            ask,
+                            &format!("gate:human:irreversible:{ask}"),
+                            json!({
+                                "human":true, "point":"irreversible", "decision":"allow", "approves_dispatch_id":ask,
+                                "tool":"bash", "action":action, "command_sha256":sha,
+                            }),
+                        ) else {
+                            panic!("{label}: new approval")
+                        };
+                        allows.push(event_id);
+                    }
+                    Step::Grant(used, of) => {
+                        append(
+                            EventKind::GateDecision,
+                            used,
+                            &format!("gate:irreversible_grant:{used}"),
+                            json!({
+                                "point":"irreversible_grant", "decision":"allow", "consumed_human_event":allows[of],
+                            }),
+                        );
+                    }
+                    Step::Start(used) => {
+                        append(
+                            EventKind::DispatchStarted,
+                            used,
+                            &format!("dispatch_started:{used}"),
+                            json!({"dispatch_id":used}),
+                        );
+                    }
+                }
+            }
+            let (code, out, err) = run_args(&db, &a(), &format!("show {id} --json"));
+            assert_eq!(code, ExitCode::Clean, "{label}: {err}");
+            let shown: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(
+                shown.get("irreversible_repeat").is_some(),
+                repeat,
+                "{label}: {out}"
+            );
+            let (code, _, err) = run_args(&db, &a(), &format!("approve {id}"));
+            let human = gate_events(&db, id)
+                .iter()
+                .any(|(key, ..)| key == "gate:human:irreversible:d-9");
+            let status = ledger::get(&conn, id).unwrap().unwrap().status;
+            if repeat {
+                assert_eq!(code, ExitCode::TaskFailed, "{label}: {err}");
+                assert!(err.contains("--repeat"), "{label}: {err}");
+                assert!(!human, "{label}");
+                assert_eq!(status, TaskStatus::Blocked, "{label}");
+            } else {
+                assert_eq!(code, ExitCode::Clean, "{label}: {err}");
+                assert!(human, "{label}");
+                assert_eq!(status, TaskStatus::Queued, "{label}");
+            }
+            let _ = fs::remove_dir_all(&home);
+        }
+    }
+
+    /// chela#240.3: the CLI refuses a stored request whose `tool`, `action` or digest was
+    /// forged, one check at a time, even when it claims `approvable` with a visible command.
+    #[test]
+    fn p240_cli_approve_refuses_each_forged_field() {
+        let valid = json!({
+            "point":"irreversible", "decision":"need_human", "dispatch_id":"d-9", "approvable":true,
+            "tool":"bash", "action":"git_push", "command":"git push origin topic",
+            "command_sha256":"a".repeat(64),
+        });
+        type Forge = (&'static str, fn(&mut Value));
+        let forge: [Forge; 3] = [
+            ("tool", |p| p["tool"] = json!("monitor_start")),
+            ("action", |p| {
+                p.as_object_mut().unwrap().remove("action");
+            }),
+            ("digest", |p| p["command_sha256"] = json!("A".repeat(64))),
+        ];
+        for (label, forge) in forge {
+            let (home, db, id) = blocked_with(
+                "p240-forged",
+                &a(),
+                "awaiting_approval:gate:irreversible:d-9",
+                false,
+            );
+            let mut conn = rusqlite::Connection::open(&db).unwrap();
+            let mut payload = valid.clone();
+            forge(&mut payload);
+            Ledger::new(&mut conn, &SystemClock)
+                .append_event(
+                    id,
+                    EventKind::GateDecision,
+                    &payload.to_string(),
+                    Some("d-9"),
+                    "gate:irreversible:d-9",
+                    "supervisor",
+                )
+                .unwrap();
+            let (code, out, err) = run_args(&db, &a(), &format!("approve {id}"));
+            assert_eq!(code, ExitCode::TaskFailed, "{label}: {out}");
+            assert!(
+                err.contains("not approvable: invalid_request"),
+                "{label}: {err}"
+            );
+            assert!(
+                gate_events(&db, id)
+                    .iter()
+                    .all(|(key, ..)| !key.starts_with("gate:human:")),
+                "{label}"
+            );
+            assert_eq!(
+                ledger::get(&conn, id).unwrap().unwrap().status,
+                TaskStatus::Blocked,
+                "{label}"
+            );
+            let _ = fs::remove_dir_all(&home);
+        }
+    }
+
     #[test]
     fn p5c2b2b_cli_refuses_command_changed_by_display_redaction() {
         use sha2::{Digest, Sha256};

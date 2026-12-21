@@ -2011,6 +2011,7 @@ for line in sys.stdin:
             "SHELLOPTS",
             "BASHOPTS",
             "PS4",
+            "CHELA_IRREVERSIBLE_GRANT",
         ];
         let env_out = {
             let _env = ENV_LOCK
