@@ -2,7 +2,7 @@
 
 ## What & Why
 **One-liner:** Lean Rust agent harness for OpenClaw pool agents, with bounded subagent admission and explicit review of unattended launches.
-**Status:** active — v1.56.0 (2026-12-20): epic #43 orchestrator mode. PRD scope was amended (approved 2026-12-20, see #219). Full acceptance is not claimed: the Linux B2 trace is outstanding (#250), and follow-ups remain (#244, #246–#250, #253–#257).
+**Status:** active — v1.57.0 (2026-12-21): epic #43 follow-up batch (5 PRs). #261: `chela tasks cancel`, one driver per batch, trace-test canonicalize (closes #252 #255 #256). #263: operator gate rule file `--gate-file` and I3 CLI re-proof (closes #257). #260: agent-launch detector option grammar and named-residual hardening (closes #244 #249). #267: the report joins dispatch-correlated mail (closes #254). #268: `--issues` intake from GitHub issues with team-only authors, plus a `mail_dispatch` guard (closes #253). Open follow-ups: #250 (Linux B2 trace), #262, #264, #265, #266, #269. Previous: active — v1.56.0 (2026-12-20): epic #43 orchestrator mode. PRD scope was amended (approved 2026-12-20, see #219). Full acceptance is not claimed: the Linux B2 trace is outstanding (#250), and follow-ups remain (#244, #246–#250, #253–#257).
 
 Merged since v1.55.0 (113 PRs, newest first; closure claims follow explicit local commit markers, and other issue numbers are references):
 
