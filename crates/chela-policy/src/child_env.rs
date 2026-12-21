@@ -79,6 +79,10 @@ pub fn scrub_credentials_std(command: &mut std::process::Command) {
 /// Exported bash functions arrive as `BASH_FUNC_<name>%%`.
 pub const STARTUP_INJECTION_PREFIX: &str = "BASH_FUNC_";
 
+/// The supervisor's one-shot grant (chela-kernel `worker::IRREVERSIBLE_GRANT_ENV`): only the
+/// ledger child's own policy reads it; no hook, verify or MCP child inherits it (chela#240).
+pub const IRREVERSIBLE_GRANT_ENV: &str = "CHELA_IRREVERSIBLE_GRANT";
+
 /// The startup-injection variables present in this process's environment right now.
 #[must_use]
 pub fn startup_injection_keys() -> Vec<OsString> {
@@ -128,12 +132,14 @@ pub fn clear_signal_mask() -> io::Result<()> {
     Ok(())
 }
 
-/// Scrub the startup-injection variables and clear the signal mask on a std `Command`.
+/// Scrub the startup-injection variables and the irreversible grant, and clear the signal mask
+/// on a std `Command`.
 /// tokio callers use [`startup_injection_keys`] and `pre_exec(clear_signal_mask)` directly.
 pub fn harden_std(command: &mut std::process::Command) {
     for key in startup_injection_keys() {
         command.env_remove(key);
     }
+    command.env_remove(IRREVERSIBLE_GRANT_ENV);
     #[cfg(unix)]
     // SAFETY: `clear_signal_mask` makes only async-signal-safe calls.
     unsafe {
@@ -144,6 +150,16 @@ pub fn harden_std(command: &mut std::process::Command) {
 #[cfg(test)]
 mod tests {
     use super::startup_injection_keys;
+
+    /// chela#240: a hook / verify / MCP child never inherits the supervisor's one-shot grant.
+    #[test]
+    fn harden_std_removes_the_irreversible_grant() {
+        let mut command = std::process::Command::new("true");
+        super::harden_std(&mut command);
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == "CHELA_IRREVERSIBLE_GRANT" && value.is_none()));
+    }
 
     /// Every exact key is removed whatever the ambient environment holds; prefix-matched
     /// variables are removed on top of them (those depend on the environment, so they are

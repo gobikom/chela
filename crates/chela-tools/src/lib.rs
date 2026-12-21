@@ -6104,6 +6104,27 @@ impl Drop for PrivateTmux {
 
 #[cfg(test)]
 mod tests {
+    /// chela#240: an explicit null for an optional bash field types and behaves as the field
+    /// absent (so the gate's null-as-absent rule cannot diverge from execution defaults).
+    #[test]
+    fn p240_null_bash_fields_deserialize_as_absent() {
+        use super::{is_backgrounded_bash, BashCommandInput, Value};
+        let absent = serde_json::json!({"command": "echo hi"});
+        let typed_absent: BashCommandInput = serde_json::from_value(absent.clone()).unwrap();
+        for key in ["timeout", "description", "run_in_background"] {
+            let mut null = absent.clone();
+            null[key] = Value::Null;
+            let typed_null: BashCommandInput = serde_json::from_value(null.clone()).unwrap();
+            assert_eq!(typed_null, typed_absent, "{key}");
+            assert!(!is_backgrounded_bash("bash", &null), "{key}");
+            assert_eq!(
+                is_backgrounded_bash("bash", &null),
+                is_backgrounded_bash("bash", &absent),
+                "{key}"
+            );
+        }
+    }
+
     /// chela#544 review: a network failure during a Codex credential reload
     /// is not an auth failure; any other error still is.
     #[test]

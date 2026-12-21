@@ -905,7 +905,8 @@ chela-kernel = 20760
 # P5-c2b-2b adds 24 lines to carry grants through Chela worker launchers.
 # 24555 -> 24561 (chela#254 PR3b, Refs #43, loc_bump): +6, the nudge stamps its dispatch id (DispatchRef) and msg_send sets dispatch None. Measured by scripts/loc-gate.sh. No cap lowered.
 # 24561 -> 24629 (chela#210, Refs #43, loc_bump): +68, apply_git_author and the git_author plumbing through prepare_command, execute_bash and monitor_start. Measured by scripts/loc-gate.sh. No cap lowered.
-chela-tools = 24635
+# loc_bump fuC3 (chela#240 chela#230): chela-tools 24635 to 24653, exact +18 over origin/main b2bef79, the ECHILD branch (reaped_elsewhere, no group signal) and its test seam, measured via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 24653
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1355,7 +1356,8 @@ chela-store = 597
 # loc_bump fuB1 (chela#265): chela-policy 4107 to 4298, exact +191 over origin/main 08c67f1, env -S split modelling, measured via scripts/loc-gate.sh. No cap lowered.
 # loc_bump fuB2 (chela#234): chela-policy 4298 to 4512, exact +214 over origin/main a107109, the git/gh classifier over-match fixes, measured via scripts/loc-gate.sh. No cap lowered.
 # fuB2 fix round 2 (chela#234): chela-policy 4512 to 4529, exact +17, `--` as an option value is not a marker (option_safe_globs) and `--ref`, measured via scripts/loc-gate.sh. No cap lowered.
-chela-policy = 4529
+# loc_bump fuC3 (chela#240): chela-policy 4529 to 4534, exact +5 over origin/main b2bef79, harden_std removes the irreversible grant, measured via scripts/loc-gate.sh. No cap lowered.
+chela-policy = 4534
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 # 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
 # 1850 -> 2150 (chela#517): 17 kernel+UX improvements — B1 bash description display,

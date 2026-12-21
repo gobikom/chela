@@ -471,7 +471,7 @@ fn p5c2b2b_agent_tool_grandchild_has_no_grant_env() {
         std::fs::read_to_string(run.root.join(format!("work/probe-{tool}.txt")))
             .unwrap_or_else(|e| panic!("missing {tool} probe: {e}; {}", run.stdout))
     };
-    assert_eq!(read("agent").trim(), "present", "parent probe");
+    assert_eq!(read("agent").trim(), "absent", "hook child (chela#240)");
     assert_eq!(read("read_file").trim(), "absent", "grandchild probe");
     cleanup(&run.root);
 }
