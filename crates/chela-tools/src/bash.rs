@@ -138,11 +138,9 @@ fn env_keys_to_scrub(keys: impl Iterator<Item = std::ffi::OsString>) -> Vec<std:
 /// This is a scrub-list, not an allowlist: `PATH` and friends still pass through because
 /// `sh -lc` needs them. A full allowlist belongs with the v1 policy engine.
 macro_rules! harden_env {
-    ($command:expr, $cwd:expr, $background:expr, $inherited:expr) => {{
+    ($command:expr, $cwd:expr, $background:expr) => {{
         let real_home = std::env::var("HOME").unwrap_or_default();
-        let keys = env::vars_os()
-            .map(|(key, _)| key)
-            .chain($inherited.iter().map(|(key, _)| (*key).into()));
+        let keys = env::vars_os().map(|(key, _)| key).chain(overlay_keys());
         for key in env_keys_to_scrub(keys) {
             $command.env_remove(key);
         }
@@ -2008,50 +2006,7 @@ pub(crate) fn prepare_command(
     background: Option<&crate::subagent::Background>,
     git_author: Option<&chela_kernel::config::GitAuthor>,
 ) -> Command {
-    prepare_command_with_env(
-        command,
-        cwd,
-        sandbox_status,
-        create_dirs,
-        extra_env,
-        notes,
-        tmux_socket,
-        background,
-        git_author,
-        &[],
-    )
-}
-
-// Apply fixture values at the inherited layer, before either hardening or operator overrides.
-#[allow(clippy::too_many_arguments)]
-fn prepare_command_with_env(
-    command: &str,
-    cwd: &std::path::Path,
-    sandbox_status: &SandboxStatus,
-    create_dirs: bool,
-    extra_env: Option<&HashMap<String, String>>,
-    notes: &mut Vec<String>,
-    tmux_socket: Option<&str>,
-    background: Option<&crate::subagent::Background>,
-    git_author: Option<&chela_kernel::config::GitAuthor>,
-    inherited: &[(&str, Option<&str>)],
-) -> Command {
-    let apply_inherited = |command: &mut Command| {
-        for (key, value) in inherited {
-            match value {
-                Some(value) => command.env(key, value),
-                None => command.env_remove(key),
-            };
-        }
-    };
-    let call_id = inherited
-        .iter()
-        .rev()
-        .find(|(key, _)| *key == "CHELA_PARENT_CALL_ID")
-        .map_or_else(
-            || env::var_os("CHELA_PARENT_CALL_ID"),
-            |(_, value)| value.map(std::ffi::OsString::from),
-        );
+    let call_id = parent_call_id();
     let supervised = call_id.is_some_and(|id| {
         id.as_encoded_bytes()
             .starts_with(chela_kernel::LEDGER_CALL_ID_PREFIX.as_bytes())
@@ -2074,7 +2029,7 @@ fn prepare_command_with_env(
         // The one host-side constructor (chela#903): every launcher mode is cleared and rebuilt
         // by `isolate_launcher_env`, which also sets cwd `/`.
         let mut prepared = base_command(launcher.program);
-        apply_inherited(&mut prepared);
+        apply_overlay(&mut prepared);
         prepared.args(launcher.args);
         // The fixed PATH is for host-side code only: the command keeps its own, which
         // `isolate_launcher_env` carries (chela#902).
@@ -2085,7 +2040,7 @@ fn prepare_command_with_env(
                 .filter(|(key, _)| key != "PATH")
                 .map(|(key, value)| (key, value)),
         );
-        harden_env!(prepared, cwd, background, inherited);
+        harden_env!(prepared, cwd, background);
         apply_git_author(&mut prepared, git_author);
         if let Some(extra) = extra_env {
             prepared.envs(extra);
@@ -2125,9 +2080,9 @@ fn prepare_command_with_env(
         (crate::sandbox::user_shell(), &["-lc"])
     };
     let mut prepared = Command::new(shell);
-    apply_inherited(&mut prepared);
+    apply_overlay(&mut prepared);
     prepared.args(args).arg(command).current_dir(cwd);
-    harden_env!(prepared, cwd, background, inherited);
+    harden_env!(prepared, cwd, background);
     apply_git_author(&mut prepared, git_author);
     if let Some(extra) = extra_env {
         prepared.envs(extra);
@@ -2141,6 +2096,95 @@ fn prepare_command_with_env(
         std::os::unix::process::CommandExt::pre_exec(&mut prepared, clear_signal_mask);
     }
     prepared
+}
+
+// Test-only inherited-env overlay (see `overlay_seam`); release builds read the real process.
+#[cfg(not(test))]
+fn parent_call_id() -> Option<std::ffi::OsString> {
+    env::var_os("CHELA_PARENT_CALL_ID")
+}
+#[cfg(not(test))]
+fn apply_overlay(_: &mut Command) {}
+#[cfg(not(test))]
+fn overlay_keys() -> Vec<std::ffi::OsString> {
+    Vec::new()
+}
+#[cfg(test)]
+use overlay_seam::{apply_overlay, overlay_keys, parent_call_id};
+
+#[cfg(test)]
+mod overlay_seam {
+    use super::*;
+    type Overlay = Vec<(String, Option<String>)>;
+    thread_local!(static OVERLAY: std::cell::RefCell<Overlay> = const { std::cell::RefCell::new(Vec::new()) });
+
+    pub(super) struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OVERLAY.with(|o| o.borrow_mut().clear());
+        }
+    }
+    pub(super) fn set(inherited: &[(&str, Option<&str>)]) -> Guard {
+        let owned = inherited
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.map(str::to_string)))
+            .collect();
+        OVERLAY.with(|o| *o.borrow_mut() = owned);
+        Guard
+    }
+    pub(crate) fn parent_call_id() -> Option<std::ffi::OsString> {
+        OVERLAY
+            .with(|o| {
+                o.borrow()
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key == "CHELA_PARENT_CALL_ID")
+                    .map(|(_, value)| value.clone().map(std::ffi::OsString::from))
+            })
+            .unwrap_or_else(|| env::var_os("CHELA_PARENT_CALL_ID"))
+    }
+    pub(crate) fn apply_overlay(command: &mut Command) {
+        OVERLAY.with(|o| {
+            for (key, value) in o.borrow().iter() {
+                match value {
+                    Some(value) => command.env(key, value),
+                    None => command.env_remove(key),
+                };
+            }
+        });
+    }
+    pub(crate) fn overlay_keys() -> Vec<std::ffi::OsString> {
+        OVERLAY.with(|o| o.borrow().iter().map(|(key, _)| key.into()).collect())
+    }
+}
+
+/// Test fixture: values applied at the inherited layer, before hardening or operator overrides.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn prepare_command_with_env(
+    command: &str,
+    cwd: &std::path::Path,
+    sandbox_status: &SandboxStatus,
+    create_dirs: bool,
+    extra_env: Option<&HashMap<String, String>>,
+    notes: &mut Vec<String>,
+    tmux_socket: Option<&str>,
+    background: Option<&crate::subagent::Background>,
+    git_author: Option<&chela_kernel::config::GitAuthor>,
+    inherited: &[(&str, Option<&str>)],
+) -> Command {
+    let _guard = overlay_seam::set(inherited);
+    prepare_command(
+        command,
+        cwd,
+        sandbox_status,
+        create_dirs,
+        extra_env,
+        notes,
+        tmux_socket,
+        background,
+        git_author,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
