@@ -139,7 +139,7 @@ passed so a verify command can run `gh`.
 
 When confined Bash runs in a linked git worktree and the worktree's registration validates
 (the gitfile, its back-pointer and `commondir` agree, and the common dir is a real git dir
-outside HOME), the repository's common git dir is readable, read-only, so `git` can read
+that is not HOME or an ancestor of HOME), the repository's common git dir is readable, read-only, so `git` can read
 history. `objects/info/alternates` targets are not granted. A common dir that holds the
 workspace, or sits at or above HOME, is never granted.
 
