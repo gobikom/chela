@@ -2198,6 +2198,7 @@ mod tests {
         make_chela_dir(home.path(), 0o700);
         let path = home.path().join(".chela/workers.toml");
         std::fs::write(&path, "[[worker]]\nname = 'private-marker\n").unwrap();
+        chmod_file(&path);
         let super::ConfigError::Parse {
             path: actual,
             message,
@@ -2215,10 +2216,17 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         make_chela_dir(home.path(), 0o700);
         std::fs::write(home.path().join(".chela/workers.toml"), "worker = []\n").unwrap();
+        chmod_file(&home.path().join(".chela/workers.toml"));
         assert!(super::load_workers(home.path())
             .unwrap_err()
             .to_string()
             .contains("[[worker]]"));
+    }
+
+    /// Pin a catalog file to 0600 so the test does not depend on the umask.
+    fn chmod_file(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     /// A temp home whose `.chela` has the given mode (umask-independent).

@@ -1261,13 +1261,19 @@ model = "sonnet" # optional; a task's own model takes precedence
 ```
 
 Select it with `chela supervisor run --worker claude-review`. Do not also pass `--claude-bin`.
-The catalog is read only for named workers. It must be a regular file, not a symlink; on Unix
-it must be owned by the current user and not writable by group or others. Keep the host home
-and the configured executable under operator control, outside child-writable directories.
+The catalog is read only for named workers. On Unix, `$HOME/.chela` must be a real directory
+(a symlinked or dangling `~/.chela` is refused with exit 1) owned by the current user and not
+writable by group or others. `workers.toml` must be a regular file, not a symlink, with the same
+owner and mode rules. Each catalog `bin` (after symlink resolution) and its directory must be
+owned by the current user or root and not writable by group or others; for example, a `0775`
+`~/.local/bin` is refused until you run `chmod go-w` on it. Keep the host home and the configured
+executable under operator control, outside child-writable directories.
 Only `exec-claude` entries are supported. Names are 1–32 lowercase ASCII letters, digits or
 hyphens, starting with a letter or digit, and cannot be built-in names. The executable must
 resolve to a regular file and have an execute bit on Unix. Named workers use the same foreign
 admission checks as `exec-claude`, including refusals when confinement or a run cap is required.
+On `supervisor run --worker exec-claude|NAME`, config-load warnings and the registered-secrets
+note print after admission; a refusal prints only its one line.
 A missing entry exits 2; an invalid catalog exits 1 before the supervisor opens its store.
 
 ## Operator mailbox

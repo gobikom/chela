@@ -18,6 +18,11 @@ impl Sandbox {
         for sub in ["home", "chela-home", "tmp", "cwd"] {
             std::fs::create_dir_all(root.join(sub)).expect("create sandbox dir");
         }
+        // Umask-independent: catalog bins live directly in the sandbox dir, and the
+        // bin-dir trust check refuses a group/world-writable directory.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod sandbox dir");
         Self(root.canonicalize().expect("canonical sandbox dir"))
     }
 
@@ -530,6 +535,21 @@ fn f222_refusal_drops_secrets_note() {
     let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
     broken_secrets(&sb);
     let out = run_exec(&sb, &bin, &[("CHELA_RUN_BUDGET", "65123")]);
+    assert_eq!(lines(&out), [REFUSAL]);
+}
+
+#[test]
+fn f222_refusal_with_warning_and_note_prints_only_the_refusal() {
+    let sb = Sandbox::new("f222-refusal-both");
+    let bin = write_script(&sb, "fake-claude", MARKER_SCRIPT);
+    broken_secrets(&sb);
+    std::fs::write(
+        sb.0.join("chela-home/config.json"),
+        r#"{"subagent_budget_share":5}"#,
+    )
+    .unwrap();
+    let out = run_exec(&sb, &bin, &[("CHELA_RUN_BUDGET", "65123")]);
+    assert_eq!(out.status.code(), Some(1));
     assert_eq!(lines(&out), [REFUSAL]);
 }
 

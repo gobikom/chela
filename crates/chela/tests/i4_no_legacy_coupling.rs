@@ -101,15 +101,21 @@ fn skip_block(s: &str) -> usize {
                     }
                 }
             }
-            'r' if (i == 0 || !(at(i - 1).is_alphanumeric() || at(i - 1) == '_'))
-                && matches!(at(i + 1), '"' | '#')
-                && {
-                    let mut k = i + 1;
-                    while at(k) == '#' {
-                        k += 1;
+            // `r"`, `r#"`, and the `br`/`cr` byte and C raw forms (`b"`/`c"` need no arm).
+            'r' if {
+                let ident = |k: usize| at(k).is_alphanumeric() || at(k) == '_';
+                (i == 0
+                    || !ident(i - 1)
+                    || (matches!(at(i - 1), 'b' | 'c') && (i == 1 || !ident(i - 2))))
+                    && matches!(at(i + 1), '"' | '#')
+                    && {
+                        let mut k = i + 1;
+                        while at(k) == '#' {
+                            k += 1;
+                        }
+                        at(k) == '"'
                     }
-                    at(k) == '"'
-                } =>
+            } =>
             {
                 let mut hashes = 0;
                 i += 1;
@@ -160,12 +166,32 @@ fn skip_block(s: &str) -> usize {
     panic!("unterminated `#[cfg(test)] mod` block")
 }
 
+/// Body of the one production `fn name` (or `pub(crate) fn name`). A `#[cfg(test)]` item of
+/// the same name is skipped, so it cannot shadow the real one; zero or several production
+/// matches panic (fail closed).
 fn function<'a>(source: &'a str, name: &str) -> &'a str {
-    let (_, body) = source
-        .split_once(&format!("\nfn {name}("))
-        .or_else(|| source.split_once(&format!("\npub(crate) fn {name}(")))
-        .unwrap_or_else(|| panic!("missing supervisor function {name}"));
-    body.split_once("\n}").expect("function end").0
+    let needle = format!("fn {name}(");
+    let mut found = Vec::new();
+    for (at, _) in source.match_indices(&needle) {
+        let line_start = source[..at].rfind('\n').map_or(0, |n| n + 1);
+        if !matches!(&source[line_start..at], "" | "pub(crate) ") {
+            continue;
+        }
+        let under_cfg_test = source[..line_start]
+            .lines()
+            .rev()
+            .take_while(|line| line.trim_start().starts_with("#["))
+            .any(|line| line.trim() == "#[cfg(test)]");
+        if !under_cfg_test {
+            found.push(at + needle.len());
+        }
+    }
+    assert!(!found.is_empty(), "missing supervisor function {name}");
+    assert!(found.len() == 1, "several production fn {name}");
+    source[found[0]..]
+        .split_once("\n}")
+        .expect("function end")
+        .0
 }
 
 fn supervisor_violation(cli: &str, main: &str) -> Option<(&'static str, &'static str)> {
@@ -281,6 +307,41 @@ fn supervisor_guard_catches_each_mutation() {
             "{early}"
         );
     }
+    // Review A M1: byte and C raw strings are strings, so their quotes cannot desync the
+    // lexer and hide production code that follows a test module.
+    for lit in [
+        "br#\"a\"b\"#",
+        "cr#\"a\"b\"#",
+        "br\"a\\\"",
+        "cr\"a\\\"",
+        "b\"a\\\"{\"",
+        "c\"a{\"",
+        "r#\"a\"b\"#",
+    ] {
+        let hidden = format!(
+            "\n#[cfg(test)]\nmod t {{ const X: &[u8] = {lit}; }}\nfn prod() {{ let _ = LegacyRoots::Include; let _s = '\"'; }}\n"
+        );
+        assert_eq!(
+            supervisor_violation(&hidden, main),
+            Some(("supervisor_cli.rs", "LegacyRoots::Include")),
+            "{lit}"
+        );
+    }
+    // Review A M2: a `#[cfg(test)]` fn with the same name cannot shadow the real one.
+    let real = "\npub(crate) fn foreign_supervisor_ceiling(";
+    let decoy = format!("\n#[cfg(test)]\nfn foreign_supervisor_ceiling() {{}}\n{real}");
+    let shadowed = main
+        .replacen(
+            "task_state_root: None, ping_reply_root: None",
+            "task_state_root: Some(PathBuf::from(\"/\")), ping_reply_root: None",
+            1,
+        )
+        .replacen(real, &decoy, 1);
+    assert!(shadowed.contains("fn foreign_supervisor_ceiling() {}"));
+    assert_eq!(
+        supervisor_violation(cli, &shadowed),
+        Some(("foreign_supervisor_ceiling", "task_state_root: Some"))
+    );
     // L2: `foreign_supervisor_ceiling` (a `pub(crate) fn`) is scanned.
     let mutated_main = main.replacen(
         "task_state_root: None, ping_reply_root: None",
@@ -292,6 +353,18 @@ fn supervisor_guard_catches_each_mutation() {
         supervisor_violation(cli, &mutated_main),
         Some(("foreign_supervisor_ceiling", "task_state_root: Some"))
     );
+}
+
+#[test]
+#[should_panic(expected = "several production fn")]
+fn function_fails_closed_on_duplicate_production_fn() {
+    function("\nfn a() {\n}\nfn a() {\n}\n", "a");
+}
+
+#[test]
+#[should_panic(expected = "missing supervisor function")]
+fn function_fails_closed_when_only_cfg_test_fn_exists() {
+    function("\n#[cfg(test)]\nfn a() {\n}\n", "a");
 }
 
 fn check_submodules(dir: &Path, entries: fs::ReadDir) {
