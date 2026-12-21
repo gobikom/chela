@@ -1813,8 +1813,24 @@ struct Sinks {
     files: Vec<String>,
 }
 
-// A plain `>` target that is literal (unquoted, glob-free, no `~`, no `/dev/`) is kept in
-// `files` for the one-command rule; any other target but /dev/null is an unsafe output.
+// A plain `>` target that is literal (unquoted, glob-free) and passes `plain_target` is kept
+// in `files` for the one-command rule; any other target but /dev/null is an unsafe output.
+// A plain target is a relative ASCII path (no leading `/` or `~`, no `..`) with no git
+// component, even after the Windows trailing-dot/space strip, and no git/gh piece.
+fn plain_target(path: &str) -> bool {
+    path.is_ascii()
+        && !path.starts_with(['/', '~'])
+        && path.split('/').all(|part| {
+            let name = part.trim_end_matches(['.', ' ']);
+            let low = name.to_ascii_lowercase();
+            (!name.is_empty() || matches!(part, "" | "."))
+                && !names_git_dir(name)
+                && !low.starts_with(".git")
+                && low != "gitconfig"
+        })
+        && git_mention([path], true).is_none()
+}
+
 fn finish_shell_word(
     word: &mut Option<ShellWord>,
     argv: &mut SimpleCmd,
@@ -1827,12 +1843,7 @@ fn finish_shell_word(
             None => argv.push(word),
             Some(Redirect::Input) => {}
             Some(_) if word.text == "/dev/null" => {}
-            Some(Redirect::File)
-                if !*quoted
-                    && !word.glob
-                    && !word.text.starts_with('~')
-                    && !word.text.starts_with("/dev/") =>
-            {
+            Some(Redirect::File) if !*quoted && !word.glob && plain_target(&word.text) => {
                 sinks.files.push(word.text);
             }
             Some(_) => sinks.unsafe_output = true,
@@ -2082,7 +2093,7 @@ fn glob_could_name(text: &str, target: &[u8], prefix: bool) -> Option<bool> {
 
 // A `.git` (or Git config/attributes/modules file) path component lets an allowlisted command (`checkout` with another
 // work tree, `clone`, `worktree add`) plant hooks or config. Without dotglob,
-// only a glob containing a literal `.` can match it.
+// only a glob component containing a literal `.` can match it.
 fn names_git_dir(word: &str) -> bool {
     let names: [&[u8]; 4] = [b".git", b".gitconfig", b".gitmodules", b".gitattributes"];
     // Windows 8.3 short names (`GIT~1`) reach the same files; digits may be globbed.
@@ -2103,11 +2114,13 @@ fn names_git_dir(word: &str) -> bool {
                 .iter()
                 .any(|name| piece.as_bytes().eq_ignore_ascii_case(name))
         })
-        || (word.contains('.')
-            && word.contains(['*', '?', '[', '('])
-            && names
-                .iter()
-                .any(|name| glob_could_name(word, name, false) != Some(false)))
+        || word.split(['/', '\\']).any(|part| {
+            part.contains('.')
+                && part.contains(['*', '?', '[', '('])
+                && names
+                    .iter()
+                    .any(|name| glob_could_name(part, name, false) != Some(false))
+        })
 }
 
 fn git_exec_name(program: &str) -> bool {
@@ -3321,12 +3334,10 @@ fn legacy_irreversible_action(command: &str) -> Option<&'static str> {
         return Some("git_unproven");
     }
     // `git <local> > file`: one command, so the line cannot plant a file and also run Git on it.
-    let file_ok = sinks.files.iter().all(|f| {
-        commands.len() == 1
+    let file_ok = sinks.files.is_empty()
+        || (commands.len() == 1
             && commands[0][0].text == "git"
-            && !names_git_dir(f)
-            && git_mention([f.as_str()], true).is_none()
-    });
+            && git_read_only(&commands[0][1..]));
     commands
         .iter()
         .find_map(|argv| simple_irreversible_action(argv, mention, glob_only))
@@ -3345,8 +3356,43 @@ fn pathspec_from_file(word: &str) -> bool {
     })
 }
 
-// names_git_dir over a command's words, except the single value of `-m`/`-am`/`--message`
-// (or `--message=…`) before any `--`: a commit message is text, not a path.
+// Whether `prev` is an option whose value is the next word (`-F`, `-c`, `--author`, ...).
+fn takes_value(prev: &str) -> bool {
+    const LONG: [&str; 16] = [
+        "file",
+        "reuse-message",
+        "reedit-message",
+        "template",
+        "author",
+        "date",
+        "cleanup",
+        "strategy",
+        "strategy-option",
+        "message",
+        "local-user",
+        "fixup",
+        "squash",
+        "trailer",
+        "into-name",
+        "pathspec-from-file",
+    ];
+    if let Some(long) = prev.strip_prefix("--") {
+        return LONG.iter().any(|o| o.starts_with(long));
+    }
+    // In a short cluster the first value letter takes the rest of the word, so only a last one
+    // takes the next word.
+    prev.strip_prefix('-')
+        .and_then(|short| {
+            short
+                .find(|c| "FCctumsX".contains(c))
+                .map(|i| i + 1 == short.len())
+        })
+        .unwrap_or(false)
+}
+
+// names_git_dir over a command's words, except the single value of `-m`, `-am` or `--message`
+// (or `--message=`) before any `--`, when that `-m` is not itself another option's value: a
+// commit message is text, not a path.
 fn names_git_path(argv: &[ShellWord]) -> bool {
     let mut words = argv.iter().map(|w| w.text.as_str());
     let text_sub = words.next().is_some_and(|p| p == "git") && {
@@ -3360,11 +3406,12 @@ fn names_git_path(argv: &[ShellWord]) -> bool {
                     && rest.get(i + 1) == Some(&if rest[i] == "stash" { "push" } else { "add" }))
         })
     };
-    let mut after_dashes = false;
-    let mut skip = false;
+    let (mut after_dashes, mut skip, mut prev) = (false, false, "");
     for w in argv.iter().map(|w| w.text.as_str()) {
-        let message = text_sub && !after_dashes;
-        if std::mem::take(&mut skip) {
+        let message = text_sub && !after_dashes && !takes_value(prev);
+        let skipped = std::mem::take(&mut skip);
+        prev = w;
+        if skipped {
             continue;
         }
         after_dashes |= w == "--";
@@ -3390,6 +3437,20 @@ const SAFE_TEXT: &str = "echo printf cat ls head tail wc cd pwd test [ true fals
 
 // Programs with no exec option, allowed where only a glob (not a literal git/gh) is the mention.
 const GLOB_INERT: &str = "cp mv rm ln";
+
+// A glob word may expand to a name starting with `-` (an option such as `--target-directory=`),
+// unless it begins with a literal non-`-` character or follows a `--` marker.
+fn option_safe_globs(args: &[ShellWord]) -> bool {
+    let mut after_dashes = false;
+    args.iter().all(|w| {
+        let safe = after_dashes
+            || !w.glob
+            || w.text
+                .starts_with(|c: char| !matches!(c, '-' | '*' | '?' | '[' | '(' | '+' | '@' | '!'));
+        after_dashes |= w.text == "--";
+        safe
+    })
+}
 
 fn simple_irreversible_action(
     argv: &[ShellWord],
@@ -3419,7 +3480,11 @@ fn simple_irreversible_action(
         Some("git_unproven")
     } else if SAFE_TEXT
         .split_ascii_whitespace()
-        .chain(GLOB_INERT.split_ascii_whitespace().filter(|_| glob_only))
+        .chain(
+            GLOB_INERT
+                .split_ascii_whitespace()
+                .filter(|_| glob_only && option_safe_globs(args)),
+        )
         .any(|word| word == program)
     {
         // `printf -v NAME` assigns a variable such as PATH without `NAME=`.
@@ -3431,31 +3496,57 @@ fn simple_irreversible_action(
     action.or(qualified.then_some(mention))
 }
 
-fn git_irreversible_action(mut args: &[ShellWord]) -> Option<&'static str> {
-    let (sub, tail) = loop {
-        let Some((word, tail)) = args.split_first() else {
-            return Some("git_unproven");
-        };
+// The subcommand and its arguments, after `-C dir`, `--no-pager`, `-P` and `--no-optional-locks`.
+fn git_subcommand(mut args: &[ShellWord]) -> Option<(&str, &[ShellWord])> {
+    loop {
+        let (word, tail) = args.split_first()?;
         if word.glob {
-            return Some("git_unproven");
+            return None;
         }
         let word = word.text.as_str();
         args = match word {
             "-C" => match tail.split_first() {
                 Some((dir, rest)) if !dir.glob => rest,
-                _ => return Some("git_unproven"),
+                _ => return None,
             },
             "--no-pager" | "-P" | "--no-optional-locks" => tail,
-            w if w.starts_with('-') => return Some("git_unproven"),
-            _ => break (word, tail),
+            w if w.starts_with('-') => return None,
+            _ => return Some((word, tail)),
         };
+    }
+}
+
+// Subcommands that only read: the single-command `> file` allowance covers these, not `reset`,
+// `clean`, `clone`, `init` or `gc`. `branch` only lists.
+const GIT_READ: &str = "status log diff show rev-parse rev-list ls-files ls-tree cat-file blame describe shortlog merge-base name-rev for-each-ref show-ref count-objects check-ignore check-attr";
+
+fn git_read_only(args: &[ShellWord]) -> bool {
+    git_subcommand(args).is_some_and(|(sub, tail)| {
+        GIT_READ.split_ascii_whitespace().any(|word| word == sub)
+            || (sub == "branch"
+                && tail.iter().all(|w| {
+                    matches!(
+                        w.text.as_str(),
+                        "--list" | "-l" | "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv"
+                    )
+                }))
+    })
+}
+
+fn git_irreversible_action(args: &[ShellWord]) -> Option<&'static str> {
+    let Some((sub, tail)) = git_subcommand(args) else {
+        return Some("git_unproven");
     };
     if sub == "push" {
         return Some("git_push");
     }
     let first = tail.first().map(|w| w.text.as_str());
     let allowed = GIT_LOCAL.split_ascii_whitespace().any(|word| word == sub)
-        && !tail.iter().any(|w| git_option_unproven(sub, w))
+        && !tail.iter().enumerate().any(|(i, w)| {
+            // Only a refspec (after the repository, before any option) may be a `refs/` glob.
+            let refspec = i > 0 && tail[..i].iter().all(|w| !w.text.starts_with('-'));
+            git_option_unproven(sub, w, refspec)
+        })
         && match sub {
             "remote" => matches!(
                 tail.iter()
@@ -3483,9 +3574,10 @@ fn git_irreversible_action(mut args: &[ShellWord]) -> Option<&'static str> {
     (!allowed).then_some("git_unproven")
 }
 
-fn git_option_unproven(sub: &str, word: &ShellWord) -> bool {
+fn git_option_unproven(sub: &str, word: &ShellWord, at_refspec: bool) -> bool {
     let arg = word.text.as_str();
-    let refspec = sub == "fetch" && (arg.starts_with("refs/") || arg.starts_with("+refs/"));
+    let refspec =
+        at_refspec && sub == "fetch" && (arg.starts_with("refs/") || arg.starts_with("+refs/"));
     if arg.contains("::") || (word.glob && sub != "add" && !refspec) {
         return true;
     }
@@ -6822,11 +6914,20 @@ mod tests {
     #[test]
     fn p5c2b1_fub2_boundaries() {
         p5d_labels(&[
-            ("cp a *", None),
+            ("cp a ./*", None),
+            ("cp a -- *", None),
+            ("cp -- a *", None),
+            ("cp a *", Some("git_unproven")),
+            ("cp a *.rs", Some("git_unproven")),
+            ("cp a * -- b", Some("git_unproven")),
             ("cp src/* dst/", None),
-            ("rm -f *", None),
-            ("mv a *", None),
-            ("ln -s * x", None),
+            ("rm -f ./*", None),
+            ("rm -f *", Some("git_unproven")),
+            ("mv a *", Some("git_unproven")),
+            ("mv a src/*", None),
+            ("ln -s * x", Some("git_unproven")),
+            ("ln -s a* x", None),
+            ("cp a [b", Some("git_unproven")),
             ("make *", Some("git_unproven")),
             ("tar czf x *", Some("git_unproven")),
             ("cp a * && sh x", Some("git_unproven")),
@@ -6907,6 +7008,194 @@ mod tests {
             (r#"git checkout e -- "a\GITMOD~1\x""#, Some("git_unproven")),
             ("git log -1 HEAD~1", None),
             ("git show gitlab~1", None),
+        ]);
+    }
+
+    // fuB2 round 1 (review of #289): `> file` target rule, read-only subcommands, glob words
+    // that cannot start with `-`, refspec position, `-m` as an option value.
+    #[test]
+    fn p5c2b1_fub2_round1() {
+        let denied = Some("git_unproven");
+        p5d_labels(&[
+            // Redirect target: relative, ASCII, no `..`, no git name or piece.
+            ("git show x:c > out.txt", None),
+            ("git show x:c > sub/out.txt", None),
+            ("git show x:c > ./f", None),
+            ("git show x:c > a//b", None),
+            ("git show x:c > .gitignore.txt", denied),
+            ("git show x:c > gitconfig", denied),
+            ("git show x:c > GITCONFIG", denied),
+            ("git show x:c > sub/gitconfig", denied),
+            ("git show x:c > /etc/gitconfig", denied),
+            ("git show x:c > /opt/homebrew/etc/gitconfig", denied),
+            ("git show x:c > .config/git/config", denied),
+            ("git show x:c > ~/.config/git/config", denied),
+            ("git show x:c > /Users/me/.zshrc", denied),
+            ("git show x:c > ../x", denied),
+            ("git show x:c > a/../x", denied),
+            ("git show x:c > /dev/tcp/h/1", denied),
+            ("git show x:c > /dev/null/x", denied),
+            ("git show x:c > ~x", denied),
+            ("git show x:c > ~", denied),
+            ("git show x:c > .git/hooks/pre-commit", denied),
+            ("git show x:c > .git.", denied),
+            ("git show x:c > .GIT.", denied),
+            ("git show x:c > .git..", denied),
+            ("git show x:c > .git/x", denied),
+            ("git show x:c > sub/.git./x", denied),
+            ("git show x:c > .gitmodules", denied),
+            ("git show x:c > .gitattributes", denied),
+            ("git show x:c > .gitconfig", denied),
+            ("git show x:c > GIT~1/hooks/x", denied),
+            ("git show x:c > git~1", denied),
+            ("git show x:c > GITCON~1", denied),
+            ("git show x:c > .g\u{200c}it/config", denied),
+            ("git show x:c > caf\u{e9}", denied),
+            ("git show x:c > ...", denied),
+            ("git show x:c > a/.../b", denied),
+            ("git show x:c > ' f'", denied),
+            // Read-only subcommands only.
+            ("git diff > f", None),
+            ("git log > f", None),
+            ("git status > f", None),
+            ("git rev-parse HEAD > f", None),
+            ("git ls-files > f", None),
+            ("git blame a.rs > f", None),
+            ("git describe > f", None),
+            ("git -C d diff > f", None),
+            ("git branch > f", None),
+            ("git branch --list > f", None),
+            ("git branch -a > f", None),
+            ("git branch -r -v > f", None),
+            ("git branch new > f", denied),
+            ("git branch -d old > f", denied),
+            ("git branch -D old > f", denied),
+            ("git reset --hard > f", denied),
+            ("git clean -fdx > f", denied),
+            ("git clone x > f", denied),
+            ("git init > f", denied),
+            ("git gc > f", denied),
+            ("git fetch origin > f", denied),
+            ("git checkout main > f", denied),
+            ("git commit -m x > f", denied),
+            ("git stash > f", denied),
+            ("git config --list > f", denied),
+            ("git format-patch -1 > f", denied),
+            ("git push o x > f", Some("git_push")),
+            // A glob word that may expand to `-...` is denied for cp/mv/rm/ln.
+            ("cp a *", denied),
+            ("rm -f *", denied),
+            ("cp a *.rs", denied),
+            ("cp a ?it", denied),
+            ("cp a [a-z]*", denied),
+            ("cp a ./*", None),
+            ("cp a src/*", None),
+            ("cp a a*", None),
+            ("cp a -- *", None),
+            ("cp -- * d/", None),
+            ("rm -- *", None),
+            ("rm -f -- ./*", None),
+            ("cp a * -- b", denied),
+            ("cp ./* -*", denied),
+            ("cp ./* -- -*", None),
+            ("GIT diff > f", denied),
+            ("Git status > f", denied),
+            ("A=1 git diff > f", denied),
+            ("cp a *; git push o x", Some("git_unproven")),
+            ("cp a * # git push", denied),
+            ("cp a ./* # git push", denied),
+            ("cp a ./* # gh pr merge", denied),
+            ("cp a ./* && echo git", denied),
+            ("cp 'a[' b", None),
+            ("cp a[ b", None),
+            ("cp [a b", denied),
+            ("cp -- [a b", None),
+            // The refs/ glob is for refspec positions of fetch only.
+            ("git fetch refs/*", denied),
+            ("git fetch +refs/*", denied),
+            ("git fetch origin refs/heads/*:refs/remotes/o/*", None),
+            ("git fetch origin x refs/heads/*", None),
+            ("git fetch -p origin refs/heads/*", denied),
+            ("git fetch --depth 1 refs/*", denied),
+            ("git pull origin refs/heads/*", denied),
+            // `-m` is a message only when it is not the value of another option.
+            ("git commit -F -m .git/x", denied),
+            ("git commit -qm -m .git/x", denied),
+            ("git commit -c -m .git/x", denied),
+            ("git commit -C -m .git/x", denied),
+            ("git commit --author -m .git/hooks/x", denied),
+            ("git commit --auth -m .git/x", denied),
+            ("git commit --file -m .git/x", denied),
+            ("git commit --template -m .git/x", denied),
+            ("git commit -t -m .git/x", denied),
+            ("git commit -Fm .git/x", denied),
+            ("git stash push --mess -m .git/x", denied),
+            ("git notes add -F -m .git/x", denied),
+            ("git commit -F -- --message=.git/x", denied),
+            ("git commit -F --message=.git/x", denied),
+            ("git commit -a -m .git/x", None),
+            ("git commit -Fm -m .git/x", None),
+            ("git commit --file=f -m .git/x", None),
+            ("git commit --author=a -m .git/x", None),
+            ("git commit -F f -m .git/x", None),
+            ("git commit -q -m .git/x", None),
+            ("git commit --amend -m .git/x", None),
+            ("git commit --author=a -m .git/x", None),
+            ("git commit --message=.git/x", None),
+            ("git commit -m x -m .git/y", None),
+            ("git commit -m .git/x", None),
+            ("git commit -am .git/x", None),
+            ("git commit -- -m .git/x", denied),
+            ("git commit -m x -- .git/y", denied),
+            ("git commit --message x -- .git/y", denied),
+            ("git stash push -m .git/x", None),
+            ("git stash -m .git/x", denied),
+            ("git stash save -m .git/x", denied),
+            ("git stash push -m x -- .git/x", denied),
+            ("git notes add -m .git/x", None),
+            ("git notes append -m .git/x", denied),
+            ("git notes -m .git/x", denied),
+            ("git tag -m .git/x v1", None),
+            ("git merge -m .git/x b", None),
+            ("git checkout -m .git/x", denied),
+            ("git branch -m .git/x", denied),
+            // `@{` closes right after a selector; a bare `a{` or an open `{` stays unprovable.
+            ("git log @{1}", None),
+            ("git log @{u}", None),
+            ("git log @{1", denied),
+            ("git log @{u", denied),
+            ("git log a{1}", denied),
+            ("git log {1}", denied),
+            ("git log @{1}}", denied),
+            ("git log @{1}{2}", denied),
+            ("git log @{1,2}", denied),
+            ("git log @{}", denied),
+            // Windows short names: stems and numbers may be globs.
+            ("git add GITA*~1/x", denied),
+            ("git add GIT~*", denied),
+            ("git add GIT~?", denied),
+            ("git add GIT~[1]", denied),
+            ("git add *~1", denied),
+            ("git add G*~1", denied),
+            ("git add GITCON~1", denied),
+            ("git add GITMOD~1", denied),
+            ("git add GITATT~1", denied),
+            ("git add GI?~1/x", denied),
+            ("git add x/gitmod~2", denied),
+            (r"git add 'x\GIT~1'", denied),
+            ("git add HEAD~1", None),
+            ("git add gitlab~1", None),
+            ("git add a~1", None),
+            ("git add git~x", None),
+            // `--pathspec-from-file`, also abbreviated.
+            ("git add --pathspec-from-file=l", denied),
+            ("git add --pathspec-from-file l", denied),
+            ("git add --pathspec-from-fi l", denied),
+            ("git add --path l", denied),
+            ("git add --pathspec-f=l", denied),
+            ("git add --pathspec-from-filex l", None),
+            ("git add --patch", None),
+            ("git add --patch", None),
         ]);
     }
 

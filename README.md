@@ -1043,26 +1043,42 @@ one arbitrary character that may close at any later `]`, an extglob group such a
 counts as any text, and an unclosed bracket or group counts as a mention. When the line
 mentions either, every simple command must be a supported Git operation, a supported GitHub
 CLI read, or an approved text or filesystem utility. `cp`, `mv`, `rm` and `ln` count as
-approved only where the sole mention is a glob (`cp a *`, `rm -f *`, `cp 'a[' b`), never
-beside a literal git/gh name; `make *` and `tar czf x *` stay denied because a planted file
+approved only where the sole mention is a glob, never beside a literal git/gh name, and only
+if no glob word can expand to a name starting with `-` (a planted `--target-directory=...`
+file): the word must begin with a literal character other than `-` (`cp a ./*`, `rm -f src/*`,
+`cp a a*`, `cp 'a[' b`) or follow a `--` marker (`cp -- a *`). Bare `cp a *`, `rm -f *` and
+`cp a *.rs` stay denied. The same rule covers an unclosed `[`; `make *` and `tar czf x *` stay denied because a planted file
 name can inject their options. Shell wrappers, environment assignments
 (including `printf -v`), and unrecognized shell syntax on such lines are denied. Output
 redirects are denied on mentioning lines except `>/dev/null`, `1>/dev/null`, `2>/dev/null`,
 `&>/dev/null`, `2>&1`, and `1>&2`, and one more: a line that is a single allowlisted `git`
 command may send stdout or stderr to a literal file with a plain `>`, `1>` or `2>` (not
-`>>`, `>|`, `&>`, a glob, a quoted or `~` target, a `.git`-style or `GIT~1` path, or any
-target naming git/gh). Never redirect beside another command, and `gh` redirects stay denied.
+`>>`, `>|`, `&>`, a glob, or a quoted target). The target must be a relative ASCII path: no leading `/`
+or `~`, no `..` component, no component that (ignoring case and trailing dots or spaces) starts
+with `.git` or is `gitconfig`, no `GIT~1` short name, and no git/gh piece such as
+`.config/git/config`. Only a read-only subcommand is covered: `status`, `log`, `diff`, `show`,
+`rev-parse`, `rev-list`, `ls-files`, `ls-tree`, `cat-file`, `blame`, `describe`, `shortlog`,
+`merge-base`, `name-rev`, `for-each-ref`, `show-ref`, `count-objects`, `check-ignore`,
+`check-attr`, and `branch` with only listing flags; `reset`, `clean`, `clone`, `init`, `gc`
+and the rest keep the redirect denied. Never redirect beside another command, and `gh`
+redirects stay denied. Such a line can still plant a file that looks like a git directory
+or config (for example `git show <rev>:cfg > d/config`); a later command that uses it is the
+config-driven residual tracked by #233.
 Input redirects from files are allowed. `fetch` accepts an unquoted refspec glob whose word
-starts `refs/` or `+refs/` (`git fetch origin +refs/heads/*:refs/heads/*`). `@{N}`, `@{-N}`,
+starts `refs/` or `+refs/` (`git fetch origin +refs/heads/*:refs/heads/*`), but only at a refspec
+position: after the repository and before any option, never as the repository itself. `@{N}`, `@{-N}`,
 `@{u}`, `@{upstream}` and `@{push}` are accepted as plain text (`git show HEAD@{1}`).
 Command substitution stays denied, including in `-m "$(...)"`. GitHub CLI downloads and
 file-output options (`-O`, `--output`, `-D`, `--dir`) are not allowlisted, nor is
 `git archive -o`, nor are `git apply`, `git am`, `--unsafe-paths`, or `gh auth status -t`.
 Words that name a `.git`, `.gitconfig`, `.gitmodules` or `.gitattributes` path component
 (also their Windows short names `GIT~1`, `GITCON~1`, `GITMOD~1`, `GITATT~1`, in any case),
-and `--pathspec-from-file`, are denied on such lines, except that the single value of
-`-m`, `-am` or `--message` (before `--`) on `commit`, `tag`, `merge`, `stash push` and
-`notes add` is message text, so `git commit -m "fix .git/ paths"` is allowed. Git's global `--git-dir` and `--work-tree` options are denied on such lines too; this blocks
+and `--pathspec-from-file`, are denied on such lines (a glob component with no literal `.`, such as `*` in
+`./*` or `src/*`, cannot match a dot-directory without `dotglob`, so it is not such a word), except that the single value of
+`-m`, `-am`, `--message` or `--message=` (before `--`) on `commit`, `tag`, `merge`, `stash push`
+and `notes add` is message text, so `git commit -m "fix .git/ paths"` is allowed. That does not
+apply when `-m` is itself the value of the option before it (`git commit -F -m .git/x`).
+`--pathspec-from-file` is matched by abbreviation too (`--pathspec-from=l`). Git's global `--git-dir` and `--work-tree` options are denied on such lines too; this blocks
 the common ways to write hooks or configuration but not all of them (see below). Git, gh
 and the approved utilities must be bare names resolved through `PATH`: a path-qualified
 command such as `./git`, `r/cat` or even `/usr/bin/git` is denied on such lines. Expect
