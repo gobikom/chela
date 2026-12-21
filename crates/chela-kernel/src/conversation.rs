@@ -5499,7 +5499,7 @@ where
     fn probe_ledger_digest(
         &mut self,
     ) -> Result<chela_context::ledger::LedgerDigest, (&'static str, String)> {
-        use chela_context::ledger::{LedgerError, SystemClock};
+        use chela_context::ledger::SystemClock;
         use chela_context::StoreError;
         #[cfg(test)]
         {
@@ -5526,23 +5526,9 @@ where
             };
             (e.kind().as_str(), detail)
         })?;
-        probe.digest(&dir, &SystemClock).map_err(|e| {
-            // Ledger errors can carry row text already sanitized or truncated before the
-            // display redactor sees it. Never format their payloads. For SQLite query errors,
-            // keep only the error code, not messages that can incorporate database text.
-            let detail = match &e {
-                LedgerError::UnreadableStatus { .. } | LedgerError::UnreadableField { .. } => {
-                    "ledger task data is unreadable".into()
-                }
-                LedgerError::Inconsistent { .. } => "ledger data is inconsistent".into(),
-                LedgerError::Store(StoreError::Sql(sql)) => sql.sqlite_error().map_or_else(
-                    || "ledger digest could not be read".into(),
-                    ToString::to_string,
-                ),
-                _ => "ledger digest could not be read".into(),
-            };
-            (e.kind().as_str(), detail)
-        })
+        probe
+            .digest(&dir, &SystemClock)
+            .map_err(|e| (e.kind().as_str(), e.safe_detail()))
     }
 
     /// chela#43 P6-c: render the framed request-tail block for a probe result, or for an error
