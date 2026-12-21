@@ -705,6 +705,96 @@ fn p4c3_t3_claude_bin_relative_or_missing_exits_2() {
     }
 }
 
+/// `--claude-bin` shares the catalog worker-bin trust rule: bin and parent are not group- or
+/// world-writable. `mode_bin`/`mode_dir` are set explicitly (CI umask is 0002).
+fn trust_run(sb: &Sandbox, dir: &str, mode_dir: u32, mode_bin: u32) -> (Output, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = sb.0.join(dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let bin = dir.join("claude");
+    std::fs::write(&bin, "#!/bin/sh\nexit 0\n").expect("write bin");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode_bin)).expect("chmod bin");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode_dir)).expect("chmod dir");
+    let given = bin.to_str().expect("utf8").to_owned();
+    let out = sb.run(&[
+        "supervisor",
+        "run",
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        &given,
+        "--once",
+    ]);
+    (out, given)
+}
+
+fn assert_trust_refused(out: &Output, why: &str, given: &str) {
+    let err = stderr_text(out);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert_eq!(
+        err.trim_end(),
+        format!("chela supervisor: exec-claude refused: {why}: {given}")
+    );
+}
+
+#[test]
+fn fue5b_claude_bin_0755_in_0755_dir_accepted() {
+    let sb = Sandbox::new("fue5b-ok");
+    let (out, _) = trust_run(&sb, "ok", 0o755, 0o755);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+}
+
+#[test]
+fn fue5b_claude_bin_group_writable_bin_refused() {
+    let sb = Sandbox::new("fue5b-gwbin");
+    let (out, given) = trust_run(&sb, "gwbin", 0o755, 0o775);
+    assert_trust_refused(
+        &out,
+        "--claude-bin must not be group- or world-writable",
+        &given,
+    );
+}
+
+#[test]
+fn fue5b_claude_bin_group_writable_parent_refused() {
+    let sb = Sandbox::new("fue5b-gwdir");
+    let (out, given) = trust_run(&sb, "gwdir", 0o775, 0o755);
+    assert_trust_refused(
+        &out,
+        "--claude-bin directory must not be group- or world-writable",
+        &given,
+    );
+}
+
+/// A symlink is judged on its target: the link sits in a safe dir, the target does not.
+#[test]
+fn fue5b_claude_bin_symlink_judged_on_target() {
+    let sb = Sandbox::new("fue5b-link");
+    let (_, target) = trust_run(&sb, "linktarget", 0o775, 0o755);
+    let link = sb.0.join("claude-link");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    let given = link.to_str().expect("utf8");
+    let out = sb.run(&[
+        "supervisor",
+        "run",
+        "--worker",
+        "exec-claude",
+        "--claude-bin",
+        given,
+        "--once",
+    ]);
+    assert_trust_refused(
+        &out,
+        "--claude-bin directory must not be group- or world-writable",
+        given,
+    );
+    assert!(
+        !stderr_text(&out).contains("linktarget"),
+        "target path leaked"
+    );
+}
+
 /// T4: an unknown `--worker` value is a usage error (exit 2).
 #[test]
 fn p4c3_t4_worker_bogus_exits_2() {

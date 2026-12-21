@@ -141,7 +141,7 @@ impl WorkerChoice {
         let path = PathBuf::from(value);
         if !path.is_absolute() { return Err("--claude-bin must be an absolute path".into()); }
         if !path.is_file() { return Err("--claude-bin must be an existing file".into()); }
-        Ok(path)
+        chela_kernel::config::trusted_worker_bin(&path, "--claude-bin").map_err(|e| format!("{e}: {value}"))
     }
 
     pub(crate) fn validate_bin(&self, has_bin: bool) -> Result<(), String> {
@@ -2140,6 +2140,10 @@ mod tests {
     fn existing_bin(dir: &tempfile::TempDir) -> String {
         let bin = dir.path().join("claude");
         std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        for (path, mode) in [(dir.path(), 0o755), (bin.as_path(), 0o755)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
         bin.to_str().unwrap().to_owned()
     }
 
@@ -2154,7 +2158,9 @@ mod tests {
         );
         let exec = parse_line(&format!("run --worker exec-claude --claude-bin {bin}")).unwrap();
         assert_eq!(exec.worker, WorkerChoice::ExecClaude);
-        assert_eq!(exec.claude_bin.as_deref(), Some(std::path::Path::new(&bin)));
+        // parse_bin returns the canonical path (macOS /var -> /private/var).
+        let canonical = std::fs::canonicalize(&bin).unwrap();
+        assert_eq!(exec.claude_bin.as_deref(), Some(canonical.as_path()));
         assert_eq!(
             parse_line("run --worker bogus").unwrap().worker,
             WorkerChoice::Named("bogus".into())

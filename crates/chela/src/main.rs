@@ -596,15 +596,13 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 && args
                     .windows(2)
                     .any(|pair| pair[0] == "--worker" && pair[1] == "exec-claude")
-                && matches!(
+                && (matches!(
                     message.as_str(),
-                    "--worker exec-claude requires --claude-bin"
-                        | "--claude-bin requires a value"
-                        | "--claude-bin must be an absolute path"
-                        | "--claude-bin must be an existing file"
-                )
+                    "--worker exec-claude requires --claude-bin" | "--claude-bin requires a value"
+                ) || message.starts_with("--claude-bin must ")
+                    || message.starts_with("--claude-bin directory must "))
             {
-                // These parser errors are fixed strings, with no path or argument values.
+                // Fixed text per reason; the trust refusals append the operator-given path.
                 eprintln!("chela supervisor: exec-claude refused: {message}");
                 return exit(ExitCode::PolicyBlock);
             }

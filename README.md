@@ -1305,6 +1305,7 @@ owned by the current user or root and not writable by group or others; for examp
 each `bin` and its directory. A non-unix host refuses named workers outright
 (`workers.toml requires a unix host`). Keep the host home and the configured
 executable under operator control, outside child-writable directories.
+`--claude-bin` (on `supervisor run` and `orchestrate`) uses the same rule as a catalog `bin`: the path after symlink resolution and its directory (no further ancestors) must be owned by the current user or root and not writable by group or others, otherwise it is refused naming the flag and the path you gave.
 Only `exec-claude` entries are supported. Names are 1–32 lowercase ASCII letters, digits or
 hyphens, starting with a letter or digit, and cannot be built-in names. The executable must
 resolve to a regular file and have an execute bit on Unix. Named workers use the same foreign
