@@ -1990,18 +1990,6 @@ fn warn_old_supervised_git(
     cwd: &std::path::Path,
     background: Option<&crate::subagent::Background>,
 ) {
-    warn_old_supervised_git_owned_by(path, cwd, background, 0);
-}
-
-/// [`warn_old_supervised_git`] with the trusted owner as a parameter (a test cannot make a
-/// root-owned file).
-#[cfg(unix)]
-fn warn_old_supervised_git_owned_by(
-    path: &std::ffi::OsStr,
-    cwd: &std::path::Path,
-    background: Option<&crate::subagent::Background>,
-    owner: u32,
-) {
     use std::sync::{Mutex, PoisonError};
     static WARNED: Mutex<std::collections::BTreeSet<String>> =
         Mutex::new(std::collections::BTreeSet::new());
@@ -2011,7 +1999,7 @@ fn warn_old_supervised_git_owned_by(
     // after the check is never followed.
     let dirs: Vec<_> = env::split_paths(path).collect();
     let dirs: Vec<_> = dirs.iter().filter_map(|dir| dir.to_str()).collect();
-    let git = crate::sandbox::trusted_binary_resolved_owned_by("git", &dirs, Some(cwd), owner);
+    let git = crate::sandbox::trusted_binary_resolved("git", &dirs, Some(cwd));
     if !WARNED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2915,10 +2903,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn e237_git_probe_executes_the_checked_real_path() {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         supervised_fixture(|root| {
             let real_dir = tempfile::tempdir().unwrap();
             let real_dir = real_dir.path().canonicalize().unwrap();
+            // tempfile honours the umask; the ancestor rule refuses a 0775 parent.
+            std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             marker_script(
                 &real_dir,
                 "git",
@@ -2929,14 +2919,49 @@ mod tests {
             std::os::unix::fs::symlink(real_dir.join("git"), bin.join("git")).unwrap();
             let owner = std::fs::metadata(&real_dir).unwrap().uid();
             let (background, _inbox) = noted_background();
-            super::warn_old_supervised_git_owned_by(
-                bin.as_os_str(),
-                root,
-                Some(&background),
-                owner,
-            );
+            crate::sandbox::with_trusted_owner(owner, || {
+                super::warn_old_supervised_git(bin.as_os_str(), root, Some(&background));
+            });
             let ran = std::fs::read_to_string(real_dir.join("ran")).expect("the probe ran git");
             assert_eq!(ran.trim(), real_dir.join("git").display().to_string());
+        });
+    }
+
+    /// chela#302: a probed git under a directory another user can write is not run: that user
+    /// could swap the file between the check and the exec.
+    #[cfg(unix)]
+    #[test]
+    fn f302_git_probe_does_not_run_git_under_writable_parent() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        supervised_fixture(|root| {
+            let open_dir = tempfile::tempdir().unwrap();
+            let open_root = open_dir.path().canonicalize().unwrap();
+            let open = open_root.join("open");
+            let bin = open.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            marker_script(&bin, "git", "echo 'git version 9.9.9'");
+            let chmod = |p: &std::path::Path, m| {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+            };
+            chmod(&open_root, 0o755);
+            chmod(&bin, 0o755);
+            chmod(&open, 0o777);
+            let owner = std::fs::metadata(&bin).unwrap().uid();
+            let (background, inbox) = noted_background();
+            crate::sandbox::with_trusted_owner(owner, || {
+                super::warn_old_supervised_git(bin.as_os_str(), root, Some(&background));
+            });
+            assert!(
+                !bin.join("marker").exists(),
+                "git ran under a writable parent"
+            );
+            let lines = warnings(&inbox);
+            assert!(
+                lines.len() == 1
+                    && lines[0].contains("could not verify")
+                    && lines[0].contains(&open.display().to_string()),
+                "{lines:?}"
+            );
         });
     }
 
@@ -3513,6 +3538,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn fu210_sandboxed_launcher_carries_the_author() {
+        let _guard = crate::test_env_lock();
         supervised_fixture(|cwd| {
             let author = fu210_author();
             let preset = SandboxPreset::WorkspaceWrite;
@@ -3576,6 +3602,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn e233_supervised_shell_is_not_login_and_git_still_works() {
+        let _guard = crate::test_env_lock();
         supervised_fixture(|cwd| {
             use std::process::Command;
             let status = super::preset_sandbox_status(cwd, None);
@@ -3782,12 +3809,39 @@ mod tests {
         true
     }
 
+    /// chela#302: under `CHELA_REQUIRE_CONFINEMENT` a confined leg may not skip, whatever the
+    /// value (a truthy or an unrecognized one fails closed, like the production switch).
+    #[cfg(unix)]
+    #[test]
+    fn f302_confined_skip_panics_under_require_confinement() {
+        let _guard = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let mut status = super::preset_sandbox_status(dir.path(), None);
+        status.filesystem_active = false;
+        status.fallback_reason = Some("f302".into());
+        for value in ["1", "true", "bogus"] {
+            let _env = crate::TestEnvVar::set("CHELA_REQUIRE_CONFINEMENT", value);
+            let skipped = std::panic::catch_unwind(|| skip_without_confinement("f302", &status));
+            assert!(
+                skipped.is_err(),
+                "{value}: a confined leg skipped under REQUIRE"
+            );
+        }
+        let _env = crate::TestEnvVar::set("CHELA_REQUIRE_CONFINEMENT", "0");
+        assert!(skip_without_confinement("f302", &status));
+    }
+
     /// True (after a loud note) when this host cannot confine, so a confined leg cannot run.
     #[cfg(unix)]
     fn skip_without_confinement(test: &str, status: &super::SandboxStatus) -> bool {
         if status.filesystem_active {
             return false;
         }
+        assert!(
+            !crate::sandbox::confinement_required_by_env(),
+            "{test}: CHELA_REQUIRE_CONFINEMENT is set, so a confined leg may not skip: {:?} (#302)",
+            status.fallback_reason
+        );
         eprintln!(
             "skip: {test}: filesystem confinement unavailable: {:?} (#237)",
             status.fallback_reason
@@ -4226,12 +4280,12 @@ mod tests {
     fn e237_minimal_path_without_cat_pass_through() {
         for preset in [None, Some(SandboxPreset::WorkspaceWrite)] {
             supervised_fixture(|cwd| {
+                let _guard = crate::test_env_lock();
                 let status = super::preset_sandbox_status(cwd, preset);
                 let name = format!("e237_minimal_path_without_cat_pass_through[{preset:?}]");
                 if preset.is_some() && skip_without_confinement(&name, &status) {
                     return;
                 }
-                let _guard = crate::test_env_lock();
                 fixture_repo(cwd);
                 fixture_git(cwd, &["config", "color.ui", "always"]);
                 let bin = cwd.join("fixture-bin");
