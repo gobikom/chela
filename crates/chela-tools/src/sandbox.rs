@@ -1949,6 +1949,27 @@ fn trust_check_resolved(
                 real.display()
             )));
         }
+        // chela#302: a parent another user can write could swap the checked file.
+        for parent in real.ancestors().skip(1) {
+            let m = match parent.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    return Err(TrustError {
+                        unchecked: true,
+                        message: format!("{}: {e}", parent.display()),
+                    })
+                }
+            };
+            if (m.uid() != owner && m.uid() != 0)
+                || (m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0)
+            {
+                return Err(refused(format!(
+                    "{} has a parent directory {} that is not root-owned or is writable by others",
+                    real.display(),
+                    parent.display()
+                )));
+            }
+        }
         return Ok((path, real));
     }
     match first_error {
@@ -4709,6 +4730,47 @@ mod tests {
         );
     }
 
+    /// chela#302: a parent directory another user can write lets that user swap the checked
+    /// file, so the trust check refuses it. A sticky directory (`/tmp`) is the exception.
+    #[test]
+    fn f302_trust_refuses_a_binary_under_a_writable_parent() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().canonicalize().expect("canon");
+        let (open, bin) = (base.join("open"), base.join("open/bin"));
+        std::fs::create_dir_all(&bin).expect("dirs");
+        let git = bin.join("git");
+        std::fs::write(&git, "#!/bin/sh\n").expect("write");
+        let chmod = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        chmod(&git, 0o755);
+        chmod(&bin, 0o755);
+        let me = std::fs::metadata(&base).expect("meta").uid();
+        let dir = bin.display().to_string();
+        let check = || {
+            super::with_trusted_owner(me, || super::trusted_binary("git", &[dir.as_str()], None))
+        };
+        chmod(&open, 0o777);
+        let refused = check();
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("writable by others") && e.contains("open")),
+            "{refused:?}"
+        );
+        chmod(&open, 0o1777);
+        assert!(
+            check().is_ok(),
+            "a sticky parent is accepted: {:?}",
+            check()
+        );
+        chmod(&open, 0o775);
+        assert!(check().is_err(), "group-writable is refused");
+        chmod(&open, 0o755);
+        assert!(check().is_ok(), "{:?}", check());
+    }
+
     /// The ownership check comes first for a normal user, so the workspace check is reached
     /// by trusting the test's own uid: the same file is accepted outside the workspace and
     /// refused inside it, so the location alone decides.
@@ -4720,6 +4782,11 @@ mod tests {
         let (ws, elsewhere) = (root.join("ws"), root.join("elsewhere"));
         for dir in [ws.join("bin"), elsewhere.clone()] {
             std::fs::create_dir_all(&dir).expect("dir");
+        }
+        // A parent writable by others is refused (#302), so set the modes explicitly instead of
+        // inheriting them from the umask.
+        for dir in [&root, &ws, &ws.join("bin"), &elsewhere] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         }
         for planted in [ws.join("bin/unshare"), elsewhere.join("unshare")] {
             std::fs::write(&planted, "#!/bin/sh\n").expect("write");
