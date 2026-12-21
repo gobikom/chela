@@ -2805,7 +2805,10 @@ fn orchestrate_max_parallel_warns_once_in_a_git_work_tree() {
     let (code, _, err) = sb.drive(&["--max-parallel", "2"]);
     assert_eq!(code, 0, "{err}");
     line(&err, "[chela] orchestrate rel: max parallel 2");
-    assert!(!err.contains("warning:"), "no git tree: {err}");
+    // The sandbox sits in TMPDIR; if that is itself inside a checkout the negative cases
+    // do not apply.
+    let outside = !sb.cwd.ancestors().any(|dir| dir.join(".git").exists());
+    assert!(!outside || !err.contains("warning:"), "no git tree: {err}");
 
     let sb = Sandbox::new();
     sb.file(A);
@@ -2828,10 +2831,8 @@ fn orchestrate_max_parallel_warns_once_in_a_git_work_tree() {
     fs::create_dir(sb.cwd.join(".git")).unwrap();
     let (code, _, err) = sb.drive(&[]);
     assert_eq!(code, 0, "{err}");
-    assert!(
-        !err.contains("warning:") && !err.contains("max parallel"),
-        "{err}"
-    );
+    assert!(!err.contains("max parallel"), "{err}");
+    assert!(!err.contains("warning:"), "N = 1 never warns: {err}");
 }
 
 /// T1 (process): invalid values and combinations exit 2 before any ledger write.
@@ -2852,4 +2853,34 @@ fn orchestrate_max_parallel_usage_errors_exit_2_before_any_work() {
     let (code, _, err) = sb.run(&["orchestrate", "--report", "rel", "--max-parallel", "2"]);
     assert_eq!(code, 2, "{err}");
     assert!(sb.rows().is_empty() && !sb.path("spawned").exists());
+}
+
+/// `--issues` takes the same flag: two stub issues run at `--max-parallel 2`, and a bad value
+/// exits 2 before any `gh` call.
+#[test]
+fn orchestrate_issues_max_parallel_runs_and_validates() {
+    let sb = Sandbox::new();
+    sb.issue(1, "first", "do the first thing", "OWNER");
+    sb.issue(2, "second", "do the second thing", "OWNER");
+    let (code, out, err) = sb.issues("1,2", &["--max-parallel", "9"]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(
+        err.contains("chela orchestrate: --max-parallel must be an integer 1..=8"),
+        "{err}"
+    );
+    assert_eq!(sb.gh_calls(), 0);
+    assert!(sb.rows().is_empty());
+    let (code, out, err) = sb.issues("1,2", &["--max-parallel", "2"]);
+    assert_eq!(code, 0, "{out}{err}");
+    line(&err, "[chela] orchestrate iss: max parallel 2");
+    let rows = sb.rows();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.status == TaskStatus::Done));
+    assert_eq!(
+        fs::read_to_string(sb.path("spawned"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
 }

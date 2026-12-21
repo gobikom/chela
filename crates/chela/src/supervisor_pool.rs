@@ -31,9 +31,13 @@ use crate::supervisor_cli::{
     SupervisorCliOptions, SupervisorExit, ACTIVE_SLICE, BACKOFF_START_MS,
 };
 
-/// The `parallel - 1` connections beyond the first one (each slot owns its own writer).
+/// The connections beyond the first one: one writer per further slot plus one for the pool's
+/// own lease-expiry check (none at `parallel == 1`, which never uses the pool).
 pub(crate) fn extra_conns(store: &SessionStore, parallel: u8) -> Result<Vec<Connection>, String> {
-    (1..parallel)
+    if parallel <= 1 {
+        return Ok(Vec::new());
+    }
+    (1..=parallel)
         .map(|_| {
             store
                 .ledger_writer()
@@ -45,6 +49,7 @@ pub(crate) fn extra_conns(store: &SessionStore, parallel: u8) -> Result<Vec<Conn
 /// One supervisor and its loop state.
 struct Slot<'a, W: Worker> {
     sup: Supervisor<'a, W>,
+    owner: String,
     /// A dispatch is in flight (or its outcome is not yet known to be terminal).
     active: bool,
     /// The last tick found nothing to lease.
@@ -72,10 +77,12 @@ pub(crate) fn run_pool<W: Worker>(
     hooks: &mut dyn LoopHooks,
 ) -> SupervisorExit {
     let mut conns: Vec<Connection> = std::iter::once(conns.0).chain(conns.1).collect();
+    let watch = conns.pop().expect("the pool's own connection");
     let mut slots = Vec::with_capacity(workers.len());
     for (k, (conn, worker)) in conns.iter_mut().zip(workers).enumerate() {
+        let owner = format!("{}:s{k}", cfg.owner);
         let slot_cfg = SupervisorConfig {
-            owner: format!("{}:s{k}", cfg.owner),
+            owner: owner.clone(),
             ..cfg.clone()
         };
         let built = Supervisor::new(
@@ -103,6 +110,7 @@ pub(crate) fn run_pool<W: Worker>(
         }
         slots.push(Slot {
             sup,
+            owner,
             active: false,
             idle: false,
             due: Instant::now(),
@@ -123,10 +131,29 @@ pub(crate) fn run_pool<W: Worker>(
         ) {
             return exit;
         }
-        let (mut ticked, mut busy) = (false, false);
-        for slot in &mut slots {
+        let (mut ticked, mut busy, mut clean) = (false, false, true);
+        // Active slots tick first, so every live lease heartbeats before an idle slot's
+        // `reclaim_expired` (which sweeps the whole queue) can see it expired. An idle slot
+        // ticks only when every active slot ticked cleanly this round, and never while a
+        // budget refusal would come only from siblings' open carves (a transient wait), and
+        // never while an active slot's lease is already expired in the ledger (its owner ticks
+        // next round, finds the lease lost and cancels its worker before anyone re-leases).
+        let was_active: Vec<bool> = slots.iter().map(|s| s.active).collect();
+        let order = (0..slots.len())
+            .filter(|&i| was_active[i])
+            .chain((0..slots.len()).filter(|&i| !was_active[i]));
+        for i in order {
+            if !was_active[i]
+                && (!clean
+                    || carves_block(ceiling, &slots)
+                    || live_lease_expired(&watch, &cfg, &slots, stderr, redactor))
+            {
+                continue;
+            }
+            let slot = &mut slots[i];
             // After a terminal signal only an active slot keeps ticking: no new lease.
             if Instant::now() < slot.due || (token.is_cancelled() && !slot.active) {
+                clean &= !was_active[i];
                 continue;
             }
             ticked = true;
@@ -181,7 +208,7 @@ pub(crate) fn run_pool<W: Worker>(
                         redactor,
                         &format!("[chela] supervisor: ledger error: {error}"),
                     );
-                    (slot.idle, busy) = (false, true);
+                    (slot.idle, busy, clean) = (false, true, clean && !was_active[i]);
                     slot.due = Instant::now() + Duration::from_millis(slot.backoff);
                     slot.backoff = next_backoff(slot.backoff);
                 }
@@ -193,6 +220,7 @@ pub(crate) fn run_pool<W: Worker>(
                     );
                     (slot.active, slot.idle, slot.backoff, busy) =
                         (false, false, BACKOFF_START_MS, true);
+                    clean &= !was_active[i];
                 }
                 Err(SupervisorError::Config(why)) => {
                     say(stderr, redactor, &format!("chela supervisor: {why}"));
@@ -215,6 +243,56 @@ pub(crate) fn run_pool<W: Worker>(
             sleep_cancellable(token, next.map_or(poll, |next| next.min(poll)));
         }
     }
+}
+
+/// Whether any active slot's own lease has expired in the ledger: an idle slot's
+/// `reclaim_expired` sweeps the whole queue and would requeue it while that worker still runs.
+/// A failed read counts as expired (the idle slots simply wait one round).
+fn live_lease_expired<W: Worker>(
+    watch: &Connection,
+    cfg: &SupervisorConfig,
+    slots: &[Slot<'_, W>],
+    stderr: &mut dyn Write,
+    redactor: &SecretRedactor,
+) -> bool {
+    if !slots.iter().any(|s| s.active) {
+        return false;
+    }
+    let expired = || -> Result<Vec<String>, String> {
+        let now =
+            chela_context::ledger::LedgerClock::now_ms(&SystemClock).map_err(|e| e.to_string())?;
+        let mut stmt = watch
+            .prepare(
+                "SELECT lease_owner FROM ledger_tasks WHERE cwd=?1 AND queue=?2 \
+                 AND lease_owner IS NOT NULL AND lease_expires_ms <= ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let owners = stmt
+            .query_map(rusqlite::params![cfg.cwd, cfg.queue, now], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        owners.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    };
+    match expired() {
+        Ok(owners) => slots.iter().any(|s| s.active && owners.contains(&s.owner)),
+        Err(error) => {
+            say(
+                stderr,
+                redactor,
+                &format!("[chela] supervisor: lease check failed: {error}"),
+            );
+            true
+        }
+    }
+}
+
+/// Whether admitting another task now would be refused only because active siblings hold the
+/// task budget's carves (nothing remains to carve). With no active slot an empty budget is
+/// genuine exhaustion and is left to fail the task as it does at N = 1.
+fn carves_block<W: Worker>(ceiling: &Ceiling, slots: &[Slot<'_, W>]) -> bool {
+    let empty = ceiling
+        .budget_guard()
+        .is_some_and(|guard| guard.remaining().is_some_and(|left| left <= 0));
+    empty && slots.iter().any(|s| s.active)
 }
 
 /// A slot that cannot be built ends the run before any lease, like the single-slot loop.
@@ -240,7 +318,9 @@ mod tests {
     use chela_context::worker_result::{CostSummary, WORKER_RESULT_SCHEMA};
     use chela_context::WorkerStatus;
     use chela_kernel::capability::{Capabilities, Enforces, Granted, PolicyLevel};
-    use chela_kernel::worker::{Collected, InstantClock, Job, Liveness, WorkerError, WorkerResult};
+    use chela_kernel::worker::{
+        CadenceClock, Collected, InstantClock, Job, Liveness, WorkerError, WorkerResult,
+    };
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -252,13 +332,43 @@ mod tests {
         running: AtomicUsize,
         max_running: AtomicUsize,
         permits: AtomicUsize,
+        /// Workers currently holding each task, and the most any task ever had at once.
+        live: std::sync::Mutex<BTreeMap<i64, usize>>,
+        max_per_task: AtomicUsize,
     }
 
     impl Shared {
-        fn take_permit(&self) -> bool {
-            self.permits
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
+        fn hold(&self, task: i64) {
+            let mut live = self.live.lock().unwrap();
+            let n = live.entry(task).or_default();
+            *n += 1;
+            self.max_per_task.fetch_max(*n, Ordering::SeqCst);
+        }
+
+        fn drop_hold(&self, task: i64) {
+            *self.live.lock().unwrap().entry(task).or_default() -= 1;
+        }
+    }
+
+    /// Take one permit (a compare-exchange loop: `fetch_update` is deprecated on new toolchains).
+    fn take(permits: &AtomicUsize) -> bool {
+        let mut n = permits.load(Ordering::SeqCst);
+        while n > 0 {
+            match permits.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(now) => n = now,
+            }
+        }
+        false
+    }
+
+    /// Always due: every read of the clock advances past the heartbeat cadence, so every
+    /// active tick renews its lease.
+    struct StepCadence(std::sync::atomic::AtomicU64);
+
+    impl CadenceClock for StepCadence {
+        fn now_ms(&self) -> u64 {
+            self.0.fetch_add(5_000, Ordering::SeqCst)
         }
     }
 
@@ -267,7 +377,9 @@ mod tests {
     struct Held {
         shared: Arc<Shared>,
         lose: bool,
-        jobs: BTreeMap<u64, (Option<Granted>, bool)>,
+        /// Release permits for this slot only (else the shared ones).
+        own: Option<Arc<AtomicUsize>>,
+        jobs: BTreeMap<u64, (Option<Granted>, bool, i64, bool)>,
         next: u64,
     }
 
@@ -276,9 +388,15 @@ mod tests {
             Self {
                 shared: Arc::clone(shared),
                 lose,
+                own: None,
                 jobs: BTreeMap::new(),
                 next: 0,
             }
+        }
+
+        fn with_own(mut self, own: &Arc<AtomicUsize>) -> Self {
+            self.own = Some(Arc::clone(own));
+            self
         }
     }
 
@@ -293,18 +411,20 @@ mod tests {
             Enforces::ALL
         }
 
-        fn dispatch(&mut self, _: &Job, grant: Granted) -> Result<u64, WorkerError> {
+        fn dispatch(&mut self, job: &Job, grant: Granted) -> Result<u64, WorkerError> {
+            self.shared.hold(job.task_id);
             self.shared.started.fetch_add(1, Ordering::SeqCst);
             let running = self.shared.running.fetch_add(1, Ordering::SeqCst) + 1;
             self.shared.max_running.fetch_max(running, Ordering::SeqCst);
             self.next += 1;
-            self.jobs.insert(self.next, (Some(grant), false));
+            self.jobs
+                .insert(self.next, (Some(grant), false, job.task_id, true));
             Ok(self.next)
         }
 
         fn heartbeat(&mut self, handle: &u64) -> Liveness {
             let entry = self.jobs.get_mut(handle).expect("handle");
-            if entry.1 || self.lose || self.shared.take_permit() {
+            if entry.1 || self.lose || take(self.own.as_deref().unwrap_or(&self.shared.permits)) {
                 entry.1 = true;
                 Liveness::Exited
             } else {
@@ -312,12 +432,17 @@ mod tests {
             }
         }
 
-        fn cancel(&mut self, _: &u64) -> Result<(), WorkerError> {
+        fn cancel(&mut self, handle: &u64) -> Result<(), WorkerError> {
+            if let Some(entry) = self.jobs.get_mut(handle) {
+                if std::mem::take(&mut entry.3) {
+                    self.shared.drop_hold(entry.2);
+                }
+            }
             Ok(())
         }
 
         fn collect(&mut self, handle: &u64) -> Collected {
-            let Some((grant, exited)) = self.jobs.get_mut(handle) else {
+            let Some((grant, exited, task, counted)) = self.jobs.get_mut(handle) else {
                 return Collected::AlreadyTaken;
             };
             if !*exited {
@@ -325,6 +450,9 @@ mod tests {
             }
             if grant.take().is_none() {
                 return Collected::AlreadyTaken;
+            }
+            if std::mem::take(counted) {
+                self.shared.drop_hold(*task);
             }
             self.shared.running.fetch_sub(1, Ordering::SeqCst);
             if self.lose {
@@ -359,10 +487,22 @@ mod tests {
     struct Settle {
         path: std::path::PathBuf,
         expect: usize,
+        /// When task `.0` completes, expire the lease of task `.1` (a driver stall).
+        expire: Option<(i64, i64)>,
     }
 
     impl LoopHooks for Settle {
         fn after_tick(&mut self, tick: &TickOutcome, _: &mut dyn Write) -> Option<SupervisorExit> {
+            if let (TickOutcome::Completed(done), Some((trigger, target))) = (tick, self.expire) {
+                if *done == trigger {
+                    open(&self.path)
+                        .execute(
+                            "UPDATE ledger_tasks SET lease_expires_ms=1 WHERE id=?1",
+                            [target],
+                        )
+                        .unwrap();
+                }
+            }
             // Terminal, blocked, or queued with every attempt spent (the batch observer's stuck).
             let terminal = rows(&self.path)
                 .iter()
@@ -399,6 +539,10 @@ mod tests {
 
     /// A fresh ledger with `tasks` queued single-attempt tasks in queue `pool`.
     fn env(tasks: usize) -> Env {
+        env_with(tasks, 1)
+    }
+
+    fn env_with(tasks: usize, max_attempts: u32) -> Env {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pool.db");
         let work = dir.path().join("work");
@@ -414,7 +558,7 @@ mod tests {
                         batch_id: None,
                         dedupe_key: Some(format!("t{n}")),
                         spec_json: "{}".into(),
-                        max_attempts: 1,
+                        max_attempts,
                     },
                     "test",
                 )
@@ -451,6 +595,12 @@ mod tests {
         }
     }
 
+    struct Tune<'a> {
+        cadence: &'a dyn CadenceClock,
+        poll_ms: u64,
+        expire: Option<(i64, i64)>,
+    }
+
     fn pool(
         env: &Env,
         workers: Vec<Held>,
@@ -459,10 +609,28 @@ mod tests {
         grace: Duration,
         expect: usize,
     ) -> (SupervisorExit, String) {
+        let clock = InstantClock::new();
+        let tune = Tune {
+            cadence: &clock,
+            poll_ms: 500,
+            expire: None,
+        };
+        pool_with(env, workers, ceiling, token, grace, expect, tune)
+    }
+
+    fn pool_with(
+        env: &Env,
+        workers: Vec<Held>,
+        ceiling: &Ceiling,
+        token: &CancellationToken,
+        grace: Duration,
+        expect: usize,
+        tune: Tune<'_>,
+    ) -> (SupervisorExit, String) {
         let slots = u8::try_from(workers.len()).unwrap();
         let conns = (
             open(&env.path),
-            (1..slots).map(|_| open(&env.path)).collect(),
+            (1..=slots).map(|_| open(&env.path)).collect(),
         );
         let cfg = SupervisorConfig {
             cwd: env.cwd.clone(),
@@ -477,12 +645,15 @@ mod tests {
             None,
         )
         .with_parallel(slots);
+        let mut options = options;
+        options.poll_ms = tune.poll_ms;
         let redactor = SecretRedactor::new(&std::collections::HashMap::new());
         let (mut err, mut hooks) = (
             Vec::new(),
             Settle {
                 path: env.path.clone(),
                 expect,
+                expire: tune.expire,
             },
         );
         // A hung pool must not hang the suite: cancel after 30 s.
@@ -500,10 +671,19 @@ mod tests {
                 watchdog.cancel();
             }
         });
-        let clock = InstantClock::new();
         let exit = run_pool(
-            &options, conns, ceiling, workers, cfg, &clock, token, grace, &redactor, &mut err,
-            None, &mut hooks,
+            &options,
+            conns,
+            ceiling,
+            workers,
+            cfg,
+            tune.cadence,
+            token,
+            grace,
+            &redactor,
+            &mut err,
+            None,
+            &mut hooks,
         );
         stop.store(true, Ordering::SeqCst);
         guard.join().unwrap();
@@ -616,98 +796,227 @@ mod tests {
         assert_eq!(err.matches("finished").count(), 2, "{err}");
     }
 
-    /// T5: a task budget that fits two carves, N = 3: the third admission is refused with the
-    /// exhausted-budget reason, and the open carves never exceed the cap while all run.
-    #[test]
-    fn t5_shared_budget_is_reserved_at_admission_and_never_overspent() {
-        let dir = tempfile::tempdir().unwrap();
-        let guard = |name: &str| {
-            let guard = Arc::new(TaskGuard::new(
-                BudgetLedger::new(dir.path().join(name), 1_000_000),
-                None,
-                Some(2),
-            ));
-            guard.reset();
-            guard
-        };
-        // The N = 1 reference: two held grants exhaust the cap; the third admit's refusal.
-        let reference = guard("reference");
-        let ceiling_ref = ceiling(Some(&reference));
-        let held: Vec<_> = (0..2)
-            .map(|_| {
-                ceiling_ref
-                    .admit(&chela_kernel::capability::Request::default())
-                    .unwrap()
-            })
-            .collect();
-        let refusal = ceiling_ref
-            .admit(&chela_kernel::capability::Request::default())
-            .unwrap_err();
-        let wanted = format!("capability_ceiling: {refusal}");
-        drop(held);
+    fn capped(dir: &tempfile::TempDir, name: &str, cap: i64) -> Arc<TaskGuard> {
+        let guard = Arc::new(TaskGuard::new(
+            BudgetLedger::new(dir.path().join(name), 1_000_000),
+            None,
+            Some(cap),
+        ));
+        guard.reset();
+        guard
+    }
 
-        let env = env(3);
-        let guard = guard("pooled");
+    /// Samples the guard until `stop`, returning the highest open carve total and live count.
+    fn sample(guard: Arc<TaskGuard>, stop: Arc<std::sync::atomic::AtomicBool>) -> (i64, usize) {
+        let (mut max_carved, mut max_live) = (0, 0);
+        while !stop.load(Ordering::SeqCst) {
+            let b = guard.balance();
+            (max_carved, max_live) = (b.carved.max(max_carved), b.live.max(max_live));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (max_carved, max_live)
+    }
+
+    /// Run `tasks` tasks on `slots` held workers under a budget of `cap` carves; after the
+    /// first `held` dispatches and a pause, release everything. Returns the dispatch count
+    /// seen during the pause, the statuses seen then, and the peak open carves and live count.
+    fn budget_run(
+        cap: i64,
+        tasks: usize,
+        slots: usize,
+        held: usize,
+    ) -> (
+        usize,
+        Vec<TaskStatus>,
+        (i64, usize),
+        Vec<TaskStatus>,
+        String,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env(tasks);
+        let guard = capped(&dir, "budget", cap);
         let ceiling = ceiling(Some(&guard));
         let shared = Arc::new(Shared::default());
-        let watcher = {
-            let (shared, guard) = (Arc::clone(&shared), Arc::clone(&guard));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sampler = {
+            let (guard, stop) = (Arc::clone(&guard), Arc::clone(&stop));
+            std::thread::spawn(move || sample(guard, stop))
+        };
+        let releaser = {
+            let (shared, path) = (Arc::clone(&shared), env.path.clone());
             std::thread::spawn(move || {
-                let (mut max_carved, mut max_live) = (0, 0);
-                wait_until("two dispatches", || {
-                    let b = guard.balance();
-                    (max_carved, max_live) = (b.carved.max(max_carved), b.live.max(max_live));
-                    shared.started.load(Ordering::SeqCst) >= 2
+                wait_until("held dispatches", || {
+                    shared.started.load(Ordering::SeqCst) >= held
                 });
-                for _ in 0..100 {
-                    let b = guard.balance();
-                    (max_carved, max_live) = (b.carved.max(max_carved), b.live.max(max_live));
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                let started = shared.started.load(Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(400));
+                let seen = (
+                    shared.started.load(Ordering::SeqCst),
+                    rows(&path).iter().map(|r| r.status).collect::<Vec<_>>(),
+                );
                 shared.permits.store(1000, Ordering::SeqCst);
-                (started, max_carved, max_live)
+                seen
             })
         };
-        let workers = (0..3).map(|_| Held::new(&shared, false)).collect();
+        let workers = (0..slots).map(|_| Held::new(&shared, false)).collect();
         let (exit, err) = pool(
             &env,
             workers,
             &ceiling,
             &CancellationToken::new(),
             Duration::from_secs(1),
-            3,
+            tasks,
+        );
+        stop.store(true, Ordering::SeqCst);
+        let peak = sampler.join().unwrap();
+        assert_eq!(exit, SupervisorExit::Code(ExitCode::Clean), "{err}");
+        let (started, mid) = releaser.join().unwrap();
+        let b = guard.balance();
+        assert_eq!((b.carved, b.live), (0, 0), "{err}");
+        (started, mid, peak, statuses(&env), err)
+    }
+
+    /// T5: a task budget that fits two carves, N = 3: the third task waits for a carve to be
+    /// released (a transient refusal, never a Failed task); open carves never exceed the cap.
+    #[test]
+    fn t5_shared_budget_is_reserved_at_admission_and_never_overspent() {
+        let (started, mid, (max_carved, max_live), end, err) = budget_run(2, 3, 3, 2);
+        assert_eq!(started, 2, "the third task must wait, not dispatch: {err}");
+        assert_eq!(
+            mid.iter().filter(|s| **s == TaskStatus::Queued).count(),
+            1,
+            "{mid:?}"
+        );
+        assert!(max_carved <= 2 && max_live <= 2, "{max_carved} {max_live}");
+        assert_eq!(end, vec![TaskStatus::Done; 3], "{err}");
+    }
+
+    /// T5b: N = 2 with a budget that fits one task at a time completes both tasks, as
+    /// `--max-parallel 1` would, instead of failing the second one.
+    #[test]
+    fn t5b_budget_fitting_one_task_at_a_time_completes_both() {
+        let (started, mid, (max_carved, max_live), end, err) = budget_run(1, 2, 2, 1);
+        assert_eq!(started, 1, "{err}");
+        assert!(!mid.contains(&TaskStatus::Failed), "{mid:?}: {err}");
+        assert!(max_carved <= 1 && max_live <= 1, "{max_carved} {max_live}");
+        assert_eq!(end, vec![TaskStatus::Done; 2], "{err}");
+    }
+
+    /// T5c: a budget that is genuinely exhausted (no sibling holds a carve) still fails the
+    /// task with the exhausted-budget reason, exactly as at N = 1.
+    #[test]
+    fn t5c_genuine_exhaustion_still_fails_the_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = capped(&dir, "reference", 0);
+        let refusal = ceiling(Some(&reference))
+            .admit(&chela_kernel::capability::Request::default())
+            .unwrap_err();
+        let wanted = format!("capability_ceiling: {refusal}");
+        let env = env(1);
+        let ceiling = ceiling(Some(&capped(&dir, "pooled", 0)));
+        let shared = Arc::new(Shared::default());
+        let workers = (0..2).map(|_| Held::new(&shared, false)).collect();
+        let (exit, err) = pool(
+            &env,
+            workers,
+            &ceiling,
+            &CancellationToken::new(),
+            Duration::from_secs(1),
+            1,
         );
         assert_eq!(exit, SupervisorExit::Code(ExitCode::Clean), "{err}");
-        let (started, max_carved, max_live) = watcher.join().unwrap();
-        assert_eq!(
-            (started, max_live),
-            (2, 2),
-            "the third admission must not dispatch: {err}"
-        );
-        assert!(
-            max_carved <= 2,
-            "open carves {max_carved} exceed the cap of 2"
-        );
         let all = rows(&env.path);
-        assert_eq!(
-            all.iter().filter(|r| r.status == TaskStatus::Done).count(),
-            2,
-            "{err}"
-        );
-        let failed: Vec<_> = all
+        assert_eq!(all[0].status, TaskStatus::Failed, "{err}");
+        assert!(all[0].reason.clone().unwrap_or_default().contains(&wanted));
+        assert_eq!(shared.started.load(Ordering::SeqCst), 0);
+    }
+
+    /// T11: a driver stall expires an active slot's lease while a lower-index slot is idle.
+    /// The expired owner must tick first (heartbeat refused, worker cancelled) before the idle
+    /// slot's sweep re-leases the task, so no task ever has two live workers; it then runs
+    /// again, one worker at a time.
+    #[test]
+    fn t11_an_idle_slot_never_reclaims_a_live_siblings_lease() {
+        let env = env_with(3, 3);
+        let shared = Arc::new(Shared::default());
+        let permits: Vec<_> = (0..3).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let workers = permits
             .iter()
-            .filter(|r| r.status == TaskStatus::Failed)
+            .map(|p| Held::new(&shared, false).with_own(p))
             .collect();
-        assert_eq!(failed.len(), 1, "{err}");
-        let reason = failed[0].reason.clone().unwrap_or_default();
-        assert!(reason.contains(&wanted), "{reason:?} vs {wanted:?}");
-        let b = guard.balance();
-        assert_eq!(
-            (b.carved, b.live),
-            (0, 0),
-            "every carve refunded or charged: {err}"
+        let driver = {
+            let (shared, permits) = (Arc::clone(&shared), permits.clone());
+            std::thread::spawn(move || {
+                wait_until("three dispatches", || {
+                    shared.started.load(Ordering::SeqCst) >= 3
+                });
+                // Task 1 (slot 0) ends, leaving slot 0 idle below the still-active slot 1.
+                permits[0].store(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(300));
+                // Task 3 (slot 2) ending makes the pool thread expire task 2's lease.
+                permits[2].store(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(600));
+                permits.iter().for_each(|p| p.store(1000, Ordering::SeqCst));
+            })
+        };
+        let clock = StepCadence(std::sync::atomic::AtomicU64::new(0));
+        let tune = Tune {
+            cadence: &clock,
+            poll_ms: 50,
+            expire: Some((3, 2)),
+        };
+        let (exit, err) = pool_with(
+            &env,
+            workers,
+            &ceiling(None),
+            &CancellationToken::new(),
+            Duration::from_secs(1),
+            3,
+            tune,
         );
+        driver.join().unwrap();
+        assert_eq!(exit, SupervisorExit::Code(ExitCode::Clean), "{err}");
+        assert_eq!(
+            shared.max_per_task.load(Ordering::SeqCst),
+            1,
+            "a task ran on two workers at once: {err}"
+        );
+        assert_eq!(shared.started.load(Ordering::SeqCst), 4, "{err}");
+        assert_eq!(statuses(&env), vec![TaskStatus::Done; 3], "{err}");
+        let db = open(&env.path);
+        let starts = ledger::events_of_kind(&db, 2, EventKind::DispatchStarted).unwrap();
+        assert_eq!(starts.len(), 2, "expired once, then run again: {err}");
+    }
+
+    /// T12: grace expiry with two slots still active returns the signal exit (130) and drops
+    /// every worker; neither task is completed.
+    #[test]
+    fn t12_grace_expiry_with_two_active_slots_signals_and_drops_workers() {
+        let env = env(2);
+        let shared = Arc::new(Shared::default());
+        let token = CancellationToken::new();
+        let signaller = {
+            let (shared, token) = (Arc::clone(&shared), token.clone());
+            std::thread::spawn(move || {
+                wait_until("two dispatches", || {
+                    shared.started.load(Ordering::SeqCst) >= 2
+                });
+                token.cancel();
+            })
+        };
+        let workers = (0..2).map(|_| Held::new(&shared, false)).collect();
+        let (exit, err) = pool(
+            &env,
+            workers,
+            &ceiling(None),
+            &token,
+            Duration::from_millis(200),
+            2,
+        );
+        signaller.join().unwrap();
+        assert_eq!(exit, SupervisorExit::Signal, "{err}");
+        assert!(err.contains("grace period expired"), "{err}");
+        assert_eq!(shared.started.load(Ordering::SeqCst), 2);
+        assert!(!statuses(&env).contains(&TaskStatus::Done), "{err}");
     }
 
     /// T9: a terminal signal with three dispatches active takes no new lease, and all three

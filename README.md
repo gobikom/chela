@@ -878,11 +878,15 @@ ledger connection and worker, ticked in turn from one thread, so admission, gate
 a shared paid-budget carve stay serialized: N workers cannot overspend what one ceiling
 admits. `N` is a runtime choice like `--quiet`, not recorded in the ledger; a rerun uses the
 value you give it. A task that fails, is lost or crashes never cancels its siblings; the
-batch settles when every task settles, with the exit codes above. Without the flag (or with
+batch settles when every task settles, with the exit codes below. Without the flag (or with
 `--max-parallel 1`) the loop and its output are unchanged. With `N > 1`, stderr gets one
 `max parallel N` line (not under `--quiet`), and one warning when the working directory is
 inside a git work tree.
 
+- **Paid task budget.** Slots share one budget; each running task holds a carve. A task that
+  would be refused only because siblings hold the carves waits until one is released instead
+  of failing, so a batch that passes at `1` also passes at `N`. A budget that is genuinely
+  spent fails the task as it does at `1`.
 - **Shared checkout.** All workers run in the batch's working directory. Tasks that edit
   files must be file-disjoint, or create their own branch or worktree in their prompt;
   concurrent `git` commands in one checkout can collide on index locks.

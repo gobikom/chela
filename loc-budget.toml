@@ -2182,7 +2182,8 @@ chela-tui = 3950
 # 24096 -> 24115 (chela#294, Refs #43, loc_bump): exact +19 over origin/main aa14055, the --claude-bin trust refusal marker in parse_bin and the sanitised refusal lines in main.rs, net of the removed inline check. Measured 24096 at origin/main aa14055 and 24115 at this head via scripts/loc-gate.sh. No cap lowered.
 # 24115 -> 24139 (chela#308, Refs #43, loc_bump): exact +24 over origin/main 5cde1f3, the -p and --prompt-file mutual exclusion check and the done summary render in one-shot text mode. Measured via scripts/loc-gate.sh. No cap lowered.
 # 24139 -> 24440 (chela#282, Refs #43): max-parallel flag parse and wiring, the new supervisor_pool module with its round-robin pool loop, and the per-slot worker and connection setup in both worker arms. Measured via scripts/loc-gate.sh.
-chela = 24440
+# 24440 -> 24516 (chela#282 round 1, Refs #43): pool tick order with active slots first, the expired-lease and budget-carve waits before an idle slot ticks, and the pool's own ledger connection. Measured via scripts/loc-gate.sh.
+chela = 24516
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
