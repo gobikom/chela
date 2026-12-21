@@ -74,6 +74,7 @@ SEARCH_PATHS=(
 #                 agent-harness configuration, not claims about this code.
 #   .sandbox-*    transient test sandbox directories created by integration tests.
 #   .githooks     local git hooks (pre-commit, LOC updater); dev tooling.
+#   assets        branding assets (logo SVG); no prose claims.
 #   AGENTS.md     PRP-framework generic adapter symlink (install.sh); not editable here.
 #   target Cargo.lock
 #                 generated.
@@ -96,6 +97,7 @@ NOT_SCANNED=(
   .serena
   .thclaws
   AGENTS.md
+  assets
   bench
   target
   Cargo.lock

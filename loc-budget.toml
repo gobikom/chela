@@ -473,7 +473,8 @@
 # chela epic 43 P5-d: native delegation backstop and agent launch approval records, 20410 to 20425.
 # 20434 -> 20666 (chela#257 PR3a, Refs #43, loc_bump): exact +232, gate_rules.rs RuleGate and strict loader, gate.rs IRREVERSIBLE_ACTIONS const. Measured via scripts/loc-gate.sh. No cap lowered.
 # 20666 -> 20673 (chela#253 PR3c, Refs #43, loc_bump): +7, sanitize_text keeps newline and tab for fenced issue text and sanitize_reason wraps it. Measured by scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 20673
+# 20673 -> 20736 (chela#210, Refs #43, loc_bump): +63, GitAuthor, git.author parse and validation, accessor. Measured by scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 20736
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -901,7 +902,8 @@ chela-kernel = 20673
 # PR 235 round two adds 9 lines to preserve stopped status for reporting children.
 # P5-c2b-2b adds 24 lines to carry grants through Chela worker launchers.
 # 24555 -> 24561 (chela#254 PR3b, Refs #43, loc_bump): +6, the nudge stamps its dispatch id (DispatchRef) and msg_send sets dispatch None. Measured by scripts/loc-gate.sh. No cap lowered.
-chela-tools = 24561
+# 24561 -> 24629 (chela#210, Refs #43, loc_bump): +68, apply_git_author and the git_author plumbing through prepare_command, execute_bash and monitor_start. Measured by scripts/loc-gate.sh. No cap lowered.
+chela-tools = 24635
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -2130,8 +2132,9 @@ chela-tui = 3950
 # 23421 -> 23452 (chela#257 PR3a, Refs #43, loc_bump): exact +31, orchestrate --gate-file parse and start line, supervisor_cli gate field and with_gate wiring. Measured via scripts/loc-gate.sh. No cap lowered.
 # 23452 -> 23479 (chela#254 PR3b, Refs #43, loc_bump): +27, the report joins mail rows by dispatch id. Measured by scripts/loc-gate.sh. No cap lowered.
 # 23479 -> 23882 (chela#253 PR3c, Refs #43, loc_bump): +403, the new orchestrate_issues.rs module (gh fetch, fence, spec builder) and the --issues parse and intake in orchestrate_cli.rs. Measured by scripts/loc-gate.sh. No cap lowered.
+# 23882 -> 23883 (chela#210, Refs #43, loc_bump): +1, the with_git_author wiring in main.rs. Measured by scripts/loc-gate.sh. No cap lowered.
 # 23882 -> 24004 (fuA2 batch, Refs #269 Refs #264 Refs #43, loc_bump): +122, gh process group kill and bounded reader join, resume warnings and gate-file resume warning in orchestrate_cli. Measured by scripts/loc-gate.sh. No cap lowered.
-chela = 24004
+chela = 24005
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
@@ -2524,8 +2527,12 @@ chela = 24004
 # PR 235 round one brings irreversible request reporting and denial to 422 production lines over its base.
 # chela epic 43 P5-d review round 1: total 113074 to 113131, measured by scripts/loc-gate.sh.
 [total]
+# 210 merged with origin/main 8e55da18: total 115929 to 116067, this PR adds 138 over its base 115807. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+max = 116067
+# 210 merged with origin/main 9dba70e9: total 115807 to 115945, this PR adds 138 over its base 115733. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
+# loc_bump chela#210 fix1 (Refs #43): total 115865 to 115871 (+6: chela-tools +6, the inherited count cap and the git_author argument of execute_tool), measured by scripts/loc-gate.sh. No cap lowered.
+# loc_bump chela#210 (Refs #43): total 115733 to 115865 (+132: chela-kernel +63, chela-tools +68, chela +1), measured by scripts/loc-gate.sh. No cap lowered.
 # A2 merged with origin/main 9dba70e9: total 115807 to 115929, this PR adds 122 over its base 115733. Recomputed on the merged tree via scripts/loc-gate.sh. No cap lowered.
-max = 115929
 # loc_bump fuA2 (Refs #269 Refs #264 Refs #43): total 115733 to 115855 (+122, all in chela), measured by scripts/loc-gate.sh. No cap lowered.
 # loc_bump fuA1 (chela#262, Refs #43): total 115733 to 115807 (+74, all chela-context: cancel_checked, the live-lease guard and LiveLease error), measured by scripts/loc-gate.sh. No cap lowered.
 # loc_bump PR3c (chela#253, Refs #43): total 115308 to 115733 (+425: chela +403, chela-context +15, chela-kernel +7), measured by scripts/loc-gate.sh. No cap lowered.
