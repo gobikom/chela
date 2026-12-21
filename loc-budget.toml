@@ -477,7 +477,8 @@
 # 20736 -> 20748 (chela#218, Refs #43, loc_bump): exact +12, SandboxPreset::ALL/restricts_filesystem and the shared sandbox_restricts classifier. Measured via scripts/loc-gate.sh. No cap lowered.
 # 20748 -> 20760 (chela#224/#232/#240 fuC2, Refs #43, loc_bump): +12, Composed::decide uses the construction-time audit id, blank human `by` falls back to "human", resume_retained_accept uses start_resolution, the observation module doc. Measured by scripts/loc-gate.sh. No cap lowered.
 # 20760 -> 20862 (#222 #223 #231, Refs #43, loc_bump): exact +102, ChelaConfig::load_deferred with the deferred-warning buffer, workers.toml open through a trusted ~/.chela handle (openat), catalog bin owner and mode checks, non-unix refusal. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 20862
+# 20862 -> 20848 (chela#300, Refs #43): exact -14, probe_ledger_digest calls LedgerError::safe_detail. Measured via scripts/loc-gate.sh. Cap lowered to the measured value.
+chela-kernel = 20848
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -908,7 +909,8 @@ chela-kernel = 20862
 # 24561 -> 24629 (chela#210, Refs #43, loc_bump): +68, apply_git_author and the git_author plumbing through prepare_command, execute_bash and monitor_start. Measured by scripts/loc-gate.sh. No cap lowered.
 # loc_bump fuC3 (chela#240 chela#230): chela-tools 24635 to 24653, exact +18 over origin/main b2bef79, the ECHILD branch (reaped_elsewhere, no group signal) and its test seam, measured via scripts/loc-gate.sh. No cap lowered.
 # 24653 -> 24692 (chela#237): the trusted_binary_resolved_owned_by variant plus trust_check_resolved split, an owner-parameterised Git probe, and the escaped operator note, measured via scripts/loc-gate.sh. No cap lowered.
-chela-tools = 24692
+# 24692 -> 24699 (chela#302, Refs #43, loc_bump): exact +7, the ancestor directory check in trust_check_resolved net of dropping the owner parameter (cfg(test) owner seam). Measured via scripts/loc-gate.sh. No cap lowered.
+chela-tools = 24699
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1261,7 +1263,8 @@ chela-providers = 12616
 # 12074 -> 12089 (chela#253 PR3c, Refs #43, loc_bump): +15, the mail_dispatch name and shape guard from the #267 review. Measured by scripts/loc-gate.sh. No cap lowered.
 # 12089 -> 12163 (chela#262 fuA1, Refs #43, loc_bump): +74, Ledger::cancel_checked with the liveness guard inside the one UPDATE, CancelOutcome and LedgerError::LiveLease. Measured by scripts/loc-gate.sh. No cap lowered.
 # 12163 -> 12177 (chela#240 fuC2, Refs #43, loc_bump): +14, Ledger::start_resolution (give the attempt back) and reported_actual_micros returning Option. Measured by scripts/loc-gate.sh. No cap lowered.
-chela-context = 12177
+# 12177 -> 12196 (chela#300, Refs #43, loc_bump): exact +19, LedgerError::safe_detail, the one fixed-text ledger error rendering shared by the digest and the watch stderr lines. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-context = 12196
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2146,7 +2149,8 @@ chela-tui = 3950
 # 23882 -> 24004 (fuA2 batch, Refs #269 Refs #264 Refs #43, loc_bump): +122, gh process group kill and bounded reader join, resume warnings and gate-file resume warning in orchestrate_cli. Measured by scripts/loc-gate.sh. No cap lowered.
 # 24005 -> 24045 (#222 #223 #231, Refs #43, loc_bump): exact +40, supervisor exec-claude deferred load warnings and cwd-error note, mask_home for the mailbox-off cause. Measured via scripts/loc-gate.sh. No cap lowered.
 # 24045 -> 24082 (chela#216.1): proactive watch fixed-text ledger error rendering
-chela = 24082
+# 24082 -> 24088 (chela#300, Refs #43, loc_bump): exact +6, the cfg(test) clock and sweep fault statements in the ledger watch loop (the hook fields) net of ledger_error_text now calling safe_detail. Measured via scripts/loc-gate.sh. No cap lowered.
+chela = 24088
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
