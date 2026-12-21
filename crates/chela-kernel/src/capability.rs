@@ -357,6 +357,26 @@ impl std::fmt::Display for PathWhy {
 
 /// Requested strings are printed with `{:?}` escaping, never raw (a newline or escape sequence
 /// in a request cannot forge log or terminal text).
+/// Why the task-budget guard refused a carve for a reason other than exhaustion (chela#145
+/// item 7). Callers match on the variant, never on the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BudgetCause {
+    /// The guard rejected the requested amount.
+    InvalidAmount,
+    /// The ledger itself failed (storage, path, clock); the text names the failure.
+    Ledger(String),
+    /// Any other guard error; the text names it.
+    Other(String),
+}
+
+impl CeilingViolation {
+    /// The typed cause of a [`CeilingViolation::Budget`], `None` for every other violation.
+    #[must_use]
+    pub fn budget_cause(&self) -> Option<&BudgetCause> {
+        None
+    }
+}
+
 impl std::fmt::Display for CeilingViolation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -4687,6 +4707,27 @@ mod tests {
         let text = CeilingViolation::Budget("invalid amount".into()).to_string();
         assert!(text.contains("task budget carve refused"), "{text}");
         assert!(text.contains("invalid amount"), "{text}");
+    }
+
+    /// chela#145 item 7: a carve refusal keeps a typed cause, so a caller matches the variant
+    /// and never parses the text. Exhaustion carries none (it is `BudgetExhausted`).
+    #[test]
+    fn carve_violation_keeps_a_typed_cause() {
+        use chela_context::paid_budget::BudgetError;
+        assert_eq!(
+            carve_violation(BudgetError::InvalidAmount).budget_cause(),
+            Some(&BudgetCause::InvalidAmount)
+        );
+        let io = BudgetError::LedgerIo("open", std::io::ErrorKind::NotFound);
+        assert!(matches!(
+            carve_violation(io).budget_cause(),
+            Some(BudgetCause::Ledger(_))
+        ));
+        assert!(matches!(
+            carve_violation(BudgetError::UnknownPricing).budget_cause(),
+            Some(BudgetCause::Other(_))
+        ));
+        assert_eq!(carve_violation(BudgetError::TaskExhausted).budget_cause(), None);
     }
 
     /// chela#139 fix round 1 (A1, strengthens B7): a competing carve that lands between the
