@@ -30,17 +30,19 @@ impl Sandbox {
         chela_context::store::ensure_schema(&db).unwrap();
         db
     }
-    fn run(&self, args: &[&str]) -> (i32, String, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_chela"))
-            .args(args)
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+        cmd.args(args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.path("home"))
             .env("CHELA_HOME", self.path("chela-home"))
             .env("TMPDIR", self.path("tmp"))
-            .current_dir(&self.cwd)
-            .output()
-            .unwrap();
+            .current_dir(&self.cwd);
+        cmd
+    }
+    fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let out = self.command(args).output().unwrap();
         (
             out.status.code().unwrap(),
             String::from_utf8_lossy(&out.stdout).into(),
@@ -264,5 +266,69 @@ fn cancel_redacts_reason() {
     assert!(
         !detail.contains(&secret) && !out.contains(&secret),
         "{detail}"
+    );
+}
+
+/// chela#262: `cancel` reads the row, then the cancel runs. When another canceller commits in
+/// between, the loser is told so and exits 0, like a cancel of an already-cancelled task.
+#[test]
+fn cancel_loser_of_a_double_cancel_exits_zero() {
+    use std::process::Stdio;
+    let sb = Sandbox::new();
+    let id = sb.submit();
+    let mut db = sb.db();
+    // Hold the write lock: the CLI reads the queued row, then waits in its cancel.
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let child = sb
+        .command(&["tasks", "cancel", &id.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1_500));
+    tx.execute(
+        "UPDATE ledger_tasks SET status='cancelled', terminal_ms=1, updated_ms=1 WHERE id=?1",
+        [id],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let out = child.wait_with_output().unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(out.status.code(), Some(0), "{stdout} / {stderr}");
+    assert!(
+        stdout.contains(&format!("task {id} is already cancelled")),
+        "{stdout}"
+    );
+    assert_eq!(sb.row(id).status, TaskStatus::Cancelled);
+}
+
+#[test]
+fn cancel_force_without_expiry_is_labelled() {
+    let sb = Sandbox::new();
+    let (id, _) = sb.running(60_000);
+    sb.db()
+        .execute(
+            "UPDATE ledger_tasks SET lease_expires_ms=NULL WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+    let (code, _, err) = sb.run(&[
+        "tasks",
+        "cancel",
+        &id.to_string(),
+        "--force",
+        "--reason",
+        "gone",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let events = ledger::events(&sb.db(), id).unwrap();
+    assert_eq!(
+        events.last().unwrap().detail.as_deref(),
+        Some("forced (no lease expiry): gone")
     );
 }

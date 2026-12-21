@@ -741,8 +741,9 @@ also needs `--force`); a live lease is refused with exit 1 and no write. A force
 not kill the worker: the supervisor sees the lost lease at its next heartbeat or completion,
 cancels the worker and discards its result. `done` and `failed` tasks are refused (exit 1);
 cancelling a `cancelled` task is a no-op (exit 0). The same cwd scope as `approve` applies.
-The liveness check and the cancel are separate statements, so a heartbeat in between makes the
-cancel behave like `--force`. Usage errors exit 10 like the other `tasks` commands.
+The liveness check is part of the cancel's own SQL statement, so a heartbeat or re-lease in
+between cannot turn it into a forced cancel; the loser of a concurrent double cancel reports
+`already cancelled` and exits 0. Usage errors exit 10 like the other `tasks` commands.
 
 ภาษาไทย — `chela tasks list` และ `show` อ่าน task ledger ใน `sessions.db` แบบอ่านอย่างเดียว (ไม่สร้าง ไม่เขียน
 ไม่ล็อก) `list` แสดงงานละบรรทัด ใหม่สุดก่อน (ค่าเริ่มต้น 50) `show` เพิ่ม spec ผลลัพธ์ และ event
@@ -909,7 +910,7 @@ Items 1–5 and 7–11 are **amended (approved 2026-12-20, see [#219](https://gi
 4. Compaction belongs to P6 conversation tests; the orchestrate loop has no conversation to compact.
 5. Path tracing is Linux/`strace` only. Inherited exceptions include a native child's `models.lastgood.yaml`, the default `agents_dir`, and the foreign child's non-isolated HOME. Linux B2 trace follow-up: [#250](https://github.com/gobikom/chela/issues/250).
 6. **Not an amendment.** B3 observed the native irreversible gate-wait branch: the loopback fixture reaches a gate wait (exit `7`), then denial and resume fail the task (exit `1`) without another dispatch. It does not prove approval across native configurations.
-7. There is no CLI recovery for `stuck`, and no `tasks cancel` command. Follow-up: [#255](https://github.com/gobikom/chela/issues/255).
+7. There is no CLI recovery for `stuck`; `chela tasks cancel` ([#255](https://github.com/gobikom/chela/issues/255)) cancels a stuck task but does not retry it.
 8. Concurrent drivers of one batch are unsupported, not rejected. Follow-up: [#256](https://github.com/gobikom/chela/issues/256).
 9. Worker binding uses dispatch history only; catalog edits affect undispatched work.
 10. Custom-gate wiring is built as an operator rule file ([Operator gate file](#operator-gate-file)) and I3 composition is re-proven through `chela orchestrate` (`orchestrate_gate_*`). Orchestrate is the root of the chain (`chain` is `[]`); nested supervised trees and parent-supplied gates remain unsupported. Tracked in [#257](https://github.com/gobikom/chela/issues/257).
