@@ -71,6 +71,9 @@ impl PinnedRoot {
 /// The `root_changed` reason: fixed, so it names no server-side path.
 const ROOT_CHANGED: &str = "the session root was renamed, replaced or removed after it was pinned";
 
+/// The `changed`-during-open reason: fixed, so it names no server-side path (chela#55).
+const PATH_CHANGED: &str = "path changed during open";
+
 #[cfg(unix)]
 static SESSION_ROOT: std::sync::OnceLock<PinnedRoot> = std::sync::OnceLock::new();
 
@@ -308,13 +311,7 @@ pub(crate) fn read_user_file(
     // pinned root, and pass policy under that name too.
     let resolved = fd_path(&fd).map_err(|e| io("cannot resolve", e))?;
     if resolved != root.join(&relative) {
-        return Err(refuse(
-            "changed",
-            format!(
-                "`{requested}`: path changed during open (now `{}`)",
-                resolved.display()
-            ),
-        ));
+        return Err(refuse("changed", format!("`{requested}`: {PATH_CHANGED}")));
     }
     check(&resolved)?;
 
@@ -695,6 +692,25 @@ mod tests {
             }
         });
         assert_eq!(rule(&result), "read_file.changed");
+    }
+
+    /// chela#55: the `changed` refusal names the requested path, never the resolved
+    /// server-side one the object was found under.
+    #[test]
+    fn a_changed_during_open_refusal_names_no_server_path() {
+        let r = root("changed-leak");
+        let moved = format!("moved-MARK55-{}", std::process::id());
+        let (result, _) = read(&r, "sub/a.txt", &mut |stage, _| {
+            if stage == Stage::Opened {
+                std::fs::rename(r.join("sub"), r.join(&moved)).expect("rename");
+            }
+        });
+        let refusal = result.expect_err("refused");
+        assert_eq!(refusal.policy_id, "read_file.changed");
+        let reason = refusal.reason.clone();
+        assert!(!reason.contains("MARK55"), "{reason}");
+        assert!(!reason.contains(r.to_str().expect("utf8")), "{reason}");
+        assert!(reason.contains("`sub/a.txt`"), "{reason}");
     }
 
     /// chela#1433 T4: a root renamed after the pin, or replaced by a new directory or a
