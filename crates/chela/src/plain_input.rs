@@ -705,10 +705,16 @@ pub(crate) fn enable_paste_mode() -> Result<(), String> {
     // SAFETY: a zeroed termios is a plain value; tcgetattr fills it.
     let mut t: libc::termios = unsafe { std::mem::zeroed() };
     if !tty_get(&mut t) {
-        return Err("tcgetattr failed".to_string());
+        return Err(format!(
+            "tcgetattr failed ({})",
+            std::io::Error::last_os_error()
+        ));
     }
     if !claim_tty(t, &tty_set) {
-        return Err("tcsetattr failed".to_string());
+        return Err(format!(
+            "tcsetattr failed ({})",
+            std::io::Error::last_os_error()
+        ));
     }
     // chela#876 review R2 (silent-failure pass): a failed enable write means
     // the terminal never enters mode 2004 — every multi-line paste silently
@@ -976,6 +982,9 @@ pub(crate) struct BusyEcho {
 }
 
 impl BusyEcho {
+    /// Clears echo for one turn. Silent by design when the session does not own the tty
+    /// (non-tty stdin, never claimed, or already restored): `while_owned` returns `None`
+    /// and there is nothing to change or restore (chela#80 item 11).
     pub(crate) fn begin() -> Self {
         if !stdin_is_tty() {
             return Self { saved_lflag: None };

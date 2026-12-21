@@ -2194,7 +2194,8 @@ chela-tui = 3950
 # 24440 -> 24516 (chela#282 round 1, Refs #43): pool tick order with active slots first, the expired-lease and budget-carve waits before an idle slot ticks, and the pool's own ledger connection. Measured via scripts/loc-gate.sh.
 # 24516 -> 24603 (chela#80, synced over #282, Refs #43): forced-exit bounded writes and accounting, main + PR delta. Measured via scripts/loc-gate.sh.
 # 24603 -> 24640 (chela#307 items 1-3, synced over #80, Refs #43): process-group lifecycle with the pidfd-verified sweep, main + PR delta. Measured via scripts/loc-gate.sh.
-chela = 24640
+# 24640 -> 24665 (chela#80, Refs #43): session forced exit restores the tty before the group sweep, the missed-flush line, errno in the paste-mode errors, and the docs. Measured via scripts/loc-gate.sh.
+chela = 24665
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
