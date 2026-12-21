@@ -1479,13 +1479,55 @@ pub struct SpawnedChild {
 impl SpawnedChild {
     /// The child and its reserve, for a caller that tracks the child's end itself.
     ///
-    /// Ownership (chela#145 item 10): splitting hands the caller the duty to keep the
-    /// [`ChildReserve`] alive until the child is reaped. Dropping it earlier frees the child's
-    /// carve while the child may still be spending, so a task reset would hand that allowance
-    /// to the next task (I2-budget).
-    #[must_use]
-    pub fn into_parts(self) -> (Child, Option<ChildReserve>) {
-        (self.child, self.reserve)
+    /// Ownership (chela#145 items 8 and 10b): the reserve comes back as a [`ReapReserve`],
+    /// which frees the carve ONLY through [`ReapReserve::release_reaped`], with the exit status
+    /// of the reaped leader. Dropping it any other way LEAKS the reserve, so the carve stays
+    /// charged (fail closed). A caller that splits the child from its reserve therefore cannot
+    /// free the carve while the child may still be spending: a task reset would otherwise hand
+    /// that allowance to the next task (I2-budget).
+    pub fn into_parts(self) -> (Child, ReapReserve) {
+        (
+            self.child,
+            ReapReserve {
+                inner: self.reserve,
+            },
+        )
+    }
+}
+
+/// A [`ChildReserve`] split from its child (chela#145 items 8 and 10b). Unlike the reserve, it
+/// does not release on drop: only [`Self::release_reaped`], which takes the exit status of the
+/// reaped leader, frees the carve. A drop without it (a `waitpid` error, a leader reaped
+/// elsewhere with no status, an early return) leaks the reserve on purpose, so the carve and
+/// the task-guard handle it holds stay charged for the life of the process.
+///
+/// Trade-off: a leaked reserve can never be handed to a later task, so a task budget can end
+/// up smaller than its cap; the alternative is a later task spending an allowance a live child
+/// still holds. The owner of the child logs the leak once.
+#[derive(Debug)]
+#[must_use = "dropping it leaks the child's reserve; release it with release_reaped after the reap"]
+pub struct ReapReserve {
+    inner: Option<ChildReserve>,
+}
+
+impl ReapReserve {
+    /// Whether a carve was charged for the child (an uncapped task has none).
+    pub fn is_charged(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    /// The leader was reaped by us and `_status` is what it exited with: free the reserve.
+    pub fn release_reaped(mut self, _status: std::process::ExitStatus) {
+        drop(self.inner.take());
+    }
+}
+
+impl Drop for ReapReserve {
+    fn drop(&mut self) {
+        // Not confirmed reaped: keep the budget charged (fail closed).
+        if let Some(reserve) = self.inner.take() {
+            std::mem::forget(reserve);
+        }
     }
 }
 
@@ -4273,6 +4315,46 @@ mod tests {
         assert_eq!(guard.remaining(), Some(5));
         drop(child);
         assert_eq!(guard.remaining(), Some(10));
+    }
+
+    /// chela#145 items 8 and 10b: a reserve split from its child frees the carve only through
+    /// `release_reaped`; any other drop keeps the budget charged.
+    #[cfg(unix)]
+    #[test]
+    fn split_reserve_is_released_only_with_a_reaped_status() {
+        let _lock = crate::test_env_lock();
+        let guard = budget_guard(Some(10));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("ok.sh");
+        drop(script(&path, "exit 0"));
+        let ceiling = budget_ceiling(&guard, 0.5)
+            .with_programs(std::slice::from_ref(&path))
+            .unwrap();
+        let spawn = || {
+            let prepared = ceiling.admit(&Request::default()).unwrap().render();
+            let spawned = prepared
+                .spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || false, || {}))
+                .unwrap();
+            let (mut child, reserve) = spawned.into_parts();
+            assert!(reserve.is_charged());
+            (child.wait().unwrap(), reserve)
+        };
+        let (status, reserve) = spawn();
+        // Dropped without a confirmed reap: leaked, so the charge survives a reset.
+        drop(reserve);
+        assert_eq!(guard.reset().held_by_live_children, 5);
+        assert_eq!(guard.remaining(), Some(5));
+        let (status2, reserve) = spawn();
+        let held = guard.balance().running;
+        assert!(held > 0, "the second carve is charged and running");
+        reserve.release_reaped(status2);
+        let b = guard.balance();
+        assert_eq!(
+            (b.running, b.live_reserved),
+            (0, 5),
+            "only the leaked 5 stays held"
+        );
+        let _ = status;
     }
 
     #[test]
