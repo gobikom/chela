@@ -527,8 +527,9 @@ impl Carve {
             balance.live_reserved = balance.live_reserved.saturating_add(self.micros);
         }
         drop(balance);
-        self.guard.note_drift(drift, "carve");
+        // Before the emitter runs: a panicking callback must not let `Drop` release it twice.
         self.done = true;
+        self.guard.note_drift(drift, "carve");
         ChildReserve {
             guard: self.guard.clone(),
             micros: self.micros,
@@ -2360,6 +2361,24 @@ mod tests {
         guard.balance.lock().unwrap().carved = 0;
         drop(first);
         drop(second);
+        assert_eq!(*seen.lock().unwrap(), ["budget_drift"]);
+    }
+
+    /// chela#145 item 2 (review L3): the `live == 0` underflow of a positive carve, and the
+    /// clamp of a reserve release, are drift too; each reports once and an exact release is silent.
+    #[test]
+    fn live_underflow_and_reserve_clamp_report_drift() {
+        let db = Db::new();
+        let (guard, seen) = with_warnings(&db);
+        let carve = guard.carve(Some(3)).unwrap();
+        guard.balance.lock().unwrap().live = 0;
+        drop(carve);
+        assert_eq!(*seen.lock().unwrap(), ["budget_drift"]);
+        let (guard, seen) = with_warnings(&db);
+        let reserve = guard.carve(Some(3)).unwrap().charge();
+        assert!(seen.lock().unwrap().is_empty());
+        guard.balance.lock().unwrap().running = 0;
+        drop(reserve);
         assert_eq!(*seen.lock().unwrap(), ["budget_drift"]);
     }
 }

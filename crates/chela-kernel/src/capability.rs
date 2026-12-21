@@ -355,8 +355,6 @@ impl std::fmt::Display for PathWhy {
     }
 }
 
-/// Requested strings are printed with `{:?}` escaping, never raw (a newline or escape sequence
-/// in a request cannot forge log or terminal text).
 /// Why the task-budget guard refused a carve for a reason other than exhaustion (chela#145
 /// item 7). Callers match on the variant, never on the text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -389,6 +387,8 @@ impl CeilingViolation {
     }
 }
 
+/// Requested strings are printed with `{:?}` escaping, never raw (a newline or escape sequence
+/// in a request cannot forge log or terminal text).
 impl std::fmt::Display for CeilingViolation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

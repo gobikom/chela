@@ -1296,7 +1296,8 @@ chela-providers = 12616
 # 12196 -> 12204 (chela#294, synced over #305): main value plus the PR delta +8
 # 12204 -> 12199 (chela#68, Refs #43): walk uses chela_policy::repo_root. Measured via scripts/loc-gate.sh.
 # 12199 -> 12244 (chela#145 items 2 7 9 10a, synced over #282, Refs #43): budget drift notice, typed BudgetCause, startup unenforced-budget warning. Measured via scripts/loc-gate.sh.
-chela-context = 12244
+# 12244 -> 12245 (chela#145, Refs #43): done set before the drift emitter in Carve charge. Measured via scripts/loc-gate.sh.
+chela-context = 12245
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -2192,7 +2193,8 @@ chela-tui = 3950
 # 24139 -> 24440 (chela#282, Refs #43): max-parallel flag parse and wiring, the new supervisor_pool module with its round-robin pool loop, and the per-slot worker and connection setup in both worker arms. Measured via scripts/loc-gate.sh.
 # 24440 -> 24516 (chela#282 round 1, Refs #43): pool tick order with active slots first, the expired-lease and budget-carve waits before an idle slot ticks, and the pool's own ledger connection. Measured via scripts/loc-gate.sh.
 # 24516 -> 24526 (chela#145 items 2 7 9 10a, synced over #282, Refs #43): budget drift notice, typed BudgetCause, startup unenforced-budget warning. Measured via scripts/loc-gate.sh.
-chela = 24526
+# 24526 -> 24543 (chela#145, Refs #43): task budget warning once-guard wrapper and the supervisor path call. Measured via scripts/loc-gate.sh.
+chela = 24543
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

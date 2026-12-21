@@ -4642,6 +4642,7 @@ fn supervisor_subagent_context(
     let store = SessionStore::open_or_create(&SessionStore::default_path(), &model, &cwd.to_string_lossy()).map_err(|error| format!("session store: {error}"))?;
     let paid_budget = config.paid_budget_ledger().map_err(|error| format!("paid budget: {error}"))?;
     let subagent_budget = paid_budget.map(|ledger| Arc::new(chela_context::paid_budget::TaskGuard::new(ledger, None, config.paid_budget().task_cap_micros)));
+    warn_task_budget_unenforced(&config, subagent_budget.is_some());
     let EmitterConfig { emitter, .. } = build_emitter(OutputFormat::Text);
     let (max, queue) = chela_tools::subagent::background_limits(std::env::var_os("CHELA_AGENT_MAX_BACKGROUND").as_deref(), std::env::var_os("CHELA_AGENT_BACKGROUND_QUEUE").as_deref());
     let background = Arc::new(chela_tools::subagent::Background::with_limits(max, queue));
@@ -4680,10 +4681,6 @@ pub(crate) fn foreign_supervisor_ceiling(
     Ok(if run_capped { ceiling.with_run_cap() } else { ceiling })
 }
 
-/// chela#43 P3-a2b-2 (I2-budget): the one wiring site of the paid-API task guard. The client
-/// gets it, and the returned `Arc` (the same allocation, `Arc::ptr_eq`) is the one the
-/// subagent ceiling carves from, so the parent's paid calls and every child's carve draw on
-/// one task balance. The parity test calls this function, not a copy of it.
 /// chela#145 item 9: the startup warning when a `task_budget_usd` cap is configured but no task
 /// guard exists (no `paid_budget_usd_per_period`), so nothing enforces it for this session or
 /// its subagents. `None` when a guard exists or no task cap is set.
@@ -4696,6 +4693,30 @@ fn task_budget_unenforced(
     )
 }
 
+/// chela#145 item 9: the warning line for [`task_budget_unenforced`], once per process. `warned`
+/// is the once-guard; both startup paths (the runtime and `chela supervisor run`) call this.
+fn task_budget_warning_once(
+    config: &chela_kernel::ChelaConfig,
+    has_guard: bool,
+    warned: &std::sync::atomic::AtomicBool,
+) -> Option<String> {
+    let text = task_budget_unenforced(config, has_guard)?;
+    (!warned.swap(true, std::sync::atomic::Ordering::Relaxed))
+        .then(|| format!("[chela] WARNING: {text}"))
+}
+
+/// Print the unenforced task budget warning at most once per process.
+fn warn_task_budget_unenforced(config: &chela_kernel::ChelaConfig, has_guard: bool) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let Some(line) = task_budget_warning_once(config, has_guard, &WARNED) {
+        eprintln!("{line}");
+    }
+}
+
+/// chela#43 P3-a2b-2 (I2-budget): the one wiring site of the paid-API task guard. The client
+/// gets it, and the returned `Arc` (the same allocation, `Arc::ptr_eq`) is the one the
+/// subagent ceiling carves from, so the parent's paid calls and every child's carve draw on
+/// one task balance. The parity test calls this function, not a copy of it.
 fn share_paid_budget(
     client: chela_providers::fallback::FallbackApiClient,
     guard: Option<Arc<chela_context::paid_budget::TaskGuard>>,
@@ -6793,9 +6814,7 @@ fn build_runtime_with_emitter(
     });
     // chela#149 A2, chela#145 item 9: without `paid_budget_usd_per_period` no task guard exists,
     // so a configured `task_budget_usd` caps nothing, with or without the agent tool wired.
-    if let Some(line) = task_budget_unenforced(&config, paid_budget.is_some()) {
-        eprintln!("[chela] WARNING: {line}");
-    }
+    warn_task_budget_unenforced(&config, paid_budget.is_some());
     let (api_client, subagent_budget) = share_paid_budget(
         chela_tools::fallback_client::wrap_with_fallback(
             api_client,
@@ -24672,6 +24691,39 @@ mod p3b1b_ceiling_tests {
             None,
             "a guard enforces the cap"
         );
+    }
+
+    /// chela#145 item 9 (review M1, M2): the warning is printed once per process and both
+    /// startup paths call the printing wrapper. Deleting either call, or the once-guard, reds this.
+    #[test]
+    fn task_budget_warning_is_wired_into_both_startup_paths_and_prints_once() {
+        const SRC: &str = include_str!("main.rs");
+        let body = |head: &str| {
+            let rest = SRC.split(head).nth(1).unwrap();
+            rest.split("\nfn ").next().unwrap().to_owned()
+        };
+        for head in [
+            "fn build_runtime_with_emitter(",
+            "fn supervisor_subagent_context(",
+        ] {
+            assert!(
+                body(head).contains("warn_task_budget_unenforced("),
+                "{head} must warn about an unenforced task budget"
+            );
+        }
+        let mut c = config();
+        c.apply_file(
+            &serde_json::json!({"task_budget_usd": 5}),
+            Path::new("config.json"),
+        )
+        .unwrap();
+        let warned = std::sync::atomic::AtomicBool::new(false);
+        let line = task_budget_warning_once(&c, false, &warned).expect("first call warns");
+        assert!(
+            line.starts_with("[chela] WARNING: task_budget_usd"),
+            "{line}"
+        );
+        assert_eq!(task_budget_warning_once(&c, false, &warned), None, "once");
     }
 
     /// chela#43 P3-a2b-2 (I2-budget): the subagent ceiling carves from the SAME guard Arc the
