@@ -11,6 +11,73 @@ pub mod propose;
 
 pub use propose::{ApprovalPass, Attendance, ProposalSink, ProposePolicy, PROPOSE_POLICY_ID};
 
+/// chela#68: one definition of "this directory is a repository root". A bare `.git` entry is not
+/// enough: an empty directory, a `HEAD`-only directory or a file without a `gitdir:` line is what
+/// git itself skips while discovering a repository, so a stray one must not pin the walk.
+pub mod repo_root {
+    use std::io::{self, Read};
+    use std::path::{Path, PathBuf};
+
+    /// `NotFound` is "absent", any other error is the caller's to report.
+    fn probe(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn is_dir(path: &Path) -> io::Result<bool> {
+        Ok(probe(path)?.is_some_and(|m| m.is_dir()))
+    }
+
+    /// True when `dir/.git` is a repository marker: a directory holding `HEAD` plus either
+    /// `objects/` and `refs/` or a `commondir` file (a linked-worktree gitdir), or a file whose
+    /// first line is `gitdir: <non-empty>`. The gitfile target is deliberately not stat-ed: a
+    /// worktree or submodule gitdir may sit outside a sandbox mount namespace.
+    ///
+    /// # Errors
+    /// Any I/O error other than `NotFound` while probing.
+    pub fn is_repo_marker(dir: &Path) -> io::Result<bool> {
+        let dot_git = dir.join(".git");
+        let Some(meta) = probe(&dot_git)? else {
+            return Ok(false);
+        };
+        if meta.is_dir() {
+            if probe(&dot_git.join("HEAD"))?.is_none() {
+                return Ok(false);
+            }
+            let layout = is_dir(&dot_git.join("objects"))? && is_dir(&dot_git.join("refs"))?;
+            return Ok(layout || probe(&dot_git.join("commondir"))?.is_some());
+        }
+        if !meta.is_file() {
+            return Ok(false);
+        }
+        let mut head = Vec::new();
+        std::fs::File::open(&dot_git)?
+            .take(4096)
+            .read_to_end(&mut head)?;
+        let line = head.split(|b| *b == b'\n').next().unwrap_or_default();
+        Ok(std::str::from_utf8(line)
+            .ok()
+            .and_then(|l| l.strip_prefix("gitdir:"))
+            .is_some_and(|rest| !rest.trim().is_empty()))
+    }
+
+    /// The nearest ancestor of `start` (itself included) whose `.git` is a repository marker.
+    ///
+    /// # Errors
+    /// The first I/O error [`is_repo_marker`] reports.
+    pub fn find_repo_root(start: &Path) -> io::Result<Option<PathBuf>> {
+        for dir in start.ancestors() {
+            if is_repo_marker(dir)? {
+                return Ok(Some(dir.to_path_buf()));
+            }
+        }
+        Ok(None)
+    }
+}
+
 // chela#1178 T4 PR-3: the Windows job object behind `process_registry`.
 #[cfg(windows)]
 pub mod windows_job;
@@ -82,14 +149,62 @@ pub mod process_registry {
     //! `chela_providers::process_group` re-exports it and adds the interrupt teardown.
 
     use std::io;
-    use std::sync::{Mutex, MutexGuard, PoisonError};
+    #[cfg(unix)]
+    use std::sync::Arc;
+    use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
     use std::time::{Duration, Instant};
+
+    /// chela#59: the one owner of a subagent child's leader pid. A group registered
+    /// `with_owner` is never signalled or reaped by the registry itself: every sweep goes
+    /// through this trait, so a leader the owner already reaped (its pid and pgid may be
+    /// reused) is never signalled. A group with no owner (bash, monitor, MCP) keeps the raw
+    /// `kill(-pgid)`.
+    ///
+    /// LOCK ORDER: registry, then owner. A sweep calls these methods while it holds the
+    /// registry lock (`kill_all_failures`) or after releasing it (`terminate_all`); an
+    /// implementation must never take the registry lock (no `TrackedGroup` create/drop, no
+    /// sweep) while it holds its own lock, and must do no blocking syscall or sleep under it.
+    pub trait SweepTarget: Send + Sync {
+        /// SIGTERM the group unless the leader is reaped. `Ok` when nothing was sent.
+        ///
+        /// # Errors
+        /// The errno of an undelivered signal (ESRCH counts as gone for the caller).
+        fn sweep_term(&self) -> Result<(), i32>;
+        /// SIGKILL the group unless the leader is reaped. `Ok` when nothing was sent.
+        ///
+        /// # Errors
+        /// The errno of an undelivered signal.
+        fn sweep_kill(&self) -> Result<(), i32>;
+        /// Whether the leader has been reaped (it is reaped here when it has exited).
+        fn sweep_gone(&self) -> bool;
+    }
+
+    /// A tracked group and, for a subagent, the owner every sweep must go through.
+    type Entry = (i32, Option<Weak<dyn SweepTarget>>);
+
+    /// Every `signal` call as `(pgid, sig)`, for the tests of the reap owner (chela#59).
+    #[cfg(any(test, feature = "test-support"))]
+    static SIGNALS: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+
+    /// Test support: the signals sent to `pgid` so far through [`signal`], signal 0 probes
+    /// excluded, in order.
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn recorded_signals_for_tests(pgid: i32) -> Vec<i32> {
+        let recorded = SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
+        recorded
+            .iter()
+            .filter(|(group, sig)| *group == pgid && *sig != 0)
+            .map(|(_, sig)| *sig)
+            .collect()
+    }
 
     /// The live groups and the shutdown flag, under ONE lock (chela#1010): a registration
     /// and the exit sweep cannot interleave, so a group either registers before the sweep
     /// (and is killed by it) or sees the flag (and is killed by its own registration).
     struct Registry {
-        groups: Vec<i32>,
+        groups: Vec<Entry>,
         /// Windows: the job handle of each group (chela#1178 T4 PR-3), by leader pid.
         #[cfg(windows)]
         jobs: Vec<(i32, usize)>,
@@ -184,18 +299,32 @@ pub mod process_registry {
         /// registered, it is SIGKILLed here, and the caller
         /// must reap the leader and report a refused spawn.
         pub fn new(leader_pid: u32) -> io::Result<Self> {
-            Self::register(leader_pid).map_err(|(error, _killed)| error)
+            Self::register(leader_pid, None).map_err(|(error, _killed)| error)
+        }
+
+        /// As [`Self::new`] for a leader with a reap owner (chela#59): every later sweep goes
+        /// through `owner` instead of signalling the raw pgid. A refusal still kills the
+        /// just-spawned, unreaped leader's group directly, exactly as [`Self::new`] does.
+        ///
+        /// # Errors
+        /// As [`Self::new`].
+        pub fn with_owner(leader_pid: u32, owner: Weak<dyn SweepTarget>) -> io::Result<Self> {
+            Self::register(leader_pid, Some(owner)).map_err(|(error, _killed)| error)
         }
 
         /// As [`Self::new`]; a refusal also says whether the group's SIGKILL was delivered
         /// (or the group was already gone), i.e. whether the leader will exit and can be
         /// waited for without blocking.
         #[cfg(unix)]
-        fn register(leader_pid: u32) -> Result<Self, (io::Error, bool)> {
+        fn register(
+            leader_pid: u32,
+            owner: Option<Weak<dyn SweepTarget>>,
+        ) -> Result<Self, (io::Error, bool)> {
             let pgid = leader_pid as i32;
             let mut registry = live();
             if registry.shutting_down {
-                // A SIGKILL that failed for a reason other than "already gone" is said in the
+                // The leader was just spawned and is unreaped, so its pgid is pinned and a
+                // raw kill is safe here. A SIGKILL that failed for a reason other than "already gone" is said in the
                 // error (chela#1062), not dropped.
                 let failure = kill_failure(signal(pgid, libc::SIGKILL), last_errno());
                 let killed = failure.is_none();
@@ -207,14 +336,17 @@ pub mod process_registry {
                     killed,
                 ));
             }
-            registry.groups.push(pgid);
+            registry.groups.push((pgid, owner));
             Ok(Self { pgid })
         }
 
         /// Windows: the child was created `CREATE_SUSPENDED`; it is put in a kill-on-close job
         /// and resumed only then (chela#1178 T4 PR-3). Any failure ends the child and refuses.
         #[cfg(windows)]
-        fn register(leader_pid: u32) -> Result<Self, (io::Error, bool)> {
+        fn register(
+            leader_pid: u32,
+            _owner: Option<Weak<dyn SweepTarget>>,
+        ) -> Result<Self, (io::Error, bool)> {
             let pgid = leader_pid as i32;
             let mut registry = live();
             if registry.shutting_down {
@@ -230,7 +362,7 @@ pub mod process_registry {
             }
             match crate::windows_job::confine(leader_pid) {
                 Ok(job) => {
-                    registry.groups.push(pgid);
+                    registry.groups.push((pgid, None));
                     registry.jobs.push((pgid, job));
                     Ok(Self { pgid })
                 }
@@ -252,7 +384,10 @@ pub mod process_registry {
         /// tracked: refuse (fail closed, chela#1178 T4 B15) instead of running a tree nothing
         /// can kill. `false`: nothing was killed here, so the caller must not block on the leader.
         #[cfg(all(not(unix), not(windows)))]
-        fn register(_leader_pid: u32) -> Result<Self, (io::Error, bool)> {
+        fn register(
+            _leader_pid: u32,
+            _owner: Option<Weak<dyn SweepTarget>>,
+        ) -> Result<Self, (io::Error, bool)> {
             Err((
                 io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -266,7 +401,7 @@ pub mod process_registry {
     impl Drop for TrackedGroup {
         fn drop(&mut self) {
             let mut registry = live();
-            registry.groups.retain(|pgid| *pgid != self.pgid);
+            registry.groups.retain(|(pgid, _)| *pgid != self.pgid);
             // Windows: closing the job ends any member still alive (KILL_ON_JOB_CLOSE).
             #[cfg(windows)]
             registry.jobs.retain(|(pgid, job)| {
@@ -303,12 +438,12 @@ pub mod process_registry {
     /// # Errors
     /// Shutdown has begun; the message adds what could not be done to the leader.
     pub fn track_std_child(child: &mut std::process::Child) -> io::Result<TrackedGroup> {
-        TrackedGroup::register(child.id()).map_err(|(error, killed)| {
-            match reap_after_refusal(child, killed) {
+        TrackedGroup::register(child.id(), None).map_err(
+            |(error, killed)| match reap_after_refusal(child, killed) {
                 Some(why) => io::Error::other(format!("{error}; {why}")),
                 None => error,
-            }
-        })
+            },
+        )
     }
 
     /// `None` once the leader is reaped. `killed`: SIGKILL landed, so `wait` is bounded; else
@@ -347,12 +482,17 @@ pub mod process_registry {
     #[doc(hidden)]
     #[must_use]
     pub fn is_tracked_for_tests(pgid: i32) -> bool {
-        live().groups.contains(&pgid)
+        live().groups.iter().any(|(group, _)| *group == pgid)
     }
 
     /// `kill(-pgid, signal)`; false when it was not delivered (errno says why).
     #[cfg(unix)]
     pub fn signal(pgid: i32, signal: libc::c_int) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        SIGNALS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((pgid, signal));
         // SAFETY: kill(2) on a group this process created; ESRCH means it is gone.
         unsafe { libc::kill(-pgid, signal) == 0 }
     }
@@ -423,12 +563,41 @@ pub mod process_registry {
             }
         }
         #[cfg(unix)]
-        for pgid in &registry.groups {
-            if let Some(why) = kill_failure(signal(*pgid, libc::SIGKILL), last_errno()) {
-                failures.push(format!("group {pgid}: {why}"));
-            }
+        for entry in &registry.groups {
+            failures.extend(kill_entry(entry));
         }
         failures
+    }
+
+    /// SIGKILL of one tracked group. An owned group goes through its owner, which never
+    /// signals a reaped leader; one whose owner is already dropped is left alone, because
+    /// nothing can say its leader is still unreaped (chela#59). Runs under the registry
+    /// lock (registry, then owner).
+    #[cfg(unix)]
+    fn kill_entry((pgid, owner): &Entry) -> Option<String> {
+        let delivered = match owner {
+            None => (signal(*pgid, libc::SIGKILL), last_errno()),
+            Some(weak) => match weak.upgrade()?.sweep_kill() {
+                Ok(()) => (true, 0),
+                Err(errno) => (false, errno),
+            },
+        };
+        kill_failure(delivered.0, delivered.1).map(|why| format!("group {pgid}: {why}"))
+    }
+
+    /// Test support: [`kill_all_failures`]' per-group step for the one tracked group `pgid`,
+    /// without marking the shutdown or touching any other group (chela#59).
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn kill_group_for_tests(pgid: i32) -> Vec<String> {
+        let registry = live();
+        registry
+            .groups
+            .iter()
+            .filter(|(group, _)| *group == pgid)
+            .filter_map(kill_entry)
+            .collect()
     }
 
     /// What a TERM→KILL sweep did (chela#1156).
@@ -508,35 +677,83 @@ pub mod process_registry {
     pub fn terminate_all(grace: Duration) -> Vec<String> {
         #[cfg(unix)]
         {
-            let pgids = {
+            let groups = {
                 let mut registry = live();
                 registry.shutting_down = true;
-                registry.groups.clone()
+                swept_groups(&registry, None)
             };
-            let sweep = term_then_kill(
-                &pgids,
-                grace,
-                &mut |pgid, sig| {
-                    if signal(pgid, sig) {
-                        Ok(())
-                    } else {
-                        Err(last_errno())
-                    }
-                },
-                &mut |pgid| {
-                    reap_leader_nohang(pgid);
-                    !signal(pgid, 0)
-                },
-                &mut Instant::now,
-                &mut || std::thread::sleep(Duration::from_millis(20)),
-            );
-            sweep.failures
+            terminate_groups(&groups, grace)
         }
         #[cfg(not(unix))]
         {
             let _ = grace;
             kill_all_failures()
         }
+    }
+
+    /// The groups a TERM→KILL sweep covers, with each owner upgraded so the sweep can run
+    /// after the registry lock is released. An owned group whose owner is already dropped is
+    /// left out: nothing can say its leader is still unreaped (chela#59).
+    #[cfg(unix)]
+    fn swept_groups(
+        registry: &Registry,
+        only: Option<i32>,
+    ) -> Vec<(i32, Option<Arc<dyn SweepTarget>>)> {
+        registry
+            .groups
+            .iter()
+            .filter(|(pgid, _)| only.is_none_or(|one| one == *pgid))
+            .filter_map(|(pgid, owner)| match owner {
+                None => Some((*pgid, None)),
+                Some(weak) => weak.upgrade().map(|target| (*pgid, Some(target))),
+            })
+            .collect()
+    }
+
+    /// [`terminate_all`] after the snapshot: an owned group is signalled and probed only
+    /// through its owner, any other group with the raw `kill(-pgid)` (chela#59).
+    #[cfg(unix)]
+    fn terminate_groups(
+        groups: &[(i32, Option<Arc<dyn SweepTarget>>)],
+        grace: Duration,
+    ) -> Vec<String> {
+        let owner_of = |pgid: i32| {
+            groups
+                .iter()
+                .find(|(group, _)| *group == pgid)
+                .and_then(|(_, owner)| owner.as_ref())
+        };
+        let pgids: Vec<i32> = groups.iter().map(|(pgid, _)| *pgid).collect();
+        term_then_kill(
+            &pgids,
+            grace,
+            &mut |pgid, sig| match owner_of(pgid) {
+                Some(owner) if sig == libc::SIGTERM => owner.sweep_term(),
+                Some(owner) => owner.sweep_kill(),
+                None if signal(pgid, sig) => Ok(()),
+                None => Err(last_errno()),
+            },
+            &mut |pgid| match owner_of(pgid) {
+                Some(owner) => owner.sweep_gone(),
+                None => {
+                    reap_leader_nohang(pgid);
+                    !signal(pgid, 0)
+                }
+            },
+            &mut Instant::now,
+            &mut || std::thread::sleep(Duration::from_millis(20)),
+        )
+        .failures
+    }
+
+    /// Test support: [`terminate_all`]'s sweep for the one tracked group `pgid`, without
+    /// marking the shutdown or touching any other group (chela#59).
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn terminate_group_for_tests(pgid: i32, grace: Duration) -> Vec<String> {
+        let groups = swept_groups(&live(), Some(pgid));
+        terminate_groups(&groups, grace)
     }
 
     /// Reaps the group leader `pgid` if it has exited (a zombie leader keeps `kill(-pgid, 0)`
@@ -1037,7 +1254,7 @@ pub mod process_registry {
             let refused = TrackedGroup::new(child.id());
             assert!(refused.is_err(), "registration during shutdown must fail");
             assert!(
-                !live().groups.contains(&pgid),
+                !is_tracked_for_tests(pgid),
                 "a refused group is not registered"
             );
             let status = child.wait().expect("reap");
@@ -4245,15 +4462,12 @@ fn is_committed_and_clean(path: &Path) -> bool {
         Err(_) => return false,
     };
     // Walk up, not `rev-parse`: it would run before `safe.directory` could be pinned to its root.
-    let mut root = match canonical.parent() {
-        Some(p) => p.to_path_buf(),
-        None => return false,
+    let Some(parent) = canonical.parent() else {
+        return false;
     };
-    while !root.join(".git").exists() {
-        if !root.pop() {
-            return false;
-        }
-    }
+    let Some(root) = repo_root::find_repo_root(parent).ok().flatten() else {
+        return false;
+    };
     let rel = match canonical.strip_prefix(&root) {
         Ok(r) => r.to_path_buf(),
         Err(_) => return false,
@@ -7368,6 +7582,163 @@ mod tests {
     #[test]
     fn process_tree_supervision_is_unsupported_off_unix() {
         assert!(!super::process_registry::process_tree_supervision_supported());
+    }
+
+    /// chela#68: a unique scratch dir under the OS temp dir, removed on drop.
+    struct RepoRootScratch(std::path::PathBuf);
+    impl RepoRootScratch {
+        fn new(label: &str) -> Self {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "chela-repo-root-{label}-{}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&dir).expect("fresh dir");
+            Self(dir)
+        }
+    }
+    impl Drop for RepoRootScratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn repo_root_rejects_an_empty_or_head_only_dot_git_dir() {
+        let s = RepoRootScratch::new("dir");
+        let dot = s.0.join(".git");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("absent"));
+        std::fs::create_dir(&dot).expect("mkdir");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("empty"));
+        std::fs::write(dot.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("head only"));
+        std::fs::create_dir(dot.join("objects")).expect("objects");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("no refs"));
+        std::fs::create_dir(dot.join("refs")).expect("refs");
+        assert!(super::repo_root::is_repo_marker(&s.0).expect("mini repo"));
+    }
+
+    #[test]
+    fn repo_root_accepts_a_linked_worktree_gitdir_with_commondir() {
+        let s = RepoRootScratch::new("commondir");
+        let dot = s.0.join(".git");
+        std::fs::create_dir(&dot).expect("mkdir");
+        std::fs::write(dot.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("head only"));
+        std::fs::write(dot.join("commondir"), "../..\n").expect("commondir");
+        assert!(super::repo_root::is_repo_marker(&s.0).expect("worktree gitdir"));
+    }
+
+    #[test]
+    fn repo_root_validates_a_dot_git_file_by_its_gitdir_line() {
+        let s = RepoRootScratch::new("file");
+        let dot = s.0.join(".git");
+        for (text, want) in [
+            ("gitdir: ../elsewhere\n", true),
+            ("gitdir: /does/not/exist", true),
+            ("", false),
+            ("gitdir:\n", false),
+            ("gitdir:   \n", false),
+            ("just some garbage\n", false),
+            ("\ngitdir: x\n", false),
+        ] {
+            std::fs::write(&dot, text).expect("write");
+            assert_eq!(
+                super::repo_root::is_repo_marker(&s.0).expect("probe"),
+                want,
+                "{text:?}"
+            );
+        }
+        std::fs::write(&dot, [0xff_u8, 0xfe, b'\n']).expect("write");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("non utf8"));
+    }
+
+    #[test]
+    fn repo_root_walk_skips_an_invalid_marker_and_finds_the_parent_repo() {
+        let s = RepoRootScratch::new("walk");
+        std::fs::write(s.0.join(".git"), "gitdir: ../x\n").expect("outer");
+        let inner = s.0.join("a/b");
+        std::fs::create_dir_all(inner.join(".git")).expect("empty inner");
+        assert_eq!(
+            super::repo_root::find_repo_root(&inner).expect("walk"),
+            Some(s.0.clone())
+        );
+        std::fs::remove_file(s.0.join(".git")).expect("rm");
+        std::fs::write(inner.join(".git/HEAD"), "x").expect("HEAD");
+        let found = super::repo_root::find_repo_root(&inner).expect("walk");
+        assert!(
+            found.as_ref().is_none_or(|p| !p.starts_with(&s.0)),
+            "no valid marker under the scratch dir: {found:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_root_reports_an_unreadable_dot_git_as_err() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let s = RepoRootScratch::new("eacces");
+        let dot = s.0.join(".git");
+        std::fs::create_dir(&dot).expect("mkdir");
+        std::fs::set_permissions(&dot, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        // Root ignores the mode bits, so the probe would succeed.
+        let readable = std::fs::read_dir(&dot).is_ok();
+        let found = super::repo_root::find_repo_root(&s.0);
+        std::fs::set_permissions(&dot, std::fs::Permissions::from_mode(0o755)).expect("restore");
+        if readable {
+            return;
+        }
+        assert!(found.is_err(), "{found:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_root_follows_a_dot_git_symlink_and_a_head_symlink() {
+        let s = RepoRootScratch::new("symlink");
+        let real = s.0.join("real-gitdir");
+        std::fs::create_dir_all(real.join("objects")).expect("objects");
+        std::fs::create_dir_all(real.join("refs")).expect("refs");
+        std::fs::write(real.join("HEAD-target"), "ref: refs/heads/main\n").expect("target");
+        std::os::unix::fs::symlink(real.join("HEAD-target"), real.join("HEAD")).expect("HEAD");
+        let proj = s.0.join("proj");
+        std::fs::create_dir(&proj).expect("proj");
+        std::os::unix::fs::symlink(&real, proj.join(".git")).expect(".git link");
+        assert!(super::repo_root::is_repo_marker(&proj).expect("symlinked gitdir"));
+        let dangling = s.0.join("dangling");
+        std::fs::create_dir(&dangling).expect("dangling");
+        std::os::unix::fs::symlink(s.0.join("nowhere"), dangling.join(".git")).expect("link");
+        assert!(!super::repo_root::is_repo_marker(&dangling).expect("dangling"));
+    }
+
+    /// chela#68 guard: a nested empty `.git` directory must not become the root `git` is run in.
+    /// git itself skips such a directory, so this may already pass before the fix.
+    #[test]
+    fn committed_and_clean_ignores_an_empty_nested_dot_git() {
+        let s = RepoRootScratch::new("nested");
+        let root = s.0.clone();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::create_dir(root.join("sub")).expect("sub");
+        let file = root.join("sub/ok.json");
+        std::fs::write(&file, "{}\n").expect("seed");
+        git(&["add", "sub/ok.json"]);
+        git(&["commit", "--quiet", "-m", "init"]);
+        std::fs::create_dir(root.join("sub/.git")).expect("empty nested .git");
+        assert!(super::is_committed_and_clean(&file));
+        std::fs::write(&file, "{\"changed\":true}\n").expect("dirty");
+        assert!(!super::is_committed_and_clean(&file));
     }
 
     /// chela#651 P1c (K4): the user's read_file applies the #491/#517 secret

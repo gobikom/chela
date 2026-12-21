@@ -485,9 +485,10 @@
 # 20890 -> 20952 (chela#280, synced over #309): main value plus the PR delta +62
 # 20952 -> 20959 (chela#294, Refs #43, loc_bump): exact +7 over origin/main aa14055, trusted_worker_bin extracted from load_workers in config.rs and shared with --claude-bin (the catalog call site shrinks). Measured 20952 at origin/main aa14055 and 20959 at this head via scripts/loc-gate.sh. No cap lowered.
 # 20959 -> 20978 (chela#318, Refs #43, loc_bump): exact +19 over origin/main d063da3, trusted_worker_bin walks every ancestor of the canonical bin path (owner and no group or world write unless sticky). Measured 20959 at origin/main d063da3 and 20978 at this head via scripts/loc-gate.sh. No cap lowered.
-# 20978 -> 21052 (chela#108, Refs #43): macOS pin_cwd with F_GETPATH and a dev:ino check, plus the fd_path helper; the non-Linux stub narrows to other OSes. Measured via scripts/loc-gate.sh.
-# 21052 -> 21043 (chela#108 round 1, Refs #43): macOS pin_cwd compares F_GETPATH to the canonical dir bytes and drops the dev:ino check. Measured via scripts/loc-gate.sh.
-chela-kernel = 21043
+# 20978 -> 20974 (chela#68, Refs #43): skills root walk uses chela_policy::repo_root. Measured via scripts/loc-gate.sh.
+# 20974 -> 20976 (chela#68 round 1, Refs #43): fallback comment at the skills root walk. Measured via scripts/loc-gate.sh.
+# 20976 -> 21041 (chela#108, synced over #332, Refs #43): main measured 20976 plus the PR delta +65 (macOS pin_cwd byte compare and the fd_path helper). Measured via scripts/loc-gate.sh.
+chela-kernel = 21041
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -931,7 +932,12 @@ chela-kernel = 21043
 # 24769 -> 24745 (chela#280, synced over #311): main value plus the PR delta -24, cap lowered to the measured value
 # 24745 -> 24751 (chela#312, Refs #43, loc_bump): exact +6 over origin/main 5cde1f3, the walk error mapper checks the pinned root first. Measured via scripts/loc-gate.sh. No cap lowered.
 # 24751 -> 24742 (chela#312, synced over #321): main measured 24736 after #321 (test-only cfg moved out of the count) plus the PR delta +6, cap lowered to the measured value
-chela-tools = 24742
+# 24742 -> 25167 (chela#59, Refs #43, loc_bump): exact +425 over origin/main d063da3, the subagent reap owner module and its wait, terminate and panic-guard routing. Measured via scripts/loc-gate.sh. No cap lowered.
+# 25167 -> 25137 (chela#59 round 1, Refs #43): exact -30 against the first head, the owner lock and state gate became one helper and the probe and bounded reap are shared with subagent.rs. Net +395 over origin/main d063da3. Measured via scripts/loc-gate.sh.
+# 25137 -> 25138 (chela#59 round 1, Refs #43): measured value at the round-1 head, net +396 over origin/main d063da3. Measured via scripts/loc-gate.sh.
+# 25138 -> 25341 (chela#285, synced over #326, Refs #43): main measured 25138 after #326 plus the PR delta +203 (sandbox_worktree.rs and the git common dir grant). Measured via scripts/loc-gate.sh.
+# 25341 -> 25344 (chela#68 round 1, Refs #43): bash walk and agent_defs fallback comments. Measured via scripts/loc-gate.sh.
+chela-tools = 25344
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1287,7 +1293,8 @@ chela-providers = 12616
 # 12177 -> 12196 (chela#300, Refs #43, loc_bump): exact +19, LedgerError::safe_detail, the one fixed-text ledger error rendering shared by the digest and the watch stderr lines. Measured via scripts/loc-gate.sh. No cap lowered.
 # 12177 -> 12185 (chela#294, Refs #43, loc_bump): exact +8 over origin/main 9aca31a, plain_git helper and the scrub call in hardened_git_unprobed in git_cmd.rs. Measured via scripts/loc-gate.sh. No cap lowered.
 # 12196 -> 12204 (chela#294, synced over #305): main value plus the PR delta +8
-chela-context = 12204
+# 12204 -> 12199 (chela#68, Refs #43): walk uses chela_policy::repo_root. Measured via scripts/loc-gate.sh.
+chela-context = 12199
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1386,7 +1393,10 @@ chela-store = 597
 # fuB2 fix round 2 (chela#234): chela-policy 4512 to 4529, exact +17, `--` as an option value is not a marker (option_safe_globs) and `--ref`, measured via scripts/loc-gate.sh. No cap lowered.
 # loc_bump fuC3 (chela#240): chela-policy 4529 to 4534, exact +5 over origin/main b2bef79, harden_std removes the irreversible grant, measured via scripts/loc-gate.sh. No cap lowered.
 # 4534 -> 4541 (chela#294, Refs #43, loc_bump): exact +7 over origin/main 9aca31a, scrub_grant_std helper (shared by harden_std) and the policy-crate git twin call. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-policy = 4541
+# 4541 -> 4679 (chela#59, Refs #43, loc_bump): exact +138 over origin/main d063da3, the SweepTarget owner hook in the process registry, per-group sweep routing and the test-support signal recorder. Measured via scripts/loc-gate.sh. No cap lowered.
+# 4679 -> 4681 (chela#59 round 1, Refs #43): exact +2 against the first head, a cfg line on the unix only Arc import. Net +140 over origin/main d063da3. Measured via scripts/loc-gate.sh.
+# 4681 -> 4740 (chela#68, synced over #326, Refs #43): main measured 4681 plus the PR delta +59 (inline repo_root module and the is_committed_and_clean walk). Measured via scripts/loc-gate.sh.
+chela-policy = 4740
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 # 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
 # 1850 -> 2150 (chela#517): 17 kernel+UX improvements — B1 bash description display,

@@ -286,6 +286,8 @@ pub(crate) fn milestone(
         if !resolved.starts_with(&root) {
             return None;
         }
+        // chela#68: deliberately left on the bare `.git` check, not `repo_root`. An empty nested
+        // `.git` stops this walk and the milestone does not tick: fail-safe.
         let mut dir = Some(resolved.as_path());
         let git = loop {
             let at = dir?;
@@ -2030,6 +2032,7 @@ pub(crate) fn prepare_command(
 
     if let Some(launcher) = build_os_sandbox_command(command, cwd, sandbox_status, tmux_socket) {
         notes.extend(launcher.refusal.clone());
+        notes.extend(launcher.notes.iter().cloned());
         let mut trusted = launcher.env.clone();
         if supervised {
             trusted.push(("CHELA_SANDBOX_NO_LOGIN".into(), "1".into()));
