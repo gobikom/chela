@@ -1220,15 +1220,21 @@ interpreted the same way. Nested supervised trees and parent gate routing are no
 
 `bash` and `monitor_start` skip login profiles and remove relative and empty `PATH` entries
 for ledger-supervised children. Git 2.38 or later is required for the complete hardening,
-including refusal of implicit bare-repository discovery. If Chela cannot verify that version
-for system Git, it attaches a one-time launch note that may not be delivered if launch fails.
-Any Git selected through `PATH` must also meet the minimum.
+including refusal of implicit bare-repository discovery. Chela checks the first `git` on the
+supervised `PATH` and runs it on the host to read its version only if it is root-owned, not
+writable by group or others, and outside the workspace. If that Git is missing, untrusted or older
+than 2.38, Chela sends a "could not verify Git 2.38 or later" note to the operator (stderr or the
+TUI note queue, not the model) once per resolved Git, before launch, so it is delivered even if
+the launch is refused or fails. A user-owned Git such as Homebrew's is never run and always gets
+that note.
 Chela disables filesystem hooks via `core.hooksPath` and overrides fsmonitor, pager, editor,
 SSH, and credential helper settings. It disables automatic signing (`commit.gpgsign`,
 `tag.gpgsign`, `push.gpgSign`), pins `gpg.program`, `gpg.openpgp.program`, `gpg.ssh.program`,
 and `gpg.x509.program`, and sets `gpg.ssh.defaultKeyCommand` to an empty value. The
-`interactive.diffFilter` setting is pinned to the pass-through `cat` so `git add -p` still works
-with color enabled.
+`interactive.diffFilter` setting is pinned to `/bin/cat` so `git add -p` still works with color
+enabled and without `cat` on `PATH`; `core.pager` and `GIT_PAGER` stay `cat`, which Git treats as
+"no pager" and never runs. A host without `/bin/cat` cannot use colored `git add -p` in a
+supervised command.
 System, global and XDG Git config are ignored for supervised children
 (`GIT_CONFIG_NOSYSTEM=1`; `GIT_CONFIG_GLOBAL=/dev/null`, which also replaces the XDG config), and
 so is the system attributes file (`GIT_ATTR_NOSYSTEM=1`); the global attributes file is pinned to

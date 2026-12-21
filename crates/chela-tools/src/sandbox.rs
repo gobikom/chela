@@ -1783,7 +1783,11 @@ const TRUSTED_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// `name` from the first of `dirs` holding a root-owned, non-group/other-writable regular
 /// executable that does not resolve into `workspace`. `Err` is fail-closed: no `$PATH` fallback.
-fn trusted_binary(name: &str, dirs: &[&str], workspace: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn trusted_binary(
+    name: &str,
+    dirs: &[&str],
+    workspace: Option<&Path>,
+) -> Result<PathBuf, String> {
     trusted_binary_owned_by(name, dirs, workspace, 0)
 }
 
@@ -1796,6 +1800,21 @@ fn trusted_binary_owned_by(
     owner: u32,
 ) -> Result<PathBuf, String> {
     trust_check_owned_by(name, dirs, workspace, owner).map_err(|e| e.message)
+}
+
+/// [`trusted_binary_owned_by`], but returns the canonical file that was trust-checked, not
+/// the `dir/name` path that resolves to it. Execute THIS, never the unresolved path: a
+/// symlink swapped after the check would otherwise be followed on exec (chela#237).
+#[cfg(unix)]
+pub(crate) fn trusted_binary_resolved_owned_by(
+    name: &str,
+    dirs: &[&str],
+    workspace: Option<&Path>,
+    owner: u32,
+) -> Result<PathBuf, String> {
+    trust_check_resolved(name, dirs, workspace, owner)
+        .map(|(_, real)| real)
+        .map_err(|e| e.message)
 }
 
 /// Why a launcher binary was refused. `unchecked` means the check itself could not be made
@@ -1864,6 +1883,17 @@ fn trust_check_owned_by(
     workspace: Option<&Path>,
     owner: u32,
 ) -> Result<PathBuf, TrustError> {
+    trust_check_resolved(name, dirs, workspace, owner).map(|(path, _)| path)
+}
+
+/// The trust check; `Ok` is `(dir/name, canonical file that was checked)`.
+#[cfg(unix)]
+fn trust_check_resolved(
+    name: &str,
+    dirs: &[&str],
+    workspace: Option<&Path>,
+    owner: u32,
+) -> Result<(PathBuf, PathBuf), TrustError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     #[cfg(test)]
     if let Some(reason) = forced_launcher_refusal() {
@@ -1914,7 +1944,7 @@ fn trust_check_owned_by(
                 real.display()
             )));
         }
-        return Ok(path);
+        return Ok((path, real));
     }
     match first_error {
         Some(error) => Err(TrustError {
