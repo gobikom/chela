@@ -476,8 +476,8 @@
 # 20673 -> 20736 (chela#210, Refs #43, loc_bump): +63, GitAuthor, git.author parse and validation, accessor. Measured by scripts/loc-gate.sh. No cap lowered.
 # 20736 -> 20748 (chela#218, Refs #43, loc_bump): exact +12, SandboxPreset::ALL/restricts_filesystem and the shared sandbox_restricts classifier. Measured via scripts/loc-gate.sh. No cap lowered.
 # 20748 -> 20760 (chela#224/#232/#240 fuC2, Refs #43, loc_bump): +12, Composed::decide uses the construction-time audit id, blank human `by` falls back to "human", resume_retained_accept uses start_resolution, the observation module doc. Measured by scripts/loc-gate.sh. No cap lowered.
-# 20748 -> 20850 (#222 #223 #231, Refs #43, loc_bump): exact +102, ChelaConfig::load_deferred with the deferred-warning buffer, workers.toml open through a trusted ~/.chela handle (openat), catalog bin owner and mode checks, non-unix refusal. Measured via scripts/loc-gate.sh. No cap lowered.
-chela-kernel = 20850
+# 20760 -> 20862 (#222 #223 #231, Refs #43, loc_bump): exact +102, ChelaConfig::load_deferred with the deferred-warning buffer, workers.toml open through a trusted ~/.chela handle (openat), catalog bin owner and mode checks, non-unix refusal. Measured via scripts/loc-gate.sh. No cap lowered.
+chela-kernel = 20862
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
