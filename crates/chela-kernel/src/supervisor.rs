@@ -31,6 +31,14 @@
 //!   (`gate_denied:<reason>`) keeping `result_json`, `NeedHuman` blocks it
 //!   (`awaiting_approval:gate:accept:<dispatch_id>`). Other results are not gated.
 //!
+//! Budget observations (P4-e, carved grants only, best effort): a `budget_observation`
+//! `charge` row is queued after `worker.dispatch` succeeds; the `end` row is built from the
+//! collected answer but queued only after the terminal write commits, so a lost terminal
+//! write records no end row. `tick` appends at most one queued row, after the lease, worker
+//! and terminal work and only when that work returned `Ok`. `Locked`/`IoFailure` keep the
+//! row for a later tick; any other error drops it, and a full queue (64) drops the oldest,
+//! each drop writing one fixed warning. A non-finite reported cost is recorded as unknown.
+//!
 //! Invariant L:
 //! - L.1 `ledger.heartbeat` is called only after `worker.heartbeat` returned
 //!   [`Liveness::Alive`] in the same tick.
@@ -874,8 +882,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         let dispatch_id = active.job.dispatch_id.clone();
         let actual = cost
             .and_then(|c| c.usd)
-            .filter(|usd| usd.is_finite())
-            .map(chela_context::paid_budget::reported_actual_micros);
+            .and_then(chela_context::paid_budget::reported_actual_micros);
         let partial = cost.is_some_and(|c| c.unpriced_calls > 0 || c.usage_missing_calls > 0);
         let mut payload = serde_json::json!({
             "dispatch_id": dispatch_id.as_str(),
@@ -1337,14 +1344,20 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             });
             return self.commit_pending().map(Some);
         };
-        match self.ledger.start(lease) {
-            Ok(())
-            | Err(LedgerError::InvalidTransition {
+        // #240: resolving a saved result gives the attempt back (`start_resolution`). `Active`
+        // takes the new lease before any later fallible step, so a retry and `commit_pending`
+        // still hold the row.
+        let lease = match self.ledger.start_resolution(lease) {
+            Ok(held) => {
+                self.active.as_mut().expect("active").lease = held.clone();
+                held
+            }
+            Err(LedgerError::InvalidTransition {
                 from: TaskStatus::Running,
                 ..
-            }) => {}
+            }) => lease.clone(),
             Err(e) => return Err(SupervisorError::Ledger(e)),
-        }
+        };
         let (decision, reason) = match &verdict.decision {
             GateDecision::Allow => ("allow", ""),
             GateDecision::Deny(reason) => ("deny", reason.as_str()),
@@ -1359,7 +1372,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         });
         self.ledger
             .append_event_held(
-                lease,
+                &lease,
                 EventKind::GateDecision,
                 &payload.to_string(),
                 Some(original),
@@ -1493,12 +1506,12 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or(""),
             );
-            let by = sanitize_reason(
-                payload
-                    .get("by")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("human"),
-            );
+            let by = payload
+                .get("by")
+                .and_then(serde_json::Value::as_str)
+                .map(sanitize_reason)
+                .filter(|by| !by.trim().is_empty())
+                .unwrap_or_else(|| "human".to_owned());
             let decision = match payload.get("decision").and_then(serde_json::Value::as_str) {
                 Some("allow") => GateDecision::Allow,
                 Some("deny") => GateDecision::Deny(sanitize_reason(&format!("human:{reason}"))),
@@ -4601,27 +4614,47 @@ pub(crate) mod tests {
             // SAFETY: SQLite passes a live function context for this callback.
             unsafe { ffi::sqlite3_result_error_code(ctx, ffi::SQLITE_BUSY) };
         }
-        // SAFETY: the handle belongs to the live connection; the callback has no userdata.
-        let rc = unsafe {
-            ffi::sqlite3_create_function_v2(
-                db.handle(),
-                c"test_observation_busy".as_ptr(),
-                0,
-                ffi::SQLITE_UTF8,
-                std::ptr::null_mut(),
-                Some(busy),
-                None,
-                None,
-                None,
-            )
-        };
-        assert_eq!(rc, ffi::SQLITE_OK);
+        unsafe extern "C" fn ioerr(
+            ctx: *mut ffi::sqlite3_context,
+            _: i32,
+            _: *mut *mut ffi::sqlite3_value,
+        ) {
+            // SAFETY: SQLite passes a live function context for this callback.
+            unsafe { ffi::sqlite3_result_error_code(ctx, ffi::SQLITE_IOERR) };
+        }
+        type Callback =
+            unsafe extern "C" fn(*mut ffi::sqlite3_context, i32, *mut *mut ffi::sqlite3_value);
+        let functions: [(&std::ffi::CStr, Callback); 2] = [
+            (c"test_observation_busy", busy),
+            (c"test_observation_ioerr", ioerr),
+        ];
+        for (name, callback) in functions {
+            // SAFETY: the handle belongs to the live connection; the callback has no userdata.
+            let rc = unsafe {
+                ffi::sqlite3_create_function_v2(
+                    db.handle(),
+                    name.as_ptr(),
+                    0,
+                    ffi::SQLITE_UTF8,
+                    std::ptr::null_mut(),
+                    Some(callback),
+                    None,
+                    None,
+                    None,
+                )
+            };
+            assert_eq!(rc, ffi::SQLITE_OK);
+        }
     }
 
     fn fail_observation(db: &Connection, phase: &str) {
+        fail_observation_with(db, phase, "test_observation_busy");
+    }
+
+    fn fail_observation_with(db: &Connection, phase: &str, func: &str) {
         db.execute_batch(&format!("CREATE TRIGGER test_fail_observation BEFORE INSERT ON ledger_events \
             WHEN NEW.kind='budget_observation' AND json_extract(NEW.payload_json, '$.phase')='{phase}' \
-            BEGIN SELECT test_observation_busy(); END;")).unwrap();
+            BEGIN SELECT {func}(); END;")).unwrap();
     }
 
     #[test]
@@ -4792,10 +4825,13 @@ pub(crate) mod tests {
             assert_eq!(collects(&sup.worker), 1);
             assert_eq!(observation_rows(db, id).len(), 1);
             assert!(sup.pending_obs.is_empty());
-            assert!(
-                !sink.bytes.borrow().is_empty(),
-                "broken sink was not exercised"
+            let text = String::from_utf8(sink.bytes.borrow().clone()).unwrap();
+            assert_eq!(
+                text.trim_end_matches('\n'),
+                "chela: [supervisor] budget observation not recorded",
+                "broken sink was not exercised with the fixed warning"
             );
+            assert!(!text.contains("private"));
         });
     }
 
@@ -4860,6 +4896,75 @@ pub(crate) mod tests {
                 sink.bytes.borrow().as_slice(),
                 b"chela: [supervisor] budget observation not recorded\n"
             );
+        });
+    }
+
+    /// #232: the end observation is queued only after the terminal write commits, so a lost
+    /// terminal write leaves no end row (mutant: queue the end in `accept`).
+    #[test]
+    fn p4e_r2_no_end_row_when_terminal_write_is_lost() {
+        observation_fixture(true, priced_result(None, 0, 0), |sup, db, id, _| {
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            db.execute_batch(
+                "CREATE TRIGGER test_fail_done BEFORE UPDATE OF status ON ledger_tasks \
+                 WHEN NEW.status = 'done' BEGIN SELECT RAISE(ABORT, 'test'); END;",
+            )
+            .unwrap();
+            assert!(sup.tick().is_err());
+            drop_test_trigger(db, "test_fail_done");
+            // The lease is lost for good: the operator cancels the task.
+            let mut other = open(std::path::Path::new(db.path().unwrap()));
+            Ledger::new(&mut other, &TestClock::new(1_000))
+                .cancel(id, "operator", "operator stop")
+                .unwrap();
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Lost(id));
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+            assert_eq!(observation_rows(db, id).len(), 1);
+            assert_eq!(collects(&sup.worker), 1);
+        });
+    }
+
+    /// #232: `IoFailure` keeps the queue head for a later tick and writes no warning.
+    #[test]
+    fn f232_io_failure_keeps_observation_for_retry() {
+        observation_fixture(true, priced_result(Some(0.0), 0, 0), |sup, db, id, _| {
+            let sink = ObservationDiagnostic::default();
+            sup.observation_stderr = Some(Box::new(sink.clone()));
+            fail_observation_with(db, "charge", "test_observation_ioerr");
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            assert!(observation_rows(db, id).is_empty());
+            assert_eq!(sup.pending_obs.len(), 1);
+            assert!(sink.bytes.borrow().is_empty(), "IoFailure wrote a warning");
+            drop_test_trigger(db, "test_fail_observation");
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+            assert_eq!(observation_rows(db, id).len(), 1);
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+            let rows = observation_rows(db, id);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["phase"], "charge");
+            assert_eq!(rows[1]["phase"], "end");
+            assert_eq!(dispatches(&sup.worker), 1);
+        });
+    }
+
+    /// #232: a failed observation write warns with fixed text only, never the ledger error.
+    #[test]
+    fn f232_failed_end_warning_is_fixed_text() {
+        observation_fixture(true, priced_result(None, 0, 0), |sup, db, id, _| {
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            let sink = ObservationDiagnostic::default();
+            sup.observation_stderr = Some(Box::new(sink.clone()));
+            db.execute_batch("CREATE TRIGGER test_reject_end BEFORE INSERT ON ledger_events \
+                WHEN NEW.kind='budget_observation' AND json_extract(NEW.payload_json, '$.phase')='end' \
+                BEGIN SELECT RAISE(ABORT, 'private diagnostic data'); END;").unwrap();
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
+            let text = String::from_utf8(sink.bytes.borrow().clone()).unwrap();
+            assert_eq!(
+                text,
+                "chela: [supervisor] budget observation not recorded\n"
+            );
+            assert!(!text.contains("private"));
         });
     }
 
@@ -5629,6 +5734,235 @@ pub(crate) mod tests {
             )
             .unwrap();
         sup.ledger.unblock(id, "human:test").unwrap();
+    }
+
+    // ---- #240.3 supervisor-side anchoring layers, one test per layer ----
+
+    /// K1: an unconsumed human Accept for an earlier block's dispatch does not resolve the
+    /// Accept gate of a later dispatch (`lookup_human_verdict(.., Some(&dispatch_id))`). No
+    /// other block follows, so only the dispatch binding rejects it.
+    #[test]
+    fn f240_k1_accept_verdict_is_bound_to_this_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "f240-k1");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 5);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let completed = result(WorkerStatus::Completed, "done", "later dispatch");
+        let mut ledger = Ledger::new(&mut db, &clock);
+        // An older ordinary Accept block whose result was discarded.
+        let lease = ledger
+            .lease_next(&cwd, "q", "fixture", TTL)
+            .unwrap()
+            .unwrap()
+            .lease;
+        ledger.start(&lease).unwrap();
+        ledger
+            .append_event_held(
+                &lease,
+                EventKind::GateDecision,
+                r#"{"point":"accept","decision":"need_human","dispatch_id":"legacy"}"#,
+                Some("legacy"),
+                "gate:accept:legacy",
+                "fixture",
+            )
+            .unwrap();
+        ledger
+            .block(&lease, "awaiting_approval:gate:accept:legacy")
+            .unwrap();
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(&[], completed));
+        let mut sup = Supervisor::new(ledger, &ceiling, worker, cfg(&cwd, "q"), &cadence)
+            .unwrap()
+            .with_gate(composed(vec![StubGate::per_point(
+                "review",
+                Answer::Allow,
+                Answer::NeedHuman("review"),
+            )]));
+        let observer = open(&path);
+        let stale = record_human_verdict(&mut sup, id, "accept", "legacy", "allow", "", "alice");
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let dispatch = sup
+            .active
+            .as_ref()
+            .unwrap()
+            .job
+            .dispatch_id
+            .as_str()
+            .to_owned();
+        assert_ne!(dispatch, "legacy");
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        assert_eq!(
+            blocked_dispatch(&task_row(&observer, id), "accept"),
+            dispatch
+        );
+        assert!(!gate_payloads(&observer, id)
+            .iter()
+            .any(|p| p["consumed_human_event"] == stale));
+    }
+
+    /// K7: a Deny recorded at the latest block vetoes even when the Irreversible lookup's own
+    /// (earlier) block has an unconsumed Allow (`deny_dispatch` comes from `latest`, not `own`).
+    #[test]
+    fn f240_k7_latest_block_deny_vetoes_earlier_irreversible_allow() {
+        use serde_json::json;
+        let mut db = Connection::open_in_memory().unwrap();
+        ensure_schema(&db).unwrap();
+        let clock = TestClock::new(1_000);
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 5);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            FakeWorker::new("fake"),
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let append = |sup: &mut Supervisor<'_, FakeWorker>,
+                      lease: &Lease,
+                      key: &str,
+                      dispatch: &str,
+                      payload: serde_json::Value| {
+            sup.ledger
+                .append_event_held(
+                    lease,
+                    EventKind::GateDecision,
+                    &payload.to_string(),
+                    Some(dispatch),
+                    key,
+                    "test",
+                )
+                .unwrap();
+        };
+        // Block 1: Irreversible at d1, with a human Allow that nothing consumed.
+        let lease = sup
+            .ledger
+            .lease_next(&cwd, "q", "sup", TTL)
+            .unwrap()
+            .unwrap()
+            .lease;
+        sup.ledger.start(&lease).unwrap();
+        append(
+            &mut sup,
+            &lease,
+            "ask1",
+            "d1",
+            json!({"point":"irreversible","decision":"need_human","dispatch_id":"d1"}),
+        );
+        append(
+            &mut sup,
+            &lease,
+            "allow1",
+            "d1",
+            json!({"human":true,"point":"irreversible","decision":"allow","approves_dispatch_id":"d1"}),
+        );
+        sup.ledger
+            .block(&lease, "awaiting_approval:gate:irreversible:d1")
+            .unwrap();
+        sup.ledger.unblock(id, "op").unwrap();
+        // Block 2 (latest): Dispatch at d2, with a human Deny.
+        let lease = sup
+            .ledger
+            .lease_next(&cwd, "q", "sup", TTL)
+            .unwrap()
+            .unwrap()
+            .lease;
+        sup.ledger.start(&lease).unwrap();
+        append(
+            &mut sup,
+            &lease,
+            "ask2",
+            "d2",
+            json!({"point":"dispatch","decision":"need_human","dispatch_id":"d2"}),
+        );
+        append(
+            &mut sup,
+            &lease,
+            "deny2",
+            "d2",
+            json!({"human":true,"point":"dispatch","decision":"deny","reason":"no","approves_dispatch_id":"d2"}),
+        );
+        sup.ledger
+            .block(&lease, "awaiting_approval:gate:dispatch:d2")
+            .unwrap();
+        let (verdict, _) = sup
+            .human_verdict(id, GatePoint::Irreversible)
+            .unwrap()
+            .expect("the latest block's Deny must veto");
+        assert_eq!(verdict.decision, GateDecision::Deny("human:no".into()));
+    }
+
+    /// R4: the retained-Accept consumed exemption applies only to a supervisor row naming the
+    /// same original dispatch (`retained_accept_dispatch_id == original`).
+    #[test]
+    fn f240_r4_consumed_exemption_needs_the_same_original_dispatch() {
+        use serde_json::json;
+        for (named, resolves) in [("original", true), ("other", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = db_file(&dir, &format!("f240-r4-{named}"));
+            let mut db = open(&path);
+            let clock = TestClock::new(1_000);
+            let cwd = cwd_for(&dir);
+            let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+            let mut ledger = Ledger::new(&mut db, &clock);
+            let lease = ledger
+                .lease_next(&cwd, "q", "fixture", TTL)
+                .unwrap()
+                .unwrap()
+                .lease;
+            ledger.start(&lease).unwrap();
+            let saved = result_json(&result(WorkerStatus::Completed, "done", "retained bytes"));
+            ledger
+                .append_event(
+                    id,
+                    EventKind::GateDecision,
+                    &json!({"point":"accept","dispatch_id":"original",
+                        "decision":"need_human","retained_result":true})
+                    .to_string(),
+                    Some("original"),
+                    "ask",
+                    "fixture",
+                )
+                .unwrap();
+            ledger
+                .block_with_result(&lease, "awaiting_approval:gate:accept:original", &saved)
+                .unwrap();
+            let ceiling = ceiling();
+            let cadence = FakeCadence::new(0);
+            let mut sup = Supervisor::new(
+                ledger,
+                &ceiling,
+                FakeWorker::new("fake"),
+                cfg(&cwd, "q"),
+                &cadence,
+            )
+            .unwrap();
+            let human =
+                record_human_verdict(&mut sup, id, "accept", "original", "allow", "", "alice");
+            // A supervisor Accept-allow row that consumed the human event.
+            sup.ledger
+                .append_event(
+                    id,
+                    EventKind::GateDecision,
+                    &json!({"point":"accept","decision":"allow",
+                        "retained_accept_dispatch_id":named,"consumed_human_event":human})
+                    .to_string(),
+                    Some("original"),
+                    "consumption",
+                    "fixture",
+                )
+                .unwrap();
+            let found = sup
+                .lookup_human_verdict(id, GatePoint::Accept, Some("original"))
+                .unwrap();
+            assert_eq!(found.is_some(), resolves, "row names {named}");
+        }
     }
 
     #[test]
@@ -6422,6 +6756,148 @@ pub(crate) mod tests {
         id
     }
 
+    /// #224: a blank human `by` (empty, whitespace, invisible) is recorded as "human" in the
+    /// verdict and in the supervisor's `gate_decision` row.
+    #[test]
+    fn f224_blank_human_by_defaults_to_human() {
+        for (n, by) in ["", "   ", "\t", "\u{200B}", "\u{FE0F}"]
+            .into_iter()
+            .enumerate()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = db_file(&dir, &format!("f224-{n}"));
+            let mut db = open(&path);
+            let clock = TestClock::new(1_000);
+            let cwd = cwd_for(&dir);
+            let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+            let ceiling = ceiling();
+            let cadence = FakeCadence::new(0);
+            let worker = FakeWorker::new("fake").script(FakeDispatch::result(
+                &[],
+                result(WorkerStatus::Completed, "done", "ok"),
+            ));
+            let mut sup = Supervisor::new(
+                Ledger::new(&mut db, &clock),
+                &ceiling,
+                worker,
+                cfg(&cwd, "q"),
+                &cadence,
+            )
+            .unwrap()
+            .with_gate(composed(vec![StubGate::per_point(
+                "need-human",
+                Answer::NeedHuman("ask"),
+                Answer::Allow,
+            )]));
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+            let observer = open(&path);
+            let blocked = blocked_dispatch(&task_row(&observer, id), "dispatch");
+            let payload = serde_json::json!({
+                "point": "dispatch", "decision": "allow", "reason": "", "by": by,
+                "human": true, "approves_dispatch_id": blocked, "task_id": id,
+            });
+            sup.ledger
+                .append_event(
+                    id,
+                    EventKind::GateDecision,
+                    &payload.to_string(),
+                    Some(&blocked),
+                    &format!("gate:human:dispatch:{blocked}"),
+                    "human:test",
+                )
+                .unwrap();
+            sup.ledger.unblock(id, "human:test").unwrap();
+            let (verdict, _) = sup
+                .lookup_human_verdict(id, GatePoint::Dispatch, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(verdict.by, "human", "by {by:?}");
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            let consumed: Vec<_> = gate_payloads(&observer, id)
+                .into_iter()
+                .filter(|p| p.get("consumed_human_event").is_some())
+                .collect();
+            assert_eq!(consumed.len(), 1, "by {by:?}");
+            assert_eq!(consumed[0]["by"], "human", "by {by:?}");
+        }
+    }
+
+    /// #240.1: a retained Accept resolution at the last attempt, whose terminal write fails
+    /// and whose lease then expires, finishes the same saved result (no `lease_exhausted`).
+    #[test]
+    fn f240_retained_accept_last_attempt_lease_loss_finishes_saved_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "f240");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 1);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let saved = result(WorkerStatus::Completed, "done", "saved");
+        let worker = FakeWorker::new("fake").script(FakeDispatch::result(&[], saved.clone()));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap()
+        .with_gate(composed(vec![StubGate::per_point(
+            "review",
+            Answer::Allow,
+            Answer::NeedHuman("review"),
+        )]));
+        let observer = open(&path);
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        let accept = blocked_dispatch(&task_row(&observer, id), "accept");
+        let human = record_human_verdict(&mut sup, id, "accept", &accept, "allow", "", "alice");
+        observer
+            .execute_batch(
+                "CREATE TRIGGER fail_resolution BEFORE UPDATE OF status ON ledger_tasks \
+                 WHEN NEW.status = 'done' BEGIN SELECT RAISE(ABORT, 'retry'); END;",
+            )
+            .unwrap();
+        assert!(matches!(sup.tick(), Err(SupervisorError::Ledger(_))));
+        drop_test_trigger(&observer, "fail_resolution");
+        drop(sup);
+        clock.advance(TTL + 1);
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            FakeWorker::new("fake"),
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+        assert_eq!(dispatches(&sup.worker), 0);
+        let row = task_row(&observer, id);
+        assert_eq!(row.status, TaskStatus::Done);
+        assert_eq!(
+            row.result_json.as_deref(),
+            Some(result_json(&saved).as_str())
+        );
+        assert_eq!(row.attempt, 0, "the resolution used no attempt");
+        let events = ledger::events(&observer, id).unwrap();
+        assert_eq!(dispatch_started(&events).len(), 1);
+        assert!(
+            events
+                .iter()
+                .all(|e| e.detail.as_deref() != Some("lease_exhausted")),
+            "the saved result was failed lease_exhausted"
+        );
+        let resolutions = gate_payloads(&observer, id)
+            .into_iter()
+            .filter(|p| {
+                p["retained_accept_dispatch_id"] == accept && p["consumed_human_event"] == human
+            })
+            .count();
+        assert_eq!(resolutions, 1);
+    }
+
     /// T1 / b1: an approval at a Dispatch block re-queues the task; the next lease
     /// dispatches without asking the gates, and the supervisor row records the consumed
     /// human event id.
@@ -6759,7 +7235,7 @@ pub(crate) mod tests {
         let db3 = open(&path);
         let row = task_row(&db3, id);
         assert_eq!(row.status, TaskStatus::Done);
-        assert_eq!(row.attempt, 1);
+        assert_eq!(row.attempt, 0, "Accept resolution gave the attempt back");
         let stored: WorkerResult =
             serde_json::from_str(row.result_json.as_deref().expect("result")).unwrap();
         assert_eq!(row.result_json, blocked_row.result_json);
