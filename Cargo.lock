@@ -217,6 +217,7 @@ dependencies = [
 name = "chela-context"
 version = "1.58.0"
 dependencies = [
+ "chela-policy",
  "chela-transport",
  "finl_unicode",
  "libc",

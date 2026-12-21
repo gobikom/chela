@@ -2104,6 +2104,40 @@ impl AgentSession {
 
 #[cfg(test)]
 mod tests {
+    /// chela#294 (regression pin, passes on main): the `claude` subprocess scrub lists the
+    /// supervisor's grant and parent call id (the `CHELA_` prefix), and both spawns use it.
+    #[test]
+    fn subprocess_scrub_drops_grant_and_parent_call_id() {
+        let _guard = crate::test_env_lock();
+        let keys = ["CHELA_IRREVERSIBLE_GRANT", "CHELA_PARENT_CALL_ID"];
+        let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        for key in keys {
+            std::env::set_var(key, "E5GRANT-test");
+        }
+        let scrubbed: Vec<String> = super::credential_env_keys_to_scrub()
+            .into_iter()
+            .map(|k| k.to_string_lossy().into_owned())
+            .collect();
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        for key in keys {
+            assert!(scrubbed.iter().any(|s| s == key), "{key} not scrubbed");
+        }
+        let production = include_str!("agent_sdk.rs")
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("production part");
+        assert_eq!(
+            production.matches("credential_env_keys_to_scrub()").count(),
+            3,
+            "the definition plus the two claude spawns"
+        );
+    }
+
     /// chela#1288 F6: the subprocess drops every key of the shared credential list, provider
     /// API keys included, while `claude` keeps its own credential store. Env is process-global, so
     /// the keys are set and restored inside one test.
