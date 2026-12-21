@@ -1439,9 +1439,9 @@ the stderr warning and both notes) failure diagnostics omit ledger-derived
 text. The model-visible turn-start text and the hook field are kind-only; the stderr warning and
 the two notes carry `kind: detail`, where the detail is a fixed phrase, a SQLite error-code
 description, or open-path detail redacted as below (never ledger row text), capped at 200
-characters. This covers the digest only. The ledger watch's own
-diagnostics (probe failure, sweep failure, start-up error) do not use it yet and can still print
-the underlying error. Database-open detail is redacted with registered secrets before it is capped, and other
+characters. The ledger watch's probe and sweep failure lines use the same fixed `kind: detail`
+text (without the cap); its start-up errors (opening the operator's own database) still print
+their detail. Database-open detail is redacted with registered secrets before it is capped, and other
 SQLite failures report only the error code's description. A successful digest is reported as
 `ledger_digest_shadow` with its counts.
 
@@ -1480,8 +1480,8 @@ at most 64 queues per sweep, re-checked at least 5 s apart and at most 60 s apar
 the earliest lease expiry). WakeHub activity (a mail, background or timer offer, or an
 arm/disarm/pause gate change) also forces an early re-check, never sooner than the same 5 s
 floor or an active backoff; a probe error is logged once per failing transition and backs off
-300 s, and a sweep whose queues all fail with a non-lock error logs its failed count and first
-underlying error once per failing transition and backs off 300 s too (a clean sweep logs the recovery). A transient
+300 s, and a sweep whose queues all fail with a non-lock error logs its failed count and the first
+error's fixed `kind: detail` text once per failing transition and backs off 300 s too (a clean sweep logs the recovery). A transient
 database lock (`SQLITE_BUSY`/`LOCKED`) on the writer is contention, not a fault: it is retried
 after a short 1 s delay instead of the 300 s backoff. A panic in the thread is logged once per
 failing transition and also backs off 300 s and waits (never a hot loop; the recovery is logged

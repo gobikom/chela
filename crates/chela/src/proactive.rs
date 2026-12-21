@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use chela_context::ledger::{
     canonical_cwd, Ledger, LedgerClock, LedgerError, LedgerErrorKind, SystemClock,
 };
-use chela_context::store::{GoalRow, MailProbe, StoreErrorKind};
+use chela_context::store::{GoalRow, MailProbe, StoreError, StoreErrorKind};
 use chela_context::SessionStore;
 use chela_kernel::conversation::MailStatus;
 use chela_kernel::interrupt::CancellationToken;
@@ -683,6 +683,45 @@ fn ledger_busy(error: &LedgerError) -> bool {
     error.kind() == LedgerErrorKind::Store(StoreErrorKind::Locked)
 }
 
+/// chela#216: a ledger error as `kind: detail`, fixed text only (the digest's rendering,
+/// conversation.rs `probe_ledger_digest`, chela#203): never a payload; an SQLite query error
+/// keeps only its code (`Error code N: <fixed sqlite text>`), never its message.
+fn ledger_error_text(error: &LedgerError) -> String {
+    let detail: String = match error {
+        LedgerError::UnreadableStatus { .. } | LedgerError::UnreadableField { .. } => {
+            "ledger task data is unreadable".into()
+        }
+        LedgerError::Inconsistent { .. } => "ledger data is inconsistent".into(),
+        LedgerError::Store(StoreError::Sql(sql)) => sql.sqlite_error().map_or_else(
+            || "ledger digest could not be read".into(),
+            ToString::to_string,
+        ),
+        _ => "ledger digest could not be read".into(),
+    };
+    format!("{}: {detail}", error.kind().as_str())
+}
+
+/// The watch's digest result with a fixed-text error (probe and clock-error arms, chela#216).
+fn watch_digest_result(
+    digest: Result<chela_context::ledger::LedgerDigest, LedgerError>,
+) -> Result<chela_context::ledger::LedgerDigest, String> {
+    digest.map_err(|e| ledger_error_text(&e))
+}
+
+/// The "queue(s) failed" stderr line: fixed text for the first error (chela#216).
+fn queues_failed_line(failed: usize, first: Option<&LedgerError>) -> String {
+    let first = first.map_or_else(|| "unknown".to_string(), ledger_error_text);
+    format!("chela: [proactive] ledger watch: {failed} queue(s) failed: {first}")
+}
+
+/// The whole-sweep failure stderr line: fixed text (chela#216).
+fn sweep_failed_line(error: &LedgerError) -> String {
+    format!(
+        "chela: [proactive] ledger watch sweep failed: {}",
+        ledger_error_text(error)
+    )
+}
+
 /// The watch gate: a STOP file (or the latched hard STOP), a disarmed hub (`/proactive off`) or
 /// a paused hub closes it. While closed the thread neither probes, sweeps nor offers; it
 /// rechecks at the wake poll rate so it resumes when the gate opens (chela#43 P6-d fix).
@@ -775,124 +814,126 @@ pub(crate) fn spawn_ledger_watch(
             let mut pending_offer = false;
             while !thread_stop.load(Ordering::SeqCst) {
                 // A1 shape: a panic is logged and the loop goes on.
-                let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let now = Instant::now();
-                    if !watch_gate_open(&thread_hub, &home, session.as_deref(), &halt, now) {
-                        trigger = LedgerTrigger::default();
-                        activity = false;
-                        let _ = subscriber.wait(POLL);
-                        return;
-                    }
-                    if std::mem::replace(&mut pending_offer, false) {
-                        thread_hub.offer(WakeSource::Ledger);
-                    }
-                    let action = match clock.now_ms() {
-                        Ok(now_ms) => trigger.poll_with_activity(now, now_ms, activity, || {
-                            if thread_hooks.panic_probe.load(Ordering::SeqCst) {
-                                panic!("injected probe panic");
-                            }
-                            probe.digest(&canon, &clock)
-                        }),
-                        Err(error) => trigger.poll_with_activity(now, 0, activity, || {
-                            Err::<chela_context::ledger::LedgerDigest, _>(error)
-                        }),
-                    };
-                    thread_hooks.polls.fetch_add(1, Ordering::SeqCst);
-                    activity = false;
-                    match action {
-                        TriggerAction::Wait(wait) => {
-                            activity = subscriber.wait(wait);
+                let tick =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let now = Instant::now();
+                        if !watch_gate_open(&thread_hub, &home, session.as_deref(), &halt, now) {
+                            trigger = LedgerTrigger::default();
+                            activity = false;
+                            let _ = subscriber.wait(POLL);
+                            return;
                         }
-                        TriggerAction::Sweep => {
-                            if watch_stopped(
-                                &thread_stop,
-                                &thread_hub,
-                                &home,
-                                session.as_deref(),
-                                &halt,
-                            ) {
-                                return;
-                            }
-                            let outcome = Ledger::new(&mut conn, &clock)
-                                .reclaim_expired_cwd_until(canon.as_str(), &actor, || {
-                                    watch_stopped(
-                                        &thread_stop,
-                                        &thread_hub,
-                                        &home,
-                                        session.as_deref(),
-                                        &halt,
-                                    )
-                                });
-                            let stopped = watch_stopped(
-                                &thread_stop,
-                                &thread_hub,
-                                &home,
-                                session.as_deref(),
-                                &halt,
-                            );
-                            match outcome {
-                                Ok(sweep) => {
-                                    let moved: usize = sweep
-                                        .queues
-                                        .iter()
-                                        .map(|(_, r)| r.requeued.len() + r.failed.len())
-                                        .sum();
-                                    if stopped {
-                                        // Gate closed mid-sweep: remember the change so it
-                                        // is offered once the gate re-opens.
-                                        pending_offer |=
-                                            moved > 0 && !thread_stop.load(Ordering::SeqCst);
-                                    } else if moved == 0
-                                        && sweep.failed_queues > 0
-                                        && sweep.first_error.as_ref().is_some_and(ledger_busy)
-                                    {
-                                        // Transient lock: short retry, not the fault backoff.
-                                        trigger.back_off(Instant::now(), WATCH_BUSY_RETRY);
-                                    } else {
-                                        if sweep.failed_queues > 0 {
-                                            if !sweep_failing {
-                                                let first = sweep
-                                                    .first_error
-                                                    .as_ref()
-                                                    .map_or_else(|| "unknown".to_string(), ToString::to_string);
-                                                elog!(
-                                                    "chela: [proactive] ledger watch: {} queue(s) failed: {first}",
-                                                    sweep.failed_queues
-                                                );
-                                                sweep_failing = true;
-                                            }
-                                            if moved == 0 {
-                                                trigger.back_off(Instant::now(), WATCH_BACKOFF);
-                                            }
-                                        } else if std::mem::replace(&mut sweep_failing, false) {
-                                            elog!("chela: [proactive] ledger watch sweep recovered");
-                                        }
-                                        if moved > 0 {
-                                            thread_hub.offer(WakeSource::Ledger);
-                                        }
-                                    }
+                        if std::mem::replace(&mut pending_offer, false) {
+                            thread_hub.offer(WakeSource::Ledger);
+                        }
+                        let action = match clock.now_ms() {
+                            Ok(now_ms) => trigger.poll_with_activity(now, now_ms, activity, || {
+                                if thread_hooks.panic_probe.load(Ordering::SeqCst) {
+                                    panic!("injected probe panic");
                                 }
-                                Err(error) => {
-                                    if !stopped {
-                                        if ledger_busy(&error) {
+                                watch_digest_result(probe.digest(&canon, &clock))
+                            }),
+                            Err(error) => trigger.poll_with_activity(now, 0, activity, || {
+                                watch_digest_result(Err(error))
+                            }),
+                        };
+                        thread_hooks.polls.fetch_add(1, Ordering::SeqCst);
+                        activity = false;
+                        match action {
+                            TriggerAction::Wait(wait) => {
+                                activity = subscriber.wait(wait);
+                            }
+                            TriggerAction::Sweep => {
+                                if watch_stopped(
+                                    &thread_stop,
+                                    &thread_hub,
+                                    &home,
+                                    session.as_deref(),
+                                    &halt,
+                                ) {
+                                    return;
+                                }
+                                let outcome = Ledger::new(&mut conn, &clock)
+                                    .reclaim_expired_cwd_until(canon.as_str(), &actor, || {
+                                        watch_stopped(
+                                            &thread_stop,
+                                            &thread_hub,
+                                            &home,
+                                            session.as_deref(),
+                                            &halt,
+                                        )
+                                    });
+                                let stopped = watch_stopped(
+                                    &thread_stop,
+                                    &thread_hub,
+                                    &home,
+                                    session.as_deref(),
+                                    &halt,
+                                );
+                                match outcome {
+                                    Ok(sweep) => {
+                                        let moved: usize = sweep
+                                            .queues
+                                            .iter()
+                                            .map(|(_, r)| r.requeued.len() + r.failed.len())
+                                            .sum();
+                                        if stopped {
+                                            // Gate closed mid-sweep: remember the change so it
+                                            // is offered once the gate re-opens.
+                                            pending_offer |=
+                                                moved > 0 && !thread_stop.load(Ordering::SeqCst);
+                                        } else if moved == 0
+                                            && sweep.failed_queues > 0
+                                            && sweep.first_error.as_ref().is_some_and(ledger_busy)
+                                        {
+                                            // Transient lock: short retry, not the fault backoff.
                                             trigger.back_off(Instant::now(), WATCH_BUSY_RETRY);
                                         } else {
-                                            if !sweep_failing {
-                                                elog!("chela: [proactive] ledger watch sweep failed: {error}");
-                                                sweep_failing = true;
+                                            if sweep.failed_queues > 0 {
+                                                if !sweep_failing {
+                                                    elog!(
+                                                        "{}",
+                                                        queues_failed_line(
+                                                            sweep.failed_queues,
+                                                            sweep.first_error.as_ref()
+                                                        )
+                                                    );
+                                                    sweep_failing = true;
+                                                }
+                                                if moved == 0 {
+                                                    trigger.back_off(Instant::now(), WATCH_BACKOFF);
+                                                }
+                                            } else if std::mem::replace(&mut sweep_failing, false) {
+                                                elog!(
+                                                "chela: [proactive] ledger watch sweep recovered"
+                                            );
                                             }
-                                            trigger.back_off(Instant::now(), WATCH_BACKOFF);
+                                            if moved > 0 {
+                                                thread_hub.offer(WakeSource::Ledger);
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        if !stopped {
+                                            if ledger_busy(&error) {
+                                                trigger.back_off(Instant::now(), WATCH_BUSY_RETRY);
+                                            } else {
+                                                if !sweep_failing {
+                                                    elog!("{}", sweep_failed_line(&error));
+                                                    sweep_failing = true;
+                                                }
+                                                trigger.back_off(Instant::now(), WATCH_BACKOFF);
+                                            }
                                         }
                                     }
                                 }
+                                if stopped {
+                                    return;
+                                }
+                                thread_hooks.sweeps.fetch_add(1, Ordering::SeqCst);
                             }
-                            if stopped {
-                                return;
-                            }
-                            thread_hooks.sweeps.fetch_add(1, Ordering::SeqCst);
                         }
-                    }
-                }));
+                    }));
                 if tick.is_err() {
                     activity = false;
                     thread_hooks.panics.fetch_add(1, Ordering::SeqCst);
@@ -3713,5 +3754,129 @@ mod tests {
         let started = Instant::now();
         drop(watch);
         assert!(started.elapsed() < Duration::from_secs(1), "join bounded");
+    }
+
+    /// chela#216.3: an SQLite query error renders only its fixed kind and code, never the
+    /// SQLite message (which can carry database or worker text).
+    #[test]
+    fn f216_sqlite_query_error_renders_only_kind_and_code() {
+        use rusqlite::ffi;
+        let msg = "near \"sk-ant-api03-F216LEAK\": syntax error";
+        let error = LedgerError::Store(StoreError::Sql(rusqlite::Error::SqliteFailure(
+            ffi::Error::new(ffi::SQLITE_ERROR),
+            Some(msg.into()),
+        )));
+        assert!(
+            error.to_string().contains("F216LEAK"),
+            "control: Display carries the message"
+        );
+        assert_eq!(
+            super::ledger_error_text(&error),
+            "other: Error code 1: SQL error or missing database"
+        );
+        // A non-SQLite rusqlite error: the fixed fallback.
+        let other = LedgerError::Store(StoreError::Sql(rusqlite::Error::QueryReturnedNoRows));
+        assert_eq!(
+            super::ledger_error_text(&other),
+            "sql: ledger digest could not be read"
+        );
+    }
+
+    /// chela#216.1: a failing probe prints its fixed `kind: detail` line, never the stored
+    /// payload (the status column holds a marker the digest rejects as unreadable).
+    #[cfg(unix)]
+    #[test]
+    fn f216_ledger_watch_probe_failure_prints_fixed_text() {
+        let (dir, store, cwd, _id) = watch_store(60_000);
+        {
+            let conn = store.ledger_writer().unwrap();
+            conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+                .unwrap();
+            conn.execute(
+                "UPDATE ledger_tasks SET status=?1",
+                ["F216LEAK-ghp_0123456789abcdef"],
+            )
+            .unwrap();
+        }
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        hub.arm();
+        let p = watch_proactive(dir.path(), Arc::clone(&hub));
+        let text = crate::tests::capture_fd2(|| {
+            let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+            wait_until("the failing probe", Duration::from_secs(2), || {
+                watch.hooks.polls.load(Ordering::SeqCst) > 0
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            drop(watch);
+        });
+        assert!(
+            text.contains(
+                "[chela] ledger watch probe failing: unreadable_field: ledger task data is unreadable"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("F216LEAK"), "{text}");
+    }
+
+    /// chela#216.1: a failing sweep prints only the error kind and SQLite code, never the
+    /// message a trigger raised. Caveat: fd 2 is process-wide, so the positive "Error code
+    /// 1811" check can be met by another test's line; the absence-of-marker check is the
+    /// binding one.
+    #[cfg(unix)]
+    #[test]
+    fn f216_ledger_watch_sweep_failure_prints_only_kind_and_code() {
+        let (dir, store, cwd, _id) = watch_store(1);
+        std::thread::sleep(Duration::from_millis(10));
+        {
+            let conn = store.ledger_writer().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER deny_sweep BEFORE UPDATE ON ledger_tasks \n                 BEGIN SELECT RAISE(ABORT,'F216LEAK sk-ant-api03-0123456789'); END;",
+            )
+            .unwrap();
+        }
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        hub.arm();
+        let p = watch_proactive(dir.path(), Arc::clone(&hub));
+        let text = crate::tests::capture_fd2(|| {
+            let watch = spawn_ledger_watch(&store, &p, &cwd).expect("watch");
+            wait_until("the failed sweep", Duration::from_secs(2), || {
+                watch.hooks.sweeps.load(Ordering::SeqCst) > 0
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            drop(watch);
+        });
+        assert!(!text.contains("F216LEAK"), "{text}");
+        assert!(
+            text.lines().any(|l| l.contains("ledger watch")
+                && l.contains("Error code 1811: A RAISE function within a trigger fired")),
+            "{text}"
+        );
+    }
+
+    /// chela#216.1: the clock-error arm, the probe arm, the failed-queue line and the sweep
+    /// `Err` line carry only fixed text, never a credential-shaped payload.
+    #[test]
+    fn f216_watch_stderr_formatters_omit_payload() {
+        let leak = || LedgerError::InvalidSpec("F216LEAK sk-ant-api03-0123456789".into());
+        assert!(leak().to_string().contains("F216LEAK"), "control");
+        let probe = watch_digest_result(Err(leak())).unwrap_err();
+        assert_eq!(probe, "ledger: ledger digest could not be read");
+        let queues = queues_failed_line(2, Some(&leak()));
+        assert_eq!(
+            queues,
+            "chela: [proactive] ledger watch: 2 queue(s) failed: ledger: ledger digest could not be read"
+        );
+        assert_eq!(
+            queues_failed_line(1, None),
+            "chela: [proactive] ledger watch: 1 queue(s) failed: unknown"
+        );
+        let sweep = sweep_failed_line(&leak());
+        assert_eq!(
+            sweep,
+            "chela: [proactive] ledger watch sweep failed: ledger: ledger digest could not be read"
+        );
+        for text in [&probe, &queues, &sweep] {
+            assert!(!text.contains("F216LEAK"), "{text}");
+        }
     }
 }
