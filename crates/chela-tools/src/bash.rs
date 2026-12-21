@@ -1990,18 +1990,6 @@ fn warn_old_supervised_git(
     cwd: &std::path::Path,
     background: Option<&crate::subagent::Background>,
 ) {
-    warn_old_supervised_git_owned_by(path, cwd, background, 0);
-}
-
-/// [`warn_old_supervised_git`] with the trusted owner as a parameter (a test cannot make a
-/// root-owned file).
-#[cfg(unix)]
-fn warn_old_supervised_git_owned_by(
-    path: &std::ffi::OsStr,
-    cwd: &std::path::Path,
-    background: Option<&crate::subagent::Background>,
-    owner: u32,
-) {
     use std::sync::{Mutex, PoisonError};
     static WARNED: Mutex<std::collections::BTreeSet<String>> =
         Mutex::new(std::collections::BTreeSet::new());
@@ -2011,7 +1999,7 @@ fn warn_old_supervised_git_owned_by(
     // after the check is never followed.
     let dirs: Vec<_> = env::split_paths(path).collect();
     let dirs: Vec<_> = dirs.iter().filter_map(|dir| dir.to_str()).collect();
-    let git = crate::sandbox::trusted_binary_resolved_owned_by("git", &dirs, Some(cwd), owner);
+    let git = crate::sandbox::trusted_binary_resolved("git", &dirs, Some(cwd));
     if !WARNED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2929,12 +2917,9 @@ mod tests {
             std::os::unix::fs::symlink(real_dir.join("git"), bin.join("git")).unwrap();
             let owner = std::fs::metadata(&real_dir).unwrap().uid();
             let (background, _inbox) = noted_background();
-            super::warn_old_supervised_git_owned_by(
-                bin.as_os_str(),
-                root,
-                Some(&background),
-                owner,
-            );
+            crate::sandbox::with_trusted_owner(owner, || {
+                super::warn_old_supervised_git(bin.as_os_str(), root, Some(&background));
+            });
             let ran = std::fs::read_to_string(real_dir.join("ran")).expect("the probe ran git");
             assert_eq!(ran.trim(), real_dir.join("git").display().to_string());
         });
