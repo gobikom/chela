@@ -1063,29 +1063,37 @@ mod tests {
             out.push(']');
             out
         }
-        fn best(n: usize) -> std::time::Duration {
-            let text = prefixes(n);
-            let r = SecretRedactor::new(&HashMap::new());
-            let _ = r.display_safe("[REDACTED:");
-            let mut best = std::time::Duration::from_secs(3_600);
-            for _ in 0..5 {
-                let started = std::time::Instant::now();
-                std::hint::black_box(r.display_safe(std::hint::black_box(&text)));
-                best = best.min(started.elapsed());
-            }
-            best
+        fn once(r: &SecretRedactor, text: &str) -> std::time::Duration {
+            let started = std::time::Instant::now();
+            std::hint::black_box(r.display_safe(std::hint::black_box(text)));
+            started.elapsed()
         }
+        let r = SecretRedactor::new(&HashMap::new());
+        let _ = r.display_safe("[REDACTED:");
         let n = 32 * 1024;
-        let t_n = best(n);
-        let t_8n = best(n * 8);
-        // r1 S1: an 8x larger n. A linear scan grows ~8x; a quadratic one grows ~64x.
-        // A 16x bound leaves a linear implementation headroom and fails the quadratic
-        // scan on main (measured ~62x there, ~8.2x here).
-        assert!(
-            t_8n < t_n.saturating_mul(16),
-            "t({n})={t_n:?} t({})={t_8n:?}",
-            n * 8
-        );
+        let (small_text, big_text) = (prefixes(n), prefixes(n * 8));
+        // chela#62: minimums over several rounds (more samples can only lower them), judged
+        // against the baseline measured in this run. A load spike must hit every sample of
+        // every round to fail it; the quadratic scan (~62x on main) fails all rounds.
+        // r1 S1: an 8x larger n. A linear scan grows ~8x; a quadratic one grows ~64x. A 16x
+        // bound leaves a linear implementation headroom (measured ~8.2x here).
+        let slack = std::time::Duration::from_millis(50);
+        let (mut t_n, mut t_8n) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        let mut linear = false;
+        for _ in 0..4 {
+            t_n = t_n.min((0..5).map(|_| once(&r, &small_text)).min().unwrap());
+            // A small-size runaway fails at once, before the 8n run.
+            assert!(
+                t_n < std::time::Duration::from_secs(5),
+                "t({n})={t_n:?} is over the small-size ceiling"
+            );
+            t_8n = t_8n.min((0..3).map(|_| once(&r, &big_text)).min().unwrap());
+            if t_8n < t_n.saturating_mul(16).saturating_add(slack) {
+                linear = true;
+                break;
+            }
+        }
+        assert!(linear, "t({n})={t_n:?} t({})={t_8n:?}", n * 8);
         let started = std::time::Instant::now();
         std::hint::black_box(
             SecretRedactor::new(&HashMap::new())

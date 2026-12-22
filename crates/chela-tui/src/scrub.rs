@@ -354,16 +354,34 @@ mod tests {
                 assert!(count <= input.len() / 3 && !out.is_empty());
                 elapsed
             };
-            // Best of five, so one stalled sample under load does not fail the ratio.
-            let best = |reps: usize| (0..5).map(|_| time(reps)).min().unwrap_or_default();
-            let (small, big) = (best(n), best(n * 4));
+            // chela#62: minimums over several rounds, so one stalled sample under load does
+            // not fail the ratio; a quadratic (~16x) still fails every round.
+            let (mut small, mut big) = (Duration::MAX, Duration::MAX);
+            let mut linear = false;
+            for _ in 0..4 {
+                small = small.min((0..3).map(|_| time(n)).min().unwrap_or_default());
+                // A small-size runaway fails at once, before the 4n run.
+                assert!(
+                    small < Duration::from_secs(5),
+                    "{unit:?} t(n)={small:?} is over the small-size ceiling"
+                );
+                big = big.min((0..2).map(|_| time(n * 4)).min().unwrap_or_default());
+                assert!(
+                    big < Duration::from_secs(10),
+                    "{unit:?} t(4n)={big:?} over the absolute ceiling"
+                );
+                if big
+                    < small
+                        .saturating_mul(8)
+                        .saturating_add(Duration::from_millis(50))
+                {
+                    linear = true;
+                    break;
+                }
+            }
             assert!(
-                big < small.saturating_mul(8),
+                linear,
                 "{unit:?} t(n)={small:?} t(4n)={big:?} is not under 8×"
-            );
-            assert!(
-                big < Duration::from_secs(10),
-                "{unit:?} t(4n)={big:?} over the absolute ceiling"
             );
         }
     }
