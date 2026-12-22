@@ -749,7 +749,7 @@ fn expected_file_identity_is_enforced_on_the_descriptor_read() {
         "99999999999999999999:1",
         "1:99999999999999999999",
     ] {
-        remote(bad, tok, 2);
+        assert!(remote(bad, tok, 2).contains("<dev>:<ino>"), "{bad}");
     }
     // A replaced file (same path, new inode) is refused.
     // The replacement exists while the original inode is still allocated, then is renamed over it.
@@ -771,12 +771,16 @@ fn expected_file_identity_is_enforced_on_the_descriptor_read() {
     std::os::unix::fs::symlink(&token, &last).unwrap();
     assert!(remote(&tid, last.to_str().unwrap(), 2).contains("symlink in path"));
     // Trailing `/` and `/.`, `..`, and a socket are refused, not normalised into the file.
-    for spelled in [
-        format!("{tok}/"),
-        format!("{tok}/."),
-        format!("{}/sub/../token", home.display()),
+    fs::create_dir(home.join("sub")).unwrap();
+    for (spelled, why) in [
+        (format!("{tok}/"), "must name a file"),
+        (format!("{tok}/."), "must name a file"),
+        (
+            format!("{}/sub/../token", home.display()),
+            "must not contain ..",
+        ),
     ] {
-        remote(&tid, &spelled, 2);
+        assert!(remote(&tid, &spelled, 2).contains(why), "{spelled}");
     }
     let socket = home.join("sock");
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -816,4 +820,82 @@ fn expected_file_identity_is_enforced_on_the_descriptor_read() {
     env_add(&eid, env, 0);
     assert!(env_add("1:1", env, 2).contains("file identity mismatch"));
     assert!(env_add(&eid, link.join("env").to_str().unwrap(), 2).contains("symlink in path"));
+}
+
+#[test]
+fn file_identity_refusals_name_the_cause_and_never_leak_the_secret() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(dir.path()).unwrap();
+    let token = home.join("token");
+    let envfile = home.join("env");
+    fs::write(&token, "CANARY-TOK\n").unwrap();
+    fs::write(&envfile, "A=CANARY-ENV\n").unwrap();
+    let (tid, eid) = (file_id(&token), file_id(&envfile));
+    let tok_add = |id: &str, path: &Path, code| {
+        let p = path.to_str().unwrap();
+        let args = [
+            "add",
+            "r",
+            "--url",
+            "https://example.test",
+            "--auth-token-file",
+            p,
+        ];
+        cli(
+            &home,
+            &[&args[..], &["--auth-token-file-id", id, "--replace"]].concat(),
+            code,
+        )
+    };
+    let env_add = |id: &str, path: &Path, code| {
+        let p = path.to_str().unwrap();
+        let args = ["add", "s", "--command", "/usr/bin/true", "--env-file", p];
+        cli(
+            &home,
+            &[&args[..], &["--env-file-id", id, "--replace"]].concat(),
+            code,
+        )
+    };
+    // A hardlink is the same inode: accepted.
+    let hard = home.join("hard");
+    fs::hard_link(&token, &hard).unwrap();
+    tok_add(&tid, &hard, 0);
+    // A regular file used as a directory component is refused.
+    assert!(tok_add(&tid, &hard.join("x"), 2).contains("cannot read"));
+    // A FIFO is refused without blocking, for both flags.
+    let fifo = home.join("fifo");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let fid = file_id(&fifo);
+    assert!(tok_add(&fid, &fifo, 2).contains("not a regular file"));
+    assert!(env_add(&fid, &fifo, 2).contains("not a regular file"));
+    // A token file over 8 KiB is refused with the id flag.
+    let big = home.join("big");
+    fs::write(&big, "CANARY-BIG".repeat(1000)).unwrap();
+    let out = tok_add(&file_id(&big), &big, 2);
+    assert!(out.contains("larger than 8 KiB"));
+    assert!(!out.contains("CANARY"), "{out}");
+    // Unreadable files exit 2 with a cause for both flags (root ignores modes).
+    if unsafe { libc::geteuid() } != 0 {
+        for f in [&token, &envfile] {
+            fs::set_permissions(f, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let out = tok_add(&tid, &token, 2);
+        assert!(out.contains("permission denied"), "{out}");
+        assert!(!out.contains("CANARY"), "{out}");
+        let out = env_add(&eid, &envfile, 2);
+        assert!(out.contains("permission denied"), "{out}");
+        assert!(!out.contains("CANARY"), "{out}");
+    }
+    // A missing env file with the id flag also exits 2.
+    assert!(env_add(&eid, &home.join("gone"), 2).contains("not found"));
+    // Mismatch refusals do not echo contents.
+    fs::set_permissions(&envfile, fs::Permissions::from_mode(0o600)).unwrap();
+    let out = env_add("1:1", &envfile, 2);
+    assert!(out.contains("file identity mismatch"));
+    assert!(!out.contains("CANARY"), "{out}");
 }

@@ -598,7 +598,12 @@ dev and inode and require a regular file. A symlink anywhere in the path (pass a
 path; parent components are opened directory-only), a path ending in `/` or `/.`, a `..`
 component, a non-regular file (a socket included) or a different file is refused with exit 2
 and a message naming the cause (`symlink in path (not followed)`, `not a regular file`,
-`file identity mismatch`, ...). Without the flags behaviour is unchanged.
+`file identity mismatch`, ...); with the id flags an unreadable or missing file also exits 2
+(for `--env-file` too). Without the flags behaviour is unchanged. A symlink anywhere in the
+path is refused, including system links such as macOS `/tmp`, `/var` and `$TMPDIR`
+(`/var/folders/...`), so the caller must pass a canonical (realpath) path. The check binds
+the inode, not the content: a hardlink to the same file is accepted, and an in-place edit
+of that file after it was authorised is read as is.
 `chela mcp check` checks executable paths and HTTP(S) URL syntax in name order.
 It does not launch servers, use the network, or support `--probe`.
 
@@ -610,7 +615,7 @@ Keep secrets in `env`, not arguments, and keep config and backups private. Edits
 
 | Exit | Errors |
 | --- | --- |
-| 1 | `check` found an invalid server definition (E0); an `add --env-file` read or parse failure (without `--env-file-id`). |
+| 1 | `check` found an invalid server definition (E0); an `add --env-file` read failure (without `--env-file-id`) or parse failure. |
 | 2 | Invalid flags or configuration; the edit was refused, including a file-identity refusal. Token-file errors identify the path and cause (E11); values starting with `-` are invalid for `--command`, `--url`, and `--auth-token-file` (E13). |
 | 3 | Config path, lock, concurrent edit, or I/O failure. If directory sync fails after rename, the edit is committed but not confirmed durable: stderr says `config.json updated, but directory sync failed`. |
 

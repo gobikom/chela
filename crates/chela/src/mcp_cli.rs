@@ -215,6 +215,15 @@ fn read_env(
     let unreadable = |_| (1, "error: cannot read --env-file".into());
     let mut file = open_checked(path, id).map_err(|e| match e {
         OpenError::Refused(why) => usage(&format!("--env-file: {why}")),
+        OpenError::Io(e) if id.is_some() => usage(&format!(
+            "--env-file {}: {}",
+            path.display(),
+            match e.kind() {
+                io::ErrorKind::NotFound => "not found".to_string(),
+                io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+                _ => format!("cannot read: {}", cause(&e)),
+            }
+        )),
         OpenError::Io(e) => unreadable(e),
     })?;
     if !file.metadata().map_err(unreadable)?.is_file() {
@@ -323,6 +332,9 @@ fn open_checked(path: &Path, id: Option<(u64, u64)>) -> Result<File, OpenError> 
             .map_err(|_| OpenError::Refused("path contains NUL"))?;
         let last = index + 1 == names.len();
         let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        if last {
+            flags |= libc::O_NOCTTY;
+        }
         if !last {
             flags |= libc::O_DIRECTORY;
         }
