@@ -1039,6 +1039,8 @@ fn run_framed_loop(
         },
     };
 
+    // chela#339: the loop is over; a stalled-stderr watchdog must not cut the teardown short.
+    crate::interactive_signals::mark_orderly_shutdown();
     // Halt and drain FIRST, then join the reader (it sees the halt at its
     // next poll), so no ack can land after process_end.
     let undelivered = demux.close_and_drain();

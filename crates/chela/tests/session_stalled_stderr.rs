@@ -278,3 +278,59 @@ fn one_sigterm_with_a_healthy_stderr_still_exits_cleanly() {
         "the first-signal line is still written on a healthy stderr:\n{text}"
     );
 }
+
+/// chela#339 round 1: a reader that is merely slow loses nothing. The pipe is full, one
+/// SIGTERM, and the reader resumes at about 400 ms: both lines main would deliver (the
+/// first-signal line and the turn-interrupted line) arrive, and the exit code is main's (0).
+/// Failed on the first head, whose raw writer dropped each line after 200 ms.
+#[test]
+fn a_slow_reader_still_gets_every_line_and_the_clean_exit_code() {
+    let mut stalled = None;
+    let mut session = start_in_flight("term-slow-reader", |dir| {
+        let s = StalledStderr::new(dir);
+        let end = s.child_end();
+        stalled = Some(s);
+        end
+    });
+    let mut stalled = stalled.expect("stalled stderr");
+    std::thread::sleep(Duration::from_millis(300));
+    let mut text = stalled.drain();
+    stalled.stall();
+    let started = Instant::now();
+    signal(&session.child, libc::SIGTERM);
+    std::thread::sleep(Duration::from_millis(400));
+    let status = loop {
+        text.push_str(&stalled.drain());
+        if let Some(status) = session.child.try_wait().expect("try_wait") {
+            text.push_str(&stalled.drain());
+            break status;
+        }
+        assert!(
+            started.elapsed() < EXIT_BOUND,
+            "no exit; stderr so far:\n{text}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        text.contains("chela: received signal 15; ending the session"),
+        "the first-signal line was lost to a slow reader:\n{text}"
+    );
+    assert!(
+        text.contains("turn interrupted"),
+        "the turn-interrupted line was lost to a slow reader:\n{text}"
+    );
+    assert_eq!(status.code(), Some(0), "same exit code as main: {status:?}");
+}
+
+/// chela#339 round 1: a stderr whose reader is gone (EPIPE) is a failed write, not a stall:
+/// the exit is the clean one, the same as on main.
+#[test]
+fn one_sigterm_with_a_closed_stderr_reader_exits_cleanly() {
+    let mut session = start_in_flight("term-epipe", |_| Stdio::piped());
+    drop(session.child.stderr.take()); // the reader goes away: every write is EPIPE
+    let started = Instant::now();
+    signal(&session.child, libc::SIGTERM);
+    let status = wait_exit(&mut session.child, EXIT_BOUND).expect("exit");
+    assert!(started.elapsed() < EXIT_BOUND);
+    assert_eq!(status.code(), Some(0), "same exit code as main: {status:?}");
+}
