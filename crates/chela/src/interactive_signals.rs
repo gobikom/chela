@@ -87,11 +87,26 @@ impl<F: Fn()> Drop for TerminalGuard<F> {
 /// process at once with `128 + signal`, without waiting for the running turn —
 /// the escape from a turn the first signal could not stop. A sigwait error
 /// ends the loop; the guard's drop then reports a dead signal thread.
+#[cfg(test)]
 pub(crate) fn collect_signals<F: Fn()>(
+    guard: TerminalGuard<F>,
+    seen: &AtomicBool,
+    wait: impl FnMut() -> Result<libc::c_int, libc::c_int>,
+    exit: impl Fn(libc::c_int),
+) {
+    collect_signals_with(guard, seen, wait, exit, |_| {});
+}
+
+/// [`collect_signals`] with `on_stalled`: called with the signal when the first-signal line
+/// stalled past its bound, i.e. stderr is wedged and the main thread may be blocked in it (it
+/// cannot be relied on to wind the session down; chela#339). Production starts the
+/// watchdog exit there; the loop keeps collecting, so a second signal still exits at once.
+pub(crate) fn collect_signals_with<F: Fn()>(
     guard: TerminalGuard<F>,
     seen: &AtomicBool,
     mut wait: impl FnMut() -> Result<libc::c_int, libc::c_int>,
     exit: impl Fn(libc::c_int),
+    on_stalled: impl Fn(libc::c_int),
 ) {
     let mut guard = Some(guard);
     loop {
@@ -102,9 +117,11 @@ pub(crate) fn collect_signals<F: Fn()>(
                 // the next sigwait (the second signal's forced exit).
                 seen.store(true, Ordering::SeqCst);
                 drop(guard.take()); // publish + cancel
-                force_exit_line(&format!(
+                if force_exit_line_stalled(&format!(
                     "chela: received signal {signal}; ending the session"
-                ));
+                )) {
+                    on_stalled(signal);
+                }
             }
             Ok(signal) => {
                 force_exit_line(&format!(
@@ -122,6 +139,60 @@ pub(crate) fn collect_signals<F: Fn()>(
             }
         }
     }
+}
+
+/// chela#339: how long a session whose first-signal line stalled (stderr wedged) is given
+/// to end by itself before the signal thread's watchdog forces the exit. A healthy
+/// wind-down takes about 0.5 s; the watchdog never runs on a healthy stderr.
+const STALLED_STDERR_EXIT_GRACE: Duration = Duration::from_secs(1);
+
+/// chela#339: once the session has started its orderly shutdown the watchdog stands down,
+/// but not forever: a shutdown that is itself wedged on stderr is still ended at this
+/// total, measured from the stall.
+const STALLED_STDERR_ORDERLY_CAP: Duration = Duration::from_secs(10);
+
+/// Set by the session when it leaves its main loop for the orderly shutdown.
+static ORDERLY_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// The session reached its orderly shutdown: a pending stalled-stderr watchdog must not cut
+/// it short (chela#339).
+pub(crate) fn mark_orderly_shutdown() {
+    ORDERLY_SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+/// The session-mode forced exit: the restore-then-sweep sequence, then `_exit`.
+fn session_force_exit(code: libc::c_int) {
+    session_force_exit_sequence();
+    // SAFETY: immediate process exit; no Rust state is relied on after it.
+    unsafe { libc::_exit(code) }
+}
+
+/// chela#339: the first signal found stderr stalled, so the main thread may be blocked in an
+/// `eprintln!` and can never end the session. After `grace` this separate thread runs
+/// `exit(128 + signal)` unless `orderly` says the session is already winding down (a clean
+/// wind-down slower than the grace still exits 0); even then it exits at `cap` in total.
+/// The signal thread keeps collecting meanwhile. A spawn failure leaves the second signal
+/// as the way out (there is nowhere to report it: stderr is stalled). The forced sequence
+/// writes nothing of its own in session mode (the tty restore is a no-op, the sweep report
+/// only names failures) and every write in it is bounded and abandoned at `_exit`.
+fn spawn_stalled_stderr_exit(
+    grace: Duration,
+    cap: Duration,
+    signal: libc::c_int,
+    orderly: impl Fn() -> bool + Send + 'static,
+    exit: impl FnOnce(libc::c_int) + Send + 'static,
+) -> bool {
+    std::thread::Builder::new()
+        .name("chela-stalled-exit".to_string())
+        .spawn(move || {
+            let started = Instant::now();
+            std::thread::sleep(grace);
+            while orderly() && started.elapsed() < cap {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            exit(128 + signal);
+        })
+        .is_ok()
 }
 
 /// The sigwait collector. On a terminal signal it cancels the running turn
@@ -147,7 +218,7 @@ impl SignalThread {
         std::thread::Builder::new()
             .name("chela-signal".to_string())
             .spawn(move || {
-                collect_signals(
+                collect_signals_with(
                     guard,
                     &seen,
                     || {
@@ -158,10 +229,15 @@ impl SignalThread {
                             error => Err(error),
                         }
                     },
-                    |code| {
-                        session_force_exit_sequence();
-                        // SAFETY: immediate process exit; no Rust state is relied on after it.
-                        unsafe { libc::_exit(code) }
+                    session_force_exit,
+                    |signal| {
+                        spawn_stalled_stderr_exit(
+                            STALLED_STDERR_EXIT_GRACE,
+                            STALLED_STDERR_ORDERLY_CAP,
+                            signal,
+                            || ORDERLY_SHUTDOWN.load(Ordering::SeqCst),
+                            session_force_exit,
+                        );
                     },
                 );
             })
@@ -478,10 +554,16 @@ fn plain_force_exit_sequence_with(sweep: &dyn Fn() -> Vec<String>, restore: &dyn
 /// dropped on purpose (chela#80 item 11): a diagnostic that cannot be delivered has nowhere
 /// else to go, and reporting its failure would recurse into the same stalled writer.
 fn force_exit_line(line: &str) {
-    chela_policy::bounded_stderr::bounded_stderr_line(
+    force_exit_line_stalled(line);
+}
+
+/// [`force_exit_line`] that reports whether the line missed its bound: a stall. A write
+/// error (EPIPE, a closed fd 2) is not a stall (chela#339).
+fn force_exit_line_stalled(line: &str) -> bool {
+    chela_policy::bounded_stderr::bounded_stderr_outcome(
         line,
         chela_policy::bounded_stderr::FORCE_EXIT_STDERR_WAIT,
-    );
+    ) == chela_policy::bounded_stderr::LineOutcome::Stalled
 }
 
 fn plain_force_exit(code: libc::c_int) {
@@ -1489,6 +1571,168 @@ mod tests {
             "the bounded override never saw the line: {:?}",
             recorder.text()
         );
+    }
+
+    /// chela#339: a first-signal line that misses its bound reports the stall to
+    /// `on_stalled` with the signal, once; the loop keeps collecting.
+    #[test]
+    fn a_stalled_first_signal_line_starts_the_stalled_exit() {
+        let recorder = StalledRecorder::default();
+        let guard = TerminalGuard {
+            flag: Arc::new(AtomicBool::new(false)),
+            cancel: || {},
+        };
+        let seen = AtomicBool::new(false);
+        let mut signals = vec![Ok(libc::SIGTERM), Err(libc::EINVAL)].into_iter();
+        let stalled = Cell::new(Vec::new());
+        recorder.install();
+        collect_signals_with(
+            guard,
+            &seen,
+            || signals.next().unwrap_or(Err(libc::EINVAL)),
+            |_| panic!("one signal must not take the second-signal exit"),
+            |signal| {
+                let mut all = stalled.take();
+                all.push(signal);
+                stalled.set(all);
+            },
+        );
+        chela_policy::bounded_stderr::set_stderr_for_tests(None);
+        assert_eq!(stalled.take(), vec![libc::SIGTERM]);
+    }
+
+    /// chela#339 control: a healthy stderr never starts the stalled exit.
+    #[test]
+    fn a_delivered_first_signal_line_does_not_start_the_stalled_exit() {
+        #[derive(Clone, Default)]
+        struct Healthy(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Healthy {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let healthy = Healthy::default();
+        let sink = healthy.clone();
+        chela_policy::bounded_stderr::set_stderr_for_tests(Some(std::rc::Rc::new(move || {
+            Box::new(sink.clone())
+        })));
+        let guard = TerminalGuard {
+            flag: Arc::new(AtomicBool::new(false)),
+            cancel: || {},
+        };
+        let seen = AtomicBool::new(false);
+        let mut signals = vec![Ok(libc::SIGINT), Err(libc::EINVAL)].into_iter();
+        collect_signals_with(
+            guard,
+            &seen,
+            || signals.next().unwrap_or(Err(libc::EINVAL)),
+            |_| panic!("no exit"),
+            |_| panic!("a healthy stderr must not start the stalled exit"),
+        );
+        chela_policy::bounded_stderr::set_stderr_for_tests(None);
+        assert!(String::from_utf8_lossy(&healthy.0.lock().unwrap())
+            .contains("chela: received signal 2; ending the session"));
+    }
+
+    /// chela#339: the watchdog thread runs the exit with `128 + signal` after the grace,
+    /// off the signal thread (the caller returns at once).
+    #[test]
+    fn the_stalled_exit_runs_off_thread_after_the_grace() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        assert!(spawn_stalled_stderr_exit(
+            Duration::from_millis(150),
+            Duration::from_secs(5),
+            libc::SIGTERM,
+            || false,
+            move |code| sender.send(code).expect("send"),
+        ));
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "the caller waited for the grace"
+        );
+        let code = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the watchdog never ran the exit");
+        assert_eq!(code, 128 + libc::SIGTERM);
+        assert!(started.elapsed() >= Duration::from_millis(150));
+    }
+
+    /// chela#339 round 1: a clean wind-down slower than the grace is not converted. The
+    /// session marks its orderly shutdown inside the grace and takes longer than the grace
+    /// to finish; the watchdog never forces the exit while it is still winding down.
+    #[test]
+    fn a_slow_orderly_shutdown_is_not_forced_by_the_watchdog() {
+        let orderly = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let seen = orderly.clone();
+        assert!(spawn_stalled_stderr_exit(
+            Duration::from_millis(150),
+            Duration::from_secs(30),
+            libc::SIGTERM,
+            move || seen.load(Ordering::SeqCst),
+            move |code| sender.send(code).expect("send"),
+        ));
+        std::thread::sleep(Duration::from_millis(50));
+        orderly.store(true, Ordering::SeqCst); // the shutdown starts inside the grace...
+        assert!(
+            receiver.recv_timeout(Duration::from_millis(900)).is_err(),
+            "...and takes six times the grace: the watchdog must not force the exit"
+        );
+    }
+
+    /// chela#339 round 1: standing down is bounded; a shutdown wedged past the cap is ended.
+    #[test]
+    fn an_orderly_shutdown_wedged_past_the_cap_is_still_forced() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        assert!(spawn_stalled_stderr_exit(
+            Duration::from_millis(50),
+            Duration::from_millis(300),
+            libc::SIGINT,
+            || true,
+            move |code| sender.send(code).expect("send"),
+        ));
+        assert_eq!(
+            receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("forced"),
+            128 + libc::SIGINT
+        );
+    }
+
+    /// chela#339 round 1: a first-signal write that fails (EPIPE) is not a stall.
+    #[test]
+    fn a_failed_first_signal_write_does_not_start_the_stalled_exit() {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        chela_policy::bounded_stderr::set_stderr_for_tests(Some(std::rc::Rc::new(|| {
+            Box::new(Broken)
+        })));
+        let guard = TerminalGuard {
+            flag: Arc::new(AtomicBool::new(false)),
+            cancel: || {},
+        };
+        let seen = AtomicBool::new(false);
+        let mut signals = vec![Ok(libc::SIGTERM), Err(libc::EINVAL)].into_iter();
+        collect_signals_with(
+            guard,
+            &seen,
+            || signals.next().unwrap_or(Err(libc::EINVAL)),
+            |_| panic!("no exit"),
+            |_| panic!("a write error is not a stall"),
+        );
+        chela_policy::bounded_stderr::set_stderr_for_tests(None);
     }
 
     /// chela#80 item 1b: the session collector's `sigwait failed` line is bounded and goes

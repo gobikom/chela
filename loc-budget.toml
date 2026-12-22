@@ -1410,7 +1410,8 @@ chela-store = 597
 # 4541 -> 4679 (chela#59, Refs #43, loc_bump): exact +138 over origin/main d063da3, the SweepTarget owner hook in the process registry, per-group sweep routing and the test-support signal recorder. Measured via scripts/loc-gate.sh. No cap lowered.
 # 4679 -> 4681 (chela#59 round 1, Refs #43): exact +2 against the first head, a cfg line on the unix only Arc import. Net +140 over origin/main d063da3. Measured via scripts/loc-gate.sh.
 # 4681 -> 4740 (chela#68, synced over #326, Refs #43): main measured 4681 plus the PR delta +59 (inline repo_root module and the is_committed_and_clean walk). Measured via scripts/loc-gate.sh.
-chela-policy = 4740
+# 4740 -> 4768 (chela#339 round 1, Refs #80, Refs #43): the LineOutcome tri-state so a write error is told from a stall. Measured via scripts/loc-gate.sh.
+chela-policy = 4768
 # 1500 -> 1750 (chela#226): TextRenderer (~200 LOC) + log_only factory (~20 LOC).
 # 1750 -> 1850 (chela#504): markdown table renderer + unicode-width.
 # 1850 -> 2150 (chela#517): 17 kernel+UX improvements — B1 bash description display,
@@ -2213,7 +2214,8 @@ chela-tui = 3959
 # 24667 -> 25016 (chela#281 part a, synced over #145, Refs #43): /orchestrate start status stop in the plain REPL with session-narrowing refusals, main + PR delta. Measured via scripts/loc-gate.sh.
 # 25016 -> 25055 (chela#80 items 10 and 11, synced over #342 and #344, Refs #43): session forced exit restores the tty before kill_all, honest missed-flush report, docs. Measured via scripts/loc-gate.sh.
 # 25055 -> 25230 (chela#281 part b incl. round 1, synced over #343 and #345, Refs #43): /tasks passthrough and command_reply event, rendered and scrubbed in chela-tui. Measured via scripts/loc-gate.sh.
-chela = 25230
+# 25230 -> 25297 (chela#339 round 1, Refs #80, Refs #43): the stalled-stderr watchdog exit in the session signal thread, armed only on a real stall and standing down once the orderly shutdown has started. Measured via scripts/loc-gate.sh.
+chela = 25297
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

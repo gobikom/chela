@@ -117,25 +117,101 @@ pub mod bounded_stderr {
         Box::new(std::io::stderr())
     }
 
+    /// How a bounded line write ended (chela#339): a stall is only a missed deadline, never a
+    /// write error (EPIPE, a closed descriptor) or a thread that did not spawn.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum LineOutcome {
+        Delivered,
+        Failed,
+        Stalled,
+    }
+
     /// Write `line` plus a newline to `writer` on a helper thread; wait at most `wait`.
-    /// False when the write stalled, failed or the thread did not spawn (it is abandoned).
-    pub fn bounded_line_to<W: Write + Send + 'static>(
+    /// The helper is abandoned on a stall and still delivers the line when the reader resumes.
+    pub fn bounded_line_outcome<W: Write + Send + 'static>(
         mut writer: W,
         line: &str,
         wait: Duration,
-    ) -> bool {
+    ) -> LineOutcome {
         let line = line.to_owned();
         let (done, finished) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().spawn(move || {
             let ok = writeln!(writer, "{line}").is_ok() && writer.flush().is_ok();
             let _ = done.send(ok);
         });
-        spawned.is_ok() && finished.recv_timeout(wait).unwrap_or(false)
+        if spawned.is_err() {
+            return LineOutcome::Failed;
+        }
+        match finished.recv_timeout(wait) {
+            Ok(true) => LineOutcome::Delivered,
+            Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => LineOutcome::Failed,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => LineOutcome::Stalled,
+        }
+    }
+
+    /// Write `line` plus a newline to `writer` on a helper thread; wait at most `wait`.
+    /// False when the write stalled, failed or the thread did not spawn (it is abandoned).
+    pub fn bounded_line_to<W: Write + Send + 'static>(
+        writer: W,
+        line: &str,
+        wait: Duration,
+    ) -> bool {
+        bounded_line_outcome(writer, line, wait) == LineOutcome::Delivered
     }
 
     /// [`bounded_line_to`] on [`stderr_writer`]; never panics.
     pub fn bounded_stderr_line(line: &str, wait: Duration) -> bool {
         bounded_line_to(stderr_writer(), line, wait)
+    }
+
+    /// [`bounded_line_outcome`] on [`stderr_writer`].
+    pub fn bounded_stderr_outcome(line: &str, wait: Duration) -> LineOutcome {
+        bounded_line_outcome(stderr_writer(), line, wait)
+    }
+
+    #[cfg(test)]
+    mod outcome_tests {
+        use super::{bounded_line_outcome, LineOutcome};
+        use std::io::Write;
+        use std::time::Duration;
+
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct Hangs(std::sync::mpsc::Receiver<()>);
+        impl Write for Hangs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// chela#339: only a missed deadline is a stall; a write error is a failure.
+        #[test]
+        fn outcome_tells_stall_from_failure_from_delivery() {
+            let wait = Duration::from_millis(100);
+            assert_eq!(
+                bounded_line_outcome(Vec::new(), "x", wait),
+                LineOutcome::Delivered
+            );
+            assert_eq!(bounded_line_outcome(Broken, "x", wait), LineOutcome::Failed);
+            let (release, hung) = std::sync::mpsc::channel();
+            assert_eq!(
+                bounded_line_outcome(Hangs(hung), "x", wait),
+                LineOutcome::Stalled
+            );
+            let _ = release.send(());
+        }
     }
 }
 
