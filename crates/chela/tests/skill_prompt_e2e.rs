@@ -104,6 +104,12 @@ impl Session {
     /// `files`: (relative path, bytes) written into the session root before the kernel starts,
     /// so skills under `.claude/commands/` are discovered at startup.
     fn start(tag: &str, files: &[(&str, &[u8])]) -> Self {
+        Self::start_with(tag, files, false)
+    }
+
+    /// As [`Self::start`]; `approval_channel` adds `--approval-channel` (Linux only), which
+    /// the user-authority frames (`external_edit`, `share`, `user_shell`) need.
+    fn start_with(tag: &str, files: &[(&str, &[u8])], approval_channel: bool) -> Self {
         let root = std::env::temp_dir().join(format!("chela-65c-e2e-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for dir in ["home/.config/chela", "chela-home", "tmp"] {
@@ -118,9 +124,13 @@ impl Session {
         }
         let bodies = Arc::default();
         let url = mock_provider(Arc::clone(&bodies));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
-            .args(["--interactive", "--input-format", "stream-json"])
-            .args(["--policy", "allow-all"])
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+        cmd.args(["--interactive", "--input-format", "stream-json"])
+            .args(["--policy", "allow-all"]);
+        if approval_channel {
+            cmd.arg("--approval-channel");
+        }
+        let mut child = cmd
             .current_dir(&root)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -291,6 +301,35 @@ fn a_prompt_skill_loads_for_one_turn_only() {
         .expect("event");
     assert_eq!(loaded["name"], "recap");
     assert_eq!(kinds.iter().filter(|k| *k == "skill_loaded").count(), 1);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A skill turn gets the same pending notes a plain prompt gets: a file the user edited in
+/// their own editor is announced in that turn's request, not held back for the next prompt.
+// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_skill_turn_carries_the_pending_edit_note() {
+    let mut session = Session::start_with(
+        "edit-note",
+        &[
+            (".claude/commands/recap.md", RECAP),
+            ("edited.txt", b"v1\n"),
+        ],
+        true,
+    );
+    session.send(json!({"type": "external_edit", "id": "e1", "path": "edited.txt"}));
+    session.wait_for("external_edit ack", |e| {
+        e["type"] == "input_ack" && e["input_id"] == "e1"
+    });
+    session.send(json!({"type": "prompt", "id": "p1", "text": "the diff", "skill": "recap"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let bodies = session.bodies();
+    assert_eq!(bodies.len(), 1, "provider requests");
+    assert!(bodies[0].contains("[system note]"), "{}", bodies[0]);
+    assert!(bodies[0].contains("`edited.txt`"), "{}", bodies[0]);
+    assert!(bodies[0].contains("ARGUMENTS:\\nthe diff"), "{}", bodies[0]);
+    let (_, root) = session.finish();
     let _ = std::fs::remove_dir_all(root);
 }
 

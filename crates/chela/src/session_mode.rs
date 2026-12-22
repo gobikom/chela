@@ -1144,6 +1144,9 @@ fn run_framed_loop(
                 // The kernel prepends the plan notes queued since the last turn.
                 let result = if let Some((name, (user_msg, skill_context))) = skill_turn {
                     emitter.emit_lossy(&Event::SkillLoaded { name });
+                    // The same pending edit notes and shared shell blocks a plain
+                    // prompt gets, so a skill turn is not run on stale file knowledge.
+                    let user_msg = ledger.prompt_with_shared(&user_msg);
                     runtime.run_turn_with_skill(&user_msg, &skill_context)
                 } else {
                     runtime.run_turn(ledger.prompt_with_shared(field("text")))
