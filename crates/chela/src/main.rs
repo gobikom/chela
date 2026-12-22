@@ -89,6 +89,10 @@ fn subscription_auth_applies(model: &str) -> bool {
     chela_providers::ProviderKind::detect(model) == chela_providers::ProviderKind::Anthropic
 }
 
+/// Appended to explicit help only, so the shared usage text (and every parse-error stderr that
+/// prints it) stays byte-identical (chela#50 part B).
+const LOGIN_JSON_HELP: &str = "\nLOGIN JSON:\n    chela login <codex|grok> --json  # NDJSON events on stdout, for GUI clients\n    One JSON object per line: `device_code` (the user_code and verification_uri to show),\n    `waiting`, `authorized` (sign-in approved, storing it), then exactly one of `login_complete`\n    or `login_failed` (a fixed `code` and `retryable`, never a response body, token or path).\n    Nothing is stored before the sign-in succeeds. If stdout closes, the login stops and\n    nothing is stored. End of output with no `login_complete` or `login_failed` means the\n    login was cancelled (signal) or crashed: treat it as failed. claude-sub has no JSON login\n    yet (`unsupported_provider`, exit 2).\n";
+
 const USAGE: &str = "\
 chela — the lean, learning agent harness
 
@@ -490,6 +494,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         Ok(Cli::Help) => {
             // Append only to explicit help so legacy parse-error stderr stays byte-identical.
             print!("{USAGE}\nPROACTIVE ONE-SHOT:\n    -p <task> --proactive --proactive-max-wall <duration>\n    Use -p - to read stdin. STOP exits 8; the wall limit exits 9.\n");
+            print!("{LOGIN_JSON_HELP}");
             ProcessExitCode::SUCCESS
         }
         Ok(Cli::Version) => {
@@ -508,6 +513,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             Ok(()) => ProcessExitCode::SUCCESS,
             Err(code) => exit(code),
         },
+        Ok(Cli::LoginJson { target }) => status_exit(login_cli::run_login_json(target)),
         Ok(Cli::Logout { target, json }) => status_exit(login_cli::run_logout(target, json)),
         Ok(Cli::Models {
             json,
@@ -659,9 +665,11 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             if matches!(
                 args.first().map(String::as_str),
                 Some("models" | "auth" | "logout")
-            ) || (args.first().is_some_and(|arg| arg == "usage")
-                && matches!(args.get(1).map(String::as_str), Some("grok" | "--json"))
+            ) || (args.first().is_some_and(|arg| arg == "login")
                 && args.iter().any(|arg| arg == "--json"))
+                || (args.first().is_some_and(|arg| arg == "usage")
+                    && matches!(args.get(1).map(String::as_str), Some("grok" | "--json"))
+                    && args.iter().any(|arg| arg == "--json"))
             {
                 // Status parsing never starts a session or opens an event log.
                 eprintln!("chela: {message}");
@@ -1070,6 +1078,11 @@ enum Cli {
     LoginCodex,
     /// chela#1240: xAI Grok subscription device-code login.
     LoginGrok,
+    /// chela#50 part B: `login [provider] --json` (NDJSON). Plain `login` forms keep their
+    /// own variants above.
+    LoginJson {
+        target: login_cli::LoginTarget,
+    },
     /// chela#50: `logout <provider> [--json]`.
     Logout {
         target: login_cli::LogoutTarget,
@@ -1167,6 +1180,10 @@ impl Cli {
         }
         if args.iter().any(|a| a == "-V" || a == "--version") {
             return Ok(Self::Version);
+        }
+        if args[0] == "login" && args.iter().any(|a| a == "--json") {
+            let target = login_cli::parse_login_json(&args[1..])?;
+            return Ok(Self::LoginJson { target });
         }
         if args[0] == "login" {
             if args.len() > 1 {
@@ -18554,6 +18571,26 @@ truncated-stream gap"
         );
         assert!(Cli::parse(&args(&["logout"])).is_err());
         assert_eq!(Cli::parse(&args(&["login"])), Ok(Cli::Login));
+    }
+
+    /// chela#50 part B: `--json` selects the NDJSON variant; every plain `login` form keeps
+    /// its own variant and its errors.
+    #[test]
+    fn login_json_parses_to_its_own_variant_and_plain_forms_are_unchanged() {
+        use crate::login_cli::LoginTarget;
+        for (words, target) in [
+            (&["login", "codex", "--json"][..], LoginTarget::Codex),
+            (&["login", "--json", "grok"], LoginTarget::Grok),
+            (&["login", "--json"], LoginTarget::Claude),
+            (&["login", "openai", "--json"], LoginTarget::Unsupported),
+        ] {
+            assert_eq!(Cli::parse(&args(words)), Ok(Cli::LoginJson { target }));
+        }
+        assert!(Cli::parse(&args(&["login", "codex", "x", "--json"])).is_err());
+        assert_eq!(Cli::parse(&args(&["login", "codex"])), Ok(Cli::LoginCodex));
+        assert_eq!(Cli::parse(&args(&["login", "grok"])), Ok(Cli::LoginGrok));
+        assert_eq!(Cli::parse(&args(&["login"])), Ok(Cli::Login));
+        assert!(!super::USAGE.contains("--json  # NDJSON"));
     }
 
     #[test]

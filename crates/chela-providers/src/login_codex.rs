@@ -20,6 +20,10 @@ const JWT_CLAIM_NS: &str = "https://api.openai.com/auth";
 const POLL_INTERVAL_DEFAULT_SECS: u64 = 5;
 const POLL_TIMEOUT_SECS: u64 = 15 * 60;
 
+/// The words both device-code polls put in their timeout error; the JSON login classifies a
+/// timeout by this one constant (chela#50 part B), so a rewording cannot split them.
+pub const LOGIN_TIMED_OUT: &str = "login timed out after";
+
 pub struct DeviceCodeInfo {
     pub user_code: String,
     pub verification_uri: String,
@@ -163,7 +167,7 @@ async fn poll_for_auth_at(
                 .map(|last| format!(" (last error: {last})"))
                 .unwrap_or_default();
             return Err(err(format!(
-                "device code login timed out after {} minutes{last}",
+                "device code {LOGIN_TIMED_OUT} {} minutes{last}",
                 timeout.as_secs() / 60
             )));
         }
@@ -559,6 +563,7 @@ mod tests {
             .expect_err("never approved")
             .to_string();
         assert!(message.contains("timed out"), "{message}");
+        assert!(message.contains(LOGIN_TIMED_OUT), "{message}");
         assert!(message.contains("429"), "last error named: {message}");
     }
 

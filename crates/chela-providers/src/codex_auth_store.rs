@@ -418,6 +418,18 @@ pub fn save_login_in(store: AuthStore, profile: &str, auth: &CodexAuth) -> Resul
     save_in(store, profile, auth)
 }
 
+/// [`save_login_in`] with the failure kind kept (chela#50 part B): the JSON login maps the
+/// kinds to fixed codes without parsing a message. Same lock, same save; nothing is written
+/// unless the lock was taken.
+pub fn save_login_checked(
+    store: AuthStore,
+    profile: &str,
+    auth: &CodexAuth,
+) -> Result<(), ClearError> {
+    let _lock = try_lock_profile(store, profile)?;
+    save_in(store, profile, auth).map_err(|_| ClearError::Failed)
+}
+
 /// Why a logout clear did not happen. Fixed kinds only: no path or error text crosses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClearError {
@@ -1233,6 +1245,50 @@ mod tests {
             assert!(!dir.join("default.json").exists(), "{store:?}");
             assert!(!dir.join("default.lock").exists(), "{store:?}: lock left");
         }
+    }
+
+    /// chela#50 part B: the checked login save reports a held lock as `Locked` and a symlinked
+    /// store directory as `Unsafe`, writes nothing then, and a clean save lands 0600.
+    #[test]
+    fn checked_login_save_reports_lock_and_symlink_kinds_and_writes_nothing() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let _guard = crate::test_env_lock();
+        let home = ChelaHome::new("chela-login-checked");
+        let dir = home.1.join("codex-auth");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let held = acquire_lock(
+            &dir.join("default.lock"),
+            LOCK_STALE,
+            std::time::Duration::from_millis(50),
+        )
+        .expect("take the lock first");
+        assert_eq!(
+            save_login_checked(AuthStore::Codex, "default", &fake_auth()),
+            Err(ClearError::Locked)
+        );
+        assert!(
+            !dir.join("default.json").exists(),
+            "nothing written while locked"
+        );
+        drop(held);
+        save_login_checked(AuthStore::Codex, "default", &fake_auth()).expect("clean save");
+        let mode = std::fs::metadata(dir.join("default.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let target = home.1.join("elsewhere");
+        std::fs::create_dir_all(&target).unwrap();
+        symlink(&target, home.1.join("grok-auth")).unwrap();
+        assert_eq!(
+            save_login_checked(AuthStore::Grok, "default", &fake_auth()),
+            Err(ClearError::Unsafe)
+        );
+        assert!(
+            std::fs::read_dir(&target).unwrap().next().is_none(),
+            "nothing written through the link"
+        );
     }
 
     /// chela#50: nothing stored is `Ok(false)`, creates no store directory, and a second clear
