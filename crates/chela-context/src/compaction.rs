@@ -18,7 +18,7 @@ use crate::session::{
 /// A rough proxy, and deliberately only ever used as one. It sizes "how much do I
 /// have to drop"; it never answers "should I compact at all" — that comes from the
 /// provider's own token counts through `TokenBudget` (chela#108).
-const CHARS_PER_TOKEN: usize = 4;
+pub const CHARS_PER_TOKEN: usize = 4;
 
 /// Chars of budget granted per token by the oversized-message rescue. Generous
 /// (~3-4 chars per token, and the estimate already rounds up) because the rescue
