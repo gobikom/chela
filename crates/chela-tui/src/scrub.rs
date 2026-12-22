@@ -37,6 +37,32 @@ fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Whether a word may start at `i`: not after a word character, but a JSON-escaped break or
+/// tab (`\n`, `\r`, `\t` as text) before it is a boundary (chela#67).
+fn word_start(b: &[u8], i: usize) -> bool {
+    i == 0
+        || !is_word(b[i - 1])
+        || i >= 2 && b[i - 2] == b'\\' && matches!(b[i - 1], b'n' | b'r' | b't')
+}
+
+/// chela#54: the length of the run of whole `[REDACTED:<label>]` markers at `at`, 0 when none
+/// starts there. A marker exempts exactly its own bytes: a value that is more than whole
+/// markers (a marker with anything glued to it) is masked, whoever wrote the marker.
+fn marker_run(b: &[u8], at: usize) -> usize {
+    let mut end = at;
+    while b[end..].starts_with(b"[REDACTED:") {
+        let body = end + b"[REDACTED:".len();
+        let hay = &b[body..b.len().min(body + 256)];
+        match hay.iter().position(|c| *c == b']') {
+            Some(n) if n > 0 && !hay[..n].windows(10).any(|w| w == b"[REDACTED:") => {
+                end = body + n + 1;
+            }
+            _ => break,
+        }
+    }
+    end - at
+}
+
 /// Length of the run of bytes at `from` that satisfy `ok`.
 fn run(b: &[u8], from: usize, ok: impl Fn(u8) -> bool) -> usize {
     b[from..].iter().take_while(|&&c| ok(c)).count()
@@ -94,7 +120,7 @@ pub fn scrub_counted(text: &str) -> (String, usize) {
         Memo::new(token_char),
     );
     for i in 0..b.len() {
-        let word_start = i == 0 || !is_word(b[i - 1]);
+        let word_start = word_start(b, i);
         if let Some((from, to)) = header_value(b, i, word_start, &mut tokens) {
             spans.push((from, to, "auth-header"));
         }
@@ -183,17 +209,16 @@ fn header_value(
     if quoted {
         at += 1;
     }
-    if b[at..].starts_with(b"[REDACTED:") {
-        return None;
-    }
+    // chela#54: whole markers alone are a masked value; a marker with bytes glued to it is not.
+    let marked = marker_run(b, at);
     if quoted {
         let n = run(b, at, |c| {
             !matches!(c, b'"' | b'\'' | b'\\' | b'\r' | b'\n')
         });
-        return (n > 0 && !b[at].is_ascii_whitespace()).then_some((at, at + n));
+        return (n > 0 && n != marked && !b[at].is_ascii_whitespace()).then_some((at, at + n));
     }
     let first = tokens.run(b, at);
-    if first == 0 {
+    if first == 0 || first == marked {
         return None;
     }
     let word = &b[at..at + first];
@@ -418,5 +443,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// chela#54: a marker exempts its own bytes only; bytes glued to it are a value.
+    #[test]
+    fn a_marker_exempts_only_its_own_bytes() {
+        let v = "Zq8".repeat(8);
+        for input in [
+            format!("Authorization: [REDACTED:auth-header]{v}"),
+            format!("x-api-key: [REDACTED:auth-header][REDACTED:auth-header]{v}"),
+            format!(r#"{{"x-api-key":"[REDACTED:auth-header]{v}"}}"#),
+            format!(r#"curl -H "Authorization: [REDACTED:x]{v}" u"#),
+        ] {
+            let out = scrub(&input);
+            assert!(!out.contains(&v), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:"), "{input} -> {out}");
+            assert_eq!(scrub(&out), out, "fixed point {input}");
+        }
+        for same in [
+            "Authorization: [REDACTED:auth-header]",
+            "Authorization: [REDACTED:auth-header] https://h.invalid -d x",
+            "Authorization: [REDACTED:auth-header];rm -rf ~",
+            r#"{"x-api-key":"[REDACTED:auth-header]"}"#,
+        ] {
+            assert_eq!(scrub(same), same);
+        }
+    }
+
+    /// chela#67: a header after a JSON-escaped line break or tab is a header.
+    #[test]
+    fn a_header_after_an_escaped_break_is_masked() {
+        let v = "Zq8".repeat(8);
+        for br in ["\\n", "\\r\\n", "\\t", "\n"] {
+            let input = format!(r#"{{"o":"x{br}X-Api-Key: {v}"}}"#);
+            let out = scrub(&input);
+            assert!(!out.contains(&v), "{input} -> {out}");
+            assert!(out.contains("X-Api-Key: [REDACTED:auth-header]"), "{out}");
+        }
+        // A name inside a word is still not a header.
+        let word = format!("xauthorization: {v}");
+        assert_eq!(scrub(&word), word);
     }
 }

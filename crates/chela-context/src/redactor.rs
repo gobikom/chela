@@ -958,6 +958,41 @@ mod tests {
         }
     }
 
+    /// chela#54: a marker exempts its own bytes and nothing glued to it, whoever wrote it. The
+    /// credential-shape pass masks the bytes after marker-shaped text (a pattern label or a
+    /// registered key), and a known value that lies inside the marker is still the only
+    /// exemption: it cannot shield what follows.
+    #[test]
+    fn marker_shaped_input_exempts_only_its_own_bytes() {
+        let r = SecretRedactor::new(&secrets(&[("DB", "hunter2value"), ("K", "REDACTED")]));
+        let v = "Zq8".repeat(8);
+        for label in ["DB", "K", "auth-param", "auth-header", "unknown-label"] {
+            for input in [
+                format!("password=[REDACTED:{label}]{v}"),
+                format!("Authorization: [REDACTED:{label}]{v}"),
+                format!("x-api-key: [REDACTED:{label}]{v} tail"),
+                format!(r#"{{"x-api-key":"[REDACTED:{label}]{v}"}}"#),
+                format!("[REDACTED:{label}]hunter2value"),
+            ] {
+                for out in [r.redact_for_display(&input), r.display_safe(&input)] {
+                    assert!(!out.contains(&v), "{input:?} -> {out:?}");
+                    assert!(!out.contains("hunter2value"), "{input:?} -> {out:?}");
+                }
+            }
+        }
+        // The marker itself, alone or before a blank, a quote or a shell character, is untouched
+        // (idempotent), and the known value inside it is not masked a second time.
+        for same in [
+            "password=[REDACTED:DB]",
+            "password=[REDACTED:DB] tail",
+            "Authorization: [REDACTED:auth-header];rm",
+            r#"{"x-api-key":"[REDACTED:auth-header]"}"#,
+            "say [REDACTED:K] now",
+        ] {
+            assert_eq!(r.redact_for_display(same), same, "{same:?}");
+        }
+    }
+
     /// chela#1371 r3: a forged `[REDACTED:` that swallows a real `[REDACTED:DB]` must still
     /// mask the secret that follows; the inner marker's label does not shield it.
     #[test]

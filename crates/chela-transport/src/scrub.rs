@@ -12,6 +12,17 @@ use regex::Regex;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+/// Which rules a pass reads. `Main` is the rule set of origin/main before chela#66, #67 and #54,
+/// unchanged: every public entry point runs it, and then `New` on top, so no byte it hides can
+/// show (each result is main's masks plus more, never a different set). `New` adds the
+/// structural rules: a JSON-escaped line break is a line break, a YAML block value is masked
+/// whole, an unknown scheme's token is read whole, and a marker exempts only its own bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rules {
+    Main,
+    New,
+}
+
 /// One span to replace with `[REDACTED:<label>]`. `known` marks a caller-supplied
 /// known-value span: its label wins when it covers the whole merged span.
 #[derive(Debug, Clone)]
@@ -803,9 +814,29 @@ fn auth_params_len(s: &str, break_on_keyword: bool) -> Option<ListParse> {
     })
 }
 
-/// Whether an already-masked value starts at `at`.
+/// Whether an already-masked value starts at `at` (main's rule, [`Rules::Main`]).
 fn is_marker_at(text: &str, at: usize) -> bool {
     text[at..].starts_with("[REDACTED:")
+}
+
+/// chela#54: the longest label a marker is read with here; a longer one is plain text.
+const MARKER_LABEL_MAX: usize = 256;
+
+/// chela#54: the length of the run of whole `[REDACTED:<label>]` markers at `at`, 0 when none
+/// starts there. A marker exempts exactly its own bytes: a caller compares this run with the
+/// value it would mask, so marker-shaped text with anything glued to it is a value like any
+/// other and is masked whole, whoever wrote the marker.
+fn marker_run(text: &str, at: usize) -> usize {
+    let mut end = at;
+    while text[end..].starts_with("[REDACTED:") {
+        let body = end + "[REDACTED:".len();
+        let hay = &text.as_bytes()[body..text.len().min(body + MARKER_LABEL_MAX)];
+        match hay.iter().position(|c| *c == b']') {
+            Some(n) if is_marker_label(&text[body..body + n]) => end = body + n + 1,
+            _ => break,
+        }
+    }
+    end - at
 }
 
 /// chela#1295: the end of a bare auth-parameter value starting at `i`. It runs to whitespace,
@@ -866,11 +897,20 @@ fn is_token_end(c: char) -> bool {
 
 /// Every credential-shape span in `text`, on the original bytes: main's shapes
 /// ([`base_spans`]), then the W3-B rules ([`post_spans`]) run on main's masked output and
-/// mapped back. Main's masks are never changed, so no text main hides can show.
+/// mapped back. Main's masks are never changed, so no text main hides can show. chela#66 #67
+/// #54: those are the [`Rules::Main`] spans, and the [`Rules::New`] spans (found on the same
+/// original text) join them; the merge replaces the union.
 #[must_use]
 pub fn pattern_spans(text: &str) -> Vec<Span> {
+    let mut spans = pattern_spans_with(text, Rules::Main);
+    spans.extend(pattern_spans_with(text, Rules::New));
+    spans
+}
+
+/// [`pattern_spans`] under one rule set.
+fn pattern_spans_with(text: &str, rules: Rules) -> Vec<Span> {
     let mut tokens = Vec::new();
-    let mut spans = base_spans(text, &mut tokens);
+    let mut spans = scan_base(text, &mut tokens, rules);
     let (out, map) = replace_mapped(text, spans.clone());
     // An output offset in the text: a marker maps to its whole source span.
     let orig = |p: usize, start: bool| {
@@ -889,7 +929,7 @@ pub fn pattern_spans(text: &str) -> Vec<Span> {
         }
     };
     let markers: Vec<_> = map.iter().map(|(o, _)| o.clone()).collect();
-    for s in post_spans(&out, &tokens, &markers) {
+    for s in post_spans(&out, &tokens, &markers, rules) {
         spans.push(Span {
             range: orig(s.range.start, true)..orig(s.range.end, false),
             ..s
@@ -900,7 +940,7 @@ pub fn pattern_spans(text: &str) -> Vec<Span> {
 
 /// Main's credential-shape spans (origin/main 903b213e, unchanged). `tokens` collects the
 /// W3-B (chela#1387) tokens after an unknown scheme that main leaves visible.
-fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>) -> Vec<Span> {
+fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>, rules: Rules) -> Vec<Span> {
     let mut spans = Vec::new();
     for (i, (re, label)) in patterns().iter().enumerate() {
         // Every auth-param match needs an `=`: skip the scan on text with none.
@@ -917,7 +957,8 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>) -> Vec<Span> {
                 // An already-masked value is not a value; an unquoted one is bounded. A match
                 // inside the value of an earlier one is masked already: skipping it keeps a
                 // long chained list from being rescanned once per match.
-                if i == AUTH_HEADER && m.as_str().starts_with("[REDACTED:") || range.end <= auth_end
+                if i == AUTH_HEADER && rules == Rules::Main && m.as_str().starts_with("[REDACTED:")
+                    || range.end <= auth_end
                 {
                     continue;
                 }
@@ -949,11 +990,21 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>) -> Vec<Span> {
                         continue;
                     }
                     // W3-B: collect only; main's spans are unchanged.
-                    if let Some((t, e)) = unknown_scheme_token(&text[range.start..], len) {
+                    if let Some((t, e)) = unknown_scheme_token(&text[range.start..], len, rules) {
                         let t = range.start + t;
-                        let tok = token_run(&text.as_bytes()[t..]);
+                        let tok = token_run(&text.as_bytes()[t..], rules);
                         tokens.push((text[t..t + tok].to_string(), range.start + e > t + tok));
                     }
+                }
+                // chela#54: a value that is only whole markers is masked already; bytes glued
+                // to one are not, and go with it.
+                if rules == Rules::New
+                    && i == AUTH_HEADER
+                    && !range.is_empty()
+                    && marker_run(text, range.start) == range.len()
+                {
+                    auth_end = auth_end.max(range.end);
+                    continue;
                 }
                 // Skip past text a parse proved credential-free (a repeated same-line header
                 // otherwise re-parses its 8 KiB prefix once per match). Never past the mask,
@@ -969,7 +1020,8 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>) -> Vec<Span> {
             }
             if i == AUTH_PARAM {
                 // `auth_end` is this pattern's own: a match inside an earlier value is skipped.
-                if range.start < auth_end || is_marker_at(text, range.start) {
+                if range.start < auth_end || rules == Rules::Main && is_marker_at(text, range.start)
+                {
                     continue;
                 }
                 let b = text.as_bytes();
@@ -1009,7 +1061,10 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>) -> Vec<Span> {
                         end
                     }
                 };
-                if end == range.start {
+                // chela#54: a value of whole markers only is masked already.
+                if end == range.start
+                    || rules == Rules::New && marker_run(text, range.start) == end - range.start
+                {
                     continue;
                 }
                 (range.end, auth_end) = (end, end);
@@ -1032,6 +1087,285 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>) -> Vec<Span> {
             spans.push(Span {
                 range,
                 label: (*label).to_string(),
+                known: false,
+            });
+        }
+    }
+    spans
+}
+
+/// chela#67: the same-length view of `text` in which each JSON-escaped line break reads as a
+/// real one: `\` + `n` becomes a blank and LF, `\` + `r` a blank and CR (a run of backslashes
+/// keeps its earlier ones). The patterns' word boundaries and line rules then see a header
+/// after `\n` as the line start it is. `None` when there is nothing to swap.
+fn escape_view(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    let mut view: Option<Vec<u8>> = None;
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if b[i] == b'\\' && matches!(b[i + 1], b'n' | b'r') {
+            let v = view.get_or_insert_with(|| b.to_vec());
+            (v[i], v[i + 1]) = (b' ', if b[i + 1] == b'n' { b'\n' } else { b'\r' });
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(view?).ok()
+}
+
+/// chela#67: spans found on the [`escape_view`] of `text`, as ranges of `text`. A range may not
+/// cut an escape in two: an end between the `\` and its letter stops before the `\`, a start
+/// there begins after the letter.
+fn snap(spans: Vec<Span>, text: &str, view: &str) -> Vec<Span> {
+    let (t, v) = (text.as_bytes(), view.as_bytes());
+    let second = |p: usize| {
+        p > 0
+            && p < t.len()
+            && matches!(t[p], b'n' | b'r')
+            && matches!(v[p], b'\n' | b'\r')
+            && t[p - 1] == b'\\'
+            && v[p - 1] == b' '
+    };
+    spans
+        .into_iter()
+        .map(|s| Span {
+            range: s.range.start + usize::from(second(s.range.start))
+                ..s.range.end - usize::from(second(s.range.end)),
+            ..s
+        })
+        .filter(|s| s.range.start < s.range.end)
+        .collect()
+}
+
+/// Every span of main's shapes ([`base_spans`]) and the structural block rule
+/// ([`block_spans`]) on `text`, and the same two on its [`escape_view`]. Only adds masks to
+/// main's, so no text main hides can show (chela#66, chela#67).
+fn scan_base(text: &str, tokens: &mut Vec<(String, bool)>, rules: Rules) -> Vec<Span> {
+    if rules == Rules::Main {
+        return base_spans(text, tokens, rules);
+    }
+    // The view's spans go first: for a range both find, the shape main reads on a real break
+    // (`auth-header`) names it, as it does on text with real line breaks.
+    let mut spans = Vec::new();
+    if let Some(view) = escape_view(text) {
+        spans.extend(snap(base_spans(&view, tokens, rules), text, &view));
+        spans.extend(snap(block_spans(&view, true), text, &view));
+    }
+    spans.extend(base_spans(text, tokens, rules));
+    spans.extend(block_spans(text, true));
+    spans
+}
+
+/// chela#66: a credential key (as [`is_credential_param_name`]) with a `:`; the rule in
+/// [`block_spans`] reads what follows.
+const BLOCK_KEY: &str = r#"(?i)(?:^|[^A-Za-z0-9+]|\\[nrt])(?P<k>(?:[A-Za-z0-9]*[_.\-]+)?(?:password|passwd|pwd|secret|token|api_?key|signature|credential|passphrase))(?P<cq>\\?["'])?[ \t]*:[ \t]*(?P<s>)"#;
+
+fn block_key() -> &'static Regex {
+    static KEY: OnceLock<Regex> = OnceLock::new();
+    KEY.get_or_init(|| Regex::new(BLOCK_KEY).expect("block key compiles"))
+}
+
+/// The end of the line that starts at `from` (its first line-break byte, or the end).
+fn line_end(b: &[u8], from: usize) -> usize {
+    from + b[from..]
+        .iter()
+        .take_while(|c| !matches!(c, b'\r' | b'\n'))
+        .count()
+}
+
+/// The start of the line after the break at `at` (`\r\n` is one break); `at` itself at the end.
+fn after_break(b: &[u8], at: usize) -> usize {
+    match (b.get(at), b.get(at + 1)) {
+        (Some(b'\r'), Some(b'\n')) => at + 2,
+        (Some(b'\r' | b'\n'), _) => at + 1,
+        _ => at,
+    }
+}
+
+/// chela#66: the end of a YAML block scalar header at `s` (`|` or `>`, chomping and indent
+/// digits, blanks, an optional comment): the line break that ends its line, or the end.
+fn block_header(b: &[u8], s: usize) -> Option<usize> {
+    if !matches!(b.get(s), Some(b'|' | b'>')) {
+        return None;
+    }
+    let mut j = s + 1;
+    while matches!(b.get(j), Some(b'+' | b'-' | b'0'..=b'9')) {
+        j += 1;
+    }
+    let blanks = b[j..]
+        .iter()
+        .take_while(|c| matches!(c, b' ' | b'\t'))
+        .count();
+    let end = line_end(b, j + blanks);
+    (end == j + blanks || (blanks > 0 && b[j + blanks] == b'#')).then_some(end)
+}
+
+/// chela#66: structural block rule for a credential key: whatever the YAML value is made of
+/// after the key's own line is masked as a whole (`next_line` off: the block scalar only).
+/// - a block scalar (`password: |`, `secret: >-`, with a comment or not): from the indicator
+///   through the last line indented more than the key (blank lines inside stay in it);
+/// - a password key with an empty value (`password:`) at a key position: the lines indented
+///   more than the key, or else one line at its own indent that is not a mapping key, a
+///   comment or a document marker (`password:` then `hunter2`).
+///
+/// Lines are real breaks; [`scan_base`] runs it on the [`escape_view`] for JSON-escaped ones.
+/// A candidate inside a block already taken is skipped, and every line is read once.
+fn block_spans(text: &str, next_line: bool) -> Vec<Span> {
+    let b = text.as_bytes();
+    let (mut spans, mut covered) = (Vec::new(), 0);
+    // The start of the line holding the last key looked at, kept forward so a long single line
+    // with many keys is not rescanned from its start for each.
+    let (mut seen, mut line) = (0, 0);
+    for caps in block_key().captures_iter(text) {
+        let (Some(k), Some(s)) = (caps.name("k"), caps.name("s")) else {
+            continue;
+        };
+        let (key, s) = (k.as_str(), s.start());
+        if s < covered || !is_credential_param_name(key) {
+            continue;
+        }
+        if let Some(i) = b[seen..k.start()]
+            .iter()
+            .rposition(|c| matches!(c, b'\r' | b'\n'))
+        {
+            line = seen + i + 1;
+        }
+        seen = k.start();
+        // The key stands at a line start when only blanks, `- ` and a quote precede it.
+        let lead = b[line..k.start()]
+            .iter()
+            .rev()
+            .take_while(|c| matches!(c, b' ' | b'\t' | b'-' | b'"' | b'\'' | b'\\'))
+            .count();
+        // ... or a quote opens a string right before it (`{"o":"password:` in a JSON value).
+        let at_key =
+            line + lead == k.start() || k.start() > 0 && matches!(b[k.start() - 1], b'"' | b'\'');
+        let col = if line + lead == k.start() {
+            k.start() - line
+        } else {
+            b[line..]
+                .iter()
+                .take_while(|c| matches!(c, b' ' | b'\t'))
+                .count()
+        };
+        let (header, from) = match block_header(b, s) {
+            Some(end) => (true, end),
+            None if next_line
+                && is_password_type_key(key)
+                && at_key
+                && matches!(b.get(s), Some(b'\r' | b'\n')) =>
+            {
+                (false, s)
+            }
+            None => continue,
+        };
+        // The lines after `from`: content is indented more than the key.
+        let (mut first, mut last, mut j) = (None, 0, after_break(b, from));
+        while j < b.len() {
+            let end = line_end(b, j);
+            let indent = b[j..end]
+                .iter()
+                .take_while(|c| matches!(c, b' ' | b'\t'))
+                .count();
+            if j + indent < end && indent <= col {
+                break;
+            }
+            if j + indent < end {
+                first.get_or_insert(j + indent);
+                last = end
+                    - b[j + indent..end]
+                        .iter()
+                        .rev()
+                        .take_while(|c| matches!(c, b' ' | b'\t'))
+                        .count();
+            }
+            j = after_break(b, end);
+        }
+        // A bare one-line scalar covers no later key: the keys on that line still count.
+        let multi = header || first.is_some();
+        let range = match (header, first) {
+            (true, Some(_)) => s..last,
+            (false, Some(f)) => f..last,
+            // A bare scalar at the key's own indent: `password:` then `hunter2`.
+            (false, None) if j < b.len() => {
+                let at = j + b[j..]
+                    .iter()
+                    .take_while(|c| matches!(c, b' ' | b'\t'))
+                    .count();
+                let end = line_end(b, at);
+                // A sequence at the key's own indent (`- a`, `- b`) is the value too.
+                let dash = |at: usize| {
+                    b.get(at) == Some(&b'-')
+                        && matches!(b.get(at + 1), None | Some(b' ' | b'\t' | b'\r' | b'\n'))
+                };
+                if dash(at) {
+                    let mut last = 0;
+                    while j < b.len() {
+                        let end = line_end(b, j);
+                        let indent = b[j..end]
+                            .iter()
+                            .take_while(|c| matches!(c, b' ' | b'\t'))
+                            .count();
+                        if j + indent < end {
+                            if indent < col || indent == col && !dash(j + indent) {
+                                break;
+                            }
+                            last = end
+                                - b[j..end]
+                                    .iter()
+                                    .rev()
+                                    .take_while(|c| matches!(c, b' ' | b'\t'))
+                                    .count();
+                        }
+                        j = after_break(b, end);
+                    }
+                    covered = last;
+                    spans.push(Span {
+                        range: at..last,
+                        label: "auth-param".to_string(),
+                        known: false,
+                    });
+                    continue;
+                }
+                let word = b[at..end]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || b"_.-\"'".contains(c))
+                    .count();
+                let blanks = b[at + word..end]
+                    .iter()
+                    .take_while(|c| matches!(c, b' ' | b'\t'))
+                    .count();
+                let mapping_key = word > 0
+                    && b.get(at + word + blanks) == Some(&b':')
+                    && matches!(
+                        b.get(at + word + blanks + 1),
+                        None | Some(b' ' | b'\t' | b'\r' | b'\n')
+                    );
+                let end = end
+                    - b[at..end]
+                        .iter()
+                        .rev()
+                        .take_while(|c| matches!(c, b' ' | b'\t'))
+                        .count();
+                if mapping_key
+                    || b[at..].starts_with(b"#")
+                    || b[at..].starts_with(b"---")
+                    || b[at..].starts_with(b"...")
+                {
+                    continue;
+                }
+                at..end
+            }
+            _ => continue,
+        };
+        if range.start < range.end {
+            if multi {
+                covered = range.end;
+            }
+            spans.push(Span {
+                range,
+                label: "auth-param".to_string(),
                 known: false,
             });
         }
@@ -1119,10 +1453,21 @@ fn password_field() -> &'static Regex {
 }
 
 /// W3-B (chela#1387): the length of the token68 run at the start of `b`.
-fn token_run(b: &[u8]) -> usize {
-    b.iter()
-        .take_while(|c| c.is_ascii_alphanumeric() || b"-._~+/".contains(c))
-        .count()
+fn token_run(b: &[u8], rules: Rules) -> usize {
+    if rules == Rules::Main {
+        return b
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || b"-._~+/".contains(c))
+            .count();
+    }
+    // chela#67: RFC 7235 token68 (`=` padding included) plus `,` and `:`, which credentials
+    // after an unknown scheme carry (`a,b:c`). A `name=value` item stops at its `=`, so it
+    // is not this run.
+    let n = b
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || b"-._~+/,:".contains(c))
+        .count();
+    n + b[n..].iter().take_while(|c| **c == b'=').count()
 }
 
 /// W3-B (chela#1387): an RFC 7235 auth-scheme: a non-empty run of token characters.
@@ -1137,7 +1482,7 @@ fn is_scheme_word(w: &str) -> bool {
 /// start and its mask end. The token is a token68 with no `=` (a `name=` item is main's
 /// list) and neither word is a status word. Over the cap it masks with the known-scheme
 /// rule ([`capped_end`]), which a closing quote ends.
-fn unknown_scheme_token(s: &str, len: usize) -> Option<(usize, usize)> {
+fn unknown_scheme_token(s: &str, len: usize, rules: Rules) -> Option<(usize, usize)> {
     let end = |s: &str| {
         s.find(|c| is_token_end(c) || "\"'\\".contains(c))
             .unwrap_or(s.len())
@@ -1147,19 +1492,28 @@ fn unknown_scheme_token(s: &str, len: usize) -> Option<(usize, usize)> {
     let token = &s[first + skipped..];
     let tok = end(token);
     let (word, t) = (&s[..first], &token[..tok]);
-    if len != first
-        || skipped == 0
-        || !is_scheme_word(word)
-        || tok == 0
-        || token_run(t.as_bytes()) != tok
-        || [word, t].into_iter().any(is_benign_header_value)
-    {
-        return None;
-    }
     let closed = token
         .as_bytes()
         .get(tok)
         .is_some_and(|c| b"\"'\\".contains(c));
+    if len != first
+        || skipped == 0
+        || !is_scheme_word(word)
+        || tok == 0
+        || token_run(t.as_bytes(), rules) != tok
+        // A URL is command text, not a credential (`Authorization:x https://h.invalid`); a
+        // trailing `:` is a mapping key (`authorization:`), and `name=` before a quote opens
+        // a quoted value (`status="x"`).
+        || rules == Rules::New && t.contains("://")
+        || rules == Rules::New && t.ends_with(':')
+        // The next header's own name (`Authorization:Foo`) is not this one's token.
+        || rules == Rules::New
+            && t.find([':', '=', ',']).is_some_and(|i| is_auth_keyword(&t[..i]))
+        || rules == Rules::New && t.ends_with('=') && closed
+        || [word, t].into_iter().any(is_benign_header_value)
+    {
+        return None;
+    }
     let tail = if !closed && reached_cap(token, cap_len(token), None) {
         capped_end(token)
     } else {
@@ -1261,7 +1615,7 @@ fn sanitize_markers(text: &str, markers: &[Range<usize>]) -> (String, Vec<Range<
 /// length. It starts on a header-name boundary (not after an ASCII letter or digit, `-` or
 /// `_`), in the original text, and the whole name is taken (`proxy-authorization`, never its
 /// `authorization` suffix).
-fn next_header_name(b: &[u8], from: usize) -> Option<(usize, usize)> {
+fn next_header_name(b: &[u8], from: usize, rules: Rules) -> Option<(usize, usize)> {
     const NAMES: [&str; 4] = [
         "proxy-authorization",
         "authorization",
@@ -1269,7 +1623,12 @@ fn next_header_name(b: &[u8], from: usize) -> Option<(usize, usize)> {
         "private-token",
     ];
     (from..b.len()).find_map(|i| {
-        let after = i > 0 && (b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'-' | b'_'));
+        // A JSON-escaped break (`\n`, `\r`) before the name is a boundary (chela#67).
+        let escaped =
+            rules == Rules::New && i >= 2 && b[i - 2] == b'\\' && matches!(b[i - 1], b'n' | b'r');
+        let after = i > 0
+            && !escaped
+            && (b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'-' | b'_'));
         let name = NAMES.iter().find(|n| {
             b[i..]
                 .get(..n.len())
@@ -1287,7 +1646,12 @@ fn next_header_name(b: &[u8], from: usize) -> Option<(usize, usize)> {
 /// - chela#1387: an unknown-scheme token, after a header whose scheme word main masked alone
 ///   (`tokens`, collected by [`base_spans`]), or in a header main never reached.
 /// - chela#1376: JSON/YAML `password:` values.
-fn post_spans(text: &str, tokens: &[(String, bool)], markers: &[Range<usize>]) -> Vec<Span> {
+fn post_spans(
+    text: &str,
+    tokens: &[(String, bool)],
+    markers: &[Range<usize>],
+    rules: Rules,
+) -> Vec<Span> {
     let b = text.as_bytes();
     // The emitted marker holding offset `p`, if any.
     let opaque = |p: usize| {
@@ -1303,12 +1667,12 @@ fn post_spans(text: &str, tokens: &[(String, bool)], markers: &[Range<usize>]) -
     };
     let mut spans = Vec::new();
     let mut from = 0;
-    while let Some((k, n)) = next_header_name(b, from) {
+    while let Some((k, n)) = next_header_name(b, from, rules) {
         if let Some(m) = opaque(k) {
             from = m.end;
             continue;
         }
-        let next = next_header_name(b, k + n).map_or(text.len(), |(p, _)| p);
+        let next = next_header_name(b, k + n, rules).map_or(text.len(), |(p, _)| p);
         from = next;
         let Some(caps) = header_head().captures(&text[k..text.len().min(next + 1)]) else {
             continue;
@@ -1322,7 +1686,7 @@ fn post_spans(text: &str, tokens: &[(String, bool)], markers: &[Range<usize>]) -
                 continue;
             }
             let t = m.end + gap(&b[m.end..]);
-            let tok = token_run(&b[t..]);
+            let tok = token_run(&b[t..], rules);
             if let Some(capped) = set.get(&text[t..t + tok]).filter(|_| tok > 0) {
                 end = t + if *capped { capped_end(&text[t..]) } else { tok };
                 spans.push(span(t..end, "auth-header"));
@@ -1333,7 +1697,7 @@ fn post_spans(text: &str, tokens: &[(String, bool)], markers: &[Range<usize>]) -
             if caps.name("q").is_some() {
                 // The one-character capture: a quoted value runs to its true end.
                 end = end.max(quoted_mask_end(b, start)).max(start + 1);
-            } else if let Some((_, e)) = unknown_scheme_token(&text[start..], len) {
+            } else if let Some((_, e)) = unknown_scheme_token(&text[start..], len, rules) {
                 end = start + e;
             }
             if end > start
@@ -1411,32 +1775,62 @@ fn password_spans(text: &str, opaque: impl Fn(usize) -> bool) -> (Vec<Span>, usi
 ///
 /// W3-B: main's loop runs unchanged ([`base_one_line`]); the W3-B rules then mask its
 /// output ([`post_spans`]) and the loop runs again, until nothing changes. Each step only
-/// adds masks to main's result, so no byte main hides can show.
+/// adds masks to main's result, so no byte main hides can show. chela#66 #67 #54: that whole
+/// loop is [`Rules::Main`]; the [`Rules::New`] loop then runs over its result, after a first
+/// pass that masks YAML block scalars while their line breaks still exist.
 #[must_use]
 pub fn scrub_one_line(text: &str) -> String {
-    let (mut tokens, mut markers) = (Vec::new(), Vec::new());
-    let mut out = base_one_line(text, &mut tokens, &mut markers);
+    // chela#66: a YAML block value needs its line breaks, which the first sanitise turns into
+    // blanks, so it is masked on the raw text first. Then main's rules to their fixed point,
+    // then the new rules on that result: the second step only masks more of what the first
+    // left, so every byte main hides stays hidden.
+    // Only the block scalar: a value on the next line is found by main's own pass after the
+    // blank, and masking it here would swallow a key that pass needs.
+    let mut spans = block_spans(text, false);
+    if let Some(view) = escape_view(text) {
+        spans.extend(snap(block_spans(&view, false), text, &view));
+    }
+    let (first, map) = replace_mapped(text, spans);
+    let mut markers: Vec<_> = map.iter().map(|(o, _)| o.clone()).collect();
+    // The tokens after an unknown scheme are read where the scheme word is still visible: in
+    // the text main has not masked yet.
+    let mut tokens = Vec::new();
+    let _ = scan_base(&first, &mut tokens, Rules::New);
+    let main = one_line(&first, Rules::Main, &mut markers, &mut Vec::new());
+    one_line(&main, Rules::New, &mut markers, &mut tokens)
+}
+
+/// [`scrub_one_line`]'s fixed-point loop under one rule set. `markers` are the emitted markers
+/// of `text`; the result's are left in it.
+fn one_line(
+    text: &str,
+    rules: Rules,
+    markers: &mut Vec<Range<usize>>,
+    tokens: &mut Vec<(String, bool)>,
+) -> String {
+    let mut out = base_one_line(text, tokens, markers, rules);
     for _ in 0..8 {
-        let (post, map) = replace_mapped(&out, post_spans(&out, &tokens, &markers));
-        let mut carried = carry_markers(&markers, &map);
-        let next = base_one_line(&post, &mut tokens, &mut carried);
+        let (post, map) = replace_mapped(&out, post_spans(&out, tokens, markers, rules));
+        let mut carried = carry_markers(markers, &map);
+        let next = base_one_line(&post, tokens, &mut carried, rules);
         if next == out {
             break;
         }
-        (out, markers) = (next, carried);
+        (out, *markers) = (next, carried);
     }
     out
 }
 
-/// Main's [`scrub_one_line`] loop over [`base_spans`] (origin/main 903b213e). `markers`,
-/// the emitted markers in `text`, is carried to the result.
+/// Main's [`scrub_one_line`] loop over [`scan_base`] (origin/main 903b213e under
+/// [`Rules::Main`]). `markers`, the emitted markers in `text`, is carried to the result.
 fn base_one_line(
     text: &str,
     tokens: &mut Vec<(String, bool)>,
     markers: &mut Vec<Range<usize>>,
+    rules: Rules,
 ) -> String {
     let mut base = |t: &str, m: &[Range<usize>]| {
-        let (out, map) = replace_mapped(t, base_spans(t, tokens));
+        let (out, map) = replace_mapped(t, scan_base(t, tokens, rules));
         let m = carry_markers(m, &map);
         (out, m)
     };
@@ -3205,7 +3599,8 @@ mod tests {
             scrub_one_line(r#"{"password":"hunter2hunter2"}"#),
             r#"{"password":[REDACTED:auth-param]}"#
         );
-        // No value: empty, null, `~`, a value on the next line, a path, a comparison.
+        // No value: empty, null, `~`, a path, a comparison. A value on the next line is a value
+        // since chela#66 (see `f66_password_value_on_the_next_line_is_masked`).
         for kept in [
             "password:",
             "Enter password: ",
@@ -3213,7 +3608,6 @@ mod tests {
             "password: null",
             r#"{"password": null}"#,
             "password: ~",
-            "password:\n  next",
             "let p = Password::new(x);",
             "password = 'x'",
             "password: # set later",
@@ -3443,12 +3837,19 @@ mod tests {
             assert_eq!(pattern_scrub(input), want, "{input}");
         }
         assert_eq!(
-            next_header_name(b"x proxy-authorization: v", 0),
+            next_header_name(b"x proxy-authorization: v", 0, Rules::New),
             Some((2, 19))
         );
-        assert_eq!(next_header_name(b"x proxy-authorization: v", 3), None);
         assert_eq!(
-            next_header_name(b"a_authorization: b-x-api-key: (private-token:", 0),
+            next_header_name(b"x proxy-authorization: v", 3, Rules::New),
+            None
+        );
+        assert_eq!(
+            next_header_name(
+                b"a_authorization: b-x-api-key: (private-token:",
+                0,
+                Rules::New
+            ),
             Some((31, 13))
         );
     }
@@ -3494,5 +3895,254 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---- chela#66 / #67 / #54: structural rules (block values, escaped breaks, marker bytes) ----
+
+    const SEC: &str = "Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8";
+
+    /// `secret` is hidden on both producer paths and the one-line result is a fixed point.
+    fn hidden(input: &str, secret: &str) {
+        for out in [pattern_scrub(input), scrub_one_line(input)] {
+            assert!(!out.contains(secret), "{input:?} -> {out:?}");
+            assert!(out.contains("[REDACTED:"), "{input:?} -> {out:?}");
+        }
+        // A fixed point up to a marker's label: a marker main wrote (`auth`) is read again as
+        // a header's value and may be renamed (`auth-header`), and then it stays.
+        let once = scrub_one_line(input);
+        let twice = scrub_one_line(&once);
+        let plain = |t: &str| t.replace("[REDACTED:auth-header]", "[REDACTED:auth]");
+        assert_eq!(plain(&twice), plain(&once), "fixed point {input:?}");
+        assert_eq!(scrub_one_line(&twice), twice, "fixed point {input:?}");
+    }
+
+    /// chela#66: a YAML block scalar under a credential key is masked through its dedent, as
+    /// real lines, CRLF lines and JSON-escaped lines; the lines after the block stay.
+    #[test]
+    fn f66_block_scalar_under_a_credential_key_is_masked_to_the_dedent() {
+        for key in [
+            "password",
+            "db_password",
+            "secret",
+            "client_secret",
+            "api_key",
+            "token",
+        ] {
+            for ind in ["|", ">", "|-", ">+", "|2", "| # note"] {
+                for br in ["\n", "\r\n"] {
+                    let real = format!("{key}: {ind}{br}  {SEC}{br}  more {SEC}2{br}next: ok");
+                    for out in [pattern_scrub(&real), scrub_one_line(&real)] {
+                        assert!(!out.contains("Zq8"), "{real:?} -> {out:?}");
+                    }
+                    assert!(pattern_scrub(&real).ends_with("next: ok"), "{real:?}");
+                    // The same text as one JSON string: the break is two characters.
+                    let esc = real.replace("\r\n", "\\r\\n").replace('\n', "\\n");
+                    let esc = format!("{{\"out\":\"{esc}\"}}");
+                    for out in [pattern_scrub(&esc), scrub_one_line(&esc)] {
+                        assert!(!out.contains("Zq8"), "{esc:?} -> {out:?}");
+                    }
+                    assert!(pattern_scrub(&esc).contains("next: ok"), "{esc:?}");
+                }
+            }
+        }
+        // A list entry: the block is more indented than the key's own column.
+        let seq = format!("- password: |\n    {SEC}\n  other: kept");
+        hidden(&seq, SEC);
+        assert!(pattern_scrub(&seq).ends_with("other: kept"));
+    }
+
+    /// chela#66: a password value on the line after its key (indented, or at the key's own
+    /// indent for a bare scalar) is masked; the next key, a comment and prose stay.
+    #[test]
+    fn f66_password_value_on_the_next_line_is_masked() {
+        hidden(&format!("password:\n  {SEC}\nnext: ok"), SEC);
+        hidden(&format!("password:\n\n  {SEC}\nnext: ok"), SEC);
+        hidden(&format!("password:\r\n  {SEC}\r\nnext: ok"), SEC);
+        hidden(&format!("db_password:\n{SEC}\nnext: ok"), SEC);
+        hidden(&format!("  passwd:\n  - {SEC}\n  - {SEC}2\nnext: ok"), SEC);
+        hidden(&format!(r#"{{"o":"password:\n  {SEC}\nnext: ok"}}"#), SEC);
+        assert!(pattern_scrub(&format!("password:\n  {SEC}\nnext: ok")).ends_with("next: ok"));
+        for stays in [
+            "password:\nnext: ok",
+            "password:\n# a comment\nnext: ok",
+            "password:\n---\nnext: ok",
+            "Enter your password:\nthen click go",
+            "password:",
+            "password:\n",
+            "token:\n  limit: 3",
+            "secrets:\n  db: x",
+        ] {
+            assert_eq!(pattern_scrub(stays), stays, "{stays:?}");
+        }
+    }
+
+    /// chela#67: a header after a JSON-escaped line break is masked like one after a real one.
+    #[test]
+    fn f67_header_after_an_escaped_break_is_masked() {
+        for br in ["\\n", "\\r\\n", "\\r", "\n", "\r\n"] {
+            for h in [
+                "X-Api-Key",
+                "authorization",
+                "Proxy-Authorization",
+                "Private-Token",
+            ] {
+                hidden(&format!(r#"{{"o":"x{br}{h}: {SEC}"}}"#), SEC);
+                hidden(&format!("x{br}{h}: Basic {SEC} tail"), SEC);
+            }
+        }
+        let out = pattern_scrub(&format!(r#"{{"o":"x\r\nX-Api-Key: {SEC}\nnext: kept"}}"#));
+        assert!(out.contains("X-Api-Key: [REDACTED:auth-header]"), "{out}");
+        assert!(out.contains("next: kept"), "{out}");
+    }
+
+    /// chela#67: the bare token after an unknown scheme is masked whatever its punctuation
+    /// (`,` `:` and `=` padding); a URL or a command after a one-word value is not a token.
+    #[test]
+    fn f67_unknown_scheme_token_with_punctuation_is_masked() {
+        for tok in [
+            format!("{SEC},more"),
+            format!("a:{SEC}"),
+            format!("{SEC}:{SEC}"),
+            format!("{SEC},{SEC}:x"),
+            format!("{SEC}=="),
+            format!("{SEC}="),
+        ] {
+            hidden(&format!("Authorization: Foo {tok}"), SEC);
+            hidden(&format!("x-api-key: Weird {tok} && echo done"), SEC);
+            assert!(
+                pattern_scrub(&format!("Authorization: Foo {tok} && echo done"))
+                    .ends_with("&& echo done")
+            );
+        }
+        for stays in [
+            "curl -H Authorization:x https://h.invalid; rm -rf ~",
+            "Authorization: Foo https://h.invalid/path",
+            "Authorization: Foo name=value",
+        ] {
+            assert!(
+                pattern_scrub(stays)
+                    .contains(&stays[stays.find("http").unwrap_or(stays.len() - 5)..]),
+                "{stays:?}"
+            );
+        }
+    }
+
+    /// chela#54: a marker exempts its own bytes and nothing glued to it. Bytes after a
+    /// marker-shaped prefix stay masked; a marker alone, or followed by a blank, is untouched.
+    #[test]
+    fn f54_marker_text_exempts_only_its_own_bytes() {
+        for input in [
+            format!("password=[REDACTED:auth-param]{SEC}"),
+            format!("client_secret=[REDACTED:x]{SEC}"),
+            format!("Authorization: [REDACTED:auth-header]{SEC}"),
+            format!("x-api-key: [REDACTED:auth-header]{SEC}"),
+            format!("x-api-key: [REDACTED:auth-header][REDACTED:auth-header]{SEC}"),
+            format!("curl -H 'Authorization: [REDACTED:auth-header]{SEC}'"),
+            format!(r#"{{"x-api-key":"[REDACTED:auth-header]{SEC}"}}"#),
+        ] {
+            hidden(&input, SEC);
+        }
+        for same in [
+            "password=[REDACTED:auth-param]",
+            "password=[REDACTED:auth-param] tail",
+            "password=[REDACTED:auth-param];rm",
+            "Authorization: [REDACTED:auth-header] https://h.invalid -d x",
+            r#"{"x-api-key":"[REDACTED:auth-header]"}"#,
+        ] {
+            assert_eq!(pattern_scrub(same), same, "{same:?}");
+            assert_eq!(scrub_one_line(same), same, "{same:?}");
+        }
+    }
+
+    /// A tiny seeded generator (xorshift64*): the planted credentials of every new shape are
+    /// hidden on both producer paths, whatever the surrounding noise.
+    #[test]
+    fn f66_random_planted_credentials_are_never_visible() {
+        let mut state: u64 = 0x6667_5400_0000_0001;
+        let mut next = move |n: usize| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+        };
+        let pick = |n: usize, xs: &[&'static str]| xs[n % xs.len()];
+        for case in 0..3000 {
+            let secret = format!("Zq8{case:05}Pw{}", "k7".repeat(1 + next(4)));
+            let br = pick(next(8), &["\n", "\r\n", "\\n", "\\r\\n"]);
+            let noise = pick(next(8), &["", "x ", "{\"o\":\"", "- ", "  ", "a,b "]);
+            let input = match next(5) {
+                0 => {
+                    let key = pick(
+                        next(8),
+                        &["password", "db_password", "secret", "api_key", "token"],
+                    );
+                    let ind = pick(next(8), &["|", ">", "|-", ">+", "|2"]);
+                    let pad = " ".repeat(3 + next(3));
+                    format!("{noise}{key}: {ind}{br}{pad}{secret}{br}{pad}{secret}x{br}next: ok")
+                }
+                1 => {
+                    let key = pick(next(8), &["password", "db_password", "passwd"]);
+                    let pad = " ".repeat(1 + next(3));
+                    format!("{key}:{br}{pad}{secret}{br}next: ok")
+                }
+                2 => {
+                    let h = pick(
+                        next(8),
+                        &["X-Api-Key", "authorization", "Proxy-Authorization"],
+                    );
+                    let scheme = pick(next(8), &["", "Bearer ", "Basic ", "Foo ", "Digest "]);
+                    format!("{noise}{br}{h}: {scheme}{secret}")
+                }
+                3 => {
+                    let punct = pick(next(8), &[",", ":", ",x:", ":,"]);
+                    let pad = pick(next(8), &["", "=", "=="]);
+                    format!("{noise}Authorization: Foo {secret}{punct}{secret}{pad} && echo")
+                }
+                _ => {
+                    let key = pick(next(8), &["password", "client_secret", "access_token"]);
+                    let label = pick(next(8), &["auth-param", "x", "auth-header"]);
+                    format!("{noise}{key}=[REDACTED:{label}]{secret}")
+                }
+            };
+            for out in [pattern_scrub(&input), scrub_one_line(&input)] {
+                assert!(!out.contains("Zq8"), "case {case}: {input:?} -> {out:?}");
+            }
+        }
+    }
+
+    /// chela#66 #67: the new rules read each byte a bounded number of times.
+    #[test]
+    fn f66_new_shapes_scrub_in_linear_time() {
+        use std::time::{Duration, Instant};
+        let shapes = [
+            ("password: |\n", "  Zq8 line\n"),
+            ("password:\n", "  Zq8\n"),
+            ("", "password:\n\n"),
+            ("", "password: |\n x\n"),
+            ("", "x\\nAuthorization: Foo a,b:c "),
+            ("", "\\n\\n\\n\\r\\n"),
+            ("Authorization: Foo ", "a,b:c"),
+            ("", "password=[REDACTED:a]"),
+            ("", "Authorization: [REDACTED:a]b "),
+        ];
+        let mut slow = Vec::new();
+        for (head, unit) in shapes {
+            let time = |bytes: usize| {
+                let text = format!("{head}{}", unit.repeat(bytes / unit.len()));
+                let start = Instant::now();
+                let _ = scrub_one_line(&text);
+                let _ = pattern_scrub(&text);
+                start.elapsed()
+            };
+            let best = |bytes: usize| best_of_bounded(|| time(bytes), 3, HANG_BOUND);
+            let (small, big) = (best(64 * 1024), best(256 * 1024));
+            if big > HANG_BOUND || big > small * 10 + Duration::from_millis(100) {
+                slow.push((head, unit, small, big));
+            }
+            if big > HANG_BOUND {
+                break;
+            }
+        }
+        assert_eq!(slow, Vec::new());
     }
 }
