@@ -905,6 +905,20 @@ impl<'a> Ledger<'a> {
         queue: &str,
         actor: &str,
     ) -> Result<Reclaimed, LedgerError> {
+        self.reclaim_expired_excluding(cwd, queue, actor, &[])
+    }
+
+    /// [`reclaim_expired`](Self::reclaim_expired) that leaves the leases of the task ids in
+    /// `owned` alone: the tasks live slots of the same driver still hold (chela#338), so a
+    /// sibling's sweep never requeues work its owner is still running. An empty `owned` is
+    /// exactly `reclaim_expired`.
+    pub fn reclaim_expired_excluding(
+        &mut self,
+        cwd: &str,
+        queue: &str,
+        actor: &str,
+        owned: &[i64],
+    ) -> Result<Reclaimed, LedgerError> {
         need(actor, "actor")?;
         let cwd = canon_str(cwd)?;
         // Before the write lock: the scan touches the file system.
@@ -920,6 +934,9 @@ impl<'a> Ledger<'a> {
             let mut due = Vec::new();
             while let Some(r) = rows.next()? {
                 let task_id: i64 = r.get(0)?;
+                if owned.contains(&task_id) {
+                    continue;
+                }
                 let why = "unreadable status on an expired lease";
                 let from =
                     status_col(r, 1).map_err(|_| LedgerError::Inconsistent { task_id, why })?;
@@ -4246,6 +4263,30 @@ mod tests {
         assert_eq!(state(&db, old.task_id), before);
         lg(&mut db, &clock).complete(&new, done()).unwrap();
         assert_eq!(row(&db, old.task_id).status, TaskStatus::Done);
+    }
+
+    /// chela#338: an expired lease whose task id is excluded is left alone (still leased to
+    /// its owner, no event); the same sweep still reclaims other expired leases, and an empty
+    /// exclusion is the plain sweep.
+    #[test]
+    fn b3b_reclaim_excluding_leaves_owned_expired_lease() {
+        let mut db = open("b3b");
+        let clock = FakeClock::new(1_000);
+        let (owned, other) = (add(&mut db, "{}", 3), add(&mut db, "{}", 3));
+        let l1 = take(&mut db, &clock).lease;
+        let l2 = take(&mut db, &clock).lease;
+        assert_eq!((l1.task_id, l2.task_id), (owned, other));
+        clock.advance(TTL);
+        let before = state(&db, owned);
+        let r = lg(&mut db, &clock)
+            .reclaim_expired_excluding(&cwd_dir("w"), "q", "sweep", &[owned])
+            .unwrap();
+        assert_eq!((r.requeued, r.failed), (vec![other], vec![]));
+        assert_eq!(state(&db, owned), before, "the owned lease is untouched");
+        let r = lg(&mut db, &clock)
+            .reclaim_expired_excluding(&cwd_dir("w"), "q", "sweep", &[])
+            .unwrap();
+        assert_eq!(r.requeued, vec![owned], "no exclusion is the plain sweep");
     }
 
     #[test]
