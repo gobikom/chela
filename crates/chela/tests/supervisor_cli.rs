@@ -123,6 +123,76 @@ fn supervisor_run_exits_130_on_sigterm() {
     );
 }
 
+/// chela#355 (Refs #339): the first-signal watchdog is armed on the supervisor path too. With
+/// stderr stalled (a FIFO nobody drains, filled), one SIGTERM ends an idle supervisor in order:
+/// exit 130, the supervisor's own code, never the watchdog's 128 + 15. The teardown here is
+/// shorter than the 1 s grace, so this is the process-level guard; the slower-than-grace
+/// teardown is covered by the unit tests in `supervisor_cli.rs` (a real one needs a delay hook
+/// the binary does not have).
+#[test]
+fn f355_orderly_supervisor_exit_on_a_stalled_stderr_keeps_exit_130() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let sandbox = Sandbox::new("f355-stalled");
+    let fifo = sandbox.stderr_path("stderr.fifo");
+    let c_path = std::ffi::CString::new(fifo.to_str().expect("utf8")).expect("cstring");
+    // SAFETY: a plain mkfifo on a path this test owns.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .expect("fifo reader");
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&fifo)
+        .expect("fifo writer");
+    let mut child = sandbox
+        .cmd(&["supervisor", "run", "--poll-ms", "100"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(writer))
+        .spawn()
+        .expect("spawn chela supervisor run");
+    let ready = sandbox.0.join("chela-home/sessions.db");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ready.exists() {
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "exited early"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "supervisor did not reach the loop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    // Stop reading and fill the pipe through a separate descriptor (own O_NONBLOCK).
+    let mut filler = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .expect("fifo filler");
+    while filler.write(&[b'x'; 4096]).is_ok() {}
+    while filler.write(b"x").is_ok() {}
+    // SAFETY: kill(2) with a valid pid and signal number.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let status = wait_with_timeout(&mut child, Duration::from_secs(5));
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let status = status.expect("one SIGTERM ended the supervisor on a stalled stderr");
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "orderly exit, not forced: {status:?}"
+    );
+}
+
 #[test]
 fn supervisor_bad_flags_exit_2() {
     let sandbox = Sandbox::new("badflags");

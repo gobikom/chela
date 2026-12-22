@@ -2215,7 +2215,8 @@ chela-tui = 3959
 # 25016 -> 25055 (chela#80 items 10 and 11, synced over #342 and #344, Refs #43): session forced exit restores the tty before kill_all, honest missed-flush report, docs. Measured via scripts/loc-gate.sh.
 # 25055 -> 25230 (chela#281 part b incl. round 1, synced over #343 and #345, Refs #43): /tasks passthrough and command_reply event, rendered and scrubbed in chela-tui. Measured via scripts/loc-gate.sh.
 # 25230 -> 25297 (chela#339 round 1, Refs #80, Refs #43): the stalled-stderr watchdog exit in the session signal thread, armed only on a real stall and standing down once the orderly shutdown has started. Measured via scripts/loc-gate.sh.
-chela = 25297
+# 25297 -> 25306 (chela#355, Refs #339, Refs #43): the supervisor and orchestrate loop end marks the orderly shutdown so a stalled-stderr watchdog stands down for a teardown slower than its grace. Measured via scripts/loc-gate.sh.
+chela = 25306
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

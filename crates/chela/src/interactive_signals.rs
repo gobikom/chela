@@ -175,7 +175,7 @@ fn session_force_exit(code: libc::c_int) {
 /// as the way out (there is nowhere to report it: stderr is stalled). The forced sequence
 /// writes nothing of its own in session mode (the tty restore is a no-op, the sweep report
 /// only names failures) and every write in it is bounded and abandoned at `_exit`.
-fn spawn_stalled_stderr_exit(
+pub(crate) fn spawn_stalled_stderr_exit(
     grace: Duration,
     cap: Duration,
     signal: libc::c_int,
