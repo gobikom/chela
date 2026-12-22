@@ -36,13 +36,27 @@ impl LogoutTarget {
         }
     }
 
-    fn clear(self) -> Result<bool, ()> {
-        use chela_providers::codex_auth_store::{clear_login_in, AuthStore};
+    /// The fixed failure code is the only thing a failed clear returns: no path, no text.
+    fn clear(self) -> Result<bool, &'static str> {
+        use chela_providers::codex_auth_store::{clear_login_in, AuthStore, ClearError};
+        let store = |store| {
+            clear_login_in(store, "default").map_err(|error| match error {
+                ClearError::Locked => "store_locked",
+                ClearError::Unsafe => "store_unsafe",
+                ClearError::Failed => "store_clear_failed",
+            })
+        };
         match self {
-            Self::Claude => chela_providers::clear_chela_oauth_credentials().map_err(drop),
-            Self::Codex => clear_login_in(AuthStore::Codex, "default").map_err(drop),
-            Self::Grok => clear_login_in(AuthStore::Grok, "default").map_err(drop),
-            Self::Unsupported => Err(()),
+            Self::Claude => {
+                chela_providers::clear_chela_oauth_credentials().map_err(|e| match e.kind() {
+                    std::io::ErrorKind::WouldBlock => "store_locked",
+                    std::io::ErrorKind::PermissionDenied => "store_unsafe",
+                    _ => "store_clear_failed",
+                })
+            }
+            Self::Codex => store(AuthStore::Codex),
+            Self::Grok => store(AuthStore::Grok),
+            Self::Unsupported => Err("unsupported_provider"),
         }
     }
 }
@@ -63,7 +77,7 @@ pub(crate) fn parse_logout(rest: &[String]) -> Result<(LogoutTarget, bool), Stri
 /// `(signed_in, source)` pair `auth status` reports after the clear.
 fn logout_document(
     label: &str,
-    cleared: Result<bool, ()>,
+    cleared: Result<bool, &str>,
     state: (Option<bool>, &str),
 ) -> (Value, i32) {
     match cleared {
@@ -77,10 +91,8 @@ fn logout_document(
             }),
             0,
         ),
-        Err(()) => (
-            json!({
-                "schema": 1, "provider": label, "result": "failed", "code": "store_clear_failed"
-            }),
+        Err(code) => (
+            json!({"schema": 1, "provider": label, "result": "failed", "code": code}),
             chela_transport::ExitCode::Internal.code(),
         ),
     }
@@ -186,7 +198,11 @@ mod tests {
             (&json!(true), &json!("env"))
         );
         assert_eq!(code, 0);
-        let (doc, code) = logout_document("grok", Err(()), (Some(true), "device_auth"));
+        let (doc, code) = logout_document(
+            "grok",
+            Err("store_clear_failed"),
+            (Some(true), "device_auth"),
+        );
         assert_eq!(
             doc,
             json!({"schema":1,"provider":"grok","result":"failed","code":"store_clear_failed"})

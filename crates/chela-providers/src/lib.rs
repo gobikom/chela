@@ -59,9 +59,9 @@ pub use oauth::{
     generate_state, grok_credential_paths, load_oauth_credentials,
     load_oauth_credentials_with_source, loopback_redirect_uri, parse_oauth_callback_query,
     parse_oauth_callback_request_target, peek_oauth_expiry, save_oauth_credentials,
-    CredentialSource, CredentialStore, OAuthAuthorizationRequest, OAuthCallbackParams,
-    OAuthRefreshRequest, OAuthTokenExchangeRequest, OAuthTokenSet, PkceChallengeMethod,
-    PkceCodePair,
+    save_refreshed_oauth_credentials, CredentialSource, CredentialStore, OAuthAuthorizationRequest,
+    OAuthCallbackParams, OAuthRefreshRequest, OAuthTokenExchangeRequest, OAuthTokenSet,
+    PkceChallengeMethod, PkceCodePair,
 };
 pub use provider::{
     grok_proxy_root, resolve_provider_auth, ProviderAuth, ProviderError, ProviderErrorKind,

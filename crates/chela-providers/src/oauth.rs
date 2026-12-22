@@ -613,15 +613,109 @@ fn read_oauth_credentials_at(
     Ok(None)
 }
 
-pub fn save_oauth_credentials(token_set: &OAuthTokenSet) -> io::Result<()> {
+/// The one write path to chela's credentials file (chela#50): every save, refresh save and
+/// logout clear takes the file's lock (`credentials.lock`), then reads, changes and writes the
+/// root under it, so no writer's change is lost to another. `strict` (logout) fails closed:
+/// a lock that cannot be taken is `WouldBlock`, a symlinked file or directory is
+/// `PermissionDenied`, nothing is changed either way. A save goes on unlocked after a failed
+/// lock, as the device-auth stores do. An unparseable file is refused, never rewritten.
+/// `change` returns whether the root was modified; the file is not rewritten otherwise.
+fn update_credentials(
+    strict: bool,
+    change: impl FnOnce(&mut Map<String, Value>) -> io::Result<bool>,
+) -> io::Result<bool> {
     let path = credentials_path()?;
-    let mut root = read_credentials_root(&path)?;
-    root.insert(
-        CHELA_OAUTH_KEY.to_string(),
-        serde_json::to_value(StoredOAuthCredentials::from(token_set.clone()))
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the credentials file is a symlink",
+            ))
+        }
+        Err(error) if strict && error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        _ => {}
+    }
+    if let Some(parent) = parent {
+        create_private_dir(parent)?;
+    }
+    let lock = crate::codex_auth_store::acquire_lock(
+        &path.with_extension("lock"),
+        crate::codex_auth_store::LOCK_STALE,
+        crate::codex_auth_store::LOCK_WAIT,
     );
-    write_credentials_root(&path, &root)
+    if strict && lock.is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "the credentials lock is held",
+        ));
+    }
+    let mut root = read_credentials_root(&path)?;
+    if !change(&mut root)? {
+        return Ok(false);
+    }
+    write_credentials_root(&path, &root)?;
+    Ok(true)
+}
+
+pub fn save_oauth_credentials(token_set: &OAuthTokenSet) -> io::Result<()> {
+    let value = serde_json::to_value(StoredOAuthCredentials::from(token_set.clone()))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    update_credentials(false, |root| {
+        root.insert(CHELA_OAUTH_KEY.to_string(), value);
+        Ok(true)
+    })
+    .map(drop)
+}
+
+/// Saves a refreshed credential only while, under the lock, chela's store still holds the
+/// login that was refreshed (`sent` is its refresh token). A cleared (logged-out) or replaced
+/// login is not written back: the caller keeps its in-memory token. A token read from Claude
+/// Code's store has no chela entry yet, and is written when that store still holds `sent`.
+/// Returns whether anything was written.
+///
+/// # Errors
+/// As [`save_oauth_credentials`].
+pub fn save_refreshed_oauth_credentials(sent: &str, token_set: &OAuthTokenSet) -> io::Result<bool> {
+    let value = serde_json::to_value(StoredOAuthCredentials::from(token_set.clone()))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    update_credentials(false, |root| {
+        let same = match root.get(CHELA_OAUTH_KEY).filter(|v| !v.is_null()) {
+            Some(own) => serde_json::from_value::<StoredOAuthCredentials>(own.clone())
+                .is_ok_and(|own| own.refresh_token.as_deref() == Some(sent)),
+            None => claude_code_credential_paths().iter().any(|path| {
+                read_oauth_credentials_at(path, &CLAUDE_CODE_OAUTH_KEYS).is_ok_and(|found| {
+                    found.is_some_and(|(cc, _)| cc.refresh_token.as_deref() == Some(sent))
+                })
+            }),
+        };
+        if same {
+            root.insert(CHELA_OAUTH_KEY.to_string(), value);
+        }
+        Ok(same)
+    })
+}
+
+/// Logout (chela#50): removes chela's own `oauth` key and nothing else in the file, under
+/// the credentials lock. Returns whether a login was present: an absent, `null` or empty
+/// value is "already signed out" (a `null` placeholder is still dropped). Nothing is created
+/// when the file is absent.
+///
+/// # Errors
+/// `WouldBlock` when the lock is held, `PermissionDenied` for a symlinked file or directory,
+/// `InvalidData` for an unparseable file (never rewritten), or the I/O failure.
+pub fn clear_chela_oauth_credentials() -> io::Result<bool> {
+    let mut had_login = false;
+    update_credentials(true, |root| {
+        let Some(old) = root.remove(CHELA_OAUTH_KEY) else {
+            return Ok(false);
+        };
+        had_login = !(old.is_null()
+            || old.as_str().is_some_and(str::is_empty)
+            || old.as_object().is_some_and(Map::is_empty));
+        Ok(true)
+    })?;
+    Ok(had_login)
 }
 
 pub fn clear_oauth_credentials() -> io::Result<()> {
@@ -629,21 +723,6 @@ pub fn clear_oauth_credentials() -> io::Result<()> {
     let mut root = read_credentials_root(&path)?;
     root.remove(CHELA_OAUTH_KEY);
     write_credentials_root(&path, &root)
-}
-
-/// Logout (chela#50): removes chela's own `oauth` key and nothing else in the file. Returns
-/// whether the key was present; the file is not rewritten when it was not.
-///
-/// # Errors
-/// Propagates an I/O or parse failure; an unreadable file is never overwritten.
-pub fn clear_chela_oauth_credentials() -> io::Result<bool> {
-    let path = credentials_path()?;
-    let mut root = read_credentials_root(&path)?;
-    if root.remove(CHELA_OAUTH_KEY).is_none() {
-        return Ok(false);
-    }
-    write_credentials_root(&path, &root)?;
-    Ok(true)
 }
 
 pub fn parse_oauth_callback_request_target(target: &str) -> Result<OAuthCallbackParams, String> {
@@ -1084,12 +1163,14 @@ mod tests {
 
     #[cfg_attr(not(unix), allow(unused_imports))] // Value is used by unix-only tests
     use super::{
-        clear_chela_oauth_credentials, clear_oauth_credentials, code_challenge_s256,
-        credentials_path, generate_pkce_pair, generate_state, load_oauth_credentials,
-        loopback_redirect_uri, parse_oauth_callback_query, parse_oauth_callback_request_target,
-        save_oauth_credentials, Credential, OAuthAuthorizationRequest, OAuthCallbackParams,
-        OAuthConfig, OAuthRefreshRequest, OAuthTokenExchangeRequest, OAuthTokenSet,
-        PkceChallengeMethod, PkceCodePair, StoredOAuthCredentials, Value,
+        claude_code_credential_paths, clear_chela_oauth_credentials, clear_oauth_credentials,
+        code_challenge_s256, credentials_path, generate_pkce_pair, generate_state,
+        load_oauth_credentials, loopback_redirect_uri, parse_oauth_callback_query,
+        parse_oauth_callback_request_target, read_credentials_root, save_oauth_credentials,
+        save_refreshed_oauth_credentials, Credential, OAuthAuthorizationRequest,
+        OAuthCallbackParams, OAuthConfig, OAuthRefreshRequest, OAuthTokenExchangeRequest,
+        OAuthTokenSet, PkceChallengeMethod, PkceCodePair, StoredOAuthCredentials, Value,
+        CHELA_OAUTH_KEY,
     };
 
     fn sample_config() -> OAuthConfig {
@@ -1254,6 +1335,87 @@ mod tests {
         let after: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(after, serde_json::json!({"other": "value"}));
+    }
+
+    /// chela#50: the refresh save writes only the login that was refreshed. A logout in
+    /// between, or a different login, is not overwritten; a token that came from Claude
+    /// Code's store (no chela entry yet) is written.
+    #[test]
+    fn refresh_save_writes_only_the_login_it_refreshed() {
+        let _guard = env_lock();
+        let config_home = temp_config_home();
+        std::env::set_var("CHELA_HOME", &config_home);
+        std::env::set_var("CLAUDE_CONFIG_HOME", config_home.join("cc"));
+        let token = |refresh: &str| OAuthTokenSet {
+            access_token: Credential::new("access"),
+            refresh_token: Some(Credential::new(refresh)),
+            expires_at: Some(123),
+            scopes: vec![],
+        };
+        let path = credentials_path().unwrap();
+        save_oauth_credentials(&token("rt-1")).unwrap();
+        assert!(save_refreshed_oauth_credentials("rt-1", &token("rt-2")).unwrap());
+        assert!(!save_refreshed_oauth_credentials("rt-1", &token("rt-x")).unwrap());
+        assert_eq!(
+            read_credentials_root(&path).unwrap()[CHELA_OAUTH_KEY]["refreshToken"],
+            "rt-2"
+        );
+        assert!(clear_chela_oauth_credentials().unwrap());
+        assert!(!save_refreshed_oauth_credentials("rt-2", &token("rt-3")).unwrap());
+        assert_eq!(
+            read_credentials_root(&path).unwrap().get(CHELA_OAUTH_KEY),
+            None
+        );
+        // Claude Code's login: no chela entry, the refreshed token is written.
+        let cc = config_home.join("cc");
+        std::fs::create_dir_all(&cc).unwrap();
+        let cc_file = claude_code_credential_paths().remove(0);
+        std::fs::write(
+            &cc_file,
+            r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"cc-rt","expiresAt":1}}"#,
+        )
+        .unwrap();
+        assert!(save_refreshed_oauth_credentials("cc-rt", &token("cc-rt-2")).unwrap());
+    }
+
+    /// chela#50: the shared credentials file is never replaced through a symlink, and a held
+    /// lock makes the logout clear fail closed while a save goes on.
+    #[cfg(unix)]
+    #[test]
+    fn clear_refuses_symlinks_and_a_held_lock_but_saves_still_work() {
+        let _guard = env_lock();
+        let config_home = temp_config_home();
+        std::env::set_var("CHELA_HOME", &config_home);
+        std::env::set_var("CLAUDE_CONFIG_HOME", config_home.join("cc"));
+        let token = OAuthTokenSet {
+            access_token: Credential::new("access"),
+            refresh_token: None,
+            expires_at: None,
+            scopes: vec![],
+        };
+        save_oauth_credentials(&token).unwrap();
+        let path = credentials_path().unwrap();
+        let lock = path.with_extension("lock");
+        std::fs::write(&lock, "foreign").unwrap();
+        let error = clear_chela_oauth_credentials().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(read_credentials_root(&path)
+            .unwrap()
+            .contains_key(CHELA_OAUTH_KEY));
+        save_oauth_credentials(&token).expect("a save goes on after a failed lock");
+        std::fs::remove_file(&lock).unwrap();
+        let real = config_home.join("real.json");
+        std::fs::rename(&path, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        let error = clear_chela_oauth_credentials().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(read_credentials_root(&real)
+            .unwrap()
+            .contains_key(CHELA_OAUTH_KEY));
     }
 
     #[test]

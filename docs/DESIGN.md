@@ -215,7 +215,12 @@ Each `--json` status command prints one JSON object followed by a newline.
   lock the writers take) or the `oauth` key of chela's credentials file. `claude` also
   accepts `anthropic` and `claude-sub`. It never touches Claude Code's credential file or an
   environment variable, so the provider can still be signed in afterwards. A running session
-  keeps its in-memory token until it exits. `--json` prints one document, never a token, a
+  keeps its in-memory token until it exits; its refresh save writes only while the store still
+  holds the login it refreshed, so it never recreates a cleared login. Every write to a
+  credential store (login, refresh, logout) takes the store's lock; logout fails closed: a lock
+  that cannot be taken is `store_locked`, a symlinked store file or directory is
+  `store_unsafe` (exit 10, nothing deleted, no path printed). A `null` or empty `oauth` value
+  is `already_signed_out`; an unparseable credentials file is refused, never rewritten. `--json` prints one document, never a token, a
   store path or an error text: `{"schema":1,"provider","result","signed_in","source"}` where
   `result` is `signed_out` or `already_signed_out` (exit 0) and `signed_in`/`source` are the
   `auth status` values after the clear; or `{"schema":1,"provider","result":"failed",

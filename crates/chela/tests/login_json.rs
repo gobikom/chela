@@ -325,5 +325,176 @@ fn help_documents_logout_and_the_running_session_caveat() {
     let out = s.run(&["--help"], 0);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("chela logout <claude|codex|grok> [--json]"));
-    assert!(text.contains("A running session keeps its in-memory token until it exits."));
+    assert!(text.contains("A running session keeps its in-memory token until it exits;"));
+    assert!(text.contains("does not\n    write the cleared login back"));
+}
+
+fn failed(out: &Output, provider: &str, code: &str) {
+    assert_eq!(
+        object(out),
+        json!({"schema":1,"provider":provider,"result":"failed","code":code})
+    );
+}
+
+fn assert_no_path(out: &Output, paths: &[&Path]) {
+    for stream in [&out.stdout, &out.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        for path in paths {
+            assert!(!text.contains(path.to_str().unwrap()), "a path was printed");
+        }
+    }
+}
+
+#[test]
+fn logout_fails_closed_when_the_profile_lock_is_held() {
+    let s = Sandbox::new();
+    for (provider, dir) in [("codex", "codex-auth"), ("grok", "grok-auth")] {
+        let store = s.device_auth(provider);
+        let lock = s.home.join(dir).join("default.lock");
+        fs::write(&lock, "foreign-holder").unwrap();
+        set_mode(&lock, 0o600);
+        let out = s.run(&["logout", provider, "--json"], 10);
+        failed(&out, provider, "store_locked");
+        assert!(out.stderr.is_empty(), "{provider}: no warning line");
+        assert!(store.exists(), "{provider}: the login must stay");
+        assert_hidden(&out, &s.home);
+    }
+}
+
+#[test]
+fn logout_claude_fails_closed_when_the_credentials_lock_is_held() {
+    let s = Sandbox::new();
+    let own = s.oauth(None);
+    let before = fs::read(&own).unwrap();
+    let lock = s.home.join("credentials.lock");
+    fs::write(&lock, "foreign-holder").unwrap();
+    set_mode(&lock, 0o600);
+    let out = s.run(&["logout", "claude", "--json"], 10);
+    failed(&out, "anthropic", "store_locked");
+    assert_eq!(fs::read(&own).unwrap(), before);
+    assert_hidden(&out, &s.home);
+}
+
+#[test]
+fn logout_refuses_a_symlinked_store_directory_and_prints_no_path() {
+    let s = Sandbox::new();
+    let elsewhere = s.base.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    set_mode(&elsewhere, 0o700);
+    let target = elsewhere.join("default.json");
+    fs::write(
+        &target,
+        json!({"access_token":"fake-codex-access-canary","refresh_token":"fake-codex-refresh-canary",
+               "account_id":"a","expires_at":FUTURE})
+        .to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&elsewhere, s.home.join("codex-auth")).unwrap();
+    for json_mode in [true, false] {
+        let args = if json_mode {
+            vec!["logout", "codex", "--json"]
+        } else {
+            vec!["logout", "codex"]
+        };
+        let out = s.run(&args, 10);
+        if json_mode {
+            failed(&out, "codex", "store_unsafe");
+        }
+        assert!(
+            out.stderr.is_empty() || !json_mode,
+            "no stderr in json mode"
+        );
+        assert!(target.exists(), "the link target must not be deleted");
+        assert_no_path(&out, &[&s.home, &elsewhere, &s.base]);
+        assert_hidden(&out, &s.home);
+    }
+}
+
+#[test]
+fn logout_refuses_a_symlinked_store_file() {
+    let s = Sandbox::new();
+    let real = s.base.join("dotfiles-codex.json");
+    fs::write(
+        &real,
+        json!({"access_token":"fake-codex-access-canary","refresh_token":"fake-codex-refresh-canary",
+               "account_id":"a","expires_at":FUTURE})
+        .to_string(),
+    )
+    .unwrap();
+    set_mode(&real, 0o600);
+    let dir = s.home.join("codex-auth");
+    fs::create_dir(&dir).unwrap();
+    set_mode(&dir, 0o700);
+    let link = dir.join("default.json");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let out = s.run(&["logout", "codex", "--json"], 10);
+    failed(&out, "codex", "store_unsafe");
+    assert!(real.exists() && fs::symlink_metadata(&link).is_ok());
+    assert_no_path(&out, &[&s.base]);
+}
+
+#[test]
+fn logout_claude_refuses_a_symlinked_credentials_file() {
+    let s = Sandbox::new();
+    let real = s.base.join("dotfiles-creds.json");
+    fs::write(
+        &real,
+        json!({"oauth":{"accessToken":"fake-anthropic-access-canary","refreshToken":
+               "fake-anthropic-refresh-canary","expiresAt":FUTURE},"other":1})
+        .to_string(),
+    )
+    .unwrap();
+    set_mode(&real, 0o600);
+    let link = s.home.join("credentials.json");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let before = fs::read(&real).unwrap();
+    let out = s.run(&["logout", "claude", "--json"], 10);
+    failed(&out, "anthropic", "store_unsafe");
+    assert_eq!(fs::read(&real).unwrap(), before, "target untouched");
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the link is not replaced"
+    );
+    assert_no_path(&out, &[&s.base]);
+}
+
+#[test]
+fn logout_claude_null_or_empty_oauth_is_already_signed_out() {
+    let s = Sandbox::new();
+    for placeholder in [json!(null), json!({}), json!("")] {
+        let own = s.home.join("credentials.json");
+        s.write(&own, &json!({"oauth": placeholder, "other": 7}));
+        let doc = object(&s.run(&["logout", "claude", "--json"], 0));
+        assert_eq!(doc["result"], "already_signed_out", "{placeholder}");
+        let after: Value = serde_json::from_str(&fs::read_to_string(&own).unwrap()).unwrap();
+        assert_eq!(after["other"], 7);
+    }
+}
+
+#[test]
+fn logout_claude_keeps_every_other_key_and_refuses_an_unparseable_file() {
+    let s = Sandbox::new();
+    let own = s.oauth(Some(("zeta", json!({"a": [1, 2, {"b": null}]}))));
+    let mut root: Value = serde_json::from_str(&fs::read_to_string(&own).unwrap()).unwrap();
+    root["alpha"] = json!("x");
+    s.write(&own, &root);
+    s.run(&["logout", "claude", "--json"], 0);
+    let after: Value = serde_json::from_str(&fs::read_to_string(&own).unwrap()).unwrap();
+    assert_eq!(
+        after,
+        json!({"zeta": {"a": [1, 2, {"b": null}]}, "alpha": "x"})
+    );
+    fs::write(
+        &own,
+        "{\"oauth\": {\"accessToken\": \"fake-anthropic-access-canary\"",
+    )
+    .unwrap();
+    let before = fs::read(&own).unwrap();
+    let out = s.run(&["logout", "claude", "--json"], 10);
+    failed(&out, "anthropic", "store_clear_failed");
+    assert_eq!(fs::read(&own).unwrap(), before, "never rewritten");
+    assert_hidden(&out, &s.home);
 }
