@@ -42,7 +42,7 @@
 # headroom over the measured 36 min), SHA-pinned actions, no secrets or tokens, the
 # REPEAT_COUNT expression (3 on a pull_request, 1 on a push), and the whole text of the repeat
 # step: loop count, exit-status propagation (any failing iteration fails the job), `--exact`
-# and the exact skip list (chela#366).
+# and no `--skip` at all (chela#366: the threaded runner runs the same tests as `check`).
 # G11 is the structural contract for the whole file (chela#362 fix r2): per job and step, no
 # continue-on-error, only allowlisted `if:` strings, env keys, step keys and `with:` keys, no
 # runner env-file writes in a `run:`, per-job timeout and job set pinned.
@@ -98,9 +98,7 @@ LR_REPEAT = "${{ github.event_name == 'pull_request' && '3' || '1' }}"
 LR_RUN = """failed=0
 for i in $(seq 1 "$REPEAT_COUNT"); do
   echo "::group::cargo test run $i of $REPEAT_COUNT"
-  if ! cargo test --workspace --locked --no-fail-fast -- --exact \\
-       --skip t9_text_mode_is_byte_identical_with_the_env_set \\
-       --skip text::bux_goldens::run_summary_fits_every_width; then
+  if ! cargo test --workspace --locked --no-fail-fast -- --exact; then
     echo "::error::cargo test run $i of $REPEAT_COUNT failed"
     failed=$((failed + 1))
   fi
@@ -219,7 +217,7 @@ STEP_PINS_LR = {
     'cargo cache': 'a772869d3a901600f7d4ae9451bbe53ccb4445df83ff328df96cb68a301038ee',
     'install tmux for the confined-tmux test': '3e8b248066a9818e39ca420017616de4b18f47b3b03a1f8fa6f5662f5ab8cd6c',
     'build test binaries once': '9a87b50755767226c12b5ba79eb89083ff73b73beff12ca73d9e26be140a1047',
-    'cargo test repeat': '12b65cd876aff22257d1a3cff601d39b53fa6fe086805f98fe92735ed3bec236',
+    'cargo test repeat': 'edbb7d39477aa9bf63d6081278541eb3246195158893df98a3229b1a32be111b',
 }
 STEP_PINS_BENCH = {
     'actions/checkout@11d5960a326750d5838078e36cf38b85af677262': '22103c7b71f6c198d2e5da423880c9e19fe5f4e0322294375aba82cba775082d',
@@ -421,7 +419,7 @@ def check(docs):
             found.append(f"G7 ci.yml {jid}: only check and {LR_ID} may use a rust-cache step")
     # G8: the linux-repeat job can only ever run on a GitHub-hosted VM, with read-only token
     # permissions, no secrets or tokens, a bounded runtime, SHA-pinned actions, and a repeat
-    # step whose loop count, exit status and skip list are pinned (a changed one is a guard
+    # step whose loop count, exit status, `--exact` and the absence of any `--skip` are pinned (a changed one is a guard
     # failure, so the "x3, not masked" property is checked, not only claimed).
     lr = jobs.get(LR_ID)
     if not isinstance(lr, dict):
@@ -448,7 +446,7 @@ def check(docs):
         repeat = [s for s in lr.get("steps") or [] if isinstance(s, dict) and s.get("name") == "cargo test repeat"]
         if len(repeat) != 1 or repeat[0].get("run") != LR_RUN:
             found.append(f"G8 ci.yml {LR_ID}: the `cargo test repeat` step must be exactly one step with the pinned "
-                         "loop, exit status and --exact skip list")
+                         "loop, exit status and `--exact`, with no `--skip` (nothing is skipped)")
         elif set(repeat[0]) != {"name", "run"}:
             found.append(f"G8 ci.yml {LR_ID}: the `cargo test repeat` step must have only name and run keys")
         for step in lr.get("steps") or []:
@@ -832,12 +830,11 @@ def lr_cache(doc):
 mutate("M51 linux-repeat loop reduced to one run", CI, lr_run_edit('seq 1 "$REPEAT_COUNT"', "seq 1 1"), "G8")
 mutate("M52 linux-repeat masks a failing run (exit 0)", CI, lr_run_edit("  exit 1\n", "  exit 0\n"), "G8")
 mutate("M53 linux-repeat failure count not incremented", CI, lr_run_edit("failed=$((failed + 1))", "true"), "G8")
-mutate("M54 linux-repeat skip deleted", CI,
-       lr_run_edit(" \\\n       --skip t9_text_mode_is_byte_identical_with_the_env_set", ""), "G8")
+mutate("M54 linux-repeat skips a test by exact name again (chela#366)", CI,
+       lr_run_edit("-- --exact;", "-- --exact \\\n       --skip t9_text_mode_is_byte_identical_with_the_env_set;"), "G8")
 mutate("M55 linux-repeat --exact removed (substring skips)", CI, lr_run_edit(" --exact", ""), "G8")
-mutate("M56 linux-repeat skip list widened by a substring", CI,
-       lr_run_edit("--skip text::bux_goldens::run_summary_fits_every_width",
-                   "--skip text::bux_goldens::run_summary_fits_every_width --skip run_summary"), "G8")
+mutate("M56 linux-repeat skips a whole family by a substring", CI,
+       lr_run_edit("-- --exact;", "-- --exact --skip run_summary;"), "G8")
 mutate("M57 linux-repeat REPEAT_COUNT 1 on a pull_request", CI,
        lambda d: d["jobs"][LR_ID]["env"].__setitem__("REPEAT_COUNT", "1"), "G8")
 mutate("M58 linux-repeat REPEAT_COUNT 3 on push too", CI,
