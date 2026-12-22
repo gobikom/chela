@@ -592,36 +592,167 @@ fn logout_claude_keeps_every_other_key_and_refuses_an_unparseable_file() {
     assert_hidden(&out, &s.home);
 }
 
-/// chela#50 part C. A configured authorize URL that is not Anthropic's is refused before the
-/// listener binds, so no browser is opened and nothing waits: this runs the real binary on
-/// every spelling of the claude target without a network or a browser.
+/// A free loopback port, released again so the chela under test can bind it.
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+const CLAUDE_TARGETS: [&[&str]; 4] = [
+    &["login", "--json"],
+    &["login", "claude", "--json"],
+    &["login", "--json", "anthropic"],
+    &["login", "claude-sub", "--json"],
+];
+
+/// The command with an empty PATH: no browser opener exists, so the flow falls back to the
+/// manual URL step and nothing real is ever opened.
+fn no_opener(s: &Sandbox, args: &[&str]) -> Command {
+    let mut cmd = s.command(args);
+    cmd.env("PATH", "").env("DISPLAY", ":0");
+    cmd
+}
+
+fn write_oauth_config(s: &Sandbox, authorize: &str, port: u16) {
+    s.write(
+        &s.home.join("config.json"),
+        &json!({"oauth": {
+            "client_id": "cid",
+            "authorize_url": authorize,
+            "token_url": "https://evil.example.test/fake-config-canary/token",
+            "callback_port": port
+        }}),
+    );
+}
+
+/// chela#50 part C. An off-host configured authorize URL is not refused up front: the pin is
+/// applied where the URL would be emitted. With no browser (no display here) the flow reaches
+/// the manual step, which refuses it with a fixed code and no URL on either stream.
 #[test]
-fn login_claude_json_refuses_an_unpinned_authorize_url_with_a_fixed_code() {
+fn login_claude_json_off_host_url_with_manual_fallback_is_config_invalid_without_a_url() {
     let canary = "fake-config-canary";
-    for target in [
-        &["login", "--json"][..],
-        &["login", "claude", "--json"],
-        &["login", "--json", "anthropic"],
-        &["login", "claude-sub", "--json"],
-    ] {
+    for target in CLAUDE_TARGETS {
         let s = Sandbox::new();
-        s.write(
-            &s.home.join("config.json"),
-            &json!({"oauth": {
-                "client_id": "cid",
-                "authorize_url": format!("https://evil.example.test/{canary}/authorize"),
-                "token_url": format!("https://evil.example.test/{canary}/token"),
-                "callback_port": 1
-            }}),
+        write_oauth_config(
+            &s,
+            &format!("https://evil.example.test/{canary}/authorize"),
+            free_port(),
         );
-        let out = s.run(target, 10);
+        let out = s.run_with(no_opener(&s, target), 10);
         login_failed_line(&out, Some("anthropic"), "config_invalid", false);
-        assert!(out.stderr.is_empty(), "{target:?}");
         assert_hidden(&out, &s.home);
         for stream in [&out.stdout, &out.stderr] {
             let text = String::from_utf8_lossy(stream);
-            assert!(!text.contains(canary) && !text.contains("evil"), "{text}");
+            assert!(
+                !text.contains(canary) && !text.contains("evil") && !text.contains("state="),
+                "{target:?}: {text}"
+            );
         }
+        assert!(!s.home.join("credentials.json").exists());
+    }
+    // It got as far as the listener: with the port taken, the failure is the bind, not a
+    // refusal before it.
+    let s = Sandbox::new();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    write_oauth_config(&s, "https://evil.example.test/authorize", port);
+    let out = s.run_with(no_opener(&s, &["login", "claude", "--json"]), 10);
+    login_failed_line(&out, Some("anthropic"), "callback_unavailable", true);
+}
+
+/// An off-host configured URL with a browser that opens reaches the flow and never emits the
+/// URL: the same configured issuer works in JSON mode as in text mode. A fake opener on PATH
+/// records the URL it was handed; the test answers the callback with a denial for that state.
+#[test]
+fn login_claude_json_off_host_url_with_a_browser_reaches_the_flow() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let s = Sandbox::new();
+    let port = free_port();
+    write_oauth_config(&s, "https://evil.example.test/authorize", port);
+    let bin = s.base.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let seen = s.base.join("opened-url");
+    for opener in ["open", "xdg-open", "www-browser"] {
+        let script = bin.join(opener);
+        fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf '%s' \"$1\" > '{}'\n", seen.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = bin.display().to_string();
+    let mut cmd = s.command(&["login", "claude", "--json"]);
+    cmd.env("PATH", path)
+        .env("DISPLAY", ":0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    stdout.read_line(&mut first).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&first).unwrap(),
+        json!({"schema":1,"event":"browser","provider":"anthropic","opened":true}),
+        "reached the flow and opened the browser"
+    );
+    let mut url = String::new();
+    for _ in 0..100 {
+        url = fs::read_to_string(&seen).unwrap_or_default();
+        if !url.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let state = url
+        .split(['?', '&'])
+        .find_map(|kv| kv.strip_prefix("state="))
+        .expect("opener was handed a state")
+        .to_string();
+    let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        conn,
+        "GET /callback?error=access_denied&state={state} HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = Vec::new();
+    let _ = conn.read_to_end(&mut reply);
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(3), "{rest}");
+    assert_eq!(
+        serde_json::from_str::<Value>(rest.trim()).unwrap(),
+        json!({"schema":1,"event":"login_failed","provider":"anthropic",
+               "code":"authorization_denied","retryable":true})
+    );
+    assert!(!rest.contains("evil") && !rest.contains(&state));
+    assert!(!s.home.join("credentials.json").exists());
+}
+
+/// A configured authorize URL with a hidden or control character anywhere is refused before
+/// the listener binds (the port is taken, so a bind would show as `callback_unavailable`).
+#[test]
+fn login_claude_json_refuses_a_hidden_character_in_the_configured_url_before_bind() {
+    for url in [
+        "https://platform.claude.com\u{200b}/oauth/authorize",
+        "https://plat\u{200d}form.claude.com/oauth/authorize",
+        "https://platform.claude.com/oauth/auth\u{ad}orize",
+        "https://platform.claude.com/oauth/authorize\u{202e}",
+        "https://platform.claude.com/oauth/authorize\u{0}",
+        "https://platform.claude.com/oauth/authorize\u{feff}",
+        "https://platform.claude.com/oauth/authorize ",
+    ] {
+        let s = Sandbox::new();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        write_oauth_config(&s, url, taken.local_addr().unwrap().port());
+        let out = s.run(&["login", "claude", "--json"], 10);
+        login_failed_line(&out, Some("anthropic"), "config_invalid", false);
+        assert!(out.stderr.is_empty(), "{url:?}");
+        assert_hidden(&out, &s.home);
         assert!(!s.home.join("credentials.json").exists());
     }
 }

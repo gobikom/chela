@@ -251,12 +251,15 @@ Each `--json` status command prints one JSON object followed by a newline.
   `browser` (`provider` `anthropic`, `opened` true: chela opened the page), or `browser` with
   `opened` false and `authorize_url` (the browser could not be opened, so the person must open
   the URL by hand; it holds a one-time `state`, so a GUI must not log it; it is `https`, on the
-  Anthropic authorize host, normalised, control characters dropped, at most 2048 bytes), then
+  Anthropic authorize host, normalised, control characters dropped, at most 2048 bytes; the host
+  pin is applied here, where a URL is emitted, so a configured issuer off that host works when
+  chela opens the browser and fails with `config_invalid` and no URL when it cannot), then
   `authorized` (the code was exchanged, written before the store is touched, so a closed stdout
   stops the login with nothing stored), then exactly one `login_complete` or `login_failed`.
   The listener is bound before the browser is opened. Codes: `config_invalid` (the config does
-  not load, or its `oauth.authorize_url` is not on the Anthropic host; refused before the
-  listener binds; exit 10), `authorization_denied`, `exchange_failed`, `timed_out` (exit 3),
+  not load, its `oauth.authorize_url` holds a hidden, control or format character or edge
+  whitespace, which is refused before the listener binds, or the URL to emit is off the
+  Anthropic host; exit 10), `authorization_denied`, `exchange_failed`, `timed_out` (exit 3),
   `callback_unavailable` (the loopback listener could not bind; exit 10, retryable),
   `store_write_failed` (exit 10), `internal_error` (exit 10), `cancelled` (exit 8: the flow was
   stopped from inside). A callback error text, an exchange response body, an authorization

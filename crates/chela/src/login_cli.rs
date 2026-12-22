@@ -474,6 +474,16 @@ fn claude_flow<W: Write>(
     }
 }
 
+/// A configured authorize URL is used as written: the browser is handed that exact string, so
+/// it must be the string any URL shown to a person is made from. One with a hidden, control or
+/// format character anywhere, or with edge whitespace, is not identical to its stripped form
+/// and is refused (a zero-width character in the host would pass the pin on the stripped copy
+/// while the opener reads the raw one). The host is not checked here: that pin is applied only
+/// where a URL is emitted, so a configured issuer works as in text mode.
+fn authorize_config_is_plain(value: &str) -> bool {
+    !value.is_empty() && value == value.trim() && !value.chars().any(is_hidden)
+}
+
 fn run_claude_login_json<W: Write>(out: &mut W) -> i32 {
     // The load error names a path; it is dropped, not printed.
     let Ok(config) = chela_kernel::ChelaConfig::load() else {
@@ -483,13 +493,21 @@ fn run_claude_login_json<W: Write>(out: &mut W) -> i32 {
     let authorize = oauth.map_or(chela_providers::ANTHROPIC_AUTHORIZE_URL, |o| {
         o.authorize_url.as_str()
     });
-    // Refused before the listener binds: the page this would open is not Anthropic's.
-    if authorize_event_url(authorize).is_none() {
-        return login_failed(out, Some(CLAUDE_LABEL), "config_invalid");
-    }
-    claude_flow(out, |observer| {
+    claude_login_checked(out, authorize, |observer| {
         chela_providers::run_login_with(oauth, observer)
     })
+}
+
+/// Refuses a non-plain configured URL before `run` (which binds the listener) is called.
+fn claude_login_checked<W: Write>(
+    out: &mut W,
+    authorize: &str,
+    run: impl FnOnce(&mut dyn FnMut(LoginProgress<'_>) -> ControlFlow<()>) -> Result<(), LoginError>,
+) -> i32 {
+    if !authorize_config_is_plain(authorize) {
+        return login_failed(out, Some(CLAUDE_LABEL), "config_invalid");
+    }
+    claude_flow(out, run)
 }
 
 #[cfg(test)]
@@ -1135,6 +1153,75 @@ mod tests {
             text.matches("fake-state").count(),
             1,
             "the URL appears once"
+        );
+    }
+
+    #[test]
+    fn a_configured_authorize_url_must_equal_its_stripped_form() {
+        for ok in [
+            "https://platform.claude.com/oauth/authorize",
+            "https://staging.issuer.test/oauth/authorize?x=y",
+        ] {
+            assert!(authorize_config_is_plain(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "https://platform.claude.com\u{200b}/oauth/authorize",
+            "https://platform.claude.com/oauth/auth\u{ad}orize",
+            "https://platform.claude.com/oauth/authorize\u{202e}",
+            "https://platform.claude.com/\u{0}oauth",
+            "https://platform.claude.com/oauth/authorize\n",
+            " https://platform.claude.com/oauth/authorize",
+        ] {
+            assert!(!authorize_config_is_plain(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_character_url_never_reaches_the_flow() {
+        let mut out = Vec::new();
+        let exit = claude_login_checked(&mut out, "https://platform.claude.com\u{200b}/a", |_| {
+            panic!("the flow (and its listener) must not start")
+        });
+        assert_eq!(exit, 10);
+        assert_eq!(
+            lines(&String::from_utf8(out).unwrap()),
+            vec![
+                json!({"schema":1,"event":"login_failed","provider":"anthropic",
+                        "code":"config_invalid","retryable":false})
+            ]
+        );
+    }
+
+    #[test]
+    fn an_off_host_url_reaches_the_flow_and_only_the_emit_is_pinned() {
+        // Browser opened: no URL is emitted, so the issuer is accepted as in text mode.
+        let mut out = Vec::new();
+        let exit = claude_login_checked(&mut out, "https://staging.issuer.test/authorize", |o| {
+            assert!(o(LoginProgress::BrowserOpened).is_continue());
+            Ok(())
+        });
+        assert_eq!(exit, 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("staging") && !text.contains("authorize_url"));
+        // Manual fallback: the URL would be emitted, so the pin refuses it with no URL.
+        let mut out = Vec::new();
+        let exit = claude_login_checked(&mut out, "https://staging.issuer.test/authorize", |o| {
+            assert!(o(manual(
+                "https://staging.issuer.test/authorize?state=fake-state"
+            ))
+            .is_break());
+            Err(LoginError::Aborted)
+        });
+        assert_eq!(exit, 10);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("staging") && !text.contains("fake-state"));
+        assert_eq!(
+            lines(&text),
+            vec![
+                json!({"schema":1,"event":"login_failed","provider":"anthropic",
+                        "code":"config_invalid","retryable":false})
+            ]
         );
     }
 

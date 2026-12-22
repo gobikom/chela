@@ -2255,8 +2255,8 @@ chela-tui = 4001
 # 25800 -> 25959 (chela#50 part A incl. fix rounds 1 and 2, synced over #378, Refs #65): the logout command module, parser, dispatch, fixed store codes, refresh-save guard wiring and retry guidance. Measured via scripts/loc-gate.sh.
 # 25959 -> 26003 (chela#65 item mcp_servers, synced over #379 and #380, Refs #43): configured connector names collected once at build and carried to the three process_start sites. Measured via scripts/loc-gate.sh.
 # 26003 -> 26222 (chela#50 part B incl. fix round 1, synced over #376, Refs #65): login --json NDJSON flow for codex and grok, store_for wiring, authorized probe, URL normalisation and fixed failure codes. Measured via scripts/loc-gate.sh.
-# 26222 -> 26340 (chela#50 part C, Refs #65): login claude --json flow, pinned authorize URL and the LoginError code map. Measured via scripts/loc-gate.sh.
-chela = 26340
+# 26340 -> 26356 (chela#50 part C incl. fix round 1, Refs #65): login claude --json flow, emit-site authorize pin, hidden-character config refusal and the LoginError code map. Measured via scripts/loc-gate.sh.
+chela = 26356
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
