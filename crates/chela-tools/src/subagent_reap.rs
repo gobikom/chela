@@ -147,12 +147,17 @@ impl Drop for ReapOwner {
         if matches!(state, LeaderState::Reaped(_)) && reserve.release_if_reaped() {
             return;
         }
-        // Not confirmed reaped (a `Reaped` state with an unmarked reserve cannot happen: both
-        // are set by the one `try_reap`): the dropped reserve leaks by design.
+        // Not confirmed reaped; the dropped reserve leaks by design. `Reaped` with an unmarked
+        // reserve cannot happen (both are set by the one `try_reap`); it is worded for what it
+        // would be, not as ECHILD.
+        let why = match state {
+            LeaderState::Live => "still unreaped",
+            LeaderState::ReapedElsewhere => "reaped elsewhere, no status",
+            LeaderState::Reaped(_) => "reap not recorded against the reserve",
+        };
         log_bounded(&format!(
-            "[agents] child pid {} not confirmed reaped ({}): its task-budget reserve stays charged",
+            "[agents] child pid {} not confirmed reaped ({why}): its task-budget reserve stays charged",
             self.pid,
-            if state == LeaderState::Live { "still unreaped" } else { "reaped elsewhere" },
         ));
     }
 }

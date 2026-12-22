@@ -162,8 +162,9 @@ pub enum TaskBudgetReset {
     /// The task balance was reset, and subagents still starting or running keep their carves
     /// reserved against the next task until each is confirmed reaped; the observer is told so now.
     KeptLiveReserve,
-    /// As [`Self::KeptLiveReserve`], and at least one reserve leaked (its child was not
-    /// confirmed reaped), so that part stays held until the process exits.
+    /// At least one reserve leaked since the previous reset (its child was not confirmed
+    /// reaped), so that part stays held until the process exits. Subagents may also still be
+    /// starting or running; a leak is reported once, not at every later task end.
     KeptLeakedReserve,
 }
 
@@ -5342,9 +5343,9 @@ where
             ),
             TaskBudgetReset::KeptLeakedReserve => self.observer.on_kernel_note(
                 "budget_reset_kept_live_reserve",
-                "task budget reset: subagents still starting or running keep their carves \
-                 reserved until each is confirmed reaped; a leaked reserve stays held until the \
-                 process exits",
+                "task budget reset: a subagent was not confirmed reaped, so its reserve leaked \
+                 and stays held until the process exits; any other subagent still starting or \
+                 running keeps its carve reserved until it is confirmed reaped",
             ),
             TaskBudgetReset::NoBudget | TaskBudgetReset::Applied => {}
         }
