@@ -25,6 +25,7 @@ enum Rules {
 
 /// Which rule set a scope reads alone (see [`only_rules`]). Outside such a scope every public
 /// entry reads both.
+#[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Only {
     /// Origin/main's rules, unchanged: the reference every sink must stay a superset of.
@@ -1259,6 +1260,65 @@ fn block_header(b: &[u8], s: usize) -> Option<usize> {
     }
 }
 
+/// chela#66 round 2: the block scalars in text that holds no line break any more (a one-line
+/// sink flattened it): a credential key and a block indicator, and what follows on the line
+/// is the block, since its end cannot be told. Only for those sinks.
+#[must_use]
+pub fn flat_block_spans(text: &str) -> Vec<Span> {
+    let b = text.as_bytes();
+    if b.iter().any(|c| matches!(c, b'\r' | b'\n')) {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut covered = 0;
+    for caps in block_key().captures_iter(text) {
+        let (Some(k), Some(s)) = (caps.name("k"), caps.name("s")) else {
+            continue;
+        };
+        let mut at = s.start();
+        while matches!(b.get(at), Some(b'&' | b'!')) {
+            at += b[at..].iter().take_while(|c| **c != b' ').count();
+            at += b[at..].iter().take_while(|c| **c == b' ').count();
+        }
+        if s.start() < covered || !is_credential_param_name(k.as_str()) {
+            continue;
+        }
+        if matches!(b.get(at), Some(b'|' | b'>')) && at + 1 < b.len() {
+            covered = b.len();
+            spans.push(Span {
+                range: s.start()..b.len(),
+                label: "auth-param".to_string(),
+                known: false,
+            });
+        }
+    }
+    spans
+}
+
+/// Whether the line content at `at` (up to `end`) is a YAML mapping key (`word:` then a blank
+/// or the end).
+fn is_mapping_key(b: &[u8], at: usize, end: usize) -> bool {
+    let word = b[at..end]
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || b"_.-\"'".contains(c))
+        .count();
+    let blanks = b[at + word..end]
+        .iter()
+        .take_while(|c| matches!(c, b' ' | b'\t'))
+        .count();
+    word > 0
+        && b.get(at + word + blanks) == Some(&b':')
+        && matches!(
+            b.get(at + word + blanks + 1),
+            None | Some(b' ' | b'\t' | b'\r' | b'\n')
+        )
+}
+
+/// Whether the line content at `at` is a YAML list item (`- a`).
+fn is_list_item(b: &[u8], at: usize) -> bool {
+    b.get(at) == Some(&b'-') && matches!(b.get(at + 1), None | Some(b' ' | b'\t' | b'\r' | b'\n'))
+}
+
 /// chela#66: structural block rule for a credential key: whatever the YAML value is made of
 /// after the key's own line is masked as a whole (`next_line` off: the block scalar only).
 /// - a block scalar (`password: |`, `secret: >-`, with a comment or not): from the indicator
@@ -1342,6 +1402,11 @@ fn block_spans(text: &str, next_line: bool) -> Vec<Span> {
         let multi = header || first.is_some();
         let range = match (header, first) {
             (true, Some(_)) => s..last,
+            // A nested mapping (`key: v`) or a list under the key is structure, not a scalar:
+            // its own keys decide (`password:` then `minLength: 12`).
+            (false, Some(f)) if is_mapping_key(b, f, line_end(b, f)) || is_list_item(b, f) => {
+                continue
+            }
             (false, Some(f)) => f..last,
             // A bare scalar at the key's own indent: `password:` then `hunter2`.
             (false, None) if j < b.len() => {
@@ -1350,54 +1415,7 @@ fn block_spans(text: &str, next_line: bool) -> Vec<Span> {
                     .take_while(|c| matches!(c, b' ' | b'\t'))
                     .count();
                 let end = line_end(b, at);
-                // A sequence at the key's own indent (`- a`, `- b`) is the value too.
-                let dash = |at: usize| {
-                    b.get(at) == Some(&b'-')
-                        && matches!(b.get(at + 1), None | Some(b' ' | b'\t' | b'\r' | b'\n'))
-                };
-                if dash(at) {
-                    let mut last = 0;
-                    while j < b.len() {
-                        let end = line_end(b, j);
-                        let indent = b[j..end]
-                            .iter()
-                            .take_while(|c| matches!(c, b' ' | b'\t'))
-                            .count();
-                        if j + indent < end {
-                            if indent < col || indent == col && !dash(j + indent) {
-                                break;
-                            }
-                            last = end
-                                - b[j..end]
-                                    .iter()
-                                    .rev()
-                                    .take_while(|c| matches!(c, b' ' | b'\t'))
-                                    .count();
-                        }
-                        j = after_break(b, end);
-                    }
-                    covered = last;
-                    spans.push(Span {
-                        range: at..last,
-                        label: "auth-param".to_string(),
-                        known: false,
-                    });
-                    continue;
-                }
-                let word = b[at..end]
-                    .iter()
-                    .take_while(|c| c.is_ascii_alphanumeric() || b"_.-\"'".contains(c))
-                    .count();
-                let blanks = b[at + word..end]
-                    .iter()
-                    .take_while(|c| matches!(c, b' ' | b'\t'))
-                    .count();
-                let mapping_key = word > 0
-                    && b.get(at + word + blanks) == Some(&b':')
-                    && matches!(
-                        b.get(at + word + blanks + 1),
-                        None | Some(b' ' | b'\t' | b'\r' | b'\n')
-                    );
+                let mapping_key = is_mapping_key(b, at, end);
                 let end = end
                     - b[at..end]
                         .iter()
@@ -1405,6 +1423,7 @@ fn block_spans(text: &str, next_line: bool) -> Vec<Span> {
                         .take_while(|c| matches!(c, b' ' | b'\t'))
                         .count();
                 if mapping_key
+                    || is_list_item(b, at)
                     || b[at..].starts_with(b"#")
                     || b[at..].starts_with(b"---")
                     || b[at..].starts_with(b"...")
@@ -1741,6 +1760,185 @@ fn replace_org(text: &str, spans: Vec<Span>, org: Option<&mut Org>) -> (String, 
     (out, map)
 }
 
+/// A char as the sink stages read it: dropped (`None`: a control, bidi or invisible char) or
+/// folded (any whitespace is one blank).
+fn canon(c: char) -> Option<char> {
+    if c.is_whitespace() {
+        Some(' ')
+    } else if c.is_control() || crate::text::is_bidi_or_invisible(c) {
+        None
+    } else {
+        Some(c)
+    }
+}
+
+/// [`canon`] of each char of `text`; a blank after a blank is dropped, so a CR LF pair (one
+/// break or two blanks, as the sink wrote it) reads the same both ways.
+fn canon_run(text: &str) -> Vec<Option<char>> {
+    let mut out: Vec<Option<char>> = Vec::new();
+    let mut blank = false;
+    for c in text.chars() {
+        let k = canon(c);
+        out.push(if k == Some(' ') && blank { None } else { k });
+        match k {
+            Some(' ') => blank = true,
+            Some(_) => blank = false,
+            None => {}
+        }
+    }
+    out
+}
+
+/// chela#66 round 2: the origin of each byte of `out`, a multi-stage sink's output for
+/// `original`, found by alignment: the text between markers is main's text read in order
+/// (dropped and folded chars aside), and a marker covers what lies between two of those
+/// runs. Returns the origins and the marker ranges of `out`. Alignment only places the new
+/// masks; `out` itself is main's, so a wrong guess can never show a byte main hides. Where it
+/// cannot place a byte its origin reads as the whole input (more masking, never less).
+fn align_origin(original: &str, out: &str) -> (Org, Vec<Range<usize>>) {
+    const MARK: &str = "[REDACTED:";
+    let src: Vec<(char, u32, u32)> = original
+        .char_indices()
+        .zip(canon_run(original))
+        .map(|((i, c), k)| (k, i as u32, (i + c.len_utf8()) as u32))
+        .fold(Vec::<(char, u32, u32)>::new(), |mut v, (k, a, b)| {
+            match (k, v.last_mut()) {
+                (Some(' '), Some(l)) if l.0 == ' ' && l.2 >= a => l.2 = b,
+                (Some(k), _) => v.push((k, a, b)),
+                (None, Some(l)) if l.0 == ' ' && l.2 == a => l.2 = b,
+                _ => {}
+            }
+            v
+        });
+    let unknown = (0, u32::MAX);
+    let mut org: Org = Vec::with_capacity(out.len());
+    let mut markers = Vec::new();
+    // Marker ranges of `out`, in order.
+    let mut at = 0;
+    while let Some(i) = out[at..].find(MARK) {
+        let start = at + i;
+        let body = start + MARK.len();
+        match out[body..].find(']') {
+            Some(n) if is_marker_label(&out[body..body + n]) => {
+                markers.push(start..body + n + 1);
+                at = body + n + 1;
+            }
+            _ => at = body,
+        }
+    }
+    let (mut cursor, mut work, budget) = (0usize, 0usize, 64 * (out.len() + src.len() + 1));
+    let mut pos = 0;
+    let mut failed = false;
+    for m in markers.iter().map(|m| Some(m.clone())).chain([None]) {
+        let lit_end = m.as_ref().map_or(out.len(), |m| m.start);
+        let lit = &out[pos..lit_end];
+        let kinds = canon_run(lit);
+        let want: Vec<char> = kinds.iter().flatten().copied().collect();
+        // Where the literal starts in `src`: right at the cursor when no marker precedes it,
+        // flush with the end when none follows it, else the first place it is found after the
+        // cursor (what lies between is what the marker before hid).
+        let hit_n = |p: usize, n: usize| {
+            p + n <= src.len() && want[..n].iter().zip(&src[p..]).all(|(a, b)| *a == b.0)
+        };
+        let hit = |p: usize| hit_n(p, want.len());
+        let probe = |p: usize| hit_n(p, want.len().min(64));
+        let mut start = cursor;
+        if m.is_none() && !want.is_empty() && src.len() >= want.len() + cursor {
+            // Flush with the end, but for the blanks the sink trimmed off it.
+            let slack = src
+                .iter()
+                .rev()
+                .take_while(|c| c.0 == ' ')
+                .count()
+                .min(src.len() - want.len() - cursor);
+            let end = (0..=slack).find(|k| hit(src.len() - want.len() - k));
+            start = src.len() - want.len() - end.unwrap_or(0);
+            failed |= end.is_none();
+        } else if !want.is_empty() && !failed {
+            let first_marker = pos == 0;
+            while start < src.len() && !probe(start) && !first_marker {
+                start += 1;
+                work += want.len().min(8);
+                if work > budget {
+                    failed = true;
+                    break;
+                }
+            }
+            failed |= !hit(start);
+        } else if !want.is_empty() {
+            failed = true;
+        }
+        // The marker before this literal covers `src[cursor..start]`.
+        let cover = if failed {
+            unknown
+        } else {
+            let a = src.get(cursor).map_or(original.len() as u32, |x| x.1);
+            let b = src.get(start).map_or(original.len() as u32, |x| x.1);
+            (a, b.max(a))
+        };
+        org_marker_fill(&mut org, &markers, pos, cover);
+        // The literal's bytes.
+        let mut idx = start;
+        for (c, k) in lit.chars().zip(kinds) {
+            let o = match k {
+                Some(k) if !failed && idx < src.len() && src[idx].0 == k => {
+                    let r = (src[idx].1, src[idx].2);
+                    idx += 1;
+                    r
+                }
+                Some(_) => unknown,
+                None => idx
+                    .checked_sub(1)
+                    .and_then(|i| src.get(i))
+                    .map_or(unknown, |x| (x.1, x.2)),
+            };
+            org.extend(std::iter::repeat_n(o, c.len_utf8()));
+        }
+        cursor = idx;
+        // The marker after it: its bytes are filled when the next literal is placed.
+        if let Some(m) = m {
+            org.extend(std::iter::repeat_n(unknown, m.len()));
+            pos = m.end;
+        }
+    }
+    // The last marker (if the text ends in one) covers the rest of `src`.
+    if let Some(last) = markers.last() {
+        if last.end == out.len() {
+            let a = src.get(cursor).map_or(original.len() as u32, |x| x.1);
+            let rest = if failed {
+                unknown
+            } else {
+                (a, original.len() as u32)
+            };
+            for o in &mut org[last.clone()] {
+                *o = rest;
+            }
+        }
+    }
+    (org, markers)
+}
+
+/// Set the bytes of the marker that ends at `pos` (the one before the literal now placed).
+fn org_marker_fill(org: &mut Org, markers: &[Range<usize>], pos: usize, cover: (u32, u32)) {
+    let i = markers.partition_point(|m| m.end < pos);
+    if let Some(m) = markers.get(i).filter(|m| m.end == pos) {
+        for o in &mut org[m.clone()] {
+            *o = cover;
+        }
+    }
+}
+
+/// The new rules' spans (`extra`, ranges of `original`) as ranges of `out`, a multi-stage
+/// sink's output for it: plain text only, never a marker. See [`align_origin`].
+#[must_use]
+pub fn spans_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Span> {
+    if extra.is_empty() {
+        return Vec::new();
+    }
+    let (org, markers) = align_origin(original, out);
+    spans_from_origin(out, &org, &markers, extra)
+}
+
 /// The spans over `main` (main's output, `markers` its emitted markers, `org` its origins)
 /// that cover bytes of the original input in `extra`: only plain text, never a marker.
 fn spans_from_origin(
@@ -1955,25 +2153,33 @@ fn password_spans(text: &str, opaque: impl Fn(usize) -> bool) -> (Vec<Span>, usi
 /// the result. Nothing new ever changes the text main's rules read.
 #[must_use]
 pub fn scrub_one_line(text: &str) -> String {
+    // Inside an `only_rules(Only::Main, ..)` scope this is main's sink alone: the legacy
+    // reference every sink is held to.
+    if current_only() == Some(Only::Main) {
+        return main_one_line(text);
+    }
     // Main's whole pipeline runs first on the original text, as on main, and tracks where each
     // byte of its output came from. The new rules then find their spans on the same original
     // (a YAML block, a value on the next line, the escaped line breaks), and those spans are
     // mapped onto main's output by that origin: they only add masks to it and never change
     // the text main's rules read, so every byte main hides stays hidden (chela#66 round 1).
-    let mut org: Org = (0..text.len() as u32).map(|i| (i, i + 1)).collect();
+    let mut extra = block_spans(text, true);
+    if let Some(view) = escape_view(text) {
+        extra.extend(snap(block_spans(&view, true), text, &view));
+    }
+    // The origins are only kept when there is something to place.
+    let mut org: Option<Org> =
+        (!extra.is_empty()).then(|| (0..text.len() as u32).map(|i| (i, i + 1)).collect());
     let mut markers = Vec::new();
     let main = one_line(
         text,
         Rules::Main,
         &mut markers,
         &mut Vec::new(),
-        Some(&mut org),
+        org.as_mut(),
     );
-    let mut extra = block_spans(text, true);
-    if let Some(view) = escape_view(text) {
-        extra.extend(snap(block_spans(&view, true), text, &view));
-    }
-    let (added, map) = replace_mapped(&main, spans_from_origin(&main, &org, &markers, extra));
+    let spans = org.map_or_else(Vec::new, |o| spans_from_origin(&main, &o, &markers, extra));
+    let (added, map) = replace_mapped(&main, spans);
     let mut markers = carry_markers(&markers, &map);
     // The tokens after an unknown scheme are read where the scheme word is still visible: in
     // the original text.
@@ -1983,7 +2189,6 @@ pub fn scrub_one_line(text: &str) -> String {
 }
 
 /// Main's [`scrub_one_line`], alone: the reference the new one must stay a superset of.
-#[cfg(test)]
 fn main_one_line(text: &str) -> String {
     one_line(text, Rules::Main, &mut Vec::new(), &mut Vec::new(), None)
 }
@@ -4153,11 +4358,15 @@ mod tests {
         hidden(&format!("password:\n\n  {SEC}\nnext: ok"), SEC);
         hidden(&format!("password:\r\n  {SEC}\r\nnext: ok"), SEC);
         hidden(&format!("db_password:\n{SEC}\nnext: ok"), SEC);
-        hidden(&format!("  passwd:\n  - {SEC}\n  - {SEC}2\nnext: ok"), SEC);
         hidden(&format!(r#"{{"o":"password:\n  {SEC}\nnext: ok"}}"#), SEC);
         assert!(pattern_scrub(&format!("password:\n  {SEC}\nnext: ok")).ends_with("next: ok"));
         for stays in [
             "password:\nnext: ok",
+            // A nested mapping or a list is structure, its own keys decide (round 2).
+            "password:\n  minLength: 12\n  requireDigit: true",
+            "secret:\n  name: foo\n  type: Opaque",
+            "db_password:\n  file: ./pw.txt",
+            "token:\n- a\n- b",
             "password:\n# a comment\nnext: ok",
             "password:\n---\nnext: ok",
             "Enter your password:\nthen click go",
@@ -4420,6 +4629,19 @@ mod tests {
             "'",
             "Zq8Zq8Zq8Zq8Zq8",
             "private_key = ",
+            "\r",
+            "\u{a0}",
+            "\u{c}",
+            "\u{b}",
+            "\u{2028}",
+            "\u{2029}",
+            "\u{85}",
+            "secret:",
+            "credentials:",
+            "client_secret : |",
+            "-Token=",
+            "|",
+            ">",
             "session_cookie=",
             "api-key=",
             ",",
@@ -4433,8 +4655,8 @@ mod tests {
             "{\"",
             "curl -H ",
         ];
-        for _ in 0..3000 {
-            let text: String = (0..1 + next(10))
+        for _ in 0..6000 {
+            let text: String = (0..1 + next(12))
                 .map(|_| parts[next(parts.len())])
                 .collect();
             let (main, new) = (main_one_line(&text), scrub_one_line(&text));

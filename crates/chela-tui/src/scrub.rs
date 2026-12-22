@@ -111,13 +111,23 @@ impl<F: Fn(u8) -> bool> Memo<F> {
 
 /// `text` with credential shapes replaced by `[REDACTED:<label>]`, and how many were.
 pub fn scrub_counted(text: &str) -> (String, usize) {
-    scrub_with(text, false)
+    // The legacy spans and the new ones, both found on the original and merged once, so no
+    // byte the legacy scrub hides can show (chela#66 round 2).
+    let mut spans = spans_with(text, true);
+    spans.extend(spans_with(text, false));
+    replace(text, spans)
+}
+
+/// [`spans_with`] applied: the legacy scrub alone when `legacy`.
+#[cfg(test)]
+fn scrub_with(text: &str, legacy: bool) -> (String, usize) {
+    replace(text, spans_with(text, legacy))
 }
 
 /// [`scrub_counted`]; `legacy` reads origin/main's rules before chela#67 and #54 (a word starts
 /// after a non-word byte only, a marker prefix exempts the whole value). It is the reference
 /// the tests hold the new scrub to: it must hide every byte the legacy one hides.
-fn scrub_with(text: &str, legacy: bool) -> (String, usize) {
+fn spans_with(text: &str, legacy: bool) -> Vec<(usize, usize, &'static str)> {
     let b = text.as_bytes();
     let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
     let (mut keys, mut slack, mut bearer, mut tokens) = (
@@ -181,7 +191,7 @@ fn scrub_with(text: &str, legacy: bool) -> (String, usize) {
             }
         }
     }
-    replace(text, spans)
+    spans
 }
 
 /// The value span of an auth header starting at `i`: the name, an optional (escaped) quote,
@@ -523,6 +533,13 @@ mod tests {
             ";rm",
             "{\"",
             "curl -H ",
+            "\r",
+            "\u{a0}",
+            "\u{c}",
+            "\u{b}",
+            "\u{2028}",
+            "\u{2029}",
+            "\u{85}",
         ];
         for _ in 0..4000 {
             let text: String = (0..1 + next(9)).map(|_| parts[next(parts.len())]).collect();

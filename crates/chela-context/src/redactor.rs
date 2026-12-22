@@ -1,7 +1,8 @@
 use chela_transport::main_compat;
 pub use chela_transport::scrub::pattern_scrub;
 use chela_transport::scrub::{
-    is_marker_label, is_pattern_label, only_rules, pattern_spans, replace_spans, Only, Span,
+    current_only, flat_block_spans, is_marker_label, is_pattern_label, only_rules, pattern_spans,
+    replace_spans, spans_by_alignment, Only, Span,
 };
 use chela_transport::text::{joined_keeps, sanitize_one_line, separator_forms, Preview};
 use std::cell::Cell;
@@ -185,6 +186,27 @@ fn replaced_at(text: &str, mut spans: Vec<Span>) -> (String, Vec<usize>) {
     (out, at)
 }
 
+/// Every display sink of [`SecretRedactor`]; see [`SecretRedactor::run`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sink {
+    Display,
+    DisplayJson,
+    DisplaySafe,
+    OneLineSafe,
+    Separated,
+}
+
+impl Sink {
+    /// Every sink, for the test that holds each to main's.
+    pub const ALL: [Sink; 5] = [
+        Sink::Display,
+        Sink::DisplayJson,
+        Sink::DisplaySafe,
+        Sink::OneLineSafe,
+        Sink::Separated,
+    ];
+}
+
 /// Pure matching engine for exact-value secret redaction.
 ///
 /// Holds loaded secret values sorted longest-first so a secret that is a
@@ -285,6 +307,66 @@ impl SecretRedactor {
         result
     }
 
+    /// The one way a display sink runs (chela#66 round 2). `Sink` lists every sink; each match
+    /// on it below is exhaustive, so a new sink cannot be added without both halves.
+    /// 1. Main's rules alone run the sink's whole pipeline on the original ([`Self::main_sink`]).
+    ///    Every stage after the first mask is in there, and none ever reads a new mask.
+    /// 2. The new rules then find their spans on the original and on that output
+    ///    ([`Self::new_spans`]), those of the original placed on the output by origin, and
+    ///    join it in one replacement. They only add masks, so no byte main hides can show.
+    ///
+    /// Inside an [`only_rules`] scope the sink is just what step 1 or 2 asks for.
+    fn run(&self, sink: Sink, text: &str) -> String {
+        match current_only() {
+            Some(Only::Main) => return self.main_sink(sink, text),
+            Some(Only::New) => return replace_spans(text, self.new_spans(sink, text)),
+            None => {}
+        }
+        // One text, no stage after the masks: both rule sets find their spans on the original
+        // and one replacement applies the union (the identity case of the overlay).
+        if matches!(sink, Sink::Display | Sink::DisplayJson) {
+            return self.main_sink(sink, text);
+        }
+        let main = only_rules(Only::Main, || self.main_sink(sink, text));
+        // The new rules read the original, where the line breaks and the keys are as written,
+        // and their spans are placed on main's output by origin; they read that output too, for
+        // what only it shows (a json view, a joined form).
+        let (mut spans, on_main) = only_rules(Only::New, || {
+            (self.new_spans(sink, text), self.new_spans(sink, &main))
+        });
+        spans = spans_by_alignment(text, &main, spans);
+        spans.extend(on_main);
+        replace_spans(&main, spans)
+    }
+
+    fn main_sink(&self, sink: Sink, text: &str) -> String {
+        match sink {
+            Sink::Display => replace_spans(text, self.display_spans(text)),
+            Sink::DisplayJson => replace_spans(text, self.display_json_spans(text)),
+            Sink::DisplaySafe => self.display_safe_stages(text),
+            Sink::OneLineSafe => self.one_line_safe_stages(text),
+            Sink::Separated => self.separated_stages(text),
+        }
+    }
+
+    /// The new rules' spans over `out`, a sink's output (main's markers in it are text).
+    fn new_spans(&self, sink: Sink, out: &str) -> Vec<Span> {
+        match sink {
+            Sink::Display => self.display_spans(out),
+            Sink::DisplayJson => self.display_json_spans(out),
+            Sink::DisplaySafe | Sink::OneLineSafe | Sink::Separated => {
+                let mut spans = self.display_json_spans(out);
+                spans.extend(self.json_joined_spans(out));
+                spans.extend(self.joined_spans(out));
+                if sink == Sink::OneLineSafe {
+                    // The line breaks are gone: a block scalar's end cannot be told.
+                    spans.extend(flat_block_spans(out));
+                }
+                spans
+            }
+        }
+    }
+
     /// Spans [`redact_for_display`] replaces: pattern shapes plus known values, on `text`.
     #[must_use]
     pub fn display_spans(&self, text: &str) -> Vec<Span> {
@@ -327,7 +409,7 @@ impl SecretRedactor {
     /// secret survives a cut.
     #[must_use]
     pub fn redact_for_display(&self, text: &str) -> String {
-        replace_spans(text, self.display_spans(text))
+        self.run(Sink::Display, text)
     }
 
     /// BUX-3 #1114 item 1: spans of `text` found on its one-level JSON-unescaped view
@@ -462,7 +544,7 @@ impl SecretRedactor {
     /// included (BUX-3 r1). For display sinks that show JSON-rendered text.
     #[must_use]
     pub fn redact_for_display_json(&self, text: &str) -> String {
-        replace_spans(text, self.display_json_spans(text))
+        self.run(Sink::DisplayJson, text)
     }
 
     /// The spans [`Self::redact_for_display_json`] replaces.
@@ -553,6 +635,11 @@ impl SecretRedactor {
     /// keeps the zero-width chars a BUX-3 joined form drops).
     #[must_use]
     pub fn redact_separated(&self, text: &str) -> String {
+        self.run(Sink::Separated, text)
+    }
+
+    /// Main's [`Self::redact_separated`] stages (see [`Self::run`]).
+    fn separated_stages(&self, text: &str) -> String {
         let main = main_compat::separator_forms(text);
         let main_spans = self.separated_spans(&main.spaced, &main.joined, &main.joined_at);
         let mut spans = self.display_json_spans(text);
@@ -572,6 +659,11 @@ impl SecretRedactor {
     /// main masks is never shown (a key whose header a NUL or a ZWSP splits included).
     #[must_use]
     pub fn display_safe(&self, text: &str) -> String {
+        self.run(Sink::DisplaySafe, text)
+    }
+
+    /// Main's [`Self::display_safe`] stages (see [`Self::run`]).
+    fn display_safe_stages(&self, text: &str) -> String {
         let mut spans = self.display_json_spans(text);
         spans.extend(self.main_only_display_spans(text));
         let redacted = replace_spans(text, spans);
@@ -599,6 +691,11 @@ impl SecretRedactor {
     /// [`main_compat`] forms of the line.
     #[must_use]
     pub fn one_line_safe(&self, text: &str) -> String {
+        self.run(Sink::OneLineSafe, text)
+    }
+
+    /// Main's [`Self::one_line_safe`] stages (see [`Self::run`]).
+    fn one_line_safe_stages(&self, text: &str) -> String {
         let mut spans = self.display_json_spans(text);
         let clean = main_compat::sanitize_one_line(text);
         let mut main = only_rules(Only::Main, || self.display_spans(&clean));
@@ -981,11 +1078,14 @@ mod tests {
     /// credential-shape pass masks the bytes after marker-shaped text (a pattern label or a
     /// registered key), and a known value that lies inside the marker is still the only
     /// exemption: it cannot shield what follows.
-    /// chela#66 round 1 (review B H2): the display sinks hide every byte main's rules hide.
-    /// Main's rules run alone, over the whole pipeline of the sink, for the reference; the new
-    /// rules only add masks to it.
+    /// chela#66 rounds 1 and 2: every public sink hides every byte main's rules hide. Main's
+    /// rules run alone over the sink's whole pipeline for the reference; the new rules only add
+    /// masks to it. The alphabet holds the characters the stages rewrite (NBSP, FF, VT, NEL,
+    /// U+2028/9, CR, tabs, quotes, literal `\n` and `\r`), because a stage that reads a mask
+    /// instead of main's text shows only there.
     #[test]
-    fn the_display_sinks_hide_every_byte_main_hides() {
+    fn every_public_sink_hides_every_byte_main_hides() {
+        use chela_transport::scrub::{pattern_scrub, scrub_one_line};
         let redactor = SecretRedactor::new(&HashMap::from([(
             "DB".to_string(),
             "hunter2value".to_string(),
@@ -1004,29 +1104,87 @@ mod tests {
             let mut m = bare(main).chars().collect::<Vec<_>>().into_iter();
             bare(new).chars().all(|c| m.any(|d| d == c))
         };
+        let call = |name: &str, text: &str| -> String {
+            match name {
+                "pattern_scrub" => pattern_scrub(text),
+                "scrub_one_line" => scrub_one_line(text),
+                "redact_for_display" => redactor.redact_for_display(text),
+                "redact_for_display_json" => redactor.redact_for_display_json(text),
+                "display_safe" => redactor.display_safe(text),
+                "one_line_safe" => redactor.one_line_safe(text),
+                "redact_separated" => redactor.redact_separated(text),
+                "preview" => match redactor.preview(text) {
+                    Preview::Lines { lines, .. } => lines.join("\n"),
+                    Preview::Unavailable => String::new(),
+                },
+                other => panic!("unknown sink {other}"),
+            }
+        };
+        // Every `Sink` must be one of these, so a new one is named here.
+        let names = [
+            "pattern_scrub",
+            "scrub_one_line",
+            "redact_for_display",
+            "redact_for_display_json",
+            "display_safe",
+            "one_line_safe",
+            "redact_separated",
+            "preview",
+        ];
+        for sink in Sink::ALL {
+            let name = match sink {
+                Sink::Display => "redact_for_display",
+                Sink::DisplayJson => "redact_for_display_json",
+                Sink::DisplaySafe => "display_safe",
+                Sink::OneLineSafe => "one_line_safe",
+                Sink::Separated => "redact_separated",
+            };
+            assert!(names.contains(&name));
+        }
+        // Inputs on which each sink's output differs from main's: the new rules ran.
+        let differs = std::cell::RefCell::new(HashMap::<&str, usize>::new());
         let check = |text: &str| {
-            type Sink = fn(&SecretRedactor, &str) -> String;
-            let sinks: [(&str, Sink); 4] = [
-                ("display_safe", |r, t| r.display_safe(t)),
-                ("one_line_safe", |r, t| r.one_line_safe(t)),
-                ("redact_for_display", |r, t| r.redact_for_display(t)),
-                ("redact_for_display_json", |r, t| {
-                    r.redact_for_display_json(t)
-                }),
-            ];
-            for (name, sink) in sinks {
-                let main = only_rules(Only::Main, || sink(&redactor, text));
-                let new = sink(&redactor, text);
+            for name in names {
+                // `preview` keeps a few lines; its reference is main's whole display_safe.
+                let reference = if name == "preview" {
+                    "display_safe"
+                } else {
+                    name
+                };
+                let main = only_rules(Only::Main, || call(reference, text));
+                let new = call(name, text);
                 assert!(hides(&main, &new), "{name} {text:?}: {main:?} / {new:?}");
+                if main != new {
+                    *differs.borrow_mut().entry(name).or_default() += 1;
+                }
             }
         };
         for text in [
-            format!("x\\npassword:\nx-api-key:'abc\\n{v}\"}}"),
+            // Reviewer A, delta review: each shows a secret on round 1.
+            "secret:\n\\nx-api-key:\":\nM7G49VHM".to_string(),
+            "token:>\\n password:|\u{2029}s:\nM7G49VHM".to_string(),
+            "secret:\\n\u{a0}x-api-key:'V'\u{c}-Token=\\nM7G49VHM".to_string(),
+            format!("client_secret : |\\n  a\\npassword: |\u{2029}\u{200b}credentials:\n\t{v}\nSet-Cookie: x"),
+            // Round 1, review B.
+            format!("x\\\\npassword:\\nx-api-key:'abc\\\\n{v}\"}}"),
             format!("password: |\n  a\nprivate_key = {v}"),
             format!("password:\nx-api-key:'abc\nAuthorization: Basic {v}"),
             format!("Authorization: [REDACTED:auth-header]{v}"),
+            // Delta review B: each shows a secret on round 1.
+            format!("secret:\n\\nx-api-key:'c\n{v}"),
+            format!("\\nprivate-token:'secret:| #\\\\n \\\\n{v}"),
+            format!("x\\npassword:\nx-api-key:'abc\\n{v}\"}}"),
+            format!("\\nsecret:\nAuthorization:'r\\n{v}"),
+            format!("password:\\n\nx-api-key:'abc\\n{v}"),
         ] {
             check(&text);
+            // Main hides the secret in each of these, so the sink must too.
+            for name in names {
+                let reference = if name == "preview" { "display_safe" } else { name };
+                if !only_rules(Only::Main, || call(reference, &text)).contains(v) {
+                    assert!(!call(name, &text).contains(v), "{name} {text:?}");
+                }
+            }
         }
         let mut x = 0x2545_f491_4f6c_dd1du64;
         let mut next = move |n: usize| {
@@ -1038,24 +1196,50 @@ mod tests {
         let parts = [
             "password: |",
             "password:",
+            "secret:",
+            "token:>",
             "token: >-",
             "api_key: &a |",
+            "client_secret : |",
+            "credentials:",
+            "s:",
             "Authorization: ",
             "x-api-key:",
             "X-Api-Key: ",
+            "-Token=",
             "Bearer ",
             "Foo ",
             "\n",
             "\r\n",
+            "\r",
             "\\n",
+            "\\r",
+            "\\\\n",
             "\\r\\n",
             "\t",
             "  ",
             " ",
-            "[REDACTED:auth-header]",
+            "\u{a0}",
+            "\u{c}",
+            "\u{b}",
+            "\u{2028}",
+            "\u{2029}",
+            "\u{85}",
+            "\u{200b}",
+            "\u{1b}[0m",
             "\"",
             "'",
+            "[REDACTED:auth-header]",
+            "#",
+            "secret:|",
+            "'secret:| #",
+            "x-api-key:'",
+            "Authorization:'",
+            "private-token:'",
+            "\\n \\n",
             v,
+            "V",
+            "M7G49VHM",
             "private_key = ",
             "session_cookie=",
             "api-key=",
@@ -1064,16 +1248,26 @@ mod tests {
             "=",
             "a,b:c",
             "hunter2value",
-            "\u{200b}",
-            "\u{1b}[0m",
             "{\"",
             "curl -H ",
+            "|",
+            ">",
         ];
-        for _ in 0..1500 {
-            let text: String = (0..1 + next(10))
+        let total = 10_000;
+        for _ in 0..total {
+            let text: String = (0..1 + next(12))
                 .map(|_| parts[next(parts.len())])
                 .collect();
             check(&text);
+        }
+        // Not vacuous: the new rules changed the output of each sink on a fair share of inputs.
+        let differs = differs.borrow();
+        for name in names {
+            let n = differs.get(name).copied().unwrap_or(0);
+            assert!(
+                n >= total / 50,
+                "{name}: the new rules ran on {n} of {total} inputs only"
+            );
         }
     }
 
