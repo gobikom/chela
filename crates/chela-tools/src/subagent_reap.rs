@@ -342,7 +342,7 @@ impl ReapOwner {
     /// [`orphans`]), never `-pgid`, and never waits for a pid it did not spawn. Nothing to do
     /// while the leader is unreaped: the group kill reaches the group then. Sleeps only here,
     /// with no owner or registry lock held.
-    pub(crate) fn sweep_orphans(&self, grace: Duration) -> orphans::Swept {
+    pub(super) fn sweep_orphans(&self, grace: Duration) -> orphans::Swept {
         #[cfg(unix)]
         if self.live().is_err() {
             let mut once = self.swept.lock().unwrap_or_else(PoisonError::into_inner);
@@ -366,6 +366,11 @@ impl ReapOwner {
         }
     }
 
+    /// [`Self::sweep_orphans`] for a caller that has no use for what it reached.
+    pub(crate) fn sweep_orphans_quietly(&self) {
+        let _ = self.sweep_orphans(REAP_GRACE);
+    }
+
     /// The note for a gone leader, after the orphan sweep: `None` when we reaped it.
     #[cfg(unix)]
     fn gone_note(&self, gone: Gone) -> Option<String> {
@@ -382,6 +387,25 @@ impl ReapOwner {
     /// leader was already reaped by anyone.
     fn reap_within(&self, grace: Duration) -> std::io::Result<bool> {
         reap_bounded(&mut OwnerPoll(self), grace)
+    }
+
+    /// A leader that has exited but is still unreaped (a zombie pins the pgid) gets the group
+    /// SIGKILL here, ahead of its reap, so a descendant is killed while the group id is still
+    /// ours and no signal follows the reap. Nothing is sent while the leader still runs or once
+    /// it is gone. EPERM and ESRCH are what a group whose only member is the zombie leader
+    /// answers, so they are not errors. `true` when the leader was found exited. For callers
+    /// (the exec worker) that reap by polling.
+    pub(crate) fn kill_exited_group(&self) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        if self.live().is_ok() && matches!(self.peek_leader(), Peek::Exited) {
+            if let Err(errno) = self.signal_live(libc::SIGKILL) {
+                if !matches!(errno, libc::ESRCH | libc::EPERM) {
+                    return Err(std::io::Error::from_raw_os_error(errno));
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// SIGKILL the leader (a refused spawn: the group was killed by the registration) and

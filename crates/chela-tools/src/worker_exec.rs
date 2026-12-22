@@ -40,6 +40,7 @@ use chela_providers::process_group::TrackedGroup;
 
 use crate::budget::ProactiveBudget;
 use crate::exec_kind::{validate_model, ExecKind, ExecPaths, ExecSpec, RESULT_MAX, STDOUT_MAX};
+use crate::subagent::reap::{ReapGuard, ReapOwner};
 use crate::subagent::{self, Scratch, STALL};
 use crate::worker_inproc::{normalize_result, synthetic_result};
 
@@ -306,19 +307,12 @@ fn charge_budget(budget: &ProactiveBudget, reported: Option<&CostSummary>, exite
     }
 }
 
-/// Terminate the child's group and reap it; the note names what could not be reaped.
-fn stop(
-    child: &mut std::process::Child,
-    pgid: i32,
-    guard: &mut subagent::PanicKillGuard,
-) -> Option<String> {
+/// Terminate the child's group and reap it, through the one reap owner (chela#328, #59); the
+/// note names what could not be reaped.
+fn stop(owner: &ReapOwner) -> Option<String> {
     #[cfg(test)]
     chela_policy::process_registry::seam("exec-worker-stop");
-    let note = subagent::terminate(child, pgid);
-    if subagent::leader_gone(child) {
-        guard.mark_reaped();
-    }
-    note
+    owner.terminate()
 }
 
 /// A summary with the terminate note, when there is one, appended.
@@ -367,67 +361,24 @@ fn read_session_id(path: &Path) -> Result<String, &'static str> {
     String::from_utf8(buf).map_err(|_| "bad-session-id")
 }
 
-/// Observe leader exit without reaping it, so its PID cannot be recycled before we signal
-/// descendants still in the group. Reaping afterwards preserves the leader's exit status.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn poll_exit(
-    child: &mut std::process::Child,
-    pgid: i32,
-    group: &mut Option<TrackedGroup>,
-) -> std::io::Result<Option<ExitStatus>> {
-    // SAFETY: waitid writes into a local siginfo and observes only our own child.
-    let exited = unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        if libc::waitid(
-            libc::P_PID,
-            child.id() as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        ) != 0
-        {
-            let error = std::io::Error::last_os_error();
-            return if error.kind() == std::io::ErrorKind::Interrupted {
-                Ok(None)
-            } else {
-                Err(error)
-            };
-        }
-        info.si_pid() != 0
-    };
-    if !exited {
-        return Ok(None);
+/// One poll of the leader through its owner: a leader that has exited but is unreaped gets the
+/// group SIGKILL first (the zombie still pins the group id), then is reaped, so no signal
+/// follows the reap. `Err` with ECHILD once something else reaped it.
+fn poll_exit(owner: &ReapOwner) -> std::io::Result<Option<ExitStatus>> {
+    if owner.kill_exited_group()? {
+        #[cfg(test)]
+        chela_policy::process_registry::seam("exec-worker-before-reap");
     }
-    // SAFETY: the exited but unreaped leader still pins the ID of our child group.
-    if unsafe { libc::kill(-pgid, libc::SIGKILL) } != 0 {
-        let error = std::io::Error::last_os_error();
-        // A group with no signalable members can report either error after leader exit.
-        if !matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
-            return Err(error);
-        }
-    }
-    // Synchronize with the lock-held sweep before the leader PID can be recycled.
-    drop(group.take());
-    #[cfg(test)]
-    chela_policy::process_registry::seam("exec-worker-before-reap");
-    child.try_wait()
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn poll_exit(
-    child: &mut std::process::Child,
-    _pgid: i32,
-    _group: &mut Option<TrackedGroup>,
-) -> std::io::Result<Option<ExitStatus>> {
-    child.try_wait()
+    owner.try_reap()
 }
 
 /// `waitid`/`waitpid` ECHILD: the leader is no longer this process's child.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn reaped_elsewhere(error: &std::io::Error) -> bool {
     error.raw_os_error() == Some(libc::ECHILD)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(unix))]
 fn reaped_elsewhere(_: &std::io::Error) -> bool {
     false
 }
@@ -437,8 +388,7 @@ fn reaped_elsewhere(_: &std::io::Error) -> bool {
 /// stall timer; any caller-imposed overall run limit still applies.
 #[allow(clippy::too_many_arguments)] // one wait loop; its inputs are all distinct
 fn supervise(
-    child: &mut std::process::Child,
-    guard: &mut subagent::PanicKillGuard,
+    owner: &ReapOwner,
     job: &Job,
     paths: &ExecPaths,
     logs: &Logs,
@@ -450,42 +400,43 @@ fn supervise(
 ) -> Ended {
     let mut group = Some(group);
     let mut stdout_lines = subagent::ProgressLines::default();
-    let pid = child.id();
-    let pgid = pid as i32;
+    let pid = owner.pid();
     let mut last_progress = Instant::now();
     let mut high_water = 0u64;
     let mut observations = 0u64;
     loop {
         let watched = Watched::read(paths, logs);
         if let Some(which) = watched.over_cap() {
-            let note = stop(child, pgid, guard);
+            let note = stop(owner);
             let summary = with_note(format!("{which} exceeded the output cap"), note);
             return stopped(job, WorkerStatus::Error, "output_cap", summary);
         }
-        match poll_exit(child, pgid, &mut group) {
+        match poll_exit(owner) {
             Ok(Some(status)) => {
-                guard.mark_reaped();
+                // The owner has recorded the reap: from here no path signals the pid.
+                drop(group.take());
                 return Ended::Exited(status);
             }
             Ok(None) => {}
             Err(error) => {
                 // chela#230: ECHILD means the leader was reaped elsewhere, so its pid and group
-                // id may be reused: unregister the group and signal nothing.
+                // id may be reused: unregister the group and signal nothing (the owner records
+                // it). Descendants it left are reached through pidfds only (chela#307).
                 let note = if reaped_elsewhere(&error) {
-                    guard.mark_reaped();
                     drop(group.take());
+                    owner.sweep_orphans_quietly();
                     #[cfg(test)]
                     chela_policy::process_registry::seam("exec-worker-echild-handled");
                     None
                 } else {
-                    stop(child, pgid, guard)
+                    stop(owner)
                 };
                 let summary = with_note(format!("waiting for the child failed: {error}"), note);
                 return stopped(job, WorkerStatus::Error, "wait_failed", summary);
             }
         }
         if cancel.is_cancelled() {
-            let note = stop(child, pgid, guard);
+            let note = stop(owner);
             let summary = with_note("interrupted".to_owned(), note);
             return stopped(job, WorkerStatus::Stopped, "interrupted", summary);
         }
@@ -504,7 +455,7 @@ fn supervise(
             progress.store(observations, Ordering::Relaxed);
         }
         if last_progress.elapsed() >= stall {
-            let note = stop(child, pgid, guard);
+            let note = stop(owner);
             let summary = with_note(
                 format!("stalled: no progress for {}s", stall.as_secs()),
                 note,
@@ -566,7 +517,7 @@ fn run_dispatch<K: ExecKind>(run: Run<K>) -> WorkerResult {
     let spawned = prepared.spawn_with(request, |spawner| {
         subagent::spawn_with_retry(spawner, || cancel.is_cancelled() || shutdown())
     });
-    let mut child = match spawned {
+    let child = match spawned {
         Ok(child) => {
             let _ = dispatched.send(Ok(()));
             child
@@ -587,13 +538,18 @@ fn run_dispatch<K: ExecKind>(run: Run<K>) -> WorkerResult {
     };
     drop(dispatched);
     let pid = child.id();
-    let mut guard = subagent::PanicKillGuard::new(pid);
-    let ended = match TrackedGroup::new(pid) {
+    // chela#328, #59: from the spawn on, ONE owner signals and reaps the leader, and holds the
+    // launch's task-budget carve until the reap is confirmed (chela#145 item 8).
+    let owner = ReapOwner::new(child);
+    let mut guard = ReapGuard::new(&owner);
+    #[cfg(test)]
+    chela_policy::process_registry::seam("exec-worker-spawned");
+    let ended = match TrackedGroup::with_owner(pid, ReapOwner::sweep_handle(&owner)) {
         Ok(group) => supervise(
-            &mut child, &mut guard, &job, &paths, &logs, &cancel, &progress, stall, events, group,
+            &owner, &job, &paths, &logs, &cancel, &progress, stall, events, group,
         ),
         Err(refused) => {
-            let note = stop(&mut child, pid as i32, &mut guard);
+            let note = stop(&owner);
             stopped(
                 &job,
                 WorkerStatus::Stopped,
@@ -929,24 +885,28 @@ mod tests {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
 
+    /// chela#212, chela#328: a leader that exited is group-killed while it is still unreaped (the
+    /// zombie pins the group id), and once the owner has reaped it a sweep sends nothing.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn f212_unregisters_group_before_reaping_leader() {
-        use chela_policy::process_registry::{is_tracked_for_tests, set_seam_for_tests};
+    fn f212_group_is_killed_before_the_reap_and_nothing_follows_it() {
+        use chela_policy::process_registry::{
+            kill_group_for_tests, recorded_signals_for_tests, set_seam_for_tests,
+        };
         use std::os::unix::process::CommandExt;
         use std::sync::Mutex;
         let _lock = crate::SEAM_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut child = std::process::Command::new("/bin/sh")
+        let child = std::process::Command::new("/bin/sh")
             .args(["-c", "exit 7"])
             .process_group(0)
             .spawn()
             .unwrap();
-        let pid = child.id();
+        let owner = ReapOwner::new(child);
+        let pid = owner.pid();
         let pgid = pid as i32;
-        let mut group = Some(TrackedGroup::new(pid).unwrap());
-        assert!(is_tracked_for_tests(pgid));
+        let group = TrackedGroup::with_owner(pid, ReapOwner::sweep_handle(&owner)).unwrap();
         let observed = Arc::new(Mutex::new(None));
         let capture = Arc::clone(&observed);
         let thread = std::thread::current().id();
@@ -963,30 +923,35 @@ mod tests {
                     ) == 0
                         && info.si_pid() == pgid
                 };
-                *capture.lock().unwrap() = Some((is_tracked_for_tests(pgid), unreaped));
+                let killed = recorded_signals_for_tests(pgid).contains(&libc::SIGKILL);
+                *capture.lock().unwrap() = Some((killed, unreaped));
             }
         })));
         let _hook = crate::subagent::tests::SeamPanicHook;
         let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
-            match poll_exit(&mut child, pgid, &mut group) {
+            match poll_exit(&owner) {
                 Ok(Some(status)) => break status,
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(5))
                 }
-                outcome => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("leader not reaped: {outcome:?}");
-                }
+                outcome => panic!("leader not reaped: {outcome:?}"),
             }
         };
         assert_eq!(status.code(), Some(7));
         assert_eq!(
             *observed.lock().unwrap(),
-            Some((false, true)),
-            "registry and leader state immediately before reap"
+            Some((true, true)),
+            "group SIGKILL sent while the leader was still unreaped"
         );
+        let sent = recorded_signals_for_tests(pgid).len();
+        assert!(kill_group_for_tests(pgid).is_empty());
+        assert_eq!(
+            recorded_signals_for_tests(pgid).len(),
+            sent,
+            "a signal followed the reap"
+        );
+        drop(group);
     }
 
     /// chela#230 item 2: the leader reaped behind our back (ECHILD) stays `wait_failed`, but the
@@ -1022,14 +987,15 @@ mod tests {
             stderr: std::fs::File::create(file("stderr")).unwrap(),
             stream_stdout: None,
         };
-        let mut child = std::process::Command::new("/bin/sh")
+        let child = std::process::Command::new("/bin/sh")
             .args(["-c", "exit 0"])
             .process_group(0)
             .spawn()
             .unwrap();
-        let pid = child.id();
+        let owner = ReapOwner::new(child);
+        let pid = owner.pid();
         let pgid = pid as i32;
-        let group = TrackedGroup::new(pid).unwrap();
+        let group = TrackedGroup::with_owner(pid, ReapOwner::sweep_handle(&owner)).unwrap();
         assert!(is_tracked_for_tests(pgid));
         if early {
             let mut status = 0;
@@ -1069,10 +1035,8 @@ mod tests {
             }
         })));
         let _hook = crate::subagent::tests::SeamPanicHook;
-        let mut guard = subagent::PanicKillGuard::new(pid);
         let ended = supervise(
-            &mut child,
-            &mut guard,
+            &owner,
             &job(1, "{}"),
             &paths,
             &logs,
@@ -1096,35 +1060,247 @@ mod tests {
         );
         assert_eq!(stops.load(Ordering::SeqCst), 0, "stop() must not run");
         assert_eq!(handled.load(Ordering::SeqCst), 1, "ECHILD branch ran once");
-        assert!(
-            guard.is_reaped(),
-            "guard must be marked reaped after ECHILD"
+        assert_eq!(
+            owner.state(),
+            crate::subagent::reap::LeaderState::ReapedElsewhere,
+            "the owner must record the ECHILD"
         );
         assert!(!is_tracked_for_tests(pgid), "group stays unregistered");
     }
 
-    /// chela#296: `stop` marks the guard reaped when the leader was reaped elsewhere (ECHILD),
-    /// so a panic cannot signal a reused pid.
+    /// chela#296: `stop` records a leader reaped elsewhere (ECHILD) in the owner and signals
+    /// nothing, so neither it nor a panic can signal a reused pid.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn f296_stop_marks_guard_reaped_after_echild() {
+    fn f296_stop_records_echild_in_the_owner_and_signals_nothing() {
         use std::os::unix::process::CommandExt;
-        let mut child = std::process::Command::new("/bin/sh")
+        let child = std::process::Command::new("/bin/sh")
             .args(["-c", "exit 0"])
             .process_group(0)
             .spawn()
             .unwrap();
-        let pid = child.id();
+        let owner = ReapOwner::new(child);
+        let pid = owner.pid();
         let mut status = 0;
         // SAFETY: reaps our own child (blocking until it exits).
         assert_eq!(
             unsafe { libc::waitpid(pid as i32, &mut status, 0) },
             pid as i32
         );
-        let mut guard = subagent::PanicKillGuard::new(pid);
-        let note = stop(&mut child, pid as i32, &mut guard);
+        let note = stop(&owner);
         assert!(note.unwrap_or_default().contains("reaped elsewhere"));
-        assert!(guard.is_reaped());
+        assert_eq!(
+            owner.state(),
+            crate::subagent::reap::LeaderState::ReapedElsewhere
+        );
+        assert!(chela_policy::process_registry::recorded_signals_for_tests(pid as i32).is_empty());
+    }
+
+    // chela#328 (Refs #59, #145 item 8): worker_exec children are signalled and reaped by one
+    // owner, and the launch's task-budget carve is freed only by a confirmed reap.
+
+    /// The pid the fixture script wrote, as the leader's pid and group id.
+    #[cfg(unix)]
+    fn recorded_pid(dir: &Path, name: &str) -> i32 {
+        std::fs::read_to_string(dir.join(name))
+            .expect("pid file")
+            .trim()
+            .parse()
+            .expect("pid")
+    }
+
+    /// Whether `pid` still exists (a zombie counts: it is unreaped).
+    #[cfg(unix)]
+    fn exists(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes for existence.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// A task guard with a cap of 100 on its own ledger.
+    #[cfg(unix)]
+    fn carve_guard(
+        tag: &str,
+    ) -> (
+        tempfile::TempDir,
+        Arc<chela_context::paid_budget::TaskGuard>,
+    ) {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ledger = BudgetLedger::new(tmp.path().join(format!("{tag}.db")), 1_000_000);
+        (tmp, Arc::new(TaskGuard::new(ledger, None, Some(100))))
+    }
+
+    /// A grant whose launch charges a carve of 50 of the guard's 100.
+    #[cfg(unix)]
+    fn carved_grant(f: &Fixture, guard: &Arc<chela_context::paid_budget::TaskGuard>) -> Granted {
+        fixture_ceiling(&f.dir, |_| {})
+            .with_budget(Arc::clone(guard), 0.5)
+            .0
+            .admit(&Request::default())
+            .expect("grant")
+    }
+
+    /// A TERM-ignoring straggler shares the leader's group. After `stop()` has reaped the
+    /// leader, a sweep (`kill_all`'s per-group kill) must send no signal to the reaped group:
+    /// the exit sweep reaches the group through its owner, which never signals a reaped leader.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn f328_a_sweep_after_stop_reaped_the_leader_signals_nothing() {
+        use chela_policy::process_registry::{
+            kill_group_for_tests, recorded_signals_for_tests, set_seam_for_tests,
+        };
+        use std::sync::Mutex;
+        let _lock = crate::SEAM_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let f = Fixture::new(
+            "f328-sweep",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\n\
+             ( trap '' TERM; while :; do sleep 0.05; done ) &\n\
+             exec sleep 30\n",
+        );
+        let dir = f.dir.clone();
+        // (signals recorded before the sweep, signals after it, the sweep's failures)
+        let seen = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&seen);
+        set_seam_for_tests(Some(Box::new(move |point| {
+            // Only this test's own dispatch thread: the hook is process-wide.
+            let on_worker = std::thread::current().name() == Some("chela-exec-328");
+            if point == "reap-owner-reaped" && on_worker {
+                let pgid = recorded_pid(&dir, "pid");
+                let before = recorded_signals_for_tests(pgid).len();
+                let failures = kill_group_for_tests(pgid);
+                let after = recorded_signals_for_tests(pgid).len();
+                *capture.lock().unwrap() = Some((before, after, failures));
+            }
+        })));
+        let _hook = crate::subagent::tests::SeamPanicHook;
+        let result = run_to_result(&f, 328, Some(Duration::from_secs(1)));
+        assert_eq!(result.exit_reason, "timeout", "{result:?}");
+        assert_reaped(&f);
+        let seen = seen
+            .lock()
+            .unwrap()
+            .take()
+            .expect("stop() reached its reap");
+        assert!(seen.2.is_empty(), "the sweep failed: {:?}", seen.2);
+        assert_eq!(seen.0, seen.1, "a signal reached the reaped group");
+    }
+
+    /// The carve of a worker child stays held when its leader was reaped elsewhere (ECHILD): the
+    /// child may still be spending, and no exit status confirms the reap. A task reset while the
+    /// child is live moves the carve to the live reserve, which only a confirmed reap frees.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn f328_the_carve_stays_held_when_the_leader_was_reaped_elsewhere() {
+        use chela_policy::process_registry::set_seam_for_tests;
+        let _lock = crate::SEAM_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_tmp, guard) = carve_guard("f328-elsewhere");
+        let f = Fixture::new(
+            "f328-elsewhere",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\nexit 0\n",
+        );
+        let dir = f.dir.clone();
+        let reset = Arc::clone(&guard);
+        set_seam_for_tests(Some(Box::new(move |point| {
+            // Only this test's own dispatch thread: the hook is process-wide.
+            let on_worker = std::thread::current().name() == Some("chela-exec-329");
+            if point == "exec-worker-before-reap" && on_worker {
+                // The leader is unreaped here: the task ends while the child may still run.
+                assert_eq!(reset.reset().held_by_live_children, 50);
+                let pid = recorded_pid(&dir, "pid");
+                // SAFETY: reaps the exited (zombie) leader behind the worker's back.
+                assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+            }
+        })));
+        let _hook = crate::subagent::tests::SeamPanicHook;
+        let mut worker = worker_for(&f, None);
+        let handle = worker
+            .dispatch(&job(329, &spec("look", None)), carved_grant(&f, &guard))
+            .expect("dispatch");
+        let result = wait_result(&mut worker, &handle);
+        assert_eq!(result.exit_reason, "wait_failed", "{result:?}");
+        assert_eq!(guard.remaining(), Some(50), "the carve stays charged");
+        assert_eq!(guard.reset().held_by_live_children, 50);
+        assert_eq!(guard.remaining(), Some(50), "and across another reset");
+    }
+
+    /// The control: a confirmed reap frees the carve a reset moved to the live reserve, both for
+    /// a normal exit and for a stop.
+    #[cfg(unix)]
+    #[test]
+    fn f328_the_carve_is_released_after_a_confirmed_reap() {
+        for (tag, script, stall) in [
+            (
+                "f328-exit",
+                "while [ ! -e \"$(dirname \"$0\")/go\" ]; do sleep 0.02; done\nexit 0\n",
+                None,
+            ),
+            ("f328-stop", "exec sleep 30\n", Some(Duration::from_secs(1))),
+        ] {
+            let (_tmp, guard) = carve_guard(tag);
+            let f = Fixture::new(tag, script);
+            let mut worker = worker_for(&f, stall);
+            let handle = worker
+                .dispatch(&job(330, &spec("look", None)), carved_grant(&f, &guard))
+                .expect("dispatch");
+            assert_eq!(guard.reset().held_by_live_children, 50, "{tag}: live child");
+            std::fs::write(f.dir.join("go"), "").expect("go");
+            let _ = wait_result(&mut worker, &handle);
+            assert_eq!(guard.remaining(), Some(100), "{tag}: freed after the reap");
+        }
+    }
+
+    /// A panic inside the worker run (after the spawn) kills the group and reaps the leader
+    /// through the owner, which then frees the carve: the reap was confirmed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn f328_a_panic_in_the_run_kills_and_reaps_through_the_owner() {
+        let _lock = crate::SEAM_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_tmp, guard) = carve_guard("f328-panic");
+        let f = Fixture::new(
+            "f328-panic",
+            "sleep 30 &\n\
+             echo $! > \"$(dirname \"$0\")/desc\"\n\
+             while [ ! -e \"$(dirname \"$0\")/go\" ]; do sleep 0.02; done\n\
+             echo $$ > \"$(dirname \"$0\")/pid\"\n\
+             exec sleep 30\n",
+        );
+        let _hook = crate::subagent::tests::seam_panic_on_worker_thread(
+            "exec-worker-spawned",
+            f.dir.join("pid"),
+            Some("chela-exec-331"),
+        );
+        let mut worker = worker_for(&f, None);
+        let handle = worker
+            .dispatch(&job(331, &spec("look", None)), carved_grant(&f, &guard))
+            .expect("dispatch");
+        assert_eq!(guard.reset().held_by_live_children, 50, "live child");
+        std::fs::write(f.dir.join("go"), "").expect("go");
+        let result = wait_result(&mut worker, &handle);
+        assert_eq!(result.exit_reason, "panic", "{result:?}");
+        let (leader, desc) = (recorded_pid(&f.dir, "pid"), recorded_pid(&f.dir, "desc"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (exists(leader) || exists(desc)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (leader_left, desc_left) = (exists(leader), exists(desc));
+        // SAFETY: a failed assertion must not leave the fixture's processes behind.
+        unsafe {
+            libc::kill(-leader, libc::SIGKILL);
+            libc::kill(desc, libc::SIGKILL);
+        }
+        assert!(!leader_left, "the leader was left alive or unreaped");
+        assert!(!desc_left, "the same-group descendant survived");
+        assert_eq!(
+            guard.remaining(),
+            Some(100),
+            "freed after the confirmed reap"
+        );
     }
 
     fn worker_for(f: &Fixture, stall: Option<Duration>) -> ExecWorker<ChelaPrint> {
