@@ -1164,7 +1164,8 @@ chela-tools = 26124
 # 12637 -> 12666 (chela#50 part A, Refs #65): the locked logout clear and the chela-only oauth clear. Measured via scripts/loc-gate.sh.
 # 12666 -> 12776 (chela#50 part A fix round 1, Refs #65): one locked credential write path, fail-closed clear, compare-and-save refresh. Measured via scripts/loc-gate.sh.
 # 12776 -> 12842 (chela#50 part A fix round 2, Refs #65): saves never write unlocked, symlink refusal limited to logout. Measured via scripts/loc-gate.sh.
-chela-providers = 12842
+# 12842 -> 12853 (chela#50 part B, Refs #65): the checked login save that keeps the lock and the failure kind. Measured via scripts/loc-gate.sh.
+chela-providers = 12853
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -2249,7 +2250,8 @@ chela-tui = 4001
 # 25384 -> 25507 (Refs #373, loc_bump; fix r1 added +12: env-file id I/O exit 2, O_NOCTTY): exact +123 in mcp_cli.rs, the --auth-token-file-id/--env-file-id no-follow openat walk with fstat dev+ino check (trailing slash, directory-only parents, sockets). Measured 25384 at public/main, 25507 at this head via scripts/loc-gate.sh. The total is derived from the rows. No cap lowered.
 # 25507 -> 25800 (chela#51 incl. fix round 1, synced over #374, Refs #65): typed /model outcomes, the framed set_model resolver, its model_switch_result mapping and the sign-in decision that mirrors the build credential resolution. Measured via scripts/loc-gate.sh.
 # 25800 -> 25959 (chela#50 part A incl. fix rounds 1 and 2, synced over #378, Refs #65): the logout command module, parser, dispatch, fixed store codes, refresh-save guard wiring and retry guidance. Measured via scripts/loc-gate.sh.
-chela = 25959
+# 25959 -> 26150 (chela#50 part B, Refs #65): the NDJSON device-code login flow, its fixed failure codes, parser and dispatch in login_cli.rs and main.rs. Measured via scripts/loc-gate.sh.
+chela = 26150
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

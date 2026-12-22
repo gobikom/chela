@@ -307,16 +307,101 @@ fn logout_clear_failure_is_a_fixed_code_and_leaks_nothing() {
     );
 }
 
+/// Text mode is untouched: these stay the parse errors they are on
+/// main (exit 10, same stdout event and stderr), and none starts a network login.
 #[test]
-fn login_forms_are_unchanged_and_login_json_is_not_part_of_this_change() {
+fn login_text_forms_are_unchanged() {
+    let s = Sandbox::new();
+    for (args, first_line) in [
+        (
+            &["login", "unknown"][..],
+            "chela: unknown login target \"unknown\" — supported: `login` (claude-sub), \
+             `login codex`, `login grok`",
+        ),
+        (
+            &["login", "codex", "extra"],
+            "chela: login codex takes no further arguments, got [\"extra\"]",
+        ),
+        (
+            &["login", "grok", "extra"],
+            "chela: login grok takes no further arguments, got [\"extra\"]",
+        ),
+    ] {
+        let out = s.run(args, 10);
+        // Text-mode parse errors still print the legacy stream-json error event on stdout.
+        let event: Value =
+            serde_json::from_slice(out.stdout.split(|b| *b == b'\n').next().unwrap()).unwrap();
+        assert_eq!(
+            (event["type"].as_str(), event["code"].as_str()),
+            (Some("error"), Some("usage")),
+            "{args:?}"
+        );
+        assert_eq!(
+            format!("chela: {}", event["message"].as_str().unwrap()),
+            first_line,
+            "{args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr.lines().next(), Some(first_line), "{args:?}");
+        assert!(
+            stderr.contains("chela login codex         # ChatGPT/Codex"),
+            "usage text kept"
+        );
+        assert!(
+            !stderr.contains("--json  # NDJSON"),
+            "usage text is byte-identical to main"
+        );
+    }
+}
+
+fn login_failed_line(out: &Output, provider: Option<&str>, code: &str, retryable: bool) {
+    let mut want = json!({"schema":1,"event":"login_failed","code":code,"retryable":retryable});
+    if let Some(provider) = provider {
+        want["provider"] = json!(provider);
+    }
+    assert_eq!(object(out), want);
+}
+
+#[test]
+fn login_json_for_unsupported_targets_is_one_fixed_failed_event_and_exit_2() {
+    let s = Sandbox::new();
+    s.oauth(None);
+    for (args, provider) in [
+        (&["login", "openai", "--json"][..], None),
+        (&["login", "--json", "nope"], None),
+        (&["login", "--json"], Some("anthropic")),
+        (&["login", "claude", "--json"], Some("anthropic")),
+        (&["login", "claude-sub", "--json"], Some("anthropic")),
+    ] {
+        let out = s.run(args, 2);
+        login_failed_line(&out, provider, "unsupported_provider", false);
+        assert!(out.stderr.is_empty(), "{args:?}");
+        assert_hidden(&out, &s.home);
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("nope"),
+            "name is not echoed"
+        );
+    }
+    assert!(
+        s.home.join("credentials.json").exists(),
+        "claude login state untouched"
+    );
+}
+
+#[test]
+fn login_json_usage_errors_exit_2_with_empty_stdout() {
     let s = Sandbox::new();
     for args in [
-        &["login", "--json"][..],
-        &["login", "unknown"],
-        &["login", "codex", "--json"],
+        &["login", "codex", "grok", "--json"][..],
+        &["login", "codex", "--json", "--json"],
+        &["login", "--bogus", "--json"],
+        &["login", "codex", "extra", "--json"],
     ] {
-        s.run(args, 10);
+        let out = s.run(args, 2);
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("usage: chela login"));
     }
+    assert!(!s.home.join("codex-auth").exists() && !s.home.join("grok-auth").exists());
 }
 
 #[test]
@@ -328,6 +413,8 @@ fn help_documents_logout_and_the_running_session_caveat() {
     assert!(text.contains("A running session keeps its in-memory token until it exits;"));
     assert!(text.contains("does not\n    write the cleared login back"));
     assert!(text.contains("clears after about 30 s, so retry."));
+    assert!(text.contains("chela login <codex|grok> --json"));
+    assert!(text.contains("exactly one of `login_complete` or `login_failed`"));
 }
 
 fn failed(out: &Output, provider: &str, code: &str) {

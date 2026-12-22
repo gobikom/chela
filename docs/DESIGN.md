@@ -228,7 +228,19 @@ Each `--json` status command prints one JSON object followed by a newline.
   `auth status` values after the clear; or `{"schema":1,"provider","result":"failed",
   "code":"store_clear_failed"}` (exit 10). An API-key provider or unknown name exits 2 with
   `{"schema":1,"result":"failed","code":"unsupported_provider"}`. Text mode prints one line
-  such as `codex: signed out`. `login --json` is not part of this command.
+  such as `codex: signed out`.
+- `chela login <codex|grok> --json` (chela#50 part B) prints NDJSON on stdout, one object per
+  line, flushed per line, every object `{"schema":1,"event",...}`: `device_code` (`provider`,
+  `user_code`, `verification_uri`: the only provider text printed, control characters dropped,
+  at most 200 characters, `https` or loopback `http` without credentials), `waiting`, then
+  exactly one terminal event, `login_complete` or `login_failed` (`code`, `retryable`; `provider`
+  is omitted for an unknown name). Codes: `device_code_request_failed`,
+  `provider_response_invalid`, `exchange_failed`, `timed_out` (all exit 3), `store_locked`,
+  `store_unsafe`, `store_write_failed`, `internal_error` (exit 10), `unsupported_provider`
+  (exit 2: claude-sub has no JSON login yet, API-key providers have no stored login). A
+  response body, device code, token or path is never printed, and nothing is stored before the
+  exchange succeeds; the save takes the store's lock. The existing non-secret stderr
+  diagnostics stay on stderr. Text mode (no `--json`) is unchanged. No `expires_in` yet.
 - `chela usage --json` returns `providers`; `chela usage grok --json` returns just
   the Grok row. Rows include `provider` and `status`: `unsupported`, `signed_out`,
   `error` (with `error_kind`: `auth`, `network`, or `parse`), or `ok` (with Grok
