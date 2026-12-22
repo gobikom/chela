@@ -2272,6 +2272,125 @@ mod tests {
         best.unwrap_or_default()
     }
 
+    /// The small size must never cost this much; a runaway there fails at once (chela#62).
+    const SMALL_BOUND: Duration = Duration::from_secs(5);
+    /// Measurement rounds for `scales_linearly`; each round only adds samples.
+    const SCALE_ROUNDS: usize = 8;
+    /// After `SCALE_MIN_ROUNDS` rounds, a still-failing check stops once it has run this long,
+    /// so a real quadratic reports well under a minute instead of running every round. A
+    /// passing check never reaches this: it stops at its first passing round.
+    const SCALE_BUDGET: Duration = Duration::from_secs(20);
+    const SCALE_MIN_ROUNDS: usize = 3;
+
+    /// Why `scales_linearly` failed. `big` is `None` when the small size already overran.
+    /// `ratio` is the measured big/small time ratio (0 when there is no big sample), so a
+    /// flake shows how far over the bound it was.
+    #[derive(Debug, PartialEq)]
+    struct ScaleFail {
+        small: Duration,
+        big: Option<Duration>,
+        ratio: f64,
+    }
+
+    impl ScaleFail {
+        fn new(small: Duration, big: Option<Duration>) -> Self {
+            let ratio = big.map_or(0.0, |b| b.as_secs_f64() / small.as_secs_f64().max(1e-9));
+            Self { small, big, ratio }
+        }
+    }
+
+    /// Linear-time check that does not flake on a loaded host (chela#62, chela#74). `run(n)`
+    /// times one scrub of size `n`. The small and big minimums are kept across rounds, so
+    /// extra samples can only lower them, and the check passes on the first round whose
+    /// minimums satisfy `big < small * ratio`. There is no slack: the bound is exactly the
+    /// ratio, as sensitive as the single-sample checks it replaces. A load spike needs to hit
+    /// every sample of every round to fail it, while a real quadratic fails all rounds. A
+    /// small-size run over `SMALL_BOUND`, or a big-size run over `HANG_BOUND`, fails at once.
+    fn scales_linearly(
+        mut run: impl FnMut(usize) -> Duration,
+        small: usize,
+        big: usize,
+        ratio: u32,
+    ) -> Result<(), ScaleFail> {
+        let (mut s, mut b) = (Duration::MAX, Duration::MAX);
+        let started = std::time::Instant::now();
+        for round in 1..=SCALE_ROUNDS {
+            s = s.min(best_of_bounded(|| run(small), 3, SMALL_BOUND));
+            if s > SMALL_BOUND {
+                return Err(ScaleFail::new(s, None));
+            }
+            b = b.min(best_of_bounded(|| run(big), 2, HANG_BOUND));
+            if b > HANG_BOUND || b < s.saturating_mul(ratio) {
+                return if b > HANG_BOUND {
+                    Err(ScaleFail::new(s, Some(b)))
+                } else {
+                    Ok(())
+                };
+            }
+            if round >= SCALE_MIN_ROUNDS && started.elapsed() > SCALE_BUDGET {
+                break;
+            }
+        }
+        Err(ScaleFail::new(s, Some(b)))
+    }
+
+    /// chela#62: the helper passes a linear cost, fails a quadratic one, and fails fast.
+    #[test]
+    fn scales_linearly_separates_linear_from_quadratic() {
+        let ms = |n: usize| Duration::from_micros(n as u64);
+        assert!(scales_linearly(ms, 16_000, 128_000, 16).is_ok());
+        // A passing first round stops the loop: 3 small and 2 big samples, no more rounds.
+        let mut calls = 0;
+        let counted = |n: usize| {
+            calls += 1;
+            ms(n)
+        };
+        assert!(scales_linearly(counted, 16_000, 128_000, 16).is_ok());
+        assert_eq!(calls, 3 + 2);
+        let quad = |n: usize| Duration::from_micros((n as u64) * (n as u64) / 1000);
+        assert!(scales_linearly(quad, 16_000, 128_000, 16).is_err());
+        // No slack: a cost just over the ratio fails, just under passes.
+        let over = |n: usize| ms(if n > 100_000 { n * 17 / 8 } else { n });
+        assert!(scales_linearly(over, 16_000, 128_000, 16).is_err());
+        let under = |n: usize| ms(if n > 100_000 { n * 15 / 8 } else { n });
+        assert!(scales_linearly(under, 16_000, 128_000, 16).is_ok());
+        // A whole round of loaded big-size samples is outvoted by a later quiet round.
+        let mut big_calls = 0;
+        let noisy = |n: usize| {
+            if n < 100_000 {
+                return ms(n);
+            }
+            big_calls += 1;
+            if big_calls <= 2 {
+                Duration::from_secs(5)
+            } else {
+                ms(n)
+            }
+        };
+        assert!(scales_linearly(noisy, 16_000, 128_000, 16).is_ok());
+        // A small-size overrun stops at once: one call, and no big-size run.
+        let mut seen = 0;
+        let runaway = |_| {
+            seen += 1;
+            SMALL_BOUND + Duration::from_secs(1)
+        };
+        let err = scales_linearly(runaway, 1, 8, 16).unwrap_err();
+        assert_eq!(err.big, None);
+        assert_eq!(seen, 1);
+        // A big-size hang stops at once too: one big call, one round.
+        let mut calls = 0;
+        let hang = |n: usize| {
+            calls += 1;
+            if n > 100_000 {
+                HANG_BOUND + Duration::from_secs(1)
+            } else {
+                ms(n)
+            }
+        };
+        assert!(scales_linearly(hang, 16_000, 128_000, 16).is_err());
+        assert_eq!(calls, 3 + 1);
+    }
+
     // chela#1295 (tester round 3, F4): every adversarial shape scrubs in linear time. The
     // ratio check below is the guard: 4x the input must cost well under 16x the time. The 30 s
     // bound only catches a hang, because a shared loaded runner can make a linear debug scrub
@@ -2298,15 +2417,11 @@ mod tests {
                 let _ = scrub_one_line(&text);
                 start.elapsed()
             };
-            // The best of three runs, so one stalled sample under a loaded test run does not
-            // fail. A run over the 30 s bound stops the sampling (chela#1417).
-            let best = |bytes: usize| best_of_bounded(|| time(bytes), 3, HANG_BOUND);
-            let (small, big) = (best(64 * 1024), best(256 * 1024));
-            if big > HANG_BOUND || big > small * 10 + Duration::from_millis(100) {
-                slow.push((head, unit, small, big));
-            }
-            // A hang on one shape fails the test now; the rest would only repeat the wait.
-            if big > HANG_BOUND {
+            // 4x the input must cost under 10x the time (quadratic is ~16x), judged by
+            // `scales_linearly` so one loaded sample does not fail (chela#62). The first
+            // failing shape ends the test: the rest would only repeat the wait.
+            if let Err(fail) = scales_linearly(time, 64 * 1024, 256 * 1024, 10) {
+                slow.push((head, unit, fail));
                 break;
             }
         }
@@ -2995,31 +3110,30 @@ mod tests {
         ];
         let mut slow = Vec::new();
         for (head, unit) in shapes {
-            let best = |bytes: usize, runs: usize| {
+            let time = |bytes: usize| {
                 let text = format!("{head}{}", unit.repeat(bytes / unit.len()));
-                (0..runs)
-                    .map(|_| {
-                        let start = Instant::now();
-                        let _ = pattern_scrub(&text);
-                        start.elapsed()
-                    })
-                    .min()
-                    .unwrap_or_default()
+                let start = Instant::now();
+                let _ = pattern_scrub(&text);
+                start.elapsed()
             };
-            // 8x the input must cost under 16x the time: a stricter quadratic detector.
-            let (small, big) = (best(16 * 1024, 5), best(128 * 1024, 3));
-            if big >= small * 16 + Duration::from_millis(100) {
-                slow.push((head, unit, small, big));
+            // 8x the input must cost under 16x the time: a stricter quadratic detector
+            // (quadratic is ~64x). `scales_linearly` keeps the minimums across rounds. The
+            // first failing shape ends the test: the rest would only repeat the wait.
+            if let Err(fail) = scales_linearly(time, 16 * 1024, 128 * 1024, 16) {
+                slow.push((head, unit, fail));
+                break;
             }
             // The original 4x/8x check stays.
-            let (small4, big4) = (best(64 * 1024, 3), best(256 * 1024, 3));
-            if big4 >= small4 * 8 + Duration::from_millis(100) {
-                slow.push((head, unit, small4, big4));
+            if let Err(fail) = scales_linearly(time, 64 * 1024, 256 * 1024, 8) {
+                slow.push((head, unit, fail));
+                break;
             }
-            // Absolute ceiling: 1 MiB must finish well under 30 s even in a debug build.
-            let one_mib = best(1024 * 1024, 1);
-            if one_mib > Duration::from_secs(30) {
-                slow.push((head, unit, Duration::ZERO, one_mib));
+            // Absolute ceiling: 1 MiB must finish well under 30 s even in a debug build. Only
+            // reached by a shape whose ratio rows passed, so it is a linear scrub.
+            let one_mib = time(1024 * 1024);
+            if one_mib > HANG_BOUND {
+                slow.push((head, unit, ScaleFail::new(Duration::ZERO, Some(one_mib))));
+                break;
             }
         }
         assert_eq!(slow, Vec::new());
@@ -4130,26 +4244,25 @@ mod tests {
             ("password: a", " "),
             ("password: a", "\t"),
         ];
+        // chela#74: the bounds were 16x/8x with no slack and one sample at 256 KiB, and a
+        // loaded host measured 16.3x. The ratios are unchanged and there is still no slack;
+        // `scales_linearly` keeps minimums over several rounds instead. The first failing
+        // shape ends the loop.
         let mut slow = Vec::new();
         for (head, unit) in shapes {
-            let best = |bytes: usize, runs: usize| {
+            let time = |bytes: usize| {
                 let text = format!("{head}{}", unit.repeat(bytes / unit.len()));
-                (0..runs)
-                    .map(|_| {
-                        let start = Instant::now();
-                        let _ = pattern_scrub(&text);
-                        start.elapsed()
-                    })
-                    .min()
-                    .unwrap_or_default()
+                let start = Instant::now();
+                let _ = pattern_scrub(&text);
+                start.elapsed()
             };
-            let (small, big) = (best(16 * 1024, 5), best(128 * 1024, 3));
-            if big >= small * 16 {
-                slow.push((head, unit, small, big));
+            if let Err(fail) = scales_linearly(time, 16 * 1024, 128 * 1024, 16) {
+                slow.push((head, unit, fail));
+                break;
             }
-            let (small4, big4) = (best(64 * 1024, 3), best(256 * 1024, 1));
-            if big4 >= small4 * 8 {
-                slow.push((head, unit, small4, big4));
+            if let Err(fail) = scales_linearly(time, 64 * 1024, 256 * 1024, 8) {
+                slow.push((head, unit, fail));
+                break;
             }
         }
         // An unknown scheme with a 1 MiB token: one bounded pass (the ratio rows above

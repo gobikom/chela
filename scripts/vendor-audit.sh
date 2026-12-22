@@ -32,6 +32,14 @@ CLAW_SHA=f77886a712461a464bec546c0edf9ef46821d146
 CLAW_REPO="${CLAW_CODE_REPO:-$HOME/repos/agents/claw-code}"
 VENDOR_DIR=vendor/claw-code-f77886a
 FAIL=0
+# chela#362 fix r1: names (comma list: `claw-code`, `thclaws`) whose upstream repo MUST be present.
+# CI sets it for the upstreams it can fetch (scripts/ci-fetch-upstreams.sh), so an absent
+# upstream fails closed there instead of being a log note. Honoured only inside GitHub Actions
+# (GITHUB_ACTIONS=true): a local run (tools/local-gates.sh runs the same step) on a machine
+# without the clones keeps the note, as before.
+REQUIRE_UPSTREAM=","
+[ "${GITHUB_ACTIONS:-}" = true ] && REQUIRE_UPSTREAM=",${VENDOR_AUDIT_REQUIRE_UPSTREAM:-},"
+require_upstream() { case "$REQUIRE_UPSTREAM" in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 
 fail() { echo "VENDOR-AUDIT FAIL: $*"; FAIL=1; }
 ok()   { echo "VENDOR-AUDIT ok:   $*"; }
@@ -159,6 +167,9 @@ else
       ok "upstream: $upstream_verified recorded blobs match claw-code@${CLAW_SHA:0:7}"
     fi
   else
+    if require_upstream claw-code; then
+      fail "claw-code upstream is required (VENDOR_AUDIT_REQUIRE_UPSTREAM) but absent or lacks the pin at $CLAW_REPO"
+    fi
     # Bounded degradation, not a skip-to-green: BLOBS.sha is still fully enforced above.
     # NOTE: chela#21 moved the digest binding's expected value to a repository variable
     # (vars.EXPECTED_BLOBS_SHA256, outside any PR-head checkout), closing the specific
@@ -395,6 +406,7 @@ ok "notice: both pins present, claw-code recorded as MIT only"
 pin_checked=0
 pin_resolved=0
 pin_skipped=0
+pin_resolved_names=","
 while IFS='|' read -r _ name repo sha _ _; do
   name=$(echo "$name" | xargs)
   sha=$(echo "$sha" | sed 's/`//g' | xargs)
@@ -417,10 +429,14 @@ while IFS='|' read -r _ name repo sha _ _; do
   esac
   pin_checked=$((pin_checked + 1))
   if [ ! -d "$local_repo/.git" ]; then
+    if require_upstream "$name"; then
+      fail "pin check for $name is required (VENDOR_AUDIT_REQUIRE_UPSTREAM) but $local_repo is not present"
+    fi
     echo "VENDOR-AUDIT note:  pin check skipped for $name — $local_repo not present"
     pin_skipped=$((pin_skipped + 1))
   elif git -C "$local_repo" cat-file -e "${sha}^{commit}" 2>/dev/null; then
     pin_resolved=$((pin_resolved + 1))
+    pin_resolved_names="$pin_resolved_names,$name,"
   else
     fail "MANIFEST pin for $name ($sha) does not resolve at $local_repo"
   fi
@@ -447,6 +463,18 @@ if [ "$pin_checked" -gt 0 ]; then
   elif [ "$pin_resolved" -gt 0 ]; then
     ok "pins:   $pin_resolved/$pin_present present MANIFEST pins resolved (see notes/failures above)"
   fi
+fi
+
+# chela#362 fix r2: a REQUIRED upstream must have been cross-checked, whatever the MANIFEST says.
+# The per-row check above never runs for a row with no `local:` hint (or no row, or a short
+# pin), so the requirement is settled here, against what was actually resolved.
+if [ "$REQUIRE_UPSTREAM" != "," ]; then
+  for req in $(printf '%s' "${REQUIRE_UPSTREAM#,}" | tr ',' ' '); do
+    case "$pin_resolved_names" in
+      *",$req,"*) ;;
+      *) fail "required upstream $req was not cross-checked: no MANIFEST pin row with a local hint resolved for it (VENDOR_AUDIT_REQUIRE_UPSTREAM)" ;;
+    esac
+  done
 fi
 
 if [ "$FAIL" -eq 0 ]; then

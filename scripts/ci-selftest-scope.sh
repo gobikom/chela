@@ -24,7 +24,6 @@
 #
 # Usage:
 #   ci-selftest-scope.sh [bash|sh] <self-test> [args…]
-#   ci-selftest-scope.sh bash scripts/ci-heavy.sh [bash|sh] <self-test> [args…]
 #       Run the step's command unless the self-test is scoped out of this PR, in which case a
 #       ::notice:: names the skip and the step exits 0. The command's exit status is the
 #       step's (exec). Any other command shape exits 2 without running anything.
@@ -50,7 +49,7 @@ restore_locale() {
 # .gitmodules changes what git diff reports (`ignore = all` hides a gitlink) and a
 # .gitattributes at any depth changes the checked-out bytes of files it does not list (eol,
 # encoding), so both run everything too.
-ALWAYS_RE='^\.github/|^scripts/ci-selftest-scope\.sh$|^ci/test-ci-selftest-scope\.sh$|^scripts/ci-heavy\.sh$|^ci/gate-requirements\.txt$|^\.gitmodules$|(^|/)\.gitattributes$'
+ALWAYS_RE='^\.github/|^scripts/ci-selftest-scope\.sh$|^ci/test-ci-selftest-scope\.sh$|^ci/gate-requirements\.txt$|^\.gitmodules$|(^|/)\.gitattributes$'
 # A local action can be named from a workflow anywhere in the tree; both workflow gates read them.
 ACTION_RE='(^|/)action\.ya?ml$'
 # Byte-identical to ci/test-gate-dependencies.sh (asserted by the self-test), so whenever the
@@ -187,7 +186,7 @@ case "${1:-}" in
     decide "$2" "$tmp"
     exit 0 ;;
   "")
-    die "usage: ci-selftest-scope.sh [bash|sh] [scripts/ci-heavy.sh [bash|sh]] <self-test> [args…]" ;;
+    die "usage: ci-selftest-scope.sh [bash|sh] <self-test> [args…]" ;;
 esac
 
 # Resolve the key from the command's shape, never from a free search of argv: a gate placed
@@ -196,10 +195,6 @@ words=("$@")
 i=0
 skip_interp() { case "${words[$i]:-}" in bash|sh) i=$((i + 1)) ;; esac; }
 skip_interp
-if [ "${words[$i]:-}" = scripts/ci-heavy.sh ] || [ "${words[$i]:-}" = ./scripts/ci-heavy.sh ]; then
-  i=$((i + 1))
-  skip_interp
-fi
 key=${words[$i]:-}
 key=${key#./}
 is_key "$key" || die "'${words[$i]:-}' is not a mapped self-test; only gate self-tests run through this wrapper (command: $*)"
