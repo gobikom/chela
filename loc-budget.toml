@@ -949,7 +949,8 @@ chela-kernel = 21215
 # 25789 -> 25570 (chela#328, Refs #59, Refs #43): worker_exec moves onto the shared reap owner and the duplicated PanicKillGuard, free terminate and leader_gone leave subagent.rs. Measured via scripts/loc-gate.sh.
 # 25570 -> 25577 (chela#328 round 1, Refs #59, Refs #43): the cfg(test) before-grace-poll seam and the reaped-during-grace owner test, plus the macOS survivor probe. Measured via scripts/loc-gate.sh.
 # 25577 -> 25589 (chela#347 and #351, Refs #43): the reap_step witness and the drop hand-off; the cfg(test) post-loop hook call and the hook reset guard count the rest. Measured via scripts/loc-gate.sh.
-chela-tools = 25589
+# 25589 -> 25616 (chela#327, Refs #285, Refs #43): the worktree grant refuses a gitfile newer than its registration, so a stale registration reused at the same path gets no read grant. Measured via scripts/loc-gate.sh.
+chela-tools = 25616
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported

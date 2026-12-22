@@ -4,6 +4,15 @@
 //! and only when every step of [`linked_worktree_common`] passes. Anything else returns
 //! `None`, and the confinement is then exactly what it was before.
 //!
+//! chela#327: a registration whose worktree dir was removed without `git worktree prune` still
+//! validates when an untrusted repo is later placed at the same path with a gitfile naming it
+//! (git itself only checks that the back-pointer target exists). The structural binding is a
+//! time order only the real `git worktree add` can satisfy: the gitfile's ctime (the kernel
+//! sets it and userspace can only move it forward, unlike mtime or macOS birthtime) must not
+//! be later than the mtime of `G/HEAD`, which lives in C where the confined child cannot
+//! write. A gitfile created after the registration went quiet fails it, and so does any case
+//! we cannot decide (no HEAD, a worktree added with `--no-checkout`, odd file types): no grant.
+//!
 //! Known limit (Q8): `objects/info/alternates` targets are not granted, so a repository that
 //! borrows objects from another directory still cannot read them from inside the sandbox.
 
@@ -19,6 +28,11 @@ const MAX_LINK_FILE: u64 = 4096;
 /// opened ONCE with `O_NOFOLLOW | O_NONBLOCK` and judged by `fstat` on that fd, so a swap to a
 /// symlink or a FIFO between a check and the read cannot be followed or hang (chela#285 C1/L1).
 fn one_line(path: &Path) -> Option<String> {
+    one_line_meta(path).map(|(line, _)| line)
+}
+
+/// [`one_line`] plus the `fstat` of the very fd the text came from.
+fn one_line_meta(path: &Path) -> Option<(String, fs::Metadata)> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = fs::OpenOptions::new()
         .read(true)
@@ -35,7 +49,18 @@ fn one_line(path: &Path) -> Option<String> {
         .ok()?;
     let line = text.strip_suffix('\n').unwrap_or(&text);
     let line = line.strip_suffix('\r').unwrap_or(line);
-    (text.len() as u64 <= MAX_LINK_FILE && !line.contains(['\n', '\r'])).then(|| line.to_string())
+    (text.len() as u64 <= MAX_LINK_FILE && !line.contains(['\n', '\r']))
+        .then(|| (line.to_string(), meta))
+}
+
+/// chela#327: the gitfile was created no later than the registration's last HEAD write.
+fn registration_not_older(gitfile: &fs::Metadata, g: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(head) = fs::symlink_metadata(g.join("HEAD")) else {
+        return false;
+    };
+    head.file_type().is_file()
+        && (gitfile.ctime(), gitfile.ctime_nsec()) <= (head.mtime(), head.mtime_nsec())
 }
 
 fn is_dir_no_follow(path: &Path) -> bool {
@@ -57,7 +82,7 @@ fn linked_worktree_common_with(
     after_gitfile_read: impl FnOnce(),
 ) -> Option<PathBuf> {
     let dotgit = ws.join(".git");
-    let line = one_line(&dotgit)?;
+    let (line, gitfile_meta) = one_line_meta(&dotgit)?;
     after_gitfile_read();
     let target = line.strip_prefix("gitdir: ").filter(|p| !p.is_empty())?;
     let g = ws.join(target).canonicalize().ok()?;
@@ -73,6 +98,10 @@ fn linked_worktree_common_with(
     // The LITERAL `<ws>/.git` (ws is canonical): canonicalizing it would follow a symlink the
     // agent swapped in after the read and accept another worktree's back-pointer (C1).
     if back != dotgit {
+        return None;
+    }
+    // A gitfile newer than the registration is not the one `git worktree add` wrote (#327).
+    if !registration_not_older(&gitfile_meta, &g) {
         return None;
     }
     // Without `commondir` git treats G as its own common dir, so there is nothing to grant.
@@ -151,6 +180,8 @@ pub(super) mod tests {
                 &format!("{}\n", ws.join(".git").display()),
             );
             put(&g.join("commondir"), "../..\n");
+            put(&g.join("HEAD"), "ref: refs/heads/n\n");
+            Self::head_mtime(&g, std::time::Duration::from_secs(60), true);
             Self {
                 base,
                 ws,
@@ -158,6 +189,18 @@ pub(super) mod tests {
                 g,
                 home,
             }
+        }
+
+        /// Set `G/HEAD` mtime to now plus (or minus) `by`.
+        pub fn head_mtime(g: &Path, by: std::time::Duration, later: bool) {
+            let now = std::time::SystemTime::now();
+            let at = if later { now + by } else { now - by };
+            fs::File::options()
+                .write(true)
+                .open(g.join("HEAD"))
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
         }
 
         pub fn new(tag: &str) -> Self {
@@ -392,6 +435,8 @@ pub(super) mod tests {
             &format!("{}\n", v_ws.join(".git").display()),
         );
         put(&v_g.join("commondir"), "../..\n");
+        put(&v_g.join("HEAD"), "ref: refs/heads/m\n");
+        Fx::head_mtime(&v_g, std::time::Duration::from_secs(60), true);
         // The agent's gitfile names the victim's registration.
         f.dotgit(&format!("gitdir: {}\n", v_g.display()));
         let swap = || {
@@ -425,5 +470,87 @@ pub(super) mod tests {
         let fifo = std::ffi::CString::new(f.ws.join(".git").to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
         assert_eq!(f.grant(), None);
+    }
+
+    /// chela#327: the registration is older than the gitfile now at its path (the worktree
+    /// dir was removed without prune and an untrusted repo took its place): no grant. Red on
+    /// main, which only checked that the two pointers agree.
+    #[test]
+    fn b327_stale_registration_at_same_path_is_refused() {
+        let f = Fx::new("stale");
+        f.assert_valid();
+        // The registration last moved an hour ago; the attacker's gitfile is created now.
+        Fx::head_mtime(&f.g, std::time::Duration::from_secs(3600), false);
+        assert_eq!(f.grant(), None);
+        assert_eq!(common_grant(&f.ws, Some(&f.home)), None);
+        // Fully rebuilt as the attacker would: dir removed, recreated, gitfile written.
+        fs::remove_dir_all(&f.ws).unwrap();
+        mkdir(&f.ws);
+        f.dotgit(&format!("gitdir: {}\n", f.g.display()));
+        assert_eq!(f.grant(), None, "recreated dir");
+        // An undecidable registration (no HEAD, HEAD a symlink) is no grant either.
+        Fx::head_mtime(&f.g, std::time::Duration::from_secs(60), true);
+        f.assert_valid();
+        fs::remove_file(f.g.join("HEAD")).unwrap();
+        assert_eq!(f.grant(), None, "no HEAD");
+        symlink(f.c.join("HEAD"), f.g.join("HEAD")).unwrap(); // a link, even to a real file
+        assert_eq!(f.grant(), None, "HEAD is a symlink");
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t", "-C"])
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    struct RmOnDrop(PathBuf);
+    impl Drop for RmOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// chela#327 with the real thing: every fresh `git worktree add` is granted, and the same
+    /// registration reused for a re-created directory is not.
+    #[test]
+    fn b327_real_git_fresh_add_granted_and_stale_reuse_refused() {
+        let raw = std::env::temp_dir().join(format!("chela-327-real-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&raw);
+        mkdir(&raw);
+        let base = raw.canonicalize().unwrap();
+        let _cleanup = RmOnDrop(base.clone());
+        let (main, home) = (base.join("main"), base.join("home"));
+        mkdir(&home);
+        mkdir(&main);
+        if !git(&main, &["init", "-q"])
+            || !git(&main, &["commit", "-q", "--allow-empty", "-m", "i"])
+        {
+            return; // no usable git on this host
+        }
+        for i in 0..8 {
+            let wt = base.join(format!("wt{i}"));
+            assert!(git(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]));
+            assert_eq!(
+                linked_worktree_common(&wt, Some(&home)),
+                Some(main.join(".git")),
+                "fresh add {i}"
+            );
+        }
+        let wt = base.join("wt0");
+        let gitfile = fs::read_to_string(wt.join(".git")).unwrap();
+        fs::remove_dir_all(&wt).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        mkdir(&wt);
+        put(&wt.join(".git"), &gitfile);
+        assert_eq!(
+            linked_worktree_common(&wt, Some(&home)),
+            None,
+            "stale reuse"
+        );
     }
 }
