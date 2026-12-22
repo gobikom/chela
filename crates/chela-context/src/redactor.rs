@@ -1079,7 +1079,8 @@ mod tests {
         // bound leaves a linear implementation headroom (measured ~8.2x here).
         let (mut t_n, mut t_8n) = (std::time::Duration::MAX, std::time::Duration::MAX);
         let mut linear = false;
-        for _ in 0..8 {
+        let started = std::time::Instant::now();
+        for round in 1..=8 {
             t_n = t_n.min((0..5).map(|_| once(&r, &small_text)).min().unwrap());
             // A small-size runaway fails at once, before the 8n run.
             assert!(
@@ -1089,6 +1090,10 @@ mod tests {
             t_8n = t_8n.min((0..3).map(|_| once(&r, &big_text)).min().unwrap());
             if t_8n < t_n.saturating_mul(16) {
                 linear = true;
+                break;
+            }
+            // A still-failing check stops after 3 rounds once it has run 20 s.
+            if round >= 3 && started.elapsed() > std::time::Duration::from_secs(20) {
                 break;
             }
         }

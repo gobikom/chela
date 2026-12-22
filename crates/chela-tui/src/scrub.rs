@@ -359,7 +359,8 @@ mod tests {
             // the same 8x as before. A runaway or a hang fails at once.
             let (mut small, mut big) = (Duration::MAX, Duration::MAX);
             let mut linear = false;
-            for _ in 0..8 {
+            let started = std::time::Instant::now();
+            for round in 1..=8 {
                 small = small.min((0..3).map(|_| time(n)).min().unwrap_or_default());
                 assert!(
                     small < Duration::from_secs(5),
@@ -372,6 +373,10 @@ mod tests {
                 );
                 if big < small.saturating_mul(8) {
                     linear = true;
+                    break;
+                }
+                // A still-failing check stops after 3 rounds once it has run 20 s.
+                if round >= 3 && started.elapsed() > Duration::from_secs(20) {
                     break;
                 }
             }

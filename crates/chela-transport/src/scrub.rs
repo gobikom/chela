@@ -1483,6 +1483,11 @@ mod tests {
     const SMALL_BOUND: Duration = Duration::from_secs(5);
     /// Measurement rounds for `scales_linearly`; each round only adds samples.
     const SCALE_ROUNDS: usize = 8;
+    /// After `SCALE_MIN_ROUNDS` rounds, a still-failing check stops once it has run this long,
+    /// so a real quadratic reports well under a minute instead of running every round. A
+    /// passing check never reaches this: it stops at its first passing round.
+    const SCALE_BUDGET: Duration = Duration::from_secs(20);
+    const SCALE_MIN_ROUNDS: usize = 3;
 
     /// Why `scales_linearly` failed. `big` is `None` when the small size already overran.
     /// `ratio` is the measured big/small time ratio (0 when there is no big sample), so a
@@ -1515,7 +1520,8 @@ mod tests {
         ratio: u32,
     ) -> Result<(), ScaleFail> {
         let (mut s, mut b) = (Duration::MAX, Duration::MAX);
-        for _ in 0..SCALE_ROUNDS {
+        let started = std::time::Instant::now();
+        for round in 1..=SCALE_ROUNDS {
             s = s.min(best_of_bounded(|| run(small), 3, SMALL_BOUND));
             if s > SMALL_BOUND {
                 return Err(ScaleFail::new(s, None));
@@ -1527,6 +1533,9 @@ mod tests {
                 } else {
                     Ok(())
                 };
+            }
+            if round >= SCALE_MIN_ROUNDS && started.elapsed() > SCALE_BUDGET {
+                break;
             }
         }
         Err(ScaleFail::new(s, Some(b)))
