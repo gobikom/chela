@@ -239,13 +239,33 @@ Each `--json` status command prints one JSON object followed by a newline.
   is omitted for an unknown name). Codes: `device_code_request_failed`,
   `provider_response_invalid`, `exchange_failed`, `timed_out` (all exit 3), `store_locked`,
   `store_unsafe`, `store_write_failed`, `internal_error` (exit 10), `unsupported_provider`
-  (exit 2: claude-sub has no JSON login yet, API-key providers have no stored login). A
+  (exit 2: API-key providers have no stored login). A
   response body, device code, token or path is never printed, and nothing is stored before the
   exchange succeeds; the save takes the store's lock. The existing non-secret stderr
   diagnostics stay on stderr. Text mode (no `--json`) is unchanged. No `expires_in` yet. A GUI
   must treat end of output with no terminal event as cancelled (signal) or crashed, i.e. failed.
   `store_locked` and `store_write_failed` arrive after the one-time approval, so `retryable`
   means a full new sign-in, not a retry of the save.
+- `chela login claude --json` (aliases `anthropic`, `claude-sub`, and bare `chela login --json`;
+  chela#50 part C) is the browser and loopback login, so there is no `device_code`. The stream is
+  `browser` (`provider` `anthropic`, `opened` true: chela opened the page), or `browser` with
+  `opened` false and `authorize_url` (the browser could not be opened, so the person must open
+  the URL by hand; it holds a one-time `state`, so a GUI must not log it; it is `https`, on the
+  Anthropic authorize host, normalised, control characters dropped, at most 2048 bytes; the host
+  pin is applied here, where a URL is emitted, so a configured issuer off that host works when
+  chela opens the browser and fails with `config_invalid` and no URL when it cannot), then
+  `authorized` (the code was exchanged, written before the store is touched, so a closed stdout
+  stops the login with nothing stored), then exactly one `login_complete` or `login_failed`.
+  The listener is bound before the browser is opened. Codes: `config_invalid` (the config does
+  not load, its `oauth.authorize_url` holds a hidden, control or format character or edge
+  whitespace, which is refused before the listener binds, or the URL to emit is off the
+  Anthropic host; exit 10), `authorization_denied`, `exchange_failed`, `timed_out` (exit 3),
+  `callback_unavailable` (the loopback listener could not bind; exit 10, retryable),
+  `store_write_failed` (exit 10), `internal_error` (exit 10), `cancelled` (exit 8: the flow was
+  stopped from inside). A callback error text, an exchange response body, an authorization
+  code or a store path is never printed. The existing non-secret stderr diagnostics stay on
+  stderr. Text mode is byte-identical: `run_login` is `run_login_with` with an observer that
+  prints the same lines.
 - `chela usage --json` returns `providers`; `chela usage grok --json` returns just
   the Grok row. Rows include `provider` and `status`: `unsupported`, `signed_out`,
   `error` (with `error_kind`: `auth`, `network`, or `parse`), or `ok` (with Grok

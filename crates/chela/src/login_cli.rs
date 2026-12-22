@@ -7,11 +7,12 @@
 
 use std::future::Future;
 use std::io::Write;
+use std::ops::ControlFlow;
 use std::pin::Pin;
 
 use chela_providers::codex_auth::CodexAuth;
 use chela_providers::codex_auth_store::ClearError;
-use chela_providers::ApiError;
+use chela_providers::{ApiError, LoginError, LoginProgress};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,14 +183,14 @@ type Poll = Pin<Box<dyn Future<Output = Result<CodexAuth, ApiError>>>>;
 
 /// Retryable flag and exit code for every fixed failure code.
 fn code_info(code: &str) -> (bool, chela_transport::ExitCode) {
-    use chela_transport::ExitCode::{Internal, PolicyBlock, ProviderAuth};
+    use chela_transport::ExitCode::{Internal, PolicyBlock, ProviderAuth, Stopped};
     match code {
         "unsupported_provider" => (false, PolicyBlock),
         "provider_response_invalid" => (false, ProviderAuth),
-        "store_unsafe" => (false, Internal),
-        "store_locked" | "store_write_failed" => (true, Internal),
-        "internal_error" => (false, Internal),
-        // device_code_request_failed, exchange_failed, timed_out
+        "store_unsafe" | "config_invalid" | "internal_error" => (false, Internal),
+        "store_locked" | "store_write_failed" | "callback_unavailable" => (true, Internal),
+        "cancelled" => (true, Stopped),
+        // device_code_request_failed, exchange_failed, timed_out, authorization_denied
         _ => (true, ProviderAuth),
     }
 }
@@ -225,11 +226,16 @@ fn is_hidden(c: char) -> bool {
             | '\u{fff9}'..='\u{fffb}')
 }
 
-/// Hidden characters dropped, then non-empty and capped; `None` when it is not usable.
-fn clean_field(value: &str) -> Option<String> {
+/// Hidden characters dropped, then non-empty and at most `cap` bytes; `None` when it is not
+/// usable.
+fn clean_capped(value: &str, cap: usize) -> Option<String> {
     let cleaned: String = value.chars().filter(|c| !is_hidden(*c)).collect();
     let cleaned = cleaned.trim();
-    (!cleaned.is_empty() && cleaned.len() <= MAX_FIELD).then(|| cleaned.to_string())
+    (!cleaned.is_empty() && cleaned.len() <= cap).then(|| cleaned.to_string())
+}
+
+fn clean_field(value: &str) -> Option<String> {
+    clean_capped(value, MAX_FIELD)
 }
 
 /// The normalised (parsed, punycode, ASCII) form of an `https` URL with a domain host, or
@@ -237,7 +243,12 @@ fn clean_field(value: &str) -> Option<String> {
 /// no other parser can read a different host from what is printed. The printed string is the
 /// parsed copy, never the original.
 fn clean_uri(value: &str) -> Option<String> {
-    let cleaned = clean_field(value)?;
+    normalise_https(value, MAX_FIELD).map(|url| url.to_string())
+}
+
+/// The parsed `https` URL behind [`clean_uri`], at most `cap` bytes once printed.
+fn normalise_https(value: &str, cap: usize) -> Option<url::Url> {
+    let cleaned = clean_capped(value, cap)?;
     if cleaned.contains(char::is_whitespace) || cleaned.contains('\\') {
         return None;
     }
@@ -255,7 +266,7 @@ fn clean_uri(value: &str) -> Option<String> {
         return None;
     }
     let normal = url.as_str();
-    (normal.is_ascii() && normal.len() <= MAX_FIELD).then(|| normal.to_string())
+    (normal.is_ascii() && normal.len() <= cap).then_some(url)
 }
 
 /// The poll's failure as a fixed code. A timeout is the only Auth text told apart; every
@@ -336,10 +347,12 @@ pub(crate) fn run_login_json(target: LoginTarget) -> i32 {
     use chela_providers::codex_auth_store::save_login_checked;
     let mut out = std::io::stdout();
     let label = target.label();
+    if target == LoginTarget::Claude {
+        return run_claude_login_json(&mut out);
+    }
     if !matches!(target, LoginTarget::Codex | LoginTarget::Grok) {
-        // claude-sub login has no JSON mode yet; API-key providers have no stored login.
-        let provider = (target == LoginTarget::Claude).then_some(label);
-        return login_failed(&mut out, provider, "unsupported_provider");
+        // API-key providers and unknown names have no stored login.
+        return login_failed(&mut out, None, "unsupported_provider");
     }
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return login_failed(&mut out, Some(label), "internal_error");
@@ -363,6 +376,138 @@ pub(crate) fn run_login_json(target: LoginTarget) -> i32 {
         };
         runtime.block_on(device_flow(label, &mut out, start, save))
     }
+}
+
+// ---- chela#50 part C: `chela login claude --json` (browser plus loopback) ------------------
+//
+// Same NDJSON stream and fixed codes as the device-code logins. There is no user code: a
+// `browser` event says whether chela opened the page, and carries the one-time authorize URL
+// only when it could not (the exposure the text mode already has). `authorized` is written
+// after the code is exchanged and before the store is touched, so a closed stdout stops the
+// login with nothing stored. No response body, code, token or path is ever printed.
+
+const CLAUDE_LABEL: &str = "anthropic";
+/// An authorize URL carries a client id, scopes, a PKCE challenge and a state: longer than a
+/// device-code URL, still bounded.
+const MAX_AUTHORIZE_URL: usize = 2048;
+
+/// The host the Anthropic authorize endpoint lives on, read from the shipped constant.
+fn pinned_authorize_host() -> Option<String> {
+    let url = url::Url::parse(chela_providers::ANTHROPIC_AUTHORIZE_URL).ok()?;
+    url.host_str().map(str::to_string)
+}
+
+/// The authorize URL as it may be printed: `https`, the pinned Anthropic host on the default
+/// port, normalised, hidden characters dropped, length capped. `None` for anything else, so a
+/// configured or hostile URL is never forwarded to a GUI that may open it.
+fn authorize_event_url(value: &str) -> Option<String> {
+    let url = normalise_https(value, MAX_AUTHORIZE_URL)?;
+    let pinned = pinned_authorize_host()?;
+    (url.port().is_none() && url.host_str() == Some(pinned.as_str())).then(|| url.to_string())
+}
+
+/// The fixed code for a failed claude-sub login. No wildcard arm: a new `LoginError` variant
+/// fails to compile here until it is classified. No error text is ever returned.
+fn login_error_code(error: &LoginError) -> &'static str {
+    match error {
+        LoginError::Denied { .. } | LoginError::StateMismatch => "authorization_denied",
+        LoginError::Malformed(_) | LoginError::Exchange(_) => "exchange_failed",
+        LoginError::TimedOut => "timed_out",
+        LoginError::Config(_) => "config_invalid",
+        LoginError::Bind(_) => "callback_unavailable",
+        LoginError::Store(_) => "store_write_failed",
+        LoginError::Aborted => "cancelled",
+        LoginError::Io(_) => "internal_error",
+    }
+}
+
+/// One claude-sub login over an injected `run`, which drives the flow and reports its progress
+/// to the observer it is handed. Returns the exit code.
+fn claude_flow<W: Write>(
+    out: &mut W,
+    run: impl FnOnce(&mut dyn FnMut(LoginProgress<'_>) -> ControlFlow<()>) -> Result<(), LoginError>,
+) -> i32 {
+    let (mut gone, mut bad_url) = (false, false);
+    let result = {
+        let mut observer = |progress: LoginProgress<'_>| {
+            let event = match progress {
+                LoginProgress::Listening { .. } | LoginProgress::Complete => {
+                    return ControlFlow::Continue(());
+                }
+                LoginProgress::BrowserOpened => {
+                    json!({"schema": 1, "event": "browser", "provider": CLAUDE_LABEL,
+                        "opened": true})
+                }
+                LoginProgress::ManualUrl { url, .. } => match authorize_event_url(url) {
+                    Some(url) => json!({"schema": 1, "event": "browser",
+                        "provider": CLAUDE_LABEL, "opened": false, "authorize_url": url}),
+                    None => {
+                        bad_url = true;
+                        return ControlFlow::Break(());
+                    }
+                },
+                LoginProgress::Authorized => {
+                    json!({"schema": 1, "event": "authorized", "provider": CLAUDE_LABEL})
+                }
+            };
+            if emit(out, &event) {
+                ControlFlow::Continue(())
+            } else {
+                gone = true;
+                ControlFlow::Break(())
+            }
+        };
+        run(&mut observer)
+    };
+    match result {
+        Ok(()) => {
+            let done = json!({"schema": 1, "event": "login_complete", "provider": CLAUDE_LABEL});
+            if emit(out, &done) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(_) if gone => 1,
+        Err(_) if bad_url => login_failed(out, Some(CLAUDE_LABEL), "config_invalid"),
+        Err(error) => login_failed(out, Some(CLAUDE_LABEL), login_error_code(&error)),
+    }
+}
+
+/// A configured authorize URL is used as written: the browser is handed that exact string, so
+/// it must be the string any URL shown to a person is made from. One with a hidden, control or
+/// format character anywhere, or with edge whitespace, is not identical to its stripped form
+/// and is refused (a zero-width character in the host would pass the pin on the stripped copy
+/// while the opener reads the raw one). The host is not checked here: that pin is applied only
+/// where a URL is emitted, so a configured issuer works as in text mode.
+fn authorize_config_is_plain(value: &str) -> bool {
+    !value.is_empty() && value == value.trim() && !value.chars().any(is_hidden)
+}
+
+fn run_claude_login_json<W: Write>(out: &mut W) -> i32 {
+    // The load error names a path; it is dropped, not printed.
+    let Ok(config) = chela_kernel::ChelaConfig::load() else {
+        return login_failed(out, Some(CLAUDE_LABEL), "config_invalid");
+    };
+    let oauth = config.oauth();
+    let authorize = oauth.map_or(chela_providers::ANTHROPIC_AUTHORIZE_URL, |o| {
+        o.authorize_url.as_str()
+    });
+    claude_login_checked(out, authorize, |observer| {
+        chela_providers::run_login_with(oauth, observer)
+    })
+}
+
+/// Refuses a non-plain configured URL before `run` (which binds the listener) is called.
+fn claude_login_checked<W: Write>(
+    out: &mut W,
+    authorize: &str,
+    run: impl FnOnce(&mut dyn FnMut(LoginProgress<'_>) -> ControlFlow<()>) -> Result<(), LoginError>,
+) -> i32 {
+    if !authorize_config_is_plain(authorize) {
+        return login_failed(out, Some(CLAUDE_LABEL), "config_invalid");
+    }
+    claude_flow(out, run)
 }
 
 #[cfg(test)]
@@ -917,6 +1062,444 @@ mod tests {
             ("store_unsafe", false, Internal),
             ("store_write_failed", true, Internal),
             ("internal_error", false, Internal),
+        ] {
+            let (r, e) = code_info(code);
+            assert_eq!((r, e.code()), (retry, exit.code()), "{code}");
+        }
+    }
+
+    // ---- part C: claude-sub login events ------------------------------------------------------
+
+    type Observer<'a> = &'a mut dyn FnMut(LoginProgress<'_>) -> ControlFlow<()>;
+
+    const AUTHORIZE: &str =
+        "https://platform.claude.com/oauth/authorize?client_id=c&state=fake-state&code_challenge=x";
+
+    /// A fake flow: reports `steps` in order (stopping the way the real flow does when the
+    /// observer breaks), then returns `end`.
+    fn claude_drive(
+        steps: Vec<LoginProgress<'static>>,
+        end: Result<(), LoginError>,
+    ) -> (i32, String) {
+        let mut out = Vec::new();
+        let exit = claude_flow(&mut out, |observer: Observer<'_>| {
+            for step in steps {
+                if observer(step).is_break() {
+                    return Err(LoginError::Aborted);
+                }
+            }
+            end
+        });
+        (exit, String::from_utf8(out).unwrap())
+    }
+
+    fn manual(url: &'static str) -> LoginProgress<'static> {
+        LoginProgress::ManualUrl {
+            url,
+            reason: chela_providers::ManualReason::NoDisplay,
+        }
+    }
+
+    fn listening() -> LoginProgress<'static> {
+        LoginProgress::Listening {
+            authorize_host: "platform.claude.com",
+            redirect_uri: "http://localhost:54545/callback",
+        }
+    }
+
+    #[test]
+    fn claude_flow_with_a_browser_is_browser_authorized_complete_with_no_url() {
+        let (exit, text) = claude_drive(
+            vec![
+                listening(),
+                LoginProgress::BrowserOpened,
+                LoginProgress::Authorized,
+                LoginProgress::Complete,
+            ],
+            Ok(()),
+        );
+        assert_eq!(exit, 0);
+        assert_eq!(
+            lines(&text),
+            vec![
+                json!({"schema":1,"event":"browser","provider":"anthropic","opened":true}),
+                json!({"schema":1,"event":"authorized","provider":"anthropic"}),
+                json!({"schema":1,"event":"login_complete","provider":"anthropic"}),
+            ]
+        );
+        assert!(!text.contains("authorize_url") && !text.contains("fake-state"));
+    }
+
+    #[test]
+    fn claude_flow_without_a_browser_carries_the_authorize_url_once() {
+        let (exit, text) = claude_drive(
+            vec![
+                listening(),
+                manual(AUTHORIZE),
+                LoginProgress::Authorized,
+                LoginProgress::Complete,
+            ],
+            Ok(()),
+        );
+        assert_eq!(exit, 0);
+        let events = lines(&text);
+        assert_eq!(
+            events[0],
+            json!({"schema":1,"event":"browser","provider":"anthropic","opened":false,
+                   "authorize_url":AUTHORIZE})
+        );
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            text.matches("fake-state").count(),
+            1,
+            "the URL appears once"
+        );
+    }
+
+    #[test]
+    fn a_configured_authorize_url_must_equal_its_stripped_form() {
+        for ok in [
+            "https://platform.claude.com/oauth/authorize",
+            "https://staging.issuer.test/oauth/authorize?x=y",
+        ] {
+            assert!(authorize_config_is_plain(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "https://platform.claude.com\u{200b}/oauth/authorize",
+            "https://platform.claude.com/oauth/auth\u{ad}orize",
+            "https://platform.claude.com/oauth/authorize\u{202e}",
+            "https://platform.claude.com/\u{0}oauth",
+            "https://platform.claude.com/oauth/authorize\n",
+            " https://platform.claude.com/oauth/authorize",
+        ] {
+            assert!(!authorize_config_is_plain(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_character_url_never_reaches_the_flow() {
+        let mut out = Vec::new();
+        let exit = claude_login_checked(&mut out, "https://platform.claude.com\u{200b}/a", |_| {
+            panic!("the flow (and its listener) must not start")
+        });
+        assert_eq!(exit, 10);
+        assert_eq!(
+            lines(&String::from_utf8(out).unwrap()),
+            vec![
+                json!({"schema":1,"event":"login_failed","provider":"anthropic",
+                        "code":"config_invalid","retryable":false})
+            ]
+        );
+    }
+
+    #[test]
+    fn an_off_host_url_reaches_the_flow_and_only_the_emit_is_pinned() {
+        // Browser opened: no URL is emitted, so the issuer is accepted as in text mode.
+        let mut out = Vec::new();
+        let exit = claude_login_checked(&mut out, "https://staging.issuer.test/authorize", |o| {
+            assert!(o(LoginProgress::BrowserOpened).is_continue());
+            Ok(())
+        });
+        assert_eq!(exit, 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("staging") && !text.contains("authorize_url"));
+        // Manual fallback: the URL would be emitted, so the pin refuses it with no URL.
+        let mut out = Vec::new();
+        let exit = claude_login_checked(&mut out, "https://staging.issuer.test/authorize", |o| {
+            assert!(o(manual(
+                "https://staging.issuer.test/authorize?state=fake-state"
+            ))
+            .is_break());
+            Err(LoginError::Aborted)
+        });
+        assert_eq!(exit, 10);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("staging") && !text.contains("fake-state"));
+        assert_eq!(
+            lines(&text),
+            vec![
+                json!({"schema":1,"event":"login_failed","provider":"anthropic",
+                        "code":"config_invalid","retryable":false})
+            ]
+        );
+    }
+
+    #[test]
+    fn the_authorize_url_is_pinned_https_normalised_and_capped() {
+        let ok = |u: &str| authorize_event_url(u);
+        assert_eq!(
+            ok("https://platform.claude.com/oauth/authorize?a=b").as_deref(),
+            Some("https://platform.claude.com/oauth/authorize?a=b")
+        );
+        // Hidden and control characters are dropped, not forwarded.
+        assert_eq!(
+            ok("https://platform.claude.com/oauth/authorize?a=\u{202e}b\u{1b}\n").as_deref(),
+            Some("https://platform.claude.com/oauth/authorize?a=b")
+        );
+        // Host case and a trailing dot-free default port normalise to the pinned host.
+        assert!(ok("https://PLATFORM.claude.com/oauth/authorize").is_some());
+        for bad in [
+            "http://platform.claude.com/oauth/authorize",
+            "https://evil.example.test/oauth/authorize",
+            "https://platform.claude.com.evil.test/oauth/authorize",
+            "https://claude.com/oauth/authorize",
+            "https://platform.claude.com:8443/oauth/authorize",
+            "https://user@platform.claude.com/oauth/authorize",
+            "https://@platform.claude.com/oauth/authorize",
+            "https://platform.claude.com\\@evil.test/",
+            "https://127.0.0.1/oauth/authorize",
+            "javascript:alert(1)",
+            "https://platform.claude.com/a b",
+            "",
+        ] {
+            assert_eq!(ok(bad), None, "{bad:?}");
+        }
+        let long = format!(
+            "https://platform.claude.com/a?x={}",
+            "a".repeat(MAX_AUTHORIZE_URL)
+        );
+        assert_eq!(ok(&long), None);
+        let at_cap = format!(
+            "https://platform.claude.com/a?x={}",
+            "a".repeat(MAX_AUTHORIZE_URL - "https://platform.claude.com/a?x=".len())
+        );
+        assert!(ok(&at_cap).is_some());
+    }
+
+    #[test]
+    fn an_unpinned_url_stops_the_flow_with_config_invalid_and_is_never_printed() {
+        for bad in [
+            "http://platform.claude.com/oauth/authorize?state=fake-state",
+            "https://evil.example.test/oauth/authorize?state=fake-state",
+        ] {
+            let (exit, text) = claude_drive(
+                vec![listening(), manual(bad), LoginProgress::Authorized],
+                Ok(()),
+            );
+            assert_eq!(exit, 10, "{bad}");
+            assert_eq!(
+                lines(&text),
+                vec![
+                    json!({"schema":1,"event":"login_failed","provider":"anthropic",
+                            "code":"config_invalid","retryable":false})
+                ]
+            );
+            assert!(!text.contains("evil") && !text.contains("fake-state"));
+        }
+    }
+
+    #[test]
+    fn every_login_error_variant_maps_to_one_fixed_code_and_never_prints_its_text() {
+        let canary = "fake-error-canary";
+        let io = || std::io::Error::other(canary);
+        let cases: Vec<(LoginError, &str, i32, bool)> = vec![
+            (
+                LoginError::Denied {
+                    error: canary.into(),
+                    description: canary.into(),
+                },
+                "authorization_denied",
+                3,
+                true,
+            ),
+            (LoginError::StateMismatch, "authorization_denied", 3, true),
+            (LoginError::Malformed("code"), "exchange_failed", 3, true),
+            (
+                LoginError::Exchange(canary.into()),
+                "exchange_failed",
+                3,
+                true,
+            ),
+            (LoginError::TimedOut, "timed_out", 3, true),
+            (
+                LoginError::Config(canary.into()),
+                "config_invalid",
+                10,
+                false,
+            ),
+            (LoginError::Bind(io()), "callback_unavailable", 10, true),
+            (LoginError::Store(io()), "store_write_failed", 10, true),
+            (LoginError::Aborted, "cancelled", 8, true),
+            (LoginError::Io(io()), "internal_error", 10, false),
+        ];
+        for (error, code, exit_code, retryable) in cases {
+            let shown = format!("{error:?}");
+            assert_eq!(login_error_code(&error), code, "{shown}");
+            let (exit, text) = claude_drive(vec![listening()], Err(error));
+            assert_eq!(exit, exit_code, "{code}");
+            assert_eq!(
+                lines(&text),
+                vec![
+                    json!({"schema":1,"event":"login_failed","provider":"anthropic",
+                            "code":code,"retryable":retryable})
+                ],
+                "{code}"
+            );
+            assert!(!text.contains(canary), "{code}");
+        }
+    }
+
+    /// Tiny deterministic generator, so the property test is random-looking but reproducible.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 11
+        }
+        fn canary(&mut self, kind: &str) -> String {
+            format!("fake-{kind}-{:013x}{:013x}", self.next(), self.next())
+        }
+    }
+
+    /// Superset property: for random canary tokens, codes, callback fields, response bodies and
+    /// store paths pushed through EVERY error variant (and through a failure at every progress
+    /// step), none of them appears in the output, and neither does a path. Only the URL, once,
+    /// on the `browser` line, may carry its own state.
+    #[test]
+    fn no_canary_token_code_body_or_path_reaches_the_output_on_any_failure_path() {
+        let mut rng = Lcg(0x5eed_c0de);
+        for round in 0..64 {
+            let token = rng.canary("access");
+            let refresh = rng.canary("refresh");
+            let code = rng.canary("code");
+            let body = rng.canary("body");
+            let path = format!("/home/{}/.chela/credentials.json", rng.canary("user"));
+            let state = rng.canary("state");
+            let url = format!("https://platform.claude.com/oauth/authorize?state={state}");
+            let secrets = [&token, &refresh, &code, &body, &path];
+            let leaky = |kind: &str| format!("{kind} {token} {refresh} {code} {body} {path}");
+            let errors = vec![
+                LoginError::Io(std::io::Error::other(leaky("io"))),
+                LoginError::Bind(std::io::Error::other(leaky("bind"))),
+                LoginError::Store(std::io::Error::other(leaky("store"))),
+                LoginError::Aborted,
+                LoginError::Denied {
+                    error: leaky("error"),
+                    description: leaky("description"),
+                },
+                LoginError::Malformed("code"),
+                LoginError::StateMismatch,
+                LoginError::TimedOut,
+                LoginError::Exchange(leaky("exchange")),
+                LoginError::Config(leaky("config")),
+            ];
+            for error in errors {
+                for before in 0..3 {
+                    let mut steps = vec![listening(), LoginProgress::BrowserOpened];
+                    steps.truncate(before);
+                    let leaked_url: &'static str = Box::leak(url.clone().into_boxed_str());
+                    if before == 2 {
+                        steps.pop();
+                        steps.push(manual(leaked_url));
+                    }
+                    let shown = format!("{error:?}");
+                    let (exit, text) = claude_drive(steps, Err(error_clone(&error)));
+                    assert_ne!(exit, 0, "round {round}: {shown}");
+                    for line in text.lines() {
+                        let is_browser = line.contains("\"browser\"");
+                        for secret in secrets {
+                            assert!(!line.contains(secret.as_str()), "round {round}: {line}");
+                        }
+                        if !is_browser {
+                            assert!(!line.contains(&state), "round {round}: {line}");
+                        }
+                        assert!(
+                            !line.contains("/home/") && !line.contains(".chela"),
+                            "{line}"
+                        );
+                    }
+                    let events = lines(&text);
+                    let last = events.last().expect("a terminal event");
+                    assert_eq!(last["event"], "login_failed", "{text}");
+                    assert_eq!(
+                        events
+                            .iter()
+                            .filter(|e| e["event"] == "login_failed")
+                            .count(),
+                        1
+                    );
+                    assert!(
+                        !events.iter().any(|e| e["event"] == "login_complete"),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn error_clone(error: &LoginError) -> LoginError {
+        let io = |e: &std::io::Error| std::io::Error::new(e.kind(), e.to_string());
+        match error {
+            LoginError::Io(e) => LoginError::Io(io(e)),
+            LoginError::Bind(e) => LoginError::Bind(io(e)),
+            LoginError::Store(e) => LoginError::Store(io(e)),
+            LoginError::Aborted => LoginError::Aborted,
+            LoginError::Denied { error, description } => LoginError::Denied {
+                error: error.clone(),
+                description: description.clone(),
+            },
+            LoginError::Malformed(f) => LoginError::Malformed(f),
+            LoginError::StateMismatch => LoginError::StateMismatch,
+            LoginError::TimedOut => LoginError::TimedOut,
+            LoginError::Exchange(m) => LoginError::Exchange(m.clone()),
+            LoginError::Config(m) => LoginError::Config(m.clone()),
+        }
+    }
+
+    #[test]
+    fn a_closed_stdout_stops_the_claude_flow_before_the_store_and_exits_1() {
+        // Dies after 0 lines (browser), 1 line (authorized): the observer breaks, so the real
+        // flow never stores; here that is the Aborted the fake raises.
+        for ok_lines in [0, 1] {
+            let stored = std::cell::Cell::new(false);
+            let exit = claude_flow(
+                &mut DiesAfter { ok_lines, lines: 0 },
+                |observer: Observer<'_>| {
+                    for step in [LoginProgress::BrowserOpened, LoginProgress::Authorized] {
+                        if observer(step).is_break() {
+                            return Err(LoginError::Aborted);
+                        }
+                    }
+                    stored.set(true);
+                    Ok(())
+                },
+            );
+            assert_eq!(exit, 1, "{ok_lines}");
+            assert!(
+                !stored.get(),
+                "stdout died after {ok_lines} lines: stored anyway"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_claude_login_complete_write_is_exit_1() {
+        let exit = claude_flow(
+            &mut DiesAfter {
+                ok_lines: 2,
+                lines: 0,
+            },
+            |observer: Observer<'_>| {
+                let _ = observer(LoginProgress::BrowserOpened);
+                let _ = observer(LoginProgress::Authorized);
+                Ok(())
+            },
+        );
+        assert_eq!(exit, 1);
+    }
+
+    #[test]
+    fn claude_codes_have_their_fixed_exit_and_retry_flag() {
+        use chela_transport::ExitCode::{Internal, ProviderAuth, Stopped};
+        for (code, retry, exit) in [
+            ("config_invalid", false, Internal),
+            ("authorization_denied", true, ProviderAuth),
+            ("callback_unavailable", true, Internal),
+            ("cancelled", true, Stopped),
         ] {
             let (r, e) = code_info(code);
             assert_eq!((r, e.code()), (retry, exit.code()), "{code}");

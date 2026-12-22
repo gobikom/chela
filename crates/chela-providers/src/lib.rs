@@ -50,8 +50,8 @@ pub use fallback::{
 };
 pub use grok_usage::{fetch_usage, GrokUsageError, UsageReport};
 pub use login::{
-    constant_time_eq, open_browser, run_login, sanitize_for_terminal, wait_for_verified_callback,
-    LoginError, CALLBACK_TIMEOUT,
+    constant_time_eq, open_browser, run_login, run_login_with, sanitize_for_terminal,
+    wait_for_verified_callback, LoginError, LoginProgress, ManualReason, CALLBACK_TIMEOUT,
 };
 pub use oauth::{
     claude_code_credential_paths, clear_chela_oauth_credentials, clear_oauth_credentials,

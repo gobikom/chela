@@ -54,6 +54,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+use std::ops::ControlFlow;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -87,6 +88,14 @@ const MAX_CONCURRENT_CALLBACKS: usize = 16;
 #[derive(Debug)]
 pub enum LoginError {
     Io(io::Error),
+    /// The loopback listener could not be bound, so no redirect can reach this process.
+    /// Displays exactly like [`Self::Io`]; a separate variant so a caller can tell it apart.
+    Bind(io::Error),
+    /// The credential could not be stored after a successful exchange. Displays like
+    /// [`Self::Io`].
+    Store(io::Error),
+    /// The progress observer asked the flow to stop (see [`LoginProgress`]).
+    Aborted,
     /// The authorization server refused, or the user declined.
     Denied {
         error: String,
@@ -111,7 +120,8 @@ pub enum LoginError {
 impl std::fmt::Display for LoginError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Io(error) => write!(f, "{error}"),
+            Self::Io(error) | Self::Bind(error) | Self::Store(error) => write!(f, "{error}"),
+            Self::Aborted => write!(f, "login stopped by the caller"),
             Self::Denied { error, description } => {
                 write!(f, "authorization failed: {error}: {description}")
             }
@@ -140,12 +150,118 @@ impl From<io::Error> for LoginError {
     }
 }
 
+/// What the login flow reports while it runs, in order: `Listening` (after the loopback
+/// listener is bound and before the browser is touched), then exactly one of `BrowserOpened` or
+/// `ManualUrl`, then `Authorized` once the code is exchanged (before anything is stored: an
+/// observer that breaks here stops the login with the store untouched), then `Complete` once
+/// the credential is stored.
+///
+/// Borrowed data only, so an observer that wants to keep anything must copy it. `ManualUrl`
+/// carries the one-time authorize URL (it holds `state` and the PKCE challenge): an observer
+/// decides where it goes. The flow itself never prints it.
+#[derive(Debug)]
+pub enum LoginProgress<'a> {
+    Listening {
+        authorize_host: &'a str,
+        redirect_uri: &'a str,
+    },
+    BrowserOpened,
+    ManualUrl {
+        url: &'a str,
+        reason: ManualReason<'a>,
+    },
+    Authorized,
+    Complete,
+}
+
+/// Why the authorize URL has to be opened by hand.
+#[derive(Debug)]
+pub enum ManualReason<'a> {
+    NoDisplay,
+    SpawnFailed(&'a io::Error),
+}
+
+/// The exact stderr text the text-mode login prints for one progress step.
+#[must_use]
+fn progress_text(progress: &LoginProgress<'_>) -> String {
+    match progress {
+        LoginProgress::Listening {
+            authorize_host,
+            redirect_uri,
+        } => format!(
+            "chela: opening the authorization page at {}\n\
+             chela: listening for the OAuth redirect on {redirect_uri}\n",
+            sanitize_for_terminal(authorize_host)
+        ),
+        LoginProgress::BrowserOpened | LoginProgress::Authorized => String::new(),
+        LoginProgress::ManualUrl { url, reason } => {
+            let why = match reason {
+                ManualReason::NoDisplay => "chela: no display detected".to_string(),
+                ManualReason::SpawnFailed(error) => {
+                    format!("chela: could not open a browser automatically ({error})")
+                }
+            };
+            format!(
+                "{why}\n\
+                 chela: open this URL manually — it contains a one-time secret, do not share it:\n\
+                 {}\n",
+                escape_control_chars(url)
+            )
+        }
+        LoginProgress::Complete => "chela: claude-sub login complete\n".to_string(),
+    }
+}
+
 /// Run the interactive login and persist the resulting credential.
 ///
 /// # Errors
 /// Any [`LoginError`]. Nothing is written to the credential store unless the exchange
 /// succeeds, so a failed login leaves the previous state intact.
 pub fn run_login(config: Option<&OAuthConfig>) -> Result<(), LoginError> {
+    run_login_with(config, |progress| {
+        eprint!("{}", progress_text(&progress));
+        ControlFlow::Continue(())
+    })
+}
+
+/// [`run_login`] with the progress reported to `observer` instead of printed.
+///
+/// The non-secret diagnostics (a failed `[::1]` bind, a callback that was ignored, an unusable
+/// display variable) are not progress and still go to stderr. `observer` returning
+/// [`ControlFlow::Break`] stops the flow with [`LoginError::Aborted`]: before the browser is
+/// opened when it breaks on `Listening`, and in any case before anything is stored.
+///
+/// # Errors
+/// Any [`LoginError`]; see [`run_login`].
+pub fn run_login_with<F>(config: Option<&OAuthConfig>, observer: F) -> Result<(), LoginError>
+where
+    F: FnMut(LoginProgress<'_>) -> ControlFlow<()>,
+{
+    // A successful `spawn()` is not evidence a browser opened (chela#37): on a headless host
+    // with an opener installed, xdg-open/www-browser spawn fine and exit non-zero moments
+    // later with nothing watching. Asking "is there a display" up front is the actual
+    // question and has no such race, so when there is none the spawn is skipped entirely —
+    // pointing an opener at a display that does not exist buys nothing. The probe runs lazily,
+    // after `Listening`, so its stderr diagnostic keeps its place in the output.
+    let has_display = || {
+        let display = env_var_display("DISPLAY");
+        let wayland = env_var_display("WAYLAND_DISPLAY");
+        gui_available(Platform::current(), display.as_deref(), wayland.as_deref())
+    };
+    login_flow(config, has_display, open_browser, observer)
+}
+
+/// The login flow with the browser hand-off injected, so the order of events and the
+/// exchange can be exercised on loopback without opening a real browser.
+fn login_flow<F>(
+    config: Option<&OAuthConfig>,
+    has_display: impl FnOnce() -> bool,
+    open: impl FnOnce(&str) -> io::Result<()>,
+    mut observer: F,
+) -> Result<(), LoginError>
+where
+    F: FnMut(LoginProgress<'_>) -> ControlFlow<()>,
+{
     let fallback = anthropic_oauth_config();
     let oauth = config.unwrap_or(&fallback);
     let port = oauth.callback_port.unwrap_or(DEFAULT_OAUTH_CALLBACK_PORT);
@@ -159,41 +275,32 @@ pub fn run_login(config: Option<&OAuthConfig>) -> Result<(), LoginError> {
 
     // Bind BEFORE opening the browser. Upstream opened first, which drops the callback
     // whenever the redirect wins the race against the socket.
-    let listeners = bind_loopback_listeners(port)?;
+    let listeners = bind_loopback_listeners(port).map_err(LoginError::Bind)?;
 
     // The authorize URL carries `state` and `code_challenge`. Printing it unconditionally
     // put both into whatever log captures our stderr — turning a spawn-window leak into a
-    // permanent one. Only the authorization host and our own redirect URI are logged; the
-    // full URL appears solely in the fallback below, where a human has to read it to
+    // permanent one. Only the authorization host and our own redirect URI are reported; the
+    // full URL appears solely in the `ManualUrl` step, where a human has to read it to
     // continue and there is no alternative.
     //
     // `oauth.authorize_url` is config-supplied (`$CHELA_HOME/config.json`) with no
-    // scheme/host validation, so `authorize_host` is sanitised before it reaches stderr —
-    // this line runs on EVERY login, not only the no-display/spawn-failed fallback, so it is
-    // the wider of the two exposures a hostile config value could reach (chela#37 round 2).
-    // `sanitize_for_terminal`'s 200-char bound is a feature here, not the truncation hazard
-    // that ruled it out for the full authorize URL: a host is display-only.
-    eprintln!(
-        "chela: opening the authorization page at {}",
-        sanitize_for_terminal(&authorize_host(&oauth.authorize_url))
-    );
-    eprintln!("chela: listening for the OAuth redirect on {redirect_uri}");
+    // scheme/host validation, so the default observer sanitises `authorize_host` before it
+    // reaches stderr — this step runs on EVERY login, not only the no-display/spawn-failed
+    // fallback, so it is the wider of the two exposures a hostile config value could reach
+    // (chela#37 round 2). `sanitize_for_terminal`'s 200-char bound is a feature here, not the
+    // truncation hazard that ruled it out for the full authorize URL: a host is display-only.
+    let host = authorize_host(&oauth.authorize_url);
+    let listening = LoginProgress::Listening {
+        authorize_host: &host,
+        redirect_uri: &redirect_uri,
+    };
+    if observer(listening).is_break() {
+        return Err(LoginError::Aborted);
+    }
 
-    // A successful `spawn()` is not evidence a browser opened (chela#37): on a headless host
-    // with an opener installed, xdg-open/www-browser spawn fine and exit non-zero moments
-    // later with nothing watching. Asking "is there a display" up front is the actual
-    // question and has no such race, so when there is none the spawn is skipped entirely —
-    // pointing an opener at a display that does not exist buys nothing.
-    let display = env_var_display("DISPLAY");
-    let wayland = env_var_display("WAYLAND_DISPLAY");
-    if gui_available(Platform::current(), display.as_deref(), wayland.as_deref()) {
-        if let Err(error) = open_browser(&authorize_url) {
-            eprintln!("chela: could not open a browser automatically ({error})");
-            print_authorize_url_manually(&authorize_url);
-        }
-    } else {
-        eprintln!("chela: no display detected");
-        print_authorize_url_manually(&authorize_url);
+    let announced = announce_browser(&authorize_url, has_display(), open, &mut observer);
+    if announced.is_break() {
+        return Err(LoginError::Aborted);
     }
 
     // Only a callback whose `state` matches reaches this point. A local peer cannot forge a
@@ -223,14 +330,51 @@ pub fn run_login(config: Option<&OAuthConfig>) -> Result<(), LoginError> {
         .block_on(client.exchange_oauth_code(oauth, &exchange))
         .map_err(|error| LoginError::Exchange(error.to_string()))?;
 
+    // The exchange succeeded and nothing is stored yet: the last point a caller can stop at
+    // without leaving a credential behind.
+    if observer(LoginProgress::Authorized).is_break() {
+        return Err(LoginError::Aborted);
+    }
     save_oauth_credentials(&OAuthTokenSet {
         access_token: Credential::new(token_set.access_token),
         refresh_token: token_set.refresh_token.map(Credential::new),
         expires_at: token_set.expires_at,
         scopes: token_set.scopes,
-    })?;
-    eprintln!("chela: claude-sub login complete");
+    })
+    .map_err(LoginError::Store)?;
+    // Nothing left to stop: the credential is stored, so the observer's answer is moot.
+    let _ = observer(LoginProgress::Complete);
     Ok(())
+}
+
+/// Try the browser (when a display exists) and report the outcome. The URL is handed to the
+/// observer only when the browser could not be opened.
+fn announce_browser<F>(
+    authorize_url: &str,
+    has_display: bool,
+    open: impl FnOnce(&str) -> io::Result<()>,
+    observer: &mut F,
+) -> ControlFlow<()>
+where
+    F: FnMut(LoginProgress<'_>) -> ControlFlow<()>,
+{
+    let reason = if has_display {
+        match open(authorize_url) {
+            Ok(()) => return observer(LoginProgress::BrowserOpened),
+            Err(error) => {
+                return observer(LoginProgress::ManualUrl {
+                    url: authorize_url,
+                    reason: ManualReason::SpawnFailed(&error),
+                });
+            }
+        }
+    } else {
+        ManualReason::NoDisplay
+    };
+    observer(LoginProgress::ManualUrl {
+        url: authorize_url,
+        reason,
+    })
 }
 
 /// Compare two secrets without an early return on the first differing byte.
@@ -545,15 +689,6 @@ fn gui_available(platform: Platform, display: Option<&str>, wayland: Option<&str
     }
 }
 
-/// Print the authorize URL for the operator to open by hand.
-///
-/// Shared by both fallback sites (no display detected, and a display present but the spawn
-/// failed) so the two paths cannot drift into printing different warnings around the same URL.
-fn print_authorize_url_manually(authorize_url: &str) {
-    eprintln!("chela: open this URL manually — it contains a one-time secret, do not share it:");
-    eprintln!("{}", escape_control_chars(authorize_url));
-}
-
 /// Host of the authorization endpoint, for logging without the query string.
 #[must_use]
 fn authorize_host(authorize_url: &str) -> String {
@@ -650,12 +785,14 @@ pub fn open_browser(url: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        authorize_host, constant_time_eq, gui_available, sanitize_for_terminal,
-        wait_for_verified_callback, wait_for_verified_callback_until, LoginError, Platform,
+        announce_browser, authorize_host, constant_time_eq, gui_available, login_flow,
+        progress_text, run_login_with, sanitize_for_terminal, wait_for_verified_callback,
+        wait_for_verified_callback_until, LoginError, LoginProgress, ManualReason, Platform,
         CALLBACK_TIMEOUT,
     };
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::ops::ControlFlow;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -1234,5 +1371,414 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "the real redirect was starved behind silent peers; took {elapsed:?}"
         );
+    }
+
+    // ------------------------------------------------- progress observer (chela#50 part C)
+
+    /// The text-mode stderr, line for line, as it was before the observer existed. A change
+    /// here is a change to what every existing `chela login` user sees.
+    #[test]
+    fn default_progress_text_is_exactly_the_historic_stderr() {
+        let listening = progress_text(&LoginProgress::Listening {
+            authorize_host: "platform.claude.com",
+            redirect_uri: "http://localhost:54545/callback",
+        });
+        assert_eq!(
+            listening,
+            "chela: opening the authorization page at platform.claude.com\n\
+             chela: listening for the OAuth redirect on http://localhost:54545/callback\n"
+        );
+        assert_eq!(progress_text(&LoginProgress::BrowserOpened), "");
+        assert_eq!(progress_text(&LoginProgress::Authorized), "");
+        let url = "https://platform.claude.com/oauth/authorize?state=s";
+        assert_eq!(
+            progress_text(&LoginProgress::ManualUrl {
+                url,
+                reason: ManualReason::NoDisplay
+            }),
+            "chela: no display detected\n\
+             chela: open this URL manually — it contains a one-time secret, do not share it:\n\
+             https://platform.claude.com/oauth/authorize?state=s\n"
+        );
+        let error = std::io::Error::other("no opener");
+        assert_eq!(
+            progress_text(&LoginProgress::ManualUrl {
+                url,
+                reason: ManualReason::SpawnFailed(&error)
+            }),
+            "chela: could not open a browser automatically (no opener)\n\
+             chela: open this URL manually — it contains a one-time secret, do not share it:\n\
+             https://platform.claude.com/oauth/authorize?state=s\n"
+        );
+        assert_eq!(
+            progress_text(&LoginProgress::Complete),
+            "chela: claude-sub login complete\n"
+        );
+    }
+
+    #[test]
+    fn default_progress_text_still_sanitises_the_configured_host_and_the_url() {
+        let text = progress_text(&LoginProgress::Listening {
+            authorize_host: "evil\u{1b}[2Jhost",
+            redirect_uri: "http://localhost:1/callback",
+        });
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        let text = progress_text(&LoginProgress::ManualUrl {
+            url: "https://h/a\u{1b}[2J?x=1",
+            reason: ManualReason::NoDisplay,
+        });
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(text.contains("x=1"), "the query is kept, not truncated");
+    }
+
+    fn free_port() -> u16 {
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        probe.local_addr().unwrap().port()
+    }
+
+    fn config_on(port: u16) -> chela_kernel::OAuthConfig {
+        let mut config = crate::anthropic::anthropic_oauth_config();
+        config.callback_port = Some(port);
+        config
+    }
+
+    #[test]
+    fn breaking_on_listening_stops_the_login_before_the_browser_or_the_store() {
+        let config = config_on(free_port());
+        let mut steps = Vec::new();
+        let result = run_login_with(Some(&config), |progress| {
+            steps.push(format!("{progress:?}"));
+            ControlFlow::Break(())
+        });
+        assert!(matches!(result, Err(LoginError::Aborted)), "{result:?}");
+        // Exactly one step, and it is `Listening`: the observer never saw a browser step.
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert!(steps[0].starts_with("Listening"), "{steps:?}");
+        assert_eq!(
+            LoginError::Aborted.to_string(),
+            "login stopped by the caller"
+        );
+    }
+
+    #[test]
+    fn a_failed_loopback_bind_is_its_own_error_and_reports_nothing() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let config = config_on(held.local_addr().unwrap().port());
+        let mut steps = 0;
+        let result = run_login_with(Some(&config), |_| {
+            steps += 1;
+            ControlFlow::Continue(())
+        });
+        let Err(LoginError::Bind(error)) = &result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(steps, 0, "bind failed before anything was announced");
+        // Text mode shows the same words as the plain `Io` it used to be.
+        assert_eq!(
+            result.as_ref().unwrap_err().to_string(),
+            LoginError::Io(std::io::Error::new(error.kind(), error.to_string())).to_string()
+        );
+    }
+
+    #[test]
+    fn the_url_goes_to_the_observer_only_when_the_browser_could_not_be_opened() {
+        let url = "https://platform.claude.com/oauth/authorize?state=s";
+        let seen = |has_display: bool, open: std::io::Result<()>| {
+            let mut got = Vec::new();
+            let mut observer = |p: LoginProgress<'_>| {
+                got.push(match p {
+                    LoginProgress::BrowserOpened => "opened".to_string(),
+                    LoginProgress::ManualUrl { url, reason } => {
+                        format!("manual:{url}:{}", matches!(reason, ManualReason::NoDisplay))
+                    }
+                    other => format!("{other:?}"),
+                });
+                ControlFlow::Continue(())
+            };
+            let flow = announce_browser(url, has_display, |_| open, &mut observer);
+            assert!(flow.is_continue());
+            got
+        };
+        assert_eq!(seen(true, Ok(())), ["opened"]);
+        assert_eq!(
+            seen(true, Err(std::io::Error::other("x"))),
+            [format!("manual:{url}:false")]
+        );
+        // No display: the opener is not even tried.
+        let mut tried = false;
+        let mut observer = |_: LoginProgress<'_>| ControlFlow::Continue(());
+        let _ = announce_browser(
+            url,
+            false,
+            |_| {
+                tried = true;
+                Ok(())
+            },
+            &mut observer,
+        );
+        assert!(!tried);
+        assert_eq!(seen(false, Ok(())), [format!("manual:{url}:true")]);
+        // A break from the observer is passed back.
+        let mut stop = |_: LoginProgress<'_>| ControlFlow::Break(());
+        assert!(announce_browser(url, true, |_| Ok(()), &mut stop).is_break());
+    }
+
+    // ---------------------------------------- the whole flow on loopback, no real browser
+
+    /// One-shot HTTP server for the token endpoint: answers the first request with `status`
+    /// and `body`, and hands the request text back through the join handle.
+    fn token_server(status: &str, body: &str) -> (u16, std::thread::JoinHandle<String>) {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let reply = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .ok();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+            }
+            // The form body follows the headers; read what content-length promises.
+            let text = String::from_utf8_lossy(&request).to_string();
+            let want = text
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(str::to_owned)
+                })
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let header_end = text.find("\r\n\r\n").map_or(text.len(), |i| i + 4);
+            while request.len() < header_end + want {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+            }
+            stream.write_all(reply.as_bytes()).unwrap();
+            String::from_utf8_lossy(&request).to_string()
+        });
+        (port, handle)
+    }
+
+    /// A browser stand-in: reads `state` out of the authorize URL and delivers the redirect.
+    fn fake_browser(
+        callback_port: u16,
+        code: &'static str,
+    ) -> impl FnOnce(&str) -> std::io::Result<()> {
+        move |url: &str| {
+            let state = url
+                .split(['?', '&'])
+                .find_map(|part| part.strip_prefix("state="))
+                .expect("state in the authorize URL")
+                .to_string();
+            std::thread::spawn(move || {
+                send_callback(
+                    callback_port,
+                    &format!("/callback?code={code}&state={state}"),
+                );
+            });
+            Ok(())
+        }
+    }
+
+    struct Home {
+        dir: std::path::PathBuf,
+        previous: Option<std::ffi::OsString>,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Home {
+        fn new() -> Self {
+            let guard = crate::test_env_lock();
+            let dir = std::env::temp_dir().join(format!(
+                "chela-login-flow-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let previous = std::env::var_os("CHELA_HOME");
+            std::env::set_var("CHELA_HOME", &dir);
+            Self {
+                dir,
+                previous,
+                _guard: guard,
+            }
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("CHELA_HOME", value),
+                None => std::env::remove_var("CHELA_HOME"),
+            }
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    fn flow_config(token_port: u16) -> chela_kernel::OAuthConfig {
+        let mut config = config_on(free_port());
+        config.token_url = format!("http://127.0.0.1:{token_port}/token");
+        config
+    }
+
+    fn names(steps: &[String]) -> Vec<&str> {
+        steps
+            .iter()
+            .map(|s| s.split([' ', '{', '(']).next().unwrap())
+            .collect()
+    }
+
+    fn record(steps: &mut Vec<String>) -> impl FnMut(LoginProgress<'_>) -> ControlFlow<()> + '_ {
+        |p| {
+            steps.push(format!("{p:?}"));
+            ControlFlow::Continue(())
+        }
+    }
+
+    #[test]
+    fn a_full_login_reports_listening_browser_authorized_complete_and_stores_after_authorized() {
+        let home = Home::new();
+        let (token_port, server) = token_server(
+            "200 OK",
+            r#"{"access_token":"fake-flow-access-canary","refresh_token":"fake-flow-refresh-canary","expires_at":4102444800,"scopes":["a"]}"#,
+        );
+        let config = flow_config(token_port);
+        let port = config.callback_port.unwrap();
+        let mut steps = Vec::new();
+        let credentials = home.dir.join("credentials.json");
+        let mut stored_at_authorized = None;
+        let result = login_flow(
+            Some(&config),
+            || true,
+            fake_browser(port, "fake-flow-code"),
+            |p| {
+                if matches!(p, LoginProgress::Authorized) {
+                    stored_at_authorized = Some(credentials.exists());
+                }
+                steps.push(format!("{p:?}"));
+                ControlFlow::Continue(())
+            },
+        );
+        result.expect("login");
+        assert_eq!(
+            names(&steps),
+            ["Listening", "BrowserOpened", "Authorized", "Complete"]
+        );
+        assert_eq!(
+            stored_at_authorized,
+            Some(false),
+            "nothing stored before Authorized"
+        );
+        let saved = std::fs::read_to_string(&credentials).unwrap();
+        assert!(saved.contains("fake-flow-access-canary"));
+        let request = server.join().unwrap();
+        assert!(request.contains("fake-flow-code"), "{request}");
+    }
+
+    #[test]
+    fn breaking_on_authorized_stops_before_anything_is_stored() {
+        let home = Home::new();
+        let (token_port, server) = token_server(
+            "200 OK",
+            r#"{"access_token":"fake-flow-access-canary","refresh_token":"fake-flow-refresh-canary","expires_at":4102444800,"scopes":[]}"#,
+        );
+        let config = flow_config(token_port);
+        let port = config.callback_port.unwrap();
+        let mut steps = Vec::new();
+        let result = login_flow(
+            Some(&config),
+            || true,
+            fake_browser(port, "c"),
+            |p| {
+                steps.push(format!("{p:?}"));
+                if matches!(p, LoginProgress::Authorized) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        );
+        assert!(matches!(result, Err(LoginError::Aborted)), "{result:?}");
+        assert_eq!(names(&steps), ["Listening", "BrowserOpened", "Authorized"]);
+        assert!(
+            !home.dir.join("credentials.json").exists(),
+            "the credential must not be written after a stop at Authorized"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_rejected_exchange_is_exchange_error_and_never_reaches_authorized_or_the_store() {
+        let home = Home::new();
+        let (token_port, server) = token_server(
+            "400 Bad Request",
+            r#"{"error":"invalid_grant","detail":"fake-flow-body-canary"}"#,
+        );
+        let config = flow_config(token_port);
+        let port = config.callback_port.unwrap();
+        let mut steps = Vec::new();
+        let result = login_flow(
+            Some(&config),
+            || true,
+            fake_browser(port, "c"),
+            record(&mut steps),
+        );
+        let Err(LoginError::Exchange(body)) = &result else {
+            panic!("{result:?}");
+        };
+        // The library keeps the body; it is the CLI layer that must never print it.
+        assert!(body.contains("fake-flow-body-canary"), "{body}");
+        assert_eq!(names(&steps), ["Listening", "BrowserOpened"]);
+        assert!(!home.dir.join("credentials.json").exists());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_denied_callback_never_reaches_the_exchange() {
+        let _home = Home::new();
+        let config = flow_config(free_port());
+        let port = config.callback_port.unwrap();
+        let mut steps = Vec::new();
+        let result = login_flow(
+            Some(&config),
+            || true,
+            move |url: &str| {
+                let state = url
+                    .split(['?', '&'])
+                    .find_map(|part| part.strip_prefix("state="))
+                    .unwrap()
+                    .to_string();
+                std::thread::spawn(move || {
+                    send_callback(
+                        port,
+                        &format!("/callback?error=access_denied&state={state}"),
+                    );
+                });
+                Ok(())
+            },
+            record(&mut steps),
+        );
+        assert!(
+            matches!(result, Err(LoginError::Denied { .. })),
+            "{result:?}"
+        );
+        assert_eq!(names(&steps), ["Listening", "BrowserOpened"]);
     }
 }
