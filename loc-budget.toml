@@ -957,7 +957,8 @@ chela-kernel = 21559
 # 25632 -> 25640 (chela#353, synced over #359 #360, Refs #347, Refs #43): kernel-owned reap binding, leak accounting and tests. Measured via scripts/loc-gate.sh.
 # 25640 -> 25989 (chela#73, Refs #75 #76 #77, Refs #43): the attachments reader on the pinned-root confined open with credential-shape masking, frame-marker defanging and alias dedup, and the shared open and verify helpers in user_read. Measured via scripts/loc-gate.sh.
 # 25989 -> 26124 (chela#73 r2, Refs #75 #76 #77, Refs #43): attachments through the shared N2 gate with per-file denial, the cut that survives masking shrink and the folded marker defang. Measured via scripts/loc-gate.sh.
-chela-tools = 26124
+# 26124 -> 26196 (chela#65 item 8b subagent_progress): SubagentNote Progress, the tool_kind mapping and the throttled child_tools sample. Measured via scripts/loc-gate.sh.
+chela-tools = 26196
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1610,7 +1611,8 @@ chela-policy = 4768
 # 10167 -> 10173 (chela#366 #370, synced over #375 and #378, Refs #43): the cfg-test guard in start_spinner_at, so a renderer with the fake terminal starts no spinner thread. Measured via scripts/loc-gate.sh.
 # 10173 -> 10185 (chela#65 item mcp_servers incl. doc reword, synced over #379 and #380, Refs #43): process_start gains connector names and an unlisted count. Measured via scripts/loc-gate.sh.
 # 10185 -> 10214 (chela#65 item 6 prompt.skill): reader accepts a skill member with a name check, and the skill_loaded event. Measured via scripts/loc-gate.sh.
-chela-transport = 10214
+# 10214 -> 10225 (chela#65 item 8b subagent_progress): the subagent_progress event and its type name. Measured via scripts/loc-gate.sh.
+chela-transport = 10225
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -2258,7 +2260,8 @@ chela-tui = 4001
 # 26003 -> 26222 (chela#50 part B incl. fix round 1, synced over #376, Refs #65): login --json NDJSON flow for codex and grok, store_for wiring, authorized probe, URL normalisation and fixed failure codes. Measured via scripts/loc-gate.sh.
 # 26222 -> 26286 (chela#65 item 6 prompt.skill incl. fix round 1): shared build_skill_turn extracted from the REPL, the framed skill branch in session_mode, and the pending-notes prefix on a skill turn. Measured via scripts/loc-gate.sh.
 # 26286 -> 26420 (chela#50 part C incl. fix round 1, synced over #398, Refs #65): login claude --json flow, emit-site authorize pin, hidden-character config refusal and the LoginError code map. Measured via scripts/loc-gate.sh.
-chela = 26420
+# 26420 -> 26432 (chela#65 item 8b subagent_progress): the subagent_event_sink arm for the progress event. Measured via scripts/loc-gate.sh.
+chela = 26432
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

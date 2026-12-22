@@ -5760,6 +5760,18 @@ fn subagent_event_sink(
                 model,
                 child_agent_id: redactor.redact_for_display(&child_agent_id),
             },
+            SubagentNote::Progress {
+                call_id,
+                tools,
+                last_tool_kind,
+                elapsed,
+            } => Event::SubagentProgress {
+                call_id: wire_id(&redactor, &call_id),
+                state: "running".into(),
+                tools,
+                last_tool_kind: last_tool_kind.into(),
+                elapsed_secs: elapsed.as_secs_f64(),
+            },
             SubagentNote::End {
                 call_id,
                 status,
@@ -15557,6 +15569,41 @@ mod tests {
             .join("\n");
         assert!(!wire.contains(&known), "{wire}");
         assert!(wire.contains("[REDACTED:VK]"), "{wire}");
+    }
+
+    /// chela#65 item 8b: a progress note becomes one `subagent_progress` line whose
+    /// `call_id` is redacted like start and end, and nothing but fixed words and counts.
+    #[test]
+    fn subagent_progress_is_redacted_and_carries_only_counts() {
+        use chela_tools::subagent::SubagentNote;
+        let known = format!("vk{}", "p".repeat(20));
+        let secrets: std::collections::HashMap<String, String> =
+            [("VK".to_string(), known.clone())].into();
+        let redactor = chela_context::redactor::SecretRedactor::new(&secrets);
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let emitter = chela_transport::StreamEmitter::new(
+            Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
+            "test-agent",
+        );
+        let sink = super::subagent_event_sink(emitter, None, redactor);
+        sink(SubagentNote::Progress {
+            call_id: known.clone(),
+            tools: 3,
+            last_tool_kind: "read",
+            elapsed: std::time::Duration::from_millis(2500),
+        })
+        .unwrap();
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        let wire = events.iter().map(|e| e.to_string()).collect::<String>();
+        assert!(!wire.contains(&known), "{wire}");
+        let line = events
+            .iter()
+            .find(|e| e["type"] == "subagent_progress")
+            .expect("one progress line");
+        assert_eq!(line["state"], "running");
+        assert_eq!(line["tools"], 3);
+        assert_eq!(line["last_tool_kind"], "read");
+        assert_eq!(line["elapsed_secs"], 2.5);
     }
 
     /// B65 S5 (#1352): a registered secret as a JSON key, split by an escaped `\n`,

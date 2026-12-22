@@ -110,6 +110,9 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
 enum Parent {
     /// One `agent` call (the input given), then a closing text.
     One,
+    /// As `One`, but the child makes three tool calls with canary names and arguments
+    /// (chela#65 item 8b), then reports.
+    Progress,
     /// As `One`, with a presence-only launch environment probe in both processes.
     GrantEnvProbe,
     /// Two `agent` calls in ONE assistant message, then a closing text.
@@ -212,9 +215,11 @@ fn mock(
                     }
                 }
                 let reply = match (parent, parent_mode, results) {
-                    (true, Parent::One | Parent::GrantEnvProbe | Parent::Mail, 0) => {
-                        tool_call_sse("agent", &agent_input)
-                    }
+                    (
+                        true,
+                        Parent::One | Parent::Progress | Parent::GrantEnvProbe | Parent::Mail,
+                        0,
+                    ) => tool_call_sse("agent", &agent_input),
                     (false, Parent::GrantEnvProbe, 0) => {
                         tool_call_sse("read_file", &json!({"file_path": "probe.txt"}))
                     }
@@ -237,6 +242,17 @@ fn mock(
                         text_sse("waiting for it")
                     }
                     (true, _, _) => text_sse("parent done"),
+                    (false, Parent::Progress, 0) => {
+                        tool_call_sse("read_file", &json!({"file_path": "CANARY_PATH_ONE.txt"}))
+                    }
+                    (false, Parent::Progress, 1) => tool_call_sse(
+                        "mcp__canary_srv__canary_tool",
+                        &json!({"canary_arg": "CANARY_ARG_TWO"}),
+                    ),
+                    (false, Parent::Progress, 2) => tool_call_sse(
+                        "canary_unknown_tool",
+                        &json!({"canary_arg": "CANARY_ARG_THREE"}),
+                    ),
                     (false, Parent::Mail, 0) => {
                         tool_call_sse_as("toolu_c1", "msg_send", &json!({"body": "found a bug"}))
                     }
@@ -1189,4 +1205,75 @@ fn a_child_spawned_with_a_trusted_path_starts_and_reports() {
     assert!(stdout.contains("parent done"), "{stdout}");
     assert_eq!(bodies.len(), 2, "{bodies:?}");
     assert!(bodies[1].contains("child report END"), "{}", bodies[1]);
+}
+
+/// chela#65 item 8b: a helper making three tool calls (each a little over the 2 s
+/// throttle apart) gives `subagent_start`, progress events with increasing `tools`, then
+/// `subagent_end`, with nothing after it and `seq` rising. The tool names and arguments
+/// are canaries and none of them reaches any progress line.
+#[test]
+fn a_helper_streams_throttled_progress_with_no_tool_name_or_argument() {
+    let run = run(
+        "progress",
+        Parent::Progress,
+        json!({"subagent_type": "rev", "description": "review", "prompt": "look at it"}),
+        Duration::from_millis(2300),
+    );
+    let parent = run.events("events-parent-parent-");
+    let at = |kind: &str| -> Vec<usize> {
+        parent
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e["type"] == kind)
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let (start, end, progress) = (
+        at("subagent_start"),
+        at("subagent_end"),
+        at("subagent_progress"),
+    );
+    assert_eq!((start.len(), end.len()), (1, 1), "{parent:?}");
+    assert!(
+        progress.len() >= 2,
+        "expected 2+ progress events: {parent:?}"
+    );
+    assert!(
+        progress.iter().all(|i| *i > start[0] && *i < end[0]),
+        "progress only between start and end: {parent:?}"
+    );
+    let tools: Vec<u64> = progress
+        .iter()
+        .map(|i| parent[*i]["tools"].as_u64().expect("tools"))
+        .collect();
+    assert!(tools.windows(2).all(|w| w[0] < w[1]), "{tools:?}");
+    let seqs: Vec<u64> = parent.iter().filter_map(|e| e["seq"].as_u64()).collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+    let closed = [
+        "read",
+        "search",
+        "edit",
+        "command",
+        "web",
+        "connector",
+        "other",
+    ];
+    for i in &progress {
+        let event = &parent[*i];
+        assert_eq!(event["call_id"], CALL_ID, "{event}");
+        assert_eq!(event["state"], "running", "{event}");
+        assert!(closed.contains(&event["last_tool_kind"].as_str().unwrap_or("")));
+        assert!(event["elapsed_secs"].as_f64().is_some(), "{event}");
+        let line = event.to_string();
+        assert!(!line.to_lowercase().contains("canary"), "leak: {line}");
+    }
+    // The same on the stream the client reads.
+    for line in run
+        .stdout
+        .lines()
+        .filter(|l| l.contains("\"subagent_progress\""))
+    {
+        assert!(!line.to_lowercase().contains("canary"), "leak: {line}");
+    }
+    cleanup(&run.root);
 }
