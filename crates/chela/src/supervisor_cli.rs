@@ -267,6 +267,23 @@ impl SignalHandle {
         { let _ = token; Ok(Self {}) }
     }
 
+    /// chela#355: the loop has ended (the run is winding down in order), so a pending
+    /// stalled-stderr watchdog stands down, then a signal exit becomes its code. Never called
+    /// while the loop runs: a loop stuck in a turn stays forceable (same rule as the framed
+    /// session loop). `mark` is `mark_orderly_shutdown` in production.
+    fn finish_with(&self, exit: SupervisorExit, mark: impl FnOnce()) -> SupervisorExit {
+        mark();
+        if exit == SupervisorExit::Signal { if let Some(code) = self.signal_exit() { return code; } }
+        exit
+    }
+
+    fn finish(&self, exit: SupervisorExit) -> SupervisorExit {
+        #[cfg(unix)]
+        return self.finish_with(exit, crate::interactive_signals::mark_orderly_shutdown);
+        #[cfg(not(unix))]
+        self.finish_with(exit, || {})
+    }
+
     fn signal_exit(&self) -> Option<SupervisorExit> {
         #[cfg(unix)]
         if let Some(thread) = &self.thread {
@@ -377,8 +394,7 @@ pub(crate) fn run_hooked(mut options: SupervisorCliOptions, hooks: &mut dyn Loop
     } else {
         run_loop(&options, conn, &ctx.ceiling, InProcessWorker::new(Arc::clone(&ctx)), cfg, &cadence, &token, &cadence, ACTIVE_GRACE, &redactor, &mut err, Some(label), hooks)
     };
-    if exit == SupervisorExit::Signal { if let Some(code) = signals.signal_exit() { return code; } }
-    exit
+    signals.finish(exit)
 }
 
 /// Return the first fixed diagnostic key requiring confinement: the rendered subagent
@@ -677,12 +693,7 @@ fn run_exec_claude(
             hooks,
         )
     };
-    if exit == SupervisorExit::Signal {
-        if let Some(code) = signals.signal_exit() {
-            return code;
-        }
-    }
-    exit
+    signals.finish(exit)
 }
 
 /// The supervisor loop: ticks `Supervisor::tick` until a terminal outcome (`--once`), the
@@ -2266,5 +2277,158 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("--claude-bin"), "{err}");
         assert!(!err.contains("gone"), "the path value is not echoed: {err}");
+    }
+
+    // ---- chela#355: the supervisor / orchestrate loop end stands the watchdog down ----
+
+    /// Sleeps in `dispatch` (a turn stuck in work), notes whether the orderly flag was already
+    /// set when the work ends, then cancels the session token like a signal would.
+    struct StuckThenCancel {
+        inner: FakeWorker,
+        token: CancellationToken,
+        work: Duration,
+        flag: Arc<AtomicBool>,
+        flag_when_work_ended: Arc<AtomicBool>,
+    }
+
+    impl Worker for StuckThenCancel {
+        type Handle = <FakeWorker as Worker>::Handle;
+
+        fn kind(&self) -> &'static str {
+            self.inner.kind()
+        }
+
+        fn enforces(&self) -> Enforces {
+            self.inner.enforces()
+        }
+
+        fn dispatch(&mut self, job: &Job, grant: Granted) -> Result<Self::Handle, WorkerError> {
+            std::thread::sleep(self.work);
+            self.flag_when_work_ended
+                .store(self.flag.load(Ordering::SeqCst), Ordering::SeqCst);
+            self.token.cancel();
+            self.inner.dispatch(job, grant)
+        }
+
+        fn heartbeat(&mut self, h: &Self::Handle) -> Liveness {
+            self.inner.heartbeat(h)
+        }
+
+        fn cancel(&mut self, h: &Self::Handle) -> Result<(), WorkerError> {
+            self.inner.cancel(h)
+        }
+
+        fn collect(&mut self, h: &Self::Handle) -> Collected {
+            self.inner.collect(h)
+        }
+    }
+
+    /// One supervisor run (`call`) with a stalled-stderr watchdog armed at `grace`, as
+    /// `SignalThread` arms it after a stalled first-signal line. Returns the loop exit, the
+    /// flag as the work ended, and the receiver the forced exit reports on.
+    fn armed_run(
+        work: Duration,
+        grace: Duration,
+    ) -> (
+        SupervisorExit,
+        SignalHandle,
+        Arc<AtomicBool>,
+        bool,
+        std::sync::mpsc::Receiver<libc::c_int>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir, "f355");
+        let cwd = cwd_for(&dir);
+        {
+            let mut conn = open(&path);
+            submit(&mut conn, &cwd, "q", "{}", 3);
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let watched = flag.clone();
+        assert!(crate::interactive_signals::spawn_stalled_stderr_exit(
+            grace,
+            Duration::from_secs(30),
+            libc::SIGTERM,
+            move || watched.load(Ordering::SeqCst),
+            move |code| {
+                let _ = sender.send(code);
+            },
+        ));
+        let token = CancellationToken::new();
+        let seen = Arc::new(AtomicBool::new(true));
+        let worker = StuckThenCancel {
+            inner: FakeWorker::new("fake").script(FakeDispatch::result(&[], completed())),
+            token: token.clone(),
+            work,
+            flag: flag.clone(),
+            flag_when_work_ended: seen.clone(),
+        };
+        let clock = StepClock(AtomicU64::new(0));
+        let (exit, _) = call(
+            &parse_line("run --once").unwrap(),
+            &path,
+            &cwd,
+            &ceiling(),
+            worker,
+            &token,
+            &clock,
+            GRACE,
+        );
+        let early = seen.load(Ordering::SeqCst);
+        (exit, SignalHandle { thread: None }, flag, early, receiver)
+    }
+
+    /// An orderly supervisor exit stands the watchdog down: the loop ends inside the grace,
+    /// the teardown after it outlasts the grace, and the exit is neither forced nor
+    /// changed. Fails when the loop end does not mark the shutdown.
+    #[test]
+    fn f355_an_orderly_loop_end_stands_the_watchdog_down() {
+        let (exit, signals, flag, early, receiver) =
+            armed_run(Duration::ZERO, Duration::from_secs(1));
+        assert!(!early, "the flag is not set while the loop works");
+        let mark = flag.clone();
+        let kept = signals.finish_with(exit, move || mark.store(true, Ordering::SeqCst));
+        assert_eq!(kept, SupervisorExit::Signal, "the exit is kept");
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "the loop end marks the shutdown"
+        );
+        assert!(
+            receiver.recv_timeout(Duration::from_millis(1500)).is_err(),
+            "a teardown slower than the grace must not be forced"
+        );
+    }
+
+    /// A loop stuck inside a turn past the grace is still forced: the flag is set only once
+    /// the work ends, never before.
+    #[test]
+    fn f355_a_loop_stuck_in_work_is_still_forced() {
+        let (_, _, flag, early, receiver) =
+            armed_run(Duration::from_millis(500), Duration::from_millis(100));
+        assert!(!early, "the flag stayed unset until the work ended");
+        assert!(!flag.load(Ordering::SeqCst));
+        assert_eq!(
+            receiver
+                .try_recv()
+                .expect("forced while the loop was stuck"),
+            128 + libc::SIGTERM
+        );
+    }
+
+    /// Both production arm sites (`run_hooked`, which orchestrate also uses, and
+    /// `run_exec_claude`) end through `finish`, which is the only caller of the mark.
+    #[test]
+    fn f355_every_supervisor_arm_site_ends_through_finish() {
+        let src = include_str!("supervisor_cli.rs");
+        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(prod.matches("SignalHandle::install(").count(), 2);
+        assert_eq!(prod.matches("signals.finish(exit)").count(), 2);
+        assert_eq!(
+            prod.matches("crate::interactive_signals::mark_orderly_shutdown")
+                .count(),
+            1
+        );
+        assert!(!prod.contains("signals.signal_exit()"));
     }
 }
