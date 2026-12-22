@@ -1052,6 +1052,16 @@ pub struct UserReadRefusal {
     pub reason: String,
 }
 
+/// chela#76: a user message whose attachment block is held out of durable history.
+#[derive(Debug, Clone)]
+struct AttachmentSlot {
+    index: usize,
+    /// The text stored in the session: the prompt plus a byte-count note.
+    placeholder: String,
+    /// The text the provider sees for this turn: the prompt plus the block.
+    expanded: String,
+}
+
 /// chela#1330: which prompt attachment was refused (1-based `index` of `total`)
 /// and by which rule (`attachment.<rule>`). It carries no file content.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1333,6 +1343,22 @@ fn hash_input_body(input: &str) -> u64 {
     let head: String = body.chars().take(200).collect();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in head.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// chela#75: the dedup key of a prompt with an attachment block. The prompt keeps
+/// its 200-char key; the block adds an FNV-1a digest of ALL its bytes, so the same
+/// long prompt with a different or new attachment is not a duplicate. An empty
+/// block leaves the key exactly as without attachments.
+fn hash_input_with_attachments(input: &str, block: &str) -> u64 {
+    let mut hash = hash_input_body(input);
+    if block.is_empty() {
+        return hash;
+    }
+    for byte in block.as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -3120,6 +3146,10 @@ pub struct ConversationRuntime<C, T> {
     /// parsing see the original prompt only; the block reaches the model alone.
     pending_attachment_block: String,
     turn_attachment_block: String,
+    /// chela#76: where the running turn's user message sits in `session.messages`
+    /// and the model-only text it expands to. The session (and so the store) holds
+    /// the placeholder; each provider request of this turn carries the expansion.
+    turn_attachment_slot: Option<AttachmentSlot>,
     /// chela#651 P1a: the turn-scoped cancellation token. The supervisor sets
     /// it on an `interrupt`/`end` input or terminal SIGTERM and re-arms it
     /// before each turn; the loop polls it at loop top and between tool
@@ -3364,6 +3394,7 @@ where
             turn_base_len,
             pending_attachment_block: String::new(),
             turn_attachment_block: String::new(),
+            turn_attachment_slot: None,
             interrupt_token: None,
             steering: None,
             steers_taken_this_turn: Vec::new(),
@@ -6261,6 +6292,27 @@ where
         result
     }
 
+    /// chela#76: the session's messages as the provider sees them this turn: the
+    /// turn's attachment placeholder is swapped for its expansion. A message that
+    /// moved or changed (compaction) is left as stored: the block is then dropped.
+    fn request_messages(&self) -> Vec<ConversationMessage> {
+        let mut messages = self.session.messages.clone();
+        if let Some(slot) = &self.turn_attachment_slot {
+            if let Some(message) = messages.get_mut(slot.index) {
+                let is_slot = matches!(
+                    message.blocks.as_slice(),
+                    [ContentBlock::Text { text }] if *text == slot.placeholder
+                );
+                if is_slot {
+                    message.blocks = vec![ContentBlock::Text {
+                        text: slot.expanded.clone(),
+                    }];
+                }
+            }
+        }
+        messages
+    }
+
     /// chela#489: one turn, with a bounded auto-retry loop.
     ///
     /// Retryable errors (transient, context overflow) are retried up to
@@ -6284,6 +6336,9 @@ where
         // chela#43 P6-c: one ledger probe per user turn; compaction refreshes it mid-turn.
         self.refresh_ledger_block();
         let ended = self.run_turn_retrying(user_input.into());
+        // The block is for this turn's requests only, whatever the ending.
+        self.turn_attachment_slot = None;
+        self.turn_attachment_block.clear();
         self.mail.turn_end();
         ended
     }
@@ -6298,7 +6353,7 @@ where
         // body 7 times, each processed as a fresh instruction. A duplicate
         // is skipped ENTIRELY — no recall, no session push (an orphan user
         // role with no assistant reply is a provider 400), no provider call.
-        let input_hash = hash_input_body(&format!("{input_str}{}", self.turn_attachment_block));
+        let input_hash = hash_input_with_attachments(&input_str, &self.turn_attachment_block);
         let now = std::time::Instant::now();
         while let Some((_, at)) = self.seen_user_inputs.front() {
             if now.duration_since(*at).as_secs() >= INPUT_DEDUP_WINDOW_SECS {
@@ -6876,10 +6931,36 @@ where
                 None
             };
 
-        // The attachment block (empty without attachments) is model content only.
-        let model_input = format!("{user_input}{}", self.turn_attachment_block);
-        self.session
-            .push(ConversationMessage::user_text(model_input));
+        // The attachment block (empty without attachments) is model content only: the
+        // session keeps a placeholder (chela#76) and the turn's requests expand it.
+        self.turn_attachment_slot = None;
+        if self.turn_attachment_block.is_empty() {
+            self.session
+                .push(ConversationMessage::user_text(user_input));
+        } else {
+            // chela#77: a turn interrupted before anything was sent leaves no trace.
+            if self.interrupt_ends_turn(false) {
+                return Ok(TurnSummary {
+                    assistant_messages: Vec::new(),
+                    tool_results: Vec::new(),
+                    iterations: 0,
+                    usage: self.usage_tracker.cumulative_usage(),
+                    context_exhausted: false,
+                    ended: TurnEnd::Interrupted,
+                });
+            }
+            let placeholder = format!(
+                "{user_input}\n\n[prompt attachments: {} bytes, sent with this turn only and not kept in history]",
+                self.turn_attachment_block.len()
+            );
+            self.turn_attachment_slot = Some(AttachmentSlot {
+                index: self.session.messages.len(),
+                placeholder: placeholder.clone(),
+                expanded: format!("{user_input}{}", self.turn_attachment_block),
+            });
+            self.session
+                .push(ConversationMessage::user_text(placeholder));
+        }
 
         let mut assistant_messages = Vec::new();
         let mut tool_results = Vec::new();
@@ -6950,7 +7031,7 @@ where
                 system_prompt: self.system_prompt.clone(),
                 task_state: self.request_tail(),
                 ledger_block: self.ledger_block.clone(),
-                messages: self.session.messages.clone(),
+                messages: self.request_messages(),
             };
             self.api_client
                 .set_task_state_context(self.task_state.clone());
@@ -17196,17 +17277,25 @@ for line in sys.stdin:
             first.contains("please summarise") && first.contains("FILEMARKER"),
             "the model request still carries the block"
         );
-        // The block is for one turn only.
+        // The block is for one turn only, and history keeps only a placeholder (#76).
         runtime.run_turn("and again").expect("turn");
-        assert_eq!(
+        let held = |needle: &str| {
             runtime
                 .session
                 .messages
                 .iter()
-                .filter(|m| format!("{m:?}").contains("FILEMARKER"))
-                .count(),
+                .filter(|m| format!("{m:?}").contains(needle))
+                .count()
+        };
+        assert_eq!(held("FILEMARKER"), 0, "the block is not in history");
+        assert_eq!(
+            held("[prompt attachments:"),
             1,
-            "only the first turn's message carries the block"
+            "only the first turn's message notes an attachment"
+        );
+        assert!(
+            !requests.borrow()[1].contains("FILEMARKER"),
+            "the second turn's request does not resend the block"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -17244,6 +17333,171 @@ for line in sys.stdin:
         assert_eq!(with_goal, plain_goal);
         assert!(!plain_seen.contains("FILEMARKER") && with_seen.contains("FILEMARKER"));
         assert!(!with_info.contains("evil-9"));
+    }
+
+    /// Like `RecordingClient`, but the first call asks for a tool, so a turn makes two
+    /// provider requests.
+    struct TwoStepRecordingClient(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+    impl ApiClient for TwoStepRecordingClient {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            let n = {
+                let mut seen = self.0.borrow_mut();
+                seen.push(format!("{:?}", request.messages));
+                seen.len()
+            };
+            let events = if n == 1 {
+                vec![
+                    AssistantEvent::ToolUse {
+                        id: "call-1".to_string(),
+                        name: "noop".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]
+            } else {
+                vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]
+            };
+            Ok(finished(events))
+        }
+    }
+
+    /// Invariant (chela#75): the dedup key covers the whole attachment block, so the
+    /// same long prompt with a different block (differing only past byte 200) or a
+    /// new one is not a duplicate; the same prompt and block still is.
+    /// Mutant: hash only the first 200 chars of prompt + block.
+    #[test]
+    fn same_long_prompt_with_a_different_attachment_block_is_not_a_duplicate() {
+        let prompt = format!("review this: {}", "p".repeat(300));
+        let block = |tail: &str| format!("\n\n[attachment 1/1: a.md]\n{}{tail}", "x".repeat(400));
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            RecordingClient(requests.clone()),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["sys".to_string()],
+        );
+        let mut run = |block: Option<String>| {
+            if let Some(block) = block {
+                runtime.set_attachment_block(block);
+            }
+            runtime.run_turn(prompt.clone()).expect("turn").ended
+        };
+        assert_ne!(run(None), TurnEnd::DuplicateSkipped);
+        assert_ne!(
+            run(Some(block("first"))),
+            TurnEnd::DuplicateSkipped,
+            "a new attachment on the same prompt runs"
+        );
+        assert_ne!(
+            run(Some(block("second"))),
+            TurnEnd::DuplicateSkipped,
+            "a different attachment on the same prompt runs"
+        );
+        assert_eq!(
+            run(Some(block("second"))),
+            TurnEnd::DuplicateSkipped,
+            "the same prompt and block is still a duplicate"
+        );
+        assert_eq!(
+            requests.borrow().len(),
+            3,
+            "the duplicate never reached the provider"
+        );
+    }
+
+    /// Invariant (chela#76): the attachment text never reaches durable history. The
+    /// store holds the prompt and a byte-count placeholder; every provider request
+    /// of that turn carries the block; the next turn does not.
+    /// Mutant: push the augmented text into `session.messages`.
+    #[test]
+    fn attachment_text_stays_out_of_the_session_store() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let store = chela_context::SessionStore::open_or_create(
+            &dir.path().join("s.db"),
+            "m",
+            "/tmp/chela-76",
+        )
+        .unwrap();
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            TwoStepRecordingClient(requests.clone()),
+            StaticToolExecutor::new().register("noop", |_| Ok("ok".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["sys".to_string()],
+        )
+        .with_session_store(store);
+        runtime.set_attachment_block(ATTACHMENT_BLOCK.to_string());
+        let summary = runtime.run_turn("please summarise").expect("turn");
+        assert_eq!(summary.iterations, 2);
+        {
+            let seen = requests.borrow();
+            assert!(
+                seen.iter().all(|r| r.contains("FILEMARKER")),
+                "every request of the turn carries the block"
+            );
+        }
+        let stored = runtime.session_store().unwrap().load_session().unwrap();
+        let stored = format!("{:?}", stored.messages);
+        assert!(stored.contains("please summarise"), "{stored}");
+        assert!(
+            !stored.contains("FILEMARKER") && !stored.contains("evil-9"),
+            "the file text reached the store: {stored}"
+        );
+        assert!(
+            stored.contains(&format!("{} bytes", ATTACHMENT_BLOCK.len())),
+            "the placeholder names the block size: {stored}"
+        );
+        assert!(!format!("{:?}", runtime.session.messages).contains("FILEMARKER"));
+        runtime.run_turn("and again").expect("turn");
+        assert!(
+            !requests.borrow().last().unwrap().contains("FILEMARKER"),
+            "the next turn does not resend the block"
+        );
+    }
+
+    /// Invariant (chela#77): a turn interrupted before its first provider call leaves
+    /// no attachment in history, so the next turn sends none.
+    /// Mutant: push the augmented message before the interrupt check.
+    #[test]
+    fn an_interrupt_before_the_first_call_does_not_leave_the_attachment_behind() {
+        let token = crate::interrupt::CancellationToken::new();
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            RecordingClient(requests.clone()),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["sys".to_string()],
+        );
+        runtime.with_interrupt_token(token.clone());
+        runtime.set_attachment_block(ATTACHMENT_BLOCK.to_string());
+        token.cancel();
+        let first = runtime.run_turn("please summarise").expect("interrupted");
+        assert_eq!(first.ended, TurnEnd::Interrupted);
+        assert!(requests.borrow().is_empty(), "no provider call was made");
+        assert!(
+            !format!("{:?}", runtime.session.messages).contains("FILEMARKER"),
+            "the canceled attachment is not in history"
+        );
+        assert!(
+            runtime.session.messages.is_empty(),
+            "the canceled prompt left no message at all"
+        );
+        token.reset();
+        runtime.run_turn("next question").expect("next turn");
+        let seen = requests.borrow();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].contains("next question") && !seen[0].contains("FILEMARKER"),
+            "the next turn must not send the canceled attachment: {}",
+            seen[0]
+        );
     }
 
     /// chela#560 review round 1: direct-call harness — a memory-stubbed
