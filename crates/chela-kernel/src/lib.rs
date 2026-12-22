@@ -21,6 +21,8 @@ pub mod compact;
 pub mod compact_transcript;
 pub mod config;
 pub mod conversation;
+pub mod gate;
+pub mod gate_rules;
 pub mod interrupt;
 pub mod permissions;
 pub mod plan;
@@ -29,10 +31,15 @@ pub mod secrets;
 pub mod skill_engine;
 pub mod skills;
 pub mod steering;
+pub mod supervisor;
 pub mod wake;
+pub mod worker;
 
 pub use builtin_skills::{has_builtins, resolve_builtin, BUILTIN_NAMES};
-pub use callback::{send_delegation_callback, validate_reply_path, CallbackWriteOutcome};
+pub use callback::{
+    mailbox_root_missing, no_mailbox_root, send_delegation_callback, validate_reply_path,
+    CallbackWriteOutcome, NO_MAILBOX_ROOT,
+};
 pub use compact::{
     compact_session, estimate_session_tokens, is_context_exhausted, CompactionConfig,
     CompactionResult,
@@ -47,10 +54,13 @@ pub use conversation::{
     is_goal_tool, is_task_state_tool, parse_ping_prefix, ApiClient, ApiRequest, ApprovedOutcome,
     AssistantEvent, AttachmentRefusal, BridgeCallResult, BridgeTool, BridgeToolHandler,
     ConversationRuntime, FailedCall, LiveSink, NoLiveSink, NoopObserver, PingContext, RuntimeError,
-    SkillExecution, SkillPreparer, StaticToolExecutor, StreamOutcome, TaskOutcome, ToolError,
-    ToolExecutor, TurnEnd, TurnObserver, TurnSummary, UserFileRead, UserReadRefusal,
+    SkillExecution, SkillPreparer, StaticToolExecutor, StreamOutcome, TaskBudgetReset, TaskOutcome,
+    ToolError, ToolExecutor, TurnEnd, TurnObserver, TurnSummary, UserFileRead, UserReadRefusal,
     UserShellLedger, UserShellOutcome, UserShellRun, DONE_TOOL, READ_FILE_BLOCK_IDS,
     USER_SHELL_OUTPUT_MAX_BYTES, USER_SHELL_SHAREABLE,
+};
+pub use gate::{
+    Composed, Gate, GateCtx, GateDecision, GateError, GatePoint, Verdict, REASON_MAX_BYTES,
 };
 pub use permissions::{PermissionMode, PermissionOutcome, PermissionPolicy};
 pub use prompt::{
@@ -61,6 +71,13 @@ pub use prompt::{
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
 pub use skills::{SkillDef, SkillRegistry};
+pub use supervisor::{
+    NudgeKind, NudgePolicy, Supervisor, SupervisorConfig, SupervisorError, TickOutcome,
+};
+pub use worker::{
+    CadenceClock, Collected, DispatchId, InstantClock, Job, Liveness, NudgeCtx, NudgeOutcome,
+    Worker, WorkerError, LEDGER_CALL_ID_PREFIX,
+};
 
 // Re-exported so `chela-tools` / `chela-providers` can depend on the kernel
 // alone for the shared context types.
@@ -79,4 +96,25 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Restores the process cwd on drop (also when the test panics). Take [`test_env_lock`] first and
+/// keep it for as long as this guard lives.
+#[cfg(test)]
+pub(crate) struct CwdGuard(std::path::PathBuf);
+
+#[cfg(test)]
+impl CwdGuard {
+    pub(crate) fn new() -> Self {
+        Self(std::env::current_dir().expect("the test starts in a live cwd"))
+    }
+}
+
+#[cfg(test)]
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        // A drop must not panic (chela#134 Low): if the directory is gone or the restore fails,
+        // leaving the cwd as it is is better than aborting the test mid-unwind.
+        let _ = std::env::set_current_dir(&self.0);
+    }
 }

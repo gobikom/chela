@@ -55,7 +55,8 @@ pub struct SkillRegistry {
 impl SkillRegistry {
     /// Walk directories upward from `cwd` to the project root.
     ///
-    /// Stops at the nearest `.git` directory (project boundary) rather than
+    /// Stops at the nearest valid repository marker (a `.git` directory or a `gitdir:` gitfile,
+    /// see `chela_policy::repo_root`; project boundary) rather than
     /// walking to the filesystem root — prevents leaking skill files from
     /// parent directories outside the workspace.
     #[must_use]
@@ -133,16 +134,13 @@ impl SkillRegistry {
     }
 }
 
-/// Find the project root (nearest directory containing `.git`), or fall back to `cwd`.
+/// Find the project root (nearest directory with a valid `.git` marker), or fall back to `cwd`.
 fn find_project_root(cwd: &Path) -> PathBuf {
-    let mut dir = Some(cwd);
-    while let Some(current) = dir {
-        if current.join(".git").exists() {
-            return current.to_path_buf();
-        }
-        dir = current.parent();
-    }
-    cwd.to_path_buf()
+    // An unreadable marker (Err) falls back to `cwd`: narrower than walking past it (chela#68).
+    chela_policy::repo_root::find_repo_root(cwd)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| cwd.to_path_buf())
 }
 
 /// Verify a path resolves within the project root (symlink confinement).
@@ -387,13 +385,47 @@ mod tests {
     /// own `.claude` when TMPDIR is inside the workspace. The marker pins the
     /// walk so a fixture of 2 skills asserts 2, not 2 plus whatever the host
     /// happens to have installed.
-    fn test_dir(label: &str) -> PathBuf {
+    fn test_dir(label: &str) -> TestDir {
         let dir =
             std::env::temp_dir().join(format!("chela-skills-test-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
-        fs::write(dir.join(".git"), "gitdir-marker-for-tests\n").expect("write .git marker");
-        dir
+        fs::write(dir.join(".git"), "gitdir: ../x\n").expect("write .git marker");
+        TestDir(dir)
+    }
+
+    /// chela#313: removes the fixture on drop, so a panicking test leaves nothing behind.
+    struct TestDir(PathBuf);
+
+    impl std::ops::Deref for TestDir {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TestDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn discover_walks_past_an_empty_dot_git_dir() {
+        let dir = test_dir("empty-dot-git");
+        let commands = dir.join(".claude/commands");
+        fs::create_dir_all(&commands).unwrap();
+        fs::write(commands.join("plan.md"), "---\ndescription: d\n---\nbody").unwrap();
+        let sub = dir.join("sub");
+        fs::create_dir_all(sub.join(".git")).unwrap();
+        assert_eq!(find_project_root(&sub), *dir);
+        assert!(SkillRegistry::discover(&sub).skills.contains_key("plan"));
     }
 
     #[test]

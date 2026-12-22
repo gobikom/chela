@@ -7,10 +7,11 @@
 # (tools/local-gates.sh passes none of them through to a step):
 #   local run (no GITHUB_ACTIONS=true)   a NO-OP.
 #   self-hosted runner (goko)            step 3 only: install the toolchain pinned by
-#                                        rust-toolchain.toml, so goko's push-to-main run never
-#                                        depends on rustup auto-installing it (fix round 2,
-#                                        review I3). Idempotent; rustup's default toolchain is
-#                                        not changed. With --system (bench), nothing.
+#                                        ci/rust-toolchain.version and export RUSTUP_TOOLCHAIN,
+#                                        so goko's push-to-main run never depends on rustup
+#                                        auto-installing it (fix round 2, review I3). Idempotent;
+#                                        rustup's default toolchain is not changed. With
+#                                        --system (bench), nothing.
 #   GitHub-hosted (RUNNER_ENVIRONMENT=github-hosted)   every step below.
 #
 # The branching lives here, not in the workflow, because local-gates refuses a step `if:`,
@@ -22,8 +23,10 @@
 #      python3-pytest (bench.yml), all from the image's signed Ubuntu archive;
 #   2. unprivileged user namespaces: Ubuntu 24.04's AppArmor restricts them by default, and
 #      the sandbox tests need them;
-#   3. the Rust toolchain pinned by rust-toolchain.toml (channel and components), via the
-#      runner's rustup, and checks that rustc now reports that version (EVERY runner);
+#   3. the Rust toolchain pinned by ci/rust-toolchain.version (via ci/provision-toolchain.sh:
+#      channel and components; NOT rust-toolchain.toml, which chela-deploy rule I9 refuses),
+#      via the runner's rustup; exports RUSTUP_TOOLCHAIN and checks that rustc now reports
+#      that version (EVERY runner);
 #   4. (removed in B2-P0: bun, which only the vendored gate-skill tests used; nothing is
 #      downloaded any more);
 #   5. room for the debug link (fix round 1: hosted `cargo test` died linking chela-kernel's
@@ -74,19 +77,9 @@ if [ "$system_only" = true ]; then
   exit 0
 fi
 
-# 3. Rust toolchain. rust-toolchain.toml is the single source of the version.
-channel=$(sed -n 's/^channel = "\([0-9][0-9.]*\)"$/\1/p' rust-toolchain.toml)
-if ! [[ "$channel" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  printf '%s\n' "::error::rust-toolchain.toml does not pin an exact channel (got '$channel')"
-  exit 1
-fi
-# `toolchain install` never touches rustup's default; on an installed toolchain it is a no-op.
-rustup toolchain install "$channel" --profile minimal -c rustfmt -c clippy
-rustc_version=$(rustc --version)
-case "$rustc_version" in
-  "rustc $channel "*) echo "ci-provision: $rustc_version" ;;
-  *) printf '%s\n' "::error::rustc reports '$rustc_version', expected $channel"; exit 1 ;;
-esac
+# 3. Rust toolchain. ci/rust-toolchain.version is the single source of the version; the shared
+# script installs it, checks rustc, and exports RUSTUP_TOOLCHAIN for every later step.
+bash ci/provision-toolchain.sh
 if [ "$hosted" = false ]; then
   echo "ci-provision: self-hosted runner: pinned toolchain only"
   exit 0
@@ -99,9 +92,26 @@ if [ -z "${GITHUB_ENV:-}" ] || [ "${GITHUB_ENV//[[:cntrl:]]/}" != "$GITHUB_ENV" 
 fi
 echo "ci-provision: disk before cleanup:"
 df -h /
-sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+# The removals are independent, so run them concurrently (rm of ~119 s serially) and check
+# each one's exit status: a failed removal still fails the script, as the single rm did, and
+# a failed docker prune is still only a warning.
+pids=()
+for sdk in /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; do
+  sudo rm -rf "$sdk" &
+  pids+=("$!")
+done
 if command -v docker >/dev/null 2>&1; then
-  docker image prune -af >/dev/null || echo "::warning::docker image prune failed (daemon down?); continuing without it"
+  { docker image prune -af >/dev/null || echo "::warning::docker image prune failed (daemon down?); continuing without it"; } &
+  prune_pid=$!
+fi
+rm_failed=0
+for pid in "${pids[@]}"; do
+  wait "$pid" || rm_failed=1
+done
+[ -z "${prune_pid:-}" ] || wait "$prune_pid" || true
+if [ "$rm_failed" -ne 0 ]; then
+  echo "::error::ci-provision: removing an unused SDK directory failed"
+  exit 1
 fi
 echo "ci-provision: disk after cleanup:"
 df -h /

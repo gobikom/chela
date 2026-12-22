@@ -579,6 +579,15 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             ),
             dim(),
         )]],
+        // chela#281 PR-281b: a REPL command's reply (the plain REPL prints it to stderr, which
+        // this client never shows); the child redacts each line, and this consumer scrubs again.
+        "command_reply" => v["lines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.as_str())
+            .map(|l| vec![s(crate::scrub::scrub(&sanitize(l.to_string())), dim())])
+            .collect(),
         "input_received" if live.input_events && InputFact::parse(&v).is_none() => {
             live.input_facts.push(InputFact::Unpaired);
             let g = glyph("·", "-");
@@ -2042,6 +2051,78 @@ mod tests {
             "post_compact_context_added",
             "5 bytes",
             "resume context added",
+        );
+    }
+
+    /// chela#281 PR-281b (T10): a real `Event::CommandReply` through the real `StreamEmitter`,
+    /// decoded by this crate's `apply()`: one dim row per line, none dropped.
+    #[test]
+    #[cfg(unix)]
+    fn command_reply_round_trips_through_the_real_wire_format() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Recorder(Arc<Mutex<Vec<u8>>>);
+        impl Write for Recorder {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let recorder = Recorder::default();
+        let emitter = chela_transport::StreamEmitter::new(Box::new(recorder.clone()), "test-agent");
+        emitter
+            .emit(&chela_transport::Event::CommandReply {
+                command: "tasks".to_string(),
+                lines: vec!["[tasks] one".to_string(), "[tasks] two".to_string()],
+            })
+            .expect("emit");
+        let wire = String::from_utf8(recorder.0.lock().expect("lock").clone()).expect("utf8");
+        let mut live = Live::default();
+        let out = line(wire.lines().next().expect("a line"), &mut live);
+        assert_eq!(out.len(), 2, "one row per reply line");
+        let text = plain(&out);
+        assert!(
+            text.contains("[tasks] one") && text.contains("[tasks] two"),
+            "{text}"
+        );
+    }
+
+    /// A reply line is scrubbed and sanitised here too: a producer that skipped its own
+    /// redaction (older version, replayed log) cannot put a credential or an escape on screen.
+    #[test]
+    fn command_reply_lines_are_scrubbed_and_sanitised_by_the_consumer() {
+        let mut live = Live::default();
+        let key = "sk-ant-0123456789abcdefghijklmnopqrstuvwxyz";
+        let frame = serde_json::json!({
+            "type": "command_reply",
+            "command": "tasks",
+            "lines": [format!("key {key}"), "red\u{1b}[31m text"],
+        })
+        .to_string();
+        let text = plain(&line(&frame, &mut live));
+        assert!(!text.contains(key), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(text.contains("key ") && text.contains("red"), "{text}");
+    }
+
+    /// A reply with no `lines` (or a hostile shape) renders nothing and never panics.
+    #[test]
+    fn command_reply_without_lines_renders_nothing() {
+        let mut live = Live::default();
+        assert!(line(r#"{"type":"command_reply","command":"tasks"}"#, &mut live).is_empty());
+        assert!(
+            line(
+                r#"{"type":"command_reply","lines":[1,null,"ok"]}"#,
+                &mut live
+            )
+            .len()
+                <= 1
         );
     }
 

@@ -36,3 +36,5 @@ walkdir = { workspace = true }
 chela-policy = { workspace = true, features = ["test-support"] }
 # chela#1074: a second connection holds the ledger's write lock (already in the graph).
 rusqlite = { workspace = true }
+# chela#43 P2-c2b: msg_send tests (already in the tree as a dev-dependency of chela-kernel).
+tempfile = "3"

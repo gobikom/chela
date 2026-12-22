@@ -361,6 +361,7 @@ fn one_turn_request() -> ApiRequest {
     ApiRequest {
         system_prompt: vec!["integration".to_string()],
         task_state: None,
+        ledger_block: None,
         messages: vec![ConversationMessage::user_text("read the greeting")],
     }
 }

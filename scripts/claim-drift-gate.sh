@@ -74,12 +74,11 @@ SEARCH_PATHS=(
 #                 agent-harness configuration, not claims about this code.
 #   .sandbox-*    transient test sandbox directories created by integration tests.
 #   .githooks     local git hooks (pre-commit, LOC updater); dev tooling.
+#   assets        branding assets (logo SVG); no prose claims.
 #   AGENTS.md     PRP-framework generic adapter symlink (install.sh); not editable here.
 #   target Cargo.lock
 #                 generated.
 #   LICENSE-*     upstream licence text.
-#   rust-toolchain.toml
-#                 the toolchain pin: a version and component names, no prose (CI-HOSTED).
 NOT_SCANNED=(
   .agents
   .claude
@@ -98,13 +97,13 @@ NOT_SCANNED=(
   .serena
   .thclaws
   AGENTS.md
+  assets
   bench
   target
   Cargo.lock
   LICENSE-APACHE
   LICENSE-MIT
   PATCHES.md
-  rust-toolchain.toml
 )
 
 # Files inside the scanned set that HOLD the phrases rather than ASSERT them:

@@ -575,13 +575,15 @@ fn a_git_repo_in_the_scratch_parent_never_reaches_the_system_prompt() {
 }
 
 // chela#629 (review): a skill package in a parent of the scratch dir is not discovered. The
-// empty `.git` makes the parent the project root, so without the guard `SkillRegistry::discover`
-// walks up to it and `main` names the skill in the prompt.
+// valid `.git` marker (a gitfile; an empty `.git` dir is no longer a root, chela#68) makes the
+// parent the project root, so without the guard `SkillRegistry::discover` walks up to it and
+// `main` names the skill in the prompt.
 #[test]
 fn a_skill_in_the_scratch_parent_never_reaches_the_system_prompt() {
     let sandbox = Sandbox::new("skillparent");
     let parent = sandbox.0.join("tmp");
-    std::fs::create_dir_all(parent.join(".git")).expect("mkdir .git");
+    std::fs::create_dir_all(&parent).expect("mkdir parent");
+    std::fs::write(parent.join(".git"), "gitdir: x\n").expect("write .git");
     let skill = parent.join(".claude/skills/planted-skill-629");
     std::fs::create_dir_all(&skill).expect("mkdir skill");
     std::fs::write(

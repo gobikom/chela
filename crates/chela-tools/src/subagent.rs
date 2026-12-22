@@ -3,7 +3,8 @@
 //! One call = one isolated `chela -p` child process: the definition body as its system
 //! prompt, `--tools` the intersection of the definition and the parent's final enabled
 //! set (never `agent`), the parent's policy flags (`--policy`, `--trusted-path`,
-//! `--profile`, passed through as `passthrough`), no approval channel (a child has no human
+//! `--profile`, all rendered and spawned only by the parent's [`Ceiling`], chela#1388 I2), no
+//! approval channel (a child has no human
 //! to ask, so a tool that needs approval is denied at once; an attended parent's child also
 //! gets `--approval-parent-tools` and a refusing gate, chela#1202), its own events log linked by
 //! `CHELA_PARENT_CALL_ID`. The child's final
@@ -13,25 +14,35 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use chela_kernel::capability::{
+    Ceiling, CeilingViolation, Granted, Request, SpawnError, SpawnRequest, Spawner,
+};
 use chela_kernel::interrupt::CancellationToken;
 #[cfg(unix)]
-use chela_kernel::interrupt::TERM_GRACE;
+use chela_kernel::worker::{IrreversibleGrant, IRREVERSIBLE_GRANT_ENV};
 use chela_kernel::{RuntimeError, ToolError};
 use chela_providers::process_group::TrackedGroup;
+#[path = "subagent_orphans.rs"]
+mod orphans;
+#[path = "subagent_reap.rs"]
+pub(crate) mod reap;
+use reap::{ReapGuard, ReapOwner};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::agent_defs::{allowed_for, resolve_model, AgentDef, AgentRegistry};
 use crate::budget::{Kind, ProactiveBudget};
 use crate::spawn_gate::{decide, Chosen, Decision, Down, GateInput};
+use chela_context::worker_result::{
+    task_id_for, truncate_at_char_boundary, CostSummary, IrreversibleRequest, WorkerResult,
+    WorkerStatus, SUMMARY_MAX, WORKER_RESULT_SCHEMA,
+};
 
 /// A child with no tool_call / tool_result / turn_end / message event for this long is killed.
 pub const STALL: Duration = Duration::from_secs(600);
@@ -53,7 +64,7 @@ const FATAL_LINE_CAP: u64 = 1024 * 1024;
 const FATAL_LOOKBACK_CHUNK: u64 = 8 * 1024;
 /// chela#912: the parent reads at most this much of the child's full final text.
 const FULL_TEXT_CAP: usize = 256 * 1024;
-const POLL: Duration = Duration::from_millis(25);
+pub(crate) const POLL: Duration = Duration::from_millis(25);
 
 /// chela#1041: the refusal while a (latched) hard STOP holds; removing the file does not lift it.
 const HARD_STOP_MSG: &str = "proactive_hard_stop: a hard STOP is in force; background agents stay stopped until the operator runs /proactive resume with no hard STOP file present, or restarts chela";
@@ -114,18 +125,36 @@ pub enum SubagentNote {
     },
 }
 
+/// The proposal row id [`SubagentContext::gate`] records for an unattended write-capable
+/// child (what `chela_policy::ProposalSink::record` returns).
+pub type ProposalId = i64;
+
+/// The typed outcome of one in-process run through [`SubagentContext::run_granted`]
+/// (chela#43 P3-d1; parent plan R0 §2): never a bare string.
+// The plan fixes `Ran(WorkerResult)` inline (as X3's `Collected::Result`); boxing it would
+// change the API P3-d2 consumes, and one outcome per ledger dispatch is never hot.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum InprocOutcome {
+    /// The child ran: its `WorkerStatus` and reason come from its exit (`Completed` when it
+    /// exited normally, `Stopped` when cancelled, `Error` with reason `timeout` for a
+    /// stall or caller cap, `Error` with reason `panic` when the runner panicked, ...).
+    Ran(WorkerResult),
+    /// An unattended write-capable child at the gate: the proposal was recorded under
+    /// this id and no child was spawned.
+    Proposed(ProposalId),
+    /// A gate or launch refusal before any child ran; the reason is log text (no secrets).
+    Refused(String),
+}
+
 pub struct SubagentContext {
     pub chela_bin: PathBuf,
     pub parent_model: String,
     pub parent_agent_id: String,
-    /// The parent's FINAL enabled tool set: a child can never exceed it.
-    pub enabled: BTreeSet<String>,
-    /// The parent's policy and scope flags for the child (`--policy`, `--trusted-path`,
-    /// `--profile`, ...). The runner adds no `--policy` of its own: the child is never
-    /// looser than the parent. It is never given `--approval-channel` (it has no human);
-    /// an attended parent adds `--approval-parent-tools <csv>` instead, so the child
-    /// refuses through a `RefuseGate` every tool the parent asks a human about (#1202).
-    pub passthrough: Vec<String>,
+    /// The parent's FINAL capabilities (enabled tools, policy and scope flags, approval set):
+    /// the only source of a child's `--tools` and capability flags (an attended parent's
+    /// adds `--approval-parent-tools`, #1202). The runner adds none of its own.
+    pub ceiling: Ceiling,
     pub registry: AgentRegistry,
     /// No-progress limit ([`STALL`] in production; tests shrink it).
     pub stall: Duration,
@@ -140,7 +169,6 @@ pub struct SubagentContext {
     pub background: Arc<Background>,
     /// chela#999 PR-2: the `--proactive` session budget; `None` outside that mode.
     pub budget: Option<Arc<ProactiveBudget>>,
-    pub approval_tools: BTreeSet<String>,
     pub attendance: Option<SpawnAttendance>,
 }
 
@@ -736,19 +764,19 @@ impl Reservation {
 
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct AgentInput {
-    subagent_type: String,
+pub struct AgentInput {
+    pub(crate) subagent_type: String,
     #[allow(dead_code)]
-    description: String,
-    prompt: String,
+    pub(crate) description: String,
+    pub(crate) prompt: String,
     #[serde(default)]
-    run_in_background: bool,
-    model: Option<String>,
+    pub(crate) run_in_background: bool,
+    pub(crate) model: Option<String>,
     /// Optional total cap in seconds; absent = no total cap (only the stall rule applies).
-    timeout_secs: Option<u64>,
+    pub(crate) timeout_secs: Option<u64>,
     /// chela#999 b2: fan-out, one background child per item sharing `prompt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    items: Option<Vec<String>>,
+    pub(crate) items: Option<Vec<String>>,
 }
 
 impl AgentInput {
@@ -775,8 +803,173 @@ fn proposal_notice(id: i64) -> String {
     format!("proposed, not executed (proposal #{id})")
 }
 
+/// The result of one run through [`SubagentContext::run_parsed_with`]: the exact result the
+/// agent-tool path (`run_blocking`) returns and the typed ledger-path outcome
+/// ([`InprocOutcome`]) for the same run.
+struct RunOut {
+    tool: Result<String, ToolError>,
+    inproc: InprocOutcome,
+}
+
+impl RunOut {
+    /// A refusal before any child ran: `message` is the tool error text and the typed
+    /// `Refused` reason alike.
+    fn refused(message: String) -> Self {
+        Self {
+            tool: Err(ToolError::new(message.clone())),
+            inproc: InprocOutcome::Refused(message),
+        }
+    }
+
+    /// A child ran: `tool` is what the string path reports and `result` the typed
+    /// `Ran(WorkerResult)`.
+    fn ran(tool: Result<String, ToolError>, result: WorkerResult) -> Self {
+        Self {
+            tool,
+            inproc: InprocOutcome::Ran(result),
+        }
+    }
+}
+
+/// A `CostSummary` from the child's cost report; `None` (no report, or a report from a
+/// child that did not exit by itself — chela#1059) is unknown (`usd: None`), never `$0`.
+fn child_cost_summary(cost: Option<&ChildCost>) -> CostSummary {
+    let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+    match cost {
+        Some(c) => CostSummary {
+            input_tokens: sat(c.input_tokens),
+            output_tokens: sat(c.output_tokens),
+            cache_creation_tokens: 0,
+            cache_read_tokens: 0,
+            usd: c.usd,
+            unpriced_calls: c.unpriced_calls,
+            usage_missing_calls: c.usage_missing_calls,
+        },
+        None => CostSummary {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_read_tokens: 0,
+            usd: None,
+            unpriced_calls: 0,
+            usage_missing_calls: 0,
+        },
+    }
+}
+
+/// The `task_id` the child's own `--result` writer computes for this prompt in the current
+/// directory (`task_id_for(prompt, cwd)`).
+fn worker_task_id(prompt: &str) -> String {
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    task_id_for(prompt, &cwd)
+}
+
+/// The typed `Ran` result for one in-process child (`run_granted`): `summary` is capped at
+/// 500 characters by [`WorkerResult::capped`] and the full child text (up to
+/// [`FULL_TEXT_CAP`]) rides in `artifacts` when the child wrote one.
+#[allow(clippy::too_many_arguments)]
+fn ran_result(
+    task_id: String,
+    status: WorkerStatus,
+    exit_reason: String,
+    exit_code: i32,
+    summary: String,
+    full: Option<String>,
+    cost: CostSummary,
+    duration_secs: f64,
+    truncated: bool,
+    irreversible_requests: Vec<IrreversibleRequest>,
+) -> WorkerResult {
+    let (exit_reason, reason_cut) = truncate_at_char_boundary(&exit_reason, SUMMARY_MAX);
+    let truncated = truncated || reason_cut;
+    let result = WorkerResult {
+        schema: WORKER_RESULT_SCHEMA,
+        task_id,
+        session_id: None,
+        status,
+        exit_reason: exit_reason.to_owned(),
+        exit_code,
+        summary,
+        artifacts: full.into_iter().collect(),
+        decisions: Vec::new(),
+        irreversible_requests,
+        pending: Vec::new(),
+        git: None,
+        chain_depth: 0,
+        context_pct_at_exit: 0,
+        cost,
+        duration_secs,
+        truncated,
+        persisted: false,
+    };
+    result.capped()
+}
+
+fn zero_exit_status(
+    supervised: bool,
+    requests: &[IrreversibleRequest],
+    status: Option<&str>,
+) -> WorkerStatus {
+    if supervised && !requests.is_empty() && status == Some(WorkerStatus::Stopped.as_str()) {
+        WorkerStatus::Stopped
+    } else {
+        WorkerStatus::Completed
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn p5c2b2b_stopped_requires_supervision_and_reports() {
+    let report = IrreversibleRequest {
+        tool: "bash".into(),
+        action: "git_push".into(),
+        command: "git push origin topic".into(),
+        approvable: true,
+        unapprovable_reason: None,
+    };
+    for (supervised, reports, expected) in [
+        (true, std::slice::from_ref(&report), WorkerStatus::Stopped),
+        (true, &[][..], WorkerStatus::Completed),
+        (
+            false,
+            std::slice::from_ref(&report),
+            WorkerStatus::Completed,
+        ),
+    ] {
+        assert_eq!(
+            zero_exit_status(supervised, reports, Some("stopped")),
+            expected
+        );
+    }
+}
+
+fn read_child_result(path: &Path) -> std::io::Result<String> {
+    use crate::exec_kind::{open_result_file, read_bounded, RESULT_MAX};
+    use std::io::{Error, ErrorKind};
+
+    // Reject the whole file rather than forwarding a partially processed command.
+    let file = open_result_file(path)?;
+    let kind = file.metadata()?.file_type();
+    if !kind.is_file() {
+        return Err(Error::from(if kind.is_dir() {
+            ErrorKind::IsADirectory
+        } else {
+            ErrorKind::InvalidData
+        }));
+    }
+    let bytes = read_bounded(file, RESULT_MAX)?
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "result file exceeds byte limit"))?;
+    String::from_utf8(bytes).map_err(|err| Error::new(ErrorKind::InvalidData, err))
+}
+
 #[derive(Deserialize)]
 struct ChildResult {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    irreversible_requests: Vec<IrreversibleRequest>,
     // The one-shot --result writer already puts the structured turn error here.
     #[serde(default)]
     exit_reason: Option<String>,
@@ -813,9 +1006,14 @@ impl ChildCost {
     }
 }
 
-fn parse_input(input: &str) -> Result<AgentInput, ToolError> {
-    let parsed: AgentInput = serde_json::from_str(input)
-        .map_err(|e| ToolError::new(format!("invalid agent input: {e}")))?;
+/// The input checks shared by the agent-tool path ([`parse_input`]) and the ledger path
+/// ([`SubagentContext::run_granted`]): one validating rule set for untrusted `AgentInput`
+/// (chela#43 P3-d1 review M1).
+///
+/// # Errors
+/// `timeout_secs == Some(0)`, or `items` that is empty, over [`MAX_FANOUT`], or paired with
+/// `run_in_background: false`.
+pub(crate) fn validate_input(parsed: &AgentInput) -> Result<(), ToolError> {
     if parsed.timeout_secs == Some(0) {
         return Err(ToolError::new(
             "invalid agent input: timeout_secs must be at least 1",
@@ -833,6 +1031,13 @@ fn parse_input(input: &str) -> Result<AgentInput, ToolError> {
             ));
         }
     }
+    Ok(())
+}
+
+fn parse_input(input: &str) -> Result<AgentInput, ToolError> {
+    let parsed: AgentInput = serde_json::from_str(input)
+        .map_err(|e| ToolError::new(format!("invalid agent input: {e}")))?;
+    validate_input(&parsed)?;
     Ok(parsed)
 }
 
@@ -897,13 +1102,76 @@ fn effective_caller_cap(
     Some(requested.max(floor))
 }
 
-/// Incremental reader of the child's events log: `Some((tool calls so far, last tool name))`
-/// when a NEW progress event appeared. Only tool_call, tool_result, turn_end and message
-/// count; heartbeats are liveness, not work. chela#759: every line is read (no short-circuit).
-struct Progress {
-    path: Option<PathBuf>,
+/// Bounded JSONL framing shared by the event log and ChelaPrint stdout. Lines over 256 KiB
+/// (including the newline) are skipped through the next newline.
+#[derive(Default)]
+pub(crate) struct ProgressLines {
     offset: u64,
     partial: Vec<u8>,
+    discard_line: bool,
+}
+
+impl ProgressLines {
+    pub(crate) fn advance(
+        &mut self,
+        file: &std::fs::File,
+        line: impl FnMut(&[u8]),
+    ) -> std::io::Result<()> {
+        self.scan(file, None, line)
+    }
+
+    fn scan(
+        &mut self,
+        mut file: &std::fs::File,
+        end: Option<u64>,
+        mut line: impl FnMut(&[u8]),
+    ) -> std::io::Result<()> {
+        const CHUNK: u64 = 256 * 1024;
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut fresh = Vec::new();
+        loop {
+            let limit = end.map_or(CHUNK, |end| end.saturating_sub(self.offset).min(CHUNK));
+            if limit == 0 {
+                return Ok(());
+            }
+            fresh.clear();
+            file.take(limit).read_to_end(&mut fresh)?;
+            self.offset += fresh.len() as u64;
+            self.frame(&fresh, &mut line);
+            if end.is_none() || (fresh.len() as u64) < limit {
+                return Ok(());
+            }
+        }
+    }
+
+    fn frame(&mut self, fresh: &[u8], mut line: impl FnMut(&[u8])) {
+        const LINE_MAX: usize = 256 * 1024;
+        for part in fresh.split_inclusive(|b| *b == b'\n') {
+            if !self.discard_line {
+                if self.partial.len() + part.len() > LINE_MAX {
+                    self.partial.clear();
+                    self.discard_line = true;
+                } else {
+                    self.partial.extend_from_slice(part);
+                }
+            }
+            if part.ends_with(b"\n") {
+                if !self.discard_line {
+                    line(&self.partial);
+                }
+                self.partial.clear();
+                self.discard_line = false;
+            }
+        }
+    }
+}
+
+/// Incremental reader of the child's events log: `Some((tool calls so far, last tool name))`
+/// when a new, dispatch-bound tool_call, tool_result, turn_end or message appears.
+pub(crate) struct Progress {
+    path: Option<PathBuf>,
+    lines: ProgressLines,
     tools: usize,
     last_tool: Option<String>,
     child_agent_id: String,
@@ -911,11 +1179,10 @@ struct Progress {
 }
 
 impl Progress {
-    fn new(child_agent_id: &str, spawned_at: SystemTime) -> Self {
+    pub(crate) fn new(child_agent_id: &str, spawned_at: SystemTime) -> Self {
         Self {
             path: None,
-            offset: 0,
-            partial: Vec::new(),
+            lines: ProgressLines::default(),
             tools: 0,
             last_tool: None,
             child_agent_id: child_agent_id.to_string(),
@@ -923,50 +1190,76 @@ impl Progress {
         }
     }
 
-    fn advance(&mut self, logs: &Path, pid: u32) -> Option<(usize, Option<String>)> {
+    fn finish(&mut self, logs: &Path, pid: u32) -> Option<(usize, Option<String>)> {
+        self.scan(logs, pid, true)
+    }
+
+    pub(crate) fn advance(&mut self, logs: &Path, pid: u32) -> Option<(usize, Option<String>)> {
+        self.scan(logs, pid, false)
+    }
+
+    fn scan(&mut self, logs: &Path, pid: u32, drain: bool) -> Option<(usize, Option<String>)> {
         #[derive(Deserialize)]
         struct Ev {
             r#type: String,
-            #[serde(default)]
+            agent: String,
+            #[serde(default, deserialize_with = "present_pid")]
+            pid: Option<u32>,
             name: Option<String>,
+        }
+        fn present_pid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+            u32::deserialize(d).map(Some)
         }
         if self.path.is_none() {
             self.path =
                 find_child_log(logs, &self.child_agent_id, pid, self.spawned_at).map(PathBuf::from);
         }
-        let mut file = self
-            .path
-            .as_ref()
-            .and_then(|p| std::fs::File::open(p).ok())?;
-        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(self.offset)).ok()?;
-        let mut fresh = Vec::new();
-        file.read_to_end(&mut fresh).ok()?;
-        self.offset += fresh.len() as u64;
-        self.partial.extend_from_slice(&fresh);
-        let end = self.partial.iter().rposition(|b| *b == b'\n')?;
-        let complete: Vec<u8> = self.partial.drain(..=end).collect();
-        let mut progressed = false;
-        for ev in complete
-            .split(|b| *b == b'\n')
-            .filter_map(|line| serde_json::from_slice::<Ev>(line).ok())
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
         {
-            let kind = ev.r#type.as_str();
-            progressed |= matches!(kind, "tool_call" | "tool_result" | "turn_end" | "message");
-            if kind == "tool_call" {
-                self.tools += 1;
-                self.last_tool = ev.name.or(self.last_tool.take());
-            }
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
         }
+        let file = options.open(self.path.as_ref()?).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        // A surviving writer must not extend the post-exit scan.
+        let end = drain.then_some(metadata.len());
+        #[cfg(test)]
+        if drain {
+            chela_policy::process_registry::seam("subagent-progress-after-snapshot");
+        }
+        let mut progressed = false;
+        self.lines
+            .scan(&file, end, |line| {
+                let Ok(ev) = serde_json::from_slice::<Ev>(line) else {
+                    return;
+                };
+                if ev.agent != self.child_agent_id || ev.pid.is_some_and(|recorded| recorded != pid)
+                {
+                    return;
+                }
+                let kind = ev.r#type.as_str();
+                progressed |= matches!(kind, "tool_call" | "tool_result" | "turn_end" | "message");
+                if kind == "tool_call" {
+                    self.tools += 1;
+                    self.last_tool = ev.name.or(self.last_tool.take());
+                }
+            })
+            .ok()?;
         progressed.then(|| (self.tools, self.last_tool.clone()))
     }
 }
 
 /// A private scratch dir under the OS temp dir (never inside the repo), removed on drop.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
     #[cfg(not(unix))]
-    fn new() -> std::io::Result<Self> {
+    pub(crate) fn new() -> std::io::Result<Self> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "a private scratch dir is unsupported on this OS",
@@ -974,7 +1267,7 @@ impl Scratch {
     }
 
     #[cfg(unix)]
-    fn new() -> std::io::Result<Self> {
+    pub(crate) fn new() -> std::io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         let dir = std::env::temp_dir().join(format!(
             "chela-subagent-{}-{}",
@@ -1024,13 +1317,20 @@ impl SubagentContext {
         }
     }
 
-    fn launch_refusal(&self) -> Option<(&'static str, ToolError)> {
+    /// No child may start: a hard STOP holds, or a cancel token is cancelled — the
+    /// session/context `cancel` token, the process-wide session token, or the per-call
+    /// token a ledger dispatch carries (`run_granted`).
+    fn launch_refusal(
+        &self,
+        per_call: Option<&CancellationToken>,
+    ) -> Option<(&'static str, ToolError)> {
         if self.background.halted() {
             Some(("stop", ToolError::new(HARD_STOP_MSG)))
         } else if self
             .cancel
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
+            || per_call.is_some_and(CancellationToken::is_cancelled)
             || chela_kernel::interrupt::session_token().is_some_and(CancellationToken::is_cancelled)
         {
             Some(("interrupted", ToolError::new("interrupted")))
@@ -1050,8 +1350,11 @@ impl SubagentContext {
 
     /// [`Self::launch_refusal`], or the shutdown refusal. Checked before any charge or slot
     /// wait, so a call that arrives after shutdown began is refused with nothing spent.
-    fn start_refusal(&self) -> Option<(&'static str, ToolError)> {
-        self.launch_refusal().or_else(|| {
+    fn start_refusal(
+        &self,
+        per_call: Option<&CancellationToken>,
+    ) -> Option<(&'static str, ToolError)> {
+        self.launch_refusal(per_call).or_else(|| {
             chela_providers::process_group::shutting_down()
                 .then(|| ("shutdown", self.shutdown_error()))
         })
@@ -1124,12 +1427,28 @@ impl SubagentContext {
     }
 
     fn gate(&self, id: &str, input: &AgentInput, approved: bool) -> Result<Option<i64>, ToolError> {
+        self.gate_with(id, input, approved, None, None)
+    }
+
+    /// [`Self::gate`] with the per-call cancel token a ledger dispatch carries
+    /// (`run_granted`), and the grant's tools for the `write_capable` test (`grant_tools`:
+    /// `None` uses the context ceiling's tools, `Some` the grant's — the tools the child
+    /// will actually get). The other paths pass `None` for both.
+    fn gate_with(
+        &self,
+        id: &str,
+        input: &AgentInput,
+        approved: bool,
+        per_call: Option<&CancellationToken>,
+        grant_tools: Option<&BTreeSet<String>>,
+    ) -> Result<Option<i64>, ToolError> {
         let chosen = input.chosen();
-        if let Some((reason, error)) = self.start_refusal() {
+        if let Some((reason, error)) = self.start_refusal(per_call) {
             return Err(self.refuse(id, chosen, reason, error));
         }
         let def = self.definition(&input.subagent_type);
         let attendance = self.attendance.as_ref();
+        let parent_tools = grant_tools.unwrap_or_else(|| self.ceiling.tools());
         let mut decision = decide(&GateInput {
             halted: self.background.halted(),
             budget_refusal: self
@@ -1139,9 +1458,9 @@ impl SubagentContext {
             cap_room: true,
             unattended: !approved && attendance.is_some_and(|a| a.attendance.unattended()),
             write_capable: def.as_ref().is_ok_and(|d| {
-                !allowed_for(d, &self.enabled)
+                !allowed_for(d, parent_tools)
                     .0
-                    .is_disjoint(&self.approval_tools)
+                    .is_disjoint(self.ceiling.approval_tools())
             }),
             chosen,
         });
@@ -1189,7 +1508,7 @@ impl SubagentContext {
                 decision.reason = "unattended";
                 return Ok(Some(id));
             }
-            if let Some((reason, error)) = self.start_refusal() {
+            if let Some((reason, error)) = self.start_refusal(per_call) {
                 decision.reason = reason;
                 return Err(error);
             }
@@ -1413,7 +1732,7 @@ impl SubagentContext {
                 if !admitted {
                     let mut refusal = None;
                     slot.wait(|| {
-                        refusal = ctx.start_refusal();
+                        refusal = ctx.start_refusal(None);
                         refusal.is_some()
                     });
                     if let Some((reason, error)) = refusal {
@@ -1533,62 +1852,147 @@ impl SubagentContext {
         approved: bool,
         spent: &mut Option<f64>,
     ) -> Result<String, ToolError> {
+        self.run_parsed_with(
+            supported, call_id, input, approved, spent, None, None, None, None,
+        )
+        .tool
+    }
+
+    /// The one shared run body (chela#43 P3-d1): the agent-tool path ([`Self::run_blocking`]
+    /// via [`Self::run_parsed_if`], `grant` `None`: admit through `self.ceiling` here, as
+    /// before) and the ledger path ([`Self::run_granted`], `grant` `Some`: the supervisor's
+    /// grant, no admit and no carve here). `per_call` is the per-call cancel token,
+    /// honoured by `launch_refusal`, the `spawn_with_retry` cancellation closure and
+    /// [`Self::wait`] next to the session token and a hard STOP.
+    ///
+    /// Returns both projections of the run: the exact tool-path result and the typed
+    /// ledger-path outcome ([`RunOut`]).
+    #[allow(clippy::too_many_arguments)]
+    fn run_parsed_with(
+        &self,
+        supported: bool,
+        call_id: &str,
+        input: AgentInput,
+        approved: bool,
+        spent: &mut Option<f64>,
+        grant: Option<Granted>,
+        per_call: Option<&CancellationToken>,
+        progress: Option<&AtomicU64>,
+        irreversible_grant: Option<&IrreversibleGrant>,
+    ) -> RunOut {
+        // The gate charged the spawn budget before this point: every refusal below, on
+        // whichever path, keeps that charge and says so (chela#132).
+        let charged = match self.budget {
+            Some(_) => "; spawn budget charge applied, no subagent started",
+            None => "",
+        };
         if !supported {
-            return Err(ToolError::new(
-                "subagents are refused on this OS: process-tree supervision is unsupported",
+            return RunOut::refused(format!(
+                "subagents are refused on this OS: process-tree supervision is unsupported{charged}"
             ));
         }
-        if let Some((_, error)) = self.launch_refusal() {
-            return Err(error);
+        if let Some((_, error)) = self.launch_refusal(per_call) {
+            return RunOut::refused(format!("{error}{charged}"));
         }
         if let Some(reason) = self.budget.as_ref().and_then(|b| b.cost_closed()) {
-            return Err(ToolError::new(ProactiveBudget::limit_error(&reason)));
+            return RunOut::refused(format!(
+                "{}{charged}",
+                ProactiveBudget::limit_error(&reason)
+            ));
         }
-        let def = self.definition(&input.subagent_type)?;
-        let (tools, dropped) = allowed_for(&def, &self.enabled);
+        let def = match self.definition(&input.subagent_type) {
+            Ok(def) => def,
+            Err(error) => return RunOut::refused(error.to_string()),
+        };
+        // The ledger path's grant is the supervisor's sealed admit (one admit, one carve);
+        // the agent-tool path admits here, as before.
+        let supervised = grant.is_some();
+        let grant = match grant {
+            Some(grant) => grant,
+            None => match self.ceiling.admit(&Request::default()) {
+                Ok(grant) => grant,
+                Err(v) => {
+                    // chela#43 P3-a2b-2 (I2-budget): an exhausted task cap names its own remedy.
+                    let remedy = match &v {
+                        CeilingViolation::BudgetExhausted | CeilingViolation::Budget(_) => {
+                            BUDGET_REMEDY
+                        }
+                        _ => CEILING_REMEDY,
+                    };
+                    let error =
+                        format!("subagent refused by capability ceiling: {v} ({remedy}){charged}");
+                    self.background.log(format!("[agents] {error}"));
+                    return RunOut::refused(error);
+                }
+            },
+        };
+        let (tools, dropped) = allowed_for(&def, grant.tools());
+        let launch = grant.narrow_tools(&tools).render();
+        // chela#43 P3-a2b-2 (I2-budget): the carve admitted at render is refunded when this
+        // launch drops without a successful spawn; the errors below say so (B5).
+        let refunded = match launch.carve_micros() {
+            Some(micros) => format!(
+                "; task budget carve {} refunded",
+                chela_context::paid_budget::micros_to_usd(micros)
+            ),
+            None => String::new(),
+        };
         let model = resolve_model(
             input.model.as_deref(),
             def.model.as_deref(),
             &self.parent_model,
         );
         let child_agent_id = safe_id(&format!("{}-{}", self.parent_agent_id, def.name));
-        let scratch = Scratch::new().map_err(|e| ToolError::new(format!("scratch dir: {e}")))?;
-        let write = |name: &str, text: &str| -> Result<PathBuf, ToolError> {
+        let failed = |what: String| format!("{what}{charged}{refunded}");
+        let scratch = match Scratch::new() {
+            Ok(scratch) => scratch,
+            Err(e) => return RunOut::refused(failed(format!("scratch dir: {e}"))),
+        };
+        let write = |name: &str, text: &str| -> Result<PathBuf, String> {
             let path = scratch.0.join(name);
             std::fs::write(&path, text)
-                .map_err(|e| ToolError::new(format!("cannot write {name}: {e}")))?;
-            Ok(path)
+                .map(|()| path)
+                .map_err(|e| failed(format!("cannot write {name}: {e}")))
         };
-        let prompt_file = write("prompt.md", &input.prompt)?;
-        let system_file = write("system.md", &def.body)?;
+        let prompt_file = match write("prompt.md", &input.prompt) {
+            Ok(path) => path,
+            Err(message) => return RunOut::refused(message),
+        };
+        let system_file = match write("system.md", &def.body) {
+            Ok(path) => path,
+            Err(message) => return RunOut::refused(message),
+        };
         let result_path = scratch.0.join("result.json");
         let stderr_path = scratch.0.join("stderr.log");
         let full_text_path = scratch.0.join("full.txt");
 
-        let mut cmd = Command::new(&self.chela_bin);
-        cmd.arg("--prompt-file").arg(&prompt_file);
-        cmd.arg("--result").arg(&result_path);
-        cmd.arg("--model").arg(&model);
-        cmd.arg("--tools")
-            .arg(tools.iter().cloned().collect::<Vec<_>>().join(","));
-        cmd.arg("--system-prompt-file").arg(&system_file);
-        cmd.args(&self.passthrough);
-        cmd.env("CHELA_EVENT_LOG", "1")
-            .env("CHELA_SUBAGENT_FULL_TEXT", &full_text_path)
-            .env("CHELA_PARENT_CALL_ID", call_id)
-            .env("CHELA_AGENT_ID", &child_agent_id)
-            .env("CHELA_SESSION_NAME", &child_agent_id);
-        let stderr = std::fs::File::create(&stderr_path)
-            .map_err(|e| ToolError::new(format!("cannot create stderr log: {e}")))?;
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(stderr);
-        #[cfg(unix)]
-        cmd.process_group(0);
-        die_with_parent(&mut cmd)?;
+        let stderr = match std::fs::File::create(&stderr_path) {
+            Ok(stderr) => stderr,
+            Err(e) => return RunOut::refused(failed(format!("cannot create stderr log: {e}"))),
+        };
+        let flags = [
+            ("--prompt-file", prompt_file.into_os_string()),
+            ("--result", result_path.clone().into_os_string()),
+            ("--model", model.clone().into()),
+            ("--system-prompt-file", system_file.into_os_string()),
+        ];
+        let mut env = vec![
+            ("CHELA_EVENT_LOG".into(), "1".into()),
+            (
+                "CHELA_SUBAGENT_FULL_TEXT".into(),
+                full_text_path.clone().into(),
+            ),
+            ("CHELA_PARENT_CALL_ID".into(), call_id.into()),
+            ("CHELA_AGENT_ID".into(), child_agent_id.clone().into()),
+            ("CHELA_SESSION_NAME".into(), child_agent_id.clone().into()),
+        ];
+        if let Some(grant) = irreversible_grant {
+            env.push((IRREVERSIBLE_GRANT_ENV.into(), grant.render().into()));
+        }
+        let req = child_request(&self.chela_bin, flags, env, stderr);
 
-        if let Some((_, error)) = self.launch_refusal() {
-            return Err(error);
+        if let Some((_, error)) = self.launch_refusal(per_call) {
+            return RunOut::refused(format!("{error}{charged}{refunded}"));
         }
         self.note(SubagentNote::Start {
             call_id: call_id.to_string(),
@@ -1620,50 +2024,95 @@ impl SubagentContext {
         // stands; this is a run failure with exactly one End note.
         if chela_providers::process_group::shutting_down() {
             end("error", None, None);
-            return Err(self.shutdown_error());
+            return RunOut::refused(format!("{}{charged}{refunded}", self.shutdown_error()));
         }
-        let mut child = spawn_with_retry(&mut cmd, || {
-            self.launch_refusal().is_some()
+        let cancelled = || {
+            self.launch_refusal(per_call).is_some()
                 || chela_providers::process_group::shutting_down()
                 || (!approved
-                    && !tools.is_disjoint(&self.approval_tools)
+                    && !tools.is_disjoint(self.ceiling.approval_tools())
                     && self
                         .attendance
                         .as_ref()
                         .is_some_and(|a| a.attendance.unattended()))
-        })
-        .map_err(|e| {
-            end("error", None, None);
-            // A retry that stopped because shutdown or a hard STOP began says so, not
-            // "spawn interrupted". Only those stops: a real spawn error keeps its cause.
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                if chela_providers::process_group::shutting_down() {
-                    return self.shutdown_error();
+        };
+        let spawned = launch.spawn_with(req, |s| spawn_with_retry(s, cancelled));
+        // chela#149 A2 (D1): `child` holds the charged carve until this frame returns, after
+        // the wait, so a task reset while it runs keeps the carve reserved.
+        let child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                end("error", None, None);
+                let e = match e {
+                    SpawnError::Io(e) => e,
+                    refused => {
+                        let bin = self.chela_bin.display();
+                        let error = format!("cannot start {bin}: refused: {refused}");
+                        self.background.log(format!("[agents] {error}"));
+                        return RunOut::refused(failed(error));
+                    }
+                };
+                // A retry that stopped because shutdown or a hard STOP began says so, not
+                // "spawn interrupted". Only those stops: a real spawn error keeps its cause.
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    if chela_providers::process_group::shutting_down() {
+                        return RunOut::refused(format!(
+                            "{}{charged}{refunded}",
+                            self.shutdown_error()
+                        ));
+                    }
+                    if let Some((_, error)) = self.launch_refusal(per_call) {
+                        return RunOut::refused(format!("{error}{charged}{refunded}"));
+                    }
                 }
-                if let Some((_, error)) = self.launch_refusal() {
-                    return error;
-                }
+                return RunOut::refused(failed(format!(
+                    "cannot start {}: {e}",
+                    self.chela_bin.display()
+                )));
             }
-            ToolError::new(format!("cannot start {}: {e}", self.chela_bin.display()))
-        })?;
+        };
         let pid = child.id();
+        // chela#59: from the spawn on, ONE owner signals and reaps the leader.
+        let owner = ReapOwner::new(child);
         // chela#1440: from the spawn on, a panic in this frame must not orphan the child.
-        let mut panic_guard = PanicKillGuard::new(pid);
+        let mut panic_guard = ReapGuard::new(&owner);
         chela_policy::process_registry::seam("subagent-spawned");
         // Tracked from the spawn on, not from the wait (chela#1008): a one-shot exit's
         // sweep must not miss a child that is already running.
         // chela#1010: refused once shutdown has begun — the registration killed the
         // group; reap the leader and fail the call. The refusal text is
         // `shutdown_refusal()`, so the message equals `shutdown_error()`'s (chela#1212).
-        let group = TrackedGroup::new(pid).map_err(|refused| {
-            let note = kill_and_reap(&mut child);
-            panic_guard.mark_reaped();
-            end("error", None, None);
-            ToolError::new(with_note(
-                format!("cannot start {}: {refused}", self.chela_bin.display()),
-                note,
-            ))
-        })?;
+        let group = match TrackedGroup::with_owner(pid, ReapOwner::sweep_handle(&owner)) {
+            Ok(group) => group,
+            Err(refused) => {
+                let note = owner.kill_and_reap();
+                end("error", None, None);
+                let message = with_note(
+                    format!(
+                        "cannot start {}: {refused}{charged}",
+                        self.chela_bin.display()
+                    ),
+                    note,
+                );
+                // The child was spawned before this refusal and then killed/reaped: it ran,
+                // so the typed outcome is `Ran(Stopped, "shutdown")`, not `Refused` (review L4).
+                return RunOut::ran(
+                    Err(ToolError::new(message)),
+                    ran_result(
+                        worker_task_id(&input.prompt),
+                        WorkerStatus::Stopped,
+                        "shutdown".to_owned(),
+                        -1,
+                        String::new(),
+                        None,
+                        child_cost_summary(None),
+                        started.elapsed().as_secs_f64(),
+                        false,
+                        Vec::new(),
+                    ),
+                );
+            }
+        };
         // Where main has it (after the spawn, so a refused or failed spawn prints no floor
         // note); R2 I2: through the note queue, above any pinned rows.
         let cap = effective_caller_cap(
@@ -1677,18 +2126,19 @@ impl SubagentContext {
         );
         let outcome = self.wait(
             call_id,
-            &mut child,
+            &owner,
             cap,
             group,
             &child_agent_id,
             spawned_at,
-            &panic_guard,
+            per_call,
+            progress,
         );
         panic_guard.disarm();
         // After the wait: the child creates its log during startup, so a lookup right
         // after spawn would usually find nothing.
         let child_log = find_child_log(&self.logs(), &child_agent_id, pid, spawned_at);
-        let result_read = std::fs::read_to_string(&result_path);
+        let result_read = read_child_result(&result_path);
         let result: Option<ChildResult> = match &result_read {
             Ok(text) => match serde_json::from_str(text) {
                 Ok(result) => Some(result),
@@ -1726,6 +2176,43 @@ impl SubagentContext {
         // charge below still counts it, but `spent` and the End note report unknown.
         let cost = reported.filter(|_| exited_itself);
         *spent = cost;
+        // The typed `Ran` result's shared parts: the task id the child's own writer would
+        // compute, its cost report (unknown when it did not exit by itself: a forged
+        // report never flows upward, chela#1059 L3) and the wall time.
+        let task_id = worker_task_id(&input.prompt);
+        let typed_cost = if exited_itself {
+            child_cost_summary(result.as_ref().and_then(|r| r.cost.as_ref()))
+        } else {
+            child_cost_summary(None)
+        };
+        let irreversible_requests = result
+            .as_ref()
+            .filter(|_| exited_itself)
+            .map_or_else(Vec::new, |r| r.irreversible_requests.clone());
+        let duration_secs = started.elapsed().as_secs_f64();
+        let ran_out = |tool: Result<String, ToolError>,
+                       status: WorkerStatus,
+                       exit_reason: String,
+                       exit_code: i32,
+                       summary: String,
+                       full: Option<String>,
+                       truncated: bool| {
+            RunOut::ran(
+                tool,
+                ran_result(
+                    task_id.clone(),
+                    status,
+                    exit_reason,
+                    exit_code,
+                    summary,
+                    full,
+                    typed_cost.clone(),
+                    duration_secs,
+                    truncated,
+                    irreversible_requests.clone(),
+                ),
+            )
+        };
         let finish = |status: &'static str| {
             if let Some(budget) = &self.budget {
                 match result.as_ref().and_then(|r| r.cost.as_ref()) {
@@ -1753,12 +2240,28 @@ impl SubagentContext {
             }
             end(status, cost, child_log.clone());
         };
-        let fail = |status: &'static str, message: String| {
+        let fail = |status: &'static str,
+                    message: String,
+                    worker_status: WorkerStatus,
+                    exit_reason: String,
+                    exit_code: i32| {
             finish(status);
-            Err(ToolError::new(message))
+            ran_out(
+                Err(ToolError::new(message)),
+                worker_status,
+                exit_reason,
+                exit_code,
+                String::new(),
+                None,
+                false,
+            )
         };
         if !matches!(&outcome, Wait::Exited(exit) if exit.success()) {
             let exited = matches!(&outcome, Wait::Exited(_));
+            let exit_code = match &outcome {
+                Wait::Exited(exit) => exit.code().unwrap_or(-1),
+                _ => -1,
+            };
             let (status, detail) = match outcome {
                 Wait::Exited(exit) => (
                     "error",
@@ -1782,7 +2285,13 @@ impl SubagentContext {
                     ),
                 ),
                 Wait::Cancelled(note) => {
-                    return fail("interrupted", with_note("interrupted".to_string(), note));
+                    return fail(
+                        "interrupted",
+                        with_note("interrupted".to_string(), note),
+                        WorkerStatus::Stopped,
+                        "interrupted".to_owned(),
+                        -1,
+                    );
                 }
                 Wait::Halted(note) => {
                     return fail(
@@ -1791,19 +2300,59 @@ impl SubagentContext {
                             "proactive_hard_stop: stopped by a hard STOP file".to_string(),
                             note,
                         ),
+                        WorkerStatus::Stopped,
+                        "proactive_hard_stop".to_owned(),
+                        -1,
                     );
                 }
                 Wait::Failed(e) => {
-                    return fail("error", format!("waiting for the subagent failed: {e}"));
+                    let message = format!("waiting for the subagent failed: {e}");
+                    return fail("error", message.clone(), WorkerStatus::Error, message, -1);
                 }
             };
             let result_reason = result.as_ref().and_then(|r| r.exit_reason.as_deref());
             let events = child_log
                 .as_deref()
                 .map(|path| fatal_error(Path::new(path), &|l| self.background.log(l)));
+            let event_reason = events
+                .as_ref()
+                .and_then(|event| event.as_ref().ok())
+                .and_then(|(reason, _)| *reason);
             if let Some(stop) = child_exit_stop(result_reason, events.as_ref(), exited) {
                 finish("error");
-                return Err(stop);
+                let reason = stop.to_string();
+                return ran_out(
+                    Err(stop),
+                    WorkerStatus::Error,
+                    reason,
+                    exit_code,
+                    String::new(),
+                    None,
+                    false,
+                );
+            }
+            // Keep ordinary tool-call error handling, but let the ledger supervisor
+            // evaluate a report from a child whose typed block agrees with its exit.
+            if exit_code == chela_transport::ExitCode::Blocked.code()
+                && result.as_ref().is_some_and(|r| {
+                    r.status.as_deref() == Some(WorkerStatus::Blocked.as_str())
+                        && !irreversible_requests.is_empty()
+                })
+            {
+                let blocked = result.as_ref().expect("typed blocked result");
+                finish(status);
+                return ran_out(
+                    Err(ToolError::new(format!("child {detail}"))),
+                    WorkerStatus::Blocked,
+                    result_reason
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or("blocked")
+                        .to_owned(),
+                    exit_code,
+                    blocked.summary.clone(),
+                    None,
+                    blocked.truncated,
+                );
             }
             if exited && result_reason.is_none_or(str::is_empty) && !matches!(events, Some(Ok(_))) {
                 let reason = if events.is_none() {
@@ -1811,18 +2360,47 @@ impl SubagentContext {
                 } else {
                     "unreadable"
                 };
-                self.background.log(format!("[chela] child {pid} ({status}): no readable exit reason in result.json and events log {reason}; stopping parent turn"));
+                let message =
+                    format!("no readable exit reason in result.json and events log {reason}");
+                self.background.log(format!(
+                    "[chela] child {pid} ({status}): {message}; stopping parent turn"
+                ));
                 finish(status);
-                return Err(ToolError::child_credit_status_unknown());
+                return ran_out(
+                    Err(ToolError::child_credit_status_unknown()),
+                    WorkerStatus::Error,
+                    message,
+                    exit_code,
+                    String::new(),
+                    None,
+                    false,
+                );
             }
             if exited {
                 let diagnostic = exit_detail(
                     &tail_of(&stderr_path),
                     events.map_or(Ok(None), |event| event.map(|(_, message)| message)),
                 );
-                return fail(status, format!("child {detail}: {diagnostic}"));
+                let typed_reason = result_reason
+                    .filter(|r| !r.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| event_reason.map(str::to_owned))
+                    .unwrap_or_else(|| detail.clone());
+                return fail(
+                    status,
+                    format!("child {detail}: {diagnostic}"),
+                    WorkerStatus::Error,
+                    typed_reason,
+                    exit_code,
+                );
             }
-            return fail(status, detail);
+            return fail(
+                status,
+                detail,
+                WorkerStatus::Error,
+                "timeout".to_owned(),
+                exit_code,
+            );
         }
         // chela#912 (review #897 R2): distinguish a read or parse failure from a
         // genuinely empty summary — a swallowed error here makes the fell_back
@@ -1831,23 +2409,19 @@ impl SubagentContext {
             Ok(text) => match serde_json::from_str::<ChildResult>(&text) {
                 Ok(r) => r,
                 Err(e) => {
-                    return fail(
-                        "error",
-                        format!(
-                            "result.json unparseable at {}: {:?} at line {} column {}",
-                            result_path.display(),
-                            e.classify(),
-                            e.line(),
-                            e.column()
-                        ),
-                    )
+                    let message = format!(
+                        "result.json unparseable at {}: {:?} at line {} column {}",
+                        result_path.display(),
+                        e.classify(),
+                        e.line(),
+                        e.column()
+                    );
+                    return fail("error", message.clone(), WorkerStatus::Error, message, 0);
                 }
             },
             Err(e) => {
-                return fail(
-                    "error",
-                    format!("cannot read result.json at {}: {e}", result_path.display()),
-                )
+                let message = format!("cannot read result.json at {}: {e}", result_path.display());
+                return fail("error", message.clone(), WorkerStatus::Error, message, 0);
             }
         };
         // The full final text, when the child wrote it (capped at 256 KiB); else the
@@ -1872,16 +2446,22 @@ impl SubagentContext {
         };
         let fell_back = full.is_none();
         let truncated = fell_back && result.truncated;
+        // The full child text (capped at 256 KiB) is carried in the typed result's
+        // `artifacts`; `summary` (the full text when the child wrote it, else its own
+        // 500-char summary) is capped at 500 chars by `WorkerResult::capped`.
+        let typed_full = full.clone();
         let summary = full.unwrap_or(result.summary);
         if summary.trim().is_empty() {
             // chela#897 R3 (silent-failure-hunter): the child's "no summary extractable"
             // diagnostic dies with the Scratch dir on this path — carry its stderr tail
             // the way the non-zero-exit path already does.
             let tail = tail_of(&stderr_path);
-            if tail.is_empty() {
-                return fail("error", "empty result".to_string());
-            }
-            return fail("error", format!("empty result: {tail}"));
+            let message = if tail.is_empty() {
+                "empty result".to_string()
+            } else {
+                format!("empty result: {tail}")
+            };
+            return fail("error", message.clone(), WorkerStatus::Error, message, 0);
         }
         finish("ok");
         let mut out = format!("[subagent {} · {model}", def.name);
@@ -1916,7 +2496,101 @@ impl SubagentContext {
         }
         out.push('\n');
         out.push_str(summary.trim());
-        Ok(out)
+        // R1-8: a zero-exit ledger child can stop without completing. Keep the
+        // legacy success mapping for ordinary subagents and results without reports.
+        let status = zero_exit_status(supervised, &irreversible_requests, result.status.as_deref());
+        ran_out(
+            Ok(out),
+            status,
+            result
+                .exit_reason
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "done".to_owned()),
+            0,
+            summary,
+            typed_full,
+            full_cut || truncated,
+        )
+    }
+
+    /// Run one admitted in-process child with the supervisor's `grant` and a per-call
+    /// `cancel` token (chela#43 P3-d1, invariant I2): the same gate, scratch, spawn and
+    /// wait as [`Self::run_blocking`], through one shared body ([`Self::run_parsed_with`]).
+    ///
+    /// Differences from `run_blocking`:
+    /// - the tools and capability tail come from `grant` (`allowed_for(&def,
+    ///   grant.tools())`, then `narrow_tools` + `render`), with no `ceiling.admit` here:
+    ///   the supervisor admitted the grant once and it carries the one budget carve;
+    /// - `cancel` is honoured by [`Self::launch_refusal`], the `spawn_with_retry`
+    ///   cancellation closure and [`Self::wait`], next to the session token and hard STOP;
+    /// - the result is typed ([`InprocOutcome`]): `Proposed` for an unattended
+    ///   write-capable child at the gate (never spawned), `Refused` for a gate or launch
+    ///   refusal before any child ran, `Ran(WorkerResult)` for a child that ran.
+    ///
+    /// A runner panic yields `Ran(Error, "panic")` and [`Self::cost_lost`] (R0 §12).
+    pub fn run_granted(
+        &self,
+        call_id: &str,
+        input: AgentInput,
+        grant: Granted,
+        cancel: CancellationToken,
+        progress: Option<&AtomicU64>,
+        irreversible_grant: Option<&IrreversibleGrant>,
+    ) -> InprocOutcome {
+        let began = Instant::now();
+        let task_id = worker_task_id(&input.prompt);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let invalid = |error: ToolError| {
+                InprocOutcome::Refused(
+                    self.refuse(call_id, input.chosen(), "invalid_input", error)
+                        .to_string(),
+                )
+            };
+            if let Err(error) = validate_input(&input) {
+                return invalid(error);
+            }
+            if input.run_in_background {
+                return invalid(ToolError::new(
+                    "run_granted does not take run_in_background; use dispatch",
+                ));
+            }
+            match self.gate_with(call_id, &input, false, Some(&cancel), Some(grant.tools())) {
+                Ok(Some(id)) => InprocOutcome::Proposed(id),
+                Ok(None) => {
+                    let mut spent = None;
+                    self.run_parsed_with(
+                        chela_policy::process_registry::process_tree_supervision_supported(),
+                        call_id,
+                        input,
+                        false,
+                        &mut spent,
+                        Some(grant),
+                        Some(&cancel),
+                        progress,
+                        irreversible_grant,
+                    )
+                    .inproc
+                }
+                Err(error) => InprocOutcome::Refused(error.to_string()),
+            }
+        }))
+        .unwrap_or_else(|_| {
+            self.cost_lost();
+            self.background
+                .log(format!("[agents] subagent {call_id} worker panicked"));
+            InprocOutcome::Ran(ran_result(
+                task_id,
+                WorkerStatus::Error,
+                "panic".to_owned(),
+                -1,
+                String::new(),
+                None,
+                child_cost_summary(None),
+                began.elapsed().as_secs_f64(),
+                false,
+                Vec::new(),
+            ))
+        })
     }
 
     fn logs(&self) -> PathBuf {
@@ -1925,42 +2599,60 @@ impl SubagentContext {
         })
     }
 
-    // The guard is the eighth argument: it must reach the reap sites (chela#1444 I2).
     #[allow(clippy::too_many_arguments)]
     fn wait(
         &self,
         call_id: &str,
-        child: &mut Child,
+        owner: &ReapOwner,
         cap: Option<Duration>,
         group: TrackedGroup,
         child_agent_id: &str,
         spawned_at: SystemTime,
-        guard: &PanicKillGuard,
+        per_call: Option<&CancellationToken>,
+        progress_counter: Option<&AtomicU64>,
     ) -> Wait {
-        let pid = child.id();
-        let pgid = pid as i32;
+        let pid = owner.pid();
         let (logs, began) = (self.logs(), Instant::now());
         let (mut progress, mut last_progress, mut tick) =
             (Progress::new(child_agent_id, spawned_at), began, 0u32);
         loop {
-            match child.try_wait() {
+            match owner.try_reap() {
                 Ok(Some(status)) => {
-                    // chela#1444 I2: reaped — from here the pid is not ours to signal.
-                    guard.mark_reaped();
+                    // chela#1444 I2: reaped — the owner has recorded it, so from here no
+                    // path signals the pid.
                     chela_policy::process_registry::seam("subagent-reaped");
-                    // R1: one last scan, so the finish line counts calls logged since the last.
-                    if let Some((tools, last)) = progress.advance(&logs, pid) {
+                    // chela#307 (Q3): the group must not outlive the leader. Kills and reaps
+                    // what it left behind through pidfds, never by `-pgid` (now reusable).
+                    let _ = owner.sweep_orphans(REAP_GRACE);
+                    // Drain the snapshot of calls logged since the last poll before publishing the finish summary.
+                    if let Some((tools, last)) = progress.finish(&logs, pid) {
+                        if let Some(counter) = progress_counter {
+                            counter.fetch_add(1, Ordering::Relaxed);
+                        }
                         self.background.child_tools(call_id, tools, last);
                     }
                     return Wait::Exited(status);
                 }
                 Ok(None) => {}
-                Err(e) => return Wait::Failed(e.to_string()),
+                Err(e) => {
+                    // chela#145 item 8: any error other than a leader that is gone (ECHILD)
+                    // leaves the child possibly running, so end it through the owner rather
+                    // than return with it alive. The owner keeps the reserve charged unless
+                    // the reap is confirmed.
+                    if !owner.is_gone() {
+                        let note = owner.terminate();
+                        return Wait::Failed(with_note(e.to_string(), note));
+                    }
+                    // ECHILD: reaped elsewhere. The group is still swept through pidfds.
+                    let _ = owner.sweep_orphans(REAP_GRACE);
+                    return Wait::Failed(e.to_string());
+                }
             }
             // Read per poll, not captured at build: the process-wide token (session
             // mode, or plain --interactive, chela#827 PR-A) is installed after this build (chela#750 review F2).
             let halted = self.background.halted();
             let cancelled = halted
+                || per_call.is_some_and(CancellationToken::is_cancelled)
                 || self
                     .cancel
                     .as_ref()
@@ -1970,6 +2662,9 @@ impl SubagentContext {
                 .then(|| progress.advance(&logs, pid))
                 .flatten()
             {
+                if let Some(counter) = progress_counter {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
                 last_progress = Instant::now();
                 self.background.touch(call_id);
                 self.background.child_tools(call_id, tools, last);
@@ -1978,10 +2673,7 @@ impl SubagentContext {
             let capped = cap.filter(|c| began.elapsed() >= *c);
             let stalled = last_progress.elapsed() >= self.stall;
             if cancelled || capped.is_some() || stalled {
-                let note = terminate(child, pgid);
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    guard.mark_reaped();
-                }
+                let note = owner.terminate();
                 drop(group);
                 return match capped {
                     _ if halted => Wait::Halted(note),
@@ -2040,60 +2732,12 @@ enum Wait {
     Failed(String),
 }
 
-/// A SIGKILLed or crashed parent runs no handler, and the child is in its own process
-/// group, so nothing else would signal it. On Linux the kernel does it: SIGKILL to the
-/// child when the parent thread that spawned it exits. That thread is the tool-executor
-/// thread, which lives as long as the blocking call.
-/// chela#1234: a negative `prctl` must fail the spawn. Ignoring it starts a child that
-/// can outlive its parent.
-#[cfg(target_os = "linux")]
-fn pdeathsig_result(rc: libc::c_int) -> std::io::Result<()> {
-    if rc < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn die_with_parent(cmd: &mut Command) -> Result<(), ToolError> {
-    // SAFETY: only async-signal-safe calls (prctl, getppid, _exit) between fork and exec.
-    unsafe {
-        let parent = libc::getpid();
-        cmd.pre_exec(move || {
-            pdeathsig_result(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL))?;
-            // The parent may have died before prctl took effect.
-            if libc::getppid() != parent {
-                libc::_exit(1);
-            }
-            Ok(())
-        });
-    }
-    Ok(())
-}
-
-/// chela#1008: macOS has no `PR_SET_PDEATHSIG`. The child watches its parent itself
-/// ([`watch_parent_from_env`], armed first thing in `main`), so a parent that dies by any
-/// means (a signal, SIGKILL, a panic, a crash) takes the subagent and its groups down.
-#[cfg(target_os = "macos")]
-fn die_with_parent(cmd: &mut Command) -> Result<(), ToolError> {
-    cmd.env(PARENT_PID_ENV, std::process::id().to_string());
-    Ok(())
-}
-
-/// No parent-death mechanism here, so no subagent: one could outlive its parent (fail closed).
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn die_with_parent(_cmd: &mut Command) -> Result<(), ToolError> {
-    Err(ToolError::new(
-        "subagents are refused on this OS: there is no way to stop one outliving its parent",
-    ))
-}
-
-/// The pid a macOS subagent watches (chela#1008); set only by [`die_with_parent`].
+/// The pid a macOS subagent watches (chela#1008); set only by the kernel's `die_with_parent`
+/// (`SpawnRequest::die_with_parent`).
 #[cfg(target_os = "macos")]
 pub const PARENT_PID_ENV: &str = "CHELA_SUBAGENT_PARENT_PID";
 
-/// chela#1008: the child half of the macOS [`die_with_parent`]. With [`PARENT_PID_ENV`]
+/// chela#1008: the child half of the kernel's macOS `die_with_parent`. With [`PARENT_PID_ENV`]
 /// set, a kqueue `EVFILT_PROC`/`NOTE_EXIT` watch on that pid SIGKILLs this process's
 /// tracked groups and its own group when the parent exits; a parent already gone (or a
 /// watch that breaks) does the same. Call before any thread exists (it removes the var)
@@ -2204,176 +2848,49 @@ fn with_note(message: String, note: Option<String>) -> String {
     }
 }
 
-/// chela#1440 (I3): kills the spawned child's process group and reaps the leader (bounded)
-/// when dropped during a panic, so an unwind between the spawn and the wait cannot orphan it.
-/// chela#1444 I2: it never acts on a reaped identity. `reaped` is set at the exact point the
-/// leader is reaped (every `wait`/`try_wait` success), before anything that could panic, and
-/// the guard is also disarmed on the normal path. Inert on every other path.
-struct PanicKillGuard {
-    pid: u32,
-    armed: bool,
-    reaped: std::sync::atomic::AtomicBool,
-}
-
-impl PanicKillGuard {
-    fn new(pid: u32) -> Self {
-        Self {
-            pid,
-            armed: true,
-            reaped: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-
-    /// The leader has been reaped: its pid may be reused, so the guard must never signal it.
-    fn mark_reaped(&self) {
-        self.reaped.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-impl Drop for PanicKillGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if self.armed
-            && !self.reaped.load(std::sync::atomic::Ordering::SeqCst)
-            && std::thread::panicking()
-        {
-            let Ok(pid) = i32::try_from(self.pid) else {
-                return;
-            };
-            if let Some(error) = signal_group(pid, libc::SIGKILL) {
-                self.log_bounded(&format!("[agents] panic cleanup: {error}"));
-            }
-            let deadline = Instant::now() + Duration::from_secs(1);
-            loop {
-                let mut status = 0;
-                // SAFETY: waitpid(WNOHANG) on a child of this process.
-                let reaped = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-                if reaped > 0 {
-                    break;
-                }
-                if reaped < 0 {
-                    match std::io::Error::last_os_error().raw_os_error() {
-                        Some(libc::EINTR) => {}      // retry, same deadline
-                        Some(libc::ECHILD) => break, // already reaped
-                        _ => {
-                            self.log_bounded(&format!(
-                                "[agents] panic cleanup: waitpid failed: {}",
-                                std::io::Error::last_os_error()
-                            ));
-                            break;
-                        }
-                    }
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-    }
-}
-
-impl PanicKillGuard {
-    /// A diagnostic from a Drop during a panic: bounded, never panics.
-    fn log_bounded(&self, line: &str) {
-        chela_policy::bounded_stderr::bounded_stderr_line(
-            line,
-            chela_policy::bounded_stderr::FORCE_EXIT_STDERR_WAIT,
-        );
-    }
-}
-
-/// SIGKILL the leader and reap it within [`REAP_GRACE`]. `None` when that worked.
-fn kill_and_reap(child: &mut Child) -> Option<String> {
-    let mut errors = Vec::new();
-    if let Some(error) = child.kill().err() {
-        errors.push(format!("kill failed: {error}"));
-    }
-    match reap_bounded(child, REAP_GRACE) {
-        Ok(reaped) => terminate_note(reaped, errors),
-        Err(error) => {
-            errors.push(format!("wait failed: {error}"));
-            terminate_note(false, errors)
-        }
-    }
-}
-
-/// `None` when the signal landed or the group is already gone (ESRCH).
-#[cfg(unix)]
-fn signal_group(pgid: i32, sig: libc::c_int) -> Option<String> {
-    // SAFETY: kill(2) on a group this process created. ESRCH means the group is gone.
-    let rc = unsafe { libc::kill(-pgid, sig) };
-    if rc == 0 {
-        return None;
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ESRCH) {
-        None
-    } else {
-        Some(format!("kill({sig}) failed: {error}"))
-    }
-}
-
-/// Signal 0. A recycled pgid must not receive SIGKILL (chela#1234).
-#[cfg(unix)]
-fn group_alive(pgid: i32) -> bool {
-    // SAFETY: signal 0 probes the group this process created; ESRCH means it is gone.
-    unsafe { libc::kill(-pgid, 0) == 0 }
-}
-
-/// chela#1178 T4: no group exists off unix (`run_parsed_if` refuses before the spawn), so
-/// the only thing to do is not leave the child running. The reap is still bounded.
-#[cfg(not(unix))]
-fn terminate(child: &mut Child, _pgid: i32) -> Option<String> {
-    kill_and_reap(child)
-}
-
-/// SIGTERM the group, [`TERM_GRACE`] for it to exit, then SIGKILL only if the group is
-/// still alive, then a bounded reap. The note names a kill error or a leader still running.
-#[cfg(unix)]
-fn terminate(child: &mut Child, pgid: i32) -> Option<String> {
-    let mut errors = Vec::new();
-    if let Some(error) = signal_group(pgid, libc::SIGTERM) {
-        errors.push(error);
-    }
-    let deadline = Instant::now() + TERM_GRACE;
-    let mut reaped = false;
-    while Instant::now() < deadline && !reaped {
-        match child.try_wait() {
-            Ok(Some(_)) => reaped = true,
-            Ok(None) => std::thread::sleep(POLL),
-            Err(error) => {
-                errors.push(format!("wait failed: {error}"));
-                break;
-            }
-        }
-    }
-    if group_alive(pgid) {
-        if let Some(error) = signal_group(pgid, libc::SIGKILL) {
-            errors.push(error);
-        }
-    }
-    if !reaped {
-        match reap_bounded(child, REAP_GRACE) {
-            Ok(done) => reaped = done,
-            Err(error) => errors.push(format!("wait failed: {error}")),
-        }
-    }
-    terminate_note(reaped, errors)
-}
-
 #[cfg(test)]
 thread_local! {
     /// Counts real spawn attempts on this thread, so a test shows a refusal spawned nothing.
     static SUBAGENT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// What an admit refusal tells the model and the log to do about it.
+const CEILING_REMEDY: &str = "the parent's trusted roots, profile or sandbox are unusable or \
+     changed since chela started: restore them or restart chela";
+
+/// chela#43 P3-a2b-2 (I2-budget): the remedy when the task cap has no allowance left for a
+/// child. Ending the task resets the cap; raising `task_budget_usd` needs a restart.
+const BUDGET_REMEDY: &str = "raise task_budget_usd or end the task";
+
+/// The live launch's request: only the operational flags and env (every capability comes from
+/// `render`), stdio null/null/`stderr`, its own process group (the group kill reaps the tree)
+/// and the kernel's die-with-parent. `PR_SET_PDEATHSIG` fires when the spawning thread exits:
+/// `run_parsed_if` spawns and reaps on one thread (the tool executor or the agent's worker).
+fn child_request(
+    bin: &Path,
+    flags: [(&str, std::ffi::OsString); 4],
+    env: Vec<(String, std::ffi::OsString)>,
+    stderr: std::fs::File,
+) -> SpawnRequest {
+    let mut req = SpawnRequest::new(bin);
+    req.args = flags.into_iter().flat_map(|(k, v)| [k.into(), v]).collect();
+    req.env = env;
+    req.stdin = Some(Stdio::null());
+    req.stdout = Some(Stdio::null());
+    req.stderr = Some(stderr.into());
+    #[cfg(unix)]
+    {
+        req.process_group = Some(0);
+    }
+    req.die_with_parent = true;
+    req
+}
+
 /// ETXTBSY: another thread's fork can briefly hold a just-written script open.
-fn spawn_with_retry(cmd: &mut Command, cancelled: impl Fn() -> bool) -> std::io::Result<Child> {
+pub(crate) fn spawn_with_retry(
+    s: &mut Spawner,
+    cancelled: impl Fn() -> bool,
+) -> std::io::Result<Child> {
     let mut tries = 0;
     // Once per call, not per ETXTBSY retry: a retry is the same attempt.
     #[cfg(test)]
@@ -2386,7 +2903,7 @@ fn spawn_with_retry(cmd: &mut Command, cancelled: impl Fn() -> bool) -> std::io:
                 "spawn interrupted",
             ));
         }
-        match cmd.spawn() {
+        match s.spawn() {
             #[cfg(unix)]
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 5 => {
                 tries += 1;
@@ -2713,11 +3230,42 @@ fn fallback_warning(read_error: Option<&std::io::Error>, stderr_path: &Path) -> 
 
 #[allow(clippy::mixed_attributes_style)]
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![cfg(unix)]
     use super::*;
+    use crate::agent_defs::chela_tool_name;
+    use chela_kernel::capability::{Capabilities, PolicyLevel};
+    use chela_kernel::interrupt::TERM_GRACE;
+    use std::collections::BTreeSet;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
+
+    /// The ceiling of a fixture runner in `dir`: `read_file`, `bash` and `agent`, the canonical
+    /// `proj` as its one trusted root, no policy flag (an auto-detected allow-all), the fake
+    /// chela approved. `edit` adjusts the capabilities first.
+    pub(crate) fn fixture_ceiling(dir: &Path, edit: impl FnOnce(&mut Capabilities)) -> Ceiling {
+        let mut caps = Capabilities {
+            tools: ["read_file", "bash", "agent"].map(String::from).into(),
+            policy: PolicyLevel::AllowAll,
+            policy_explicit: false,
+            profile: None,
+            trusted_paths: vec![dir.join("proj").canonicalize().expect("root")],
+            task_state_root: None,
+            ping_reply_root: None,
+            sandbox: None,
+            gh_flags: vec![],
+            tmux_flags: vec![],
+            approval_tools: BTreeSet::new(),
+            attended: false,
+            subscription_auth: false,
+            session_id: None,
+        };
+        edit(&mut caps);
+        let ceiling = Ceiling::new(caps, chela_tool_name);
+        ceiling
+            .with_programs(&[dir.join("fake-chela")])
+            .expect("absolute")
+    }
 
     #[test]
     fn t_proposal_payload_is_canonical() {
@@ -2741,12 +3289,12 @@ mod tests {
         }
     }
 
-    struct Fixture {
-        dir: PathBuf,
+    pub(crate) struct Fixture {
+        pub(crate) dir: PathBuf,
     }
 
     impl Fixture {
-        fn new(tag: &str, script: &str) -> Self {
+        pub(crate) fn new(tag: &str, script: &str) -> Self {
             let dir =
                 std::env::temp_dir().join(format!("chela-750-sub-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -2760,7 +3308,7 @@ mod tests {
             std::fs::write(
                 &bin,
                 format!(
-                    "#!/bin/sh\necho \"$@\" > \"{}/argv\"\n{script}\n",
+                    "#!/bin/sh\necho \"$@\" > \"{0}/argv\"\nprintf '%s\\0' \"$@\" > \"{0}/argv0\"\n{script}\n",
                     dir.display()
                 ),
             )
@@ -2769,16 +3317,12 @@ mod tests {
             Self { dir }
         }
 
-        fn ctx(&self) -> SubagentContext {
+        pub(crate) fn ctx(&self) -> SubagentContext {
             SubagentContext {
                 chela_bin: self.dir.join("fake-chela"),
                 parent_model: "claude-sonnet-5".to_string(),
                 parent_agent_id: "parent".to_string(),
-                enabled: ["read_file", "bash", "agent"]
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-                passthrough: vec!["--trusted-path".to_string(), "/x".to_string()],
+                ceiling: fixture_ceiling(&self.dir, |_| {}),
                 registry: AgentRegistry::discover(&self.dir.join("proj"), None),
                 stall: Duration::from_secs(20),
                 caller_timeout_floor: caller_timeout_floor(None),
@@ -2787,13 +3331,23 @@ mod tests {
                 on_note: None,
                 background: Arc::default(),
                 budget: None,
-                approval_tools: BTreeSet::new(),
                 attendance: None,
             }
         }
 
         fn argv(&self) -> String {
             std::fs::read_to_string(self.dir.join("argv")).expect("argv")
+        }
+
+        /// The exact argv of the last fake-chela run.
+        fn argv0(&self) -> Vec<String> {
+            let raw = std::fs::read_to_string(self.dir.join("argv0")).expect("argv0");
+            raw.split_terminator('\0').map(str::to_owned).collect()
+        }
+
+        fn root(&self) -> String {
+            let root = self.dir.join("proj").canonicalize().expect("root");
+            root.to_str().expect("utf-8").to_owned()
         }
     }
 
@@ -2803,13 +3357,60 @@ mod tests {
         }
     }
 
-    const CALL: &str = r#"{"subagent_type":"rev","description":"d","prompt":"look"}"#;
+    pub(crate) const CALL: &str = r#"{"subagent_type":"rev","description":"d","prompt":"look"}"#;
     /// Writes `{"summary":"<text>"}` to the `--result` path the runner passed.
-    fn writes(summary: &str) -> String {
+    pub(crate) fn writes(summary: &str) -> String {
         format!(
             "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
              echo '{{\"status\":\"completed\",\"summary\":\"{summary}\",\"cost\":{{\"usd\":0.5}}}}' > \"$R\""
         )
+    }
+
+    /// chela#114 R1(d) / chela#132: a spawn refusal from `spawn_with` (a program the
+    /// ceiling never approved) is logged to `[agents]`, not only returned.
+    #[test]
+    fn spawn_refusal_is_logged_to_agents() {
+        let f = Fixture::new("refuse-log", "exit 0");
+        let mut ctx = f.ctx();
+        // Exists and is executable, but is not in the ceiling's approved programs.
+        let unapproved = f.dir.join("unapproved-chela");
+        std::fs::write(&unapproved, "#!/bin/sh\nexit 0\n").expect("script");
+        std::fs::set_permissions(&unapproved, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        ctx.chela_bin = unapproved.clone();
+        let error = ctx.run_blocking("c", CALL).expect_err("unapproved program");
+        assert!(error.to_string().contains("refused"), "{error}");
+        let line = format!("[agents] cannot start {}: refused:", unapproved.display());
+        assert!(
+            test_logs().iter().any(|l| l.contains(&line)),
+            "{:?}",
+            test_logs()
+                .iter()
+                .filter(|l| l.contains("cannot start"))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// P6-e2a T4: the agent-tool path (`run_blocking` -> `run_parsed_with` with
+    /// `progress: None`) is unchanged: a child that logs tool events completes and returns
+    /// its summary, and no progress counter exists on that path.
+    #[test]
+    fn p6e2a_t4_progress_none_agent_tool_path_unchanged() {
+        let f = Fixture::new(
+            "p6e2a-t4",
+            &logging(&format!(
+                "echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"tool_call\",\"name\":\"Read\"}}' >> \"$L\"\n{}",
+                writes("done")
+            )),
+        );
+        let out = f
+            .ctx()
+            .run_blocking("agent-tool", CALL)
+            .expect("agent-tool path runs");
+        assert!(
+            out.ends_with("done"),
+            "the agent-tool path result is unchanged: {out}"
+        );
     }
 
     /// chela#1178 T4: with process-tree supervision unsupported, `run_parsed_if` refuses
@@ -2828,13 +3429,237 @@ mod tests {
         assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before + 1);
     }
 
+    /// C17: a definition tool the parent lacks (`Write`) is dropped with a warning, never
+    /// passed down; the grant is narrowed to the definition's tools.
     #[test]
-    fn child_success_returns_summary_with_header_and_dropped_warning() {
+    fn def_tool_parent_lacks_is_dropped_with_warning() {
         let f = Fixture::new("ok", &writes("all good"));
         let out = f.ctx().run_blocking("toolu_1", CALL).expect("ok");
         assert!(out.starts_with("[subagent rev · claude-sonnet-5"), "{out}");
         assert!(out.contains("dropped: write_file"), "{out}");
         assert!(out.ends_with("all good"), "{out}");
+        let argv = f.argv0();
+        assert!(
+            argv.windows(2).any(|w| w == ["--tools", "read_file"]),
+            "{argv:?}"
+        );
+    }
+
+    /// C15 (I2): the child's argv is the caller's operational flags, then exactly what the
+    /// ceiling renders for the narrowed grant (the same launch spawned bare records it).
+    #[test]
+    fn child_argv_tail_equals_render() {
+        let f = Fixture::new("c15", &writes("x"));
+        let edit = |c: &mut Capabilities| {
+            c.policy = PolicyLevel::Headless;
+            c.profile = Some("plan".into());
+            c.gh_flags = vec!["--no-gh".into()];
+            c.tmux_flags = vec!["--allow-tmux".into(), "/s".into()];
+            c.approval_tools = ["bash".to_string()].into();
+            (c.attended, c.subscription_auth) = (true, true);
+        };
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, edit);
+        ctx.run_blocking("toolu_c15", CALL).expect("ok");
+        let live = f.argv0();
+        let grant = fixture_ceiling(&f.dir, edit)
+            .admit(&Request::default())
+            .unwrap();
+        let bare = grant
+            .narrow_tools(&["read_file".to_string()].into())
+            .render();
+        let req = SpawnRequest::new(f.dir.join("fake-chela"));
+        let mut child = bare
+            .spawn_with(req, |s| spawn_with_retry(s, || false))
+            .unwrap();
+        child.wait().expect("bare run");
+        let flags: Vec<&str> = live.iter().step_by(2).take(4).map(String::as_str).collect();
+        let want = [
+            "--prompt-file",
+            "--result",
+            "--model",
+            "--system-prompt-file",
+        ];
+        assert_eq!(flags, want, "{live:?}");
+        assert_eq!(live[8..], f.argv0()[..], "the tail is render's");
+        assert!(
+            live.windows(2).any(|w| w == ["--profile", "plan"]),
+            "{live:?}"
+        );
+    }
+
+    /// The live `agent` path, with a stale `CHELA_PARENT_SESSION_ID` inherited by this process
+    /// and the ceiling's session `session`: the child's argv and the id it saw (`unset`).
+    fn session_run(tag: &str, session: Option<&str>) -> (Vec<String>, String) {
+        const KEY: &str = "CHELA_PARENT_SESSION_ID";
+        let sid = "printf '%s' \"${CHELA_PARENT_SESSION_ID-unset}\" > \"$(dirname \"$0\")/sid\"";
+        let f = Fixture::new(tag, &format!("{sid}\n{}", writes("x")));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |c| c.session_id = session.map(str::to_owned));
+        let _lock = crate::test_env_lock();
+        let stale = crate::TestEnvVar::set(KEY, "stale");
+        let ran = ctx.run_blocking("toolu_sid", CALL);
+        drop(stale);
+        ran.expect("ok");
+        let seen = std::fs::read_to_string(f.dir.join("sid")).expect("sid");
+        (f.argv0(), seen)
+    }
+
+    /// C26/C27 live: the mailbox (`msg_send` in `--tools`, the parent's session id) reaches
+    /// the child iff the parent has a session.
+    #[test]
+    fn msg_send_and_parent_session_env_iff_session() {
+        for (session, seen) in [(Some("S1"), "S1"), (None, "unset")] {
+            let (argv, got) = session_run("iff", session);
+            let tools = argv
+                .windows(2)
+                .find(|w| w[0] == "--tools")
+                .expect("--tools");
+            let mailbox = tools[1].split(',').any(|t| t == "msg_send");
+            assert_eq!(
+                (mailbox, got.as_str()),
+                (session.is_some(), seen),
+                "{argv:?}"
+            );
+        }
+    }
+
+    /// C28 live: with no parent session, an inherited stale id never reaches the child.
+    #[test]
+    fn stale_inherited_parent_session_removed() {
+        assert_eq!(session_run("stale", None).1, "unset");
+    }
+
+    /// I2-live: the child is its own process-group leader (the group kill reaps the tree)
+    /// and dies with its parent; both are set on the request the live path builds.
+    #[test]
+    fn live_request_dies_with_parent_in_its_own_group() {
+        let f = Fixture::new("req", "exit 0");
+        let stderr = std::fs::File::create(f.dir.join("stderr")).expect("stderr");
+        let flags = [
+            "--prompt-file",
+            "--result",
+            "--model",
+            "--system-prompt-file",
+        ];
+        let req = child_request(
+            Path::new("/c"),
+            flags.map(|k| (k, "v".into())),
+            vec![],
+            stderr,
+        );
+        assert!(req.die_with_parent);
+        assert_eq!(req.process_group, Some(0));
+        assert_eq!(req.args.len(), 8);
+    }
+
+    #[test]
+    fn admit_violation_surfaces_as_tool_error() {
+        let f = Fixture::new("violation", &writes("x"));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |c| c.trusted_paths = vec!["rel".into()]);
+        let error = ctx
+            .run_blocking("c", CALL)
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            error.contains(
+                "subagent refused by capability ceiling: a parent trusted root is unusable"
+            ),
+            "{error}"
+        );
+        assert!(error.contains("restart chela"), "a remedy: {error}");
+        assert!(!f.dir.join("argv").exists(), "no child may start");
+        // chela#114 R2: the gate charged the spawn budget first; the refusal says it stays.
+        assert!(!error.contains("spawn budget"), "{error}");
+        let budget = Arc::new(ProactiveBudget::new(crate::budget::Limits::default()));
+        ctx.budget = Some(Arc::clone(&budget));
+        let error = ctx
+            .run_blocking("c", CALL)
+            .expect_err("refused")
+            .to_string();
+        let charged = "spawn budget charge applied, no subagent started";
+        assert!(error.contains(charged), "{error}");
+        assert_eq!(budget.spent().spawns, 1, "{error}");
+    }
+
+    /// chela#43 P3-a2b-2 (I2-budget): an exhausted task cap refuses the spawn with its own
+    /// remedy, the ceiling message, and the proactive charge note (B4 + B10).
+    #[test]
+    fn budget_exhausted_refusal_names_the_task_budget_and_the_spawn_charge() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        let f = Fixture::new("budget-exhausted", &writes("unused"));
+        let ledger = BudgetLedger::new(
+            std::env::temp_dir().join(format!("chela-a2b-sub-{}.db", std::process::id())),
+            1_000_000,
+        );
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(0)));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |_| {})
+            .with_budget(guard.clone(), 0.25)
+            .0;
+        let error = ctx
+            .run_blocking("c", CALL)
+            .expect_err("no allowance left")
+            .to_string();
+        assert!(error.contains("task budget exhausted"), "{error}");
+        assert!(
+            error.contains("raise task_budget_usd or end the task"),
+            "{error}"
+        );
+        assert!(!error.contains("restart chela"), "{error}");
+        assert!(!f.dir.join("argv").exists(), "no child may start");
+        assert!(!error.contains("spawn budget"), "{error}");
+        // B10: the proactive spawn charge happened first; the note says it stays.
+        let budget = Arc::new(ProactiveBudget::new(crate::budget::Limits::default()));
+        ctx.budget = Some(Arc::clone(&budget));
+        let error = ctx
+            .run_blocking("c", CALL)
+            .expect_err("no allowance left")
+            .to_string();
+        assert!(
+            error.contains("spawn budget charge applied, no subagent started"),
+            "{error}"
+        );
+        assert_eq!(budget.spent().spawns, 1, "{error}");
+    }
+
+    /// chela#43 P3-a2b-2 (I2-budget, B5): a failed start refunds the carve and says so; a
+    /// successful start charges it and leaves the guard's remaining allowance reduced.
+    #[test]
+    fn failed_spawn_refunds_and_names_the_refunded_carve() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        let path = std::env::temp_dir().join(format!("chela-a2b-refund-{}.db", std::process::id()));
+        let ledger = BudgetLedger::new(path, 1_000_000);
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(100)));
+        let f = Fixture::new("budget-refund", &writes("fine"));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |_| {})
+            .with_budget(guard.clone(), 0.5)
+            .0;
+        // `fake-chela` is the only approved program; this one is not approved: the spawn fails
+        // before the child starts, so the carve the admit took is refunded.
+        ctx.chela_bin = f.dir.join("not-the-fake-chela");
+        let error = ctx
+            .run_blocking("c", CALL)
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains("refunded"), "{error}");
+        assert!(
+            error.contains("task budget carve 0.000050 refunded"),
+            "{error}"
+        );
+        assert_eq!(guard.remaining(), Some(100), "the carve is refunded");
+        // The success path charges the same carve: remaining drops by it.
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |_| {})
+            .with_budget(guard.clone(), 0.5)
+            .0;
+        ctx.run_blocking("c", CALL).expect("child runs");
+        assert_eq!(guard.remaining(), Some(50), "the carve was charged");
+        ctx.ceiling
+            .admit(&Request::default())
+            .expect("second admit fits");
     }
 
     #[test]
@@ -2985,8 +3810,9 @@ mod tests {
         let argv = f.argv();
         // Exactly `read_file`: the definition's `Write` is not in the parent set, `bash`
         // is not in the definition, and `agent` is never passed down.
+        let root = f.root();
         assert!(
-            argv.contains("--tools read_file --system-prompt-file"),
+            argv.contains(&format!("--tools read_file --trusted-path {root}")),
             "{argv}"
         );
         assert!(argv.contains("--system-prompt-file"), "{argv}");
@@ -2994,7 +3820,6 @@ mod tests {
             argv.contains("--model claude-sonnet-5"),
             "model alias resolved: {argv}"
         );
-        assert!(argv.contains("--trusted-path /x"), "{argv}");
         assert!(
             argv.contains("--prompt-file"),
             "prompt stays out of argv: {argv}"
@@ -3007,28 +3832,28 @@ mod tests {
     }
 
     #[test]
-    fn child_argv_carries_the_parents_policy_flags_verbatim() {
-        for flags in [
-            vec!["--policy", "allow-all", "--profile", "readonly"],
-            vec!["--policy", "headless", "--trusted-path", "/x"],
-        ] {
-            let f = Fixture::new("policy", &writes("x"));
-            let mut ctx = f.ctx();
-            ctx.passthrough = flags.iter().map(ToString::to_string).collect();
-            ctx.run_blocking("toolu_p", CALL).expect("ok");
-            let argv = f.argv();
-            assert!(argv.contains(&flags.join(" ")), "{flags:?} in {argv}");
-            assert_eq!(argv.matches("--policy").count(), 1, "one policy: {argv}");
-        }
+    fn child_argv_carries_the_parents_policy_flags() {
+        let f = Fixture::new("policy", &writes("x"));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |c| {
+            (c.policy, c.policy_explicit) = (PolicyLevel::Headless, true);
+            c.profile = Some("plan".into());
+        });
+        ctx.run_blocking("toolu_p", CALL).expect("ok");
+        let argv = f.argv();
+        let want = format!(
+            "--trusted-path {} --policy headless --profile plan",
+            f.root()
+        );
+        assert!(argv.contains(&want), "{want} in {argv}");
+        assert_eq!(argv.matches("--policy").count(), 1, "one policy: {argv}");
     }
 
     #[test]
     fn child_gets_no_policy_flag_the_parent_did_not_have() {
         // The runner itself never adds `--policy`: with none passed down, none is sent.
         let f = Fixture::new("nopolicy", &writes("x"));
-        let mut ctx = f.ctx();
-        ctx.passthrough.clear();
-        ctx.run_blocking("toolu_n", CALL).expect("ok");
+        f.ctx().run_blocking("toolu_n", CALL).expect("ok");
         assert!(!f.argv().contains("--policy"), "{}", f.argv());
     }
 
@@ -3919,13 +4744,13 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let mut child = cmd.spawn().expect("spawn");
-        let pid = child.id();
+        let owner = ReapOwner::new(cmd.spawn().expect("spawn"));
+        let pid = owner.pid();
         std::thread::sleep(Duration::from_millis(200));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let started = Instant::now();
-            let note = terminate(&mut child, pid as i32);
+            let note = owner.terminate();
             let _ = tx.send((note, started.elapsed()));
         });
         let bound = TERM_GRACE + REAP_GRACE + Duration::from_secs(3);
@@ -3946,11 +4771,248 @@ mod tests {
         assert!(!alive(&pid.to_string()), "child survived");
     }
 
-    #[cfg(target_os = "linux")]
+    /// SIGKILLs a process group on drop, so a failed assert cannot leak a straggler.
+    #[cfg(unix)]
+    struct GroupKill(i32);
+
+    #[cfg(unix)]
+    impl Drop for GroupKill {
+        fn drop(&mut self) {
+            // SAFETY: the group is one this test spawned.
+            unsafe { libc::kill(-self.0, libc::SIGKILL) };
+        }
+    }
+
+    /// Spawns a leader in its own group that starts a straggler (recording any SIGTERM in
+    /// `termed`, and surviving it when `ignore_term`), then runs `leader_tail`. Returns once
+    /// the straggler is ready.
+    #[cfg(unix)]
+    fn spawn_straggler_group(
+        dir: &Path,
+        ignore_term: bool,
+        leader_tail: &str,
+    ) -> (Child, GroupKill) {
+        let (ready, termed) = (dir.join("ready"), dir.join("termed"));
+        let on_term = if ignore_term {
+            format!("touch '{}'", termed.display())
+        } else {
+            format!("touch '{}'; exit 0", termed.display())
+        };
+        let script = format!(
+            "( trap \"{on_term}\" TERM; touch '{}'; while :; do sleep 0.05; done ) & \
+             while [ ! -e '{}' ]; do sleep 0.01; done; {leader_tail}",
+            ready.display(),
+            ready.display()
+        );
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let child = cmd.spawn().expect("spawn");
+        let kill = GroupKill(child.id() as i32);
+        (child, kill)
+    }
+
+    /// chela#296: the leader was reaped behind std's back, so its pgid may be reused. No
+    /// signal may reach `-pgid`; the straggler stands in for a reused group. It records any
+    /// SIGTERM in `termed` and (when `ignore_term`) survives it, so SIGTERM and SIGKILL are
+    /// told apart.
+    #[cfg(unix)]
+    fn terminate_after_echild(ignore_term: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (child, _kill) = spawn_straggler_group(dir.path(), ignore_term, "exit 0");
+        let pid = child.id() as i32;
+        let owner = ReapOwner::new(child);
+        let mut status = 0;
+        // SAFETY: reaps the leader this test spawned; it exits on its own once `ready` exists.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        let note = owner.terminate();
+        std::thread::sleep(Duration::from_millis(300)); // let a stray signal land
+        assert!(
+            !dir.path().join("termed").exists(),
+            "terminate sent SIGTERM after ECHILD"
+        );
+        // Every group signal goes through the registry's recorder: none may follow the reap.
+        assert!(
+            chela_policy::process_registry::recorded_signals_for_tests(pid).is_empty(),
+            "terminate signalled a group after ECHILD"
+        );
+        // A raw `kill(-pgid)` bypasses the recorder; on macOS no pidfd sweep kills the straggler.
+        #[cfg(target_os = "macos")]
+        // SAFETY: probes the group this test spawned.
+        assert_eq!(
+            unsafe { libc::kill(-pid, 0) },
+            0,
+            "a raw group kill reached the straggler"
+        );
+        let note = note.unwrap_or_default();
+        assert!(note.contains("reaped elsewhere"), "{note}");
+    }
+
+    /// Blocks until `pid` has exited, without reaping it.
+    #[cfg(unix)]
+    fn wait_for_zombie(pid: i32) {
+        // SAFETY: blocking WNOWAIT probe of a child this test spawned.
+        let rc = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(rc, 0);
+    }
+
+    /// The pre-probe must not reap: a zombie leader still pins its pgid, and reaping it
+    /// first would free the pgid before SIGTERM goes out (review A M2).
+    #[cfg(unix)]
     #[test]
-    fn pdeathsig_result_fails_closed_on_a_negative_prctl() {
-        assert!(pdeathsig_result(0).is_ok());
-        assert!(pdeathsig_result(-1).is_err());
+    fn f296_pre_probe_does_not_reap_a_zombie_leader() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exit 0"]);
+        let mut child = cmd.spawn().expect("spawn");
+        wait_for_zombie(child.id() as i32);
+        assert!(
+            matches!(reap::peek(child.id()), reap::Peek::Exited),
+            "a zombie is exited, not reaped elsewhere"
+        );
+        assert!(
+            matches!(child.try_wait(), Ok(Some(_))),
+            "the probe consumed the zombie's status"
+        );
+    }
+
+    /// An exited, unreaped leader whose group still has a live straggler: `terminate` still
+    /// signals the group, since the zombie keeps the pgid unreusable.
+    #[cfg(unix)]
+    #[test]
+    fn f296_terminate_still_signals_the_group_of_a_zombie_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let (child, _kill) = spawn_straggler_group(dir.path(), false, "exit 0");
+        let pid = child.id() as i32;
+        wait_for_zombie(pid);
+        let note = ReapOwner::new(child).terminate();
+        // SIGTERM may land or the leader's reap may bring the SIGKILL first: either ends it.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while unsafe { libc::kill(-pid, 0) } == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            unsafe { libc::kill(-pid, 0) } != 0,
+            "the straggler was never signalled; note: {note:?}"
+        );
+        assert!(!note.unwrap_or_default().contains("reaped elsewhere"));
+    }
+
+    /// chela#59 R8: a cancelled `wait` ends the leader through the owner, which records
+    /// `Reaped`; the panic guard on that owner is then inert, and the group is unregistered.
+    #[cfg(unix)]
+    #[test]
+    fn r8_wait_cancel_marks_reaped_via_owner() {
+        use chela_policy::process_registry::{is_tracked_for_tests, recorded_signals_for_tests};
+        let f = Fixture::new("r8", "true");
+        let ctx = f.ctx();
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let owner = ReapOwner::new(cmd.spawn().expect("spawn"));
+        let pgid = owner.pid() as i32;
+        let group = TrackedGroup::with_owner(owner.pid(), ReapOwner::sweep_handle(&owner)).unwrap();
+        let mut guard = ReapGuard::new(&owner);
+        let token = CancellationToken::new();
+        token.cancel();
+        let outcome = ctx.wait(
+            "c",
+            &owner,
+            None,
+            group,
+            "agent",
+            SystemTime::now(),
+            Some(&token),
+            None,
+        );
+        assert!(
+            matches!(outcome, Wait::Cancelled(None)),
+            "{:?}",
+            outcome_name(&outcome)
+        );
+        assert!(matches!(owner.state(), reap::LeaderState::Reaped(_)));
+        assert!(!is_tracked_for_tests(pgid), "the group is unregistered");
+        let signals = recorded_signals_for_tests(pgid).len();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _armed = ReapGuard::new(&owner);
+            panic!("fixture panic after the cancelled wait");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(
+            recorded_signals_for_tests(pgid).len(),
+            signals,
+            "guard acted"
+        );
+        guard.disarm();
+    }
+
+    #[cfg(unix)]
+    fn outcome_name(wait: &Wait) -> &'static str {
+        match wait {
+            Wait::Exited(_) => "Exited",
+            Wait::Stalled(_) => "Stalled",
+            Wait::CapReached(..) => "CapReached",
+            Wait::Cancelled(_) => "Cancelled",
+            Wait::Halted(_) => "Halted",
+            Wait::Failed(_) => "Failed",
+        }
+    }
+
+    /// chela#307 (Low): `waitid` is defined on Linux and macOS only, so the probe and the owner's
+    /// `peek` are gated to those two; another unix target gets a stub that says "running".
+    /// EVERY definition of each is checked: the real one and the stub.
+    #[test]
+    fn f307_waitid_probe_gated_to_linux_and_macos() {
+        let real = "#[cfg(any(target_os = \"linux\", target_os = \"macos\"))]";
+        let stub = "#[cfg(all(unix, not(any(target_os = \"linux\", target_os = \"macos\"))))]";
+        for (name, src, defs) in [(
+            "subagent_reap.rs",
+            include_str!("subagent_reap.rs"),
+            ["fn peek(pid: u32)", "fn peek(_pid: u32)"],
+        )] {
+            for (def, gate) in defs.into_iter().zip([real, stub]) {
+                // A definition starts its line; the strings of this test are indented.
+                let starts = |prefix: &str| format!("\n{prefix}{def}");
+                let prod = [starts(""), starts("pub(super) ")];
+                let found: Vec<usize> = prod.iter().filter_map(|p| src.find(p.as_str())).collect();
+                assert_eq!(found.len(), 1, "{name}: {def} must be defined once");
+                let at = found[0] + 1;
+                let before = &src[..at];
+                let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+                let attr = before[..line_start]
+                    .trim_end()
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or("");
+                assert_eq!(attr.trim(), gate, "{name}: {def} has the wrong gate");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f296_terminate_after_echild_sends_no_sigkill() {
+        // The straggler ignores TERM, so only a SIGKILL could end it.
+        terminate_after_echild(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f296_terminate_after_echild_sends_no_sigterm() {
+        terminate_after_echild(false);
     }
 
     /// chela#1173 (C3): a later fatal with a non-string message keeps the earlier string.
@@ -3999,7 +5061,7 @@ mod tests {
     /// `CHELA_AGENT_ID` / `CHELA_SESSION_NAME` the runner passes (both the child id), so the
     /// `find_child_log` id binding sees the production name. `$$` is the pid the runner
     /// sees, because the script is not exec'd.
-    fn logging(body: &str) -> String {
+    pub(crate) fn logging(body: &str) -> String {
         format!(
             "mkdir -p \"{d}/logs\"; L=\"{d}/logs/events-$CHELA_AGENT_ID-$CHELA_SESSION_NAME-0-$$.jsonl\"\n{body}",
             d = "$(dirname \"$0\")"
@@ -4012,7 +5074,7 @@ mod tests {
     }
 
     /// Test (d): the child's pid was written by the script; it must be reaped, never orphaned.
-    fn assert_reaped(f: &Fixture) {
+    pub(crate) fn assert_reaped(f: &Fixture) {
         let pid = std::fs::read_to_string(f.dir.join("pid")).expect("pid file");
         assert!(!alive(&pid), "orphan child {pid} survived");
     }
@@ -4023,7 +5085,7 @@ mod tests {
         let f = Fixture::new(
             "progress",
             &logging(&format!(
-                "echo $$ > \"$(dirname \"$0\")/pid\"\ni=0; while [ $i -lt 12 ]; do echo '{{\"type\":\"tool_call\"}}' >> \"$L\"; echo '{{\"type\":\"heartbeat\"}}' >> \"$L\"; sleep 0.25; i=$((i+1)); done\n{}",
+                "echo $$ > \"$(dirname \"$0\")/pid\"\ni=0; while [ $i -lt 12 ]; do echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"tool_call\"}}' >> \"$L\"; echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"heartbeat\"}}' >> \"$L\"; sleep 0.25; i=$((i+1)); done\n{}",
                 writes("done")
             )),
         );
@@ -4041,7 +5103,7 @@ mod tests {
         // (b) + (d)
         let f = Fixture::new(
             "stall",
-            &logging("echo $$ > \"$(dirname \"$0\")/pid\"\nwhile :; do echo '{\"type\":\"heartbeat\"}' >> \"$L\"; sleep 0.2; done"),
+            &logging(&format!("echo $$ > \"$(dirname \"$0\")/pid\"\ni=0; while [ \"$i\" -lt 15 ]; do printf '{{\"agent\":\"%s\",\"type\":\"heartbeat\"}}\\n' \"$CHELA_AGENT_ID\" >> \"$L\"; sleep 0.2; i=$((i+1)); done\n{}", writes("done"))),
         );
         let mut ctx = f.ctx();
         ctx.stall = Duration::from_secs(1);
@@ -4202,7 +5264,7 @@ mod tests {
         assert!(out.contains("done"), "{out}");
         let argv = f.argv();
         assert!(
-            argv.contains("--tools bash,read_file --system-prompt-file"),
+            argv.contains("--tools bash,read_file --trusted-path"),
             "{argv}"
         );
     }
@@ -4517,6 +5579,8 @@ mod tests {
             root: f.dir.canonicalize().unwrap(),
             trusted_paths: Vec::new(),
             paid_budget_dir: None,
+            mailbox_root: None,
+            mailbox_off: None,
         };
         let before = test_logs().len();
         let mut ex = crate::ChelaToolExecutor::new()
@@ -4547,6 +5611,8 @@ mod tests {
             root: path.parent().unwrap().to_path_buf(),
             trusted_paths: Vec::new(),
             paid_budget_dir: None,
+            mailbox_root: None,
+            mailbox_off: None,
         };
         let path = path.to_str().unwrap();
         let error =
@@ -4628,7 +5694,7 @@ mod tests {
         }
     }
 
-    fn wait_for_file(path: &std::path::Path) {
+    pub(crate) fn wait_for_file(path: &std::path::Path) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !path.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -4654,29 +5720,49 @@ mod tests {
         }
     }
 
-    /// Runs one dispatch with a panic injected at `seam_point` (this test's thread only,
-    /// after `ready` exists); returns the dispatch result.
+    /// Installs the seam-panic hook for one test (the caller holds [`crate::SEAM_LOCK`]):
+    /// panics at `seam_point` on the test thread or on the named `chela-worker-*` thread,
+    /// after `ready` exists. Cleared on drop.
+    pub(crate) struct SeamPanicHook;
+    impl Drop for SeamPanicHook {
+        fn drop(&mut self) {
+            chela_policy::process_registry::set_seam_for_tests(None);
+        }
+    }
+    pub(crate) fn seam_panic_on_worker_thread(
+        seam_point: &'static str,
+        ready: PathBuf,
+        worker_name: Option<&'static str>,
+    ) -> SeamPanicHook {
+        let test_thread = std::thread::current().id();
+        chela_policy::process_registry::set_seam_for_tests(Some(Box::new(move |point| {
+            let worker_thread = worker_name
+                .is_some_and(|name| std::thread::current().name().is_some_and(|n| n == name));
+            if point == seam_point && (std::thread::current().id() == test_thread || worker_thread)
+            {
+                wait_for_file(&ready);
+                panic!("fixture panic at {seam_point}");
+            }
+        })));
+        SeamPanicHook
+    }
+
+    /// Runs one dispatch with a panic injected at `seam_point` (this test's thread or a
+    /// `chela-worker-*` thread, after `ready` exists); returns the dispatch result.
     fn dispatch_with_seam_panic(
         f: &Fixture,
         seam_point: &'static str,
         ready: &'static str,
     ) -> Result<String, ToolError> {
         // The seam hook is process-global: two tests installing and clearing it would race.
-        static SEAM_LOCK: Mutex<()> = Mutex::new(());
-        let _seam = SEAM_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _seam = crate::SEAM_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let ctx = Arc::new(f.ctx());
-        let test_thread = std::thread::current().id();
-        let ready = f.dir.join(ready);
-        chela_policy::process_registry::set_seam_for_tests(Some(Box::new(move |point| {
-            if point == seam_point && std::thread::current().id() == test_thread {
-                wait_for_file(&ready);
-                panic!("fixture panic at {seam_point}");
-            }
-        })));
+        let _hook = seam_panic_on_worker_thread(seam_point, f.dir.join(ready), None);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ctx.dispatch("w3d-seam-panic", CALL)
         }));
-        chela_policy::process_registry::set_seam_for_tests(None);
         outcome.expect("foreground dispatch catches the panic")
     }
 
@@ -5580,7 +6666,7 @@ mod tests {
         let f = Fixture::new("gate-read", &writes("done"));
         let (mut ctx, budget, seen) = budgeted(&f, with_spawns(1));
         let config = Arc::get_mut(&mut ctx).unwrap();
-        config.approval_tools.insert("bash".into());
+        config.ceiling = fixture_ceiling(&f.dir, |c| c.approval_tools = ["bash".into()].into());
         config.attendance = Some(SpawnAttendance {
             replay: SpawnReplay::default(),
             attendance: Arc::new(Unattended),
@@ -5600,9 +6686,9 @@ mod tests {
         ));
     }
 
-    struct ProposalProbe {
+    pub(crate) struct ProposalProbe {
         idle: AtomicBool,
-        rows: Mutex<Vec<String>>,
+        pub(crate) rows: Mutex<Vec<String>>,
     }
 
     impl chela_policy::Attendance for ProposalProbe {
@@ -5619,13 +6705,14 @@ mod tests {
         }
     }
 
-    fn proposal_probe(ctx: &mut Arc<SubagentContext>, idle: bool) -> Arc<ProposalProbe> {
+    pub(crate) fn proposal_probe(ctx: &mut Arc<SubagentContext>, idle: bool) -> Arc<ProposalProbe> {
         let probe = Arc::new(ProposalProbe {
             idle: AtomicBool::new(idle),
             rows: Mutex::default(),
         });
         let ctx = Arc::get_mut(ctx).unwrap();
-        ctx.approval_tools.insert("bash".into());
+        let dir = ctx.chela_bin.parent().expect("fixture dir");
+        ctx.ceiling = fixture_ceiling(dir, |c| c.approval_tools = ["bash".into()].into());
         ctx.attendance = Some(SpawnAttendance {
             replay: SpawnReplay::default(),
             attendance: probe.clone(),
@@ -5635,7 +6722,7 @@ mod tests {
         probe
     }
 
-    fn write_call(bg: bool) -> String {
+    pub(crate) fn write_call(bg: bool) -> String {
         call_for("write", if bg { BG } else { "" })
             .2
             .replace("\"rev\"", "\"fork\"")
@@ -6963,10 +8050,10 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         let log = dir.join("events-a-a-20261211T000000-77.jsonl");
         let lines = [
-            r#"{"type":"tool_call","name":"bash"}"#,
-            r#"{"type":"tool_call","name":"grep"}"#,
-            r#"{"type":"tool_call","name":"read_file"}"#,
-            r#"{"type":"message","text":"x"}"#,
+            r#"{"agent":"a","type":"tool_call","name":"bash"}"#,
+            r#"{"agent":"a","type":"tool_call","name":"grep"}"#,
+            r#"{"agent":"a","type":"tool_call","name":"read_file"}"#,
+            r#"{"agent":"a","type":"message","text":"x"}"#,
         ];
         std::fs::write(&log, format!("{}\n", lines.join("\n"))).expect("log");
         let mut progress = Progress::new("a", std::time::SystemTime::now());
@@ -6979,18 +8066,149 @@ mod tests {
             .append(true)
             .open(&log)
             .expect("open");
-        std::io::Write::write_all(&mut more, b"{\"type\":\"heartbeat\"}\n").expect("w");
+        std::io::Write::write_all(&mut more, b"{\"agent\":\"a\",\"type\":\"heartbeat\"}\n")
+            .expect("w");
         assert_eq!(
             progress.advance(&dir, 77),
             None,
             "a heartbeat is not progress"
         );
-        std::io::Write::write_all(&mut more, b"{\"type\":\"tool_result\"}\n").expect("w");
+        std::io::Write::write_all(&mut more, b"{\"agent\":\"a\",\"type\":\"tool_result\"}\n")
+            .expect("w");
         assert_eq!(
             progress.advance(&dir, 77),
             Some((3, Some("read_file".to_string())))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f212_final_progress_drains_all_chunks_after_last_poll() {
+        let scratch = Scratch::new().unwrap();
+        let log = scratch.0.join("events-a-a-stamp-77.jsonl");
+        let record = "{\"agent\":\"a\",\"type\":\"tool_call\",\"name\":\"read_file\"}\n";
+        std::fs::write(&log, record).unwrap();
+        let mut progress = Progress::new("a", SystemTime::now());
+        assert_eq!(progress.advance(&scratch.0, 77).unwrap().0, 1);
+
+        let count = (256 * 1024) / record.len() + 10;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        use std::io::Write;
+        file.write_all(record.repeat(count).as_bytes()).unwrap();
+        writeln!(
+            file,
+            "{{\"agent\":\"a\",\"type\":\"tool_call\",\"name\":\"{}\"}}",
+            "x".repeat(256 * 1024)
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{{\"agent\":\"a\",\"type\":\"tool_call\",\"name\":\"last\"}}"
+        )
+        .unwrap();
+        drop(file);
+
+        assert_eq!(
+            progress.finish(&scratch.0, 77),
+            Some((count + 2, Some("last".to_owned())))
+        );
+        assert_eq!(progress.finish(&scratch.0, 77), None);
+    }
+
+    #[test]
+    fn f212_final_progress_ignores_appends_after_snapshot() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let scan = std::thread::spawn(move || {
+            let scratch = Scratch::new().unwrap();
+            let log = scratch.0.join("events-a-a-stamp-77.jsonl");
+            let before = "{\"agent\":\"a\",\"type\":\"tool_call\",\"name\":\"before\"}\n";
+            let after = b"{\"agent\":\"a\",\"type\":\"tool_call\",\"name\":\"after\"}\n";
+            let count = 256 * 1024 / before.len() + 2;
+            std::fs::write(&log, before.repeat(count)).unwrap();
+            let _lock = crate::SEAM_LOCK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let thread = std::thread::current().id();
+            chela_policy::process_registry::set_seam_for_tests(Some(Box::new(move |point| {
+                if point == "subagent-progress-after-snapshot"
+                    && std::thread::current().id() == thread
+                {
+                    use std::io::Write;
+                    // A single fixed-size append; no writer survives the hook.
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&log)
+                        .unwrap()
+                        .write_all(after)
+                        .unwrap();
+                }
+            })));
+            let hook = SeamPanicHook;
+            let mut progress = Progress::new("a", SystemTime::now());
+            let final_count = progress.finish(&scratch.0, 77);
+            drop(hook);
+            let next_count = progress.advance(&scratch.0, 77);
+            send.send((count, final_count, next_count)).unwrap();
+        });
+        let (count, final_count, next_count) = receive
+            .recv_timeout(Duration::from_secs(10))
+            .expect("final scan did not complete within the deadline");
+        scan.join().unwrap();
+        assert_eq!(final_count, Some((count, Some("before".to_owned()))));
+        assert_eq!(next_count, Some((count + 1, Some("after".to_owned()))));
+    }
+
+    #[test]
+    fn f212_progress_rejects_wrong_dispatch_identity() {
+        let scratch = Scratch::new().unwrap();
+        let log = scratch.0.join("events-a-a-stamp-77.jsonl");
+        std::fs::write(
+            &log,
+            "{\"agent\":\"another-dispatch\",\"pid\":77,\"type\":\"tool_call\"}\n",
+        )
+        .unwrap();
+        let mut progress = Progress::new("a", SystemTime::now());
+        assert_eq!(progress.advance(&scratch.0, 77), None, "wrong dispatch");
+        let mut more = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+        use std::io::Write;
+        for (event, case) in [
+            (r#"{"type":"message"}"#, "missing dispatch"),
+            (r#"{"agent":"a","pid":78,"type":"message"}"#, "wrong pid"),
+            (
+                r#"{"agent":"a","pid":null,"type":"message"}"#,
+                "invalid pid",
+            ),
+        ] {
+            writeln!(more, "{event}").unwrap();
+            assert_eq!(progress.advance(&scratch.0, 77), None, "{case}");
+        }
+        for event in [
+            r#"{"agent":"a","pid":77,"type":"message"}"#,
+            r#"{"agent":"a","type":"message"}"#,
+        ] {
+            writeln!(more, "{event}").unwrap();
+            assert_eq!(progress.advance(&scratch.0, 77), Some((0, None)));
+        }
+    }
+
+    #[test]
+    fn f189_progress_discards_an_oversized_record_and_resumes_at_the_next_line() {
+        let scratch = Scratch::new().unwrap();
+        let log = scratch.0.join("events-a-a-stamp-77.jsonl");
+        let mut input = b"{\"agent\":\"a\",\"type\":\"message\",\"text\":\"".to_vec();
+        input.extend(std::iter::repeat_n(b'x', 256 * 1024));
+        input.extend_from_slice(b"\"}\n");
+        std::fs::write(&log, input).unwrap();
+        let mut progress = Progress::new("a", SystemTime::now());
+        assert_eq!(progress.advance(&scratch.0, 77), None);
+        assert_eq!(
+            progress.advance(&scratch.0, 77),
+            None,
+            "oversized line completed without progress"
+        );
+        let mut more = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+        std::io::Write::write_all(&mut more, b"{\"agent\":\"a\",\"type\":\"turn_end\"}\n").unwrap();
+        assert_eq!(progress.advance(&scratch.0, 77), Some((0, None)));
     }
 
     /// The hook's events, and each note it drained with the index of its `Note` event.
@@ -7278,7 +8496,14 @@ mod tests {
         let _ = ctx
             .run_blocking("c", &input.to_string())
             .expect_err("no binary");
-        assert!(seen.lock().unwrap().notes.is_empty());
+        // Only the spawn refusal itself is noted ([agents], chela#114 A1), never the floor.
+        let notes = &seen.lock().unwrap().notes;
+        assert!(
+            notes
+                .iter()
+                .all(|(_, l)| l.starts_with("[agents] cannot start")),
+            "{notes:?}"
+        );
         let mut ctx = f.ctx();
         ctx.caller_timeout_floor = Duration::from_secs(95);
         ctx.chela_bin = f.dir.join("does-not-exist");
@@ -7323,7 +8548,7 @@ mod tests {
         let f = Fixture::new(
             "final-scan",
             &logging(&format!(
-                "sleep 0.05\nfor i in 1 2 3; do echo '{{\"type\":\"tool_call\",\"name\":\"grep\"}}' >> \"$L\"; done\n{}",
+                "sleep 0.05\nfor i in 1 2 3; do echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"tool_call\",\"name\":\"grep\"}}' >> \"$L\"; done\n{}",
                 writes("done")
             )),
         );
@@ -7341,7 +8566,7 @@ mod tests {
             "three",
             &logging(&format!(
                 "case \"$CHELA_PARENT_CALL_ID\" in a*) N=2;; b*) N=3;; *) N=4;; esac\n\
-                 i=0; while [ $i -lt $N ]; do echo '{{\"type\":\"tool_call\",\"name\":\"read_file\"}}' >> \"$L\"; i=$((i+1)); done\n\
+                 i=0; while [ $i -lt $N ]; do echo '{{\"agent\":\"'\"$CHELA_AGENT_ID\"'\",\"type\":\"tool_call\",\"name\":\"read_file\"}}' >> \"$L\"; i=$((i+1)); done\n\
                  while [ ! -f \"$(dirname \"$0\")/go\" ]; do sleep 0.05; done\n{}\n\
                  case \"$CHELA_PARENT_CALL_ID\" in c*) exit 1;; esac",
                 writes("done")
@@ -7442,5 +8667,598 @@ mod tests {
         assert_eq!(on.len(), 1, "{on:?}");
         assert_eq!(on, off);
         assert_eq!(done, Some(3));
+    }
+
+    // ---- chela#43 P3-d1: `run_granted` (typed in-process outcome, supervisor grant,
+    // per-call cancel) ----
+
+    /// The `--tools` value of the child's last argv (`None` when the flag was not passed).
+    fn child_tools(f: &Fixture) -> Option<String> {
+        f.argv0()
+            .windows(2)
+            .find(|w| w[0] == "--tools")
+            .map(|w| w[1].clone())
+    }
+
+    fn tool_set(tools: Option<String>) -> BTreeSet<String> {
+        tools
+            .unwrap_or_default()
+            .split(',')
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// chela#43 P3-d1 (I2, one grant one carve): `run_granted` never calls
+    /// `ceiling.admit`. The task guard has no allowance left after the supervisor's one
+    /// admit, so a second admit inside would refuse with `BudgetExhausted`; the child
+    /// still runs, its `--tools` is exactly `allowed_for(def, grant.tools())`, and the
+    /// single carve is charged once.
+    #[test]
+    fn run_granted_uses_the_grant_and_never_admits() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ledger = BudgetLedger::new(tmp.path().join("chela-p3d1-i2.db"), 1_000_000);
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(100)));
+        let f = Fixture::new("grant-i2", &writes("done"));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |_| {})
+            .with_budget(Arc::clone(&guard), 1.0)
+            .0;
+        let input: AgentInput = serde_json::from_str(CALL).expect("input");
+        let def = ctx.registry.resolve("rev").expect("rev def");
+        let grant = ctx
+            .ceiling
+            .admit(&Request::default())
+            .expect("the supervisor's one admit");
+        assert_eq!(
+            guard.remaining(),
+            Some(0),
+            "the one admit carved the whole allowance"
+        );
+        let expected = allowed_for(def, grant.tools()).0;
+        let out = ctx.run_granted(
+            "ledger-i2",
+            input,
+            grant,
+            CancellationToken::new(),
+            None,
+            None,
+        );
+        let result = match out {
+            InprocOutcome::Ran(result) => result,
+            other => panic!("expected Ran(Completed), got {other:?}"),
+        };
+        assert_eq!(result.status, WorkerStatus::Completed, "{result:?}");
+        assert_eq!(result.summary, "done", "{result:?}");
+        assert!(expected.contains("read_file"), "{expected:?}");
+        assert_eq!(
+            tool_set(child_tools(&f)),
+            expected,
+            "the child's --tools is allowed_for(def, grant.tools())"
+        );
+        assert_eq!(
+            guard.remaining(),
+            Some(0),
+            "one carve charged once (a second admit would have carved again or refused)"
+        );
+    }
+
+    /// R0 §4 / P3-d1 parity: the same definition through the `agent` path (`run_blocking`,
+    /// the parent ceiling) and the ledger path (`run_granted`, a narrow grant admitted for
+    /// the same tools) gives the child the same `--tools`. The grant is narrower than the
+    /// parent's tools, so using `Request::default()` instead of the grant would show.
+    #[test]
+    fn ledger_and_agent_paths_same_tools_for_def() {
+        for def in ["rev", "fork"] {
+            let call = CALL.replace("\"rev\"", &format!("\"{def}\""));
+            // Agent path: the parent ceiling exposes only `read_file`.
+            let agent_f = Fixture::new(&format!("parity-agent-{def}"), &writes("agent"));
+            let mut agent_ctx = agent_f.ctx();
+            agent_ctx.ceiling = fixture_ceiling(&agent_f.dir, |c| {
+                c.tools = ["read_file".to_string()].into();
+            });
+            agent_ctx
+                .run_blocking(&format!("agent-{def}"), &call)
+                .expect("agent path runs");
+
+            // Ledger path: the parent ceiling exposes `bash` too, but the supervisor's
+            // grant only asked for `read_file`.
+            let ledger_f = Fixture::new(&format!("parity-ledger-{def}"), &writes("ledger"));
+            let ledger_ctx = ledger_f.ctx();
+            let grant = ledger_ctx
+                .ceiling
+                .admit(&Request {
+                    tools: Some(vec!["read_file".to_string()]),
+                    ..Request::default()
+                })
+                .expect("admit the narrower grant");
+            let input: AgentInput = serde_json::from_str(&call).expect("input");
+            let out = ledger_ctx.run_granted(
+                &format!("ledger-{def}"),
+                input,
+                grant,
+                CancellationToken::new(),
+                None,
+                None,
+            );
+            assert!(
+                matches!(out, InprocOutcome::Ran(_)),
+                "{def}: expected Ran, got {out:?}"
+            );
+
+            let agent_tools = child_tools(&agent_f);
+            let ledger_tools = child_tools(&ledger_f);
+            assert_eq!(agent_tools, ledger_tools, "{def}: same --tools");
+            assert_eq!(
+                tool_set(ledger_tools),
+                BTreeSet::from(["read_file".to_string()]),
+                "{def}: the grant narrowed the child's tools"
+            );
+        }
+    }
+
+    /// chela#43 P3-d1 typed outcome (L14 basis): an unattended write-capable child at
+    /// `run_granted`'s gate is `Proposed(id)` and never spawned.
+    #[test]
+    fn run_granted_unattended_write_capable_is_proposed_and_never_spawns() {
+        let f = Fixture::new("grant-proposal", "exit 99");
+        let mut ctx = Arc::new(f.ctx());
+        let probe = proposal_probe(&mut ctx, true);
+        let input: AgentInput = serde_json::from_str(&write_call(false)).expect("input");
+        let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
+        let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
+        let out = ctx.run_granted(
+            "ledger-proposal",
+            input,
+            grant,
+            CancellationToken::new(),
+            None,
+            None,
+        );
+        assert_eq!(out, InprocOutcome::Proposed(7));
+        assert_eq!(probe.rows.lock().unwrap().len(), 1, "one proposal recorded");
+        assert_eq!(
+            SUBAGENT_SPAWNS.with(std::cell::Cell::get),
+            before,
+            "no child spawned for a proposal"
+        );
+        assert!(!f.dir.join("argv").exists(), "no child ran");
+    }
+
+    /// chela#43 P3-d1: a per-call token already cancelled refuses in the gate
+    /// (`Refused("interrupted")`) before any child is spawned.
+    #[test]
+    fn run_granted_cancelled_before_start_is_refused_without_spawn() {
+        let f = Fixture::new("grant-refused", "exit 99");
+        let ctx = f.ctx();
+        let input: AgentInput = serde_json::from_str(CALL).expect("input");
+        let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
+        let out = ctx.run_granted("ledger-refused", input, grant, cancel, None, None);
+        assert_eq!(out, InprocOutcome::Refused("interrupted".to_string()));
+        assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before);
+        assert!(!f.dir.join("argv").exists(), "no child spawned");
+    }
+
+    /// chela#43 P3-d1 per-call cancel: cancelling the token `run_granted` was given stops
+    /// that child (TERM, grace, KILL) and reaps it -> `Ran(Stopped)`; the session token
+    /// and other children are untouched.
+    #[test]
+    fn run_granted_per_call_cancel_stops_and_reaps_the_child() {
+        let f = Fixture::new(
+            "grant-cancel",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30",
+        );
+        let ctx = f.ctx();
+        let input: AgentInput = serde_json::from_str(CALL).expect("input");
+        let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let pid_path = f.dir.join("pid");
+        let waiter = std::thread::spawn(move || {
+            wait_for_file(&pid_path);
+            trigger.cancel();
+        });
+        let out = ctx.run_granted("ledger-cancel", input, grant, cancel, None, None);
+        waiter.join().expect("cancel trigger thread");
+        match out {
+            InprocOutcome::Ran(result) => {
+                assert_eq!(result.status, WorkerStatus::Stopped, "{result:?}");
+                assert_eq!(result.exit_reason, "interrupted", "{result:?}");
+            }
+            other => panic!("expected Ran(Stopped), got {other:?}"),
+        }
+        assert_reaped(&f);
+    }
+
+    fn capture_notes(ctx: &mut SubagentContext) -> Arc<Mutex<Vec<SubagentNote>>> {
+        let seen: Arc<Mutex<Vec<SubagentNote>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        ctx.on_note = Some(Arc::new(move |note| {
+            sink.lock().expect("lock").push(note);
+            Ok(())
+        }));
+        seen
+    }
+
+    /// chela#43 P3-d1 review M1: `run_granted` applies the same input validation as
+    /// `parse_input` (`timeout_secs: 0`, `items` without background) and refuses through
+    /// the decision note, never spawning.
+    #[test]
+    fn run_granted_refuses_invalid_input_with_a_decision_note() {
+        for (tag, call, expect) in [
+            (
+                "timeout",
+                r#"{"subagent_type":"rev","description":"d","prompt":"look","timeout_secs":0}"#,
+                "invalid agent input: timeout_secs must be at least 1",
+            ),
+            (
+                "items",
+                r#"{"subagent_type":"rev","description":"d","prompt":"look","items":["x"]}"#,
+                "invalid agent input: items requires run_in_background: true",
+            ),
+        ] {
+            let f = Fixture::new(&format!("grant-invalid-{tag}"), &writes("done"));
+            let mut ctx = f.ctx();
+            let seen = capture_notes(&mut ctx);
+            let input: AgentInput = serde_json::from_str(call).expect("input");
+            let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
+            let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
+            let out = ctx.run_granted(
+                "ledger-invalid",
+                input,
+                grant,
+                CancellationToken::new(),
+                None,
+                None,
+            );
+            assert_eq!(out, InprocOutcome::Refused(expect.to_string()));
+            assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before);
+            assert!(!f.dir.join("argv").exists(), "{tag}: no child spawned");
+            let seen = seen.lock().unwrap();
+            assert!(
+                matches!(
+                    seen.as_slice(),
+                    [SubagentNote::Decision {
+                        decision: Decision {
+                            downgraded_to: Down::Refused,
+                            reason: "invalid_input",
+                            ..
+                        },
+                        ..
+                    }]
+                ),
+                "{tag}: {seen:?}"
+            );
+        }
+    }
+
+    /// chela#43 P3-d1 review M2: the `run_in_background` refusal in `run_granted` goes
+    /// through `self.refuse` (a Decision note), not a bare `Refused`.
+    #[test]
+    fn run_granted_background_refusal_emits_a_decision_note() {
+        let f = Fixture::new("grant-bg-refusal", &writes("done"));
+        let mut ctx = f.ctx();
+        let seen = capture_notes(&mut ctx);
+        let input: AgentInput = serde_json::from_str(&call_for("bg", BG).2).expect("input");
+        let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
+        let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
+        let out = ctx.run_granted(
+            "ledger-bg",
+            input,
+            grant,
+            CancellationToken::new(),
+            None,
+            None,
+        );
+        assert_eq!(
+            out,
+            InprocOutcome::Refused(
+                "run_granted does not take run_in_background; use dispatch".to_string()
+            )
+        );
+        assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before);
+        assert!(!f.dir.join("argv").exists(), "no child spawned");
+        let seen = seen.lock().unwrap();
+        assert!(
+            matches!(
+                seen.as_slice(),
+                [SubagentNote::Decision {
+                    decision: Decision {
+                        downgraded_to: Down::Refused,
+                        reason: "invalid_input",
+                        ..
+                    },
+                    ..
+                }]
+            ),
+            "{seen:?}"
+        );
+    }
+
+    /// chela#43 P3-d1 review M3: the gate's `write_capable` comes from the tools the child
+    /// will actually get (`allowed_for(def, grant.tools())`), not from the context ceiling:
+    /// a write-capable grant under a read-only context ceiling is still Proposed, and a
+    /// read-only grant under a write-capable ceiling runs.
+    #[test]
+    fn run_granted_gate_write_capable_uses_the_grant_not_the_ceiling() {
+        let f = Fixture::new("grant-m3", &writes("ran"));
+        let mut ctx = Arc::new(f.ctx());
+        let probe = proposal_probe(&mut ctx, true);
+        let input: AgentInput = serde_json::from_str(&write_call(false)).expect("input");
+        let grant = ctx
+            .ceiling
+            .admit(&Request::default())
+            .expect("write-capable grant");
+        let ctx_mut = Arc::get_mut(&mut ctx).unwrap();
+        // The context ceiling now exposes only a read tool, while the grant stays write-capable.
+        ctx_mut.ceiling = fixture_ceiling(&f.dir, |c| {
+            c.tools = ["read_file".to_string()].into();
+            c.approval_tools = ["bash".to_string()].into();
+        });
+        let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
+        let out = ctx.run_granted(
+            "ledger-m3",
+            input,
+            grant,
+            CancellationToken::new(),
+            None,
+            None,
+        );
+        assert_eq!(out, InprocOutcome::Proposed(7));
+        assert_eq!(probe.rows.lock().unwrap().len(), 1, "one proposal recorded");
+        assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before);
+        assert!(
+            !f.dir.join("argv").exists(),
+            "no child ran for a write-capable grant"
+        );
+
+        // Reverse: a read-only grant under a write-capable ceiling runs (not Proposed).
+        let f2 = Fixture::new("grant-m3-read", &writes("ran"));
+        let mut ctx2 = Arc::new(f2.ctx());
+        let probe2 = proposal_probe(&mut ctx2, true);
+        let input2: AgentInput = serde_json::from_str(&write_call(false)).expect("input");
+        let grant2 = ctx2
+            .ceiling
+            .admit(&Request {
+                tools: Some(vec!["read_file".to_string()]),
+                ..Request::default()
+            })
+            .expect("read-only grant");
+        let out2 = ctx2.run_granted(
+            "ledger-m3-read",
+            input2,
+            grant2,
+            CancellationToken::new(),
+            None,
+            None,
+        );
+        assert!(
+            matches!(out2, InprocOutcome::Ran(_)),
+            "a read-only grant is not write-capable: {out2:?}"
+        );
+        assert!(
+            probe2.rows.lock().unwrap().is_empty(),
+            "no proposal for a read-only grant"
+        );
+    }
+
+    /// chela#43 P3-d1 review L5: a child's `exit_reason` is capped (500 chars) and flagged
+    /// `truncated`, like the summary, so an oversized reason never bloats the WorkerResult.
+    #[test]
+    fn run_granted_caps_a_long_exit_reason() {
+        let f = Fixture::new(
+            "grant-exit-reason",
+            "while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
+             LONG=$(printf '%0600d' 0 | tr '0' 'x')\n\
+             printf '{\"summary\":\"ok\",\"exit_reason\":\"%s\"}' \"$LONG\" > \"$R\"",
+        );
+        let ctx = f.ctx();
+        let input: AgentInput = serde_json::from_str(CALL).expect("input");
+        let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
+        let out = ctx.run_granted(
+            "ledger-long-reason",
+            input,
+            grant,
+            CancellationToken::new(),
+            None,
+            None,
+        );
+        let result = match out {
+            InprocOutcome::Ran(result) => result,
+            other => panic!("expected Ran(Completed), got {other:?}"),
+        };
+        assert_eq!(result.status, WorkerStatus::Completed, "{result:?}");
+        assert_eq!(result.exit_reason.chars().count(), 500, "{result:?}");
+        assert!(result.truncated, "{result:?}");
+    }
+
+    /// chela#43 P3-d1 per-call cancel: only that child is stopped; a sibling child keeps
+    /// running and completes, and the process-wide session token is not cancelled.
+    #[test]
+    fn run_granted_per_call_cancel_leaves_a_sibling_and_the_session_token_alone() {
+        let cancelled_f = Fixture::new(
+            "grant-cancel-sibling",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30",
+        );
+        let sibling_f = Fixture::new(
+            "grant-cancel-other",
+            &format!("sleep 1\n{}", writes("sibling")),
+        );
+        let ctx_c = Arc::new(cancelled_f.ctx());
+        let ctx_s = Arc::new(sibling_f.ctx());
+        let input_c: AgentInput = serde_json::from_str(CALL).expect("input");
+        let input_s: AgentInput = serde_json::from_str(CALL).expect("input");
+        let grant_c = ctx_c.ceiling.admit(&Request::default()).expect("grant");
+        let grant_s = ctx_s.ceiling.admit(&Request::default()).expect("grant");
+        let cancel_c = CancellationToken::new();
+        let trigger = cancel_c.clone();
+        let pid_path = cancelled_f.dir.join("pid");
+        let sibling = std::thread::spawn(move || {
+            ctx_s.run_granted(
+                "ledger-sibling",
+                input_s,
+                grant_s,
+                CancellationToken::new(),
+                None,
+                None,
+            )
+        });
+        let waiter = std::thread::spawn(move || {
+            wait_for_file(&pid_path);
+            trigger.cancel();
+        });
+        let out_c = ctx_c.run_granted("ledger-cancelled", input_c, grant_c, cancel_c, None, None);
+        waiter.join().expect("cancel trigger thread");
+        let out_s = sibling.join().expect("sibling thread");
+        match out_c {
+            InprocOutcome::Ran(result) => {
+                assert_eq!(result.status, WorkerStatus::Stopped, "{result:?}");
+            }
+            other => panic!("expected Ran(Stopped), got {other:?}"),
+        }
+        match out_s {
+            InprocOutcome::Ran(result) => {
+                assert_eq!(result.status, WorkerStatus::Completed, "{result:?}");
+                assert_eq!(result.summary, "sibling", "{result:?}");
+            }
+            other => panic!("expected sibling Ran(Completed), got {other:?}"),
+        }
+        assert!(
+            chela_kernel::interrupt::session_token().is_none_or(|t| !t.is_cancelled()),
+            "the session token stays uncancelled"
+        );
+        assert_reaped(&cancelled_f);
+    }
+
+    /// chela#145 items 8 and 10b: the reserve of a real subagent's carve.
+    #[cfg(unix)]
+    mod reserve {
+        use super::*;
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        use chela_kernel::capability::{Request, SpawnRequest, SpawnedChild};
+
+        fn guard(tag: &str) -> (tempfile::TempDir, Arc<TaskGuard>) {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let ledger = BudgetLedger::new(tmp.path().join(format!("{tag}.db")), 1_000_000);
+            (tmp, Arc::new(TaskGuard::new(ledger, None, Some(100))))
+        }
+
+        /// A real launch through the ceiling: the child holds a charged 50 carve.
+        fn spawn_carved(f: &Fixture, guard: &Arc<TaskGuard>) -> SpawnedChild {
+            let ceiling = fixture_ceiling(&f.dir, |_| {})
+                .with_budget(Arc::clone(guard), 0.5)
+                .0;
+            let prepared = ceiling.admit(&Request::default()).expect("admit").render();
+            let mut req = SpawnRequest::new(f.dir.join("fake-chela"));
+            req.stdin = Some(Stdio::null());
+            req.stdout = Some(Stdio::null());
+            req.stderr = Some(Stdio::null());
+            req.process_group = Some(0);
+            let spawned = prepared.spawn_with(req, |s| spawn_with_retry(s, || false));
+            spawned.expect("spawn")
+        }
+
+        fn kill_and_reap(pid: i32) {
+            // SAFETY: ends the test's own child group and reaps its leader.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::waitpid(pid, std::ptr::null_mut(), 0);
+            }
+        }
+
+        /// The missing coverage: a real subagent with a live child across a reset. The next
+        /// task cannot spend the carve while the child runs; it is freed when the run ends.
+        #[test]
+        fn live_child_keeps_its_carve_across_a_reset() {
+            let (_tmp, guard) = guard("live-reset");
+            let dir = tempfile::tempdir().expect("ready dir");
+            let ready = dir.path().join("ready");
+            let f = Fixture::new(
+                "reserve-live",
+                &format!("touch '{}'; sleep 30", ready.display()),
+            );
+            let mut ctx = f.ctx();
+            ctx.ceiling = fixture_ceiling(&f.dir, |_| {})
+                .with_budget(Arc::clone(&guard), 0.5)
+                .0;
+            let token = CancellationToken::new();
+            ctx.cancel = Some(token.clone());
+            std::thread::scope(|scope| {
+                let run = scope.spawn(|| ctx.run_blocking("c", CALL));
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !ready.exists() {
+                    assert!(Instant::now() < deadline, "the child never started");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(guard.reset().held_by_live_children, 50);
+                // The new task has 50 left, not a full cap, while the child runs.
+                assert_eq!(guard.remaining(), Some(50));
+                token.cancel();
+                let _ = run.join().expect("run thread");
+            });
+            assert_eq!(
+                guard.remaining(),
+                Some(100),
+                "freed after the confirmed reap"
+            );
+        }
+
+        /// A reserve is freed by a confirmed reap, and by nothing earlier.
+        #[test]
+        fn reserve_is_released_on_a_confirmed_reap_only() {
+            let (_tmp, guard) = guard("confirmed");
+            let f = Fixture::new("reserve-confirmed", "sleep 30");
+            let owner = ReapOwner::new(spawn_carved(&f, &guard));
+            guard.reset();
+            assert!(owner.terminate().is_none(), "the leader ends on SIGTERM");
+            assert!(matches!(owner.state(), reap::LeaderState::Reaped(_)));
+            assert_eq!(guard.remaining(), Some(50), "held while the owner lives");
+            drop(owner);
+            assert_eq!(guard.remaining(), Some(100));
+        }
+
+        /// A leader reaped elsewhere has no exit status for us: the reserve is leaked, so the
+        /// carve stays charged, through a reset as well.
+        #[test]
+        fn reserve_leaks_when_the_leader_was_reaped_elsewhere() {
+            let (_tmp, guard) = guard("elsewhere");
+            let f = Fixture::new("reserve-elsewhere", "exit 0");
+            let ctx = f.ctx();
+            let owner = ReapOwner::new(spawn_carved(&f, &guard));
+            let pid = owner.pid() as i32;
+            let group =
+                TrackedGroup::with_owner(owner.pid(), ReapOwner::sweep_handle(&owner)).unwrap();
+            // SAFETY: reaps the leader this test spawned.
+            assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+            let outcome = ctx.wait("c", &owner, None, group, "a", SystemTime::now(), None, None);
+            assert!(
+                matches!(outcome, Wait::Failed(_)),
+                "{}",
+                outcome_name(&outcome)
+            );
+            assert!(matches!(owner.state(), reap::LeaderState::ReapedElsewhere));
+            drop(owner);
+            assert_eq!(guard.remaining(), Some(50), "the carve stays charged");
+            assert_eq!(guard.reset().held_by_live_children, 50);
+            assert_eq!(guard.remaining(), Some(50), "and across a reset");
+        }
+
+        /// An owner dropped while its leader is unreaped (the child may still run) keeps the
+        /// carve charged across a reset.
+        #[test]
+        fn reserve_leaks_when_the_owner_drops_with_an_unreaped_leader() {
+            let (_tmp, guard) = guard("unreaped");
+            let f = Fixture::new("reserve-unreaped", "sleep 30");
+            let owner = ReapOwner::new(spawn_carved(&f, &guard));
+            let pid = owner.pid() as i32;
+            drop(owner);
+            assert_eq!(guard.reset().held_by_live_children, 50);
+            assert_eq!(guard.remaining(), Some(50));
+            kill_and_reap(pid);
+        }
     }
 }

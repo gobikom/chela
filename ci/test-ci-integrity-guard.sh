@@ -88,10 +88,17 @@ expect_ok "a base-branch CI change must not be attributed to the PR" base-moved
 for own in ci/test-gates-wired.sh ci/test-gate-dependencies.sh scripts/workflow-injection-gate.sh \
            scripts/workflow-ref-write-gate.sh ci/test-workflow-ref-write-gate.sh ci/test-guard-workflow.sh \
            scripts/ci-selftest-scope.sh ci/test-ci-selftest-scope.sh \
-           ci/test-runs-on-split.sh scripts/ci-provision.sh ci/test-vendored-skills.sh; do
+           ci/test-runs-on-split.sh scripts/ci-provision.sh scripts/ci-test.sh ci/provision-toolchain.sh \
+           ci/test-vendored-skills.sh ci/test-release-workflow.sh \
+           ci/test-release-publish.sh tools/release-publish.sh; do
   commit_on "feat/meta-$(basename "$own" | tr -c 'A-Za-z0-9\n' '-')" "$own"
   expect_reject "an unlabelled edit to $own" "$own"
 done
+
+# 7b. F2: the same toolchain-installer edit with the label passes and names the file.
+commit_on feat/meta-provision-labelled ci/provision-toolchain.sh
+out=$(HAS_LABEL=true "$GATE" "$BASE" HEAD 2>&1) || fail "guard rejected a labelled edit to ci/provision-toolchain.sh: $out"
+grep -qF 'ci/provision-toolchain.sh' <<<"$out" || fail "guard passed a labelled edit without naming ci/provision-toolchain.sh: $out"
 
 # 8. The guard's own files are guarded.
 for own in scripts/ci-integrity-guard.sh ci/test-ci-integrity-guard.sh .github/workflows/gate-rules-guard.yml; do

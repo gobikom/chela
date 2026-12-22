@@ -72,10 +72,37 @@ impl PinnedRoot {
         }
         Ok(())
     }
+
+    /// `fchdir` to the pinned fd in the child, right before exec. Async-signal-safe: one
+    /// `fchdir` and an errno read, no allocation and no lock after the fork. The fd is
+    /// `O_CLOEXEC` and lives for the process (`SESSION_ROOT` is never dropped).
+    pub(crate) fn pin_child(&self, cmd: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt as _;
+        let fd = self.fd.as_raw_fd();
+        // SAFETY: the closure only calls `fchdir` and reads errno.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fchdir(fd) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+    }
+
+    /// [`Self::unchanged`] for the file tools: an `io::Error`, the same fixed reason.
+    fn check_unchanged(&self) -> std::io::Result<()> {
+        self.unchanged(READ_FILE)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, ROOT_CHANGED))
+    }
 }
 
 /// The `root_changed` reason: fixed, so it names no server-side path.
 const ROOT_CHANGED: &str = "the session root was renamed, replaced or removed after it was pinned";
+
+/// The `changed`-during-open reason: fixed, so it names no server-side path (chela#55).
+const PATH_CHANGED: &str = "path changed during open";
 
 #[cfg(unix)]
 static SESSION_ROOT: std::sync::OnceLock<PinnedRoot> = std::sync::OnceLock::new();
@@ -112,6 +139,55 @@ pub(crate) fn installed_session_root() -> Option<&'static PinnedRoot> {
 #[cfg(not(unix))]
 pub(crate) fn installed_session_root() -> Option<&'static PinnedRoot> {
     None
+}
+
+/// chela#41: the file tools' fail-closed gate. `Ok` when no root is pinned (tests and
+/// legacy callers keep today's behaviour) or the pinned root is still the same
+/// directory at the same path; otherwise a `PermissionDenied` with the fixed
+/// [`ROOT_CHANGED`] reason, which names no path. The user restarts chela.
+///
+/// The gate sits in the shared resolver, so `await_reply`, `ping_reply` and the `agent_send`
+/// marker refuse the same way when the root moves (intended).
+///
+/// # Errors
+/// `PermissionDenied` once the pinned session root was renamed, replaced or removed.
+#[cfg(unix)]
+pub(crate) fn session_root_check() -> std::io::Result<()> {
+    match installed_session_root() {
+        None => Ok(()),
+        Some(root) => root.check_unchanged(),
+    }
+}
+
+/// chela#41 slice 2: run the child in the pinned session root by handle. When a root is
+/// pinned and `cwd` is that root's path, the child `fchdir`s to the pinned fd after std's own
+/// `chdir(cwd)`, so a pathname swapped in between the check and the exec is never entered.
+/// Any other `cwd` (no pin, or a different directory) is left exactly as it was.
+#[cfg(unix)]
+pub(crate) fn pin_child_cwd(cmd: &mut std::process::Command, cwd: &Path) {
+    if let Some(root) = installed_session_root() {
+        pin_child_cwd_for(root, cmd, cwd);
+    }
+}
+
+/// [`pin_child_cwd`] under an explicit root, so the wiring condition is testable.
+#[cfg(unix)]
+fn pin_child_cwd_for(root: &PinnedRoot, cmd: &mut std::process::Command, cwd: &Path) {
+    if root.path == cwd {
+        root.pin_child(cmd);
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn pin_child_cwd(_cmd: &mut std::process::Command, _cwd: &Path) {}
+
+/// Off unix nothing is pinned, so there is nothing to check.
+///
+/// # Errors
+/// Never.
+#[cfg(not(unix))]
+pub(crate) fn session_root_check() -> std::io::Result<()> {
+    Ok(())
 }
 
 /// chela#1433: no root was pinned at session start, so there is nothing to confine
@@ -319,16 +395,22 @@ pub(crate) fn open_confined_regular(
     check(&root.join(&relative))?;
 
     let io = |what: &str, e: std::io::Error| refuse("io", format!("{what} `{requested}`: {e}"));
-    let walk = |e: std::io::Error| match e.raw_os_error() {
-        Some(libc::ELOOP | libc::ENOTDIR) => refuse(
-            "symlink",
-            format!("`{requested}`: a path component is a symlink or not a directory"),
-        ),
-        // Only an attachment names a missing file; `read_file` keeps `io`.
-        Some(libc::ENOENT) if flavor.missing_is_not_found => {
-            refuse_as(flavor, "not_found", format!("`{requested}` does not exist"))
-        }
-        _ => io("cannot open", e),
+    // chela#312: a moved root outranks any walk error.
+    let walk = |e: std::io::Error| {
+        pinned
+            .unchanged(flavor)
+            .err()
+            .unwrap_or_else(|| match e.raw_os_error() {
+                Some(libc::ELOOP | libc::ENOTDIR) => refuse(
+                    "symlink",
+                    format!("`{requested}`: a path component is a symlink or not a directory"),
+                ),
+                // Only an attachment names a missing file; `read_file` keeps `io`.
+                Some(libc::ENOENT) if flavor.missing_is_not_found => {
+                    refuse_as(flavor, "not_found", format!("`{requested}` does not exist"))
+                }
+                _ => io("cannot open", e),
+            })
     };
     // chela#1433: the walk starts at the pinned fd, never at the root's pathname.
     seam(Stage::Walk, &root.join(&relative));
@@ -356,13 +438,7 @@ pub(crate) fn open_confined_regular(
     // pinned root, and pass policy under that name too.
     let resolved = fd_path(&fd).map_err(|e| io("cannot resolve", e))?;
     if resolved != root.join(&relative) {
-        return Err(refuse(
-            "changed",
-            format!(
-                "`{requested}`: path changed during open (now `{}`)",
-                resolved.display()
-            ),
-        ));
+        return Err(refuse("changed", format!("`{requested}`: {PATH_CHANGED}")));
     }
     check(&resolved)?;
 
@@ -785,6 +861,25 @@ mod tests {
         assert_eq!(rule(&result), "read_file.changed");
     }
 
+    /// chela#55: the `changed` refusal names the requested path, never the resolved
+    /// server-side one the object was found under.
+    #[test]
+    fn a_changed_during_open_refusal_names_no_server_path() {
+        let r = root("changed-leak");
+        let moved = format!("moved-MARK55-{}", std::process::id());
+        let (result, _) = read(&r, "sub/a.txt", &mut |stage, _| {
+            if stage == Stage::Opened {
+                std::fs::rename(r.join("sub"), r.join(&moved)).expect("rename");
+            }
+        });
+        let refusal = result.expect_err("refused");
+        assert_eq!(refusal.policy_id, "read_file.changed");
+        let reason = refusal.reason.clone();
+        assert!(!reason.contains("MARK55"), "{reason}");
+        assert!(!reason.contains(r.to_str().expect("utf8")), "{reason}");
+        assert!(reason.contains("`sub/a.txt`"), "{reason}");
+    }
+
     /// chela#1433 T4: a root renamed after the pin, or replaced by a new directory or a
     /// symlink under the same name, refuses `root_changed` before anything is checked
     /// or opened: nothing of the stand-in directory is read. This distinguishes the
@@ -840,6 +935,30 @@ mod tests {
                 }
             });
             assert_eq!(rule(&result), "read_file.root_changed", "{stage_at:?}");
+            let _ = std::fs::remove_dir_all(&away);
+        }
+    }
+
+    /// chela#312: a walk that fails after the root moved is `root_changed`, not `io`.
+    #[test]
+    fn a_failed_walk_after_a_root_rename_is_refused_as_root_changed() {
+        for (label, gone) in [("leaf", "sub/a.txt"), ("dir", "sub")] {
+            let r = root(&format!("walk-fail-{label}"));
+            let away = r.with_extension("away");
+            let _ = std::fs::remove_dir_all(&away);
+            let pinned = pin(&r);
+            let (result, _) = read_pinned(&pinned, "sub/a.txt", &mut |stage, _| {
+                if stage == Stage::Walk {
+                    std::fs::rename(&r, &away).expect("rename");
+                    let victim = away.join(gone);
+                    if victim.is_dir() {
+                        std::fs::remove_dir_all(victim).expect("rm dir");
+                    } else {
+                        std::fs::remove_file(victim).expect("rm file");
+                    }
+                }
+            });
+            assert_eq!(rule(&result), "read_file.root_changed", "{label}");
             let _ = std::fs::remove_dir_all(&away);
         }
     }
@@ -951,5 +1070,63 @@ mod tests {
             dir.join("sub/b.txt")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#41 slice 2: the child lands in the pinned directory by handle. std's own
+    /// `chdir("/")` runs first, so only the pre-exec `fchdir` can bring it back. After the
+    /// root is renamed it is still the original directory (now under its new name): the
+    /// pathname is never re-walked. Mutant: drop the `fchdir` and the child stays at `/`.
+    #[test]
+    fn pinned_child_runs_in_the_original_directory_by_handle() {
+        let dir = root("pin-child");
+        let pinned = pin(&dir);
+        let moved = dir.with_file_name(format!(
+            "{}-moved",
+            dir.file_name().expect("name").to_string_lossy()
+        ));
+        std::fs::rename(&dir, &moved).expect("rename the root");
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "pwd -P; ls"]).current_dir("/");
+        pinned.pin_child(&mut cmd);
+        let out = cmd.output().expect("spawn");
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).expect("utf8");
+        assert_eq!(text.lines().next(), moved.to_str(), "{text}");
+        assert!(text.lines().any(|l| l == "sub"), "{text}");
+        let _ = std::fs::remove_dir_all(&moved);
+    }
+
+    /// chela#41 slice 2: the wiring. `pin_child_cwd_for` pins the child only when `cwd` is
+    /// the pinned path, and then by handle: after a rename the child is still in the old
+    /// directory. A different `cwd` leaves the child where std put it. Mutant: force the
+    /// condition false (`root.path == cwd && false`) and the first half fails; force it
+    /// true and the second half fails.
+    #[test]
+    fn pin_child_cwd_for_pins_only_the_pinned_path() {
+        let dir = root("pin-child-wiring");
+        let pinned = pin(&dir);
+        let moved = dir.with_file_name(format!(
+            "{}-moved",
+            dir.file_name().expect("name").to_string_lossy()
+        ));
+        std::fs::rename(&dir, &moved).expect("rename the root");
+        let run = |cwd: &Path| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", "pwd -P"]).current_dir("/");
+            super::pin_child_cwd_for(&pinned, &mut cmd, cwd);
+            let out = cmd.output().expect("spawn");
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).expect("utf8")
+        };
+        assert_eq!(run(&pinned.path).trim_end(), moved.to_str().expect("utf8"));
+        let elsewhere = run(Path::new("/tmp"));
+        assert_eq!(
+            elsewhere.trim_end(),
+            std::fs::canonicalize("/")
+                .expect("root")
+                .to_str()
+                .expect("utf8")
+        );
+        let _ = std::fs::remove_dir_all(&moved);
     }
 }

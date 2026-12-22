@@ -12,9 +12,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
 sha2 = { workspace = true }
+finl_unicode = { workspace = true }
+unicode-normalization = { workspace = true }
 # chela#1012: the credential-shape pass of `redact_for_display` lives in
 # `chela_transport::scrub` (no chela-* deps of its own, so no cycle).
 chela-transport = { workspace = true }
+chela-policy = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

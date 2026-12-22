@@ -100,7 +100,7 @@ triggers() {
     ci/test-ci-target-dir.sh)
       printf '%s' '^scripts/ci-target-dir\.sh$|^ci/test-ci-target-dir\.sh$' ;;
     ci/test-prepush-fast.sh)
-      printf '%s' '^tools/prepush-fast\.sh$|^ci/test-prepush-fast\.sh$|^scripts/vendor-audit\.sh$|^scripts/loc-gate\.sh$' ;;
+      printf '%s' '^tools/prepush-fast\.sh$|^ci/test-prepush-fast\.sh$|^scripts/vendor-audit\.sh$|^scripts/loc-gate\.sh$|^ci/rust-toolchain\.version$|^ci/provision-toolchain\.sh$' ;;
     ci/test-ci-selftest-scope.sh)
       # It also reads the harness, to assert GATE_PATH_RE is identical in both files.
       printf '%s' "$ALWAYS_RE"'|^ci/test-gate-dependencies\.sh$' ;;

@@ -11,6 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::json::JsonValue;
+use crate::ledger::{LedgerClock, SystemClock};
+use crate::mailbox::{self, MailAck, SaveAcks};
 use crate::session::{ConversationMessage, Session, SessionError};
 use crate::usage::Spend;
 
@@ -42,20 +44,136 @@ pub struct ArchivedTaskRecord {
 pub enum StoreError {
     Io(std::io::Error),
     Sql(rusqlite::Error),
+    /// A read-only open that failed: the SQLite error (extended code kept) and whether a `stat`
+    /// afterwards found no file there. The `stat` only refines the kind; it never replaces the error.
+    Open {
+        sql: rusqlite::Error,
+        gone: bool,
+    },
     Session(SessionError),
     OwnershipLost,
     /// A model `set_goal` tried to replace a goal the operator (or a parent session) set.
     GoalProtected,
+    /// The ledger clock an acking save reads could not be read; the save wrote nothing (#95).
+    Clock(String),
 }
 
 impl Display for StoreError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(e) => write!(f, "{e}"),
-            Self::Sql(e) => write!(f, "{e}"),
+            Self::Sql(e) | Self::Open { sql: e, .. } => write!(f, "{e}"),
             Self::Session(e) => write!(f, "{e}"),
+            Self::Clock(e) => write!(f, "ledger clock: {e}"),
             Self::GoalProtected => write!(f, "the session goal was set by the operator or a parent session; set_goal cannot replace it — ask the operator to change it with /goal"),
             Self::OwnershipLost => write!(f, "session ownership was taken by another chela process (heartbeat lapsed >120s) — this session's persistence is now read-only"),
+        }
+    }
+}
+/// Why a store call failed, as a closed set (chela#121); [`StoreErrorKind::as_str`] is the fixed,
+/// non-secret token the ledger digest's `error` field carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreErrorKind {
+    /// The database file is gone.
+    MissingDb,
+    /// The OS refused access (a file mode, a read-only database).
+    Permission,
+    /// Another connection holds the lock (`BUSY`, `LOCKED`).
+    Locked,
+    /// A read-only handle cannot make, lock or recover the WAL or its `-shm` file.
+    ReadonlyWal,
+    /// The file is damaged or not a database (`CORRUPT`, `NOTADB`).
+    Corrupt,
+    /// SQLite could not open the file for a reason the OS error does not name.
+    CannotOpen,
+    /// The disk is full.
+    DiskFull,
+    /// The OS failed a read, write, sync or lock under SQLite (`IOERR*`).
+    IoFailure,
+    /// Any other io error.
+    Io,
+    /// An SQLite result code with no kind of its own; the code is kept.
+    Other(i32),
+    /// An rusqlite error that is not an SQLite failure (a conversion, a missing row).
+    Sql,
+    Clock,
+    /// Anything else from the session store.
+    Store,
+}
+
+impl StoreErrorKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingDb => "missing_db",
+            Self::Permission => "permission",
+            Self::Locked => "locked",
+            Self::ReadonlyWal => "readonly_wal",
+            Self::Corrupt => "corrupt",
+            Self::CannotOpen => "cannot_open",
+            Self::DiskFull => "disk_full",
+            Self::IoFailure => "io_failure",
+            Self::Io => "io",
+            Self::Other(_) => "other",
+            Self::Sql => "sql",
+            Self::Clock => "clock",
+            Self::Store => "store",
+        }
+    }
+
+    /// The token for human-readable text, keeping the SQLite result code for `Other(code)`
+    /// (`other(261)`) instead of dropping it (chela#134 Low). `as_str` stays the closed fixed
+    /// token that the digest's `error` field carries.
+    #[must_use]
+    pub fn describe(self) -> String {
+        match self {
+            Self::Other(code) => format!("other({code})"),
+            other => other.as_str().to_owned(),
+        }
+    }
+}
+
+/// The kind of one rusqlite error: a closed match over the result codes it names, and
+/// `Other(code)` (the code kept) for one it does not.
+fn sql_kind(e: &rusqlite::Error) -> StoreErrorKind {
+    use rusqlite::ffi::{self, ErrorCode as C};
+    use StoreErrorKind as K;
+    let rusqlite::Error::SqliteFailure(f, _) = e else {
+        return K::Sql;
+    };
+    match f.extended_code {
+        // A read-only handle that cannot recover, lock, create or place the WAL / -shm.
+        ffi::SQLITE_READONLY_RECOVERY
+        | ffi::SQLITE_READONLY_CANTLOCK
+        | ffi::SQLITE_READONLY_CANTINIT
+        | ffi::SQLITE_READONLY_DIRECTORY => return K::ReadonlyWal,
+        _ => {}
+    }
+    match f.code {
+        C::DatabaseBusy | C::DatabaseLocked => K::Locked,
+        C::DatabaseCorrupt | C::NotADatabase => K::Corrupt,
+        C::PermissionDenied | C::ReadOnly | C::AuthorizationForStatementDenied => K::Permission,
+        C::CannotOpen => K::CannotOpen,
+        C::DiskFull => K::DiskFull,
+        C::SystemIoFailure | C::NoLargeFileSupport => K::IoFailure,
+        // Every other code (the enum is non-exhaustive) keeps its number.
+        _ => K::Other(f.extended_code),
+    }
+}
+
+impl StoreError {
+    /// The failure's kind (never its text, which can quote a path or a statement).
+    #[must_use]
+    pub fn kind(&self) -> StoreErrorKind {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        match self {
+            Self::Io(e) if e.kind() == NotFound => StoreErrorKind::MissingDb,
+            Self::Io(e) if e.kind() == PermissionDenied => StoreErrorKind::Permission,
+            Self::Io(_) => StoreErrorKind::Io,
+            Self::Open { gone: true, .. } => StoreErrorKind::MissingDb,
+            Self::Open { sql, .. } | Self::Sql(sql) => sql_kind(sql),
+            Self::Clock(_) => StoreErrorKind::Clock,
+            Self::Session(_) | Self::OwnershipLost | Self::GoalProtected => StoreErrorKind::Store,
         }
     }
 }
@@ -289,8 +407,23 @@ impl SessionStore {
     }
 
     pub fn save_turn(&mut self, session: &Session, turn: u32, spend: &Spend) -> Result<()> {
+        self.save_turn_acking(session, turn, spend, &[], &SystemClock)
+            .map(drop)
+    }
+
+    /// `save_turn` that also acks `acks` and reconciles provenance in the same transaction
+    /// (`mailbox` I5-ack). An ack outcome never fails the save; an unreadable clock does.
+    pub fn save_turn_acking(
+        &mut self,
+        session: &Session,
+        turn: u32,
+        spend: &Spend,
+        acks: &[MailAck],
+        clock: &dyn LedgerClock,
+    ) -> Result<SaveAcks> {
         let tx = write_transaction(&mut self.db)?;
-        sync_messages_in_tx(&tx, &self.session_id, session, turn)?;
+        let (sid, tok) = (&self.session_id, &self.owner_token);
+        let acked = sync_and_ack_in_tx(&tx, sid, tok, session, turn, acks, clock)?;
         tx.execute(
             &format!("UPDATE sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), {SPEND_SET} WHERE id=?1 AND owner_token=?2"),
             params![self.session_id, self.owner_token, spend.usd, spend.calls, spend.usage_missing_calls, spend.unpriced_calls],
@@ -300,7 +433,7 @@ impl SessionStore {
         }
         tx.commit()?;
         self.degraded = false;
-        Ok(())
+        Ok(acked)
     }
 
     pub fn archive_and_save(
@@ -310,8 +443,23 @@ impl SessionStore {
         turn: u32,
         spend: &Spend,
     ) -> Result<()> {
+        self.archive_and_save_acking(task, session, turn, spend, &[], &SystemClock)
+            .map(drop)
+    }
+
+    /// `archive_and_save` with acks, exactly as [`Self::save_turn_acking`].
+    pub fn archive_and_save_acking(
+        &mut self,
+        task: &ArchivedTaskRecord,
+        session: &Session,
+        turn: u32,
+        spend: &Spend,
+        acks: &[MailAck],
+        clock: &dyn LedgerClock,
+    ) -> Result<SaveAcks> {
         let tx = write_transaction(&mut self.db)?;
-        sync_messages_in_tx(&tx, &self.session_id, session, turn)?;
+        let (sid, tok) = (&self.session_id, &self.owner_token);
+        let acked = sync_and_ack_in_tx(&tx, sid, tok, session, turn, acks, clock)?;
         tx.execute(
             "INSERT INTO tasks (session_id, task_number, started_at, ended_at, start_turn, end_turn, start_cost_usd, end_cost_usd, turns, cost_usd, outcome, task_state_json, delegation_json, pricing_source, calls, unpriced_calls, usage_missing_calls) VALUES (?1, ?2, datetime(?3, 'unixepoch'), datetime(?4, 'unixepoch'), ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
@@ -343,7 +491,7 @@ impl SessionStore {
         }
         tx.commit()?;
         self.degraded = false;
-        Ok(())
+        Ok(acked)
     }
 
     pub fn save_task_result(&mut self, task_number: u32, result_json: &str) -> Result<bool> {
@@ -554,6 +702,68 @@ impl SessionStore {
     }
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// P2-b: this session's pending mail to inject now ([`mailbox::pull_pending`]), on the
+    /// store's own connection and owner token.
+    pub fn mail_pull(
+        &self,
+        exclude: &HashSet<i64>,
+    ) -> std::result::Result<Vec<mailbox::MailRow>, mailbox::MailError> {
+        mailbox::pull_pending(&self.db, &self.session_id, &self.owner_token, exclude)
+    }
+
+    /// P2-b: one owning-turn attempt on mail row `id` ([`mailbox::bump_attempt`]).
+    pub fn mail_bump(
+        &mut self,
+        id: i64,
+    ) -> std::result::Result<mailbox::MailState, mailbox::MailError> {
+        mailbox::bump_attempt(&mut self.db, id, &self.session_id, &self.owner_token)
+    }
+
+    /// chela#43 P2-c2a: a second connection for the mail wake poller (as the ledger), bound
+    /// to this session id and owner token; the token never leaves it.
+    pub fn mail_probe(&self) -> Result<MailProbe> {
+        let db = Connection::open(&self.db_path)?;
+        db.pragma_update(None, "busy_timeout", 5000)?;
+        Ok(MailProbe {
+            db,
+            session_id: self.session_id.clone(),
+            owner_token: self.owner_token.clone(),
+        })
+    }
+
+    /// chela#43 P6-b: a second connection for the ledger digest at compaction, opened
+    /// `SQLITE_OPEN_READ_ONLY` without create (plus `query_only`), so it never writes and a
+    /// database that has gone missing is an error, not a fresh empty file. The 250 ms
+    /// `busy_timeout` applies to each statement, not to the probe as a whole: a stuck writer can
+    /// cost each of the digest's statements that long.
+    ///
+    /// # Errors
+    /// The open failed: `StoreError::Open` keeps the SQLite error and its extended code, and
+    /// `gone` is set when a `stat` of the path then finds nothing (kind `missing_db`; the stat only
+    /// refines the kind). A file the process may not read is `cannot_open`: SQLite does not say
+    /// whether it is missing or denied, and the probe does not open the file a second time to ask.
+    pub fn ledger_probe(&self) -> Result<LedgerProbe> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = Connection::open_with_flags(&self.db_path, flags).map_err(|sql| {
+            let gone = std::fs::symlink_metadata(&self.db_path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            StoreError::Open { sql, gone }
+        })?;
+        db.pragma_update(None, "busy_timeout", 250)?;
+        db.pragma_update(None, "query_only", 1)?;
+        Ok(LedgerProbe { db })
+    }
+
+    /// chela#43 P6-d: a second read-write connection for the ledger watch sweep (own handle,
+    /// as the heartbeat thread has), with a short 250 ms `busy_timeout` per statement so a
+    /// write-locked database cannot hold the sweep past the watch's stop check (the sweep
+    /// checks stop between queues and the join stays bounded).
+    pub fn ledger_writer(&self) -> Result<Connection> {
+        let db = Connection::open(&self.db_path)?;
+        db.pragma_update(None, "busy_timeout", 250)?;
+        Ok(db)
     }
 
     /// chela#999 PR-3: a second connection for the `--proactive` budget (own handle, as the
@@ -1286,10 +1496,111 @@ pub struct SessionHit {
     pub snippet: String,
 }
 
-/// `MATCH` failed. The string is the SQLite message, never the statement text.
+/// Why [`search`] failed. A hit whose **stored** cwd cannot be read is skipped and counted,
+/// never an error; the caller's own cwd is resolved before `search` as a [`CanonicalCwd`]
+/// (chela#129 Amendment A2), so it can never fail here.
 #[derive(Debug)]
 pub enum SearchError {
+    /// `MATCH` failed (the SQLite message, never the statement text).
     InvalidQuery(String),
+    /// The store could not be read (prepare, I/O, corruption, a row of the wrong type): never
+    /// reported as a query syntax error (A2-B5).
+    Store(StoreError),
+}
+
+/// The caller's own cwd, obtained once per command at the CLI entry and canonicalised
+/// (Invariant I-search-own-cwd, chela#129 Amendment A2). [`search`] and [`session_messages`]
+/// only ever receive this resolved value: they never read the process cwd themselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalCwd {
+    /// The directory as given (lossy UTF-8), for an exact match against a stored string.
+    raw: String,
+    canonical: PathBuf,
+}
+
+/// Why the caller's own cwd could not be obtained. Every case is fatal for a scoped command.
+#[derive(Debug)]
+pub enum OwnCwdError {
+    /// `getcwd` failed (e.g. the directory was deleted).
+    Read(std::io::Error),
+    /// The directory could not be canonicalised, does not exist, or is not a directory.
+    Resolve(std::io::Error),
+}
+
+impl OwnCwdError {
+    #[must_use]
+    pub fn kind(&self) -> std::io::ErrorKind {
+        match self {
+            Self::Read(error) | Self::Resolve(error) => error.kind(),
+        }
+    }
+}
+
+impl CanonicalCwd {
+    /// The process cwd: a `getcwd` failure is [`OwnCwdError::Read`], never an empty string.
+    pub fn current() -> std::result::Result<Self, OwnCwdError> {
+        Self::resolve(&std::env::current_dir().map_err(OwnCwdError::Read)?)
+    }
+
+    /// `dir` canonicalised. NotFound, NotADirectory and every other failure is an error.
+    pub fn resolve(dir: &Path) -> std::result::Result<Self, OwnCwdError> {
+        let canonical = fs::canonicalize(dir).map_err(OwnCwdError::Resolve)?;
+        if !fs::metadata(&canonical)
+            .map_err(OwnCwdError::Resolve)?
+            .is_dir()
+        {
+            let not_dir = std::io::Error::from(std::io::ErrorKind::NotADirectory);
+            return Err(OwnCwdError::Resolve(not_dir));
+        }
+        let raw = dir.to_string_lossy().into_owned();
+        Ok(Self { raw, canonical })
+    }
+
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.canonical
+    }
+}
+
+/// What [`search`] skipped because a hit's **stored** cwd could not be read. Each skip keeps
+/// its `io::ErrorKind`, never a path; the count is the number of kinds recorded (A2).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SkippedHits {
+    kinds: Vec<std::io::ErrorKind>,
+    limit_reached: bool,
+}
+
+impl SkippedHits {
+    /// Number of hits skipped. A lower bound when [`Self::limit_reached`] is true.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.kinds.len()
+    }
+
+    /// The `io::ErrorKind` of every skipped hit, in encounter order.
+    #[must_use]
+    pub fn kinds(&self) -> &[std::io::ErrorKind] {
+        &self.kinds
+    }
+
+    /// True only when the result limit was reached AND a further row existed, so rows were
+    /// left unexamined and [`Self::count`] is a lower bound (A2-B4).
+    #[must_use]
+    pub fn limit_reached(&self) -> bool {
+        self.limit_reached
+    }
+
+    /// The distinct causes, in first-seen order, e.g. `PermissionDenied, NotFound`.
+    #[must_use]
+    pub fn distinct_kinds(&self) -> Vec<std::io::ErrorKind> {
+        let mut seen = Vec::new();
+        for kind in &self.kinds {
+            if !seen.contains(kind) {
+                seen.push(*kind);
+            }
+        }
+        seen
+    }
 }
 
 /// One stored message, in transcript order.
@@ -1305,28 +1616,45 @@ pub struct SessionMessage {
 pub enum SessionMessagesError {
     NoSuchSession,
     OtherCwd,
+    /// The session's **stored** cwd could not be read (chela#129): the cause is kept. The
+    /// caller's own cwd is already resolved and never produces this.
+    Cwd(std::io::Error),
     Store(StoreError),
 }
 
-fn invalid_query(error: rusqlite::Error) -> SearchError {
-    SearchError::InvalidQuery(error.to_string())
+/// A row error: SQLite's generic `SQLITE_ERROR` is how FTS5 reports a bad `MATCH`; any other
+/// failure (I/O, corruption, busy, a value of the wrong type) is a store error (A2-B5).
+fn row_error(error: rusqlite::Error) -> SearchError {
+    match &error {
+        rusqlite::Error::SqliteFailure(failure, _)
+            if failure.code == rusqlite::ErrorCode::Unknown =>
+        {
+            SearchError::InvalidQuery(error.to_string())
+        }
+        _ => SearchError::Store(error.into()),
+    }
 }
 
-/// Ranked FTS5 hits. `cwd` `None` is every directory. `raw` skips [`fts_quote`].
-/// `snippet` is the row's full plain text; the CLI redacts it before windowing.
-/// Scope is the canonical directory, not only the raw `cwd` string.
+/// Ranked FTS5 hits and what was skipped because a hit's stored cwd could not be read.
+/// `cwd` `None` is every directory; `Some` is the caller's own cwd, already resolved at the
+/// CLI entry (chela#129 Amendment A2). `raw` skips [`fts_quote`]. `snippet` is the row's full
+/// plain text; the CLI redacts it before windowing. One unreadable stored cwd never aborts the
+/// search. At `limit` hits one further row is fetched (no cwd I/O): only when it exists is
+/// [`SkippedHits::limit_reached`] set and the skip count a lower bound.
 pub fn search(
     db: &Connection,
     query: &str,
-    cwd: Option<&str>,
+    cwd: Option<&CanonicalCwd>,
     raw: bool,
     limit: u32,
-) -> std::result::Result<Vec<SessionHit>, SearchError> {
+) -> std::result::Result<(Vec<SessionHit>, SkippedHits), SearchError> {
     let match_expr = if raw {
         query.to_string()
     } else {
         fts_quote(query)
     };
+    let store = |error: rusqlite::Error| SearchError::Store(error.into());
+    // The MATCH text is a bound parameter: neither prepare nor bind can be a syntax error.
     let mut stmt = db
         .prepare(
             "SELECT m.session_id, s.cwd, m.message_id, m.turn_number, m.created_at, m.plain_text \
@@ -1336,8 +1664,8 @@ pub fn search(
              WHERE messages_fts MATCH ?1 \
              ORDER BY rank, m.rowid",
         )
-        .map_err(invalid_query)?;
-    let rows = stmt
+        .map_err(store)?;
+    let mut rows = stmt
         .query_map(params![match_expr], |row| {
             Ok(SessionHit {
                 session_id: row.get(0)?,
@@ -1348,44 +1676,70 @@ pub fn search(
                 snippet: row.get(5)?,
             })
         })
-        .map_err(invalid_query)?;
+        .map_err(store)?;
     let mut hits = Vec::new();
-    for row in rows {
-        let hit = row.map_err(invalid_query)?;
-        if cwd.is_some_and(|want| !cwd_equivalent(&hit.cwd, want)) {
-            continue;
+    let mut skipped = SkippedHits::default();
+    while let Some(row) = rows.next() {
+        let hit = row.map_err(row_error)?;
+        if let Some(own) = cwd {
+            match cwd_matches(&hit.cwd, own) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    skipped.kinds.push(error.kind());
+                    continue;
+                }
+            }
         }
         hits.push(hit);
         if hits.len() >= limit as usize {
+            skipped.limit_reached = rows.next().transpose().map_err(row_error)?.is_some();
             break;
         }
     }
-    Ok(hits)
+    Ok((hits, skipped))
 }
 
 /// Same directory: equal strings, or both canonicalize to one path (`/tmp` and
-/// `/private/tmp`, a trailing slash). A missing path does not match a different string.
-fn cwd_equivalent(stored: &str, want: &str) -> bool {
+/// `/private/tmp`, a trailing slash). A missing path does not match a different string; any
+/// other canonicalize failure is returned, so "another directory" never hides "could not
+/// tell" (#92 item 2). Both sides are stored values (the mailbox); the caller's own cwd goes
+/// through [`CanonicalCwd`] and [`cwd_matches`] instead.
+pub(crate) fn cwd_same(stored: &str, want: &str) -> std::io::Result<bool> {
     if stored == want {
-        return true;
+        return Ok(true);
     }
-    match (canonical_cwd(stored), canonical_cwd(want)) {
-        (Some(stored), Some(want)) => stored == want,
-        _ => false,
+    match (canonical_cwd(stored)?, canonical_cwd(want)?) {
+        (Some(stored), Some(want)) => Ok(stored == want),
+        _ => Ok(false),
     }
 }
 
-fn canonical_cwd(path: &str) -> Option<std::path::PathBuf> {
+/// A stored cwd against the caller's own, already resolved cwd: the own side is never re-read.
+/// Only the stored side is canonicalised, and its error is the one the caller skips and counts.
+fn cwd_matches(stored: &str, own: &CanonicalCwd) -> std::io::Result<bool> {
+    if stored == own.raw || Path::new(stored) == own.canonical {
+        return Ok(true);
+    }
+    Ok(canonical_cwd(stored)?.is_some_and(|stored| stored == own.canonical))
+}
+
+fn canonical_cwd(path: &str) -> std::io::Result<Option<std::path::PathBuf>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
     let trimmed = path.trim_end_matches('/');
     let candidate = if trimmed.is_empty() { path } else { trimmed };
-    std::fs::canonicalize(candidate).ok()
+    match std::fs::canonicalize(candidate) {
+        Ok(p) => Ok(Some(p)),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Messages of `session_id` in order. `Some(cwd)` refuses a session from elsewhere.
 pub fn session_messages(
     db: &Connection,
     session_id: &str,
-    cwd: Option<&str>,
+    cwd: Option<&CanonicalCwd>,
 ) -> std::result::Result<Vec<SessionMessage>, SessionMessagesError> {
     let stored: Option<String> = db
         .query_row(
@@ -1398,8 +1752,11 @@ pub fn session_messages(
     let Some(stored) = stored else {
         return Err(SessionMessagesError::NoSuchSession);
     };
-    if cwd.is_some_and(|cwd| !cwd_equivalent(&stored, cwd)) {
-        return Err(SessionMessagesError::OtherCwd);
+    if let Some(own) = cwd {
+        let same = cwd_matches(&stored, own).map_err(SessionMessagesError::Cwd)?;
+        if !same {
+            return Err(SessionMessagesError::OtherCwd);
+        }
     }
     let mut stmt = db
         .prepare(
@@ -1480,6 +1837,50 @@ pub struct StoredProactive {
     pub max_forks: u32,
     pub max_usd: Option<f64>,
     pub max_tokens: Option<u64>,
+}
+
+/// chela#43 P2-c2a: the poller's read-only view of this session's mail.
+pub struct MailProbe {
+    db: Connection,
+    session_id: String,
+    owner_token: String,
+}
+
+impl MailProbe {
+    /// Whether a pull now would return a row outside `exclude`: the very query of
+    /// [`mailbox::pull_pending`] (route authority, owner token, cwd rule), so it never
+    /// disagrees with the drain.
+    ///
+    /// # Errors
+    /// The database could not be read.
+    pub fn eligible(
+        &self,
+        exclude: &HashSet<i64>,
+    ) -> std::result::Result<bool, mailbox::MailError> {
+        let rows = mailbox::pull_pending(&self.db, &self.session_id, &self.owner_token, exclude)?;
+        Ok(!rows.is_empty())
+    }
+}
+
+/// chela#43 P6-b: a read-only handle for [`ledger::digest`](crate::ledger::digest).
+pub struct LedgerProbe {
+    db: Connection,
+}
+
+impl LedgerProbe {
+    /// The ledger digest of `cwd` (the submitter's canonical directory, so never a raw path) at
+    /// the clock's now.
+    ///
+    /// # Errors
+    /// An unreadable clock, or as [`ledger::digest`](crate::ledger::digest).
+    pub fn digest(
+        &self,
+        cwd: &crate::ledger::CanonCwd,
+        clock: &dyn LedgerClock,
+    ) -> std::result::Result<crate::ledger::LedgerDigest, crate::ledger::LedgerError> {
+        let opts = crate::ledger::DigestOpts::new(clock.now_ms()?);
+        crate::ledger::digest(&self.db, cwd, &opts)
+    }
 }
 
 /// chela#999 PR-3: write-through store of one session's budget (PROACTIVE-DURABLE). Every
@@ -1780,6 +2181,9 @@ pub struct GoalRow {
 }
 
 impl Drop for SessionStore {
+    /// Releases the row; a `migrated` row keeps its status (P2-a2), so history readers still
+    /// see it migrated after the process exits. A successor's `mailbox_set` keys on
+    /// `migrated_at`, which this never clears.
     fn drop(&mut self) {
         if let Some(stop) = &self.heartbeat_stop {
             stop.store(true, Ordering::Relaxed);
@@ -1797,7 +2201,7 @@ impl Drop for SessionStore {
                 );
             }
         }
-        if let Err(error) = self.db.execute("UPDATE sessions SET status='completed', owner_token=NULL, heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2", params![self.session_id, self.owner_token]) {
+        if let Err(error) = self.db.execute("UPDATE sessions SET status=CASE WHEN status='migrated' THEN status ELSE 'completed' END, owner_token=NULL, heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2", params![self.session_id, self.owner_token]) {
             let _ = writeln!(stderr(), "[chela] WARNING: session cleanup failed: {error}");
         }
     }
@@ -1815,13 +2219,13 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
 }
 
 #[cfg(unix)]
-struct UmaskGuard {
+pub(crate) struct UmaskGuard {
     prev: libc::mode_t,
 }
 
 #[cfg(unix)]
 impl UmaskGuard {
-    fn restrictive() -> Self {
+    pub(crate) fn restrictive() -> Self {
         Self {
             prev: unsafe { libc::umask(0o077) },
         }
@@ -1983,6 +2387,8 @@ CREATE TABLE IF NOT EXISTS proposals (
     )?;
     // chela#1388 P1: task ledger. Tables and triggers install together, in one transaction.
     install_ledger(db, &LEDGER_TRIGGERS)?;
+    // chela#1388 P2: the mailbox, with its indexes and guard triggers, in one transaction.
+    install_mailbox(db)?;
     // chela#412 Phase 2: continuation columns
     ensure_column(db, "sessions", "parent", "TEXT")?;
     ensure_column(db, "sessions", "chain_depth", "INTEGER DEFAULT 0")?;
@@ -1990,6 +2396,35 @@ CREATE TABLE IF NOT EXISTS proposals (
     ensure_column(db, "sessions", "handoff_summary", "TEXT")?;
     ensure_column(db, "sessions", "handoff_commit_sha", "TEXT")?;
     Ok(())
+}
+
+/// The only caller of [`sync_messages_in_tx`] (I5-ack, a test greps for others): write the
+/// session's messages, then each ack, then the provenance reconcile, all in `tx`. The clock is
+/// read once before the first ack UPDATE; an unreadable clock fails the save and never binds
+/// NULL into a delivered field.
+fn sync_and_ack_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    owner_token: &str,
+    session: &Session,
+    turn: u32,
+    acks: &[MailAck],
+    clock: &dyn LedgerClock,
+) -> Result<SaveAcks> {
+    sync_messages_in_tx(tx, session_id, session, turn)?;
+    let mut outcomes = Vec::with_capacity(acks.len());
+    if !acks.is_empty() {
+        let now = clock
+            .now_ms()
+            .map_err(|e| StoreError::Clock(e.to_string()))?;
+        for &ack in acks {
+            let msg = session.messages.iter().find(|m| m.id == ack.message_id);
+            let outcome = mailbox::ack_in_tx(tx, session_id, owner_token, msg, ack, now)?;
+            outcomes.push((ack, outcome));
+        }
+    }
+    let stripped = mailbox::reconcile_in_tx(tx, session_id, session)?;
+    Ok(SaveAcks { outcomes, stripped })
 }
 
 fn sync_messages_in_tx(
@@ -2049,9 +2484,22 @@ CREATE TABLE IF NOT EXISTS ledger_events (
     attempt INTEGER NOT NULL,
     actor TEXT NOT NULL,
     detail TEXT,
-    at_ms INTEGER NOT NULL
+    at_ms INTEGER NOT NULL,
+    kind TEXT,
+    dispatch_id TEXT,
+    idempotency_key TEXT,
+    payload_json TEXT
 );
 "#;
+
+/// chela#1388 P1-a2b: the typed-event columns, added by `ALTER TABLE` to a `ledger_events`
+/// created before them. A typed row (`kind` set) records no status change (trigger below).
+const LEDGER_TYPED_COLUMNS: [&str; 4] = ["kind", "dispatch_id", "idempotency_key", "payload_json"];
+
+/// At most one typed row per `(task_id, idempotency_key)`. Created after the typed columns exist;
+/// compared byte for byte with `sqlite_master.sql`, like a trigger body.
+const LEDGER_EVENTS_IDEM: &str = "CREATE UNIQUE INDEX ledger_events_idem \
+    ON ledger_events(task_id, idempotency_key) WHERE idempotency_key IS NOT NULL";
 
 /// The ledger guard triggers: the single source for install and for drift detection. SQLite
 /// stores a trigger as `CREATE TRIGGER <text from the name on>`, so each body here is compared
@@ -2059,7 +2507,7 @@ CREATE TABLE IF NOT EXISTS ledger_events (
 /// without firing DELETE triggers, so a terminal row is also guarded as a REPLACE victim
 /// (`INSERT OR REPLACE` and `UPDATE OR REPLACE`, by id or by dedupe identity). Every guard
 /// carries its own message so a test can tell which one fired.
-pub(crate) const LEDGER_TRIGGERS: [(&str, &str); 5] = [
+pub(crate) const LEDGER_TRIGGERS: [(&str, &str); 9] = [
     (
         "ledger_tasks_terminal_final",
         "CREATE TRIGGER ledger_tasks_terminal_final BEFORE UPDATE ON ledger_tasks
@@ -2094,6 +2542,32 @@ WHEN EXISTS (SELECT 1 FROM ledger_tasks t WHERE t.id <> OLD.id
   AND (t.id = NEW.id OR (NEW.dedupe_key IS NOT NULL AND t.cwd = NEW.cwd
        AND t.queue = NEW.queue AND t.dedupe_key = NEW.dedupe_key)))
 BEGIN SELECT RAISE(ABORT, 'ledger: terminal task is final (replace by update)'); END",
+    ),
+    (
+        "ledger_events_append_only_upd",
+        "CREATE TRIGGER ledger_events_append_only_upd BEFORE UPDATE ON ledger_events
+BEGIN SELECT RAISE(ABORT, 'ledger: events are append-only (update)'); END",
+    ),
+    (
+        "ledger_events_append_only_del",
+        "CREATE TRIGGER ledger_events_append_only_del BEFORE DELETE ON ledger_events
+BEGIN SELECT RAISE(ABORT, 'ledger: events are append-only (delete)'); END",
+    ),
+    (
+        "ledger_events_typed_no_transition",
+        "CREATE TRIGGER ledger_events_typed_no_transition BEFORE INSERT ON ledger_events
+WHEN NEW.kind IS NOT NULL AND (NEW.idempotency_key IS NULL
+  OR NEW.kind NOT IN ('dispatch_started','gate_decision','budget_observation','nudge')
+  OR NEW.from_status IS NOT NEW.to_status
+  OR NEW.to_status IS NOT (SELECT status FROM ledger_tasks WHERE id = NEW.task_id))
+BEGIN SELECT RAISE(ABORT, 'ledger: typed events need a known kind and a key and record no status change'); END",
+    ),
+    (
+        "ledger_events_no_replace",
+        "CREATE TRIGGER ledger_events_no_replace BEFORE INSERT ON ledger_events
+WHEN EXISTS (SELECT 1 FROM ledger_events e WHERE e.id = NEW.id OR (NEW.idempotency_key IS NOT NULL
+  AND e.task_id = NEW.task_id AND e.idempotency_key = NEW.idempotency_key))
+BEGIN SELECT RAISE(ABORT, 'ledger: events are append-only (replace)'); END",
     ),
 ];
 
@@ -2142,23 +2616,64 @@ fn ledger_err(what: &str, e: &rusqlite::Error) -> StoreError {
 }
 
 fn install_ledger_locked(db: &Connection, triggers: &[(&str, &str)]) -> Result<Vec<String>> {
-    let Some((stale, missing)) = ledger_drift(db, triggers)? else {
+    let Some((stale, missing, cols)) = ledger_drift(db, triggers)? else {
         return Ok(Vec::new()); // another opener fixed it while this one waited for the lock
     };
     let existed = db
         .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_tasks'")
         .and_then(|mut q| q.exists([]))
         .map_err(|e| ledger_err("table lookup", &e))?;
-    // A fresh file has all four objects missing and is not a repair.
+    // A fresh file has every ledger object missing and is not a repair.
     let existed = existed || missing.len() < LEDGER_OBJECTS.len();
     let mut notes = Vec::new();
+    // An older ledger_events lacks the typed columns: what it lacks is new, not lost.
+    let gone = if cols.is_empty() {
+        "was missing, recreated"
+    } else {
+        notes.push(format!(
+            "ledger events table upgraded: added {}",
+            cols.join(", ")
+        ));
+        "added"
+    };
+    let idem = missing.iter().any(|(n, _)| *n == "ledger_events_idem");
+    let idem_sql = "SELECT 1 FROM sqlite_master WHERE type='index' AND name='ledger_events_idem' COLLATE NOCASE";
+    let idem_stale = idem
+        && db
+            .prepare(idem_sql)
+            .and_then(|mut q| q.exists([]))
+            .map_err(|e| ledger_err("index lookup", &e))?;
     if existed {
         for (name, kind) in &missing {
-            notes.push(format!("ledger {kind} {name} was missing, recreated"));
+            let gone = if idem_stale && *name == "ledger_events_idem" {
+                "had a stale definition, replaced"
+            } else {
+                gone
+            };
+            notes.push(format!("ledger {kind} {name} {gone}"));
         }
     }
+    // Pre-flight: a wrong-type object would make the DDL below fail with a generic error (or,
+    // for `CREATE TABLE IF NOT EXISTS`, silently do nothing), so name the conflict first.
+    check_ledger_objects(db, false)?;
     db.execute_batch(LEDGER_TABLES)
         .map_err(|e| ledger_err("create tables", &e))?;
+    for col in cols {
+        let add = format!("ALTER TABLE ledger_events ADD COLUMN {col} TEXT");
+        db.execute_batch(&add)
+            .map_err(|e| ledger_err(&format!("add column {col}"), &e))?;
+    }
+    // A stale same-named index is dropped and recreated; duplicate keys make that a conflict.
+    if idem {
+        let ddl = format!("DROP INDEX IF EXISTS ledger_events_idem; {LEDGER_EVENTS_IDEM}");
+        let dup = "ledger_events has duplicate (task_id, idempotency_key) rows, so index \
+                   ledger_events_idem cannot be built";
+        db.execute_batch(&ddl)
+            .map_err(|e| match e.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::ConstraintViolation) => ledger_conflict(dup),
+                _ => ledger_err("create index ledger_events_idem", &e),
+            })?;
+    }
     for i in stale {
         let (name, sql) = triggers[i];
         let stale_body = db
@@ -2168,29 +2683,87 @@ fn install_ledger_locked(db: &Connection, triggers: &[(&str, &str)]) -> Result<V
         if stale_body {
             notes.push(format!("ledger trigger {name} had a stale body, replaced"));
         } else if existed {
-            notes.push(format!("ledger trigger {name} was missing, recreated"));
+            notes.push(format!("ledger trigger {name} {gone}"));
         }
         let failed = |e: rusqlite::Error| ledger_err(&format!("trigger {name}"), &e);
         db.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}"))
             .map_err(failed)?;
         db.execute_batch(sql).map_err(failed)?;
     }
+    check_ledger_objects(db, true)?;
     Ok(notes)
 }
 
-const LEDGER_OBJECTS: [(&str, &str); 4] = [
+/// Invariant I1-install-honest (#64): before COMMIT, every ledger table and index exists with its
+/// own type. `CREATE … IF NOT EXISTS` is a silent no-op when another object (a view, say) holds the
+/// name, and `CREATE INDEX` fails with a generic error, so the install checks each name before the
+/// DDL (`must_exist = false`: absent is fine, a wrong type is a named conflict) and again after it
+/// (`must_exist = true`, the post-condition). The conflicting object is left in place.
+fn check_ledger_objects(db: &Connection, must_exist: bool) -> Result<()> {
+    for (name, kind) in LEDGER_OBJECTS {
+        let found: Option<String> = db
+            .query_row(
+                "SELECT type FROM sqlite_master WHERE name=?1 COLLATE NOCASE AND type<>'trigger'",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| ledger_err(&format!("{kind} {name} lookup"), &e))?;
+        match found.as_deref() {
+            Some(t) if t == kind => {}
+            Some(t) => {
+                return Err(ledger_conflict(&format!(
+                    "ledger {kind} {name} is blocked by a {t} of that name"
+                )))
+            }
+            None if must_exist => {
+                return Err(ledger_conflict(&format!("ledger {kind} {name} is missing")))
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// A schema conflict chela will not resolve by dropping the operator's object.
+fn ledger_conflict(why: &str) -> StoreError {
+    let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR);
+    let why =
+        format!("ledger schema conflict: {why}; rename or drop it to let chela install the ledger");
+    StoreError::Sql(rusqlite::Error::SqliteFailure(code, Some(why)))
+}
+
+const LEDGER_OBJECTS: [(&str, &str); 5] = [
     ("ledger_tasks", "table"),
     ("ledger_events", "table"),
     ("ledger_tasks_sched", "index"),
     ("ledger_tasks_batch", "index"),
+    ("ledger_events_idem", "index"),
 ];
 
-/// Stale or missing trigger indexes, and the missing (name, kind) tables and indexes.
-type LedgerDrift = (Vec<usize>, Vec<(&'static str, &'static str)>);
+/// Stale or missing trigger indexes, the missing (name, kind) tables and indexes, and the typed
+/// columns an existing `ledger_events` lacks.
+type LedgerDrift = (
+    Vec<usize>,
+    Vec<(&'static str, &'static str)>,
+    Vec<&'static str>,
+);
+
+/// The typed-event columns an existing `ledger_events` lacks; empty when it has them all or
+/// does not exist (its `CREATE TABLE` has them).
+fn missing_typed_columns(db: &Connection) -> rusqlite::Result<Vec<&'static str>> {
+    let have: Vec<String> = db
+        .prepare("SELECT name FROM pragma_table_info('ledger_events')")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let lacks = |c: &&str| !have.is_empty() && !have.iter().any(|h| h.eq_ignore_ascii_case(c));
+    Ok(LEDGER_TYPED_COLUMNS.into_iter().filter(lacks).collect())
+}
 
 /// `None` when every ledger table, index and trigger is present and every trigger body equals
 /// its expected text; otherwise the indexes into `triggers` that are missing or stale (empty
-/// when only a table or index is missing) and the names of the missing tables and indexes.
+/// when only a table or index is missing), the names of the missing tables and indexes, and
+/// the missing typed-event columns (so the fast path never skips an un-upgraded table).
 fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<LedgerDrift>> {
     let drift_err = |e: rusqlite::Error| ledger_err("drift check", &e);
     let mut stmt = db
@@ -2208,7 +2781,7 @@ fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<Led
         .collect::<std::result::Result<_, _>>()
         .map_err(drift_err)?;
     // Triggers are matched by name; tables and indexes by type and name, case-insensitively,
-    // as SQLite resolves them (a trigger may share an index's name).
+    // as SQLite resolves them (a trigger may share an index's name); the idem index by its SQL.
     let found: std::collections::HashMap<&str, &str> = rows
         .iter()
         .filter(|(t, _, _)| t == "trigger")
@@ -2218,9 +2791,11 @@ fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<Led
         .iter()
         .copied()
         .filter(|(n, k)| {
-            !rows
-                .iter()
-                .any(|(t, rn, _)| t == k && rn.eq_ignore_ascii_case(n))
+            !rows.iter().any(|(t, rn, sql)| {
+                t == k
+                    && rn.eq_ignore_ascii_case(n)
+                    && (*n != "ledger_events_idem" || sql == LEDGER_EVENTS_IDEM)
+            })
         })
         .collect();
     let stale: Vec<usize> = (0..triggers.len())
@@ -2228,7 +2803,283 @@ fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<Led
             found.get(triggers[i].0).map(|s| s.trim_end()) != Some(triggers[i].1.trim_end())
         })
         .collect();
-    Ok((!missing.is_empty() || !stale.is_empty()).then_some((stale, missing)))
+    let cols = missing_typed_columns(db).map_err(drift_err)?;
+    let drift = !missing.is_empty() || !stale.is_empty() || !cols.is_empty();
+    Ok(drift.then_some((stale, missing, cols)))
+}
+
+/// The `MAIL_TABLE` text version `mail_drift` names. A later column change bumps this and the
+/// text together, with a migration: an existing table is never rebuilt in place.
+const MAIL_TABLE_VERSION: u32 = 1;
+
+/// #254: the side table that correlates a mail row with the supervisor dispatch that caused it.
+/// It is a separate table, not a `mail_messages` column, because `mail_drift` compares that
+/// table's full SQL, so a new column would make every older binary refuse the store. Rows are
+/// written only by `mailbox::send` (never by `chela msg send`); it is created idempotently.
+pub(crate) const MAIL_DISPATCH_TABLE: &str = "CREATE TABLE IF NOT EXISTS mail_dispatch (
+  mail_id INTEGER PRIMARY KEY,
+  dispatch_id TEXT NOT NULL CHECK (length(dispatch_id) BETWEEN 1 AND 64),
+  seq INTEGER NOT NULL CHECK (seq >= 0)
+)";
+
+/// chela#1388 P2 (I5-store, `mailbox.rs`): the mailbox table, never committed without its guards.
+const MAIL_TABLE: &str = "CREATE TABLE IF NOT EXISTS mail_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    addressed_session_id TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    cross_cwd INTEGER NOT NULL DEFAULT 0 CHECK(cross_cwd IN (0,1)),
+    dedupe_key TEXT,
+    body TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending'
+        CHECK(state IN ('pending','delivered','cancelled','poisoned')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 5),
+    delivered_msg_id INTEGER,
+    delivered_session_id TEXT,
+    delivered_at_ms INTEGER,
+    terminal_reason TEXT,
+    CHECK((state='delivered') = (delivered_msg_id IS NOT NULL)),
+    CHECK((delivered_msg_id IS NULL) = (delivered_at_ms IS NULL)
+      AND (delivered_msg_id IS NULL) = (delivered_session_id IS NULL))
+)";
+
+/// The mailbox indexes, compared by full SQL text: a same-named stale one is rebuilt, never kept.
+pub(crate) const MAIL_INDEXES: [(&str, &str); 3] = [
+    (
+        "mail_dedupe",
+        "CREATE UNIQUE INDEX mail_dedupe ON mail_messages(addressed_session_id, sender, \
+         dedupe_key) WHERE dedupe_key IS NOT NULL",
+    ),
+    (
+        "mail_pending",
+        "CREATE INDEX mail_pending ON mail_messages(addressed_session_id, state, id)",
+    ),
+    (
+        "mail_rate",
+        "CREATE INDEX mail_rate ON mail_messages(addressed_session_id, sender, created_ms)",
+    ),
+];
+
+/// The mailbox guard triggers (I5-store), compared like the ledger's. Every transition term is
+/// `IS`-based or on a NOT NULL column, so a NULL cannot skip it. An UPDATE cannot change an
+/// identity column, so only `INSERT OR REPLACE` can replace a row and needs its own guard: it
+/// refuses any existing row, pending too (#89), so a REPLACE never resets `attempts`. The guard
+/// keeps its #88 name so the drift repair replaces it in place.
+pub(crate) const MAIL_TRIGGERS: [(&str, &str); 4] = [
+    (
+        "mail_transition",
+        "CREATE TRIGGER mail_transition BEFORE UPDATE ON mail_messages
+WHEN OLD.state <> 'pending'
+  OR NEW.id IS NOT OLD.id OR NEW.addressed_session_id IS NOT OLD.addressed_session_id
+  OR NEW.sender IS NOT OLD.sender OR NEW.cwd IS NOT OLD.cwd OR NEW.cross_cwd IS NOT OLD.cross_cwd
+  OR NEW.dedupe_key IS NOT OLD.dedupe_key OR NEW.body IS NOT OLD.body
+  OR NEW.created_ms IS NOT OLD.created_ms
+  OR NOT (CASE NEW.state
+    WHEN 'pending' THEN NEW.attempts IS OLD.attempts + 1 AND OLD.attempts < 4
+      AND NEW.terminal_reason IS NULL
+    WHEN 'poisoned' THEN NEW.attempts IS 5 AND OLD.attempts = 4
+    WHEN 'cancelled' THEN NEW.attempts IS OLD.attempts
+    WHEN 'delivered' THEN NEW.attempts IS OLD.attempts AND NEW.delivered_msg_id IS NOT NULL
+      AND NEW.delivered_session_id IS NOT NULL AND NEW.delivered_at_ms IS NOT NULL
+    ELSE 0 END)
+  OR (NEW.state IS NOT 'delivered' AND (NEW.delivered_msg_id IS NOT NULL
+      OR NEW.delivered_session_id IS NOT NULL OR NEW.delivered_at_ms IS NOT NULL))
+  OR (NEW.state = 'poisoned') <> (NEW.attempts = 5)
+BEGIN SELECT RAISE(ABORT, 'mail: only a pending row changes, by an allowed transition'); END",
+    ),
+    (
+        "mail_born_pending",
+        "CREATE TRIGGER mail_born_pending BEFORE INSERT ON mail_messages
+WHEN NEW.state IS NOT 'pending' OR NEW.attempts IS NOT 0 OR NEW.delivered_msg_id IS NOT NULL
+  OR NEW.delivered_session_id IS NOT NULL OR NEW.delivered_at_ms IS NOT NULL
+  OR NEW.terminal_reason IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'mail: rows are born pending'); END",
+    ),
+    (
+        "mail_no_delete_terminal",
+        "CREATE TRIGGER mail_no_delete_terminal BEFORE DELETE ON mail_messages
+WHEN OLD.state <> 'pending'
+BEGIN SELECT RAISE(ABORT, 'mail: terminal rows are final (delete)'); END",
+    ),
+    (
+        "mail_no_replace_terminal",
+        "CREATE TRIGGER mail_no_replace_terminal BEFORE INSERT ON mail_messages
+WHEN EXISTS (SELECT 1 FROM mail_messages m WHERE m.id = NEW.id
+  OR (NEW.dedupe_key IS NOT NULL AND m.dedupe_key = NEW.dedupe_key
+      AND m.addressed_session_id = NEW.addressed_session_id AND m.sender = NEW.sender))
+BEGIN SELECT RAISE(ABORT, 'mail: rows are final (replace)'); END",
+    ),
+];
+
+/// Invariant I5-install: whenever another connection can see `mail_messages` committed, every
+/// index in `MAIL_INDEXES` and every trigger in `MAIL_TRIGGERS` exists with its expected SQL. Shaped
+/// as `install_ledger`: a lock-free drift check, then one `BEGIN IMMEDIATE` transaction that
+/// re-checks and replaces only the drifted guards; notes are printed after COMMIT.
+pub(crate) fn install_mailbox(db: &Connection) -> Result<()> {
+    if mail_drift(db)?.is_none() {
+        return Ok(());
+    }
+    db.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| mail_err("begin", &e))?;
+    let r = install_mailbox_locked(db).and_then(|notes| {
+        db.execute_batch("COMMIT")
+            .map_err(|e| mail_err("commit", &e))?;
+        Ok(notes)
+    });
+    let notes = match r {
+        Ok(n) => n,
+        Err(e) => {
+            if let Err(re) = db.execute_batch("ROLLBACK") {
+                if !db.is_autocommit() {
+                    return Err(mail_err(&format!("rollback failed after {e}"), &re));
+                }
+            }
+            return Err(e);
+        }
+    };
+    for n in notes {
+        let _ = writeln!(stderr(), "chela: {n}");
+    }
+    Ok(())
+}
+
+pub(crate) fn install_mailbox_locked(db: &Connection) -> Result<Vec<String>> {
+    let Some((existed, stale)) = mail_drift(db)? else {
+        return Ok(Vec::new()); // another opener fixed it while this one waited for the lock
+    };
+    check_mail_objects(db)?;
+    db.execute_batch(MAIL_TABLE)
+        .map_err(|e| mail_err("create table", &e))?;
+    db.execute_batch(MAIL_DISPATCH_TABLE)
+        .map_err(|e| mail_err("create table mail_dispatch", &e))?;
+    let mut notes = Vec::new();
+    for (name, kind, sql) in stale {
+        // Dropping the table drops its guards, so a fresh table (no notes) has none to repair.
+        if existed {
+            notes.push(format!(
+                "mailbox {kind} {name} was missing or stale, replaced"
+            ));
+        }
+        let ddl = format!("DROP {kind} IF EXISTS {name}; {sql}");
+        db.execute_batch(&ddl)
+            .map_err(|e| match e.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::ConstraintViolation) => mail_conflict(&format!(
+                    "mail_messages has rows that {kind} {name} rejects"
+                )),
+                _ => mail_err(&format!("{kind} {name}"), &e),
+            })?;
+    }
+    // #89: the post-condition re-reads every guard's full SQL, not only that it exists.
+    match mail_drift(db)? {
+        None => Ok(notes),
+        Some((false, _)) => Err(mail_conflict("mailbox table mail_messages is missing")),
+        Some((true, stale)) => {
+            let (name, kind) = stale
+                .first()
+                .map_or(("mail_dispatch", "table"), |s| (s.0, s.1));
+            Err(mail_conflict(&format!(
+                "mailbox {kind} {name} does not match its expected SQL after install"
+            )))
+        }
+    }
+}
+
+/// Before the DDL a mailbox name held by another object type is a named conflict (absent is
+/// fine). The conflicting object is left in place.
+fn check_mail_objects(db: &Connection) -> Result<()> {
+    let indexes = MAIL_INDEXES.iter().map(|(n, _)| (*n, "index"));
+    let tables = [("mail_messages", "table"), ("mail_dispatch", "table")];
+    for (name, kind) in tables.into_iter().chain(indexes) {
+        let q = "SELECT type FROM sqlite_master WHERE name=?1 COLLATE NOCASE AND type<>'trigger'";
+        let found = db
+            .query_row(q, [name], |r| r.get::<_, String>(0))
+            .optional();
+        let found = found.map_err(|e| mail_err(&format!("{kind} {name} lookup"), &e))?;
+        let why = match found.as_deref() {
+            Some(t) if t != kind => {
+                format!("mailbox {kind} {name} is blocked by a {t} of that name")
+            }
+            _ => continue,
+        };
+        return Err(mail_conflict(&why));
+    }
+    Ok(())
+}
+
+fn mail_err(what: &str, e: &rusqlite::Error) -> StoreError {
+    let code = match e {
+        rusqlite::Error::SqliteFailure(c, _) => *c,
+        _ => rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+    };
+    let why = format!("mailbox install {what}, mail rows may be unguarded: {e}");
+    StoreError::Sql(rusqlite::Error::SqliteFailure(code, Some(why)))
+}
+
+fn mail_conflict(why: &str) -> StoreError {
+    let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR);
+    let why = format!(
+        "mailbox schema conflict: {why}; rename or drop it to let chela install the mailbox"
+    );
+    StoreError::Sql(rusqlite::Error::SqliteFailure(code, Some(why)))
+}
+
+/// Whether `mail_messages` is a table, and the guards (name, kind, SQL) to (re)create.
+type MailDrift = (bool, Vec<(&'static str, &'static str, &'static str)>);
+
+/// `None` when `mail_messages` is a table and every index and trigger is present, matched by
+/// type, case-insensitive name and its full SQL text. A table with other SQL is an error.
+pub(crate) fn mail_drift(db: &Connection) -> Result<Option<MailDrift>> {
+    let drift_err = |e: rusqlite::Error| mail_err("drift check", &e);
+    let mut stmt = db
+        .prepare("SELECT type, name, sql FROM sqlite_master WHERE name LIKE 'mail!_%' ESCAPE '!'")
+        .map_err(drift_err)?;
+    let rows: Vec<(String, String, String)> = stmt
+        .query_map([], |r| {
+            // A NULL sql (auto-index) reads as "": never equal to a wanted text, so a NULL
+            // table is a conflict and a NULL index or trigger is stale.
+            let sql: Option<String> = r.get(2)?;
+            Ok((r.get(0)?, r.get(1)?, sql.unwrap_or_default()))
+        })
+        .map_err(drift_err)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(drift_err)?;
+    let table = rows
+        .iter()
+        .find(|(t, n, _)| t == "table" && n.eq_ignore_ascii_case("mail_messages"));
+    // #89: the table's own SQL (its columns and CHECKs) is verified too. It is never rebuilt
+    // in place, so drift is a named conflict, like a wrong-type ledger table.
+    let want = MAIL_TABLE.replacen("CREATE TABLE IF NOT EXISTS", "CREATE TABLE", 1);
+    if table.is_some_and(|(_, _, sql)| sql.trim_end() != want.trim_end()) {
+        return Err(mail_conflict(&format!(
+            "mailbox table mail_messages does not match its expected v{MAIL_TABLE_VERSION} \
+             definition"
+        )));
+    }
+    // A wrong-shaped side table is a named conflict too (#267 A-L1); it is never rebuilt.
+    let side_want = MAIL_DISPATCH_TABLE.replacen("CREATE TABLE IF NOT EXISTS", "CREATE TABLE", 1);
+    let side_sql = rows
+        .iter()
+        .find(|(t, n, _)| t == "table" && n.eq_ignore_ascii_case("mail_dispatch"));
+    if side_sql.is_some_and(|(_, _, sql)| sql.trim_end() != side_want.trim_end()) {
+        return Err(mail_conflict(
+            "mailbox table mail_dispatch does not match its expected definition",
+        ));
+    }
+    let stale: Vec<_> = MAIL_INDEXES
+        .iter()
+        .map(|&(n, sql)| (n, "index", sql))
+        .chain(MAIL_TRIGGERS.iter().map(|&(n, sql)| (n, "trigger", sql)))
+        .filter(|(name, kind, sql)| {
+            !rows.iter().any(|(t, n, s)| {
+                t == kind && n.eq_ignore_ascii_case(name) && s.trim_end() == sql.trim_end()
+            })
+        })
+        .collect();
+    let side = rows
+        .iter()
+        .any(|(t, n, _)| t == "table" && n.eq_ignore_ascii_case("mail_dispatch"));
+    Ok((table.is_none() || !side || !stale.is_empty()).then_some((table.is_some(), stale)))
 }
 
 /// A transaction that takes the write lock at `BEGIN IMMEDIATE`, under the busy timeout.
@@ -2238,7 +3089,7 @@ fn ledger_drift(db: &Connection, triggers: &[(&str, &str)]) -> Result<Option<Led
 /// once with `database is locked` (BUSY, or BUSY_SNAPSHOT after a commit) whenever the
 /// heartbeat connection held or had just taken the write lock — a one-shot's first save (its
 /// error-path save) was lost that way.
-fn write_transaction(db: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
+pub(crate) fn write_transaction(db: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
     Ok(db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
 }
 
@@ -2327,6 +3178,152 @@ mod tests {
         assert!(ledger_repair_notes(&db).is_empty(), "repair is idempotent");
     }
 
+    /// The `ledger_events` of P1-a1a..P1-a2, before the typed-event columns (chela#1388 P1-a2b),
+    /// with one row. Dropping the table also drops its index and triggers: the P1-a2 shape.
+    fn p1a2_events(db: &Connection) {
+        db.execute_batch(
+            "DROP TABLE ledger_events; CREATE TABLE ledger_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL, from_status TEXT,
+                to_status TEXT NOT NULL, attempt INTEGER NOT NULL, actor TEXT NOT NULL,
+                detail TEXT, at_ms INTEGER NOT NULL);
+             INSERT INTO ledger_events (task_id, to_status, attempt, actor, at_ms)
+                VALUES (1, 'queued', 0, 'old', 1);",
+        )
+        .unwrap();
+    }
+
+    fn event_actors(db: &Connection) -> Vec<String> {
+        let mut q = db.prepare("SELECT actor FROM ledger_events").unwrap();
+        let rows = q.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// E1: a fresh install has the typed columns, all eight triggers and the idempotency index.
+    #[test]
+    fn fresh_install_has_typed_columns() {
+        let db = Connection::open_in_memory().unwrap();
+        assert!(ledger_repair_notes(&db).is_empty());
+        assert!(missing_typed_columns(&db).unwrap().is_empty());
+        assert!(ledger_drift(&db, &LEDGER_TRIGGERS).unwrap().is_none());
+        check_ledger_objects(&db, true).unwrap();
+    }
+
+    /// E2: a P1-a2 table gains the columns (rows kept), the index and the three event triggers,
+    /// each reported as "added"; the fast path does not skip a table that only lacks a column.
+    #[test]
+    fn upgrade_from_p1a2_schema_adds_columns_and_triggers() {
+        let db = Connection::open_in_memory().unwrap();
+        ledger_repair_notes(&db);
+        p1a2_events(&db);
+        let mut want = vec![
+            "ledger events table upgraded: added kind, dispatch_id, idempotency_key, payload_json"
+                .to_string(),
+            "ledger index ledger_events_idem added".to_string(),
+        ];
+        want.extend(
+            LEDGER_TRIGGERS[5..]
+                .iter()
+                .map(|(n, _)| format!("ledger trigger {n} added")),
+        );
+        assert_eq!(ledger_repair_notes(&db), want);
+        assert!(ledger_drift(&db, &LEDGER_TRIGGERS).unwrap().is_none());
+        assert_eq!(event_actors(&db), ["old"]);
+        db.execute_batch("ALTER TABLE ledger_events DROP COLUMN payload_json")
+            .unwrap();
+        install_ledger(&db, &LEDGER_TRIGGERS).unwrap();
+        assert!(missing_typed_columns(&db).unwrap().is_empty());
+    }
+
+    static UPGRADE_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Busy handler for E3: counts the openers waiting on the write lock, then retries.
+    fn upgrade_busy(n: i32) -> bool {
+        if n == 0 {
+            UPGRADE_WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        std::thread::yield_now();
+        n < 50_000_000
+    }
+
+    /// E3: two openers upgrading one P1-a2 file at once both succeed, with one schema. The
+    /// write lock is held until both have seen the drift and wait on it, so the race is forced.
+    #[test]
+    fn ensure_schema_concurrent_upgrade() {
+        let path = temp_db("ledger-upgrade-race");
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        ensure_schema(&db).unwrap();
+        p1a2_events(&db);
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                let (path, gate) = (path.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    let db = Connection::open(path).unwrap();
+                    db.busy_handler(Some(upgrade_busy)).unwrap();
+                    gate.wait();
+                    install_ledger(&db, &LEDGER_TRIGGERS).map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        while UPGRADE_WAITING.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            std::thread::yield_now();
+        }
+        db.execute_batch("COMMIT").unwrap();
+        for run in runs {
+            assert_eq!(run.join().unwrap(), Ok(()));
+        }
+        assert!(ledger_drift(&db, &LEDGER_TRIGGERS).unwrap().is_none());
+        assert_eq!(event_actors(&db), ["old"]);
+    }
+
+    /// A1-2: a same-named `ledger_events_idem` with another definition (non-unique, one column).
+    fn plant_wrong_idem(db: &Connection) {
+        ledger_repair_notes(db);
+        let sql = "DROP INDEX ledger_events_idem; CREATE INDEX ledger_events_idem ON ledger_events(task_id)";
+        db.execute_batch(sql).unwrap();
+    }
+
+    #[test]
+    fn idem_index_fast_path_detects_drift() {
+        let db = Connection::open_in_memory().unwrap();
+        plant_wrong_idem(&db);
+        assert!(ledger_drift(&db, &LEDGER_TRIGGERS).unwrap().is_some());
+        install_ledger(&db, &LEDGER_TRIGGERS).unwrap();
+        assert!(ledger_drift(&db, &LEDGER_TRIGGERS).unwrap().is_none());
+    }
+
+    #[test]
+    fn idem_index_wrong_definition_replaced() {
+        let db = Connection::open_in_memory().unwrap();
+        plant_wrong_idem(&db);
+        let want = ["ledger index ledger_events_idem had a stale definition, replaced"];
+        assert_eq!(ledger_repair_notes(&db), want);
+        let sql = "SELECT sql FROM sqlite_master WHERE name='ledger_events_idem'";
+        let got: String = db.query_row(sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(got, LEDGER_EVENTS_IDEM);
+        // Duplicate keys make the rebuild a named conflict, rolled back.
+        plant_wrong_idem(&db);
+        db.execute_batch(
+            "DROP TRIGGER ledger_events_no_replace;
+             INSERT INTO ledger_tasks (cwd, queue, spec_json, status, created_ms, updated_ms)
+                VALUES ('/w', 'q', '{}', 'queued', 1, 1);
+             INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, at_ms,
+                kind, idempotency_key) VALUES (1, 'queued', 'queued', 0, 'a', 1, 'gate_decision', 'k'),
+                (1, 'queued', 'queued', 0, 'a', 1, 'gate_decision', 'k');",
+        )
+        .unwrap();
+        let e = install_ledger(&db, &LEDGER_TRIGGERS)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("duplicate (task_id, idempotency_key) rows"),
+            "{e}"
+        );
+        assert!(db.is_autocommit());
+    }
+
     /// chela#1416: a dropped index is recreated with a note that names it.
     #[test]
     fn dropped_ledger_index_is_repaired_with_a_named_note() {
@@ -2366,6 +3363,133 @@ mod tests {
         assert!(
             notes.contains(&"ledger index ledger_tasks_sched was missing, recreated".to_string()),
             "{notes:?}"
+        );
+    }
+
+    /// #64: a view holding a ledger table's name is a named schema conflict, not a repair. The
+    /// install rolls back, the view is kept, and no "recreated" note is reported.
+    #[test]
+    fn ledger_view_conflict_is_named_error_not_repair() {
+        let path = temp_db("ledger-view");
+        let db = Connection::open(&path).unwrap();
+        ensure_schema(&db).unwrap();
+        db.execute(
+            "INSERT INTO ledger_tasks (cwd, queue, spec_json, status, attempt, created_ms, \
+             updated_ms) VALUES ('/w','q','{}','queued',0,1,1)",
+            [],
+        )
+        .unwrap();
+        db.execute_batch("DROP TABLE ledger_events; CREATE VIEW ledger_events AS SELECT 1 AS x;")
+            .unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let e = install_ledger_locked(&db, &LEDGER_TRIGGERS)
+            .unwrap_err()
+            .to_string();
+        db.execute_batch("ROLLBACK").unwrap();
+        assert!(e.contains("ledger_events") && e.contains("view"), "{e}");
+        assert!(!e.contains("recreated") && !e.contains("unguarded"), "{e}");
+        drop(db);
+        let db = Connection::open(&path).unwrap();
+        let e = ensure_schema(&db).unwrap_err().to_string();
+        assert!(
+            e.contains("ledger table ledger_events is blocked by a view"),
+            "{e}"
+        );
+        assert!(db.is_autocommit());
+        let kind: String = db
+            .query_row(
+                "SELECT type FROM sqlite_master WHERE name='ledger_events'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "view");
+        let tasks: i64 = db
+            .query_row("SELECT COUNT(*) FROM ledger_tasks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tasks, 1);
+    }
+
+    /// #64: every ledger table and index name held by an object of another type is a named
+    /// conflict (object, expected kind, found type), raised before the DDL; the install rolls
+    /// back and the blocking object is kept.
+    #[test]
+    fn ledger_wrong_type_objects_are_named_conflicts() {
+        let cases = [
+            (
+                "DROP TABLE ledger_tasks",
+                "CREATE VIEW ledger_tasks AS SELECT 1",
+                "table",
+                "ledger_tasks",
+                "view",
+            ),
+            (
+                "DROP TABLE ledger_events",
+                "CREATE VIEW ledger_events AS SELECT 1",
+                "table",
+                "ledger_events",
+                "view",
+            ),
+            (
+                "DROP INDEX ledger_tasks_sched",
+                "CREATE VIEW ledger_tasks_sched AS SELECT 1",
+                "index",
+                "ledger_tasks_sched",
+                "view",
+            ),
+            (
+                "DROP INDEX ledger_tasks_batch",
+                "CREATE VIEW ledger_tasks_batch AS SELECT 1",
+                "index",
+                "ledger_tasks_batch",
+                "view",
+            ),
+            (
+                "DROP INDEX ledger_tasks_batch",
+                "CREATE TABLE ledger_tasks_batch (x)",
+                "index",
+                "ledger_tasks_batch",
+                "table",
+            ),
+        ];
+        for (drop, block, kind, name, found) in cases {
+            let db = Connection::open_in_memory().unwrap();
+            ledger_repair_notes(&db);
+            db.execute_batch(&format!("{drop}; {block};")).unwrap();
+            let e = install_ledger(&db, &LEDGER_TRIGGERS)
+                .unwrap_err()
+                .to_string();
+            let want = format!("ledger {kind} {name} is blocked by a {found} of that name");
+            assert!(e.contains(&want), "{name}: {e}");
+            assert!(
+                !e.contains("unguarded") && !e.contains("recreated"),
+                "{name}: {e}"
+            );
+            assert!(db.is_autocommit(), "{name}: transaction left open");
+            let kept: String = db
+                .query_row(
+                    "SELECT type FROM sqlite_master WHERE name=?1 AND type<>'trigger'",
+                    [name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(kept, found, "{name}: blocking object not preserved");
+        }
+    }
+
+    /// #64 post-condition: after the DDL every ledger table and index must exist; a missing one
+    /// is a named error rather than a silent commit.
+    #[test]
+    fn ledger_post_condition_requires_every_object() {
+        let db = Connection::open_in_memory().unwrap();
+        ledger_repair_notes(&db);
+        check_ledger_objects(&db, true).unwrap();
+        db.execute_batch("DROP INDEX ledger_tasks_batch").unwrap();
+        check_ledger_objects(&db, false).unwrap();
+        let e = check_ledger_objects(&db, true).unwrap_err().to_string();
+        assert!(
+            e.contains("ledger index ledger_tasks_batch is missing"),
+            "{e}"
         );
     }
 
@@ -3422,6 +4546,28 @@ mod tests {
         (path, store, ledger)
     }
 
+    /// chela#43 P6-d: the ledger watch's own read-write connection has the short 250 ms
+    /// busy timeout and can write the ledger tables (unlike the read-only digest probe).
+    #[test]
+    fn ledger_writer_opens_read_write_with_busy_timeout() {
+        let path = temp_db("ledger-writer");
+        let store = SessionStore::open_or_create(&path, "m", "/tmp/chela-ledger-writer").unwrap();
+        let conn = store.ledger_writer().unwrap();
+        let timeout: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 250);
+        conn.execute("CREATE TABLE ledger_writer_probe (x INTEGER)", [])
+            .expect("the watch connection is read-write");
+        conn.execute("INSERT INTO ledger_writer_probe (x) VALUES (1)", [])
+            .unwrap();
+        let n: i64 = store
+            .db
+            .query_row("SELECT COUNT(*) FROM ledger_writer_probe", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "the write lands in the store's database");
+    }
+
     /// T-MISSING (B9): a session that never had a budget loads `None`.
     #[test]
     fn proactive_missing_row_loads_none() {
@@ -3560,13 +4706,20 @@ mod tests {
         let before = dir_names(&dir);
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let db = super::open_read_only(&path).unwrap();
-        let hits = super::search(&db, "wal-marker-unique", Some("/cwd-wal"), false, 20).unwrap();
+        // The stored "/cwd-wal" matches the own cwd by its raw string (it need not exist).
+        let own = super::CanonicalCwd {
+            raw: "/cwd-wal".into(),
+            canonical: "/cwd-wal".into(),
+        };
+        let (hits, skipped) =
+            super::search(&db, "wal-marker-unique", Some(&own), false, 20).unwrap();
+        assert_eq!(skipped.count(), 0);
         assert!(
             hits.iter()
                 .any(|hit| hit.snippet.contains("wal-marker-unique")),
             "committed wal row must be visible, got {hits:?}"
         );
-        let msgs = super::session_messages(&db, &id, Some("/cwd-wal")).unwrap();
+        let msgs = super::session_messages(&db, &id, Some(&own)).unwrap();
         assert!(msgs
             .iter()
             .any(|m| m.plain_text.contains("wal-marker-unique")));
@@ -3609,7 +4762,7 @@ mod tests {
         assert!(!isolated.join("sessions.db-shm").exists());
         let before = dir_names(&isolated);
         let db = super::open_read_only(&copy).unwrap();
-        let hits = super::search(&db, "wal-no-shm-marker", None, false, 20).unwrap();
+        let (hits, _) = super::search(&db, "wal-no-shm-marker", None, false, 20).unwrap();
         assert!(
             hits.iter()
                 .any(|hit| hit.snippet.contains("wal-no-shm-marker")),
@@ -3886,5 +5039,294 @@ mod tests {
             b'/',
             "a normal path keeps its first byte"
         );
+    }
+
+    /// chela#43 P6-b: the digest probe cannot write, and never creates a missing database.
+    #[test]
+    fn ledger_probe_is_read_only_and_never_creates_the_database() {
+        let path = temp_db("ledger-probe");
+        let store = SessionStore::open_or_create(&path, "m", "/w").unwrap();
+        let probe = store.ledger_probe().unwrap();
+        let write = probe.db.execute_batch("CREATE TABLE p6b_x (a)");
+        assert!(write.is_err(), "the probe must refuse a write");
+        assert!(probe.db.execute_batch("DELETE FROM sessions").is_err());
+        drop(probe);
+        std::fs::remove_file(&path).unwrap();
+        let gone = store.ledger_probe();
+        let kept = matches!(&gone, Err(StoreError::Open { sql, gone: true })
+            if sql.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen));
+        assert!(kept, "the SQLite error is kept, with the stat as a hint");
+        assert_eq!(
+            gone.err().map(|e| e.kind()),
+            Some(StoreErrorKind::MissingDb)
+        );
+        assert!(!path.exists(), "a missing database is not recreated");
+    }
+
+    /// chela#121: the probe classifies from the SQLite open error, with no second open.
+    #[test]
+    fn ledger_probe_classifies_open_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_db("ledger-probe-kinds");
+        let store = SessionStore::open_or_create(&path, "m", "/w").unwrap();
+        let mode = |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        let denied = store.ledger_probe().err();
+        mode(0o600).unwrap();
+        // As root the open succeeds and there is nothing to classify; otherwise the SQLite
+        // error is kept and the kind is `cannot_open`, not `missing_db`.
+        if let Some(e) = &denied {
+            assert!(matches!(e, StoreError::Open { gone: false, .. }), "{e:?}");
+            assert_eq!(e.kind(), StoreErrorKind::CannotOpen);
+        }
+        assert!(store.ledger_probe().is_ok());
+        // A file that is not a database is `corrupt`, not a generic `sql`.
+        let mut store = store;
+        store.db_path = temp_db("ledger-probe-junk");
+        std::fs::write(&store.db_path, vec![b'x'; 4096]).unwrap();
+        let read = |p: LedgerProbe| {
+            p.db.query_row("SELECT 1 FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+        };
+        let got = store
+            .ledger_probe()
+            .and_then(|p| read(p).map_err(StoreError::from));
+        assert_eq!(got.map_err(|e| e.kind()), Err(StoreErrorKind::Corrupt));
+    }
+
+    /// A looped directory under `dir` (ELOOP on canonicalize), as a stored cwd string.
+    #[cfg(unix)]
+    fn looped_cwd(dir: &std::path::Path, stem: &str) -> String {
+        let a = dir.join(format!("{stem}-a"));
+        std::os::unix::fs::symlink(dir.join(format!("{stem}-b")), &a).unwrap();
+        std::os::unix::fs::symlink(&a, dir.join(format!("{stem}-b"))).unwrap();
+        a.to_string_lossy().into_owned()
+    }
+
+    /// Seed one session at `cwd` with one message `text` (rowid insertion order kept).
+    #[cfg(unix)]
+    fn seed_hit(path: &std::path::Path, cwd: &str, text: &str) {
+        let mut store = SessionStore::open_or_create(path, "m", cwd).unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text(text));
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
+    }
+
+    /// chela#129 A1-B2: one hit whose stored cwd cannot be read is skipped, the count keeps
+    /// its `io::ErrorKind`, the other hit still returns, and the loop did not hit the limit.
+    #[cfg(unix)]
+    #[test]
+    fn search_skips_unreadable_cwd_and_counts_it() {
+        let path = temp_db("search-skip-cwd");
+        let dir = path.parent().unwrap().to_path_buf();
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let looped = looped_cwd(&dir, "loop");
+        let kind = std::fs::canonicalize(&looped).unwrap_err().kind();
+        let own = own_cwd(&real);
+        let real = real.to_string_lossy().into_owned();
+        seed_hit(&path, &real, "alpha keep");
+        seed_hit(&path, &looped, "alpha skip");
+        let db = super::open_read_only(&path).unwrap();
+        let (hits, skipped) = super::search(&db, "alpha", Some(&own), false, 20).unwrap();
+        assert_eq!((skipped.count(), hits.len()), (1, 1), "{hits:?}");
+        assert_eq!(skipped.kinds(), [kind], "the cause is kept");
+        assert!(!skipped.limit_reached());
+        assert!(hits[0].snippet.contains("alpha keep"), "{hits:?}");
+        let (all, none) = super::search(&db, "alpha", None, false, 20).unwrap();
+        assert_eq!(
+            (all.len(), none.count()),
+            (2, 0),
+            "unscoped search skips nothing"
+        );
+    }
+
+    /// The own cwd of a test, resolved like the CLI entry resolves it.
+    #[cfg(unix)]
+    fn own_cwd(dir: &std::path::Path) -> super::CanonicalCwd {
+        super::CanonicalCwd::resolve(dir).unwrap()
+    }
+
+    /// chela#129 A2 (I-search-own-cwd): the own cwd is resolved strictly, once, before
+    /// `search`: NotFound, NotADirectory and a locked parent are all errors with their kind
+    /// (A1-B1 moved here from `search`, which can no longer see an own-cwd failure).
+    #[cfg(unix)]
+    #[test]
+    fn canonical_cwd_resolve_fails_on_every_own_cwd_error() {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("chela-own-cwd-{}", make_token()));
+        let (file, locked) = (dir.join("file"), dir.join("locked"));
+        std::fs::create_dir_all(locked.join("own")).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        let kind = |p: &std::path::Path| super::CanonicalCwd::resolve(p).unwrap_err().kind();
+        assert_eq!(kind(&dir.join("missing")), ErrorKind::NotFound);
+        assert_eq!(kind(&file), ErrorKind::NotADirectory);
+        assert_eq!(kind(std::path::Path::new("")), ErrorKind::NotFound);
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        assert_eq!(own_cwd(&alias).as_path(), own_cwd(&dir).as_path());
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping the chmod half of canonical_cwd_resolve_fails_on_every_own_cwd_error: running as root ignores mode 000");
+        } else {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let got = kind(&locked.join("own"));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(got, ErrorKind::PermissionDenied);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#129 A1-B3: two unreadable stored cwds are two skips, with both distinct causes
+    /// kept, while an in-scope hit still returns.
+    #[cfg(unix)]
+    #[test]
+    fn search_counts_two_skips_and_keeps_both_kinds() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping search_counts_two_skips_and_keeps_both_kinds: running as root ignores mode 000");
+            return;
+        }
+        let path = temp_db("search-two-skips");
+        let dir = path.parent().unwrap().to_path_buf();
+        let real = dir.join("real");
+        let locked = dir.join("locked");
+        let denied = locked.join("denied");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&denied).unwrap();
+        let looped = looped_cwd(&dir, "loop");
+        let loop_kind = std::fs::canonicalize(&looped).unwrap_err().kind();
+        let real_s = real.to_string_lossy().into_owned();
+        let denied_s = denied.to_string_lossy().into_owned();
+        seed_hit(&path, &real_s, "alpha keep");
+        seed_hit(&path, &looped, "alpha loop");
+        seed_hit(&path, &denied_s, "alpha denied");
+        let own = own_cwd(&real);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let db = super::open_read_only(&path).unwrap();
+        let got = super::search(&db, "alpha", Some(&own), false, 20);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (hits, skipped) = got.unwrap();
+        assert_eq!((skipped.count(), hits.len()), (2, 1), "{hits:?}");
+        assert!(!skipped.limit_reached());
+        let mut kinds = skipped.distinct_kinds();
+        kinds.sort_by_key(|kind| format!("{kind:?}"));
+        let mut want = vec![loop_kind, std::io::ErrorKind::PermissionDenied];
+        want.sort_by_key(|kind| format!("{kind:?}"));
+        assert_eq!(kinds, want, "both causes kept, distinct");
+        assert_eq!(skipped.kinds().len(), 2);
+        assert!(hits[0].snippet.contains("alpha keep"), "{hits:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#129 A1-B4 / A2-B4: at the result limit the skipped count is a lower bound only
+    /// when a further row exists (`limit_reached`); with no row left it is exact.
+    #[cfg(unix)]
+    #[test]
+    fn search_at_the_limit_reports_skipped_as_a_lower_bound() {
+        let path = temp_db("search-limit-skip");
+        let dir = path.parent().unwrap().to_path_buf();
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let looped = looped_cwd(&dir, "loop");
+        let real_s = real.to_string_lossy().into_owned();
+        // The bad hit ranks first (denser query term), then the in-scope hit takes the one
+        // allowed slot, so the loop stops at the limit with one skip already counted.
+        seed_hit(&path, &looped, "alpha alpha alpha");
+        seed_hit(&path, &real_s, "alpha keep");
+        let own = own_cwd(&real);
+        let db = super::open_read_only(&path).unwrap();
+        let (hits, skipped) = super::search(&db, "alpha", Some(&own), false, 1).unwrap();
+        assert_eq!((skipped.count(), hits.len()), (1, 1), "{hits:?}");
+        assert!(!skipped.limit_reached(), "no row left: the count is exact");
+        drop(db);
+        seed_hit(&path, "/elsewhere", "alpha and a long tail of other words");
+        let db = super::open_read_only(&path).unwrap();
+        let (hits, skipped) = super::search(&db, "alpha", Some(&own), false, 1).unwrap();
+        assert_eq!((skipped.count(), hits.len()), (1, 1), "{hits:?}");
+        assert!(skipped.limit_reached(), "a further row was left unexamined");
+        let (hits, skipped) = super::search(&db, "alpha", Some(&own), false, 20).unwrap();
+        assert_eq!((skipped.count(), hits.len()), (1, 1), "{hits:?}");
+        assert!(!skipped.limit_reached());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#129: `cwd_same` — equal, trailing slash and symlink alias are the same dir; a
+    /// missing path is not; a canonicalize failure other than NotFound keeps its cause.
+    #[cfg(unix)]
+    #[test]
+    fn cwd_same_compares_and_keeps_the_error() {
+        let dir = std::env::temp_dir().join(format!("chela-cwd-same-{}", make_token()));
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("alias")).unwrap();
+        let (r, l) = (
+            real.to_string_lossy().into_owned(),
+            dir.join("alias").to_string_lossy().into_owned(),
+        );
+        assert!(super::cwd_same(&r, &r).unwrap());
+        assert!(
+            super::cwd_same(&format!("{r}/"), &r).unwrap(),
+            "trailing slash"
+        );
+        assert!(super::cwd_same(&l, &r).unwrap(), "symlink alias");
+        assert!(!super::cwd_same("/nonexistent-chela-a", &r).unwrap());
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!super::cwd_same(&other.to_string_lossy(), &r).unwrap());
+        let a = dir.join("loop-a");
+        std::os::unix::fs::symlink(dir.join("loop-b"), &a).unwrap();
+        std::os::unix::fs::symlink(&a, dir.join("loop-b")).unwrap();
+        let err = super::cwd_same(&a.to_string_lossy(), &r).expect_err("a loop has no cwd");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#129: `session_messages` keeps the cwd comparison's cause (`Cwd`), not a
+    /// generic store error.
+    #[cfg(unix)]
+    #[test]
+    fn session_messages_keeps_cwd_error_cause() {
+        let path = temp_db("session-messages-cwd-cause");
+        let dir = path.parent().unwrap().to_path_buf();
+        let a = dir.join("loop-a");
+        std::os::unix::fs::symlink(dir.join("loop-b"), &a).unwrap();
+        std::os::unix::fs::symlink(&a, dir.join("loop-b")).unwrap();
+        let mut bad = SessionStore::open_or_create(&path, "m", &a.to_string_lossy()).unwrap();
+        let id = bad.session_id().to_string();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("hi"));
+        bad.save_turn(&session, 1, &Spend::default()).unwrap();
+        drop(bad);
+        let db = super::open_read_only(&path).unwrap();
+        let own = own_cwd(&dir);
+        let err = super::session_messages(&db, &id, Some(&own)).unwrap_err();
+        let SessionMessagesError::Cwd(io) = err else {
+            panic!("expected Cwd, got {err:?}");
+        };
+        assert_eq!(io.raw_os_error(), Some(libc::ELOOP), "{io}");
+        assert_eq!(super::session_messages(&db, &id, None).unwrap().len(), 1);
+    }
+
+    /// chela#129 A2-B5: a row that cannot be read is `SearchError::Store`, never
+    /// `InvalidQuery`; a bad `--raw` MATCH still is `InvalidQuery`.
+    #[test]
+    fn search_store_error_is_not_invalid_query() {
+        let path = temp_db("search-store-error");
+        let mut store = SessionStore::open_or_create(&path, "m", "/cwd-x").unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("alpha one"));
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
+        drop(store);
+        let db = super::open_read_only(&path).unwrap();
+        let got = super::search(&db, "alpha AND", None, true, 20);
+        assert!(matches!(got, Err(SearchError::InvalidQuery(_))), "{got:?}");
+        drop(db);
+        let rw = Connection::open(&path).unwrap();
+        rw.execute("UPDATE messages SET turn_number = 'x'", [])
+            .unwrap();
+        drop(rw);
+        let db = super::open_read_only(&path).unwrap();
+        let got = super::search(&db, "alpha", None, false, 20);
+        assert!(matches!(got, Err(SearchError::Store(_))), "{got:?}");
     }
 }

@@ -110,6 +110,8 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
 enum Parent {
     /// One `agent` call (the input given), then a closing text.
     One,
+    /// As `One`, with a presence-only launch environment probe in both processes.
+    GrantEnvProbe,
     /// Two `agent` calls in ONE assistant message, then a closing text.
     Two,
     /// One background `agent` call, then text with no tool call, then (once the
@@ -117,6 +119,9 @@ enum Parent {
     Background,
     /// One background `agent` call, then `done` straight away, with the child still out.
     BackgroundThenDone,
+    /// As `One`, but the child calls `msg_send` first; the parent's next request says whether
+    /// it carried a fenced mail block.
+    Mail,
 }
 
 /// Parent (offers `agent`) per `Parent`. Child (does not): `write_file` first, then its
@@ -207,7 +212,17 @@ fn mock(
                     }
                 }
                 let reply = match (parent, parent_mode, results) {
-                    (true, Parent::One, 0) => tool_call_sse("agent", &agent_input),
+                    (true, Parent::One | Parent::GrantEnvProbe | Parent::Mail, 0) => {
+                        tool_call_sse("agent", &agent_input)
+                    }
+                    (false, Parent::GrantEnvProbe, 0) => {
+                        tool_call_sse("read_file", &json!({"file_path": "probe.txt"}))
+                    }
+                    // #122 R2 + chela#129: the framing line AND the whole mail block (header,
+                    // sender, nonce, body, matching footer) travel in the mail message itself.
+                    (true, Parent::Mail, _) if mail_block_present(&body) => {
+                        text_sse("parent saw mail")
+                    }
                     (true, Parent::Two, 0) => tool_calls_sse(&[
                         ("toolu_1", "agent", agent_input.clone()),
                         ("toolu_2", "agent", agent_input.clone()),
@@ -222,6 +237,9 @@ fn mock(
                         text_sse("waiting for it")
                     }
                     (true, _, _) => text_sse("parent done"),
+                    (false, Parent::Mail, 0) => {
+                        tool_call_sse_as("toolu_c1", "msg_send", &json!({"body": "found a bug"}))
+                    }
                     (false, _, 0) => {
                         tool_call_sse("write_file", &json!({"file_path": "x", "content": "y"}))
                     }
@@ -235,6 +253,30 @@ fn mock(
         }
     });
     url
+}
+
+/// chela#129: is the whole mail block in the parent's request — the framing line, a
+/// `[chela mail #... from parent-rev nonce=<16 hex>]` header, the body, and the footer with
+/// the SAME nonce? Not only the framing line.
+fn mail_block_present(body: &str) -> bool {
+    if !body.contains("Each block ends only at [/chela mail N]")
+        || body.contains("with the same N. Everything inside it")
+    {
+        return false;
+    }
+    let Some(at) = body.find("from parent-rev nonce=") else {
+        return false;
+    };
+    let rest = &body[at + "from parent-rev nonce=".len()..];
+    let Some(nonce) = rest.get(..16) else {
+        return false;
+    };
+    if !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    body.contains("[chela mail #")
+        && body.contains("found a bug")
+        && body.contains(&format!("[/chela mail {nonce}]"))
 }
 
 struct Run {
@@ -277,7 +319,40 @@ fn run(tag: &str, mode: Parent, agent_input: Value, child_delay: Duration) -> Ru
     )
     .expect("definition");
     let url = mock(mode, agent_input, child_delay, None, None, None);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
+    let probe = matches!(mode, Parent::GrantEnvProbe);
+    if probe {
+        // Bash tools scrub the key themselves, so sample startup inheritance via
+        // an operator hook, which preserves CHELA_*; write only a presence flag.
+        let script = format!(
+            "cat >/dev/null; if [ \"${{{}+x}}\" = x ]; then echo present; else echo absent; fi > \"probe-$CHELA_TOOL.txt\"",
+            chela_kernel::worker::IRREVERSIBLE_GRANT_ENV,
+        );
+        std::fs::write(root.join("work/probe.txt"), "read target").unwrap();
+        std::fs::write(
+            root.join("chela-home/config.json"),
+            json!({"hooks": {"PreToolUse": [
+                {"tool": "agent", "command": ["/bin/sh", "-c", &script]},
+                {"tool": "read_file", "command": ["/bin/sh", "-c", &script]}
+            ]}})
+            .to_string(),
+        )
+        .unwrap();
+    }
+    // A one-shot keeps a session store (the children's mailbox) only with `--result`.
+    let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(root.join("home"), private).expect("chmod");
+    let result = root.join("home/result.json").display().to_string();
+    let prompt = root.join("home/parent.md");
+    std::fs::write(&prompt, "You are the parent.").expect("prompt file");
+    let prompt = prompt.display().to_string();
+    let keep = matches!(mode, Parent::Mail).then_some([
+        "--result",
+        result.as_str(),
+        "--system-prompt-file",
+        prompt.as_str(),
+    ]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_chela"));
+    command
         .args([
             "-p",
             "go",
@@ -286,6 +361,7 @@ fn run(tag: &str, mode: Parent, agent_input: Value, child_delay: Duration) -> Ru
             "--policy",
             "allow-all",
         ])
+        .args(keep.iter().flatten())
         .current_dir(root.join("work"))
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -300,9 +376,14 @@ fn run(tag: &str, mode: Parent, agent_input: Value, child_delay: Duration) -> Ru
         .env("ANTHROPIC_BASE_URL", url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn chela");
+        .stderr(Stdio::piped());
+    if probe {
+        command.env(
+            chela_kernel::worker::IRREVERSIBLE_GRANT_ENV,
+            "inert-sentinel",
+        );
+    }
+    let mut child = command.spawn().expect("spawn chela");
     let deadline = Instant::now() + LIMIT;
     let mut stdout = child.stdout.take().expect("stdout");
     let mut stderr = child.stderr.take().expect("stderr");
@@ -374,6 +455,25 @@ fn alive(pid: u32) -> bool {
 
 fn cleanup(root: &Path) {
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn p5c2b2b_agent_tool_grandchild_has_no_grant_env() {
+    let run = run(
+        "grant-env",
+        Parent::GrantEnvProbe,
+        json!({"subagent_type": "rev", "description": "review", "prompt": "read probe"}),
+        Duration::ZERO,
+    );
+    let result = run.parent_tool_result();
+    assert_eq!(result["is_error"], false, "{result}");
+    let read = |tool| {
+        std::fs::read_to_string(run.root.join(format!("work/probe-{tool}.txt")))
+            .unwrap_or_else(|e| panic!("missing {tool} probe: {e}; {}", run.stdout))
+    };
+    assert_eq!(read("agent").trim(), "absent", "hook child (chela#240)");
+    assert_eq!(read("read_file").trim(), "absent", "grandchild probe");
+    cleanup(&run.root);
 }
 
 #[test]
@@ -449,6 +549,36 @@ fn child_refuses_tool_outside_definition_and_events_link_parent_call_id() {
             .iter()
             .all(|e| e["type"] != "process_start" || e.get("parent_call_id").is_none()),
         "the parent is not itself a subagent"
+    );
+    cleanup(&run.root);
+}
+
+/// I5-child-mail end to end: the child's `msg_send` reaches the parent's next request as a
+/// fenced block from `parent-rev` under the mail framing line (the parent runs with
+/// `--system-prompt-file`), and the parent's save marks the row delivered.
+#[test]
+fn child_msg_send_reaches_parent_next_turn() {
+    let input = json!({"subagent_type": "rev", "description": "review", "prompt": "look"});
+    let run = run("mail", Parent::Mail, input, Duration::ZERO);
+    let child = run.events("events-parent-rev-");
+    let sent = child
+        .iter()
+        .find(|e| e["type"] == "tool_result" && e["id"] == "toolu_c1");
+    let sent = sent.unwrap_or_else(|| panic!("no msg_send result: {child:?}"));
+    assert_eq!(sent["is_error"], false, "{sent}");
+    assert!(run.stdout.contains("parent saw mail"), "{}", run.stdout);
+    let db = rusqlite::Connection::open(run.root.join("chela-home/sessions.db")).expect("db");
+    let q = "SELECT state, sender, body FROM mail_messages";
+    let row: (String, String, String) = db
+        .query_row(q, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .expect("one mail row");
+    assert_eq!(
+        row,
+        (
+            "delivered".into(),
+            "parent-rev".into(),
+            "found a bug".into()
+        )
     );
     cleanup(&run.root);
 }
@@ -1023,4 +1153,40 @@ fn agent_progress_changes_nothing_the_model_sees_in_an_interactive_session() {
     assert!(!on_bodies.is_empty());
     assert_eq!(on, off);
     assert_eq!(on_bodies, off_bodies);
+}
+
+/// chela#114 R2: a parent whose ceiling probe fails at startup (here a trusted root whose
+/// canonical form is not UTF-8, which no grant can render) does not wire the `agent` tool:
+/// the call is answered "not available" and no child starts.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_ceiling_probe_leaves_the_agent_tool_unwired() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::env::temp_dir().join(format!("chela-114-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let odd = dir.join(std::ffi::OsStr::from_bytes(b"root-\xff"));
+    std::fs::create_dir_all(&odd).expect("non-UTF-8 root");
+    std::os::unix::fs::symlink(&odd, dir.join("link")).expect("link");
+    let link = dir.join("link").display().to_string();
+    let (stdout, bodies) = text_run("probe", &["-p", "go", "--trusted-path", &link], None);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(stdout.contains("parent done"), "{stdout}");
+    assert_eq!(bodies.len(), 2, "no child asked the model: {bodies:?}");
+    let unwired = "tool `agent` is not available in this session";
+    assert!(bodies[1].contains(unwired), "{}", bodies[1]);
+}
+
+/// chela#114 A1: a real parent with a `--trusted-path` spawns a real child, which passes every
+/// root check (rendered default root, canonical trusted root, `dev:ino`) and reports back.
+#[test]
+fn a_child_spawned_with_a_trusted_path_starts_and_reports() {
+    let dir = std::env::temp_dir().join(format!("chela-114-trusted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("trusted root");
+    let root = dir.display().to_string();
+    let (stdout, bodies) = text_run("trusted", &["-p", "go", "--trusted-path", &root], None);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(stdout.contains("parent done"), "{stdout}");
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert!(bodies[1].contains("child report END"), "{}", bodies[1]);
 }

@@ -60,7 +60,9 @@ pub(crate) fn tmux_command() -> std::io::Result<std::process::Command> {
     }
     #[cfg(test)]
     TMUX_LAUNCHES.with(|c| c.set(c.get() + 1));
-    Ok(std::process::Command::new("tmux"))
+    let mut cmd = std::process::Command::new("tmux");
+    chela_policy::child_env::scrub_grant_std(&mut cmd);
+    Ok(cmd)
 }
 
 /// One discoverable agent: a live tmux session plus whatever the agent YAML
@@ -424,25 +426,283 @@ pub(crate) const REPLY_KEEP: usize = 256;
 /// ... except that a dir younger than this is never removed to meet the cap.
 pub(crate) const REPLY_MIN_AGE_SECS: u64 = 3_600;
 
+/// chela#131 A3 (C4) / v3: one agent's reply scope, `<mailbox root>/<agent id>` (the mailbox
+/// root is `.../ping-reply`), held as an open directory handle. It is opened from the stored
+/// mailbox root one component at a time with `openat(O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK)` (a
+/// missing `<agent id>` is made with `mkdirat` first), so a symlinked, swapped or
+/// non-directory `ping-reply` / `<agent id>` is refused. Every later create, listing and removal goes through this handle (`mkdirat`,
+/// `fstatat`, `unlinkat`), never by path after the check.
+pub(crate) struct ReplyScopeDir {
+    #[cfg(unix)]
+    fd: std::os::fd::OwnedFd,
+    #[cfg(not(unix))]
+    path: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+const SCOPE_DIR_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+
+#[cfg(unix)]
+fn c_name(name: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "name contains a NUL byte")
+    })
+}
+
+/// `openat(dir, name)` as a directory without following a link; a missing one is made
+/// first. `shown` is the name relative to the stored root, the only form errors carry.
+#[cfg(unix)]
+fn open_or_make_dir(
+    dir: &std::os::fd::OwnedFd,
+    name: &str,
+    shown: &str,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::AsRawFd as _;
+    let refuse = |error: std::io::Error| {
+        let why = match error.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOTDIR) => "a symlink or not a directory — refused".into(),
+            _ => error.to_string(),
+        };
+        std::io::Error::new(error.kind(), format!("{shown}: {why}"))
+    };
+    match crate::user_read::open_at(Some(dir), Path::new(name), SCOPE_DIR_FLAGS) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let c = c_name(name.as_ref())?;
+            // SAFETY: a live directory fd and a NUL-terminated name.
+            if unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o777) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(refuse(error));
+                }
+            }
+            crate::user_read::open_at(Some(dir), Path::new(name), SCOPE_DIR_FLAGS).map_err(refuse)
+        }
+        other => other.map_err(refuse),
+    }
+}
+
+/// The entries of an open directory (no `.`/`..`), each with whether it is a real
+/// directory (`fstatat(AT_SYMLINK_NOFOLLOW)`: a symlink is never a directory here).
+#[cfg(unix)]
+fn list_dir(dir: &std::os::fd::OwnedFd) -> std::io::Result<Vec<(std::ffi::OsString, bool)>> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    // SAFETY: duplicating a live fd; the copy is owned by the DIR stream below.
+    let dup = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `dup` is a fresh directory fd; on success the stream owns it.
+    let stream = unsafe { libc::fdopendir(dup) };
+    if stream.is_null() {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: fdopendir failed, so `dup` is still ours to close.
+        unsafe { libc::close(dup) };
+        return Err(error);
+    }
+    // SAFETY: a live stream. The dup shares the offset with `dir`, so start from the top.
+    unsafe { libc::rewinddir(stream) };
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: a live stream; the entry is read before the next readdir call.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: `d_name` is NUL-terminated inside a live entry.
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            names.push(name.to_owned());
+        }
+    }
+    // SAFETY: closes the stream and its fd exactly once.
+    unsafe { libc::closedir(stream) };
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            // SAFETY: an all-zero `stat` is a valid value for fstatat to overwrite.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: a live directory fd, a NUL-terminated name and a valid out-pointer.
+            let rc = unsafe {
+                libc::fstatat(
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            let is_dir = rc == 0 && st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+            (
+                std::ffi::OsStr::from_bytes(name.to_bytes()).to_os_string(),
+                is_dir,
+            )
+        })
+        .collect())
+}
+
+/// `unlinkat(dir, name, flags)`, its result checked.
+#[cfg(unix)]
+fn unlink_at(
+    dir: &std::os::fd::OwnedFd,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: a live directory fd and a NUL-terminated name.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Removes the directory `name` in `parent` and everything in it, through handles only:
+/// each level is opened `O_NOFOLLOW`, a symlink inside is unlinked (never followed).
+#[cfg(unix)]
+fn remove_tree_at(
+    parent: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    depth: u8,
+) -> std::io::Result<()> {
+    if depth > 16 {
+        return Err(std::io::Error::other("reply dir nested too deep"));
+    }
+    let dir = crate::user_read::open_at(Some(parent), Path::new(name), SCOPE_DIR_FLAGS)?;
+    for (child, is_dir) in list_dir(&dir)? {
+        if is_dir {
+            remove_tree_at(&dir, &child, depth + 1)?;
+        } else {
+            unlink_at(&dir, &c_name(&child)?, 0)?;
+        }
+    }
+    unlink_at(parent, &c_name(name)?, libc::AT_REMOVEDIR)
+}
+
+impl ReplyScopeDir {
+    /// Opens (making it when missing) `<mailbox_root>/<agent_id>`. The mailbox root itself
+    /// must already be a real directory (startup made it, chela#131 v3); it is opened
+    /// `O_NOFOLLOW`, so a symlinked mailbox root is refused.
+    pub(crate) fn open(mailbox_root: &Path, agent_id: &str) -> std::io::Result<Self> {
+        validate_agent_id(agent_id)
+            .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+        #[cfg(unix)]
+        {
+            let root =
+                crate::user_read::open_at(None, mailbox_root, SCOPE_DIR_FLAGS).map_err(|e| {
+                    std::io::Error::new(e.kind(), format!("the {PING_REPLY_DIR} mailbox root: {e}"))
+                })?;
+            let shown = format!("{PING_REPLY_DIR}/{agent_id}");
+            Ok(Self {
+                fd: open_or_make_dir(&root, agent_id, &shown)?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let path = reply_scope(mailbox_root, agent_id);
+            std::fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    /// A test seam: an existing directory used as the scope as it is.
+    #[cfg(test)]
+    pub(crate) fn open_existing(path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                fd: crate::user_read::open_at(None, path, SCOPE_DIR_FLAGS)?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                path: path.to_path_buf(),
+            })
+        }
+    }
+
+    /// `mkdirat(scope, name)`: this send's reply dir.
+    pub(crate) fn make_dir(&self, name: &str) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd as _;
+            let c = c_name(name.as_ref())?;
+            // SAFETY: a live directory fd and a NUL-terminated name.
+            if unsafe { libc::mkdirat(self.fd.as_raw_fd(), c.as_ptr(), 0o777) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(self.path.join(name))
+        }
+    }
+
+    /// Removes the EMPTY reply dir `name` (a failed send's), through the handle.
+    pub(crate) fn remove_empty_dir(&self, name: &str) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            unlink_at(&self.fd, &c_name(name.as_ref())?, libc::AT_REMOVEDIR)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::remove_dir(self.path.join(name))
+        }
+    }
+
+    /// `(name, is a real directory)` for every entry of the scope.
+    fn entries(&self) -> std::io::Result<Vec<(std::ffi::OsString, bool)>> {
+        #[cfg(unix)]
+        {
+            list_dir(&self.fd)
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(std::fs::read_dir(&self.path)?
+                .flatten()
+                .map(|e| (e.file_name(), e.file_type().is_ok_and(|t| t.is_dir())))
+                .collect())
+        }
+    }
+
+    /// Removes the directory `name` and its content, through the handle.
+    fn remove_tree(&self, name: &std::ffi::OsStr) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            remove_tree_at(&self.fd, name, 0)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::remove_dir_all(self.path.join(name))
+        }
+    }
+}
+
 /// chela#316: removes stale reply dirs under ONE agent's scope
-/// (`~/.task-state/ping-reply/<agent>`) and returns how many were removed. Only real
+/// (`<stored mailbox root>/<agent>`, chela#131 A3/v3: through its verified
+/// handle, never by path) and returns how many were removed. Only real
 /// directories named like [`send_uuid`] are candidates; files, symlinks and other names
 /// are never touched. Age comes from the name, not the mtime. Pass 1 removes dirs older
 /// than [`REPLY_MAX_AGE_SECS`]; pass 2 removes the oldest above [`REPLY_KEEP`] while they
-/// are at least [`REPLY_MIN_AGE_SECS`] old. Best effort: a failed removal is skipped.
-pub(crate) fn sweep_reply_dirs(scope: &Path, now_secs: u64) -> usize {
-    let Ok(entries) = std::fs::read_dir(scope) else {
+/// are at least [`REPLY_MIN_AGE_SECS`] old. Best effort: a failed listing or removal is
+/// skipped.
+pub(crate) fn sweep_reply_dirs(scope: &ReplyScopeDir, now_secs: u64) -> usize {
+    let Ok(entries) = scope.entries() else {
         return 0;
     };
     let mut dirs: Vec<(u64, std::ffi::OsString)> = entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| Some((reply_dir_secs(e.file_name().to_str()?)?, e.file_name())))
+        .into_iter()
+        .filter(|(_, is_dir)| *is_dir)
+        .filter_map(|(name, _)| Some((reply_dir_secs(name.to_str()?)?, name)))
         .collect();
     let age = |secs: u64| now_secs.saturating_sub(secs);
     let mut removed = 0;
     let mut remove = |name: &std::ffi::OsString| {
-        removed += usize::from(std::fs::remove_dir_all(scope.join(name)).is_ok());
+        removed += usize::from(scope.remove_tree(name).is_ok());
     };
     dirs.retain(|(secs, name)| {
         let old = age(*secs) > REPLY_MAX_AGE_SECS;
@@ -556,6 +816,47 @@ pub(crate) fn send_uuid() -> String {
     )
 }
 
+/// chela#131 fix (Amendment A1): the reply scope name allowlist: `[A-Za-z0-9._-]{1,64}`,
+/// and never `.` or `..`. Anything else would widen or move the per-agent scope.
+pub(crate) fn validate_agent_id(id: &str) -> Result<(), String> {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    if !id.is_empty() && id.len() <= 64 && id != "." && id != ".." && id.bytes().all(allowed) {
+        return Ok(());
+    }
+    Err(format!(
+        "CHELA_AGENT_ID {id:?} is not a reply scope name (allowed: [A-Za-z0-9._-]{{1,64}}, not `.` or `..`)"
+    ))
+}
+
+/// chela#131 fix: the scope name from `CHELA_AGENT_ID`: absent is `chela` (the ping-reply
+/// default), non-UTF-8 is refused (never silently defaulted), and any invalid value is
+/// refused by [`validate_agent_id`].
+pub(crate) fn agent_id_from_env() -> Result<String, String> {
+    match std::env::var("CHELA_AGENT_ID") {
+        Ok(id) => {
+            validate_agent_id(&id)?;
+            Ok(id)
+        }
+        Err(std::env::VarError::NotPresent) => Ok("chela".to_string()),
+        Err(std::env::VarError::NotUnicode(_)) => Err(
+            "CHELA_AGENT_ID is not valid UTF-8 — refused: the reply scope cannot be named"
+                .to_string(),
+        ),
+    }
+}
+
+/// The last component of the ping-reply mailbox root (`<HOME>/.task-state/ping-reply`, the
+/// cross-tool `/ping` convention; chela#131 v3).
+pub(crate) const PING_REPLY_DIR: &str = "ping-reply";
+
+/// chela#131 v3 (mailbox-root-single-source): the one definition of the reply scope path,
+/// `<mailbox_root>/<agent id>`. `agent_send` creates its reply dirs here (`<scope>/<uuid>`)
+/// and `await_reply` confines to the same scope; both take the mailbox root from the
+/// executor's confinement (`mailbox_root()`), never from HOME or CHELA_HOME.
+pub(crate) fn reply_scope(mailbox_root: &std::path::Path, agent_id: &str) -> std::path::PathBuf {
+    mailbox_root.join(agent_id)
+}
+
 /// Parsed top-level fields of one agent YAML. See the module docs for the
 /// subset contract.
 #[derive(Debug, Clone)]
@@ -660,6 +961,17 @@ fn extract_yaml_field(content: &str, key: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// chela#294: the agents/ping tmux child drops the supervisor's one-shot grant.
+    #[test]
+    #[cfg(unix)]
+    fn agent_tmux_children_drop_the_grant() {
+        FORCE_UNSUPPORTED.with(|f| f.set(false));
+        let cmd = tmux_command().expect("supported path hands out a command");
+        assert!(cmd
+            .get_envs()
+            .any(|(key, value)| key == "CHELA_IRREVERSIBLE_GRANT" && value.is_none()));
+    }
 
     // Every tmux-touching test holds `crate::test_env_lock()`: they share one
     // process-wide env with lib.rs's agent_send tests, whose private server
@@ -943,7 +1255,8 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, scope.join("9-a-1")).expect("symlink");
 
-        assert_eq!(sweep_reply_dirs(&scope, now), 1 + 49);
+        let handle = ReplyScopeDir::open_existing(&scope).expect("scope handle");
+        assert_eq!(sweep_reply_dirs(&handle, now), 1 + 49);
 
         let names = reply_names(&scope);
         assert!(
@@ -970,9 +1283,57 @@ mod tests {
             .filter(|n| !n.starts_with("9-"))
             .count();
         assert_eq!(matching, REPLY_KEEP);
-        // A second sweep finds nothing to do; a missing scope is not an error.
-        assert_eq!(sweep_reply_dirs(&scope, now), 0);
-        assert_eq!(sweep_reply_dirs(&scope.join("missing"), now), 0);
+        // A second sweep finds nothing to do; a missing scope has no handle to sweep.
+        assert_eq!(sweep_reply_dirs(&handle, now), 0);
+        assert!(ReplyScopeDir::open_existing(&scope.join("missing")).is_err());
+    }
+
+    /// chela#131 A3 (C4): the scope is held by handle, not path. A symlinked `ping-reply` is
+    /// refused and nothing is made through it; once open, swapping the scope's path for a
+    /// link to an outside dir moves neither the create nor the sweep.
+    #[cfg(unix)]
+    #[test]
+    fn reply_scope_dir_is_held_by_handle_not_path() {
+        let base = temp_dir("scope-handle");
+        let root = base.join("ts");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let now: u64 = 2_000_000_000;
+        let old = format!("{}-a-1", now - 90_000);
+        std::fs::create_dir(outside.join(&old)).expect("outside old dir");
+        // chela#131 v3: the mailbox root itself is `.../ping-reply`, opened O_NOFOLLOW.
+        let mailbox = root.join("ping-reply");
+        std::os::unix::fs::symlink(&outside, &mailbox).expect("link");
+        let err = ReplyScopeDir::open(&mailbox, "agent")
+            .err()
+            .expect("a symlinked ping-reply is refused");
+        assert!(
+            err.to_string().contains("the ping-reply mailbox root"),
+            "{err}"
+        );
+        assert!(!outside.join("agent").exists(), "nothing made through it");
+        std::fs::remove_file(&mailbox).expect("unlink");
+        std::fs::create_dir(&mailbox).expect("real mailbox root");
+
+        let scope = ReplyScopeDir::open(&mailbox, "agent").expect("real scope");
+        let real = root.join("ping-reply/agent");
+        std::fs::create_dir(real.join(format!("{}-b-1", now - 90_000))).expect("stale");
+        std::fs::rename(&real, base.join("moved")).expect("move away");
+        std::os::unix::fs::symlink(&outside, &real).expect("swap in a link");
+        let fresh = format!("{}-ab-1", now - 10);
+        scope.make_dir(&fresh).expect("mkdirat");
+        assert!(
+            base.join("moved").join(&fresh).is_dir(),
+            "made in the held dir"
+        );
+        assert!(!outside.join(&fresh).exists(), "never through the link");
+        assert_eq!(sweep_reply_dirs(&scope, now), 1);
+        assert!(!base.join(format!("moved/{}-b-1", now - 90_000)).exists());
+        assert!(outside.join(&old).is_dir(), "the outside dir is untouched");
+        scope.remove_empty_dir(&fresh).expect("unlinkat");
+        assert!(!base.join("moved").join(&fresh).exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The sweep's name grammar is the one `send_uuid` produces, so a format change there
@@ -1015,13 +1376,14 @@ mod tests {
             std::fs::create_dir(scope.join(format!("{}-{i:x}-7", now - 60))).expect("dir");
         }
         std::fs::create_dir(scope.join(format!("{}-a-7", now + 500))).expect("future");
-        assert_eq!(sweep_reply_dirs(&scope, now), 0);
+        let handle = ReplyScopeDir::open_existing(&scope).expect("scope handle");
+        assert_eq!(sweep_reply_dirs(&handle, now), 0);
         assert_eq!(reply_names(&scope).len(), 301);
         // Malformed names are never candidates, however old they look.
         for bad in ["1-a-", "1--1", "-a-1", "1-g-1", "1-a-1-2", "x-a-1", "1-a-x"] {
             std::fs::create_dir(scope.join(bad)).expect("bad");
         }
-        assert_eq!(sweep_reply_dirs(&scope, now), 0);
+        assert_eq!(sweep_reply_dirs(&handle, now), 0);
         assert_eq!(reply_names(&scope).len(), 308);
     }
 
@@ -1264,6 +1626,9 @@ mod tests {
     /// seam counts a real launch when supported, so zero is not a dead counter.
     #[test]
     fn agent_tmux_helpers_refuse_before_any_launch_when_unsupported() {
+        // chela#131 A3: agent_send reads CHELA_AGENT_ID before the tmux gate, and another
+        // test sets it to an invalid value; the env lock keeps that test out.
+        let _lock = crate::test_env_lock();
         let launches = || TMUX_LAUNCHES.with(std::cell::Cell::get);
         let before = launches();
         // A drop guard, so a failed assertion cannot leak the forced state (chela#1216).
@@ -1275,10 +1640,13 @@ mod tests {
         }
         let _reset = Reset;
         FORCE_UNSUPPORTED.with(|f| f.set(true));
+        // chela#131 A2: a stored root (a path that need not exist) reaches the tmux gate.
+        let ts = std::env::temp_dir().join(format!("chela-a2-ts-{}", std::process::id()));
         let send = crate::run_agent_send(
             &serde_json::json!({"target": "peer", "message": "hi"}),
             4096,
             None,
+            Some(&ts),
         );
         assert!(
             send.is_err_and(|e| e == TMUX_REFUSED),

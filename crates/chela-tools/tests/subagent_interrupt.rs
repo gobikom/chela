@@ -12,8 +12,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use chela_kernel::capability::{Capabilities, Ceiling, PolicyLevel};
 use chela_kernel::interrupt::{install_session_token, CancellationToken};
-use chela_tools::agent_defs::AgentRegistry;
+use chela_tools::agent_defs::{chela_tool_name, AgentRegistry};
 use chela_tools::subagent::SubagentContext;
 
 fn scratch() -> PathBuf {
@@ -31,6 +32,28 @@ fn scratch() -> PathBuf {
     dir
 }
 
+/// The parent's ceiling: `read_file` only, no trusted root, the fake chela approved.
+fn ceiling(bin: PathBuf) -> Ceiling {
+    let caps = Capabilities {
+        tools: ["read_file".to_string()].into(),
+        policy: PolicyLevel::AllowAll,
+        policy_explicit: false,
+        profile: None,
+        trusted_paths: vec![],
+        task_state_root: None,
+        ping_reply_root: None,
+        sandbox: None,
+        gh_flags: vec![],
+        tmux_flags: vec![],
+        approval_tools: Default::default(),
+        attended: false,
+        subscription_auth: false,
+        session_id: None,
+    };
+    let ceiling = Ceiling::new(caps, chela_tool_name);
+    ceiling.with_programs(&[bin]).expect("absolute")
+}
+
 #[test]
 fn a_session_token_installed_after_the_context_was_built_still_kills_the_subagent() {
     let dir = scratch();
@@ -39,8 +62,7 @@ fn a_session_token_installed_after_the_context_was_built_still_kills_the_subagen
         chela_bin: dir.join("fake-chela"),
         parent_model: "claude-sonnet-5".to_string(),
         parent_agent_id: "parent".to_string(),
-        enabled: ["read_file"].iter().map(ToString::to_string).collect(),
-        passthrough: Vec::new(),
+        ceiling: ceiling(dir.join("fake-chela")),
         registry: AgentRegistry::discover(&dir.join("proj"), None),
         stall: Duration::from_secs(4),
         caller_timeout_floor: chela_tools::subagent::caller_timeout_floor(None),
@@ -49,7 +71,6 @@ fn a_session_token_installed_after_the_context_was_built_still_kills_the_subagen
         on_note: None,
         background: Default::default(),
         budget: None,
-        approval_tools: Default::default(),
         attendance: None,
     };
     let token = CancellationToken::new();

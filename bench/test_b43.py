@@ -16,6 +16,7 @@ sys.path.insert(0, str(BENCH))
 
 import report  # noqa: E402
 import run  # noqa: E402
+from conftest import requires_private_corpus  # noqa: E402
 from test_run import (CC_INIT, CC_RESULT, TRAILER, _fake_homes, _jsonl, _trailer, ctx, rec,  # noqa: E402,F401
                       run_main, sandbox_on, write_task)
 
@@ -236,6 +237,7 @@ def test_load_task_rejects_a_non_string_prompt_and_accepts_a_good_task(tmp_path)
         run.load_task(p)
 
 
+@requires_private_corpus
 def test_every_shipped_task_still_loads():
     paths = sorted((BENCH / "tasks").rglob("*.yaml"))
     assert paths

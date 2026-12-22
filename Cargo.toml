@@ -3,9 +3,20 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.55.0"
+version = "1.61.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
+
+# chela#272: the profile .github/workflows/release.yml builds distribution binaries with. It is
+# used by nothing else: the deploy build (cargo build --release) is unchanged. `panic` stays
+# "unwind" on purpose: chela-kernel turns a panicking gate into a Deny with catch_unwind
+# (gate.rs, test t07_panic_is_deny_and_does_not_unwind), and `panic = "abort"` would make that
+# a crash.
+[profile.dist]
+inherits = "release"
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
 
 # Pinned to match the vendored claw-code snapshot (vendor/MANIFEST.md) so the
 # extracted code compiles against the dependency versions it was written for.
@@ -17,9 +28,19 @@ libc = "0.2"
 # crate to the graph. It buys correct userinfo and IPv6-literal handling for the
 # ANTHROPIC_BASE_URL check (chela#31 item 4) that hand-rolled parsing gets wrong.
 url = "2"
+# chela#43 P3-c1: already in the tree via rand/ahash and the lockfile, so the direct edge adds
+# no crate to the graph. It mints DispatchId from the OS RNG with a fallible path (try_mint
+# fails closed; no hand-rolled randomness in chela-kernel).
+getrandom = "0.4"
 # chela#504: unicode-aware cell width for the markdown table renderer
 # (chela-transport). New zero-dep MIT/Apache-2.0 crate (not previously in tree).
 unicode-width = "0.2"
+# chela#43 P2-c2b (#97): the mail fence folds a body with NFKD (dropping marks and the Cf and
+# invisible classes) before matching a forged `[chela mail` header. finl_unicode is already in the tree (via termwiz);
+# unicode-normalization is new (MIT OR Apache-2.0, its Unicode data tables under Unicode-3.0;
+# its one dependency, tinyvec, is in the tree).
+finl_unicode = { version = "1.5", default-features = false, features = ["categories"] }
+unicode-normalization = "0.1"
 chela-context = { path = "crates/chela-context" }
 chela-hooks = { path = "crates/chela-hooks" }
 chela-kernel = { path = "crates/chela-kernel" }

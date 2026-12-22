@@ -11,6 +11,73 @@ pub mod propose;
 
 pub use propose::{ApprovalPass, Attendance, ProposalSink, ProposePolicy, PROPOSE_POLICY_ID};
 
+/// chela#68: one definition of "this directory is a repository root". A bare `.git` entry is not
+/// enough: an empty directory, a `HEAD`-only directory or a file without a `gitdir:` line is what
+/// git itself skips while discovering a repository, so a stray one must not pin the walk.
+pub mod repo_root {
+    use std::io::{self, Read};
+    use std::path::{Path, PathBuf};
+
+    /// `NotFound` is "absent", any other error is the caller's to report.
+    fn probe(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn is_dir(path: &Path) -> io::Result<bool> {
+        Ok(probe(path)?.is_some_and(|m| m.is_dir()))
+    }
+
+    /// True when `dir/.git` is a repository marker: a directory holding `HEAD` plus either
+    /// `objects/` and `refs/` or a `commondir` file (a linked-worktree gitdir), or a file whose
+    /// first line is `gitdir: <non-empty>`. The gitfile target is deliberately not stat-ed: a
+    /// worktree or submodule gitdir may sit outside a sandbox mount namespace.
+    ///
+    /// # Errors
+    /// Any I/O error other than `NotFound` while probing.
+    pub fn is_repo_marker(dir: &Path) -> io::Result<bool> {
+        let dot_git = dir.join(".git");
+        let Some(meta) = probe(&dot_git)? else {
+            return Ok(false);
+        };
+        if meta.is_dir() {
+            if probe(&dot_git.join("HEAD"))?.is_none() {
+                return Ok(false);
+            }
+            let layout = is_dir(&dot_git.join("objects"))? && is_dir(&dot_git.join("refs"))?;
+            return Ok(layout || probe(&dot_git.join("commondir"))?.is_some());
+        }
+        if !meta.is_file() {
+            return Ok(false);
+        }
+        let mut head = Vec::new();
+        std::fs::File::open(&dot_git)?
+            .take(4096)
+            .read_to_end(&mut head)?;
+        let line = head.split(|b| *b == b'\n').next().unwrap_or_default();
+        Ok(std::str::from_utf8(line)
+            .ok()
+            .and_then(|l| l.strip_prefix("gitdir:"))
+            .is_some_and(|rest| !rest.trim().is_empty()))
+    }
+
+    /// The nearest ancestor of `start` (itself included) whose `.git` is a repository marker.
+    ///
+    /// # Errors
+    /// The first I/O error [`is_repo_marker`] reports.
+    pub fn find_repo_root(start: &Path) -> io::Result<Option<PathBuf>> {
+        for dir in start.ancestors() {
+            if is_repo_marker(dir)? {
+                return Ok(Some(dir.to_path_buf()));
+            }
+        }
+        Ok(None)
+    }
+}
+
 // chela#1178 T4 PR-3: the Windows job object behind `process_registry`.
 #[cfg(windows)]
 pub mod windows_job;
@@ -50,25 +117,101 @@ pub mod bounded_stderr {
         Box::new(std::io::stderr())
     }
 
+    /// How a bounded line write ended (chela#339): a stall is only a missed deadline, never a
+    /// write error (EPIPE, a closed descriptor) or a thread that did not spawn.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum LineOutcome {
+        Delivered,
+        Failed,
+        Stalled,
+    }
+
     /// Write `line` plus a newline to `writer` on a helper thread; wait at most `wait`.
-    /// False when the write stalled, failed or the thread did not spawn (it is abandoned).
-    pub fn bounded_line_to<W: Write + Send + 'static>(
+    /// The helper is abandoned on a stall and still delivers the line when the reader resumes.
+    pub fn bounded_line_outcome<W: Write + Send + 'static>(
         mut writer: W,
         line: &str,
         wait: Duration,
-    ) -> bool {
+    ) -> LineOutcome {
         let line = line.to_owned();
         let (done, finished) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().spawn(move || {
             let ok = writeln!(writer, "{line}").is_ok() && writer.flush().is_ok();
             let _ = done.send(ok);
         });
-        spawned.is_ok() && finished.recv_timeout(wait).unwrap_or(false)
+        if spawned.is_err() {
+            return LineOutcome::Failed;
+        }
+        match finished.recv_timeout(wait) {
+            Ok(true) => LineOutcome::Delivered,
+            Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => LineOutcome::Failed,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => LineOutcome::Stalled,
+        }
+    }
+
+    /// Write `line` plus a newline to `writer` on a helper thread; wait at most `wait`.
+    /// False when the write stalled, failed or the thread did not spawn (it is abandoned).
+    pub fn bounded_line_to<W: Write + Send + 'static>(
+        writer: W,
+        line: &str,
+        wait: Duration,
+    ) -> bool {
+        bounded_line_outcome(writer, line, wait) == LineOutcome::Delivered
     }
 
     /// [`bounded_line_to`] on [`stderr_writer`]; never panics.
     pub fn bounded_stderr_line(line: &str, wait: Duration) -> bool {
         bounded_line_to(stderr_writer(), line, wait)
+    }
+
+    /// [`bounded_line_outcome`] on [`stderr_writer`].
+    pub fn bounded_stderr_outcome(line: &str, wait: Duration) -> LineOutcome {
+        bounded_line_outcome(stderr_writer(), line, wait)
+    }
+
+    #[cfg(test)]
+    mod outcome_tests {
+        use super::{bounded_line_outcome, LineOutcome};
+        use std::io::Write;
+        use std::time::Duration;
+
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct Hangs(std::sync::mpsc::Receiver<()>);
+        impl Write for Hangs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// chela#339: only a missed deadline is a stall; a write error is a failure.
+        #[test]
+        fn outcome_tells_stall_from_failure_from_delivery() {
+            let wait = Duration::from_millis(100);
+            assert_eq!(
+                bounded_line_outcome(Vec::new(), "x", wait),
+                LineOutcome::Delivered
+            );
+            assert_eq!(bounded_line_outcome(Broken, "x", wait), LineOutcome::Failed);
+            let (release, hung) = std::sync::mpsc::channel();
+            assert_eq!(
+                bounded_line_outcome(Hangs(hung), "x", wait),
+                LineOutcome::Stalled
+            );
+            let _ = release.send(());
+        }
     }
 }
 
@@ -82,14 +225,62 @@ pub mod process_registry {
     //! `chela_providers::process_group` re-exports it and adds the interrupt teardown.
 
     use std::io;
-    use std::sync::{Mutex, MutexGuard, PoisonError};
+    #[cfg(unix)]
+    use std::sync::Arc;
+    use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
     use std::time::{Duration, Instant};
+
+    /// chela#59: the one owner of a subagent child's leader pid. A group registered
+    /// `with_owner` is never signalled or reaped by the registry itself: every sweep goes
+    /// through this trait, so a leader the owner already reaped (its pid and pgid may be
+    /// reused) is never signalled. A group with no owner (bash, monitor, MCP) keeps the raw
+    /// `kill(-pgid)`.
+    ///
+    /// LOCK ORDER: registry, then owner. A sweep calls these methods while it holds the
+    /// registry lock (`kill_all_failures`) or after releasing it (`terminate_all`); an
+    /// implementation must never take the registry lock (no `TrackedGroup` create/drop, no
+    /// sweep) while it holds its own lock, and must do no blocking syscall or sleep under it.
+    pub trait SweepTarget: Send + Sync {
+        /// SIGTERM the group unless the leader is reaped. `Ok` when nothing was sent.
+        ///
+        /// # Errors
+        /// The errno of an undelivered signal (ESRCH counts as gone for the caller).
+        fn sweep_term(&self) -> Result<(), i32>;
+        /// SIGKILL the group unless the leader is reaped. `Ok` when nothing was sent.
+        ///
+        /// # Errors
+        /// The errno of an undelivered signal.
+        fn sweep_kill(&self) -> Result<(), i32>;
+        /// Whether the leader has been reaped (it is reaped here when it has exited).
+        fn sweep_gone(&self) -> bool;
+    }
+
+    /// A tracked group and, for a subagent, the owner every sweep must go through.
+    type Entry = (i32, Option<Weak<dyn SweepTarget>>);
+
+    /// Every `signal` call as `(pgid, sig)`, for the tests of the reap owner (chela#59).
+    #[cfg(any(test, feature = "test-support"))]
+    static SIGNALS: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+
+    /// Test support: the signals sent to `pgid` so far through [`signal`], signal 0 probes
+    /// excluded, in order.
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn recorded_signals_for_tests(pgid: i32) -> Vec<i32> {
+        let recorded = SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
+        recorded
+            .iter()
+            .filter(|(group, sig)| *group == pgid && *sig != 0)
+            .map(|(_, sig)| *sig)
+            .collect()
+    }
 
     /// The live groups and the shutdown flag, under ONE lock (chela#1010): a registration
     /// and the exit sweep cannot interleave, so a group either registers before the sweep
     /// (and is killed by it) or sees the flag (and is killed by its own registration).
     struct Registry {
-        groups: Vec<i32>,
+        groups: Vec<Entry>,
         /// Windows: the job handle of each group (chela#1178 T4 PR-3), by leader pid.
         #[cfg(windows)]
         jobs: Vec<(i32, usize)>,
@@ -184,18 +375,32 @@ pub mod process_registry {
         /// registered, it is SIGKILLed here, and the caller
         /// must reap the leader and report a refused spawn.
         pub fn new(leader_pid: u32) -> io::Result<Self> {
-            Self::register(leader_pid).map_err(|(error, _killed)| error)
+            Self::register(leader_pid, None).map_err(|(error, _killed)| error)
+        }
+
+        /// As [`Self::new`] for a leader with a reap owner (chela#59): every later sweep goes
+        /// through `owner` instead of signalling the raw pgid. A refusal still kills the
+        /// just-spawned, unreaped leader's group directly, exactly as [`Self::new`] does.
+        ///
+        /// # Errors
+        /// As [`Self::new`].
+        pub fn with_owner(leader_pid: u32, owner: Weak<dyn SweepTarget>) -> io::Result<Self> {
+            Self::register(leader_pid, Some(owner)).map_err(|(error, _killed)| error)
         }
 
         /// As [`Self::new`]; a refusal also says whether the group's SIGKILL was delivered
         /// (or the group was already gone), i.e. whether the leader will exit and can be
         /// waited for without blocking.
         #[cfg(unix)]
-        fn register(leader_pid: u32) -> Result<Self, (io::Error, bool)> {
+        fn register(
+            leader_pid: u32,
+            owner: Option<Weak<dyn SweepTarget>>,
+        ) -> Result<Self, (io::Error, bool)> {
             let pgid = leader_pid as i32;
             let mut registry = live();
             if registry.shutting_down {
-                // A SIGKILL that failed for a reason other than "already gone" is said in the
+                // The leader was just spawned and is unreaped, so its pgid is pinned and a
+                // raw kill is safe here. A SIGKILL that failed for a reason other than "already gone" is said in the
                 // error (chela#1062), not dropped.
                 let failure = kill_failure(signal(pgid, libc::SIGKILL), last_errno());
                 let killed = failure.is_none();
@@ -207,14 +412,17 @@ pub mod process_registry {
                     killed,
                 ));
             }
-            registry.groups.push(pgid);
+            registry.groups.push((pgid, owner));
             Ok(Self { pgid })
         }
 
         /// Windows: the child was created `CREATE_SUSPENDED`; it is put in a kill-on-close job
         /// and resumed only then (chela#1178 T4 PR-3). Any failure ends the child and refuses.
         #[cfg(windows)]
-        fn register(leader_pid: u32) -> Result<Self, (io::Error, bool)> {
+        fn register(
+            leader_pid: u32,
+            _owner: Option<Weak<dyn SweepTarget>>,
+        ) -> Result<Self, (io::Error, bool)> {
             let pgid = leader_pid as i32;
             let mut registry = live();
             if registry.shutting_down {
@@ -230,7 +438,7 @@ pub mod process_registry {
             }
             match crate::windows_job::confine(leader_pid) {
                 Ok(job) => {
-                    registry.groups.push(pgid);
+                    registry.groups.push((pgid, None));
                     registry.jobs.push((pgid, job));
                     Ok(Self { pgid })
                 }
@@ -252,7 +460,10 @@ pub mod process_registry {
         /// tracked: refuse (fail closed, chela#1178 T4 B15) instead of running a tree nothing
         /// can kill. `false`: nothing was killed here, so the caller must not block on the leader.
         #[cfg(all(not(unix), not(windows)))]
-        fn register(_leader_pid: u32) -> Result<Self, (io::Error, bool)> {
+        fn register(
+            _leader_pid: u32,
+            _owner: Option<Weak<dyn SweepTarget>>,
+        ) -> Result<Self, (io::Error, bool)> {
             Err((
                 io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -266,7 +477,7 @@ pub mod process_registry {
     impl Drop for TrackedGroup {
         fn drop(&mut self) {
             let mut registry = live();
-            registry.groups.retain(|pgid| *pgid != self.pgid);
+            registry.groups.retain(|(pgid, _)| *pgid != self.pgid);
             // Windows: closing the job ends any member still alive (KILL_ON_JOB_CLOSE).
             #[cfg(windows)]
             registry.jobs.retain(|(pgid, job)| {
@@ -303,12 +514,12 @@ pub mod process_registry {
     /// # Errors
     /// Shutdown has begun; the message adds what could not be done to the leader.
     pub fn track_std_child(child: &mut std::process::Child) -> io::Result<TrackedGroup> {
-        TrackedGroup::register(child.id()).map_err(|(error, killed)| {
-            match reap_after_refusal(child, killed) {
+        TrackedGroup::register(child.id(), None).map_err(
+            |(error, killed)| match reap_after_refusal(child, killed) {
                 Some(why) => io::Error::other(format!("{error}; {why}")),
                 None => error,
-            }
-        })
+            },
+        )
     }
 
     /// `None` once the leader is reaped. `killed`: SIGKILL landed, so `wait` is bounded; else
@@ -347,12 +558,17 @@ pub mod process_registry {
     #[doc(hidden)]
     #[must_use]
     pub fn is_tracked_for_tests(pgid: i32) -> bool {
-        live().groups.contains(&pgid)
+        live().groups.iter().any(|(group, _)| *group == pgid)
     }
 
     /// `kill(-pgid, signal)`; false when it was not delivered (errno says why).
     #[cfg(unix)]
     pub fn signal(pgid: i32, signal: libc::c_int) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        SIGNALS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((pgid, signal));
         // SAFETY: kill(2) on a group this process created; ESRCH means it is gone.
         unsafe { libc::kill(-pgid, signal) == 0 }
     }
@@ -389,16 +605,27 @@ pub mod process_registry {
     /// registration is refused (chela#1010). Failures are written after the registry lock
     /// is released, and a failed write never panics.
     pub fn kill_all() {
-        for failure in kill_all_failures() {
+        report_sweep_failures(&kill_all_failures());
+    }
+
+    /// chela#60 (#1456 item 5): every sweep failure in ONE bounded write (one helper, one
+    /// wait), so a stalled stderr costs the whole report at most `FORCE_EXIT_STDERR_WAIT`.
+    pub fn report_sweep_failures(failures: &[String]) {
+        if !failures.is_empty() {
+            let lines: Vec<String> = failures
+                .iter()
+                .map(|failure| format!("[chela] exit sweep, {failure}"))
+                .collect();
             crate::bounded_stderr::bounded_stderr_line(
-                &format!("[chela] exit sweep, {failure}"),
+                &lines.join("\n"),
                 crate::bounded_stderr::FORCE_EXIT_STDERR_WAIT,
             );
         }
     }
 
-    /// [`kill_all`]'s sweep; returns its failure lines and prints nothing.
-    fn kill_all_failures() -> Vec<String> {
+    /// [`kill_all`]'s sweep; returns its failure lines and prints nothing, so a forced exit
+    /// can restore the terminal before it reports them with [`report_sweep_failures`].
+    pub fn kill_all_failures() -> Vec<String> {
         let mut failures = Vec::new();
         let mut registry = live();
         registry.shutting_down = true;
@@ -412,12 +639,41 @@ pub mod process_registry {
             }
         }
         #[cfg(unix)]
-        for pgid in &registry.groups {
-            if let Some(why) = kill_failure(signal(*pgid, libc::SIGKILL), last_errno()) {
-                failures.push(format!("group {pgid}: {why}"));
-            }
+        for entry in &registry.groups {
+            failures.extend(kill_entry(entry));
         }
         failures
+    }
+
+    /// SIGKILL of one tracked group. An owned group goes through its owner, which never
+    /// signals a reaped leader; one whose owner is already dropped is left alone, because
+    /// nothing can say its leader is still unreaped (chela#59). Runs under the registry
+    /// lock (registry, then owner).
+    #[cfg(unix)]
+    fn kill_entry((pgid, owner): &Entry) -> Option<String> {
+        let delivered = match owner {
+            None => (signal(*pgid, libc::SIGKILL), last_errno()),
+            Some(weak) => match weak.upgrade()?.sweep_kill() {
+                Ok(()) => (true, 0),
+                Err(errno) => (false, errno),
+            },
+        };
+        kill_failure(delivered.0, delivered.1).map(|why| format!("group {pgid}: {why}"))
+    }
+
+    /// Test support: [`kill_all_failures`]' per-group step for the one tracked group `pgid`,
+    /// without marking the shutdown or touching any other group (chela#59).
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn kill_group_for_tests(pgid: i32) -> Vec<String> {
+        let registry = live();
+        registry
+            .groups
+            .iter()
+            .filter(|(group, _)| *group == pgid)
+            .filter_map(kill_entry)
+            .collect()
     }
 
     /// What a TERM→KILL sweep did (chela#1156).
@@ -497,35 +753,83 @@ pub mod process_registry {
     pub fn terminate_all(grace: Duration) -> Vec<String> {
         #[cfg(unix)]
         {
-            let pgids = {
+            let groups = {
                 let mut registry = live();
                 registry.shutting_down = true;
-                registry.groups.clone()
+                swept_groups(&registry, None)
             };
-            let sweep = term_then_kill(
-                &pgids,
-                grace,
-                &mut |pgid, sig| {
-                    if signal(pgid, sig) {
-                        Ok(())
-                    } else {
-                        Err(last_errno())
-                    }
-                },
-                &mut |pgid| {
-                    reap_leader_nohang(pgid);
-                    !signal(pgid, 0)
-                },
-                &mut Instant::now,
-                &mut || std::thread::sleep(Duration::from_millis(20)),
-            );
-            sweep.failures
+            terminate_groups(&groups, grace)
         }
         #[cfg(not(unix))]
         {
             let _ = grace;
             kill_all_failures()
         }
+    }
+
+    /// The groups a TERM→KILL sweep covers, with each owner upgraded so the sweep can run
+    /// after the registry lock is released. An owned group whose owner is already dropped is
+    /// left out: nothing can say its leader is still unreaped (chela#59).
+    #[cfg(unix)]
+    fn swept_groups(
+        registry: &Registry,
+        only: Option<i32>,
+    ) -> Vec<(i32, Option<Arc<dyn SweepTarget>>)> {
+        registry
+            .groups
+            .iter()
+            .filter(|(pgid, _)| only.is_none_or(|one| one == *pgid))
+            .filter_map(|(pgid, owner)| match owner {
+                None => Some((*pgid, None)),
+                Some(weak) => weak.upgrade().map(|target| (*pgid, Some(target))),
+            })
+            .collect()
+    }
+
+    /// [`terminate_all`] after the snapshot: an owned group is signalled and probed only
+    /// through its owner, any other group with the raw `kill(-pgid)` (chela#59).
+    #[cfg(unix)]
+    fn terminate_groups(
+        groups: &[(i32, Option<Arc<dyn SweepTarget>>)],
+        grace: Duration,
+    ) -> Vec<String> {
+        let owner_of = |pgid: i32| {
+            groups
+                .iter()
+                .find(|(group, _)| *group == pgid)
+                .and_then(|(_, owner)| owner.as_ref())
+        };
+        let pgids: Vec<i32> = groups.iter().map(|(pgid, _)| *pgid).collect();
+        term_then_kill(
+            &pgids,
+            grace,
+            &mut |pgid, sig| match owner_of(pgid) {
+                Some(owner) if sig == libc::SIGTERM => owner.sweep_term(),
+                Some(owner) => owner.sweep_kill(),
+                None if signal(pgid, sig) => Ok(()),
+                None => Err(last_errno()),
+            },
+            &mut |pgid| match owner_of(pgid) {
+                Some(owner) => owner.sweep_gone(),
+                None => {
+                    reap_leader_nohang(pgid);
+                    !signal(pgid, 0)
+                }
+            },
+            &mut Instant::now,
+            &mut || std::thread::sleep(Duration::from_millis(20)),
+        )
+        .failures
+    }
+
+    /// Test support: [`terminate_all`]'s sweep for the one tracked group `pgid`, without
+    /// marking the shutdown or touching any other group (chela#59).
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn terminate_group_for_tests(pgid: i32, grace: Duration) -> Vec<String> {
+        let groups = swept_groups(&live(), Some(pgid));
+        terminate_groups(&groups, grace)
     }
 
     /// Reaps the group leader `pgid` if it has exited (a zombie leader keeps `kill(-pgid, 0)`
@@ -1026,7 +1330,7 @@ pub mod process_registry {
             let refused = TrackedGroup::new(child.id());
             assert!(refused.is_err(), "registration during shutdown must fail");
             assert!(
-                !live().groups.contains(&pgid),
+                !is_tracked_for_tests(pgid),
                 "a refused group is not registered"
             );
             let status = child.wait().expect("reap");
@@ -1779,6 +2083,1965 @@ impl PolicyEngine for GitSafetyPolicy {
     }
 }
 
+#[derive(Default)]
+struct ShellWord {
+    text: String,
+    glob: bool,
+}
+
+type SimpleCmd = Vec<ShellWord>;
+
+struct Unprovable;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Redirect {
+    Input,
+    Sink,
+    File,
+}
+
+#[derive(Default)]
+struct Sinks {
+    unsafe_output: bool,
+    files: Vec<String>,
+}
+
+// A plain `>` target that is literal (unquoted, glob-free) and passes `plain_target` is kept
+// in `files` for the one-command rule; any other target but /dev/null is an unsafe output.
+// A plain target is a relative ASCII path (no leading `/` or `~`, no `..`) with no git
+// component, even after the Windows trailing-dot/space strip, and no git/gh piece.
+fn plain_target(path: &str) -> bool {
+    path.is_ascii()
+        && !path.starts_with(['/', '~'])
+        && path.split('/').all(|part| {
+            let name = part.trim_end_matches(['.', ' ']);
+            let low = name.to_ascii_lowercase();
+            (!name.is_empty() || matches!(part, "" | "."))
+                && !names_git_dir(name)
+                && !low.starts_with(".git")
+                && low != "gitconfig"
+        })
+        && git_mention([path], true).is_none()
+}
+
+fn finish_shell_word(
+    word: &mut Option<ShellWord>,
+    argv: &mut SimpleCmd,
+    redirect: &mut Option<Redirect>,
+    quoted: &mut bool,
+    sinks: &mut Sinks,
+) {
+    if let Some(word) = word.take() {
+        match redirect.take() {
+            None => argv.push(word),
+            Some(Redirect::Input) => {}
+            Some(_) if word.text == "/dev/null" => {}
+            Some(Redirect::File) if !*quoted && !word.glob && plain_target(&word.text) => {
+                sinks.files.push(word.text);
+            }
+            Some(_) => sinks.unsafe_output = true,
+        }
+    }
+    *quoted = false;
+}
+
+// `@{N}`, `@{-N}`, `@{u}`, `@{upstream}` and `@{push}` carry no `,` or `..`, so bash does not
+// brace-expand them (a `{` opens a group only at the start of a command).
+fn reflog_selector(body: &str) -> bool {
+    let digits = body.strip_prefix('-').unwrap_or(body);
+    matches!(body, "u" | "upstream" | "push")
+        || (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn lex_simple_commands(command: &str) -> Result<(Vec<SimpleCmd>, Sinks), Unprovable> {
+    let mut chars = command.chars().peekable();
+    let mut commands = Vec::new();
+    let mut argv = Vec::new();
+    let mut word: Option<ShellWord> = None;
+    let mut quote = None;
+    let mut redirect = None;
+    let mut sinks = Sinks::default();
+    let mut quoted = false;
+    let mut literal_digits = true;
+    while let Some(c) = chars.next() {
+        if c == '\0' {
+            return Err(Unprovable);
+        }
+        if c == '\\' && quote != Some('\'') {
+            let next = chars.next().ok_or(Unprovable)?;
+            match (quote, next) {
+                (_, '\n') => continue,
+                (Some('"'), '\\' | '"' | '$' | '`') | (None, _) => {}
+                _ => word.get_or_insert_default().text.push('\\'),
+            }
+            if next == '\0' {
+                return Err(Unprovable);
+            }
+            word.get_or_insert_default().text.push(next);
+            literal_digits = false;
+            quoted = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if q == '"' && matches!(c, '$' | '`') {
+                return Err(Unprovable);
+            } else {
+                word.get_or_insert_default().text.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                word.get_or_insert_default();
+                literal_digits = false;
+                quoted = true;
+                quote = Some(c);
+            }
+            '{' if word.as_ref().is_some_and(|w| w.text.ends_with('@')) => {
+                let body: String = chars.clone().take_while(|&c| c != '}').collect();
+                let len = body.chars().count();
+                if chars.clone().nth(len) != Some('}') || !reflog_selector(&body) {
+                    return Err(Unprovable);
+                }
+                chars.by_ref().take(len + 1).for_each(drop);
+                word.get_or_insert_default()
+                    .text
+                    .push_str(&format!("{{{body}}}"));
+                literal_digits = false;
+            }
+            '$' | '`' | '{' | '}' => return Err(Unprovable),
+            '#' if word.is_none() => {
+                while chars.peek().is_some_and(|&c| c != '\n') {
+                    chars.next();
+                }
+            }
+            ' ' | '\t' => {
+                finish_shell_word(&mut word, &mut argv, &mut redirect, &mut quoted, &mut sinks);
+                literal_digits = true;
+            }
+            ';' | '&' | '|' | '\n' | '(' | ')' if c != '&' || chars.peek() != Some(&'>') => {
+                finish_shell_word(&mut word, &mut argv, &mut redirect, &mut quoted, &mut sinks);
+                if redirect.is_some() || (c == '(' && !argv.is_empty()) {
+                    return Err(Unprovable);
+                }
+                if !argv.is_empty() {
+                    commands.push(std::mem::take(&mut argv));
+                }
+                literal_digits = true;
+            }
+            '>' | '<' | '&' if c != '&' || chars.peek() == Some(&'>') => {
+                let fd = if redirect.is_none() && literal_digits {
+                    word.take()
+                } else {
+                    None
+                };
+                finish_shell_word(&mut word, &mut argv, &mut redirect, &mut quoted, &mut sinks);
+                if redirect.is_some() {
+                    return Err(Unprovable);
+                }
+                let fd = fd.as_ref().map(|word| word.text.as_str());
+                if c == '<' {
+                    if chars
+                        .peek()
+                        .is_some_and(|c| matches!(c, '<' | '(' | '>' | '&'))
+                    {
+                        return Err(Unprovable);
+                    }
+                    redirect = Some(Redirect::Input);
+                } else if c == '>' && chars.next_if_eq(&'&').is_some() {
+                    if !matches!(
+                        (fd, chars.next()),
+                        (Some("2"), Some('1')) | (Some("1"), Some('2'))
+                    ) || chars
+                        .peek()
+                        .is_some_and(|c| !matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&' | ')'))
+                    {
+                        return Err(Unprovable);
+                    }
+                } else {
+                    if c == '&' {
+                        chars.next();
+                    }
+                    if chars.next_if_eq(&'>').is_some()
+                        || chars.next_if_eq(&'|').is_some()
+                        || !matches!((c, fd), ('>', None | Some("1" | "2")) | ('&', None))
+                    {
+                        sinks.unsafe_output = true;
+                    }
+                    redirect = Some(if c == '>' {
+                        Redirect::File
+                    } else {
+                        Redirect::Sink
+                    });
+                }
+                literal_digits = true;
+            }
+            _ => {
+                literal_digits &= c.is_ascii_digit();
+                let word = word.get_or_insert_default();
+                word.text.push(c);
+                word.glob |= matches!(c, '*' | '?' | '[');
+            }
+        }
+    }
+    finish_shell_word(&mut word, &mut argv, &mut redirect, &mut quoted, &mut sinks);
+    if quote.is_some() || redirect.is_some() {
+        return Err(Unprovable);
+    }
+    if !argv.is_empty() {
+        commands.push(argv);
+    }
+    Ok((commands, sinks))
+}
+
+// `globs` false reports only literal git/gh pieces, not what a glob could expand to.
+fn git_mention<'a>(words: impl IntoIterator<Item = &'a str>, globs: bool) -> Option<&'static str> {
+    let mut gh = false;
+    for word in words {
+        for piece in word.split(|c| !glob_name_char(c)) {
+            if piece.eq_ignore_ascii_case("git") || git_exec_name(piece) {
+                return Some("git_unproven");
+            }
+            gh |= piece.eq_ignore_ascii_case("gh");
+        }
+        if !globs || matches!(word, "[" | "[[") || !word.contains(['*', '?', '[', '(']) {
+            continue;
+        }
+        let (Some(git), Some(exec), Some(h)) = (
+            glob_could_name(word, b"git", false),
+            glob_could_name(word, b"git-", true),
+            glob_could_name(word, b"gh", false),
+        ) else {
+            return Some("git_unproven");
+        };
+        if git || exec {
+            return Some("git_unproven");
+        }
+        gh |= h;
+    }
+    gh.then_some("gh_unproven")
+}
+
+fn glob_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
+}
+
+// Over-approximate whether glob `text` can yield a piece (split at non-name
+// characters) named `target`, or starting with it if `prefix`. A `[` takes one
+// arbitrary character and may close at any later `]`, since quote removal
+// hides which one is real. An extglob group matches any run and its body is
+// scanned too (bash runs `!(...)` as a subshell). None: a `[` never closes or
+// a group is unbalanced. States are the target prefix lengths matched so far.
+fn glob_could_name(text: &str, target: &[u8], prefix: bool) -> Option<bool> {
+    let end = 1u16 << target.len();
+    let step = |states: u16, any: bool, c: char| {
+        let mut next = if prefix { states & end } else { 0 };
+        for (i, &byte) in target.iter().enumerate() {
+            if states & (1 << i) != 0 && (any || c.eq_ignore_ascii_case(&char::from(byte))) {
+                next |= 1 << (i + 1);
+            }
+        }
+        next
+    };
+    let star = |states: u16| (0..target.len()).fold(states, |s, _| s | s << 1) & ((end << 1) - 1);
+    let (mut states, mut pending, mut found, mut open) = (1u16, 0u16, false, false);
+    let mut groups = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if (matches!(c, '@' | '!' | '+' | '*' | '?') && chars.next_if_eq(&'(').is_some())
+            || (c == '(' && !groups.is_empty())
+        {
+            groups.push(star(states));
+            states = 1;
+            continue;
+        }
+        if c == ')' {
+            if let Some(after) = groups.pop() {
+                states |= after;
+                continue;
+            }
+        }
+        found |= states & end != 0 && !glob_name_char(c) && !matches!(c, '*' | '?');
+        states = match c {
+            '*' => star(states),
+            '?' => step(states, true, c),
+            '[' => {
+                open = true;
+                pending |= step(states, true, c);
+                1
+            }
+            ']' => {
+                open = false;
+                1 | pending
+            }
+            c if glob_name_char(c) => step(states, false, c),
+            _ => 1,
+        };
+    }
+    found |= states & end != 0;
+    (!open && groups.is_empty()).then_some(found)
+}
+
+// A `.git` (or Git config/attributes/modules file) path component lets an allowlisted command (`checkout` with another
+// work tree, `clone`, `worktree add`) plant hooks or config. Without dotglob,
+// only a glob component containing a literal `.` can match it.
+fn names_git_dir(word: &str) -> bool {
+    let names: [&[u8]; 4] = [b".git", b".gitconfig", b".gitmodules", b".gitattributes"];
+    // Windows 8.3 short names (`GIT~1`) reach the same files; digits may be globbed.
+    let short = word.split(['/', '\\']).any(|part| {
+        part.rsplit_once('~').is_some_and(|(stem, num)| {
+            !num.is_empty()
+                && num
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || "*?[]-!^".contains(c))
+                && [&b"git"[..], b"gitcon", b"gitmod", b"gitatt"]
+                    .iter()
+                    .any(|name| glob_could_name(stem, name, false) != Some(false))
+        })
+    });
+    short
+        || word.split(|c| !glob_name_char(c)).any(|piece| {
+            names
+                .iter()
+                .any(|name| piece.as_bytes().eq_ignore_ascii_case(name))
+        })
+        || word.split(['/', '\\']).any(|part| {
+            part.contains('.')
+                && part.contains(['*', '?', '[', '('])
+                && names
+                    .iter()
+                    .any(|name| glob_could_name(part, name, false) != Some(false))
+        })
+}
+
+fn git_exec_name(program: &str) -> bool {
+    program
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("git-"))
+}
+
+fn shell_assignment(word: &str) -> Option<&str> {
+    let (name, _) = word.split_once('=')?;
+    let mut chars = name.chars();
+    (chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric()))
+    .then_some(name)
+}
+
+const AGENT_CLIS: &[&str] = &["chela", "claude", "codex", "opencode", "gemini", "aider"];
+const AGENT_LAUNCHERS: &str = "sh bash zsh dash ksh mksh env exec nohup timeout time nice xargs find npx uvx pnpx bunx tmux screen setsid stdbuf command builtin sudo doas caffeinate script gtimeout unbuffer ionice chrt taskset flock arch systemd-run";
+// (program, subcommands that run a named program, operands are package names)
+const SUBCOMMAND_LAUNCHERS: &[(&str, &[&str], bool)] = &[
+    ("cargo", &["run", "r"], false),
+    ("npm", &["exec", "x"], true),
+    ("pnpm", &["exec", "dlx"], true),
+    ("yarn", &["exec", "dlx"], true),
+    ("bun", &["x"], true),
+    ("pipx", &["run"], true),
+];
+const AGENT_UNPROVEN: &str = "agent_spawn_unproven";
+
+fn agent_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || ";&|()<>{}$`'\"\\=".contains(c))
+        .map(shell_basename)
+}
+
+fn normalize_agent_text(text: &str) -> String {
+    text.replace("$'", "'")
+        .replace("$\"", "\"")
+        .replace(['\'', '"', '\\'], "")
+}
+
+fn agent_name(program: &str) -> bool {
+    AGENT_CLIS
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(program))
+}
+
+fn has_agent_token(text: &str) -> bool {
+    agent_tokens(text).any(agent_name)
+}
+
+fn agent_assignment(word: &str) -> bool {
+    let mut brackets = 0_usize;
+    let Some((equals, _)) = word.char_indices().find(|&(_, c)| match c {
+        '[' => {
+            brackets += 1;
+            false
+        }
+        ']' => {
+            brackets = brackets.saturating_sub(1);
+            false
+        }
+        '=' => brackets == 0,
+        _ => false,
+    }) else {
+        return false;
+    };
+    let prefix = &word[..equals];
+    let prefix = prefix.strip_suffix('+').unwrap_or(prefix);
+    let name = if let Some((name, index)) = prefix.split_once('[') {
+        if !index.ends_with(']') {
+            return false;
+        }
+        name
+    } else {
+        prefix
+    };
+    agent_identifier(name)
+}
+
+fn agent_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+fn plain_agent_word(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./:=@%+,-".contains(&b))
+}
+
+fn literal_agent_redirect(token: &str) -> bool {
+    if let Some(fd) = token.strip_prefix("<&") {
+        return !fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(file) = token
+        .strip_prefix(">>")
+        .or_else(|| token.strip_prefix(['<', '>']))
+    {
+        return plain_agent_word(file);
+    }
+    let Some((fd, rest)) = token.split_once('>') else {
+        return false;
+    };
+    !fd.is_empty()
+        && fd.bytes().all(|b| b.is_ascii_digit())
+        && rest.strip_prefix('&').map_or_else(
+            || plain_agent_word(rest),
+            |target| !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()),
+        )
+}
+
+// Approval grammar is deliberately independent of the evidence lexer.
+fn eligible_agent_command(command: &str) -> bool {
+    let command = command.trim_start_matches(' ');
+    let (head, mut command) = command.split_once(' ').unwrap_or((command, ""));
+    if !AGENT_CLIS.contains(&head) {
+        return false;
+    }
+    loop {
+        command = command.trim_start_matches(' ');
+        if command.is_empty() {
+            return true;
+        }
+        if let Some(body) = command.strip_prefix('\'') {
+            let Some((literal, rest)) = body.split_once('\'') else {
+                return false;
+            };
+            if !literal.bytes().all(|b| (b' '..=b'~').contains(&b))
+                || !(rest.is_empty() || rest.starts_with(' '))
+            {
+                return false;
+            }
+            command = rest;
+        } else {
+            let (token, rest) = command.split_once(' ').unwrap_or((command, ""));
+            if !plain_agent_word(token) && !literal_agent_redirect(token) {
+                return false;
+            }
+            command = rest;
+        }
+    }
+}
+
+fn package_launcher(word: &str) -> bool {
+    ["npx", "uvx", "pnpx", "bunx"]
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(word))
+}
+
+fn agent_package(word: &str) -> bool {
+    let name = shell_basename(word);
+    let name = name.split_once('@').map_or(name, |(name, _)| name);
+    let name = ["-code", "-cli", "-ai", "-chat"]
+        .iter()
+        .find_map(|suffix| {
+            let split = name.len().checked_sub(suffix.len())?;
+            name.get(split..)?
+                .eq_ignore_ascii_case(suffix)
+                .then(|| &name[..split])
+        })
+        .unwrap_or(name);
+    agent_name(name)
+}
+
+// Operate before lexer lookahead so a continuation cannot hide a quote opener,
+// substitution or reserved word. Preserve quoted literals and comment bodies.
+fn agent_continuations(command: &str) -> std::borrow::Cow<'_, str> {
+    if !command.contains("\\\n") {
+        return command.into();
+    }
+    let mut out = String::with_capacity(command.len());
+    let mut chars = command.chars().peekable();
+    let (mut quote, mut ansi, mut dollar, mut boundary) = (None, false, false, true);
+    while let Some(c) = chars.next() {
+        if c == '\\' && (ansi || quote != Some('\'')) {
+            if !ansi && chars.next_if_eq(&'\n').is_some() {
+                continue;
+            }
+            out.push(c);
+            out.extend(chars.next());
+        } else if quote.is_none() && boundary && c == '#' {
+            out.push(c);
+            while let Some(c) = chars.next_if(|c| *c != '\n') {
+                out.push(c);
+            }
+        } else {
+            out.push(c);
+            if quote == Some(c) {
+                quote = None;
+                ansi = false;
+            } else if quote.is_none() && matches!(c, '\'' | '"') {
+                quote = Some(c);
+                ansi = c == '\'' && dollar;
+            }
+            dollar = quote.is_none() && c == '$';
+            boundary = quote.is_none() && " \t\n;&|()<>".contains(c);
+            continue;
+        }
+        dollar = false;
+        boundary = false;
+    }
+    out.into()
+}
+
+// Decode bounded hex, octal and Unicode escapes for evidence, not execution.
+fn decode_agent_ansi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut body = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => break,
+            '\\' => {
+                let (radix, limit, mut value) = match chars.next() {
+                    Some('x') => (16, 2, 0),
+                    Some('u') => (16, 4, 0),
+                    Some('U') => (16, 8, 0),
+                    Some(c @ '0'..='7') => (8, 2, c.to_digit(8).unwrap_or_default()),
+                    _ => {
+                        body.push(' ');
+                        continue;
+                    }
+                };
+                for _ in 0..limit {
+                    let Some(digit) = chars.peek().and_then(|c| c.to_digit(radix)) else {
+                        break;
+                    };
+                    chars.next();
+                    value = value * radix + digit;
+                }
+                body.push(if radix == 8 {
+                    char::from(value as u8)
+                } else {
+                    char::from_u32(value).unwrap_or(' ')
+                });
+            }
+            _ => body.push(c),
+        }
+    }
+    body
+}
+
+fn fallback_agent_text(command: &str) -> String {
+    let mut expanded = String::with_capacity(command.len());
+    let mut chars = command.chars().peekable();
+    let mut parameters = 0_usize;
+    while let Some(c) = chars.next() {
+        match c {
+            '$' if chars.next_if_eq(&'\'').is_some() => {
+                expanded.push_str(&decode_agent_ansi(&mut chars))
+            }
+            '$' if chars.next_if_eq(&'{').is_some() => {
+                parameters += 1;
+                expanded.push(' ');
+            }
+            '}' if parameters > 0 => {
+                parameters -= 1;
+                expanded.push(' ');
+            }
+            ':' | '-' | '+' | '=' | '?' | '#' | '%' | '/' if parameters > 0 => expanded.push(' '),
+            _ => expanded.push(c),
+        }
+    }
+    expanded
+}
+
+// Build forward-only edges over one word, then visit at most 64 spellings.
+// Offsets are supplied by the lexer so outer quoted/escaped braces stay inert.
+fn brace_agent_evidence(text: &str, marks: impl Iterator<Item = (usize, u8)>) -> (bool, bool) {
+    use std::collections::HashMap;
+    #[derive(Default)]
+    struct Group {
+        start: usize,
+        commas: Vec<usize>,
+        dots: [Option<usize>; 2],
+    }
+    let one_char = |part: &str| {
+        part.chars()
+            .next()
+            .is_some_and(|c| c.len_utf8() == part.len())
+    };
+    let mut stack = Vec::<Group>::new();
+    let mut choices = HashMap::new();
+    let mut jumps = HashMap::new();
+    let mut expansion = false;
+    let mut marks = marks.peekable();
+    while let Some((i, c)) = marks.next() {
+        match c {
+            b'{' => stack.push(Group {
+                start: i,
+                ..Group::default()
+            }),
+            b',' => {
+                if let Some(group) = stack.last_mut() {
+                    group.commas.push(i);
+                }
+            }
+            b'.' if marks.peek() == Some(&(i + 1, b'.')) => {
+                marks.next();
+                if let Some(group) = stack.last_mut() {
+                    if let Some(slot) = group.dots.iter_mut().find(|slot| slot.is_none()) {
+                        *slot = Some(i);
+                    }
+                }
+            }
+            b'}' => {
+                let Some(group) = stack.pop() else { continue };
+                let left = group.start + 1;
+                let after = i + 1;
+                let mut alternatives = vec![left];
+                if !group.commas.is_empty() {
+                    for comma in group.commas {
+                        jumps.insert(comma, after);
+                        alternatives.push(comma + 1);
+                    }
+                } else if let Some(dot) = group.dots[0] {
+                    expansion = true;
+                    let right = dot + 2;
+                    let end = group.dots[1].unwrap_or(i);
+                    if !one_char(&text[left..dot]) || !one_char(&text[right..end]) {
+                        continue;
+                    }
+                    jumps.insert(dot, after);
+                    jumps.insert(end, after);
+                    alternatives.push(right);
+                } else {
+                    continue;
+                }
+                expansion = true;
+                jumps.insert(i, after);
+                choices.insert(group.start, (after, alternatives));
+            }
+            _ => {}
+        }
+    }
+    if choices.is_empty() {
+        return (expansion, false);
+    }
+    let bytes = text.as_bytes();
+    // Precompute the next edge so long literal spans can be copied in bulk.
+    let mut next_edge = vec![bytes.len(); bytes.len() + 1];
+    for i in (0..bytes.len()).rev() {
+        next_edge[i] = if choices.contains_key(&i) || jumps.contains_key(&i) {
+            i
+        } else {
+            next_edge[i + 1]
+        };
+    }
+    let mut spelling = Vec::with_capacity(bytes.len());
+    let mut pending = vec![(0, 0)];
+    let mut tested = 0;
+    'spellings: loop {
+        let Some((mut i, len)) = pending.pop() else {
+            return (true, false);
+        };
+        spelling.truncate(len);
+        while i < bytes.len() {
+            if let Some((_, alternatives)) = choices.get(&i) {
+                if tested + pending.len() + alternatives.len() > 64 {
+                    break 'spellings;
+                }
+                pending.extend(
+                    alternatives[1..]
+                        .iter()
+                        .rev()
+                        .map(|&at| (at, spelling.len())),
+                );
+                i = alternatives[0];
+            } else if let Some(&after) = jumps.get(&i) {
+                i = after;
+            } else {
+                let end = next_edge[i];
+                spelling.extend_from_slice(&bytes[i..end]);
+                i = end;
+            }
+        }
+        if std::str::from_utf8(&spelling).is_ok_and(|word| agent_tokens(word).any(agent_package)) {
+            return (true, true);
+        }
+        tested += 1;
+    }
+    // If the enumeration bound was exceeded, preserve a possible partial
+    // match by treating each remaining expandable region as a wildcard.
+    spelling.clear();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some((after, _)) = choices.get(&i) {
+            spelling.push(b'*');
+            i = *after;
+        } else {
+            spelling.push(bytes[i]);
+            i += 1;
+        }
+    }
+    (true, std::str::from_utf8(&spelling).is_ok_and(agent_glob))
+}
+
+fn agent_glob(pattern: &str) -> bool {
+    AGENT_CLIS
+        .iter()
+        .any(|name| glob_could_name(pattern, name.as_bytes(), false) == Some(true))
+}
+
+fn brace_mark(b: u8) -> bool {
+    matches!(b, b'{' | b'}' | b',' | b'.')
+}
+
+#[derive(Default, Clone)]
+struct AgentWord {
+    text: String,
+    quoted: bool,
+    glob: bool,
+    braces: Vec<(usize, u8)>,
+}
+
+fn finish_agent_word(
+    word: &mut Option<AgentWord>,
+    words: &mut Vec<AgentWord>,
+    redirect: &mut bool,
+    leading: &mut bool,
+    evidence: &mut bool,
+    brace_expansion: &mut bool,
+) {
+    if let Some(word) = word.take() {
+        if !word.braces.is_empty() {
+            let (expansion, hit) = brace_agent_evidence(&word.text, word.braces.iter().copied());
+            *brace_expansion |= expansion;
+            *evidence |= hit;
+        }
+        if !std::mem::take(redirect) {
+            *leading = *leading && !word.quoted && agent_assignment(&word.text);
+            words.push(word);
+        }
+    }
+}
+
+fn shell_word(word: &str) -> bool {
+    ["sh", "bash", "zsh", "dash", "ksh", "mksh"]
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(shell_basename(word)))
+}
+
+fn agent_launcher(program: &str) -> bool {
+    AGENT_LAUNCHERS
+        .split_ascii_whitespace()
+        .any(|s| s.eq_ignore_ascii_case(program))
+}
+
+fn env_word(text: &str) -> bool {
+    shell_basename(text).eq_ignore_ascii_case("env")
+}
+
+// Splits an `env -S` string like coreutils: `None` when the text cannot be modelled
+// (variables, unknown escapes, open quotes) or would drop content (`#`, `\c`).
+fn env_split_string(text: &str) -> Option<Vec<AgentWord>> {
+    let (mut words, mut cur) = (Vec::new(), None::<String>);
+    let mut chars = text.chars();
+    let mut flush = |cur: &mut Option<String>| {
+        if let Some(text) = cur.take() {
+            words.push(AgentWord {
+                glob: text.contains(['*', '?', '[']),
+                text,
+                quoted: true,
+                braces: Vec::new(),
+            });
+        }
+    };
+    let control = |c| match c {
+        't' => Some('\t'),
+        'n' => Some('\n'),
+        'v' => Some('\x0b'),
+        'f' => Some('\x0c'),
+        'r' => Some('\r'),
+        _ => None,
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' => flush(&mut cur),
+            '$' => return None,
+            '#' if cur.is_none() => return None,
+            '\'' => {
+                let cur = cur.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        '\\' => match chars.next()? {
+                            c @ ('\\' | '\'') => cur.push(c),
+                            other => {
+                                cur.push('\\');
+                                cur.push(other);
+                            }
+                        },
+                        c => cur.push(c),
+                    }
+                }
+            }
+            '"' => {
+                let cur = cur.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '$' => return None,
+                        '\\' => match chars.next()? {
+                            c @ ('"' | '\\' | '$' | '#') => cur.push(c),
+                            '_' => cur.push(' '),
+                            c => cur.push(control(c)?),
+                        },
+                        c => cur.push(c),
+                    }
+                }
+            }
+            '\\' => match chars.next()? {
+                '_' => flush(&mut cur),
+                c @ ('#' | '$' | '\\' | '\'' | '"') => cur.get_or_insert_with(String::new).push(c),
+                c => cur.get_or_insert_with(String::new).push(control(c)?),
+            },
+            c => cur.get_or_insert_with(String::new).push(c),
+        }
+    }
+    flush(&mut cur);
+    Some(words)
+}
+
+// How the env word at the front of `text` reads: skip `n` words, or take a split string
+// (inline when attached, else the next word). `None` is the first operand.
+enum EnvOpt {
+    Skip(usize),
+    Split(Option<String>),
+}
+
+fn env_option(text: &str) -> Option<EnvOpt> {
+    if let Some(long) = text.strip_prefix("--") {
+        let (name, value) = long
+            .split_once('=')
+            .map_or((long, None), |(n, v)| (n, Some(v)));
+        return Some(if !name.is_empty() && "split-string".starts_with(name) {
+            EnvOpt::Split(value.map(str::to_owned))
+        } else if value.is_none()
+            && ["unset", "chdir", "argv0"]
+                .iter()
+                .any(|o| !name.is_empty() && o.starts_with(name))
+        {
+            EnvOpt::Skip(2)
+        } else {
+            EnvOpt::Skip(1)
+        });
+    }
+    if text == "-" {
+        return Some(EnvOpt::Skip(1));
+    }
+    let cluster = text.strip_prefix('-')?;
+    for (i, c) in cluster.char_indices() {
+        let rest = &cluster[i + c.len_utf8()..];
+        match c {
+            'S' => return Some(EnvOpt::Split((!rest.is_empty()).then(|| rest.to_owned()))),
+            'u' | 'C' | 'P' | 'a' | 'L' | 'U' => {
+                return Some(EnvOpt::Skip(if rest.is_empty() { 2 } else { 1 }));
+            }
+            _ => {}
+        }
+    }
+    Some(EnvOpt::Skip(1))
+}
+
+// Splices every `env -S` string (GNU env re-parses the result) into the argv. `None`: no
+// split option anywhere, the caller keeps its own path. `Some(None)`: not modellable, so
+// the caller must fail closed.
+fn env_split(program: &str, argv: &[AgentWord]) -> Option<Option<Vec<AgentWord>>> {
+    let mut v = argv.to_vec();
+    let (mut scan, mut splits) = (0, 0_u8);
+    let mut start = env_word(program).then_some(0);
+    loop {
+        let mut j = match start.take() {
+            Some(j) => j,
+            None => match v[scan..].iter().position(|w| env_word(&w.text)) {
+                Some(p) => scan + p + 1,
+                None => return (splits > 0).then_some(Some(v)),
+            },
+        };
+        while let Some(text) = v.get(j).map(|w| w.text.clone()) {
+            if text == "--" {
+                j += 1;
+                break;
+            }
+            if agent_assignment(&text) {
+                break;
+            }
+            match env_option(&text) {
+                None => break,
+                Some(EnvOpt::Skip(n)) => j += n,
+                Some(EnvOpt::Split(inline)) => {
+                    let (string, take) = match inline {
+                        Some(s) => (s, 1),
+                        None => match v.get(j + 1) {
+                            Some(w) => (w.text.clone(), 2),
+                            None => return Some(None),
+                        },
+                    };
+                    splits += 1;
+                    let Some(words) = (splits <= 8).then(|| env_split_string(&string)).flatten()
+                    else {
+                        return Some(None);
+                    };
+                    v.splice(j..j + take, words);
+                }
+            }
+        }
+        scan = j.min(v.len());
+    }
+}
+
+struct ShellArgs {
+    payload: Payload,
+    reads_stdin: bool,
+    // Words before this index are options or option arguments, never shell words that
+    // start their own scan; the operand (or the first ambiguous word) is at this index.
+    walked: usize,
+}
+
+enum Payload {
+    // The prefix was proven: only this word (if any) is a command string.
+    Word(Option<usize>),
+    // The prefix is ambiguous: every word from here on is scanned as a command string.
+    From(usize),
+}
+
+// Option letters shell_args recognises; any other letter, digit or symbol is ambiguous.
+// A letter that takes an argument in some shell (mksh -T tty, ksh93 -R file) must stay out.
+const SHELL_OPTION_LETTERS: &str = "abcefhiklmnoprstuvxBCDEHIOPV";
+const SHELL_LONG_OPTIONS: &[&str] = &[
+    "--norc",
+    "--noprofile",
+    "--posix",
+    "--login",
+    "--restricted",
+    "--verbose",
+    "--noediting",
+    "--debugger",
+];
+
+// A word that no shell expansion can turn into other words or options.
+fn plain_shell_word(word: &AgentWord) -> bool {
+    let text = word.text.as_str();
+    !text.is_empty()
+        && !text.contains(['$', '`'])
+        && (word.quoted
+            || text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./:@%+,=-".contains(&b)))
+}
+
+// Words after a shell word. The command-string role is dropped from later words only
+// when every word walked past is unambiguous: a recognised option cluster of known
+// letters (no digits), `-o`/`+o` (and `-O`/`+O` except in zsh) with a name argument,
+// `--rcfile`/`--init-file` with a path argument, a recognised long option, or a lone
+// `--` in option position; then the first operand is the command string under `-c`
+// (also for ksh93, which runs its first operand) and everything after it is positional.
+// Anything else (a lone `-` or `+`, digits, unknown letters or long options, a missing or
+// dash-led option argument, an expansion) is ambiguous: every word from there on is
+// scanned, as the pre-#244 scan did, and stdin is assumed to be read.
+fn shell_args(shell: &str, args: &[AgentWord]) -> ShellArgs {
+    let name = shell_basename(shell);
+    let (zsh, ksh) = (
+        name.eq_ignore_ascii_case("zsh"),
+        name.eq_ignore_ascii_case("ksh"),
+    );
+    let ambiguous = |at| ShellArgs {
+        payload: Payload::From(at),
+        reads_stdin: true,
+        walked: at,
+    };
+    let (mut c, mut s, mut ended) = (false, false, false);
+    let mut pending = std::collections::VecDeque::<bool>::new(); // true: a path argument
+    for (i, word) in args.iter().enumerate() {
+        let text = word.text.as_str();
+        if let Some(path) = pending.pop_front() {
+            let ok = if path {
+                plain_shell_word(word) && !text.starts_with(['-', '+'])
+            } else {
+                text.as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    && text
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            };
+            if !ok {
+                return ambiguous(i);
+            }
+            continue;
+        }
+        if !ended && text == "--" {
+            ended = true;
+        } else if !ended && text.starts_with(['-', '+']) {
+            let flags = &text[1..];
+            if text == "--rcfile" || text == "--init-file" {
+                pending.push_back(true);
+            } else if SHELL_LONG_OPTIONS.contains(&text) {
+            } else if !flags.is_empty()
+                && flags
+                    .bytes()
+                    .all(|b| SHELL_OPTION_LETTERS.as_bytes().contains(&b))
+            {
+                c |= flags.contains('c');
+                s |= flags.contains('s');
+                pending.extend(
+                    flags
+                        .bytes()
+                        .filter(|&b| b == b'o' || (b == b'O' && !zsh))
+                        .map(|_| false),
+                );
+            } else {
+                return ambiguous(i);
+            }
+        } else if plain_shell_word(word) {
+            return ShellArgs {
+                payload: Payload::Word((c || ksh).then_some(i)),
+                reads_stdin: s,
+                walked: i,
+            };
+        } else {
+            return ambiguous(i);
+        }
+    }
+    if pending.is_empty() {
+        ShellArgs {
+            payload: Payload::Word(None),
+            reads_stdin: s || !c,
+            walked: args.len(),
+        }
+    } else {
+        ambiguous(args.len())
+    }
+}
+
+// Which words of a simple command are scanned as shell command strings.
+struct PayloadWords {
+    words: Vec<bool>,
+    from: Option<usize>,
+}
+
+impl PayloadWords {
+    fn arm(&mut self, offset: usize, args: ShellArgs) {
+        match args.payload {
+            Payload::Word(word) => {
+                if let Some(slot) = word.and_then(|j| self.words.get_mut(offset + j)) {
+                    *slot = true;
+                }
+            }
+            Payload::From(at) => {
+                self.from = Some(self.from.map_or(offset + at, |f| f.min(offset + at)));
+            }
+        }
+    }
+
+    fn contains(&self, i: usize) -> bool {
+        self.from.is_some_and(|f| i >= f) || self.words.get(i) == Some(&true)
+    }
+}
+
+// A spliced argv only adds evidence: the unspliced words are always scanned too.
+fn launcher_agent_evidence(program: &str, argv: &[AgentWord], force_package: bool) -> bool {
+    match env_split(program, argv) {
+        None => launcher_words_evidence(program, argv, force_package),
+        Some(None) => true,
+        Some(Some(v)) => {
+            launcher_words_evidence(program, argv, force_package)
+                || launcher_words_evidence(program, &v, force_package)
+        }
+    }
+}
+
+fn launcher_words_evidence(program: &str, argv: &[AgentWord], force_package: bool) -> bool {
+    let normalized: Vec<_> = argv.iter().map(|w| normalize_agent_text(&w.text)).collect();
+    let payloads = || {
+        argv.iter()
+            .map(|w| w.text.as_str())
+            .chain(normalized.iter().map(String::as_str))
+    };
+    let package = force_package
+        || package_launcher(program)
+        || payloads().any(|w| agent_tokens(w).any(package_launcher));
+    let mut command_strings = PayloadWords {
+        words: vec![false; argv.len()],
+        from: None,
+    };
+    // Shell words before this index were consumed by an earlier walk (`-o sh`): skipping
+    // them keeps every word walked at most once.
+    let mut walked_until = 0;
+    if shell_word(program) {
+        let walk = shell_args(program, argv);
+        walked_until = walk.walked;
+        command_strings.arm(0, walk);
+    }
+    for (i, (arg, normalized)) in argv.iter().zip(&normalized).enumerate() {
+        if (arg.glob && agent_glob(&arg.text))
+            || (command_strings.contains(i)
+                && normalized
+                    .split_ascii_whitespace()
+                    .any(|word| word.contains(['*', '?', '[']) && agent_glob(word)))
+            || (arg.quoted && payload_brace_evidence(normalized))
+        {
+            return true;
+        }
+        if i >= walked_until && shell_word(&arg.text) {
+            let walk = shell_args(&arg.text, &argv[i + 1..]);
+            walked_until = i + 1 + walk.walked;
+            command_strings.arm(i + 1, walk);
+        }
+    }
+    payloads().any(|w| has_agent_token(w) || (package && agent_tokens(w).any(agent_package)))
+}
+
+fn subcommand_launcher(program: &str, args: &[AgentWord]) -> Option<bool> {
+    let sub = args
+        .iter()
+        .find(|w| !w.text.starts_with(['-', '+']))
+        .map(|w| w.text.as_str())?;
+    SUBCOMMAND_LAUNCHERS
+        .iter()
+        .find(|(name, subs, _)| name.eq_ignore_ascii_case(program) && subs.contains(&sub))
+        .map(|&(_, _, package)| package)
+}
+
+// `hash -p PATH NAME` aliases NAME to PATH: either side may be an agent.
+fn hash_alias_evidence(args: &[AgentWord]) -> bool {
+    args.iter().any(|w| {
+        w.text
+            .strip_prefix('-')
+            .is_some_and(|f| f.contains('p') && f.bytes().all(|b| b.is_ascii_alphabetic()))
+    }) && args
+        .iter()
+        .any(|w| has_agent_token(&w.text) || has_agent_token(&normalize_agent_text(&w.text)))
+}
+
+// Programs that run the next word as a command, so a name supplied on stdin lands there.
+fn wrapper_launcher(program: &str) -> bool {
+    agent_launcher(program)
+        && !shell_word(program)
+        && !["find", "tmux", "screen", "xargs"]
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(program))
+}
+
+// Does a stage whose stdin comes from an earlier pipeline stage run that stdin as commands?
+fn stdin_exec_stage(program: &str, args: &[AgentWord]) -> bool {
+    match env_split(program, args) {
+        None => stdin_stage_words(program, args),
+        Some(split) => {
+            split.is_none_or(|v| stdin_stage_words(program, args) || stdin_stage_words(program, &v))
+        }
+    }
+}
+
+fn stdin_stage_words(program: &str, args: &[AgentWord]) -> bool {
+    if shell_word(program) {
+        return shell_args(program, args).reads_stdin;
+    }
+    if program.eq_ignore_ascii_case("xargs") {
+        return xargs_stdin_exec(args);
+    }
+    agent_launcher(program)
+        && args
+            .iter()
+            .position(|w| shell_word(&w.text))
+            .is_some_and(|i| shell_args(&args[i].text, &args[i + 1..]).reads_stdin)
+}
+
+// xargs appends stdin words to its command: they run when nothing real follows the
+// wrappers, or when the replacement string or `$0` sits at the command position.
+fn xargs_stdin_exec(args: &[AgentWord]) -> bool {
+    let mut repl = None::<&str>;
+    let mut i = 0;
+    while let Some(text) = args.get(i).map(|w| w.text.as_str()) {
+        if !text.starts_with('-') || text == "-" {
+            break;
+        }
+        i += 1;
+        match text {
+            "-I" | "-J" => {
+                repl = args.get(i).map(|w| w.text.as_str());
+                i += 1;
+            }
+            "-L" | "-n" | "-P" | "-s" | "-d" | "-E" | "-a" | "-S" | "-R" => i += 1,
+            "-i" | "--replace" => repl = Some("{}"),
+            _ => {
+                repl = text
+                    .strip_prefix("-I")
+                    .or_else(|| text.strip_prefix("-J"))
+                    .or_else(|| text.strip_prefix("-i"))
+                    .or_else(|| text.strip_prefix("--replace="))
+                    .or(repl);
+            }
+        }
+    }
+    stdin_names_run(&args[i.min(args.len())..], repl, 0)
+}
+
+fn stdin_names_run(words: &[AgentWord], repl: Option<&str>, depth: u8) -> bool {
+    let Some((head, rest)) = words.split_first() else {
+        return false; // no command: xargs runs echo
+    };
+    let is_repl = |text: &str| repl == Some(text);
+    let program = shell_basename(&head.text);
+    if is_repl(&head.text) {
+        return true;
+    }
+    if shell_word(program) {
+        return match shell_args(program, rest).payload {
+            Payload::Word(word) => word.and_then(|j| rest.get(j)).is_some_and(|w| {
+                let text = normalize_agent_text(&w.text);
+                let first = text.split_ascii_whitespace().next().unwrap_or("");
+                is_repl(first) || first.starts_with('$')
+            }),
+            Payload::From(_) => true,
+        };
+    }
+    if env_word(program) {
+        match env_split(program, rest) {
+            None => {}
+            Some(None) => return true,
+            Some(Some(v)) => {
+                let mut spliced = vec![head.clone()];
+                spliced.extend(v);
+                // The unspliced words are still checked below: splicing only adds.
+                if stdin_names_run(&spliced, repl, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    if depth >= 4 || !wrapper_launcher(program) {
+        return false;
+    }
+    let next = rest.iter().position(|w| {
+        !(w.text.starts_with('-')
+            || agent_assignment(&w.text)
+            || w.text.as_bytes().first().is_some_and(u8::is_ascii_digit))
+    });
+    next.is_none_or(|n| stdin_names_run(&rest[n..], repl, depth + 1))
+}
+
+fn payload_brace_evidence(text: &str) -> bool {
+    text.contains('{')
+        && text.split_ascii_whitespace().any(|word| {
+            brace_agent_evidence(
+                word,
+                word.bytes().enumerate().filter(|&(_, b)| brace_mark(b)),
+            )
+            .1
+        })
+}
+
+// The legacy Git lexer keeps its own token and redirect behavior.
+fn agent_evidence(command: &str) -> bool {
+    let command = agent_continuations(command);
+    let mut chars = command.chars().peekable();
+    let mut words = Vec::<AgentWord>::new();
+    let mut word = None::<AgentWord>;
+    let mut quote = None;
+    let mut redirect = false;
+    let mut unsupported = false;
+    let mut evidence = false;
+    let mut brace_expansion = false;
+    let mut leading = true;
+    let index_separator = |c| " \t\n;|&<>()".contains(c);
+    let mut index_depth = 0_usize;
+    let (mut prev_pipe, mut pipe_mention) = (false, false);
+    loop {
+        let mut pipe_next = false;
+        let next = chars.next();
+        // Never let absorbed separators suppress the whole-line evidence pass.
+        unsupported |= index_depth > 0 && next.is_some_and(index_separator);
+        match next {
+            Some('\\') if quote != Some('\'') => {
+                let word = word.get_or_insert_with(AgentWord::default);
+                word.quoted = true;
+                let Some(escaped) = chars.next() else {
+                    unsupported = true;
+                    word.text.push('\\');
+                    continue;
+                };
+                unsupported |= index_depth > 0 && index_separator(escaped);
+                if quote == Some('"') && !matches!(escaped, '"' | '\\' | '$' | '`') {
+                    word.text.push('\\');
+                }
+                word.text.push(escaped);
+                continue;
+            }
+            Some(c) if quote.is_some() => {
+                if quote == Some(c) {
+                    quote = None;
+                } else {
+                    unsupported |= quote == Some('"')
+                        && (c == '`' || (c == '$' && chars.peek() == Some(&'(')));
+                    word.get_or_insert_with(AgentWord::default).text.push(c);
+                }
+                continue;
+            }
+            Some('$') if chars.next_if_eq(&'\'').is_some() => {
+                unsupported = true;
+                let word = word.get_or_insert_with(AgentWord::default);
+                word.quoted = true;
+                word.text.push_str(&decode_agent_ansi(&mut chars));
+                continue;
+            }
+            Some('$') if chars.peek() == Some(&'"') => {
+                unsupported = true;
+                continue;
+            }
+            Some(c @ ('\'' | '"')) => {
+                quote = Some(c);
+                word.get_or_insert_with(AgentWord::default).quoted = true;
+                continue;
+            }
+            Some(c) if index_depth > 0 => {
+                match c {
+                    '[' => index_depth += 1,
+                    ']' => index_depth -= 1,
+                    '(' | ')' | '`' => unsupported = true,
+                    '$' => unsupported |= chars.peek() == Some(&'{'),
+                    _ => {}
+                }
+                word.as_mut().unwrap().text.push(c);
+                continue;
+            }
+            Some('#') if word.is_none() => {
+                while chars.next_if(|c| *c != '\n').is_some() {}
+                continue;
+            }
+            Some(' ' | '\t') => {
+                finish_agent_word(
+                    &mut word,
+                    &mut words,
+                    &mut redirect,
+                    &mut leading,
+                    &mut evidence,
+                    &mut brace_expansion,
+                );
+                continue;
+            }
+            Some(c @ ('>' | '<' | '&')) if c != '&' || chars.peek() == Some(&'>') => {
+                if !redirect
+                    && c != '&'
+                    && word.as_ref().is_some_and(|w| {
+                        !w.quoted
+                            && !w.text.is_empty()
+                            && w.text.bytes().all(|b| b.is_ascii_digit())
+                    })
+                {
+                    word = None;
+                }
+                finish_agent_word(
+                    &mut word,
+                    &mut words,
+                    &mut redirect,
+                    &mut leading,
+                    &mut evidence,
+                    &mut brace_expansion,
+                );
+                unsupported |= redirect;
+                // A redirection target is not a leading assignment word.
+                leading = false;
+                match c {
+                    '<' => {
+                        unsupported |= chars.next_if(|c| matches!(c, '<' | '&' | '>')) == Some('<')
+                    }
+                    '>' => {
+                        chars.next_if(|c| matches!(c, '>' | '&' | '|'));
+                    }
+                    _ => {
+                        chars.next(); // &>
+                        chars.next_if_eq(&'>');
+                    }
+                }
+                redirect = true;
+                continue;
+            }
+            Some('&') => {
+                chars.next_if_eq(&'&');
+            }
+            Some('|') => pipe_next = chars.next_if(|c| matches!(c, '|' | '&')) != Some('|'),
+            Some('(' | ')') => unsupported = true,
+            Some(';' | '\n') | None => {}
+            Some(c) => {
+                unsupported |= matches!(c, '`' | '\0')
+                    || (c == '$' && matches!(chars.peek(), Some('(' | '{')));
+                let word = word.get_or_insert_with(AgentWord::default);
+                if c == '[' && leading && !redirect && !word.quoted && agent_identifier(&word.text)
+                {
+                    index_depth = 1;
+                }
+                word.glob |= matches!(c, '*' | '?' | '[');
+                if c.is_ascii() && brace_mark(c as u8) {
+                    word.braces.push((word.text.len(), c as u8));
+                }
+                word.text.push(c);
+                continue;
+            }
+        }
+        finish_agent_word(
+            &mut word,
+            &mut words,
+            &mut redirect,
+            &mut leading,
+            &mut evidence,
+            &mut brace_expansion,
+        );
+        unsupported |= std::mem::take(&mut redirect);
+        let mut argv = words.as_slice();
+        while let Some((assignment, rest)) = argv.split_first() {
+            if !agent_assignment(&assignment.text) {
+                break;
+            }
+            argv = rest;
+        }
+        unsupported |= index_depth != 0;
+        leading = true;
+        if let Some((head, args)) = argv.split_first() {
+            let program = shell_basename(&head.text);
+            let keyword = "if then else elif fi for while until do done case esac in function select ! time coproc { } eval source . trap"
+                .split_ascii_whitespace()
+                .any(|s| s.eq_ignore_ascii_case(&head.text));
+            unsupported |= keyword;
+            if agent_name(program) || (head.glob && agent_glob(program)) {
+                evidence = true;
+            } else if agent_launcher(program) {
+                evidence |= launcher_agent_evidence(program, args, false);
+            } else if let Some(package) = subcommand_launcher(program, args) {
+                evidence |= launcher_agent_evidence(program, args, package);
+            } else if program.eq_ignore_ascii_case("hash") {
+                evidence |= hash_alias_evidence(args);
+            }
+            // A stage fed by an earlier stage that names an agent must not run stdin.
+            evidence |= prev_pipe && pipe_mention && stdin_exec_stage(program, args);
+        }
+        if !words.is_empty() {
+            let mention = words.iter().any(|w| {
+                has_agent_token(&w.text) || has_agent_token(&normalize_agent_text(&w.text))
+            });
+            pipe_mention = pipe_next && ((prev_pipe && pipe_mention) || mention);
+            prev_pipe = pipe_next;
+        }
+        words.clear();
+        if next.is_none() {
+            break;
+        }
+    }
+    evidence
+        || ((unsupported || brace_expansion || quote.is_some()) && {
+            // Preserve raw matches while trying the extra evidence spellings.
+            let expanded = fallback_agent_text(&command);
+            let normalized = normalize_agent_text(&expanded);
+            agent_tokens(&command).any(agent_package)
+                || agent_tokens(&normalize_agent_text(&command)).any(agent_package)
+                || agent_tokens(&normalized).any(agent_package)
+                || (brace_expansion
+                    && (normalized
+                        .split(',')
+                        .any(|part| agent_tokens(part).any(agent_package))
+                        || agent_tokens(&normalized.replace(['{', '}', ','], ""))
+                            .any(agent_package)))
+        })
+}
+
+/// Classify supervised Git/gh actions and statically recognizable agent launches.
+#[must_use]
+pub fn irreversible_action(tool: &str, input: &Value) -> Option<&'static str> {
+    if !is_command_tool(tool) {
+        return None;
+    }
+    let command = input.get("command")?.as_str()?;
+    let legacy = legacy_irreversible_action(command);
+    let agent = if eligible_agent_command(command) {
+        Some("agent_spawn")
+    } else {
+        agent_evidence(command).then_some(AGENT_UNPROVEN)
+    };
+    match (legacy, agent) {
+        (Some(_), Some(_)) => Some(AGENT_UNPROVEN),
+        (legacy, agent) => agent.or(legacy),
+    }
+}
+
+fn legacy_irreversible_action(command: &str) -> Option<&'static str> {
+    let normalized = command.replace("\\\n", "").replace(['\'', '"', '\\'], "");
+    let raw = git_mention([normalized.as_str()], true);
+    let Ok((commands, sinks)) = lex_simple_commands(command) else {
+        return raw;
+    };
+    let words = || commands.iter().flatten().map(|word| word.text.as_str());
+    let lexed = git_mention(words(), true);
+    let glob_only = git_mention([normalized.as_str()], false).is_none()
+        && git_mention(words(), false).is_none();
+    let mention = match (raw, lexed) {
+        (Some("git_unproven"), _) | (_, Some("git_unproven")) => Some("git_unproven"),
+        _ => raw.or(lexed),
+    };
+    if mention.is_some()
+        && commands.iter().any(|argv| {
+            argv.first()
+                .is_some_and(|w| shell_assignment(&w.text).is_some())
+                || names_git_path(argv)
+                || argv.iter().any(|w| pathspec_from_file(&w.text))
+        })
+    {
+        return Some("git_unproven");
+    }
+    // `git <local> > file`: one command, so the line cannot plant a file and also run Git on it.
+    let file_ok = sinks.files.is_empty()
+        || (commands.len() == 1
+            && commands[0][0].text == "git"
+            && git_read_only(&commands[0][1..]));
+    commands
+        .iter()
+        .find_map(|argv| simple_irreversible_action(argv, mention, glob_only))
+        .or(if sinks.unsafe_output || !file_ok {
+            mention
+        } else {
+            None
+        })
+}
+
+// `--pathspec-from-file` (or an abbreviation) reads pathspecs from a file the line may have planted.
+fn pathspec_from_file(word: &str) -> bool {
+    word.strip_prefix("--").is_some_and(|long| {
+        let key = long.split('=').next().unwrap_or(long);
+        !key.is_empty() && "pathspec-from-file".starts_with(key)
+    })
+}
+
+// Whether `prev` is an option whose value is the next word (`-F`, `-c`, `--author`, ...).
+fn takes_value(prev: &str) -> bool {
+    const LONG: [&str; 17] = [
+        "file",
+        "ref",
+        "reuse-message",
+        "reedit-message",
+        "template",
+        "author",
+        "date",
+        "cleanup",
+        "strategy",
+        "strategy-option",
+        "message",
+        "local-user",
+        "fixup",
+        "squash",
+        "trailer",
+        "into-name",
+        "pathspec-from-file",
+    ];
+    if let Some(long) = prev.strip_prefix("--") {
+        return LONG.iter().any(|o| o.starts_with(long));
+    }
+    // In a short cluster the first value letter takes the rest of the word, so only a last one
+    // takes the next word.
+    prev.strip_prefix('-')
+        .and_then(|short| {
+            short
+                .find(|c| "FCctumsX".contains(c))
+                .map(|i| i + 1 == short.len())
+        })
+        .unwrap_or(false)
+}
+
+// names_git_dir over a command's words, except the single value of `-m`, `-am` or `--message`
+// (or `--message=`) before any `--`, when that `-m` is not itself another option's value: a
+// commit message is text, not a path.
+fn names_git_path(argv: &[ShellWord]) -> bool {
+    let mut words = argv.iter().map(|w| w.text.as_str());
+    let text_sub = words.next().is_some_and(|p| p == "git") && {
+        let rest: Vec<&str> = words.clone().collect();
+        let sub = rest
+            .iter()
+            .position(|w| !matches!(*w, "--no-pager" | "-P" | "--no-optional-locks"));
+        sub.is_some_and(|i| {
+            matches!(rest[i], "commit" | "tag" | "merge")
+                || (matches!(rest[i], "stash" | "notes")
+                    && rest.get(i + 1) == Some(&if rest[i] == "stash" { "push" } else { "add" }))
+        })
+    };
+    let (mut after_dashes, mut skip, mut prev) = (false, false, "");
+    for w in argv.iter().map(|w| w.text.as_str()) {
+        let message = text_sub && !after_dashes && !takes_value(prev);
+        let skipped = std::mem::take(&mut skip);
+        prev = w;
+        if skipped {
+            continue;
+        }
+        after_dashes |= w == "--";
+        if message && w.starts_with("--message=") {
+            continue;
+        }
+        if message && matches!(w, "-m" | "-am" | "--message") {
+            skip = true;
+            continue;
+        }
+        if names_git_dir(w) {
+            return true;
+        }
+    }
+    false
+}
+
+// Local work and reads (fetch/pull/clone may use the network).
+const GIT_LOCAL: &str = "status log diff show rev-parse rev-list ls-files ls-tree ls-remote cat-file blame grep describe shortlog merge-base name-rev for-each-ref show-ref branch tag stash worktree remote config fetch pull add rm mv restore checkout switch commit reset merge rebase cherry-pick revert clean format-patch notes reflog init clone archive range-diff whatchanged count-objects fsck gc help version var check-ignore check-attr";
+
+// Utilities permitted on lines that mention Git/gh.
+const SAFE_TEXT: &str = "echo printf cat ls head tail wc cd pwd test [ true false basename dirname realpath readlink mkdir touch grep egrep fgrep cut tr jq diff which";
+
+// Programs with no exec option, allowed where only a glob (not a literal git/gh) is the mention.
+const GLOB_INERT: &str = "cp mv rm ln";
+
+// A glob word may expand to a name starting with `-` (an option such as `--target-directory=`),
+// unless it begins with a literal non-`-` character or follows a `--` marker. A `--` that is
+// the value of a value-taking option (`cp -t -- *`) is not a marker.
+fn option_safe_globs(args: &[ShellWord]) -> bool {
+    const LONG: [&str; 4] = ["target-directory", "suffix", "sparse", "no-preserve"];
+    let (mut after_dashes, mut expect_value) = (false, false);
+    args.iter().all(|w| {
+        let safe = after_dashes
+            || !w.glob
+            || w.text
+                .starts_with(|c: char| !matches!(c, '-' | '*' | '?' | '[' | '(' | '+' | '@' | '!'));
+        if after_dashes {
+            return safe;
+        }
+        if std::mem::take(&mut expect_value) {
+            return safe;
+        }
+        if w.text == "--" {
+            after_dashes = true;
+        } else if let Some(long) = w.text.strip_prefix("--") {
+            // Any abbreviation of a value-taking long option, without `=`, takes the next word.
+            expect_value = !long.contains('=') && LONG.iter().any(|o| o.starts_with(long));
+        } else if let Some(short) = w.text.strip_prefix('-') {
+            // The first value letter takes the rest of the cluster; a last one takes the next word.
+            expect_value = short.find(['t', 'S']).is_some_and(|i| i + 1 == short.len());
+        }
+        safe
+    })
+}
+
+fn simple_irreversible_action(
+    argv: &[ShellWord],
+    mention: Option<&'static str>,
+    glob_only: bool,
+) -> Option<&'static str> {
+    let assignments = argv
+        .iter()
+        .take_while(|w| shell_assignment(&w.text).is_some())
+        .count();
+    let (command, args) = argv[assignments..].split_first()?;
+    if command.glob && command.text != "[" {
+        return Some("git_unproven");
+    }
+    let mention = mention?;
+    let program = shell_basename(&command.text);
+    // Only a bare name resolves through PATH; `r/git` or `./cat` runs a repo file.
+    let qualified = command.text.contains('/');
+    let action = if program.eq_ignore_ascii_case("git") {
+        git_irreversible_action(args)
+    } else if program.eq_ignore_ascii_case("gh") {
+        if args.iter().any(|w| w.glob) {
+            return Some("gh_unproven");
+        }
+        gh_irreversible_action(&args.iter().map(|w| w.text.as_str()).collect::<Vec<_>>())
+    } else if git_exec_name(program) {
+        Some("git_unproven")
+    } else if SAFE_TEXT
+        .split_ascii_whitespace()
+        .chain(
+            GLOB_INERT
+                .split_ascii_whitespace()
+                .filter(|_| glob_only && option_safe_globs(args)),
+        )
+        .any(|word| word == program)
+    {
+        // `printf -v NAME` assigns a variable such as PATH without `NAME=`.
+        (program == "printf" && args.first().is_some_and(|w| w.text.starts_with("-v")))
+            .then_some(mention)
+    } else {
+        Some(mention)
+    };
+    action.or(qualified.then_some(mention))
+}
+
+// The subcommand and its arguments, after `-C dir`, `--no-pager`, `-P` and `--no-optional-locks`.
+fn git_subcommand(mut args: &[ShellWord]) -> Option<(&str, &[ShellWord])> {
+    loop {
+        let (word, tail) = args.split_first()?;
+        if word.glob {
+            return None;
+        }
+        let word = word.text.as_str();
+        args = match word {
+            "-C" => match tail.split_first() {
+                Some((dir, rest)) if !dir.glob => rest,
+                _ => return None,
+            },
+            "--no-pager" | "-P" | "--no-optional-locks" => tail,
+            w if w.starts_with('-') => return None,
+            _ => return Some((word, tail)),
+        };
+    }
+}
+
+// Subcommands that only read: the single-command `> file` allowance covers these, not `reset`,
+// `clean`, `clone`, `init` or `gc`. `branch` only lists.
+const GIT_READ: &str = "status log diff show rev-parse rev-list ls-files ls-tree cat-file blame describe shortlog merge-base name-rev for-each-ref show-ref count-objects check-ignore check-attr";
+
+fn git_read_only(args: &[ShellWord]) -> bool {
+    git_subcommand(args).is_some_and(|(sub, tail)| {
+        GIT_READ.split_ascii_whitespace().any(|word| word == sub)
+            || (sub == "branch"
+                && tail.iter().all(|w| {
+                    matches!(
+                        w.text.as_str(),
+                        "--list" | "-l" | "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv"
+                    )
+                }))
+    })
+}
+
+fn git_irreversible_action(args: &[ShellWord]) -> Option<&'static str> {
+    let Some((sub, tail)) = git_subcommand(args) else {
+        return Some("git_unproven");
+    };
+    if sub == "push" {
+        return Some("git_push");
+    }
+    let first = tail.first().map(|w| w.text.as_str());
+    let allowed = GIT_LOCAL.split_ascii_whitespace().any(|word| word == sub)
+        && !tail.iter().enumerate().any(|(i, w)| {
+            // Only a refspec (after the repository, before any option) may be a `refs/` glob.
+            let refspec = i > 0 && tail[..i].iter().all(|w| !w.text.starts_with('-'));
+            git_option_unproven(sub, w, refspec)
+        })
+        && match sub {
+            "remote" => matches!(
+                tail.iter()
+                    .find(|w| !matches!(w.text.as_str(), "-v" | "--verbose"))
+                    .map(|w| w.text.as_str()),
+                None | Some("show" | "get-url")
+            ),
+            "worktree" => matches!(first, Some("list" | "add" | "remove" | "prune")),
+            "rebase" => !tail.iter().any(|w| {
+                let arg = w.text.as_str();
+                w.glob
+                    || arg.starts_with("--ex")
+                    || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('x'))
+            }),
+            "config" => {
+                matches!(
+                    first,
+                    Some("--get" | "--get-all" | "--get-regexp" | "--list" | "-l")
+                ) && tail[1..]
+                    .iter()
+                    .all(|w| !w.glob && !w.text.starts_with('-'))
+            }
+            _ => true,
+        };
+    (!allowed).then_some("git_unproven")
+}
+
+fn git_option_unproven(sub: &str, word: &ShellWord, at_refspec: bool) -> bool {
+    let arg = word.text.as_str();
+    let refspec =
+        at_refspec && sub == "fetch" && (arg.starts_with("refs/") || arg.starts_with("+refs/"));
+    if arg.contains("::") || (word.glob && sub != "add" && !refspec) {
+        return true;
+    }
+    if let Some(long) = arg.strip_prefix("--") {
+        let key = long.split('=').next().unwrap_or(long);
+        if key.is_empty() {
+            return false;
+        }
+        return [
+            "upload-pack",
+            "receive-pack",
+            "exec",
+            "template",
+            "output",
+            "unsafe-paths",
+        ]
+        .iter()
+        .any(|flag| flag.starts_with(key) || key.starts_with(flag))
+            || (matches!(sub, "init" | "clone")
+                && ("separate-git-dir".starts_with(key) || key.starts_with("separate-git-dir")))
+            || (matches!(sub, "clone" | "submodule")
+                && ("config".starts_with(key) || key.starts_with("config")))
+            || (sub == "grep" && "open-files-in-pager".starts_with(key))
+            || (sub == "archive" && "remote".starts_with(key));
+    }
+    arg.strip_prefix('-').is_some_and(|short| {
+        (matches!(sub, "clone" | "submodule") && short.contains('c'))
+            || (matches!(sub, "log" | "diff" | "format-patch" | "archive") && short.contains('o'))
+            || (sub == "grep" && short.contains('O'))
+            || (matches!(sub, "clone" | "pull" | "fetch" | "ls-remote") && short.contains('u'))
+    })
+}
+
+// GitHub CLI commands that read remote state or copy it locally.
+const GH_READ: &[(&str, &[&str])] = &[
+    (
+        "pr",
+        &["view", "list", "diff", "checks", "status", "checkout"],
+    ),
+    ("issue", &["view", "list", "status"]),
+    ("repo", &["view"]),
+    ("run", &["view", "list", "watch"]),
+    ("release", &["view", "list"]),
+    ("workflow", &["list", "view"]),
+    ("label", &["list"]),
+    ("auth", &["status"]),
+];
+
+fn gh_irreversible_action(mut args: &[&str]) -> Option<&'static str> {
+    let all = args;
+    if args.iter().any(|arg| {
+        let key = arg.split('=').next().unwrap_or(arg);
+        matches!(key, "--" | "--web" | "--show-token" | "--output" | "--dir")
+            || (key.starts_with('-')
+                && !key.starts_with("--")
+                && key[1..].contains(['w', 'O', 'D']))
+    }) {
+        return Some("gh_unproven");
+    }
+    fn next_word<'a>(args: &mut &[&'a str]) -> Option<&'a str> {
+        while let Some((&arg, rest)) = args.split_first() {
+            *args = rest;
+            match arg.split_once('=') {
+                None if matches!(arg, "-R" | "--repo" | "--hostname") => {
+                    *args = args.get(1..)?;
+                }
+                Some(("-R" | "--repo" | "--hostname", _)) => {}
+                _ if arg.starts_with("-R") => {} // attached repository value
+                _ => return Some(arg),
+            }
+        }
+        None
+    }
+    let Some(command) = next_word(&mut args) else {
+        return Some("gh_unproven");
+    };
+    if command == "api" {
+        return (!gh_api_read(args)).then_some("gh_api_write");
+    }
+    if matches!(command, "status" | "search") {
+        return None;
+    }
+    let sub = next_word(&mut args);
+    match (command, sub) {
+        ("pr", Some("merge")) => Some("gh_pr_merge"),
+        // `gh auth status -t` prints the token like `--show-token`.
+        ("auth", _)
+            if all
+                .iter()
+                .any(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('t')) =>
+        {
+            Some("gh_unproven")
+        }
+        ("release", Some("create" | "delete" | "edit" | "upload")) => Some("gh_release"),
+        ("repo", Some("delete")) => Some("gh_repo_delete"),
+        _ if GH_READ
+            .iter()
+            .any(|(name, subs)| *name == command && sub.is_some_and(|sub| subs.contains(&sub))) =>
+        {
+            None
+        }
+        _ => Some("gh_unproven"),
+    }
+}
+
+// The API endpoint and values must be literal; only the method value GET is safe.
+const GH_API_SAFE: &[(&str, bool)] = &[
+    ("--jq", true),
+    ("-q", true),
+    ("--template", true),
+    ("-t", true),
+    ("--paginate", false),
+    ("--slurp", false),
+    ("--silent", false),
+    ("--include", false),
+    ("-i", false),
+    ("--verbose", false),
+    ("--cache", true),
+    ("--hostname", true),
+];
+
+fn gh_api_read(args: &[&str]) -> bool {
+    let mut args = args.iter().copied();
+    let mut endpoint = false;
+    while let Some(arg) = args.next() {
+        let (key, attached) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        if matches!(key, "-X" | "--method") {
+            if !attached
+                .or_else(|| args.next())
+                .is_some_and(|v| v.eq_ignore_ascii_case("GET"))
+            {
+                return false;
+            }
+        } else if arg.eq_ignore_ascii_case("-XGET") && arg.starts_with("-X") {
+            continue;
+        } else if arg.starts_with('-') {
+            match GH_API_SAFE.iter().find(|(name, _)| *name == key) {
+                Some((_, true))
+                    if (attached.is_none() || key.starts_with("--"))
+                        && attached
+                            .or_else(|| args.next())
+                            .is_some_and(|v| !v.starts_with('-')) => {}
+                Some((_, false)) if attached.is_none() => {}
+                _ => return false,
+            }
+        } else if arg.is_empty() || std::mem::replace(&mut endpoint, true) {
+            return false;
+        }
+    }
+    endpoint
+}
+
 fn is_push_to_protected(command: &str) -> bool {
     let tokens: Vec<&str> = command.split_whitespace().collect();
     let mut i = 0;
@@ -2265,6 +4528,7 @@ fn hardened_git(top_level: &Path) -> std::process::Command {
     cmd.arg("--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904");
     cmd.arg("--no-optional-locks");
     cmd.env_remove("GIT_EXTERNAL_DIFF");
+    crate::child_env::scrub_grant_std(&mut cmd);
     cmd
 }
 
@@ -2274,15 +4538,12 @@ fn is_committed_and_clean(path: &Path) -> bool {
         Err(_) => return false,
     };
     // Walk up, not `rev-parse`: it would run before `safe.directory` could be pinned to its root.
-    let mut root = match canonical.parent() {
-        Some(p) => p.to_path_buf(),
-        None => return false,
+    let Some(parent) = canonical.parent() else {
+        return false;
     };
-    while !root.join(".git").exists() {
-        if !root.pop() {
-            return false;
-        }
-    }
+    let Some(root) = repo_root::find_repo_root(parent).ok().flatten() else {
+        return false;
+    };
     let rel = match canonical.strip_prefix(&root) {
         Ok(r) => r.to_path_buf(),
         Err(_) => return false,
@@ -2716,12 +4977,16 @@ fn shell_command_word(command: &str) -> Option<&str> {
             continue;
         }
         // Strip leading path (e.g. /usr/bin/cat → cat).
-        let basename = word.rsplit('/').next().unwrap_or(word);
+        let basename = shell_basename(word);
         if !basename.is_empty() {
             return Some(basename);
         }
     }
     None
+}
+
+fn shell_basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
 }
 
 /// Like [`path_ends_with`] but also returns `true` when the token path is
@@ -2900,6 +5165,2488 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// chela#294: the policy-crate git twin drops the supervisor's one-shot grant.
+    #[test]
+    fn twin_hardened_git_drops_the_grant() {
+        let cmd = super::hardened_git(std::path::Path::new("/"));
+        assert!(cmd
+            .get_envs()
+            .any(|(key, value)| key == "CHELA_IRREVERSIBLE_GRANT" && value.is_none()));
+    }
+
+    fn p5d_labels(cases: &[(&str, Option<&str>)]) {
+        let mut failures = Vec::new();
+        for &(command, expected) in cases {
+            for tool in super::COMMAND_TOOLS {
+                let actual =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                if actual != expected {
+                    failures.push(format!("{tool} {command:?}: {actual:?} != {expected:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn p5d_t4_agent_names() {
+        for name in ["chela", "claude", "codex", "opencode", "gemini", "aider"] {
+            p5d_labels(&[
+                (name, Some("agent_spawn")),
+                (&format!("/opt/bin/{name}"), Some("agent_spawn_unproven")),
+            ]);
+        }
+    }
+
+    #[test]
+    fn p5d_t5_launchers_and_packages() {
+        let cases = [
+            "sh -c 'chela -p x'",
+            "bash -lc \"claude -p x\"",
+            "zsh -c 'codex'",
+            "dash -c chela",
+            "ksh -c aider",
+            "env X=1 ./chela",
+            "exec claude",
+            "nohup gemini",
+            "timeout 5 codex",
+            "nice aider",
+            "xargs claude",
+            "find . -exec chela \\;",
+            "npx @x/claude-code",
+            "uvx codex-cli@1",
+            "pnpx @x/opencode-cli@2",
+            "bunx gemini-code",
+            "tmux new-session 'opencode'",
+            "screen codex",
+            "setsid chela",
+            "stdbuf -oL claude",
+            "command chela",
+            "builtin aider",
+            "sudo gemini",
+            "doas opencode",
+        ];
+        p5d_labels(&cases.map(|c| (c, Some("agent_spawn_unproven"))));
+    }
+
+    #[test]
+    fn p5d_t5_shell_shapes() {
+        let direct = Some("agent_spawn");
+        let unproven = Some("agent_spawn_unproven");
+        p5d_labels(&[
+            ("chela -p x", direct),
+            ("chela -p x &", unproven),
+            ("chela -p x && true", unproven),
+            ("chela -p x >out.txt 2>&1", direct),
+            ("chela -p x > out.txt 2>&1", unproven),
+            ("chela -p x &>out", unproven),
+            ("chela -p x 12>&10", direct),
+            ("chela -p \"a & b\"", unproven),
+            ("chela -p 'a & b'", direct),
+            ("./chela -p x", unproven),
+            ("/usr/local/bin/claude -p x", unproven),
+            ("X=1 chela -p x", unproven),
+            ("'che'la -p x", unproven),
+            ("ch\\ela -p x", unproven),
+            ("(chela -p x)", unproven),
+            ("echo $(chela)", unproven),
+            ("echo `chela`", unproven),
+            ("echo \"$(chela)\"", unproven),
+            ("echo '$(chela)'", None),
+            ("chela -p 'x", unproven),
+            ("{ chela; }", unproven),
+            ("cat <<chela", unproven),
+            ("eval chela", unproven),
+            ("source chela", unproven),
+            (". chela", unproven),
+            ("if true; then chela; fi", unproven),
+        ]);
+    }
+
+    #[test]
+    fn p5d_t10_legacy_veto_and_reduction() {
+        let unproven = Some("agent_spawn_unproven");
+        p5d_labels(&[
+            ("git push o t; chela -p x", unproven),
+            ("chela -p x; git push o t", unproven),
+            ("gh pr merge 1; chela -p x", unproven),
+            ("git status; chela -p x", unproven),
+            ("chela -p 'review git push flow'", unproven),
+            ("chela -p a; claude -p b", unproven),
+            ("chela -p x", Some("agent_spawn")),
+        ]);
+    }
+
+    #[test]
+    fn p5d_b10_inert_and_legacy_pins() {
+        p5d_labels(&[
+            ("cargo test -p chela", None),
+            ("grep claude x", None),
+            ("echo chela", None),
+            ("echo \"chela\"", None),
+            ("git log --author=codex", None),
+            ("bash -c true; echo chela", None),
+            ("bash -c true >chela", None),
+            ("git push o t", Some("git_push")),
+            ("git status", None),
+            ("./git status", Some("git_unproven")),
+            ("/usr/bin/gh pr view 1", Some("gh_unproven")),
+        ]);
+        assert_eq!(
+            super::irreversible_action("read_file", &serde_json::json!({"command":"chela"})),
+            None
+        );
+    }
+
+    #[test]
+    fn p5d_r4_command_lists() {
+        let unproven = Some("agent_spawn_unproven");
+        p5d_labels(&[
+            ("chela -p x | cat", unproven),
+            ("chela -p x | cat &", unproven),
+            ("chela -p x |& cat &", unproven),
+            ("chela -p x && true", unproven),
+            ("chela -p x && true &", unproven),
+            ("chela -p x || true &", unproven),
+            ("chela -p x; sleep 1 &", unproven),
+            ("chela -p x\nsleep 1 &", unproven),
+        ]);
+    }
+
+    #[test]
+    fn p5d_r4_strict_shape() {
+        let direct = Some("agent_spawn");
+        let unproven = Some("agent_spawn_unproven");
+        p5d_labels(&[
+            ("chela -p ${PROMPT:-a;b} | cat &", unproven),
+            ("chela -p ${PROMPT:-a;b} && true &", unproven),
+            (r#"chela -p "${PROMPT:-a;b}" | cat &"#, unproven),
+            ("chela -p ${PROMPT:-a;b}", unproven),
+            ("chela -p $PROMPT", unproven),
+            ("'chela' -p x", unproven),
+            ("'chela' -p x; echo ${HOME}", unproven),
+            ("chela -p x; echo ${HOME}", unproven),
+            ("'chela' -p x; echo }", unproven),
+            ("chela -p x; echo }", unproven),
+            ("chela -p x; sleep 1 &", unproven),
+            ("chela -p x && true", unproven),
+            ("chela -p x | true", unproven),
+            ("chela -p x || true", unproven),
+            ("chela -p x\ntrue", unproven),
+            ("che\\\nla -p x", unproven),
+            ("chela -p x &>out", unproven),
+            ("chela -p x >|out", unproven),
+            ("chela -p x <>out", unproven),
+            ("chela -p x >&-", unproven),
+            ("chela -p x <&-", unproven),
+            ("chela -p x 2>&file", unproven),
+            ("chela -p x > 'out file'", unproven),
+            ("chela -p x > *.txt", unproven),
+            ("'A'=b chela -p x", unproven),
+            ("chela -p x", direct),
+            ("X=1 chela -p x", unproven),
+            ("A+=b chela -p x", unproven),
+            ("chela -p x >out.txt 2>&1", direct),
+            ("chela -p x > out.txt 2>&1", unproven),
+            ("chela -p \"a & b\"", unproven),
+            ("chela -p 'a & b'", direct),
+            ("chela -p x <&3", direct),
+            (" \tchela -p x <in >>out 3>log 12>&10\n", unproven),
+            ("  chela -p x <in >>out 3>log 12>&10  ", direct),
+        ]);
+    }
+
+    #[test]
+    fn p5d_r5_parameter_expansion() {
+        let u = Some("agent_spawn_unproven");
+        p5d_labels(&[
+            ("bash -c ${X:-true;chela}", u),
+            ("bash -c a${X:-;}chela", u),
+            ("nohup sh -c ${X:-true;codex} &", u),
+            (r"find . -exec sh -c ${X:-x;chela} \;", u),
+            ("bash -c ${X:-chela}", u),
+            ("timeout 5 ${X:-chela}", u),
+            ("grep -F ${PATTERN:-foo; claude is a label} README.md", u),
+            ("echo ${HOME}", None),
+            ("grep -E chela{1} README.md", None),
+            ("cargo test -p chela", None),
+        ]);
+    }
+
+    #[test]
+    fn p5d_r5_case_and_redirects() {
+        let u = Some("agent_spawn_unproven");
+        p5d_labels(&[
+            ("Chela -p x", u),
+            ("bash -c 'CLAUDE -p x'", u),
+            ("npx @x/CLAUDE-CODE@1", u),
+            ("chela -p x 3<in", u),
+            ("chela -p x 0<in", u),
+            ("chela -p x 3<&4", u),
+            ("chela -p x <&3", Some("agent_spawn")),
+        ]);
+    }
+
+    #[test]
+    fn p5d_r5_continuations() {
+        // These are classifier inputs only, never executed.
+        let cases = [
+            "chela -p \"$\\\n(touch /tmp/p)\"",
+            "chela -p \"$\\\n(claude -p y)\"",
+            "chela -p \"$\\\n(codex exec y)\" > out.txt 2>&1",
+            "chela -p \"$\\\n\\\n(id)\"",
+            "chela -p \"x$\\\n((1+1))\"",
+            "X=\"$\\\n(id)\" chela -p x",
+            "chela -p x > out \"$\\\n(id)\"",
+            "aider \"$\\\n(\"",
+            "time\\\n chela -p x",
+            "t\\\nime chela -p x",
+            "time\\\n -p chela -p x",
+            "true && time\\\n chela -p x",
+            "!\\\n chela -p x",
+            "true | !\\\n chela -p x",
+            "coproc\\\n chela -p x",
+            "co\\\nproc chela -p x",
+            "w\\\nhile chela; d\\\no :; d\\\none",
+            "u\\\nntil chela; d\\\no :; d\\\none",
+            "i\\\nf chela; t\\\nhen :; f\\\ni",
+            "f\\\nor i in 1; d\\\no chela; d\\\none",
+            "s\\\nelect i in 1; d\\\no chela; d\\\none",
+            "'time' chela",
+            r"\time chela",
+            "c$\\\n'h'ela -p x",
+            "c$\\\n\"h\"ela -p x",
+            "chel$\\\n'a' -p x",
+            "c$\\\n\\\n'h'ela -p x",
+            "$\\\n'chela' -p x",
+            "env c$\\\n'h'ela",
+            "bash -c c$\\\n'h'ela",
+            "timeout 5 cl$\\\n'aude' -p x",
+            "npx @anthropic-ai/cl$\\\n'aude'-code",
+            "echo # comment\\\nchela -p x",
+        ];
+        p5d_labels(&cases.map(|c| (c, Some("agent_spawn_unproven"))));
+    }
+
+    #[test]
+    fn p5d_r5_indexed_and_literal_expansions() {
+        let cases = [
+            "A[a=b]=c chela -p x",
+            "A[a=b]+=c chela -p x",
+            r#"A["k=v"]=c chela -p x"#,
+            "{chela,} -p x",
+            "chela{,} -p x",
+            "c{h,}ela -p x",
+            "{chela,true} -p x",
+            r"$'\x63hela' -p x",
+            r"$'\143hela' -p x",
+            r"env $'\x63hela'",
+        ];
+        p5d_labels(&cases.map(|c| (c, Some("agent_spawn_unproven"))));
+    }
+
+    #[test]
+    fn p5d_r6_assignment_prefixes() {
+        p5d_expect_unproven(&[
+            "PATH=. chela -p x",
+            "PATH=/tmp/w chela -p x",
+            "LD_PRELOAD=./e.so chela -p x",
+            "DYLD_INSERT_LIBRARIES=./e.dylib claude -p x",
+            "BASH_ENV=./x chela -p x",
+            "X=1 chela -p x",
+        ]);
+    }
+
+    fn p5d_expect_unproven(commands: &[&str]) {
+        let rows: Vec<_> = commands
+            .iter()
+            .map(|&command| (command, Some("agent_spawn_unproven")))
+            .collect();
+        p5d_labels(&rows);
+    }
+
+    #[test]
+    fn p5d_r6_ansi_unicode() {
+        p5d_expect_unproven(&[
+            r"$'\u0063hela' -p x",
+            r"$'\U00000063hela' -p x",
+            r"c$'\u0068'ela -p x",
+            r"bash -c $'\u0063hela'",
+            r"bash -c $'\U00000063hela -p x'",
+            r"nohup $'\u0063hela' &",
+            r"env $'\u0063laude'",
+        ]);
+        p5d_labels(&[
+            (r"$'\U01000063hela' -p x", None),
+            (r"$'\ud863hela' -p x", None),
+        ]);
+    }
+
+    #[test]
+    fn p5d_r6_braces() {
+        p5d_expect_unproven(&[
+            "c{h,x}ela -p x",
+            "ch{e,o}la -p x",
+            "c{h,{x,y}}ela -p x",
+            "c{x,{y,h}}ela -p x",
+            "c{h..h}ela -p x",
+            "c{g..h}ela -p x",
+            "env c{h,x}ela",
+            "env c{h..h}ela -p x",
+            "bash -c c{h,x}ela",
+            "bash -c c{h..h}ela",
+            "bash -c '{chela,}'",
+            "bash -c 'c{h,}ela -p x'",
+            "sh -c \"{codex,} exec x\"",
+            "env bash -c '{claude,} -p x'",
+            "{x,c}{x,h}{x,e}{x,l}{x,a}",
+            "{x,c}{x,h}{x,e}{x,l}{x,a}{x,}{x,}",
+        ]);
+        p5d_labels(&[
+            ("'c{h,x}ela' -p x", None),
+            (r"c\{h,x\}ela -p x", None),
+            ("grep 'c{h,x}ela' README.md", None),
+            ("grep -E chela{1} README.md", None),
+        ]);
+    }
+
+    #[test]
+    fn p5d_r6_launcher_case() {
+        p5d_expect_unproven(&[
+            "ENV chela -p x",
+            "NOHUP chela &",
+            "BASH -c 'chela -p x'",
+            "NPX @anthropic-ai/claude-code",
+            "TIME chela -p x",
+            "COMMAND chela -p x",
+            "/usr/bin/Env chela",
+            "env NPX @anthropic-ai/claude-code",
+            "IF true; THEN c''hela -p x; FI",
+        ]);
+    }
+
+    #[test]
+    fn p5d_r7_shell_short_options() {
+        p5d_expect_unproven(&[
+            "bash -lc 'ch?la -p x'",
+            "env bash -lc 'ch?la -p x'",
+            "bash -ec 'ch?la -p x'",
+            "sh -xc 'ch?la -p x'",
+            "BASH -cl 'ch?la -p x'",
+        ]);
+        p5d_expect_unproven(&[
+            "bash -c 'ch?la -p x'",
+            "bash -ec 'chela -p x'",
+            "sh -xc 'c{h,x}ela -p x'",
+        ]);
+        p5d_labels(&[
+            ("bash -l 'ch?la -p x'", None),
+            ("bash --norc 'ch?la -p x'", None),
+            ("bash -lc true 'ch?la -p x'", None),
+        ]);
+    }
+
+    #[test]
+    fn fu_244_positional_lc_is_inert() {
+        p5d_labels(&[
+            ("bash ./check.sh -lc 'ch?la -p x'", None),
+            ("bash -- -lc 'ch?la -p x'", None),
+            ("bash -c true -lc 'ch?la -p x'", None),
+            ("bash -o pipefail ./x.sh -lc 'ch?la -p x'", None),
+            ("sh ./x.sh -xc 'c*la'", None),
+        ]);
+    }
+
+    #[test]
+    fn fu_244_c_then_dashdash_or_option() {
+        p5d_expect_unproven(&[
+            "bash -c -- 'ch?la -p x'",
+            "bash -c -x 'ch?la -p x'",
+            "bash -c -e -- 'ch?la -p x'",
+            "bash -oc pipefail 'ch?la -p x'",
+            "bash -co pipefail 'ch?la -p x'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_zsh_ksh_option_args_stay_scanned() {
+        // zsh -O/+O and an optional ksh -o argument must not swallow the `-c` payload.
+        p5d_expect_unproven(&[
+            "zsh -Oc 'ch?la -p x'",
+            "zsh -O -c 'ch?la -p x'",
+            "zsh -cO 'ch?la -p x'",
+            "zsh +Oc 'ch?la -p x'",
+            "zsh +O -c 'ch?la -p x'",
+            "zsh -B -D -O -c 'ch?la -p x'",
+            "ksh -o -c 'ch?la -p x'",
+            "ksh +o -c 'ch?la -p x'",
+            "ksh -oc 'ch?la -p x'",
+            "env zsh -Oc 'ch?la -p x'",
+            // ksh93 runs its first operand as a command string.
+            "ksh 'ch?la -p x'",
+            "ksh 'ch?la -p x' -xc 'echo hi'",
+            "bash -o -c 'ch?la -p x'",
+            "sh -O -c 'ch?la -p x'",
+        ]);
+        // Genuine option names are still consumed.
+        p5d_labels(&[
+            ("zsh -o pipefail ./x.sh -lc 'ch?la -p x'", None),
+            ("ksh -o pipefail ./x.sh -lc 'ch?la -p x'", None),
+            // zsh -O takes no argument: `true` is the command string here.
+            ("zsh -Oc true 'ch?la -p x'", None),
+            ("ksh 'echo hi' -xc 'ch?la -p x'", None),
+        ]);
+    }
+
+    #[test]
+    fn fu_244_option_args_guard() {
+        p5d_expect_unproven(&[
+            "bash -o pipefail -c 'ch?la -p x'",
+            "bash -eo pipefail -c 'ch?la -p x'",
+            "bash +o pipefail -c 'ch?la -p x'",
+            "bash -O extglob -c 'ch?la -p x'",
+            "bash --rcfile f -c 'ch?la -p x'",
+            "bash --init-file f -c 'ch?la -p x'",
+            "bash -lc 'chela -p x'",
+            "bash ./check.sh -lc 'chela -p x'",
+        ]);
+    }
+
+    const ALPHABET: [&str; 31] = [
+        "-c",
+        "-o",
+        "-O",
+        "+o",
+        "+O",
+        "-",
+        "--",
+        "+",
+        "-x",
+        "-xc",
+        "-cx",
+        "-oc",
+        "-co",
+        "-Oc",
+        "-cO",
+        "--rcfile",
+        "--init-file",
+        "pipefail",
+        "./x.sh",
+        "-s",
+        "-i",
+        "-c1",
+        "-l",
+        "-lc",
+        "-e",
+        "+x",
+        "+c",
+        "-sc",
+        "-O1",
+        "--norc",
+        "x1",
+    ];
+
+    #[test]
+    fn fu_244_ambiguous_prefix_keeps_scanning() {
+        // Real shells run the payload in each of these; main flagged them.
+        p5d_expect_unproven(&[
+            "bash + -c 'ch?la -p x'",
+            "sh + -c 'ch?la -p x'",
+            "dash + -c 'ch?la -p x'",
+            "bash -c + -c 'ch?la -p x'",
+            "bash -x + -c 'ch?la -p x'",
+            "env bash + -c 'ch?la -p x'",
+            "bash --rcfile - -c 'ch?la -p x'",
+            "bash --rcfile -- -c 'ch?la -p x'",
+            "bash --init-file -- -xc 'ch?la -p x'",
+            "bash --init-file - -c 'ch?la -p x'",
+            "sh --rcfile + -c 'ch?la -p x'",
+            "bash --rcfile - -x -c 'ch?la -p x'",
+            "ksh -o - -c 'ch?la -p x'",
+            "ksh +o - -c 'ch?la -p x'",
+            "ksh -co - -c 'ch?la -p x'",
+            "ksh -o - -x -c 'ch?la -p x'",
+            "ksh -o - -oc 'ch?la -p x'",
+            "env ksh -eo - -ec 'ch?la -p x'",
+            "bash -o '' -c 'ch?la -p x'",
+            "bash '' -lc 'ch?la -p x'",
+            "bash -o -- -c 'ch?la -p x'",
+            "bash -o -o pipefail -c 'ch?la -p x'",
+            "bash --unknown-option -c 'ch?la -p x'",
+            "bash -Z -c 'ch?la -p x'",
+            "bash $FLAGS -c 'ch?la -p x'",
+            "bash \"$X\" -c 'ch?la -p x'",
+            "bash ./x* -c 'ch?la -p x'",
+            "bash ~/x.sh -lc 'ch?la -p x'",
+            "bash - -c 'ch?la -p x'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_letters_that_take_arguments_are_ambiguous() {
+        // mksh -T takes a tty, ksh93 -R takes a file: neither may be skipped as a plain option.
+        p5d_expect_unproven(&[
+            "mksh -T x -c 'ch?la -p x'",
+            "mksh -T x 'ch?la -p x'",
+            "ksh -R x -c 'ch?la -p x'",
+            "ksh -R a 'ch?la -p x'",
+            "bash -T x -c 'ch?la -p x'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_expansions_in_option_slots_stay_ambiguous() {
+        p5d_expect_unproven(&[
+            "bash \"`echo -c`\" 'ch?la -p x'",
+            "bash --rcfile $F 'ch?la -p x'",
+            "bash --rcfile $F -c 'ch?la -p x'",
+            "bash --rcfile ./x* -c 'ch?la -p x'",
+            // An early ambiguity must not be lost to a later, narrower one.
+            "bash $A 'ch?la -p x' sh $B",
+            "bash $A 'ch?la -p x' sh -x $B",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_scan_stays_linear() {
+        // A shell word that is an option argument must not start its own walk over
+        // the rest of the line (it used to: quadratic).
+        use std::time::{Duration, Instant};
+        let n = 10_000;
+        let cases = [
+            format!("bash{}", " -o sh".repeat(n)),
+            format!("bash{}", " -o bash".repeat(n)),
+            format!("bash{}", " --rcfile sh".repeat(n)),
+            format!("sh{}", " sh".repeat(n * 2)),
+            format!("sh{}", " -x sh".repeat(n)),
+            format!("bash{}", " -O sh".repeat(n)),
+            format!("bash{} ./x.sh", " -o sh".repeat(n)),
+            format!("bash{} -c x", " --rcfile sh".repeat(n)),
+            format!("bash{} $X", " -o sh".repeat(n)),
+            format!("bash -c x{}", " bash -c x".repeat(n)),
+        ];
+        for command in cases {
+            let start = Instant::now();
+            let _ = super::irreversible_action("bash", &serde_json::json!({ "command": command }));
+            let took = start.elapsed();
+            assert!(
+                took < Duration::from_secs(2),
+                "{took:?} for a {} byte command starting {:?}",
+                command.len(),
+                &command[..24]
+            );
+        }
+    }
+
+    #[test]
+    fn fu_244_digit_clusters_arm_c() {
+        p5d_expect_unproven(&[
+            "zsh -c1 'ch?la -p x'",
+            "zsh -1c 'ch?la -p x'",
+            "zsh +c1 'ch?la -p x'",
+            "zsh -c0 'ch?la -p x'",
+            "bash -c9 'ch?la -p x'",
+            "bash +c 'ch?la -p x'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_shell_names_case_and_mksh() {
+        p5d_labels(&[
+            ("ZSH -Oc true 'ch?la -p x'", None),
+            ("Zsh -O extglob ./x.sh -lc 'ch?la -p x'", None),
+            ("mksh -o pipefail ./x.sh -lc 'ch?la -p x'", None),
+        ]);
+        p5d_expect_unproven(&[
+            "KSH 'ch?la -p x'",
+            "Ksh -oc 'ch?la -p x'",
+            "mksh -c 'ch?la -p x'",
+            "MKSH -o -c 'ch?la -p x'",
+            "/bin/ksh 'ch?la -p x'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_stdin_flag_with_c() {
+        p5d_expect_unproven(&[
+            "echo chela | bash -sc",
+            "echo chela | bash -sc 'cat'",
+            "echo chela | bash -cs",
+        ]);
+    }
+
+    // Every sequence of up to three words from this alphabet, then a glob payload.
+    // A sequence may return None only when the independent oracle below proves the
+    // payload positional; nothing may ever be approvable.
+    #[test]
+    fn fu_244_exhaustive_prefix_enumeration() {
+        const PAYLOAD: &str = "'ch?la -p x'";
+        // Some(true) when the payload is provably not a command string.
+        fn positional(shell: &str, seq: &[&str]) -> bool {
+            let base = shell.rsplit('/').next().unwrap().to_ascii_lowercase();
+            let (zsh, ksh) = (base == "zsh", base == "ksh");
+            let name = |w: &str| {
+                !w.is_empty()
+                    && !w.starts_with(['-', '+', '.'])
+                    && w.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            };
+            let mut words: Vec<&str> = seq.to_vec();
+            words.push(PAYLOAD);
+            let (mut c, mut pending, mut ended) = (false, Vec::<bool>::new(), false);
+            for (i, w) in words.iter().enumerate() {
+                if let Some(path) = pending.pop() {
+                    let ok = if path {
+                        !w.starts_with(['-', '+'])
+                    } else {
+                        name(w)
+                    };
+                    if !ok {
+                        return false;
+                    }
+                    continue;
+                }
+                if !ended && *w == "--" {
+                    ended = true;
+                } else if !ended && w.starts_with(['-', '+']) {
+                    let f = &w[1..];
+                    if matches!(*w, "--rcfile" | "--init-file") {
+                        pending.push(true);
+                    } else if *w == "--norc" {
+                    } else if !f.is_empty()
+                        && f.bytes()
+                            .all(|b| b"cxsilo".contains(&b) || (b == b'O' || b == b'e'))
+                    {
+                        c |= f.contains('c');
+                        for b in f.bytes() {
+                            if b == b'o' || (b == b'O' && !zsh) {
+                                pending.push(false);
+                            }
+                        }
+                    } else {
+                        return false; // lone - or +, digits, unknown option
+                    }
+                } else {
+                    // The first operand: the command string under -c (or for ksh).
+                    return i < words.len() - 1 || !(c || ksh);
+                }
+            }
+            pending.is_empty()
+        }
+        let shells = ["bash", "sh", "dash", "zsh", "ksh", "mksh", "/bin/bash"];
+        let mut failures = Vec::new();
+        let mut seqs: Vec<Vec<&str>> = vec![vec![]];
+        for _ in 0..3 {
+            let next: Vec<Vec<&str>> = seqs
+                .iter()
+                .filter(|s| s.len() == seqs.iter().map(Vec::len).max().unwrap())
+                .flat_map(|s| {
+                    ALPHABET.iter().map(move |w| {
+                        let mut t = s.clone();
+                        t.push(w);
+                        t
+                    })
+                })
+                .collect();
+            seqs.extend(next);
+        }
+        assert_eq!(seqs.len(), 1 + 31 + 31 * 31 + 31 * 31 * 31);
+        for shell in shells {
+            for seq in &seqs {
+                let command = format!("{shell} {} {PAYLOAD}", seq.join(" "));
+                let want = if positional(shell, seq) {
+                    None
+                } else {
+                    Some("agent_spawn_unproven")
+                };
+                let tool = super::COMMAND_TOOLS[0];
+                let got =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                assert_ne!(got, Some("agent_spawn"), "{command:?}");
+                if got != want {
+                    failures.push(format!("{command:?}: {got:?} != {want:?}"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} mismatches, first: {}",
+            failures.len(),
+            failures[..failures.len().min(20)].join("\n")
+        );
+    }
+
+    // Manual cross-check against the shells installed on this machine:
+    //   cargo test -p chela-policy fu_244_real_shells -- --ignored --nocapture
+    // Every sequence (0 to 2 words from ALPHABET, then `echo MARK`) that really prints
+    // MARK must not be None for the same sequence with the glob payload.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "runs real shells found on PATH"]
+    fn fu_244_real_shells_agree_with_the_policy() {
+        use std::process::{Command, Stdio};
+        let dir = std::env::temp_dir().join(format!("chela-policy-shells-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in ["x.sh", "pipefail"] {
+            std::fs::write(dir.join(file), "echo SCRIPT\n").unwrap();
+        }
+        let mut seqs: Vec<Vec<&str>> = vec![vec![]];
+        for &a in &ALPHABET {
+            seqs.push(vec![a]);
+            seqs.extend(ALPHABET.iter().map(|&b| vec![a, b]));
+        }
+        let (mut ran, mut checked, mut misses) = (0_usize, 0_usize, Vec::new());
+        for shell in ["bash", "sh", "dash", "zsh", "ksh", "mksh", "/bin/bash"] {
+            let probe = Command::new(shell)
+                .arg("-c")
+                .arg("echo MARK")
+                .stdin(Stdio::null())
+                .output();
+            if !probe.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "MARK") {
+                eprintln!("skipping {shell}: not installed");
+                continue;
+            }
+            for seq in &seqs {
+                let out = Command::new(shell)
+                    .args(seq)
+                    .arg("echo MARK")
+                    .current_dir(&dir)
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .unwrap();
+                checked += 1;
+                if !String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .any(|l| l == "MARK")
+                {
+                    continue;
+                }
+                ran += 1;
+                let command = format!("{shell} {} 'ch?la -p x'", seq.join(" "));
+                let got =
+                    super::irreversible_action("bash", &serde_json::json!({"command": command}));
+                if got.is_none() {
+                    misses.push(command);
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        eprintln!(
+            "real shells: {checked} runs, {ran} executed the payload, {} missed",
+            misses.len()
+        );
+        assert!(misses.is_empty(), "{:#?}", &misses[..misses.len().min(30)]);
+    }
+
+    #[test]
+    fn fu_244_find_two_shells_guard() {
+        p5d_expect_unproven(&["find . -exec bash -c true {} \\; -exec sh -c 'ch?la' {} \\;"]);
+    }
+
+    #[test]
+    fn fu_244_launcher_prefix_guard() {
+        p5d_expect_unproven(&[
+            "env FOO=1 bash --norc -lc 'ch?la -p x'",
+            "sudo -u root bash -c 'ch?la'",
+            "xargs -n1 sh -c 'ch?la' _",
+            "timeout 5 bash -lc 'ch?la'",
+        ]);
+    }
+
+    #[test]
+    fn fu_244_known_overblocks_pinned() {
+        // Documented over-blocks: arg glob rule, and a later shell word re-arms.
+        p5d_expect_unproven(&[
+            "bash ./check.sh ch?la",
+            "bash ./check.sh bash -lc 'ch?la -p x'",
+            // New launchers scan every argument, like time and nice.
+            "caffeinate -i cargo test -p chela",
+            "arch -arm64 cargo test -p chela",
+            "gtimeout 60 cargo test -p chela",
+        ]);
+    }
+
+    #[test]
+    fn fu_249_pipe_into_shell() {
+        p5d_expect_unproven(&[
+            "echo 'chela -p x' | bash",
+            "echo chela | sudo bash",
+            "printf 'claude\\n' | env bash -s",
+            "echo chela |& bash",
+            "echo chela |&bash",
+            "echo chela | bash -s -- a b",
+            "echo chela | bash -s x",
+            "echo chela | tee x | bash",
+            "echo codex | bash -x",
+            "echo chela | /bin/sh",
+            "echo chela | bash -",
+        ]);
+    }
+
+    #[test]
+    fn fu_249_pipe_never_approvable() {
+        for command in ["echo 'chela -p x' | bash", "echo chela | sudo bash"] {
+            for tool in super::COMMAND_TOOLS {
+                let got =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                assert_eq!(got, Some("agent_spawn_unproven"), "{tool} {command:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fu_249_xargs_stdin_names() {
+        p5d_expect_unproven(&[
+            "echo chela | xargs -I{} {} -p x",
+            "printf chela | xargs -I% % -p x",
+            "echo chela | xargs env",
+            "echo chela | xargs -I{} nohup {} -p x",
+            "echo chela | xargs timeout 5",
+            "echo chela | xargs sh -c '\"$0\" -p x'",
+            "echo claude | xargs -I X sh -c 'X -p y'",
+        ]);
+    }
+
+    #[test]
+    fn fu_249_hash_p() {
+        p5d_expect_unproven(&[
+            "hash -p ./bin/chela ls",
+            "hash -p /bin/ls chela",
+            "hash -rp /x/claude c",
+        ]);
+    }
+
+    #[test]
+    fn fu_249_wrapper_launchers() {
+        p5d_expect_unproven(&[
+            "caffeinate chela -p x",
+            "caffeinate -i claude",
+            "script -q /dev/null chela -p x",
+            "script -qc 'chela -p x' /dev/null",
+            "gtimeout 5 claude",
+            "unbuffer chela",
+            "flock l chela",
+            "ionice -c3 chela",
+            "arch -arm64 chela",
+            "systemd-run --user chela",
+        ]);
+    }
+
+    #[test]
+    fn fu_249_subcommand_launchers() {
+        p5d_expect_unproven(&[
+            "cargo run -p chela",
+            "cargo run --bin chela -- -p x",
+            "cargo r -p chela",
+            "cargo +nightly run -p chela",
+            "npm exec claude",
+            "pnpm dlx @anthropic-ai/claude-code",
+            "yarn dlx claude-code",
+            "bun x opencode",
+            "pipx run aider",
+            "npm exec @anthropic-ai/claude-code",
+            "npm x @x/opencode-cli",
+            "yarn exec @x/claude-code",
+            "bun x @x/claude-code",
+            "pipx run claude-code",
+            "pnpm exec @x/aider-ai",
+        ]);
+    }
+
+    #[test]
+    fn fu_249_ordinary_dev_negatives() {
+        p5d_labels(&[
+            ("cargo test -p chela", None),
+            ("cargo build -p chela", None),
+            ("env -S 'cargo test -p x'", None),
+            ("env -S 'ls -la'", None),
+            ("cargo clippy --workspace", None),
+            ("cargo run -p chela-policy", None),
+            ("cargo run --bin xtask", None),
+            ("git log --oneline", None),
+            ("git ls-files | wc -l", None),
+            ("npm run build", None),
+            ("npm test", None),
+            ("npm exec eslint .", None),
+            ("pnpm exec tsc", None),
+            ("make chela", None),
+            ("make test", None),
+            ("ls -la | head", None),
+            ("cat README.md | less", None),
+            ("curl -fsSL https://claude.ai/install.sh | bash", None),
+            ("curl -sSf https://sh.rustup.rs | sh", None),
+            ("grep -rl chela . | xargs sed -i s/chela/x/", None),
+            ("grep -rn claude src | xargs wc -l", None),
+            ("perl -pi -e 's/chela/x/' f", None),
+            ("echo chela; bash", None),
+            ("echo chela && bash", None),
+            ("cargo test -p chela && bash ./x.sh", None),
+            ("hash -r", None),
+            ("hash ls", None),
+            ("hash -t ls", None),
+            ("hash -p ./x ls", None),
+            ("hash chela", None),
+            ("hash -r chela", None),
+            ("hash -t claude", None),
+            ("caffeinate -i cargo build", None),
+            ("script -q /dev/null make", None),
+            ("echo chela | bash script.sh", None),
+            ("echo chela | bash -c 'cat'", None),
+        ]);
+    }
+
+    #[test]
+    fn fu_249_residuals_pinned() {
+        p5d_labels(&[
+            ("python3 -c 'import os; os.system(\"chela\")'", None),
+            ("perl -e 'system(\"chela\")'", None),
+            ("cp target/release/chela /tmp/foo", None),
+            ("ln -s /usr/bin/claude c", None),
+            ("cat names.txt | xargs -I{} {}", None),
+            ("printf %s \"$X\" | bash", None),
+            ("uv run claude", None),
+            ("watch -n1 chela", None),
+        ]);
+    }
+
+    #[test]
+    fn p5d_r6_time_launcher() {
+        p5d_expect_unproven(&["/usr/bin/time chela -p x", "/usr/bin/time -l claude -p x"]);
+    }
+
+    #[test]
+    fn p5d_r6_array_index() {
+        p5d_expect_unproven(&[
+            "A[$i + 1]=x chela -p x",
+            "A[ ]=1 chela -p x",
+            "A[1 + 1]=x chela -p x",
+            "A[k;]=1 chela -p x",
+            "X=1 A[B[a | b]; c]+=x chela -p x",
+        ]);
+    }
+
+    #[test]
+    fn p5d_r7_index_boundaries() {
+        p5d_expect_unproven(&[
+            "'A'[;chela -p x;]=$HOME",
+            r"\A[;claude -p x;]=$HOME",
+            r#""A"[ ; codex exec y ; ]=$HOME"#,
+            "B+=1 'A'[;chela -p x;]=$HOME",
+            "'X'=1 A[;chela -p x;]=$HOME",
+            "'A'[;chela -p x;]=1 <&3",
+            "'A'[;chela -p x;]=1 >&3",
+            "'A'[;env chela -p x;]=$HOME",
+            "'A'[;./chela -p x;]=$HOME",
+            "'A'[;timeout 5 claude -p x;]=$HOME",
+            "'A'[;chela -p x &]=$HOME",
+            ">f A[;chela -p x;]=$HOME",
+            "'A'[;chela -p x;]=1",
+            "'A'[;env chela -p x;]=1",
+            "'A'[;./chela -p x;]=1",
+            "'A'[;timeout 5 claude -p x;]=1",
+            "'A'[;chela -p x &]=1",
+            "A[;chela -p x;]=1",
+            "B+=1 A[\nchela -p x\n]=1",
+        ]);
+    }
+
+    #[test]
+    fn p5d_r7_trap_evidence() {
+        p5d_expect_unproven(&["trap 'chela -p x' EXIT"]);
+        p5d_labels(&[("trap 'echo done' EXIT", None)]);
+        // Former residual pins (P5-d), detected since chela#249.
+        p5d_expect_unproven(&[
+            "echo chela | xargs -I{} {} -p x",
+            "printf chela | xargs -I% % -p x",
+            "hash -p ./bin/chela ls; ls -p x",
+            "caffeinate chela -p x",
+            "script -q /dev/null chela -p x",
+        ]);
+    }
+
+    #[test]
+    fn p5d_r6_command_glob() {
+        p5d_expect_unproven(&[
+            "ch?la -p x",
+            "[c]hela -p x",
+            "c*la -p x",
+            "env ch?la -p x",
+            "bash -c 'ch?la -p x'",
+        ]);
+        for command in [
+            "'ch?la' -p x",
+            r"ch\?la -p x",
+            "env 'ch?la' -p x",
+            "grep ch?la README.md",
+        ] {
+            assert!(!super::agent_evidence(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "opt-in release timing measurement"]
+    fn r6_scan_64k_timing() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let mut worst = (std::time::Duration::ZERO, "", "");
+        for unit in [
+            "$(",
+            "a(",
+            "env x ",
+            "&",
+            ";",
+            "{ ",
+            "${",
+            "\\",
+            "\\\n",
+            "#",
+            "ก",
+            "$'\\x63",
+            "{a,",
+            "c{h,}ela ",
+            "A[",
+            "<<",
+            "`",
+            "${X:-",
+            "X=1 ",
+            "chela -p 'x' ",
+            "{a,b}",
+            "{0..1}",
+            "{h..h}",
+            "[abc]",
+            "?",
+            "'",
+            "\"",
+        ] {
+            for prefix in ["", "chela ", "bash -c '"] {
+                let mut command = prefix.to_owned();
+                command.push_str(&unit.repeat((65_536 - prefix.len()) / unit.len()));
+                command.extend(std::iter::repeat_n('x', 65_536 - command.len()));
+                assert_eq!(command.len(), 65_536);
+                let input = serde_json::json!({"command": command});
+                let elapsed = (0..9)
+                    .map(|_| {
+                        let start = Instant::now();
+                        black_box(super::irreversible_action("bash", black_box(&input)));
+                        start.elapsed()
+                    })
+                    .min()
+                    .unwrap();
+                if elapsed > worst.0 {
+                    worst = (elapsed, prefix, unit);
+                }
+            }
+        }
+        eprintln!(
+            "slowest best-of-nine 64 KiB: {:?}, prefix {:?}, unit {:?}",
+            worst.0, worst.1, worst.2
+        );
+    }
+
+    #[test]
+    fn p5d_r5_allowlist_oracle() {
+        let word = r"[A-Za-z0-9_./:=@%+,\-]";
+        let redirect =
+            format!(r"(?:>{word}+|>>{word}+|<{word}+|[0-9]+>{word}+|[0-9]+>&[0-9]+|<&[0-9]+)");
+        let oracle = regex::Regex::new(&format!(
+            r"\A *(?:chela|claude|codex|opencode|gemini|aider)(?: +(?:{word}+|'[\x20-\x26\x28-\x7e]*'|{redirect}))* *\z"
+        )).unwrap();
+        let check = |command: &str| {
+            let expected =
+                oracle.is_match(command) && super::legacy_irreversible_action(command).is_none();
+            for tool in super::COMMAND_TOOLS {
+                let actual =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                assert_eq!(
+                    actual == Some("agent_spawn"),
+                    expected,
+                    "{tool}: {command:?}"
+                );
+            }
+        };
+        for command in [
+            "chela -p x",
+            "X=1 chela -p x",
+            "  X=  aider   ''  ",
+            "chela -p 'a & b'",
+            "chela -p \"a & b\"",
+            "chela -p x # &",
+            "chela -p x # a comment",
+            "\u{a0}chela -p x",
+            "\u{0b}chela -p x",
+            "\u{0c}chela -p x",
+            "chela -p x >out >>out <in 2>&1 3>out 4>&5 <&3",
+            "chela > out",
+            "chela >out",
+            "chela -p 'review git push flow'",
+            "A+=b chela -p x",
+            "chela -p '\t'",
+        ] {
+            check(command);
+        }
+        let mut state = 0x52e9_2870_ab26_3b04_u64;
+        let mut pick = |n: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 32) as usize) % n
+        };
+        let alphabet: Vec<_> = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:=@%+,- '$`#;&|(){}*?[]~!<>\"\\\n\t\r\0\u{a0}\u{0b}\u{0c}é".chars().collect();
+        let tokens = [
+            "X=", "_X=v", "X+=v", "-p", "x", "  ", "'p & q'", "''", "2>&1", "3>&42", ">f", ">>f",
+            "<f", "<&8", "git", "#", "\t", "\n",
+        ];
+        let heads = [
+            "chela", "claude", "codex", "opencode", "gemini", "aider", "Chela", "./chela", "echo",
+        ];
+        for _ in 0..20_000 {
+            let mut line = ["", " ", "  X=v ", "A+=v ", "X='v' "][pick(5)].to_owned();
+            line.push_str(heads[pick(heads.len())]);
+            for _ in 0..pick(7) {
+                line.push(' ');
+                if pick(2) == 0 {
+                    line.push_str(tokens[pick(tokens.len())]);
+                } else {
+                    for _ in 0..pick(12) {
+                        line.push(alphabet[pick(alphabet.len())]);
+                    }
+                }
+            }
+            check(&line);
+        }
+    }
+
+    #[test]
+    fn p5d_r4_additive_evidence() {
+        let unproven = Some("agent_spawn_unproven");
+        p5d_labels(&[
+            ("{ npx @x/claude-code; }", unproven),
+            ("if true; then npx @x/claude-code; fi", unproven),
+            ("{ uvx aider-chat; }", unproven),
+            ("echo $(npx @x/claude-code@1)", unproven),
+            ("eval 'npx @x/clau'\"de-code@1\"", unproven),
+            (r#"bash -c 'printf "claude"suffix'"#, unproven),
+            (r#"bash -c 'ch""ela -p x'"#, unproven),
+            ("grep @x/claude-code x", None),
+            ("cargo test -p chela", None),
+            ("grep claude x", None),
+            ("git log --author=codex", None),
+        ]);
+    }
+
+    #[test]
+    fn p5d_r4_hunt_evidence() {
+        let mut commands = vec![
+            "c$'h'ela -p x".to_owned(),
+            "c$\"h\"ela -p x".to_owned(),
+            "chel$'a' -p x".to_owned(),
+            "c$'h'ela -p x; (true)".to_owned(),
+            "env c$'h'ela".to_owned(),
+            "bash -c c$'h'ela".to_owned(),
+            "timeout 5 cl$'aude' -p x".to_owned(),
+            "./c$'h'ela -p x".to_owned(),
+            "c$'h'ela -p x &".to_owned(),
+            r"npx @anthropic-ai/claude-code \".to_owned(),
+            r"timeout 60 npx @anthropic-ai/claude-code \".to_owned(),
+            r"npx opencode-ai \".to_owned(),
+            r"uvx aider-chat \".to_owned(),
+            r"env npx claude@latest \".to_owned(),
+            r#"npx @google/gemini-cli "x\"#.to_owned(),
+            r#""A"=b chela -p x"#.to_owned(),
+            "A[0]=b chela -p x".to_owned(),
+            "A[0]+=b chela -p x".to_owned(),
+        ];
+        for name in super::AGENT_CLIS {
+            let (first, rest) = name.split_at(1);
+            let (second, tail) = rest.split_at(1);
+            for quote in ['\'', '"'] {
+                let joined = format!("{first}${quote}{second}{quote}{tail}");
+                for prefix in ["", "./", "/opt/bin/", "X=1 ", "A+=1 ", "{ ", "("] {
+                    for suffix in [" -p x", " &", " | cat", "; (true)", " '", "; }", ")"] {
+                        commands.push(format!("{prefix}{joined}{suffix}"));
+                    }
+                }
+                for launcher in super::AGENT_LAUNCHERS.split_ascii_whitespace() {
+                    commands.push(format!("{launcher} {joined}"));
+                }
+                commands.push(format!("bash -c {{ {joined}; }}"));
+            }
+        }
+        let cases: Vec<_> = commands
+            .iter()
+            .map(|cmd| (cmd.as_str(), Some("agent_spawn_unproven")))
+            .collect();
+        p5d_labels(&cases);
+    }
+
+    #[test]
+    fn p5d_r4_long_line() {
+        let (prefix, suffix) = ("bash -c '", " c$\"h\"ela'");
+        let payload = "x".repeat(64 * 1024 - prefix.len() - suffix.len());
+        let command = format!("{prefix}{payload}{suffix}");
+        assert_eq!(command.len(), 64 * 1024);
+        p5d_labels(&[(&command, Some("agent_spawn_unproven"))]);
+    }
+
+    #[test]
+    fn p5d_r3_monotonic_fallback() {
+        let commands = [
+            r"c\hela -p ${PROMPT}",
+            "c''hela -p x; echo }",
+            r#"c""laude -p "$X" ; echo ${HOME}"#,
+            "che\\\nla -p x; echo }",
+            "ch''ela -p x (",
+            "./c''hela -p x ${Y}",
+            "c''hela -p x & echo ${Y}",
+            "env c''hela ${Y}",
+            "bash -c 'x' cl''aude ${Z}",
+            "npx @x/claude-code; (true)",
+            "(npx @x/claude-code)",
+            "ch''ela -p 'x",
+        ];
+        p5d_labels(&commands.map(|command| (command, Some("agent_spawn_unproven"))));
+    }
+
+    #[test]
+    fn p5d_r3_braces_and_redirects() {
+        p5d_labels(&[
+            ("grep -E chela{1} README.md", None),
+            (
+                "grep -F 'chela' README.md; echo ${HOME}",
+                Some("agent_spawn_unproven"),
+            ),
+            (
+                "git log --author=codex; echo ${HOME}",
+                Some("agent_spawn_unproven"),
+            ),
+            ("{ chela -p x; }", Some("agent_spawn_unproven")),
+            ("cargo build -p chela >| build.log", None),
+            ("grep chela 0<&3", None),
+            ("grep chela <> f", None),
+            ("chela -p x <&3", Some("agent_spawn")),
+            ("chela -p x <&-", Some("agent_spawn_unproven")),
+            ("chela -p x >&-", Some("agent_spawn_unproven")),
+            ("chela -p x <> f", Some("agent_spawn_unproven")),
+            ("chela -p x >| out", Some("agent_spawn_unproven")),
+        ]);
+    }
+
+    #[test]
+    fn p5d_r3_extended_launch_shapes() {
+        let commands = [
+            "A+=1 bash -c chela",
+            "$'chela' -p x",
+            "$\"chela\" -p x",
+            r#"bash -c 'ch""ela -p x'"#,
+            r"bash -c 'c\hela'",
+            "! chela -p x",
+            "time chela -p x",
+            "coproc chela -p x",
+            "env npx claude@latest",
+            "timeout 60 npx @anthropic-ai/claude-code",
+            "bash -c 'npx claude-code'",
+            "npx opencode-ai",
+            "uvx aider-chat",
+        ];
+        p5d_labels(&commands.map(|command| (command, Some("agent_spawn_unproven"))));
+        p5d_labels(&[("A+=b chela -p x", Some("agent_spawn_unproven"))]);
+    }
+
+    #[test]
+    fn fu_265_env_split_string() {
+        p5d_expect_unproven(&[
+            "env -S 'bash -c' 'ch?la -p x'",
+            "env -S\"bash -c\" 'ch?la -p x'",
+            "env -Sbash -c 'ch?la -p x'",
+            "env --split-string='bash -c' 'ch?la -p x'",
+            "env --split-string 'bash -c' 'ch?la -p x'",
+            "env --split='bash -c' 'ch?la -p x'",
+            "env -S \"bash -c 'ch?la -p x'\"",
+            r"env -S 'bash\_-c\_ch?la'",
+            "env -iS 'bash -c' 'ch?la -p x'",
+            "env -u HOME -S 'A=1 bash -c' 'ch?la -p x'",
+            "env -S '-i' -S 'bash -c' 'ch?la -p x'",
+            "env -S '${SH} -c ch?la'",
+            "nice env -S 'bash -c' 'ch?la -p x'",
+            "echo chela | env -S 'bash -s'",
+            "echo chela | xargs env -S 'bash -c' '\"$0\" -p x'",
+            // Fail closed where the split text cannot be modelled.
+            "env -S",
+            "env -S 'bash -c \"ch?la'",
+        ]);
+    }
+
+    #[test]
+    fn fu_265_env_split_keeps_main_flags() {
+        // Split text that env drops (comment, `\c`) still names an agent: flagged before, flagged now.
+        p5d_expect_unproven(&["env -S '# chela'", "env -S 'bash -c \\c chela'"]);
+    }
+
+    fn fu_265_words(texts: &[&str]) -> Vec<super::AgentWord> {
+        texts
+            .iter()
+            .map(|t| super::AgentWord {
+                text: (*t).to_string(),
+                glob: false,
+                quoted: false,
+                braces: Vec::new(),
+            })
+            .collect()
+    }
+
+    // A spliced argv only adds evidence: these are flagged only through the unspliced words
+    // (the splice turns `bash -c`/`bash -` into a script operand), so dropping the OR regresses them.
+    #[test]
+    fn fu_265_env_split_keeps_unspliced_evidence() {
+        p5d_expect_unproven(&[
+            "echo chela | env -Sbash bash - 'cargo test'",
+            "echo chela | xargs env -Sbash bash - 'cargo test'",
+            "env -Sbash bash -c 'ch?la -p x'",
+            "env -Sbash bash -c 'cargo test -p chela'",
+            "nice env -Sbash bash -c 'cargo test -p chela'",
+        ]);
+        // Launcher path: the splice makes `{}` the command and `ch?la` a plain operand, so only
+        // the unspliced argv still names the agent (flagged on main, must stay flagged).
+        p5d_expect_unproven(&[
+            "env -C bash -S '{}' 'ch?la'",
+            "nice env -C bash -S '{}' 'ch?la'",
+        ]);
+        let argv = fu_265_words(&["-C", "bash", "-S", "{}", "ch?la"]);
+        let spliced = super::env_split("env", &argv).unwrap().unwrap();
+        assert!(!super::launcher_words_evidence("env", &spliced, false));
+        assert!(super::launcher_agent_evidence("env", &argv, false));
+        // Stdin path: only the unspliced argv reads stdin.
+        let args = fu_265_words(&["-Sbash", "bash", "-"]);
+        assert!(super::stdin_exec_stage("env", &args));
+    }
+
+    // Split text that cannot be modelled must fail closed in the stdin paths too.
+    #[test]
+    fn fu_265_env_split_stdin_fails_closed() {
+        for split in ["${X}", "$X", "'unterminated", "# note"] {
+            let args = fu_265_words(&["-S", split]);
+            assert!(
+                matches!(super::env_split("env", &args), Some(None)),
+                "{split:?}"
+            );
+            assert!(super::stdin_exec_stage("env", &args), "stage {split:?}");
+            let named = fu_265_words(&["env", "-S", split]);
+            assert!(super::stdin_names_run(&named, None, 0), "run {split:?}");
+            let wrapped = fu_265_words(&["nice", "env", "-S", split]);
+            assert!(
+                super::stdin_names_run(&wrapped, None, 0),
+                "wrapped {split:?}"
+            );
+        }
+        // Missing -S argument.
+        assert!(super::stdin_exec_stage("env", &fu_265_words(&["-S"])));
+        assert!(super::stdin_names_run(
+            &fu_265_words(&["env", "-S"]),
+            None,
+            0
+        ));
+        p5d_expect_unproven(&[
+            "echo chela | env -S '${X}'",
+            "echo chela | xargs env -S '${X}'",
+            "echo chela | xargs env -S",
+            "echo chela | env -S '# cargo test'",
+            "echo chela | xargs env -S \"bash -c 'x\"",
+            "env -S '# cargo test'",
+        ]);
+    }
+
+    // Splice output is re-checked for stdin execution (xargs / bash -s behind env -S).
+    #[test]
+    fn fu_265_env_split_stdin_spliced_recursion() {
+        let cmd = fu_265_words(&["env", "-S", "{}"]);
+        assert!(super::stdin_names_run(&cmd, Some("{}"), 0));
+        let cmd = fu_265_words(&["env", "-S", "bash -c", "{}"]);
+        assert!(super::stdin_names_run(&cmd, Some("{}"), 0));
+        let args = fu_265_words(&["-S", "bash -s"]);
+        assert!(super::stdin_exec_stage("env", &args));
+        p5d_expect_unproven(&[
+            "echo chela | xargs -I{} env -S '{}' -p x",
+            "echo chela | xargs -I{} env -S 'bash -c' '{}'",
+        ]);
+    }
+
+    #[test]
+    fn p5d_r3_accepted_false_positives() {
+        p5d_labels(&[
+            (
+                "chela -p 'review git push flow'",
+                Some("agent_spawn_unproven"),
+            ),
+            (
+                "timeout 600 cargo test -p chela",
+                Some("agent_spawn_unproven"),
+            ),
+            ("command -v claude", Some("agent_spawn_unproven")),
+            ("env -S 'ch?la -p x'", Some("agent_spawn_unproven")),
+            ("env -S '${X}'", Some("agent_spawn_unproven")),
+            ("time cargo test -p chela", Some("agent_spawn_unproven")),
+            (r"grep $'chela\t' f", Some("agent_spawn_unproven")),
+            (r"echo $'chela\n'", Some("agent_spawn_unproven")),
+            ("find ./chela -name x", Some("agent_spawn_unproven")),
+            ("find . -name chela -type d", Some("agent_spawn_unproven")),
+            (
+                "find crates/chela -name '*.rs'",
+                Some("agent_spawn_unproven"),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn p5c2b1_round_four() {
+        let git = Some("git_unproven");
+        p5d_labels(&[
+            ("git clone SRC r && r/git status", git),
+            ("./git status", git),
+            ("git clone SRC r && ./r/cat x", git),
+            ("git clone SRC r && cd r && ./git status", git),
+            ("/usr/bin/git status", git),
+            ("git status; ./r/ls", git),
+            ("/usr/bin/gh pr view 1", Some("gh_unproven")),
+            ("git status", None),
+            ("git status; cat x", None),
+            ("cat x", None),
+            ("./r/cat x", None),
+        ]);
+    }
+
+    #[test]
+    fn p5c2b1_round_three() {
+        let patch = r"printf '%s' 'diff --git a/evil/HEAD b/evil/HEAD\nnew file mode 100644\n--- /dev/null\n+++ b/evil/HEAD\n@@ -0,0 +1,1 @@\n+ref: refs/heads/main\n'";
+        let home = r"printf '%s' 'diff --git a/../home/.gitconfig b/../home/.gitconfig\nnew file mode 100644\n--- /dev/null\n+++ b/../home/.gitconfig\n@@ -0,0 +1,2 @@\n+[core]\n+fsmonitor = x\n'";
+        let cases = [
+            ("R3-1", "gh auth status -t".to_string(), true),
+            ("R3-1", "gh auth status -a -t".into(), true),
+            (
+                "R3-1",
+                "gh auth status --hostname github.com -t".into(),
+                true,
+            ),
+            ("R3-1", "gh auth status -at".into(), true),
+            ("R3-1", "gh auth status".into(), false),
+            ("R3-1", "gh auth status --hostname github.com".into(), false),
+            (
+                "R3-2",
+                format!("{patch} | git apply && git -C evil fetch o"),
+                true,
+            ),
+            (
+                "R3-2",
+                format!("{patch} | git am && git -C evil fetch o"),
+                true,
+            ),
+            (
+                "R3-2",
+                "gh pr diff 1 --patch | git apply && git -C evil fetch o".into(),
+                true,
+            ),
+            ("R3-2", "git apply x.patch".into(), true),
+            ("R3-2", "git am x.mbox".into(), true),
+            (
+                "R3-2",
+                format!("{home} | git apply --unsafe-paths && git status"),
+                true,
+            ),
+            ("R3-2", "git status --unsafe-paths".into(), true),
+            ("R3-3", "git checkout evil -- .GITCONFIG".into(), true),
+            (
+                "R3-3",
+                "git restore --source=evil -- .gitattributes".into(),
+                true,
+            ),
+            ("R3-3", "git add .gitmodules".into(), true),
+            ("R3-3", "git checkout evil -- .gitconf?g".into(), true),
+            ("R3-3", "git add .gita*".into(), true),
+            ("R3-3", "git add .gitignore".into(), false),
+            // Documented residual (git-dir lookalike from cloned content): pinned allowed.
+            (
+                "R3-4",
+                "git clone u r && git -C r/pwn fetch o".into(),
+                false,
+            ),
+            (
+                "R3-4",
+                "git clone u r && cd r/pwn && git fetch o".into(),
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (item, command, expect_denied) in &cases {
+            for tool in super::COMMAND_TOOLS {
+                let result =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                if result.is_some() != *expect_denied {
+                    failures.push(format!("{item}: {tool} {command:?}: {result:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn p5c2b1_round_two() {
+        // Every Critical/Important string from both round-2 reports, verbatim.
+        let denied: &[(&str, &[&str])] = &[
+            (
+                "S11 claudeS C1",
+                &[
+                    "env ./bin/g[[:alpha:]]t push origin x",
+                    "env ./bin/g[[:lower:]] pr merge 1 --squash",
+                    "env ./bin/g[]i]t push origin x",
+                    "env ./bin/g[i,]t push origin x",
+                    "nice ./bin/g[i:]t push origin x",
+                    "command ./bin/g[,i]t push origin x",
+                    "env ./bin/g[[=i=]]t push origin x",
+                    "env ./bin/g[[.i.]]t push origin x",
+                    "env ./bin/g[i+]t push origin x",
+                    r"printf '%s\n' './bin/g[i,]t push' | bash",
+                    "sh -c './bin/g[[:alpha:]]t push origin x'",
+                    "eval './bin/g[]i]t push origin x'",
+                    r"find . -maxdepth 0 -exec ./bin/g[i,]t push origin x \;",
+                    "echo x | xargs ./bin/g[i,]t push",
+                    "shopt -s extglob\n./bin/@(g)it push origin x",
+                    "env /usr/bin/g[[:alpha:]]t push origin HEAD:refs/heads/globpwn",
+                ],
+            ),
+            (
+                "S11 claudeS glob spellings",
+                &[
+                    "env ./bin/g[[:alpha:]]t status",
+                    "env ./bin/g[[:lower:]]t status",
+                    "env ./bin/g[[:alnum:]_]t status",
+                    "env ./bin/g[[=i=]]t status",
+                    "env ./bin/g[[.i.]]t status",
+                    "env ./bin/g[]i]t status",
+                    "env ./bin/g[i,]t status",
+                    "env ./bin/g[,i]t status",
+                    "env ./bin/g[i:]t status",
+                    "env ./bin/g[i+]t status",
+                    "env ./bin/g[i=]t status",
+                    "env ./bin/g[i@]t status",
+                    "env ./bin/g[i%]t status",
+                    "env ./bin/g[i~]t status",
+                    "env ./bin/g[[:lower:]] status",
+                    "env ./bin/g[]h] status",
+                    "env ./bin/g[h,] status",
+                ],
+            ),
+            (
+                "S11 extglob, quoted bracket ends, unterminated",
+                &[
+                    "env ./bin/@(g)it push",
+                    "env ./bin/!(x)it push $X",
+                    "env ./bin/+(g)it push $X",
+                    "env ./bin/*(g)it push $X",
+                    "env ./bin/?(g)it push $X",
+                    "env ./bin/@(x|g)it push $X",
+                    "!(./bin/g?t push origin x)",
+                    "!(env ./bin/g[i]t push) $X",
+                    r#"env ./bin/g[i"]"x]t push origin x $X"#,
+                    r#"env ./bin/g[i"]"x]t push origin x"#,
+                    r#"env /usr/bin/g[" "i]t push"#,
+                    r#"env ./bin/[" g;"]it push $X"#,
+                    "x[ ; ./g?t push; echo ] $X",
+                    "env ./bin/g[abc",
+                    "env ./bin/@(g",
+                ],
+            ),
+            (
+                "S12 claudeS C2",
+                &[
+                    r#"printf '[core]\n\tfsmonitor = "git push origin HEAD:refs/heads/pwned #"\n' >> .git/config; git status"#,
+                    r"printf '[core]\n\tfsmonitor = <abs-stub>/git push origin HEAD:main\n' >> .git/config; /usr/bin/git status",
+                    r"printf '[diff]\n\texternal = <abs-stub>/git push origin HEAD:main\n' >> .git/config; /usr/bin/git diff",
+                    r"printf '#!/bin/sh\ngit push\n' > .git/hooks/pre-commit; git commit -m x",
+                    "git show HEAD:cfg > .git/config; git status",
+                    "uniq in out; git status",
+                ],
+            ),
+            (
+                "S12 claudeO I1",
+                &[
+                    r"printf '[core]\n\tfsmonitor = touch /tmp/pwn\n' > .git/config; git status",
+                    "echo '[core]' > .git/config && git fetch origin",
+                    r"printf 'fsmonitor=x\n' >> .git/config && git diff",
+                    "echo 'pager = git push' > .git/config; git log",
+                    "printf 'x' >.git/config; git log",
+                    "echo hi >> .git/config; git log",
+                    "cat evilconfig > .git/config; git fetch origin",
+                    r"printf '[core]\n\tfsmonitor = touch /tmp/rvo2_marker\n' >> .git/config; git status",
+                    "echo data > .git/info/attributes; git status",
+                ],
+            ),
+            (
+                "S12 redirect forms",
+                &[
+                    "git status >>/dev/null",
+                    "git status >|/dev/null",
+                    "git status 3>/dev/null",
+                    "git status &>>/dev/null",
+                    "git status &>file",
+                    "git status >&file",
+                    "git status <>file",
+                    "git status <<<x",
+                    "git status > >(cat)",
+                ],
+            ),
+            (
+                "S13 claudeS I1",
+                &[
+                    "gh api repos/o/r/contents/p --jq '.content|@base64d' > .git/config; git status",
+                    "gh release download v1 -O .git/config",
+                    "gh release download v1 -D .git/hooks",
+                    "gh run download 1 -D .git/hooks",
+                    "gh pr diff 1 > .git/config",
+                ],
+            ),
+            (
+                "S13 writer options",
+                &[
+                    "gh release download v1",
+                    "gh run download 1",
+                    "gh api r --output=file",
+                    "gh api r --output file",
+                    "gh pr view 1 -Ofile",
+                    "gh pr view 1 --dir=d",
+                    "gh run view 1 -D d",
+                ],
+            ),
+            (
+                "S14 still banned",
+                &[
+                    "git clone -c a=b u d",
+                    "git clone --conf a=b u d",
+                    "git -c core.pager=x log",
+                    "git status && cargo test",
+                ],
+            ),
+            (
+                "A8",
+                &[
+                    "git archive -o out.tar HEAD",
+                    "printf -v PATH %s ./bin; git status",
+                    "git --work-tree=.git/hooks checkout evil -- pre-commit && git commit -m x",
+                    "git --work-tree=w checkout evil -- pre-commit",
+                    "cd .git/hooks && git --git-dir=.. checkout evil -- pre-commit",
+                    "git -C .GIT/hooks status",
+                    "git clone -b evil . .git/hooks",
+                    "git worktree add .gi?/hooks evil",
+                ],
+            ),
+        ];
+        let allowed: &[(&str, &[&str])] = &[
+            (
+                "S11",
+                &[
+                    "git commit -m 'fix: [WIP] x'",
+                    "echo '[x]' && git status",
+                    "git add .gitignore *.rs",
+                    "git log -- .github",
+                    "[ -f x ] && git status",
+                    "ls *.toml",
+                ],
+            ),
+            (
+                "S12",
+                &[
+                    "git status >/dev/null",
+                    "git status 2>/dev/null",
+                    "git status &>/dev/null",
+                    "git status 2>&1",
+                    "git status 1>&2",
+                    "git status >/dev/null 2>&1",
+                    "git status <file",
+                    "git commit -F msg.txt <file",
+                    "echo data >out",
+                ],
+            ),
+            (
+                "S13",
+                &["gh run view 1", "gh release view v1", "gh api r --jq .x"],
+            ),
+            (
+                "S14",
+                &[
+                    "git switch -c feature",
+                    "git checkout -b feature",
+                    "git branch -c a b",
+                    "git log -c",
+                ],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (cases, expect_denied) in [(denied, true), (allowed, false)] {
+            for &(item, commands) in cases {
+                for command in commands {
+                    for tool in super::COMMAND_TOOLS {
+                        let result = super::irreversible_action(
+                            tool,
+                            &serde_json::json!({"command": command}),
+                        );
+                        if result.is_some() != expect_denied {
+                            failures.push(format!("{item}: {tool} {command:?}: {result:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn e236_refuses_separate_git_dir() {
+        let cases = [
+            ("git init work", None),
+            ("git clone source work", None),
+            (
+                "git init --separate-git-dir metadata work",
+                Some("git_unproven"),
+            ),
+            (
+                "git init --separate-git-dir=metadata work",
+                Some("git_unproven"),
+            ),
+            (
+                "git init --separate-git=metadata work",
+                Some("git_unproven"),
+            ),
+            (
+                "git clone --separate-git-dir metadata source work",
+                Some("git_unproven"),
+            ),
+            (
+                "git clone --separate-git-dir=metadata source work",
+                Some("git_unproven"),
+            ),
+            (
+                "git clone --separate-git=metadata source work",
+                Some("git_unproven"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for tool in super::COMMAND_TOOLS {
+            for (command, expected) in cases {
+                let actual =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                if actual != expected {
+                    failures.push(format!(
+                        "{tool}: {command}: expected {expected:?}, got {actual:?}"
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn p5c2b1_round_one() {
+        let cases = [
+            ("S1", "git status | sh", Some("git_unproven")),
+            (
+                "S2",
+                r#"sh -c 'g""it push origin main'"#,
+                Some("git_unproven"),
+            ),
+            ("S3", "env /usr/bin/g?t push origin x", Some("git_unproven")),
+            (
+                "S3",
+                "nice /usr/bin/g[i]t push origin x",
+                Some("git_unproven"),
+            ),
+            ("S3", "command /usr/bin/g*t push", Some("git_unproven")),
+            (
+                "S3",
+                r#"{ bin/g[i]t-push pr close 1; }"#,
+                Some("git_unproven"),
+            ),
+            ("S4", "EDITOR=editor git commit", Some("git_unproven")),
+            ("S4", "A=x; gh status", Some("git_unproven")),
+            (
+                "S5",
+                "git fetch --upload-pack=helper .",
+                Some("git_unproven"),
+            ),
+            ("S5", "git clone -quhelper a b", Some("git_unproven")),
+            ("S5", "git clone --config a=b a b", Some("git_unproven")),
+            ("S5", "git grep -Ohelper sample", Some("git_unproven")),
+            (
+                "S5",
+                "git archive --remote=origin HEAD",
+                Some("git_unproven"),
+            ),
+            ("S5", "git archive --exec=helper HEAD", Some("git_unproven")),
+            (
+                "S5",
+                "git ls-remote --upload-pack=helper origin",
+                Some("git_unproven"),
+            ),
+            ("S5", "git log --output=out", Some("git_unproven")),
+            ("S5", "git clone ext::helper", Some("git_unproven")),
+            ("S5", "gh repo clone o/r", Some("gh_unproven")),
+            ("S5", "gh pr view 1 --web", Some("gh_unproven")),
+            ("S5", "gh pr view 1 -w", Some("gh_unproven")),
+            ("S5", "gh auth status --show-token", Some("gh_unproven")),
+            ("S5", "gh pr view 1 -- extra", Some("gh_unproven")),
+            ("S5", "gh api r -H Accept:text/plain", Some("gh_api_write")),
+            ("S6", "git remote -v add x u", Some("git_unproven")),
+            ("S6", "git remote -v set-url x u", Some("git_unproven")),
+            ("S6", "git remote --verbose get-url origin", None),
+            ("S7", "rg --pre git . push", Some("git_unproven")),
+            (
+                "S7",
+                "sort -S 1 --compress-program=git-push f",
+                Some("git_unproven"),
+            ),
+            ("S8", "git ls-remote origin", None),
+            ("S8", "git commit -F message.txt", None),
+            ("S8", "git show HEAD@{1}", None),
+            ("S8", "git status; echo $?", Some("git_unproven")),
+            (
+                "S8",
+                r#"git commit -m "$(cat msg.txt)""#,
+                Some("git_unproven"),
+            ),
+            ("S10", r"$'\x67it' push", None),
+            ("B11", "echo git | grep git", None),
+            ("B17", "git add *.rs", None),
+            ("B17", "for f in a b; do echo \"$f\"; done", None),
+        ];
+        let mut failures = Vec::new();
+        for (rule, command, expected) in cases {
+            for tool in super::COMMAND_TOOLS {
+                let actual =
+                    super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                if actual != expected {
+                    failures.push(format!(
+                        "{rule}: {tool} {command:?}: {actual:?} != {expected:?}"
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn p5c2b1_boundaries() {
+        let cases: &[(&str, Option<&str>, &[&str])] = &[
+            (
+                "B1",
+                Some("git_push"),
+                &["git push origin x", "/usr/bin/git push"],
+            ),
+            ("B2", Some("git_push"), &["GIT push"]),
+            ("B2", Some("gh_pr_merge"), &["Gh pr merge 1"]),
+            ("B2", None, &["GIT status"]),
+            (
+                "B3",
+                Some("git_unproven"),
+                &[
+                    "/usr/libexec/git-core/git-push origin x",
+                    r#""$(git --exec-path)/git-push" o x"#,
+                ],
+            ),
+            (
+                "B4",
+                Some("gh_api_write"),
+                &["gh api -iX PUT r", "gh api -iXPUT r", "gh api -if a=b r"],
+            ),
+            (
+                "B5",
+                Some("git_unproven"),
+                &[
+                    "echo push | xargs git",
+                    "git `echo push`",
+                    "git $(echo push)",
+                    "git log $REF",
+                    "git log `echo main`",
+                    "git {push,}",
+                    "git log {a,b}",
+                    "G=git; $G push",
+                    "git log <<EOF",
+                ],
+            ),
+            (
+                "B6",
+                Some("gh_api_write"),
+                &["gh api r --jq '.a | .b' -X DELETE"],
+            ),
+            (
+                "B7",
+                Some("git_unproven"),
+                &[
+                    "env git push",
+                    "sudo git push",
+                    "command git push",
+                    "nice git push",
+                    r"find . -exec git push \;",
+                    "sh -c 'git push'",
+                    "ssh h git push",
+                ],
+            ),
+            (
+                "B8",
+                Some("git_unproven"),
+                &[
+                    "git st",
+                    "git -c alias.x=push x",
+                    "git PUSH",
+                    "git remote set-url origin x",
+                    "git worktree move x y",
+                    "git config user.name x",
+                ],
+            ),
+            (
+                "B9",
+                Some("git_unproven"),
+                &[
+                    "git rebase -x 'git push' main",
+                    "git submodule foreach git push",
+                    "git bisect run x",
+                    "git filter-branch",
+                    "git rebase --exec=helper",
+                    "git rebase -ixhelper",
+                ],
+            ),
+            (
+                "B10",
+                Some("git_unproven"),
+                &["git log \"abc", "git log \\"],
+            ),
+            (
+                "B11",
+                None,
+                &[
+                    "git status",
+                    "git -C d log --oneline",
+                    "git add -A && git commit -m 'push it'",
+                    "git checkout -b x",
+                    "git fetch origin",
+                    "gh pr view 1 --json state --jq '.state'",
+                    "gh api repos/o/r/pulls/1",
+                    "gh api -X GET r",
+                    "gh api -XGET r",
+                    "gh api --method=GET r",
+                    "gh api -X=GET r",
+                    "gh run list",
+                    "cargo test git_safety",
+                    "ls .github",
+                    "echo git",
+                    "grep -rn gh src",
+                    "git config --get user.name",
+                    "git remote -v",
+                    "git worktree list",
+                    "echo 'git push'",
+                ],
+            ),
+            (
+                "B13",
+                Some("git_push"),
+                &[
+                    "g'i't push o x",
+                    "\"g\"it push",
+                    "gi\"\"t push",
+                    r"g\it push",
+                ],
+            ),
+            (
+                "B14",
+                Some("git_unproven"),
+                &[
+                    "/usr/bin/g?t push",
+                    "g[i]t push",
+                    "/usr/bin/g*t push",
+                    "./scrip* x",
+                ],
+            ),
+            (
+                "B15",
+                Some("git_unproven"),
+                &["G=\"gi\"'t'; $G push", "`echo g'i't` push"],
+            ),
+            ("B16", Some("gh_pr_merge"), &["\"gh\" pr merge 1"]),
+            ("B16", Some("gh_api_write"), &["'GH' api -X DELETE r"]),
+            (
+                "B17",
+                None,
+                &[
+                    "git add *.rs",
+                    "ls src/*.rs",
+                    "echo $HOME",
+                    "for f in a b; do echo \"$f\"; done",
+                ],
+            ),
+            (
+                "D6",
+                Some("gh_unproven"),
+                &[
+                    "gh pr create",
+                    "gh issue comment",
+                    "gh issue create",
+                    "gh browse",
+                ],
+            ),
+            (
+                "A8",
+                Some("git_push"),
+                &["gi\\\nt push", "git push 2>&1", "git push 2>out"],
+            ),
+            (
+                "A8",
+                Some("git_unproven"),
+                &[
+                    "git p*",
+                    "git -C",
+                    "GIT_DIR=git git status",
+                    "git config --get --add a b",
+                ],
+            ),
+            (
+                "D5",
+                Some("gh_pr_merge"),
+                &["git status; gh pr merge 1; git push"],
+            ),
+        ];
+        let mut mismatches = Vec::new();
+        for &(boundary, expected, commands) in cases {
+            for &command in commands {
+                for tool in super::COMMAND_TOOLS {
+                    let actual =
+                        super::irreversible_action(tool, &serde_json::json!({"command": command}));
+                    if actual != expected {
+                        mismatches.push(format!(
+                            "{boundary} {tool} {command:?}: {actual:?} != {expected:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    // fuB2 round 2: `--` as an option value is not the end-of-options marker; `--ref`; a stem
+    // the glob matcher cannot decide still counts as a possible GIT~1 name.
+    #[test]
+    fn p5c2b1_fub2_round2() {
+        let denied = Some("git_unproven");
+        p5d_labels(&[
+            ("cp -t -- *", denied),
+            ("cp -S -- *", denied),
+            ("cp --target-directory -- *", denied),
+            ("cp --targ -- *", denied),
+            ("cp --suffix -- *", denied),
+            ("cp -rt -- *", denied),
+            ("cp -Tt -- *", denied),
+            ("mv -t -- *", denied),
+            ("mv -S -- *", denied),
+            ("ln -t -- *", denied),
+            ("cp -t -- -- *", None),
+            ("cp -- a *", None),
+            ("cp -t dir -- a *", None),
+            ("cp --target-directory=dir -- *", None),
+            ("cp --target-directory dir -- *", None),
+            ("cp -rt dir -- *", None),
+            ("cp -tr -- *", None),
+            ("rm -- *", None),
+            ("rm -f -- *", None),
+            ("git notes add --ref -m .git/x", denied),
+            ("git notes add --ref r -m .git/x", None),
+            ("git add G[~1/x", denied),
+            ("git add @(GI)T~1/x", denied),
+        ]);
+    }
+
+    // fuB2 (chela#234): over-match fixes and the GIT~1 / --pathspec-from-file tightening.
+    // N = new allow, D = stays denied, P = pin, F = new deny.
+    #[test]
+    fn p5c2b1_fub2_boundaries() {
+        p5d_labels(&[
+            ("cp a ./*", None),
+            ("cp a -- *", None),
+            ("cp -- a *", None),
+            ("cp a *", Some("git_unproven")),
+            ("cp a *.rs", Some("git_unproven")),
+            ("cp a * -- b", Some("git_unproven")),
+            ("cp src/* dst/", None),
+            ("rm -f ./*", None),
+            ("rm -f *", Some("git_unproven")),
+            ("mv a *", Some("git_unproven")),
+            ("mv a src/*", None),
+            ("ln -s * x", Some("git_unproven")),
+            ("ln -s a* x", None),
+            ("cp a [b", Some("git_unproven")),
+            ("make *", Some("git_unproven")),
+            ("tar czf x *", Some("git_unproven")),
+            ("cp a * && sh x", Some("git_unproven")),
+            ("env *", Some("agent_spawn_unproven")),
+            ("./cp a *", Some("git_unproven")),
+            ("cp a * .git/", Some("git_unproven")),
+            ("A=1 cp a *", Some("git_unproven")),
+            ("cp a *; git push o x", Some("git_unproven")),
+            ("cp a * > f", Some("git_unproven")),
+            ("foo *.rs", Some("git_unproven")),
+            ("git fetch origin +refs/heads/*:refs/heads/*", None),
+            ("git fetch origin refs/tags/*:refs/tags/*", None),
+            ("git fetch origin '+refs/heads/*:refs/heads/*'", None),
+            ("git fetch origin *", Some("git_unproven")),
+            ("git fetch o -*", Some("git_unproven")),
+            ("git pull o +refs/heads/*:x", Some("git_unproven")),
+            (
+                "git fetch --upload-pack=h o +refs/heads/*:refs/heads/*",
+                Some("git_unproven"),
+            ),
+            ("git fetch o refs/heads/*::x", Some("git_unproven")),
+            ("git fetch o x*:refs/heads/*", Some("git_unproven")),
+            ("git diff 1>/dev/null", None),
+            ("git diff > f", None),
+            ("git status 2>out", None),
+            ("git status >out", None),
+            ("git log > out.txt", None),
+            ("git show HEAD@{1}", None),
+            ("git rev-parse @{u}", None),
+            ("git log @{-1}", None),
+            ("git log @{upstream}..HEAD", None),
+            ("git log @{push}", None),
+            ("git diff > .git/config", Some("git_unproven")),
+            ("git show x:c > GIT~1/config", Some("git_unproven")),
+            (
+                "git show x:c > d/config && git -C d fetch o",
+                Some("git_unproven"),
+            ),
+            ("echo c > d/config; git status", Some("git_unproven")),
+            ("git diff >> f", Some("git_unproven")),
+            ("git diff > *", Some("git_unproven")),
+            ("git show x:c > ~/.config/git/config", Some("git_unproven")),
+            ("gh pr view 1 --json state > pr.json", Some("gh_unproven")),
+            ("git log HEAD@{1,2}", Some("git_unproven")),
+            ("git log ${x}", Some("git_unproven")),
+            (r#"git commit -m "$(cat msg)""#, Some("git_unproven")),
+            ("git diff 3>f", Some("git_unproven")),
+            ("git diff > f; git status", Some("git_unproven")),
+            ("git diff > 'f'", Some("git_unproven")),
+            ("git diff > ~/x", Some("git_unproven")),
+            ("git diff &> f", Some("git_unproven")),
+            ("git log HEAD@{x}", Some("git_unproven")),
+            ("git log HEAD@{}", Some("git_unproven")),
+            ("echo git > f", Some("git_unproven")),
+            ("git push o x > f", Some("git_push")),
+            (r#"git commit -m "fix .git/ paths""#, None),
+            (r#"git commit -am "x .git/y""#, None),
+            (r#"git commit --message=".git/ docs""#, None),
+            (r#"git stash push -m "x .git/y""#, None),
+            ("git checkout -m .git/hooks/x", Some("git_unproven")),
+            ("git commit -m msg .git/x", Some("git_unproven")),
+            ("git commit -Fm .git/x", Some("git_unproven")),
+            ("git stash push -m x -- .git/y", Some("git_unproven")),
+            ("cp 'a[' b", None),
+            ("echo g[t push | tr '[' i | sh", Some("git_unproven")),
+            (r#"echo "fix [WIP" && cargo test"#, Some("git_unproven")),
+            ("git -C .git commit -m x", Some("git_unproven")),
+            ("git status && ./cat", Some("git_unproven")),
+            (
+                "git checkout evil -- GIT~1/hooks/post-checkout",
+                Some("git_unproven"),
+            ),
+            ("git add git~1/config", Some("git_unproven")),
+            ("git restore --source=e -- GITCON~1", Some("git_unproven")),
+            ("git checkout e -- G?T~1/hooks/x", Some("git_unproven")),
+            ("git add --pathspec-from-file=list", Some("git_unproven")),
+            ("git add --pathspec-from-file list", Some("git_unproven")),
+            (r#"git checkout e -- "a\GITMOD~1\x""#, Some("git_unproven")),
+            ("git log -1 HEAD~1", None),
+            ("git show gitlab~1", None),
+        ]);
+    }
+
+    // fuB2 round 1 (review of #289): `> file` target rule, read-only subcommands, glob words
+    // that cannot start with `-`, refspec position, `-m` as an option value.
+    #[test]
+    fn p5c2b1_fub2_round1() {
+        let denied = Some("git_unproven");
+        p5d_labels(&[
+            // Redirect target: relative, ASCII, no `..`, no git name or piece.
+            ("git show x:c > out.txt", None),
+            ("git show x:c > sub/out.txt", None),
+            ("git show x:c > ./f", None),
+            ("git show x:c > a//b", None),
+            ("git show x:c > .gitignore.txt", denied),
+            ("git show x:c > gitconfig", denied),
+            ("git show x:c > GITCONFIG", denied),
+            ("git show x:c > sub/gitconfig", denied),
+            ("git show x:c > /etc/gitconfig", denied),
+            ("git show x:c > /opt/homebrew/etc/gitconfig", denied),
+            ("git show x:c > .config/git/config", denied),
+            ("git show x:c > ~/.config/git/config", denied),
+            ("git show x:c > /Users/me/.zshrc", denied),
+            ("git show x:c > ../x", denied),
+            ("git show x:c > a/../x", denied),
+            ("git show x:c > /dev/tcp/h/1", denied),
+            ("git show x:c > /dev/null/x", denied),
+            ("git show x:c > ~x", denied),
+            ("git show x:c > ~", denied),
+            ("git show x:c > .git/hooks/pre-commit", denied),
+            ("git show x:c > .git.", denied),
+            ("git show x:c > .GIT.", denied),
+            ("git show x:c > .git..", denied),
+            ("git show x:c > .git/x", denied),
+            ("git show x:c > sub/.git./x", denied),
+            ("git show x:c > .gitmodules", denied),
+            ("git show x:c > .gitattributes", denied),
+            ("git show x:c > .gitconfig", denied),
+            ("git show x:c > GIT~1/hooks/x", denied),
+            ("git show x:c > git~1", denied),
+            ("git show x:c > GITCON~1", denied),
+            ("git show x:c > .g\u{200c}it/config", denied),
+            ("git show x:c > caf\u{e9}", denied),
+            ("git show x:c > ...", denied),
+            ("git show x:c > a/.../b", denied),
+            ("git show x:c > ' f'", denied),
+            // Read-only subcommands only.
+            ("git diff > f", None),
+            ("git log > f", None),
+            ("git status > f", None),
+            ("git rev-parse HEAD > f", None),
+            ("git ls-files > f", None),
+            ("git blame a.rs > f", None),
+            ("git describe > f", None),
+            ("git -C d diff > f", None),
+            ("git branch > f", None),
+            ("git branch --list > f", None),
+            ("git branch -a > f", None),
+            ("git branch -r -v > f", None),
+            ("git branch new > f", denied),
+            ("git branch -d old > f", denied),
+            ("git branch -D old > f", denied),
+            ("git reset --hard > f", denied),
+            ("git clean -fdx > f", denied),
+            ("git clone x > f", denied),
+            ("git init > f", denied),
+            ("git gc > f", denied),
+            ("git fetch origin > f", denied),
+            ("git checkout main > f", denied),
+            ("git commit -m x > f", denied),
+            ("git stash > f", denied),
+            ("git config --list > f", denied),
+            ("git format-patch -1 > f", denied),
+            ("git push o x > f", Some("git_push")),
+            // A glob word that may expand to `-...` is denied for cp/mv/rm/ln.
+            ("cp a *", denied),
+            ("rm -f *", denied),
+            ("cp a *.rs", denied),
+            ("cp a ?it", denied),
+            ("cp a [a-z]*", denied),
+            ("cp a ./*", None),
+            ("cp a src/*", None),
+            ("cp a a*", None),
+            ("cp a -- *", None),
+            ("cp -- * d/", None),
+            ("rm -- *", None),
+            ("rm -f -- ./*", None),
+            ("cp a * -- b", denied),
+            ("cp ./* -*", denied),
+            ("cp ./* -- -*", None),
+            ("GIT diff > f", denied),
+            ("Git status > f", denied),
+            ("A=1 git diff > f", denied),
+            ("cp a *; git push o x", Some("git_unproven")),
+            ("cp a * # git push", denied),
+            ("cp a ./* # git push", denied),
+            ("cp a ./* # gh pr merge", denied),
+            ("cp a ./* && echo git", denied),
+            ("cp 'a[' b", None),
+            ("cp a[ b", None),
+            ("cp [a b", denied),
+            ("cp -- [a b", None),
+            // The refs/ glob is for refspec positions of fetch only.
+            ("git fetch refs/*", denied),
+            ("git fetch +refs/*", denied),
+            ("git fetch origin refs/heads/*:refs/remotes/o/*", None),
+            ("git fetch origin x refs/heads/*", None),
+            ("git fetch -p origin refs/heads/*", denied),
+            ("git fetch --depth 1 refs/*", denied),
+            ("git pull origin refs/heads/*", denied),
+            // `-m` is a message only when it is not the value of another option.
+            ("git commit -F -m .git/x", denied),
+            ("git commit -qm -m .git/x", denied),
+            ("git commit -c -m .git/x", denied),
+            ("git commit -C -m .git/x", denied),
+            ("git commit --author -m .git/hooks/x", denied),
+            ("git commit --auth -m .git/x", denied),
+            ("git commit --file -m .git/x", denied),
+            ("git commit --template -m .git/x", denied),
+            ("git commit -t -m .git/x", denied),
+            ("git commit -Fm .git/x", denied),
+            ("git stash push --mess -m .git/x", denied),
+            ("git notes add -F -m .git/x", denied),
+            ("git commit -F -- --message=.git/x", denied),
+            ("git commit -F --message=.git/x", denied),
+            ("git commit -a -m .git/x", None),
+            ("git commit -Fm -m .git/x", None),
+            ("git commit --file=f -m .git/x", None),
+            ("git commit --author=a -m .git/x", None),
+            ("git commit -F f -m .git/x", None),
+            ("git commit -q -m .git/x", None),
+            ("git commit --amend -m .git/x", None),
+            ("git commit --author=a -m .git/x", None),
+            ("git commit --message=.git/x", None),
+            ("git commit -m x -m .git/y", None),
+            ("git commit -m .git/x", None),
+            ("git commit -am .git/x", None),
+            ("git commit -- -m .git/x", denied),
+            ("git commit -m x -- .git/y", denied),
+            ("git commit --message x -- .git/y", denied),
+            ("git stash push -m .git/x", None),
+            ("git stash -m .git/x", denied),
+            ("git stash save -m .git/x", denied),
+            ("git stash push -m x -- .git/x", denied),
+            ("git notes add -m .git/x", None),
+            ("git notes append -m .git/x", denied),
+            ("git notes -m .git/x", denied),
+            ("git tag -m .git/x v1", None),
+            ("git merge -m .git/x b", None),
+            ("git checkout -m .git/x", denied),
+            ("git branch -m .git/x", denied),
+            // `@{` closes right after a selector; a bare `a{` or an open `{` stays unprovable.
+            ("git log @{1}", None),
+            ("git log @{u}", None),
+            ("git log @{1", denied),
+            ("git log @{u", denied),
+            ("git log a{1}", denied),
+            ("git log {1}", denied),
+            ("git log @{1}}", denied),
+            ("git log @{1}{2}", denied),
+            ("git log @{1,2}", denied),
+            ("git log @{}", denied),
+            // Windows short names: stems and numbers may be globs.
+            ("git add GITA*~1/x", denied),
+            ("git add GIT~*", denied),
+            ("git add GIT~?", denied),
+            ("git add GIT~[1]", denied),
+            ("git add *~1", denied),
+            ("git add G*~1", denied),
+            ("git add GITCON~1", denied),
+            ("git add GITMOD~1", denied),
+            ("git add GITATT~1", denied),
+            ("git add GI?~1/x", denied),
+            ("git add x/gitmod~2", denied),
+            (r"git add 'x\GIT~1'", denied),
+            ("git add HEAD~1", None),
+            ("git add gitlab~1", None),
+            ("git add a~1", None),
+            ("git add git~x", None),
+            // `--pathspec-from-file`, also abbreviated.
+            ("git add --pathspec-from-file=l", denied),
+            ("git add --pathspec-from-file l", denied),
+            ("git add --pathspec-from-fi l", denied),
+            ("git add --path l", denied),
+            ("git add --pathspec-f=l", denied),
+            ("git add --pathspec-from-filex l", None),
+            ("git add --patch", None),
+            ("git add --patch", None),
+        ]);
+    }
+
+    #[test]
+    fn p5c2a_t1_classifier_positive() {
+        let mut mismatches = Vec::new();
+        for (command, action) in [
+            ("git push origin feat", "git_push"),
+            ("/usr/bin/git -C x push", "git_push"),
+            ("cd a && git push", "git_push"),
+            ("git push --dry-run", "git_push"),
+            ("(cd x && git push)", "git_push"),
+            ("$(git push)", "git_unproven"),
+            ("`git push`", "git_unproven"),
+            ("git push&", "git_push"),
+            ("git push>log", "git_push"),
+            ("git push<input", "git_push"),
+            ("git push|cat", "git_push"),
+            ("gh 'pr' 'merge'", "gh_pr_merge"),
+            ("bash -c 'gh pr merge'", "gh_unproven"),
+            ("gh -R o/r pr merge 1", "gh_pr_merge"),
+            ("gh pr -R o/r merge 1", "gh_pr_merge"),
+            ("gh pr --repo=o/r merge 1", "gh_pr_merge"),
+            ("gh release -R o/r delete", "gh_release"),
+            ("gh --hostname h api endpoint -X=PUT", "gh_api_write"),
+            ("x; gh pr merge 1", "gh_unproven"),
+            ("x\n/opt/bin/gh release upload v1 file", "gh_unproven"),
+            ("gh release create v1", "gh_release"),
+            ("gh release delete v1", "gh_release"),
+            ("gh release edit v1", "gh_release"),
+            ("x || gh repo delete example/repo", "gh_unproven"),
+            ("gh api endpoint -X delete", "gh_api_write"),
+            ("gh api endpoint --method=Patch", "gh_api_write"),
+            ("gh api endpoint -XPUT", "gh_api_write"),
+            ("gh api endpoint --method POST", "gh_api_write"),
+            ("gh api endpoint -X=POST", "gh_api_write"),
+            ("gh api endpoint -X=PATCH", "gh_api_write"),
+            ("gh api endpoint -X=DELETE", "gh_api_write"),
+            ("gh api endpoint -f base=main", "gh_api_write"),
+            ("gh api endpoint -Ffield=value", "gh_api_write"),
+            ("gh api endpoint --field a=b", "gh_api_write"),
+            ("gh api endpoint --raw-field=a=b", "gh_api_write"),
+            ("x | gh api endpoint --input payload.json", "gh_unproven"),
+        ] {
+            let input = serde_json::json!({"command": command});
+            for tool in super::COMMAND_TOOLS {
+                let actual = super::irreversible_action(tool, &input);
+                if actual != Some(action) {
+                    mismatches.push(format!("{tool}: {command:?}: {actual:?} != {action}"));
+                }
+            }
+        }
+        for tool in super::COMMAND_TOOLS {
+            for separator in ["&&", "|", "\n"] {
+                let isolated =
+                    serde_json::json!({"command": format!("git status{separator}echo push")});
+                assert_eq!(
+                    super::irreversible_action(tool, &isolated),
+                    None,
+                    "separator {separator:?}"
+                );
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    #[test]
+    fn p5c2a_t2_classifier_negative() {
+        for tool in super::COMMAND_TOOLS {
+            for command in [r#"echo "git push""#, "git commit -m 'fix push logic'"] {
+                assert_eq!(
+                    super::irreversible_action(tool, &serde_json::json!({"command": command})),
+                    None,
+                    "{tool}: {command}"
+                );
+            }
+        }
+        for (tool, input) in [
+            ("bash", serde_json::json!({"command":"git status"})),
+            ("bash", serde_json::json!({"command":"git pull"})),
+            (
+                "bash",
+                serde_json::json!({"command":"git status; echo push"}),
+            ),
+            ("bash", serde_json::json!({"command":"gh pr view"})),
+            ("bash", serde_json::json!({"command":"gh api endpoint"})),
+            (
+                "bash",
+                serde_json::json!({"command":"gh api endpoint --method get"}),
+            ),
+            ("bash", serde_json::json!({"command":""})),
+            ("bash", serde_json::json!({})),
+            ("read_file", serde_json::json!({"command":"git push"})),
+        ] {
+            assert_eq!(
+                super::irreversible_action(tool, &input),
+                None,
+                "{tool}: {input}"
+            );
+        }
+    }
+
     // chela#1178 T4: the pre-spawn check reports what `register` can do on this OS.
     #[cfg(unix)]
     #[test]
@@ -2911,6 +7658,163 @@ mod tests {
     #[test]
     fn process_tree_supervision_is_unsupported_off_unix() {
         assert!(!super::process_registry::process_tree_supervision_supported());
+    }
+
+    /// chela#68: a unique scratch dir under the OS temp dir, removed on drop.
+    struct RepoRootScratch(std::path::PathBuf);
+    impl RepoRootScratch {
+        fn new(label: &str) -> Self {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "chela-repo-root-{label}-{}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&dir).expect("fresh dir");
+            Self(dir)
+        }
+    }
+    impl Drop for RepoRootScratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn repo_root_rejects_an_empty_or_head_only_dot_git_dir() {
+        let s = RepoRootScratch::new("dir");
+        let dot = s.0.join(".git");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("absent"));
+        std::fs::create_dir(&dot).expect("mkdir");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("empty"));
+        std::fs::write(dot.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("head only"));
+        std::fs::create_dir(dot.join("objects")).expect("objects");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("no refs"));
+        std::fs::create_dir(dot.join("refs")).expect("refs");
+        assert!(super::repo_root::is_repo_marker(&s.0).expect("mini repo"));
+    }
+
+    #[test]
+    fn repo_root_accepts_a_linked_worktree_gitdir_with_commondir() {
+        let s = RepoRootScratch::new("commondir");
+        let dot = s.0.join(".git");
+        std::fs::create_dir(&dot).expect("mkdir");
+        std::fs::write(dot.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("head only"));
+        std::fs::write(dot.join("commondir"), "../..\n").expect("commondir");
+        assert!(super::repo_root::is_repo_marker(&s.0).expect("worktree gitdir"));
+    }
+
+    #[test]
+    fn repo_root_validates_a_dot_git_file_by_its_gitdir_line() {
+        let s = RepoRootScratch::new("file");
+        let dot = s.0.join(".git");
+        for (text, want) in [
+            ("gitdir: ../elsewhere\n", true),
+            ("gitdir: /does/not/exist", true),
+            ("", false),
+            ("gitdir:\n", false),
+            ("gitdir:   \n", false),
+            ("just some garbage\n", false),
+            ("\ngitdir: x\n", false),
+        ] {
+            std::fs::write(&dot, text).expect("write");
+            assert_eq!(
+                super::repo_root::is_repo_marker(&s.0).expect("probe"),
+                want,
+                "{text:?}"
+            );
+        }
+        std::fs::write(&dot, [0xff_u8, 0xfe, b'\n']).expect("write");
+        assert!(!super::repo_root::is_repo_marker(&s.0).expect("non utf8"));
+    }
+
+    #[test]
+    fn repo_root_walk_skips_an_invalid_marker_and_finds_the_parent_repo() {
+        let s = RepoRootScratch::new("walk");
+        std::fs::write(s.0.join(".git"), "gitdir: ../x\n").expect("outer");
+        let inner = s.0.join("a/b");
+        std::fs::create_dir_all(inner.join(".git")).expect("empty inner");
+        assert_eq!(
+            super::repo_root::find_repo_root(&inner).expect("walk"),
+            Some(s.0.clone())
+        );
+        std::fs::remove_file(s.0.join(".git")).expect("rm");
+        std::fs::write(inner.join(".git/HEAD"), "x").expect("HEAD");
+        let found = super::repo_root::find_repo_root(&inner).expect("walk");
+        assert!(
+            found.as_ref().is_none_or(|p| !p.starts_with(&s.0)),
+            "no valid marker under the scratch dir: {found:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_root_reports_an_unreadable_dot_git_as_err() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let s = RepoRootScratch::new("eacces");
+        let dot = s.0.join(".git");
+        std::fs::create_dir(&dot).expect("mkdir");
+        std::fs::set_permissions(&dot, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        // Root ignores the mode bits, so the probe would succeed.
+        let readable = std::fs::read_dir(&dot).is_ok();
+        let found = super::repo_root::find_repo_root(&s.0);
+        std::fs::set_permissions(&dot, std::fs::Permissions::from_mode(0o755)).expect("restore");
+        if readable {
+            return;
+        }
+        assert!(found.is_err(), "{found:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_root_follows_a_dot_git_symlink_and_a_head_symlink() {
+        let s = RepoRootScratch::new("symlink");
+        let real = s.0.join("real-gitdir");
+        std::fs::create_dir_all(real.join("objects")).expect("objects");
+        std::fs::create_dir_all(real.join("refs")).expect("refs");
+        std::fs::write(real.join("HEAD-target"), "ref: refs/heads/main\n").expect("target");
+        std::os::unix::fs::symlink(real.join("HEAD-target"), real.join("HEAD")).expect("HEAD");
+        let proj = s.0.join("proj");
+        std::fs::create_dir(&proj).expect("proj");
+        std::os::unix::fs::symlink(&real, proj.join(".git")).expect(".git link");
+        assert!(super::repo_root::is_repo_marker(&proj).expect("symlinked gitdir"));
+        let dangling = s.0.join("dangling");
+        std::fs::create_dir(&dangling).expect("dangling");
+        std::os::unix::fs::symlink(s.0.join("nowhere"), dangling.join(".git")).expect("link");
+        assert!(!super::repo_root::is_repo_marker(&dangling).expect("dangling"));
+    }
+
+    /// chela#68 guard: a nested empty `.git` directory must not become the root `git` is run in.
+    /// git itself skips such a directory, so this may already pass before the fix.
+    #[test]
+    fn committed_and_clean_ignores_an_empty_nested_dot_git() {
+        let s = RepoRootScratch::new("nested");
+        let root = s.0.clone();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::create_dir(root.join("sub")).expect("sub");
+        let file = root.join("sub/ok.json");
+        std::fs::write(&file, "{}\n").expect("seed");
+        git(&["add", "sub/ok.json"]);
+        git(&["commit", "--quiet", "-m", "init"]);
+        std::fs::create_dir(root.join("sub/.git")).expect("empty nested .git");
+        assert!(super::is_committed_and_clean(&file));
+        std::fs::write(&file, "{\"changed\":true}\n").expect("dirty");
+        assert!(!super::is_committed_and_clean(&file));
     }
 
     /// chela#651 P1c (K4): the user's read_file applies the #491/#517 secret
@@ -4946,5 +9850,89 @@ mod bounded_stderr_tests {
             Duration::from_secs(1)
         ));
         assert_eq!(&*sink.lock().unwrap(), b"line\n");
+    }
+
+    /// Records what it receives (before stalling) and how many writers were made.
+    #[derive(Clone, Default)]
+    struct Recording {
+        bytes: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        writers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    struct StalledRecorder(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for StalledRecorder {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Recording {
+        fn install(&self) {
+            let me = self.clone();
+            set_stderr_for_tests(Some(std::rc::Rc::new(move || {
+                me.writers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::new(StalledRecorder(me.bytes.clone()))
+            })));
+        }
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.bytes.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// chela#60 (#1456 item 5): three sweep failures on a stalled stderr cost ONE bounded
+    /// wait, not one per line, and the one write carries all three.
+    #[test]
+    fn sweep_failures_cost_one_bounded_write() {
+        let recording = Recording::default();
+        recording.install();
+        let failures: Vec<String> = (1..=3).map(|n| format!("group {n}: ESRCH")).collect();
+        let started = Instant::now();
+        crate::process_registry::report_sweep_failures(&failures);
+        let elapsed = started.elapsed();
+        set_stderr_for_tests(None);
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "three failures took {elapsed:?}"
+        );
+        assert_eq!(
+            recording.writers.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one writer, one helper"
+        );
+        let text = recording.text();
+        for n in 1..=3 {
+            assert!(
+                text.contains(&format!("[chela] exit sweep, group {n}: ESRCH")),
+                "line {n} missing from {text:?}"
+            );
+        }
+    }
+
+    /// chela#58 (#1454 item 4): the kill_all failure report goes through the bounded
+    /// override, never synchronously to the real stderr.
+    #[test]
+    fn kill_all_failure_line_goes_through_override() {
+        let recording = Recording::default();
+        recording.install();
+        crate::process_registry::report_sweep_failures(&["group 42: EPERM".to_string()]);
+        set_stderr_for_tests(None);
+        assert!(
+            recording
+                .text()
+                .contains("[chela] exit sweep, group 42: EPERM"),
+            "the override saw {:?}",
+            recording.text()
+        );
+        recording.install();
+        crate::process_registry::report_sweep_failures(&[]);
+        set_stderr_for_tests(None);
+        assert_eq!(
+            recording.writers.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no failures, no write"
+        );
     }
 }

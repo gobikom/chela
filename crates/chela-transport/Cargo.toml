@@ -20,3 +20,7 @@ regex = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[dev-dependencies]
+# chela#80: the forced-flush test installs the bounded stderr writer override.
+chela-policy = { workspace = true, features = ["test-support"] }

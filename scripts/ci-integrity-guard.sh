@@ -58,7 +58,13 @@ GUARDED_FILES=(
   ci/test-ci-selftest-scope.sh
   # CI-HOSTED: the runs-on Invariant check and the hosted provisioning (review M1).
   ci/test-runs-on-split.sh
+  # chela#272: the shape guard for the release workflow.
+  ci/test-release-workflow.sh
+  ci/test-release-publish.sh
+  tools/release-publish.sh
   scripts/ci-provision.sh
+  scripts/ci-test.sh
+  ci/provision-toolchain.sh
   # B2-P0: the gate that keeps agent skill trees (.claude/, .codex/) out of the repo.
   ci/test-vendored-skills.sh
 )

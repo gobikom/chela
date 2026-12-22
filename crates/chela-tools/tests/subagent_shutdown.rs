@@ -17,7 +17,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use chela_tools::agent_defs::AgentRegistry;
+use chela_kernel::capability::{Capabilities, Ceiling, PolicyLevel};
+use chela_tools::agent_defs::{chela_tool_name, AgentRegistry};
 use chela_tools::budget::{Limits, ProactiveBudget};
 use chela_tools::subagent::{Background, NoteSink, SubagentContext, SubagentNote};
 
@@ -44,6 +45,28 @@ const REFUSAL: &str = "chela is shutting down, no new process group may start";
 const CALL: &str = r#"{"subagent_type":"rev","description":"d","prompt":"p"}"#;
 const BG_CALL: &str =
     r#"{"subagent_type":"rev","description":"d","prompt":"p","run_in_background":true}"#;
+
+/// The parent's ceiling: `read_file` only, no trusted root, the fake chela approved.
+fn ceiling(bin: PathBuf) -> Ceiling {
+    let caps = Capabilities {
+        tools: ["read_file".to_string()].into(),
+        policy: PolicyLevel::AllowAll,
+        policy_explicit: false,
+        profile: None,
+        trusted_paths: vec![],
+        task_state_root: None,
+        ping_reply_root: None,
+        sandbox: None,
+        gh_flags: vec![],
+        tmux_flags: vec![],
+        approval_tools: Default::default(),
+        attended: false,
+        subscription_auth: false,
+        session_id: None,
+    };
+    let ceiling = Ceiling::new(caps, chela_tool_name);
+    ceiling.with_programs(&[bin]).expect("absolute")
+}
 
 struct Fixture {
     dir: PathBuf,
@@ -106,8 +129,7 @@ impl Fixture {
             chela_bin: self.dir.join("fake-chela"),
             parent_model: "claude-sonnet-5".to_string(),
             parent_agent_id: "parent".to_string(),
-            enabled: ["read_file"].iter().map(ToString::to_string).collect(),
-            passthrough: Vec::new(),
+            ceiling: ceiling(self.dir.join("fake-chela")),
             registry: AgentRegistry::discover(&self.dir.join("proj"), None),
             stall: Duration::from_secs(20),
             caller_timeout_floor: chela_tools::subagent::caller_timeout_floor(None),
@@ -116,7 +138,6 @@ impl Fixture {
             on_note: Some(sink),
             background,
             budget,
-            approval_tools: Default::default(),
             attendance: None,
         }
     }

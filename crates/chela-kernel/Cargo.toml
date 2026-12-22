@@ -12,12 +12,17 @@ chela-context = { workspace = true }
 chela-hooks = { workspace = true }
 chela-policy = { workspace = true }
 chela-rpc = { workspace = true }
+getrandom = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 toml = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
 regex = { workspace = true }
 tempfile = "3"
+rusqlite = { workspace = true }
+# Kernel tests read `TaskGuard::balance()` (the carve accounting) under the test-hooks feature.
+chela-context = { workspace = true, features = ["test-hooks"] }

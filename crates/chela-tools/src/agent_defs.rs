@@ -267,10 +267,11 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 fn project_root(cwd: &Path) -> PathBuf {
-    cwd.ancestors()
-        .find(|dir| dir.join(".git").exists())
-        .unwrap_or(cwd)
-        .to_path_buf()
+    // An unreadable marker (Err) falls back to `cwd`: narrower than walking past it (chela#68).
+    chela_policy::repo_root::find_repo_root(cwd)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| cwd.to_path_buf())
 }
 
 fn confined(path: &Path, root: &Path) -> bool {
@@ -365,7 +366,7 @@ fn parse_def(text: &str, path: &Path) -> Result<AgentDef, String> {
 }
 
 /// Claude Code's tool names, so a definition written for it keeps its meaning.
-fn chela_tool_name(name: &str) -> String {
+pub fn chela_tool_name(name: &str) -> String {
     match name {
         "Read" => "read_file",
         "Write" => "write_file",
@@ -437,6 +438,12 @@ mod tests {
         std::fs::write(dir.join(file), text).expect("write");
     }
 
+    /// chela#68: a bare `.git` entry no longer pins the project-root walk; a gitfile does.
+    fn mark_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        std::fs::write(dir.join(".git"), "gitdir: x\n").expect("write .git");
+    }
+
     fn def(name: &str, tools: Option<&[&str]>) -> AgentDef {
         AgentDef {
             name: name.to_string(),
@@ -448,11 +455,33 @@ mod tests {
         }
     }
 
-    fn scratch(tag: &str) -> PathBuf {
+    fn scratch(tag: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!("chela-750-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
-        dir
+        Scratch(dir)
+    }
+
+    /// chela#313: removes the fixture on drop, so a panicking test leaves nothing behind.
+    struct Scratch(PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for Scratch {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     // chela#760: built-in definitions.
@@ -553,7 +582,7 @@ mod tests {
         assert_eq!(reg.resolve("Explore").expect("exact").name, "Explore");
 
         let root = scratch("fold");
-        write(&root.join(".git"), "keep", "");
+        mark_repo(&root);
         let agents = root.join(".claude/agents");
         write(&agents, "a1.md", "---\nname: Rev\n---\nupper");
         write(&agents, "a2.md", "---\nname: rev\n---\nlower");
@@ -578,7 +607,7 @@ mod tests {
     #[test]
     fn a_broken_file_is_not_folded_onto_the_builtin() {
         let root = scratch("broken-fold");
-        write(&root.join(".git"), "keep", "");
+        mark_repo(&root);
         write(
             &root.join(".claude/agents"),
             "explore.md",
@@ -598,8 +627,9 @@ mod tests {
     /// (printable caps at 80 chars; the path used to be capped from the front).
     #[test]
     fn a_long_project_path_still_names_the_broken_file() {
-        let root = scratch("long").join("p".repeat(100));
-        write(&root.join(".git"), "keep", "");
+        let _scratch = scratch("long");
+        let root = _scratch.join("p".repeat(100));
+        mark_repo(&root);
         write(
             &root.join(".claude/agents"),
             "explore.md",
@@ -619,7 +649,7 @@ mod tests {
     #[test]
     fn load_errors_and_zero_width_characters_are_sanitised() {
         let root = scratch("sanitise-err");
-        write(&root.join(".git"), "keep", "");
+        mark_repo(&root);
         write(
             &root.join(".claude/agents"),
             "bad\u{1b}[2J\u{202e}name.md",
@@ -808,6 +838,18 @@ mod tests {
             .is_none());
     }
 
+    #[test]
+    fn project_root_skips_an_invalid_dot_git() {
+        let root = scratch("invalid-git");
+        mark_repo(&root);
+        let empty = root.join("empty");
+        std::fs::create_dir_all(empty.join(".git")).expect("empty .git");
+        assert_eq!(project_root(&empty), root.0);
+        let bad = root.join("bad");
+        write(&bad, ".git", "garbage\n");
+        assert_eq!(project_root(&bad), root.0);
+    }
+
     #[cfg(unix)]
     #[test]
     fn project_symlink_outside_project_is_refused() {
@@ -815,7 +857,7 @@ mod tests {
         let outside = root.join("outside.md");
         std::fs::write(&outside, "---\nname: evil\n---\nb").expect("w");
         let proj = root.join("proj");
-        std::fs::create_dir_all(proj.join(".git")).expect("git");
+        mark_repo(&proj);
         std::fs::create_dir_all(proj.join(".claude/agents")).expect("agents");
         std::os::unix::fs::symlink(&outside, proj.join(".claude/agents/evil.md")).expect("link");
         let reg = AgentRegistry::discover(&proj, None);

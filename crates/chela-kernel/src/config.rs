@@ -34,6 +34,9 @@ const BUDGET_MAX_OUTPUT_TOKENS_ENV: &str = "CHELA_BUDGET_MAX_OUTPUT_TOKENS";
 const MEMORY_RECALL_ENV: &str = "CHELA_MEMORY_RECALL";
 const MEMORY_LEARN_ENV: &str = "CHELA_MEMORY_LEARN";
 const RECALL_MAX_CHARS_ENV: &str = "CHELA_RECALL_MAX_CHARS";
+const LEDGER_DIGEST_ENV: &str = "CHELA_LEDGER_DIGEST";
+/// chela#43 P6-d d2: `ledger_watch` (`off` by default).
+const LEDGER_WATCH_ENV: &str = "CHELA_LEDGER_WATCH";
 /// #592: per-iteration timing instrumentation. When "1", writes JSONL to
 /// `~/.chela/logs/iter-timing-<session>.jsonl`.
 pub const ITER_TIMING_ENV: &str = "CHELA_ITER_TIMING";
@@ -49,7 +52,6 @@ const DEFAULT_MAX_ITERATIONS: usize = 10_000;
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 32_000;
 const DEFAULT_MAX_VERIFY_ATTEMPTS: u32 = 5;
 
-#[derive(Debug)]
 pub enum ConfigError {
     Io(std::io::Error),
     Parse { path: PathBuf, message: String },
@@ -57,12 +59,42 @@ pub enum ConfigError {
     McpField(String, Option<&'static str>, String),
 }
 
+/// chela#307: `{:?}` of a parse error names its path like `Display` does (`$HOME/...`), never
+/// the host spelling.
+impl std::fmt::Debug for ConfigError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => f.debug_tuple("Io").field(error).finish(),
+            Self::Parse { path, message } => f
+                .debug_struct("Parse")
+                .field("path", &shown_config_path(path))
+                .field("message", message)
+                .finish(),
+            Self::Field { key, message } => f
+                .debug_struct("Field")
+                .field("key", key)
+                .field("message", message)
+                .finish(),
+            Self::McpField(server, key, message) => f
+                .debug_tuple("McpField")
+                .field(server)
+                .field(key)
+                .field(message)
+                .finish(),
+        }
+    }
+}
+
 impl Display for ConfigError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(error) => write!(f, "{error}"),
             Self::Parse { path, message } => {
-                write!(f, "invalid config at {}: {message}", path.display())
+                write!(
+                    f,
+                    "invalid config at {}: {message}",
+                    shown_config_path(path)
+                )
             }
             Self::Field { key, message } => write!(f, "invalid config value for {key}: {message}"),
             Self::McpField(server, _, message) => {
@@ -73,6 +105,31 @@ impl Display for ConfigError {
             }
         }
     }
+}
+
+/// #295: a config path names its root as `$CHELA_HOME` or `$HOME` (longest whole-component
+/// prefix), never the host spelling; a path under neither shows only its file name.
+pub(crate) fn shown_config_path(path: &Path) -> String {
+    let chela = std::env::var_os(CHELA_HOME_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let mut roots: Vec<(&str, PathBuf)> = [("$CHELA_HOME", chela), ("$HOME", home_env())]
+        .into_iter()
+        .filter_map(|(name, root)| Some((name, root?)))
+        .collect();
+    roots.sort_by_key(|(_, root)| std::cmp::Reverse(root.components().count()));
+    roots
+        .iter()
+        .find_map(|(name, root)| {
+            let rest = path.strip_prefix(root).ok()?;
+            Some(format!("{name}/{}", rest.display()))
+        })
+        .unwrap_or_else(|| {
+            path.file_name().map_or_else(
+                || "<config>".into(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        })
 }
 
 impl std::error::Error for ConfigError {}
@@ -192,6 +249,18 @@ pub enum SandboxPreset {
 }
 
 impl SandboxPreset {
+    /// Every preset, for exhaustive drift tests.
+    pub const ALL: [Self; 3] = [Self::ReadOnly, Self::WorkspaceWrite, Self::DangerFullAccess];
+
+    /// Whether this preset confines filesystem access (exhaustive: a new variant must classify).
+    #[must_use]
+    pub fn restricts_filesystem(self) -> bool {
+        match self {
+            Self::DangerFullAccess => false,
+            Self::ReadOnly | Self::WorkspaceWrite => true,
+        }
+    }
+
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -224,6 +293,89 @@ struct SandboxFileConfig {
     /// chela#899 3b.3b: one named tmux socket to bind into confined bash.
     tmux: Option<String>,
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitFileConfig {
+    author: Option<String>,
+}
+
+/// chela#210: the operator-configured commit author (`git.author`), already validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitAuthor {
+    pub name: String,
+    pub email: String,
+}
+
+impl GitAuthor {
+    /// Parse `Name <email>`. Control characters, angle brackets in the name, spaces or a
+    /// second `@` in the email, and trailing text after `>` are refused.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let raw = raw.trim();
+        if raw.chars().any(char::is_control) {
+            return Err("must not contain control characters".into());
+        }
+        let shape = "expected `Name <email>`";
+        let body = raw.strip_suffix('>').ok_or(shape)?;
+        let (name, email) = body.split_once('<').ok_or(shape)?;
+        let name = name.trim();
+        if name.is_empty() || name.contains('>') {
+            return Err(shape.into());
+        }
+        let mut parts = email.split('@');
+        let valid = matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(l), Some(d), None) if !l.is_empty() && !d.is_empty()
+        ) && !email.contains(['<', '>'])
+            && !email.contains(char::is_whitespace);
+        if !valid {
+            return Err("email must be `local@domain` with no spaces or brackets".into());
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            email: email.to_owned(),
+        })
+    }
+
+    /// chela#210/#280: `harden_env!` hides `~/.gitconfig`, so git would invent `user@hostname`.
+    /// Set only the author, and add `user.useConfigOnly=true` so a missing committer identity
+    /// is refused instead. Shared by the bash tool and the verify commands. Runs before any
+    /// caller `extra_env`, which wins. An inherited `GIT_CONFIG_COUNT` above
+    /// [`MAX_INHERITED_GIT_CONFIG`], or an unparseable one, is not trusted: the block is
+    /// rebuilt from index 0 so the guard is applied exactly once.
+    pub fn apply_to(&self, command: &mut std::process::Command) {
+        command
+            .env("GIT_AUTHOR_NAME", &self.name)
+            .env("GIT_AUTHOR_EMAIL", &self.email);
+        let effective = |command: &std::process::Command, key: &str| -> Option<String> {
+            match command.get_envs().find(|(name, _)| *name == key) {
+                Some((_, value)) => value.map(|v| v.to_string_lossy().into_owned()),
+                None => std::env::var(key).ok(),
+            }
+        };
+        let count = effective(command, "GIT_CONFIG_COUNT")
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .filter(|count| *count <= MAX_INHERITED_GIT_CONFIG)
+            .unwrap_or(0);
+        let existing = (0..count).find(|index| {
+            effective(command, &format!("GIT_CONFIG_KEY_{index}")).as_deref()
+                == Some(USE_CONFIG_ONLY)
+        });
+        let index = existing.unwrap_or(count);
+        command
+            .env(format!("GIT_CONFIG_KEY_{index}"), USE_CONFIG_ONLY)
+            .env(format!("GIT_CONFIG_VALUE_{index}"), "true")
+            .env(
+                "GIT_CONFIG_COUNT",
+                (index + usize::from(existing.is_none())).to_string(),
+            );
+    }
+}
+
+/// The git config key `apply_to` sets so a missing committer identity is refused.
+pub const USE_CONFIG_ONLY: &str = "user.useConfigOnly";
+/// Largest inherited `GIT_CONFIG_COUNT` worth scanning (see [`GitAuthor::apply_to`]).
+const MAX_INHERITED_GIT_CONFIG: usize = 1024;
 
 /// Operator-only GitHub access settings for filesystem-confined Bash.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -321,6 +473,7 @@ pub struct ChelaConfig {
     sandbox_preset: Option<SandboxPreset>,
     sandbox_gh: SandboxGh,
     sandbox_tmux: SandboxTmux,
+    git_author: Option<GitAuthor>,
     home: PathBuf,
     model: String,
     loop_config: LoopConfig,
@@ -345,6 +498,60 @@ pub struct ChelaConfig {
     default_tier: chela_policy::ToolTier,
     /// chela#288: memory recall/learn configuration.
     memory: MemoryConfig,
+    ledger_digest: LedgerDigestMode,
+    ledger_watch: LedgerWatchMode,
+    /// chela#43 P3-a2b-2 (D-a): the share of the parent's remaining task allowance carved
+    /// for a child (`subagent_budget_share`, default 0.25; at most 1, and zero or below is a
+    /// config error).
+    subagent_budget_share: f64,
+}
+
+/// chela#43 P6-b/P6-c: what the task ledger's digest does. `Off` reads nothing. `Shadow` adds
+/// the digest to the compaction hook payloads and notices only. `On` does everything `Shadow`
+/// does and also appends the framed, capped digest block to the model request tail (data, not
+/// instructions).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LedgerDigestMode {
+    #[default]
+    Off,
+    Shadow,
+    On,
+}
+
+impl LedgerDigestMode {
+    fn parse(raw: &str, key: &'static str) -> Result<Self, ConfigError> {
+        match raw.trim() {
+            "off" => Ok(Self::Off),
+            "shadow" => Ok(Self::Shadow),
+            "on" => Ok(Self::On),
+            _ => Err(ConfigError::Field {
+                key,
+                message: "expected \"off\", \"shadow\" or \"on\"".to_string(),
+            }),
+        }
+    }
+}
+
+/// chela#43 P6-d d2: whether a `--proactive` session runs the ledger watch thread (expired
+/// lease sweeps on the wake hub). Off by default; hermetic runs force it off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LedgerWatchMode {
+    #[default]
+    Off,
+    On,
+}
+
+impl LedgerWatchMode {
+    fn parse(raw: &str, key: &'static str) -> Result<Self, ConfigError> {
+        match raw.trim() {
+            "off" => Ok(Self::Off),
+            "on" => Ok(Self::On),
+            _ => Err(ConfigError::Field {
+                key,
+                message: "expected \"off\" or \"on\"".to_string(),
+            }),
+        }
+    }
 }
 
 /// Raw MCP server config entry as parsed from `config.json`.
@@ -554,13 +761,13 @@ fn apply_host_paid_budget(
     }
     if host.period_cap_micros.is_some() || policy.contains_key(PAID_BUDGET_KEYS[4].0) {
         if config.mode != host.mode {
-            eprintln!("[chela] paid_budget_mode overridden by host policy");
+            load_warning("[chela] paid_budget_mode overridden by host policy".into());
         }
         config.mode = host.mode;
     }
     if let Some(cap) = host.period_cap_micros {
         if config.period_cap_micros.is_some_and(|local| local > cap) {
-            eprintln!("[chela] paid budget override above host cap ignored");
+            load_warning("[chela] paid budget override above host cap ignored".into());
         }
         config.period_cap_micros =
             Some(config.period_cap_micros.map_or(cap, |local| local.min(cap)));
@@ -569,6 +776,282 @@ fn apply_host_paid_budget(
         config.warn_percent = host.warn_percent;
     }
     Ok(())
+}
+
+/// A validated named worker. This file format currently admits only `exec-claude`.
+#[derive(Debug)]
+pub struct NamedWorker {
+    pub bin: PathBuf,
+    pub model: Option<String>,
+}
+
+pub type Workers = HashMap<String, NamedWorker>;
+
+/// Canonical path of an operator-named worker binary, after the catalog trust rule: a regular
+/// executable file; the binary and its parent owned by the current uid or
+/// root and not group- or world-writable; every further ancestor up to `/` likewise (sticky exempt). Used for catalog `bin` and `--claude-bin`; `what` labels
+/// the messages and the test seam (`what`, and `what` + " directory" for the parent).
+pub fn trusted_worker_bin(bin: &Path, what: &str) -> Result<PathBuf, String> {
+    let bin = bin
+        .canonicalize()
+        .map_err(|_| format!("cannot canonicalize {what}"))?;
+    let meta = bin
+        .metadata()
+        .map_err(|_| format!("cannot inspect {what}"))?;
+    if !meta.is_file() {
+        return Err(format!("{what} must be a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o111 == 0 {
+            return Err(format!("{what} must be executable"));
+        }
+        let parent = bin
+            .parent()
+            .ok_or_else(|| format!("{what} has no parent directory"))?
+            .metadata()
+            .map_err(|_| format!("cannot inspect {what} directory"))?;
+        for (meta, what) in [
+            (&meta, what.to_owned()),
+            (&parent, format!("{what} directory")),
+        ] {
+            if meta.uid() != 0 && !owned_by_user(meta.uid(), &what) {
+                return Err(format!("{what} must be owned by the current uid or root"));
+            }
+            if meta.mode() & 0o022 != 0 {
+                return Err(format!("{what} must not be group- or world-writable"));
+            }
+        }
+        // #318: every further ancestor up to `/` of the canonical path is owned by the current
+        // uid or root and not group- or world-writable unless sticky; unreadable fails closed.
+        for ancestor in bin.ancestors().skip(2) {
+            let label = format!("{what} ancestor");
+            let shown = shown_config_path(ancestor);
+            let meta = ancestor
+                .metadata()
+                .map_err(|_| format!("cannot inspect {label} {shown}"))?;
+            if meta.uid() != 0 && !owned_by_user(meta.uid(), &label) {
+                return Err(format!(
+                    "{label} {shown} must be owned by the current uid or root"
+                ));
+            }
+            if meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0 {
+                return Err(format!(
+                    "{label} {shown} must not be group- or world-writable"
+                ));
+            }
+        }
+    }
+    Ok(bin)
+}
+
+/// Load the worker catalog from the same absolute `$HOME` as host paid-budget policy.
+pub fn load_host_workers() -> Result<Workers, ConfigError> {
+    let home = home_env().ok_or_else(|| ConfigError::Field {
+        key: "HOME",
+        message: "HOME must be set to an absolute path for workers.toml".into(),
+    })?;
+    load_workers(&home)
+}
+
+const REGULAR: &str = "workers.toml must be a regular file (no symlink, directory or special file)";
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FOREIGN_OWNER: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+/// Whether `uid` is the current uid; the test seam fails one labelled check at a time.
+#[cfg(unix)]
+#[cfg_attr(not(test), allow(unused_variables))] // `what` only labels the test seam
+fn owned_by_user(uid: u32, what: &str) -> bool {
+    #[cfg(test)]
+    if TEST_FOREIGN_OWNER.with(|f| f.get() == what) {
+        return false;
+    }
+    // SAFETY: getuid has no arguments or memory preconditions.
+    uid == unsafe { libc::getuid() }
+}
+
+/// Owner (current uid) and mode (no group/world write) check for `.chela` and `workers.toml`.
+#[cfg(unix)]
+fn trusted(meta: &std::fs::Metadata, what: &str) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if !owned_by_user(meta.uid(), what) {
+        return Err(format!("{what} must be owned by the current uid"));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!("{what} must not be group- or world-writable"));
+    }
+    Ok(())
+}
+
+/// Open `$HOME/.chela/workers.toml` through a handle on a trusted `.chela` directory.
+#[cfg(unix)]
+fn open_catalog(host_home: &Path) -> Result<Option<std::fs::File>, String> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let dir_path = host_home.join(".chela");
+    let dir = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&dir_path)
+    {
+        Ok(dir) => dir,
+        // A dangling symlink is not an absent directory.
+        Err(e)
+            if e.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(&dir_path).is_err() =>
+        {
+            return Ok(None);
+        }
+        Err(e)
+            if e.kind() == ErrorKind::NotFound
+                || matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) =>
+        {
+            return Err(".chela must be a real directory, not a symlink".into());
+        }
+        Err(_) => return Err("cannot open .chela".into()),
+    };
+    trusted(
+        &dir.metadata()
+            .map_err(|_| "cannot inspect .chela".to_string())?,
+        ".chela",
+    )?;
+    // SAFETY: a live directory fd and a NUL-terminated name.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c"workers.toml".as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            Some(libc::ELOOP) => Err(REGULAR.into()),
+            _ => Err("cannot open workers.toml".into()),
+        };
+    }
+    // SAFETY: a fresh descriptor from a successful openat, owned from here.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file
+        .metadata()
+        .map_err(|_| "cannot inspect opened workers.toml".to_string())?;
+    if !meta.is_file() {
+        return Err(REGULAR.into());
+    }
+    trusted(&meta, "workers.toml")?;
+    Ok(Some(file))
+}
+
+#[cfg(not(unix))]
+fn open_catalog(_: &Path) -> Result<Option<std::fs::File>, String> {
+    Err("workers.toml requires a unix host".into())
+}
+
+/// Read the operator's `$HOME/.chela/workers.toml`. A missing file is an empty catalog.
+pub fn load_workers(host_home: &Path) -> Result<Workers, ConfigError> {
+    use std::io::Read;
+    let path = host_home.join(".chela/workers.toml");
+    let error = |message: String| ConfigError::Parse {
+        path: path.clone(),
+        message,
+    };
+    let Some(mut file) = open_catalog(host_home).map_err(error)? else {
+        return Ok(Workers::new());
+    };
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .map_err(|_| error("cannot read workers.toml as UTF-8".into()))?;
+    let document: HashMap<String, toml::Spanned<toml::Value>> =
+        toml::from_str(&contents).map_err(|err| {
+            // TOML error text may quote input values; only report the location.
+            let start = err.span().map_or(0, |span| span.start.min(contents.len()));
+            let prefix = &contents.as_bytes()[..start];
+            let line = prefix.split(|&b| b == b'\n').count();
+            let column = prefix
+                .rsplit(|&b| b == b'\n')
+                .next()
+                .map_or(1, |tail| String::from_utf8_lossy(tail).chars().count() + 1);
+            error(format!("line {line}, column {column}: invalid TOML"))
+        })?;
+    if document.keys().any(|key| key.as_str() != "worker") {
+        return Err(error("unknown top-level key; expected [[worker]]".into()));
+    }
+    let mut workers = Workers::new();
+    let Some(entries) = document.get("worker") else {
+        return Ok(workers);
+    };
+    // An inline array also deserializes as an array; its source span starts with a single '['.
+    let entries = entries
+        .get_ref()
+        .as_array()
+        .filter(|_| {
+            contents
+                .as_bytes()
+                .get(entries.span())
+                .is_some_and(|span| span.starts_with(b"[["))
+        })
+        .ok_or_else(|| error("expected [[worker]] tables".into()))?;
+    for entry in entries {
+        let entry = entry
+            .as_table()
+            .ok_or_else(|| error("expected a [[worker]] table".into()))?;
+        if entry
+            .keys()
+            .any(|key| !matches!(key.as_str(), "name" | "kind" | "bin" | "model"))
+        {
+            return Err(error("unknown worker key".into()));
+        }
+        let required = |key: &str| {
+            entry
+                .get(key)
+                .and_then(toml::Value::as_str)
+                .ok_or_else(|| error(format!("worker {key} must be a string")))
+        };
+        let name = required("name")?;
+        let lower_or_digit = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        if name.len() > 32
+            || !name.bytes().next().is_some_and(lower_or_digit)
+            || !name.bytes().all(|b| lower_or_digit(b) || b == b'-')
+        {
+            return Err(error("invalid worker name".into()));
+        }
+        if matches!(name, "in-process" | "exec-claude") {
+            return Err(error("reserved worker name".into()));
+        }
+        if workers.contains_key(name) {
+            return Err(error("duplicate worker name".into()));
+        }
+        if required("kind")? != "exec-claude" {
+            return Err(error("unsupported kind".into()));
+        }
+        let bin = Path::new(required("bin")?);
+        if !bin.is_absolute() {
+            return Err(error("worker bin must be absolute".into()));
+        }
+        let bin = trusted_worker_bin(bin, "worker bin").map_err(error)?;
+        let model = if entry.contains_key("model") {
+            let model = required("model")?;
+            // Mirror capability::validate_foreign_model; render_foreign still rechecks at dispatch.
+            if model.is_empty()
+                || model.len() > 64
+                || model.starts_with('-')
+                || !model
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+            {
+                return Err(error("invalid worker model".into()));
+            }
+            Some(model.to_owned())
+        } else {
+            None
+        };
+        workers.insert(name.to_owned(), NamedWorker { bin, model });
+    }
+    Ok(workers)
 }
 
 impl Default for MemoryConfig {
@@ -584,6 +1067,25 @@ impl Default for MemoryConfig {
     }
 }
 
+thread_local! {
+    /// `Some` only while [`ChelaConfig::load_deferred`] runs: load warnings are kept, not printed.
+    static DEFERRED_WARNINGS: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// One load-time warning: printed now, or kept for a `load_deferred` caller.
+fn load_warning(message: String) {
+    if let Some(message) = DEFERRED_WARNINGS.with_borrow_mut(|kept| match kept {
+        Some(list) => {
+            list.push(message);
+            None
+        }
+        None => Some(message),
+    }) {
+        eprintln!("{message}");
+    }
+}
+
 impl ChelaConfig {
     /// Defaults rooted at an explicit home. No file read, no env read.
     #[must_use]
@@ -593,6 +1095,7 @@ impl ChelaConfig {
             sandbox_preset: None,
             sandbox_gh: SandboxGh::default(),
             sandbox_tmux: SandboxTmux::default(),
+            git_author: None,
             model: DEFAULT_MODEL.to_string(),
             loop_config: LoopConfig::default(),
             oauth: None,
@@ -609,6 +1112,9 @@ impl ChelaConfig {
             tool_tiers: std::collections::HashMap::new(),
             default_tier: chela_policy::ToolTier::AutoAllow,
             memory: MemoryConfig::default(),
+            ledger_digest: LedgerDigestMode::Off,
+            ledger_watch: LedgerWatchMode::Off,
+            subagent_budget_share: crate::capability::DEFAULT_SUBAGENT_BUDGET_SHARE,
         }
     }
 
@@ -661,6 +1167,27 @@ impl ChelaConfig {
         apply_host_paid_budget(&mut config.paid_budget, &host_home)?;
         config.paid_budget_host_home = Some(host_home);
         Ok(config)
+    }
+
+    /// [`Self::load`] with its load-time warnings returned instead of printed, for a caller that
+    /// may still refuse (a refusal prints only its fixed line). Warnings collected before an
+    /// error are returned with it.
+    pub fn load_deferred() -> (Result<Self, ConfigError>, Vec<String>) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                DEFERRED_WARNINGS.with_borrow_mut(|kept| *kept = None);
+            }
+        }
+        DEFERRED_WARNINGS.with_borrow_mut(|kept| *kept = Some(Vec::new()));
+        let _reset = Reset;
+        let result = Self::load();
+        (
+            result,
+            DEFERRED_WARNINGS
+                .with_borrow_mut(Option::take)
+                .unwrap_or_default(),
+        )
     }
 
     /// Apply one parsed `config.json`-shaped value on top of `self`. Public
@@ -791,6 +1318,26 @@ impl ChelaConfig {
         if let Some(hooks) = object.get("hooks") {
             self.hooks = hooks.clone();
         }
+        if let Some(v) = object.get("ledger_digest") {
+            let raw = v.as_str().ok_or_else(|| ConfigError::Field {
+                key: "ledger_digest",
+                message: "expected a string".to_string(),
+            })?;
+            // As in the env, an empty value means unset.
+            if !raw.trim().is_empty() {
+                self.ledger_digest = LedgerDigestMode::parse(raw, "ledger_digest")?;
+            }
+        }
+        if let Some(v) = object.get("ledger_watch") {
+            let raw = v.as_str().ok_or_else(|| ConfigError::Field {
+                key: "ledger_watch",
+                message: "expected a string".to_string(),
+            })?;
+            // As in the env, an empty value means unset.
+            if !raw.trim().is_empty() {
+                self.ledger_watch = LedgerWatchMode::parse(raw, "ledger_watch")?;
+            }
+        }
         if let Some(verify) = object.get("verify") {
             self.verify = parse_verify_config(verify)?;
         }
@@ -798,6 +1345,24 @@ impl ChelaConfig {
             if let Some(value) = object.get(key) {
                 self.paid_budget.apply(index, key, value)?;
             }
+        }
+        if let Some(share) = object.get("subagent_budget_share") {
+            // chela#149 A2-B6: zero, negative, NaN or infinite is refused (fail closed: a
+            // looser default never replaces what the operator wrote); above 1 clamps to 1.
+            let raw = share
+                .as_f64()
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .ok_or_else(|| ConfigError::Field {
+                    key: "subagent_budget_share",
+                    message: "expected a number in (0, 1]".to_string(),
+                })?;
+            let share = raw.min(1.0);
+            if share != raw {
+                load_warning(format!(
+                    "[chela] WARNING: subagent_budget_share {raw} clamped to {share} (allowed range (0, 1])"
+                ));
+            }
+            self.subagent_budget_share = share;
         }
         if let Some(budget) = object.get("budget_max_output_tokens") {
             let raw = json_u64(budget, "budget_max_output_tokens")?;
@@ -830,6 +1395,21 @@ impl ChelaConfig {
             self.sandbox_tmux = SandboxTmux {
                 socket: parsed.tmux,
             };
+        }
+        if let Some(git) = object.get("git") {
+            let field = |message: String| ConfigError::Field {
+                key: "git",
+                message,
+            };
+            if !git.is_object() {
+                return Err(field("must be an object".into()));
+            }
+            let parsed: GitFileConfig =
+                serde_json::from_value(git.clone()).map_err(|e| field(e.to_string()))?;
+            self.git_author = parsed
+                .author
+                .map(|raw| GitAuthor::parse(&raw).map_err(|e| field(format!("author: {e}"))))
+                .transpose()?;
         }
         if let Some(tiers) = object.get("tool_tiers") {
             let obj = tiers.as_object().ok_or(ConfigError::Field {
@@ -1020,6 +1600,12 @@ impl ChelaConfig {
             }
             self.budget_max_output_tokens = Some(parsed);
         }
+        if let Some(raw) = non_empty_env(LEDGER_DIGEST_ENV) {
+            self.ledger_digest = LedgerDigestMode::parse(&raw, LEDGER_DIGEST_ENV)?;
+        }
+        if let Some(raw) = non_empty_env(LEDGER_WATCH_ENV) {
+            self.ledger_watch = LedgerWatchMode::parse(&raw, LEDGER_WATCH_ENV)?;
+        }
         if let Some(raw) = non_empty_env(MEMORY_RECALL_ENV) {
             self.memory.recall_enabled = parse_bool_env(&raw, MEMORY_RECALL_ENV)?;
         }
@@ -1076,6 +1662,12 @@ impl ChelaConfig {
         &self.sandbox_tmux
     }
 
+    /// chela#210: the configured commit author for bash children, if any.
+    #[must_use]
+    pub fn git_author(&self) -> Option<&GitAuthor> {
+        self.git_author.as_ref()
+    }
+
     /// chela#290: whether `http_fetch` may reach private/loopback addresses.
     /// Operator-controlled (config file or `CHELA_ALLOW_PRIVATE_FETCH`); there
     /// is deliberately no model-side flag.
@@ -1094,6 +1686,18 @@ impl ChelaConfig {
     #[must_use]
     pub fn agent_progress(&self) -> bool {
         self.agent_progress
+    }
+
+    /// chela#43 P6-b: `ledger_digest` (`off` by default).
+    #[must_use]
+    pub fn ledger_digest(&self) -> LedgerDigestMode {
+        self.ledger_digest
+    }
+
+    /// chela#43 P6-d d2: `ledger_watch` (`off` by default).
+    #[must_use]
+    pub fn ledger_watch(&self) -> LedgerWatchMode {
+        self.ledger_watch
     }
 
     #[must_use]
@@ -1118,6 +1722,13 @@ impl ChelaConfig {
 
     pub fn paid_budget(&self) -> &PaidBudgetConfig {
         &self.paid_budget
+    }
+
+    /// chela#43 P3-a2b-2 (D-a): the share of the parent's remaining task allowance a child is
+    /// carved, clamped into (0, 1]; defaults to 0.25.
+    #[must_use]
+    pub fn subagent_budget_share(&self) -> f64 {
+        self.subagent_budget_share
     }
 
     pub fn paid_budget_host_home(&self) -> Option<&Path> {
@@ -1680,6 +2291,558 @@ fn non_empty_env(key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// chela#218 B8: `SandboxPreset::ALL` lists every variant and round-trips through FromStr.
+    #[test]
+    fn fub3_sandbox_preset_all_is_complete() {
+        use super::SandboxPreset as P;
+        let mut seen = [false; 3];
+        for p in P::ALL {
+            // Exhaustive match: adding a variant breaks the build here until ALL is updated.
+            let i = match p {
+                P::ReadOnly => 0,
+                P::WorkspaceWrite => 1,
+                P::DangerFullAccess => 2,
+            };
+            assert!(!seen[i], "{p:?} listed twice");
+            seen[i] = true;
+            assert_eq!(p.as_str().parse::<P>(), Ok(p));
+            assert_eq!(p.restricts_filesystem(), p != P::DangerFullAccess);
+        }
+        assert!(seen.iter().all(|s| *s));
+    }
+
+    #[test]
+    fn p4d_t11_loader_reports_location_without_values() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(super::load_workers(home.path()).unwrap().is_empty());
+        make_chela_dir(home.path(), 0o700);
+        let path = home.path().join(".chela/workers.toml");
+        std::fs::write(&path, "[[worker]]\nname = 'private-marker\n").unwrap();
+        chmod_file(&path);
+        let super::ConfigError::Parse {
+            path: actual,
+            message,
+        } = super::load_workers(home.path()).unwrap_err()
+        else {
+            panic!("expected Parse")
+        };
+        assert_eq!(actual, path);
+        assert!(message.contains("line 2, column "), "{message}");
+        assert!(!message.contains("private-marker"), "{message}");
+    }
+
+    /// chela#307 (Low): `{:?}` of a parse error shows `$HOME/...` like `Display`, never the
+    /// host spelling of HOME.
+    #[test]
+    fn f307_config_error_debug_masks_path() {
+        let base = temp_home("f307");
+        let home = base.join("api_key=F307A");
+        let path = home.join(".chela/config.json");
+        let home_s = home.to_str().unwrap().to_owned();
+        let error = super::ConfigError::Parse {
+            path,
+            message: "expected value".into(),
+        };
+        let debug = with_env(&[("HOME", Some(&home_s)), (CHELA_HOME_ENV, None)], || {
+            format!("{error:?}")
+        });
+        assert!(debug.contains("$HOME/.chela/config.json"), "{debug}");
+        assert!(!debug.contains("F307A"), "{debug}");
+        assert!(!debug.contains(base.to_str().unwrap()), "{debug}");
+        let field = super::ConfigError::Field {
+            key: "model",
+            message: "bad".into(),
+        };
+        assert!(
+            format!("{field:?}").contains("Field"),
+            "other variants stay"
+        );
+    }
+
+    /// chela#295: the parse error names its file under `$CHELA_HOME` / `$HOME`, never by the
+    /// host spelling (which can carry a credential-shaped directory name).
+    #[test]
+    fn f295_parse_error_display_masks_home_roots() {
+        let base = temp_home("f295");
+        let home = base.join("api_key=F295A");
+        std::fs::create_dir_all(home.join(".chela")).unwrap();
+        let home_s = home.to_str().unwrap();
+        make_chela_dir(&home, 0o700);
+        let config = home.join(".chela/config.json");
+        std::fs::write(&config, "{ not json").unwrap();
+        chmod_file(&config);
+        let load = || super::ChelaConfig::load().unwrap_err().to_string();
+        // 1: default home, so the root is `$HOME`.
+        let shown = with_env(&[("HOME", Some(home_s)), (CHELA_HOME_ENV, None)], load);
+        assert!(
+            shown.contains("invalid config at $HOME/.chela/config.json:"),
+            "{shown}"
+        );
+        assert!(!shown.contains("F295A"), "{shown}");
+        // 2: an explicit `CHELA_HOME` under HOME: the longer root wins.
+        let chela = home.join("ch");
+        std::fs::create_dir_all(&chela).unwrap();
+        std::fs::write(chela.join("config.json"), "{ not json").unwrap();
+        let chela_s = chela.to_str().unwrap();
+        let shown = with_env(
+            &[("HOME", Some(home_s)), (CHELA_HOME_ENV, Some(chela_s))],
+            load,
+        );
+        assert!(
+            shown.contains("invalid config at $CHELA_HOME/config.json:"),
+            "{shown}"
+        );
+        assert!(!shown.contains("F295A"), "{shown}");
+        // 3: the host `workers.toml`.
+        let workers = home.join(".chela/workers.toml");
+        std::fs::write(&workers, "[[worker]]\nname = 'x\n").unwrap();
+        chmod_file(&workers);
+        let shown = with_env(&[("HOME", Some(home_s)), (CHELA_HOME_ENV, None)], || {
+            super::load_workers(&home).unwrap_err().to_string()
+        });
+        assert!(
+            shown.contains("invalid config at $HOME/.chela/workers.toml:"),
+            "{shown}"
+        );
+        assert!(!shown.contains("F295A"), "{shown}");
+        // 4: outside both roots only the file name is shown.
+        let shown = with_env(
+            &[("HOME", Some("/nonexistent-home")), (CHELA_HOME_ENV, None)],
+            || {
+                super::ConfigError::Parse {
+                    path: workers.clone(),
+                    message: "m".into(),
+                }
+                .to_string()
+            },
+        );
+        assert_eq!(shown, "invalid config at workers.toml: m");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn p4d_t11_loader_rejects_inline_array() {
+        let home = tempfile::tempdir().unwrap();
+        make_chela_dir(home.path(), 0o700);
+        std::fs::write(home.path().join(".chela/workers.toml"), "worker = []\n").unwrap();
+        chmod_file(&home.path().join(".chela/workers.toml"));
+        assert!(super::load_workers(home.path())
+            .unwrap_err()
+            .to_string()
+            .contains("[[worker]]"));
+    }
+
+    /// Pin a catalog file to 0600 so the test does not depend on the umask.
+    fn chmod_file(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// A temp home whose `.chela` has the given mode (umask-independent).
+    fn make_chela_dir(home: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = home.join(".chela");
+        if !dir.exists() {
+            std::fs::create_dir(&dir).unwrap();
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn catalog_home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        make_chela_dir(home.path(), 0o700);
+        home
+    }
+
+    fn write_catalog(home: &std::path::Path, contents: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = home.join(".chela/workers.toml");
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn load_err(home: &std::path::Path) -> String {
+        match super::load_workers(home).unwrap_err() {
+            super::ConfigError::Parse { message, .. } => message,
+            other => panic!("expected Parse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn f223_dir_symlink_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let real = home.path().join("dotfiles");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, home.path().join(".chela")).unwrap();
+        make_chela_dir(&real, 0o700);
+        assert!(load_err(home.path()).contains(".chela must be a real directory"));
+    }
+
+    #[test]
+    fn f223_dir_dangling_symlink_refused() {
+        let home = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(home.path().join("nowhere"), home.path().join(".chela"))
+            .unwrap();
+        assert!(load_err(home.path()).contains(".chela must be a real directory"));
+    }
+
+    #[test]
+    fn f223_dir_group_or_world_writable_refused() {
+        for mode in [0o720, 0o702] {
+            let home = catalog_home();
+            make_chela_dir(home.path(), mode);
+            assert!(
+                load_err(home.path()).contains(".chela must not be group- or world-writable"),
+                "{mode:o}"
+            );
+        }
+        for mode in [0o750, 0o705] {
+            let home = catalog_home();
+            make_chela_dir(home.path(), mode);
+            assert!(
+                super::load_workers(home.path()).unwrap().is_empty(),
+                "{mode:o}"
+            );
+        }
+    }
+
+    #[test]
+    fn f223_file_world_writable_0o602_refused() {
+        let home = catalog_home();
+        write_catalog(home.path(), "", 0o602);
+        assert!(load_err(home.path()).contains("workers.toml must not be group- or world-writable"));
+    }
+
+    #[test]
+    fn f223_non_regular_file_message() {
+        let home = catalog_home();
+        std::fs::create_dir(home.path().join(".chela/workers.toml")).unwrap();
+        let dir_message = load_err(home.path());
+        std::fs::remove_dir(home.path().join(".chela/workers.toml")).unwrap();
+        let fifo =
+            std::ffi::CString::new(home.path().join(".chela/workers.toml").to_str().unwrap())
+                .unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let fifo_message = load_err(home.path());
+        for message in [dir_message, fifo_message] {
+            assert!(
+                message.contains("workers.toml must be a regular file"),
+                "{message}"
+            );
+            assert!(!message.contains("not a symlink"), "{message}");
+        }
+    }
+
+    #[test]
+    fn f223_unknown_keys_not_echoed() {
+        let home = catalog_home();
+        write_catalog(home.path(), "F223_KEY_MARKER = 1\n", 0o600);
+        let top = load_err(home.path());
+        write_catalog(home.path(), "[[worker]]\nF223_KEY_MARKER = 1\n", 0o600);
+        let worker = load_err(home.path());
+        assert!(top.contains("unknown top-level key"), "{top}");
+        assert!(worker.contains("unknown worker key"), "{worker}");
+        assert!(!top.contains("F223_KEY_MARKER") && !worker.contains("F223_KEY_MARKER"));
+    }
+
+    #[test]
+    fn f223_bin_trust() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &std::path::Path, m: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let entry = |bin: &std::path::Path| {
+            format!(
+                "[[worker]]\nname = 'w'\nkind = 'exec-claude'\nbin = '{}'\n",
+                bin.display()
+            )
+        };
+        let root = tempfile::tempdir().unwrap();
+        let make_bin = |dir: &str, bin_mode: u32, dir_mode: u32| {
+            let dir = root.path().join(dir);
+            std::fs::create_dir(&dir).unwrap();
+            let bin = dir.join("claude");
+            std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+            mode(&bin, bin_mode);
+            mode(&dir, dir_mode);
+            bin
+        };
+        let home = catalog_home();
+        // 0o755 bin in a 0o700 dir is fine.
+        let good = make_bin("good", 0o755, 0o700);
+        write_catalog(home.path(), &entry(&good), 0o600);
+        assert!(super::load_workers(home.path()).unwrap().contains_key("w"));
+        // Group/world-writable bin.
+        let bad_bin = make_bin("badbin", 0o777, 0o700);
+        write_catalog(home.path(), &entry(&bad_bin), 0o600);
+        assert!(load_err(home.path()).contains("worker bin must not be group- or world-writable"));
+        // Bin in a group/world-writable dir.
+        let bad_dir = make_bin("baddir", 0o755, 0o777);
+        write_catalog(home.path(), &entry(&bad_dir), 0o600);
+        let message = load_err(home.path());
+        assert!(
+            message.contains("worker bin directory must not be group- or world-writable"),
+            "{message}"
+        );
+        mode(bad_dir.parent().unwrap(), 0o700);
+        // A symlink alias is judged by its canonical target.
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&bad_bin, &alias).unwrap();
+        write_catalog(home.path(), &entry(&alias), 0o600);
+        assert!(load_err(home.path()).contains("worker bin must not be group- or world-writable"));
+    }
+
+    /// Fails the labelled owner check for the closure's duration.
+    fn foreign_owner<T>(what: &'static str, body: impl FnOnce() -> T) -> T {
+        super::TEST_FOREIGN_OWNER.with(|f| f.set(what));
+        let out = body();
+        super::TEST_FOREIGN_OWNER.with(|f| f.set(""));
+        out
+    }
+
+    #[test]
+    fn f223_dir_owner_refused() {
+        let home = catalog_home();
+        let message = foreign_owner(".chela", || load_err(home.path()));
+        assert!(
+            message.contains(".chela must be owned by the current uid"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn f223_file_owner_refused() {
+        let home = catalog_home();
+        write_catalog(home.path(), "", 0o600);
+        let message = foreign_owner("workers.toml", || load_err(home.path()));
+        assert!(
+            message.contains("workers.toml must be owned by the current uid"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn f223_bin_owner_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions; root owners are accepted by design.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("claude");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home = catalog_home();
+        write_catalog(
+            home.path(),
+            &format!(
+                "[[worker]]\nname = 'w'\nkind = 'exec-claude'\nbin = '{}'\n",
+                bin.display()
+            ),
+            0o600,
+        );
+        for what in ["worker bin", "worker bin directory"] {
+            let message = foreign_owner(what, || load_err(home.path()));
+            assert!(
+                message.contains(&format!("{what} must be owned by the current uid or root")),
+                "{message}"
+            );
+        }
+    }
+
+    /// `--claude-bin` shares the helper: its owner checks use the "the binary" labels.
+    #[test]
+    fn fue5b_trusted_worker_bin_owner_labels() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions; root owners are accepted by design.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("claude");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ok = super::trusted_worker_bin(&bin, "the binary").unwrap();
+        assert_eq!(ok, bin.canonicalize().unwrap());
+        for what in ["the binary", "the binary directory"] {
+            let message = foreign_owner(what, || {
+                super::trusted_worker_bin(&bin, "the binary").unwrap_err()
+            });
+            assert_eq!(
+                message,
+                format!("{what} must be owned by the current uid or root")
+            );
+        }
+    }
+
+    /// #318 fixture: `<root>/<gp>/par/claude` (0755 bin) with explicit modes (CI umask is 0002).
+    /// `root` is canonical so the walk sees the same ancestors the test names.
+    fn f318_chain(gp_mode: u32) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &std::path::Path, m: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let root = tempfile::tempdir().unwrap();
+        let canon = root.path().canonicalize().unwrap();
+        mode(&canon, 0o755);
+        let gp = canon.join("gp");
+        let par = gp.join("par");
+        std::fs::create_dir_all(&par).unwrap();
+        mode(&par, 0o755);
+        let bin = par.join("claude");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        mode(&bin, 0o755);
+        mode(&gp, gp_mode);
+        (root, gp, bin)
+    }
+
+    /// Runs the helper with HOME pinned (under the env lock) so the masked text is deterministic.
+    fn f318_walk(bin: &std::path::Path, home: &str) -> Result<std::path::PathBuf, String> {
+        with_env(&[("HOME", Some(home))], || {
+            super::trusted_worker_bin(bin, "the binary")
+        })
+    }
+
+    #[test]
+    fn f318_group_writable_grandparent_refused() {
+        let (_root, _gp, bin) = f318_chain(0o755);
+        f318_walk(&bin, "/nonexistent-home").expect("control: a 0755 chain is trusted");
+        let (_root, _gp, bin) = f318_chain(0o775);
+        let message = f318_walk(&bin, "/nonexistent-home").unwrap_err();
+        assert!(
+            message.starts_with("the binary ancestor ")
+                && message.ends_with(" must not be group- or world-writable"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn f318_world_writable_ancestor_refused() {
+        let (_root, _gp, bin) = f318_chain(0o755);
+        f318_walk(&bin, "/nonexistent-home").expect("control: a 0755 chain is trusted");
+        let (_root, _gp, bin) = f318_chain(0o757);
+        let message = f318_walk(&bin, "/nonexistent-home").unwrap_err();
+        assert!(message.contains("ancestor") && message.contains("group- or world-writable"));
+    }
+
+    #[test]
+    fn f318_sticky_ancestor_accepted() {
+        let (_root, _gp, bin) = f318_chain(0o775);
+        assert!(
+            f318_walk(&bin, "/nonexistent-home").is_err(),
+            "control: the same chain without sticky is refused"
+        );
+        let (_root, _gp, bin) = f318_chain(0o1777);
+        assert_eq!(
+            f318_walk(&bin, "/nonexistent-home").unwrap(),
+            bin.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn f318_foreign_owned_ancestor_refused() {
+        // SAFETY: geteuid has no preconditions; root owners are accepted by design.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (_root, _gp, bin) = f318_chain(0o755);
+        f318_walk(&bin, "/nonexistent-home").expect("control: a 0755 chain is trusted");
+        let message = foreign_owner("the binary ancestor", || {
+            f318_walk(&bin, "/nonexistent-home").unwrap_err()
+        });
+        assert!(
+            message.starts_with("the binary ancestor ")
+                && message.ends_with(" must be owned by the current uid or root"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn f318_walk_uses_canonical_path() {
+        let (root, gp, bin) = f318_chain(0o775);
+        let link = root.path().canonicalize().unwrap().join("link");
+        std::os::unix::fs::symlink(&gp, &link).unwrap();
+        let via_link = link.join("par/claude");
+        assert!(via_link.exists() && bin.exists());
+        let message = f318_walk(&via_link, "/nonexistent-home").unwrap_err();
+        assert!(message.contains("ancestor"), "{message}");
+        assert!(!message.contains("link"), "{message}");
+    }
+
+    #[test]
+    fn f318_ancestor_refusal_masks_home() {
+        let (root, _gp, bin) = f318_chain(0o775);
+        let home = root.path().canonicalize().unwrap();
+        let message = f318_walk(&bin, home.to_str().unwrap()).unwrap_err();
+        assert_eq!(
+            message,
+            "the binary ancestor $HOME/gp must not be group- or world-writable"
+        );
+        assert!(!message.contains(home.to_str().unwrap()), "{message}");
+    }
+
+    #[test]
+    fn f318_catalog_bin_walks_ancestors() {
+        let home = catalog_home();
+        let entry = |bin: &std::path::Path| {
+            format!(
+                "[[worker]]\nname = 'w'\nkind = 'exec-claude'\nbin = '{}'\n",
+                bin.display()
+            )
+        };
+        let (_root, _gp, ok_bin) = f318_chain(0o755);
+        write_catalog(home.path(), &entry(&ok_bin), 0o600);
+        assert!(super::load_workers(home.path()).unwrap().contains_key("w"));
+        let (_root, _gp, bad_bin) = f318_chain(0o775);
+        write_catalog(home.path(), &entry(&bad_bin), 0o600);
+        let message = load_err(home.path());
+        assert!(
+            message.contains("worker bin ancestor") && message.contains("group- or world-writable"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn f222_load_deferred_collects_and_resets() {
+        let home = tempfile::tempdir().unwrap();
+        let chela_home = home.path().join("chela");
+        std::fs::create_dir(&chela_home).unwrap();
+        std::fs::write(
+            chela_home.join("config.json"),
+            r#"{"subagent_budget_share":5}"#,
+        )
+        .unwrap();
+        let (h, c) = (home.path().to_str().unwrap(), chela_home.to_str().unwrap());
+        let clamp = "[chela] WARNING: subagent_budget_share 5 clamped to 1 (allowed range (0, 1])";
+        with_env(&[("HOME", Some(h)), (CHELA_HOME_ENV, Some(c))], || {
+            let (result, warnings) = ChelaConfig::load_deferred();
+            result.unwrap();
+            assert_eq!(warnings, vec![clamp.to_string()]);
+            assert!(super::DEFERRED_WARNINGS.with_borrow(Option::is_none));
+        });
+        // Error path: warnings gathered before the error come back with it.
+        std::fs::write(
+            chela_home.join("config.json"),
+            r#"{"subagent_budget_share":5}"#,
+        )
+        .unwrap();
+        with_env(
+            &[
+                ("HOME", Some(h)),
+                (CHELA_HOME_ENV, Some(c)),
+                (MAX_ITERATIONS_ENV, Some("0")),
+            ],
+            || {
+                let (result, warnings) = ChelaConfig::load_deferred();
+                assert!(result.is_err());
+                assert_eq!(warnings, vec![clamp.to_string()]);
+                assert!(super::DEFERRED_WARNINGS.with_borrow(Option::is_none));
+            },
+        );
+    }
+
     #[test]
     fn gh_disabled_and_token_file_conflict_across_config_sources() {
         use super::SandboxGh;
@@ -1699,6 +2862,43 @@ mod tests {
                 .contains("conflicts"));
         }
         assert_eq!(token.clone().resolve(&SandboxGh::default()).unwrap(), token);
+    }
+
+    /// chela#210 T8: `git.author` parses to name + email; malformed values refuse at load.
+    #[test]
+    fn git_author_parses_and_rejects_malformed() {
+        let load = |value: serde_json::Value| {
+            let mut config =
+                ChelaConfig::defaults_in(std::path::PathBuf::from("/nonexistent-chela-home"));
+            config
+                .apply_file(&value, std::path::Path::new("config.json"))
+                .map(|()| config)
+        };
+        let ok = load(serde_json::json!({"git": {"author": " chela <chela@example.invalid> "}}))
+            .expect("valid author");
+        let author = ok.git_author().expect("set");
+        assert_eq!(
+            (author.name.as_str(), author.email.as_str()),
+            ("chela", "chela@example.invalid")
+        );
+        assert!(load(serde_json::json!({})).unwrap().git_author().is_none());
+        for bad in [
+            serde_json::json!({"git": {"author": ""}}),
+            serde_json::json!({"git": {"author": "chela chela@example.invalid"}}),
+            serde_json::json!({"git": {"author": "chela <a@b@example.invalid>"}}),
+            serde_json::json!({"git": {"author": "chela <a@example.invalid> extra"}}),
+            serde_json::json!({"git": {"author": "chela\n<a@example.invalid>"}}),
+            serde_json::json!({"git": {"author": "<a@example.invalid>"}}),
+            serde_json::json!({"git": {"author": "chela <a b@example.invalid>"}}),
+            serde_json::json!({"git": {"author": "chela <>"}}),
+            serde_json::json!({"git": {"autor": "chela <a@example.invalid>"}}),
+            serde_json::json!({"git": "chela <a@example.invalid>"}),
+        ] {
+            match load(bad.clone()) {
+                Err(ConfigError::Field { key: "git", .. }) => {}
+                other => panic!("{bad}: expected a `git` field error, got {other:?}"),
+            }
+        }
     }
 
     /// chela#899 3b.3b: `sandbox.tmux` parses, the flag wins over it, and unknown keys
@@ -1755,6 +2955,8 @@ mod tests {
         MAX_VERIFY_ATTEMPTS_ENV, MEMORY_LEARN_ENV, MEMORY_RECALL_ENV, MILESTONES_ENV, MODEL_ENV,
         RECALL_MAX_CHARS_ENV, TEST_AFTER_EDIT_ENV, VERIFY_BEFORE_DONE_ENV, VERIFY_COMMANDS_ENV,
     };
+    use super::{LedgerDigestMode, LEDGER_DIGEST_ENV};
+    use super::{LedgerWatchMode, LEDGER_WATCH_ENV};
     use serde_json::json;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1785,6 +2987,127 @@ mod tests {
                 Path::new("config.json")
             )
             .is_err());
+    }
+
+    /// chela#43 P6-b: `ledger_digest` is off by default, follows the file, then the env, and a
+    /// bad value is loud.
+    #[test]
+    fn ledger_digest_defaults_off_and_follows_file_then_env() {
+        with_env(&[], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            assert_eq!(config.ledger_digest(), LedgerDigestMode::Off);
+            for (raw, want) in [
+                ("shadow", LedgerDigestMode::Shadow),
+                ("on", LedgerDigestMode::On),
+                ("off", LedgerDigestMode::Off),
+            ] {
+                let file = json!({ "ledger_digest": raw });
+                config.apply_file(&file, Path::new("config.json")).unwrap();
+                assert_eq!(config.ledger_digest(), want);
+            }
+            for bad in [json!("Shadow"), json!(true)] {
+                let file = json!({ "ledger_digest": bad });
+                let r = config.apply_file(&file, Path::new("config.json"));
+                assert!(r.is_err_and(|e| e.to_string().contains("ledger_digest")));
+            }
+            // An empty value is unset, in the file as in the env.
+            config
+                .apply_file(&json!({ "ledger_digest": " " }), Path::new("config.json"))
+                .unwrap();
+            assert_eq!(config.ledger_digest(), LedgerDigestMode::Off);
+            config
+                .apply_file(&json!({ "ledger_digest": "on" }), Path::new("config.json"))
+                .unwrap();
+            config
+                .apply_file(&json!({ "ledger_digest": "" }), Path::new("config.json"))
+                .unwrap();
+            assert_eq!(
+                config.ledger_digest(),
+                LedgerDigestMode::On,
+                "empty leaves the earlier value"
+            );
+        });
+        with_env(&[(LEDGER_DIGEST_ENV, Some("shadow"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            let file = json!({ "ledger_digest": "off" });
+            config.apply_file(&file, Path::new("config.json")).unwrap();
+            config.apply_env().unwrap();
+            assert_eq!(config.ledger_digest(), LedgerDigestMode::Shadow);
+        });
+        for empty in ["", "  "] {
+            with_env(&[(LEDGER_DIGEST_ENV, Some(empty))], || {
+                let mut config = ChelaConfig::defaults_in(nowhere());
+                let file = json!({ "ledger_digest": "shadow" });
+                config.apply_file(&file, Path::new("config.json")).unwrap();
+                config.apply_env().unwrap();
+                assert_eq!(
+                    config.ledger_digest(),
+                    LedgerDigestMode::Shadow,
+                    "{empty:?}"
+                );
+            });
+        }
+        with_env(&[(LEDGER_DIGEST_ENV, Some("maybe"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            assert!(config.apply_env().is_err());
+        });
+    }
+
+    /// chela#43 P6-d d2: `ledger_watch` is off by default, follows the file, then the env, and
+    /// a bad value is loud. Mutation `default on` reds the first assertion.
+    #[test]
+    fn ledger_watch_defaults_off_and_follows_file_then_env() {
+        with_env(&[], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            assert_eq!(config.ledger_watch(), LedgerWatchMode::Off);
+            for (raw, want) in [("on", LedgerWatchMode::On), ("off", LedgerWatchMode::Off)] {
+                let file = json!({ "ledger_watch": raw });
+                config.apply_file(&file, Path::new("config.json")).unwrap();
+                assert_eq!(config.ledger_watch(), want);
+            }
+            for bad in [json!("On"), json!(true)] {
+                let file = json!({ "ledger_watch": bad });
+                let r = config.apply_file(&file, Path::new("config.json"));
+                assert!(r.is_err_and(|e| e.to_string().contains("ledger_watch")));
+            }
+            config
+                .apply_file(&json!({ "ledger_watch": " " }), Path::new("config.json"))
+                .unwrap();
+            assert_eq!(config.ledger_watch(), LedgerWatchMode::Off);
+            config
+                .apply_file(&json!({ "ledger_watch": "on" }), Path::new("config.json"))
+                .unwrap();
+            config
+                .apply_file(&json!({ "ledger_watch": "" }), Path::new("config.json"))
+                .unwrap();
+            assert_eq!(
+                config.ledger_watch(),
+                LedgerWatchMode::On,
+                "empty leaves the earlier value"
+            );
+        });
+        with_env(&[(LEDGER_WATCH_ENV, Some("on"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config
+                .apply_file(&json!({ "ledger_watch": "off" }), Path::new("config.json"))
+                .unwrap();
+            config.apply_env().unwrap();
+            assert_eq!(config.ledger_watch(), LedgerWatchMode::On);
+        });
+        for empty in ["", "  "] {
+            with_env(&[(LEDGER_WATCH_ENV, Some(empty))], || {
+                let mut config = ChelaConfig::defaults_in(nowhere());
+                config
+                    .apply_file(&json!({ "ledger_watch": "on" }), Path::new("config.json"))
+                    .unwrap();
+                config.apply_env().unwrap();
+                assert_eq!(config.ledger_watch(), LedgerWatchMode::On, "{empty:?}");
+            });
+        }
+        with_env(&[(LEDGER_WATCH_ENV, Some("maybe"))], || {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            assert!(config.apply_env().is_err());
+        });
     }
 
     fn temp_home(label: &str) -> PathBuf {
@@ -1832,6 +3155,8 @@ mod tests {
             MEMORY_RECALL_ENV,
             MEMORY_LEARN_ENV,
             RECALL_MAX_CHARS_ENV,
+            LEDGER_DIGEST_ENV,
+            LEDGER_WATCH_ENV,
         ];
         let managed: Vec<_> = managed
             .into_iter()
@@ -3007,6 +4332,31 @@ mod tests {
         assert!(!home.join(".chela/budget.db").exists());
         config.paid_budget.period_cap_micros = Some(1);
         assert!(config.paid_budget_ledger().is_err());
+    }
+
+    /// chela#43 P3-a2b-2 (D-a): `subagent_budget_share` defaults to 0.25, takes a JSON number,
+    /// clamps above 1 to 1 and refuses zero, a negative or a non-number (chela#149 A2-B6).
+    #[test]
+    fn subagent_budget_share_defaults_parses_and_clamps() {
+        let path = Path::new("config.json");
+        let mut config = ChelaConfig::defaults_in(nowhere());
+        assert_eq!(config.subagent_budget_share(), 0.25);
+        for (given, want) in [(0.5, 0.5), (1.0, 1.0), (1.5, 1.0), (2.0, 1.0)] {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config
+                .apply_file(&json!({"subagent_budget_share": given}), path)
+                .unwrap();
+            assert_eq!(config.subagent_budget_share(), want, "{given}");
+        }
+        // A2-B6: zero, negative and non-numbers are config errors, never the default share
+        // (JSON has no NaN literal; a non-finite f64 cannot reach the parser).
+        for given in [json!(0.0), json!(-1.0), json!(-0.0), json!("half")] {
+            let err = config
+                .apply_file(&json!({"subagent_budget_share": given}), path)
+                .unwrap_err();
+            assert!(err.to_string().contains("subagent_budget_share"), "{err}");
+            assert_eq!(config.subagent_budget_share(), 0.25, "{given}");
+        }
     }
 
     #[test]

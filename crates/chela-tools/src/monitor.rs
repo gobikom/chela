@@ -783,7 +783,7 @@ impl MonitorSupervisor {
         input: &MonitorStartInput,
         redactor: Option<SecretRedactor>,
     ) -> Result<String, String> {
-        self.start_with_preset(input, redactor, None, SandboxTmux::default(), None)
+        self.start_with_preset(input, redactor, None, SandboxTmux::default(), None, None)
     }
 
     pub(crate) fn start_with_preset(
@@ -793,6 +793,7 @@ impl MonitorSupervisor {
         preset: Option<SandboxPreset>,
         tmux: SandboxTmux,
         background: Option<&crate::subagent::Background>,
+        git_author: Option<&chela_kernel::config::GitAuthor>,
     ) -> Result<String, String> {
         self.start_with_preset_if(
             chela_policy::process_registry::process_tree_supervision_supported(),
@@ -801,12 +802,14 @@ impl MonitorSupervisor {
             preset,
             tmux,
             background,
+            git_author,
         )
     }
 
     /// chela#1178 T4: refuses before the spawn (and before a slot or id is taken) when the
     /// OS cannot supervise the process tree, so no monitor runs outside the group kill that
     /// reaps it. `supported` is a parameter so a test can drive the refusal on Linux.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_with_preset_if(
         &mut self,
         supported: bool,
@@ -815,6 +818,7 @@ impl MonitorSupervisor {
         preset: Option<SandboxPreset>,
         tmux: SandboxTmux,
         background: Option<&crate::subagent::Background>,
+        git_author: Option<&chela_kernel::config::GitAuthor>,
     ) -> Result<String, String> {
         if !supported {
             return Err(
@@ -841,6 +845,8 @@ impl MonitorSupervisor {
             hex
         };
 
+        // chela#41: fail closed once the pinned session root moved.
+        crate::user_read::session_root_check().map_err(|e| format!("monitor_start: {e}"))?;
         let cwd = std::env::current_dir().map_err(|e| format!("monitor_start: cwd: {e}"))?;
         let timeout = input
             .timeout_secs
@@ -877,6 +883,7 @@ impl MonitorSupervisor {
             &mut launch_notes,
             tmux_socket.as_deref(),
             background,
+            git_author,
         );
         // A refused launcher runs `/bin/false`: say why in the tool result, never start it.
         if let Some(refusal) = crate::sandbox::launcher_refusal(&launch_notes) {
@@ -886,6 +893,7 @@ impl MonitorSupervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::user_read::session_root_check().map_err(|e| format!("monitor_start: {e}"))?;
         // chela#1307: own session and group (pgid == pid), no controlling terminal.
         #[cfg(unix)]
         // SAFETY: `detach_session` makes one async-signal-safe call.
@@ -1890,6 +1898,7 @@ mod tests {
             None,
             SandboxTmux::default(),
             None,
+            None,
         );
         assert!(refused.is_err_and(|e| e.contains("unsupported")));
         assert_eq!(MONITOR_SPAWNS.with(std::cell::Cell::get), before);
@@ -1902,6 +1911,7 @@ mod tests {
                     None,
                     None,
                     SandboxTmux::default(),
+                    None,
                     None,
                 )
                 .expect("positive control: the supported path starts");

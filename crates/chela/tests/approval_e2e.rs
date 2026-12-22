@@ -179,6 +179,374 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[header_end..]).into_owned())
 }
 
+/// `--result` refuses a parent directory that others can write. `tempfile` creates it at
+/// `0777 & !umask`, so a runner with umask 002 (the self-hosted goko runner; hosted VMs use
+/// 022) got a group-writable dir and the child exited 10 before any provider call. Pin 0700
+/// so the test does not depend on the host umask.
+fn private_dir(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn p5c2b2a_one_shot_writer_saves_supervised_policy_report() {
+    // The command runs from an empty temp dir with no repository or configured remote.
+    let command = "git push local-fixture topic";
+    for supervised in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        private_dir(&dir);
+        let result = dir.join("worker-result.json");
+        let bodies = Arc::default();
+        let url = mock_provider_with(bash_call_sse(command), Arc::clone(&bodies));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_chela"));
+        child
+            .current_dir(&dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &dir)
+            .env("CHELA_HOME", dir.join("chela-home"))
+            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("ANTHROPIC_BASE_URL", url)
+            .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap())
+            .args([
+                "-p",
+                "writer fixture",
+                "--model",
+                "claude-opus-5",
+                "--tools",
+                "bash",
+                "--policy",
+                "allow-all",
+                "--result",
+            ])
+            .arg(&result);
+        if supervised {
+            child.env("CHELA_PARENT_CALL_ID", "ledger-1-fixture");
+        }
+        let output = child.stdin(Stdio::null()).output().unwrap();
+        assert!(
+            output.status.success(),
+            "status {:?}\nstderr: {}\nstdout: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|body| body.contains("tool_result")));
+        let saved: Value = serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
+        if supervised {
+            // The fake provider ends with text and never invokes done.
+            assert_eq!(saved["status"], "stopped");
+            assert_eq!(
+                saved["irreversible_requests"],
+                json!([{
+                    "tool":"bash", "action":"git_push", "command":command,
+                    "approvable":true, "unapprovable_reason":null
+                }])
+            );
+        } else {
+            assert_eq!(saved["irreversible_requests"], json!([]));
+        }
+    }
+}
+
+#[test]
+fn p5c2b2b_chela_print_child_honours_grant_once() {
+    use chela_kernel::worker::{DispatchId, IrreversibleGrant, Job, IRREVERSIBLE_GRANT_ENV};
+    use chela_tools::exec_kind::{ChelaPrint, ExecKind, ExecPaths, ExecSpec};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    private_dir(&dir);
+    let home = dir.join("chela-home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        r#"{"sandbox":{"preset":"workspace-write"}}"#,
+    )
+    .unwrap();
+    // A private stub is the only executable named in the provider's command.
+    let stub = dir.join("git");
+    std::fs::write(&stub, "#!/bin/sh\nprintf 'ran\\n' >> ran.txt\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let command = "./git push local-fixture topic";
+    let paths = ExecPaths {
+        prompt_file: dir.join("prompt"),
+        result_file: dir.join("result.json"),
+        stdout_file: dir.join("stdout"),
+        stderr_file: dir.join("stderr"),
+        session_id_file: dir.join("session-id"),
+    };
+    let spec = ExecSpec {
+        caps: None,
+        prompt: "local fixture".into(),
+        model: Some("claude-opus-5".into()),
+    };
+    std::fs::write(&paths.prompt_file, &spec.prompt).unwrap();
+    let kind = ChelaPrint::new(PathBuf::from(env!("CARGO_BIN_EXE_chela")));
+    let mut job = Job {
+        task_id: 1,
+        attempt: 1,
+        dispatch_id: DispatchId::mint(),
+        spec_json: "{}".into(),
+        irreversible_grant: None,
+    };
+    for granted in [false, true] {
+        if granted {
+            job.dispatch_id = DispatchId::mint();
+            job.irreversible_grant = Some(IrreversibleGrant {
+                v: 1,
+                call_id: job.call_id(),
+                tool: "bash".into(),
+                action: "git_push".into(),
+                sha256: format!("{:x}", Sha256::digest(command.as_bytes())),
+            });
+        }
+        let invocation = kind.invocation(&spec, &paths, &job);
+        assert!(invocation
+            .env
+            .iter()
+            .any(|(key, value)| key == "CHELA_PARENT_CALL_ID"
+                && value == std::ffi::OsStr::new(&job.call_id())));
+        assert_eq!(
+            invocation
+                .env
+                .iter()
+                .find(|(key, _)| key == IRREVERSIBLE_GRANT_ENV)
+                .map(|(_, v)| v.to_str().unwrap()),
+            job.irreversible_grant
+                .as_ref()
+                .map(IrreversibleGrant::render)
+                .as_deref()
+        );
+        let bash = bash_call_sse(command);
+        let script = format!("{bash}\u{1e}{}", bash.replace("toolu_1", "toolu_2"));
+        let bodies = Arc::default();
+        let url = mock_provider_with(script, Arc::clone(&bodies));
+        let mut child = Command::new(kind.program());
+        child
+            .current_dir(&dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &dir)
+            .env("CHELA_HOME", &home)
+            .env("TMPDIR", &dir)
+            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("ANTHROPIC_BASE_URL", url)
+            .env("GIT_CEILING_DIRECTORIES", &dir)
+            .envs(invocation.env)
+            .args(["--tools", "bash", "--policy", "allow-all"]);
+        for (flag, value) in invocation.flags {
+            child.arg(flag).arg(value);
+        }
+        let output = child.stdin(Stdio::null()).output().unwrap();
+        assert!(
+            output.status.success(),
+            "status {:?}\nstderr: {}\nstdout: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let bodies = bodies.lock().unwrap();
+        let last: Value = serde_json::from_str(bodies.last().unwrap()).unwrap();
+        let results: Vec<_> = last["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .filter(|b| b["type"] == "tool_result")
+            .collect();
+        assert_eq!(results.len(), 2);
+        let denied = "irreversible_requires_human:git_push";
+        assert_eq!(results[0]["tool_use_id"], "toolu_1");
+        assert_eq!(results[0]["content"][0]["text"] == denied, !granted);
+        assert_eq!(results[1]["tool_use_id"], "toolu_2");
+        assert_eq!(results[1]["content"][0]["text"], denied);
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(&paths.result_file).unwrap()).unwrap();
+        assert_eq!(saved["irreversible_requests"].as_array().unwrap().len(), 1);
+        if granted {
+            assert_eq!(
+                std::fs::read_to_string(dir.join("ran.txt")).ok().as_deref(),
+                Some("ran\n"),
+                "the real child must execute exactly once"
+            );
+        } else {
+            assert!(
+                !dir.join("ran.txt").exists(),
+                "no grant must not run the command"
+            );
+        }
+    }
+}
+
+/// chela#240.5: the real binary, end to end. `chela supervisor run` runs a writer whose `git
+/// push` is blocked for a human; `chela tasks approve` records the allow; the second run
+/// grants it, and the child executes the command exactly once. Nothing runs before approval.
+#[test]
+fn p240_supervisor_run_inproc_child_honours_grant_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    for name in ["home", "chela-home", "tmp", "cwd/.claude/agents"] {
+        std::fs::create_dir_all(base.join(name)).unwrap();
+    }
+    let cwd = base.join("cwd");
+    std::fs::write(
+        cwd.join(".claude/agents/writer.md"),
+        "---\nname: writer\ndescription: Writer fixture\ntools: Bash, done\nmodel: sonnet\n---\nUse the fixture tool only.\n",
+    )
+    .unwrap();
+    // A private stub is the only executable named in the provider's command.
+    let stub = cwd.join("git");
+    std::fs::write(&stub, "#!/bin/sh\nprintf 'ran\\n' >> ran.txt\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        base.join("chela-home/config.json"),
+        r#"{"sandbox":{"preset":"workspace-write"}}"#,
+    )
+    .unwrap();
+    let command = "./git push local-fixture topic";
+    let script = format!(
+        "{}\u{1e}{}",
+        bash_call_sse(command),
+        tool_call_sse("done", &json!({"summary": "fixture complete"}))
+            .replace("toolu_1", "toolu_2")
+    );
+    let bodies = Arc::default();
+    let url = mock_provider_with(script, Arc::clone(&bodies));
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args(args)
+            .current_dir(&cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", base.join("home"))
+            .env("CHELA_HOME", base.join("chela-home"))
+            .env("TMPDIR", base.join("tmp"))
+            .env("CHELA_MODEL", "claude-opus-5")
+            .env("CLAUDE_CONFIG_HOME", base.join("no-claude-store"))
+            .env("ANTHROPIC_BASE_URL", &url)
+            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("GIT_CEILING_DIRECTORIES", &cwd)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let db_path = base.join("chela-home/sessions.db");
+    let mut db = rusqlite::Connection::open(&db_path).unwrap();
+    chela_context::store::ensure_schema(&db).unwrap();
+    let id = chela_context::ledger::Ledger::new(&mut db, &chela_context::ledger::SystemClock)
+        .submit(
+            &chela_context::ledger::NewTask {
+                cwd: cwd.to_str().unwrap().to_owned(),
+                queue: "default".to_owned(),
+                dedupe_key: None,
+                batch_id: None,
+                spec_json: json!({"agent": {"subagent_type": "writer", "description": "fixture",
+                    "prompt": "Use the fixture tool"}})
+                .to_string(),
+                max_attempts: 3,
+            },
+            "tester",
+        )
+        .unwrap()
+        .id;
+    let row = || {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        chela_context::ledger::get(&db, id).unwrap().unwrap()
+    };
+
+    // First run: blocked for a human; the command has not run.
+    let (code, out, err) = run(&["supervisor", "run", "--once"]);
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(err.contains(&format!("task {id} blocked")), "{err}");
+    let blocked = row();
+    assert_eq!(blocked.status, chela_context::ledger::TaskStatus::Blocked);
+    assert!(
+        blocked
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("awaiting_approval:gate:irreversible:")),
+        "{:?}",
+        blocked.reason
+    );
+    assert!(!cwd.join("ran.txt").exists(), "ran before approval");
+    let (code, out, err) = run(&["tasks", "show", &id.to_string()]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains(&format!("irreversible request: git_push {command}")),
+        "{out}"
+    );
+
+    // One human approval, then the second run grants it and the child runs the command once.
+    let (code, out, err) = run(&["tasks", "approve", &id.to_string()]);
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    let (code, out, err) = run(&["supervisor", "run", "--once"]);
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    assert!(err.contains(&format!("task {id} finished")), "{err}");
+    assert_eq!(row().status, chela_context::ledger::TaskStatus::Done);
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("ran.txt")).ok().as_deref(),
+        Some("ran\n"),
+        "the granted command must run exactly once"
+    );
+
+    // Ledger: one grant consuming the human event, then a later dispatch_started for it.
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    let decisions = chela_context::ledger::events_of_kind(
+        &db,
+        id,
+        chela_context::ledger::EventKind::GateDecision,
+    )
+    .unwrap();
+    let payload = |row: &chela_context::ledger::PayloadEventRow| -> Value {
+        serde_json::from_str(&row.payload_json).unwrap()
+    };
+    let human = decisions
+        .iter()
+        .find(|row| payload(row)["human"] == true)
+        .expect("the human allow");
+    let grants: Vec<_> = decisions
+        .iter()
+        .filter(|row| payload(row)["point"] == "irreversible_grant")
+        .collect();
+    assert_eq!(grants.len(), 1, "exactly one grant");
+    assert_eq!(payload(grants[0])["consumed_human_event"], human.id);
+    let events = chela_context::ledger::events(&db, id).unwrap();
+    let granted_at = events.iter().find(|e| e.id == grants[0].id).unwrap();
+    let starts: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind.as_deref() == Some("dispatch_started"))
+        .collect();
+    assert_eq!(starts.len(), 2, "one start per run");
+    assert!(
+        starts
+            .iter()
+            .any(|e| e.id > grants[0].id && e.dispatch_id == granted_at.dispatch_id),
+        "no dispatch_started after the grant"
+    );
+    // The provider saw the block exactly once: the second run's command was granted.
+    let blocked_requests = bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|b| b.contains("irreversible_requires_human:git_push"))
+        .count();
+    assert_eq!(blocked_requests, 1);
+}
+
 /// The mock with `first` as the reply to a request without a tool_result; every
 /// request body is kept in `bodies`. `first` may script several replies joined by
 /// `\u{1e}`: request n (n tool_results so far) gets reply n, later ones text.
@@ -334,7 +702,8 @@ impl Session {
         let url = mock_provider_with(first(&root), Arc::clone(&bodies));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
         cmd.args(["--interactive", "--input-format", "stream-json"]);
-        cmd.args(extra_args);
+        let root_str = root.to_str().expect("utf8 root");
+        cmd.args(extra_args.iter().map(|a| a.replace("{root}", root_str)));
         if approval_channel {
             cmd.arg("--approval-channel");
         }
@@ -1201,6 +1570,43 @@ fn a_session_dir_session_serves_a_written_file_under_its_pinned_root() {
     });
     assert_eq!(read["content"], "hello\n", "{read}");
     let (_, _, root) = session.finish(epoch, 3);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// chela#55 item 2: startup applies `--cwd` and THEN pins the session root, so the pin
+/// is the `--cwd` directory, not the directory chela was launched in. The agent writes
+/// `public.txt` under `{root}/ws`; the user's `read_file` serves it from there.
+/// A placement pin (startup was already right): mutants, pin before the chdir (the root
+/// is the launch dir, `read_file.io`) and no pin (`read_file.root_unpinned`).
+// Linux-only (chela#1008): the user's `read_file` frame needs the human channel, and
+// `--approval-channel` is refused off Linux (off it the read acks `no_human_channel`).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_session_root_is_the_cwd_flag_not_the_launch_dir() {
+    let first = |root: &Path| {
+        tool_call_sse(
+            "write_file",
+            &json!({"path": root.join("ws/public.txt"), "content": "hello\n"}),
+        )
+    };
+    let mut session = Session::start_full(
+        "cwd-pin",
+        first,
+        true,
+        &[],
+        &["--cwd", "{root}/ws"],
+        r#"{}"#,
+    );
+    session.send(json!({"type": "prompt", "id": "p1", "text": "write it"}));
+    let result = session.wait_for("tool_result", |e| e["type"] == "tool_result");
+    assert_eq!(result["is_error"], false, "{result}");
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    session.send(json!({"type": "read_file", "id": "r1", "path": "public.txt"}));
+    let read = session.wait_for("read_file_result r1", |e| {
+        e["type"] == "read_file_result" && e["id"] == "r1"
+    });
+    assert_eq!(read["content"], "hello\n", "{read}");
+    let (_, _, root) = session.finish();
     let _ = std::fs::remove_dir_all(root);
 }
 

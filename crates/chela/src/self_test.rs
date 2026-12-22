@@ -192,12 +192,6 @@ impl Drop for Scratch {
 
 /// Startup + checks against the real provider, all inside `scratch`.
 fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
-    // An opt-in event log, and the content store (CHELA_STORE_DIR wins over CHELA_HOME),
-    // would otherwise write outside the scratch dir.
-    std::env::remove_var("CHELA_EVENT_LOG");
-    std::env::set_var("CHELA_STORE_DIR", scratch.join("store"));
-    // A model that keeps retrying refused calls ends the turn, not the 25 s budget.
-    std::env::set_var("CHELA_MAX_ITERATIONS", "4");
     // Credential first for a precise message; later failures are named by last_fatal_error.
     let mut startup = |reason: String| emit(("startup", Err(reason)));
     let config = match chela_kernel::ChelaConfig::load() {
@@ -282,6 +276,12 @@ pub fn run() -> u8 {
         }
     };
     let dir = scratch.0.clone();
+    // Set before the worker thread exists (chela#279). An opt-in event log, and the content
+    // store (CHELA_STORE_DIR wins over CHELA_HOME), would otherwise write outside the scratch dir.
+    std::env::remove_var("CHELA_EVENT_LOG");
+    std::env::set_var("CHELA_STORE_DIR", dir.join("store"));
+    // A model that keeps retrying refused calls ends the turn, not the 25 s budget.
+    std::env::set_var("CHELA_MAX_ITERATIONS", "4");
     let checks = run_with_timeout(TIMEOUT, move |emit| real_checks(dir, emit));
     report(&checks, &mut std::io::stderr())
 }

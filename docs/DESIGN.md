@@ -1124,3 +1124,49 @@ index. It does not call `open_or_create`, `resume_latest` or `init_db`.
 **Accepted SQLite behaviour (review S1):** when a live writer is present, SQLite may rewrite
 the `-shm` content during an in-place read; that is expected SQLite behaviour, not a store
 write by `chela sessions`.
+
+## Orchestrator mode and legacy couplings (I4)
+
+The guarded epic files contain no task-state, soul-orchestra, or ping-reply logic
+of their own. The `i4_no_legacy_coupling` test checks literal strings, including
+comments, in the ledger, mail, supervisor, worker, gate, execution-kind, and
+CLI files it lists and their submodule directories. Files under `tests/` are excluded.
+It also bans the tokens `LegacyRoots::Include`, `task_state_root: Some` and
+`ping_reply_root: Some` in non-test `supervisor_cli.rs` (skipping only each
+`#[cfg(test)]` module's own block), and `task_state_root: Some` / `ping_reply_root: Some`
+in the named `main.rs` functions `resolve_startup_confinement`, `build_subagent_context`,
+`subagent_ceiling` and `foreign_supervisor_ceiling`; `supervisor_subagent_context` is
+scanned for all three tokens.
+
+Both `chela supervisor run` worker paths select `LegacyRoots::Exclude`: neither creates
+`$HOME/.task-state` or its `ping-reply` mailbox, and in-process workers receive
+neither root. In-process supervisor startup inside a rendered subagent carrying
+a legacy task-state grant is intentionally refused. Ordinary one-shot and
+interactive startup still select `LegacyRoots::Include` and retain both roots.
+The rendered ledger-worker child also starts in `LegacyRoots::Exclude`, selected by its
+`ledger-` parent call id. The foreign
+exec-claude launcher removes both grant variables but does not isolate the
+child's `HOME`. `chela tasks` touches neither root.
+The harness's own git and tmux children drop the grant too (`scrub_grant_std`), and the agent-sdk `claude` child drops every `CHELA_*` variable.
+
+No compatibility adapter ships. The existing integrations are:
+
+- `chela-tools/src/lib.rs`: exposes the reply and task-state tools and wires their dispatch.
+- `chela-kernel/src/callback.rs`: validates and delivers delegation replies through the mailbox.
+- `chela/src/main.rs`: sets up session roots, wires reply delivery, and names the soul-orchestra model registry in `--help`.
+- `chela-tools/src/file_ops.rs`: establishes and stores separate task-state and reply mailbox roots.
+- `chela-tools/src/await_reply.rs`: waits for replies in the caller's mailbox scope.
+- `chela-kernel/src/conversation.rs`: handles task-state tool calls and delegation context.
+- `chela-kernel/src/capability.rs`: renders the existing task-state and mailbox grant roots.
+- `chela-context/src/delegation.rs`: parses delegation messages and their reply paths.
+- `chela-tools/src/agents.rs`: opens and manages scoped reply mailbox directories.
+- `chela-transport/src/text.rs`: renders task-state tool activity without collapsing it into other tool runs.
+
+Other inventory hits are outside the guarded modules too:
+
+- `chela-providers/src/model_registry.rs`: looks for `soul-orchestra/models.lastgood.yaml` as the default model registry.
+- `chela-providers/src/provider.rs`: notes soul-orchestra compatibility in provider detection.
+- `chela-context/src/render.rs`: describes rendering task-state tool acknowledgements.
+- `chela-orchestrate/src/continue_session.rs`: describes passing a task-state digest in handoff context.
+- `chela-policy/src/lib.rs`: refers to task-state tools in a policy prompt.
+- `chela-context/src/session.rs`: has a task-state test fixture only.

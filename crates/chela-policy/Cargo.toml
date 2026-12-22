@@ -8,6 +8,9 @@ license.workspace = true
 # chela#1126: `process_registry::reset_shutdown_for_tests`, for another crate's tests.
 test-support = []
 
+[dev-dependencies]
+regex = { workspace = true }
+
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

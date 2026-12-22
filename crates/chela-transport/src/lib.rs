@@ -415,6 +415,13 @@ pub enum Event {
         path: String,
         errno: i32,
     },
+    /// chela#281 PR-281b: what a REPL slash command (`/orchestrate`, `/tasks`) answered, so a
+    /// client that never sees the child's stderr (chela-tui) can show it. Each line is already
+    /// redacted and one line long.
+    CommandReply {
+        command: String,
+        lines: Vec<String>,
+    },
     /// chela#651 P1d (K7): `propose_plan` put this plan to the human. A
     /// proposal answer must name `plan_id` AND echo `plan_hash`.
     PlanProposed {
@@ -484,7 +491,9 @@ pub enum Event {
     /// | `"compact_blocked"` | `"compact_hook_failed"` | `"post_compact_hook_failed"`
     /// | `"compact_veto_overridden"` | `"post_compact_context_added"`
     /// | `"compact_transcript_unavailable"` (chela#986: the transcript snapshot
-    /// could not be written; the hooks got `transcript_path=""`).
+    /// could not be written; the hooks got `transcript_path=""`)
+    /// | `"ledger_digest_shadow"` | `"ledger_digest_shadow_failed"` (chela#43 P6-b: the
+    /// ledger digest for the compaction hooks was made, or its error kind).
     /// chela-tui renders it; without it those outcomes were invisible there (the
     /// child's stderr goes to a log file shown only on exit).
     ///
@@ -611,7 +620,7 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         /// chela#999 PR-1: what started a `--proactive` wake turn (`timer`,
-        /// `background_done`, or both joined with `+`). Absent on human turns.
+        /// `background_done`, `mail`, or those present joined with `+`). Absent on human turns.
         #[serde(skip_serializing_if = "Option::is_none")]
         wake_source: Option<String>,
     },
@@ -834,6 +843,7 @@ impl Event {
             Self::UserShellResult { .. } => "user_shell_result",
             Self::ReadFileResult { .. } => "read_file_result",
             Self::SessionNote { .. } => "session_note",
+            Self::CommandReply { .. } => "command_reply",
             Self::PlanProposed { .. } => "plan_proposed",
             Self::PlanResolved { .. } => "plan_resolved",
             Self::PlanProgress { .. } => "plan_progress",
@@ -3199,6 +3209,23 @@ mod tests {
         assert_eq!(value["type"], "compact");
         assert_eq!(value["before_tokens"], 100);
         assert_eq!(value["after_tokens"], 50);
+    }
+
+    /// chela#281 PR-281b: a REPL command's reply is one `command_reply` event with its lines.
+    #[test]
+    fn command_reply_serialises_with_the_expected_shape() {
+        let (emitter, recorder) = emitter();
+        let event = Event::CommandReply {
+            command: "orchestrate".to_string(),
+            lines: vec!["first".to_string(), "second".to_string()],
+        };
+        assert_eq!(event.type_name(), "command_reply");
+        emitter.emit(&event).expect("emit");
+        let value: serde_json::Value =
+            serde_json::from_str(recorder.text().lines().next().expect("a line")).expect("json");
+        assert_eq!(value["type"], "command_reply");
+        assert_eq!(value["command"], "orchestrate");
+        assert_eq!(value["lines"], serde_json::json!(["first", "second"]));
     }
 
     /// chela#844 W3-2 round 2 (I2): the manual no-op/interrupted notice — the

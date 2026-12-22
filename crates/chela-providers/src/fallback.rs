@@ -42,7 +42,7 @@ use std::time::Duration;
 
 use chela_kernel::{
     ApiClient, ApiRequest, FailedCall, LiveSink, NoLiveSink, PingContext, RuntimeError,
-    StreamOutcome, TaskState,
+    StreamOutcome, TaskBudgetReset, TaskState,
 };
 
 /// Forwards one attempt's live text to the call's sink and records, in the caller's local
@@ -401,17 +401,28 @@ pub struct FallbackApiClient {
 }
 
 impl FallbackApiClient {
-    /// chela#1388 R3.2: a refused reset (carve outstanding) fails loudly.
-    fn try_reset_task_budget(&self) -> Result<(), RuntimeError> {
-        match &self.paid_budget {
-            Some(guard) => guard.reset().map_err(|error| {
-                RuntimeError::of_known_kind(
-                    format!("budget_reset_while_outstanding: {error}"),
-                    "budget_reset_while_outstanding",
-                )
-            }),
-            None => Ok(()),
+    /// chela#149 A2 (D1): the task budget reset is immediate and cannot fail. Children not
+    /// yet started or still running keep their carves reserved against the next task until
+    /// each is confirmed reaped (a leaked one stays held until the process exits); one stderr line says how much stays held, and the returned
+    /// [`TaskBudgetReset::KeptLiveReserve`] lets the runtime tell the observer (chela#47.1).
+    fn reset_task_budget_now(&self) -> TaskBudgetReset {
+        let Some(guard) = &self.paid_budget else {
+            return TaskBudgetReset::NoBudget;
+        };
+        let held = guard.reset().held_by_live_children;
+        if held == 0 {
+            return TaskBudgetReset::Applied;
         }
+        push_note(
+            &self.notes,
+            format!(
+                "[chela] WARNING: task budget reset: {} USD stays reserved by subagents still \
+                 starting or running, freed only when each is confirmed reaped, and held until the \
+                 process exits if leaked",
+                chela_context::paid_budget::micros_to_usd(held)
+            ),
+        );
+        TaskBudgetReset::KeptLiveReserve
     }
 
     pub fn with_paid_budget(
@@ -420,6 +431,13 @@ impl FallbackApiClient {
     ) -> Self {
         self.paid_budget = guard;
         self
+    }
+
+    /// The paid-API task guard wired by [`Self::with_paid_budget`] (chela#43 P3-a2b-2), for
+    /// the wiring parity check that the subagent ceiling carves from the same `Arc`.
+    #[must_use]
+    pub fn paid_budget_guard(&self) -> Option<&Arc<chela_context::paid_budget::TaskGuard>> {
+        self.paid_budget.as_ref()
     }
 
     /// Start with the primary model as a single-model group.
@@ -1030,19 +1048,20 @@ impl ApiClient for FallbackApiClient {
         calls
     }
 
-    fn reset_task_budget(&mut self) {
-        if let Err(error) = self.try_reset_task_budget() {
-            let _ = writeln!(std::io::stderr(), "[chela] WARNING: {error}");
-        }
+    fn reset_task_budget(&mut self) -> TaskBudgetReset {
+        self.reset_task_budget_now()
     }
 
     fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
-        self.try_reset_task_budget()?;
+        // chela#47.2 (chela#149 A2): the only fallible steps, the per-client resets, run first;
+        // the budget reset after them cannot fail, so an error leaves the task budget and this
+        // wrapper's state as they were, and a success resets both.
         for group in &mut self.groups {
             for model in &mut group.models {
                 model.client.reset_conversation()?;
             }
         }
+        let _ = self.reset_task_budget_now();
         // chela#627: the active position is the operator's choice — kept.
         self.current_ping = None;
         self.current_task_state = None;
@@ -1774,6 +1793,7 @@ mod tests {
         ApiRequest {
             system_prompt: Vec::new(),
             task_state: None,
+            ledger_block: None,
             messages: Vec::new(),
         }
     }
@@ -1822,27 +1842,146 @@ mod tests {
         assert!(fb.flat_rate());
     }
 
-    /// chela#1388 R3.2: a conversation reset fails loudly while a carve is outstanding, and an
-    /// unsettled reservation does not block it.
+    /// chela#47.1 (chela#149 A2, D1): a task-end reset while a child is live is immediate; the
+    /// child's carve stays reserved until it ends, one stderr line says so, and task end is
+    /// told `KeptLiveReserve`. Whether the child starts (charge) or not (refund), its end frees
+    /// the reserve and leaves the new task's own spend alone.
     #[test]
-    fn reset_conversation_fails_while_a_budget_carve_is_outstanding() {
-        use chela_context::paid_budget::{BudgetLedger, SendGuard, TaskGuard};
+    fn reset_task_budget_is_immediate_and_keeps_live_children_reserved() {
+        use chela_context::paid_budget::{BudgetLedger, SendGuard, Settlement, TaskGuard};
+        use chela_kernel::TaskBudgetReset;
+        let path = std::env::temp_dir().join(format!("reset-live-{}.db", std::process::id()));
+        for started in [true, false] {
+            let ledger = BudgetLedger::new(path.clone(), 1_000_000);
+            let guard = Arc::new(TaskGuard::new(ledger, None, Some(10)));
+            let client = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+            let mut fb = wrapper(vec![client], vec![1], RecordingSleeper::default())
+                .with_paid_budget(Some(guard.clone()));
+            let notes = Arc::new(Mutex::new(Vec::new()));
+            fb.notes = Some(notes.clone());
+            let child = guard.carve(Some(5)).unwrap();
+            // Not started: the carve stays live (uncharged) until it is refunded below.
+            let (running, unstarted) = if started {
+                (Some(child.charge()), None)
+            } else {
+                (None, Some(child))
+            };
+            assert_eq!(fb.reset_task_budget(), TaskBudgetReset::KeptLiveReserve);
+            let lines = notes.lock().unwrap().clone();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].contains("0.000005 USD stays reserved"),
+                "{lines:?}"
+            );
+            assert_eq!(guard.remaining(), Some(5), "started={started}");
+            let next = guard.reserve(4).unwrap();
+            guard.settle(next, Settlement::ActualMicros(4)).unwrap();
+            drop((running, unstarted));
+            assert_eq!(guard.remaining(), Some(6), "started={started}");
+        }
+    }
 
+    /// chela#47.1: with no live child, reset_task_budget just resets (no stderr line).
+    #[test]
+    fn reset_task_budget_applies_immediately_with_no_live_carve() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        use chela_kernel::TaskBudgetReset;
+        let ledger = BudgetLedger::new(
+            std::env::temp_dir().join(format!("reset-idle-{}.db", std::process::id())),
+            1_000_000,
+        );
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(10)));
+        drop(guard.carve(Some(3)).unwrap().charge());
+        let client = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(vec![client], vec![1], RecordingSleeper::default())
+            .with_paid_budget(Some(guard.clone()));
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        fb.notes = Some(notes.clone());
+        assert_eq!(guard.remaining(), Some(7));
+        assert_eq!(fb.reset_task_budget(), TaskBudgetReset::Applied);
+        assert_eq!(guard.remaining(), Some(10));
+        assert!(
+            notes.lock().unwrap().is_empty(),
+            "{:?}",
+            notes.lock().unwrap()
+        );
+    }
+
+    /// chela#47.2: the budget reset is committed only after every per-client reset succeeded:
+    /// a client whose reset fails leaves the task balance and the wrapper state untouched.
+    /// Mutation: the budget reset moved back before the client resets reds this.
+    #[test]
+    fn reset_conversation_keeps_the_budget_when_a_client_reset_fails() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        struct FailsReset;
+        impl ApiClient for FailsReset {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                unreachable!("not streamed in this test")
+            }
+            fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
+                Err(RuntimeError::of_known_kind(
+                    "client reset failed",
+                    "test_reset",
+                ))
+            }
+        }
+        let ledger = BudgetLedger::new(
+            std::env::temp_dir().join(format!("reset-order-{}.db", std::process::id())),
+            1_000_000,
+        );
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(10)));
+        drop(guard.carve(Some(3)).unwrap().charge());
+        let mut fb = FallbackApiClient::new("provider".into(), Box::new(FailsReset), "m".into())
+            .with_paid_budget(Some(guard.clone()));
+        fb.current_task_state = Some(TaskState::new("goal"));
+        assert_eq!(guard.remaining(), Some(7));
+        let error = fb.reset_conversation().expect_err("client reset fails");
+        assert_eq!(error.kind(), "test_reset");
+        assert_eq!(
+            guard.remaining(),
+            Some(7),
+            "the budget reset must not commit"
+        );
+        assert!(fb.current_task_state.is_some(), "wrapper state kept");
+    }
+
+    /// chela#47.2 (chela#149 A2-B5): `reset_conversation` with a child carve live (the case that
+    /// failed half-way before) resets every client and the task budget, with the carve kept
+    /// reserved; nothing is left half-reset.
+    #[test]
+    fn reset_conversation_with_a_live_carve_resets_clients_and_budget() {
+        use chela_context::paid_budget::{BudgetLedger, SendGuard, TaskGuard};
+        struct CountsResets(Arc<Mutex<usize>>);
+        impl ApiClient for CountsResets {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                unreachable!("not streamed in this test")
+            }
+            fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
+                *self.0.lock().unwrap() += 1;
+                Ok(())
+            }
+        }
         let ledger = BudgetLedger::new(
             std::env::temp_dir().join(format!("reset-outstanding-{}.db", std::process::id())),
             1_000_000,
         );
         let guard = Arc::new(TaskGuard::new(ledger, None, Some(10)));
-        let client = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
-        let mut fb = wrapper(vec![client], vec![1], RecordingSleeper::default())
+        let resets = Arc::new(Mutex::new(0));
+        let client = Box::new(CountsResets(resets.clone()));
+        let mut fb = FallbackApiClient::new("provider".into(), client, "m".into())
             .with_paid_budget(Some(guard.clone()));
-        let _abandoned = guard.reserve(5).unwrap();
+        fb.current_task_state = Some(TaskState::new("goal"));
+        let _abandoned = guard.reserve(2).unwrap();
         let child = guard.carve(Some(5)).unwrap();
-        let error = fb.reset_conversation().expect_err("reset must be refused");
-        assert_eq!(error.kind(), "budget_reset_while_outstanding");
-        child.charge();
         fb.reset_conversation()
-            .expect("reset with only an abandoned reservation");
+            .expect("a live carve never refuses the reset");
+        assert_eq!(*resets.lock().unwrap(), 1);
+        assert!(fb.current_task_state.is_none());
+        // Before: 10 - 2 (parent) - 5 (carve) = 3. After: the parent's spend is reset and
+        // the live carve stays reserved.
+        assert_eq!(guard.remaining(), Some(5), "the live carve stays reserved");
+        drop(child);
+        assert_eq!(guard.remaining(), Some(10));
     }
 
     #[test]
@@ -4309,6 +4448,7 @@ mod tests {
         let result = fb.stream(ApiRequest {
             system_prompt: Vec::new(),
             task_state: None,
+            ledger_block: None,
             messages: Vec::new(),
         });
         assert!(result.is_err(), "fixture: the active client must fail");

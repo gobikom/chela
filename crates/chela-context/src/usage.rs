@@ -1543,6 +1543,7 @@ mod tests {
             vec![ConversationMessage {
                 id: 1,
                 origin: crate::session::MessageOrigin::Prompt,
+                mail_ids: Vec::new(),
                 role: MessageRole::Assistant,
                 blocks: vec![ContentBlock::Text {
                     text: "done".to_string(),

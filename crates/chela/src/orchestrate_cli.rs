@@ -1,0 +1,1745 @@
+//! Cwd-scoped batch intake and a ledger-only read model over the supervisor.
+use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use chela_context::ledger::{
+    self, EventKind, Ledger, LedgerError, ListFilter, NewTask, SystemClock, TaskRow, TaskStatus,
+};
+use chela_context::mailbox;
+use chela_context::redactor::SecretRedactor;
+use chela_context::worker_result::CostSummary;
+use chela_context::{open_read_only, SessionStore};
+use chela_kernel::gate::sanitize_reason;
+use chela_kernel::supervisor::TickOutcome;
+use chela_transport::ExitCode;
+use rusqlite::Connection;
+use serde::Deserialize;
+use serde_json::{json, value::RawValue, Value};
+
+use crate::orchestrate_issues;
+use crate::supervisor_cli::{
+    self, LoopHooks, SupervisorCliOptions, SupervisorExit, WorkerChoice, ORCHESTRATE_PREFIX,
+};
+use crate::tasks_cli::{
+    first_human_decision, gate_request, irreversible_approval_check, irreversible_repeat,
+    worker_label,
+};
+
+const FILE_MAX: u64 = 1024 * 1024;
+/// #254: the report's mail line. Rows are joined by dispatch id from the `mail_dispatch` side
+/// table; the only producer is the supervisor nudge, and the inbound adapter bridge is not built.
+fn mail_line(rows: Option<usize>) -> String {
+    match rows {
+        None => "mail: not available (store predates dispatch-correlated mail)".into(),
+        Some(0) => "mail: 0 rows joined by dispatch id (producer: supervisor nudge only; inbound adapter bridge not built)".into(),
+        Some(n) => format!("mail: {n} rows joined by dispatch id (bodies not shown)"),
+    }
+}
+const FOREIGN_SCOPE: &str = "chela gates dispatch and result acceptance only; tool calls inside the Claude harness are not gated by chela";
+const NATIVE_SCOPE: &str = "chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in bash/monitor_start (a command-text check); it checks agent launches lexically in bash, monitor_start, and skill run, and refuses native delegation tools in supervised children (see README \"Irreversible actions in supervised children\")";
+
+/// Where a batch comes from: a JSON file, or GitHub issues fetched through `--gh-bin` (#253).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Source {
+    File(PathBuf),
+    Issues(Issues),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Issues {
+    numbers: Vec<u64>,
+    repo: String,
+    batch_id: String,
+    gh_bin: PathBuf,
+    /// The subagent type for the in-process worker; foreign workers take none.
+    agent: Option<String>,
+    allow_external: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum OrchestrateOptions {
+    Batch {
+        source: Source,
+        worker: WorkerChoice,
+        bin: Option<PathBuf>,
+        quiet: bool,
+        gate_file: Option<PathBuf>,
+        /// chela#282: concurrent supervisor slots, 1..=8 (1 = today's single loop).
+        max_parallel: u8,
+    },
+    Report {
+        id: String,
+        json: bool,
+    },
+}
+
+impl OrchestrateOptions {
+    pub(crate) fn parse(args: &[String]) -> Result<Self, String> {
+        let mut flags = HashMap::new();
+        let mut args = args.iter().map(String::as_str);
+        while let Some(flag) = args.next() {
+            let value = match flag {
+                "--quiet" | "--json" | "--allow-external-author" => "",
+                "--batch" | "--report" | "--worker" | "--claude-bin" | "--gate-file"
+                | "--issues" | "--repo" | "--batch-id" | "--gh-bin" | "--agent"
+                | "--max-parallel" => args
+                    .next()
+                    .filter(|v| !v.is_empty() && (flag == "--report" || !v.starts_with("--")))
+                    .ok_or_else(|| format!("chela orchestrate: {flag} requires a value"))?,
+                _ => return Err("chela orchestrate: unknown argument".into()),
+            };
+            if flags.insert(flag, value).is_some() {
+                return Err(format!("chela orchestrate: duplicate flag {flag}"));
+            }
+        }
+        let usage = |e: String| format!("chela orchestrate: {e}");
+        let mode = (
+            flags.remove("--batch"),
+            flags.remove("--report"),
+            flags.remove("--issues"),
+        );
+        let parsed =
+            match mode {
+                (Some(_), None, None) | (None, None, Some(_)) => {
+                    let worker = flags
+                        .remove("--worker")
+                        .map_or(WorkerChoice::InProcess, WorkerChoice::from_name);
+                    let bin = flags.remove("--claude-bin").map(WorkerChoice::parse_bin);
+                    let bin = bin.transpose().map_err(usage)?;
+                    worker.validate_bin(bin.is_some()).map_err(usage)?;
+                    let source = match mode {
+                        (Some(path), ..) => Source::File(path.into()),
+                        (_, _, Some(list)) => {
+                            Source::Issues(Self::issues(list, &mut flags, &worker).map_err(usage)?)
+                        }
+                        _ => unreachable!(),
+                    };
+                    Self::Batch {
+                        source,
+                        worker,
+                        bin,
+                        quiet: flags.remove("--quiet").is_some(),
+                        gate_file: flags.remove("--gate-file").map(PathBuf::from),
+                        max_parallel: flags
+                            .remove("--max-parallel")
+                            .map_or(Ok(1), parse_parallel)
+                            .map_err(usage)?,
+                    }
+                }
+                (None, Some(id), None) if valid_id(id) => Self::Report {
+                    id: id.into(),
+                    json: flags.remove("--json").is_some(),
+                },
+                _ => return Err(
+                    "chela orchestrate: specify --batch FILE, --issues N,... or --report BATCH_ID"
+                        .into(),
+                ),
+            };
+        if !flags.is_empty() {
+            return Err("chela orchestrate: flags do not match the selected mode".into());
+        }
+        Ok(parsed)
+    }
+
+    /// chela#281: the batch id and a one-line summary of a start request, read the way the
+    /// child will read it. `--report` is not a start.
+    pub(crate) fn start_summary(&self) -> Result<(String, String), String> {
+        let Self::Batch { source, worker, .. } = self else {
+            return Err("use /orchestrate status ID, not --report".into());
+        };
+        let name = match worker {
+            WorkerChoice::InProcess => "in-process",
+            WorkerChoice::ExecClaude => "exec-claude",
+            WorkerChoice::Named(n) => n,
+        };
+        let (id, what) = match source {
+            Source::File(path) => {
+                // A FIFO or device would block the REPL thread in the read below.
+                if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+                    return Err(format!("{}: not a regular file", path.display()));
+                }
+                let b = load_batch(path, worker).map_err(|e| format!("{}: {e}", path.display()))?;
+                (b.batch_id, format!("{} tasks", b.tasks.len()))
+            }
+            Source::Issues(i) => (i.batch_id.clone(), format!("{} issues", i.numbers.len())),
+        };
+        Ok((id, format!("worker {name}, {what}")))
+    }
+
+    fn issues(
+        list: &str,
+        flags: &mut HashMap<&str, &str>,
+        worker: &WorkerChoice,
+    ) -> Result<Issues, String> {
+        let mut need = |flag: &str| {
+            flags
+                .remove(flag)
+                .ok_or_else(|| format!("--issues requires {flag}"))
+        };
+        let repo = need("--repo")?.to_string();
+        let batch_id = need("--batch-id")?.to_string();
+        let gh_bin = orchestrate_issues::parse_gh_bin(need("--gh-bin")?)?;
+        if !orchestrate_issues::valid_repo(&repo) {
+            return Err("--repo must be OWNER/NAME".into());
+        }
+        if !valid_id(&batch_id) {
+            return Err("--batch-id must match [A-Za-z0-9._-]{1,64}".into());
+        }
+        let agent = flags.remove("--agent").map(str::to_string);
+        match (worker, &agent) {
+            (WorkerChoice::InProcess, None) => {
+                return Err("the in-process worker needs --agent NAME (the subagent type)".into())
+            }
+            (WorkerChoice::InProcess, Some(a)) if !valid_id(a) => {
+                return Err("--agent must match [A-Za-z0-9._-]{1,64}".into())
+            }
+            (WorkerChoice::InProcess, _) => {}
+            (_, Some(_)) => return Err("--agent applies only to the in-process worker".into()),
+            _ => {}
+        }
+        Ok(Issues {
+            numbers: orchestrate_issues::parse_numbers(list)?,
+            repo,
+            batch_id,
+            gh_bin,
+            agent,
+            allow_external: flags.remove("--allow-external-author").is_some(),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    batch_id: String,
+    max_attempts: Option<u32>,
+    #[serde(deserialize_with = "decode_tasks")]
+    tasks: Vec<BatchTask>,
+}
+
+fn decode_tasks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BatchTask>, D::Error> {
+    Vec::<&RawValue>::deserialize(d)?
+        .into_iter()
+        .map(|raw| {
+            if !raw.get().starts_with('{') {
+                return Err(serde::de::Error::custom("task must be a JSON object"));
+            }
+            serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchTask {
+    key: String,
+    spec: Box<RawValue>,
+    max_attempts: Option<u32>,
+}
+
+fn valid_id(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn load_batch(path: &Path, worker: &WorkerChoice) -> Result<Batch, String> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(FILE_MAX + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > FILE_MAX {
+        return Err("file exceeds 1 MiB".into());
+    }
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err("batch must be a JSON object".into());
+    }
+    let batch: Batch = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    validate_batch(batch, worker)
+}
+
+/// The checks every batch passes, whether it came from a file or from issues.
+fn validate_batch(batch: Batch, worker: &WorkerChoice) -> Result<Batch, String> {
+    if !valid_id(&batch.batch_id) {
+        return Err("batch_id must match [A-Za-z0-9._-]{1,64}".into());
+    }
+    if !(1..=500).contains(&batch.tasks.len()) {
+        return Err("batch must contain 1..=500 tasks".into());
+    }
+    let valid_attempts = |n: u32| (1..=100).contains(&n);
+    if !valid_attempts(batch.max_attempts.unwrap_or(3)) {
+        return Err("max_attempts must be 1..=100".into());
+    }
+    let validate = match worker {
+        WorkerChoice::InProcess => chela_tools::worker_inproc::validate_spec_json,
+        _ => chela_tools::worker_exec::validate_spec_json,
+    };
+    let mut keys = BTreeSet::new();
+    for task in &batch.tasks {
+        let error = |e: &str| format!("task {}: {e}", task.key);
+        if !valid_id(&task.key) {
+            return Err(error("key must match [A-Za-z0-9._-]{1,64}"));
+        }
+        if !keys.insert(&task.key) {
+            return Err(error("duplicate key"));
+        }
+        if !valid_attempts(task.max_attempts.unwrap_or(3)) {
+            return Err(error("max_attempts must be 1..=100"));
+        }
+        if task.spec.get().len() > 64 * 1024 {
+            return Err(error("spec exceeds 64 KiB"));
+        }
+        if !task.spec.get().starts_with('{') {
+            return Err(error("spec must be a JSON object"));
+        }
+        validate(task.spec.get()).map_err(|e| error(&e))?;
+    }
+    Ok(batch)
+}
+
+/// One stderr line saying a resume does not behave as this command line suggests. The behaviour
+/// itself never changes: the recorded batch wins.
+fn warn_resume_differs(err: &mut dyn Write, note: &str) {
+    let _ = writeln!(err, "orchestrate: {note}");
+}
+
+/// The flags of an `--issues` resume that disagree with the recorded spec: `--repo` and
+/// `--agent` are read back from it; `--allow-external-author` is not recorded, so passing it
+/// can only be ignored.
+fn resume_differences(recorded_spec: &str, i: &Issues) -> Vec<String> {
+    let spec: Value = serde_json::from_str(recorded_spec).unwrap_or_default();
+    let agent = spec["agent"]["subagent_type"].as_str();
+    let prompt = spec["agent"]["prompt"]
+        .as_str()
+        .or_else(|| spec["prompt"].as_str())
+        .unwrap_or_default();
+    let repo = prompt
+        .lines()
+        .next()
+        .and_then(|first| first.rsplit_once(" of "))
+        .map(|(_, repo)| repo.trim_end_matches('.'));
+    let note = |flag: &str, recorded: &str, new: &str| {
+        format!("resume uses the recorded {flag} ({recorded}); the new value {new} is ignored")
+    };
+    let mut out = Vec::new();
+    if let Some(repo) = repo.filter(|repo| !repo.eq_ignore_ascii_case(&i.repo)) {
+        out.push(note("--repo", repo, &i.repo));
+    }
+    if agent != i.agent.as_deref() {
+        out.push(note(
+            "--agent",
+            agent.unwrap_or("none"),
+            i.agent.as_deref().unwrap_or("none"),
+        ));
+    }
+    if i.allow_external {
+        out.push(note("--allow-external-author", "not recorded", "true"));
+    }
+    out
+}
+
+/// A-L3 (#264): did an earlier run of this batch decide with an operator rules file?
+fn gate_file_used_before(id: &str) -> bool {
+    let check = || -> Result<bool, String> {
+        let Some(rows) = recorded_rows(id)? else {
+            return Ok(false);
+        };
+        let db = open_read_only(&SessionStore::default_path()).map_err(|e| e.to_string())?;
+        for row in rows {
+            let events = ledger::events_of_kind(&db, row.id, EventKind::GateDecision)
+                .map_err(|e| e.to_string())?;
+            for event in events {
+                let payload: Value = serde_json::from_str(&event.payload_json).unwrap_or_default();
+                if payload["by"]
+                    .as_str()
+                    .is_some_and(|by| by.starts_with("rules:"))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+    check().unwrap_or(false)
+}
+
+/// #253: the batch for `--issues`. A batch already recorded in the ledger is rebuilt from its
+/// stored specs without any fetch; otherwise each issue is fetched, checked and fenced, and
+/// nothing is returned unless every one passed (all or nothing, before any ledger write).
+fn intake(
+    i: &Issues,
+    worker: &WorkerChoice,
+    gate_file: Option<&Path>,
+    r: &SecretRedactor,
+    err: &mut dyn Write,
+) -> Result<Batch, String> {
+    // An unloadable gate file refuses the run before any `gh` call (I3-orch c).
+    if let Some(Err(e)) = gate_file.map(chela_kernel::gate_rules::load_rules) {
+        return Err(e);
+    }
+    let id = &i.batch_id;
+    let wanted: BTreeSet<String> = i.numbers.iter().map(|n| format!("issue-{n}")).collect();
+    let raw = |spec: String| RawValue::from_string(spec).map_err(|e| e.to_string());
+    let tasks = if let Some(rows) = recorded_rows(id)? {
+        let have: BTreeSet<String> = rows
+            .iter()
+            .filter_map(|row| row.dedupe_key.clone())
+            .collect();
+        if have != wanted {
+            let join = |a: &BTreeSet<String>, b: &BTreeSet<String>| {
+                a.difference(b).cloned().collect::<Vec<_>>().join(",")
+            };
+            return Err(format!(
+                "batch {id} membership changed (added: {}; removed: {}); use a new batch_id",
+                join(&wanted, &have),
+                join(&have, &wanted)
+            ));
+        }
+        let _ = writeln!(
+            err,
+            "[chela] orchestrate {id}: using recorded snapshot (no fetch)"
+        );
+        if let Some(first) = rows.first() {
+            for note in resume_differences(&first.spec_json, i) {
+                warn_resume_differs(err, &safe_reason(r, &note));
+            }
+        }
+        rows.into_iter()
+            .map(|row| {
+                Ok(BatchTask {
+                    key: row.dedupe_key.unwrap_or_default(),
+                    spec: raw(row.spec_json)?,
+                    max_attempts: Some(row.max_attempts),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        let mut tasks = Vec::new();
+        let mut fetched = Vec::new();
+        for &n in &i.numbers {
+            let issue = orchestrate_issues::fetch(&i.gh_bin, &i.repo, n, i.allow_external)?;
+            let prompt = orchestrate_issues::prompt(&i.repo, &issue)?;
+            let spec = orchestrate_issues::spec(i.agent.as_deref(), n, &prompt);
+            let title = safe_reason(r, &orchestrate_issues::clean_title(&issue.title));
+            fetched.push(format!(
+                "[chela] orchestrate {id}: fetched #{n} \"{title}\" ({} bytes, author {})",
+                issue.body.len(),
+                safe_reason(r, &issue.association)
+            ));
+            tasks.push(BatchTask {
+                key: format!("issue-{n}"),
+                spec: raw(spec)?,
+                max_attempts: None,
+            });
+        }
+        // Reported only now that every issue passed: a refused intake took nothing in.
+        for line in fetched {
+            let _ = writeln!(err, "{line}");
+        }
+        tasks
+    };
+    validate_batch(
+        Batch {
+            batch_id: id.clone(),
+            max_attempts: None,
+            tasks,
+        },
+        worker,
+    )
+}
+
+/// The tasks already recorded for batch `id` in this cwd, in ledger order; `None` when there
+/// is no store, no ledger or no row, so the caller fetches.
+fn recorded_rows(id: &str) -> Result<Option<Vec<TaskRow>>, String> {
+    let path = SessionStore::default_path();
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cwd = ledger::canonical_cwd(&cwd).map_err(|e| e.to_string())?;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let db = open_read_only(&path).map_err(|e| e.to_string())?;
+    if !ledger::tables_present(&db).map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    let scope = Scope {
+        cwd: cwd.as_str(),
+        id,
+    };
+    let rows = scope.rows(&db)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    scope.keys(&rows).ok_or_else(|| {
+        format!(
+            "queue {} holds rows that are not in this batch",
+            scope.queue()
+        )
+    })?;
+    Ok(Some(rows))
+}
+
+struct Scope<'a> {
+    cwd: &'a str,
+    id: &'a str,
+}
+
+impl Scope<'_> {
+    fn queue(&self) -> String {
+        format!("{ORCHESTRATE_PREFIX}{}", self.id)
+    }
+
+    #[rustfmt::skip] // Keep the selector adjacent to its scope parameters.
+    fn rows(&self, db: &Connection) -> Result<Vec<TaskRow>, String> {
+        let filter = ListFilter { cwd: Some(self.cwd.into()), queue: Some(self.queue()), limit: 1000, ..ListFilter::default() };
+        let mut rows = ledger::list(db, &filter).map_err(|e| e.to_string())?;
+        if rows.len() == 1000 {
+            return Err(format!("queue {} exceeds the complete read limit", self.queue()));
+        }
+        rows.sort_unstable_by_key(|row| row.id);
+        Ok(rows)
+    }
+
+    fn keys<'a>(&self, rows: &'a [TaskRow]) -> Option<BTreeSet<&'a str>> {
+        rows.iter()
+            .map(|row| {
+                (row.batch_id.as_deref() == Some(self.id))
+                    .then_some(row.dedupe_key.as_deref())
+                    .flatten()
+            })
+            .collect()
+    }
+
+    fn submit(&self, db: &mut Connection, batch: &Batch, label: &str) -> Result<(), String> {
+        let keys: BTreeSet<_> = batch.tasks.iter().map(|task| task.key.as_str()).collect();
+        let old = self.rows(db)?;
+        let queue = self.queue();
+        let old_keys = self
+            .keys(&old)
+            .ok_or_else(|| format!("queue {queue} holds rows that are not in this batch file"))?;
+        if !old.is_empty() && old_keys != keys {
+            let differences = |a: &BTreeSet<&str>, b: &BTreeSet<&str>| {
+                a.difference(b).copied().collect::<Vec<_>>().join(",")
+            };
+            return Err(format!(
+                "batch {} membership changed (added: {}; removed: {}); use a new batch_id",
+                self.id,
+                differences(&keys, &old_keys),
+                differences(&old_keys, &keys)
+            ));
+        }
+        for row in &old {
+            for event in ledger::events_of_kind(db, row.id, EventKind::DispatchStarted)
+                .map_err(|e| e.to_string())?
+            {
+                let event: Value = serde_json::from_str(&event.payload_json).unwrap_or_default();
+                if let Some(previous) = event["worker"]
+                    .as_str()
+                    .filter(|v| *v != "unknown" && *v != label)
+                {
+                    return Err(format!(
+                        "batch {} was dispatched with worker {previous}; rerun with that worker",
+                        self.id
+                    ));
+                }
+            }
+        }
+        let tasks: Vec<_> = batch
+            .tasks
+            .iter()
+            .map(|task| NewTask {
+                cwd: self.cwd.into(),
+                queue: self.queue(),
+                batch_id: Some(self.id.into()),
+                dedupe_key: Some(task.key.clone()),
+                spec_json: task.spec.get().into(),
+                max_attempts: task.max_attempts.or(batch.max_attempts).unwrap_or(3),
+            })
+            .collect();
+        Ledger::new(db, &SystemClock).submit_batch(&tasks, "orchestrate").map_err(|e| {
+            match &e {
+                LedgerError::Batch { index, source } if matches!(**source, LedgerError::DedupeConflict { .. }) => {
+                    let key = &batch.tasks[*index].key;
+                    format!("task {key}: spec, max_attempts or batch differs from the recorded batch (byte comparison); use a new batch_id")
+                }
+                _ => e.to_string(),
+            }
+        })?;
+        if self.keys(&self.rows(db)?).as_ref() != Some(&keys) {
+            return Err(format!(
+                "batch {} was modified concurrently; not driving",
+                self.id
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Counts {
+    done: usize,
+    failed: usize,
+    cancelled: usize,
+    waiting: usize,
+    stuck: usize,
+    active: usize,
+    queued: usize,
+}
+
+impl Counts {
+    #[rustfmt::skip]
+    fn progress(self, id: &str, total: usize, err: &mut dyn Write) {
+        let Self { done, failed, cancelled, waiting, stuck, active, queued } = self;
+        let _ = writeln!(err, "[chela] orchestrate {id}: {done}/{total} done · {failed} failed · {cancelled} cancelled · {waiting} waiting · {stuck} stuck · {active} active · {queued} queued");
+    }
+
+    fn settled(self) -> Option<ExitCode> {
+        (self.active == 0 && self.queued == 0).then_some(if self.waiting > 0 {
+            ExitCode::Blocked
+        } else if self.stuck + self.failed + self.cancelled > 0 {
+            ExitCode::TaskFailed
+        } else {
+            ExitCode::Clean
+        })
+    }
+}
+
+struct Snapshot {
+    tasks: Vec<(TaskRow, &'static str, Option<Value>)>,
+    counts: Counts,
+}
+
+impl Snapshot {
+    fn read(rows: Vec<TaskRow>, db: &Connection) -> Result<Self, String> {
+        let mut counts = Counts::default();
+        let mut tasks = Vec::new();
+        for task in rows {
+            let request = if task.status == TaskStatus::Blocked {
+                gate_request(db, &task).map_err(|e| e.to_string())?
+            } else {
+                None
+            };
+            let (status, count) = match task.status {
+                TaskStatus::Done => ("done", &mut counts.done),
+                TaskStatus::Failed => ("failed", &mut counts.failed),
+                TaskStatus::Cancelled => ("cancelled", &mut counts.cancelled),
+                TaskStatus::Leased | TaskStatus::Running => ("active", &mut counts.active),
+                TaskStatus::Blocked if request.is_some() => ("waiting", &mut counts.waiting),
+                TaskStatus::Queued if task.attempt < task.max_attempts => {
+                    ("queued", &mut counts.queued)
+                }
+                TaskStatus::Queued | TaskStatus::Blocked => ("stuck", &mut counts.stuck),
+            };
+            *count += 1;
+            tasks.push((task, status, request));
+        }
+        Ok(Self { tasks, counts })
+    }
+}
+
+/// `--max-parallel N`: digits only, 1..=8.
+fn parse_parallel(value: &str) -> Result<u8, String> {
+    let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    value
+        .parse::<u8>()
+        .ok()
+        .filter(|n| digits && (1..=8).contains(n))
+        .ok_or_else(|| "--max-parallel must be an integer 1..=8".into())
+}
+
+/// Whether `cwd` or an ancestor holds a `.git` entry (a directory, or a file for a worktree).
+fn in_git_work_tree(cwd: &str) -> bool {
+    Path::new(cwd)
+        .ancestors()
+        .any(|dir| dir.join(".git").exists())
+}
+
+struct Observer {
+    batch: Batch,
+    max_parallel: u8,
+    path: PathBuf,
+    cwd: String,
+    quiet: bool,
+    db: Option<Connection>,
+    redactor: SecretRedactor,
+    previous: Option<Counts>,
+    failures: u8,
+    report: Option<BatchReport>,
+    /// The batch driver lock (chela#256), held until the process ends.
+    lock: Option<File>,
+}
+
+impl LoopHooks for Observer {
+    fn before_loop(
+        &mut self,
+        writer: &mut Connection,
+        cwd: &str,
+        label: &str,
+        r: &SecretRedactor,
+        err: &mut dyn Write,
+    ) -> Result<(), SupervisorExit> {
+        let id = &self.batch.batch_id;
+        let scope = Scope { cwd, id };
+        // One driver per batch, taken before any ledger write (chela#256).
+        let home = self.path.parent().unwrap_or(Path::new("."));
+        match crate::batch_lock::acquire(home, cwd, id) {
+            Ok((file, _)) => self.lock = Some(file),
+            Err(crate::batch_lock::LockError::Busy(lock)) => {
+                let msg = format!(
+                    "another chela orchestrate is driving batch {id} (lock {}); not driving",
+                    lock.display()
+                );
+                return Err(diagnostic(err, r, ExitCode::PolicyBlock, &msg));
+            }
+            Err(crate::batch_lock::LockError::Io(e)) => {
+                let msg = format!("cannot take the batch driver lock: {e}");
+                return Err(diagnostic(err, r, ExitCode::TaskFailed, &msg));
+            }
+        }
+        let db =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e.to_string()))?;
+        scope
+            .submit(writer, &self.batch, label)
+            .map_err(|e| diagnostic(err, r, ExitCode::PolicyBlock, &e))?;
+        self.redactor = r.clone();
+        self.cwd = cwd.into();
+        self.db = Some(db);
+        let scope_note = if label.starts_with("exec-claude") {
+            FOREIGN_SCOPE
+        } else {
+            NATIVE_SCOPE
+        };
+        let _ = writeln!(
+            err,
+            "[chela] orchestrate {id}: worker {label} — gate scope: {scope_note}"
+        );
+        let n = self.max_parallel;
+        if n > 1 {
+            if !self.quiet {
+                let _ = writeln!(err, "[chela] orchestrate {id}: max parallel {n}");
+            }
+            if in_git_work_tree(cwd) {
+                let _ = writeln!(err, "[chela] orchestrate {id}: warning: {n} tasks may run at once in one git checkout; keep them file-disjoint or have each task use its own branch or worktree");
+            }
+        }
+        self.after_tick(&TickOutcome::Waiting, err)
+            .map_or(Ok(()), Err)
+    }
+
+    fn after_tick(&mut self, outcome: &TickOutcome, err: &mut dyn Write) -> Option<SupervisorExit> {
+        let id = &self.batch.batch_id;
+        let db = self.db.as_ref()?;
+        let scope = Scope { cwd: &self.cwd, id };
+        let read = || {
+            let txn = db.unchecked_transaction().map_err(|e| e.to_string())?;
+            let snapshot = Snapshot::read(scope.rows(&txn)?, &txn)?;
+            let exit = matches!(outcome, TickOutcome::Idle)
+                .then(|| snapshot.counts.settled())
+                .flatten();
+            let report = exit
+                .filter(|_| !snapshot.tasks.is_empty())
+                .map(|_| BatchReport::read(&txn, id, &snapshot, &self.redactor))
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((snapshot, exit, report))
+        };
+        let (snapshot, exit, report) = match read() {
+            Ok(data) => data,
+            Err(e) => {
+                self.failures += 1;
+                let _ = writeln!(
+                    err,
+                    "[chela] orchestrate {id}: status read failed: {}",
+                    safe_reason(&self.redactor, &e)
+                );
+                return (self.failures >= 5).then_some(SupervisorExit::Code(ExitCode::Internal));
+            }
+        };
+        self.failures = 0;
+        if snapshot.tasks.is_empty() {
+            return Some(diagnostic(
+                err,
+                &self.redactor,
+                ExitCode::Internal,
+                &format!("batch {id} is empty after intake"),
+            ));
+        }
+        if !self.quiet && (self.previous != Some(snapshot.counts) || exit.is_some()) {
+            snapshot.counts.progress(id, snapshot.tasks.len(), err);
+        }
+        self.previous = Some(snapshot.counts);
+        let code = exit?;
+        if code != ExitCode::Blocked {
+            for (task, _, _) in snapshot
+                .tasks
+                .iter()
+                .filter(|(_, status, _)| *status == "stuck")
+            {
+                let reason = safe_reason(
+                    &self.redactor,
+                    task.reason.as_deref().unwrap_or("attempts exhausted"),
+                );
+                let state = if task.status == TaskStatus::Blocked {
+                    "blocked"
+                } else {
+                    "stuck"
+                };
+                let _ = writeln!(err, "orchestrate {id}: stuck: task {} {state} ({reason}) and no gate approval can resolve it", task.id);
+            }
+        }
+        self.report = report;
+        Some(SupervisorExit::Code(code))
+    }
+}
+
+fn safe_reason(r: &SecretRedactor, s: &str) -> String {
+    sanitize_reason(&r.one_line_safe(s))
+}
+
+fn diagnostic(
+    err: &mut dyn Write,
+    r: &SecretRedactor,
+    code: ExitCode,
+    msg: &str,
+) -> SupervisorExit {
+    let _ = writeln!(err, "chela orchestrate: {}", safe_reason(r, msg));
+    SupervisorExit::Code(code)
+}
+
+fn payloads(rows: &[ledger::PayloadEventRow]) -> HashMap<i64, Value> {
+    rows.iter()
+        .map(|e| {
+            let payload = serde_json::from_str(&e.payload_json).unwrap_or_default();
+            (e.id, payload)
+        })
+        .collect()
+}
+
+struct BatchReport {
+    id: String,
+    tasks: Vec<Value>,
+    counts: Counts,
+    elapsed_ms: Option<i64>,
+    usd: Option<f64>,
+    partial: bool,
+    foreign: bool,
+    native: bool,
+    /// Rows joined by dispatch id; `None` when the store has no `mail_dispatch` table.
+    mail: Option<usize>,
+}
+
+impl BatchReport {
+    fn read(
+        db: &Connection,
+        id: &str,
+        snapshot: &Snapshot,
+        r: &SecretRedactor,
+    ) -> Result<Self, LedgerError> {
+        let mut report = Self {
+            id: r.one_line_safe(id),
+            tasks: Vec::new(),
+            counts: snapshot.counts,
+            elapsed_ms: None,
+            usd: None,
+            partial: false,
+            foreign: false,
+            native: false,
+            mail: None,
+        };
+        let tasks = &snapshot.tasks;
+        let first = tasks.iter().map(|(task, _, _)| task.created_ms).min();
+        let last = tasks.iter().try_fold(0, |max, (task, _, _)| {
+            task.terminal_ms.map(|ms| max.max(ms))
+        });
+        report.elapsed_ms = last
+            .zip(first)
+            .map(|(last, first)| last.saturating_sub(first));
+        for (task, status, request) in tasks {
+            let pick = |p: &Value, key| r.one_line_safe(p[key].as_str().unwrap_or("unknown"));
+            let events = ledger::events(db, task.id)?;
+            let payloads_for = |kind| ledger::events_of_kind(db, task.id, kind);
+            let starts = payloads(&payloads_for(EventKind::DispatchStarted)?);
+            let budgets = payloads(&payloads_for(EventKind::BudgetObservation)?);
+            let rows = payloads_for(EventKind::GateDecision)?;
+            let gates = payloads(&rows);
+            // Preserve raw IDs for joins; sanitize only when projecting to the view.
+            let mut dispatches = Vec::<(&str, Option<&Value>, Vec<Value>, Vec<Value>)>::new();
+            for e in &events {
+                let gate = gates.get(&e.id);
+                let human = gate.is_some_and(|p| p["human"] == true);
+                let attributed = if human {
+                    gate.and_then(|p| p["approves_dispatch_id"].as_str())
+                } else {
+                    e.dispatch_id.as_deref()
+                };
+                let (start, budget) = (starts.get(&e.id), budgets.get(&e.id));
+                if start.is_none() && gate.is_none() && budget.is_none() {
+                    continue;
+                }
+                let d = attributed.unwrap_or("unknown");
+                let idx = dispatches
+                    .iter()
+                    .position(|(id, ..)| *id == d)
+                    .unwrap_or(dispatches.len());
+                if idx == dispatches.len() {
+                    dispatches.push((d, None, Vec::new(), Vec::new()));
+                }
+                let (_, started, decisions, observations) = &mut dispatches[idx];
+                if start.is_some() {
+                    *started = start;
+                }
+                if let Some(p) = gate {
+                    decisions.push(json!({"event_id": e.id, "point": pick(p, "point"), "decision": pick(p, "decision"), "by": pick(p, "by"),
+                        "actor": r.one_line_safe(&e.actor), "human": human, "reason": safe_reason(r, p["reason"].as_str().unwrap_or("unknown")),
+                        "consumed_human_event": p["consumed_human_event"].as_i64(), "approves_dispatch_id": p["approves_dispatch_id"].as_str().map(|s| r.one_line_safe(s)),
+                        "action": p["action"].as_str().map(|s| r.one_line_safe(s)), "command": p["command"].as_str().map(|s| r.one_line_safe(s)), "command_sha256": p["command_sha256"].as_str().map(|s| r.one_line_safe(s))}));
+                }
+                if let Some(p) = budget {
+                    observations.push(json!({"event_id": e.id, "phase": pick(p, "phase"), "carved_micros": p["carved_micros"].as_u64(),
+                        "reported_actual_micros": p["reported_actual_micros"].as_u64(), "partial": p["partial"].as_bool(), "overrun_micros": p["overrun_micros"].as_u64()}));
+                }
+            }
+            let ids: Vec<&str> = dispatches.iter().map(|(id, ..)| *id).collect();
+            let mail = mailbox::dispatch_mail(db, &ids).map_err(|e| match e {
+                mailbox::MailError::Store(s) => LedgerError::Store(s),
+                _ => LedgerError::InvalidSpec("mail join failed".into()),
+            })?;
+            report.mail = report
+                .mail
+                .or(mail.as_ref().map(|_| 0))
+                .map(|n| n + mail.as_ref().map_or(0, Vec::len));
+            let dispatches: Vec<_> = dispatches.into_iter().map(|(id, start, decisions, observations)| {
+                let worker = start.map_or_else(|| "unknown".into(), |p| worker_label(p, r));
+                let foreign = worker.starts_with("exec-claude");
+                report.foreign |= foreign;
+                report.native |= matches!(worker.as_str(), "in-process" | "inproc");
+                let budget = if foreign { "n/a (foreign)" } else if observations.is_empty() { "not recorded" } else { "reported" };
+                json!({"id": r.one_line_safe(id), "attempt": start.and_then(|p| p["attempt"].as_u64()), "worker": worker,
+                    "launched": start.is_some(), "gate_decisions": decisions, "budget": budget, "budget_observations": observations,
+                    "mail": mail.iter().flatten().filter(|m| m.dispatch_id == id).map(|m| json!({"id": m.mail_id, "seq": m.seq,
+                        "sender": r.one_line_safe(&m.sender), "state": r.one_line_safe(&m.state)})).collect::<Vec<_>>()})
+            }).collect();
+            let cost = task
+                .result_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| {
+                    CostSummary::deserialize(v.get("cost").filter(|c| c.is_object())?).ok()
+                });
+            let partial = cost.as_ref().is_none_or(|c| {
+                c.usd.is_none() || c.unpriced_calls > 0 || c.usage_missing_calls > 0
+            });
+            report.partial |= partial;
+            if let Some(usd) = cost.as_ref().and_then(|c| c.usd) {
+                report.usd = Some(report.usd.unwrap_or_default() + usd);
+            }
+            let approval = request.as_ref().and_then(|p| {
+                let verdict = first_human_decision(&rows, p["point"].as_str()?, p["dispatch_id"].as_str()?);
+                let command = p["command"].as_str().map(|s| r.one_line_safe(s));
+                let irreversible = p["point"] == "irreversible";
+                let refusal = match verdict {
+                    Some("deny") => Some("a human deny verdict is already recorded"),
+                    Some("malformed") => Some("the recorded human verdict is malformed"),
+                    _ if irreversible => irreversible_approval_check(p, command.as_deref()).err(),
+                    _ => None,
+                };
+                let repeat = verdict.is_none() && irreversible && refusal.is_none() && irreversible_repeat(&events, &rows, p);
+                let id = task.id;
+                Some(json!({"review": format!("chela tasks show {id}"), "verdict": verdict,
+                    "deny": matches!(verdict, None | Some("deny")).then(|| format!("chela tasks deny {id} --reason \"<why>\"")),
+                    "approve": refusal.is_none().then(|| format!("chela tasks approve {id}{}", if repeat { " --repeat" } else { "" })),
+                    "not_approvable": refusal.map(|s| safe_reason(r, s))}))
+            });
+            report.tasks.push(json!({"id": task.id, "key": r.one_line_safe(task.dedupe_key.as_deref().unwrap_or("unknown")), "status": status,
+                "attempt": task.attempt, "max_attempts": task.max_attempts, "dispatches": dispatches, "approval": approval,
+                "latest_reason": task.reason.as_deref().map(|s| safe_reason(r, s)), "latest_reported_cost": cost, "cost_partial": partial}));
+        }
+        Ok(report)
+    }
+
+    fn render_json(&self, out: &mut dyn Write) -> std::io::Result<()> {
+        let mut scope = serde_json::Map::new();
+        if self.native {
+            scope.insert("in-process".into(), json!(NATIVE_SCOPE));
+        }
+        if self.foreign {
+            scope.insert("exec-claude".into(), json!(FOREIGN_SCOPE));
+        }
+        let Counts {
+            done,
+            failed,
+            cancelled,
+            waiting,
+            stuck,
+            active,
+            queued,
+        } = self.counts;
+        let view = json!({
+            "batch_id": self.id, "tasks": self.tasks, "elapsed_ms": self.elapsed_ms,
+            "mail": mail_line(self.mail), "gate_scope": scope,
+            "totals": {"done":done, "failed":failed, "cancelled":cancelled, "waiting":waiting,
+                "stuck":stuck, "active":active, "queued":queued,
+                "reported_usd":self.usd, "cost_partial":self.partial},
+        });
+        serde_json::to_writer(&mut *out, &view)?;
+        writeln!(out)
+    }
+
+    #[rustfmt::skip] // Keep the formatting calls together within the LOC budget.
+    fn render(&self, out: &mut dyn Write) -> std::io::Result<()> {
+        writeln!(out, "== report {} ==", self.id)?;
+        let partial = |yes| if yes { " (partial)" } else { "" };
+        fn text(v: &Value) -> &str { v.as_str().unwrap_or("unknown") }
+        fn number(v: &Value) -> String { v.as_u64().map_or_else(|| "unknown".into(), |n| n.to_string()) }
+        fn items(v: &Value) -> impl Iterator<Item = &Value> { v.as_array().into_iter().flatten() }
+        for t in &self.tasks {
+            writeln!(out, "{} #{} {} attempts {}/{}", text(&t["key"]), t["id"], text(&t["status"]), t["attempt"], t["max_attempts"])?;
+            for d in items(&t["dispatches"]) {
+                let worker = if d["launched"] == true { text(&d["worker"]) } else { "not launched" };
+                writeln!(out, "  dispatch {} ({worker}) attempt {} · budget: {}", text(&d["id"]), number(&d["attempt"]), text(&d["budget"]))?;
+                for g in items(&d["gate_decisions"]) {
+                    let human_id = if g["human"] == true { format!(" · human event {}", g["event_id"]) } else { String::new() };
+                    writeln!(out, "    gate {} {} (by {}){human_id}", text(&g["point"]), text(&g["decision"]), text(&g["by"]))?;
+                    if let Some(command) = g["command"].as_str() {
+                        writeln!(out, "      irreversible {} {command} (sha256 {})", text(&g["action"]), text(&g["command_sha256"]))?;
+                    }
+                    if let Some(event) = g["consumed_human_event"].as_i64() {
+                        writeln!(out, "      consumed human event {event}")?;
+                    }
+                }
+                for m in items(&d["mail"]) {
+                    writeln!(out, "    mail #{} seq {} from {} ({})", m["id"], m["seq"], text(&m["sender"]), text(&m["state"]))?;
+                }
+                for b in items(&d["budget_observations"]) {
+                    writeln!(out, "    budget observation {}: reported actual micros {}", text(&b["phase"]), number(&b["reported_actual_micros"]))?;
+                }
+            }
+            if let Some(reason) = t["latest_reason"].as_str() { writeln!(out, "  latest reason: {reason}")?; }
+            let cost = &t["latest_reported_cost"];
+            if !cost.is_null() {
+                writeln!(out, "  latest cost (reported): {} · tokens {}/{}{}", usd(cost["usd"].as_f64()), cost["input_tokens"], cost["output_tokens"], partial(t["cost_partial"] == true))?;
+            }
+            let a = &t["approval"];
+            if !a.is_null() {
+                writeln!(out, "  review: {}", text(&a["review"]))?;
+                if let Some(cmd) = a["approve"].as_str() { writeln!(out, "  approve: {cmd}")?; }
+                else { writeln!(out, "  (not approvable: {})", text(&a["not_approvable"]))?; }
+                if let Some(cmd) = a["deny"].as_str() {
+                    let recovery = if a["verdict"] == "deny" { " (recovery)" } else { "" };
+                    writeln!(out, "  deny{recovery}: {cmd}")?;
+                }
+            }
+        }
+        let Counts { done, failed, cancelled, waiting, stuck, active, queued } = self.counts;
+        let elapsed = self.elapsed_ms.map_or_else(|| "n/a (unsettled)".into(), |ms| format!("{ms} ms (ledger span)"));
+        writeln!(out, "totals: {done} done · {failed} failed · {cancelled} cancelled · {waiting} waiting · {stuck} stuck · {active} active · {queued} queued · reported usd {}{} · elapsed {elapsed}", usd(self.usd), partial(self.partial))?;
+        if self.native { writeln!(out, "gate scope (in-process): {NATIVE_SCOPE}")?; }
+        if self.foreign { writeln!(out, "gate scope (exec-claude): {FOREIGN_SCOPE}")?; }
+        writeln!(out, "{}", mail_line(self.mail))
+    }
+}
+
+fn usd(n: Option<f64>) -> String {
+    n.map_or_else(
+        || "unknown".into(),
+        |n| {
+            format!("{n:.6}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .into()
+        },
+    )
+}
+
+pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
+    let mut err = std::io::stderr();
+    let mut out = std::io::stdout().lock();
+    let pattern = SecretRedactor::new(&HashMap::new());
+    let (report, exit, redactor, json) = match options {
+        OrchestrateOptions::Batch {
+            source,
+            worker,
+            bin,
+            quiet,
+            gate_file,
+            max_parallel,
+        } => {
+            let batch = match &source {
+                Source::File(path) => {
+                    load_batch(path, &worker).map_err(|e| format!("{}: {e}", path.display()))
+                }
+                Source::Issues(i) => intake(i, &worker, gate_file.as_deref(), &pattern, &mut err),
+            };
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(msg) => return diagnostic(&mut err, &pattern, ExitCode::PolicyBlock, &msg),
+            };
+            let mut options = SupervisorCliOptions::for_batch(&batch.batch_id, worker, bin)
+                .with_parallel(max_parallel);
+            let id = &batch.batch_id;
+            match gate_file
+                .as_deref()
+                .map(chela_kernel::gate_rules::load_rules)
+            {
+                None => {
+                    let _ = writeln!(
+                        err,
+                        "[chela] orchestrate {id}: gate: default (no --gate-file)"
+                    );
+                    if gate_file_used_before(id) {
+                        warn_resume_differs(&mut err, "this batch used a gate file before; resuming without --gate-file applies the default gate to new dispatches");
+                    }
+                }
+                Some(Ok(rules)) => {
+                    let (n, id_str) = (
+                        rules.len(),
+                        chela_kernel::gate::Gate::id(&rules).to_string(),
+                    );
+                    let plural = if n == 1 { "" } else { "s" };
+                    let _ = writeln!(
+                        err,
+                        "[chela] orchestrate {id}: gate {id_str} ({n} rule{plural})"
+                    );
+                    options = options.with_gate(rules);
+                }
+                Some(Err(e)) => return diagnostic(&mut err, &pattern, ExitCode::PolicyBlock, &e),
+            }
+            let mut hooks = Observer {
+                batch,
+                max_parallel,
+                path: SessionStore::default_path(),
+                cwd: String::new(),
+                quiet,
+                db: None,
+                redactor: pattern,
+                previous: None,
+                failures: 0,
+                report: None,
+                lock: None,
+            };
+            let exit = supervisor_cli::run_hooked(options, &mut hooks);
+            if exit == SupervisorExit::Signal {
+                return exit;
+            }
+            (hooks.report, exit, hooks.redactor, false)
+        }
+        OrchestrateOptions::Report { id, json } => {
+            let r = chela_kernel::secrets::load_secrets(None).map_or(pattern, |s| s.redactor);
+            match report_only(&SessionStore::default_path(), &id, &r, &mut err) {
+                Ok(report) => (Some(report), SupervisorExit::Code(ExitCode::Clean), r, json),
+                Err(exit) => return exit,
+            }
+        }
+    };
+    if let Some(report) = report {
+        let rendered = if json {
+            report.render_json(&mut out)
+        } else {
+            report.render(&mut out)
+        };
+        if let Err(e) = rendered {
+            return diagnostic(&mut err, &redactor, ExitCode::Internal, &e.to_string());
+        }
+    }
+    exit
+}
+
+fn report_only(
+    path: &Path,
+    id: &str,
+    r: &SecretRedactor,
+    err: &mut dyn Write,
+) -> Result<BatchReport, SupervisorExit> {
+    let mut fail = |msg: String| diagnostic(err, r, ExitCode::TaskFailed, &msg);
+    let cwd = std::env::current_dir().map_err(|e| fail(e.to_string()))?;
+    let cwd = ledger::canonical_cwd(&cwd).map_err(|e| fail(e.to_string()))?;
+    let scope = Scope {
+        cwd: cwd.as_str(),
+        id,
+    };
+    if !path.is_file() {
+        let path = path.display();
+        return Err(fail(format!("no session store at {path}")));
+    }
+    let db = open_read_only(path).map_err(|e| fail(e.to_string()))?;
+    let txn = db
+        .unchecked_transaction()
+        .map_err(|e| fail(e.to_string()))?;
+    if !ledger::tables_present(&txn).map_err(|e| fail(e.to_string()))? {
+        let path = path.display();
+        return Err(fail(format!("no complete task ledger in {path}")));
+    }
+    let rows = scope.rows(&txn).map_err(&mut fail)?;
+    if rows.is_empty() {
+        return Err(fail(format!("no such batch {id} in this cwd")));
+    }
+    if rows.iter().any(|row| row.batch_id.as_deref() != Some(id)) {
+        let queue = scope.queue();
+        let msg = format!("queue {queue} holds rows from outside batch {id}");
+        return Err(diagnostic(err, r, ExitCode::PolicyBlock, &msg));
+    }
+    let snapshot = Snapshot::read(rows, &txn).map_err(&mut fail)?;
+    BatchReport::read(&txn, id, &snapshot, r).map_err(|e| fail(e.to_string()))
+}
+
+/// chela#281: the text of `--report ID` for the REPL; the failure is the diagnostic text.
+pub(crate) fn report_text(id: &str, r: &SecretRedactor) -> Result<String, String> {
+    if !valid_id(id) {
+        return Err("batch id must match [A-Za-z0-9._-]{1,64}".into());
+    }
+    let mut err = Vec::new();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    match report_only(&SessionStore::default_path(), id, r, &mut err) {
+        Ok(report) => {
+            let mut out = Vec::new();
+            report.render(&mut out).map_err(|e| e.to_string())?;
+            Ok(text(&out))
+        }
+        Err(_) => Err(text(&err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chela_kernel::{
+        capability::{Capabilities, Ceiling, Enforces, Granted, PolicyLevel},
+        interrupt::CancellationToken,
+        supervisor::SupervisorConfig,
+        worker::{Collected, InstantClock, Job, Liveness, Worker, WorkerError},
+    };
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        time::{Duration, Instant},
+    };
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        cwd: String,
+        dispatches: AtomicUsize,
+        granted: AtomicBool,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap().to_str().unwrap().into();
+            let this = Self {
+                dir,
+                cwd,
+                dispatches: AtomicUsize::new(0),
+                granted: AtomicBool::new(false),
+            };
+            chela_context::store::ensure_schema(&this.db()).unwrap();
+            this
+        }
+        fn path(&self) -> PathBuf {
+            self.dir.path().join("db")
+        }
+        fn db(&self) -> Connection {
+            Connection::open(self.path()).unwrap()
+        }
+        fn scope(&self) -> Scope<'_> {
+            Scope {
+                cwd: &self.cwd,
+                id: "batch",
+            }
+        }
+        fn observer(&self) -> Observer {
+            Observer {
+                batch: serde_json::from_str(
+                    r#"{"batch_id":"batch", "tasks":[{"key":"a", "spec":{}}]}"#,
+                )
+                .unwrap(),
+                max_parallel: 1,
+                path: self.path(),
+                cwd: self.cwd.clone(),
+                quiet: false,
+                db: None,
+                redactor: SecretRedactor::new(&HashMap::new()),
+                previous: None,
+                failures: 0,
+                report: None,
+                lock: None,
+            }
+        }
+        fn drive(&self, mode: &'static str) -> (SupervisorExit, String, String) {
+            let mut observer = self.observer();
+            let mut writer = self.db();
+            let mut err = Vec::new();
+            let r = observer.redactor.clone();
+            observer
+                .before_loop(&mut writer, &self.cwd, "in-process", &r, &mut err)
+                .unwrap();
+            let opts = SupervisorCliOptions::for_batch("batch", WorkerChoice::InProcess, None);
+            let cfg = SupervisorConfig {
+                cwd: self.cwd.clone(),
+                queue: self.scope().queue(),
+                owner: "test".into(),
+                lease_ttl_ms: 3000,
+                heartbeat_every_ms: 1000,
+            };
+            let ceiling = Ceiling::new(
+                Capabilities {
+                    tools: Default::default(),
+                    policy: PolicyLevel::AllowAll,
+                    policy_explicit: true,
+                    profile: None,
+                    trusted_paths: vec![],
+                    task_state_root: None,
+                    ping_reply_root: None,
+                    sandbox: None,
+                    gh_flags: vec![],
+                    tmux_flags: vec![],
+                    approval_tools: Default::default(),
+                    attended: false,
+                    subscription_auth: false,
+                    session_id: None,
+                },
+                str::to_owned,
+            );
+            let cadence = InstantClock::new();
+            let token = CancellationToken::new();
+            let exit = supervisor_cli::run_loop(
+                &opts,
+                writer,
+                &ceiling,
+                Injected { fx: self, mode },
+                cfg,
+                &cadence,
+                &token,
+                &cadence,
+                Duration::from_secs(1),
+                &r,
+                &mut err,
+                Some("in-process".into()),
+                &mut observer,
+            );
+            let mut out = Vec::new();
+            observer.report.unwrap().render(&mut out).unwrap();
+            (
+                exit,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        }
+        fn verdict(&self, allow: bool) {
+            let args = if allow {
+                vec!["approve", "1"]
+            } else {
+                vec!["deny", "1", "--reason", "no"]
+            };
+            let opts = crate::tasks_cli::TasksOptions::parse(
+                &args.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            assert_eq!(
+                crate::tasks_cli::run_with(
+                    &opts,
+                    &self.path(),
+                    &self.cwd,
+                    &self.observer().redactor,
+                    &mut Vec::new(),
+                    &mut Vec::new()
+                ),
+                ExitCode::Clean
+            );
+        }
+    }
+
+    struct Injected<'a> {
+        fx: &'a Fixture,
+        mode: &'static str,
+    }
+    impl Worker for Injected<'_> {
+        type Handle = ();
+        fn kind(&self) -> &'static str {
+            "inproc"
+        }
+        fn enforces(&self) -> Enforces {
+            Enforces::ALL
+        }
+        fn dispatch(&mut self, job: &Job, _: Granted) -> Result<(), WorkerError> {
+            self.fx.dispatches.fetch_add(1, SeqCst);
+            self.fx
+                .granted
+                .store(job.irreversible_grant.is_some(), SeqCst);
+            Ok(())
+        }
+        fn heartbeat(&mut self, _: &()) -> Liveness {
+            Liveness::Exited
+        }
+        fn cancel(&mut self, _: &()) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        fn collect(&mut self, _: &()) -> Collected {
+            let requests = if matches!(self.mode, "gate" | "unapprovable")
+                && !self.fx.granted.load(SeqCst)
+            {
+                vec![
+                    json!({"tool":"bash", "action":"git_push", "command":"git push origin topic", "approvable": self.mode == "gate"}),
+                ]
+            } else {
+                vec![]
+            };
+            let (status, reason, code) = if self.mode == "generic" {
+                ("blocked", "awaiting_approval:7", 7)
+            } else {
+                ("completed", "done", 0)
+            };
+            Collected::Result(serde_json::from_value(json!({ "schema": 1, "task_id":"1", "status":status,
+                "exit_reason":reason, "exit_code":code, "summary":"ok", "artifacts":[], "decisions":[], "pending":[],
+                "chain_depth":0, "context_pct_at_exit":0, "cost":CostSummary::ZERO, "duration_secs":0,
+                "truncated":false, "persisted":false, "irreversible_requests":requests })).unwrap())
+        }
+    }
+
+    fn parse(line: &str) -> Result<OrchestrateOptions, String> {
+        let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+        OrchestrateOptions::parse(&args)
+    }
+
+    /// chela#282 T1: `--max-parallel` is digits only, 1..=8, once, and batch/issues only.
+    #[test]
+    fn max_parallel_parses_only_one_to_eight() {
+        let parallel = |line: &str| match parse(line) {
+            Ok(OrchestrateOptions::Batch { max_parallel, .. }) => max_parallel,
+            other => panic!("{line}: {other:?}"),
+        };
+        assert_eq!(parallel("--batch f.json"), 1);
+        assert_eq!(parallel("--batch f.json --max-parallel 1"), 1);
+        assert_eq!(parallel("--batch f.json --max-parallel 3"), 3);
+        assert_eq!(parallel("--max-parallel 8 --batch f.json"), 8);
+        let fixed = "chela orchestrate: --max-parallel must be an integer 1..=8";
+        for bad in ["0", "9", "-1", "3x", "+3", "256", "1.5", "99999999999"] {
+            let line = format!("--batch f.json --max-parallel {bad}");
+            assert_eq!(parse(&line).unwrap_err(), fixed, "{bad}");
+        }
+        assert_eq!(
+            parse("--batch f.json --max-parallel").unwrap_err(),
+            "chela orchestrate: --max-parallel requires a value"
+        );
+        assert_eq!(
+            parse("--batch f.json --max-parallel 2 --max-parallel 2").unwrap_err(),
+            "chela orchestrate: duplicate flag --max-parallel"
+        );
+        assert_eq!(
+            parse("--report b --max-parallel 2").unwrap_err(),
+            "chela orchestrate: flags do not match the selected mode"
+        );
+    }
+
+    #[test]
+    fn git_work_tree_is_found_through_ancestors_and_worktree_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        // The temp dir may itself sit under a repository; only assert the positive cases.
+        std::fs::write(dir.path().join(".git"), "gitdir: elsewhere\n").unwrap();
+        assert!(in_git_work_tree(sub.to_str().unwrap()));
+        assert!(in_git_work_tree(dir.path().to_str().unwrap()));
+    }
+
+    #[test]
+    fn gate_wait_exit_7() {
+        for mode in ["gate", "unapprovable"] {
+            let f = Fixture::new();
+            let (code, report, err) = f.drive(mode);
+            assert_eq!(code, SupervisorExit::Code(ExitCode::Blocked));
+            assert!(err.contains(NATIVE_SCOPE));
+            assert!(report.contains("deny: chela tasks deny 1 --reason \"<why>\""));
+            assert!(report.contains("review: chela tasks show 1"));
+            assert_eq!(
+                report.contains("approve: chela tasks approve 1"),
+                mode == "gate"
+            );
+            if mode == "unapprovable" {
+                assert!(
+                    report.contains("not approvable: child_did_not_mark_approvable"),
+                    "{report}"
+                );
+            }
+            let row = ledger::get(&f.db(), 1).unwrap().unwrap();
+            assert!(row
+                .reason
+                .as_deref()
+                .unwrap()
+                .starts_with("awaiting_approval:gate:irreversible:"));
+            assert!(gate_request(&f.db(), &row).unwrap().is_some());
+            assert_eq!(f.dispatches.load(SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn report_after_recorded_allow_offers_only_approval_recovery() {
+        let f = Fixture::new();
+        assert_eq!(f.drive("gate").0, SupervisorExit::Code(ExitCode::Blocked));
+        let mut db = f.db();
+        let row = ledger::get(&db, 1).unwrap().unwrap();
+        let request = gate_request(&db, &row).unwrap().unwrap();
+        let dispatch = request["dispatch_id"].as_str().unwrap();
+        // Model the durable verdict having committed before the separate unblock.
+        Ledger::new(&mut db, &SystemClock).append_event(1, EventKind::GateDecision,
+            &json!({"point":"irreversible", "decision":"allow", "human":true, "approves_dispatch_id":dispatch}).to_string(),
+            Some(dispatch), "allow", "operator").unwrap();
+        let snapshot = Snapshot::read(vec![row], &db).unwrap();
+        let report = BatchReport::read(&db, "rel", &snapshot, &f.observer().redactor).unwrap();
+        let mut out = Vec::new();
+        report.render(&mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(!out.contains("chela tasks deny 1"), "{out}");
+        assert!(out.contains("chela tasks approve 1"), "{out}");
+        assert!(report.tasks[0]["approval"]["deny"].is_null());
+    }
+
+    #[test]
+    fn deny_resume_terminal_no_relaunch() {
+        let f = Fixture::new();
+        assert_eq!(f.drive("gate").0, SupervisorExit::Code(ExitCode::Blocked));
+        let before = ledger::events(&f.db(), 1).unwrap();
+        let started = before
+            .iter()
+            .find(|e| e.kind.as_deref() == Some("dispatch_started"))
+            .unwrap();
+        f.verdict(false);
+        assert_eq!(
+            f.drive("gate").0,
+            SupervisorExit::Code(ExitCode::TaskFailed)
+        );
+        assert_eq!(f.dispatches.load(SeqCst), 1);
+        let row = ledger::get(&f.db(), 1).unwrap().unwrap();
+        assert!(row.reason.unwrap().starts_with("gate_denied:"));
+        assert_eq!(
+            ledger::events(&f.db(), 1)
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind.is_none() && e.to_status.is_terminal())
+                .count(),
+            1
+        );
+        assert_eq!(
+            ledger::events_of_kind(&f.db(), 1, EventKind::DispatchStarted)
+                .unwrap()
+                .len(),
+            1
+        );
+        let gates = payloads(&ledger::events_of_kind(&f.db(), 1, EventKind::GateDecision).unwrap());
+        let verdict = gates.values().find(|v| v["human"] == true).unwrap();
+        assert_eq!(
+            verdict["approves_dispatch_id"].as_str(),
+            started.dispatch_id.as_deref()
+        );
+    }
+
+    #[test]
+    fn approve_resume_done_with_grant() {
+        let f = Fixture::new();
+        assert_eq!(f.drive("gate").0, SupervisorExit::Code(ExitCode::Blocked));
+        f.verdict(true);
+        assert_eq!(f.drive("gate").0, SupervisorExit::Code(ExitCode::Clean));
+        assert_eq!(f.dispatches.load(SeqCst), 2);
+        assert!(f.granted.load(SeqCst));
+    }
+
+    #[test]
+    fn generic_block_is_stuck() {
+        let f = Fixture::new();
+        let (code, report, err) = f.drive("generic");
+        assert_eq!(code, SupervisorExit::Code(ExitCode::TaskFailed));
+        assert!(err.contains("orchestrate batch: stuck: task 1 blocked (awaiting_approval:7) and no gate approval can resolve it"));
+        assert!(report.contains("a #1 stuck"));
+        assert_eq!(
+            ledger::get(&f.db(), 1).unwrap().unwrap().status,
+            TaskStatus::Blocked
+        );
+    }
+
+    #[test]
+    fn mixed_precedence() {
+        let mut counts = Counts {
+            done: 1,
+            failed: 1,
+            waiting: 1,
+            ..Counts::default()
+        };
+        assert_eq!(counts.settled(), Some(ExitCode::Blocked));
+        counts.waiting = 0;
+        assert_eq!(counts.settled(), Some(ExitCode::TaskFailed));
+    }
+
+    #[test]
+    fn peer_lease_not_settled() {
+        let f = Fixture::new();
+        let mut db = f.db();
+        f.scope()
+            .submit(&mut db, &f.observer().batch, "in-process")
+            .unwrap();
+        let start = Instant::now();
+        Ledger::new(&mut db, &SystemClock)
+            .lease_next(&f.cwd, &f.scope().queue(), "peer", 1500)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.drive("done").0, SupervisorExit::Code(ExitCode::Clean));
+        assert!(start.elapsed() >= Duration::from_millis(1400));
+        assert_eq!(f.dispatches.load(SeqCst), 1);
+        assert_eq!(ledger::get(&db, 1).unwrap().unwrap().attempt, 2);
+    }
+
+    #[test]
+    fn signal_precedence() {
+        struct CancelOnIdle<'a>(&'a CancellationToken);
+        impl LoopHooks for CancelOnIdle<'_> {
+            fn after_tick(
+                &mut self,
+                tick: &TickOutcome,
+                _: &mut dyn Write,
+            ) -> Option<SupervisorExit> {
+                assert!(matches!(tick, TickOutcome::Idle));
+                self.0.cancel();
+                Some(SupervisorExit::Code(ExitCode::Clean))
+            }
+        }
+        let f = Fixture::new();
+        let clock = InstantClock::new();
+        let token = CancellationToken::new();
+        let cfg = SupervisorConfig {
+            cwd: f.cwd.clone(),
+            queue: f.scope().queue(),
+            owner: "test".into(),
+            lease_ttl_ms: 3000,
+            heartbeat_every_ms: 1000,
+        };
+        let ceiling =
+            crate::foreign_supervisor_ceiling(&std::env::current_exe().unwrap(), false).unwrap();
+        let exit = supervisor_cli::run_loop(
+            &SupervisorCliOptions::for_batch("batch", WorkerChoice::InProcess, None),
+            f.db(),
+            &ceiling,
+            Injected {
+                fx: &f,
+                mode: "done",
+            },
+            cfg,
+            &clock,
+            &token,
+            &clock,
+            Duration::ZERO,
+            &f.observer().redactor,
+            &mut Vec::new(),
+            None,
+            &mut CancelOnIdle(&token),
+        );
+        assert_eq!(exit, SupervisorExit::Signal);
+    }
+
+    #[test]
+    fn snapshot_overflow_cannot_settle() {
+        let f = Fixture::new();
+        let mut db = f.db();
+        let mut ledger = Ledger::new(&mut db, &SystemClock);
+        let queue = f.scope().queue();
+        for i in 0..1000 {
+            let id = ledger
+                .submit(
+                    &NewTask {
+                        cwd: f.cwd.clone(),
+                        queue: queue.clone(),
+                        batch_id: Some("batch".into()),
+                        dedupe_key: Some(i.to_string()),
+                        spec_json: "{}".into(),
+                        max_attempts: 1,
+                    },
+                    "test",
+                )
+                .unwrap()
+                .id;
+            ledger.cancel(id, "test", "fixture terminal").unwrap();
+        }
+        let mut observer = f.observer();
+        observer.db = Some(f.db());
+        let mut err = Vec::new();
+        for read in 1..=5 {
+            let exit = observer.after_tick(&TickOutcome::Idle, &mut err);
+            assert_eq!(
+                exit,
+                (read == 5).then_some(SupervisorExit::Code(ExitCode::Internal)),
+                "read {read}"
+            );
+            assert!(observer.report.is_none(), "read {read} published a report");
+        }
+        assert_eq!(ExitCode::Internal.code(), 10);
+        assert_eq!(
+            String::from_utf8(err)
+                .unwrap()
+                .matches(
+                    "status read failed: queue orchestrate:batch exceeds the complete read limit"
+                )
+                .count(),
+            5
+        );
+    }
+
+    #[test]
+    fn snapshot_read_errors() {
+        let f = Fixture::new();
+        f.drive("done");
+        let mut observer = f.observer();
+        let mut err = Vec::new();
+        let bad = || Connection::open_in_memory().unwrap();
+        observer.db = Some(bad());
+        for _ in 0..2 {
+            assert_eq!(observer.after_tick(&TickOutcome::Idle, &mut err), None);
+        }
+        observer.db = Some(f.db());
+        assert_eq!(
+            observer.after_tick(&TickOutcome::Idle, &mut err),
+            Some(SupervisorExit::Code(ExitCode::Clean))
+        );
+        observer.db = Some(bad());
+        for _ in 0..4 {
+            assert_eq!(observer.after_tick(&TickOutcome::Idle, &mut err), None);
+        }
+        assert_eq!(
+            observer.after_tick(&TickOutcome::Idle, &mut err),
+            Some(SupervisorExit::Code(ExitCode::Internal))
+        );
+        assert_eq!(
+            String::from_utf8(err)
+                .unwrap()
+                .matches("status read failed:")
+                .count(),
+            7
+        );
+    }
+
+    #[test]
+    fn resume_differences_read_the_recorded_repo_and_agent() {
+        let issues = |repo: &str, agent: Option<&str>, external| Issues {
+            numbers: vec![1],
+            repo: repo.into(),
+            batch_id: "b".into(),
+            gh_bin: "/bin/gh".into(),
+            agent: agent.map(Into::into),
+            allow_external: external,
+        };
+        let prompt = "You are working on GitHub issue #1 of o/r.\nmore";
+        let native = serde_json::json!({"agent": {"subagent_type": "writer", "description": "issue #1", "prompt": prompt}}).to_string();
+        let foreign = serde_json::json!({ "prompt": prompt }).to_string();
+        assert!(resume_differences(&native, &issues("O/r", Some("writer"), false)).is_empty());
+        assert!(resume_differences(&foreign, &issues("o/r", None, false)).is_empty());
+        assert_eq!(
+            resume_differences(&native, &issues("o/r", Some("editor"), false)),
+            ["resume uses the recorded --agent (writer); the new value editor is ignored"]
+        );
+        assert_eq!(
+            resume_differences(&foreign, &issues("o/x", Some("writer"), true)),
+            [
+                "resume uses the recorded --repo (o/r); the new value o/x is ignored",
+                "resume uses the recorded --agent (none); the new value writer is ignored",
+                "resume uses the recorded --allow-external-author (not recorded); the new value true is ignored",
+            ]
+        );
+    }
+}

@@ -38,6 +38,7 @@ use chela_policy::{
 };
 use chela_providers::model_registry::{self, Lookup, Registry};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
+use chela_tools::msg_send::MSG_SEND_TOOL;
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::text::TextRenderer;
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
@@ -53,6 +54,7 @@ macro_rules! elog {
     }};
 }
 
+mod batch_lock;
 mod intent_nudge;
 #[cfg(unix)]
 mod interactive_signals;
@@ -60,8 +62,15 @@ mod lifetime;
 mod logs;
 #[cfg(unix)]
 mod mcp_cli;
+mod msg;
+mod orchestrate_cli;
+mod orchestrate_issues;
+mod orchestrate_repl;
 mod outcome;
 mod sessions;
+mod supervisor_cli;
+mod supervisor_pool;
+mod tasks_cli;
 use outcome::{Reply, Terminal};
 #[cfg(unix)]
 mod plain_input;
@@ -95,6 +104,21 @@ USAGE:
     chela usage budget        # current host paid-API budget (read-only)
     chela sessions search <q> [--all-cwd] [--raw] [--limit N]
     chela sessions show <id> [--all-cwd] [--full]
+    chela tasks list [--status S] [--batch B] [--queue Q] [--limit N] [--all-cwd] [--json]
+    chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
+    chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat]  # approve a gate-blocked task (re-queues it)
+    chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
+    chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]  # cancel a stuck task (live lease needs --force)
+    chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--quiet]
+    chela orchestrate --issues N,N --repo OWNER/NAME --batch-id ID --gh-bin ABS [--agent NAME] [--allow-external-author] [--worker ...] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--quiet]
+    chela orchestrate --report BATCH_ID [--json]
+    chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude] [--claude-bin <abs path>] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
+                          # fail-closed child ceiling: no MCP-discovered tools, no msg_send
+                          # exec-claude runs claude -p unconfined with AllowAll, regardless of startup policy; chela gates dispatch and accept only (I6). Refuses foreign budget/run caps and confinement.
+                          # In-process only (ignored by exec-claude): max_iterations, max_output_tokens, provider_call_budget_secs, CHELA_MAX_ITERATIONS, CHELA_MAX_OUTPUT_TOKENS.
+    chela msg send --to <session-id> [--from L] [--key K] [--all-cwd] (<body> | -)
+    chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
+    chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
     chela --self-test         # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr)
     chela mcp list|add|remove|check|enable|disable|test\n    chela --help | --version
 
@@ -333,11 +357,48 @@ fn close_inherited_fds() -> std::io::Result<()> {
 fn close_inherited_fds() {}
 
 fn main() -> ProcessExitCode {
+    // R1 M1: take the parent's `CHELA_SESSION_ID_FILE` once at process start, before any
+    // thread or runtime exists, and remove it from the process env so no grandchild (the
+    // agent tool, an exec kind) inherits the parent's session-id file path.
+    session_id_file_env_once();
     let code = run_main();
     // chela#1120: a credential warning no stream carried (a fallback candidate that never
     // ran, a failed login) still reaches the user before exit.
     chela_providers::codex_auth::flush_pending_warnings_to_stderr();
     code
+}
+
+/// The parent-named session-id file for this one `chela -p` run (P6-e2b, R1 M1): read and
+/// removed from the process env once at `main` entry, so nested children never inherit it.
+static SESSION_ID_FILE: std::sync::OnceLock<Option<std::path::PathBuf>> =
+    std::sync::OnceLock::new();
+
+/// Read `CHELA_SESSION_ID_FILE` and remove it from the process environment. Call this first
+/// thing in `main()`, before any thread or runtime starts: from then on the process env no
+/// longer carries the parent's per-dispatch file, so a grandchild (agent tool, exec) cannot
+/// see it. The value is kept in [`SESSION_ID_FILE`] for [`write_session_id_file`].
+fn take_session_id_file_env() -> Option<std::ffi::OsString> {
+    let value = std::env::var_os("CHELA_SESSION_ID_FILE")?;
+    // SAFETY (Rust 2024 `remove_var`): called from `main()` before any thread is spawned
+    // (chela's runtime, heartbeat and children all start later), so there is no concurrent
+    // environment access. On this crate's 2021 edition the call is a safe fn; the invariant
+    // is the single-threaded point in `main()`.
+    std::env::remove_var("CHELA_SESSION_ID_FILE");
+    if value
+        .as_encoded_bytes()
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t'..=b'\r'))
+    {
+        elog!("CHELA_SESSION_ID_FILE is empty; ignored");
+        return None;
+    }
+    Some(value)
+}
+
+/// Initialize [`SESSION_ID_FILE`] once from [`take_session_id_file_env`].
+fn session_id_file_env_once() {
+    let _ =
+        SESSION_ID_FILE.get_or_init(|| take_session_id_file_env().map(std::path::PathBuf::from));
 }
 
 fn run_main() -> ProcessExitCode {
@@ -441,6 +502,10 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         Ok(Cli::SelfTest) => refuse_unsupported_mode("self-test"),
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::Sessions(options)) => exit(sessions::run(options)),
+        Ok(Cli::Tasks(options)) => exit(tasks_cli::run(options)),
+        Ok(Cli::OrchestrateBatch(options)) => orchestrate_cli::run(options).process_exit(),
+        Ok(Cli::Supervisor(options)) => supervisor_cli::run(options).process_exit(),
+        Ok(Cli::Msg(options)) => exit(msg::run(options)),
         Ok(Cli::Store(cmd)) => exit(run_store(cmd)),
         #[cfg(unix)]
         Ok(Cli::Mcp(args)) => ProcessExitCode::from(mcp_cli::run(&args)),
@@ -523,6 +588,45 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             )
         }
         Err(message) => {
+            let bin_refusal = |tail: &str| {
+                // Only this flag's trust refusals: the operator path in them is sanitised here.
+                let mut note = Vec::new();
+                sessions::load_session_redactor(&mut note).one_line_safe(tail)
+            };
+            if args.first().is_some_and(|arg| arg == "orchestrate")
+                && message
+                    .strip_prefix("chela orchestrate: ")
+                    .is_some_and(|rest| rest.starts_with(supervisor_cli::BIN_REFUSED))
+            {
+                eprintln!("chela: {}", bin_refusal(&message));
+                return exit(ExitCode::PolicyBlock);
+            }
+            if args.first().is_some_and(|arg| arg == "orchestrate")
+                || (args.first().is_some_and(|arg| arg == "supervisor")
+                    && message.starts_with("chela supervisor: queue prefix "))
+            {
+                eprintln!("{message}");
+                return exit(ExitCode::PolicyBlock);
+            }
+            if args.first().is_some_and(|arg| arg == "supervisor")
+                && args
+                    .windows(2)
+                    .any(|pair| pair[0] == "--worker" && pair[1] == "exec-claude")
+                && (matches!(
+                    message.as_str(),
+                    "--worker exec-claude requires --claude-bin"
+                        | "--claude-bin requires a value"
+                        | "--claude-bin must be an absolute path"
+                        | "--claude-bin must be an existing file"
+                ) || message.starts_with(supervisor_cli::BIN_REFUSED))
+            {
+                // Fixed text per reason; the trust refusals carry the operator-given path.
+                eprintln!(
+                    "chela supervisor: exec-claude refused: {}",
+                    bin_refusal(&message)
+                );
+                return exit(ExitCode::PolicyBlock);
+            }
             if matches!(args.first().map(String::as_str), Some("models" | "auth"))
                 || (args.first().is_some_and(|arg| arg == "usage")
                     && matches!(args.get(1).map(String::as_str), Some("grok" | "--json"))
@@ -546,8 +650,10 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                     Some(&message),
                     || (),
                 ))
-            } else if args.first().is_some_and(|arg| arg == "sessions") {
-                // chela#996: every sessions error, including one that also names a
+            } else if args.first().is_some_and(|arg| {
+                matches!(arg.as_str(), "sessions" | "tasks" | "msg" | "supervisor")
+            }) {
+                // chela#996 (and chela#1388 tasks): every sessions error, including one that also names a
                 // one-shot flag, is rejected here. Building an emitter would create
                 // logs/ under CHELA_EVENT_LOG=1.
                 let mut note = Vec::new();
@@ -556,7 +662,13 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 let message = redactor.one_line_safe(&message);
                 eprintln!("chela: {message}\n");
                 eprint!("{USAGE}");
-                exit(ExitCode::Internal)
+                // chela#43 P4-w (plan b8): a bad supervisor flag is a usage error, exit 2.
+                let code = if args.first().is_some_and(|arg| arg == "supervisor") {
+                    ExitCode::PolicyBlock
+                } else {
+                    ExitCode::Internal
+                };
+                exit(code)
             } else if args.iter().any(|arg| arg == "--proactive-max-wall")
                 || (args.iter().any(|arg| arg == "--proactive")
                     && !args.iter().any(|arg| arg == "--interactive"))
@@ -654,7 +766,20 @@ fn warn_model_registry(message: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr(), "[chela] {message}");
 }
 
+/// `CHELA_MODEL_REGISTRY`, trimmed and non-empty (a test thread can pin it away, see `tests`).
+fn model_registry_env() -> Option<String> {
+    #[cfg(test)]
+    if tests::registry_lookup_pinned() {
+        return None;
+    }
+    non_empty_env("CHELA_MODEL_REGISTRY")
+}
+
 fn model_registry_home() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(home) = tests::pinned_registry_home() {
+        return home;
+    }
     non_empty_env("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| non_empty_env("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
@@ -667,11 +792,7 @@ fn resolve_models(
     fallbacks: &mut Vec<String>,
     flag: Option<&std::path::Path>,
 ) -> Result<Option<Registry>, String> {
-    let lookup = model_registry::locate(
-        flag,
-        non_empty_env("CHELA_MODEL_REGISTRY"),
-        model_registry_home(),
-    );
+    let lookup = model_registry::locate(flag, model_registry_env(), model_registry_home());
     let missing = matches!(lookup, Lookup::Missing);
     let registry = match lookup {
         Lookup::ExplicitMissing(path) => {
@@ -937,6 +1058,13 @@ enum Cli {
     Logs(logs::LogsOptions),
     /// chela#996: read-only FTS search and replay. Never opens a write connection.
     Sessions(sessions::SessionsOptions),
+    /// chela#1388 P1-b: read-only task ledger view. Never opens a write connection.
+    Tasks(tasks_cli::TasksOptions),
+    /// chela#43 P4-w: `chela supervisor run` drives `Supervisor::tick` with `InProcessWorker`.
+    Supervisor(supervisor_cli::SupervisorCliOptions),
+    OrchestrateBatch(orchestrate_cli::OrchestrateOptions),
+    /// chela#43 P2-c1: operator mailbox; list/show read-only, send/cancel via the mailbox API.
+    Msg(msg::MsgOptions),
     Store(StoreSubcommand),
     Mcp(Vec<String>),
     OneShot(OneShotOptions),
@@ -1091,6 +1219,22 @@ impl Cli {
             let options = sessions::SessionsOptions::parse(&args[1..])?;
             return Ok(Self::Sessions(options));
         }
+        if args[0] == "tasks" {
+            return Ok(Self::Tasks(tasks_cli::TasksOptions::parse(&args[1..])?));
+        }
+        if args[0] == "orchestrate" {
+            return Ok(Self::OrchestrateBatch(
+                orchestrate_cli::OrchestrateOptions::parse(&args[1..])?,
+            ));
+        }
+        if args[0] == "supervisor" {
+            return Ok(Self::Supervisor(
+                supervisor_cli::SupervisorCliOptions::parse(&args[1..])?,
+            ));
+        }
+        if args[0] == "msg" {
+            return Ok(Self::Msg(msg::MsgOptions::parse(&args[1..])?));
+        }
         if args[0] == "store" {
             let cmd = Self::parse_store(&args[1..])?;
             return Ok(Self::Store(cmd));
@@ -1170,6 +1314,9 @@ impl Cli {
             };
             match arg {
                 "-p" | "--prompt" => {
+                    if args.get(index + 1).is_some_and(|a| a == "--prompt-file") {
+                        return Err("-p/--prompt and --prompt-file are mutually exclusive".into());
+                    }
                     if args.get(index + 1).is_some_and(|arg| arg == "-")
                         && args.iter().any(|arg| arg == "--proactive")
                     {
@@ -1180,6 +1327,12 @@ impl Cli {
                     index += 2;
                 }
                 "--prompt-file" => {
+                    if args
+                        .get(index + 1)
+                        .is_some_and(|a| a == "-p" || a == "--prompt")
+                    {
+                        return Err("-p/--prompt and --prompt-file are mutually exclusive".into());
+                    }
                     prompt_file = Some(value("--prompt-file")?);
                     index += 2;
                 }
@@ -1632,7 +1785,7 @@ impl Cli {
         // does not carry --model-registry/CHELA_MODEL_REGISTRY (same drop-prone shape the
         // session_flag guard above exists for): reject rather than silently never resolve it.
         if (orchestrate || supervise)
-            && (model_registry_path.is_some() || std::env::var_os("CHELA_MODEL_REGISTRY").is_some())
+            && (model_registry_path.is_some() || model_registry_env().is_some())
         {
             return Err(
                 "--model-registry/CHELA_MODEL_REGISTRY is not forwarded to --orchestrate or --supervise child tasks"
@@ -2394,17 +2547,14 @@ fn run_models_status(json: bool, model: Option<String>, fallbacks: Vec<String>) 
         eprintln!("chela: could not load model configuration");
         return 10;
     };
-    let (registry, registry_status) = match model_registry::locate(
-        None,
-        non_empty_env("CHELA_MODEL_REGISTRY"),
-        model_registry_home(),
-    ) {
-        Lookup::Missing | Lookup::ExplicitMissing(_) => (None, "missing"),
-        Lookup::Found(path) => match model_registry::load(&path) {
-            Ok(registry) => (Some(registry), "ok"),
-            Err(_) => (None, "invalid"),
-        },
-    };
+    let (registry, registry_status) =
+        match model_registry::locate(None, model_registry_env(), model_registry_home()) {
+            Lookup::Missing | Lookup::ExplicitMissing(_) => (None, "missing"),
+            Lookup::Found(path) => match model_registry::load(&path) {
+                Ok(registry) => (Some(registry), "ok"),
+                Err(_) => (None, "invalid"),
+            },
+        };
     let strip_prefix = |id: String| match id.strip_prefix(chela_providers::CHELA_MODEL_PREFIX) {
         Some(id) => id.to_owned(),
         None => id,
@@ -4132,7 +4282,706 @@ fn known_credential_paths() -> HashSet<std::path::PathBuf> {
     paths
 }
 
+/// chela#43 P3-b1b (I2): the subagent ceiling over the parent's FINAL effective capabilities,
+/// the only source of a child's `--tools` and capability flags (`admit` → `render`). Roots are
+/// the confinement's canonical ones: the default task-state root (first) as `task_state_root`
+/// (chela#114), the operator's own as `trusted_paths` (the legacy argv passed them as typed).
+/// The sandbox is the effective one, flag over config (R4). `session` (the parent's final store)
+/// gives the child its mailbox, else a stale inherited id is removed (C28). The child program
+/// is the running binary (approved). Err: the confinement is not the startup shape (default
+/// root first, then one per `--trusted-path`), so its roots cannot be split safely.
+#[allow(clippy::too_many_arguments)]
+fn subagent_ceiling(
+    options: &CommonOptions,
+    config: &chela_kernel::ChelaConfig,
+    allowed: &BTreeSet<String>,
+    policy: PolicyChoice,
+    confinement: &chela_tools::file_ops::ConfinementContext,
+    legacy: LegacyRoots,
+    gh: &SandboxGh,
+    tmux: &SandboxTmux,
+    approval_tools: BTreeSet<String>,
+    session: Option<&SessionStore>,
+    // chela#43 P3-a2b-2 (I2-budget): the paid-API task guard, the one the paid-budget client
+    // also holds (same Arc), so a child's carve and the parent's spend share one task cap.
+    budget: Option<&std::sync::Arc<chela_context::paid_budget::TaskGuard>>,
+) -> Result<chela_kernel::capability::Ceiling, String> {
+    use chela_kernel::capability::PolicyLevel;
+    let (task_state_root, roots) = match legacy {
+        LegacyRoots::Include => {
+            let Some((root, rest)) = confinement.trusted_paths.split_first() else {
+                return Err("confinement holds no default task-state root".into());
+            };
+            (Some(root.clone()), rest)
+        }
+        LegacyRoots::Exclude => (None, confinement.trusted_paths.as_slice()),
+    };
+    if roots.len() != options.trusted_paths.len() {
+        return Err(format!(
+            "confinement holds {} operator roots, expected {} trusted paths",
+            roots.len(),
+            options.trusted_paths.len()
+        ));
+    }
+    let caps = chela_kernel::capability::Capabilities {
+        tools: allowed.clone(),
+        policy: [PolicyLevel::AllowAll, PolicyLevel::Headless]
+            [usize::from(policy == PolicyChoice::Headless)],
+        policy_explicit: options.policy.is_some(),
+        profile: options.profile.clone(),
+        trusted_paths: roots.to_vec(),
+        task_state_root,
+        // chela#131 v3: the child inherits this exact mailbox root (render-owned env).
+        ping_reply_root: (legacy == LegacyRoots::Include)
+            .then(|| confinement.mailbox_root().map(std::path::Path::to_path_buf))
+            .flatten(),
+        sandbox: (options.sandbox_preset.or(config.sandbox_preset()))
+            .map(|s| s.as_str().to_owned()),
+        gh_flags: gh.flags(),
+        tmux_flags: tmux.flags(),
+        approval_tools,
+        attended: options.approval_channel || options.approval_parent_tools.is_some(),
+        subscription_auth: options.auth == Some(AuthChoice::Subscription),
+        session_id: session.map(|s| s.session_id().to_owned()),
+    };
+    let ceiling =
+        chela_kernel::capability::Ceiling::new(caps, chela_tools::agent_defs::chela_tool_name);
+    let ceiling = match budget {
+        Some(guard) => {
+            let (ceiling, share) =
+                ceiling.with_budget(guard.clone(), config.subagent_budget_share());
+            if share.adjusted {
+                eprintln!(
+                    "[agents] WARNING: subagent budget share {} adjusted to {} (allowed range (0, 1])",
+                    share.requested, share.effective
+                );
+            }
+            ceiling
+        }
+        // The unenforced task cap is warned once at startup (chela#145 item 9), not here.
+        None => ceiling,
+    };
+    if !ceiling.dropped_tools().is_empty() {
+        eprintln!("[agents] WARNING: discarded tool names that are not single CLI tokens; no subagent gets them");
+    }
+    Ok(ceiling)
+}
+
+#[derive(Debug)]
+enum SubagentContextError {
+    Confinement(String),
+    Refused(chela_kernel::capability::CeilingViolation),
+    OwnPath(std::io::Error),
+}
+
+impl std::fmt::Display for SubagentContextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Confinement(error) => f.write_str(error),
+            Self::Refused(error) => error.fmt(f),
+            Self::OwnPath(error) => write!(f, "cannot resolve own path: {error}"),
+        }
+    }
+}
+
+/// chela#43 P4-w: the one `SubagentContext` builder the existing `with_subagents` site and
+/// `chela supervisor run` share: it builds the ceiling (`subagent_ceiling`), runs the
+/// startup `admit(&Request::default())` probe and assembles the context. Err is the
+/// refusal (the existing site prints its hint) or `cannot resolve own path: <error>`.
+#[allow(clippy::too_many_arguments)]
+fn build_subagent_context(
+    options: &CommonOptions,
+    config: &chela_kernel::ChelaConfig,
+    allowed: &BTreeSet<String>,
+    policy: PolicyChoice,
+    confinement: &chela_tools::file_ops::ConfinementContext,
+    legacy: LegacyRoots,
+    gh: &SandboxGh,
+    tmux: &SandboxTmux,
+    approval_tools: BTreeSet<String>,
+    session: Option<&SessionStore>,
+    subagent_budget: Option<&std::sync::Arc<chela_context::paid_budget::TaskGuard>>,
+    chela_bin: Result<std::path::PathBuf, std::io::Error>,
+    parent_model: String,
+    parent_agent_id: String,
+    registry: chela_tools::agent_defs::AgentRegistry,
+    emitter: &StreamEmitter,
+    wake_hub: Option<&Arc<chela_kernel::wake::WakeHub>>,
+    secret_redactor: &chela_context::redactor::SecretRedactor,
+    unattended: Option<&proposals::Unattended>,
+    background: Arc<chela_tools::subagent::Background>,
+    budget: Option<Arc<chela_tools::budget::ProactiveBudget>>,
+) -> Result<chela_tools::subagent::SubagentContext, SubagentContextError> {
+    let ceiling = subagent_ceiling(
+        options,
+        config,
+        allowed,
+        policy,
+        confinement,
+        legacy,
+        gh,
+        tmux,
+        approval_tools,
+        session,
+        subagent_budget,
+    )
+    .map_err(SubagentContextError::Confinement)?;
+    // Probe once: a field that cannot be granted refuses every spawn, so the agent tool
+    // is not wired at all (its calls answer "not available") and the reason is printed.
+    // chela#149 A2: a task budget refusal is per spawn (a later task resets the cap), so
+    // it is reported with its own remedy and never disables the agent tool.
+    use chela_kernel::capability::CeilingViolation as V;
+    let ceiling = match ceiling.admit(&chela_kernel::capability::Request::default()) {
+        Ok(_) => ceiling,
+        Err(v @ (V::BudgetExhausted | V::Budget(_))) => {
+            eprintln!("[agents] note: {v} at startup (raise task_budget_usd or end the task); the agent tool stays available");
+            ceiling
+        }
+        Err(v) => return Err(SubagentContextError::Refused(v)),
+    };
+    let chela_bin = chela_bin.map_err(SubagentContextError::OwnPath)?;
+    Ok(chela_tools::subagent::SubagentContext {
+        chela_bin,
+        parent_model,
+        parent_agent_id,
+        ceiling,
+        registry,
+        stall: chela_tools::subagent::STALL,
+        caller_timeout_floor: chela_tools::subagent::caller_timeout_floor(
+            std::env::var_os("CHELA_AGENT_MIN_TIMEOUT_SECS").as_deref(),
+        ),
+        logs_dir: None,
+        cancel: None,
+        on_note: Some(subagent_event_sink(
+            emitter.clone(),
+            wake_hub.cloned(),
+            secret_redactor.clone(),
+        )),
+        attendance: unattended.map(proposals::Unattended::spawn_attendance),
+        background,
+        budget,
+    })
+}
+
+/// chela#43 P4-w: startup resolution shared by `build_runtime_with_emitter` and
+/// `chela supervisor run` — one copy so the interactive path and supervisor cannot drift.
+struct StartupPolicy {
+    credential_paths: HashSet<std::path::PathBuf>,
+    has_credentials: bool,
+    policy_choice: PolicyChoice,
+}
+
+fn resolve_startup_policy(explicit: Option<PolicyChoice>) -> StartupPolicy {
+    let credential_paths = known_credential_paths();
+    let has_credentials = credential_paths
+        .iter()
+        .any(|path| path_might_hold_credentials(path))
+        || std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_some_and(|v| !v.is_empty());
+    StartupPolicy {
+        credential_paths,
+        has_credentials,
+        policy_choice: resolve_policy_choice(explicit, has_credentials),
+    }
+}
+
+fn selected_policy(choice: PolicyChoice) -> Box<dyn PolicyEngine> {
+    match choice {
+        PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
+        PolicyChoice::Headless => Box::new(HeadlessPolicy),
+    }
+}
+
+struct ResolvedSandbox {
+    gh: SandboxGh,
+    tmux: SandboxTmux,
+}
+
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn resolve_sandbox(
+    options: &CommonOptions,
+    config: &chela_kernel::ChelaConfig,
+) -> Result<ResolvedSandbox, (&'static str, String)> {
+    let gh = options.sandbox_gh.clone().resolve(config.sandbox_gh()).map_err(|error| ("sandbox_gh_conflict", error.to_string()))?;
+    let mut tmux = options.sandbox_tmux.clone().resolve(config.sandbox_tmux()).map_err(|error| ("sandbox_tmux_invalid", error.to_string()))?;
+    tmux.validate().map_err(|error| ("sandbox_tmux_invalid", error.to_string()))?;
+    let confined = matches!(options.sandbox_preset.or(config.sandbox_preset()), Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite));
+    if let (Some(path), true) = (&tmux.socket, confined) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        let canonical = chela_tools::sandbox::validate_tmux_socket(path, std::env::var("TMUX").ok().as_deref(), &cwd)
+            .map_err(|error| ("sandbox_tmux", error))?;
+        tmux.socket = Some(canonical);
+    }
+    Ok(ResolvedSandbox { gh, tmux })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyRoots {
+    Include,
+    Exclude,
+}
+
+struct ResolvedConfinement {
+    confinement: chela_tools::file_ops::ConfinementContext,
+    subagent: bool,
+}
+
+fn startup_warning(redactor: &chela_context::redactor::SecretRedactor, warning: &str) {
+    eprintln!("{}", redactor.one_line_safe(warning));
+}
+
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn resolve_startup_confinement(
+    options: &CommonOptions,
+    config: &chela_kernel::ChelaConfig,
+    legacy: LegacyRoots,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> Result<ResolvedConfinement, String> {
+    let task_state_root = if legacy == LegacyRoots::Include {
+        let (root, warning) = chela_tools::file_ops::default_task_state_root(options.hermetic.as_deref());
+        if let Some(warning) = warning { startup_warning(redactor, &warning); }
+        Some(root)
+    } else { None };
+    use chela_kernel::capability as cap;
+    let rendered = std::env::var_os(cap::SUBAGENT_ENV).map(|_| { let var = std::env::var_os; (var(cap::TASK_STATE_ROOT_ENV), var(cap::ROOT_IDS_ENV)) });
+    let subagent = rendered.is_some();
+    if let (Some(root), None) = (&task_state_root, &rendered) {
+        std::fs::create_dir_all(root).map_err(|error| format!("cannot create default trusted root {}: {error}", root.display()))?;
+    }
+    let confinement = startup_confinement(task_state_root.as_deref(), &options.trusted_paths, rendered)?;
+    use chela_tools::file_ops::ConfinementContext;
+    let mailbox = task_state_root.as_ref().map(|_| startup_mailbox_root(subagent, options.hermetic.is_some(), confinement.trusted_paths.first().map(std::path::PathBuf::as_path)));
+    if let Some(Err(cause)) = &mailbox { startup_warning(redactor, &mailbox_off_warning(cause)); }
+    let (mailbox_root, mailbox_off) = match mailbox { Some(Ok(root)) => (Some(root), None), Some(Err(cause)) => (None, Some(cause)), None => (None, None) };
+    let confinement = ConfinementContext {
+        paid_budget_dir: config.paid_budget_host_home().map(|home| home.join(".chela")),
+        mailbox_root,
+        mailbox_off,
+        ..confinement
+    };
+    Ok(ResolvedConfinement { confinement, subagent })
+}
+
+fn resolve_model_and_mode(
+    options: &CommonOptions,
+    config: &chela_kernel::ChelaConfig,
+) -> (String, bool) {
+    let raw = options.model.clone().unwrap_or_else(|| {
+        options
+            .registry
+            .as_ref()
+            .map_or_else(|| config.model().to_string(), |r| r.resolve(config.model()))
+    });
+    let model = raw
+        .strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
+        .map(ToOwned::to_owned)
+        .unwrap_or(raw);
+    let is_agent_model = model.starts_with(chela_providers::AGENT_MODEL_PREFIX);
+    (model, is_agent_model)
+}
+
+struct ResolvedTools {
+    skill_registry: SkillRegistry,
+    skill_spec: Option<chela_tools::ToolSpec>,
+    x_search_spec: Option<chela_tools::ToolSpec>,
+    agent_registry: chela_tools::agent_defs::AgentRegistry,
+    agent_spec: Option<chela_tools::ToolSpec>,
+    allowed: BTreeSet<String>,
+}
+
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn resolve_tools(
+    options: &CommonOptions,
+    cwd: &std::path::Path,
+    is_agent_model: bool,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> ResolvedTools {
+    let hermetic = options.hermetic.is_some();
+    let skill_registry = if hermetic { Default::default() } else { SkillRegistry::discover(cwd) };
+    let skill_spec = if is_agent_model || hermetic { None } else { chela_tools::skill_tool_spec(Some(&skill_registry), chela_kernel::builtin_skills::has_builtins()) };
+    let grok_loaded = if is_agent_model || hermetic { Ok(None) } else { chela_providers::codex_auth_store::load_in(chela_providers::codex_auth_store::AuthStore::Grok, "default") };
+    let (x_search_spec, x_search_note) = chela_tools::x_search::x_search_enabled(is_agent_model, hermetic, grok_loaded);
+    if let Some(line) = x_search_note { startup_warning(redactor, line); }
+    let agent_registry = chela_tools::agent_defs::AgentRegistry::discover(cwd, std::env::var_os("HOME").map(std::path::PathBuf::from).as_deref());
+    let agent_spec = if is_agent_model || hermetic || options.tools.is_some() { None } else { chela_tools::agent_tool_spec(&agent_registry) };
+    let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs().iter().map(|spec| spec.name.clone()).collect();
+    if skill_spec.is_some() { allowed.insert("skill".to_string()); }
+    if x_search_spec.is_some() { allowed.insert("x_search".to_string()); }
+    if agent_spec.is_some() { allowed.insert(chela_tools::agent_defs::AGENT_TOOL.to_string()); }
+    ResolvedTools { skill_registry, skill_spec, x_search_spec, agent_registry, agent_spec, allowed }
+}
+
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn base_policy_chain(
+    options: &CommonOptions,
+    config: &chela_kernel::ChelaConfig,
+    approval_tiers: Option<std::collections::HashMap<String, chela_policy::ToolTier>>,
+    selected: Box<dyn PolicyEngine>,
+) -> PolicyChain {
+    policy_base_chain(options.profile.as_deref(), chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()), selected, approval_tiers)
+}
+
+/// chela#43 P4-w: the `chela supervisor run` context, built from the config-resolved
+/// defaults of a plain `chela -p` (no flags) through the shared startup resolution and
+/// [`build_subagent_context`]. Returns the context and the `SessionStore::default_path()`
+/// store whose ledger the supervisor drives.
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn supervisor_subagent_context(
+    cwd: &std::path::Path,
+    secret_redactor: &chela_context::redactor::SecretRedactor,
+) -> Result<(chela_tools::subagent::SubagentContext, SessionStore), String> {
+    let options = supervisor_default_options();
+    let config = chela_kernel::ChelaConfig::load().map_err(|error| format!("config: {error}"))?;
+    let policy_choice = resolve_startup_policy(options.policy).policy_choice;
+    let ResolvedSandbox { gh: sandbox_gh, tmux: sandbox_tmux } = resolve_sandbox(&options, &config).map_err(|(code, error)| format!("{code}: {error}"))?;
+    let legacy = LegacyRoots::Exclude;
+    let ResolvedConfinement { confinement, .. } = resolve_startup_confinement(&options, &config, legacy, secret_redactor)?;
+    let (model, is_agent_model) = resolve_model_and_mode(&options, &config);
+    let ResolvedTools { agent_registry, allowed, .. } = resolve_tools(&options, cwd, is_agent_model, secret_redactor);
+    let approval_tiers = approval_tiers_for(options.approval_parent_tools.as_ref(), options.approval_channel, config.tool_tiers());
+    let chain = base_policy_chain(&options, &config, approval_tiers, selected_policy(policy_choice));
+    let approval_tools = spawn_approval_tools(&allowed, &chain);
+    let store = SessionStore::open_or_create(&SessionStore::default_path(), &model, &cwd.to_string_lossy()).map_err(|error| format!("session store: {error}"))?;
+    let paid_budget = config.paid_budget_ledger().map_err(|error| format!("paid budget: {error}"))?;
+    let subagent_budget = paid_budget.map(|ledger| Arc::new(chela_context::paid_budget::TaskGuard::new(ledger, None, config.paid_budget().task_cap_micros)));
+    warn_task_budget_unenforced(&config, subagent_budget.is_some());
+    let EmitterConfig { emitter, .. } = build_emitter(OutputFormat::Text);
+    let (max, queue) = chela_tools::subagent::background_limits(std::env::var_os("CHELA_AGENT_MAX_BACKGROUND").as_deref(), std::env::var_os("CHELA_AGENT_BACKGROUND_QUEUE").as_deref());
+    let background = Arc::new(chela_tools::subagent::Background::with_limits(max, queue));
+    let (parent_agent_id, _) = chela_kernel::agent_config();
+    let ctx = build_subagent_context(&options, &config, &allowed, policy_choice, &confinement, legacy, &sandbox_gh, &sandbox_tmux, approval_tools, Some(&store), subagent_budget.as_ref(), std::env::current_exe(), model, parent_agent_id, agent_registry, &emitter, None, secret_redactor, None, background, None).map_err(|error| error.to_string())?;
+    Ok((ctx, store))
+}
+
+/// chela#43 P4-c3 / #196: the dedicated ceiling for `chela supervisor run --worker
+/// exec-claude`. Never the in-process supervisor ceiling (that one can never pass
+/// `foreign_admissible`: budget, policy, tools, paths and mailbox are restricted by
+/// construction). An empty, AllowAll parent with no profile, paths, roots, sandbox, flags,
+/// approval or mailbox; `with_budget_uncapped` passes the `budget` check without a ledger,
+/// `with_unrestricted_tools` and `with_foreign_program` opt the foreign render in, and
+/// `with_run_cap` is set when any configured budget/run cap is present
+/// (`paid_budget_usd_per_period`, `task_budget_usd`, `budget_max_output_tokens`; `run-budget`
+/// refusal).
+#[rustfmt::skip] // compact: chela crate LOC budget
+pub(crate) fn foreign_supervisor_ceiling(
+    claude_bin: &Path,
+    run_capped: bool,
+) -> Result<chela_kernel::capability::Ceiling, String> {
+    use chela_kernel::capability::{Capabilities, Ceiling, ForeignKind, PolicyLevel};
+    let options = supervisor_default_options();
+    let caps = Capabilities {
+        tools: BTreeSet::new(), policy: PolicyLevel::AllowAll, policy_explicit: false, profile: None,
+        trusted_paths: Vec::new(), task_state_root: None, ping_reply_root: None, sandbox: None,
+        gh_flags: Vec::new(), tmux_flags: Vec::new(), approval_tools: BTreeSet::new(),
+        attended: false, subscription_auth: options.auth == Some(AuthChoice::Subscription), session_id: None,
+    };
+    let ceiling = Ceiling::new(caps, chela_tools::agent_defs::chela_tool_name)
+        .with_budget_uncapped()
+        .with_unrestricted_tools()
+        .with_foreign_program(ForeignKind::ClaudePrint, claude_bin)
+        .map_err(|error| format!("--claude-bin: {error}"))?;
+    Ok(if run_capped { ceiling.with_run_cap() } else { ceiling })
+}
+
+/// chela#145 item 9: the startup warning when a `task_budget_usd` cap is configured but no task
+/// guard exists (no `paid_budget_usd_per_period`), so nothing enforces it for this session or
+/// its subagents. `None` when a guard exists or no task cap is set.
+fn task_budget_unenforced(
+    config: &chela_kernel::ChelaConfig,
+    has_guard: bool,
+) -> Option<&'static str> {
+    (!has_guard && config.paid_budget().task_cap_micros.is_some()).then_some(
+        "task_budget_usd is set but paid_budget_usd_per_period is not: no task budget is enforced, subagents are uncapped",
+    )
+}
+
+/// chela#145 item 9: the warning line for [`task_budget_unenforced`], once per process. `warned`
+/// is the once-guard; both startup paths (the runtime and `chela supervisor run`) call this.
+fn task_budget_warning_once(
+    config: &chela_kernel::ChelaConfig,
+    has_guard: bool,
+    warned: &std::sync::atomic::AtomicBool,
+) -> Option<String> {
+    let text = task_budget_unenforced(config, has_guard)?;
+    (!warned.swap(true, std::sync::atomic::Ordering::Relaxed))
+        .then(|| format!("[chela] WARNING: {text}"))
+}
+
+/// Print the unenforced task budget warning at most once per process.
+fn warn_task_budget_unenforced(config: &chela_kernel::ChelaConfig, has_guard: bool) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let Some(line) = task_budget_warning_once(config, has_guard, &WARNED) {
+        eprintln!("{line}");
+    }
+}
+
+/// chela#43 P3-a2b-2 (I2-budget): the one wiring site of the paid-API task guard. The client
+/// gets it, and the returned `Arc` (the same allocation, `Arc::ptr_eq`) is the one the
+/// subagent ceiling carves from, so the parent's paid calls and every child's carve draw on
+/// one task balance. The parity test calls this function, not a copy of it.
+fn share_paid_budget(
+    client: chela_providers::fallback::FallbackApiClient,
+    guard: Option<Arc<chela_context::paid_budget::TaskGuard>>,
+) -> (
+    chela_providers::fallback::FallbackApiClient,
+    Option<Arc<chela_context::paid_budget::TaskGuard>>,
+) {
+    (client.with_paid_budget(guard.clone()), guard)
+}
+
+/// chela#43 P3-b1b A1 (I2): a subagent (the kernel's render sets
+/// [`chela_kernel::capability::SUBAGENT_ENV`]) takes `--trusted-path` roots only in the canonical
+/// form its parent checked just before exec. One that resolves elsewhere now was swapped after
+/// that check: refused before any tool runs, with the resolve error's kind when it has one. An
+/// early clear message only: safety is [`subagent_confinement`] storing the strings verbatim.
+/// Without the marker, typed (relative, symlinked) roots stay valid. (`Path` equality ignores
+/// `.` components and a trailing `/`, which cannot redirect a root.)
+fn subagent_roots_canonical(subagent: bool, roots: &[String]) -> Result<(), String> {
+    for r in roots.iter().filter(|_| subagent) {
+        match std::fs::canonicalize(r) {
+            Ok(c) if c == std::path::Path::new(r.as_str()) => {}
+            Ok(_) => {
+                return Err(format!(
+                "subagent trusted path is not canonical (moved since the parent checked it): {r:?}"
+            ))
+            }
+            Err(e) => {
+                return Err(format!(
+                    "subagent trusted path is not canonical: {r:?} does not resolve ({}): {e}",
+                    e.kind()
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// chela#131 v3: the ping-reply mailbox root, derived ONCE at startup. A subagent takes the
+/// exact string its parent rendered ([`chela_kernel::capability::PING_REPLY_ROOT_ENV`],
+/// checked canonical at admit) and derives nothing; otherwise `<scratch>/task-state/
+/// ping-reply` when hermetic, else `<HOME>/.task-state/ping-reply` from the one read of HOME
+/// here (the cross-tool `/ping` convention; `CHELA_HOME` is not consulted), made and proved
+/// its own real path. Any failure turns the mailbox off: the `Err` is the cause, which the
+/// caller prints once as a warning and stores, so every mailbox consumer refuses naming it
+/// (chela#131 A1, M6); the session itself still starts.
+fn startup_mailbox_root(
+    subagent: bool,
+    hermetic: bool,
+    task_state_root: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
+    use chela_kernel::capability::PING_REPLY_ROOT_ENV;
+    use chela_tools::file_ops::{establish_mailbox_root, mailbox_root_from};
+    if subagent {
+        match std::env::var_os(PING_REPLY_ROOT_ENV).map(std::path::PathBuf::from) {
+            Some(root) if root.is_absolute() => Ok(root),
+            Some(_) => Err(format!("{PING_REPLY_ROOT_ENV} is not absolute")),
+            // chela#131 A1 (M2): the parent's mailbox was off, or its root was gone at spawn.
+            None => Err(
+                "off in the parent session (its mailbox was off, or its root was missing when \
+                 this subagent was spawned)"
+                    .to_string(),
+            ),
+        }
+    } else if hermetic {
+        task_state_root
+            .ok_or_else(|| "no hermetic scratch task-state root".to_string())
+            .and_then(|ts| mailbox_root_from(Some(ts), None))
+            .and_then(|lexical| establish_mailbox_root(&lexical))
+    } else {
+        home_mailbox_root(std::env::var_os("HOME").as_deref())
+    }
+}
+
+/// The non-hermetic mailbox root from one read of HOME (passed in: no env here), its failure
+/// cause masked so neither HOME nor an ancestor of it is spelled out (#222.2, chela#307).
+fn home_mailbox_root(home: Option<&std::ffi::OsStr>) -> Result<std::path::PathBuf, String> {
+    chela_tools::file_ops::mailbox_root_from(None, home)
+        .and_then(|lexical| chela_tools::file_ops::establish_mailbox_root(&lexical))
+        .map_err(|cause| mask_home(&cause, home))
+}
+
+/// #222.2: the cause names paths under HOME; HOME's own spelling (as set, and lexically
+/// normalized) shows as `$HOME`. Only whole path-prefix matches are replaced.
+/// chela#307: a whole-token strict ancestor of HOME (the deepest existing directory above a
+/// HOME that is missing or symlinked) shows as `$HOME (missing)` when it does not exist and `$HOME (ancestor)` when it does; a token ends at the end,
+/// a space, `)` or `:`, never `/`, so a different child of the ancestor is left alone.
+fn mask_home(cause: &str, home: Option<&std::ffi::OsStr>) -> String {
+    let Some(home) = home.filter(|h| !h.is_empty()) else {
+        return cause.to_owned();
+    };
+    let lexical: std::path::PathBuf = std::path::Path::new(home).components().collect();
+    let spellings = |paths: Vec<std::borrow::Cow<'_, str>>| {
+        let mut out: Vec<String> = paths
+            .into_iter()
+            .map(std::borrow::Cow::into_owned)
+            .filter(|s| !s.is_empty() && s != "/")
+            .collect();
+        out.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        out.dedup();
+        out
+    };
+    let replace = |text: String, spelling: &str, ends: &[char], with: &str| {
+        let (mut out, mut rest) = (String::new(), text.as_str());
+        while let Some(i) = rest.find(spelling) {
+            let before = rest[..i].chars().last();
+            let after = rest[i + spelling.len()..].chars().next();
+            let whole = matches!(before, None | Some(' ' | '(' | '\'' | '"'))
+                && after.is_none_or(|c| ends.contains(&c));
+            out.push_str(&rest[..i]);
+            out.push_str(if whole { with } else { spelling });
+            rest = &rest[i + spelling.len()..];
+        }
+        out + rest
+    };
+    let home_spellings = spellings(vec![home.to_string_lossy(), lexical.to_string_lossy()]);
+    let masked = home_spellings
+        .iter()
+        .fold(cause.to_owned(), |text, spelling| {
+            replace(text, spelling, &['/', ')', ' ', ':'], "$HOME")
+        });
+    let mut ancestors: Vec<String> = Vec::new();
+    for path in [std::path::Path::new(home), lexical.as_path()] {
+        ancestors.extend(
+            path.ancestors()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned()),
+        );
+    }
+    let ancestors = spellings(ancestors.iter().map(|a| a.as_str().into()).collect());
+    ancestors.iter().fold(masked, |text, spelling| {
+        let wording = if std::fs::symlink_metadata(spelling).is_ok() {
+            "$HOME (ancestor)"
+        } else {
+            "$HOME (missing)"
+        };
+        replace(
+            text,
+            spelling,
+            &[')', ' ', ':', ',', ';', '\'', '"'],
+            wording,
+        )
+    })
+}
+
+/// chela#131 A1 (M6): the one startup warning for a mailbox that is off, naming the cause.
+fn mailbox_off_warning(cause: &str) -> String {
+    format!(
+        "[mailbox] WARNING: the ping-reply mailbox is off ({cause}); agent_send, await_reply, \
+         ping_reply and the delegation callback's reply file refuse"
+    )
+}
+
+/// The file-tool confinement over the default task-state root (first) and `trusted`. Without
+/// the marker (`rendered` is `None`): every root resolved once here, unchanged CLI behaviour.
+fn startup_confinement(
+    default_root: Option<&std::path::Path>,
+    trusted: &[String],
+    rendered: Option<(Option<std::ffi::OsString>, Option<std::ffi::OsString>)>,
+) -> Result<chela_tools::file_ops::ConfinementContext, String> {
+    match rendered {
+        Some((root, ids)) => subagent_confinement(default_root, trusted, root, ids),
+        None => {
+            let roots = default_root
+                .into_iter()
+                .map(std::path::Path::to_path_buf)
+                .chain(trusted.iter().map(std::path::PathBuf::from));
+            chela_tools::file_ops::ConfinementContext::with_trusted(roots.collect())
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// chela#114 P3-b1c (I2-roots): a subagent's roots are exactly the canonical strings its
+/// parent verified, stored verbatim (`from_verified`, never resolved again). In order, before
+/// any tool or model use: the rendered default root ([`TASK_STATE_ROOT_ENV`]) must be present
+/// and equal this process's own default resolved now (`computed`: HOME and CHELA_HOME are
+/// pinned to the parent's); each `--trusted-path` must still be canonical; the roots' `dev:ino`
+/// must equal the parent's ([`ROOT_IDS_ENV`]). Any miss refuses the start.
+///
+/// [`TASK_STATE_ROOT_ENV`]: chela_kernel::capability::TASK_STATE_ROOT_ENV
+/// [`ROOT_IDS_ENV`]: chela_kernel::capability::ROOT_IDS_ENV
+fn subagent_confinement(
+    computed: Option<&std::path::Path>,
+    trusted: &[String],
+    rendered: Option<std::ffi::OsString>,
+    rendered_ids: Option<std::ffi::OsString>,
+) -> Result<chela_tools::file_ops::ConfinementContext, String> {
+    use chela_kernel::capability::{root_id, ROOT_IDS_ENV, TASK_STATE_ROOT_ENV};
+    let rendered = if let Some(computed) = computed {
+        Some(verified_task_state_root(computed, rendered)?)
+    } else {
+        if rendered.is_some() {
+            return Err(format!(
+                "unexpected {TASK_STATE_ROOT_ENV} in legacy-root exclusion mode"
+            ));
+        }
+        None
+    };
+    subagent_roots_canonical(true, trusted)?;
+    let roots: Vec<std::path::PathBuf> = rendered
+        .into_iter()
+        .chain(trusted.iter().map(std::path::PathBuf::from))
+        .collect();
+    let rendered_ids = rendered_ids.ok_or_else(|| {
+        format!("subagent started without {ROOT_IDS_ENV}: launch it through the agent tool")
+    })?;
+    let rendered_ids = rendered_ids.to_str().ok_or_else(|| {
+        format!("{ROOT_IDS_ENV} is not valid UTF-8: cannot match it against the held roots")
+    })?;
+    // Count first: a short or long list is a missing/extra id, not "replaced since" (chela#132).
+    let count = if rendered_ids.is_empty() {
+        0
+    } else {
+        rendered_ids.split(',').count()
+    };
+    if count != roots.len() {
+        return Err(format!(
+            "{ROOT_IDS_ENV} names {count} root(s) but the subagent holds {}",
+            roots.len()
+        ));
+    }
+    let mut held = rendered_ids.split(',');
+    for root in &roots {
+        let gone = |e: std::io::Error| format!("subagent trusted root {root:?}: {e}");
+        if held.next() != Some(root_id(root).map_err(gone)?.as_str()) {
+            return Err(format!(
+                "subagent trusted root {root:?} is not the object the parent checked \
+                 ({ROOT_IDS_ENV}): it was replaced since"
+            ));
+        }
+    }
+    chela_tools::file_ops::ConfinementContext::from_verified(roots).map_err(|e| e.to_string())
+}
+
+fn verified_task_state_root(
+    computed: &std::path::Path,
+    rendered: Option<std::ffi::OsString>,
+) -> Result<std::path::PathBuf, String> {
+    use chela_kernel::capability::TASK_STATE_ROOT_ENV;
+    let rendered = std::path::PathBuf::from(rendered.ok_or_else(|| {
+        format!("subagent started without {TASK_STATE_ROOT_ENV}: launch it through the agent tool")
+    })?);
+    let own = std::fs::canonicalize(computed).map_err(|e| {
+        let kind = e.kind();
+        format!("subagent default trusted root {computed:?} does not resolve ({kind}): {e}")
+    })?;
+    if own != rendered {
+        let why = match std::fs::canonicalize(&rendered) {
+            Ok(c) if c == rendered => "HOME or CHELA_HOME differ from the parent's".to_owned(),
+            Ok(_) => "the root moved or became a symlink since the parent checked it".to_owned(),
+            Err(e) => format!("the parent's root does not resolve ({})", e.kind()),
+        };
+        return Err(format!(
+            "subagent default trusted root {computed:?} resolves to {own:?}, not the parent's \
+             {rendered:?}: {why}"
+        ));
+    }
+    Ok(rendered)
+}
+
 /// chela#750: a child gets the parent's resolved policy (an auto-detected allow-all passes none).
+/// The legacy argv builders below are the parity oracle for `subagent_ceiling` + `render`.
+#[cfg(test)]
 fn child_policy_args(explicit: Option<PolicyChoice>, resolved: PolicyChoice) -> Vec<String> {
     match (explicit, resolved) {
         (None, PolicyChoice::AllowAll) => Vec::new(),
@@ -4140,6 +4989,7 @@ fn child_policy_args(explicit: Option<PolicyChoice>, resolved: PolicyChoice) -> 
     }
 }
 
+#[cfg(test)]
 fn agent_child_args(
     trusted_paths: &[String],
     mut policy_args: Vec<String>,
@@ -4171,6 +5021,7 @@ fn agent_child_args(
 /// chela#1202: the child's argv tail. `--approval-parent-tools` carries the parent's approval set
 /// iff the parent is attended (`--approval-channel`) or is itself such a child (nesting), so an
 /// unattended parent's argv is byte-identical to before.
+#[cfg(test)]
 fn child_passthrough(
     mut args: Vec<String>,
     attended: bool,
@@ -4655,6 +5506,8 @@ struct RuntimeBundle {
     budget: Option<Arc<chela_tools::budget::ProactiveBudget>>,
     /// chela#999 PR-5: `--unattended` — the idle clock and the proposal store.
     unattended: Option<proposals::Unattended>,
+    /// chela#43 P6-d d2: the effective ledger watch switch (off when hermetic).
+    ledger_watch: chela_kernel::config::LedgerWatchMode,
 }
 
 /// chela#999 PR-2: a `--proactive-max-*` count; `0` is valid and means none of that kind.
@@ -4697,6 +5550,45 @@ fn push_wake_tool(extra_tools: &mut Vec<chela_rpc::McpToolDef>, allowed: &BTreeS
             });
         }
     }
+}
+
+/// chela#43 P2-c2b (B10): the child's `msg_send` route, only with the subagent marker, a
+/// non-empty parent session id, `msg_send` in `--tools` and the parent's call id (the dedupe
+/// namespace, B9). Mail goes to the session DB this process uses, as `sender`, from `cwd`.
+fn child_mailbox(
+    subagent: bool,
+    tools: Option<&[String]>,
+    parent_session: Option<String>,
+    parent_call: Option<String>,
+    (db_path, cwd, sender): (&Path, &str, &str),
+) -> Option<chela_tools::msg_send::MailboxSender> {
+    let granted = tools.is_some_and(|t| t.iter().any(|t| t == MSG_SEND_TOOL));
+    let parent_session_id = parent_session.filter(|s| !s.is_empty() && subagent && granted)?;
+    Some(chela_tools::msg_send::MailboxSender::new(
+        parent_session_id,
+        sender.to_owned(),
+        cwd.to_owned(),
+        parent_call?,
+        db_path.to_path_buf(),
+    ))
+}
+
+/// chela#129 (B14): whether a `tool_tiers` key names no built-in tool. `msg_send` is a
+/// built-in tool registered only for a subagent child, so a parent naming it is not a typo.
+fn unknown_tier_tool(tool_name: &str, allowed: &BTreeSet<String>) -> bool {
+    !tool_name.starts_with("mcp__") && !allowed.contains(tool_name) && tool_name != MSG_SEND_TOOL
+}
+
+/// #122 R2 (B14): the parent's startup warning when it offers `agent` and the shared config
+/// does not auto-allow `msg_send`: its children cannot ask for approval, so their mail is
+/// refused. The parent says so, since a child's stderr is not shown.
+fn msg_send_tier_warning(
+    agent_offered: bool,
+    tier: Option<chela_policy::ToolTier>,
+    default: chela_policy::ToolTier,
+) -> Option<&'static str> {
+    let refused = tier.unwrap_or(default) != chela_policy::ToolTier::AutoAllow;
+    (agent_offered && refused).then_some("[agents] WARNING: tool_tiers does not auto-allow `msg_send`; a subagent cannot ask for approval, so its mail to this session will be refused")
 }
 
 /// chela#750: the parent's `agent` tool_use id, when this process is a subagent.
@@ -4984,6 +5876,10 @@ fn apply_cwd_and_pin(
     Ok(())
 }
 
+fn narrow_child_tools(allowed: &mut BTreeSet<String>, wanted: &[String]) {
+    allowed.retain(|name| wanted.contains(name) && name != chela_tools::agent_defs::AGENT_TOOL);
+}
+
 fn build_runtime_with_emitter(
     options: CommonOptions,
     emitter: Option<StreamEmitter>,
@@ -5008,21 +5904,14 @@ fn build_runtime_with_emitter(
     // Resolved early, ONCE: bash's engine must be chosen before any credential is touched,
     // and this single measurement is reused for PolicyContext below rather than re-stat-ing
     // (see resolve_policy_choice's doc).
-    let credential_paths = known_credential_paths();
+    let StartupPolicy {
+        credential_paths,
+        has_credentials,
+        policy_choice,
+    } = resolve_startup_policy(options.policy);
     let initial_cwd = std::env::current_dir().ok();
-    // Credentials may live on disk (chela login) OR in the environment (API key).
-    // Policy must activate for either channel (chela#125).
-    let has_credentials = credential_paths
-        .iter()
-        .any(|path| path_might_hold_credentials(path))
-        || std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_some_and(|v| !v.is_empty());
     let policy_was_explicit = options.policy.is_some();
-    let policy_choice = resolve_policy_choice(options.policy, has_credentials);
-    let selected_policy: Box<dyn PolicyEngine> = match policy_choice {
-        PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
-        PolicyChoice::Headless => Box::new(HeadlessPolicy),
-    };
+    let primary_policy = selected_policy(policy_choice);
 
     if let Err(error) = apply_cwd_and_pin(
         options.cwd.as_deref(),
@@ -5050,40 +5939,11 @@ fn build_runtime_with_emitter(
         }
     };
 
-    let sandbox_gh = options
-        .sandbox_gh
-        .resolve(config.sandbox_gh())
-        .map_err(|error| fail(&emitter, ExitCode::Internal, "sandbox_gh_conflict", error))?;
-
-    // chela#899 3b.3b: resolve the one tmux grant (flag over config). A granted tmux socket
-    // is NOT a read-only view: a client that reaches it can run UNCONFINED commands on the
-    // host (tmux run-shell/new-window/send-keys) and can reach other servers, including
-    // this agent's own (see README). Validate it only when a confining preset is active: a
-    // grant is meaningful only for a confined run, and unconfined it is inert (there is no
-    // sandbox to bind into, and the model already has host access). Launch re-validates,
-    // so a child that moved into the target server refuses too.
-    let mut sandbox_tmux = options
-        .sandbox_tmux
-        .resolve(config.sandbox_tmux())
-        .map_err(|error| fail(&emitter, ExitCode::Internal, "sandbox_tmux_invalid", error))?;
-    sandbox_tmux
-        .validate()
-        .map_err(|error| fail(&emitter, ExitCode::Internal, "sandbox_tmux_invalid", error))?;
-    let tmux_confined = matches!(
-        options.sandbox_preset.or(config.sandbox_preset()),
-        Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite)
-    );
-    if let (Some(path), true) = (&sandbox_tmux.socket, tmux_confined) {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
-        let canonical = chela_tools::sandbox::validate_tmux_socket(
-            path,
-            std::env::var("TMUX").ok().as_deref(),
-            &cwd,
-        )
-        .map_err(|error| fail(&emitter, ExitCode::Internal, "sandbox_tmux", &error))?;
-        // Bind exactly what was validated, not the operator's spelling of it.
-        sandbox_tmux.socket = Some(canonical);
-    }
+    let ResolvedSandbox {
+        gh: sandbox_gh,
+        tmux: sandbox_tmux,
+    } = resolve_sandbox(&options, &config)
+        .map_err(|(code, error)| fail(&emitter, ExitCode::Internal, code, &error))?;
 
     // chela#286: compose git safety + budget + tier + selected policy into a chain,
     // then wrap with PhasePolicyLayer for plan/act mode. Built after config load
@@ -5096,14 +5956,9 @@ fn build_runtime_with_emitter(
     );
     // One builder for the direct path and the agent/ bridge, so `forced` cannot drift apart.
     let base_chain_for = |selected: Box<dyn PolicyEngine>| {
-        policy_base_chain(
-            options.profile.as_deref(),
-            chela_policy::TierPolicy::new(config.tool_tiers().clone(), config.default_tier()),
-            selected,
-            approval_tiers.clone(),
-        )
+        base_policy_chain(&options, &config, approval_tiers.clone(), selected)
     };
-    let chain = base_chain_for(selected_policy);
+    let chain = base_chain_for(primary_policy);
     // chela#286 Step 6: OverridePolicy, then PhasePolicyLayer (see `policy_stack`).
     let mut policy_engine = policy_stack(
         chain,
@@ -5176,17 +6031,7 @@ fn build_runtime_with_emitter(
         .map(proposals::Unattended::after_idle);
     let policy_engine = propose_wrap(unattended.as_ref(), policy_engine);
 
-    let model = {
-        let raw = options.model.unwrap_or_else(|| {
-            options
-                .registry
-                .as_ref()
-                .map_or_else(|| config.model().to_string(), |r| r.resolve(config.model()))
-        });
-        raw.strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
-            .map(ToOwned::to_owned)
-            .unwrap_or(raw)
-    };
+    let (model, is_agent_model) = resolve_model_and_mode(&options, &config);
     let model_table: Option<Arc<ModelTable>> = options
         .registry
         .as_ref()
@@ -5294,57 +6139,37 @@ fn build_runtime_with_emitter(
         }
     }
 
-    // chela#301: trusted write roots. Default is `~/.task-state` ONLY —
-    // `/tmp` was in the issue draft and is deliberately NOT here (R3 review:
-    // world-writable, and every trusted root is standing authority for the
-    // model to write outside the workspace). The default is CREATED if
-    // missing so the ping-reply path works on a fresh box; operator-supplied
-    // roots must already exist — a typo'd path fails loudly at startup, not
-    // silently at first write.
-    let task_state_root = chela_kernel::default_home()
-        .ok()
-        .and_then(|home| home.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| std::path::PathBuf::from("/"))
-        })
-        .join(".task-state");
-    let task_state_root = options
-        .hermetic
+    let loaded_secrets_result = chela_kernel::secrets::load_secrets(None);
+    let secret_redactor = loaded_secrets_result
         .as_ref()
-        .map_or(task_state_root, |scratch| scratch.join("task-state"));
-    if let Err(error) = std::fs::create_dir_all(&task_state_root) {
-        return Err(fail(
-            &emitter,
-            ExitCode::Internal,
-            "trusted_path",
-            &format!(
-                "cannot create default trusted root {}: {error}",
-                task_state_root.display()
-            ),
-        ));
+        .map(|loaded| loaded.redactor.clone())
+        .unwrap_or_else(|_| {
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new())
+        });
+    // chela#301 / chela#131 v3: shared startup confinement + mailbox resolution.
+    // A ledger worker is a rendered Chela child, not an ordinary one-shot session.
+    let legacy = if std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some()
+        && parent_call_id().is_some_and(|id| id.starts_with(chela_kernel::LEDGER_CALL_ID_PREFIX))
+    {
+        LegacyRoots::Exclude
+    } else {
+        LegacyRoots::Include
+    };
+    let ResolvedConfinement {
+        confinement,
+        subagent,
+    } = resolve_startup_confinement(&options, &config, legacy, &secret_redactor)
+        .map_err(|error| fail(&emitter, ExitCode::Internal, "trusted_path", &error))?;
+    // chela#131 v3 (C3): the delegation callback writes its reply file under this stored
+    // mailbox root, the one the tools use (or names the same cause). Set once per process,
+    // here, from the confinement.
+    let stored = confinement
+        .mailbox()
+        .map(std::path::Path::to_path_buf)
+        .map_err(str::to_owned);
+    if STORED_MAILBOX_ROOT.set(stored).is_err() {
+        eprintln!("[mailbox] WARNING: the callback's mailbox root was already recorded; kept");
     }
-    let mut trusted_roots: Vec<std::path::PathBuf> = vec![task_state_root];
-    trusted_roots.extend(options.trusted_paths.iter().map(std::path::PathBuf::from));
-    use chela_tools::file_ops::ConfinementContext;
-    let confinement = match ConfinementContext::with_trusted(trusted_roots) {
-        Ok(ctx) => ctx,
-        Err(error) => {
-            return Err(fail(
-                &emitter,
-                ExitCode::Internal,
-                "trusted_path",
-                &error.to_string(),
-            ));
-        }
-    };
-    let confinement = ConfinementContext {
-        paid_budget_dir: config
-            .paid_budget_host_home()
-            .map(|home| home.join(".chela")),
-        ..confinement
-    };
     let hermetic = options.hermetic.is_some(); // chela#629: --self-test never looks above its scratch dir
     let scope = instruction_scope(hermetic, options.no_user_instructions);
     let (mut system_prompt, layers) = match chela_kernel::prompt::load_system_prompt_with_layers(
@@ -5372,39 +6197,17 @@ fn build_runtime_with_emitter(
         }
     };
 
-    // Skill/slash-command discovery (chela#187).
-    // agent/ models handle skills via the Claude Code subprocess — only inject
-    // the skill tool + prompt instruction for direct-API models.
-    let is_agent_model = model.starts_with(chela_providers::AGENT_MODEL_PREFIX);
-    #[rustfmt::skip] // one line: chela crate LOC budget
-    let skill_registry = if hermetic { Default::default() } else { SkillRegistry::discover(&cwd) };
-    // chela#347 (AC11): has_builtins keeps the skill tool registered even
-    // with an empty filesystem registry — built-in plan/implement/review are
-    // the fallback tier. agent/ models still route skills through the
-    // Claude Code subprocess, unchanged.
-    // chela#625: --self-test (hermetic) offers the probe tool only — no skill tool.
-    let skill_spec = if is_agent_model || hermetic {
-        None
-    } else {
-        chela_tools::skill_tool_spec(
-            Some(&skill_registry),
-            chela_kernel::builtin_skills::has_builtins(),
-        )
-    };
-    // Off for agent/ and hermetic runs (load_in is not called), and when no Grok credential is stored.
-    let grok_loaded = if is_agent_model || hermetic {
-        Ok(None)
-    } else {
-        chela_providers::codex_auth_store::load_in(
-            chela_providers::codex_auth_store::AuthStore::Grok,
-            "default",
-        )
-    };
-    let (x_search_spec, x_search_note) =
-        chela_tools::x_search::x_search_enabled(is_agent_model, hermetic, grok_loaded);
-    if let Some(line) = x_search_note {
-        eprintln!("{line}");
-    }
+    // Skill/slash-command discovery (chela#187), the `agent` tool and the allowed base set:
+    // one shared resolution (also used by `chela supervisor run`).
+    let ResolvedTools {
+        skill_registry,
+        skill_spec,
+        x_search_spec,
+        agent_registry,
+        agent_spec,
+        mut allowed,
+    } = resolve_tools(&options, &cwd, is_agent_model, &secret_redactor);
+    // chela#347 (AC11) / chela#625: see resolve_tools.
     if !is_agent_model && !skill_registry.is_empty() {
         let names = skill_registry.skill_names().join(", ");
         eprintln!(
@@ -5434,18 +6237,7 @@ fn build_runtime_with_emitter(
     ));
 
     // chela#750: the `agent` tool. Never offered to a `--tools` child (a subagent
-    // cannot spawn subagents), to agent/ parents, or to --self-test.
-    let agent_registry = chela_tools::agent_defs::AgentRegistry::discover(
-        &cwd,
-        std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .as_deref(),
-    );
-    let agent_spec = if is_agent_model || hermetic || options.tools.is_some() {
-        None
-    } else {
-        chela_tools::agent_tool_spec(&agent_registry)
-    };
+    // cannot spawn subagents), to agent/ parents, or to --self-test (see resolve_tools).
     // chela#1373: a `/model` switch rebuilds the spawn policy from this flag.
     let agent_tool_offered = agent_spec.is_some();
     let (sections, notice) = with_spawn_policy(system_prompt, agent_tool_offered);
@@ -5456,29 +6248,30 @@ fn build_runtime_with_emitter(
     for (path, why) in agent_registry.errors() {
         eprintln!("[agents] {} did not load: {why}", path.display());
     }
-    let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
-        .iter()
-        .map(|spec| spec.name.clone())
-        .collect();
-    if skill_spec.is_some() {
-        allowed.insert("skill".to_string());
-    }
-    if x_search_spec.is_some() {
-        allowed.insert("x_search".to_string());
-    }
-    if agent_spec.is_some() {
-        allowed.insert(chela_tools::agent_defs::AGENT_TOOL.to_string());
-    }
     allowed.extend(proactive_tool_names(options.proactive));
+    // chela#43 P2-c2b (I5-child-mail): a child launched with its parent's session mails it.
+    let mailbox = child_mailbox(
+        subagent,
+        options.tools.as_deref(),
+        std::env::var(chela_kernel::capability::PARENT_SESSION_ENV).ok(),
+        parent_call_id(),
+        (&store_path, &cwd.to_string_lossy(), &agent_id),
+    );
+    allowed.extend(mailbox.as_ref().map(|_| MSG_SEND_TOOL.to_string()));
     allowed.retain(|name| !hermetic || name == "bash"); // chela#625: --self-test offers the probe tool only
 
     for tool_name in config.tool_tiers().keys() {
-        if !tool_name.starts_with("mcp__") && !allowed.contains(tool_name) {
+        if unknown_tier_tool(tool_name, &allowed) {
             eprintln!(
                 "[policy] WARNING: tool_tiers lists `{tool_name}` but no built-in tool \
                  with that name exists — the tier will never match. Check for typos."
             );
         }
+    }
+
+    let mail_tier = config.tool_tiers().get(MSG_SEND_TOOL).copied();
+    if let Some(w) = msg_send_tier_warning(agent_tool_offered, mail_tier, config.default_tier()) {
+        eprintln!("{w}");
     }
 
     // MCP server startup
@@ -5528,13 +6321,13 @@ fn build_runtime_with_emitter(
     // chela#750: `--tools` only ever narrows, and only after MCP names are in `allowed`
     // (else they would leak into a restricted child). `agent` is never kept.
     if let Some(wanted) = &options.tools {
-        allowed.retain(|name| wanted.contains(name) && name != chela_tools::agent_defs::AGENT_TOOL);
+        narrow_child_tools(&mut allowed, wanted);
         eprintln!(
             "[tools] restricted to: {}",
             allowed.iter().cloned().collect::<Vec<_>>().join(", ")
         );
     }
-    let loaded_secrets = match chela_kernel::secrets::load_secrets(None) {
+    let loaded_secrets = match loaded_secrets_result {
         Ok(loaded) => {
             for warning in &loaded.warnings {
                 eprintln!("[chela] {warning}");
@@ -5553,12 +6346,6 @@ fn build_runtime_with_emitter(
             None
         }
     };
-    let secret_redactor = loaded_secrets
-        .as_ref()
-        .map(|s| s.redactor.clone())
-        .unwrap_or_else(|| {
-            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new())
-        });
     let sandbox_preset = options.sandbox_preset.or(config.sandbox_preset());
     let mut policy_context = build_policy_context(
         &cwd,
@@ -5673,17 +6460,16 @@ fn build_runtime_with_emitter(
             .with_sandbox_preset(sandbox_preset)
             .with_sandbox_gh(sandbox_gh.clone())
             .with_sandbox_tmux(sandbox_tmux.clone())
+            .with_git_author(config.git_author().cloned())
             .with_confinement(confinement.clone())
             .with_content_store(content_store.clone())
             .with_redactor(secret_redactor.clone())
+            .with_mailbox(mailbox.clone())
     };
     // The bridge's policy chain: the direct path's base chain (GitSafety → Budget →
     // [profile Tier] → [config Tier] → selected), under overrides and PhasePolicyLayer.
     let agent_bridge_policy = || -> Box<dyn PolicyEngine> {
-        let bridge_selected: Box<dyn PolicyEngine> = match policy_choice {
-            PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
-            PolicyChoice::Headless => Box::new(HeadlessPolicy),
-        };
+        let bridge_selected = selected_policy(policy_choice);
         // The same base chain as the direct path, `--profile` tiers included
         // (PR #990 review: the bridge chain used to omit them).
         let bridge_chain = base_chain_for(bridge_selected);
@@ -5777,63 +6563,6 @@ fn build_runtime_with_emitter(
             options.proactive_limits.clone(),
         ))
     });
-    let executor = match (&agent_spec, &background) {
-        (Some(_), Some(background)) => {
-            // chela#1202: computed once; the spawn gate and the child's argv carry the same set.
-            let approval_tools = spawn_approval_tools(
-                &allowed,
-                &base_chain_for(match policy_choice {
-                    PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
-                    PolicyChoice::Headless => Box::new(HeadlessPolicy),
-                }),
-            );
-            let passthrough = child_passthrough(
-                agent_child_args(
-                    &options.trusted_paths,
-                    child_policy_args(options.policy, policy_choice),
-                    options.profile.as_deref(),
-                    options.auth,
-                    sandbox_preset,
-                    &sandbox_gh,
-                    &sandbox_tmux,
-                ),
-                options.approval_channel || options.approval_parent_tools.is_some(),
-                &approval_tools,
-            );
-            match std::env::current_exe() {
-                Ok(chela_bin) => executor.with_subagents(chela_tools::subagent::SubagentContext {
-                    chela_bin,
-                    parent_model: model.clone(),
-                    parent_agent_id: agent_id.clone(),
-                    enabled: allowed.clone(),
-                    passthrough,
-                    registry: agent_registry,
-                    stall: chela_tools::subagent::STALL,
-                    caller_timeout_floor: chela_tools::subagent::caller_timeout_floor(
-                        std::env::var_os("CHELA_AGENT_MIN_TIMEOUT_SECS").as_deref(),
-                    ),
-                    logs_dir: None,
-                    cancel: None,
-                    on_note: Some(subagent_event_sink(
-                        emitter.clone(),
-                        wake_hub.clone(),
-                        secret_redactor.clone(),
-                    )),
-                    approval_tools,
-                    attendance: unattended
-                        .as_ref()
-                        .map(proposals::Unattended::spawn_attendance),
-                    background: Arc::clone(background),
-                    budget: budget.clone(),
-                }),
-                Err(error) => {
-                    eprintln!("[agents] agent tool unavailable: cannot resolve own path: {error}");
-                    executor
-                }
-            }
-        }
-        _ => executor,
-    };
     // chela#999 PR-1: one hub per --proactive session; armed later by the REPL.
     let executor = match &wake_hub {
         Some(hub) => executor.with_wake(Arc::clone(hub)),
@@ -5860,6 +6589,14 @@ fn build_runtime_with_emitter(
     // Add skill tool spec to extra_tools so the provider sends it to the model.
     let mut extra_tools = extra_tools;
     push_wake_tool(&mut extra_tools, &allowed);
+    if mailbox.is_some() && allowed.contains(MSG_SEND_TOOL) {
+        let spec = chela_tools::msg_send::msg_send_spec();
+        extra_tools.push(chela_rpc::McpToolDef {
+            name: spec.name,
+            description: spec.description,
+            input_schema: spec.input_schema,
+        });
+    }
     if let Some(spec) = agent_spec {
         extra_tools.push(chela_rpc::McpToolDef {
             name: spec.name,
@@ -6115,7 +6852,10 @@ fn build_runtime_with_emitter(
                 }),
         )
     });
-    let api_client: Box<dyn chela_kernel::ApiClient> = Box::new(
+    // chela#149 A2, chela#145 item 9: without `paid_budget_usd_per_period` no task guard exists,
+    // so a configured `task_budget_usd` caps nothing, with or without the agent tool wired.
+    warn_task_budget_unenforced(&config, paid_budget.is_some());
+    let (api_client, subagent_budget) = share_paid_budget(
         chela_tools::fallback_client::wrap_with_fallback(
             api_client,
             &model_for_pricing,
@@ -6124,9 +6864,10 @@ fn build_runtime_with_emitter(
             &allowed,
             use_subscription_auth,
             &secret_redactor,
-        )
-        .with_paid_budget(paid_budget),
+        ),
+        paid_budget,
     );
+    let api_client: Box<dyn chela_kernel::ApiClient> = Box::new(api_client);
 
     let cwd_str = cwd.to_string_lossy();
     if lifetime.and_then(lifetime::Lifetime::checkpoint).is_some() {
@@ -6219,6 +6960,63 @@ fn build_runtime_with_emitter(
     } else {
         (Session::new(), 0)
     };
+    if let Some(store) = &session_store {
+        write_session_id_file(store.session_id());
+    }
+
+    // chela#43 P3-b1b-2 (I2-live): after the last store re-open, so a child mails the FINAL session.
+    let executor = match &background {
+        Some(background) => {
+            if session_store.is_none() {
+                eprintln!("[agents] note: this session has no session store (--no-persist or it could not open), so sub-agents get no mailbox to send to");
+            }
+            // chela#1202: computed once; the spawn gate and the child's argv carry the same set.
+            let approval_tools =
+                spawn_approval_tools(&allowed, &base_chain_for(selected_policy(policy_choice)));
+            match build_subagent_context(
+                &options,
+                &config,
+                &allowed,
+                policy_choice,
+                &confinement,
+                legacy,
+                &sandbox_gh,
+                &sandbox_tmux,
+                approval_tools,
+                session_store.as_ref(),
+                subagent_budget.as_ref(),
+                std::env::current_exe(),
+                model_for_pricing.clone(),
+                agent_id.clone(),
+                agent_registry,
+                &emitter,
+                wake_hub.as_ref(),
+                &secret_redactor,
+                unattended.as_ref(),
+                Arc::clone(background),
+                budget.clone(),
+            ) {
+                Ok(ctx) => executor.with_subagents(ctx),
+                Err(why) => {
+                    if matches!(&why, SubagentContextError::OwnPath(_)) {
+                        eprintln!(
+                            "[agents] agent tool unavailable: {}",
+                            secret_redactor.one_line_safe(&why.to_string())
+                        );
+                    } else {
+                        let hint = if matches!(&why, SubagentContextError::Confinement(_)) {
+                            "(internal invariant: the ceiling was built from a mismatched root list)"
+                        } else {
+                            "(fix the trusted paths, profile or sandbox and restart chela)"
+                        };
+                        eprintln!("[agents] WARNING: agent tool unavailable, every spawn would be refused: {} {hint}", secret_redactor.one_line_safe(&why.to_string()));
+                    }
+                    executor
+                }
+            }
+        }
+        None => executor,
+    };
 
     let mut runtime = ConversationRuntime::new(
         initial_session,
@@ -6232,9 +7030,17 @@ fn build_runtime_with_emitter(
     .with_hook_engine(hook_engine)
     // chela#865: compact hooks get a `transcript_path` snapshot under here.
     .with_compact_transcript_dir(config.home().join("compact-transcripts"))
+    // chela#43 P6-b: shadow mode hands the ledger digest to compaction hooks; hermetic runs
+    // read no ledger.
+    .with_ledger_digest(effective_ledger_digest(
+        config.ledger_digest(),
+        hermetic,
+        &mut std::io::stderr(),
+    ))
     .with_max_iterations(config.loop_config().max_iterations)
     .with_max_retries(config.loop_config().max_retries)
     .with_verify_config(config.verify_config().clone())
+    .with_git_author(config.git_author().cloned())
     // chela#1346: keep the nudge text the session may add so a crossing `/model`
     // switch can rebuild the model-mode guidance sections exactly.
     .with_intent_nudge((options.intent_nudge && !hermetic).then_some(intent_nudge::INTENT_NUDGE))
@@ -6243,6 +7049,10 @@ fn build_runtime_with_emitter(
     // model dropped it.
     .with_agent_tool_offered(agent_tool_offered)
     .with_model_table(model_table.clone());
+
+    // chela#43 P6-d d2: the ledger watch switch this run may use (hermetic forces it off).
+    let ledger_watch_mode =
+        effective_ledger_watch(config.ledger_watch(), hermetic, &mut std::io::stderr());
 
     // chela#412 Phase 4: apply --recall override BEFORE memory connection.
     let effective_memory = if let Some(ref recall_name) = options.recall_server {
@@ -6433,6 +7243,7 @@ fn build_runtime_with_emitter(
         background,
         budget,
         unattended,
+        ledger_watch: ledger_watch_mode,
     })
 }
 
@@ -6775,6 +7586,48 @@ fn fallback_one_shot_emitter(format: OutputFormat) -> StreamEmitter {
     }
 }
 
+/// chela#43 P6-b: the ledger digest mode a run uses. A hermetic run reads no ledger, so it
+/// forces `off` (saying so on `err` when the configuration asked for more).
+fn effective_ledger_digest(
+    configured: chela_kernel::config::LedgerDigestMode,
+    hermetic: bool,
+    err: &mut dyn std::io::Write,
+) -> chela_kernel::config::LedgerDigestMode {
+    use chela_kernel::config::LedgerDigestMode::Off;
+    if hermetic && configured != Off {
+        let _ = writeln!(err, "[chela] note: hermetic mode forces ledger_digest off");
+    }
+    if hermetic {
+        Off
+    } else {
+        configured
+    }
+}
+
+/// chela#43 P6-d d2: the ledger watch switch a run uses. A hermetic run reads no ledger, so it
+/// forces `off` (saying so on `err` when the configuration asked for more).
+fn effective_ledger_watch(
+    configured: chela_kernel::config::LedgerWatchMode,
+    hermetic: bool,
+    err: &mut dyn std::io::Write,
+) -> chela_kernel::config::LedgerWatchMode {
+    use chela_kernel::config::LedgerWatchMode::Off;
+    if hermetic && configured != Off {
+        let _ = writeln!(err, "[chela] note: hermetic mode forces ledger_watch off");
+    }
+    if hermetic {
+        Off
+    } else {
+        configured
+    }
+}
+
+/// chela#43 P6-d d2: the ledger watch thread exists only with `ledger_watch = on`; the
+/// caller's armed `--proactive` branch (and its store/cwd match) decides the rest.
+fn ledger_watch_active(mode: chela_kernel::config::LedgerWatchMode) -> bool {
+    mode == chela_kernel::config::LedgerWatchMode::On
+}
+
 /// chela#1192 K6: `--self-test` (hermetic) wins over `--no-user-instructions`.
 fn instruction_scope(hermetic: bool, no_user: bool) -> chela_kernel::InstructionScope {
     use chela_kernel::InstructionScope;
@@ -6783,6 +7636,13 @@ fn instruction_scope(hermetic: bool, no_user: bool) -> chela_kernel::Instruction
         (false, true) => InstructionScope::Project,
         (false, false) => InstructionScope::Full,
     }
+}
+
+/// chela#43 P4-w: the config-resolved defaults `chela supervisor run` builds, equal to
+/// `chela -p` with no flags (no parsing, no registry lookup).
+#[rustfmt::skip] // one line: chela crate LOC budget
+fn supervisor_default_options() -> CommonOptions {
+    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, intent_nudge: false, approval_parent_tools: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false }
 }
 
 /// chela#1202: the one-shot → common options conversion, its own function so a test can pin that
@@ -6829,6 +7689,51 @@ fn one_shot_common(
         proactive_raise_limits: false,
         unattended_idle_min: None,
         include_partial_messages: false,
+    }
+}
+
+/// chela#43 P6-e2b: when the parent (`ExecWorker`) set `CHELA_SESSION_ID_FILE`, write this
+/// run's persisted session id there once (atomic: create `<path>.tmp` create-new 0600
+/// O_NOFOLLOW, write all, then hard-link to `<path>`, which refuses an existing file or
+/// symlink; the tmp is always removed), so the parent can mail a stall nudge to this session
+/// and never sees a partial file. At most one write per process; the path comes from the
+/// once-taken [`SESSION_ID_FILE`], never the (now removed) process env. Any failure is one
+/// `[chela]` warning naming only the io error kind, never the path contents, and the run
+/// continues.
+fn write_session_id_file(session_id: &str) {
+    static ATTEMPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(path) = SESSION_ID_FILE.get().and_then(|p| p.as_deref()) else {
+        return;
+    };
+    if ATTEMPTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match options.open(&tmp) {
+        Ok(file) => file,
+        Err(error) => {
+            elog!("[chela] session id file not written: {:?}", error.kind());
+            return;
+        }
+    };
+    let written = {
+        use std::io::Write as _;
+        let mut file = file;
+        file.write_all(session_id.as_bytes())
+            .and_then(|()| std::fs::hard_link(&tmp, path))
+    };
+    let _ = std::fs::remove_file(&tmp);
+    if let Err(error) = written {
+        elog!("[chela] session id file not written: {:?}", error.kind());
     }
 }
 
@@ -6942,6 +7847,7 @@ fn run_one_shot_with_lifetime(
         background: _,
         budget: _,
         unattended: _,
+        ledger_watch: _,
     } = bundle;
     if let Some(life) = lifetime {
         if let Some(end) = life.checkpoint() {
@@ -7315,6 +8221,10 @@ fn run_one_shot_with_lifetime(
             log_cache_hit_rate(&summary.usage, &model_for_pricing);
 
             if let Some(ref renderer) = text_renderer {
+                if let Some(text) = done_text_to_render(&summary) {
+                    lock_renderer(renderer)
+                        .render_message(&secret_redactor.redact_for_display(&text));
+                }
                 lock_renderer(renderer).render_turn_end(
                     stop_reason,
                     turn_cost,
@@ -7522,6 +8432,7 @@ fn run_one_shot_with_lifetime(
                     prompt: &prompt_for_result,
                     cwd: &cwd_now,
                 });
+                result.irreversible_requests = runtime.take_irreversible_requests();
                 result.chain_depth = chain_depth;
                 if report
                     .as_ref()
@@ -7685,6 +8596,24 @@ fn warn_on_binary_version_mismatch() {
 }
 
 #[cfg(unix)]
+/// chela#281: whether this session is narrower than a plain `chela orchestrate`, whose batch
+/// builds its worker context from configuration defaults and so would be wider than the session.
+/// Flags that only widen (`--trusted-path`, `--allow-tmux`, `--gh-token-file`) are not listed.
+fn orchestrate_restricted(o: &CommonOptions) -> bool {
+    o.sandbox_preset.is_some()
+        || o.policy.is_some()
+        || o.profile.is_some()
+        || o.tools.is_some()
+        || o.mcp_allowlist.is_some()
+        || o.approval_parent_tools.is_some()
+        || o.sandbox_gh.enabled == Some(false)
+        || o.no_user_instructions
+        || o.proactive
+        || o.unattended_idle_min.is_some()
+        || o.hermetic.is_some()
+}
+
+#[cfg(unix)]
 fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#651 P1a: framed input is a different loop entirely (reader
     // thread, demux, spools). Plain-line mode falls through UNCHANGED — the
@@ -7747,6 +8676,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             elog!("{}", intent_nudge::unrecognised_warning(&value));
         }
     }
+    let orchestrate_restricted = orchestrate_restricted(&options);
     let bundle = match build_runtime(options) {
         Ok(b) => b,
         Err(code) => {
@@ -7785,6 +8715,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         background,
         budget,
         unattended,
+        ledger_watch: ledger_watch_mode,
     } = bundle;
     // chela#832 (AC-B5): runs `kill_all()` on every exit from here on — EOF,
     // `/exit`, a stdin error, or an uncaught panic unwind.
@@ -8008,15 +8939,43 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         Some(proactive::Setup::Unarmed(u)) => (None, Some(u)),
         None => (None, None),
     };
-    match &proactive {
+    let _ledger_watch = match &proactive {
         Some(p) => {
+            // chela#43 P2-c2a: the wake thread also offers mail (its own probe).
             if let Err(error) = proactive::spawn_wake_thread(
                 p,
                 turn_running.clone(),
                 wake_sender,
                 interrupt_token.clone(),
+                proactive::MailPoll::of(&runtime),
             ) {
                 return fail_startup("wake_thread_spawn_failed", error);
+            }
+            // chela#43 P6-d d2: the ledger watch runs only in an armed --proactive session
+            // with the switch on (never hermetic) and a session store.
+            let store = runtime.session_store();
+            if ledger_watch_active(ledger_watch_mode) {
+                match (store, cwd.as_deref()) {
+                    (Some(store), Some(dir)) => {
+                        match proactive::spawn_ledger_watch(store, p, dir) {
+                            Ok(guard) => Some(guard),
+                            Err(error) => {
+                                elog!("[proactive] ledger watch off: {error}");
+                                None
+                            }
+                        }
+                    }
+                    (None, _) => {
+                        elog!("[proactive] ledger watch off: no session store");
+                        None
+                    }
+                    (_, None) => {
+                        elog!("[proactive] ledger watch off: cwd unreadable");
+                        None
+                    }
+                }
+            } else {
+                None
             }
         }
         // Only the reader may hold a sender, so a closed channel still means EOF.
@@ -8031,8 +8990,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     return fail_startup("halt_thread_spawn_failed", error);
                 }
             }
+            None
         }
-    }
+    };
     let mut stop_reported = (chela_kernel::wake::Stop::None, false);
     let mut line = String::new();
     // chela#839 (B3): a pending steer runs ahead of queued plain lines.
@@ -8139,6 +9099,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#1349: lines the REPL received but never dispatched because `/exit` was typed
     // during the turn; reported once after the loop.
     let mut not_run: Vec<String> = Vec::new();
+    let mut orchestrate_runs = orchestrate_repl::Runs::new(orchestrate_restricted);
+    // chela#281 PR-281b: stream-json mode (no text renderer) shows command replies as events.
+    let reply_json = text_renderer.is_none();
     loop {
         // chela#827 PR-A review (round 1): the signal collector dying (sigwait
         // error or panic) would otherwise go undetected, leaving chela
@@ -8331,6 +9294,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 unattended.is_some(),
             ),
         );
+        for notice in orchestrate_runs.poll() {
+            let sink = reply_json.then_some(&emitter);
+            orchestrate_repl::say(&secret_redactor, sink, "orchestrate", &notice);
+        }
         let prompt = match action {
             LineAction::Skip => continue,
             LineAction::Quit => {
@@ -8549,6 +9516,26 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             };
             let redact = |t: &str| secret_redactor.redact(t);
             eprintln!("{}", proposals::command(arg, u, run, redact));
+            if let Some(ref renderer) = text_renderer {
+                lock_renderer(renderer).render_prompt_block();
+            }
+            continue;
+        }
+        // chela#281: `/orchestrate` starts, lists and stops detached batches; human lines only.
+        if let Some(arg) = orchestrate_repl::command_line(trimmed, wake_source.is_some()) {
+            let reply = orchestrate_runs.command(arg, &secret_redactor);
+            let sink = reply_json.then_some(&emitter);
+            orchestrate_repl::say(&secret_redactor, sink, "orchestrate", &reply);
+            if let Some(ref renderer) = text_renderer {
+                lock_renderer(renderer).render_prompt_block();
+            }
+            continue;
+        }
+        // chela#281 PR-281b: `/tasks <args>` runs `chela tasks <args>` (bounded) and shows it.
+        if let Some(arg) = orchestrate_repl::tasks_arg(trimmed, wake_source.is_some()) {
+            let reply = orchestrate_runs.tasks(arg);
+            let sink = reply_json.then_some(&emitter);
+            orchestrate_repl::say(&secret_redactor, sink, "tasks", &reply);
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_prompt_block();
             }
@@ -9212,6 +10199,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     for note in not_run_exit_lines(not_run) {
         note_above_block(text_renderer.as_deref(), &note);
     }
+    for notice in orchestrate_runs.exit_notice() {
+        let sink = reply_json.then_some(&emitter);
+        orchestrate_repl::say(&secret_redactor, sink, "orchestrate", &notice);
+    }
     // S2 (chela#1360): every loop break lands here; drain notes the renderer still holds
     // before the process ends (a forced `_exit` has its own flush hook).
     if let Some(ref renderer) = text_renderer {
@@ -9442,6 +10433,8 @@ fn input_kind(
                 || skills_prefix
                 || (proactive && proactive_arg(t).is_some())
                 || (unattended && proposals::proposals_arg(t).is_some())
+                || orchestrate_repl::command_line(t, false).is_some()
+                || orchestrate_repl::tasks_arg(t, false).is_some()
             {
                 InputKind::Command
             } else {
@@ -9890,6 +10883,23 @@ fn switch_model_with_guidance(
     }
 }
 
+/// chela#131 v3 (C3): the stored ping-reply mailbox root (`ConfinementContext::mailbox`),
+/// recorded once at startup; the delegation callback's only reply root, the same value the
+/// tools use, or the same off cause (chela#131 A1, M6). Unset (a session built without
+/// confinement) or off: the callback writes no reply file and its inject says so
+/// (`FileSkipped`).
+static STORED_MAILBOX_ROOT: std::sync::OnceLock<Result<std::path::PathBuf, String>> =
+    std::sync::OnceLock::new();
+
+/// The stored mailbox root for the callback, or the cause there is none.
+fn stored_mailbox_root() -> Result<&'static std::path::Path, &'static str> {
+    match STORED_MAILBOX_ROOT.get() {
+        Some(Ok(root)) => Ok(root.as_path()),
+        Some(Err(cause)) => Err(cause.as_str()),
+        None => Err(chela_tools::file_ops::NO_CONFINEMENT),
+    }
+}
+
 /// chela#347 (AC3): the delegation callback safety net, shared by BOTH CLI
 /// entry points. If a delegation was detected and the callback AC was never
 /// passed, the caller still learns the terminal state: the durable reply file
@@ -9920,7 +10930,8 @@ fn send_pending_delegation_callback(
         return;
     }
     let (outcome_word, detail) = delegation_callback_outcome(outcome, state.phase.as_str());
-    match chela_kernel::send_delegation_callback(delegation, outcome_word, &detail) {
+    let root = stored_mailbox_root();
+    match chela_kernel::send_delegation_callback(delegation, root, outcome_word, &detail) {
         Ok(
             chela_kernel::CallbackWriteOutcome::Wrote
             | chela_kernel::CallbackWriteOutcome::TmuxOnly,
@@ -9934,6 +10945,17 @@ fn send_pending_delegation_callback(
         Ok(chela_kernel::CallbackWriteOutcome::PreservedExisting) => {
             eprintln!(
                 "[chela] auto-callback skipped for {} — existing reply preserved (first-writer-wins)",
+                delegation.caller
+            );
+            runtime.mark_callback_ac_passed();
+        }
+        // chela#131 v3: never "sent" without a file. The sender's inject named the refusal,
+        // so the AC is passed (a re-send would repeat the same refusal), but the log says the
+        // reply file was NOT written.
+        Ok(chela_kernel::CallbackWriteOutcome::FileSkipped(reason)) => {
+            eprintln!(
+                "[chela] auto-callback: inject delivered to {} [{outcome_word}], reply file NOT \
+                 written: {reason}",
                 delegation.caller
             );
             runtime.mark_callback_ac_passed();
@@ -9956,7 +10978,12 @@ fn make_panic_delegation_callback(
     let caller = delegation.caller.clone();
     Some(Box::new(move || {
         let detail = "PANIC — turn panicked before completion";
-        match chela_kernel::send_delegation_callback(&delegation, "BLOCKED", detail) {
+        let root = stored_mailbox_root();
+        match chela_kernel::send_delegation_callback(&delegation, root, "BLOCKED", detail) {
+            Ok(chela_kernel::CallbackWriteOutcome::FileSkipped(reason)) => eprintln!(
+                "[chela] panic-path auto-callback: inject delivered to {caller} [BLOCKED], \
+                 reply file NOT written: {reason}"
+            ),
             Ok(_) => eprintln!("[chela] panic-path auto-callback sent to {caller} [BLOCKED]"),
             Err(e) => eprintln!("[chela] panic-path auto-callback failed: {e}"),
         }
@@ -10246,6 +11273,18 @@ fn note_above_block(renderer: Option<&Mutex<TextRenderer>>, note: &str) {
         Some(renderer) => lock_renderer(renderer).write_note(note),
         None => elog!("{note}"),
     }
+}
+
+/// chela#308: the closing `done` summary a one-shot text run still owes the reader.
+/// `None` when the turn did not end in `done`, or the text was already printed.
+fn done_text_to_render(summary: &chela_kernel::TurnSummary) -> Option<String> {
+    if summary.ended != TurnEnd::Done {
+        return None;
+    }
+    let text = summary.done_summary()?;
+    let text = text.trim();
+    (!text.is_empty() && summary.last_assistant_text(usize::MAX).as_deref() != Some(text))
+        .then(|| text.to_string())
 }
 
 pub(crate) fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static str {
@@ -10836,12 +11875,250 @@ fn wake_gate(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn f219_supervisor_render_scrubs_legacy_roots() {
+        use chela_kernel::capability::{Request, PING_REPLY_ROOT_ENV, TASK_STATE_ROOT_ENV};
+        let _lock = test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set("HOME", dir.path());
+        let _chela_home = EnvVarGuard::set("CHELA_HOME", &dir.path().join(".chela"));
+        let redactor = chela_context::redactor::SecretRedactor::new(&Default::default());
+        let (ctx, _) = super::supervisor_subagent_context(dir.path(), &redactor).unwrap();
+        let rendered = ctx.ceiling.admit(&Request::default()).unwrap().render();
+        for key in [TASK_STATE_ROOT_ENV, PING_REPLY_ROOT_ENV] {
+            assert!(
+                !rendered.env_set().iter().any(|(k, _)| k == key),
+                "{key} was exported"
+            );
+            assert!(
+                rendered.env_remove().iter().any(|k| k == key),
+                "{key} was not scrubbed"
+            );
+        }
+    }
+
+    #[test]
+    fn f219_exclusion_refuses_an_unexpected_legacy_root() {
+        let error =
+            super::subagent_confinement(None, &[], Some("unexpected".into()), Some("".into()))
+                .expect_err("unexpected root must be refused");
+        assert!(
+            error.contains(
+                "unexpected CHELA_SUBAGENT_TASK_STATE_ROOT in legacy-root exclusion mode"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn f219_exclusion_ceiling_narrows_operator_roots() {
+        use super::{startup_confinement, subagent_ceiling, LegacyRoots, SandboxGh, SandboxTmux};
+        use chela_kernel::capability::{
+            root_id, Request, PING_REPLY_ROOT_ENV, TASK_STATE_ROOT_ENV,
+        };
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let roots = dirs.map(|dir| {
+            (
+                dir.path()
+                    .canonicalize()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                dir,
+            )
+        });
+        let mut options = super::supervisor_default_options();
+        options.trusted_paths = vec![roots[0].0.clone(), roots[1].0.clone()];
+        let confinement = startup_confinement(None, &options.trusted_paths, None).unwrap();
+        let ceiling = subagent_ceiling(
+            &options,
+            &chela_kernel::ChelaConfig::defaults_in("/tmp/chela-config-test"),
+            &Default::default(),
+            PolicyChoice::AllowAll,
+            &confinement,
+            LegacyRoots::Exclude,
+            &SandboxGh::default(),
+            &SandboxTmux::default(),
+            Default::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        let paths = |argv: &[String]| {
+            argv.windows(2)
+                .filter(|pair| pair[0] == "--trusted-path")
+                .map(|pair| pair[1].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            paths(ceiling.admit(&Request::default()).unwrap().render().argv()),
+            options.trusted_paths
+        );
+        let request = |root: &str| Request {
+            trusted_paths: Some(vec![root.to_owned()]),
+            ..Request::default()
+        };
+        assert!(ceiling.admit(&request(&roots[2].0)).is_err());
+        let rendered = ceiling.admit(&request(&roots[1].0)).unwrap().render();
+        let granted_paths = paths(rendered.argv());
+        assert_eq!(granted_paths, [roots[1].0.clone()]);
+        assert!(!rendered
+            .env_set()
+            .iter()
+            .any(|(key, _)| key == TASK_STATE_ROOT_ENV || key == PING_REPLY_ROOT_ENV));
+        let id = root_id(std::path::Path::new(&granted_paths[0])).unwrap();
+        let verified =
+            super::subagent_confinement(None, &granted_paths, None, Some(id.into())).unwrap();
+        let other_id = root_id(std::path::Path::new(&roots[0].0)).unwrap();
+        assert!(
+            super::subagent_confinement(None, &granted_paths, None, Some(other_id.into())).is_err()
+        );
+        assert_eq!(
+            verified.trusted_paths,
+            [std::path::PathBuf::from(&roots[1].0)]
+        );
+    }
+
+    /// chela#43 P4-w T10 / b10: the extracted `build_subagent_context` builds the same
+    /// `Ceiling` caps as the direct `subagent_ceiling` call for the same inputs.
+    #[test]
+    fn build_subagent_context_parity_with_subagent_ceiling() {
+        use super::{
+            build_emitter, build_subagent_context, subagent_ceiling, EmitterConfig, OutputFormat,
+            SandboxGh, SandboxTmux,
+        };
+        use chela_kernel::capability::{Ceiling, Request};
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let ts = base.join("ts");
+        std::fs::create_dir_all(&ts).unwrap();
+        let allowed: BTreeSet<String> = ["bash", "read_file"]
+            .iter()
+            .map(|t| (*t).to_owned())
+            .collect();
+        let o = match Cli::parse(&args(&["--interactive"])) {
+            Ok(Cli::Interactive(o)) => o,
+            other => panic!("interactive options: {other:?}"),
+        };
+        let config = chela_kernel::ChelaConfig::defaults_in("/tmp/chela-config-test");
+        let confinement =
+            chela_tools::file_ops::ConfinementContext::with_trusted(vec![ts]).unwrap();
+        let (gh, tmux) = (SandboxGh::default(), SandboxTmux::default());
+        let approval: BTreeSet<String> = BTreeSet::new();
+        let direct = subagent_ceiling(
+            &o,
+            &config,
+            &allowed,
+            PolicyChoice::AllowAll,
+            &confinement,
+            crate::LegacyRoots::Include,
+            &gh,
+            &tmux,
+            approval.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+        let EmitterConfig { emitter, .. } = build_emitter(OutputFormat::Text);
+        let (parent_agent_id, _) = chela_kernel::agent_config();
+        let ctx = build_subagent_context(
+            &o,
+            &config,
+            &allowed,
+            PolicyChoice::AllowAll,
+            &confinement,
+            crate::LegacyRoots::Include,
+            &gh,
+            &tmux,
+            approval,
+            None,
+            None,
+            std::env::current_exe(),
+            "model-parity".to_string(),
+            parent_agent_id,
+            chela_tools::agent_defs::AgentRegistry::discover(&base, None),
+            &emitter,
+            None,
+            &chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new()),
+            None,
+            Arc::new(chela_tools::subagent::Background::with_limits(1, 1)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ctx.parent_model, "model-parity");
+        assert_eq!(ctx.ceiling.tools(), direct.tools());
+        assert_eq!(ctx.ceiling.dropped_tools(), direct.dropped_tools());
+        assert_eq!(ctx.ceiling.approval_tools(), direct.approval_tools());
+        assert_eq!(
+            ctx.ceiling.budget_guard().is_some(),
+            direct.budget_guard().is_some()
+        );
+        let probe = |c: &Ceiling| {
+            let g = c.admit(&Request::default()).unwrap();
+            (g.tools().clone(), g.needs())
+        };
+        assert_eq!(probe(&ctx.ceiling), probe(&direct));
+        let req = Request::from_json(&serde_json::json!({"tools": ["bash"]})).unwrap();
+        let want = direct.admit(&req).unwrap();
+        let got = ctx.ceiling.admit(&req).unwrap();
+        assert_eq!(got.tools(), want.tools());
+        assert_eq!(got.needs(), want.needs());
+    }
+
+    #[test]
+    fn hermetic_forces_the_ledger_digest_off() {
+        use chela_kernel::config::LedgerDigestMode::{Off, On, Shadow};
+        for (mode, hermetic, want, says) in [
+            (Shadow, true, Off, true),
+            (On, true, Off, true),
+            (Off, true, Off, false),
+            (Shadow, false, Shadow, false),
+            (On, false, On, false),
+        ] {
+            let mut err = Vec::new();
+            assert_eq!(
+                crate::effective_ledger_digest(mode, hermetic, &mut err),
+                want
+            );
+            assert_eq!(!err.is_empty(), says, "{mode:?} {hermetic}");
+        }
+    }
+
+    #[test]
+    fn hermetic_forces_the_ledger_watch_off_and_only_an_armed_proactive_session_watches() {
+        use chela_kernel::config::LedgerWatchMode::{Off, On};
+        for (mode, hermetic, want, says) in [
+            (On, true, Off, true),
+            (Off, true, Off, false),
+            (On, false, On, false),
+            (Off, false, Off, false),
+        ] {
+            let mut err = Vec::new();
+            assert_eq!(
+                crate::effective_ledger_watch(mode, hermetic, &mut err),
+                want
+            );
+            assert_eq!(!err.is_empty(), says, "{mode:?} {hermetic}");
+        }
+        assert!(crate::ledger_watch_active(On));
+        assert!(!crate::ledger_watch_active(Off), "off: no thread");
+    }
+
+    #[test]
     fn paid_budget_startup_warning_requires_a_cap_and_exposure() {
         use std::path::PathBuf;
         let mut ctx = chela_tools::file_ops::ConfinementContext {
             root: PathBuf::from("/workspace"),
             trusted_paths: vec![],
             paid_budget_dir: Some(PathBuf::from("/home/operator/.chela")),
+            mailbox_root: None,
+            mailbox_off: None,
         };
         assert!(super::paid_budget_warning(None, &ctx, false).is_none());
         assert!(super::paid_budget_warning(Some(50_000), &ctx, true).is_none());
@@ -10849,6 +12126,32 @@ mod tests {
         assert!(warning.contains("$0.050000") && warning.contains("modify the policy and ledger"));
         ctx.root = PathBuf::from("/home/operator");
         assert!(super::paid_budget_warning(Some(50_000), &ctx, true).is_some());
+    }
+
+    /// chela#43 P3-d2 (T14b): the env a worker child is rendered (`CHELA_TASK_BUDGET_USD` = the
+    /// carve, the four `CHELA_PAID_BUDGET_*` policy keys) re-parses through the real startup
+    /// config into a paid-budget ledger and the same task cap.
+    #[test]
+    fn t14b_worker_budget_env_builds_a_paid_budget_ledger_and_task_cap() {
+        use chela_context::paid_budget::{micros_to_usd, BudgetMode};
+        let _lock = test_env_lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chela_home = tmp.path().join(".chela");
+        let _home = EnvVarGuard::set("HOME", tmp.path());
+        let _chela_home = EnvVarGuard::set("CHELA_HOME", &chela_home);
+        let carve_micros = 250_i64;
+        let carve = micros_to_usd(carve_micros);
+        let _task = EnvVarGuard::set_str("CHELA_TASK_BUDGET_USD", &carve);
+        let _mode = EnvVarGuard::set_str("CHELA_PAID_BUDGET_MODE", "warn");
+        let _period = EnvVarGuard::set_str("CHELA_PAID_BUDGET_PERIOD", "month");
+        let _usd = EnvVarGuard::set_str("CHELA_PAID_BUDGET_USD_PER_PERIOD", "10");
+        let _warn = EnvVarGuard::set_str("CHELA_PAID_BUDGET_WARN_PERCENT", "[60, 90]");
+        let config = chela_kernel::ChelaConfig::load().expect("config load");
+        assert!(config.paid_budget_ledger().expect("ledger").is_some());
+        assert_eq!(config.paid_budget().task_cap_micros, Some(carve_micros));
+        assert_eq!(config.paid_budget().period_cap_micros, Some(10_000_000));
+        assert_eq!(config.paid_budget().warn_percent, [60, 90]);
+        assert_eq!(config.paid_budget().mode, BudgetMode::Warn);
     }
 
     /// chela#1433 r1 I4: the session root is pinned immediately after `--cwd` is applied
@@ -12121,24 +13424,90 @@ mod tests {
     use chela_kernel::{RuntimeError, TaskOutcome, TaskState, TokenUsage, TurnSummary};
     use chela_transport::ExitCode;
 
+    thread_local! {
+        /// chela#279: this test thread's pinned registry home (see `sandbox_registry_lookup`).
+        static PINNED_REGISTRY_HOME: std::cell::RefCell<Option<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn pinned_registry_home() -> Option<std::path::PathBuf> {
+        PINNED_REGISTRY_HOME.with(|home| home.borrow().clone())
+    }
+
+    pub(super) fn registry_lookup_pinned() -> bool {
+        PINNED_REGISTRY_HOME.with(|home| home.borrow().is_some())
+    }
+
     /// `Cli::parse` now does the contract §4 default-registry filesystem lookup; on a host
     /// where that file exists (this feature's own target hosts, §2) tests asserting
-    /// `registry: None` would fail — CI was only green because CI containers lack it. Pin
-    /// `XDG_CONFIG_HOME` to an empty scratch dir once, and clear `CHELA_MODEL_REGISTRY`.
+    /// `registry: None` would fail — CI was only green because CI containers lack it. Pin the
+    /// lookup home to an empty scratch dir and ignore `CHELA_MODEL_REGISTRY`, for THIS test
+    /// thread only (chela#279: the former process-wide `set_var` raced every other test's
+    /// `getenv`, and the env-locked tests that change `XDG_CONFIG_HOME`).
     fn sandbox_registry_lookup() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let scratch =
-                std::env::temp_dir().join(format!("chela-test-xdg-{}", std::process::id()));
-            std::fs::create_dir_all(&scratch).expect("scratch xdg dir");
-            std::env::set_var("XDG_CONFIG_HOME", &scratch);
-            std::env::remove_var("CHELA_MODEL_REGISTRY");
-        });
+        if registry_lookup_pinned() {
+            return;
+        }
+        let scratch = std::env::temp_dir().join(format!("chela-test-xdg-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).expect("scratch xdg dir");
+        // Explicit mode: CI runs under umask 0002.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700))
+                .expect("scratch xdg mode");
+        }
+        PINNED_REGISTRY_HOME.with(|home| *home.borrow_mut() = Some(scratch));
     }
 
     fn args(list: &[&str]) -> Vec<String> {
         sandbox_registry_lookup();
         list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// chela#279: `args()` pins the registry lookup for its own thread and never touches the
+    /// process environment. The planted values are set on a child process only; red on main,
+    /// where `args()` removed `CHELA_MODEL_REGISTRY` and set `XDG_CONFIG_HOME` process-wide.
+    #[test]
+    fn args_pins_the_registry_lookup_without_touching_the_process_env() {
+        let planted =
+            std::env::temp_dir().join(format!("chela-279-planted-{}", std::process::id()));
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::args_registry_pin_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("CHELA_MODEL_REGISTRY", &planted)
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success()
+                && stdout.contains("1 passed")
+                && stdout.contains(&format!(
+                    "registry-env-seen={:?}",
+                    planted.to_str().unwrap()
+                )),
+            "child failed or did not run: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Body of the test above. Valid in a normal run too (the env is only compared with itself).
+    #[test]
+    fn args_registry_pin_child() {
+        let registry = std::env::var_os("CHELA_MODEL_REGISTRY");
+        let xdg = std::env::var_os("XDG_CONFIG_HOME");
+        println!(
+            "registry-env-seen={:?}",
+            registry.as_ref().and_then(|v| v.to_str()).unwrap_or("")
+        );
+        assert!(Cli::parse(&args(&["-p", "x"])).is_ok());
+        assert_eq!(std::env::var_os("CHELA_MODEL_REGISTRY"), registry);
+        assert_eq!(std::env::var_os("XDG_CONFIG_HOME"), xdg);
     }
 
     /// chela#651 P1b (review r1 #688): the composite forwards `on_approval_request`
@@ -12219,6 +13588,33 @@ mod tests {
         spawn_replay(false, true, true);
     }
 
+    /// The parent ceiling the spawn tests run under: `read_file`, `bash`, `agent`; `bash`
+    /// needs approval; `child` (a fake chela) approved.
+    #[cfg(unix)]
+    fn test_ceiling(child: &std::path::Path) -> chela_kernel::capability::Ceiling {
+        let caps = chela_kernel::capability::Capabilities {
+            tools: ["read_file".into(), "bash".into(), "agent".into()].into(),
+            policy: chela_kernel::capability::PolicyLevel::AllowAll,
+            policy_explicit: false,
+            profile: None,
+            trusted_paths: vec![],
+            task_state_root: None,
+            ping_reply_root: None,
+            sandbox: None,
+            gh_flags: vec![],
+            tmux_flags: vec![],
+            approval_tools: ["bash".into()].into(),
+            attended: false,
+            subscription_auth: false,
+            session_id: None,
+        };
+        let ceiling =
+            chela_kernel::capability::Ceiling::new(caps, chela_tools::agent_defs::chela_tool_name);
+        ceiling
+            .with_programs(&[child.to_owned()])
+            .expect("absolute")
+    }
+
     #[cfg(unix)]
     fn spawn_replay(deny: bool, always_unattended: bool, different_input: bool) {
         use chela_kernel::{ApiClient, ApiRequest, RuntimeError, StreamOutcome, ToolExecutor};
@@ -12254,8 +13650,7 @@ mod tests {
             chela_bin: child.clone(),
             parent_model: "m".into(),
             parent_agent_id: "p".into(),
-            enabled: ["read_file".into(), "bash".into(), "agent".into()].into(),
-            passthrough: vec![],
+            ceiling: test_ceiling(&child),
             registry: Default::default(),
             stall: STALL,
             caller_timeout_floor: STALL,
@@ -12268,7 +13663,6 @@ mod tests {
             )),
             background: Arc::default(),
             budget: Some(budget.clone()),
-            approval_tools: ["bash".into()].into(),
             attendance: Some(unattended.spawn_attendance()),
         };
         let mut tool = chela_tools::ChelaToolExecutor::new().with_subagents(spawn_context());
@@ -12435,11 +13829,10 @@ mod tests {
             ..Limits::default()
         }));
         let ctx = SubagentContext {
-            chela_bin: child,
+            chela_bin: child.clone(),
             parent_model: "m".into(),
             parent_agent_id: "p".into(),
-            enabled: ["read_file".into(), "bash".into(), "agent".into()].into(),
-            passthrough: vec![],
+            ceiling: test_ceiling(&child),
             registry: Default::default(),
             stall: STALL,
             caller_timeout_floor: STALL,
@@ -12453,7 +13846,6 @@ mod tests {
             // Three run at once, so items 3 and 4 are queued and gated at their start.
             background: Arc::new(Background::with_limits(3, 8)),
             budget: Some(budget.clone()),
-            approval_tools: ["bash".into()].into(),
             attendance,
         };
         (ctx, recorder, emitter, budget)
@@ -12796,7 +14188,7 @@ mod tests {
     /// Only direct `io::stderr()` writes land there (the harness captures `eprintln!`), which
     /// is what the warning paths use; callers filter by a unique marker.
     #[cfg(unix)]
-    fn capture_fd2(f: impl FnOnce()) -> String {
+    pub(crate) fn capture_fd2(f: impl FnOnce()) -> String {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         /// Puts fd 2 back when dropped, also when `f` panics.
         struct Restore(libc::c_int);
@@ -15091,12 +16483,16 @@ mod tests {
         }
     }
 
+    /// Production code in this file ends where the unit-test module begins; a `#[cfg(test)]`
+    /// item above it (the legacy argv oracle) is not where production ends.
+    const TESTS_MOD: &str = "\n#[cfg(test)]\nmod tests {";
+
     /// chela#1223 M3: the one-shot `--continue` path runs the shared fail-closed HEAD check,
     /// not its own inline `rev-parse` (which skipped the check when the head was unreadable).
     #[test]
     fn continue_path_uses_the_shared_head_check() {
         const SRC: &str = include_str!("main.rs");
-        let prod = SRC.split("#[cfg(test)]").next().expect("test mod exists");
+        let prod = SRC.split(TESTS_MOD).next().expect("test mod exists");
         let helper = concat!("continue_session::verify_handoff_head", "(");
         let inline = concat!("\"rev-parse\", ", "\"HEAD\"");
         assert_eq!(prod.matches(helper).count(), 1);
@@ -15121,41 +16517,67 @@ mod tests {
     /// recorded handoff commit gets the same fail-closed check (exact diagnostics).
     #[test]
     fn a_resumed_session_with_a_handoff_commit_gets_the_head_check() {
+        fn check(parent: &std::path::Path) {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let dir = parent.join(format!("chela-resume-head-{}-{nanos}", std::process::id()));
+            std::fs::create_dir(&dir).expect("fresh dir");
+            let cwd = dir.display().to_string();
+            let store =
+                chela_context::store::SessionStore::open_or_create(&dir.join("s.db"), "m", &cwd)
+                    .expect("store");
+            assert_eq!(
+                super::resumed_handoff_head_check(&store, Ok(dir.clone())),
+                Ok(())
+            );
+            store
+                .mark_migrated(store.session_id(), "summary", Some("abc123"))
+                .expect("migrated");
+            // #56: the fixture is not itself a repository root. An ancestor `.git` (a stray
+            // empty `/tmp/.git`) may make the walk stop above it; HEAD is unreadable either way.
+            assert_ne!(
+                chela_context::repo_top_level(&dir).as_deref(),
+                Some(dir.as_path())
+            );
+            assert_eq!(
+                super::resumed_handoff_head_check(&store, Ok(dir.clone())),
+                Err(format!(
+                    "cannot read the git HEAD in {cwd} to verify handoff commit abc123: run from \
+                     inside the repository at that commit, or start a fresh run without --continue"
+                ))
+            );
+            assert_eq!(
+                super::resumed_handoff_head_check(&store, Err(std::io::Error::other("gone"))),
+                Err(
+                    "cannot resolve the working directory to verify handoff commit abc123: gone"
+                        .to_string()
+                )
+            );
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        check(&std::env::temp_dir());
+        // #56: the goko condition, reproduced under a scratch parent (never the real `/tmp`):
+        // an empty `.git` directory in an ancestor of the fixture.
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("chela-resume-head-{}-{nanos}", std::process::id()));
-        std::fs::create_dir(&dir).expect("fresh dir");
-        let cwd = dir.display().to_string();
-        let store =
-            chela_context::store::SessionStore::open_or_create(&dir.join("s.db"), "m", &cwd)
-                .expect("store");
-        assert_eq!(
-            super::resumed_handoff_head_check(&store, Ok(dir.clone())),
-            Ok(())
-        );
-        store
-            .mark_migrated(store.session_id(), "summary", Some("abc123"))
-            .expect("migrated");
-        assert_eq!(chela_context::repo_top_level(&dir), None);
-        assert_eq!(
-            super::resumed_handoff_head_check(&store, Ok(dir.clone())),
-            Err(format!(
-                "cannot read the git HEAD in {cwd} to verify handoff commit abc123: run from \
-                 inside the repository at that commit, or start a fresh run without --continue"
-            ))
-        );
-        assert_eq!(
-            super::resumed_handoff_head_check(&store, Err(std::io::Error::other("gone"))),
-            Err(
-                "cannot resolve the working directory to verify handoff commit abc123: gone"
-                    .to_string()
-            )
-        );
-        drop(store);
-        let _ = std::fs::remove_dir_all(&dir);
+        let scratch =
+            std::env::temp_dir().join(format!("chela-56-stray-{}-{nanos}", std::process::id()));
+        for d in [scratch.clone(), scratch.join(".git")] {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&d)
+                .expect("scratch dir");
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))
+                .expect("explicit mode (umask-proof)");
+        }
+        check(&scratch);
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// chela#1041/#1156 (B52): the REPL routes `/proactive` through `repl_command` (resume
@@ -15164,7 +16586,7 @@ mod tests {
     #[test]
     fn proactive_resume_wiring_and_help() {
         const SRC: &str = include_str!("main.rs");
-        let prod = SRC.split("#[cfg(test)]").next().expect("test mod exists");
+        let prod = SRC.split(TESTS_MOD).next().expect("test mod exists");
         assert_eq!(prod.matches("forced exit may leave").count(), 0);
         assert_eq!(prod.matches("proactive::repl_command(").count(), 1);
         assert_eq!(prod.matches("proactive::command(").count(), 0);
@@ -15180,7 +16602,7 @@ mod tests {
     #[test]
     fn status_block_refresh_wiring_and_help() {
         const SRC: &str = include_str!("main.rs");
-        let prod = SRC.split("#[cfg(test)]").next().expect("test mod exists");
+        let prod = SRC.split(TESTS_MOD).next().expect("test mod exists");
         assert_eq!(
             prod.matches("refresh_status_block(&text_renderer)").count(),
             2
@@ -15197,7 +16619,7 @@ mod tests {
     #[test]
     fn production_heartbeat_guards_are_inside_panic_catcher_closures() {
         const SRC: &str = include_str!("main.rs");
-        let prod = SRC.split("#[cfg(test)]").next().expect("test mod exists");
+        let prod = SRC.split(TESTS_MOD).next().expect("test mod exists");
         let bytes = prod.as_bytes();
         let mut sites = 0usize;
         let legacy = "run_turn_catching_panic(";
@@ -15419,7 +16841,7 @@ mod tests {
     #[test]
     fn run_turn_production_calls_are_wrapped_by_panic_catcher() {
         const SRC: &str = include_str!("main.rs");
-        let prod: &str = SRC.split("#[cfg(test)]").next().expect("test mod exists");
+        let prod: &str = SRC.split(TESTS_MOD).next().expect("test mod exists");
         let mut wrapped = 0usize;
         let mut direct = 0usize;
         for line in prod.lines() {
@@ -15609,8 +17031,33 @@ truncated-stream gap"
         );
     }
 
+    /// R1 M1 (P6-e2b): `take_session_id_file_env` returns the parent's session-id file path
+    /// and removes the var from the process env, so a grandchild cannot inherit it; a second
+    /// take finds nothing.
+    #[test]
+    fn take_session_id_file_env_removes_the_var_from_the_process_env() {
+        let _lock = test_env_lock();
+        let _guard = EnvVarGuard::set_str("CHELA_SESSION_ID_FILE", "/tmp/p6e2b-session-id");
+        let taken = super::take_session_id_file_env();
+        assert_eq!(
+            taken,
+            Some(std::ffi::OsString::from("/tmp/p6e2b-session-id")),
+            "the value is returned"
+        );
+        assert_eq!(
+            std::env::var_os("CHELA_SESSION_ID_FILE"),
+            None,
+            "removed from the process env"
+        );
+        assert_eq!(
+            super::take_session_id_file_env(),
+            None,
+            "a second take finds nothing"
+        );
+    }
+
     /// Serialises tests that mutate `CHELA_HOME`, which credential auto-detect reads.
-    fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         LOCK.get_or_init(|| std::sync::Mutex::new(()))
             .lock()
@@ -15621,7 +17068,7 @@ truncated-stream gap"
     /// it panics partway through — a bare "restore at the end of the function" leaves the
     /// real env pointed at a (possibly deleted) temp dir for every later test if an
     /// assertion in between panics. Mirrors `chela_providers::client::PinnedCredentialSources`.
-    struct EnvVarGuard {
+    pub(super) struct EnvVarGuard {
         key: &'static str,
         previous: Option<std::ffi::OsString>,
     }
@@ -15644,7 +17091,7 @@ truncated-stream gap"
         /// straight from the environment, and a dev box that exports them (this
         /// ops server runs Claude Code) makes the "nothing exists yet"
         /// precondition false no matter how many HOMEs are redirected.
-        fn unset(key: &'static str) -> Self {
+        pub(super) fn unset(key: &'static str) -> Self {
             let previous = std::env::var_os(key);
             std::env::remove_var(key);
             Self { key, previous }
@@ -15697,6 +17144,49 @@ truncated-stream gap"
             context_exhausted,
             ended,
         }
+    }
+
+    #[test]
+    fn done_text_is_rendered_only_when_the_turn_ended_in_done_and_it_is_new() {
+        use chela_kernel::{ContentBlock, ConversationMessage, MessageRole};
+        let with = |blocks: Vec<ContentBlock>, ended| {
+            let mut s = summary(ended, false);
+            s.assistant_messages = vec![ConversationMessage {
+                id: 1,
+                origin: chela_context::MessageOrigin::Prompt,
+                mail_ids: Vec::new(),
+                role: MessageRole::Assistant,
+                blocks,
+                usage: None,
+            }];
+            s
+        };
+        let done = |summary: &str| ContentBlock::ToolUse {
+            id: "t".into(),
+            name: chela_kernel::DONE_TOOL.into(),
+            input: serde_json::json!({ "summary": summary }).to_string(),
+        };
+        let text = |t: &str| ContentBlock::Text { text: t.into() };
+        let only = with(vec![done(" all done ")], TurnEnd::Done);
+        assert_eq!(
+            crate::done_text_to_render(&only).as_deref(),
+            Some("all done")
+        );
+        let echoed = with(vec![text("all done"), done("all done")], TurnEnd::Done);
+        assert_eq!(crate::done_text_to_render(&echoed), None);
+        let other = with(vec![text("hi"), done("all done")], TurnEnd::Done);
+        assert_eq!(
+            crate::done_text_to_render(&other).as_deref(),
+            Some("all done")
+        );
+        assert_eq!(
+            crate::done_text_to_render(&with(vec![done("x")], TurnEnd::DoneFailed)),
+            None
+        );
+        assert_eq!(
+            crate::done_text_to_render(&with(vec![done("  ")], TurnEnd::Done)),
+            None
+        );
     }
 
     #[test]
@@ -15930,6 +17420,14 @@ truncated-stream gap"
         let file = path.to_str().unwrap();
         let both = Cli::parse(&args(&["-p", "y", "--prompt-file", file])).unwrap_err();
         assert!(both.contains("mutually exclusive"), "{both}");
+        // chela#308: the flag-looking next argument must not mask the real error.
+        for pair in [["-p", "--prompt-file"], ["--prompt-file", "-p"]] {
+            let swapped = Cli::parse(&args(&[pair[0], pair[1], file])).unwrap_err();
+            assert!(
+                swapped.contains("mutually exclusive"),
+                "{pair:?}: {swapped}"
+            );
+        }
         let interactive = Cli::parse(&args(&["--interactive", "--prompt-file", file])).unwrap_err();
         assert!(interactive.contains("mutually exclusive"), "{interactive}");
         std::fs::write(&path, "  \n").unwrap();
@@ -16379,11 +17877,18 @@ truncated-stream gap"
 
     #[test]
     fn process_start_parent_call_id_reads_the_env_var() {
-        std::env::set_var("CHELA_PARENT_CALL_ID", "toolu_42");
-        assert_eq!(super::parent_call_id().as_deref(), Some("toolu_42"));
-        std::env::set_var("CHELA_PARENT_CALL_ID", "");
-        assert_eq!(super::parent_call_id(), None);
-        std::env::remove_var("CHELA_PARENT_CALL_ID");
+        // chela#279: under the env lock, restored on drop (was a bare set/remove, which also
+        // left a caller's own value deleted).
+        let _lock = test_env_lock();
+        {
+            let _id = EnvVarGuard::set_str("CHELA_PARENT_CALL_ID", "toolu_42");
+            assert_eq!(super::parent_call_id().as_deref(), Some("toolu_42"));
+        }
+        {
+            let _id = EnvVarGuard::set_str("CHELA_PARENT_CALL_ID", "");
+            assert_eq!(super::parent_call_id(), None);
+        }
+        let _id = EnvVarGuard::unset("CHELA_PARENT_CALL_ID");
         assert_eq!(super::parent_call_id(), None);
     }
 
@@ -16800,6 +18305,28 @@ truncated-stream gap"
         assert!(Cli::parse(&args(&["sessions"])).is_err());
         assert!(super::USAGE.contains("chela sessions search"));
         assert!(super::USAGE.contains("chela sessions show"));
+    }
+
+    #[test]
+    fn tasks_subcommand_parses_and_usage_names_it() {
+        assert!(matches!(
+            Cli::parse(&args(&["tasks", "list"])),
+            Ok(Cli::Tasks(_))
+        ));
+        assert!(Cli::parse(&args(&["tasks", "show", "3", "--json"])).is_ok());
+        assert!(Cli::parse(&args(&["tasks"])).is_err());
+        assert!(Cli::parse(&args(&["tasks", "list", "--limit", "0"])).is_err());
+        assert!(super::USAGE.contains("chela tasks list"));
+        assert!(super::USAGE.contains("chela tasks show"));
+    }
+
+    #[test]
+    fn msg_subcommand_parses_and_usage_names_it() {
+        let msg = Cli::parse(&args(&["msg", "send", "--to", "s", "-"]));
+        assert!(matches!(msg, Ok(Cli::Msg(_))) && Cli::parse(&args(&["msg"])).is_err());
+        for cmd in ["send", "list", "show", "cancel"] {
+            assert!(super::USAGE.contains(&format!("chela msg {cmd}")), "{cmd}");
+        }
     }
 
     /// B13: a sessions usage error and a rejected raw query create no event log.
@@ -17388,6 +18915,67 @@ truncated-stream gap"
         assert_eq!(outcome, TaskOutcome::AuthExpired);
         assert_eq!(state.expect("state").goal, "goal-auth");
         assert!(!super::is_retryable_outcome(TaskOutcome::PolicyDenied));
+    }
+
+    /// chela#281 round 1 (review A M1/L1/L5): every session-narrowing flag refuses `/orchestrate`;
+    /// plain and widening-only sessions do not.
+    #[test]
+    fn orchestrate_refused_for_every_narrowing_flag() {
+        let opts = |flags: &[&str]| {
+            let argv: Vec<String> = std::iter::once("--interactive")
+                .chain(flags.iter().copied())
+                .map(String::from)
+                .collect();
+            match Cli::parse_with_arm(&argv, &mut None, |_, _| Ok(())) {
+                Ok(Cli::Interactive(o)) => o,
+                other => panic!("{flags:?}: {other:?}"),
+            }
+        };
+        let narrowing: [&[&str]; 9] = [
+            &["--sandbox", "read-only"],
+            &["--policy", "allow-all"],
+            &["--profile", "plan"],
+            &["--mcp", "none"],
+            &["--no-gh"],
+            &["--no-user-instructions"],
+            &["--approval-parent-tools", "bash"],
+            &["--proactive"],
+            &["--proactive", "--unattended"],
+        ];
+        for flags in narrowing {
+            assert!(super::orchestrate_restricted(&opts(flags)), "{flags:?}");
+        }
+        for flags in [&[][..], &["--trusted-path", "/tmp"], &["--verbose"]] {
+            assert!(!super::orchestrate_restricted(&opts(flags)), "{flags:?}");
+        }
+    }
+
+    /// chela#281 T2: `/orchestrate …` is a command for `input_taken`; a paste or a near-miss is a turn.
+    #[test]
+    fn t2_input_kind_names_orchestrate_a_command() {
+        let kind = |line: &str| super::input_kind(&classify_line(line), false, false);
+        for line in [
+            "/orchestrate",
+            "/orchestrate status",
+            "/orchestrate stop rel --x",
+        ] {
+            assert_eq!(kind(line), chela_transport::InputKind::Command, "{line}");
+        }
+        for line in ["/orchestratex", "/orchestrate a\nb", "do /orchestrate"] {
+            assert_eq!(kind(line), chela_transport::InputKind::Turn, "{line}");
+        }
+    }
+
+    /// chela#281 PR-281b: `/tasks …` is a command for `input_taken`, like `/orchestrate`.
+    #[test]
+    fn input_kind_names_tasks_a_command() {
+        let kind = |line: &str| super::input_kind(&classify_line(line), false, false);
+        for line in ["/tasks", "/tasks list", "/tasks approve 3 --actor me"] {
+            assert_eq!(kind(line), chela_transport::InputKind::Command, "{line}");
+        }
+        for line in ["/tasksx", "/tasks a\nb", "do /tasks list"] {
+            assert_eq!(kind(line), chela_transport::InputKind::Turn, "{line}");
+        }
     }
 
     /// chela#1013 (B10): every classified line maps to one `input_taken.kind`.
@@ -19205,6 +20793,57 @@ truncated-stream gap"
         assert!(Cli::parse(&[]).is_err());
     }
 
+    /// P6-e2a T5: supervisor nudge flags parse as a pair; one alone, out of range, or a
+    /// duplicate is a usage error (exit 2 via the supervisor `PolicyBlock` branch).
+    #[test]
+    fn p6e2a_t5_supervisor_nudge_flags_usage_error() {
+        for bad in [
+            vec!["supervisor", "run", "--nudge-after-secs", "30"],
+            vec!["supervisor", "run", "--nudge-max", "2"],
+            vec![
+                "supervisor",
+                "run",
+                "--nudge-after-secs",
+                "0",
+                "--nudge-max",
+                "1",
+            ],
+            vec![
+                "supervisor",
+                "run",
+                "--nudge-after-secs",
+                "1",
+                "--nudge-max",
+                "101",
+            ],
+            vec![
+                "supervisor",
+                "run",
+                "--nudge-after-secs",
+                "1",
+                "--nudge-max",
+                "1",
+                "--nudge-max",
+                "2",
+            ],
+        ] {
+            let err = Cli::parse(&args(&bad)).expect_err("bad nudge flags");
+            assert!(err.contains("nudge"), "{bad:?}: {err}");
+        }
+        assert!(matches!(
+            Cli::parse(&args(&[
+                "supervisor",
+                "run",
+                "--nudge-after-secs",
+                "30",
+                "--nudge-max",
+                "2"
+            ])),
+            Ok(Cli::Supervisor(_))
+        ));
+        assert_eq!(ExitCode::PolicyBlock.code(), 2);
+    }
+
     #[test]
     fn today_renders_an_iso_date() {
         let rendered = today();
@@ -20015,29 +21654,222 @@ truncated-stream gap"
     fn auto_callback_writes_file_end_to_end() {
         // The full AC3 data path: delegation info + unpassed callback AC →
         // send_delegation_callback writes the durable reply file.
-        // test_env_lock: this test swaps HOME; without the lock a sibling
-        // test's HOME mutation (EnvVarGuard in the policy-autodetect suite)
-        // can land between callback.rs's two HOME reads → "prefix not found"
-        // flakes under load (observed 1-in-60 on clean main, chela#346 R2).
+        // test_env_lock: this test swaps HOME and CHELA_HOME (env mutation).
         let _lock = test_env_lock();
         let _guard = HomeGuard;
         let home = tempfile_home();
-        let delegation = chela_context::DelegationInfo {
+        let delegation = |reply: &std::path::Path| chela_context::DelegationInfo {
             caller: "psak".to_string(),
             caller_tmux: None,
-            reply_path: Some("~/.task-state/ping-reply/psak/e2e".to_string()),
+            reply_path: Some(reply.display().to_string()),
             task_id: Some("tmux-347".to_string()),
             issue: None,
             repo: None,
             ping_form: false,
         };
-        chela_kernel::send_delegation_callback(&delegation, "DONE", "phase=done")
-            .expect("callback sends");
-        let written =
-            std::fs::read_to_string(home.join(".task-state/ping-reply/psak/e2e/reply.md"))
-                .expect("reply file");
+        // chela#131 v3 B1: CHELA_HOME apart from HOME. The mailbox root is the one startup
+        // fixes (`startup_mailbox_root`): `<HOME>/.task-state/ping-reply`, never the
+        // CHELA_HOME-derived task-state root; the reply lands under it.
+        let home = home.canonicalize().expect("canonical HOME");
+        let _home = EnvVarGuard::set("HOME", &home);
+        let chela_home = home.join("apart/x/.chela");
+        let _ch = EnvVarGuard::set("CHELA_HOME", &chela_home);
+        let (task_state, _) = chela_tools::file_ops::default_task_state_root(None);
+        assert_eq!(task_state, home.join("apart/x/.task-state"));
+        let root =
+            crate::startup_mailbox_root(false, false, Some(&task_state)).expect("mailbox root");
+        assert_eq!(root, home.join(".task-state/ping-reply"));
+        let reply = root.join("psak/e2e");
+        let sent = chela_kernel::send_delegation_callback(
+            &delegation(&reply),
+            Ok(&root),
+            "DONE",
+            "phase=done",
+        );
+        assert_eq!(sent, Ok(chela_kernel::CallbackWriteOutcome::Wrote));
+        let written = std::fs::read_to_string(reply.join("reply.md")).expect("reply file");
         assert!(written.contains("[DELEGATE-DONE] task=tmux-347"));
+        assert!(
+            !task_state.exists(),
+            "the CHELA_HOME-derived task-state root must not be used"
+        );
+        // A path under the CHELA_HOME-derived root is outside the mailbox: refused.
+        let under_task_state = task_state.join("ping-reply/psak/e2e");
+        let refused = chela_kernel::send_delegation_callback(
+            &delegation(&under_task_state),
+            Ok(&root),
+            "DONE",
+            "x",
+        )
+        .expect_err("outside the mailbox root");
+        assert!(
+            refused.contains("outside the ping-reply mailbox root"),
+            "{refused}"
+        );
+        assert!(!task_state.exists());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// chela#131 v3: the startup sources of the mailbox root — hermetic scratch, a subagent's
+    /// rendered value taken verbatim (HOME not read), and B3: HOME unset or relative turns the
+    /// mailbox off (`None`), a rendered value that is missing or relative too.
+    #[test]
+    fn startup_mailbox_root_sources() {
+        use chela_kernel::capability::PING_REPLY_ROOT_ENV;
+        let _lock = test_env_lock();
+        let _guard = HomeGuard;
+        let home = tempfile_home().canonicalize().expect("canonical");
+        let scratch_ts = home.join("scratch/task-state");
+        let hermetic = crate::startup_mailbox_root(false, true, Some(&scratch_ts));
+        assert_eq!(hermetic, Ok(scratch_ts.join("ping-reply")));
+        assert!(scratch_ts.join("ping-reply").is_dir(), "made at startup");
+        assert!(
+            !home.join(".task-state").exists(),
+            "HOME not used when hermetic"
+        );
+        {
+            let _parent = EnvVarGuard::set_str(PING_REPLY_ROOT_ENV, "/parent/ping-reply");
+            let _h = EnvVarGuard::set_str("HOME", "relative");
+            assert_eq!(
+                crate::startup_mailbox_root(true, false, None),
+                Ok(std::path::PathBuf::from("/parent/ping-reply"))
+            );
+        }
+        // chela#131 A1-B6: every off cause is named, in one warning.
+        let off = |subagent, hermetic| {
+            let cause = crate::startup_mailbox_root(subagent, hermetic, None)
+                .expect_err("the mailbox is off");
+            let warning = crate::mailbox_off_warning(&cause);
+            assert_eq!(warning.lines().count(), 1, "{warning}");
+            assert!(warning.contains(&cause), "{warning}");
+            cause
+        };
+        {
+            let _parent = EnvVarGuard::set_str(PING_REPLY_ROOT_ENV, "rel/ping-reply");
+            assert!(off(true, false).contains("is not absolute"));
+        }
+        std::env::remove_var(PING_REPLY_ROOT_ENV);
+        // A1-B4: off in the parent (the key removed at render) — the child names it.
+        assert!(off(true, false).contains("off in the parent session"));
+        assert!(off(false, true).contains("no hermetic scratch"));
+        {
+            let _h = EnvVarGuard::set_str("HOME", "relative-home");
+            assert!(off(false, false).contains("HOME is not absolute"));
+        }
+        {
+            let dotdot = format!("{}/a/../b", home.display());
+            let _h = EnvVarGuard::set_str("HOME", &dotdot);
+            assert!(off(false, false).contains("`..` component"));
+            assert!(!home.join("a").exists(), "nothing created for a `..` HOME");
+        }
+        #[cfg(unix)]
+        {
+            let real = home.join("real-home");
+            std::fs::create_dir_all(&real).expect("real home");
+            let link = home.join("link-home");
+            std::os::unix::fs::symlink(&real, &link).expect("link home");
+            let _h = EnvVarGuard::set("HOME", &link);
+            assert!(off(false, false).contains("symlinked component in HOME"));
+            assert!(
+                !real.join(".task-state").exists(),
+                "nothing created through the symlinked HOME"
+            );
+        }
+        std::env::remove_var("HOME");
+        assert!(off(false, false).contains("HOME is unset"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// #222.2: the off cause (stderr warning and stored cause) names HOME as `$HOME`.
+    #[test]
+    fn f222_mailbox_cause_names_home_as_dollar_home() {
+        let _lock = test_env_lock();
+        let _guard = HomeGuard;
+        let base = tempfile_home().canonicalize().expect("canonical");
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).expect("real");
+        let link = base.join("api_key=S3CR3T");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        {
+            let _h = EnvVarGuard::set("HOME", &link);
+            let cause = crate::startup_mailbox_root(false, false, None).expect_err("off");
+            assert!(cause.contains("$HOME"), "{cause}");
+            assert!(!cause.contains("api_key=S3CR3T"), "{cause}");
+        }
+        {
+            let _h = EnvVarGuard::set_str("HOME", "secret=xyz");
+            let cause = crate::startup_mailbox_root(false, false, None).expect_err("off");
+            assert_eq!(cause, "HOME is not absolute ($HOME)");
+        }
+        let os = |s: &str| std::ffi::OsString::from(s);
+        let cause = "/home/x/.task-state is not its own real path (/real/y)";
+        assert_eq!(
+            crate::mask_home(cause, Some(&os("/h"))),
+            cause,
+            "partial component"
+        );
+        assert_eq!(
+            crate::mask_home(cause, Some(&os("/home/x/"))),
+            "$HOME/.task-state is not its own real path (/real/y)",
+            "trailing slash matches its lexical form"
+        );
+        assert_eq!(crate::mask_home(cause, None), cause);
+        assert_eq!(crate::mask_home(cause, Some(&os(""))), cause);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// chela#307 item 2: HOME is missing and an ancestor of it is a symlink, so the cause names
+    /// that ancestor. It shows as `$HOME (ancestor)` (it exists), never as the host path.
+    #[test]
+    fn m307_mailbox_ancestor_above_home_masked() {
+        let base = tempfile_home().canonicalize().expect("canonical");
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).expect("real");
+        let link = base.join("token=X");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        let home = link.join("home");
+        let cause = crate::home_mailbox_root(Some(home.as_os_str())).expect_err("off");
+        assert_eq!(
+            cause,
+            "$HOME (ancestor) is not its own real path: a symlinked component in HOME"
+        );
+        assert!(!cause.contains("token=X"), "{cause}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// chela#307 item 2: only a whole token is an ancestor; a sibling path under it is not.
+    #[test]
+    fn m307_ancestor_token_boundary() {
+        let os = |s: &str| std::ffi::OsString::from(s);
+        let home = os("/T/a/token=X/home");
+        assert_eq!(
+            crate::mask_home("/T/a/token=X is odd", Some(&home)),
+            "$HOME (missing) is odd",
+            "control: the whole token is masked"
+        );
+        assert_eq!(
+            crate::mask_home(
+                "cannot resolve /T/a/token=X, '/T/a/token=X': x",
+                Some(&home)
+            ),
+            "cannot resolve $HOME (missing), '$HOME (missing)': x",
+            "punctuation ends a token"
+        );
+        assert_eq!(
+            crate::mask_home("/T/a/token=X/other is odd (/T/a/token=X/home)", Some(&home)),
+            "/T/a/token=X/other is odd ($HOME)",
+            "a different child of the ancestor is left alone"
+        );
+        assert_eq!(
+            crate::mask_home("/T/a/token=XY is odd", Some(&home)),
+            "/T/a/token=XY is odd",
+            "a longer name is not the ancestor"
+        );
+        assert_eq!(
+            crate::mask_home("/ is odd", Some(&home)),
+            "/ is odd",
+            "the root is never masked"
+        );
     }
 
     #[test]
@@ -21439,6 +23271,135 @@ truncated-stream gap"
         let parsed = Cli::parse(&args(&["--interactive", "--proactive"]));
         assert!(matches!(&parsed, Ok(Cli::Interactive(o)) if !o.proactive_raise_limits));
     }
+
+    /// chela#43 P4-c3 / #196: the dedicated exec-claude ceiling admits the default request
+    /// with a clean env, and `run_capped` refuses `run-budget`.
+    #[test]
+    fn p4c3_foreign_supervisor_ceiling_admits_clean_and_run_cap_refuses() {
+        use chela_kernel::capability::Request;
+        let _lock = test_env_lock();
+        let _clean: Vec<EnvVarGuard> = [
+            "CHELA_RUN_BUDGET",
+            "CHELA_TASK_BUDGET_USD",
+            "CHELA_BUDGET_MAX_OUTPUT_TOKENS",
+            "CHELA_PAID_BUDGET_MODE",
+            "CHELA_PAID_BUDGET_PERIOD",
+            "CHELA_PAID_BUDGET_USD_PER_PERIOD",
+            "CHELA_PAID_BUDGET_WARN_PERCENT",
+        ]
+        .into_iter()
+        .map(EnvVarGuard::unset)
+        .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        let ceiling = super::foreign_supervisor_ceiling(&bin, false).expect("ceiling");
+        let grant = ceiling.admit(&Request::default()).expect("admit");
+        assert_eq!(grant.foreign_admissible(), Ok(()));
+        let capped = super::foreign_supervisor_ceiling(&bin, true).expect("capped ceiling");
+        let grant = capped.admit(&Request::default()).expect("admit capped");
+        assert_eq!(grant.foreign_admissible(), Err("run-budget"));
+        assert_eq!(grant.foreign_admissible_with(&|_| None), Err("run-budget"));
+        assert!(
+            super::foreign_supervisor_ceiling(std::path::Path::new("claude"), false).is_err(),
+            "relative --claude-bin is refused"
+        );
+    }
+
+    /// chela#43 P4-c3: a `--claude-bin` gone by dispatch time is a spawn error through
+    /// `ExecWorker` (the task is refused at dispatch, never a panic).
+    #[test]
+    fn p4c3_missing_claude_bin_after_ceiling_is_a_dispatch_refusal_no_panic() {
+        use crate::supervisor_cli::{run_with, SupervisorCliOptions, SupervisorExit};
+        use chela_context::ledger::{get, Ledger, NewTask, SystemClock, TaskStatus};
+        use chela_kernel::interrupt::CancellationToken;
+        use chela_kernel::supervisor::SupervisorConfig;
+        use chela_kernel::worker::InstantClock;
+        let _lock = test_env_lock();
+        let _clean: Vec<EnvVarGuard> = [
+            "CHELA_RUN_BUDGET",
+            "CHELA_TASK_BUDGET_USD",
+            "CHELA_BUDGET_MAX_OUTPUT_TOKENS",
+            "CHELA_PAID_BUDGET_MODE",
+            "CHELA_PAID_BUDGET_PERIOD",
+            "CHELA_PAID_BUDGET_USD_PER_PERIOD",
+            "CHELA_PAID_BUDGET_WARN_PERCENT",
+        ]
+        .into_iter()
+        .map(EnvVarGuard::unset)
+        .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let cwd = chela_context::ledger::canonical_cwd(&work)
+            .unwrap()
+            .as_str()
+            .to_owned();
+        let db = dir.path().join("sessions.db");
+        let store = chela_context::SessionStore::open_or_create(&db, "m", &cwd).expect("store");
+        let conn = store.ledger_writer().expect("ledger writer");
+        let mut writer = rusqlite::Connection::open(&db).unwrap();
+        let id = Ledger::new(&mut writer, &SystemClock)
+            .submit(
+                &NewTask {
+                    cwd: cwd.clone(),
+                    queue: "q".into(),
+                    dedupe_key: None,
+                    batch_id: None,
+                    spec_json: r#"{"prompt":"look"}"#.into(),
+                    max_attempts: 3,
+                },
+                "tester",
+            )
+            .expect("submit")
+            .id;
+        let bin = dir.path().join("claude-removed");
+        let ceiling = super::foreign_supervisor_ceiling(&bin, false).expect("ceiling");
+        let worker = chela_tools::worker_exec::ExecWorker::new(
+            chela_tools::exec_kind::ClaudeStream::new(bin),
+        );
+        let options = SupervisorCliOptions::parse(&["run".into(), "--once".into()]).expect("parse");
+        let cfg = SupervisorConfig {
+            cwd: cwd.clone(),
+            queue: "q".into(),
+            owner: "p4c3".into(),
+            lease_ttl_ms: 30_000,
+            heartbeat_every_ms: 5_000,
+        };
+        let cadence = InstantClock::new();
+        let token = CancellationToken::new();
+        let redactor =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new());
+        let mut err: Vec<u8> = Vec::new();
+        let exit = run_with(
+            &options,
+            conn,
+            &ceiling,
+            worker,
+            cfg,
+            &cadence,
+            &token,
+            &cadence,
+            std::time::Duration::from_millis(200),
+            &redactor,
+            &mut err,
+        );
+        let text = String::from_utf8(err).unwrap();
+        assert_eq!(
+            exit,
+            SupervisorExit::Code(chela_transport::ExitCode::Clean),
+            "{text}"
+        );
+        let row = get(&writer, id).unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Failed, "{text}");
+        assert!(
+            row.reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("dispatch: ")),
+            "reason {:?}: {text}",
+            row.reason
+        );
+    }
 }
 
 /// chela#1202: a spawned child of an attended parent is never looser than the parent.
@@ -22047,5 +24008,1077 @@ mod t1202_tests {
             &redactor,
         );
         assert!(plain.contains("QaOrdinaryBlueMaple7174"), "{plain}");
+    }
+}
+
+/// chela#43 P3-b1b (I2): the subagent ceiling built from the parent's effective state renders
+/// what the legacy argv builders did, and only main.rs mints one.
+#[cfg(test)]
+#[cfg(unix)]
+mod p3b1b_ceiling_tests {
+    use super::*;
+    use chela_kernel::capability::{Ceiling, Request, SpawnRequest};
+    use chela_tools::file_ops::ConfinementContext;
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    fn interactive(flags: &[&str]) -> CommonOptions {
+        let argv: Vec<String> = ["--interactive"]
+            .iter()
+            .chain(flags)
+            .map(|a| (*a).into())
+            .collect();
+        match Cli::parse_with_arm(&argv, &mut None, |_, _| Ok(())) {
+            Ok(Cli::Interactive(o)) => o,
+            other => panic!("interactive options: {other:?}"),
+        }
+    }
+
+    fn set(tools: &[&str]) -> BTreeSet<String> {
+        tools.iter().map(|t| (*t).to_owned()).collect()
+    }
+
+    fn config() -> chela_kernel::ChelaConfig {
+        chela_kernel::ChelaConfig::defaults_in("/tmp/chela-config-test")
+    }
+
+    /// The real confinement over `typed` (the default root `ts` first), as startup builds it.
+    fn confinement(ts: &Path, typed: &[String]) -> ConfinementContext {
+        let roots = std::iter::once(ts.to_owned()).chain(typed.iter().map(PathBuf::from));
+        ConfinementContext::with_trusted(roots.collect()).unwrap()
+    }
+
+    /// chela#227.1: the dropped-tool warning, run for real in a child test process (libtest
+    /// swallows an in-process `eprintln!`), prints only its fixed line: a credential-shaped
+    /// dropped name never reaches stderr.
+    #[test]
+    fn f227_dropped_tool_warning_prints_only_the_fixed_line() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "p3b1b_ceiling_tests::f227_dropped_tool_warning_child",
+                "--nocapture",
+            ])
+            .env("CHELA_TEST_F227_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "child failed: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr.lines().collect::<Vec<_>>(),
+            ["[agents] WARNING: discarded tool names that are not single CLI tokens; no subagent gets them"]
+        );
+        let all = format!("{stderr}{}", String::from_utf8_lossy(&out.stdout));
+        assert!(!all.contains("F227LEAK"), "{all}");
+    }
+
+    /// Child half: a no-op unless the parent set the env gate.
+    #[test]
+    fn f227_dropped_tool_warning_child() {
+        if std::env::var_os("CHELA_TEST_F227_CHILD").is_none() {
+            return;
+        }
+        let cred = format!("sk-ant-api03-F227LEAK{} x", "Q".repeat(24));
+        let ceiling = plain(&set(&["bash", &cred]));
+        assert_eq!(ceiling.dropped_tools(), [cred.as_str()]); // the warning branch ran
+    }
+
+    /// `subagent_ceiling` with the policy auto-detected allow-all, no roots and no gh, tmux or
+    /// approval set.
+    fn plain(tools: &BTreeSet<String>) -> Ceiling {
+        plain_in(tools, None)
+    }
+
+    fn plain_in(tools: &BTreeSet<String>, session: Option<&SessionStore>) -> Ceiling {
+        let (gh, tmux, c) = (SandboxGh::default(), SandboxTmux::default(), config());
+        let roots = confinement(Path::new("/"), &[]);
+        let o = interactive(&[]);
+        subagent_ceiling(
+            &o,
+            &c,
+            tools,
+            PolicyChoice::AllowAll,
+            &roots,
+            crate::LegacyRoots::Include,
+            &gh,
+            &tmux,
+            set(&[]),
+            session,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// A `/bin/sh` stand-in for chela that prints its argv, NUL-separated.
+    fn dump_script(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("dump");
+        std::fs::write(&path, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// The argv the inheriting grant (narrowed to `keep`) execs, through the guarded spawn.
+    fn rendered(ceiling: Ceiling, dump: &Path, keep: Option<&BTreeSet<String>>) -> Vec<String> {
+        let ceiling = ceiling.with_programs(&[dump.into()]).unwrap();
+        let mut grant = ceiling.admit(&Request::default()).expect("admit");
+        if let Some(keep) = keep {
+            grant = grant.narrow_tools(keep);
+        }
+        let mut req = SpawnRequest::new(dump);
+        (req.stdin, req.stdout) = (Some(Stdio::null()), Some(Stdio::piped()));
+        // ETXTBSY: another test's fork may briefly hold the just-written script open.
+        let child = grant.render().spawn_with(req, |s| loop {
+            match s.spawn() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                other => return other,
+            }
+        });
+        let (child, _reserve) = child.expect("spawn").into_parts();
+        let out = child.wait_with_output().unwrap().stdout;
+        let out = String::from_utf8(out).unwrap();
+        out.split_terminator('\0').map(str::to_owned).collect()
+    }
+
+    /// A greedy pairwise cover: every pair of values of any two axes is in some row.
+    fn pairwise(radix: &[usize]) -> Vec<Vec<usize>> {
+        let digits = |mut i: usize| radix.iter().map(|r| (i % r, i /= r).0).collect::<Vec<_>>();
+        let all: Vec<Vec<usize>> = (0..radix.iter().product()).map(digits).collect();
+        let pairs = |row: &[usize]| -> Vec<[usize; 4]> {
+            let n = row.len();
+            (0..n)
+                .flat_map(|a| (a + 1..n).map(move |b| [a, row[a], b, row[b]]))
+                .collect()
+        };
+        let covers: Vec<Vec<[usize; 4]>> = all.iter().map(|r| pairs(r)).collect();
+        let mut open: HashSet<[usize; 4]> = covers.iter().flatten().copied().collect();
+        let mut rows = Vec::new();
+        while !open.is_empty() {
+            let best = (0..all.len())
+                .max_by_key(|&i| covers[i].iter().filter(|p| open.contains(*p)).count())
+                .unwrap();
+            open.retain(|p| !covers[best].contains(p));
+            rows.push(all[best].clone());
+        }
+        rows
+    }
+
+    /// The ceiling renders, byte for byte, `--tools` + the legacy `child_passthrough(
+    /// agent_child_args(..))` over a pairwise cover of every input axis.
+    #[test]
+    fn granted_argv_matches_legacy_builder_matrix() {
+        use PolicyChoice::{AllowAll, Headless};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let dirs = ["task-state", "a", "b"].map(|d| base.join(d));
+        dirs.iter()
+            .for_each(|d| std::fs::create_dir_all(d).unwrap());
+        let dump = dump_script(&base);
+        let policies = [
+            (None, AllowAll),
+            (None, Headless),
+            (Some(AllowAll), AllowAll),
+            (Some(Headless), Headless),
+        ];
+        let presets = [
+            None,
+            Some(SandboxPreset::ReadOnly),
+            Some(SandboxPreset::WorkspaceWrite),
+            Some(SandboxPreset::DangerFullAccess),
+        ];
+        let gh = [
+            SandboxGh::default(),
+            SandboxGh {
+                enabled: Some(false),
+                token_file: None,
+            },
+            SandboxGh {
+                enabled: None,
+                token_file: Some("/t".into()),
+            },
+        ];
+        let allowed = set(&["agent", "bash", "msg_send", "read_file"]);
+        let rows = pairwise(&[4, 2, 2, 3, 4, 3, 2, 3, 2]);
+        assert!((16..=24).contains(&rows.len()), "{}", rows.len());
+        for row in rows {
+            let (explicit, policy) = policies[row[0]];
+            let mut o = interactive(&[]);
+            o.policy = explicit;
+            o.profile = (row[1] == 1).then(|| "plan".to_owned());
+            o.auth = (row[2] == 1).then_some(AuthChoice::Subscription);
+            o.trusted_paths = dirs[1..=row[3]]
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect();
+            o.sandbox_preset = presets[row[4]];
+            let tmux = SandboxTmux {
+                socket: (row[6] == 1).then(|| "/sock".to_owned()),
+            };
+            o.approval_channel = row[7] == 1;
+            o.approval_parent_tools = (row[7] == 2).then(|| set(&["bash"]));
+            let approval = [set(&[]), set(&["bash", "write_file"])][row[8]].clone();
+            let roots = confinement(&dirs[0], &o.trusted_paths);
+            let ceiling = subagent_ceiling(
+                &o,
+                &config(),
+                &allowed,
+                policy,
+                &roots,
+                crate::LegacyRoots::Include,
+                &gh[row[5]],
+                &tmux,
+                approval.clone(),
+                None,
+                None,
+            )
+            .unwrap();
+            let legacy = agent_child_args(
+                &o.trusted_paths,
+                child_policy_args(explicit, policy),
+                o.profile.as_deref(),
+                o.auth,
+                o.sandbox_preset,
+                &gh[row[5]],
+                &tmux,
+            );
+            let legacy = child_passthrough(legacy, row[7] != 0, &approval);
+            let want = [
+                vec!["--tools".to_owned(), "bash,read_file".to_owned()],
+                legacy,
+            ]
+            .concat();
+            assert_eq!(rendered(ceiling, &dump, None), want, "row {row:?}");
+        }
+        // An empty intersection still passes the flag, with an empty list.
+        assert_eq!(
+            rendered(plain(&allowed), &dump, Some(&set(&[]))),
+            ["--tools", ""]
+        );
+    }
+
+    /// The call site's inputs as startup builds them (parsed flags, a config file, the real
+    /// confinement over a symlinked and a `..` trusted path) land in the right fields: roots
+    /// canonical, not as typed (the one intended difference from the legacy argv), and R4: a
+    /// sandbox set only in config reaches the child, while the flag still wins.
+    #[test]
+    fn subagent_ceiling_wires_the_parsed_options() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (real, link, ts) = (base.join("real"), base.join("link"), base.join("ts"));
+        [&real, &ts]
+            .iter()
+            .for_each(|d| std::fs::create_dir_all(d).unwrap());
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (link, dotted) = (
+            link.display().to_string(),
+            format!("{}/../real", real.display()),
+        );
+        let flags = [
+            "--trusted-path",
+            &link,
+            "--trusted-path",
+            &dotted,
+            "--policy",
+            "headless",
+        ];
+        let more = [
+            "--profile",
+            "plan",
+            "--auth",
+            "subscription",
+            "--approval-parent-tools",
+            "",
+        ];
+        let mut o = interactive(&[&flags[..], &more].concat());
+        let mut config = config();
+        let preset = serde_json::json!({"sandbox": {"preset": "read-only"}});
+        config
+            .apply_file(&preset, Path::new("config.json"))
+            .unwrap();
+        let gh = SandboxGh {
+            enabled: Some(false),
+            token_file: None,
+        };
+        let tmux = SandboxTmux {
+            socket: Some("/sock".into()),
+        };
+        let roots = confinement(&ts, &o.trusted_paths);
+        let (tools, approval) = (set(&["agent", "bash", "read_file"]), set(&["bash"]));
+        let real = real.display().to_string();
+        let mut want = [
+            "--tools",
+            "bash,read_file",
+            "--trusted-path",
+            &real,
+            "--trusted-path",
+            &real,
+            "--sandbox",
+            "read-only",
+        ]
+        .map(String::from)
+        .to_vec();
+        want.extend(
+            [
+                "--no-gh",
+                "--allow-tmux",
+                "/sock",
+                "--policy",
+                "headless",
+                "--profile",
+                "plan",
+            ]
+            .map(String::from),
+        );
+        want.extend(
+            ["--auth", "subscription", "--approval-parent-tools", "bash"].map(String::from),
+        );
+        for (flag, preset) in [
+            (None, "read-only"),
+            (Some(SandboxPreset::WorkspaceWrite), "workspace-write"),
+        ] {
+            o.sandbox_preset = flag;
+            want[7] = preset.to_owned();
+            let c = subagent_ceiling(
+                &o,
+                &config,
+                &tools,
+                PolicyChoice::Headless,
+                &roots,
+                crate::LegacyRoots::Include,
+                &gh,
+                &tmux,
+                approval.clone(),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(rendered(c, &dump_script(&base), None), want);
+        }
+    }
+
+    // This guard recognizes same-line calls (method or UFCS), not split-line expressions.
+    fn foreign_budget_markers(line: &str) -> impl Iterator<Item = &'static str> + '_ {
+        ["with_budget_uncapped(", "with_run_cap("]
+            .into_iter()
+            .filter(move |marker| !line.trim_start().starts_with("//") && line.contains(marker))
+    }
+
+    #[test]
+    fn f213_pin_scan_sees_production_after_inline_test_attribute() {
+        for src in [
+            "#[cfg(test)] use example::TestOnly;\nfn p() { ceiling.with_run_cap(); }",
+            "#[cfg(all(test, unix))] use example::TestOnly;\nfn p() { ceiling.with_run_cap(); }",
+        ] {
+            assert_eq!(
+                production_lines(src)
+                    .into_iter()
+                    .flat_map(foreign_budget_markers)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn f213_pin_scan_sees_qualified_budget_markers() {
+        let src =
+            "fn p(c: Ceiling) { Ceiling::with_run_cap(c); Ceiling::with_budget_uncapped(c); }";
+        assert_eq!(
+            production_lines(src)
+                .into_iter()
+                .flat_map(foreign_budget_markers)
+                .count(),
+            2
+        );
+    }
+
+    /// chela#43 P4-c3 fix round 1 (M2): the in-process subagent ceiling never carries the
+    /// foreign-only `budget_uncapped` / `run_capped` markers. With no guard its grant stays
+    /// `NotWired` (budget needs enforcement and the parent's pinned budget env passes
+    /// through, not removed) and a wired guard carves as before. `.with_budget_uncapped()`
+    /// on `subagent_ceiling` turns the `needs().budget` and `env_remove` assertions red;
+    /// `.with_run_cap()` turns the structural marker assertion red.
+    #[test]
+    fn p4c3_in_process_ceiling_never_carries_foreign_budget_markers() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        use chela_kernel::capability::{Request, TASK_BUDGET_ENV};
+        let tmp = tempfile::tempdir().unwrap();
+        let (gh, tmux, c) = (SandboxGh::default(), SandboxTmux::default(), config());
+        let roots = confinement(Path::new("/"), &[]);
+        let o = interactive(&[]);
+        let ceiling = subagent_ceiling(
+            &o,
+            &c,
+            &set(&["bash"]),
+            PolicyChoice::AllowAll,
+            &roots,
+            crate::LegacyRoots::Include,
+            &gh,
+            &tmux,
+            set(&[]),
+            None,
+            None,
+        )
+        .unwrap();
+        let grant = ceiling.admit(&Request::default()).unwrap();
+        assert!(
+            grant.needs().budget,
+            "no guard wired: budget must stay NotWired, never Uncapped"
+        );
+        assert_eq!(
+            grant.foreign_admissible_with(&|_| None),
+            Err("budget"),
+            "the in-process ceiling's foreign gate must fail closed on budget, not reach tools"
+        );
+        let spawn = grant.render();
+        assert!(spawn.carve_micros().is_none(), "no guard wired: no carve");
+        assert!(
+            !spawn.env_remove().iter().any(|k| k == TASK_BUDGET_ENV),
+            "NotWired leaves the pinned budget env to pass through: {:?}",
+            spawn.env_remove()
+        );
+        let ledger = BudgetLedger::new(tmp.path().join("budget.db"), 1_000_000);
+        let guard: Option<Arc<TaskGuard>> = Some(Arc::new(TaskGuard::new(ledger, None, Some(100))));
+        let ceiling = subagent_ceiling(
+            &o,
+            &c,
+            &set(&["bash"]),
+            PolicyChoice::AllowAll,
+            &roots,
+            crate::LegacyRoots::Include,
+            &gh,
+            &tmux,
+            set(&[]),
+            None,
+            guard.as_ref(),
+        )
+        .unwrap();
+        let grant = ceiling.admit(&Request::default()).unwrap();
+        assert!(
+            grant.needs().budget,
+            "a wired guard carves: budget needs enforcement"
+        );
+        let spawn = grant.render();
+        assert!(
+            spawn.carve_micros().is_some(),
+            "a wired guard carves the child's share"
+        );
+
+        // Structural guard: the foreign-only markers appear only inside
+        // `foreign_supervisor_ceiling`, never on the in-process ceiling. Comment lines are
+        // skipped, so prose mentioning a builder never affects the scan.
+        let mut pending = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut markers = Vec::new();
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&path).unwrap();
+                let main = path == Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+                let mut inside = false;
+                for line in production_lines(&src) {
+                    if main && line.starts_with("pub(crate) fn foreign_supervisor_ceiling(") {
+                        inside = true;
+                    } else if line == "}" {
+                        inside = false;
+                    }
+                    for marker in foreign_budget_markers(line) {
+                        assert!(inside, "foreign-only marker at {}: {line}", path.display());
+                        markers.push(marker);
+                    }
+                }
+            }
+        }
+        markers.sort_unstable();
+        assert_eq!(markers, ["with_budget_uncapped(", "with_run_cap("]);
+    }
+
+    #[test]
+    fn p5d_t1b_b12_final_roster_narrows() {
+        // The narrowing seam receives MCP names after registry discovery.
+        let mut allowed = set(&["agent", "agent_send", "bash", "mcp__inert__probe"]);
+        assert!(allowed.contains("mcp__inert__probe"), "unrestricted roster");
+        let wanted = ["agent", "agent_send", "bash"].map(str::to_owned);
+        narrow_child_tools(&mut allowed, &wanted);
+        assert_eq!(allowed, set(&["agent_send", "bash"]));
+    }
+
+    /// Every tool the parent registers reaches the ceiling unchanged (no normalisation or
+    /// token check drops one), except `agent` and `msg_send`, which a child never holds.
+    #[test]
+    fn ceiling_matches_parent_registry() {
+        let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        allowed.extend(proactive_tool_names(true));
+        allowed.extend(["agent", "msg_send", "skill", "x_search"].map(String::from));
+        let ceiling = plain(&allowed);
+        allowed.retain(|t| t != "agent" && t != "msg_send");
+        assert_eq!(ceiling.tools(), &allowed);
+    }
+
+    /// #122 R2 (B14): the parent warns at startup when it offers `agent` and `msg_send` is not
+    /// auto-allowed (named or by the default tier); never without the agent tool.
+    #[test]
+    fn parent_warns_when_children_mail_needs_approval() {
+        use chela_policy::ToolTier::{AutoAllow, Forbidden, RequireApproval};
+        assert!(msg_send_tier_warning(true, Some(RequireApproval), AutoAllow).is_some());
+        assert!(msg_send_tier_warning(true, Some(Forbidden), AutoAllow).is_some());
+        assert!(msg_send_tier_warning(true, None, RequireApproval).is_some());
+        assert!(msg_send_tier_warning(true, Some(AutoAllow), RequireApproval).is_none());
+        assert!(msg_send_tier_warning(true, None, AutoAllow).is_none());
+        assert!(msg_send_tier_warning(false, Some(RequireApproval), AutoAllow).is_none());
+    }
+
+    /// chela#129 (B14): a `tool_tiers` key naming `msg_send` is not a typo — the tool is
+    /// built-in (registered for a child), so a parent naming it must not print the warning.
+    #[test]
+    fn msg_send_tier_is_not_a_typo() {
+        let allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        assert!(!unknown_tier_tool("msg_send", &allowed));
+        assert!(!unknown_tier_tool("mcp__x__y", &allowed));
+        assert!(unknown_tier_tool("msg_sned", &allowed));
+    }
+
+    /// I5-child-mail (B10): `msg_send` is registered only with the subagent marker, a
+    /// non-empty parent session id, `msg_send` in `--tools` and the parent's call id; the route
+    /// is the launch's, never the model's. Mutation f5 (no marker check) reds this.
+    #[test]
+    fn msg_send_only_registered_with_marker_and_env_and_grant() {
+        let tools = ["read_file".to_owned(), "msg_send".to_owned()];
+        let at = (Path::new("/db/s.db"), "/w", "parent-rev");
+        let sid = || Some("S1".to_owned());
+        let call = || Some("toolu_7".to_owned());
+        let m = child_mailbox(true, Some(&tools), sid(), call(), at).expect("registered");
+        let got = (m.parent_session_id(), m.parent_call_id(), m.sender());
+        assert_eq!(got, ("S1", "toolu_7", "parent-rev"));
+        assert_eq!((m.cwd(), m.db_path()), ("/w", at.0));
+        let refused = [
+            child_mailbox(false, Some(&tools), sid(), call(), at),
+            child_mailbox(true, Some(&tools[..1]), sid(), call(), at),
+            child_mailbox(true, None, sid(), call(), at),
+            child_mailbox(true, Some(&tools), None, call(), at),
+            child_mailbox(true, Some(&tools), Some(String::new()), call(), at),
+            child_mailbox(true, Some(&tools), sid(), None, at),
+        ];
+        assert!(refused.iter().all(Option::is_none));
+    }
+
+    /// P3-b1b-2 (I2-live, mutation f): the ceiling is built from the parent's FINAL session
+    /// store: after every select / re-open, and the store is never replaced afterwards.
+    #[test]
+    fn ceiling_built_after_final_session_store() {
+        const SRC: &str = include_str!("main.rs");
+        let body = SRC.split("fn build_runtime_with_emitter(").nth(1).unwrap();
+        let body = body.split("\n}\n").next().unwrap();
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s}"));
+        // chela#43 P4-w: the ceiling is built in `build_subagent_context`; its call site in
+        // `build_runtime_with_emitter` is still after the final session store.
+        let ceiling = at("build_subagent_context(");
+        assert!(at("select_session_store(") < ceiling);
+        assert!(body.rfind("open_fresh_session_store(").unwrap() < ceiling);
+        assert!(ceiling < at("ConversationRuntime::new("));
+        let call = body[ceiling..].split(");").next().unwrap();
+        assert!(call.contains("session_store.as_ref()"), "{call}");
+        assert!(
+            !body[ceiling..].contains("session_store ="),
+            "re-opened after"
+        );
+        let helper = SRC
+            .split("fn build_subagent_context(")
+            .nth(1)
+            .unwrap()
+            .split("\n}\n")
+            .next()
+            .unwrap();
+        let ceiling = helper.find("subagent_ceiling(").expect("subagent_ceiling(");
+        let call = helper[ceiling..].split_once(')').unwrap().0;
+        assert_eq!(
+            call.split(',').map(str::trim).nth(9),
+            Some("session"),
+            "{call}"
+        );
+        // A re-opened store (the load-failure path) is a new session: the child gets its id.
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, cwd) = (tmp.path().join("s.db"), tmp.path().display().to_string());
+        let first = SessionStore::open_or_create(&db, "m", &cwd).unwrap();
+        let last = SessionStore::open_or_create(&db, "m", &cwd).unwrap();
+        assert_ne!(first.session_id(), last.session_id());
+        let dump = tmp.path().canonicalize().unwrap().join("dump-sid");
+        let sh = "#!/bin/sh\nprintf '%s\\0' \"$@\" \"${CHELA_PARENT_SESSION_ID-unset}\"\n";
+        std::fs::write(&dump, sh).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dump, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let argv = rendered(plain_in(&set(&["bash"]), Some(&last)), &dump, None);
+        assert_eq!(argv[..2], ["--tools", "bash,msg_send"]);
+        assert_eq!(argv.last().map(String::as_str), Some(last.session_id()));
+    }
+
+    /// A1: a subagent's roots must be canonical (a root swapped after its parent's check is
+    /// refused); without the marker, typed roots are unchanged CLI behaviour.
+    #[test]
+    fn subagent_trusted_roots_must_be_canonical() {
+        let tail = |p: &str| p.rsplit('/').next().unwrap_or_default().to_owned();
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().canonicalize().unwrap();
+        let link = real.with_extension("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (real, link) = (real.display().to_string(), link.display().to_string());
+        assert_eq!(
+            subagent_roots_canonical(true, std::slice::from_ref(&real)),
+            Ok(())
+        );
+        for typed in [
+            link.clone(),
+            "rel".into(),
+            format!("{real}/../{}", tail(&real)),
+        ] {
+            let err = subagent_roots_canonical(true, &[real.clone(), typed.clone()]).unwrap_err();
+            assert!(
+                err.contains("not canonical") && err.contains(&typed),
+                "{err}"
+            );
+            // A root that does not resolve keeps its error kind (R2 low).
+            assert_eq!(typed == "rel", err.contains("entity not found"), "{err}");
+            assert_eq!(subagent_roots_canonical(false, &[typed]), Ok(()));
+        }
+        let _ = std::fs::remove_file(&link);
+    }
+
+    /// `dev:ino` of each root, read here with `MetadataExt` (the oracle for `root_ids`).
+    fn ids(roots: &[&Path]) -> std::ffi::OsString {
+        use std::os::unix::fs::MetadataExt;
+        let id =
+            |p: &&Path| std::fs::symlink_metadata(p).map(|m| format!("{}:{}", m.dev(), m.ino()));
+        roots
+            .iter()
+            .map(id)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join(",")
+            .into()
+    }
+
+    /// A canonical base with real dirs `ts` (the default root) and `real` (a trusted root).
+    fn root_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (ts, real) = (base.join("ts"), base.join("real"));
+        [&ts, &real]
+            .iter()
+            .for_each(|d| std::fs::create_dir(d).unwrap());
+        (tmp, ts, real)
+    }
+
+    /// chela#114 B2 (I2-roots, mutation r1): the child's roots are the rendered strings, stored
+    /// byte for byte. Spelled with a trailing `/.`, each passes every check as the same root
+    /// (`Path` equality) while a second resolution would rewrite its bytes; and
+    /// `from_verified` keeps a symlink as given.
+    #[test]
+    fn child_stores_rendered_roots_verbatim() {
+        let (_tmp, ts, real) = root_dirs();
+        let spelled = |p: &Path| format!("{}/.", p.display());
+        let trusted = [spelled(&real)];
+        let got = subagent_confinement(
+            Some(&ts),
+            &trusted,
+            Some(spelled(&ts).into()),
+            Some(ids(&[&ts, &real])),
+        )
+        .unwrap();
+        let stored: Vec<&std::ffi::OsStr> =
+            got.trusted_paths.iter().map(|p| p.as_os_str()).collect();
+        assert_eq!(
+            stored,
+            [spelled(&ts), spelled(&real)].map(std::ffi::OsString::from)
+        );
+        let link = real.with_file_name("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let got = ConfinementContext::from_verified(vec![link.clone()]).unwrap();
+        assert_eq!(got.trusted_paths, [link]);
+        assert!(ConfinementContext::from_verified(vec!["rel".into()]).is_err());
+    }
+
+    /// chela#114 B4 (mutation r2): the child refuses unless the rendered default root is present
+    /// and equals its own default resolved now, and says which way it differs.
+    #[test]
+    fn child_default_root_must_equal_the_rendered_one() {
+        let (_tmp, ts, real) = root_dirs();
+        let check = |computed: &Path, rendered: Option<&Path>| {
+            let rendered = rendered.map(|r| r.as_os_str().to_owned());
+            subagent_confinement(Some(computed), &[], rendered, Some(ids(&[&ts]))).map(|_| ())
+        };
+        assert_eq!(check(&ts, Some(&ts)), Ok(()));
+        let absent = check(&ts, None).unwrap_err();
+        assert!(
+            absent.contains("CHELA_SUBAGENT_TASK_STATE_ROOT"),
+            "{absent}"
+        );
+        let home = check(&real, Some(&ts)).unwrap_err();
+        assert!(home.contains("HOME or CHELA_HOME differ"), "{home}");
+        // `ln -s / <default root>` after the parent rendered it.
+        std::fs::rename(&ts, ts.with_extension("moved")).unwrap();
+        std::os::unix::fs::symlink("/", &ts).unwrap();
+        let swapped = check(&ts, Some(&ts)).unwrap_err();
+        assert!(swapped.contains("moved or became a symlink"), "{swapped}");
+        let gone = check(&ts.with_extension("gone"), Some(&ts)).unwrap_err();
+        assert!(
+            gone.contains("does not resolve (entity not found)"),
+            "{gone}"
+        );
+    }
+
+    /// chela#114 B5 (mutation r4): a real directory renamed into a root's place keeps the root's
+    /// canonical string, so only the `dev:ino` the parent rendered catches it.
+    #[test]
+    fn root_inode_binding_mismatch_refused() {
+        // The task-state root (index 0) and a trusted root, each swapped in turn (A1).
+        for swap in 0..2 {
+            let (_tmp, ts, real) = root_dirs();
+            let trusted = [real.display().to_string()];
+            let check = |rendered_ids: Option<std::ffi::OsString>| {
+                let ts_os = Some(ts.clone().into());
+                subagent_confinement(Some(&ts), &trusted, ts_os, rendered_ids).map(|_| ())
+            };
+            let held = ids(&[&ts, &real]);
+            assert_eq!(check(Some(held.clone())), Ok(()));
+            let target = [&ts, &real][swap];
+            std::fs::rename(target, target.with_extension("old")).unwrap();
+            std::fs::create_dir(target).unwrap();
+            let err = check(Some(held)).unwrap_err();
+            let named = format!("{target:?} is not the object the parent checked");
+            assert!(err.contains(&named), "{err}");
+            let err = check(None).unwrap_err();
+            assert!(err.contains("without CHELA_SUBAGENT_ROOT_IDS"), "{err}");
+        }
+    }
+
+    /// chela#114 B6: without the marker the roots are resolved once as before (symlinked and
+    /// `..` roots allowed, stored canonical); with it, nothing is accepted unrendered.
+    #[test]
+    fn cli_without_marker_unchanged() {
+        let (_tmp, ts, real) = root_dirs();
+        let link = real.with_file_name("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let typed = [
+            link.display().to_string(),
+            format!("{}/../real", ts.display()),
+        ];
+        let got = startup_confinement(Some(&ts), &typed, None).unwrap();
+        assert_eq!(got.trusted_paths, [ts.clone(), real.clone(), real.clone()]);
+        assert!(startup_confinement(Some(&ts), &typed, Some((None, None))).is_err());
+    }
+
+    /// The lines of `src` outside `#[cfg(test)]` items, by rustfmt's layout (`cargo fmt
+    /// --check` gates it): a multi-line item ends at the first later line at the attribute's
+    /// indent that closes it (`}`, or `)`/`]` ending a statement); a signature continuation
+    /// (`) -> T {`, `where`, `{`) stays inside, and any other line starts the next item.
+    fn production_lines(src: &str) -> Vec<&str> {
+        let indent = |l: &str| l.len() - l.trim_start().len();
+        let (mut out, mut skip) = (Vec::new(), None::<usize>);
+        let mut lines = src.lines().peekable();
+        while let Some(line) = lines.next() {
+            let t = line.trim_start();
+            if let Some(at) = skip {
+                let statement_end = t.starts_with([')', ']']) && t.ends_with([';', ',']);
+                let inside = t.starts_with([')', ']', '{']) || t.starts_with("where");
+                if t.is_empty() || indent(line) > at || (inside && !statement_end) {
+                    continue;
+                }
+                skip = None;
+                if t.starts_with('}') || statement_end {
+                    continue;
+                }
+            }
+            if t.starts_with("#[cfg(test)]") || t.starts_with("#[cfg(all(test") {
+                let at = indent(line);
+                let inline = t.split_once(']').map_or("", |(_, tail)| tail.trim_start());
+                let header = if inline.is_empty() || inline.starts_with("//") {
+                    while lines
+                        .peek()
+                        .is_some_and(|l| l.trim_start().starts_with("#["))
+                    {
+                        lines.next();
+                    }
+                    lines.next().unwrap_or_default().trim_end()
+                } else {
+                    inline.split("//").next().unwrap().trim_end()
+                };
+                if !header.ends_with([';', ',', '}']) {
+                    skip = Some(at);
+                }
+                continue;
+            }
+            out.push(line);
+        }
+        out
+    }
+
+    fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// I2: a ceiling is built from the parent's real state only in main.rs. Outside
+    /// `#[cfg(test)]` code no other source file under `crates/*/src` names `Ceiling::new(`
+    /// or a `Capabilities {` literal (capability.rs defines them).
+    #[test]
+    fn capabilities_minted_only_in_main() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut files = Vec::new();
+        for krate in std::fs::read_dir(crates).unwrap() {
+            let src = krate.unwrap().path().join("src");
+            if src.is_dir() {
+                rust_files(&src, &mut files);
+            }
+        }
+        let mut minting = Vec::new();
+        for file in &files {
+            let text = std::fs::read_to_string(file).unwrap();
+            let prod = production_lines(&text);
+            let hits = |needle: &str| prod.iter().filter(|l| l.contains(needle)).count();
+            if hits("Ceiling::new(") + hits("Capabilities {") > 0 {
+                minting.push(file.strip_prefix(crates).unwrap().display().to_string());
+            }
+        }
+        minting.sort();
+        assert_eq!(
+            minting,
+            ["chela-kernel/src/capability.rs", "chela/src/main.rs"]
+        );
+        let main = std::fs::read_to_string(crates.join("chela/src/main.rs")).unwrap();
+        let prod = production_lines(&main);
+        assert!(
+            prod.iter().any(|l| l.contains("Ceiling::new(")),
+            "the scan sees main's mint"
+        );
+        let src = "#[cfg(test)]\nfn t(\n    a: u8,\n) -> u8 {\n    Ceiling::new(x)\n}\nfn p() {}\n";
+        assert_eq!(production_lines(src), ["fn p() {}"]);
+    }
+
+    /// chela#145 item 9: the warning no longer depends on the agent tool being wired. It is a
+    /// pure function of the config and guard presence, so it holds with agents off.
+    #[test]
+    fn task_budget_without_a_period_cap_warns_even_with_agents_off() {
+        let mut c = config();
+        assert_eq!(
+            task_budget_unenforced(&c, false),
+            None,
+            "no task cap, no warning"
+        );
+        c.apply_file(
+            &serde_json::json!({"task_budget_usd": 5}),
+            Path::new("config.json"),
+        )
+        .unwrap();
+        let line = task_budget_unenforced(&c, false).expect("task cap without a guard warns");
+        assert!(line.contains("task_budget_usd") && line.contains("paid_budget_usd_per_period"));
+        assert_eq!(
+            task_budget_unenforced(&c, true),
+            None,
+            "a guard enforces the cap"
+        );
+    }
+
+    /// chela#145 item 9 (review M1, M2): the warning is printed once per process and both
+    /// startup paths call the printing wrapper. Deleting either call, or the once-guard, reds this.
+    #[test]
+    fn task_budget_warning_is_wired_into_both_startup_paths_and_prints_once() {
+        const SRC: &str = include_str!("main.rs");
+        let body = |head: &str| {
+            let rest = SRC.split(head).nth(1).unwrap();
+            rest.split("\nfn ").next().unwrap().to_owned()
+        };
+        for head in [
+            "fn build_runtime_with_emitter(",
+            "fn supervisor_subagent_context(",
+        ] {
+            assert!(
+                body(head).contains("warn_task_budget_unenforced("),
+                "{head} must warn about an unenforced task budget"
+            );
+        }
+        let mut c = config();
+        c.apply_file(
+            &serde_json::json!({"task_budget_usd": 5}),
+            Path::new("config.json"),
+        )
+        .unwrap();
+        let warned = std::sync::atomic::AtomicBool::new(false);
+        let line = task_budget_warning_once(&c, false, &warned).expect("first call warns");
+        assert!(
+            line.starts_with("[chela] WARNING: task_budget_usd"),
+            "{line}"
+        );
+        assert_eq!(task_budget_warning_once(&c, false, &warned), None, "once");
+    }
+
+    /// chela#43 P3-a2b-2 (I2-budget): the subagent ceiling carves from the SAME guard Arc the
+    /// paid-budget client holds, so the parent's spend and each child's carve share one task
+    /// cap. Mutation (ceiling given a different or no guard) reds the ptr_eq.
+    #[test]
+    fn subagent_ceiling_shares_the_paid_budget_guard_arc() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        use chela_providers::fallback::FallbackApiClient;
+        struct NoApi;
+        impl ApiClient for NoApi {
+            fn stream(
+                &mut self,
+                _request: chela_kernel::ApiRequest,
+            ) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
+                unreachable!("not streamed in this test")
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = BudgetLedger::new(tmp.path().join("budget.db"), 1_000_000);
+        let paid_budget: Option<Arc<TaskGuard>> =
+            Some(Arc::new(TaskGuard::new(ledger, None, Some(100))));
+        // The real wiring site: main calls this same function.
+        let (client, subagent_budget) = share_paid_budget(
+            FallbackApiClient::new("provider".into(), Box::new(NoApi), "m".into()),
+            paid_budget,
+        );
+        let (gh, tmux, c) = (SandboxGh::default(), SandboxTmux::default(), config());
+        let roots = confinement(Path::new("/"), &[]);
+        let o = interactive(&[]);
+        let ceiling = subagent_ceiling(
+            &o,
+            &c,
+            &set(&["bash"]),
+            PolicyChoice::AllowAll,
+            &roots,
+            crate::LegacyRoots::Include,
+            &gh,
+            &tmux,
+            set(&[]),
+            None,
+            subagent_budget.as_ref(),
+        )
+        .unwrap();
+        let client_guard = client
+            .paid_budget_guard()
+            .expect("the client holds the guard");
+        let ceiling_guard = ceiling
+            .budget_guard()
+            .expect("the ceiling carved from a guard");
+        assert!(Arc::ptr_eq(client_guard, ceiling_guard));
+        assert!(Arc::ptr_eq(
+            ceiling_guard,
+            subagent_budget.as_ref().unwrap()
+        ));
+        // One balance: the child's carve comes out of the guard the parent's calls use.
+        let grant = ceiling.admit(&Request::default()).unwrap();
+        assert_eq!(client_guard.remaining(), Some(75));
+        drop(grant);
+        assert_eq!(client_guard.remaining(), Some(100));
+    }
+
+    /// chela#43 P3-a2b-2 (I2-budget) integration: a real ceiling over a ledger-backed task
+    /// guard spawns 2 children through the real subagent runner. The carves the children
+    /// actually read from their env stay within the cap, and the second child's carve is the
+    /// default share (0.25) of what the first child's charge left.
+    #[test]
+    fn two_children_with_a_ledger_stay_within_the_cap_and_share_what_remains() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        use chela_tools::agent_defs::AgentRegistry;
+        use chela_tools::subagent::{caller_timeout_floor, SubagentContext};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        for dir in ["proj/.claude/agents", "logs"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        std::fs::write(
+            base.join("proj/.claude/agents/rev.md"),
+            "---\nname: rev\ndescription: reviews\ntools: Read\nmodel: sonnet\n---\nYou review.",
+        )
+        .unwrap();
+        let carves = base.join("carves");
+        let bin = base.join("fake-chela");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"${{CHELA_TASK_BUDGET_USD-unset}}\" >> '{}'\n\
+                 while [ $# -gt 0 ]; do [ \"$1\" = --result ] && R=\"$2\"; shift; done\n\
+                 echo '{{\"summary\":\"ok\"}}' > \"$R\"\n",
+                carves.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cap: i64 = 1_000_000;
+        let ledger = BudgetLedger::new(base.join("budget.db"), 1_000_000);
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(cap)));
+        let (gh, tmux, c) = (SandboxGh::default(), SandboxTmux::default(), config());
+        let roots = confinement(Path::new("/"), &[]);
+        let o = interactive(&[]);
+        let ceiling = subagent_ceiling(
+            &o,
+            &c,
+            &set(&["bash", "read_file"]),
+            PolicyChoice::AllowAll,
+            &roots,
+            crate::LegacyRoots::Include,
+            &gh,
+            &tmux,
+            set(&[]),
+            None,
+            Some(&guard),
+        )
+        .unwrap()
+        .with_programs(std::slice::from_ref(&bin))
+        .unwrap();
+        let ctx = SubagentContext {
+            chela_bin: bin,
+            parent_model: "claude-sonnet-5".to_string(),
+            parent_agent_id: "parent".to_string(),
+            ceiling,
+            registry: AgentRegistry::discover(&base.join("proj"), None),
+            stall: Duration::from_secs(20),
+            caller_timeout_floor: caller_timeout_floor(None),
+            logs_dir: Some(base.join("logs")),
+            cancel: None,
+            on_note: None,
+            background: Arc::default(),
+            budget: None,
+            attendance: None,
+        };
+        let call = r#"{"subagent_type":"rev","description":"d","prompt":"look"}"#;
+        ctx.run_blocking("c1", call).expect("first child runs");
+        ctx.run_blocking("c2", call).expect("second child runs");
+        let seen: Vec<i64> = std::fs::read_to_string(&carves)
+            .unwrap()
+            .lines()
+            .map(|l| l.parse::<f64>().unwrap())
+            .map(|usd| chela_context::paid_budget::cap_micros(usd).unwrap())
+            .collect();
+        assert_eq!(seen.len(), 2, "two children read a carve");
+        let share = c.subagent_budget_share();
+        let first = (cap as f64 * share).floor() as i64;
+        let second = ((cap - first) as f64 * share).floor() as i64;
+        assert_eq!(seen, [first, second], "cap={cap} share={share}");
+        assert!(seen.iter().sum::<i64>() <= cap, "{seen:?} over {cap}");
+        // Both carves were charged to the one guard: what remains is cap minus both.
+        assert_eq!(guard.remaining(), Some(cap - first - second));
     }
 }

@@ -1,6 +1,6 @@
 //! chela#893: the one shared hardening step for every child chela spawns to run a
 //! user- or config-provided command (bash, the sh fallback, monitor, hooks, MCP stdio and
-//! the verify command).
+//! the verify command); the git and tmux children use `scrub_grant_std` alone (chela#294).
 //!
 //! Two inherited states can hijack or deafen such a child. A shell reads startup-injection
 //! variables before it runs anything: `BASH_ENV` (sourced by non-interactive bash), `ENV`
@@ -79,6 +79,10 @@ pub fn scrub_credentials_std(command: &mut std::process::Command) {
 /// Exported bash functions arrive as `BASH_FUNC_<name>%%`.
 pub const STARTUP_INJECTION_PREFIX: &str = "BASH_FUNC_";
 
+/// The supervisor's one-shot grant (chela-kernel `worker::IRREVERSIBLE_GRANT_ENV`): only the
+/// ledger child's own policy reads it; no hook, verify or MCP child inherits it (chela#240).
+pub const IRREVERSIBLE_GRANT_ENV: &str = "CHELA_IRREVERSIBLE_GRANT";
+
 /// The startup-injection variables present in this process's environment right now.
 #[must_use]
 pub fn startup_injection_keys() -> Vec<OsString> {
@@ -128,12 +132,21 @@ pub fn clear_signal_mask() -> io::Result<()> {
     Ok(())
 }
 
-/// Scrub the startup-injection variables and clear the signal mask on a std `Command`.
+/// chela#294: drop the supervisor's one-shot grant from a child that is not the approved ledger
+/// child itself (git, tmux, hook, verify, MCP). `CHELA_PARENT_CALL_ID` stays (inherited by design);
+/// without the grant it authorises nothing.
+pub fn scrub_grant_std(command: &mut std::process::Command) {
+    command.env_remove(IRREVERSIBLE_GRANT_ENV);
+}
+
+/// Scrub the startup-injection variables and the irreversible grant, and clear the signal mask
+/// on a std `Command`.
 /// tokio callers use [`startup_injection_keys`] and `pre_exec(clear_signal_mask)` directly.
 pub fn harden_std(command: &mut std::process::Command) {
     for key in startup_injection_keys() {
         command.env_remove(key);
     }
+    scrub_grant_std(command);
     #[cfg(unix)]
     // SAFETY: `clear_signal_mask` makes only async-signal-safe calls.
     unsafe {
@@ -144,6 +157,31 @@ pub fn harden_std(command: &mut std::process::Command) {
 #[cfg(test)]
 mod tests {
     use super::startup_injection_keys;
+
+    /// chela#294: the helper drops the grant and leaves the parent call id inherited.
+    #[test]
+    fn scrub_grant_std_removes_only_the_grant() {
+        let mut command = std::process::Command::new("true");
+        super::scrub_grant_std(&mut command);
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(envs
+            .iter()
+            .any(|(key, value)| *key == "CHELA_IRREVERSIBLE_GRANT" && value.is_none()));
+        assert!(
+            !envs.iter().any(|(key, _)| *key == "CHELA_PARENT_CALL_ID"),
+            "the parent call id stays inherited by design"
+        );
+    }
+
+    /// chela#240: a hook / verify / MCP child never inherits the supervisor's one-shot grant.
+    #[test]
+    fn harden_std_removes_the_irreversible_grant() {
+        let mut command = std::process::Command::new("true");
+        super::harden_std(&mut command);
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == "CHELA_IRREVERSIBLE_GRANT" && value.is_none()));
+    }
 
     /// Every exact key is removed whatever the ambient environment holds; prefix-matched
     /// variables are removed on top of them (those depend on the environment, so they are
@@ -195,9 +233,10 @@ mod tests {
         );
     }
 
+    /// chela#279: the planted variables live on a child `Command` only, so no other test in
+    /// this process (one that spawns bash, say) ever inherits a malformed `BASH_FUNC_cd%%`.
     #[test]
     fn startup_injection_keys_matches_prefix_and_exact() {
-        // The only test in this crate that touches the environment, so no lock is shared.
         let planted = [
             "BASH_FUNC_cd%%",
             "BASH_ENV",
@@ -207,24 +246,50 @@ mod tests {
             "BASHOPTS",
         ];
         let controls = ["BASH", "BASHOPTSX", "ENVIRONMENT"];
-        let saved: Vec<_> = planted
-            .iter()
-            .chain(controls.iter())
-            .map(|k| (*k, std::env::var_os(k)))
-            .collect();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "child_env::tests::startup_injection_child",
+            "--nocapture",
+            "--test-threads=1",
+        ]);
         for key in planted.iter().chain(controls.iter()) {
-            std::env::set_var(key, "x");
+            child.env(key, "x");
         }
+        // Guards a vacuous pass: "1 passed" proves the child test ran (not filtered out) and the
+        // marker line proves the planted env reached it.
+        let out = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success()
+                && stdout.contains("1 passed")
+                && stdout.contains("planted-env-seen"),
+            "child failed or did not run: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Body of the test above; runs for real only in the child, which has the planted keys.
+    #[test]
+    fn startup_injection_child() {
+        if std::env::var_os("BASH_FUNC_cd%%").is_none() {
+            return;
+        }
+        // Lets the parent tell a real run from a vacuous one (`--nocapture` keeps it).
+        println!("planted-env-seen");
+        let planted = [
+            "BASH_FUNC_cd%%",
+            "BASH_ENV",
+            "ENV",
+            "PS4",
+            "SHELLOPTS",
+            "BASHOPTS",
+        ];
+        let controls = ["BASH", "BASHOPTSX", "ENVIRONMENT"];
         let found: Vec<String> = startup_injection_keys()
             .into_iter()
             .map(|k| k.to_string_lossy().into_owned())
             .collect();
-        for (key, value) in saved {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
         for key in planted {
             assert!(
                 found.iter().any(|f| f == key),

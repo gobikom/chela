@@ -50,6 +50,38 @@ make `.chela` a real directory). A new directory is created 0700 and a new db
 0600; an existing directory is never chmodded, and a db with group or other
 permissions is tightened to 0600.
 
+## Subagent task budget
+
+With a task cap (`task_budget_usd` together with `paid_budget_usd_per_period`), every
+subagent the agent tool starts is carved a share of what remains of the parent's task
+allowance, and the parent and its children share that one task cap.
+
+| Key in `config.json` | Meaning |
+| --- | --- |
+| `subagent_budget_share` | Share of the remaining task allowance carved for each child. Default `0.25`. Above `1` is clamped to `1` with one warning; `0`, a negative value or a non-number is a config error. |
+
+- **The carve.** At admission the child gets `floor(remaining x share)` micro-USD, at
+  least one micro while anything remains. With nothing remaining the spawn is refused
+  (`task budget exhausted`, remedy: raise `task_budget_usd` or end the task). A carve is
+  held from admission; if the child does not start, it is refunded and the error says so.
+- **`CHELA_TASK_BUDGET_USD` in a child** is the carve, written by the parent as a plain
+  decimal USD. A caller or agent definition cannot set it. The child enforces it as its own
+  task cap at admission; like any task cap, a call already in flight can settle above its
+  estimate, so a child can overrun its carve by that difference, and the host period cap
+  still applies. Without a wired budget the parent's own value is passed through; with a
+  wired budget and no task cap the key is removed.
+- **Without `paid_budget_usd_per_period`** no task guard exists: a `task_budget_usd` alone
+  caps neither the session nor its subagents, and startup prints one warning saying so.
+- **Task reset.** When a task ends, its budget resets at once. Children not yet started or
+  still running keep their carves reserved: the next task's allowance is the cap less those
+  reserves. A held reserve is freed only when its child is confirmed reaped; a leaked
+  reserve (a child not confirmed reaped) stays held until the process exits. One stderr
+  line and a `budget_reset_kept_live_reserve` note say how much stays held. A reset never erases spend made after it, and never fails.
+  A conversation reset resets every model client first; only if all succeed is the task
+  budget reset, so a client failure leaves the budget unchanged.
+- `ProactiveBudget.max_usd` (the proactive session budget) is a different budget and is not
+  carved.
+
 ## Reading the ledger
 
 Run `chela usage budget` to see the current period without creating or updating

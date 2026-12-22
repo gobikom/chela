@@ -79,6 +79,8 @@ use serde::{Deserialize, Serialize};
 
 #[path = "sandbox_macos.rs"]
 mod macos;
+#[path = "sandbox_worktree.rs"]
+mod worktree;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -147,6 +149,9 @@ pub struct LinuxSandboxCommand {
     /// `/bin/false` program is only a placeholder for callers that cannot return an error
     /// and must refuse some other way.
     pub refusal: Option<String>,
+    /// Pathless notes for the tool result, e.g. that the linked-worktree git grant was made
+    /// (chela#285).
+    pub notes: Vec<String>,
 }
 
 impl LinuxSandboxCommand {
@@ -399,6 +404,23 @@ if [ -n "$tmux_socket" ]; then
     : > "$newroot/.allow-stage/.tmux"
     mount --bind "$tmux_socket" "$newroot/.allow-stage/.tmux"
 fi
+# chela#285: the linked worktree's git common dir, read-only. Validated in Rust; re-checked
+# here because the checks and this mount are not atomic. Fail closed: no mount, no command.
+if [ -n "$git_common" ]; then
+    case "$git_common" in
+        /*) ;;
+        *) echo "chela: git common dir rejected, not absolute" >&2; exit 1 ;;
+    esac
+    case "$git_common" in
+        *"$chela_nl"*) echo "chela: git common dir rejected, contains a newline" >&2; exit 1 ;;
+    esac
+    if [ "$(cd "$git_common" && pwd -P)" != "$git_common" ] \
+        || [ ! -f "$git_common/HEAD" ] || [ -L "$git_common/HEAD" ]; then
+        echo "chela: git common dir is no longer a plain git dir, refusing" >&2
+        exit 1
+    fi
+    stage_allowed_mount "$newroot/.allow-stage/git" "$git_common"
+fi
 manifest="$newroot/.allow-stage/.manifest"
 i=0
 for extra in "$@"; do
@@ -434,6 +456,12 @@ umount -l /.oldroot
 # system bind — is followed against THIS root, and whatever it names either exists here
 # or does not; either way nothing outside this tree is reachable to create or bind onto.
 relocate_staged_mounts "/.allow-stage/.manifest"
+if [ -n "$git_common" ]; then
+    mkdir -p "$git_common"
+    mount --rbind /.allow-stage/git "$git_common"
+    umount -l /.allow-stage/git
+    remount_recursive_ro "$git_common"
+fi
 # chela#899 3b.3b: put the staged tmux socket at its real path. The parent directory is
 # created in the new root, then made read-only in a way that keeps the socket reachable:
 # bind the directory onto itself and remount that copy read-only, THEN bind the socket
@@ -490,6 +518,8 @@ exec "$__chela_unshare" --user --map-root-user --mount "$__chela_sh" -c "$__chel
 const INNER_SCRIPT: &str = r#"set -euf
 __chela_ws="$1"
 __chela_program="$2"
+__chela_no_login=${CHELA_SANDBOX_NO_LOGIN-}
+unset CHELA_SANDBOX_NO_LOGIN
 __chela_shell=$(command -v bash 2>/dev/null) || __chela_shell=""
 if [ -z "$__chela_shell" ]; then
     echo "chela: bash is not in the sandbox root; this command runs under sh" >&2
@@ -513,6 +543,13 @@ if [ "${CHELA_INNER_PATH+set}" = set ]; then
 fi
 unset CHELA_INNER_PATH
 cd "$__chela_ws"
+if [ "$__chela_no_login" = 1 ]; then
+    case "$__chela_shell" in
+        */bash) exec "$__chela_shell" --noprofile --norc -c "$__chela_program" ;;
+        */zsh) exec "$__chela_shell" -f -c "$__chela_program" ;;
+        *) exec /bin/sh -c "$__chela_program" ;;
+    esac
+fi
 exec "$__chela_shell" -lc "$__chela_program"
 "#;
 
@@ -572,7 +609,7 @@ exec "$__chela_shell" -lc "$__chela_program"
 ///   harness user has open.
 fn confinement_prelude() -> String {
     format!(
-        "set -euf\nnewroot=\"$1\"\nworkspace=\"$2\"\n__chela_program=\"$3\"\nworkspace_ro=\"$4\"\ntmux_socket=\"$5\"\nshift 5\n\
+        "set -euf\nnewroot=\"$1\"\nworkspace=\"$2\"\n__chela_program=\"$3\"\nworkspace_ro=\"$4\"\ntmux_socket=\"$5\"\ngit_common=\"$6\"\nshift 6\n\
          __chela_inner='{INNER_SCRIPT}'\n{RECURSIVE_RO_HELPER}\n{MINIMAL_DEV_HELPER}\n{ALLOWLIST_RELOCATE_HELPER}\n\
          {CONFINEMENT_PRELUDE_BODY}"
     )
@@ -739,6 +776,15 @@ pub(crate) enum RequireConfinement {
     /// Set to something the parser does not know (non-UTF-8 included): refuse, and name
     /// the value so the typo is fixable. It is a user switch, not a secret.
     Unrecognized(String),
+}
+
+/// chela#43 P4-c3 (#196 fix round 2): whether `CHELA_REQUIRE_CONFINEMENT` asks for
+/// confinement — the ONE canonical switch (`require_confinement`, ASCII-only trim, an
+/// unrecognized or non-UTF-8 value fails closed), shared by bash's unconfined-run gate
+/// and the supervisor's foreign-child gate so the two can never diverge.
+#[must_use]
+pub fn confinement_required_by_env() -> bool {
+    !matches!(require_confinement(), RequireConfinement::Off)
 }
 
 pub(crate) fn require_confinement() -> RequireConfinement {
@@ -1093,8 +1139,8 @@ fn probe_confinement() -> ProbeResult {
         return ProbeResult::Refused("filesystem confinement requires Linux".to_string());
     }
     let (unshare, sh) = match (
-        trust_check_owned_by("unshare", &TRUSTED_BIN_DIRS, None, 0),
-        trust_check_owned_by("sh", &TRUSTED_BIN_DIRS, None, 0),
+        trust_check("unshare", &TRUSTED_BIN_DIRS, None),
+        trust_check("sh", &TRUSTED_BIN_DIRS, None),
     ) {
         (Ok(unshare), Ok(sh)) => (unshare, sh),
         (Err(e), _) | (_, Err(e)) => {
@@ -1398,6 +1444,7 @@ fn validate_allowed_mount(mount: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn confinement_argv(
     sh: &Path,
     newroot: &Path,
@@ -1406,6 +1453,7 @@ fn confinement_argv(
     command: &str,
     workspace_read_only: bool,
     tmux_socket: Option<&str>,
+    git_common: Option<&str>,
 ) -> Vec<String> {
     let mut argv = vec![
         sh.display().to_string(),
@@ -1419,6 +1467,9 @@ fn confinement_argv(
         // chela#899 3b.3b: `$5` in the prelude. Empty when no tmux grant; it is shifted
         // off before the allow-list mounts are read, so an empty entry is never a mount.
         tmux_socket.unwrap_or("").to_string(),
+        // chela#285: `$6`, the linked worktree's canonical git common dir, empty when there is
+        // no grant. Shifted off with `$5` before the allow-list mounts are read.
+        git_common.unwrap_or("").to_string(),
     ];
     // One argv entry per mount, so an entry can contain `:` and cannot glob. The previous
     // `:`-joined string was split with an unquoted expansion, which did both.
@@ -1739,7 +1790,15 @@ pub fn build_linux_sandbox_command(
     status: &SandboxStatus,
     tmux_socket: Option<&str>,
 ) -> Option<LinuxSandboxCommand> {
-    build_launcher(command, cwd, status, &TRUSTED_BIN_DIRS, tmux_socket)
+    let home = env::var_os("HOME").map(PathBuf::from);
+    build_launcher(
+        command,
+        cwd,
+        status,
+        &TRUSTED_BIN_DIRS,
+        tmux_socket,
+        home.as_deref(),
+    )
 }
 
 /// chela#1178 T4 PR-2: the one launcher the tools build. Linux calls the function above
@@ -1765,19 +1824,26 @@ const TRUSTED_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// `name` from the first of `dirs` holding a root-owned, non-group/other-writable regular
 /// executable that does not resolve into `workspace`. `Err` is fail-closed: no `$PATH` fallback.
-fn trusted_binary(name: &str, dirs: &[&str], workspace: Option<&Path>) -> Result<PathBuf, String> {
-    trusted_binary_owned_by(name, dirs, workspace, 0)
-}
-
-/// [`trusted_binary`] with the trusted owner as a parameter, so a test running as a normal
-/// user can reach the workspace check instead of stopping at the ownership check.
-fn trusted_binary_owned_by(
+pub(crate) fn trusted_binary(
     name: &str,
     dirs: &[&str],
     workspace: Option<&Path>,
-    owner: u32,
 ) -> Result<PathBuf, String> {
-    trust_check_owned_by(name, dirs, workspace, owner).map_err(|e| e.message)
+    trust_check(name, dirs, workspace).map_err(|e| e.message)
+}
+
+/// [`trusted_binary`], but returns the canonical file that was trust-checked, not
+/// the `dir/name` path that resolves to it. Execute THIS, never the unresolved path: a
+/// symlink swapped after the check would otherwise be followed on exec (chela#237).
+#[cfg(unix)]
+pub(crate) fn trusted_binary_resolved(
+    name: &str,
+    dirs: &[&str],
+    workspace: Option<&Path>,
+) -> Result<PathBuf, String> {
+    trust_check_resolved(name, dirs, workspace)
+        .map(|(_, real)| real)
+        .map_err(|e| e.message)
 }
 
 /// Why a launcher binary was refused. `unchecked` means the check itself could not be made
@@ -1792,9 +1858,8 @@ struct TrustError {
 /// chela#910 T10 seam: tests force the launcher trust decision to fail so the refusal path
 /// is reachable on hosts where `/usr/bin/unshare` is root-owned and trusted. The override is
 /// only set while `TRUST_LOCK` is held (`with_forced_launcher_refusal`), and every trust
-/// check in the crate funnels through [`trust_check_owned_by`], so the status resolver, the
+/// check in the crate funnels through [`trust_check`], so the status resolver, the
 /// launcher builder and the probe all agree on the refusal.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux-gated tests use it (chela#1008)
 #[cfg(test)]
 pub(crate) static TRUST_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(test)]
@@ -1815,6 +1880,38 @@ pub(crate) fn with_forced_launcher_refusal<T>(reason: &str, f: impl FnOnce() -> 
     out
 }
 
+/// chela#314: hold `TRUST_LOCK` so a trust verdict is never read while another test has the
+/// launcher refusal forced. Lock order is always ENV then TRUST, or TRUST alone; never call
+/// this from inside [`with_forced_launcher_refusal`] (the mutex is not reentrant).
+#[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn trust_unforced() -> std::sync::MutexGuard<'static, ()> {
+    TRUST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam (#302): the uid the trust check accepts as the owner. A test cannot create a
+    /// root-owned file, so it trusts its own uid for the span of [`with_trusted_owner`].
+    /// Production has no way to name a non-root owner.
+    static TEST_TRUSTED_OWNER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with the trust check accepting `uid` as the owner on this thread (#302).
+#[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn with_trusted_owner<T>(uid: u32, f: impl FnOnce() -> T) -> T {
+    struct Restore(u32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_TRUSTED_OWNER.with(|o| o.set(self.0));
+        }
+    }
+    let _unforced = trust_unforced();
+    let _restore = Restore(TEST_TRUSTED_OWNER.with(|o| o.replace(uid)));
+    f()
+}
+
 /// chela#910 T10: the forced refusal, when set (only under [`TRUST_LOCK`]).
 #[cfg(test)]
 fn forced_launcher_refusal() -> Option<String> {
@@ -1827,11 +1924,10 @@ fn forced_launcher_refusal() -> Option<String> {
 /// chela#1178 T4: the launcher trust check reads unix owner and mode bits. Off unix there is
 /// nothing to trust a launcher by, so it refuses rather than accept an unchecked one.
 #[cfg(not(unix))]
-fn trust_check_owned_by(
+fn trust_check(
     name: &str,
     _dirs: &[&str],
     _workspace: Option<&Path>,
-    _owner: u32,
 ) -> Result<PathBuf, TrustError> {
     Err(TrustError {
         unchecked: false,
@@ -1840,13 +1936,22 @@ fn trust_check_owned_by(
 }
 
 #[cfg(unix)]
-fn trust_check_owned_by(
+fn trust_check(name: &str, dirs: &[&str], workspace: Option<&Path>) -> Result<PathBuf, TrustError> {
+    trust_check_resolved(name, dirs, workspace).map(|(path, _)| path)
+}
+
+/// The trust check; `Ok` is `(dir/name, canonical file that was checked)`.
+#[cfg(unix)]
+fn trust_check_resolved(
     name: &str,
     dirs: &[&str],
     workspace: Option<&Path>,
-    owner: u32,
-) -> Result<PathBuf, TrustError> {
+) -> Result<(PathBuf, PathBuf), TrustError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    #[cfg(test)]
+    let owner = TEST_TRUSTED_OWNER.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let owner = 0;
     #[cfg(test)]
     if let Some(reason) = forced_launcher_refusal() {
         return Err(TrustError {
@@ -1896,7 +2001,8 @@ fn trust_check_owned_by(
                 real.display()
             )));
         }
-        return Ok(path);
+        check_ancestors(&real, owner)?;
+        return Ok((path, real));
     }
     match first_error {
         Some(error) => Err(TrustError {
@@ -1905,6 +2011,39 @@ fn trust_check_owned_by(
         }),
         None => Err(refused(format!("`{name}` is not in {dirs:?}"))),
     }
+}
+
+/// chela#302: whether a directory above a trusted binary may stay: owned by the trusted owner
+/// or root, and not writable by group or others unless sticky (`/tmp`, the Nix store). A
+/// sticky directory is safe because its next child is itself checked, so another user cannot
+/// swap a root-owned child.
+#[cfg(unix)]
+fn ancestor_ok(uid: u32, mode: u32, owner: u32) -> bool {
+    (uid == owner || uid == 0) && (mode & 0o022 == 0 || mode & 0o1000 != 0)
+}
+
+/// Every ancestor of the canonical `real` up to `/` passes [`ancestor_ok`]; one that cannot be
+/// read is "could not check" (inconclusive), not a refusal.
+#[cfg(unix)]
+fn check_ancestors(real: &Path, owner: u32) -> Result<(), TrustError> {
+    use std::os::unix::fs::MetadataExt;
+    for parent in real.ancestors().skip(1) {
+        let m = parent.metadata().map_err(|e| TrustError {
+            unchecked: true,
+            message: format!("{}: {e}", parent.display()),
+        })?;
+        if !ancestor_ok(m.uid(), m.mode(), owner) {
+            return Err(TrustError {
+                unchecked: false,
+                message: format!(
+                    "{} has a parent directory {} that is not root-owned or is writable by others",
+                    real.display(),
+                    parent.display()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Refuses the run (chela#902): `bash` refuses with a typed `Err` naming this reason before
@@ -1931,6 +2070,7 @@ fn refused_launcher(reason: &str) -> LinuxSandboxCommand {
         refusal: Some(format!(
             "{LAUNCHER_REFUSAL_PREFIX}, command not run: {reason}"
         )),
+        notes: Vec::new(),
     }
 }
 
@@ -1968,7 +2108,7 @@ fn host_passthrough_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
 /// confinement (the launcher is rebuilt through [`isolate_launcher_env`], the same rules).
 /// Cleared environment, then the allowlist and the fixed `PATH`, and `/` as cwd: the
 /// workspace is attacker-writable and the loader searches the cwd.
-fn host_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+pub(crate) fn host_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = base_command(program);
     command
         .env_clear()
@@ -2035,6 +2175,7 @@ pub(crate) fn launcher_env(
         }
         if name.starts_with(CARRIER_PREFIX)
             || name.starts_with(PRELUDE_RESERVED_PREFIX)
+            || name == "CHELA_SANDBOX_NO_LOGIN"
             || name == CARRIED_NAMES_VAR
         {
             notes.push(format!(
@@ -2111,6 +2252,7 @@ fn build_launcher(
     status: &SandboxStatus,
     dirs: &[&str],
     tmux_socket: Option<&str>,
+    home: Option<&Path>,
 ) -> Option<LinuxSandboxCommand> {
     if !cfg!(target_os = "linux") || !status.enabled {
         return None;
@@ -2155,6 +2297,16 @@ fn build_launcher(
         (Err(e), _) | (_, Err(e)) => return Some(refused_launcher(&e)),
     };
     let mut args = namespace_flags(status.network_active);
+    // chela#285: only the two workspace modes, and never a path a shell `case` could misread.
+    let git_common = (status.filesystem_active
+        && matches!(
+            status.filesystem_mode,
+            FilesystemIsolationMode::WorkspaceOnly | FilesystemIsolationMode::WorkspaceReadOnly
+        ))
+    .then(|| cwd.canonicalize().ok())
+    .flatten()
+    .and_then(|ws| worktree::common_grant(&ws, home))
+    .filter(|c| !c.contains('\n'));
     if status.filesystem_active {
         args.extend(confinement_argv(
             &sh,
@@ -2164,6 +2316,7 @@ fn build_launcher(
             command,
             status.filesystem_mode == FilesystemIsolationMode::WorkspaceReadOnly,
             tmux_socket,
+            git_common.as_deref(),
         ));
     } else {
         // chela#903: not the command's shell straight from `unshare` (the model's LD_* would
@@ -2207,6 +2360,10 @@ fn build_launcher(
         args,
         env,
         refusal: None,
+        notes: git_common
+            .map(|_| worktree::GRANT_NOTE.to_owned())
+            .into_iter()
+            .collect(),
     })
 }
 
@@ -2240,7 +2397,7 @@ pub(crate) fn user_shell() -> &'static str {
 
 /// [`user_shell`] for an explicit `PATH` value, so the choice is testable without
 /// mutating the process environment.
-fn user_shell_from(path: Option<&std::ffi::OsStr>) -> &'static str {
+pub(crate) fn user_shell_from(path: Option<&std::ffi::OsStr>) -> &'static str {
     // An executable regular file only: a 0644 `bash` would fail the spawn with EACCES
     // instead of falling back to sh (review R1). Off unix there are no mode bits to read.
     let is_exec = |file: PathBuf| {
@@ -3020,10 +3177,9 @@ mod tests {
         std::fs::create_dir_all(&root).expect("dir");
         std::os::unix::fs::symlink(root.join("unshare"), root.join("unshare")).expect("loop");
         let dir = root.display().to_string();
-        let unchecked =
-            super::trust_check_owned_by("unshare", &[dir.as_str()], None, 0).expect_err("loop");
-        let missing = super::trust_check_owned_by("unshare", &["/nonexistent-chela903"], None, 0)
-            .expect_err("missing");
+        let unchecked = super::trust_check("unshare", &[dir.as_str()], None).expect_err("loop");
+        let missing =
+            super::trust_check("unshare", &["/nonexistent-chela903"], None).expect_err("missing");
         let _ = std::fs::remove_dir_all(&root);
         assert!(unchecked.unchecked, "{}", unchecked.message);
         assert!(!missing.unchecked, "{}", missing.message);
@@ -4644,6 +4800,7 @@ mod tests {
             &confined_status(),
             &[],
             None,
+            None,
         )
         .expect("a refusing launcher, never None (None runs unconfined)");
         assert_eq!(launcher.program, "/bin/false");
@@ -4654,6 +4811,82 @@ mod tests {
             why.contains("not in") && why.contains("command not run"),
             "{why}"
         );
+    }
+
+    /// chela#302: a parent directory another user can write lets that user swap the checked
+    /// file, so the trust check refuses it. A sticky directory (`/tmp`) is the exception.
+    #[test]
+    fn f302_trust_refuses_a_binary_under_a_writable_parent() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().canonicalize().expect("canon");
+        let (open, bin) = (base.join("open"), base.join("open/bin"));
+        std::fs::create_dir_all(&bin).expect("dirs");
+        let git = bin.join("git");
+        std::fs::write(&git, "#!/bin/sh\n").expect("write");
+        let chmod = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        // Explicit modes: tempfile honours the umask (0775 under 002), which the ancestor rule refuses.
+        chmod(&base, 0o755);
+        chmod(&git, 0o755);
+        chmod(&bin, 0o755);
+        let me = std::fs::metadata(&base).expect("meta").uid();
+        let dir = bin.display().to_string();
+        let check = || {
+            super::with_trusted_owner(me, || super::trusted_binary("git", &[dir.as_str()], None))
+        };
+        chmod(&open, 0o777);
+        let refused = check();
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("writable by others") && e.contains("open")),
+            "{refused:?}"
+        );
+        chmod(&open, 0o1777);
+        assert!(
+            check().is_ok(),
+            "a sticky parent is accepted: {:?}",
+            check()
+        );
+        chmod(&open, 0o775);
+        assert!(check().is_err(), "group-writable is refused");
+        chmod(&open, 0o755);
+        assert!(check().is_ok(), "{:?}", check());
+    }
+
+    /// chela#302: the ancestor rule, on synthetic uid and mode (no chown needed).
+    #[test]
+    fn f302_ancestor_ok_rule() {
+        let (me, root, other) = (1000, 0, 1234);
+        for (uid, mode, expected) in [
+            (root, 0o755, true),
+            (me, 0o755, true),
+            (me, 0o700, true),
+            (other, 0o755, false),
+            (other, 0o1777, false),
+            (root, 0o775, false),
+            (root, 0o777, false),
+            (root, 0o757, false),
+            (root, 0o1777, true),
+            (root, 0o1775, true),
+            (me, 0o2775, false),
+        ] {
+            assert_eq!(
+                super::ancestor_ok(uid, mode, me),
+                expected,
+                "uid {uid} mode {mode:o}"
+            );
+        }
+    }
+
+    /// chela#302: an ancestor that cannot be read is inconclusive, not a refusal.
+    #[test]
+    fn f302_unreadable_ancestor_is_unchecked() {
+        let e = super::check_ancestors(Path::new("/nonexistent-chela302/dir/bin"), 0)
+            .expect_err("missing ancestor");
+        assert!(e.unchecked, "{}", e.message);
     }
 
     /// The ownership check comes first for a normal user, so the workspace check is reached
@@ -4668,6 +4901,11 @@ mod tests {
         for dir in [ws.join("bin"), elsewhere.clone()] {
             std::fs::create_dir_all(&dir).expect("dir");
         }
+        // A parent writable by others is refused (#302), so set the modes explicitly instead of
+        // inheriting them from the umask.
+        for dir in [&root, &ws, &ws.join("bin"), &elsewhere] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
         for planted in [ws.join("bin/unshare"), elsewhere.join("unshare")] {
             std::fs::write(&planted, "#!/bin/sh\n").expect("write");
             std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755))
@@ -4677,8 +4915,12 @@ mod tests {
         let ws_canon = ws.canonicalize().expect("canon");
         let in_ws = ws.join("bin").display().to_string();
         let out = elsewhere.display().to_string();
-        let refused = super::trusted_binary_owned_by("unshare", &[in_ws.as_str()], Some(&ws), me);
-        let accepted = super::trusted_binary_owned_by("unshare", &[out.as_str()], Some(&ws), me);
+        let (refused, accepted) = super::with_trusted_owner(me, || {
+            (
+                super::trusted_binary("unshare", &[in_ws.as_str()], Some(&ws)),
+                super::trusted_binary("unshare", &[out.as_str()], Some(&ws)),
+            )
+        });
         let _ = (&ws_canon, std::fs::remove_dir_all(&root));
         assert!(
             refused
@@ -4869,7 +5111,37 @@ mod tests {
             "bash.rs: a launcher must come from base_command, not a new Command::new"
         );
         assert!(bash_production.contains("base_command(launcher.program)"));
-        std::env::set_var("CHELA_TEST_POISON_902", "1");
+        // chela#279: the poisoned variable is planted on a child process only (below), never
+        // on this one: `set_var` here raced every other test's `getenv`.
+        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "sandbox::tests::host_command_clears_a_poisoned_env_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("CHELA_TEST_POISON_902", "1")
+            .output()
+            .expect("child");
+        // "1 passed" proves the child test ran; the marker proves the poison reached it.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success()
+                && stdout.contains("1 passed")
+                && stdout.contains("poison-seen=Some(\"1\")"),
+            "child failed or did not run: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Body of the poison check in the test above. Valid in a normal run too (no poison, so it
+    /// only proves the fixed environment).
+    #[test]
+    fn host_command_clears_a_poisoned_env_child() {
+        println!(
+            "poison-seen={:?}",
+            std::env::var("CHELA_TEST_POISON_902").ok()
+        );
         let mut command = super::host_command("/usr/bin/env");
         assert_eq!(command.get_current_dir(), Some(Path::new("/")));
         let out = command.output().expect("env");
@@ -4911,6 +5183,7 @@ mod tests {
                 false,
                 Some(&extra),
                 &mut notes,
+                None,
                 None,
                 None,
             );
@@ -5080,6 +5353,198 @@ mod tests {
         assert_eq!(super::launcher_refusal(&notes), Some(refusal.as_str()));
         assert!(refusal.contains("nothing trusted"));
         assert_eq!(super::launcher_refusal(&["other".to_string()]), None);
+    }
+
+    // ------------------------------------------------ chela#285: linked worktree git grant
+
+    /// `$6` carries the common dir (empty without a grant), the prelude reads and shifts it, and
+    /// the path is never spliced into the script. Runs on every OS: the argv is plain data.
+    #[test]
+    fn b285_confinement_argv_carries_git_common() {
+        let argv = |git: Option<&str>| {
+            super::confinement_argv(
+                Path::new("/bin/sh"),
+                Path::new("/w/.sandbox-root"),
+                Path::new("/w"),
+                &["/opt/m".to_string()],
+                "true",
+                true,
+                None,
+                git,
+            )
+        };
+        let hostile = "/r/m \"x\") $(touch pwn)";
+        let (with, without) = (argv(Some(hostile)), argv(None));
+        assert_eq!(with[9], hostile, "control: $6 is the grant");
+        assert_eq!((without[9].as_str(), without[10].as_str()), ("", "/opt/m"));
+        assert_eq!(with[10], "/opt/m", "the mounts follow $6");
+        assert!(!with[2].contains(hostile) && !with[2].contains("touch pwn"));
+        let prelude = &with[2];
+        assert!(prelude.contains("git_common=\"$6\"\nshift 6\n"));
+        let at = |needle: &str| prelude.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let stage = at("stage_allowed_mount \"$newroot/.allow-stage/git\" \"$git_common\"");
+        assert!(
+            at("pwd -P)\" != \"$git_common\"") < stage,
+            "re-check before staging"
+        );
+        assert!(stage < at("pivot_root . .oldroot"));
+        let mount = at("mount --rbind /.allow-stage/git \"$git_common\"");
+        assert!(at("relocate_staged_mounts \"/.allow-stage/.manifest\"") < mount);
+        assert!(
+            mount < at("remount_recursive_ro \"$git_common\"")
+                && mount < at("rm -rf /.allow-stage")
+        );
+    }
+
+    /// The prelude is still valid shell with the new block (the Linux-only runs cannot catch a
+    /// syntax slip on a Mac).
+    #[test]
+    fn b285_prelude_is_valid_shell() {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-n", "-c", &super::confinement_prelude()])
+            .output()
+            .expect("sh");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A worktree fixture whose workspace also has the `.sandbox-root` the prelude needs.
+    #[cfg(target_os = "linux")]
+    fn linux_worktree(tag: &str) -> super::worktree::tests::Fx {
+        let f = super::worktree::tests::Fx::new(tag);
+        super::worktree::tests::mkdir(&f.ws.join(".sandbox-root"));
+        f
+    }
+
+    #[cfg(target_os = "linux")]
+    fn worktree_launcher(
+        f: &super::worktree::tests::Fx,
+        mode: FilesystemIsolationMode,
+        command: &str,
+    ) -> super::LinuxSandboxCommand {
+        let mut status = status_with_filesystem_active(true);
+        status.filesystem_mode = mode;
+        super::build_launcher(
+            command,
+            &f.ws,
+            &status,
+            &super::TRUSTED_BIN_DIRS,
+            None,
+            Some(&f.home),
+        )
+        .expect("launcher")
+    }
+
+    /// B3/B14/B17 on Linux: the grant reaches `$6`, with a pathless note, only in the two
+    /// workspace modes; a newline in C is refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn b285_build_launcher_passes_the_grant_only_in_workspace_modes() {
+        let f = linux_worktree("argv");
+        let c = f.c.display().to_string();
+        let ro = worktree_launcher(&f, FilesystemIsolationMode::WorkspaceReadOnly, "true");
+        assert!(ro.args.contains(&c), "control: the grant is in argv");
+        assert!(ro.notes.len() == 1 && !ro.notes[0].contains(&c));
+        let ww = worktree_launcher(&f, FilesystemIsolationMode::WorkspaceOnly, "true");
+        assert!(ww.args.contains(&c));
+        let allow = worktree_launcher(&f, FilesystemIsolationMode::AllowList, "true");
+        assert!(
+            !allow.args.contains(&c) && allow.notes.is_empty(),
+            "allow-list is unchanged"
+        );
+        let nl = linux_worktree_named("argv-nl", "m\nx");
+        let refused = worktree_launcher(&nl, FilesystemIsolationMode::WorkspaceOnly, "true");
+        assert!(
+            !refused.args.iter().any(|a| a.contains("m\nx")),
+            "newline refused"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_worktree_named(tag: &str, common: &str) -> super::worktree::tests::Fx {
+        let f = super::worktree::tests::Fx::named(tag, common);
+        super::worktree::tests::mkdir(&f.ws.join(".sandbox-root"));
+        f
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_launcher(l: &super::LinuxSandboxCommand) -> std::process::Output {
+        std::process::Command::new(&l.program)
+            .args(&l.args)
+            .output()
+            .expect("child should run")
+    }
+
+    /// Skip like the other confinement tests, but with `CHELA_B285_MUST_RUN=1` (set it on the
+    /// Linux host that is supposed to confine) a skip is a failure, so it cannot pass as a run.
+    #[cfg(target_os = "linux")]
+    fn skip_b285(name: &str) -> bool {
+        let skipped = skip_unless_confinement_supported(name);
+        assert!(
+            !(skipped && std::env::var_os("CHELA_B285_MUST_RUN").is_some()),
+            "{name} was skipped but CHELA_B285_MUST_RUN is set"
+        );
+        skipped
+    }
+
+    /// B1/B2: the confined child reads the common dir and cannot write it, in both modes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn b285_confined_worktree_reads_common_ro() {
+        if skip_b285("b285_confined_worktree_reads_common_ro") {
+            return;
+        }
+        for mode in [
+            FilesystemIsolationMode::WorkspaceReadOnly,
+            FilesystemIsolationMode::WorkspaceOnly,
+        ] {
+            let f = linux_worktree("run");
+            let c = f.c.display();
+            let script = format!(
+                "cat '{c}/HEAD' && cat '{c}/worktrees/n/gitdir' >/dev/null && ls '{c}/objects' \
+                 && ! touch '{c}/x' 2>/dev/null && ! rm '{c}/HEAD' 2>/dev/null && echo ok"
+            );
+            let out = run_launcher(&worktree_launcher(&f, mode, &script));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("ref: refs/heads/main") && stdout.ends_with("ok\n"),
+                "{out:?}"
+            );
+            assert!(!f.c.join("x").exists() && f.c.join("HEAD").exists());
+        }
+    }
+
+    /// B16: C swapped for a symlink after validation. The prelude refuses and nothing runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn b285_prelude_refuses_swapped_common() {
+        if skip_b285("b285_prelude_refuses_swapped_common") {
+            return;
+        }
+        let f = linux_worktree("swap");
+        // Inside the workspace, the one dir the launcher binds writable: a write elsewhere
+        // exits 0 in the child and never reaches the host.
+        let marker = f.ws.join("ran");
+        let command = format!("touch '{}'", marker.display());
+        let launcher = worktree_launcher(&f, FilesystemIsolationMode::WorkspaceOnly, &command);
+        let ok = run_launcher(&launcher);
+        assert!(
+            ok.status.success() && marker.exists(),
+            "control: the grant runs: {ok:?}"
+        );
+        std::fs::remove_file(&marker).unwrap();
+        let moved = f.base.join("moved.git");
+        std::fs::rename(&f.c, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &f.c).unwrap();
+        let out = run_launcher(&launcher);
+        assert!(!out.status.success() && !marker.exists(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("git common dir"),
+            "{out:?}"
+        );
     }
 
     /// chela#902: an unreadable directory entry is named, not reported as "not in".

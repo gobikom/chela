@@ -1,9 +1,11 @@
+<p align="center"><img src="assets/logo/chela.svg" width="96" alt="chela logo"></p>
+
 # chela 🦞
 
 **The lean, learning agent harness.**
 
 chela replaces Claude Code / Codex CLI as the runtime for OpenClaw pool agents:
-a Rust kernel with CI-enforced LOC budgets (`loc-budget.toml`, total ceiling 57 512) that moves guardrails, task state, and
+a Rust kernel with CI-enforced LOC budgets (`loc-budget.toml`, total ceiling = the sum of the per-crate caps) that moves guardrails, task state, and
 verify-before-done from prompt prose into kernel code. Full rationale and
 architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
 
@@ -29,6 +31,41 @@ architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
 | Post-Phase-1 hardening: gate-rules guard (#417), hardened git (#418), random tmp suffix (#421) | ✅ shipped (PRs #425/#428/#429) |
 | #412 Phase 2 — `--continue`, `--supervise` | ⏳ next |
 
+## Install
+
+chela ships prebuilt binaries for macOS and Linux with each release, or builds from source with Rust.
+
+### Prebuilt binaries (macOS, Linux)
+
+Each release on the [releases page](https://github.com/gobikom/chela/releases) carries one tarball per platform, `SHA256SUMS`, and a Sigstore bundle (`.sigstore.json`) next to every file. A tarball holds `chela`, `chela-tui`, the licenses and `NOTICE`.
+
+| Platform | Tarball |
+| --- | --- |
+| macOS, Apple silicon | `chela-<version>-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `chela-<version>-x86_64-apple-darwin.tar.gz` |
+| Linux, x86_64 | `chela-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux, arm64 | `chela-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+
+1. **Download** the tarball for your platform and `SHA256SUMS` into one directory.
+2. **Check the checksum:** `shasum -a 256 -c --ignore-missing SHA256SUMS`.
+3. **Optionally verify the build provenance** (needs the [GitHub CLI](https://cli.github.com)): `gh attestation verify <tarball> -R gobikom/chela --signer-workflow gobikom/chela/.github/workflows/release.yml --source-ref refs/tags/v<version>`. It proves the tarball was built by this repository's `release.yml` workflow from that tag. Without `--signer-workflow` and `--source-ref` it only proves that some attested workflow of this repository built it.
+4. **Install:** `tar -xzf <tarball>`, then copy `chela` (and `chela-tui` if you want it) from the extracted folder to a directory on your `PATH`, for example `~/.local/bin`. Check with `chela --version`; it prints `chela <version>+<commit>`.
+
+Notes. The Linux binaries are built against glibc 2.35 (Ubuntu 22.04), so they need glibc 2.35 or newer. The macOS binaries are not signed or notarized. A file downloaded in a browser carries the quarantine flag, and Gatekeeper then refuses to run it; clear the flag on that one file with `xattr -d com.apple.quarantine chela` (a download with `curl` or `gh release download` does not get the flag). Do not turn Gatekeeper off. Apps that bundle chela, such as chela-app, sign the bundled binary with their own identity.
+
+### Build from source
+
+1. **Prerequisites.** Install Rust through [rustup](https://rustup.rs). The workspace declares no minimum Rust version; CI builds with the pin in `ci/rust-toolchain.version` (currently 1.98.1), so a current stable toolchain is the safe choice. A C compiler is also needed, because the bundled SQLite is built from source (Xcode command line tools on macOS, `build-essential` or `gcc` on Linux).
+2. **Install.** The repository holds more than one binary package, so name the package:
+
+   ```sh
+   cargo install --git https://github.com/gobikom/chela --locked chela
+   ```
+
+   This puts `chela` in `~/.cargo/bin`; make sure that directory is on your `PATH`, then check with `chela --version`. The terminal UI is a separate, optional package: add `chela-tui` to the same command.
+3. **Sign in.** Run `chela login` for a Claude subscription, `chela login codex` for a ChatGPT Codex subscription, or `chela login grok`. Or skip signing in and set the API key of your provider as an environment variable, see [Providers and model selection](#providers-and-model-selection).
+4. **Update.** Run the same `cargo install` command again (a prebuilt install: download the newer tarball and copy the binaries over). Apps that drive chela, such as chela-app, check `chela --version` and ask for a newer one when they need it.
+
 ## Layout
 
 - `crates/` — kernel workspace stubs (budgets: `loc-budget.toml`, gate: `scripts/loc-gate.sh`)
@@ -36,6 +73,19 @@ architecture: [docs/DESIGN.md](docs/DESIGN.md) (R3, peer-approved 2026-07-24).
   [docs/EVAL-STANDARDS.md](docs/EVAL-STANDARDS.md)
 - `vendor/MANIFEST.md` + `NOTICE` + `PATCHES.md` — vendored-code governance (claw-code + thclaws pins)
 - `CLAUDE.md` — chela-dev executor role for agent sessions in this repo
+- Toolchain pin: `ci/rust-toolchain.version` (a bare version line, installed and exported as
+  `RUSTUP_TOOLCHAIN` by `ci/provision-toolchain.sh`). It is deliberately not
+  `rust-toolchain.toml`: chela-deploy (containment rule I9) refuses any tree carrying a
+  `rust-toolchain*` file (chela#146). `tools/local-gates.sh`, `tools/prepush-fast.sh` and
+  `.githooks/pre-commit` export `RUSTUP_TOOLCHAIN` from the pin when it is unset; a plain
+  shell can run `export RUSTUP_TOOLCHAIN=$(cat ci/rust-toolchain.version)` or
+  `cargo +$(cat ci/rust-toolchain.version)`.
+- Hosted `pull_request` CI cache (`Swatinem/rust-cache`, `check` job only): caches cargo plus the
+  hosted `$CARGO_TARGET_DIR` through `cache-directories` (v2.9.3 joins an absolute `workspaces`
+  target under the checkout, so the target cannot be a workspace target) and leaves `cache-bin`
+  off. Trade-off: the target dir is not pre-cleaned on a prefix restore or pruned at save (first
+  save ≈1.07 GB of the 10 GB cache quota); the action also exports `CARGO_INCREMENTAL=0` on
+  hosted PR builds (chela#195).
 
 ## Bench quickstart
 
@@ -45,6 +95,59 @@ python3 bench/run.py --tasks bench/tasks/batch1 --max-runs 2 --harness claude-co
 # for real harnesses (--no-sandbox is operator-only), verify runs network-off
 ```
 
+## Testing
+
+The `cargo test` step of CI is `scripts/ci-test.sh`, and its runner depends on where the job runs:
+
+| Where | Command |
+| --- | --- |
+| Pull-request CI (GitHub-hosted `ubuntu-24.04`) | pinned `cargo nextest run --workspace --locked --no-fail-fast`, plus `cargo test --workspace --locked --doc` (nextest does not run doctests). nextest runs each test in its own process. |
+| Push CI (self-hosted goko), `tools/local-gates.sh`, `tools/prepush-fast.sh` (workspace scope) | threaded `cargo test --workspace --locked`: every test is a thread of one process. |
+
+`tools/local-gates.sh` reads its steps from `.github/workflows/ci.yml`, so it runs `scripts/ci-test.sh`
+and takes the threaded branch off the hosted runner. `tools/prepush-fast.sh` runs `cargo test --locked`
+(`--workspace`, or `-p <crate>` for the crates the branch touches).
+
+Push keeps the threaded run because goko is provisioned by hand and keeps the proven runner
+(`scripts/ci-test.sh`). A side effect: a shared-process run is the only CI run that catches a
+test that leaks process state into another. A pull request can therefore pass under nextest while `main`
+catches a race. A test that changes process environment (`set_var`/`remove_var`) must hold under
+both runners: take the crate's `test_env_lock` and restore the variable with a drop guard, or run
+the check in a child process with the variables set on the child `Command` only. Never a bare
+`set_var`. The rule is also stated in the header of `scripts/ci-test.sh`.
+
+## Git commit author
+
+chela runs every bash child with `HOME` pinned to `<workspace>/.sandbox-home`, which hides
+your `~/.gitconfig`, so git would otherwise author commits as `<OS name> <user@hostname>`.
+Set the author in `config.json`:
+
+```json
+{"git": {"author": "chela <371166334+chela-harness@users.noreply.github.com>"}}
+```
+
+The value must be `Name <email>`: a non-empty name without `<`, `>` or control characters, and
+one `local@domain` email. Anything else fails at load. When set, every bash child (sandboxed
+or not, supervised or not) and `monitor_start` gets `GIT_AUTHOR_NAME` and `GIT_AUTHOR_EMAIL`.
+Only the author is set. The committer stays the operator: it comes from the repo-local
+`user.name`/`user.email` or from `GIT_COMMITTER_*`. chela also adds `user.useConfigOnly=true`
+to the child's `GIT_CONFIG_*` block, so a missing committer identity makes `git commit`
+fail rather than fall back to `user@hostname`. The same setting also makes `merge`, `rebase`,
+`cherry-pick`, `stash` and `tag -a` fail when no committer identity is configured. The config
+overrides a `GIT_AUTHOR_*` inherited from chela's own environment, but a `GIT_AUTHOR_*` value
+in an operator-configured `extra_env` (the operator's secrets injection, not model-controlled)
+overrides the config. An `extra_env` that sets `GIT_CONFIG_COUNT` or `GIT_CONFIG_KEY_n` can
+also drop the no-fallback guard on unsupervised paths. With no `git.author`, the child environment is unchanged. This is
+attribution, not a security boundary: a command can still set `GIT_AUTHOR_*` itself.
+The author is applied by the `ChelaToolExecutor` tool path (`with_git_author`). The library entry
+points `chela_tools::bash::execute_bash` and `chela_tools::monitor::Monitor::start` do not apply `git.author`: they pass no
+author, so their children keep the unchanged environment. An inherited `GIT_CONFIG_COUNT` above
+1024, or one that does not parse as a number, is not trusted: the block is rebuilt from index 0 with
+only `user.useConfigOnly`, so inherited `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` entries are dropped
+for that child.
+The repo-configured verify commands (`verify_commands`, `test_after_edit`) run with the same author and `user.useConfigOnly` guard.
+Commits are attributed to chela so the history shows which changes the harness made.
+
 ## Sandbox configuration
 
 Set `sandbox.preset` in `config.json`, for example `{"sandbox":{"preset":"workspace-write"}}`.
@@ -53,6 +156,12 @@ The `--sandbox` flag overrides this setting. The available presets are `read-onl
 Operator verify commands (`verify_commands` and `test_after_edit`) run outside the sandbox,
 even with a confining preset. They receive no provider API keys; `GH_TOKEN`/`GITHUB_TOKEN` are
 passed so a verify command can run `gh`.
+
+When confined Bash runs in a linked git worktree and the worktree's registration validates
+(the gitfile, its back-pointer and `commondir` agree, and the common dir is a real git dir
+that is not HOME or an ancestor of HOME), the repository's common git dir is readable, read-only, so `git` can read
+history. `objects/info/alternates` targets are not granted. A common dir that holds the
+workspace, or sits at or above HOME, is never granted.
 
 `--trusted-path` roots (and the default `~/.task-state`) are readable and editable by every
 file tool (`read_file`, `read_files`, `edit_file`, `grep_search`, `glob_search`,
@@ -649,6 +758,15 @@ credential shapes, registered secrets). Continue with the printed
 `chela --continue <id> --result chela-continue-<id>.json` (any writable path; one-shot continuation; plain `chela --continue`
 resumes the latest session interactively).
 
+The directory you invoke chela from is read once, at the start. If it cannot be read or
+resolved (deleted, not a directory, a parent without permission), `search` and `show` exit 1
+with `cannot read the current directory: <kind>` or `cannot resolve the current directory:
+<kind>` before any hit is examined; `--all-cwd` does not use it. A hit whose stored directory
+cannot be read is skipped, never an error: stderr gets one line with the count and the error
+kinds (never a path), and stdout's last line reads `N hits (M skipped)`. When `--limit` stops
+the search while rows remain unexamined, both say `at least M`. A store that cannot be read
+exits 1 with `could not read the session store`, not `invalid search query`.
+
 ภาษาไทย — `chela sessions` ค้นเซสชันเก่าผ่านดัชนี FTS5 ที่มีอยู่แล้วบน
 `messages.plain_text` โดยเปิดฐานข้อมูลแบบอ่านอย่างเดียว และไม่สร้างเซสชัน ไฟล์ล็อก
 หรือไฟล์อื่นใด
@@ -665,6 +783,743 @@ chela sessions show <id> [--all-cwd] [--full]
 แสดงแต่ละข้อความไม่เกิน 2 KiB เว้นแต่ใส่ `--full` id, cwd, ตัวอย่าง และข้อความที่พิมพ์
 ผ่านตัวกรองแสดงผล (อักขระควบคุม, bidi, รูปแบบรหัสลับ และความลับที่ลงทะเบียนไว้)
 ทำต่อด้วย `chela --continue <id> --result chela-continue-<id>.json` ที่พิมพ์ไว้ (ใช้ path ที่เขียนได้ก็ได้) (`chela --continue` เฉยๆ จะต่อเซสชันล่าสุดแบบ interactive)
+ไดเรกทอรีที่เรียก chela ถูกอ่านครั้งเดียวตอนเริ่ม ถ้าอ่านหรือ resolve ไม่ได้ (ถูกลบ, ไม่ใช่ไดเรกทอรี,
+ไม่มีสิทธิ์ในไดเรกทอรีแม่) `search` และ `show` จบด้วยรหัส 1 พร้อม `cannot read the current directory: <kind>`
+หรือ `cannot resolve the current directory: <kind>` ก่อนตรวจผลใด ๆ (`--all-cwd` ไม่ใช้ค่านี้) ผลที่อ่าน
+ไดเรกทอรีที่บันทึกไว้ไม่ได้จะถูกข้ามและนับ: stderr หนึ่งบรรทัดบอกจำนวนและชนิดข้อผิดพลาด (ไม่พิมพ์ path)
+และบรรทัดสุดท้ายของ stdout เป็น `N hits (M skipped)` ถ้า `--limit` หยุดการค้นขณะยังมีแถวที่ไม่ได้ตรวจ
+จะบอก `at least M` ฐานข้อมูลที่อ่านไม่ได้จบด้วยรหัส 1 พร้อม `could not read the session store`
+ไม่ใช่ `invalid search query`
+
+## Task ledger view
+
+```bash
+chela tasks list [--status S] [--batch B] [--queue Q] [--limit 1..1000] [--all-cwd] [--json]
+chela tasks show <id> [--all-cwd] [--json]
+chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]
+```
+
+`chela tasks list` and `chela tasks show` read the task ledger in `sessions.db` read-only
+(never create, write or lock it). `list` prints `id status attempt/max batch dedupe_key age`, newest first (default 50);
+`show` adds the spec, the result and the events. Only tasks submitted from this directory
+(canonical path) are visible unless `--all-cwd`. A lease token or an event payload is never
+printed, and every printed string goes through the display redactor. A store without a
+ledger prints `no task ledger in <path>`: exit 0 for `list` (`[]` with `--json`), 1 for `show`.
+Any other failure (unreadable cwd, half-present ledger, a read or write error) exits non-zero
+with the failing step and its redacted cause on stderr.
+
+`chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat]` and `chela tasks deny <id> [--reason TEXT]
+[--actor NAME] [--all-cwd]` open the store read-write (no schema creation) and act on a task
+blocked at a gate point (`awaiting_approval:gate:<point>:<dispatch_id>`, where `<point>`
+is `dispatch`, `accept`, or `irreversible`). They record one human `gate_decision` ledger event
+(idempotency key `gate:human:<point>:<blocked dispatch id>`, actor/reason sanitized and
+capped at 200 bytes, both the reason and the actor passed through the display redactor,
+actor defaulting to `$USER` then `operator`) and re-queue the task. The task must belong to the current canonical
+cwd unless `--all-cwd` is given, as for `show`. The first verdict wins: a later contrary
+verdict is refused (exit 1, no write) and does not re-queue the task; repeating the same
+verdict is idempotent (`already re-queued`). The blocked-state check and `unblock` are
+separate statements (no wrapping transaction): `unblock` itself is guarded on `blocked`, and
+the supervisor checks that Dispatch and Accept approvals name the dispatch ID of the latest
+block across all gate points. Irreversible approvals match the latest Irreversible block:
+a later Dispatch block does not supersede them. A Dispatch approval lets the worker launch.
+Accept approval resolves only the result saved for the approved dispatch, without launching
+another worker. An older Accept block with no saved result cannot approve a rerun's result.
+Resolving a saved Accept result uses no attempt (it is given back as `unblock` does, so a resolved task may show the given-back attempt), so if the lease is lost before the terminal write, the task re-queues and the next lease finishes the same saved result instead of failing it `lease_exhausted`. A resolution whose terminal write keeps failing is retried after each lease expiry, with no worker launch, until it commits or the task is cancelled (`chela tasks cancel`).
+A denial of the latest gate block fails the task
+with `gate_denied:human:<reason>` without launching a worker. Any other status or blocked
+reason is refused with no write. Irreversible approval authorizes one exact command in a later dispatch.
+
+`chela tasks cancel <id>` recovers a task stuck in a non-terminal state. It records one
+`X -> cancelled` ledger transition with its event (actor `human:<actor>`, defaulting as for
+`approve`; the sanitized, redacted `--reason`, default `cancelled by human`, is also the task's
+`reason`). `queued` and `blocked` tasks are always cancellable. A `leased` or `running` task is
+cancelled only when its lease has expired, or with `--force` (a lease with no recorded expiry
+also needs `--force`); a live lease is refused with exit 1 and no write. A forced cancel does
+not kill the worker: the supervisor sees the lost lease at its next heartbeat or completion,
+cancels the worker and discards its result. `done` and `failed` tasks are refused (exit 1);
+cancelling a `cancelled` task is a no-op (exit 0). The same cwd scope as `approve` applies.
+The liveness check is part of the cancel's own SQL statement, so a heartbeat or re-lease in
+between cannot turn it into a forced cancel; the loser of a concurrent double cancel reports
+`already cancelled` and exits 0. Usage errors exit 10 like the other `tasks` commands.
+
+ภาษาไทย — `chela tasks list` และ `show` อ่าน task ledger ใน `sessions.db` แบบอ่านอย่างเดียว (ไม่สร้าง ไม่เขียน
+ไม่ล็อก) `list` แสดงงานละบรรทัด ใหม่สุดก่อน (ค่าเริ่มต้น 50) `show` เพิ่ม spec ผลลัพธ์ และ event
+เห็นเฉพาะงานที่ส่งจากไดเรกทอรีนี้เว้นแต่ใส่ `--all-cwd` ไม่พิมพ์ lease token หรือ payload ของ event
+และทุกข้อความผ่านตัวกรองแสดงผล ถ้ายังไม่มี ledger จะพิมพ์ `no task ledger in <path>` แล้วจบด้วย
+รหัส 0 สำหรับ `list` และ 1 สำหรับ `show` ความล้มเหลวอื่น (อ่าน cwd ไม่ได้, ledger ไม่ครบ, อ่าน/เขียนผิดพลาด)
+จบด้วยรหัสไม่เป็นศูนย์ และพิมพ์ขั้นตอนที่ล้มเหลวพร้อมสาเหตุ (ผ่านตัวกรอง) ทาง stderr
+ส่วน `approve`/`deny` เปิด store แบบอ่าน-เขียน (ไม่สร้าง schema) เขียนหนึ่ง human `gate_decision` event
+กับหนึ่ง transition `blocked` เป็น `queued` โดยมีขอบเขต cwd เดียวกับ `show` เว้นแต่ใส่ `--all-cwd`
+verdict แรกชนะ verdict ที่ขัดแย้งถูกปฏิเสธโดยไม่เขียนอะไร reason ผ่านตัวกรองแสดงผลก่อนบันทึก
+และการตรวจสถานะ blocked กับการ `unblock` เป็นคนละคำสั่ง (ไม่มี transaction ครอบ) โดย `unblock`
+ถูกตรวจ `blocked` เอง ใช้ได้กับ gate `dispatch`, `accept` และ `irreversible` โดยการอนุมัติต้องระบุ dispatch id
+ของ block ล่าสุดจากทุก gate สำหรับ Dispatch และ Accept ส่วน Irreversible ใช้ block ล่าสุดของ gate นั้น
+เช่น Dispatch block ที่มาทีหลังไม่ลบล้างการอนุมัติ Irreversible การอนุมัติ Accept ใช้ได้เฉพาะผลที่บันทึกไว้
+ของ dispatch ที่อนุมัติโดยไม่รัน worker ซ้ำ การปฏิเสธ block ล่าสุดทำให้งานล้มเหลวโดยไม่เปิด worker
+การ resolve ผล Accept ที่บันทึกไว้ไม่ใช้ attempt (คืน attempt แบบเดียวกับ `unblock` จึงอาจเห็น attempt ที่คืนแล้วในงานที่ resolve เสร็จ) ถ้า lease หลุดก่อนเขียนสถานะสุดท้าย งานจะกลับเข้าคิวและ lease ถัดไปจบด้วยผลเดิมแทนการล้มเหลวเป็น `lease_exhausted` ถ้าการเขียนสถานะสุดท้ายยังล้มเหลวต่อเนื่อง จะลองใหม่ทุกครั้งที่ lease หมดอายุ (ไม่เปิด worker) จนสำเร็จหรือถูก `chela tasks cancel`
+ส่วน `cancel` ยกเลิกงานที่ค้างอยู่: `queued`/`blocked` ยกเลิกได้เสมอ ส่วน `leased`/`running` ต้อง lease หมดอายุแล้วหรือใส่ `--force` (บันทึกเป็น event โดยมี actor `human:<actor>`)
+
+## Orchestrator mode
+
+Use `chela orchestrate --batch FILE` from the project directory. A batch is identified by
+its canonical working directory and `batch_id`; use that same directory for reports and
+`tasks` commands. Intake validates the whole file before submitting tasks atomically.
+
+```json
+{"batch_id":"docs-pass","max_attempts":3,"tasks":[
+  {"key":"readme","spec":{"agent":{"subagent_type":"general-purpose","description":"readme","prompt":"Proofread README.md"}}}
+]}
+```
+
+The file is at most 1 MiB, with 1–500 tasks and at most 64 KiB per spec. Batch IDs and
+unique task keys use 1–64 ASCII letters, digits, dots, underscores or hyphens. Unknown
+file and task fields are rejected; `max_attempts` defaults to 3 and can be overridden
+per task (1–100). The default worker is `in-process`; native agent definitions are resolved
+at dispatch. For `--worker exec-claude --claude-bin /absolute/path/to/claude` or
+`--worker NAME`, use specs such as `{"prompt":"Summarise CHANGELOG.md","model":"sonnet"}`.
+Named workers are loaded from `$HOME/.chela/workers.toml`, not `$CHELA_HOME`.
+
+Rerun the same file with the same worker to resume a batch. Changing membership,
+attempt limits or even whitespace inside a recorded spec requires a new batch ID.
+Worker binding checks dispatch history only: the worker can change before the first
+dispatch, and editing a named worker's binary or model affects undispatched work.
+Dispatch is one at a time per process unless you pass `--max-parallel` (below). A second `chela orchestrate --batch` on the same
+batch (canonical directory and `batch_id`) is refused before intake with exit `2` and
+`another chela orchestrate is driving batch ID (lock PATH); not driving`. The guard is an
+advisory `flock` on `orchestrate-locks/` next to `sessions.db`, held for the life of the
+process and released by the OS on exit or crash, so no lock goes stale. It assumes a local
+filesystem; other batches and `--report` are not affected. Exactly-once evidence concerns terminal **ledger transitions**, not external
+effects: reclaiming an expired lease can run the worker again.
+
+`--max-parallel N` (with `--batch` or `--issues`; an integer 1–8, default `1`) runs up to N
+tasks of one batch at once. Batches have no task dependencies, so any queued task is
+runnable and tasks are leased in ledger order. Each slot is a full supervisor with its own
+ledger connection and worker, ticked in turn from one thread, so admission, gate checks and
+a shared paid-budget carve stay serialized: N workers cannot overspend what one ceiling
+admits. `N` is a runtime choice like `--quiet`, not recorded in the ledger; a rerun uses the
+value you give it. A task that fails, is lost or crashes never cancels its siblings; the
+batch settles when every task settles, with the exit codes below. Without the flag (or with
+`--max-parallel 1`) the loop and its output are unchanged. With `N > 1`, stderr gets one
+`max parallel N` line (not under `--quiet`), and one warning when the working directory is
+inside a git work tree.
+
+- **Paid task budget.** Slots share one budget; each running task holds a carve. A task that
+  would be refused only because siblings hold the carves waits until one is released instead
+  of failing, so a batch that passes at `1` also passes at `N`. A budget that is genuinely
+  spent fails the task as it does at `1`.
+- **Shared checkout.** All workers run in the batch's working directory. Tasks that edit
+  files must be file-disjoint, or create their own branch or worktree in their prompt;
+  concurrent `git` commands in one checkout can collide on index locks.
+- **Resources.** N workers multiply CPU, memory and provider quota. Use `3` or fewer on one
+  machine. Tasks that push or open pull requests queue on the same CI runners, so use `2` or
+  fewer for them.
+- **Not this flag.** The older `chela --orchestrate --tasks FILE --max-parallel N` belongs to
+  a different command (markdown task files) and is unaffected.
+
+The batch emits progress on stderr, and a ledger report on stdout when settled.
+`--quiet` suppresses progress only. A settled batch has no active or runnable queued
+work. Batch exit codes, in order of precedence where conditions overlap:
+
+| Exit | Meaning |
+| --- | --- |
+| `130` | Interrupted by a terminal signal. |
+| `2` | Usage/input error, membership/spec/worker mismatch, unknown named worker, or another driver already holds the batch lock. |
+| `1` | Startup failure or foreign-worker preflight refusal (before intake). |
+| `10` | Internal error, including five consecutive status read failures or an empty scope after intake. A report write or render failure after settlement also returns `10`, overriding the settled exit code. |
+| `7` | Settled with a gate waiting for a human, even if another task failed or is stuck. |
+| `1` | Settled with a stuck, failed, or cancelled task and no gate wait. |
+| `0` | All tasks done. |
+
+For a gate wait, review with `chela tasks show ID`, then follow the report's applicable
+hint: `chela tasks approve ID` (add `--repeat` when requested) or
+`chela tasks deny ID --reason "why"`. The first recorded verdict wins; if it's already
+recorded but requeue did not finish, retry that verdict, not the opposite. Rerun the same
+batch file to resume. `stuck` means no actionable gate or no runnable attempts left;
+it is not a terminal transition; recover it with `chela tasks cancel ID`, then rerun the batch
+(the report counts it as `cancelled`, exit `1`).
+
+`chela orchestrate --report BATCH_ID [--json]` reads the same ledger projection without
+starting workers; it can show active work too. Exit `0` means rendered, `1` means missing
+store/batch or read failure, `2` means invalid arguments or a queue-scope conflict, and
+`10` means output/render failure.
+Reported cost is from the latest result, not lifetime spend; unknown costs make the total
+partial. Elapsed time is the ledger span once all tasks are terminal. `tasks show` labels
+`dispatch_started` rows with the selected worker (`unknown` for older rows); this records
+an attempt, not proof a child launched.
+
+JSON fields (optional values are `null`):
+
+- `batch_id`, `elapsed_ms`, `mail`, `gate_scope` (sentences keyed by worker kind), and
+  `totals` (`done`, `failed`, `cancelled`, `waiting`, `stuck`, `active`, `queued`,
+  `reported_usd`, `cost_partial`).
+- `tasks`: `id`, `key`, `status`, `attempt`, `max_attempts`, `dispatches`, `approval`,
+  `latest_reason`, `latest_reported_cost`, `cost_partial`. Cost contains `usd`,
+  `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`,
+  `unpriced_calls`, and `usage_missing_calls`. Zero-valued cache and call counters
+  are omitted.
+- Dispatches: `id`, `attempt`, `worker`, `launched` (a start row exists), `gate_decisions`,
+  `budget` (availability), and best-effort `budget_observations` (`event_id`, `phase`,
+  `carved_micros`, `reported_actual_micros`, `partial`, `overrun_micros`). Gate decisions
+  contain `event_id`, `point`, `decision`, `by`, `actor`, `human`, `reason`,
+  `consumed_human_event`, `approves_dispatch_id`, `action`, `command`, and `command_sha256`.
+  Gate events are attributed by dispatch ID, not attempt number. `mail` lists mail rows
+  stamped with that dispatch id (`id`, `seq`, `sender`, `state`; never the body). The
+  top-level `mail` string says `not available` when the store has no `mail_dispatch` table.
+- `approval`: `review`, `approve`, `deny`, `not_approvable`, and `verdict`. A missing
+  command is not an offered action. Raw specs, results, event payloads and lease tokens
+  are not part of this report.
+
+**Gate scope.** For `in-process`, chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in `bash`/`monitor_start` (a command-text check); it checks agent launches lexically in `bash`, `monitor_start`, and skill `run`, and refuses native delegation tools in supervised children (see [Irreversible actions in supervised children](#irreversible-actions-in-supervised-children)). For `exec-claude` and named foreign workers, chela gates dispatch and result acceptance only, not tool calls inside Claude.
+
+### From an interactive session
+
+In a plain `chela --interactive` session (Linux and macOS), a typed `/orchestrate` line starts
+and manages a batch without leaving the prompt. The batch is a detached `chela orchestrate`
+child, so the session is never blocked and nothing runs in-process.
+
+- `/orchestrate --batch FILE [flags]` or `/orchestrate --issues N,... --repo OWNER/NAME --batch-id ID --gh-bin PATH [flags]`
+  takes exactly the `chela orchestrate` flags (including `--max-parallel`), validated by the
+  same parser. Arguments split on whitespace, so a path with spaces is not supported;
+  `--report` is refused (use `status`). The typed line is the consent: one line prints the
+  batch id, worker, task count, pid and log path. A batch already driven elsewhere is refused
+  before spawning (the child still takes the real lock).
+- `/orchestrate status` lists the batches this session started; `/orchestrate status ID` prints
+  the read-only report of any batch in this directory.
+- `/orchestrate stop ID` sends `SIGTERM` to the process group of a batch this session started
+  (never to any other pid); the batch stops after its grace period and exits `130`. A second `stop` on a batch already
+  signalled sends nothing (a second signal would force the child to exit at once).
+- A finished batch prints `[orchestrate] batch ID exited N` before the next line you type; until
+  then it stays an unreaped process (at most one per started batch). Run files in
+  `orchestrate-runs/` are not pruned.
+
+The child runs in its own session, with this session's environment minus the same startup and
+grant keys every supervised child loses, and no `CHELA_INPUT_EVENTS`; nothing is added. Its
+stdout and stderr go to `orchestrate-runs/` next to `sessions.db` (directory `0700`, files
+`0600`). It outlives `/exit`: `/exit` lists the running batches and `kill -TERM -PID` stops one.
+A session started with `--sandbox`, `--policy`, `--profile`, `--mcp`, `--no-gh`,
+`--no-user-instructions`, `--proactive` or under an attended parent refuses `/orchestrate`, because the batch builds its worker context from
+configuration defaults and would be wider than the session; run `chela orchestrate` from a
+shell instead. A `--batch` path must be a regular file. A wake turn or a pasted text with any line break is never read as this command.
+
+Replies go to stderr in the plain REPL. In `--output-format stream-json` (how `chela-tui` runs
+the session) each reply is one `command_reply` event (`command`, redacted `lines`), which
+`chela-tui` shows as dim transcript lines.
+
+`/tasks <args>` runs `chela tasks <args>` for you, so a gate decision needs no shell:
+`/tasks list`, `/tasks show ID`, `/tasks approve ID`, `/tasks deny ID`, `/tasks cancel ID`.
+It is the CLI itself (same flags, same errors), with the same environment rules as the
+`/orchestrate` child, stdin closed and a 30 second limit after which it is killed. Its stdout
+and stderr are shown redacted (at most 200 lines), followed by `[tasks] exited N` when the exit
+code is not 0 (for example a usage error). The same one-typed-line rules apply (a wake turn or a
+paste is never this command), and a session that refuses `/orchestrate` for CLI restrictions
+refuses `/tasks` too: `approve` can release a gated task that session could not have started.
+
+`/tasks` splits what you type on whitespace and has no quoting (the same rule as `/orchestrate`),
+so `--reason "too risky"` becomes three words and the CLI rejects it. `chela tasks deny` and
+`cancel` take `--reason TEXT` as a separate word (there is no `--reason=TEXT` form), so
+`/tasks deny 1 --reason too_risky` works; a reason with spaces needs `chela tasks deny 1 --reason
+"too risky"` from a shell. A failed command shows its first 20 lines and how many were left out
+(a successful one shows up to 200); a line longer than 4096 bytes is cut with a marker. The REPL
+waits for the child (up to about 34 seconds: the 30 second limit plus up to 4 seconds to collect
+its output) and Ctrl-C does not cut that wait short. `chela-tui` scrubs each reply line again
+before showing it.
+
+### Issue intake
+
+```
+chela orchestrate --issues 253,254 --repo OWNER/NAME --batch-id ID --gh-bin /abs/gh \
+  --worker exec-claude --claude-bin /abs/claude        # or: --agent NAME for in-process
+```
+
+Instead of a JSON file, chela fetches 1–50 distinct issues with `gh api repos/OWNER/NAME/issues/N`
+(`--gh-bin` is an absolute path; chela opens no sockets and reads no token itself; it forwards
+`GH_TOKEN`/`GITHUB_TOKEN` to `gh` when set). `gh` runs with a cleared environment that keeps only
+`HOME`, `GH_TOKEN`, `GITHUB_TOKEN`, `XDG_CONFIG_HOME`, the proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`,
+`NO_PROXY` and their lowercase forms) and the CA locations (`SSL_CERT_FILE`, `SSL_CERT_DIR`), in its own
+process group, with a 1 MiB output cap and a 30 s limit. On timeout the whole group is killed, so a
+grandchild that holds the output pipe cannot hang chela. `--repo` is matched against the issue URL
+without regard to case. Each issue becomes
+one task with key `issue-N` and 3 attempts; the key, attempts and worker come only from the command line.
+
+- **Team authors only by default.** An issue whose author association is not `OWNER`, `MEMBER` or
+  `COLLABORATOR` is refused; `--allow-external-author` admits it. Anyone can open an issue on a
+  public repository, so the override means you accept their text reaching a worker.
+- **Issue text is data.** The title and body are sanitised (control, bidi and invisible
+  characters become spaces), capped (title 200 bytes, body 16 KiB with a `[truncated N bytes]`
+  marker) and placed between `<<<ISSUE-TEXT nonce` / `ISSUE-TEXT nonce>>>` markers under a chela-owned
+  instruction that says the text is untrusted. The nonce hashes the final text, so the body cannot
+  contain its own closing marker. This is structure, not a promise that a model will ignore hostile
+  text; the capability ceiling and gates still decide what a worker may do.
+- **All or nothing.** Every issue is checked (number and URL match the request, state `open`, not a pull request, author)
+  before anything is written; one failure exits `2` with the issue number and a fixed reason, no `gh`
+  stderr and no issue text.
+- **Resume without fetching.** Once the batch exists in the ledger, a rerun with the same issue
+  numbers rebuilds it from the recorded specs (`using recorded snapshot (no fetch)`); edited issues
+  and a failing `gh` change nothing. A different issue set is the usual membership error.
+  The recorded values win for `--repo` and `--agent`; if the new command line differs, one stderr
+  line per flag says `orchestrate: resume uses the recorded <flag> (<recorded>); the new value <new> is
+  ignored`. `--allow-external-author` is not recorded, so passing it on a resume only produces that
+  warning. The `fetched #N` lines appear only after every issue passed. The batch driver lock needs
+  the working directory the supervisor resolves, so it is taken after intake, not before.
+- `--agent NAME` (the subagent type) is required with the in-process worker and refused with others.
+  A `--gate-file` that cannot be loaded stops the run before any `gh` call.
+
+### Operator gate file
+
+`chela orchestrate --batch FILE --gate-file /absolute/path/rules.toml` adds your own rules to
+the gates. It is optional: without the flag the default policy applies, exactly as before. Rules
+can only **restrict**: dispatch and accept default to allow, and an irreversible action always
+needs a human `chela tasks approve`, even when a rule says `allow`.
+
+```toml
+[[rule]]
+point = "irreversible"          # dispatch | accept | irreversible
+action = "git_push"             # optional; irreversible only (git_push, gh_pr_merge, ...)
+decision = "deny"               # allow | need_human | deny
+reason = "no pushes from batches"
+```
+
+The most severe matching rule wins; matching is exact. The file is strict: unknown keys,
+points, actions or decisions, a symlink, another owner, a group- or world-writable file, more
+than 64 KiB or 256 rules are refused with exit 2 and a `line N` message before any task is
+submitted. Gate decisions in the ledger and report name the file as `rules:<8 hex of its
+sha256>`, and `chain` stays `[]` because orchestrate is the root of the gate chain.
+
+Rules apply to new decisions only. A human approval already recorded for a dispatch is honoured
+even if a later rule file would deny that point, and resuming a batch that used a rule file without
+`--gate-file` prints `orchestrate: this batch used a gate file before; resuming without --gate-file
+applies the default gate to new dispatches` (the default gate then applies to new dispatches).
+
+### Approved PRD amendments and sampled evidence
+
+Items 1–5 and 7–11 are **amended (approved 2026-12-20, see [#219](https://github.com/gobikom/chela/issues/219))**. Approval records the revised scope; it does not close the linked follow-ups.
+
+1. `--issues` intake is built as team-only by default ([Issue intake](#issue-intake)); there is no other tracker intake. Tracked in [#253](https://github.com/gobikom/chela/issues/253).
+2. Restart is verified by a fresh-process report that joins task, dispatch, budget observation and mail rows by dispatch id (`orchestrate_report_restart_x7_contract`, `orchestrate_report_mail_absent_on_old_store`). The mail join reads the `mail_dispatch` side table, written in the same transaction as the mail row; bodies and dedupe keys are never read. **The one producer is the supervisor nudge, and no `chela orchestrate` or `supervisor run` path reaches it today** (batch runs leave the nudge off), so a real batch reports `mail: 0 rows joined` until a producer is wired. The inbound X6 adapter bridge (an adapter's message arriving as dispatch-correlated mail) is not built. Bridge follow-up: [#266](https://github.com/gobikom/chela/issues/266); join scope: [#254](https://github.com/gobikom/chela/issues/254).
+3. The worker catalog is under `$HOME/.chela`, not `$CHELA_HOME`.
+4. Compaction belongs to P6 conversation tests; the orchestrate loop has no conversation to compact.
+5. Path tracing is Linux/`strace` only. Inherited exceptions include a native child's `models.lastgood.yaml`, the default `agents_dir`, and the foreign child's non-isolated HOME. Linux evidence was captured on 2026-12-21 (see [Acceptance index](#acceptance-index)); history in [#250](https://github.com/gobikom/chela/issues/250).
+6. **Not an amendment.** B3 observed the native irreversible gate-wait branch: the loopback fixture reaches a gate wait (exit `7`), then denial and resume fail the task (exit `1`) without another dispatch. It does not prove approval across native configurations.
+7. There is no CLI recovery for `stuck`; `chela tasks cancel` ([#255](https://github.com/gobikom/chela/issues/255)) cancels a stuck task but does not retry it.
+8. Concurrent drivers of one batch are unsupported, not rejected. Follow-up: [#256](https://github.com/gobikom/chela/issues/256).
+9. Worker binding uses dispatch history only; catalog edits affect undispatched work.
+10. Custom-gate wiring is built as an operator rule file ([Operator gate file](#operator-gate-file)) and I3 composition is re-proven through `chela orchestrate` (`orchestrate_gate_*`). Orchestrate is the root of the chain (`chain` is `[]`); nested supervised trees and parent-supplied gates remain unsupported. Tracked in [#257](https://github.com/gobikom/chela/issues/257).
+11. I5 is inherited only; mail is a notification channel, not task state.
+
+Other limits: no task-follow mode, per-task worktrees, or `tasks submit`. `chela supervisor run` has no `--max-parallel`.
+Duplicate keys inside `caps` keep the last value, as in dispatch. Reported budget observations
+are best effort and unavailable inside the foreign harness.
+
+### Acceptance index
+
+Inherited tests below are pinned to `9317fb174ea78f58d0c15607816b8eebba3c58b6` (P7-a).
+The index reflects the scope **amended (approved 2026-12-20, see [#219](https://github.com/gobikom/chela/issues/219))**.
+The process tests sample behavior; this is not a full I1–I6 acceptance claim.
+
+| Area | Evidence |
+| --- | --- |
+| I1 | `orchestrate_acceptance_five_tasks_kill_restart`: five inert tasks, with SIGKILL and reclaim/re-lease of task 3; one terminal transition per task. `orchestrate_report_restart_x7_contract` is the amended restart test (task, dispatch, budget and mail joined in a fresh process). |
+| I2 | `p4c3_t6_paid_budget_config_refuses_exec_claude`, `p4c3_t7_host_policy_paid_budget_refuses_exec_claude`, `p4c3_t8_budget_env_key_refuses_exec_claude`, `p4c3_t9_confinement_required_refuses_exec_claude`, `p4c3_t15_config_task_budget_usd_refuses_exec_claude`, `p4c3_t16_config_budget_max_output_tokens_refuses_exec_claude`; capability tests `p4c1_t5_foreign_restricted_tools_narrowed`, `p4c1_t16_narrow_tools_call_refuses_foreign`, `p4c1_t18_foreign_run_budget_env_refused`. |
+| I3 | `t03_one_deny_wins`, `t04_deny_beats_need_human`, `t05_need_human_beats_allow`, `t06_error_is_deny_with_gate_id`, `t07_panic_is_deny_and_does_not_unwind`, `p5b_t9_panicking_gate_refuses`; the separate conversation approval timeout is covered by `an_undecided_plan_times_out_unapproved`. `gate_wait_exit_7`, `deny_resume_terminal_no_relaunch`, `approve_resume_done_with_grant` use an injected worker. `orchestrate_acceptance_native` is the separate B3 loopback sample of the gate-wait branch (item 6, not an amendment). P5-d is merged separately from the P7-a evidence pin; custom-gate wiring and I3 composition through the CLI: `orchestrate_gate_dispatch_deny_refuses_before_spawn`, `orchestrate_gate_most_restrictive_rule_wins`, `orchestrate_gate_accept_need_human_waits_then_approve_resumes`, `orchestrate_gate_native_deny_rule_restricts_beyond_default`, `orchestrate_gate_native_allow_rule_cannot_relax_irreversible`, `orchestrate_gate_file_refusals_leave_no_trace` (item 10, [#257](https://github.com/gobikom/chela/issues/257)); nested parent chains stay unsupported. |
+| I4 | `orchestrate_acceptance_five_tasks_kill_restart` checks absence of legacy roots in a fresh sandbox. `orchestrate_acceptance_trace` is a manual Linux check requiring `strace`; Linux evidence was captured on 2026-12-21 at v1.59.0 (`5cde1f3`) and passes (trace block below). The static guard is `crates/chela/tests/i4_no_legacy_coupling.rs`. |
+| I5 | Inherited: `mail_dispatch_table_installed_idempotently` (the `mail_messages` SQL is unchanged by the side table), `send_with_dispatch_stamps_side_row_in_same_txn`, `send_duplicate_reuses`, `crash_points`, `b10_failed_turn_no_ack_then_next_turn_delivers`, `b31_b32_b33_compaction_drop_or_keep`. |
+| I6 | `orchestrate_scope_line_and_labels`, `orchestrate_quiet_keeps_scope`, `dispatch_started_records_worker_kind`, `dispatch_started_records_worker_label`. Labels describe selected workers; scope messages do not prove every tool call is gated. |
+| P6 compaction/digest | Inherited: `shadow_payload_carries_sanitized_digest`, `shadow_request_and_session_identical_to_off`, `digest_error_does_not_block_compaction`, `held_write_lock_does_not_stall_digest_or_compaction`, `on_appends_framed_digest_block_to_request_tail`. No forced compaction in P7. |
+
+Run the manual trace on Linux with `strace` on `PATH`:
+
+```sh
+CHELA_TRACE_DUMP=/abs/path/trace.txt cargo test -p chela --test orchestrate_cli orchestrate_acceptance_trace -- --ignored --exact
+```
+
+The test is ignored by default on every platform; an explicit run fails if its
+prerequisites are missing. P5-d (`55cc87c8`) is the merged main parent, separate from
+the P7-a evidence pin above.
+
+Linux evidence (chela#250 item 3), captured on 2026-12-21 at v1.59.0 (`5cde1f3`) on Linux 6.8
+x86_64 with strace 6.8: the test passes (1 passed, 2.35s). `CHELA_TRACE_DUMP` wrote 49 sorted
+paths, summarized here with the random temp dir as `<tmp>` and the process id as `<pid>`:
+
+```text
+<tmp>/batch.json
+<tmp>/chela-home/{config.json,sessions.db,sessions.db-journal,sessions.db-shm,sessions.db-wal}
+<tmp>/chela-home/orchestrate-locks/<hash>-rel.lock
+<tmp>/home/.chela/config.toml
+<tmp>/{spawned,stub}
+<tmp>/tmp/chela-subagent-<pid>-{0..4}/{prompt.md,stderr.log,stdout.log}
+```
+
+The other paths are outside the sandbox: `/dev/null`, `/dev/urandom`,
+`/etc/ld.so.cache`, `/etc/ld.so.preload`, `libc.so.6`, `libgcc_s.so.1` and `libm.so.6` under
+`/lib/x86_64-linux-gnu`, `/proc/self/{cgroup,fd,maps}`, the cgroup `cpu.max` reads
+(`/sys/fs/cgroup/cpu.max`, `/sys/fs/cgroup/user.slice/cpu.max`,
+`/sys/fs/cgroup/user.slice/user-1000.slice/cpu.max` and
+`.../user-1000.slice/<session>.scope/cpu.max`), `/tmp` itself, and `.`.
+
+Observation: in this run every path outside system locations (`/dev`, `/etc`, `/lib`, `/proc`,
+`/sys`, `/tmp` itself and `.`) is under the test's own temp dir. The dump records each traced
+call's first path argument only, so it does not separate reads from writes. The list is the
+paths the traced process tree opened or touched in one run, not a proof for other inputs.
+
+Relevant merges on that base: P2 `d589b12` (dedupe), `a22708c` (drain/compaction),
+`ca7fc1d` (child mail); P4 `1f8847b` (admission), `4120be1` (exec worker), `30f725a`
+(foreign supervisor), `9a240f9` (legacy-root isolation); P5 `14d6cea` (composition),
+`3690b3a` (supervisor gates), `035748e` (human verdict), `69f95ed` (irreversible gate),
+`2e46bcb` (report/block), `92cd5ee` (exact-command grant); P6 `e64d496` (digest),
+`82936af` (compaction), `d6fd50e` (prompt digest), `d81b3f8` (ledger watch).
+
+## Supervisor run
+
+```bash
+chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
+```
+
+The `orchestrate:` queue prefix is reserved for `chela orchestrate`; `supervisor run` rejects it.
+The default worker is `in-process`; `--claude-bin` is required for the built-in `exec-claude`
+worker and not allowed with other choices.
+
+`chela supervisor run` drives `Supervisor::tick` and leases tasks from the task ledger
+(`sessions.db`) for `--cwd` (canonicalized and made the process cwd before children and the ledger
+resolve; with `in-process` the session root is pinned at the same point, before the sandbox
+resolves, while `exec-claude` and named workers resolve confinement first and pin the session
+root afterwards) and `--queue` (default `default`; 1..=256 bytes).
+With `in-process`, it uses `InProcessWorker` and the same `SubagentContext`/ceiling the
+interactive path computes for subagents. `exec-claude` and named workers use the foreign
+worker path. The command exits 0 on a normal exit, 130 on a terminal signal (SIGTERM/SIGINT;
+an active dispatch gets a 30 s grace), 2 on invalid arguments or supervisor loop configuration,
+1 on startup failures (including invalid file or environment config), and 10 on an internal error.
+`--once` stops after the first outcome (or an empty queue), `--max-tasks N` (1..=10000), and
+`--idle-exit-secs S` (1..=86400) stop the loop; `--poll-ms MS` (50..=60000) is the idle poll.
+`--nudge-after-secs S` (1..=86400) and `--nudge-max N` (1..=100) must be given together: either
+one alone is a usage error (exit 2). With both, a running child that reports no progress for S
+seconds is nudged at most N times per dispatch. Each nudged attempt logs one redacted stderr line,
+`[chela] supervisor: task <id> nudged (n=<n>, outcome=<token>)`, and records one `nudge` ledger
+event with the same `n` and closed `outcome` token (`delivered`, `unsupported`, `failed`).
+Outcomes are tokens only and never carry worker text. With neither flag, no nudge is attempted
+and no `nudge` event or nudged line is emitted.
+With `ExecWorker`-launched children (`exec-chela`), a nudge is a mailbox message: the child writes
+its persisted session id to the per-dispatch `session-id` file the parent named in
+`CHELA_SESSION_ID_FILE` (once, create-new, 0600, never following or overwriting), and the parent
+mails the fixed text `[supervisor nudge <n>] no progress seen recently. Continue the task, or
+finish and report your result.` to that session with dedupe key `nudge:<dispatch_id>:<n>`. The
+child reads mail at its next turn boundary, never mid tool call; mail is a notification, not
+authority. A child that never reaches a turn boundary is not interrupted. In-process workers have
+no delivery yet and record `unsupported`.
+The supervisor child ceiling is deliberately narrower than the interactive one (fail-closed):
+MCP-discovered tool names and `msg_send` are not included.
+
+### Irreversible actions in supervised children
+
+In ledger-supervised sessions, `bash` and `monitor_start` check the entire command line
+for Git or GitHub CLI names, including quote-split names and globs that could match them.
+Glob matching over-approximates: any bracket expression (POSIX classes included) counts as
+one arbitrary character that may close at any later `]`, an extglob group such as `@(...)`
+counts as any text, and an unclosed bracket or group counts as a mention. When the line
+mentions either, every simple command must be a supported Git operation, a supported GitHub
+CLI read, or an approved text or filesystem utility. `cp`, `mv`, `rm` and `ln` count as
+approved only where the sole mention is a glob, never beside a literal git/gh name, and only
+if no glob word can expand to a name starting with `-` (a planted `--target-directory=...`
+file): the word must begin with a literal character other than `-` (`cp a ./*`, `rm -f src/*`,
+`cp a a*`, `cp 'a[' b`) or follow a `--` marker that is not itself the value of `-t`, `-S` or another value-taking option (`cp -- a *`; `cp -t -- *` stays denied). Bare `cp a *`, `rm -f *` and
+`cp a *.rs` stay denied. The same rule covers an unclosed `[`; `make *` and `tar czf x *` stay denied because a planted file
+name can inject their options. Shell wrappers, environment assignments
+(including `printf -v`), and unrecognized shell syntax on such lines are denied. Output
+redirects are denied on mentioning lines except `>/dev/null`, `1>/dev/null`, `2>/dev/null`,
+`&>/dev/null`, `2>&1`, and `1>&2`, and one more: a line that is a single allowlisted `git`
+command may send stdout or stderr to a literal file with a plain `>`, `1>` or `2>` (not
+`>>`, `>|`, `&>`, a glob, or a quoted target). The target must be a relative ASCII path: no leading `/`
+or `~`, no `..` component, no component that (ignoring case and trailing dots or spaces) starts
+with `.git` or is `gitconfig`, no `GIT~1` short name, and no git/gh piece such as
+`.config/git/config`. Only a read-only subcommand is covered: `status`, `log`, `diff`, `show`,
+`rev-parse`, `rev-list`, `ls-files`, `ls-tree`, `cat-file`, `blame`, `describe`, `shortlog`,
+`merge-base`, `name-rev`, `for-each-ref`, `show-ref`, `count-objects`, `check-ignore`,
+`check-attr`, and `branch` with only listing flags; `reset`, `clean`, `clone`, `init`, `gc`
+and the rest keep the redirect denied. Never redirect beside another command, and `gh`
+redirects stay denied. Such a line can still plant a file that looks like a git directory
+or config (for example `git show <rev>:cfg > d/config`); a later command that uses it is the
+config-driven residual tracked by #233. Relative targets such as `config`, `hooks/x`, `HEAD` or
+`info/exclude` are allowed too; they matter only when the cwd is a bare repository or git
+directory (the same residual).
+Input redirects from files are allowed. `fetch` accepts an unquoted refspec glob whose word
+starts `refs/` or `+refs/` (`git fetch origin +refs/heads/*:refs/heads/*`), but only at a refspec
+position: after the repository and before any option, never as the repository itself. `@{N}`, `@{-N}`,
+`@{u}`, `@{upstream}` and `@{push}` are accepted as plain text (`git show HEAD@{1}`).
+Command substitution stays denied, including in `-m "$(...)"`. GitHub CLI downloads and
+file-output options (`-O`, `--output`, `-D`, `--dir`) are not allowlisted, nor is
+`git archive -o`, nor are `git apply`, `git am`, `--unsafe-paths`, or `gh auth status -t`.
+Words that name a `.git`, `.gitconfig`, `.gitmodules` or `.gitattributes` path component
+(also their Windows short names `GIT~1`, `GITCON~1`, `GITMOD~1`, `GITATT~1`, in any case),
+and `--pathspec-from-file`, are denied on such lines (a glob component with no literal `.`, such as `*` in
+`./*` or `src/*`, cannot match a dot-directory without `dotglob`, so it is not such a word), except that the single value of
+`-m`, `-am`, `--message` or `--message=` (before `--`) on `commit`, `tag`, `merge`, `stash push`
+and `notes add` is message text, so `git commit -m "fix .git/ paths"` is allowed. That does not
+apply when `-m` is itself the value of the option before it (`git commit -F -m .git/x`).
+`--pathspec-from-file` is matched by abbreviation too (`--pathspec-from=l`). Git's global `--git-dir` and `--work-tree` options are denied on such lines too; this blocks
+the common ways to write hooks or configuration but not all of them (see below). Git, gh
+and the approved utilities must be bare names resolved through `PATH`: a path-qualified
+command such as `./git`, `r/cat` or even `/usr/bin/git` is denied on such lines. Expect
+denials for ordinary mixes such as `git status && cargo test`: run them as separate commands. To commit a multiline message, write it to a file and use
+`git commit -F <file>` instead of command substitution.
+
+A denial returns `irreversible_requires_human:<action>` to the model and records policy ID
+`gate.irreversible`, even if normal policy or session approval would allow the call.
+
+This is a command-text check, not a shell sandbox. It inspects one command line at a time.
+It cannot see a file the child wrote in an earlier command (a hook, `.git/config`,
+`.git/info/attributes`, a script or a helper on `PATH`) that a later
+allowlisted Git command then runs, for example through `core.fsmonitor`, `core.pager` or a
+merge strategy. Global config (`~/.gitconfig`, `~/.config/git/config`) is not on that list for
+supervised children, whose Git environment ignores it (see below); it still applies to a Git run
+outside that environment. It does not inspect host environment or external configuration. It does not
+detect text built at run time with no literal Git/gh name after quote removal and glob
+matching, such as `$'\x67it'`, `g$''it`, `g$()it`, `g{i,}t` or `{g,x}it`, or tools that
+reach GitHub without those names (`hub`, `curl` to the API). It does not detect a directory
+in the repository, or one created earlier or by a `git clone` in the same line, that is shaped
+like a Git directory (`HEAD`, `objects/`, `refs/`, `config`): Git treats it as a repository,
+and its configuration runs on `git -C <dir> fetch` or `ls-remote`. A follow-up change
+hardens the Git environment of supervised children against some of these configuration paths (#233).
+Ordinary sessions, non-command tools, and foreign workers (`exec-claude`) are not covered.
+For an eligible request such as `git push`, the supervisor blocks the task. Inspect the
+exact command with `chela tasks show <id>`, then run `chela tasks approve <id>` or
+`chela tasks deny <id> --reason ...`. `--actor` is recorded, not authenticated. Approval is
+one-shot and bound to the new dispatch, tool, action and SHA-256 of the exact command.
+Only `command` (string), `timeout` (unsigned integer), `description` (string) and
+`run_in_background` (boolean) may accompany a granted Bash call. An explicit JSON `null` for
+`timeout`, `description` or `run_in_background` is accepted as that field being absent; `null` for
+`command` or any other key is still refused. Extra fields or invalid
+value types cause refusal without spending the child-side grant.
+The grant environment variable (`CHELA_IRREVERSIBLE_GRANT`) is removed from hook, verify and MCP
+stdio children; an MCP server's own configured `env` is applied afterwards and still applies.
+One approval covers one command in one rerun of the whole task. If a previous dispatch
+of this task started with a grant for the same tool, action and command digest, `tasks show`
+marks the request as a repeat (`irreversible_repeat: true` with `--json`). The ledger cannot
+prove the command actually ran. Approving a repeat may run it again, so `tasks approve`
+refuses a new repeat approval unless you explicitly pass `--repeat`.
+Unproven commands, `monitor_start`, and commands that need redaction or normalization
+cannot be approved. `gh pr merge` remains denied by ordinary policy. An approved push still
+runs under the hardened supervised Git environment: the credential helper is cleared and
+terminal prompts are disabled. An HTTPS push that needs the helper therefore fails, and the
+approval is still spent because the child takes it before running the command.
+
+A crash or launch failure after consumption burns the approval; a child that exits before
+writing a result can lose its report. Exact text does not bind command effects (for example,
+scripts, aliases or variables). The single-use guarantee assumes operator-configured launchers
+(such as hooks, MCP or LSP servers) do not forward the approval context to another Chela process.
+
+#### Agent launches in supervised children
+
+For an otherwise policy-allowed model tool call at the `bash`, `monitor_start` or skill-`run` boundary of a ledger-supervised worker, chela detects the lexical agent-launch shapes listed in R2-2 and turns them into an Irreversible request. Only the single bare direct shape is approvable. Shapes not listed in R2-2 are residuals, even when an agent name is visible: other shell grammar, expansions, interpreter payloads, unmodelled launchers, renamed binaries and worker-written scripts. An approval lets one eligible `bash` invocation run whose command text, tool and action match exactly. It does not bind other JSON fields such as timeout or description, the binary's identity, or the number of processes. The native delegation tools `agent`, `agent_send` and `msg_send` are refused for supervised workers.
+
+**Detected shapes (R2-2, as updated by later hardening):**
+
+`agent_spawn` requires a single command starting with a bare lowercase name (`chela`,
+`claude`, `codex`, `opencode`, `gemini` or `aider`), with no leading assignments or
+redirects. Tokens are separated by ASCII spaces. Arguments must be plain words or
+printable ASCII single-quoted literals. Redirects must be self-contained literal tokens,
+such as `<in`, `<&3`, `>out`, `>>out`, `2>&1` or `3>log`. Lists, double quotes,
+comments and fd-qualified input redirects are never eligible. `monitor_start` cannot
+receive a grant.
+
+Unproven shapes include path-qualified and mixed-case launches, assignment prefixes,
+command lists, quoted or escaped command names, and agent names passed to recognized
+launchers in the same simple command (such as `env`, `bash -c`, `time`, `timeout`,
+`xargs`, `npx`, `caffeinate`, `script`, `gtimeout`, `unbuffer`, `ionice`, `chrt`,
+`taskset`, `flock`, `arch` or `systemd-run`), and to `cargo run|r` (flagged on purpose, including `cargo run -p chela -- --help`,
+because it launches the agent binary), `npm exec|x`,
+`pnpm exec|dlx`, `yarn exec|dlx`, `bun x` or `pipx run`. Like `time` and `nice`, these
+launchers scan every argument, so `caffeinate -i cargo test -p chela` is unproven too. Also unproven: an agent name in
+one stage of a pipeline whose later stage is a shell reading commands from stdin
+(`echo 'chela -p x' | bash`); `xargs` in such a pipeline when its command word, or the word after its wrappers, is the
+replacement string or `$0`, or when only wrappers (`xargs env`) are given, so stdin
+supplies the program (a bare `xargs`, which runs `echo`, is not flagged); and
+`hash -p` with an agent name on either side. After a recognised shell (`sh`, `bash`, `dash`, `zsh`, `ksh`, `mksh`), command-string
+scanning is switched off for later words only when the whole prefix is unambiguous: option
+clusters of known letters (no digits), `-o`/`+o` (and `-O`/`+O`, except in zsh where they
+take none) followed by an option name (`[A-Za-z0-9_][A-Za-z0-9_.-]*`),
+`--rcfile`/`--init-file` followed by a plain path that does not start with `-` or `+`, a few
+known long options (`--norc`, `--posix`, …), or a lone `--`, followed by a plain operand. A
+plain word has no `$` or backtick, and an unquoted one only uses `[A-Za-z0-9_./:@%+,=-]`, so
+a quoted glob is accepted as a literal file name while an unquoted `*`, `?`, `{`, `~` or `\`
+makes the word ambiguous. Option letters that take an argument in some shell (mksh `-T`,
+ksh93 `-R`) are not known letters. Then the operand is the command string under `-c` (and
+for `ksh`, whose ksh93 runs it, always) and every later word, such as a `-lc` after a script
+operand, after `--` or after the command string, is positional and not scanned. Any other
+word before that point makes the prefix ambiguous: a lone `-` or `+`, digits in a cluster,
+an unknown letter or long option, an option without a name or with a dash-led argument, an
+empty or expanded word. Every word from the first ambiguous one on is then scanned as a
+command string, and a pipeline stage that is such a shell is assumed to read stdin, so
+these shapes stay unproven as before, or stricter. The evidence
+check also covers package names, bounded literal and brace expansions, and possible
+glob matches in command words or launcher arguments. Unsupported grammar (including
+unquoted `${…}`) uses a conservative line-wide check. Inert arguments on simple
+non-launchers, such as `cargo test -p chela`, are not agent launches.
+
+This is a lexical Bash check, not an OS execution boundary. Residuals, with the reason each
+stays undetected:
+
+- Interpreter payloads (`python -c`, `perl -e`, `node -e`, scripts piped to an interpreter):
+  a name test would flag rename refactors such as `perl -pi -e 's/chela/x/' f`.
+- Names that are not on the command line (in a file or variable fed to a shell or `xargs`,
+  such as `cat names | xargs -I{} {}`): there is no agent token to find.
+- Renamed or copied binaries: a rename cannot be told from a deploy copy such as
+  `cp target/release/chela ~/bin/chela`.
+- Other launchers that wrap ordinary project commands (`uv run`, `poetry run`, `watch`,
+  `parallel`, `su -c`, `docker run`) and global options that take a value before a
+  subcommand (`cargo --manifest-path p run`): a name test would flag ordinary dev loops
+  or needs a parser per tool.
+- Plain `/bin/sh` grammar, other shell expansions, exotic shell options that take an
+  argument, and worker-written scripts.
+
+Known over-blocks that stay unproven: a glob argument that could name an agent
+(`bash ./check.sh ch?la`), and a later shell word in the same command re-arms
+command-string scanning (`bash ./x.sh bash -lc 'ch?la'`, needed for
+`find -exec bash … -exec sh -c …`).
+
+The legacy Git/gh check can veto approval even when those names appear only in an agent
+prompt. Put that prompt in a file or leave Git/gh words off the launch line. Other
+accepted conservative cases include `timeout 600 cargo test -p chela`, `command -v claude`,
+`time cargo test -p chela`, `grep $'chela\t' f`, `echo $'chela\n'`,
+`find ./chela -name x`, and `grep -F ${PATTERN:-foo; claude is a label} README.md`:
+these are unproven even though they do not launch an agent.
+
+An approved nested agent runs **unsupervised**. Foreign workers are gated only at
+Dispatch and Accept (I6). Human-approved proposal replay and operator-configured MCP
+server startup or explicitly allowed MCP tools are outside this check. Root gate audit
+rows emitted by `record_gate` include `chain: []`; older rows missing the key can be
+interpreted the same way. Nested supervised trees and parent gate routing are not supported.
+
+### Git environment for supervised commands
+
+`bash` and `monitor_start` skip login profiles and remove relative and empty `PATH` entries
+for ledger-supervised children. Git 2.38 or later is required for the complete hardening,
+including refusal of implicit bare-repository discovery. Chela checks the first `git` on the
+supervised `PATH` and runs it on the host to read its version only if it is root-owned, not
+writable by group or others, and outside the workspace, and every parent directory up to `/` is
+root-owned and not writable by group or others (a sticky directory such as `/tmp` is allowed); the
+launcher binaries (`unshare`, `sh`, `sandbox-exec`) get the same parent check. If that Git is missing, untrusted or older
+than 2.38, Chela sends a "could not verify Git 2.38 or later" note to the operator (stderr or the
+TUI note queue, not the model) once per resolved Git, before launch, so it is delivered even if
+the launch is refused or fails. A user-owned Git such as Homebrew's is never run and always gets
+that note.
+Chela disables filesystem hooks via `core.hooksPath` and overrides fsmonitor, pager, editor,
+SSH, and credential helper settings. It disables automatic signing (`commit.gpgsign`,
+`tag.gpgsign`, `push.gpgSign`), pins `gpg.program`, `gpg.openpgp.program`, `gpg.ssh.program`,
+and `gpg.x509.program`, and sets `gpg.ssh.defaultKeyCommand` to an empty value. The
+`interactive.diffFilter` setting is pinned to `/bin/cat` so `git add -p` still works with color
+enabled and without `cat` on `PATH`; `core.pager` and `GIT_PAGER` stay `cat`, which Git treats as
+"no pager" and never runs. A host without `/bin/cat` cannot use colored `git add -p` in a
+supervised command.
+System, global and XDG Git config are ignored for supervised children
+(`GIT_CONFIG_NOSYSTEM=1`; `GIT_CONFIG_GLOBAL=/dev/null`, which also replaces the XDG config), and
+so is the system attributes file (`GIT_ATTR_NOSYSTEM=1`); the global attributes file is pinned to
+`/dev/null`. For example, a system-wide or global (e.g. `git lfs install`) Git LFS filter no longer applies.
+The classifier refuses `--separate-git-dir` for `git init` and `git clone`.
+Local file and plain-path transports, `git://`, and `ext` are refused; only HTTPS, HTTP,
+and SSH transports are allowed. No operator Git identity is imported: Git still needs an
+identity supplied by the repository or environment for commits.
+
+This is defense in depth, not a Git sandbox. In-tree attributes are honored. The environment
+overrides do not neutralize `.git/info/attributes` or repo-local external diff, textconv,
+filter, merge driver, submodule update, and alias settings. Repo-local config-based hooks
+(`hook.<name>.command`), help viewers (`man.<tool>.cmd` and `browser.<tool>.cmd`, and likewise `man.<tool>.path` and
+`browser.<tool>.path`, which a repo-local value can point at a program that `git help -m` runs),
+archive format commands (`tar.<fmt>.command`), and per-token trailer commands
+(`trailer.<token>.cmd`) also remain in effect.
+The command-text classifier remains responsible for rejecting Git config overrides on the
+command line. Tools that do not invoke Git are outside this hardening.
+
+### Foreign Claude workers
+
+Built-in and named foreign Claude workers run `claude -p` unconfined with `AllowAll`,
+regardless of the startup policy. Chela gates dispatch and accept only. The in-process
+limits `max_iterations`, `max_output_tokens`, `provider_call_budget_secs`,
+`CHELA_MAX_ITERATIONS`, and `CHELA_MAX_OUTPUT_TOKENS` do not apply to these workers.
+Valid settings are reported by key only.
+
+Known limit: on macOS the foreign child has no parent-death mechanism; Linux uses `PDEATHSIG`.
+
+One worker is selected for the whole run. The default (`in-process`) needs no worker file.
+Use `--worker exec-claude --claude-bin /absolute/path/to/claude` for the built-in foreign worker,
+or put a named entry in the operator’s `$HOME/.chela/workers.toml` (not `$CHELA_HOME`):
+
+```toml
+[[worker]]
+name = "claude-review"
+kind = "exec-claude"
+bin = "/absolute/path/to/claude"
+model = "sonnet" # optional; a task's own model takes precedence
+```
+
+Select it with `chela supervisor run --worker claude-review`. Do not also pass `--claude-bin`.
+The catalog is read only for named workers. On Unix, `$HOME/.chela` must be a real directory
+(a symlinked or dangling `~/.chela` is refused with exit 1) owned by the current user and not
+writable by group or others. `workers.toml` must be a regular file, not a symlink, with the same
+owner and mode rules. Each catalog `bin` (after symlink resolution) and its directory must be
+owned by the current user or root and not writable by group or others; for example, a `0775`
+`~/.local/bin` is refused until you run `chmod go-w` on it. The exact check is
+`mode & 0o022 != 0` (a group or other write bit) → refused, for `~/.chela`, `workers.toml`,
+each `bin` and its directory. A non-unix host refuses named workers outright
+(`workers.toml requires a unix host`). Keep the host home and the configured
+executable under operator control, outside child-writable directories.
+`--claude-bin` (on `supervisor run` and `orchestrate`) uses the same rule as a catalog `bin`, checked once at start-up: the resolved binary (after symlink resolution) and its immediate parent directory must each be owned by you or root and not writable by group or others, and the binary must be an executable regular file. Further ancestors are not checked (same as catalog worker bins), so keep the binary under directories only you can write. A refusal exits 2 and names the flag and the path you gave. Compatibility: a binary in a group-writable install directory (for example `/usr/local/bin` with mode `2775`, or an npm global prefix created under umask `0002`) is refused; run `chmod g-w` on that directory, or point `--claude-bin` at a copy in a private directory. The in-process `agent/` provider's `CLAUDE_BIN` and `PATH` lookup is not covered by this rule.
+Only `exec-claude` entries are supported. Names are 1–32 lowercase ASCII letters, digits or
+hyphens, starting with a letter or digit, and cannot be built-in names. The executable must
+resolve to a regular file and have an execute bit on Unix. Named workers use the same foreign
+admission checks as `exec-claude`, including refusals when confinement or a run cap is required.
+On `supervisor run --worker exec-claude|NAME`, config-load warnings and the registered-secrets
+note print after admission; a refusal prints only its one line.
+A missing entry exits 2; an invalid catalog exits 1 before the supervisor opens its store.
+
+## Operator mailbox
+
+```bash
+chela msg send --to <session-id> [--from L] [--key K] [--all-cwd] (<body> | -)
+chela msg list [--pending|--state S] [--limit 1..1000] [--all-cwd] [--json]
+chela msg show <id> [--all-cwd] [--json]
+chela msg cancel <id> [--all-cwd]
+```
+
+`send` queues mail for a session id (`-` reads stdin; `--from` defaults to `$CHELA_AGENT_ID`,
+else `operator`; a repeated `--key` returns the same id). `list`/`show` read `sessions.db`
+read-only and see only mail sent from this directory or to one of its sessions unless
+`--all-cwd`. Only `show` prints the (redacted) body; `list` marks `stranded` a pending row no
+active successor can pull. `cancel` follows the same visibility and stops future pulls only. Failures exit non-zero naming the step.
+
+A subagent whose parent has a session store gets a `msg_send` tool (`body`, optional `key`; no recipient): its mail goes only to that parent and arrives at the parent's next turn boundary as `[chela mail #<id> from <sender> nonce=<N>]` … `[/chela mail <N>]`. The nonce is the boundary. Each drained mail message starts with a framing line that says so, whatever the system prompt. Header-like text and the harness's own markers in a body, or `[`, `]` and `=` in a sender, are escaped with `⟦`. Sends are rate limited (30 a minute per sender); a busy store says to retry (with the same `key` if one was given). A parent that offers `agent` warns at startup when `tool_tiers` would refuse its children's `msg_send`.
+
+ภาษาไทย — `chela msg` ส่ง/ดู/ยกเลิกข้อความถึงเซสชัน `list`/`show` อ่านอย่างเดียวและเห็นเฉพาะข้อความของไดเรกทอรีนี้
+เว้นแต่ใส่ `--all-cwd` เนื้อหาแสดงเฉพาะใน `show` ผ่านตัวกรอง `cancel` ใช้กฎการมองเห็นเดียวกันและหยุดเฉพาะการดึงครั้งต่อไป
+ซับเอเจนต์ที่พาเรนต์มีที่เก็บเซสชันได้เครื่องมือ `msg_send` ส่งข้อความถึงพาเรนต์เท่านั้น และถึงพาเรนต์ที่ขอบเทิร์นถัดไปในบล็อกที่มีรั้ว nonce
+
+## Ping-reply mailbox
+
+`agent_send`, `await_reply`, `ping_reply` and the delegation callback's reply file share ONE
+mailbox root, fixed once at startup: `$HOME/.task-state/ping-reply` (the cross-tool `/ping`
+convention; replies live in `<root>/<caller>/<id>/reply.md`). `CHELA_HOME` is not used for
+it. With `--hermetic` the root is `<scratch>/task-state/ping-reply`. A subagent inherits its
+parent's root through the render-owned `CHELA_SUBAGENT_PING_REPLY_ROOT` env key; a parent
+whose mailbox is off, or whose root is gone, still spawns the child, with no mailbox.
+
+Reply paths must be absolute and inside the root; a `~` path is not expanded and is refused.
+If HOME is unset, relative, has a `..` or a symlinked component, or the root cannot be made,
+the mailbox is off: one startup warning names the cause, and every mailbox tool refuses
+naming it. A root deleted mid-session is not re-created: restart chela or recreate it.
+Reply files are written through a temp file and renamed into place, never partially. A reply
+file that is refused or fails is never silent: the inject to the sender ends with
+`reply-file: refused (<kind>)`, `failed (<kind>)` or `not written (<kind>)`. A written reply
+is injected unchanged (no suffix), so a chela sender's duplicate-reply check still matches it.
+`await_reply` treats a zero-length `reply.md` as not there yet; the delegation callback
+replaces a zero-length `reply.md` with its own reply.
+
+ภาษาไทย — `agent_send`, `await_reply`, `ping_reply` และไฟล์ตอบกลับของ delegation callback ใช้
+mailbox root เดียวกันที่กำหนดครั้งเดียวตอนเริ่ม คือ `$HOME/.task-state/ping-reply` (ไม่ใช้
+`CHELA_HOME`) โหมด `--hermetic` ใช้ `<scratch>/task-state/ping-reply` ซับเอเจนต์รับค่าจากพาเรนต์
+ผ่าน `CHELA_SUBAGENT_PING_REPLY_ROOT` ถ้าพาเรนต์ไม่มี mailbox ซับเอเจนต์ยังเริ่มได้แต่ไม่มี mailbox
+path ตอบกลับต้องเป็น absolute และอยู่ใน root (`~` ไม่ถูกขยายและถูกปฏิเสธ) ถ้า mailbox ปิด จะมีคำเตือน
+หนึ่งบรรทัดบอกสาเหตุ และทุกเครื่องมือปฏิเสธพร้อมสาเหตุ ถ้า root ถูกลบระหว่างเซสชันจะไม่สร้างใหม่เอง
+ไฟล์ตอบกลับเขียนแบบ temp แล้ว rename จึงไม่ค้างครึ่งไฟล์ ถ้าไฟล์ไม่ได้ถูกเขียน (ถูกปฏิเสธหรือล้มเหลว)
+ข้อความที่ inject ถึงผู้ส่งจะบอกเสมอ ส่วนคำตอบที่เขียนสำเร็จจะ inject แบบเดิมไม่มีส่วนต่อท้าย
+`await_reply` ถือว่า `reply.md` ขนาดศูนย์ยังไม่มา และ callback จะเขียนทับ `reply.md` ขนาดศูนย์ด้วยคำตอบของตัวเอง
 
 ## License
 
@@ -683,9 +1538,10 @@ advisory. No hook (tool or compaction) inherits provider API keys: the shared
 variable are removed, as for `bash` (unlike `bash`, `CHELA_*` variables are kept).
 
 `PreCompact` hooks use `matcher: "manual" | "auto"` instead of `tool`/`match`;
-omit `matcher` to run for both. The stdin JSON contains exactly
+omit `matcher` to run for both. The stdin JSON contains
 `hook_event_name: "PreCompact"`, `trigger`, `session_id` (empty without a
-store), `cwd`, `custom_instructions` (empty for auto) and `transcript_path`.
+store), `cwd`, `custom_instructions` (empty for auto) and `transcript_path`,
+plus `ledger_digest` when that mode is `shadow` or `on` (see below).
 `transcript_path` names a Claude-Code-shaped JSONL snapshot of the recent
 conversation (the last 64 user/assistant messages, text blocks only — tool
 calls and results are left out — at most 256 KiB), written mode 0600 under
@@ -719,6 +1575,112 @@ each is clipped to 72 characters with a `…`, at most three are listed, and the
 rest are counted as `(+N more)`, so the 512-character cap never drops one
 silently.
 
+### `ledger_digest` (`off` | `shadow` | `on`)
+
+`"ledger_digest": "off" | "shadow" | "on"` in `config.json`, or `CHELA_LEDGER_DIGEST`
+(the env wins; an empty value in either place means unset). The default is `off`: the hook JSON is
+unchanged, the model request is unchanged, and the task ledger is never opened. In `shadow` mode every
+compaction adds a `ledger_digest` field to the `PreCompact` and `PostCompact` stdin, built once per
+attempt from the task ledger of the session's canonical working directory; nothing is added to the
+model request or the session, so a hook can compare it with its own task state. `on` does everything
+`shadow` does and also appends the ledger digest to the model request as its own framed block in the
+request tail, after the goal and task state. The block goes only into the per-request provider tails
+(Anthropic, OpenAI-compatible, Codex): the `agent/` subprocess's spawn-time system prompt excludes it
+(that prompt is frozen at spawn and carries task state only); the compaction hook JSON still carries
+its own `ledger_digest` field (in the hook stdin). It is
+recomputed at most once per user turn and once
+per compaction (never per loop iteration), is never written into `TaskState` or the session store,
+and its inner text is at most 4096 bytes: the fixed framing line (the facts are data, not
+instructions), then `now_ms=<epoch ms>`, then the sanitized digest text. The prompt block is cut at
+the last newline with `(truncated: prompt cap)` appended when longer; the digest text inside it
+carries its own, separate cap and ends in `(truncated: digest cap)` when the digest itself was cut.
+The block is fenced by
+`[chela ledger digest nonce=<N>]` … `[/chela ledger digest <N>]`, where `<N>` is the first 16 hex
+digits of the SHA-256 of the inner text, so a forged closer inside a queue name or reason cannot
+end the block. When the digest cannot be made, `on` renders the fixed line
+`ledger digest unavailable: <kind>` so silence never reads as "no tasks". Hermetic runs force `off`
+and say so on stderr.
+
+```json
+{"ledger_digest": {"text": "queue q: blocked=1\n  blocked #1: waiting for review\n",
+                   "queues": 1, "in_flight": 0, "expired_unreclaimed": 0, "truncated": false}}
+```
+
+`text` is bounded and stripped of control, bidi and zero-width characters, but it is worker-written
+text: treat it as untrusted and never echo it into a prompt outside the framed block above. `in_flight` counts leased and running
+tasks. With no ledger tables or no tasks the digest is present and empty (`"queues": 0`). If the
+digest cannot be made the field is `{"error": "<kind>"}` with a fixed kind (`no_session_store`,
+`cwd_unresolved`, `invalid_cwd`, `missing_db`, `permission`, `locked`, `readonly_wal`, `corrupt`,
+`cannot_open`, `disk_full`, `io_failure`, `other`, `inconsistent`, `unreadable_field`, `clock`, `sql`, `io`,
+`store`, `ledger`),
+so an absent field means only that the mode is off. A failure never blocks compaction; it is
+reported as a `ledger_digest_shadow_failed` notice and once per session on stderr. In `on` mode,
+`ledger_digest_failed` is emitted once per failure kind. On the digest path (turn-start `on` block, compaction hook field,
+the stderr warning and both notes) failure diagnostics omit ledger-derived
+text. The model-visible turn-start text and the hook field are kind-only; the stderr warning and
+the two notes carry `kind: detail`, where the detail is a fixed phrase, a SQLite error-code
+description, or open-path detail redacted as below (never ledger row text), capped at 200
+characters. The ledger watch's probe and sweep failure lines use the same fixed `kind: detail`
+text (without the cap); its start-up errors (opening the operator's own database) still print
+their detail. Database-open detail is redacted with registered secrets before it is capped, and other
+SQLite failures report only the error code's description. A successful digest is reported as
+`ledger_digest_shadow` with its counts.
+
+The digest reads only the session's own canonical directory: a relative cwd or one that is not a
+directory is refused (`invalid_cwd`), and a non-UTF-8 directory is `cwd_unresolved`. Every
+user-controlled string in the rendered text passes one fingerprinted allowlist renderer: a queue
+name keeps only `[A-Za-z0-9._-]` and a blocked reason only `[A-Za-z0-9 ._,:-]`; every other
+character becomes `~`, and an altered or cut string ends with `~` plus 8 hex characters of
+SHA-256 of the raw bytes (`a~b~3f2a9c1d`), so two different raw strings never render the same (a
+raw `~` counts as altered; a cut string keeps the fingerprint after the cap-sized prefix). A
+leased or running row with no expiry shows `leased_no_expiry=N`; `(caps clamped)` means a digest
+cap was above its ceiling.
+
+Rows an earlier chela stored under another spelling of this directory are invisible to scoped
+reads. The model-bound text then carries only `hidden_legacy_rows: N [unknown=M]
+[scan_failed=<kind>]` — never a `≥` lower-bound marker, `(scan capped)`, a cross-project count
+or `--all-cwd`. The cap fact and the lower-bound (at-least) signal, with `cross_project`,
+`unresolvable_rows`, typed `unknown_causes` and `failed`, live in the structured `hidden_legacy`
+payload field and the stderr notice only; the payload also carries `clamped`. The legacy cwd scan
+reads its rows before touching the filesystem, never fails on a non-text cwd (counted as
+`unresolvable_rows`), and is memoized per process per database path read as raw bytes (so a
+non-UTF-8 path is memoized too; single-flight, failures included); the memo has no invalidation,
+so a legacy row written by another process after the first scan of this process is not seen
+until restart. Each process prints one stderr notice.
+
+### `ledger_watch` (`off` | `on`)
+
+`"ledger_watch": "off" | "on"` in `config.json`, or `CHELA_LEDGER_WATCH` (the env wins; an
+empty value in either place means unset). The default is `off`: no watch thread is spawned and
+the session is unchanged. In a `--proactive` session that is armed (no STOP file at start),
+`on` starts a `chela-ledger-watch` thread that keeps the task ledger of the session's canonical
+working directory healthy without a model turn. The thread owns its own read-write connection
+and read-only probe, scans the ledger's read-only digest when its next check is due, and sweeps
+every queue of that cwd whose lease expired (`lease_expires_ms <= now`, raw stored queue names,
+at most 64 queues per sweep, re-checked at least 5 s apart and at most 60 s apart, or as soon as
+the earliest lease expiry). WakeHub activity (a mail, background or timer offer, or an
+arm/disarm/pause gate change) also forces an early re-check, never sooner than the same 5 s
+floor or an active backoff; a probe error is logged once per failing transition and backs off
+300 s, and a sweep whose queues all fail with a non-lock error logs its failed count and the first
+error's fixed `kind: detail` text once per failing transition and backs off 300 s too (a clean sweep logs the recovery). A transient
+database lock (`SQLITE_BUSY`/`LOCKED`) on the writer is contention, not a fault: it is retried
+after a short 1 s delay instead of the 300 s backoff. A panic in the thread is logged once per
+failing transition and also backs off 300 s and waits (never a hot loop; the recovery is logged
+when a tick succeeds again). While a STOP file is active, or the hub is disarmed
+(`/proactive off`) or paused, the thread neither probes, sweeps nor offers a `Ledger` wake; it
+rechecks every 250 ms and resumes when the gate opens (a sweep that moved rows just before the
+gate closed still offers its `Ledger` wake once the gate re-opens). Each selected queue
+runs in its own `BEGIN IMMEDIATE` transaction through the existing `reclaim_expired`: an
+expired lease with attempts left returns to `queued`, one at `max_attempts` becomes `failed`
+with reason `lease_exhausted`, and a failing queue never discards results already committed or
+stops the other queues (the error is logged as a count and first error, never a raw queue
+name; one unreadable queue row is skipped and counted as failed). The sweep writes with actor
+`watch:<session id>`. When a sweep moved at least one row, the thread offers the existing wake
+source `Ledger`, which coalesces like mail and is rendered as `ledger: expired leases were
+reclaimed`; the new wave still goes through the usual STOP, goal and arming gates. The thread
+is stopped and joined when the session ends (a subscriber closer wakes it immediately). Hermetic
+runs force `off` and say so on stderr. A non-`--proactive` session never starts the thread.
+
 A blocked automatic compaction above 95% occupancy ends the turn rather than
 sending an oversized request. A blocked manual `/compact` prints only the
 hook's own block reason — on stderr, and in the text-mode pane as
@@ -743,8 +1705,8 @@ fields as `PreCompact`, but not `fail_mode`: `PostCompact` is advisory on
 every trigger, never blocking, so a config with `fail_mode` set on a
 `PostCompact` entry is rejected at startup rather than silently ignored. Its
 stdin carries the same `hook_event_name: "PostCompact"`, `trigger`,
-`session_id`, `cwd`, `custom_instructions` and `transcript_path` fields as
-`PreCompact`, plus
+`session_id`, `cwd`, `custom_instructions`, `transcript_path` and (when on)
+`ledger_digest` fields as `PreCompact`, plus
 `tokens_before`, `tokens_after` and `outcome` (the compaction's own outcome
 label). It runs only when compaction actually freed room — not on `Declined`
 or `NothingToSummarise`.

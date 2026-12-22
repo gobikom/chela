@@ -34,10 +34,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO=$(pwd)
-SHIM=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gatedeps.XXXXXX")
-TOOL_SHIM=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gatedeps.XXXXXX")
-PROBE_TREE=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gatedeps.XXXXXX")
-LOC_FIXTURE=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gatedeps.XXXXXX")
+# #63: children (and their bare `mktemp -d`) use the same scratch base as this harness,
+# so on the goko runner nothing lands in /tmp, where the host cleaner runs.
+export TMPDIR="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+SHIM=$(mktemp -d "$TMPDIR/gatedeps.XXXXXX")
+TOOL_SHIM=$(mktemp -d "$TMPDIR/gatedeps.XXXXXX")
+PROBE_TREE=$(mktemp -d "$TMPDIR/gatedeps.XXXXXX")
+LOC_FIXTURE=$(mktemp -d "$TMPDIR/gatedeps.XXXXXX")
 # One cleanup, registered once. The previous form reassigned `trap` four times as new
 # temporaries appeared, so each new resource depended on every later reassignment being
 # remembered — and an early `exit` between two of them leaked whatever had not been added yet.
@@ -119,6 +122,13 @@ EXTERNAL_TOOLS="jq yq"
 #                                run outside a hosted runner is its no-op arm — no module, no
 #                                tool. (ci/test-runs-on-split.sh is NOT listed: it needs PyYAML
 #                                and hard-fails without it.)
+#   provision-toolchain.sh       bash + rustup: installs the toolchain pinned by
+#                                ci/rust-toolchain.version and exports RUSTUP_TOOLCHAIN; a
+#                                no-arg run outside GitHub Actions is its no-op arm — no
+#                                third-party module (chela#146).
+#   test-release-publish.sh     bash + coreutils over a fake `gh` in a scratch dir; no python, no
+#                                network (chela#272). (ci/test-release-workflow.sh needs PyYAML
+#                                and hard-fails without it, so it is not listed.)
 #   test-ci-provision.sh         its self-test: bash + coreutils (sed, grep) over stubs in
 #                                scratch dirs; no python, no network, no sudo.
 NO_DEPS_ALLOWLIST="
@@ -147,6 +157,8 @@ scripts/repro-busy-paste.sh
 ci/test-ci-selftest-scope.sh
 scripts/ci-provision.sh
 ci/test-ci-provision.sh
+ci/provision-toolchain.sh
+ci/test-release-publish.sh
 "
 # chela#876 PR-A: repro-busy-paste.sh is a repro TOOL, not a gate — it exits 0 by
 # design when any prerequisite (CHELA_REPRO=1 opt-in, tmux, a built CHELA_BIN) is
@@ -163,11 +175,15 @@ ci/test-ci-provision.sh
 #   gate-rules-guard.sh       needs <base-ref> <head-ref>; pure bash + git (chela#417)
 #   bench-branch-check.sh     needs <files.tsv> <count> <branch>; pure bash + grep/tr (chela#647)
 #   ci-heavy.sh               needs a command; exercised by ci/test-local-gates.sh
+#   ci-test.sh                runs the workspace tests (cargo test / nextest): invoking it
+#                             would run the whole suite, not probe a dependency; exercised by
+#                             ci/test-ci-provision.sh (P15-P17)
 #   ci-selftest-scope.sh      needs a command (no-arg run is a usage error, exit 2); bash + git
 #                             + coreutils/awk; exercised by ci/test-ci-selftest-scope.sh (batch BCI)
 NOT_DEPENDENCY_TESTABLE="
 scripts/ci-heavy.sh
 scripts/ci-selftest-scope.sh
+scripts/ci-test.sh
 scripts/bench-separation-gate.sh
 scripts/gate-rules-guard.sh
 scripts/bench-branch-check.sh
@@ -732,7 +748,7 @@ mod tests {
 }
 RS
 loc_fixture_budget() {  # $1 = test-LOC baseline for the probe crate
-  printf '[budgets]\nprobe = 1000\n\n[total]\nmax = 1000\n\n[test_loc_baseline]\nprobe = %s\n' "$1" \
+  printf '[budgets]\nprobe = 1000\n\n[test_loc_baseline]\nprobe = %s\n' "$1" \
     > "$LOC_FIXTURE/loc-budget.toml"
 }
 loc_fixture_budget 0
@@ -912,6 +928,16 @@ else
   echo "  which would make every 'hard-fails' result above meaningless."
   exit 1
 fi
+
+# #63 self-check: a child's bare `mktemp -d` lands under the scratch base (TMPDIR), not /tmp.
+# The probe lives in $PROBE_TREE (not scripts/ or ci/), so enumeration is unaffected.
+TMP_PROBE="$PROBE_TREE/tmpdir-probe.sh"
+printf '#!/usr/bin/env bash\nset -eu\nd=$(mktemp -d)\nrmdir "$d"\nprintf "%%s" "$(cd "$(dirname "$d")" && pwd -P)"\n' > "$TMP_PROBE"
+chmod 0700 "$TMP_PROBE"
+want=$(cd "$TMPDIR" && pwd -P)
+got=$(PYTHONPATH="$SHIM" PATH="$TOOL_SHIM:$PATH" "$TMP_PROBE") || { echo "GATE-DEPS FAILED: tmpdir probe could not run"; exit 2; }
+[ "$got" = "$want" ] || { echo "GATE-DEPS FAIL: a child's bare mktemp -d lands in $got, not the scratch base $want"; exit 1; }
+echo "GATE-DEPS ok:   a child's bare mktemp -d lands under the scratch base"
 
 # Declared versus examined. `checked + skipped` must account for every enumerated script bar
 # this harness itself; if it does not, the loop above silently stopped short of the list it

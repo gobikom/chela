@@ -49,6 +49,73 @@ pub struct CompactHookPayload<'a> {
     /// it. Empty when there is no session text or the file could not be
     /// written — the hook then sees `""`, the same as "no transcript".
     pub transcript_path: &'a str,
+    /// chela#43 P6-b (shadow): the ledger digest, or the kind of its failure. `None` means the
+    /// mode is off (or hermetic) and leaves the hook JSON exactly as it was.
+    pub ledger_digest: Option<&'a LedgerDigestField>,
+}
+
+/// The `ledger_digest` field of a compact hook's stdin JSON. Informational: no hook may rely on
+/// it for safety, and `text` is untrusted worker text, sanitized but not prompt-safe.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LedgerDigestPayload {
+    pub text: String,
+    pub queues: u32,
+    /// Tasks `leased` or `running`.
+    pub in_flight: u64,
+    pub expired_unreclaimed: u64,
+    pub truncated: bool,
+    /// A digest cap was above its ceiling and the ceiling was used.
+    pub clamped: bool,
+    /// What a scoped read cannot see (chela#127, chela#134). Structured only: the prompt-bound
+    /// `text` carries the scoped marker and never the cross-project counts.
+    pub hidden_legacy: LedgerDigestHiddenLegacy,
+}
+
+/// `hidden_legacy` in the structured digest payload (chela#134).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LedgerDigestHiddenLegacy {
+    /// Rows stored under another spelling that resolves to this cwd.
+    pub rows: u64,
+    /// Rows stored under an unresolved lexical alias of this cwd.
+    pub unknown: u64,
+    /// Unresolved rows under a spelling that is not an alias of this cwd (another project).
+    pub cross_project: u64,
+    pub capped: bool,
+    /// The scan failure cause, `other(<code>)` keeping the SQLite result code.
+    pub failed: Option<String>,
+    /// Typed resolve causes behind the scoped `unknown` rows only.
+    pub unknown_causes: LedgerDigestUnknownCauses,
+    /// Stored `cwd` values that are not text / not UTF-8 (never fatal to the scan).
+    pub unresolvable_rows: u64,
+}
+
+/// [`LedgerDigestHiddenLegacy::unknown_causes`] (chela#134 Low: typed resolve errors).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LedgerDigestUnknownCauses {
+    pub missing: u64,
+    pub not_absolute: u64,
+    pub not_a_directory: u64,
+    pub permission: u64,
+    pub symlink_loop: u64,
+    pub other: u64,
+}
+
+/// The `ledger_digest` value: the digest, or `{"error": "<kind>"}` when it could not be made, so
+/// a comparator can tell a failed digest from an empty one. `kind` is a fixed token, never
+/// ledger text.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+pub enum LedgerDigestField {
+    Digest(LedgerDigestPayload),
+    Failed { error: &'static str },
+}
+
+/// `input` plus the optional `ledger_digest` key.
+fn compact_input(mut input: serde_json::Value, p: &CompactHookPayload<'_>) -> String {
+    if let (Some(d), Some(obj)) = (p.ledger_digest, input.as_object_mut()) {
+        obj.insert("ledger_digest".into(), serde_json::json!(d));
+    }
+    input.to_string()
 }
 
 /// chela#844 W3-3 re-plan (Invariant O): what a PreCompact gate decided, as a
@@ -244,8 +311,8 @@ impl HookEngine {
             "cwd": p.cwd,
             "custom_instructions": p.custom_instructions,
             "transcript_path": p.transcript_path,
-        })
-        .to_string();
+        });
+        let input = compact_input(input, p);
         let mut matched_any = false;
         // chela#986 R2: every failing hook's reason is kept, not just the first.
         let mut infra: Vec<String> = Vec::new();
@@ -355,8 +422,8 @@ impl HookEngine {
             "tokens_before": tokens_before,
             "tokens_after": tokens_after,
             "outcome": outcome,
-        })
-        .to_string();
+        });
+        let input = compact_input(input, p);
         let mut output = String::new();
         let mut failure: Option<String> = None;
         for hook in &self.post_compact {
@@ -1040,6 +1107,7 @@ mod tests {
             cwd: "/tmp",
             custom_instructions: "remember this",
             transcript_path: "/tmp/t.jsonl",
+            ledger_digest: None,
         }
     }
 
@@ -1538,7 +1606,11 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut planted: Vec<&str> = chela_policy::child_env::CREDENTIAL_ENV_KEYS.to_vec();
-        planted.extend(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]);
+        planted.extend([
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CHELA_IRREVERSIBLE_GRANT",
+        ]);
         let control = "B49_HOOK_CONTROL";
         let saved: Vec<(&str, Option<std::ffi::OsString>)> = planted
             .iter()
@@ -1577,6 +1649,131 @@ mod tests {
     }
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A PreCompact and a PostCompact hook that each write their stdin to `<dir>/<event>.json`.
+    fn capture_engine(dir: &std::path::Path) -> HookEngine {
+        let rec = |name: &str| CompactHookConfig {
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                format!("cat > '{}/{name}.json'", dir.display()),
+            ],
+            ..compact_hook("true")
+        };
+        HookEngine::new(HooksSection {
+            pre_compact: vec![rec("pre")],
+            post_compact: vec![rec("post")],
+            ..Default::default()
+        })
+    }
+
+    fn capture_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("chela-hooks-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn captured(dir: &std::path::Path, name: &str) -> String {
+        std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap()
+    }
+
+    #[test]
+    fn off_hook_payload_unchanged() {
+        let dir = capture_dir("off");
+        let engine = capture_engine(&dir);
+        let p = payload("manual");
+        assert_eq!(engine.run_pre_compact(&p), PreCompactOutcome::Allow);
+        let _ = engine.run_post_compact(&p, 10, 4, "compacted");
+        // Golden: the exact bytes of the payload before P6-b.
+        assert_eq!(
+            captured(&dir, "pre"),
+            r#"{"custom_instructions":"remember this","cwd":"/tmp","hook_event_name":"PreCompact","session_id":"session-1","transcript_path":"/tmp/t.jsonl","trigger":"manual"}"#
+        );
+        assert_eq!(
+            captured(&dir, "post"),
+            r#"{"custom_instructions":"remember this","cwd":"/tmp","hook_event_name":"PostCompact","outcome":"compacted","session_id":"session-1","tokens_after":4,"tokens_before":10,"transcript_path":"/tmp/t.jsonl","trigger":"manual"}"#
+        );
+    }
+
+    #[test]
+    fn shadow_payload_adds_only_the_digest_field() {
+        let dir = capture_dir("shadow");
+        let engine = capture_engine(&dir);
+        let digest = LedgerDigestField::Digest(LedgerDigestPayload {
+            text: "queue q: queued=1\n".into(),
+            queues: 1,
+            in_flight: 2,
+            expired_unreclaimed: 3,
+            truncated: true,
+            clamped: true,
+            hidden_legacy: LedgerDigestHiddenLegacy {
+                rows: 4,
+                unknown: 5,
+                cross_project: 6,
+                capped: false,
+                failed: Some("other(261)".into()),
+                unknown_causes: LedgerDigestUnknownCauses {
+                    missing: 1,
+                    not_absolute: 2,
+                    not_a_directory: 0,
+                    permission: 0,
+                    symlink_loop: 0,
+                    other: 3,
+                },
+                unresolvable_rows: 7,
+            },
+        });
+        let p = CompactHookPayload {
+            ledger_digest: Some(&digest),
+            ..payload("auto")
+        };
+        let _ = engine.run_pre_compact(&p);
+        let _ = engine.run_post_compact(&p, 10, 4, "compacted");
+        let want = serde_json::json!({
+            "text": "queue q: queued=1\n", "queues": 1, "in_flight": 2,
+            "expired_unreclaimed": 3, "truncated": true, "clamped": true,
+            "hidden_legacy": {
+                "rows": 4, "unknown": 5, "cross_project": 6, "capped": false,
+                "failed": "other(261)",
+                "unknown_causes": {
+                    "missing": 1, "not_absolute": 2, "not_a_directory": 0,
+                    "permission": 0, "symlink_loop": 0, "other": 3
+                },
+                "unresolvable_rows": 7
+            }
+        });
+        for name in ["pre", "post"] {
+            let mut v: serde_json::Value = serde_json::from_str(&captured(&dir, name)).unwrap();
+            assert_eq!(
+                v.as_object_mut().unwrap().remove("ledger_digest"),
+                Some(want.clone())
+            );
+            assert_eq!(v["trigger"], "auto");
+            assert_eq!(v["session_id"], "session-1");
+        }
+    }
+
+    #[test]
+    fn failed_digest_is_an_error_field_not_an_absent_one() {
+        let dir = capture_dir("failed");
+        let engine = capture_engine(&dir);
+        let field = LedgerDigestField::Failed {
+            error: "missing_db",
+        };
+        let p = CompactHookPayload {
+            ledger_digest: Some(&field),
+            ..payload("auto")
+        };
+        let _ = engine.run_pre_compact(&p);
+        let _ = engine.run_post_compact(&p, 10, 4, "compacted");
+        for name in ["pre", "post"] {
+            let v: serde_json::Value = serde_json::from_str(&captured(&dir, name)).unwrap();
+            assert_eq!(
+                v["ledger_digest"],
+                serde_json::json!({"error": "missing_db"})
+            );
+        }
+    }
 
     #[cfg(target_os = "linux")]
     fn sig_blocked(status: &str) -> u64 {

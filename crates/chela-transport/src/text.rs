@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -446,15 +446,25 @@ pub fn flush_notes_shared(renderer: &Mutex<TextRenderer>) {
     with_shared(renderer, TextRenderer::drain_agent_notes);
 }
 
-/// Best-effort forced-exit flush: bound the caller's wait even if the terminal stalls.
-pub fn flush_notes_shared_bounded(renderer: &Arc<Mutex<TextRenderer>>, wait: Duration) -> bool {
-    let renderer = Arc::clone(renderer);
+/// Best-effort forced-exit flush: bound the caller's wait even if the terminal stalls. The
+/// helper upgrades, flushes and releases the renderer, so its destructor (a spinner join,
+/// stderr writes) never runs on the caller (chela#60 item 2). chela#80 item 3: the note
+/// lines go to the bounded stderr writer resolved HERE, on the caller (a test override is
+/// thread-local, so the helper could not see it), and moved into the helper.
+pub fn flush_notes_weak_bounded(renderer: Weak<Mutex<TextRenderer>>, wait: Duration) -> bool {
+    let writer = chela_policy::bounded_stderr::stderr_writer();
     let (done, finished) = std::sync::mpsc::channel();
     let spawned = thread::Builder::new().spawn(move || {
-        flush_notes_shared(&renderer);
-        let _ = done.send(());
+        // chela#80 item 11: true only when the notes were drained and written (or the
+        // renderer is already gone, so nothing is queued); a renderer that stayed busy
+        // past `with_shared`'s ~100 ms leaves them queued, which the caller must report.
+        let delivered = match renderer.upgrade() {
+            Some(renderer) => with_shared(&renderer, |r| r.drain_agent_notes_to(Some(writer))),
+            None => true,
+        };
+        let _ = done.send(delivered);
     });
-    spawned.is_ok() && finished.recv_timeout(wait).is_ok()
+    spawned.is_ok() && finished.recv_timeout(wait).unwrap_or(false)
 }
 
 /// Run `f` on the shared renderer within ~100 ms; `false` if it was busy or `f` panicked.
@@ -723,9 +733,15 @@ impl TextRenderer {
     /// R2 I2: write the queued notes above the block, in order (also at the idle prompt
     /// and off a TTY: a diagnostic is never dropped).
     fn drain_agent_notes(&mut self) {
+        self.drain_agent_notes_to(None);
+    }
+
+    /// [`drain_agent_notes`](Self::drain_agent_notes) writing the note lines to `out` when
+    /// given (the forced-exit flush's bounded writer, chela#80 item 3).
+    fn drain_agent_notes_to(&mut self, out: Option<Box<dyn Write + Send>>) {
         let notes = self.take_agent_notes();
         if !notes.is_empty() {
-            self.write_notes(&notes);
+            self.write_notes_to(&notes, out);
         }
     }
 
@@ -1941,6 +1957,12 @@ impl TextRenderer {
 
     /// `write_note` for several lines under one lift and re-pin.
     fn write_notes(&mut self, notes: &[impl AsRef<str>]) {
+        self.write_notes_to(notes, None);
+    }
+
+    /// [`write_notes`](Self::write_notes) with the note lines going to `out` instead of the
+    /// terminal's stderr when given; the block lift and re-pin still use the terminal.
+    fn write_notes_to(&mut self, notes: &[impl AsRef<str>], out: Option<Box<dyn Write + Send>>) {
         let resume = self.running_spinner();
         self.stop_spinner();
         let left = self.take_prompt_left();
@@ -1948,7 +1970,7 @@ impl TextRenderer {
         if pinned {
             self.clear_status_block();
         }
-        let mut err = self.term(true);
+        let mut err = self.note_sink(out);
         for note in notes {
             let _ = writeln!(err, "{}", note.as_ref());
         }
@@ -1988,6 +2010,19 @@ impl TextRenderer {
     fn running_spinner(&self) -> Option<(String, Instant)> {
         (self.spinner_handle.is_some() && !self.spinner_stop.load(Ordering::Relaxed))
             .then(|| (self.spinner_label.clone(), self.spinner_started))
+    }
+
+    /// Where note lines go: `out` when given, else the terminal's stderr; in tests the fake
+    /// terminal still wins when installed.
+    fn note_sink(&self, out: Option<Box<dyn Write + Send>>) -> Box<dyn Write> {
+        #[cfg(test)]
+        if self.tty.is_some() {
+            return self.term(true);
+        }
+        match out {
+            Some(writer) => writer,
+            None => self.term(true),
+        }
     }
 
     /// The terminal: stdout, or stderr for notes; in tests the fake one when installed.
@@ -3662,6 +3697,8 @@ fn compact_notice_line(code: &str, reason: Option<&str>) -> (&'static str, Strin
             with("⚠ /compact: no transcript for the hooks (transcript_path empty)"),
         ),
         "compact_noop" => ("2", with("/compact: nothing to compact yet")),
+        "ledger_digest_shadow" => ("2", with("/compact: ledger digest (shadow)")),
+        "ledger_digest_shadow_failed" => ("33", with("⚠ /compact: ledger digest (shadow) failed")),
         "compact_interrupted" => ("33", with("⚠ /compact: interrupted — history untouched")),
         other => ("33", with(&format!("⚠ /compact: {other}"))),
     }
@@ -4961,6 +4998,18 @@ second line",
                 Some("  "),
                 "31",
                 "✗ /compact blocked by PreCompact hook",
+            ),
+            (
+                "ledger_digest_shadow",
+                Some("queues=1"),
+                "2",
+                "/compact: ledger digest (shadow): queues=1",
+            ),
+            (
+                "ledger_digest_shadow_failed",
+                Some("no"),
+                "33",
+                "⚠ /compact: ledger digest (shadow) failed: no",
             ),
             ("brand_new", Some("x"), "33", "⚠ /compact: brand_new: x"),
         ];
@@ -8215,6 +8264,10 @@ mod bux_goldens {
     /// step clock is frozen, so the header never depends on how fast the test runs.
     fn renderer(cols: usize) -> TextRenderer {
         let mut r = TextRenderer::with_settings(false, cols);
+        // Raw `io::stdout()` bypasses libtest's capture and floods the CI log (the run-summary
+        // sweep alone wrote ~77k lines); the fake tty swallows the bytes, goldens use
+        // `record_lines`.
+        r.tty = Some(Arc::new(Mutex::new(Vec::new())));
         r.record_lines();
         r.render_turn_start(1);
         r.turn_start = Instant::now().checked_sub(Duration::from_secs(90));
@@ -9289,7 +9342,8 @@ mod bux4_tests {
         let (done, result) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let started = Instant::now();
-            let completed = flush_notes_shared_bounded(&renderer, Duration::from_millis(100));
+            let completed =
+                flush_notes_weak_bounded(Arc::downgrade(&renderer), Duration::from_millis(100));
             let _ = done.send((completed, started.elapsed()));
         });
         let (completed, elapsed) = result
@@ -9310,12 +9364,12 @@ mod bux4_tests {
             .unwrap()
             .push("normal bounded note".into());
         let renderer = Arc::new(Mutex::new(r));
-        assert!(flush_notes_shared_bounded(
-            &renderer,
+        assert!(flush_notes_weak_bounded(
+            Arc::downgrade(&renderer),
             Duration::from_millis(200)
         ));
-        assert!(flush_notes_shared_bounded(
-            &renderer,
+        assert!(flush_notes_weak_bounded(
+            Arc::downgrade(&renderer),
             Duration::from_millis(200)
         ));
         let bytes = tty.lock().unwrap();
@@ -9324,6 +9378,44 @@ mod bux4_tests {
                 .matches("normal bounded note")
                 .count(),
             1
+        );
+    }
+
+    /// chela#80 item 3: the forced flush's helper thread writes the queued notes to the writer
+    /// the CALLER resolved (the bounded stderr writer, here the test override), not to the
+    /// real stderr it used to reach through `term(true)`.
+    #[test]
+    fn forced_flush_helper_writes_to_the_resolved_writer() {
+        #[derive(Clone)]
+        struct Recorder(Arc<Mutex<Vec<u8>>>);
+        impl Write for Recorder {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let recorder = Recorder(Arc::default());
+        let factory = recorder.clone();
+        chela_policy::bounded_stderr::set_stderr_for_tests(Some(std::rc::Rc::new(move || {
+            Box::new(factory.clone())
+        })));
+        let r = TextRenderer::new();
+        r.agent_note_inbox()
+            .lock()
+            .unwrap()
+            .push("resolved writer note".into());
+        let renderer = Arc::new(Mutex::new(r));
+        let completed = flush_notes_weak_bounded(Arc::downgrade(&renderer), Duration::from_secs(2));
+        chela_policy::bounded_stderr::set_stderr_for_tests(None);
+        assert!(completed);
+        let text = String::from_utf8_lossy(&recorder.0.lock().unwrap()).into_owned();
+        assert_eq!(
+            text.matches("resolved writer note").count(),
+            1,
+            "the resolved writer saw: {text:?}"
         );
     }
 

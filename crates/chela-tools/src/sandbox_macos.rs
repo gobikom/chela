@@ -5,7 +5,7 @@
 //! mechanism without a passing probe refuses bash.
 
 use super::{
-    cached_probe, host_command, next_probe_dir, refused_launcher, run_probe, trust_check_owned_by,
+    cached_probe, host_command, next_probe_dir, refused_launcher, run_probe, trust_check,
     FilesystemIsolationMode, LinuxSandboxCommand, ProbeResult, ProbeState, SandboxRequest,
     SandboxStatus, CONFINEMENT_ARGV0, INNER_SCRIPT, PROBE_RETHROTTLE, PROBE_TIMEOUT,
     PROBE_WAIT_BOUND, TRUSTED_PATH,
@@ -18,7 +18,7 @@ const SANDBOX_EXEC_DIRS: [&str; 1] = ["/usr/bin"];
 
 /// Deny by default. The workspace enters only as `(param "WS")`, set by `-D WS=<path>`: the
 /// path is never spliced into this text, so no workspace name can add a rule (B14).
-macro_rules! sbpl_base {
+macro_rules! sbpl_head {
     () => {
         r#"(version 1)
 (deny default)
@@ -29,17 +29,34 @@ macro_rules! sbpl_base {
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.logd") (global-name "com.apple.system.notification_center"))
 (allow file-read-metadata)
 (allow file-read* (literal "/") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/System") (subpath "/Library") (subpath "/private/etc") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom") (subpath (param "WS")))
-(deny file-read* (subpath "/usr/local/var") (subpath "/usr/local/etc") (subpath "/Library/Application Support") (subpath "/Library/Preferences") (subpath "/Library/Keychains"))
+"#
+    };
+}
+macro_rules! sbpl_tail {
+    () => {
+        r#"(deny file-read* (subpath "/usr/local/var") (subpath "/usr/local/etc") (subpath "/Library/Application Support") (subpath "/Library/Preferences") (subpath "/Library/Keychains"))
 (allow file-read* (subpath (param "WS")))
 (allow file-write* (literal "/dev/null"))
 "#
     };
 }
-const READ_ONLY_PROFILE: &str = sbpl_base!();
-const WORKSPACE_WRITE_PROFILE: &str = concat!(
-    sbpl_base!(),
-    "(allow file-write* (subpath (param \"WS\")))\n"
-);
+macro_rules! ws_write_rule {
+    () => {
+        "(allow file-write* (subpath (param \"WS\")))\n"
+    };
+}
+/// chela#285: read-only, one subpath, named only through `(param "GITCOMMON")`. It sits BEFORE
+/// the deny line (the last matching rule wins), so the denied subpaths stay denied.
+macro_rules! git_rule {
+    () => {
+        "(allow file-read* (subpath (param \"GITCOMMON\")))\n"
+    };
+}
+const READ_ONLY_PROFILE: &str = concat!(sbpl_head!(), sbpl_tail!());
+const WORKSPACE_WRITE_PROFILE: &str = concat!(sbpl_head!(), sbpl_tail!(), ws_write_rule!());
+const READ_ONLY_GIT_PROFILE: &str = concat!(sbpl_head!(), git_rule!(), sbpl_tail!());
+const WORKSPACE_WRITE_GIT_PROFILE: &str =
+    concat!(sbpl_head!(), git_rule!(), sbpl_tail!(), ws_write_rule!());
 
 /// `$1` workspace, `$2` a canary outside it, `$3` 1 when the workspace must be writable. Each
 /// check has a positive control, so a profile that is merely too tight reads as unsupported.
@@ -75,7 +92,7 @@ pub(super) fn unsupported_reason() -> Option<String> {
 }
 
 fn probe() -> ProbeResult {
-    match trust_check_owned_by("sandbox-exec", &SANDBOX_EXEC_DIRS, None, 0) {
+    match trust_check("sandbox-exec", &SANDBOX_EXEC_DIRS, None) {
         Ok(bin) => probe_at(&bin, next_probe_dir(), &mut |c| run_probe(c, PROBE_TIMEOUT)),
         Err(e) => {
             let message = format!(
@@ -191,7 +208,7 @@ pub(super) fn build(
         return None;
     }
     Some(
-        match trust_check_owned_by("sandbox-exec", &SANDBOX_EXEC_DIRS, Some(cwd), 0) {
+        match trust_check("sandbox-exec", &SANDBOX_EXEC_DIRS, Some(cwd)) {
             Ok(bin) => build_at(&bin, command, cwd, status),
             Err(e) => refused_launcher(&e.message),
         },
@@ -206,9 +223,23 @@ pub(super) fn build_at(
     cwd: &Path,
     status: &SandboxStatus,
 ) -> LinuxSandboxCommand {
-    let profile = match status.filesystem_mode {
-        FilesystemIsolationMode::WorkspaceOnly => WORKSPACE_WRITE_PROFILE,
-        FilesystemIsolationMode::WorkspaceReadOnly => READ_ONLY_PROFILE,
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    build_at_home(bin, command, cwd, status, home.as_deref())
+}
+
+/// [`build_at`] with the host HOME passed in, so tests need no process environment.
+pub(super) fn build_at_home(
+    bin: &Path,
+    command: &str,
+    cwd: &Path,
+    status: &SandboxStatus,
+    home: Option<&Path>,
+) -> LinuxSandboxCommand {
+    let (plain, with_git) = match status.filesystem_mode {
+        FilesystemIsolationMode::WorkspaceOnly => {
+            (WORKSPACE_WRITE_PROFILE, WORKSPACE_WRITE_GIT_PROFILE)
+        }
+        FilesystemIsolationMode::WorkspaceReadOnly => (READ_ONLY_PROFILE, READ_ONLY_GIT_PROFILE),
         _ => return refused_launcher("filesystem mode has no macOS profile"),
     };
     let resolved = match cwd.canonicalize() {
@@ -226,18 +257,28 @@ pub(super) fn build_at(
     if ws == "/" {
         return refused_launcher("the filesystem root cannot be the confined workspace");
     }
-    let args = [
-        "-p",
-        profile,
-        "-D",
-        &format!("WS={ws}"),
-        "/bin/sh",
-        "-c",
-        INNER_SCRIPT,
-        CONFINEMENT_ARGV0,
-        &ws,
-        command,
-    ];
+    // chela#285: the git common dir of a linked worktree, read-only, as a `-D` value only.
+    let git = super::worktree::common_grant(&resolved, home);
+    let mut args: Vec<String> = ["-p", if git.is_some() { with_git } else { plain }, "-D"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    args.push(format!("WS={ws}"));
+    if let Some(common) = &git {
+        args.extend(["-D".to_owned(), format!("GITCOMMON={common}")]);
+    }
+    args.extend(
+        [
+            "/bin/sh",
+            "-c",
+            INNER_SCRIPT,
+            CONFINEMENT_ARGV0,
+            &ws,
+            command,
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
     let env = [
         ("HOME", cwd.join(".sandbox-home").display().to_string()),
         ("TMPDIR", cwd.join(".sandbox-tmp").display().to_string()),
@@ -250,9 +291,13 @@ pub(super) fn build_at(
     ];
     LinuxSandboxCommand {
         program: bin.display().to_string(),
-        args: args.iter().map(|a| (*a).to_string()).collect(),
+        args,
         env: env.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
         refusal: None,
+        notes: git
+            .map(|_| super::worktree::GRANT_NOTE.to_owned())
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -268,6 +313,9 @@ mod tests {
             ..SandboxStatus::default()
         }
     }
+
+    const WW: FilesystemIsolationMode = FilesystemIsolationMode::WorkspaceOnly;
+    const RO: FilesystemIsolationMode = FilesystemIsolationMode::WorkspaceReadOnly;
 
     fn request(mode: FilesystemIsolationMode) -> SandboxRequest {
         SandboxRequest {
@@ -458,6 +506,91 @@ mod tests {
         );
     }
 
+    /// chela#285 B3: a valid linked worktree adds the git profile and one `-D GITCOMMON=<C>`;
+    /// C is data only, even when its name tries to be SBPL.
+    #[cfg(unix)]
+    #[test]
+    fn b285_build_at_grants_common_as_param() {
+        use super::super::worktree::tests::Fx;
+        let f = Fx::named("macos-param", "m \"x\") (allow file-write*)");
+        let bin = Path::new("/usr/bin/sandbox-exec");
+        for (mode, plain, git) in [
+            (WW, WORKSPACE_WRITE_PROFILE, WORKSPACE_WRITE_GIT_PROFILE),
+            (RO, READ_ONLY_PROFILE, READ_ONLY_GIT_PROFILE),
+        ] {
+            let launch = build_at_home(bin, "true", &f.ws, &status(mode), Some(&f.home));
+            assert_eq!(launch.args[1], git, "the git variant");
+            let want = format!("GITCOMMON={}", f.c.display());
+            assert!(launch.args.windows(2).any(|w| w[0] == "-D" && w[1] == want));
+            assert!(
+                !launch.args[1].contains(f.c.to_str().unwrap()),
+                "C is not in the profile"
+            );
+            assert!(!launch.args[1].contains("(allow file-write*)"));
+            assert!(launch.restricts_filesystem() && launch.notes.len() == 1);
+            assert!(
+                !launch.notes[0].contains(f.c.to_str().unwrap()),
+                "the note names no path"
+            );
+            let none = build_at_home(bin, "true", &f.ws, &status(mode), None);
+            assert_eq!(none.args[1], plain, "no HOME, no grant");
+            assert!(none.notes.is_empty() && !none.args.iter().any(|a| a.starts_with("GITCOMMON")));
+        }
+    }
+
+    /// chela#285 B15/B18: the grant sits before the deny line, adds one read rule and no write.
+    #[test]
+    fn b285_git_profiles_add_one_read_rule_before_the_denies() {
+        for (plain, git) in [
+            (READ_ONLY_PROFILE, READ_ONLY_GIT_PROFILE),
+            (WORKSPACE_WRITE_PROFILE, WORKSPACE_WRITE_GIT_PROFILE),
+        ] {
+            let rule = "(allow file-read* (subpath (param \"GITCOMMON\")))\n";
+            assert_eq!(git.matches(rule).count(), 1);
+            assert_eq!(git.matches("GITCOMMON").count(), 1);
+            assert_eq!(git.replacen(rule, "", 1), plain, "nothing else changed");
+            assert!(git.find(rule).unwrap() < git.find("(deny file-read*").unwrap());
+            assert!(!plain.contains("GITCOMMON"));
+        }
+        assert_eq!(
+            READ_ONLY_GIT_PROFILE
+                .matches("file-write* (subpath")
+                .count(),
+            0
+        );
+        assert_eq!(
+            WORKSPACE_WRITE_GIT_PROFILE
+                .matches("file-write* (subpath")
+                .count(),
+            1
+        );
+    }
+
+    /// chela#285 B17: allow-list mode and the other off states grant nothing.
+    #[cfg(unix)]
+    #[test]
+    fn b285_off_and_allow_list_unchanged() {
+        use super::super::worktree::tests::Fx;
+        let f = Fx::new("macos-off");
+        let bin = Path::new("/usr/bin/sandbox-exec");
+        let on = build_at_home(bin, "true", &f.ws, &status(WW), Some(&f.home));
+        assert!(
+            on.args.iter().any(|a| a.starts_with("GITCOMMON=")),
+            "control"
+        );
+        let allow = build_at_home(
+            bin,
+            "true",
+            &f.ws,
+            &status(FilesystemIsolationMode::AllowList),
+            Some(&f.home),
+        );
+        assert!(allow.refusal.is_some() && allow.args.is_empty() && allow.notes.is_empty());
+        let mut inactive = status(WW);
+        inactive.filesystem_active = false;
+        assert!(build("true", &f.ws, &inactive).is_none());
+    }
+
     /// The probe script's own leak lines carry the confine tag, which classifies as a refusal,
     /// not a retry; without the tag the same stderr stays "will retry".
     #[test]
@@ -576,9 +709,6 @@ mod tests {
             }
         }
 
-        const WW: FilesystemIsolationMode = FilesystemIsolationMode::WorkspaceOnly;
-        const RO: FilesystemIsolationMode = FilesystemIsolationMode::WorkspaceReadOnly;
-
         /// The real probe runs against the real `sandbox-exec` and passes.
         #[test]
         fn b15_the_real_probe_passes_on_this_host() {
@@ -652,6 +782,134 @@ mod tests {
             assert!(f.run(WW, "echo hi > inside").status.success());
             assert!(f.ws.join("inside").exists());
             assert!(!f.run(WW, &format!("echo x > '{other}'")).status.success());
+        }
+
+        /// A real `git worktree add` fixture: the workspace is the linked worktree `wt`, its
+        /// common dir is `main/.git`. Git runs with its own env only (no process env change).
+        struct Wt {
+            base: PathBuf,
+            main: PathBuf,
+            wt: PathBuf,
+            home: PathBuf,
+        }
+
+        impl Wt {
+            fn new(tag: &str) -> Self {
+                let raw = std::env::temp_dir()
+                    .join(format!("chela-285-real-{tag}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&raw);
+                super::super::super::worktree::tests::mkdir(&raw);
+                let base = raw.canonicalize().unwrap();
+                let (main, wt, home) = (base.join("main"), base.join("wt"), base.join("home"));
+                for dir in [&main, &home] {
+                    super::super::super::worktree::tests::mkdir(dir);
+                }
+                let git = |dir: &Path, args: &[&str]| {
+                    let out = Command::new("git")
+                        .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                        .args(args)
+                        .current_dir(dir)
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("HOME", &home)
+                        .output()
+                        .unwrap();
+                    assert!(out.status.success(), "git {args:?}: {out:?}");
+                };
+                git(&main, &["init", "-q", "-b", "main"]);
+                git(&main, &["commit", "-q", "--allow-empty", "-m", "first"]);
+                git(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+                Self {
+                    base,
+                    main,
+                    wt,
+                    home,
+                }
+            }
+
+            fn run(&self, mode: FilesystemIsolationMode, command: &str) -> Output {
+                let bin = Path::new("/usr/bin/sandbox-exec");
+                let launch = build_at_home(bin, command, &self.wt, &status(mode), Some(&self.home));
+                assert!(launch.refusal.is_none(), "{:?}", launch.refusal);
+                Command::new(&launch.program)
+                    .args(&launch.args)
+                    .env_clear()
+                    .envs(launch.env.iter().map(|(k, v)| (k, v)))
+                    .current_dir("/")
+                    .output()
+                    .unwrap()
+            }
+
+            fn common(&self) -> String {
+                self.main.join(".git").display().to_string()
+            }
+        }
+
+        impl Drop for Wt {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.base);
+            }
+        }
+
+        /// chela#285 B1: in read-only mode the worktree's git metadata is readable, never
+        /// writable, and nothing else outside the workspace opens up.
+        #[test]
+        fn b285_worktree_git_reads_under_read_only() {
+            let f = Wt::new("ro");
+            let c = f.common();
+            // `/usr/bin/git` is an Xcode shim the profile does not reach, so the reads git
+            // would make (HEAD, refs, objects, the worktree's own dir) are made with `cat`/`ls`.
+            let head = f.run(RO, &format!("cat '{c}/HEAD'"));
+            assert_eq!(
+                String::from_utf8_lossy(&head.stdout).trim(),
+                "ref: refs/heads/main"
+            );
+            assert!(f
+                .run(RO, &format!("ls '{c}/objects' '{c}/worktrees/wt/HEAD'"))
+                .status
+                .success());
+            assert!(f
+                .run(RO, &format!("cat '{c}/refs/heads/main'"))
+                .status
+                .success());
+            assert!(!f.run(RO, &format!("touch '{c}/x'")).status.success());
+            assert!(!f.main.join(".git/x").exists());
+            let sibling = f.main.join("seed");
+            std::fs::write(&sibling, "seed").unwrap();
+            assert!(!f
+                .run(RO, &format!("cat '{}'", sibling.display()))
+                .status
+                .success());
+        }
+
+        /// chela#285 B2: workspace-write mode writes the workspace, and C stays read-only.
+        #[test]
+        fn b285_worktree_write_mode_common_stays_read_only() {
+            let f = Wt::new("ww");
+            let c = f.common();
+            assert!(f.run(WW, &format!("cat '{c}/HEAD'")).status.success());
+            assert!(f.run(WW, "echo x > inside").status.success() && f.wt.join("inside").exists());
+            assert!(!f.run(WW, &format!("touch '{c}/x'")).status.success());
+            assert!(!f.run(WW, &format!("echo x > '{c}/HEAD'")).status.success());
+            assert!(!f.run(WW, &format!("rm -rf '{c}/refs'")).status.success());
+            assert!(f.main.join(".git/refs").is_dir() && !f.main.join(".git/x").exists());
+        }
+
+        /// chela#285 B4: a normal repo (`.git` is a dir) gets no grant, so a sibling dir stays out.
+        #[test]
+        fn b285_plain_repo_stays_confined() {
+            let f = Wt::new("plain");
+            assert!(
+                f.run(RO, &format!("cat '{}/HEAD'", f.common()))
+                    .status
+                    .success(),
+                "control"
+            );
+            std::fs::remove_file(f.wt.join(".git")).unwrap();
+            super::super::super::worktree::tests::mkdir(&f.wt.join(".git"));
+            assert!(!f
+                .run(RO, &format!("cat '{}/HEAD'", f.common()))
+                .status
+                .success());
         }
     }
 }

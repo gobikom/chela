@@ -42,8 +42,12 @@
 #
 # The runner's service environment is systemd's: identity, locale, PATH — no credentials.
 # Steps get the same: the PASSTHROUGH names below (identity, shell, terminal, temp and
-# runtime dirs, PATH, toolchain homes) and LC_*, plus `CI=true` as the runner sets it, plus
-# the workflow's `env:` layers (workflow, then job, then step). The first full run on goko
+# runtime dirs, PATH, toolchain homes, RUSTUP_TOOLCHAIN) and LC_*, plus `CI=true` as the
+# runner sets it, plus the workflow's `env:` layers (workflow, then job, then step).
+# When the caller has not set RUSTUP_TOOLCHAIN, this script exports it from
+# ci/rust-toolchain.version (same semver check as ci/provision-toolchain.sh) so local steps
+# use the pinned toolchain: the workflow's provision step is a no-op outside Actions
+# (chela#146 R1). A caller-set RUSTUP_TOOLCHAIN is kept. The first full run on goko
 # inherited an interactive shell's OPENAI_API_KEY, and ci/test-policy-headless-enforcement.sh
 # — which assumes no usable credential — failed locally while CI passes. A local red that CI
 # never shows misleads as much as a local green it never shows.
@@ -79,13 +83,16 @@
 #     runner, not "pre-existing" — run it on goko.
 #   - `github.*` context and the GITHUB_*/RUNNER_* variables. None are set.
 #   - `uses: actions/checkout` with no other key — reported, never run. A checkout with
-#     `with:`/`if:`, or any other `uses:` step, is refused.
+#     `with:`/`if:`, or any other `uses:` step, is refused. The one exception is the
+#     pull_request-gated `uses: Swatinem/rust-cache@<40-hex sha>` step from ci.yml, also
+#     reported, never run: a local run is not a pull_request event and the cache is hosted-only.
 #   - background processes a step leaves behind. The runner reaps them at job end; this
 #     script kills what is left in each step's process group after the last step, before it
 #     exits. A process that left the group (setsid, a daemon) is not reached.
 #
-# Anything else the workflow asks for that cannot be honoured is refused: a step `if:` or a
-# job `if:` other than the literal CI draft guard,
+# Anything else the workflow asks for that cannot be honoured is refused: a step `if:` (other
+# than the literal pull_request guard on that cache action) or a job `if:` other than the
+# literal CI draft guard,
 # `continue-on-error`, `defaults:`, `container:`/`services:`/`strategy:`/`needs:`, a shell
 # other than bash or sh, a non-string scalar where the runner reads a string (YAML turns
 # `true` into "True"), `${{ }}` in `run:` or `working-directory:`, a working directory that
@@ -122,6 +129,19 @@ set -euo pipefail
 case "${BASH_SOURCE[0]}" in */*) here="${BASH_SOURCE[0]%/*}" ;; *) here=. ;; esac
 cd "$here/.." || { echo "LOCAL-GATES FAILED: cannot cd to the repo root"; exit 2; }
 REPO_ROOT=$(pwd -P)
+
+# chela#146 R1: pin the steps' toolchain locally. ci/provision-toolchain.sh is a no-op
+# outside Actions, so without this a local run uses the host's default toolchain. Builtins
+# only (I3): read the pin with $(<...), no command lookup.
+if [ -z "${RUSTUP_TOOLCHAIN:-}" ] && [ -f "$REPO_ROOT/ci/rust-toolchain.version" ]; then
+  pin=$(<"$REPO_ROOT/ci/rust-toolchain.version")
+  pin=${pin%$'\r'}
+  if ! [[ "$pin" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "LOCAL-GATES FAILED: ci/rust-toolchain.version does not pin an exact version (got '$pin')"
+    exit 2
+  fi
+  export RUSTUP_TOOLCHAIN="$pin"
+fi
 
 # I3: the interpreter is found, and starts, outside the repository. `python3 -` puts the
 # current directory first on the import path, and a branch that adds a yaml.py or tempfile.py
@@ -197,8 +217,10 @@ SHELLS = {
 JOB_KEYS = {"name", "runs-on", "timeout-minutes", "steps", "env", "permissions"}
 RUN_STEP_KEYS = {"name", "id", "run", "env", "shell", "working-directory"}
 CHECKOUT = re.compile(r"^actions/checkout@")
+CACHE_ACTION = re.compile(r"^Swatinem/rust-cache@[0-9a-f]{40}$")
+CACHE_IF = "github.event_name == 'pull_request'"
 PASSTHROUGH = {"HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR", "PATH",
-               "XDG_RUNTIME_DIR", "CARGO_HOME", "RUSTUP_HOME"}
+               "XDG_RUNTIME_DIR", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"}
 
 # A workflow command the runner turns into an annotation on the run (`::notice::text`,
 # `::warning file=x::text`). A step that exits 0 but annotates is ADVISORY in the summary, with
@@ -344,13 +366,35 @@ def refusals(doc, job, steps, run_steps, skipped):
         if not isinstance(step, dict):
             found.append(f"step {step!r} is not a mapping")
         elif "run" not in step:
-            if not CHECKOUT.match(str(step.get("uses", ""))):
+            uses = str(step.get("uses", ""))
+            if CHECKOUT.match(uses):
+                if set(step) - {"uses", "name", "id"}:
+                    found.append(f"step uses {step.get('uses')!r}: keys"
+                                 f" {sorted(map(str, set(step) - {'uses', 'name', 'id'}))} change"
+                                 " the checkout, which this script does not reproduce")
+            elif CACHE_ACTION.match(uses):
+                # The hosted pull_request-only cargo cache: a local run is not a pull_request
+                # event, so it is reported and never run. Condition and inputs are pinned so an
+                # ungated or differently shaped cache step cannot slip past this script.
+                if step.get("if") != CACHE_IF:
+                    found.append(f"step uses {uses!r}: the cache step must be gated on"
+                                 f" `{CACHE_IF}`")
+                elif not isinstance(step.get("with"), dict):
+                    found.append(f"step uses {uses!r}: with: is not a mapping")
+                elif set(step) - {"uses", "name", "id", "if", "with"}:
+                    found.append(f"step uses {uses!r}: keys"
+                                 f" {sorted(map(str, set(step) - {'uses', 'name', 'id', 'if', 'with'}))}"
+                                 " are not supported")
+                elif set(step["with"]) - {"cache-targets", "cache-directories", "cache-bin"}:
+                    found.append(f"step uses {uses!r}: with keys"
+                                 f" {sorted(map(str, set(step['with']) - {'cache-targets', 'cache-directories', 'cache-bin'}))}"
+                                 " are not supported")
+            elif uses.startswith("Swatinem/rust-cache@"):
+                found.append(f"step uses {uses!r}: cache action must be pinned to a 40-hex"
+                             " commit SHA")
+            else:
                 found.append(f"step uses {step.get('uses')!r}: only actions/checkout is"
                              " supported")
-            elif set(step) - {"uses", "name", "id"}:
-                found.append(f"step uses {step.get('uses')!r}: keys"
-                             f" {sorted(map(str, set(step) - {'uses', 'name', 'id'}))} change"
-                             " the checkout, which this script does not reproduce")
     labels = [label(s) for s in run_steps]
     for name in sorted({n for n in labels if labels.count(n) > 1}):
         found.append(f"step name {name!r} is used by more than one step")
@@ -786,7 +830,9 @@ def main():
               " the merge with main")
     for step in steps:
         if isinstance(step, dict) and "run" not in step:
-            print(f"  not run: uses {step.get('uses')} (the working tree is used as-is)")
+            how = ("the working tree is used as-is" if CHECKOUT.match(str(step.get("uses", "")))
+                   else "pull_request-only; not run locally")
+            print(f"  not run: uses {step.get('uses')} ({how})")
     for note in sorted(notes):
         print(f"  note: {note}")
     advisory = 0
