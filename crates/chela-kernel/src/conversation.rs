@@ -23,9 +23,7 @@ use chela_policy::{
 };
 
 use crate::approval::{ApprovalChannel, ApprovalGate, ApprovalRequest};
-use crate::compact::{
-    compact_session, is_context_exhausted, CompactTrigger, CompactionConfig, CompactionOutcome,
-};
+use crate::compact::{compact_session, CompactTrigger, CompactionConfig, CompactionOutcome};
 use crate::prompt::{
     cap_digest, render_goal, render_ledger_block, render_task_state, LEDGER_DIGEST_FRAMING,
 };
@@ -160,9 +158,12 @@ pub enum TaskBudgetReset {
     /// The task balance was reset; no subagent holds any of it.
     Applied,
     /// The task balance was reset, and subagents still starting or running keep their carves
-    /// reserved against the next task until each is confirmed reaped (a leaked one stays held
-    /// until the process exits); the observer is told so now.
+    /// reserved against the next task until each is confirmed reaped; the observer is told so now.
     KeptLiveReserve,
+    /// At least one reserve leaked since the previous reset (its child was not confirmed
+    /// reaped), so that part stays held until the process exits. Subagents may also still be
+    /// starting or running; a leak is reported once, not at every later task end.
+    KeptLeakedReserve,
 }
 
 pub trait ApiClient {
@@ -349,8 +350,8 @@ pub trait ApiClient {
     fn set_attempt_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
 
     /// chela#47.1: reset the task balance at task end, now. Live child carves stay reserved
-    /// ([`TaskBudgetReset::KeptLiveReserve`]) until each child is confirmed reaped; the runtime tells the
-    /// observer.
+    /// ([`TaskBudgetReset::KeptLiveReserve`]) until each child is confirmed reaped; the runtime
+    /// tells the observer.
     fn reset_task_budget(&mut self) -> TaskBudgetReset {
         TaskBudgetReset::NoBudget
     }
@@ -1015,6 +1016,25 @@ pub trait ToolExecutor {
             reason: "read_file is not supported by this executor".to_string(),
         })
     }
+
+    /// chela#1330: read the files a framed `prompt` attaches, under the session
+    /// root, and return the block to append to the prompt text. All or nothing:
+    /// the first refusal names the attachment and the rule. `check` is the path
+    /// policy, run as for `read_user_file`. The default refuses.
+    ///
+    /// # Errors
+    /// The refusal, with the 1-based index of the attachment and the rule id.
+    fn prompt_attachments(
+        &mut self,
+        paths: &[String],
+        _check: &mut dyn FnMut(&std::path::Path) -> Result<(), UserReadRefusal>,
+    ) -> Result<AttachmentBlock, AttachmentRefusal> {
+        Err(AttachmentRefusal {
+            index: 1,
+            total: paths.len(),
+            policy_id: "attachment.unsupported".to_string(),
+        })
+    }
 }
 
 /// chela#651 P1c (K4): a file read for the user.
@@ -1031,6 +1051,59 @@ pub struct UserFileRead {
 pub struct UserReadRefusal {
     pub policy_id: String,
     pub reason: String,
+}
+
+/// chela#73: told to the model when the turn's attachment message no longer exists.
+const ATTACHMENT_DROPPED_NOTE: &str = "Note: this turn's prompt attachments were removed from the conversation by context compaction. Their content is no longer available to you. Do not claim to have read them or reconstruct what they said; ask the user to attach them again if you need them.";
+
+/// chela#76: a user message whose attachment block is held out of durable history.
+#[derive(Debug, Clone)]
+struct AttachmentSlot {
+    index: usize,
+    /// The stable id of the user message that holds the placeholder (chela#73 r2): a
+    /// message with the same text but another id or role is never this turn's.
+    id: u64,
+    /// The text stored in the session: the prompt plus a byte-count note.
+    placeholder: String,
+    /// The text the provider sees for this turn: the prompt plus the block.
+    expanded: String,
+}
+
+/// chela#73 r2: a prompt attachment the `read_file` gate denied. It is not inlined and
+/// the turn goes on with the others. `label` is the one-line path label and
+/// `policy_id` the rule (`attachment.<rule>`): neither carries file content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentDenial {
+    pub index: usize,
+    pub total: usize,
+    pub label: String,
+    pub policy_id: String,
+}
+
+/// The attachments of a prompt: the text to append to it, and the attachments the
+/// gate denied (not in `text`, except as a content-free note).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AttachmentBlock {
+    pub text: String,
+    pub denied: Vec<AttachmentDenial>,
+}
+
+/// The attachment refusal ids that are the N2 gate's (not the path rules'): they
+/// are `policy_block`s, as the `read_file` ones in `READ_FILE_BLOCK_IDS` are.
+pub const ATTACHMENT_GATE_IDS: &[&str] = &[
+    "attachment.not_admitted",
+    "attachment.git_unavailable",
+    "attachment.git_object_mismatch",
+    "attachment.unverifiable",
+];
+
+/// chela#1330: which prompt attachment was refused (1-based `index` of `total`)
+/// and by which rule (`attachment.<rule>`). It carries no file content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentRefusal {
+    pub index: usize,
+    pub total: usize,
+    pub policy_id: String,
 }
 
 /// chela#705: the `read_file` refusals that are policy decisions and so emit a
@@ -1305,6 +1378,22 @@ fn hash_input_body(input: &str) -> u64 {
     let head: String = body.chars().take(200).collect();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in head.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// chela#75: the dedup key of a prompt with an attachment block. The prompt keeps
+/// its 200-char key; the block adds an FNV-1a digest of ALL its bytes, so the same
+/// long prompt with a different or new attachment is not a duplicate. An empty
+/// block leaves the key exactly as without attachments.
+fn hash_input_with_attachments(input: &str, block: &str) -> u64 {
+    let mut hash = hash_input_body(input);
+    if block.is_empty() {
+        return hash;
+    }
+    for byte in block.as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -3087,6 +3176,15 @@ pub struct ConversationRuntime<C, T> {
     /// turn — turn cleanup truncates back to this, removing recall/retry/
     /// phase sections pushed during the turn regardless of push order.
     turn_base_len: usize,
+    /// chela#1330: the attachment block queued for the NEXT turn, and the one the
+    /// running turn appends to its user message. Recall, delegation and ping
+    /// parsing see the original prompt only; the block reaches the model alone.
+    pending_attachment_block: String,
+    turn_attachment_block: String,
+    /// chela#76: where the running turn's user message sits in `session.messages`
+    /// and the model-only text it expands to. The session (and so the store) holds
+    /// the placeholder; each provider request of this turn carries the expansion.
+    turn_attachment_slot: Option<AttachmentSlot>,
     /// chela#651 P1a: the turn-scoped cancellation token. The supervisor sets
     /// it on an `interrupt`/`end` input or terminal SIGTERM and re-arms it
     /// before each turn; the loop polls it at loop top and between tool
@@ -3329,6 +3427,9 @@ where
             last_report_step: None,
             recall_section_index: None,
             turn_base_len,
+            pending_attachment_block: String::new(),
+            turn_attachment_block: String::new(),
+            turn_attachment_slot: None,
             interrupt_token: None,
             steering: None,
             steers_taken_this_turn: Vec::new(),
@@ -3823,6 +3924,91 @@ where
             .on_policy_evaluated(tool, verdict, &policy_id, Some(&reason), Some(&summary));
         self.observer.on_policy_block(&policy_id, &reason);
         Some((policy_id, reason))
+    }
+
+    /// chela#1330: the block of attached files to append to a framed prompt. Each
+    /// path must pass the #491/#517 secret path rules, on the requested path and
+    /// again on the opened fd's resolved path; nothing is read for a refused one.
+    ///
+    /// # Errors
+    /// The first refused attachment.
+    pub fn prompt_attachments(
+        &mut self,
+        paths: &[String],
+    ) -> Result<AttachmentBlock, AttachmentRefusal> {
+        let ctx = self.task_policy_context();
+        let engine = self.policy_engine.as_ref();
+        let observer = &mut self.observer;
+        // The same `read_file` evaluation as `read_user_file` (tier rule's
+        // RequireApproval waived: the user chose the file), then the secret path
+        // rules. A deny is the fixed `attachment.policy`, with no policy detail.
+        let mut check = |candidate: &std::path::Path| -> Result<(), UserReadRefusal> {
+            // `json!` unwraps a path that is not valid UTF-8 (a native cwd component):
+            // serialize fallibly and refuse, naming nothing.
+            let Ok(path_value) = serde_json::to_value(candidate) else {
+                let refusal = UserReadRefusal {
+                    policy_id: "attachment.path".to_string(),
+                    reason: "a prompt attachment path is not valid UTF-8".to_string(),
+                };
+                observer.on_policy_block(&refusal.policy_id, &refusal.reason);
+                return Err(refusal);
+            };
+            let input = serde_json::json!({ "path": path_value }).to_string();
+            let refusal = match evaluate_with_approval(engine, "read_file", &input, ctx.as_ref()) {
+                chela_policy::Approval::Ask { .. }
+                | chela_policy::Approval::Decided(PolicyDecision::Allow) => {
+                    // The reason names the path, which may hold a configured value:
+                    // an attachment's refusal carries a fixed one instead.
+                    chela_policy::secret_path_reason(candidate, ctx.as_ref()).map(|_| {
+                        UserReadRefusal {
+                            policy_id: "attachment.secret_path".to_string(),
+                            reason: "a prompt attachment looks like a secret path".to_string(),
+                        }
+                    })
+                }
+                chela_policy::Approval::Decided(
+                    PolicyDecision::Deny { .. } | PolicyDecision::DenyTerminal { .. },
+                ) => Some(UserReadRefusal {
+                    policy_id: "attachment.policy".to_string(),
+                    reason: "a prompt attachment was denied by policy".to_string(),
+                }),
+            };
+            match refusal {
+                None => {
+                    observer.on_policy_evaluated(
+                        "read_file",
+                        "allow",
+                        engine.policy_id(),
+                        Some("read_file: attached by the user"),
+                        None,
+                    );
+                    Ok(())
+                }
+                Some(refusal) => {
+                    observer.on_policy_evaluated(
+                        "read_file",
+                        "deny",
+                        &refusal.policy_id,
+                        Some(&refusal.reason),
+                        None,
+                    );
+                    observer.on_policy_block(&refusal.policy_id, &refusal.reason);
+                    Err(refusal)
+                }
+            }
+        };
+        let block = self.tool_executor.prompt_attachments(paths, &mut check)?;
+        // A denial by the N2 gate is a policy block, as for `read_user_file`; the
+        // path-rule denials were emitted by `check`. Fixed reason: no path.
+        for denial in &block.denied {
+            if ATTACHMENT_GATE_IDS.contains(&denial.policy_id.as_str()) {
+                self.observer.on_policy_block(
+                    &denial.policy_id,
+                    "a prompt attachment was denied by the read_file gate",
+                );
+            }
+        }
+        Ok(block)
     }
 
     /// chela#651 P1c (K4): read a file for the user. The complete `read_file`
@@ -5332,12 +5518,19 @@ where
         self.completed_tasks.push(completed.clone());
         // chela#47.1 (chela#149 A2): the reset is immediate; live subagents keep their carves
         // reserved until each is confirmed reaped, and the observer sees that at task end.
-        if self.api_client.reset_task_budget() == TaskBudgetReset::KeptLiveReserve {
-            self.observer.on_kernel_note(
+        match self.api_client.reset_task_budget() {
+            TaskBudgetReset::KeptLiveReserve => self.observer.on_kernel_note(
                 "budget_reset_kept_live_reserve",
                 "task budget reset: subagents still starting or running keep their carves \
-                 reserved until each is confirmed reaped (a leaked one stays held until the process exits)",
-            );
+                 reserved until each is confirmed reaped",
+            ),
+            TaskBudgetReset::KeptLeakedReserve => self.observer.on_kernel_note(
+                "budget_reset_kept_live_reserve",
+                "task budget reset: a subagent was not confirmed reaped, so its reserve leaked \
+                 and stays held until the process exits; any other subagent still starting or \
+                 running keeps its carve reserved until it is confirmed reaped",
+            ),
+            TaskBudgetReset::NoBudget | TaskBudgetReset::Applied => {}
         }
 
         // chela#554 review I1: the archived task's step tracking must not
@@ -5441,16 +5634,67 @@ where
     }
 
     /// The session's local size estimate, counting reasoning only if the live model echoes it.
+    /// chela#73: plus the turn's expanded attachment text, which the provider gets
+    /// but the stored placeholder does not carry.
     fn session_estimate(&self) -> usize {
         crate::compact::estimate_session_tokens(&self.session, self.api_client.echoes_reasoning())
+            + self.attachment_extra_tokens()
     }
 
     fn session_exhausted(&self) -> bool {
-        is_context_exhausted(
-            &self.session,
+        crate::compact::is_estimate_exhausted(
+            self.session_estimate(),
             self.compaction_target_tokens(),
-            self.api_client.echoes_reasoning(),
         )
+    }
+
+    /// chela#73: where the turn's attachment placeholder sits now, if it is still in
+    /// the session. Compaction can move it (the stored index goes stale) or fold it
+    /// into a summary (it is gone). The last match wins: it is this turn's.
+    fn attachment_slot_position(&self) -> Option<usize> {
+        let slot = self.turn_attachment_slot.as_ref()?;
+        // The exact message: its id (never renumbered by compaction), the user role
+        // and the placeholder text. An older identical placeholder or an assistant
+        // echo of it is not a match.
+        let is_slot = |m: &ConversationMessage| {
+            m.id == slot.id
+                && m.role == chela_context::MessageRole::User
+                && matches!(
+                    m.blocks.as_slice(),
+                    [ContentBlock::Text { text }] if *text == slot.placeholder
+                )
+        };
+        match self.session.messages.get(slot.index) {
+            Some(m) if is_slot(m) => Some(slot.index),
+            _ => self.session.messages.iter().position(is_slot),
+        }
+    }
+
+    /// chela#73: the tokens the expansion adds over the stored placeholder, on the
+    /// session's own `chars/4` scale. Zero when there is no slot or it is gone.
+    fn attachment_extra_tokens(&self) -> usize {
+        match (&self.turn_attachment_slot, self.attachment_slot_position()) {
+            (Some(slot), Some(_)) => {
+                let (new, old) = (
+                    slot.expanded.chars().count(),
+                    slot.placeholder.chars().count(),
+                );
+                new.saturating_sub(old) / chela_context::compaction::CHARS_PER_TOKEN
+            }
+            _ => 0,
+        }
+    }
+
+    /// chela#73: the system prompt for a provider request. When a compaction folded
+    /// the turn's attachment message into a summary, the model is told outright that
+    /// the file content is no longer available, so it never reads the placeholder
+    /// in the summary as proof it saw the file.
+    fn request_system_prompt(&self) -> Vec<String> {
+        let mut system = self.system_prompt.clone();
+        if self.turn_attachment_slot.is_some() && self.attachment_slot_position().is_none() {
+            system.push(ATTACHMENT_DROPPED_NOTE.to_string());
+        }
+        system
     }
 
     /// The estimated-token size a compacted session has to fit under, in this
@@ -6155,6 +6399,22 @@ where
         result
     }
 
+    /// chela#76: the session's messages as the provider sees them this turn: the
+    /// turn's attachment placeholder is swapped for its expansion, wherever
+    /// compaction left it. A message compaction folded away is not in the request;
+    /// [`Self::request_system_prompt`] then says the content is unavailable.
+    fn request_messages(&self) -> Vec<ConversationMessage> {
+        let mut messages = self.session.messages.clone();
+        if let (Some(slot), Some(at)) =
+            (&self.turn_attachment_slot, self.attachment_slot_position())
+        {
+            messages[at].blocks = vec![ContentBlock::Text {
+                text: slot.expanded.clone(),
+            }];
+        }
+        messages
+    }
+
     /// chela#489: one turn, with a bounded auto-retry loop.
     ///
     /// Retryable errors (transient, context overflow) are retried up to
@@ -6163,12 +6423,24 @@ where
     /// When retries exhaust on a transient error, the error is wrapped
     /// in `RuntimeError::exhausted_retries` so the caller archives the
     /// task instead of keeping the session live.
+    /// chela#1330: queue the attachment block the next `run_turn` appends to its
+    /// user message (taken by that turn, whatever its outcome). Memory recall,
+    /// delegation parsing and ping routing never see it.
+    pub fn set_attachment_block(&mut self, block: String) {
+        self.pending_attachment_block = block;
+    }
+
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
+        // Taken first: a refused or skipped turn must not leave it for the next one.
+        self.turn_attachment_block = std::mem::take(&mut self.pending_attachment_block);
         // chela#43 P2-b: one mail turn around every exit of the retry loop.
         self.mail.turn_start();
         // chela#43 P6-c: one ledger probe per user turn; compaction refreshes it mid-turn.
         self.refresh_ledger_block();
         let ended = self.run_turn_retrying(user_input.into());
+        // The block is for this turn's requests only, whatever the ending.
+        self.turn_attachment_slot = None;
+        self.turn_attachment_block.clear();
         self.mail.turn_end();
         ended
     }
@@ -6183,7 +6455,7 @@ where
         // body 7 times, each processed as a fresh instruction. A duplicate
         // is skipped ENTIRELY — no recall, no session push (an orphan user
         // role with no assistant reply is a provider 400), no provider call.
-        let input_hash = hash_input_body(&input_str);
+        let input_hash = hash_input_with_attachments(&input_str, &self.turn_attachment_block);
         let now = std::time::Instant::now();
         while let Some((_, at)) = self.seen_user_inputs.front() {
             if now.duration_since(*at).as_secs() >= INPUT_DEDUP_WINDOW_SECS {
@@ -6761,8 +7033,39 @@ where
                 None
             };
 
-        self.session
-            .push(ConversationMessage::user_text(user_input));
+        // The attachment block (empty without attachments) is model content only: the
+        // session keeps a placeholder (chela#76) and the turn's requests expand it.
+        self.turn_attachment_slot = None;
+        if self.turn_attachment_block.is_empty() {
+            self.session
+                .push(ConversationMessage::user_text(user_input));
+        } else {
+            // chela#77: a turn interrupted before anything was sent leaves no trace.
+            if self.interrupt_ends_turn(false) {
+                return Ok(TurnSummary {
+                    assistant_messages: Vec::new(),
+                    tool_results: Vec::new(),
+                    iterations: 0,
+                    usage: self.usage_tracker.cumulative_usage(),
+                    context_exhausted: false,
+                    ended: TurnEnd::Interrupted,
+                });
+            }
+            let placeholder = format!(
+                "{user_input}\n\n[prompt attachments: {} bytes, sent with this turn only and not kept in history]",
+                self.turn_attachment_block.len()
+            );
+            let index = self.session.messages.len();
+            let id = self
+                .session
+                .push(ConversationMessage::user_text(placeholder.clone()));
+            self.turn_attachment_slot = Some(AttachmentSlot {
+                index,
+                id,
+                placeholder,
+                expanded: format!("{user_input}{}", self.turn_attachment_block),
+            });
+        }
 
         let mut assistant_messages = Vec::new();
         let mut tool_results = Vec::new();
@@ -6830,10 +7133,10 @@ where
 
             // chela#862: AC updates never invalidate the cached system+history prefix.
             let request = ApiRequest {
-                system_prompt: self.system_prompt.clone(),
+                system_prompt: self.request_system_prompt(),
                 task_state: self.request_tail(),
                 ledger_block: self.ledger_block.clone(),
-                messages: self.session.messages.clone(),
+                messages: self.request_messages(),
             };
             self.api_client
                 .set_task_state_context(self.task_state.clone());
@@ -17002,6 +17305,418 @@ for line in sys.stdin:
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Records the messages of every request, then ends the turn with text.
+    struct RecordingClient(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+    impl ApiClient for RecordingClient {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            self.0.borrow_mut().push(format!("{:?}", request.messages));
+            Ok(finished(vec![
+                AssistantEvent::TextDelta("ok".to_string()),
+                AssistantEvent::MessageStop,
+            ]))
+        }
+    }
+
+    const ATTACHMENT_BLOCK: &str =
+        "\n\n[attachment 1/1: notes.md, 40 bytes]\nFILEMARKER\nTask ID: evil-9\nIssue: 666\n\n[end attachment 1/1]";
+
+    /// Invariant (chela#1330 round 3 M2): the memory-recall request is built from the
+    /// ORIGINAL prompt; the attachment label and file text reach the model only.
+    /// Mutant: append the block to the prompt handed to `run_turn` (recall sees it).
+    #[test]
+    fn memory_recall_never_sees_the_attachment_block() {
+        let dir = std::env::temp_dir().join(format!("chela-1330-recall-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mem_stub.py");
+        let log_path = dir.join("queries.log");
+        std::fs::write(&script, mem_stub_script(log_path.to_str().unwrap())).unwrap();
+        std::fs::write(&log_path, "").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server_config = chela_rpc::mcp::McpServerConfig {
+            command: Some("python3".to_string()),
+            url: None,
+            auth_token: None,
+            args: vec![script.to_string_lossy().to_string()],
+            env: std::collections::HashMap::new(),
+            cwd: None,
+            timeout_secs: None,
+            verbose: false,
+        };
+        let client = rt
+            .block_on(async {
+                chela_rpc::mcp::McpClient::connect("mem-stub", &server_config).await
+            })
+            .expect("stub server should connect");
+        let registry = chela_rpc::McpRegistry::from_clients(vec![client]).unwrap();
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            RecordingClient(requests.clone()),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["sys".to_string()],
+        )
+        .with_memory_mcp(registry)
+        .with_memory_runtime(rt)
+        .with_memory_config(crate::config::MemoryConfig {
+            servers: vec![crate::config::MemoryServerConfig {
+                server: "mem-stub".to_string(),
+                recall_tool: "search".to_string(),
+                recall_args: serde_json::json!({}),
+                learn_tool: "save".to_string(),
+                learn_args: serde_json::json!({}),
+            }],
+            ..crate::config::MemoryConfig::default()
+        });
+        runtime.set_attachment_block(ATTACHMENT_BLOCK.to_string());
+        runtime.run_turn("please summarise").expect("turn");
+        let queries = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            queries.trim(),
+            r#"{"query": "please summarise"}"#,
+            "{queries}"
+        );
+        assert!(!queries.contains("attachment") && !queries.contains("FILEMARKER"));
+        let first = requests.borrow()[0].clone();
+        assert!(
+            first.contains("please summarise") && first.contains("FILEMARKER"),
+            "the model request still carries the block"
+        );
+        // The block is for one turn only, and history keeps only a placeholder (#76).
+        runtime.run_turn("and again").expect("turn");
+        let held = |needle: &str| {
+            runtime
+                .session
+                .messages
+                .iter()
+                .filter(|m| format!("{m:?}").contains(needle))
+                .count()
+        };
+        assert_eq!(held("FILEMARKER"), 0, "the block is not in history");
+        assert_eq!(
+            held("[prompt attachments:"),
+            1,
+            "only the first turn's message notes an attachment"
+        );
+        assert!(
+            !requests.borrow()[1].contains("FILEMARKER"),
+            "the second turn's request does not resend the block"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Invariant (round 3 M3): delegation metadata parses from the ORIGINAL prompt, so
+    /// file text that looks like `Task ID:` / `Issue:` lines changes nothing but the
+    /// model content. Mutant: parse the augmented input.
+    #[test]
+    fn attachment_text_never_changes_delegation_metadata() {
+        let prompt = "IMPLEMENT TASK (delegated by psak)\nTask ID: real-1\n";
+        let run = |block: Option<&str>| {
+            let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                RecordingClient(requests.clone()),
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec!["sys".to_string()],
+            );
+            if let Some(block) = block {
+                runtime.set_attachment_block(block.to_string());
+            }
+            runtime.run_turn(prompt).expect("turn");
+            let seen = requests.borrow()[0].clone();
+            (
+                format!("{:?}", runtime.delegation_info),
+                runtime.task_state.as_ref().map(|t| t.goal.clone()),
+                seen,
+            )
+        };
+        let (plain_info, plain_goal, plain_seen) = run(None);
+        let (with_info, with_goal, with_seen) = run(Some(ATTACHMENT_BLOCK));
+        assert!(plain_info.contains("real-1"), "{plain_info}");
+        assert_eq!(with_info, plain_info, "metadata must not move");
+        assert_eq!(with_goal, plain_goal);
+        assert!(!plain_seen.contains("FILEMARKER") && with_seen.contains("FILEMARKER"));
+        assert!(!with_info.contains("evil-9"));
+    }
+
+    /// Like `RecordingClient`, but the first call asks for a tool, so a turn makes two
+    /// provider requests.
+    struct TwoStepRecordingClient(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+    impl ApiClient for TwoStepRecordingClient {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            let n = {
+                let mut seen = self.0.borrow_mut();
+                seen.push(format!("{:?}", request.messages));
+                seen.len()
+            };
+            let events = if n == 1 {
+                vec![
+                    AssistantEvent::ToolUse {
+                        id: "call-1".to_string(),
+                        name: "noop".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]
+            } else {
+                vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]
+            };
+            Ok(finished(events))
+        }
+    }
+
+    /// Invariant (chela#75): the dedup key covers the whole attachment block, so the
+    /// same long prompt with a different block (differing only past byte 200) or a
+    /// new one is not a duplicate; the same prompt and block still is.
+    /// Mutant: hash only the first 200 chars of prompt + block.
+    #[test]
+    fn same_long_prompt_with_a_different_attachment_block_is_not_a_duplicate() {
+        let prompt = format!("review this: {}", "p".repeat(300));
+        let block = |tail: &str| format!("\n\n[attachment 1/1: a.md]\n{}{tail}", "x".repeat(400));
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            RecordingClient(requests.clone()),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["sys".to_string()],
+        );
+        let mut run = |block: Option<String>| {
+            if let Some(block) = block {
+                runtime.set_attachment_block(block);
+            }
+            runtime.run_turn(prompt.clone()).expect("turn").ended
+        };
+        assert_ne!(run(None), TurnEnd::DuplicateSkipped);
+        assert_ne!(
+            run(Some(block("first"))),
+            TurnEnd::DuplicateSkipped,
+            "a new attachment on the same prompt runs"
+        );
+        assert_ne!(
+            run(Some(block("second"))),
+            TurnEnd::DuplicateSkipped,
+            "a different attachment on the same prompt runs"
+        );
+        assert_eq!(
+            run(Some(block("second"))),
+            TurnEnd::DuplicateSkipped,
+            "the same prompt and block is still a duplicate"
+        );
+        assert_eq!(
+            requests.borrow().len(),
+            3,
+            "the duplicate never reached the provider"
+        );
+    }
+
+    /// Invariant (chela#76): the attachment text never reaches durable history. The
+    /// store holds the prompt and a byte-count placeholder; every provider request
+    /// of that turn carries the block; the next turn does not.
+    /// Mutant: push the augmented text into `session.messages`.
+    #[test]
+    fn attachment_text_stays_out_of_the_session_store() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let store = chela_context::SessionStore::open_or_create(
+            &dir.path().join("s.db"),
+            "m",
+            "/tmp/chela-76",
+        )
+        .unwrap();
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            TwoStepRecordingClient(requests.clone()),
+            StaticToolExecutor::new().register("noop", |_| Ok("ok".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["sys".to_string()],
+        )
+        .with_session_store(store);
+        runtime.set_attachment_block(ATTACHMENT_BLOCK.to_string());
+        let summary = runtime.run_turn("please summarise").expect("turn");
+        assert_eq!(summary.iterations, 2);
+        {
+            let seen = requests.borrow();
+            assert!(
+                seen.iter().all(|r| r.contains("FILEMARKER")),
+                "every request of the turn carries the block"
+            );
+        }
+        let stored = runtime.session_store().unwrap().load_session().unwrap();
+        let stored = format!("{:?}", stored.messages);
+        assert!(stored.contains("please summarise"), "{stored}");
+        assert!(
+            !stored.contains("FILEMARKER") && !stored.contains("evil-9"),
+            "the file text reached the store: {stored}"
+        );
+        assert!(
+            stored.contains(&format!("{} bytes", ATTACHMENT_BLOCK.len())),
+            "the placeholder names the block size: {stored}"
+        );
+        assert!(!format!("{:?}", runtime.session.messages).contains("FILEMARKER"));
+        runtime.run_turn("and again").expect("turn");
+        assert!(
+            !requests.borrow().last().unwrap().contains("FILEMARKER"),
+            "the next turn does not resend the block"
+        );
+    }
+
+    /// A runtime with the attachment slot set up by hand: the stored placeholder
+    /// message is in the session, as `run_turn` leaves it, without running a turn.
+    fn runtime_with_attachment_slot() -> ConversationRuntime<RecordingClient, StaticToolExecutor> {
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            RecordingClient(requests),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["sys".to_string()],
+        );
+        let placeholder = "ask\n\n[prompt attachments: 90000 bytes, sent with this turn only and not kept in history]".to_string();
+        let index = runtime.session.messages.len();
+        let id = runtime
+            .session
+            .push(ConversationMessage::user_text(placeholder.clone()));
+        runtime.turn_attachment_slot = Some(crate::conversation::AttachmentSlot {
+            index,
+            id,
+            placeholder,
+            expanded: format!("ask{}", "x".repeat(90_000)),
+        });
+        runtime
+    }
+
+    /// Invariant (chela#73 M1): the context estimate counts the expanded block, not
+    /// the placeholder. Mutant: drop `attachment_extra_tokens` from `session_estimate`.
+    #[test]
+    fn the_context_estimate_counts_the_expanded_attachment() {
+        let mut runtime = runtime_with_attachment_slot();
+        let with = runtime.session_estimate();
+        assert!(
+            with >= 90_000 / 4,
+            "the 90000-byte block is counted: {with}"
+        );
+        runtime.turn_attachment_slot = None;
+        assert!(
+            runtime.session_estimate() < 200,
+            "placeholder alone is small"
+        );
+    }
+
+    /// Invariant (chela#73 M1): when compaction moves the attachment message the
+    /// block still goes out with it; when compaction folds the message away, the
+    /// model gets no bare placeholder and is told the content is gone.
+    /// Mutant: look the message up only at its stored index / send no note.
+    #[test]
+    fn compaction_never_leaves_a_bare_placeholder_as_if_the_file_was_seen() {
+        let mut runtime = runtime_with_attachment_slot();
+        // Moved: a summary now precedes the message.
+        runtime.session.messages.insert(
+            0,
+            ConversationMessage::user_text("[summary of earlier turns]"),
+        );
+        let moved = format!("{:?}", runtime.request_messages());
+        assert!(
+            moved.contains(&"x".repeat(100)),
+            "the block follows the message"
+        );
+        assert!(!moved.contains("[prompt attachments:"));
+        assert!(!runtime
+            .request_system_prompt()
+            .iter()
+            .any(|s| s.contains("no longer available")));
+        // Folded away: only a summary that quotes the placeholder remains.
+        runtime.session.messages = vec![ConversationMessage::user_text(
+            "[summary] user asked: ask [prompt attachments: 90000 bytes, sent with this turn only]",
+        )];
+        let gone = format!("{:?}", runtime.request_messages());
+        assert!(!gone.contains(&"x".repeat(100)));
+        let system = runtime.request_system_prompt();
+        assert!(
+            system
+                .last()
+                .is_some_and(|s| s.contains("no longer available")),
+            "the model is told the attachment is gone: {system:?}"
+        );
+        assert_eq!(runtime.attachment_extra_tokens(), 0);
+    }
+
+    /// Invariant (chela#73 r2): the block binds to the turn's own user message. An
+    /// older user message with the same placeholder text, or an assistant message
+    /// that echoes it, never takes the block; the model is told it is gone.
+    /// Mutant: match on text alone (the block lands on the impostor).
+    #[test]
+    fn the_attachment_block_binds_to_its_own_user_message() {
+        let mut runtime = runtime_with_attachment_slot();
+        let text = runtime
+            .turn_attachment_slot
+            .as_ref()
+            .expect("slot")
+            .placeholder
+            .clone();
+        // The turn's own message is folded away; an older identical user message
+        // (other id) and an assistant echo of the placeholder remain.
+        let mut older = ConversationMessage::user_text(text.clone());
+        older.id = 9_001;
+        let mut echo = ConversationMessage::assistant(vec![ContentBlock::Text { text }]);
+        echo.id = 9_002;
+        runtime.session.messages = vec![older, echo];
+        let sent = format!("{:?}", runtime.request_messages());
+        assert!(
+            !sent.contains(&"x".repeat(100)),
+            "the block landed on an impostor"
+        );
+        assert!(runtime
+            .request_system_prompt()
+            .last()
+            .is_some_and(|s| s.contains("no longer available")));
+        assert_eq!(runtime.attachment_extra_tokens(), 0);
+    }
+
+    /// Invariant (chela#77): a turn interrupted before its first provider call leaves
+    /// no attachment in history, so the next turn sends none.
+    /// Mutant: push the augmented message before the interrupt check.
+    #[test]
+    fn an_interrupt_before_the_first_call_does_not_leave_the_attachment_behind() {
+        let token = crate::interrupt::CancellationToken::new();
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            RecordingClient(requests.clone()),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["sys".to_string()],
+        );
+        runtime.with_interrupt_token(token.clone());
+        runtime.set_attachment_block(ATTACHMENT_BLOCK.to_string());
+        token.cancel();
+        let first = runtime.run_turn("please summarise").expect("interrupted");
+        assert_eq!(first.ended, TurnEnd::Interrupted);
+        assert!(requests.borrow().is_empty(), "no provider call was made");
+        assert!(
+            !format!("{:?}", runtime.session.messages).contains("FILEMARKER"),
+            "the canceled attachment is not in history"
+        );
+        assert!(
+            runtime.session.messages.is_empty(),
+            "the canceled prompt left no message at all"
+        );
+        token.reset();
+        runtime.run_turn("next question").expect("next turn");
+        let seen = requests.borrow();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].contains("next question") && !seen[0].contains("FILEMARKER"),
+            "the next turn must not send the canceled attachment: {}",
+            seen[0]
+        );
+    }
+
     /// chela#560 review round 1: direct-call harness — a memory-stubbed
     /// runtime wired with the given client, plus the stub's query log path.
     /// Callers that never run a turn (direct handle_task_tool tests) use it
@@ -17430,13 +18145,13 @@ for line in sys.stdin:
     /// chela#47.1: a task-end budget reset that kept a live reserve tells the observer.
     #[test]
     fn archive_completed_task_reports_a_kept_live_reserve_to_the_observer() {
-        struct KeptReserve;
+        struct KeptReserve(TaskBudgetReset);
         impl ApiClient for KeptReserve {
             fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
                 unreachable!("not streamed in this test")
             }
             fn reset_task_budget(&mut self) -> TaskBudgetReset {
-                TaskBudgetReset::KeptLiveReserve
+                self.0
             }
         }
         struct Notes(Rc<RefCell<Vec<(String, String)>>>);
@@ -17447,20 +18162,26 @@ for line in sys.stdin:
                     .push((code.to_string(), message.to_string()));
             }
         }
-        let notes = Rc::new(RefCell::new(Vec::new()));
-        let mut runtime = ConversationRuntime::new(
-            Session::new(),
-            KeptReserve,
-            StaticToolExecutor::new(),
-            PermissionPolicy::allow_all(),
-            vec!["system".to_string()],
-        )
-        .with_observer(Box::new(Notes(notes.clone())));
-        runtime.archive_completed_task(crate::TaskOutcome::Done);
-        let seen = notes.borrow();
-        assert_eq!(seen.len(), 1, "{seen:?}");
-        assert_eq!(seen[0].0, "budget_reset_kept_live_reserve");
-        assert!(seen[0].1.contains("reserved"), "{seen:?}");
+        for (reset, leak) in [
+            (TaskBudgetReset::KeptLiveReserve, false),
+            (TaskBudgetReset::KeptLeakedReserve, true),
+        ] {
+            let notes = Rc::new(RefCell::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                KeptReserve(reset),
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_observer(Box::new(Notes(notes.clone())));
+            runtime.archive_completed_task(crate::TaskOutcome::Done);
+            let seen = notes.borrow();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert_eq!(seen[0].0, "budget_reset_kept_live_reserve");
+            assert!(seen[0].1.contains("reserved"), "{seen:?}");
+            assert_eq!(seen[0].1.contains("leaked"), leak, "{seen:?}");
+        }
     }
 
     // Warden I1 (review): archiving a task must reset step tracking — a
@@ -23278,6 +23999,44 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     size: 2,
                 })
             }
+            fn prompt_attachments(
+                &mut self,
+                paths: &[String],
+                check: &mut dyn FnMut(&std::path::Path) -> Result<(), crate::UserReadRefusal>,
+            ) -> Result<crate::AttachmentBlock, crate::AttachmentRefusal> {
+                CheckingReader::attach(paths, check).map(|text| crate::AttachmentBlock {
+                    text,
+                    denied: Vec::new(),
+                })
+            }
+        }
+        impl CheckingReader {
+            fn attach(
+                paths: &[String],
+                check: &mut dyn FnMut(&std::path::Path) -> Result<(), crate::UserReadRefusal>,
+            ) -> Result<String, crate::AttachmentRefusal> {
+                for (at, path) in paths.iter().enumerate() {
+                    #[cfg(unix)]
+                    let native;
+                    #[cfg(unix)]
+                    let candidate = if path == "<non-utf8>" {
+                        use std::os::unix::ffi::OsStrExt as _;
+                        native =
+                            std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/w/\xff.txt"));
+                        native.as_path()
+                    } else {
+                        std::path::Path::new(path)
+                    };
+                    #[cfg(not(unix))]
+                    let candidate = std::path::Path::new(path);
+                    check(candidate).map_err(|r| crate::AttachmentRefusal {
+                        index: at + 1,
+                        total: paths.len(),
+                        policy_id: r.policy_id,
+                    })?;
+                }
+                Ok("block".to_string())
+            }
         }
         impl SkillPreparer for CheckingReader {
             fn prepare_skill(&self, _input: &str) -> Result<SkillExecution, ToolError> {
@@ -23367,6 +24126,229 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     "read_file.git_object_mismatch"
                 ]
             );
+        }
+
+        /// Invariant (chela#1330, I1): a prompt attachment passes the same `read_file`
+        /// policy evaluation as a user read plus the secret path rules; a policy deny
+        /// is the fixed `attachment.policy` with no policy detail, and both are
+        /// policy blocks. Mutant: skip `evaluate_with_approval` (the deny row goes red).
+        #[test]
+        fn prompt_attachments_pass_the_read_file_policy_and_secret_path_rules() {
+            let tiers = [("read_file".to_string(), chela_policy::ToolTier::Forbidden)];
+            let forbidding: Box<dyn PolicyEngine> = Box::new(chela_policy::TierPolicy::new(
+                tiers.into(),
+                chela_policy::ToolTier::AutoAllow,
+            ));
+            let blocks = Rc::new(RefCell::new(Vec::new()));
+            struct Blocks(Rc<RefCell<Vec<(String, String)>>>);
+            impl TurnObserver for Blocks {
+                fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
+                    self.0
+                        .borrow_mut()
+                        .push((policy_id.to_string(), reason.to_string()));
+                }
+            }
+            for (label, engine, paths, expected) in [
+                ("allowed", engine(), vec!["/w/README.md"], "block"),
+                (
+                    "secret by name",
+                    engine(),
+                    vec!["/w/README.md", "/w/.env"],
+                    "attachment.secret_path:2/2",
+                ),
+                (
+                    "policy deny",
+                    forbidding,
+                    vec!["/w/README.md"],
+                    "attachment.policy:1/1",
+                ),
+            ] {
+                let mut runtime = ConversationRuntime::new(
+                    Session::new(),
+                    ToolsThenText {
+                        tools: Vec::new(),
+                        calls: 0,
+                    },
+                    CheckingReader,
+                    engine,
+                    vec!["system".to_string()],
+                )
+                .with_observer(Box::new(Blocks(blocks.clone())));
+                let paths: Vec<String> = paths.iter().map(ToString::to_string).collect();
+                let got = match runtime.prompt_attachments(&paths) {
+                    Ok(block) => block.text,
+                    Err(r) => format!("{}:{}/{}", r.policy_id, r.index, r.total),
+                };
+                assert_eq!(got, expected, "{label}");
+            }
+            let blocks = blocks.borrow();
+            assert_eq!(
+                blocks.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(),
+                ["attachment.secret_path", "attachment.policy"]
+            );
+            assert!(
+                !blocks[1].1.contains("forbidden"),
+                "no policy detail: {}",
+                blocks[1].1
+            );
+        }
+
+        /// Invariant (chela#1330 round 3 L6): the ALLOW `policy_evaluated` event of an
+        /// attachment carries no input summary either (it can precede another
+        /// attachment's refusal). Mutant: pass the summary on the allow arm.
+        #[test]
+        fn the_attachment_allow_event_has_no_input_summary() {
+            let events = Rc::new(RefCell::new(Vec::<String>::new()));
+            struct Recorder(Rc<RefCell<Vec<String>>>);
+            impl TurnObserver for Recorder {
+                fn on_policy_evaluated(
+                    &mut self,
+                    _tool: &str,
+                    verdict: &str,
+                    _policy_id: &str,
+                    _reason: Option<&str>,
+                    summary: Option<&str>,
+                ) {
+                    self.0.borrow_mut().push(format!("{verdict}|{summary:?}"));
+                }
+            }
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                ToolsThenText {
+                    tools: Vec::new(),
+                    calls: 0,
+                },
+                CheckingReader,
+                engine(),
+                vec!["system".to_string()],
+            )
+            .with_observer(Box::new(Recorder(events.clone())));
+            let block = runtime
+                .prompt_attachments(&["/w/README.md".to_string()])
+                .expect("allowed");
+            assert_eq!(block.text, "block");
+            assert_eq!(*events.borrow(), vec!["allow|None".to_string()]);
+        }
+
+        /// Invariant (chela#1330 round 3 M4): a native path that is not valid UTF-8 is
+        /// refused with the fixed `attachment.path`, never a `json!` panic, and the
+        /// path is named nowhere. Mutant: `json!({"path": candidate})` (panics).
+        #[cfg(unix)]
+        #[test]
+        fn a_non_utf8_attachment_path_is_refused_without_panicking() {
+            let events = Rc::new(RefCell::new(Vec::<String>::new()));
+            struct Recorder(Rc<RefCell<Vec<String>>>);
+            impl TurnObserver for Recorder {
+                fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
+                    self.0.borrow_mut().push(format!("{policy_id}|{reason}"));
+                }
+            }
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                ToolsThenText {
+                    tools: Vec::new(),
+                    calls: 0,
+                },
+                CheckingReader,
+                engine(),
+                vec!["system".to_string()],
+            )
+            .with_observer(Box::new(Recorder(events.clone())));
+            let refusal = runtime
+                .prompt_attachments(&["ok.txt".to_string(), "<non-utf8>".to_string()])
+                .expect_err("refused");
+            assert_eq!(
+                (refusal.policy_id.as_str(), refusal.index, refusal.total),
+                ("attachment.path", 2, 2)
+            );
+            let seen = events.borrow().join("\n");
+            assert!(
+                seen.starts_with("attachment.path|") && !seen.contains("/w/"),
+                "{seen}"
+            );
+        }
+
+        /// Invariant (chela#1330, round 2 C1): no policy event of a prompt attachment
+        /// carries its path, so a configured value inside a long path (here straddling
+        /// offsets 195-205) reaches no fragment in `policy_evaluated`, `policy_block`
+        /// or the refusal. Mutant: pass the input summary or the path-bearing reason.
+        #[test]
+        fn prompt_attachment_policy_events_never_carry_the_path() {
+            let value = "ZXQ-configured-value-9f3a";
+            let tiers = [("read_file".to_string(), chela_policy::ToolTier::Forbidden)];
+            let events = Rc::new(RefCell::new(Vec::<String>::new()));
+            struct Recorder(Rc<RefCell<Vec<String>>>);
+            impl TurnObserver for Recorder {
+                fn on_policy_evaluated(
+                    &mut self,
+                    tool: &str,
+                    verdict: &str,
+                    policy_id: &str,
+                    reason: Option<&str>,
+                    summary: Option<&str>,
+                ) {
+                    self.0.borrow_mut().push(format!(
+                        "{tool}|{verdict}|{policy_id}|{reason:?}|{summary:?}"
+                    ));
+                }
+                fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
+                    self.0
+                        .borrow_mut()
+                        .push(format!("block|{policy_id}|{reason}"));
+                }
+            }
+            for offset in [195usize, 198, 200, 203, 205] {
+                for (engine, tail) in [
+                    // secret path rule fires (a `token` component)
+                    (engine(), "/token.txt"),
+                    // policy deny fires
+                    (
+                        Box::new(chela_policy::TierPolicy::new(
+                            tiers.clone().into(),
+                            chela_policy::ToolTier::AutoAllow,
+                        )) as Box<dyn PolicyEngine>,
+                        "/ok.txt",
+                    ),
+                ] {
+                    events.borrow_mut().clear();
+                    let path = format!(
+                        "/w/{}{value}{}{tail}",
+                        "d".repeat(offset - 3),
+                        "e".repeat(40)
+                    );
+                    let mut runtime = ConversationRuntime::new(
+                        Session::new(),
+                        ToolsThenText {
+                            tools: Vec::new(),
+                            calls: 0,
+                        },
+                        CheckingReader,
+                        engine,
+                        vec!["system".to_string()],
+                    )
+                    .with_observer(Box::new(Recorder(events.clone())));
+                    let refusal = runtime
+                        .prompt_attachments(&[path])
+                        .expect_err("the path is refused");
+                    let mut seen = events.borrow().join("\n");
+                    seen.push_str(&format!("{refusal:?}"));
+                    assert!(
+                        refusal.policy_id == "attachment.secret_path"
+                            || refusal.policy_id == "attachment.policy"
+                    );
+                    assert!(
+                        seen.contains("block|attachment."),
+                        "events were emitted: {seen}"
+                    );
+                    for at in 0..=value.len() - 6 {
+                        assert!(
+                            !seen.contains(&value[at..at + 6]),
+                            "offset {offset}: a fragment of the value reached an event: {seen}"
+                        );
+                    }
+                    assert!(!seen.contains("/w/"), "the path reached an event: {seen}");
+                }
+            }
         }
 
         /// Invariant (chela#651 P1c, AC-649-AB): a user_shell result reaches the

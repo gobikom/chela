@@ -1467,110 +1467,109 @@ pub struct PreparedSpawn {
 }
 
 /// A child started by [`PreparedSpawn::spawn_with`], with the charged task-budget carve it
-/// holds while it runs (chela#149 A2, D1). Derefs to the [`Child`]. Keep it until the child is
-/// reaped: dropping it tells the task guard the child ended, so a task reset in between keeps
-/// the carve reserved instead of handing it to the next task (I2-budget).
+/// holds while it runs (chela#149 A2, D1). Derefs to the [`Child`]. Dropping it frees the
+/// carve only if the child is confirmed reaped by then (`try_wait` returns a status); a child
+/// still running or unreapable leaks its reserve, so a task reset cannot hand the carve to the
+/// next task while the child may still spend it (I2-budget, chela#353).
 #[derive(Debug)]
 pub struct SpawnedChild {
-    child: Child,
+    child: Option<Child>,
     reserve: Option<ChildReserve>,
 }
 
 impl SpawnedChild {
     /// The child and its reserve, for a caller that tracks the child's end itself.
     ///
-    /// Ownership (chela#145 items 8 and 10b): the reserve comes back as a [`ReapReserve`],
-    /// which frees the carve ONLY through [`ReapReserve::release_reaped`], with a [`ReapWitness`]
-    /// the reaper makes after it reaped the leader. Dropping it any other way LEAKS the reserve, so the carve stays
-    /// charged (fail closed). A caller that splits the child from its reserve therefore cannot
-    /// free the carve while the child may still be spending: a task reset would otherwise hand
-    /// that allowance to the next task (I2-budget).
-    pub fn into_parts(self) -> (Child, ReapReserve) {
-        (
-            self.child,
-            ReapReserve {
-                inner: self.reserve,
-            },
-        )
+    /// Ownership (chela#145 items 8 and 10b, chela#353): the reserve comes back as a
+    /// `ReapReserve`, which records the child's pid and frees the carve ONLY after
+    /// `ReapReserve::try_reap` reaped that same child. Dropping it any other way LEAKS the
+    /// reserve, so the carve stays charged (fail closed). A caller that splits the child from
+    /// its reserve therefore cannot free the carve while the child may still be spending: a
+    /// task reset would otherwise hand that allowance to the next task (I2-budget).
+    ///
+    /// # Panics
+    ///
+    /// Never: the child is present until this call consumes `self`.
+    pub fn into_parts(mut self) -> (Child, ReapReserve) {
+        let child = self.child.take().expect("SpawnedChild holds its child");
+        let reserve = ReapReserve {
+            inner: self.reserve.take(),
+            pid: child.id(),
+            reaped: false,
+        };
+        (child, reserve)
     }
 }
 
-/// A [`ChildReserve`] split from its child (chela#145 items 8 and 10b). Unlike the reserve, it
-/// does not release on drop: only [`Self::release_reaped`], which takes a [`ReapWitness`] (made
-/// by the reaper after the reap), frees the carve. A drop without it (a `waitpid` error, a leader reaped
-/// elsewhere with no status, an early return) leaks the reserve on purpose, so the carve and
-/// the task-guard handle it holds stay charged for the life of the process.
+impl Drop for SpawnedChild {
+    fn drop(&mut self) {
+        let Some(reserve) = self.reserve.take() else {
+            return;
+        };
+        let reaped = self
+            .child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
+        if reaped {
+            drop(reserve);
+        } else {
+            reserve.leak();
+        }
+    }
+}
+
+/// A [`ChildReserve`] split from its child (chela#145 items 8 and 10b), bound to that child's
+/// pid. It frees the carve only through [`Self::release_if_reaped`], and only after
+/// [`Self::try_reap`] reaped the child with the same pid. Nothing else sets the reaped mark,
+/// and no value a caller can build (a status, a pid) frees it. A drop without a release (a
+/// `waitpid` error, a leader reaped elsewhere with no status, an early return) leaks the
+/// reserve on purpose, so the carve and the task-guard handle it holds stay charged for the
+/// life of the process.
 ///
 /// Trade-off: a leaked reserve can never be handed to a later task, so a task budget can end
 /// up smaller than its cap; the alternative is a later task spending an allowance a live child
-/// still holds. The owner of the child logs the leak once.
-#[derive(Debug)]
-#[must_use = "dropping it leaks the child's reserve; release it with release_reaped after the reap"]
-pub struct ReapReserve {
-    inner: Option<ChildReserve>,
-}
-
-/// Proof that a leader was reaped by its owner: the only thing [`ReapReserve::release_reaped`]
-/// accepts (chela#347). It is not `Clone` or `Copy`, its field is private, and the one
-/// constructor is `unsafe`, so a raw `ExitStatus` (which is `Copy` and can be forged with
-/// `from_raw`) cannot free a reserve, and every forge site is an `unsafe` block a reviewer can
-/// grep for.
+/// still holds. Every leak is recorded in the guard (`ResetOutcome::leaked`) and the next task
+/// reset reports it once; the owner of a child (`ReapOwner`) also logs its own.
 ///
-/// Why `unsafe` and not a sealed trait: the producer (`chela-tools`' reap owner) is another
-/// crate, so Rust visibility cannot name "only that function". A sealed trait must be
-/// implementable by the producer, which then makes the trait implementable by anything in that
-/// crate; a `pub(crate)` constructor is unreachable from it. `unsafe` is the one cross-crate
-/// gate the compiler enforces at every call site. It guards a contract, not memory safety.
+/// The reap happens inside the kernel, so no witness crosses the crate boundary and no `unsafe`
+/// marks the contract. The remaining safe-code route is a caller who reaps the child itself
+/// (`Child::wait`) and then calls `try_reap`: that child is genuinely reaped, so freeing is
+/// correct. A reserve cannot be paired with another child: `try_reap` refuses a child whose
+/// pid differs from the recorded one, without waiting on it.
 ///
-/// ```
-/// use chela_kernel::capability::{ReapReserve, ReapWitness};
-/// fn release(reserve: ReapReserve, status: std::process::ExitStatus) {
-///     // SAFETY: the doc example stands in for a reaper that just saw `try_wait` succeed.
-///     reserve.release_reaped(unsafe { ReapWitness::from_confirmed_reap(status) });
-/// }
-/// ```
+/// A reserve cannot be released without the reap step:
 ///
-/// A raw status is rejected:
-///
-/// ```compile_fail,E0308
+/// ```compile_fail,E0599
 /// use chela_kernel::capability::ReapReserve;
 /// fn release(reserve: ReapReserve, status: std::process::ExitStatus) {
 ///     reserve.release_reaped(status);
 /// }
 /// ```
 ///
-/// and so is building the witness without `unsafe`:
+/// and it cannot be built outside this module:
 ///
-/// ```compile_fail,E0133
-/// use chela_kernel::capability::{ReapReserve, ReapWitness};
-/// fn release(reserve: ReapReserve, status: std::process::ExitStatus) {
-///     reserve.release_reaped(ReapWitness::from_confirmed_reap(status));
+/// ```compile_fail,E0451
+/// use chela_kernel::capability::ReapReserve;
+/// fn forge() -> ReapReserve {
+///     ReapReserve { inner: None, pid: 1, reaped: true }
+/// }
+/// ```
+///
+/// The reap and release steps, in the one supported order:
+///
+/// ```
+/// use chela_kernel::capability::ReapReserve;
+/// fn finish(mut reserve: ReapReserve, mut child: std::process::Child) {
+///     while let Ok(None) = reserve.try_reap(&mut child) {}
+///     assert!(reserve.release_if_reaped());
 /// }
 /// ```
 #[derive(Debug)]
-#[must_use = "a witness only exists to be passed to release_reaped"]
-pub struct ReapWitness {
-    status: std::process::ExitStatus,
-}
-
-impl ReapWitness {
-    /// For the reaper only: call it right after a successful `try_wait` or `wait` returned
-    /// `status` for the leader whose reserve this will release, and nowhere else.
-    ///
-    /// # Safety
-    ///
-    /// The caller must have just reaped the leader itself (a `waitpid` that returned this
-    /// `status`). Anything else (a status from a test, a status read earlier, a leader
-    /// reaped elsewhere) lets a reserve be freed while the child may still be spending, and
-    /// a task reset would hand that allowance to the next task (I2-budget).
-    pub unsafe fn from_confirmed_reap(status: std::process::ExitStatus) -> Self {
-        Self { status }
-    }
-
-    /// The status the leader was reaped with.
-    pub fn status(&self) -> std::process::ExitStatus {
-        self.status
-    }
+#[must_use = "dropping it leaks the child's reserve; release it with release_if_reaped after try_reap"]
+pub struct ReapReserve {
+    inner: Option<ChildReserve>,
+    pid: u32,
+    reaped: bool,
 }
 
 impl ReapReserve {
@@ -1579,18 +1578,41 @@ impl ReapReserve {
         self.inner.is_some()
     }
 
-    /// The reaper confirmed the leader reaped (`witness`): free the reserve.
-    pub fn release_reaped(mut self, witness: ReapWitness) {
-        let _ = witness;
-        drop(self.inner.take());
+    /// One non-blocking reap attempt on `child`, which must be the child this reserve was
+    /// split from (same pid). `Ok(Some)`: reaped by this call or earlier through this handle's
+    /// child, and the reserve is marked reaped. A different child is refused with
+    /// `InvalidInput` and is not waited on.
+    pub fn try_reap(
+        &mut self,
+        child: &mut Child,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if child.id() != self.pid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "child pid does not match this reserve",
+            ));
+        }
+        let status = child.try_wait()?;
+        self.reaped |= status.is_some();
+        Ok(status)
+    }
+
+    /// Free the reserve if `try_reap` confirmed the child reaped; otherwise leak it (fail
+    /// closed) and return `false`.
+    pub fn release_if_reaped(mut self) -> bool {
+        let reaped = self.reaped;
+        if reaped {
+            drop(self.inner.take());
+        }
+        reaped
     }
 }
 
 impl Drop for ReapReserve {
     fn drop(&mut self) {
-        // Not confirmed reaped: keep the budget charged (fail closed).
+        // Not confirmed reaped: keep the budget charged (fail closed) and record the leak.
         if let Some(reserve) = self.inner.take() {
-            std::mem::forget(reserve);
+            reserve.leak();
         }
     }
 }
@@ -1598,13 +1620,13 @@ impl Drop for ReapReserve {
 impl std::ops::Deref for SpawnedChild {
     type Target = Child;
     fn deref(&self) -> &Child {
-        &self.child
+        self.child.as_ref().expect("SpawnedChild holds its child")
     }
 }
 
 impl std::ops::DerefMut for SpawnedChild {
     fn deref_mut(&mut self) -> &mut Child {
-        &mut self.child
+        self.child.as_mut().expect("SpawnedChild holds its child")
     }
 }
 
@@ -1861,7 +1883,10 @@ impl PreparedSpawn {
         }
         spawner.spawned = None; // handed back: the caller owns it now
         let reserve = self.carve.map(Carve::charge);
-        Ok(SpawnedChild { child, reserve })
+        Ok(SpawnedChild {
+            child: Some(child),
+            reserve,
+        })
     }
 
     /// The canonical program to exec: absolute, and its canonical form (its text if it does not
@@ -4381,11 +4406,11 @@ mod tests {
         assert_eq!(guard.remaining(), Some(10));
     }
 
-    /// chela#145 items 8 and 10b: a reserve split from its child frees the carve only through
-    /// `release_reaped`; any other drop keeps the budget charged.
+    /// chela#145 items 8 and 10b, chela#353: a reserve split from its child frees the carve only
+    /// after `try_reap` reaped that child; any other drop keeps the budget charged.
     #[cfg(unix)]
     #[test]
-    fn split_reserve_is_released_only_with_a_reaped_status() {
+    fn split_reserve_is_released_only_after_its_child_is_reaped() {
         let _lock = crate::test_env_lock();
         let guard = budget_guard(Some(10));
         let dir = tempfile::tempdir().unwrap();
@@ -4399,28 +4424,142 @@ mod tests {
             let spawned = prepared
                 .spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || false, || {}))
                 .unwrap();
-            let (mut child, reserve) = spawned.into_parts();
+            let (child, reserve) = spawned.into_parts();
             assert!(reserve.is_charged());
-            (child.wait().unwrap(), reserve)
+            (child, reserve)
         };
-        let (status, reserve) = spawn();
-        // Dropped without a confirmed reap: leaked, so the charge survives a reset.
+        let (mut child, reserve) = spawn();
+        assert!(child.wait().unwrap().success());
+        // Dropped without a release: leaked, so the charge survives a reset.
         drop(reserve);
-        assert_eq!(guard.reset().held_by_live_children, 5);
+        let leaked = guard.reset();
+        assert_eq!((leaked.held_by_live_children, leaked.leaked), (0, 5));
         assert_eq!(guard.remaining(), Some(5));
-        let (status2, reserve) = spawn();
-        // SAFETY: the test spawned this child and waited on it in `spawn`.
-        let witness = unsafe { ReapWitness::from_confirmed_reap(status2) };
-        let held = guard.balance().running;
-        assert!(held > 0, "the second carve is charged and running");
-        reserve.release_reaped(witness);
+        let (mut child, mut reserve) = spawn();
+        assert!(guard.balance().running > 0, "the second carve is charged");
+        while reserve.try_reap(&mut child).unwrap().is_none() {}
+        assert!(reserve.release_if_reaped());
         let b = guard.balance();
         assert_eq!(
             (b.running, b.live_reserved),
             (0, 5),
             "only the leaked 5 stays held"
         );
-        let _ = status;
+    }
+
+    /// chela#353 (review I1): a `try_reap` that finds the child still running must not mark the
+    /// reserve reaped. Mutation `self.reaped |= true` reds this.
+    #[cfg(unix)]
+    #[test]
+    fn a_still_running_child_is_not_marked_reaped() {
+        let _lock = crate::test_env_lock();
+        let guard = budget_guard(Some(10));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("sleep.sh");
+        drop(script(&path, "sleep 30"));
+        let ceiling = budget_ceiling(&guard, 0.5)
+            .with_programs(std::slice::from_ref(&path))
+            .unwrap();
+        let prepared = ceiling.admit(&Request::default()).unwrap().render();
+        let spawned = prepared
+            .spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || false, || {}))
+            .unwrap();
+        let (mut child, mut reserve) = spawned.into_parts();
+        assert!(
+            reserve.try_reap(&mut child).unwrap().is_none(),
+            "the child is still running"
+        );
+        assert!(!reserve.release_if_reaped(), "running: must leak");
+        let outcome = guard.reset();
+        assert_eq!((outcome.held_by_live_children, outcome.leaked), (0, 5));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// chela#353 (review I1, accepted route): the caller reaps the child with `Child::wait`, and
+    /// a later `try_reap` still sees the cached status and frees the reserve.
+    #[cfg(unix)]
+    #[test]
+    fn a_caller_that_waited_the_child_can_still_release_through_try_reap() {
+        let _lock = crate::test_env_lock();
+        let guard = budget_guard(Some(10));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("ok.sh");
+        drop(script(&path, "exit 0"));
+        let ceiling = budget_ceiling(&guard, 0.5)
+            .with_programs(std::slice::from_ref(&path))
+            .unwrap();
+        let prepared = ceiling.admit(&Request::default()).unwrap().render();
+        let spawned = prepared
+            .spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || false, || {}))
+            .unwrap();
+        let (mut child, mut reserve) = spawned.into_parts();
+        assert!(child.wait().unwrap().success());
+        assert!(reserve.try_reap(&mut child).unwrap().is_some());
+        assert!(reserve.release_if_reaped());
+        let outcome = guard.reset();
+        assert_eq!((outcome.held_by_live_children, outcome.leaked), (0, 0));
+    }
+
+    /// chela#353: a child with another pid cannot mark the reserve reaped, is not waited on, and
+    /// the reserve stays held; a release without any reap also leaks.
+    #[cfg(unix)]
+    #[test]
+    fn a_reap_of_a_different_pid_does_not_release_the_reserve() {
+        let _lock = crate::test_env_lock();
+        let guard = budget_guard(Some(10));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("ok.sh");
+        drop(script(&path, "exit 0"));
+        let ceiling = budget_ceiling(&guard, 0.5)
+            .with_programs(std::slice::from_ref(&path))
+            .unwrap();
+        let (mut child_a, mut reserve_a) = {
+            let prepared = ceiling.admit(&Request::default()).unwrap().render();
+            let spawned = prepared
+                .spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || false, || {}))
+                .unwrap();
+            spawned.into_parts()
+        };
+        let mut other = std::process::Command::new("true").spawn().unwrap();
+        let error = reserve_a.try_reap(&mut other).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        // The wrong child was not waited on, so it is still ours to reap.
+        assert!(other.wait().unwrap().success());
+        // Our own child is reaped (by the user), but the reserve never saw a reap.
+        assert!(child_a.wait().unwrap().success());
+        assert!(!reserve_a.release_if_reaped(), "no try_reap: leaks");
+        let outcome = guard.reset();
+        assert_eq!((outcome.held_by_live_children, outcome.leaked), (0, 5));
+    }
+
+    /// chela#353 (pre-existing gap): dropping a `SpawnedChild` that was not split frees its
+    /// reserve only when the child is confirmed reaped; a still-running child leaks it.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_an_unsplit_running_child_leaks_its_reserve() {
+        let _lock = crate::test_env_lock();
+        let guard = budget_guard(Some(10));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("sleep.sh");
+        drop(script(&path, "sleep 30"));
+        let ceiling = budget_ceiling(&guard, 0.5)
+            .with_programs(std::slice::from_ref(&path))
+            .unwrap();
+        let prepared = ceiling.admit(&Request::default()).unwrap().render();
+        let mut spawned = prepared
+            .spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || false, || {}))
+            .unwrap();
+        let pid = spawned.id();
+        drop(spawned.stdin.take());
+        drop(spawned);
+        let outcome = guard.reset();
+        assert_eq!(outcome.leaked, 5, "leaked while running");
+        // SAFETY: ends the test's own child and reaps it.
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+            libc::waitpid(pid as i32, std::ptr::null_mut(), 0);
+        }
     }
 
     #[test]
