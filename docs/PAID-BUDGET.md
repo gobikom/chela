@@ -74,8 +74,9 @@ allowance, and the parent and its children share that one task cap.
   caps neither the session nor its subagents, and startup prints one warning saying so.
 - **Task reset.** When a task ends, its budget resets at once. Children not yet started or
   still running keep their carves reserved: the next task's allowance is the cap less those
-  reserves until each child ends (one stderr line and a `budget_reset_kept_live_reserve`
-  note say how much stays held). A reset never erases spend made after it, and never fails.
+  reserves. A held reserve is freed only when its child is confirmed reaped; a leaked
+  reserve (a child not confirmed reaped) stays held until the process exits. One stderr
+  line and a `budget_reset_kept_live_reserve` note say how much stays held. A reset never erases spend made after it, and never fails.
   A conversation reset resets every model client first; only if all succeed is the task
   budget reset, so a client failure leaves the budget unchanged.
 - `ProactiveBudget.max_usd` (the proactive session budget) is a different budget and is not

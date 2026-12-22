@@ -1480,8 +1480,8 @@ impl SpawnedChild {
     /// The child and its reserve, for a caller that tracks the child's end itself.
     ///
     /// Ownership (chela#145 items 8 and 10b): the reserve comes back as a [`ReapReserve`],
-    /// which frees the carve ONLY through [`ReapReserve::release_reaped`], with the exit status
-    /// of the reaped leader. Dropping it any other way LEAKS the reserve, so the carve stays
+    /// which frees the carve ONLY through [`ReapReserve::release_reaped`], with a [`ReapWitness`]
+    /// the reaper makes after it reaped the leader. Dropping it any other way LEAKS the reserve, so the carve stays
     /// charged (fail closed). A caller that splits the child from its reserve therefore cannot
     /// free the carve while the child may still be spending: a task reset would otherwise hand
     /// that allowance to the next task (I2-budget).
@@ -1496,8 +1496,8 @@ impl SpawnedChild {
 }
 
 /// A [`ChildReserve`] split from its child (chela#145 items 8 and 10b). Unlike the reserve, it
-/// does not release on drop: only [`Self::release_reaped`], which takes the exit status of the
-/// reaped leader, frees the carve. A drop without it (a `waitpid` error, a leader reaped
+/// does not release on drop: only [`Self::release_reaped`], which takes a [`ReapWitness`] (made
+/// by the reaper after the reap), frees the carve. A drop without it (a `waitpid` error, a leader reaped
 /// elsewhere with no status, an early return) leaks the reserve on purpose, so the carve and
 /// the task-guard handle it holds stay charged for the life of the process.
 ///
@@ -1510,14 +1510,78 @@ pub struct ReapReserve {
     inner: Option<ChildReserve>,
 }
 
+/// Proof that a leader was reaped by its owner: the only thing [`ReapReserve::release_reaped`]
+/// accepts (chela#347). It is not `Clone` or `Copy`, its field is private, and the one
+/// constructor is `unsafe`, so a raw `ExitStatus` (which is `Copy` and can be forged with
+/// `from_raw`) cannot free a reserve, and every forge site is an `unsafe` block a reviewer can
+/// grep for.
+///
+/// Why `unsafe` and not a sealed trait: the producer (`chela-tools`' reap owner) is another
+/// crate, so Rust visibility cannot name "only that function". A sealed trait must be
+/// implementable by the producer, which then makes the trait implementable by anything in that
+/// crate; a `pub(crate)` constructor is unreachable from it. `unsafe` is the one cross-crate
+/// gate the compiler enforces at every call site. It guards a contract, not memory safety.
+///
+/// ```
+/// use chela_kernel::capability::{ReapReserve, ReapWitness};
+/// fn release(reserve: ReapReserve, status: std::process::ExitStatus) {
+///     // SAFETY: the doc example stands in for a reaper that just saw `try_wait` succeed.
+///     reserve.release_reaped(unsafe { ReapWitness::from_confirmed_reap(status) });
+/// }
+/// ```
+///
+/// A raw status is rejected:
+///
+/// ```compile_fail,E0308
+/// use chela_kernel::capability::ReapReserve;
+/// fn release(reserve: ReapReserve, status: std::process::ExitStatus) {
+///     reserve.release_reaped(status);
+/// }
+/// ```
+///
+/// and so is building the witness without `unsafe`:
+///
+/// ```compile_fail,E0133
+/// use chela_kernel::capability::{ReapReserve, ReapWitness};
+/// fn release(reserve: ReapReserve, status: std::process::ExitStatus) {
+///     reserve.release_reaped(ReapWitness::from_confirmed_reap(status));
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "a witness only exists to be passed to release_reaped"]
+pub struct ReapWitness {
+    status: std::process::ExitStatus,
+}
+
+impl ReapWitness {
+    /// For the reaper only: call it right after a successful `try_wait` or `wait` returned
+    /// `status` for the leader whose reserve this will release, and nowhere else.
+    ///
+    /// # Safety
+    ///
+    /// The caller must have just reaped the leader itself (a `waitpid` that returned this
+    /// `status`). Anything else (a status from a test, a status read earlier, a leader
+    /// reaped elsewhere) lets a reserve be freed while the child may still be spending, and
+    /// a task reset would hand that allowance to the next task (I2-budget).
+    pub unsafe fn from_confirmed_reap(status: std::process::ExitStatus) -> Self {
+        Self { status }
+    }
+
+    /// The status the leader was reaped with.
+    pub fn status(&self) -> std::process::ExitStatus {
+        self.status
+    }
+}
+
 impl ReapReserve {
     /// Whether a carve was charged for the child (an uncapped task has none).
     pub fn is_charged(&self) -> bool {
         self.inner.is_some()
     }
 
-    /// The leader was reaped by us and `_status` is what it exited with: free the reserve.
-    pub fn release_reaped(mut self, _status: std::process::ExitStatus) {
+    /// The reaper confirmed the leader reaped (`witness`): free the reserve.
+    pub fn release_reaped(mut self, witness: ReapWitness) {
+        let _ = witness;
         drop(self.inner.take());
     }
 }
@@ -4345,9 +4409,11 @@ mod tests {
         assert_eq!(guard.reset().held_by_live_children, 5);
         assert_eq!(guard.remaining(), Some(5));
         let (status2, reserve) = spawn();
+        // SAFETY: the test spawned this child and waited on it in `spawn`.
+        let witness = unsafe { ReapWitness::from_confirmed_reap(status2) };
         let held = guard.balance().running;
         assert!(held > 0, "the second carve is charged and running");
-        reserve.release_reaped(status2);
+        reserve.release_reaped(witness);
         let b = guard.balance();
         assert_eq!(
             (b.running, b.live_reserved),
