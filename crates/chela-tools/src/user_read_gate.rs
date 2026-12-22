@@ -882,6 +882,23 @@ pub(crate) struct Gate<'a> {
     pub written: &'a dyn Fn(&Path) -> Option<Written>,
 }
 
+/// Run `f` with the session's gate: the pin taken at session start, or an
+/// unavailable one saying why there is none. The one place the gate is built, so
+/// `read_file` and prompt attachments (chela#73 r2) cannot drift apart.
+pub(crate) fn with_session_gate<R>(f: impl FnOnce(&Gate<'_>) -> R) -> R {
+    // chela#705: name the cause. The pin is taken only when the session is
+    // created with a human approval channel (`--approval-channel`).
+    let unpinned = ReadPin::Unavailable(
+        "no read pin was taken at session creation: read_file needs --approval-channel, \
+         where a human answers"
+            .into(),
+    );
+    f(&Gate {
+        pin: installed_read_pin().unwrap_or(&unpinned),
+        written: &written,
+    })
+}
+
 /// Admit the opened file or say why not. `resolved` is the fd's resolved
 /// path; `bytes` were read from that fd; `written` is what Edit/Write
 /// recorded for that path this session, if any: branch (ii) admits only when

@@ -49,14 +49,20 @@ impl PinnedRoot {
         })
     }
 
+    /// The root's resolved path as pinned.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The root is still the directory pinned, at the path pinned: `fstat(fd)` and
     /// `lstat(path)` are the pinned `(dev, ino)`, and the fd still resolves to `path`.
     /// A point-in-time check: the reader runs it before the walk, after the open and
     /// right before the bytes are returned. The reason is a fixed text — no pinned
     /// or current path reaches the client (chela#1433 r1 I2).
-    fn unchanged(&self) -> Result<(), UserReadRefusal> {
+    /// `flavor` names the refusal (`read_file.root_changed`, `attachment.root_changed`).
+    pub(crate) fn unchanged(&self, flavor: Flavor) -> Result<(), UserReadRefusal> {
         use std::os::unix::fs::MetadataExt as _;
-        let changed = || refuse("root_changed", ROOT_CHANGED);
+        let changed = || refuse_as(flavor, "root_changed", ROOT_CHANGED);
         let (id, _) = identity(&self.fd).map_err(|_| changed())?;
         let at_path = std::fs::symlink_metadata(&self.path).map_err(|_| changed())?;
         let now = fd_path(&self.fd).map_err(|_| changed())?;
@@ -87,7 +93,7 @@ impl PinnedRoot {
 
     /// [`Self::unchanged`] for the file tools: an `io::Error`, the same fixed reason.
     fn check_unchanged(&self) -> std::io::Result<()> {
-        self.unchanged()
+        self.unchanged(READ_FILE)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied, ROOT_CHANGED))
     }
 }
@@ -210,17 +216,44 @@ pub(crate) enum Stage {
     Read,
 }
 
-fn refuse(rule: &str, reason: impl Into<String>) -> UserReadRefusal {
+/// Which caller opens the file: it names the refusal ids (`<prefix>.<rule>`) and
+/// whether a missing file is its own rule (`<prefix>.not_found`, else `io`).
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct Flavor {
+    pub prefix: &'static str,
+    pub missing_is_not_found: bool,
+}
+
+/// The user's `read_file` frame.
+pub(crate) const READ_FILE: Flavor = Flavor {
+    prefix: "read_file",
+    missing_is_not_found: false,
+};
+
+/// chela#1330: a file attached to a prompt.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) const ATTACHMENT: Flavor = Flavor {
+    prefix: "attachment",
+    missing_is_not_found: true,
+};
+
+fn refuse_as(flavor: Flavor, rule: &str, reason: impl Into<String>) -> UserReadRefusal {
     UserReadRefusal {
-        policy_id: format!("read_file.{rule}"),
+        policy_id: format!("{}.{rule}", flavor.prefix),
         reason: reason.into(),
     }
+}
+
+fn refuse(rule: &str, reason: impl Into<String>) -> UserReadRefusal {
+    refuse_as(READ_FILE, rule, reason)
 }
 
 /// The requested path as components under `root`, lexically: absolute paths
 /// must lie under `root`, and `..` may not climb out of it.
 #[cfg(unix)]
-fn lexical(root: &Path, requested: &str) -> Result<Vec<PathBuf>, UserReadRefusal> {
+fn lexical(flavor: Flavor, root: &Path, requested: &str) -> Result<Vec<PathBuf>, UserReadRefusal> {
+    let refuse = |rule: &str, reason: String| refuse_as(flavor, rule, reason);
     let path = Path::new(requested);
     let relative = if path.is_absolute() {
         path.strip_prefix(root)
@@ -330,37 +363,52 @@ pub(crate) fn fd_path(_fd: &impl AsRawFd) -> std::io::Result<PathBuf> {
     ))
 }
 
-/// Read `requested` for the user. `check` is the complete policy decision for
-/// a path (it runs on the requested path before anything is opened, then on
-/// the path the opened fd resolves to); `has_secret` is the #491 content scan;
-/// `gate` is the N2 = B tracked-or-session-written gate on the opened object.
+/// A file opened under the session root with every confinement check passed:
+/// the open `fd` (a regular file), its path relative to the root, the path the
+/// fd resolved to, and its identity at open time.
 #[cfg(unix)]
-pub(crate) fn read_user_file(
+pub(crate) struct Confined {
+    pub fd: OwnedFd,
+    pub relative: PathBuf,
+    pub resolved: PathBuf,
+    pub before: Identity,
+}
+
+/// Open `requested` under the pinned root without following any symlink: the
+/// lexical root check, `check` on the requested path, the no-follow dirfd walk
+/// from the pinned fd (chela#1433), the root re-check, the fd's resolved path
+/// compared with the requested one, `check` on the resolved path, and a
+/// regular-file test. `seam` is where a test may act between the steps.
+#[cfg(unix)]
+pub(crate) fn open_confined_regular(
+    flavor: Flavor,
     pinned: &PinnedRoot,
     requested: &str,
-    max_bytes: Option<u64>,
     check: &mut dyn FnMut(&Path) -> Result<(), UserReadRefusal>,
-    has_secret: &dyn Fn(&str) -> bool,
-    gate: &Gate<'_>,
     seam: &mut dyn FnMut(Stage, &Path),
-) -> Result<UserFileRead, UserReadRefusal> {
+) -> Result<Confined, UserReadRefusal> {
+    let refuse = |rule: &str, reason: String| refuse_as(flavor, rule, reason);
     let root = pinned.path.as_path();
-    let parts = lexical(root, requested)?;
+    let parts = lexical(flavor, root, requested)?;
     let relative: PathBuf = parts.iter().collect();
-    pinned.unchanged()?;
+    pinned.unchanged(flavor)?;
     check(&root.join(&relative))?;
 
     let io = |what: &str, e: std::io::Error| refuse("io", format!("{what} `{requested}`: {e}"));
     // chela#312: a moved root outranks any walk error.
     let walk = |e: std::io::Error| {
         pinned
-            .unchanged()
+            .unchanged(flavor)
             .err()
             .unwrap_or_else(|| match e.raw_os_error() {
                 Some(libc::ELOOP | libc::ENOTDIR) => refuse(
                     "symlink",
                     format!("`{requested}`: a path component is a symlink or not a directory"),
                 ),
+                // Only an attachment names a missing file; `read_file` keeps `io`.
+                Some(libc::ENOENT) if flavor.missing_is_not_found => {
+                    refuse_as(flavor, "not_found", format!("`{requested}` does not exist"))
+                }
                 _ => io("cannot open", e),
             })
     };
@@ -384,7 +432,7 @@ pub(crate) fn read_user_file(
     seam(Stage::Opened, &root.join(&relative));
     // chela#1433 r1 I3: an ancestor (the root) moved during the walk does not change
     // the file's own identity, so the root is checked again here, before any name check.
-    pinned.unchanged()?;
+    pinned.unchanged(flavor)?;
 
     // The object's pathname at open time must be the one asked for under the
     // pinned root, and pass policy under that name too.
@@ -401,6 +449,52 @@ pub(crate) fn read_user_file(
             format!("`{requested}` is not a regular file"),
         ));
     }
+    Ok(Confined {
+        fd,
+        relative,
+        resolved,
+        before,
+    })
+}
+
+/// The open file must still be the one opened (same dev, ino, ctime and size)
+/// and exactly `len` bytes long, after the whole content was read.
+#[cfg(unix)]
+pub(crate) fn verify_unchanged(
+    flavor: Flavor,
+    requested: &str,
+    opened: &Confined,
+    len: usize,
+) -> Result<(), UserReadRefusal> {
+    let (after, _) = identity(&opened.fd)
+        .map_err(|e| refuse_as(flavor, "io", format!("cannot stat `{requested}`: {e}")))?;
+    if after != opened.before || usize::try_from(after.3).ok() != Some(len) {
+        return Err(refuse_as(
+            flavor,
+            "changed",
+            format!("`{requested}` changed while it was read"),
+        ));
+    }
+    Ok(())
+}
+
+/// Read `requested` for the user. `check` is the complete policy decision for
+/// a path (it runs on the requested path before anything is opened, then on
+/// the path the opened fd resolves to); `has_secret` is the #491 content scan;
+/// `gate` is the N2 = B tracked-or-session-written gate on the opened object.
+#[cfg(unix)]
+pub(crate) fn read_user_file(
+    pinned: &PinnedRoot,
+    requested: &str,
+    max_bytes: Option<u64>,
+    check: &mut dyn FnMut(&Path) -> Result<(), UserReadRefusal>,
+    has_secret: &dyn Fn(&str) -> bool,
+    gate: &Gate<'_>,
+    seam: &mut dyn FnMut(Stage, &Path),
+) -> Result<UserFileRead, UserReadRefusal> {
+    let io = |what: &str, e: std::io::Error| refuse("io", format!("{what} `{requested}`: {e}"));
+    let opened = open_confined_regular(READ_FILE, pinned, requested, check, seam)?;
+    let before = opened.before;
     let cap = max_bytes.map_or(USER_READ_MAX_BYTES, |m| m.min(USER_READ_MAX_BYTES));
     let too_large = || {
         refuse(
@@ -412,7 +506,7 @@ pub(crate) fn read_user_file(
         return Err(too_large());
     }
     let mut bytes = Vec::new();
-    std::fs::File::from(fd.try_clone().map_err(|e| io("cannot read", e))?)
+    std::fs::File::from(opened.fd.try_clone().map_err(|e| io("cannot read", e))?)
         .take(cap + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| io("cannot read", e))?;
@@ -431,23 +525,17 @@ pub(crate) fn read_user_file(
     admit(
         gate.pin,
         requested,
-        &resolved,
+        &opened.resolved,
         before,
         content.as_bytes(),
-        (gate.written)(&resolved),
+        (gate.written)(&opened.resolved),
     )?;
-    seam(Stage::Read, &root.join(&relative));
-    let (after, _) = identity(&fd).map_err(|e| io("cannot stat", e))?;
-    if after != before || usize::try_from(after.3).ok() != Some(content.len()) {
-        return Err(refuse(
-            "changed",
-            format!("`{requested}` changed while it was read"),
-        ));
-    }
+    seam(Stage::Read, &pinned.path.join(&opened.relative));
+    verify_unchanged(READ_FILE, requested, &opened, content.len())?;
     // chela#1433 r1 I3: and once more right before the bytes leave this function.
-    pinned.unchanged()?;
+    pinned.unchanged(READ_FILE)?;
     Ok(UserFileRead {
-        path: relative,
+        path: opened.relative,
         size: content.len() as u64,
         content,
     })

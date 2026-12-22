@@ -287,7 +287,16 @@ pub fn estimate_session_tokens(session: &Session, echo_reasoning: bool) -> usize
 /// wire for every non-empty session, on every turn, while the trigger never fires.
 #[must_use]
 pub fn is_context_exhausted(session: &Session, target_tokens: usize, echo_reasoning: bool) -> bool {
-    target_tokens > 0 && estimate_session_tokens(session, echo_reasoning) > target_tokens
+    is_estimate_exhausted(
+        estimate_session_tokens(session, echo_reasoning),
+        target_tokens,
+    )
+}
+
+/// [`is_context_exhausted`] on an estimate the caller has already measured (the
+/// runtime adds the turn's expanded attachment text to the session's estimate).
+pub fn is_estimate_exhausted(estimate: usize, target_tokens: usize) -> bool {
+    target_tokens > 0 && estimate > target_tokens
 }
 
 /// Upper bound for [`observe_estimate_ratio`]'s result. One char per token is the

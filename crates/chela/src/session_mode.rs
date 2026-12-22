@@ -1017,6 +1017,57 @@ fn run_framed_loop(
                     }
                     continue;
                 }
+                // chela#1330: attachments are read here, at the turn boundary, through
+                // the confined reader; one refusal refuses the whole prompt before
+                // any provider call (the frame was already acked accepted).
+                if let Some(items) = frame
+                    .payload
+                    .get("attachments")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    let paths: Vec<String> = items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                    match runtime.prompt_attachments(&paths) {
+                        Ok(block) => {
+                            // chela#73 r2: an attachment the read gate denied is left out
+                            // and the turn goes on; the user is told which one and why
+                            // (label and rule only, never content).
+                            for denial in &block.denied {
+                                emitter.emit_lossy(&Event::Error {
+                                    code: "attachment_denied".to_string(),
+                                    fatal: false,
+                                    message: format!(
+                                        "attachment {}/{} ({}) not attached: denied by the read policy ({})",
+                                        denial.index, denial.total, denial.label, denial.policy_id
+                                    ),
+                                    class: None,
+                                });
+                            }
+                            runtime.set_attachment_block(block.text);
+                        }
+                        Err(refusal) => {
+                            demux.set_turn_running(false);
+                            emitter.emit_lossy(&Event::Error {
+                                code: "attachment_refused".to_string(),
+                                fatal: false,
+                                message: format!(
+                                    "attachment {}/{} refused: {}",
+                                    refusal.index, refusal.total, refusal.policy_id
+                                ),
+                                class: None,
+                            });
+                            last_work = Instant::now();
+                            if let Some(end) =
+                                terminal_condition(&emitter, signals, &session_dir, last_work)
+                            {
+                                break 'session end;
+                            }
+                            continue;
+                        }
+                    }
+                }
                 // The kernel prepends the plan notes queued since the last turn.
                 let result = runtime.run_turn(ledger.prompt_with_shared(field("text")));
                 demux.set_turn_running(false);
