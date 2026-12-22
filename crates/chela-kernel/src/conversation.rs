@@ -23,9 +23,7 @@ use chela_policy::{
 };
 
 use crate::approval::{ApprovalChannel, ApprovalGate, ApprovalRequest};
-use crate::compact::{
-    compact_session, is_context_exhausted, CompactTrigger, CompactionConfig, CompactionOutcome,
-};
+use crate::compact::{compact_session, CompactTrigger, CompactionConfig, CompactionOutcome};
 use crate::prompt::{
     cap_digest, render_goal, render_ledger_block, render_task_state, LEDGER_DIGEST_FRAMING,
 };
@@ -1051,6 +1049,9 @@ pub struct UserReadRefusal {
     pub policy_id: String,
     pub reason: String,
 }
+
+/// chela#73: told to the model when the turn's attachment message no longer exists.
+const ATTACHMENT_DROPPED_NOTE: &str = "Note: this turn's prompt attachments were removed from the conversation by context compaction. Their content is no longer available to you. Do not claim to have read them or reconstruct what they said; ask the user to attach them again if you need them.";
 
 /// chela#76: a user message whose attachment block is held out of durable history.
 #[derive(Debug, Clone)]
@@ -5578,16 +5579,62 @@ where
     }
 
     /// The session's local size estimate, counting reasoning only if the live model echoes it.
+    /// chela#73: plus the turn's expanded attachment text, which the provider gets
+    /// but the stored placeholder does not carry.
     fn session_estimate(&self) -> usize {
         crate::compact::estimate_session_tokens(&self.session, self.api_client.echoes_reasoning())
+            + self.attachment_extra_tokens()
     }
 
     fn session_exhausted(&self) -> bool {
-        is_context_exhausted(
-            &self.session,
+        crate::compact::is_estimate_exhausted(
+            self.session_estimate(),
             self.compaction_target_tokens(),
-            self.api_client.echoes_reasoning(),
         )
+    }
+
+    /// chela#73: where the turn's attachment placeholder sits now, if it is still in
+    /// the session. Compaction can move it (the stored index goes stale) or fold it
+    /// into a summary (it is gone). The last match wins: it is this turn's.
+    fn attachment_slot_position(&self) -> Option<usize> {
+        let slot = self.turn_attachment_slot.as_ref()?;
+        let is_slot = |m: &ConversationMessage| {
+            matches!(
+                m.blocks.as_slice(),
+                [ContentBlock::Text { text }] if *text == slot.placeholder
+            )
+        };
+        match self.session.messages.get(slot.index) {
+            Some(m) if is_slot(m) => Some(slot.index),
+            _ => self.session.messages.iter().rposition(is_slot),
+        }
+    }
+
+    /// chela#73: the tokens the expansion adds over the stored placeholder, on the
+    /// session's own `chars/4` scale. Zero when there is no slot or it is gone.
+    fn attachment_extra_tokens(&self) -> usize {
+        match (&self.turn_attachment_slot, self.attachment_slot_position()) {
+            (Some(slot), Some(_)) => {
+                let (new, old) = (
+                    slot.expanded.chars().count(),
+                    slot.placeholder.chars().count(),
+                );
+                new.saturating_sub(old) / chela_context::compaction::CHARS_PER_TOKEN
+            }
+            _ => 0,
+        }
+    }
+
+    /// chela#73: the system prompt for a provider request. When a compaction folded
+    /// the turn's attachment message into a summary, the model is told outright that
+    /// the file content is no longer available, so it never reads the placeholder
+    /// in the summary as proof it saw the file.
+    fn request_system_prompt(&self) -> Vec<String> {
+        let mut system = self.system_prompt.clone();
+        if self.turn_attachment_slot.is_some() && self.attachment_slot_position().is_none() {
+            system.push(ATTACHMENT_DROPPED_NOTE.to_string());
+        }
+        system
     }
 
     /// The estimated-token size a compacted session has to fit under, in this
@@ -6293,22 +6340,17 @@ where
     }
 
     /// chela#76: the session's messages as the provider sees them this turn: the
-    /// turn's attachment placeholder is swapped for its expansion. A message that
-    /// moved or changed (compaction) is left as stored: the block is then dropped.
+    /// turn's attachment placeholder is swapped for its expansion, wherever
+    /// compaction left it. A message compaction folded away is not in the request;
+    /// [`Self::request_system_prompt`] then says the content is unavailable.
     fn request_messages(&self) -> Vec<ConversationMessage> {
         let mut messages = self.session.messages.clone();
-        if let Some(slot) = &self.turn_attachment_slot {
-            if let Some(message) = messages.get_mut(slot.index) {
-                let is_slot = matches!(
-                    message.blocks.as_slice(),
-                    [ContentBlock::Text { text }] if *text == slot.placeholder
-                );
-                if is_slot {
-                    message.blocks = vec![ContentBlock::Text {
-                        text: slot.expanded.clone(),
-                    }];
-                }
-            }
+        if let (Some(slot), Some(at)) =
+            (&self.turn_attachment_slot, self.attachment_slot_position())
+        {
+            messages[at].blocks = vec![ContentBlock::Text {
+                text: slot.expanded.clone(),
+            }];
         }
         messages
     }
@@ -7028,7 +7070,7 @@ where
 
             // chela#862: AC updates never invalidate the cached system+history prefix.
             let request = ApiRequest {
-                system_prompt: self.system_prompt.clone(),
+                system_prompt: self.request_system_prompt(),
                 task_state: self.request_tail(),
                 ledger_block: self.ledger_block.clone(),
                 messages: self.request_messages(),
@@ -17459,6 +17501,84 @@ for line in sys.stdin:
             !requests.borrow().last().unwrap().contains("FILEMARKER"),
             "the next turn does not resend the block"
         );
+    }
+
+    /// A runtime with the attachment slot set up by hand: the stored placeholder
+    /// message is in the session, as `run_turn` leaves it, without running a turn.
+    fn runtime_with_attachment_slot() -> ConversationRuntime<RecordingClient, StaticToolExecutor> {
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            RecordingClient(requests),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["sys".to_string()],
+        );
+        let placeholder = "ask\n\n[prompt attachments: 90000 bytes, sent with this turn only and not kept in history]".to_string();
+        runtime.turn_attachment_slot = Some(crate::conversation::AttachmentSlot {
+            index: runtime.session.messages.len(),
+            placeholder: placeholder.clone(),
+            expanded: format!("ask{}", "x".repeat(90_000)),
+        });
+        runtime
+            .session
+            .push(ConversationMessage::user_text(placeholder));
+        runtime
+    }
+
+    /// Invariant (chela#73 M1): the context estimate counts the expanded block, not
+    /// the placeholder. Mutant: drop `attachment_extra_tokens` from `session_estimate`.
+    #[test]
+    fn the_context_estimate_counts_the_expanded_attachment() {
+        let mut runtime = runtime_with_attachment_slot();
+        let with = runtime.session_estimate();
+        assert!(
+            with >= 90_000 / 4,
+            "the 90000-byte block is counted: {with}"
+        );
+        runtime.turn_attachment_slot = None;
+        assert!(
+            runtime.session_estimate() < 200,
+            "placeholder alone is small"
+        );
+    }
+
+    /// Invariant (chela#73 M1): when compaction moves the attachment message the
+    /// block still goes out with it; when compaction folds the message away, the
+    /// model gets no bare placeholder and is told the content is gone.
+    /// Mutant: look the message up only at its stored index / send no note.
+    #[test]
+    fn compaction_never_leaves_a_bare_placeholder_as_if_the_file_was_seen() {
+        let mut runtime = runtime_with_attachment_slot();
+        // Moved: a summary now precedes the message.
+        runtime.session.messages.insert(
+            0,
+            ConversationMessage::user_text("[summary of earlier turns]"),
+        );
+        let moved = format!("{:?}", runtime.request_messages());
+        assert!(
+            moved.contains(&"x".repeat(100)),
+            "the block follows the message"
+        );
+        assert!(!moved.contains("[prompt attachments:"));
+        assert!(!runtime
+            .request_system_prompt()
+            .iter()
+            .any(|s| s.contains("no longer available")));
+        // Folded away: only a summary that quotes the placeholder remains.
+        runtime.session.messages = vec![ConversationMessage::user_text(
+            "[summary] user asked: ask [prompt attachments: 90000 bytes, sent with this turn only]",
+        )];
+        let gone = format!("{:?}", runtime.request_messages());
+        assert!(!gone.contains(&"x".repeat(100)));
+        let system = runtime.request_system_prompt();
+        assert!(
+            system
+                .last()
+                .is_some_and(|s| s.contains("no longer available")),
+            "the model is told the attachment is gone: {system:?}"
+        );
+        assert_eq!(runtime.attachment_extra_tokens(), 0);
     }
 
     /// Invariant (chela#77): a turn interrupted before its first provider call leaves
