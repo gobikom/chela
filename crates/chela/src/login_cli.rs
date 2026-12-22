@@ -215,40 +215,58 @@ fn login_failed<W: Write>(out: &mut W, provider: Option<&str>, code: &str) -> i3
     }
 }
 
-/// Control characters dropped, then non-empty and capped; `None` when it is not usable.
+/// Control and invisible formatting characters (Cc, and the Cf and line-separator ones that
+/// can reorder or hide text or split a line: bidi marks and overrides, zero-width, BOM).
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}')
+}
+
+/// Hidden characters dropped, then non-empty and capped; `None` when it is not usable.
 fn clean_field(value: &str) -> Option<String> {
-    let cleaned: String = value.chars().filter(|c| !c.is_control()).collect();
+    let cleaned: String = value.chars().filter(|c| !is_hidden(*c)).collect();
     let cleaned = cleaned.trim();
     (!cleaned.is_empty() && cleaned.len() <= MAX_FIELD).then(|| cleaned.to_string())
 }
 
-/// `https`, or `http` on loopback (tests); no credentials in the URL, no whitespace.
+/// The normalised (parsed, punycode, ASCII) form of an `https` URL with a domain host, or
+/// `None`. Rejects whitespace, `\`, userinfo in any form (even an empty `@`), and IP hosts, so
+/// no other parser can read a different host from what is printed. The printed string is the
+/// parsed copy, never the original.
 fn clean_uri(value: &str) -> Option<String> {
     let cleaned = clean_field(value)?;
-    if cleaned.contains(char::is_whitespace) {
+    if cleaned.contains(char::is_whitespace) || cleaned.contains('\\') {
+        return None;
+    }
+    let authority = cleaned.split_once("://")?.1;
+    let authority = authority.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
         return None;
     }
     let url = url::Url::parse(&cleaned).ok()?;
-    if !url.username().is_empty() || url.password().is_some() {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(url.host()?, url::Host::Domain(_))
+    {
         return None;
     }
-    let loopback = match url.host()? {
-        url::Host::Domain(name) => name == "localhost",
-        url::Host::Ipv4(ip) => ip.is_loopback(),
-        url::Host::Ipv6(ip) => ip.is_loopback(),
-    };
-    match url.scheme() {
-        "https" => Some(cleaned),
-        "http" if loopback => Some(cleaned),
-        _ => None,
-    }
+    let normal = url.as_str();
+    (normal.is_ascii() && normal.len() <= MAX_FIELD).then(|| normal.to_string())
 }
 
 /// The poll's failure as a fixed code. A timeout is the only Auth text told apart; every
 /// other poll error (rejected, 5xx cap, network, malformed token response) is `exchange_failed`.
 fn classify_poll_error(error: &ApiError) -> &'static str {
     match error {
-        ApiError::Auth(message) if message.contains("login timed out after") => "timed_out",
+        ApiError::Auth(message)
+            if message.contains(chela_providers::login_codex::LOGIN_TIMED_OUT) =>
+        {
+            "timed_out"
+        }
         _ => "exchange_failed",
     }
 }
@@ -280,6 +298,12 @@ where
         Ok(auth) => auth,
         Err(error) => return login_failed(out, Some(label), classify_poll_error(&error)),
     };
+    // A real write is the only way to learn the reader is gone (SIGPIPE is ignored): if it
+    // fails, the credential is not stored and the flow stops.
+    let authorized = json!({"schema": 1, "event": "authorized", "provider": label});
+    if !emit(out, &authorized) {
+        return 1;
+    }
     if let Err(error) = save(&auth) {
         let code = match error {
             ClearError::Locked => "store_locked",
@@ -298,8 +322,18 @@ where
     }
 }
 
+/// The device-auth store a login target writes. One place, so the wiring is testable.
+fn store_for(target: LoginTarget) -> chela_providers::codex_auth_store::AuthStore {
+    use chela_providers::codex_auth_store::AuthStore;
+    if target == LoginTarget::Grok {
+        AuthStore::Grok
+    } else {
+        AuthStore::Codex
+    }
+}
+
 pub(crate) fn run_login_json(target: LoginTarget) -> i32 {
-    use chela_providers::codex_auth_store::{save_login_checked, AuthStore};
+    use chela_providers::codex_auth_store::save_login_checked;
     let mut out = std::io::stdout();
     let label = target.label();
     if !matches!(target, LoginTarget::Codex | LoginTarget::Grok) {
@@ -310,11 +344,7 @@ pub(crate) fn run_login_json(target: LoginTarget) -> i32 {
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return login_failed(&mut out, Some(label), "internal_error");
     };
-    let store = if target == LoginTarget::Codex {
-        AuthStore::Codex
-    } else {
-        AuthStore::Grok
-    };
+    let store = store_for(target);
     let save = |auth: &CodexAuth| {
         // Same queued warn-once lines (no secret) the text login prints, on stderr.
         chela_providers::codex_auth::flush_pending_warnings_to_stderr();
@@ -472,6 +502,7 @@ mod tests {
                 json!({"schema":1,"event":"device_code","provider":"codex",
                        "user_code":"ABCD-1234","verification_uri":"https://auth.example.test/device"}),
                 json!({"schema":1,"event":"waiting","provider":"codex"}),
+                json!({"schema":1,"event":"authorized","provider":"codex"}),
                 json!({"schema":1,"event":"login_complete","provider":"codex"}),
             ]
         );
@@ -556,17 +587,34 @@ mod tests {
     }
 
     #[test]
-    fn loopback_http_is_accepted_and_control_characters_are_stripped() {
+    fn urls_are_emitted_normalised_and_hidden_characters_are_stripped() {
+        // Loopback http is not a production need: https only, domain hosts only.
         for uri in [
             "http://127.0.0.1:8080/d",
             "http://localhost/d",
-            "http://[::1]/d",
+            "https://127.0.0.1/d",
+            "https://0x7f.1/d",
+            "https://[::1]/d",
+            "https://@auth.example.test/d",
+            "https://:@auth.example.test/d",
+            "https://auth.example.test\\@evil.test/d",
+            "https://auth.example.test/a\\b",
+            "https:evil.test/x",
+            "https://auth.example.test/d?x=a@b#f@g",
         ] {
-            assert_eq!(clean_uri(uri).as_deref(), Some(uri), "{uri}");
+            let ok_at_query = uri.ends_with("?x=a@b#f@g");
+            assert_eq!(clean_uri(uri).is_some(), ok_at_query, "{uri}");
         }
+        // The printed form is the parsed copy: scheme lower-cased, IDN as punycode.
+        assert_eq!(
+            clean_uri("HTTPS://AUTH.Example.test/d").as_deref(),
+            Some("https://auth.example.test/d")
+        );
+        let idn = clean_uri("https://\u{430}pple.test/d").expect("idn");
+        assert!(idn.is_ascii() && idn.starts_with("https://xn--"), "{idn}");
         let (exit, text, _) = drive(
             start_with(
-                "AB\u{1b}[31mCD\n",
+                "AB\u{1b}[31mCD\n\u{200b}\u{202e}\u{feff}\u{2028}\u{2029}",
                 "https://auth.example.test/d\r\n",
                 Ok(auth()),
             ),
@@ -576,7 +624,201 @@ mod tests {
         let first = &lines(&text)[0];
         assert_eq!(first["user_code"], "AB[31mCD");
         assert_eq!(first["verification_uri"], "https://auth.example.test/d");
-        assert!(!text.contains('\u{1b}'));
+        assert!(text.chars().all(|c| !is_hidden(c) || c == '\n'), "{text:?}");
+        let url = clean_uri("https://auth.example.test/\u{202e}txt\u{200b}").unwrap();
+        assert_eq!(url, "https://auth.example.test/txt");
+    }
+
+    /// The device code and the waiting line reach the writer before the poll runs: the poll
+    /// itself checks, so emitting them after the poll goes red.
+    #[test]
+    fn device_code_and_waiting_are_written_before_the_poll_completes() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        #[derive(Clone, Default)]
+        struct Shared(Rc<RefCell<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for fail in [false, true] {
+            let shared = Shared::default();
+            let seen = shared.clone();
+            let poll: Poll = Box::pin(async move {
+                let text = String::from_utf8(seen.0.borrow().clone()).unwrap();
+                let events = lines(&text);
+                assert_eq!(
+                    events
+                        .iter()
+                        .map(|e| e["event"].clone())
+                        .collect::<Vec<_>>(),
+                    vec![json!("device_code"), json!("waiting")],
+                    "the user must see the code before the poll finishes: {text}"
+                );
+                if fail {
+                    Err(ApiError::Auth("x".into()))
+                } else {
+                    Ok(auth())
+                }
+            });
+            let mut out = shared.clone();
+            let exit = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(device_flow(
+                    "codex",
+                    &mut out,
+                    || async {
+                        Ok((
+                            (
+                                "ABCD".to_string(),
+                                "https://auth.example.test/d".to_string(),
+                            ),
+                            poll,
+                        ))
+                    },
+                    |_: &CodexAuth| Ok(()),
+                ));
+            assert_eq!(exit == 0, !fail);
+        }
+    }
+
+    /// Every event line is followed by its own flush (a GUI reads line by line).
+    #[test]
+    fn every_event_line_is_flushed_before_the_next() {
+        #[derive(Default)]
+        struct Recorder {
+            pending: Vec<u8>,
+            flushed: Vec<String>,
+        }
+        impl Write for Recorder {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.pending.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                let chunk = String::from_utf8(std::mem::take(&mut self.pending)).unwrap();
+                self.flushed.push(chunk);
+                Ok(())
+            }
+        }
+        let mut out = Recorder::default();
+        let exit = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(device_flow(
+                "grok",
+                &mut out,
+                || async { start_with("ABCD", "https://auth.example.test/d", Ok(auth())) },
+                |_: &CodexAuth| Ok(()),
+            ));
+        assert_eq!(exit, 0);
+        assert!(out.pending.is_empty(), "bytes written but never flushed");
+        assert_eq!(out.flushed.len(), 4);
+        for chunk in &out.flushed {
+            assert_eq!(
+                chunk.matches('\n').count(),
+                1,
+                "one line per flush: {chunk:?}"
+            );
+            assert!(chunk.ends_with('\n'));
+        }
+    }
+
+    /// A writer that works for the first `ok_lines` event lines and then fails every write.
+    struct DiesAfter {
+        ok_lines: usize,
+        lines: usize,
+    }
+    impl Write for DiesAfter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.lines >= self.ok_lines {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            if buf.contains(&b'\n') {
+                self.lines += 1;
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stdout_closed_at_any_point_before_the_save_stops_the_flow_and_saves_nothing() {
+        for ok_lines in [0, 1, 2] {
+            let saved = std::cell::Cell::new(false);
+            let exit = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(device_flow(
+                    "codex",
+                    &mut DiesAfter { ok_lines, lines: 0 },
+                    || async { start_with("ABCD", "https://auth.example.test/d", Ok(auth())) },
+                    |_: &CodexAuth| {
+                        saved.set(true);
+                        Ok(())
+                    },
+                ));
+            assert_eq!(exit, 1, "{ok_lines}");
+            assert!(
+                !saved.get(),
+                "stdout died after {ok_lines} lines: saved anyway"
+            );
+        }
+    }
+
+    /// The save already happened when `login_complete` cannot be written: the exit is 1, not 0.
+    #[test]
+    fn a_failed_login_complete_write_is_exit_1_not_success() {
+        let saved = std::cell::Cell::new(false);
+        let exit = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(device_flow(
+                "codex",
+                &mut DiesAfter {
+                    ok_lines: 3,
+                    lines: 0,
+                },
+                || async { start_with("ABCD", "https://auth.example.test/d", Ok(auth())) },
+                |_: &CodexAuth| {
+                    saved.set(true);
+                    Ok(())
+                },
+            ));
+        assert_eq!(exit, 1);
+        assert!(saved.get());
+    }
+
+    #[test]
+    fn each_login_target_writes_its_own_store() {
+        use chela_providers::codex_auth_store::AuthStore;
+        assert!(matches!(store_for(LoginTarget::Codex), AuthStore::Codex));
+        assert!(matches!(store_for(LoginTarget::Grok), AuthStore::Grok));
+    }
+
+    /// The classifier recognises the timeout text the real polls produce (both providers
+    /// build it from the shared constant), and nothing else.
+    #[test]
+    fn timeout_classification_follows_the_shared_marker() {
+        use chela_providers::login_codex::LOGIN_TIMED_OUT;
+        for message in [
+            format!("device code {LOGIN_TIMED_OUT} 15 minutes (last error: x)"),
+            format!("Grok device code {LOGIN_TIMED_OUT} 15 minutes"),
+        ] {
+            assert_eq!(classify_poll_error(&ApiError::Auth(message)), "timed_out");
+        }
+        assert_eq!(
+            classify_poll_error(&ApiError::Auth("device code was denied".into())),
+            "exchange_failed"
+        );
     }
 
     #[test]
@@ -591,9 +833,10 @@ mod tests {
                 Err(error),
             );
             let events = lines(&text);
-            assert_eq!(events.len(), 3, "{text}");
+            assert_eq!(events.len(), 4, "{text}");
+            assert_eq!(events[2]["event"], "authorized");
             assert_eq!(
-                events[2],
+                events[3],
                 json!({"schema":1,"event":"login_failed","provider":"codex",
                        "code":want,"retryable":retryable})
             );

@@ -414,7 +414,9 @@ fn help_documents_logout_and_the_running_session_caveat() {
     assert!(text.contains("does not\n    write the cleared login back"));
     assert!(text.contains("clears after about 30 s, so retry."));
     assert!(text.contains("chela login <codex|grok> --json"));
-    assert!(text.contains("exactly one of `login_complete` or `login_failed`"));
+    assert!(text.contains("exactly one of `login_complete`\n    or `login_failed`"));
+    assert!(text.contains("`authorized`"));
+    assert!(text.contains("End of output with no `login_complete` or `login_failed` means the"));
 }
 
 fn failed(out: &Output, provider: &str, code: &str) {

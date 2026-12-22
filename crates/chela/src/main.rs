@@ -91,7 +91,7 @@ fn subscription_auth_applies(model: &str) -> bool {
 
 /// Appended to explicit help only, so the shared usage text (and every parse-error stderr that
 /// prints it) stays byte-identical (chela#50 part B).
-const LOGIN_JSON_HELP: &str = "\nLOGIN JSON:\n    chela login <codex|grok> --json  # NDJSON events on stdout, for GUI clients\n    One JSON object per line: `device_code` (the user_code and verification_uri to show),\n    `waiting`, then exactly one of `login_complete` or `login_failed` (a fixed `code` and\n    `retryable`, never a response body, token or path). Nothing is stored before the sign-in\n    succeeds. claude-sub has no JSON login yet (`unsupported_provider`, exit 2).\n";
+const LOGIN_JSON_HELP: &str = "\nLOGIN JSON:\n    chela login <codex|grok> --json  # NDJSON events on stdout, for GUI clients\n    One JSON object per line: `device_code` (the user_code and verification_uri to show),\n    `waiting`, `authorized` (sign-in approved, storing it), then exactly one of `login_complete`\n    or `login_failed` (a fixed `code` and `retryable`, never a response body, token or path).\n    Nothing is stored before the sign-in succeeds. If stdout closes, the login stops and\n    nothing is stored. End of output with no `login_complete` or `login_failed` means the\n    login was cancelled (signal) or crashed: treat it as failed. claude-sub has no JSON login\n    yet (`unsupported_provider`, exit 2).\n";
 
 const USAGE: &str = "\
 chela — the lean, learning agent harness

@@ -198,7 +198,8 @@ async fn poll_device_token_at(
                 .map(|last| format!(" (last error: {last})"))
                 .unwrap_or_default();
             return Err(err(format!(
-                "Grok device code login timed out after {} minutes{last}",
+                "Grok device code {} {} minutes{last}",
+                crate::login_codex::LOGIN_TIMED_OUT,
                 timeout.as_secs() / 60
             )));
         }
@@ -810,6 +811,10 @@ mod tests {
             .expect_err("never approved")
             .to_string();
         assert!(message.contains("timed out"), "{message}");
+        assert!(
+            message.contains(crate::login_codex::LOGIN_TIMED_OUT),
+            "{message}"
+        );
     }
 
     /// B6: a login answer without a refresh token is an error naming the field.
