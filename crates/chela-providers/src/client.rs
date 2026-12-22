@@ -4,7 +4,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chela_kernel::OAuthConfig;
 
 use crate::oauth::{
-    load_oauth_credentials, save_oauth_credentials, OAuthRefreshRequest, OAuthTokenExchangeRequest,
+    load_oauth_credentials, save_refreshed_oauth_credentials, OAuthRefreshRequest,
+    OAuthTokenExchangeRequest,
 };
 use serde::Deserialize;
 use url::{Host, Url};
@@ -774,7 +775,7 @@ fn resolve_saved_oauth_token_set(
                 config,
                 &OAuthRefreshRequest::from_config(
                     config,
-                    Credential::new(refresh_token),
+                    Credential::new(refresh_token.clone()),
                     Some(token_set.scopes.clone()),
                 ),
             )
@@ -789,12 +790,17 @@ fn resolve_saved_oauth_token_set(
     // `client::OAuthTokenSet` (this module, wire-deserialized, `String` fields — out of
     // chela#79's scope) crosses into `oauth::OAuthTokenSet` (`Credential` fields) here, the
     // point it is handed to the credential store.
-    save_oauth_credentials(&crate::oauth::OAuthTokenSet {
-        access_token: Credential::new(resolved.access_token.clone()),
-        refresh_token: resolved.refresh_token.clone().map(Credential::new),
-        expires_at: resolved.expires_at,
-        scopes: resolved.scopes.clone(),
-    })
+    // Written only while the store still holds the login that was refreshed: a logout in the
+    // meantime is not undone, and this process keeps its in-memory token.
+    save_refreshed_oauth_credentials(
+        &refresh_token,
+        &crate::oauth::OAuthTokenSet {
+            access_token: Credential::new(resolved.access_token.clone()),
+            refresh_token: resolved.refresh_token.clone().map(Credential::new),
+            expires_at: resolved.expires_at,
+            scopes: resolved.scopes.clone(),
+        },
+    )
     .map_err(ApiError::from)?;
     Ok(resolved)
 }

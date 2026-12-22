@@ -265,16 +265,16 @@ pub(crate) fn clear_in(store: AuthStore, profile: &str) -> Result<(), ApiError> 
 }
 
 /// chela#1120: a lock lasting longer than this is a crashed holder's; it is taken over.
-const LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long a writer waits for the lock before going on without it. The sections it guards
 /// are one small file read and write, so a live holder lets go in milliseconds; the wait is
 /// short because the callers are async and this poll is a blocking sleep (a worker is held
 /// at most this long, and only when a holder crashed or stalled).
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Held for the read-compare-write of one profile. Holds a unique token, and removes the
 /// lock file on drop only while the file still carries it.
-struct ProfileLock {
+pub(crate) struct ProfileLock {
     path: Option<PathBuf>,
     token: String,
 }
@@ -308,12 +308,16 @@ fn lock_age(path: &Path) -> Option<std::time::Duration> {
         .ok()
 }
 
+/// The `acquire_lock` error for a holder that outlasted the wait, as opposed to a lock that
+/// could not be created at all.
+pub(crate) const LOCK_BUSY: &str = "the wait for another holder expired";
+
 /// Takes the lock file at `path` (0600, holding our token), waiting up to `wait`. A lock older
 /// than `stale` is taken over by renaming it to a unique sibling: only one renamer wins. If
 /// the renamed file turns out fresh (a live holder took the path in between), it is put back.
 /// Accepted residual (chela#1120 D8): if the put-back hard_link fails because a live holder's lock
 /// was renamed aside and the path re-created, two holders exist until one releases. Not closed.
-fn acquire_lock(
+pub(crate) fn acquire_lock(
     path: &Path,
     stale: std::time::Duration,
     wait: std::time::Duration,
@@ -347,7 +351,7 @@ fn acquire_lock(
                         let _ = std::fs::remove_file(&aside);
                     }
                 } else if started.elapsed() > wait {
-                    return Err("the wait for another holder expired".to_string());
+                    return Err(LOCK_BUSY.to_string());
                 } else {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
@@ -404,8 +408,69 @@ pub fn save_login_for_profile(profile: &str, auth: &CodexAuth) -> Result<(), Api
 
 /// [`save_login_for_profile`] for any [`AuthStore`].
 pub fn save_login_in(store: AuthStore, profile: &str, auth: &CodexAuth) -> Result<(), ApiError> {
-    let _lock = lock_profile(store, profile);
+    // Never unlocked (chela#50): a login that cannot be stored is reported, not half-written.
+    let _lock = try_lock_profile(store, profile).map_err(|_| {
+        ApiError::Auth(format!(
+            "the {} credential store is busy or unsafe; nothing was saved, try again",
+            store.label()
+        ))
+    })?;
     save_in(store, profile, auth)
+}
+
+/// Why a logout clear did not happen. Fixed kinds only: no path or error text crosses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearError {
+    /// The profile lock could not be taken in time (a live or foreign holder).
+    Locked,
+    /// The store directory or file is a symlink, or the directory is not private.
+    Unsafe,
+    Failed,
+}
+
+/// Takes the profile lock or says why not, with fixed kinds only (no path, no text). Every
+/// write to a store that must not be undone (logout clear, login save, refresh save) uses
+/// this one function and never goes on without the lock.
+fn try_lock_profile(store: AuthStore, profile: &str) -> Result<ProfileLock, ClearError> {
+    let path = profile_path_in(store, profile).map_err(|_| ClearError::Failed)?;
+    if let Some(dir) = path.parent() {
+        ensure_private_dir(dir).map_err(|_| ClearError::Unsafe)?;
+    }
+    acquire_lock(&path.with_extension("lock"), LOCK_STALE, LOCK_WAIT).map_err(|reason| {
+        if reason == LOCK_BUSY {
+            ClearError::Locked
+        } else {
+            ClearError::Failed
+        }
+    })
+}
+
+/// Logout (chela#50): removes the stored login for a profile under the profile lock the
+/// writers take, so a concurrent refresh cannot rewrite the file in the middle of the clear.
+/// Fails closed: when the lock cannot be taken, or the store is a symlink, nothing is
+/// deleted. `Ok(true)` when a login was removed, `Ok(false)` when none was stored (nothing is
+/// locked or created then). A running session keeps its in-memory token until it exits; its
+/// refresh save (`save_refreshed_in`) never recreates a cleared login.
+pub fn clear_login_in(store: AuthStore, profile: &str) -> Result<bool, ClearError> {
+    let path = profile_path_in(store, profile).map_err(|_| ClearError::Failed)?;
+    let present = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.file_type().is_symlink())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(ClearError::Failed),
+    };
+    if present(&path)?.is_none() {
+        return Ok(false);
+    }
+    let _lock = try_lock_profile(store, profile)?;
+    match present(&path)? {
+        None => Ok(false),
+        // A link's target would keep the credential: refuse rather than drop the link.
+        Some(true) => Err(ClearError::Unsafe),
+        Some(false) => {
+            std::fs::remove_file(&path).map_err(|_| ClearError::Failed)?;
+            Ok(true)
+        }
+    }
 }
 
 /// Compare-and-clear (chela#1088): re-reads the store and removes it only while it still
@@ -480,13 +545,54 @@ pub(crate) fn save_refreshed_in(
     sent: &str,
     auth: &CodexAuth,
 ) -> Result<(), ApiError> {
-    let _lock = lock_profile(store, profile);
-    if let Some(stored) = load_in(store, profile)? {
-        if stored.refresh_token != sent {
+    // Never unlocked (chela#50): without the lock this write could land after a logout's clear
+    // and bring the login back. A skipped save costs one more refresh later; the session
+    // keeps its in-memory token either way.
+    static SKIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let _lock = match try_lock_profile(store, profile) {
+        Ok(lock) => lock,
+        Err(ClearError::Locked) => {
+            crate::codex_auth::warn_once(
+                &SKIPPED,
+                &format!(
+                    "{} credential refresh was not saved (the store is busy); this session \
+                     keeps its token",
+                    store.label()
+                ),
+            );
             return Ok(());
         }
+        Err(_) => {
+            return Err(ApiError::Auth(format!(
+                "the {} credential store could not be locked",
+                store.label()
+            )))
+        }
+    };
+    let stored = load_in(store, profile)?;
+    #[cfg(test)]
+    run_test_hook();
+    // Only the login that was refreshed is rewritten. An absent store was cleared (logout or
+    // a revoked token) and a different token was rotated by another process: neither is
+    // resurrected; the session keeps its in-memory token until it exits.
+    match stored {
+        Some(stored) if stored.refresh_token == sent => save_in(store, profile, auth),
+        _ => Ok(()),
     }
-    save_in(store, profile, auth)
+}
+
+// Test seam: runs once between a refresh save's read and its write, on the saving thread.
+#[cfg(test)]
+thread_local! {
+    static TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_test_hook() {
+    if let Some(hook) = TEST_HOOK.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
 }
 
 /// Import auth from the official Codex CLI's `~/.codex/auth.json` (different
@@ -1098,6 +1204,200 @@ mod tests {
         }
     }
 
+    /// chela#50: the logout clear takes the profile lock. A holder keeps the file in place
+    /// until it lets go (well inside the 500 ms lock wait), then the clear goes through.
+    #[test]
+    fn logout_clear_waits_for_the_profile_lock() {
+        let _guard = crate::test_env_lock();
+        let home = ChelaHome::new("chela-logout-lock");
+        for (store, dir) in [
+            (AuthStore::Codex, "codex-auth"),
+            (AuthStore::Grok, "grok-auth"),
+        ] {
+            save_login_in(store, "default", &fake_auth()).expect("seed");
+            let dir = home.1.join(dir);
+            let held = acquire_lock(
+                &dir.join("default.lock"),
+                LOCK_STALE,
+                std::time::Duration::from_millis(50),
+            )
+            .expect("take the lock first");
+            let clearing = std::thread::spawn(move || clear_login_in(store, "default"));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(
+                dir.join("default.json").exists(),
+                "{store:?}: cleared while another holder had the lock"
+            );
+            drop(held);
+            assert!(clearing.join().unwrap().expect("clear"), "{store:?}");
+            assert!(!dir.join("default.json").exists(), "{store:?}");
+            assert!(!dir.join("default.lock").exists(), "{store:?}: lock left");
+        }
+    }
+
+    /// chela#50: nothing stored is `Ok(false)`, creates no store directory, and a second clear
+    /// after a real one is also `Ok(false)`.
+    #[test]
+    fn logout_clear_of_nothing_is_false_and_creates_nothing() {
+        let _guard = crate::test_env_lock();
+        let home = ChelaHome::new("chela-logout-absent");
+        assert!(!clear_login_in(AuthStore::Codex, "default").unwrap());
+        assert!(!home.1.join("codex-auth").exists());
+        save_login_in(AuthStore::Grok, "default", &fake_auth()).expect("seed");
+        assert!(clear_login_in(AuthStore::Grok, "default").unwrap());
+        assert!(!clear_login_in(AuthStore::Grok, "default").unwrap());
+        assert!(load_in(AuthStore::Grok, "default").unwrap().is_none());
+    }
+
+    /// chela#50: a refresh save after a logout (or any clear) writes nothing, for both stores:
+    /// the session keeps its in-memory token, the cleared login is not resurrected. A refresh
+    /// of the login that is still stored is written.
+    #[test]
+    fn a_refresh_save_never_recreates_a_cleared_login() {
+        let _guard = crate::test_env_lock();
+        let home = ChelaHome::new("chela-refresh-after-logout");
+        for (store, dir) in [
+            (AuthStore::Codex, "codex-auth"),
+            (AuthStore::Grok, "grok-auth"),
+        ] {
+            let mut stored = fake_auth();
+            stored.refresh_token = "fake-old-rt".to_string();
+            save_login_in(store, "default", &stored).expect("seed");
+            let mut refreshed = fake_auth();
+            refreshed.refresh_token = "fake-new-rt".to_string();
+            // Still the same login: written.
+            save_refreshed_in(store, "default", "fake-old-rt", &refreshed).unwrap();
+            assert_eq!(
+                load_in(store, "default").unwrap().unwrap().refresh_token,
+                "fake-new-rt"
+            );
+            assert!(clear_login_in(store, "default").unwrap());
+            let mut later = fake_auth();
+            later.refresh_token = "fake-newer-rt".to_string();
+            save_refreshed_in(store, "default", "fake-new-rt", &later).unwrap();
+            assert!(
+                !home.1.join(dir).join("default.json").exists(),
+                "{store:?}: the refresh recreated the logged-out login"
+            );
+        }
+    }
+
+    /// chela#50: a held profile lock makes the clear fail closed, a symlinked store directory
+    /// or file is refused, and nothing is deleted in either case.
+    #[cfg(unix)]
+    #[test]
+    fn clear_fails_closed_on_a_held_lock_and_on_symlinks() {
+        let _guard = crate::test_env_lock();
+        let home = ChelaHome::new("chela-clear-closed");
+        save_login_in(AuthStore::Codex, "default", &fake_auth()).expect("seed");
+        let dir = home.1.join("codex-auth");
+        let held = acquire_lock(
+            &dir.join("default.lock"),
+            LOCK_STALE,
+            std::time::Duration::from_millis(50),
+        )
+        .expect("hold");
+        assert_eq!(
+            clear_login_in(AuthStore::Codex, "default"),
+            Err(ClearError::Locked)
+        );
+        assert!(dir.join("default.json").exists());
+        drop(held);
+        // A symlinked file: refused, link and target stay.
+        let real = home.1.join("real.json");
+        std::fs::rename(dir.join("default.json"), &real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("default.json")).unwrap();
+        assert_eq!(
+            clear_login_in(AuthStore::Codex, "default"),
+            Err(ClearError::Unsafe)
+        );
+        assert!(real.exists());
+        // A symlinked directory: refused.
+        let moved = home.1.join("moved-auth");
+        std::fs::remove_file(dir.join("default.json")).unwrap();
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::write(moved.join("default.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&moved, &dir).unwrap();
+        assert_eq!(
+            clear_login_in(AuthStore::Codex, "default"),
+            Err(ClearError::Unsafe)
+        );
+        assert!(moved.join("default.json").exists());
+    }
+
+    /// chela#50 (deterministic interleaving): a logout that starts while a refresh save sits
+    /// between its read and its write must wait for the lock, so the refresh finishes first
+    /// and the clear lands after it. Without the lock the clear runs in that gap and the
+    /// refresh then writes the login back. Without the compare, the sequential test above
+    /// fails instead.
+    #[test]
+    fn a_logout_during_a_refresh_save_waits_for_it_and_wins() {
+        let _guard = crate::test_env_lock();
+        let home = ChelaHome::new("chela-logout-during-refresh");
+        let mut stored = fake_auth();
+        stored.refresh_token = "fake-old-rt".to_string();
+        save_login_in(AuthStore::Codex, "default", &stored).expect("seed");
+        let mut refreshed = fake_auth();
+        refreshed.refresh_token = "fake-new-rt".to_string();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let logout = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (flag, slot) = (done.clone(), logout.clone());
+        TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let handle = std::thread::spawn(move || {
+                    let cleared = clear_login_in(AuthStore::Codex, "default");
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    cleared
+                });
+                *slot.lock().unwrap() = Some(handle);
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }));
+        });
+        save_refreshed_in(AuthStore::Codex, "default", "fake-old-rt", &refreshed).unwrap();
+        assert!(
+            !done.load(std::sync::atomic::Ordering::SeqCst),
+            "the logout cleared while the refresh save held the lock"
+        );
+        let cleared = logout.lock().unwrap().take().unwrap().join().unwrap();
+        assert_eq!(
+            cleared,
+            Ok(true),
+            "the logout cleared what the refresh wrote"
+        );
+        assert!(!home.1.join("codex-auth/default.json").exists());
+    }
+
+    /// chela#50: a third holder keeps the lock past the wait: the refresh save writes nothing
+    /// and keeps no file change (the session keeps its token), and a login save is refused.
+    #[test]
+    fn saves_never_write_without_the_lock() {
+        let _guard = crate::test_env_lock();
+        let home = ChelaHome::new("chela-save-needs-lock");
+        let mut stored = fake_auth();
+        stored.refresh_token = "fake-old-rt".to_string();
+        save_login_in(AuthStore::Grok, "default", &stored).expect("seed");
+        let dir = home.1.join("grok-auth");
+        let held = acquire_lock(
+            &dir.join("default.lock"),
+            LOCK_STALE,
+            std::time::Duration::from_millis(50),
+        )
+        .expect("hold");
+        let mut refreshed = fake_auth();
+        refreshed.refresh_token = "fake-new-rt".to_string();
+        save_refreshed_in(AuthStore::Grok, "default", "fake-old-rt", &refreshed).unwrap();
+        assert!(save_login_in(AuthStore::Grok, "default", &refreshed).is_err());
+        drop(held);
+        assert_eq!(
+            load_in(AuthStore::Grok, "default")
+                .unwrap()
+                .unwrap()
+                .refresh_token,
+            "fake-old-rt",
+            "nothing was written without the lock"
+        );
+    }
+
     /// chela#1243: on a first login the store directory does not exist yet. The lock must
     /// still be taken (it used to fail with NotFound and warn), the directory comes out 0700,
     /// and no lock file is left behind. Checked for both stores.
@@ -1351,13 +1651,14 @@ mod tests {
         );
     }
 
-    /// chela#1120: a writer that lands between the clear's read and its delete is not lost.
-    /// The hook plays that other process: it starts a `save_refreshed` of a newer credential
-    /// and gives it time to run mid-clear. The lock makes the save wait for the clear, so
-    /// the newer credential is written after it and survives; unlocked, the save would land
-    /// first and the delete would remove it.
+    /// chela#1120, revised by chela#50: a refresh save racing a clear. The hook plays that
+    /// other process: it starts a `save_refreshed` of a newer credential and gives it time to
+    /// run mid-clear. The lock makes the save wait for the clear. It then finds the login
+    /// gone and writes nothing: a cleared login (a rejected token, or a logout) is never
+    /// resurrected by a refresh of the token that was cleared. Unlocked, the save would land
+    /// first and the delete would remove it, so the outcome would depend on timing.
     #[test]
-    fn a_save_racing_a_clear_is_not_lost() {
+    fn a_save_racing_a_clear_does_not_resurrect_the_login() {
         let _guard = crate::test_env_lock();
         let _home = ChelaHome::new("chela-codex-race");
         stage_profile("race", "fake-old-rt");
@@ -1378,10 +1679,9 @@ mod tests {
         .expect("clear");
         assert!(cleared.is_none());
         writer.unwrap().join().unwrap();
-        assert_eq!(
-            load_for_profile("race").unwrap().map(|a| a.refresh_token),
-            Some("newer-rt".to_string()),
-            "the racing save survived the clear"
+        assert!(
+            load_for_profile("race").unwrap().is_none(),
+            "the racing save must not recreate the cleared login"
         );
     }
 

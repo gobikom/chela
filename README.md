@@ -63,7 +63,7 @@ Notes. The Linux binaries are built against glibc 2.35 (Ubuntu 22.04), so they n
    ```
 
    This puts `chela` in `~/.cargo/bin`; make sure that directory is on your `PATH`, then check with `chela --version`. The terminal UI is a separate, optional package: add `chela-tui` to the same command.
-3. **Sign in.** Run `chela login` for a Claude subscription, `chela login codex` for a ChatGPT Codex subscription, or `chela login grok`. Or skip signing in and set the API key of your provider as an environment variable, see [Providers and model selection](#providers-and-model-selection).
+3. **Sign in.** Run `chela login` for a Claude subscription, `chela login codex` for a ChatGPT Codex subscription, or `chela login grok`. Or skip signing in and set the API key of your provider as an environment variable, see [Providers and model selection](#providers-and-model-selection). `chela logout <claude|codex|grok> [--json]` clears chela's stored login again; a running session keeps its in-memory token until it exits.
 4. **Update.** Run the same `cargo install` command again (a prebuilt install: download the newer tarball and copy the binaries over). Apps that drive chela, such as chela-app, check `chela --version` and ask for a newer one when they need it.
 
 ## Layout
