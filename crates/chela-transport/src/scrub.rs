@@ -2342,7 +2342,10 @@ mod tests {
         big: usize,
         ratio: u32,
     ) -> Result<(), ScaleFail> {
-        scales_linearly_with(run, small, big, ratio, SCALE_BUDGET_FLOOR)
+        let origin = std::time::Instant::now();
+        scales_linearly_with(run, small, big, ratio, SCALE_BUDGET_FLOOR, || {
+            origin.elapsed()
+        })
     }
 
     /// The wall budget of a still-failing check: `SCALE_BUDGET_ROUNDS` times the wall time of
@@ -2351,22 +2354,24 @@ mod tests {
         small_round.saturating_mul(SCALE_BUDGET_ROUNDS).max(floor)
     }
 
-    /// `scales_linearly` with the budget floor given, so a test can use a short one.
+    /// `scales_linearly` with the budget floor and the wall clock given (time since any fixed
+    /// origin), so a test can drive both without sleeping (chela#370).
     fn scales_linearly_with(
         mut run: impl FnMut(usize) -> Duration,
         small: usize,
         big: usize,
         ratio: u32,
         floor: Duration,
+        mut clock: impl FnMut() -> Duration,
     ) -> Result<(), ScaleFail> {
         let (mut s, mut b) = (Duration::MAX, Duration::MAX);
-        let started = std::time::Instant::now();
+        let started = clock();
         let mut budget = floor;
         for round in 1..=SCALE_ROUNDS {
-            let round_start = std::time::Instant::now();
+            let round_start = clock();
             s = s.min(best_of_bounded(|| run(small), 3, SMALL_BOUND));
             if round == 1 {
-                budget = scale_budget(round_start.elapsed(), floor);
+                budget = scale_budget(clock() - round_start, floor);
             }
             if s > SMALL_BOUND {
                 return Err(ScaleFail::new(s, None));
@@ -2379,7 +2384,7 @@ mod tests {
                     Ok(())
                 };
             }
-            if round >= SCALE_MIN_ROUNDS && started.elapsed() > budget {
+            if round >= SCALE_MIN_ROUNDS && clock() - started > budget {
                 break;
             }
         }
@@ -2459,15 +2464,15 @@ mod tests {
     }
 
     /// chela#370: a check whose early rounds are all loaded and whose later round is quiet
-    /// passes, even when the elapsed time is already over the floor. Every sample really
-    /// sleeps, so a slow host stretches the measured small round and the budget with it.
-    /// With the old fixed budget (the floor alone) this stops after round 3 and fails.
+    /// passes, even when the elapsed time is already over the floor. The clock is a fake one
+    /// that every sample advances by 10 ms, so the test is exact on any host. With the old
+    /// fixed budget (the floor alone) this stops after round 3 and fails.
     #[test]
     fn a_late_quiet_round_is_not_cut_by_the_floor() {
-        let pause = Duration::from_millis(10);
+        let now = std::cell::Cell::new(Duration::ZERO);
         let mut big_calls = 0;
         let run = |n: usize| {
-            std::thread::sleep(pause);
+            now.set(now.get() + Duration::from_millis(10));
             if n < 100_000 {
                 return Duration::from_micros(n as u64);
             }
@@ -2479,12 +2484,37 @@ mod tests {
                 Duration::from_micros(n as u64)
             }
         };
+        // Round 1 small = 3 x 10 ms, so the budget is 900 ms; rounds 1 to 3 end at 150 ms
+        // (over the 1 ms floor, under the budget), round 4 passes.
         let floor = Duration::from_millis(1);
-        assert_eq!(
-            scales_linearly_with(run, 16_000, 128_000, 16, floor),
-            Ok(())
-        );
+        let got = scales_linearly_with(run, 16_000, 128_000, 16, floor, || now.get());
+        assert_eq!(got, Ok(()));
         assert_eq!(big_calls, 8);
+    }
+
+    /// chela#370: the budget still ends a check that keeps failing. On the fake clock a small
+    /// sample takes 10 ms, so the budget is 30 x 30 ms = 900 ms. Big samples of 10 ms make
+    /// 150 ms by round 3 (under the budget), so all 8 rounds run. Big samples of 1 s make
+    /// about 6 s by round 3 (over it), so the check stops after round 3.
+    #[test]
+    fn a_failing_check_stops_once_over_its_budget() {
+        let rounds = |big_ms: u64| {
+            let now = std::cell::Cell::new(Duration::ZERO);
+            let mut big_calls = 0;
+            let run = |n: usize| {
+                let big = n > 100_000;
+                big_calls += usize::from(big);
+                now.set(now.get() + Duration::from_millis(if big { big_ms } else { 10 }));
+                // Never linear: the big size reports 20 s against 10 ms.
+                Duration::from_millis(if big { 20_000 } else { 10 })
+            };
+            let floor = Duration::from_millis(1);
+            let got = scales_linearly_with(run, 16_000, 128_000, 16, floor, || now.get());
+            assert!(got.is_err());
+            big_calls / 2
+        };
+        assert_eq!(rounds(10), 8);
+        assert_eq!(rounds(1000), 3);
     }
 
     /// chela#370: a failure with no small-size run (the 1 MiB ceiling) has no ratio. It

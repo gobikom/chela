@@ -411,6 +411,11 @@ impl Reader {
             {
                 ack(AckStatus::Rejected, Some(RejectReason::NoHumanChannel));
             }
+            // chela#51: ONE place decides who may switch the model, so the rule is easy
+            // to change; a refusal has its own code, not `no_human_channel`.
+            FrameKind::SetModel if !set_model_permitted(self.context.human_channel) => {
+                ack(AckStatus::Rejected, Some(RejectReason::NotPermitted));
+            }
             // Work frames (chela#651 P1c adds `user_shell`, `read_file`, `share` and
             // `external_edit`):
             // acked at once, run at turn boundaries in arrival order, so a user's
@@ -421,9 +426,11 @@ impl Reader {
             | FrameKind::UserShell
             | FrameKind::ReadFile
             | FrameKind::Share
-            | FrameKind::ExternalEdit => {
+            | FrameKind::ExternalEdit
+            | FrameKind::SetModel => {
                 let field = match frame.kind {
                     FrameKind::Prompt => "text",
+                    FrameKind::SetModel => "model",
                     FrameKind::UserShell => "command",
                     FrameKind::ReadFile | FrameKind::ExternalEdit => "path",
                     _ => "shell_id",
@@ -449,7 +456,14 @@ impl Reader {
                         .payload
                         .get("attachments")
                         .is_none_or(attachments_shape_ok);
-                if !has_field || !attachments_ok {
+                // chela#51: a model name has a bounded, printable shape.
+                let model_ok = frame.kind != FrameKind::SetModel
+                    || frame
+                        .payload
+                        .get("model")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(model_shape_ok);
+                if !has_field || !attachments_ok || !model_ok {
                     ack(AckStatus::Rejected, Some(RejectReason::Malformed));
                     return true;
                 }
@@ -481,6 +495,23 @@ impl Reader {
         }
         true
     }
+}
+
+/// chela#51: who may send `set_model`. A switch changes spend and can send the
+/// conversation to another provider, so today it is the user's authority: the
+/// session must have been started with `--approval-channel`. Kept in one function
+/// so the rule can be relaxed or tightened without touching the routing.
+fn set_model_permitted(human_channel: bool) -> bool {
+    human_channel
+}
+
+/// chela#51: a `set_model` name is 1 to 128 bytes, has no control character
+/// and does not start with `-` (the REPL treats that as an option).
+fn model_shape_ok(model: &str) -> bool {
+    !model.trim().is_empty()
+        && model.len() <= 128
+        && !model.starts_with('-')
+        && !model.chars().any(char::is_control)
 }
 
 /// chela#1330: a prompt's `attachments` is 1 to 10 distinct strings, each
@@ -1106,6 +1137,93 @@ mod tests {
                 (FrameKind::UserShell, Some("u1".to_string())),
                 (FrameKind::ReadFile, Some("r1".to_string())),
             ]
+        );
+    }
+
+    /// chela#51: a `set_model` with a well-formed name is acked at once and queued in order
+    /// behind earlier work; a missing, blank, over-long, control-character or `-`-leading
+    /// name is `malformed`; a full queue is `queue_full`. Mutant: skip the shape check.
+    #[test]
+    fn set_model_is_queued_after_a_prompt_and_a_bad_name_is_malformed() {
+        let mut f = fixture();
+        let frame = |id: &str, n: u64, model: serde_json::Value| {
+            signed(
+                serde_json::json!({"type": "set_model", "id": id, "epoch": 0, "n": n, "model": model}),
+            )
+        };
+        f.reader.handle(work("prompt", "p1", 1));
+        f.reader.handle(frame("m1", 2, "codex/example".into()));
+        f.reader.handle(frame("m2", 3, "".into()));
+        f.reader.handle(frame("m3", 4, "  ".into()));
+        f.reader.handle(frame("m4", 5, "x".repeat(129).into()));
+        f.reader.handle(frame("m5", 6, "a\nb".into()));
+        f.reader.handle(frame("m6", 7, "-m".into()));
+        f.reader.handle(frame("m7", 8, 7.into()));
+        f.reader.handle(frame("m8", 9, "x".repeat(128).into()));
+        f.reader.handle(signed(
+            serde_json::json!({"type": "set_model", "id": "m9", "epoch": 0, "n": 10}),
+        ));
+        let malformed = Some(RejectReason::Malformed);
+        let accepted = |id: &str| (id.to_string(), AckStatus::Accepted, None);
+        let rejected = |id: &str| (id.to_string(), AckStatus::Rejected, malformed);
+        assert_eq!(
+            acks(&f),
+            vec![
+                accepted("p1"),
+                accepted("m1"),
+                rejected("m2"),
+                rejected("m3"),
+                rejected("m4"),
+                rejected("m5"),
+                rejected("m6"),
+                rejected("m7"),
+                accepted("m8"),
+                rejected("m9"),
+            ]
+        );
+        let queued: Vec<_> = f.demux.close_and_drain().iter().map(|w| w.kind).collect();
+        assert_eq!(
+            queued,
+            vec![FrameKind::Prompt, FrameKind::SetModel, FrameKind::SetModel]
+        );
+    }
+
+    /// chela#51: `set_model` needs the human channel; without it the ack names
+    /// `not_permitted`, and nothing is queued. Mutant: drop the permission arm.
+    #[test]
+    fn set_model_without_the_human_channel_is_not_permitted() {
+        let mut f = fixture_with(false);
+        f.reader.handle(signed(
+            serde_json::json!({"type": "set_model", "id": "m1", "epoch": 0, "n": 1, "model": "codex/example"}),
+        ));
+        assert_eq!(
+            acks(&f),
+            vec![(
+                "m1".to_string(),
+                AckStatus::Rejected,
+                Some(RejectReason::NotPermitted)
+            )]
+        );
+        assert!(f.demux.close_and_drain().is_empty());
+    }
+
+    #[test]
+    fn a_full_queue_refuses_set_model_queue_full() {
+        let mut f = fixture();
+        for n in 1..=WORK_QUEUE_CAPACITY as u64 {
+            f.reader.handle(work("prompt", &format!("p{n}"), n));
+        }
+        let n = WORK_QUEUE_CAPACITY as u64 + 1;
+        f.reader.handle(signed(
+            serde_json::json!({"type": "set_model", "id": "m1", "epoch": 0, "n": n, "model": "codex/example"}),
+        ));
+        assert_eq!(
+            acks(&f).last().cloned(),
+            Some((
+                "m1".to_string(),
+                AckStatus::Rejected,
+                Some(RejectReason::QueueFull)
+            ))
         );
     }
 
