@@ -4839,6 +4839,14 @@ pub(crate) mod tests {
             chela_policy::process_registry::recorded_signals_for_tests(pid).is_empty(),
             "terminate signalled a group after ECHILD"
         );
+        // A raw `kill(-pgid)` bypasses the recorder; on macOS no pidfd sweep kills the straggler.
+        #[cfg(target_os = "macos")]
+        // SAFETY: probes the group this test spawned.
+        assert_eq!(
+            unsafe { libc::kill(-pid, 0) },
+            0,
+            "a raw group kill reached the straggler"
+        );
         let note = note.unwrap_or_default();
         assert!(note.contains("reaped elsewhere"), "{note}");
     }

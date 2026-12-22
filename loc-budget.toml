@@ -946,7 +946,8 @@ chela-kernel = 21153
 # 25738 -> 25787 (chela#41 slice 2 incl. round 1, synced over #344, Refs #43): bash and monitor refuse once the pinned session root moved, and the child cwd is entered by handle. Measured via scripts/loc-gate.sh.
 # 25787 -> 25789 (chela#346, Refs #43): the cfg(test) before-poll hook call in terminate counts two lines; the f296 test reaps deterministically through it. Measured via scripts/loc-gate.sh.
 # 25789 -> 25570 (chela#328, Refs #59, Refs #43): worker_exec moves onto the shared reap owner and the duplicated PanicKillGuard, free terminate and leader_gone leave subagent.rs. Measured via scripts/loc-gate.sh.
-chela-tools = 25570
+# 25570 -> 25577 (chela#328 round 1, Refs #59, Refs #43): the cfg(test) before-grace-poll seam and the reaped-during-grace owner test, plus the macOS survivor probe. Measured via scripts/loc-gate.sh.
+chela-tools = 25577
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported

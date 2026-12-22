@@ -424,6 +424,9 @@ fn supervise(
                 // it). Descendants it left are reached through pidfds only (chela#307).
                 let note = if reaped_elsewhere(&error) {
                     drop(group.take());
+                    // Intended (a #307 sweep, as for subagents): the leader is gone, so this
+                    // reaches only pidfd-verified members of its group on Linux (a reused
+                    // pgid cannot match) and signals nothing elsewhere; main left them running.
                     owner.sweep_orphans_quietly();
                     #[cfg(test)]
                     chela_policy::process_registry::seam("exec-worker-echild-handled");
