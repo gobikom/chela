@@ -98,6 +98,13 @@ pub(crate) struct ReapOwner {
     inner: Mutex<Inner>,
 }
 
+// Test seam: a one-shot hook that runs on `terminate`'s own thread before the first grace poll.
+#[cfg(test)]
+thread_local! {
+    static BEFORE_GRACE_POLL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// chela#145 item 8 (I2-budget): the task-budget reserve is freed ONLY when the leader was
 /// reaped by us (`Reaped`, which carries the exit status). Any other end, a `waitpid` error,
 /// ECHILD (reaped elsewhere, no status) or an owner dropped while the leader is unreaped,
@@ -113,7 +120,7 @@ impl Drop for ReapOwner {
             LeaderState::Reaped(status) => reserve.release_reaped(status),
             state => {
                 log_bounded(&format!(
-                    "[agents] subagent pid {} not confirmed reaped ({}): its task-budget reserve stays charged",
+                    "[agents] child pid {} not confirmed reaped ({}): its task-budget reserve stays charged",
                     self.pid,
                     if state == LeaderState::Live { "still unreaped" } else { "reaped elsewhere" },
                 ));
@@ -342,7 +349,7 @@ impl ReapOwner {
     /// [`orphans`]), never `-pgid`, and never waits for a pid it did not spawn. Nothing to do
     /// while the leader is unreaped: the group kill reaches the group then. Sleeps only here,
     /// with no owner or registry lock held.
-    pub(crate) fn sweep_orphans(&self, grace: Duration) -> orphans::Swept {
+    pub(super) fn sweep_orphans(&self, grace: Duration) -> orphans::Swept {
         #[cfg(unix)]
         if self.live().is_err() {
             let mut once = self.swept.lock().unwrap_or_else(PoisonError::into_inner);
@@ -366,6 +373,11 @@ impl ReapOwner {
         }
     }
 
+    /// [`Self::sweep_orphans`] for a caller that has no use for what it reached.
+    pub(crate) fn sweep_orphans_quietly(&self) {
+        let _ = self.sweep_orphans(REAP_GRACE);
+    }
+
     /// The note for a gone leader, after the orphan sweep: `None` when we reaped it.
     #[cfg(unix)]
     fn gone_note(&self, gone: Gone) -> Option<String> {
@@ -382,6 +394,25 @@ impl ReapOwner {
     /// leader was already reaped by anyone.
     fn reap_within(&self, grace: Duration) -> std::io::Result<bool> {
         reap_bounded(&mut OwnerPoll(self), grace)
+    }
+
+    /// A leader that has exited but is still unreaped (a zombie pins the pgid) gets the group
+    /// SIGKILL here, ahead of its reap, so a descendant is killed while the group id is still
+    /// ours and no signal follows the reap. Nothing is sent while the leader still runs or once
+    /// it is gone. EPERM and ESRCH are what a group whose only member is the zombie leader
+    /// answers, so they are not errors. `true` when the leader was found exited. For callers
+    /// (the exec worker) that reap by polling.
+    pub(crate) fn kill_exited_group(&self) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        if self.live().is_ok() && matches!(self.peek_leader(), Peek::Exited) {
+            if let Err(errno) = self.signal_live(libc::SIGKILL) {
+                if !matches!(errno, libc::ESRCH | libc::EPERM) {
+                    return Err(std::io::Error::from_raw_os_error(errno));
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// SIGKILL the leader (a refused spawn: the group was killed by the registration) and
@@ -443,6 +474,10 @@ impl ReapOwner {
         }
         let deadline = Instant::now() + TERM_GRACE;
         loop {
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_GRACE_POLL.with(|h| h.borrow_mut().take()) {
+                hook(); // no lock held
+            }
             match self.live() {
                 Err(Gone::Ours) => break,
                 Err(Gone::Elsewhere) => return self.gone_note(Gone::Elsewhere),
@@ -753,6 +788,52 @@ mod tests {
         assert!(unwound.is_err());
         assert!(recorded_signals_for_tests(pgid).is_empty());
         drop(group);
+    }
+
+    /// chela#328 (from #296/#349): the leader is reaped elsewhere DURING the SIGTERM grace.
+    /// terminate stops, sends no SIGKILL (the pgid may be reused), names "reaped elsewhere",
+    /// and the state is `ReapedElsewhere`, which is what makes the reserve leak (`Drop`). The
+    /// hook runs on terminate's own thread, before the first grace poll.
+    #[test]
+    fn owner_terminate_stops_when_the_leader_is_reaped_during_the_grace() {
+        let dir = temp_dir();
+        // Leader and straggler ignore TERM, so only a SIGKILL could end the straggler.
+        let ready = dir.path().join("ready");
+        let (owner, _group, pgid) = owned(&format!(
+            "trap '' TERM; sleep 30 & touch '{}'; sleep 0.3",
+            ready.display()
+        ));
+        wait_for(&ready);
+        BEFORE_GRACE_POLL.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                // SAFETY: blocking WNOWAIT probe, then a raw reap, of the leader this test spawned.
+                unsafe {
+                    let mut info: libc::siginfo_t = std::mem::zeroed();
+                    let id = pgid as libc::id_t;
+                    let flags = libc::WEXITED | libc::WNOWAIT;
+                    assert_eq!(libc::waitid(libc::P_PID, id, &mut info, flags), 0);
+                    assert_eq!(libc::waitpid(pgid, std::ptr::null_mut(), 0), pgid);
+                }
+            }));
+        });
+        let note = owner.terminate().unwrap_or_default();
+        assert!(note.contains("reaped elsewhere"), "{note}");
+        assert_eq!(owner.state(), LeaderState::ReapedElsewhere);
+        let sent = recorded_signals_for_tests(pgid);
+        assert!(sent.contains(&libc::SIGTERM), "control: TERM was sent");
+        assert!(
+            !sent.contains(&libc::SIGKILL),
+            "SIGKILL after the reap elsewhere"
+        );
+        // SAFETY: probes the group this test spawned (macOS has no pidfd sweep to kill it).
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            unsafe { libc::kill(-pgid, 0) },
+            0,
+            "a raw group kill reached the straggler"
+        );
+        // SAFETY: cleanup of the group this test spawned.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
     }
 
     /// R5: the exit sweep lands exactly between `terminate`'s reap and its return (the
