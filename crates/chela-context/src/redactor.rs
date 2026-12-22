@@ -252,6 +252,14 @@ impl SecretRedactor {
         self.entries.is_empty()
     }
 
+    /// chela#1330: the byte length of the longest configured secret value (0 when
+    /// none). A text cut anywhere leaves at most this many bytes minus one of a
+    /// value on one side, so a scan window that reaches this far past the cut
+    /// still sees any value that straddles it.
+    pub fn max_value_len(&self) -> usize {
+        self.entries.iter().map(|(_, v)| v.len()).max().unwrap_or(0)
+    }
+
     fn marker_label_window(&self) -> usize {
         marker_window(
             self.entries
