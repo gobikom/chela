@@ -9732,36 +9732,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             };
             if let Some(path) = skill_files.get(skill_name) {
                 match std::fs::read_to_string(path) {
-                    Ok(mut content) => {
-                        // chela#763: Claude Code parity — the model reads the
-                        // skill with `$ARGUMENTS` resolved, before the tool
-                        // compatibility suffix is appended.
-                        content = chela_kernel::skill_engine::substitute_arguments_text(
-                            &content, skill_args,
-                        );
+                    Ok(content) => {
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_skill_loaded(skill_name);
                         }
-                        if !is_agent_model {
-                            content.push_str(
-                                "\n\n[Tool compatibility] Available tools: \
-                                 `bash` (shell), `read_file` (read), `edit_file` \
-                                 (replace text in an existing file), `write_file` \
-                                 (create or overwrite a file in the workspace), \
-                                 `grep_search` (regex search), `glob_search` (find files \
-                                 by glob), `http_fetch` (minimal HTTP GET), `done` \
-                                 (end turn).",
-                            );
-                        }
-                        let skill_context = format!(
-                            "The operator loaded skill `/{skill_name}`. \
-                             Follow these instructions:\n\n{content}"
-                        );
-                        let user_msg = if skill_args.is_empty() {
-                            "ARGUMENTS: (none)".to_string()
-                        } else {
-                            format!("ARGUMENTS:\n{skill_args}")
-                        };
+                        let (user_msg, skill_context) =
+                            build_skill_turn(skill_name, skill_args, is_agent_model, &content);
                         let panic_cb = make_panic_delegation_callback(&runtime);
                         run_turn_catching_panic(
                             &emitter,
@@ -11004,6 +10980,40 @@ pub(crate) struct SetModelResolved {
     pub(crate) provider: Option<&'static str>,
 }
 
+/// chela#65 item 6: the user message and system-prompt context for one skill turn, shared
+/// by the REPL `/name args` path and the framed `prompt.skill` path so both build the same
+/// text. `file_text` is the skill file; `$ARGUMENTS` is resolved before the tool
+/// compatibility suffix is appended (chela#763: Claude Code parity).
+pub(crate) fn build_skill_turn(
+    name: &str,
+    args: &str,
+    is_agent_model: bool,
+    file_text: &str,
+) -> (String, String) {
+    let mut content = chela_kernel::skill_engine::substitute_arguments_text(file_text, args);
+    if !is_agent_model {
+        content.push_str(
+            "\n\n[Tool compatibility] Available tools: \
+             `bash` (shell), `read_file` (read), `edit_file` \
+             (replace text in an existing file), `write_file` \
+             (create or overwrite a file in the workspace), \
+             `grep_search` (regex search), `glob_search` (find files \
+             by glob), `http_fetch` (minimal HTTP GET), `done` \
+             (end turn).",
+        );
+    }
+    let skill_context = format!(
+        "The operator loaded skill `/{name}`. \
+         Follow these instructions:\n\n{content}"
+    );
+    let user_msg = if args.is_empty() {
+        "ARGUMENTS: (none)".to_string()
+    } else {
+        format!("ARGUMENTS:\n{args}")
+    };
+    (user_msg, skill_context)
+}
+
 /// chela#51: the framed `set_model` switch: the same resolver `/model <name>` uses
 /// (alias, normalize, find-or-build, guidance rebuild), reported as a typed outcome
 /// instead of text. `auth` and `build` are injected so a test needs no credential
@@ -12166,6 +12176,25 @@ fn wake_gate(
 
 #[cfg(test)]
 mod tests {
+    /// chela#65 item 6 (test 7, REPL regression): `build_skill_turn` yields the exact
+    /// bytes the REPL block built inline before the extraction.
+    #[test]
+    fn build_skill_turn_matches_the_repl_text() {
+        let compat = "\n\n[Tool compatibility] Available tools: `bash` (shell), `read_file` (read), `edit_file` (replace text in an existing file), `write_file` (create or overwrite a file in the workspace), `grep_search` (regex search), `glob_search` (find files by glob), `http_fetch` (minimal HTTP GET), `done` (end turn).";
+        let (msg, ctx) = super::build_skill_turn("recap", "the diff", false, "Review $ARGUMENTS");
+        assert_eq!(msg, "ARGUMENTS:\nthe diff");
+        assert_eq!(
+            ctx,
+            format!("The operator loaded skill `/recap`. Follow these instructions:\n\nReview the diff{compat}")
+        );
+        let (msg, ctx) = super::build_skill_turn("a:b", "", true, "Body");
+        assert_eq!(msg, "ARGUMENTS: (none)");
+        assert_eq!(
+            ctx,
+            "The operator loaded skill `/a:b`. Follow these instructions:\n\nBody"
+        );
+    }
+
     // chela#65: sorted, de-duplicated, valid names only, capped; the rest are counted.
     #[test]
     fn loaded_mcp_names_sorts_dedups_filters_and_caps() {

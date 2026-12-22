@@ -1043,6 +1043,53 @@ fn run_framed_loop(
                     }
                     continue;
                 }
+                // chela#65 item 6: a prompt that names a skill resolves it BEFORE the
+                // attachments and before any event, so a refusal leaves nothing behind
+                // (the frame was already acked accepted; no turn, the next prompt works).
+                let mut skill_turn = None;
+                if let Some(name) = frame
+                    .payload
+                    .get("skill")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    let refusal = match bundle.skill_files.get(name) {
+                        None => Some(("unknown_skill", format!("unknown skill `{name}`"))),
+                        Some(path) => match std::fs::read_to_string(path) {
+                            Ok(text) => {
+                                skill_turn = Some((
+                                    name.to_string(),
+                                    crate::build_skill_turn(
+                                        name,
+                                        field("text").trim(),
+                                        bundle.is_agent_model,
+                                        &text,
+                                    ),
+                                ));
+                                None
+                            }
+                            Err(e) => Some((
+                                "skill_unreadable",
+                                format!("could not read skill `{name}`: {:?}", e.kind()),
+                            )),
+                        },
+                    };
+                    if let Some((code, message)) = refusal {
+                        demux.set_turn_running(false);
+                        emitter.emit_lossy(&Event::Error {
+                            code: code.to_string(),
+                            fatal: false,
+                            message,
+                            class: None,
+                        });
+                        last_work = Instant::now();
+                        if let Some(end) =
+                            terminal_condition(&emitter, signals, &session_dir, last_work)
+                        {
+                            break 'session end;
+                        }
+                        continue;
+                    }
+                }
                 // chela#1330: attachments are read here, at the turn boundary, through
                 // the confined reader; one refusal refuses the whole prompt before
                 // any provider call (the frame was already acked accepted).
@@ -1095,7 +1142,15 @@ fn run_framed_loop(
                     }
                 }
                 // The kernel prepends the plan notes queued since the last turn.
-                let result = runtime.run_turn(ledger.prompt_with_shared(field("text")));
+                let result = if let Some((name, (user_msg, skill_context))) = skill_turn {
+                    emitter.emit_lossy(&Event::SkillLoaded { name });
+                    // The same pending edit notes and shared shell blocks a plain
+                    // prompt gets, so a skill turn is not run on stale file knowledge.
+                    let user_msg = ledger.prompt_with_shared(&user_msg);
+                    runtime.run_turn_with_skill(&user_msg, &skill_context)
+                } else {
+                    runtime.run_turn(ledger.prompt_with_shared(field("text")))
+                };
                 demux.set_turn_running(false);
                 tasks_completed += 1;
                 last_work = Instant::now();

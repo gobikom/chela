@@ -435,11 +435,23 @@ impl Reader {
                     FrameKind::ReadFile | FrameKind::ExternalEdit => "path",
                     _ => "shell_id",
                 };
+                // chela#65 item 6: a prompt may name a skill; its `text` is then the
+                // skill's arguments and may be empty. Any other shape is malformed.
+                let skill = frame.payload.get("skill");
+                let skill_ok = frame.kind != FrameKind::Prompt
+                    || skill.is_none_or(|v| v.as_str().is_some_and(skill_name_ok));
                 let has_field = frame
                     .payload
                     .get(field)
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(|t| !t.trim().is_empty());
+                    .is_some_and(|t| !t.trim().is_empty())
+                    || (frame.kind == FrameKind::Prompt
+                        && skill_ok
+                        && skill.is_some()
+                        && frame
+                            .payload
+                            .get(field)
+                            .is_none_or(serde_json::Value::is_string));
                 // chela#1330: a prompt that carries `attachments` reads files, so it
                 // needs the same human-channel authority as `read_file` (whatever
                 // the member holds: a bad shape is not a way around it).
@@ -463,7 +475,7 @@ impl Reader {
                         .get("model")
                         .and_then(serde_json::Value::as_str)
                         .is_some_and(model_shape_ok);
-                if !has_field || !attachments_ok || !model_ok {
+                if !has_field || !attachments_ok || !model_ok || !skill_ok {
                     ack(AckStatus::Rejected, Some(RejectReason::Malformed));
                     return true;
                 }
@@ -512,6 +524,18 @@ fn model_shape_ok(model: &str) -> bool {
         && model.len() <= 128
         && !model.starts_with('-')
         && !model.chars().any(char::is_control)
+}
+
+/// chela#65 item 6: a skill name as `process_start.skills[].name` spells it:
+/// `[a-z0-9][a-z0-9:_-]{0,63}`.
+fn skill_name_ok(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name.len() <= 64
+        && chars
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, ':' | '_' | '-'))
 }
 
 /// chela#1330: a prompt's `attachments` is 1 to 10 distinct strings, each
@@ -817,6 +841,69 @@ mod tests {
             })));
             assert_eq!(acks(&f), vec![("p".to_string(), AckStatus::Accepted, None)]);
             assert!(f.demux.pop().is_some(), "a valid shape is queued");
+        }
+    }
+
+    /// chela#65 item 6 (test 1): a prompt may carry a string `skill` with empty or absent
+    /// `text`; a non-string or badly shaped `skill` is malformed; a prompt without `skill`
+    /// still needs non-blank text.
+    #[test]
+    fn prompt_skill_shape_is_checked_at_ack_time() {
+        let long = "a".repeat(65);
+        let accepted = [
+            serde_json::json!({"skill": "recap", "text": ""}),
+            serde_json::json!({"skill": "recap"}),
+            serde_json::json!({"skill": "a:b_c-1", "text": "args"}),
+            serde_json::json!({"skill": "a".repeat(64), "text": ""}),
+        ];
+        for (at, members) in accepted.iter().enumerate() {
+            let mut f = fixture();
+            let mut frame = serde_json::json!({"type": "prompt", "id": "p", "epoch": 0, "n": 1});
+            frame
+                .as_object_mut()
+                .unwrap()
+                .extend(members.as_object().unwrap().clone());
+            f.reader.handle(signed(frame));
+            assert_eq!(
+                acks(&f),
+                vec![("p".to_string(), AckStatus::Accepted, None)],
+                "accepted #{at}"
+            );
+            assert!(f.demux.pop().is_some(), "accepted #{at} was not queued");
+        }
+        let rejected = [
+            serde_json::json!({"skill": 5, "text": "hi"}),
+            serde_json::json!({"skill": null, "text": "hi"}),
+            serde_json::json!({"skill": ["recap"], "text": "hi"}),
+            serde_json::json!({"skill": "", "text": "hi"}),
+            serde_json::json!({"skill": "Recap", "text": "hi"}),
+            serde_json::json!({"skill": ":recap", "text": "hi"}),
+            serde_json::json!({"skill": "re cap", "text": "hi"}),
+            serde_json::json!({"skill": "../x", "text": "hi"}),
+            serde_json::json!({"skill": "a.b", "text": "hi"}),
+            serde_json::json!({"skill": "a/b", "text": "hi"}),
+            serde_json::json!({"skill": long, "text": "hi"}),
+            serde_json::json!({"skill": "recap", "text": 7}),
+            serde_json::json!({"text": ""}),
+        ];
+        for (at, members) in rejected.iter().enumerate() {
+            let mut f = fixture();
+            let mut frame = serde_json::json!({"type": "prompt", "id": "p", "epoch": 0, "n": 1});
+            frame
+                .as_object_mut()
+                .unwrap()
+                .extend(members.as_object().unwrap().clone());
+            f.reader.handle(signed(frame));
+            assert_eq!(
+                acks(&f),
+                vec![(
+                    "p".to_string(),
+                    AckStatus::Rejected,
+                    Some(RejectReason::Malformed)
+                )],
+                "rejected #{at}: {members}"
+            );
+            assert!(f.demux.pop().is_none(), "rejected #{at} was queued");
         }
     }
 
