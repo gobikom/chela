@@ -631,6 +631,21 @@ pub fn clear_oauth_credentials() -> io::Result<()> {
     write_credentials_root(&path, &root)
 }
 
+/// Logout (chela#50): removes chela's own `oauth` key and nothing else in the file. Returns
+/// whether the key was present; the file is not rewritten when it was not.
+///
+/// # Errors
+/// Propagates an I/O or parse failure; an unreadable file is never overwritten.
+pub fn clear_chela_oauth_credentials() -> io::Result<bool> {
+    let path = credentials_path()?;
+    let mut root = read_credentials_root(&path)?;
+    if root.remove(CHELA_OAUTH_KEY).is_none() {
+        return Ok(false);
+    }
+    write_credentials_root(&path, &root)?;
+    Ok(true)
+}
+
 pub fn parse_oauth_callback_request_target(target: &str) -> Result<OAuthCallbackParams, String> {
     let (path, query) = target
         .split_once('?')
@@ -1069,12 +1084,12 @@ mod tests {
 
     #[cfg_attr(not(unix), allow(unused_imports))] // Value is used by unix-only tests
     use super::{
-        clear_oauth_credentials, code_challenge_s256, credentials_path, generate_pkce_pair,
-        generate_state, load_oauth_credentials, loopback_redirect_uri, parse_oauth_callback_query,
-        parse_oauth_callback_request_target, save_oauth_credentials, Credential,
-        OAuthAuthorizationRequest, OAuthCallbackParams, OAuthConfig, OAuthRefreshRequest,
-        OAuthTokenExchangeRequest, OAuthTokenSet, PkceChallengeMethod, PkceCodePair,
-        StoredOAuthCredentials, Value,
+        clear_chela_oauth_credentials, clear_oauth_credentials, code_challenge_s256,
+        credentials_path, generate_pkce_pair, generate_state, load_oauth_credentials,
+        loopback_redirect_uri, parse_oauth_callback_query, parse_oauth_callback_request_target,
+        save_oauth_credentials, Credential, OAuthAuthorizationRequest, OAuthCallbackParams,
+        OAuthConfig, OAuthRefreshRequest, OAuthTokenExchangeRequest, OAuthTokenSet,
+        PkceChallengeMethod, PkceCodePair, StoredOAuthCredentials, Value,
     };
 
     fn sample_config() -> OAuthConfig {
@@ -1210,6 +1225,35 @@ mod tests {
             refresh.form_params().get("scope").map(String::as_str),
             Some("org:read user:write")
         );
+    }
+
+    #[test]
+    fn clear_chela_oauth_reports_presence_and_leaves_other_keys_byte_identical() {
+        let _guard = env_lock();
+        let config_home = temp_config_home();
+        std::env::set_var("CHELA_HOME", &config_home);
+        std::env::set_var("CLAUDE_CONFIG_HOME", config_home.join("no-claude-store"));
+        let path = credentials_path().expect("credentials path");
+        assert!(!clear_chela_oauth_credentials().expect("absent file"));
+        assert!(!path.exists(), "an absent file is not created");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+        std::fs::write(&path, "{\"other\":\"value\"}\n").expect("seed");
+        assert!(!clear_chela_oauth_credentials().expect("no oauth key"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"other\":\"value\"}\n"
+        );
+        let token_set = OAuthTokenSet {
+            access_token: Credential::new("access-token"),
+            refresh_token: None,
+            expires_at: Some(123),
+            scopes: vec![],
+        };
+        save_oauth_credentials(&token_set).expect("save");
+        assert!(clear_chela_oauth_credentials().expect("clear"));
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after, serde_json::json!({"other": "value"}));
     }
 
     #[test]

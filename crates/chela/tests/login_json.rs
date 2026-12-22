@@ -1,0 +1,329 @@
+//! chela#50 part A: binary-level `chela logout` contracts. Credentials are synthetic and every
+//! store lives in a temp dir; no network.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{json, Value};
+
+const FUTURE: i64 = 4_102_444_800;
+const CANARIES: [&str; 6] = [
+    "fake-codex-access-canary",
+    "fake-codex-refresh-canary",
+    "fake-grok-access-canary",
+    "fake-grok-refresh-canary",
+    "fake-anthropic-access-canary",
+    "fake-anthropic-refresh-canary",
+];
+
+struct Sandbox {
+    _root: tempfile::TempDir,
+    base: PathBuf,
+    home: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        for dir in ["home", "chela-home", "cwd", "tmp"] {
+            fs::create_dir(base.join(dir)).unwrap();
+        }
+        let home = base.join("chela-home");
+        set_mode(&home, 0o700);
+        Self {
+            _root: root,
+            base,
+            home,
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+        cmd.args(args)
+            .current_dir(self.base.join("cwd"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.base.join("home"))
+            .env("CHELA_HOME", &self.home)
+            .env("TMPDIR", self.base.join("tmp"));
+        cmd
+    }
+
+    fn run(&self, args: &[&str], code: i32) -> Output {
+        self.run_with(self.command(args), code)
+    }
+
+    fn run_with(&self, mut cmd: Command, code: i32) -> Output {
+        let out = cmd.output().expect("run chela");
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{cmd:?}\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    fn write(&self, path: &Path, value: &Value) {
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        set_mode(parent, 0o700);
+        fs::write(path, value.to_string()).unwrap();
+        set_mode(path, 0o600);
+    }
+
+    fn device_auth(&self, provider: &str) -> PathBuf {
+        let path = self.home.join(format!("{provider}-auth/default.json"));
+        self.write(
+            &path,
+            &json!({
+                "access_token": format!("fake-{provider}-access-canary"),
+                "refresh_token": format!("fake-{provider}-refresh-canary"),
+                "account_id": format!("fake-{provider}-account-canary"),
+                "expires_at": FUTURE,
+            }),
+        );
+        path
+    }
+
+    fn oauth(&self, extra: Option<(&str, Value)>) -> PathBuf {
+        let path = self.home.join("credentials.json");
+        let mut root = json!({"oauth": {
+            "accessToken": "fake-anthropic-access-canary",
+            "refreshToken": "fake-anthropic-refresh-canary",
+            "expiresAt": FUTURE,
+        }});
+        if let Some((key, value)) = extra {
+            root[key] = value;
+        }
+        self.write(&path, &root);
+        path
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn object(out: &Output) -> Value {
+    let text = std::str::from_utf8(&out.stdout).unwrap();
+    let line = text.strip_suffix('\n').expect("stdout ends in a newline");
+    assert!(!line.contains('\n'), "expected one stdout line: {text:?}");
+    serde_json::from_str(line).expect("stdout is JSON")
+}
+
+fn assert_hidden(out: &Output, home: &Path) {
+    let home = home.to_str().unwrap();
+    for stream in [&out.stdout, &out.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        for needle in CANARIES.into_iter().chain(["account-canary", home]) {
+            assert!(
+                !text.contains(needle),
+                "logout leaked credential material or a store path"
+            );
+        }
+    }
+}
+
+#[test]
+fn logout_codex_and_grok_remove_only_their_own_store_and_report_state() {
+    let s = Sandbox::new();
+    let codex = s.device_auth("codex");
+    let grok = s.device_auth("grok");
+    let doc = object(&s.run(&["logout", "codex", "--json"], 0));
+    assert_eq!(
+        doc,
+        json!({"schema":1,"provider":"codex","result":"signed_out",
+               "signed_in":false,"source":"none"})
+    );
+    assert!(!codex.exists());
+    assert!(
+        grok.exists(),
+        "grok store must not be touched by codex logout"
+    );
+    let doc = object(&s.run(&["logout", "--json", "grok"], 0));
+    assert_eq!(
+        doc,
+        json!({"schema":1,"provider":"grok","result":"signed_out",
+               "signed_in":false,"source":"none"})
+    );
+    assert!(!grok.exists());
+}
+
+#[test]
+fn logout_when_nothing_is_stored_is_already_signed_out_and_creates_nothing() {
+    let s = Sandbox::new();
+    for provider in ["codex", "grok", "claude"] {
+        let doc = object(&s.run(&["logout", provider, "--json"], 0));
+        assert_eq!(doc["result"], "already_signed_out", "{provider}");
+        assert_eq!(doc["signed_in"], false);
+        assert_eq!(doc["source"], "none");
+    }
+    assert_eq!(fs::read_dir(&s.home).unwrap().count(), 0, "nothing created");
+    let out = s.run(&["logout", "codex"], 0);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "codex: already signed out\n"
+    );
+}
+
+#[test]
+fn logout_claude_clears_only_chela_oauth_key_and_never_claude_code_files() {
+    let s = Sandbox::new();
+    let own = s.oauth(Some(("other", json!({"keep": "me"}))));
+    let cc = s.base.join("home/.claude/.credentials.json");
+    let cc_body = json!({"claudeAiOauth": {
+        "accessToken": "fake-anthropic-access-canary", "expiresAt": FUTURE
+    }});
+    s.write(&cc, &cc_body);
+    let cc_before = fs::read(&cc).unwrap();
+    let doc = object(&s.run(&["logout", "anthropic", "--json"], 0));
+    assert_eq!(doc["provider"], "anthropic");
+    assert_eq!(doc["result"], "signed_out");
+    let after: Value = serde_json::from_str(&fs::read_to_string(&own).unwrap()).unwrap();
+    assert_eq!(after, json!({"other": {"keep": "me"}}));
+    assert_eq!(
+        fs::read(&cc).unwrap(),
+        cc_before,
+        "Claude Code file untouched"
+    );
+    // The Claude Code credential still signs the provider in, and logout says so.
+    assert_eq!(doc["signed_in"], true);
+    assert_eq!(doc["source"], "oauth");
+}
+
+#[test]
+fn logout_reports_an_env_key_that_keeps_the_provider_signed_in() {
+    let s = Sandbox::new();
+    s.oauth(None);
+    let mut cmd = s.command(&["logout", "claude-sub", "--json"]);
+    cmd.env("ANTHROPIC_API_KEY", "fake-env-key-canary");
+    let out = s.run_with(cmd, 0);
+    let doc = object(&out);
+    assert_eq!(doc["result"], "signed_out");
+    assert_eq!(doc["signed_in"], true);
+    assert_eq!(doc["source"], "env");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("fake-env-key-canary"));
+    let text = s.run(&["logout", "claude"], 0);
+    assert!(String::from_utf8_lossy(&text.stdout).starts_with("anthropic: "));
+}
+
+#[test]
+fn logout_unsupported_and_unknown_providers_are_a_fixed_usage_error() {
+    let s = Sandbox::new();
+    for name in ["openai", "zai", "deepseek", "opencode", "nope"] {
+        let out = s.run(&["logout", name, "--json"], 2);
+        assert_eq!(
+            object(&out),
+            json!({"schema":1,"result":"failed","code":"unsupported_provider"}),
+            "{name}"
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{name}: json mode keeps stderr quiet"
+        );
+        let out = s.run(&["logout", name], 2);
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("logout supports claude, codex and grok"),
+            "{err}"
+        );
+        assert!(
+            !err.contains(name) || name == "nope" && !err.contains("nope: "),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn logout_usage_errors_exit_2_with_empty_stdout() {
+    let s = Sandbox::new();
+    for args in [
+        &["logout"][..],
+        &["logout", "--json"],
+        &["logout", "codex", "grok"],
+        &["logout", "codex", "--json", "--json"],
+        &["logout", "codex", "--bogus"],
+    ] {
+        let out = s.run(args, 2);
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("usage: chela logout"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn logout_output_never_carries_credential_material_or_paths() {
+    let s = Sandbox::new();
+    for json_mode in [true, false] {
+        for provider in ["codex", "grok", "claude"] {
+            s.device_auth("codex");
+            s.device_auth("grok");
+            s.oauth(None);
+            let mut args = vec!["logout", provider];
+            if json_mode {
+                args.push("--json");
+            }
+            let out = s.run(&args, 0);
+            assert_hidden(&out, &s.home);
+        }
+    }
+}
+
+#[test]
+fn logout_clear_failure_is_a_fixed_code_and_leaks_nothing() {
+    let s = Sandbox::new();
+    // A directory where the profile file should be: removing it as a file fails.
+    let blocked = s.home.join("codex-auth/default.json");
+    fs::create_dir_all(blocked.join("inner")).unwrap();
+    set_mode(&s.home.join("codex-auth"), 0o700);
+    let out = s.run(&["logout", "codex", "--json"], 10);
+    assert_eq!(
+        object(&out),
+        json!({"schema":1,"provider":"codex","result":"failed","code":"store_clear_failed"})
+    );
+    assert_hidden(&out, &s.home);
+    let out = s.run(&["logout", "codex"], 10);
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("codex: could not clear"));
+    assert_hidden(&out, &s.home);
+    // An unreadable credentials file is reported and left untouched.
+    let own = s.home.join("credentials.json");
+    fs::write(&own, "{ not json fake-anthropic-access-canary").unwrap();
+    set_mode(&own, 0o600);
+    let out = s.run(&["logout", "claude", "--json"], 10);
+    assert_eq!(object(&out)["code"], "store_clear_failed");
+    assert_hidden(&out, &s.home);
+    assert_eq!(
+        fs::read_to_string(&own).unwrap(),
+        "{ not json fake-anthropic-access-canary"
+    );
+}
+
+#[test]
+fn login_forms_are_unchanged_and_login_json_is_not_part_of_this_change() {
+    let s = Sandbox::new();
+    for args in [
+        &["login", "--json"][..],
+        &["login", "unknown"],
+        &["login", "codex", "--json"],
+    ] {
+        s.run(args, 10);
+    }
+}
+
+#[test]
+fn help_documents_logout_and_the_running_session_caveat() {
+    let s = Sandbox::new();
+    let out = s.run(&["--help"], 0);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("chela logout <claude|codex|grok> [--json]"));
+    assert!(text.contains("A running session keeps its in-memory token until it exits."));
+}

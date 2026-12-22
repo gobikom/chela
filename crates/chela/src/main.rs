@@ -59,6 +59,7 @@ mod intent_nudge;
 #[cfg(unix)]
 mod interactive_signals;
 mod lifetime;
+mod login_cli;
 mod logs;
 #[cfg(unix)]
 mod mcp_cli;
@@ -97,6 +98,7 @@ USAGE:
     chela login               # writes a credential v1 does NOT consume — see AUTH
     chela login codex         # ChatGPT/Codex subscription device-code login
     chela login grok          # xAI Grok subscription device-code login
+    chela logout <claude|codex|grok> [--json]  # Clear chela's stored login for one provider
     chela models [--json]      # Configured models and registry aliases
     chela auth status [--json] # Local sign-in status; no credential values
     chela usage --json         # Usage status across providers
@@ -221,6 +223,10 @@ AUTH:
     every Anthropic --fallback candidate) uses the stored OAuth token, and the request is sent
     in Claude Code's shape (identity system line + oauth beta header), which Anthropic
     requires for that token. Non-Anthropic primaries ignore the flag (chela#247, #473).
+    `chela logout <claude|codex|grok>` removes only chela's own stored login (claude also
+    accepts anthropic and claude-sub); an API key in the environment or a Claude Code
+    credential still signs the provider in, and `--json` reports the state that remains.
+    A running session keeps its in-memory token until it exits.
 
 TOOLS:
     agent                     Run an isolated subagent (not a tmux peer; see agent_send).
@@ -480,6 +486,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             Ok(()) => ProcessExitCode::SUCCESS,
             Err(code) => exit(code),
         },
+        Ok(Cli::Logout { target, json }) => status_exit(login_cli::run_logout(target, json)),
         Ok(Cli::Models {
             json,
             model,
@@ -627,10 +634,12 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 );
                 return exit(ExitCode::PolicyBlock);
             }
-            if matches!(args.first().map(String::as_str), Some("models" | "auth"))
-                || (args.first().is_some_and(|arg| arg == "usage")
-                    && matches!(args.get(1).map(String::as_str), Some("grok" | "--json"))
-                    && args.iter().any(|arg| arg == "--json"))
+            if matches!(
+                args.first().map(String::as_str),
+                Some("models" | "auth" | "logout")
+            ) || (args.first().is_some_and(|arg| arg == "usage")
+                && matches!(args.get(1).map(String::as_str), Some("grok" | "--json"))
+                && args.iter().any(|arg| arg == "--json"))
             {
                 // Status parsing never starts a session or opens an event log.
                 eprintln!("chela: {message}");
@@ -1039,6 +1048,11 @@ enum Cli {
     LoginCodex,
     /// chela#1240: xAI Grok subscription device-code login.
     LoginGrok,
+    /// chela#50: `logout <provider> [--json]`.
+    Logout {
+        target: login_cli::LogoutTarget,
+        json: bool,
+    },
     Models {
         json: bool,
         model: Option<String>,
@@ -1159,6 +1173,10 @@ impl Cli {
                 ));
             }
             return Ok(Self::Login);
+        }
+        if args[0] == "logout" {
+            let (target, json) = login_cli::parse_logout(&args[1..])?;
+            return Ok(Self::Logout { target, json });
         }
         if args[0] == "models" {
             return parse_models_status(&args[1..]);
@@ -18250,6 +18268,20 @@ truncated-stream gap"
     fn login_takes_no_arguments() {
         assert_eq!(Cli::parse(&args(&["login"])), Ok(Cli::Login));
         assert!(Cli::parse(&args(&["login", "--model", "m"])).is_err());
+    }
+
+    /// chela#50: `logout` parses to its own variant and leaves the `login` forms alone.
+    #[test]
+    fn logout_parses_to_its_own_variant() {
+        assert_eq!(
+            Cli::parse(&args(&["logout", "codex", "--json"])),
+            Ok(Cli::Logout {
+                target: crate::login_cli::LogoutTarget::Codex,
+                json: true
+            })
+        );
+        assert!(Cli::parse(&args(&["logout"])).is_err());
+        assert_eq!(Cli::parse(&args(&["login"])), Ok(Cli::Login));
     }
 
     #[test]

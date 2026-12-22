@@ -408,6 +408,21 @@ pub fn save_login_in(store: AuthStore, profile: &str, auth: &CodexAuth) -> Resul
     save_in(store, profile, auth)
 }
 
+/// Logout (chela#50): removes the stored login for a profile under the profile lock the
+/// writers take, so a concurrent refresh cannot rewrite the file in the middle of the clear.
+/// `Ok(true)` when a login was removed, `Ok(false)` when none was stored (nothing is locked
+/// or created then). A running session keeps its in-memory token until it exits.
+pub fn clear_login_in(store: AuthStore, profile: &str) -> Result<bool, ApiError> {
+    if !profile_path_in(store, profile)?.exists() {
+        return Ok(false);
+    }
+    let _lock = lock_profile(store, profile);
+    let path = profile_path_in(store, profile)?;
+    let existed = path.exists();
+    clear_in(store, profile)?;
+    Ok(existed)
+}
+
 /// Compare-and-clear (chela#1088): re-reads the store and removes it only while it still
 /// holds `sent`, the refresh token that was just rejected. A different non-empty token means
 /// another process rotated it: the file is left alone and the fresh credential is returned.
@@ -1096,6 +1111,51 @@ mod tests {
             }
             std::fs::remove_dir_all(&self.1).ok();
         }
+    }
+
+    /// chela#50: the logout clear takes the profile lock. A holder keeps the file in place
+    /// until it lets go (well inside the 500 ms lock wait), then the clear goes through.
+    #[test]
+    fn logout_clear_waits_for_the_profile_lock() {
+        let _guard = crate::test_env_lock();
+        let home = ChelaHome::new("chela-logout-lock");
+        for (store, dir) in [
+            (AuthStore::Codex, "codex-auth"),
+            (AuthStore::Grok, "grok-auth"),
+        ] {
+            save_login_in(store, "default", &fake_auth()).expect("seed");
+            let dir = home.1.join(dir);
+            let held = acquire_lock(
+                &dir.join("default.lock"),
+                LOCK_STALE,
+                std::time::Duration::from_millis(50),
+            )
+            .expect("take the lock first");
+            let clearing = std::thread::spawn(move || clear_login_in(store, "default"));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(
+                dir.join("default.json").exists(),
+                "{store:?}: cleared while another holder had the lock"
+            );
+            drop(held);
+            assert!(clearing.join().unwrap().expect("clear"), "{store:?}");
+            assert!(!dir.join("default.json").exists(), "{store:?}");
+            assert!(!dir.join("default.lock").exists(), "{store:?}: lock left");
+        }
+    }
+
+    /// chela#50: nothing stored is `Ok(false)`, creates no store directory, and a second clear
+    /// after a real one is also `Ok(false)`.
+    #[test]
+    fn logout_clear_of_nothing_is_false_and_creates_nothing() {
+        let _guard = crate::test_env_lock();
+        let home = ChelaHome::new("chela-logout-absent");
+        assert!(!clear_login_in(AuthStore::Codex, "default").unwrap());
+        assert!(!home.1.join("codex-auth").exists());
+        save_login_in(AuthStore::Grok, "default", &fake_auth()).expect("seed");
+        assert!(clear_login_in(AuthStore::Grok, "default").unwrap());
+        assert!(!clear_login_in(AuthStore::Grok, "default").unwrap());
+        assert!(load_in(AuthStore::Grok, "default").unwrap().is_none());
     }
 
     /// chela#1243: on a first login the store directory does not exist yet. The lock must

@@ -188,6 +188,7 @@ traceability.
 | crates/chela/src/main.rs | CLI arg parsing — M2 |
 | crates/chela/src/logs.rs | `chela logs` CLI subcommand — JSONL session query, agent filter, summary stats (#280). No claw-code counterpart |
 | crates/chela/src/sessions.rs | chela sessions search and show over the existing FTS5 index (#996). Written fresh. No claw-code counterpart |
+| crates/chela/src/login_cli.rs | `chela logout` subcommand — clears chela's own stored login per provider (#50). Written fresh. No claw-code counterpart |
 | crates/chela/src/mcp_cli.rs | `chela mcp` CLI subcommand — list, add, remove and offline check (#929). Written fresh. No claw-code counterpart |
 | crates/chela/src/self_test.rs | `chela --self-test` post-deploy smoke checks — /model, /status, echo task, 25 s timeout, hermetic scratch dir (#545). No claw-code counterpart |
 | crates/chela-providers/src/secret.rs | `Credential` — the redacted newtype every API key and bearer token is carried in, with `expose_secret` as the one audited exit point (chela#42). No claw-code counterpart: upstream carries credentials as bare `String`, which is the defect this replaces |

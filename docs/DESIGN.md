@@ -210,6 +210,18 @@ Each `--json` status command prints one JSON object followed by a newline.
   or `unknown`). Claude subscription OAuth is reported under `anthropic`.
   Empty API-key variables count as unset here; the legacy `/model --list` tags
   are unchanged (including GLM's treatment of an empty key as set).
+- `chela logout <claude|codex|grok> [--json]` (chela#50) removes chela's own stored login
+  for one provider: the codex or grok device-auth profile (cleared under the same profile
+  lock the writers take) or the `oauth` key of chela's credentials file. `claude` also
+  accepts `anthropic` and `claude-sub`. It never touches Claude Code's credential file or an
+  environment variable, so the provider can still be signed in afterwards. A running session
+  keeps its in-memory token until it exits. `--json` prints one document, never a token, a
+  store path or an error text: `{"schema":1,"provider","result","signed_in","source"}` where
+  `result` is `signed_out` or `already_signed_out` (exit 0) and `signed_in`/`source` are the
+  `auth status` values after the clear; or `{"schema":1,"provider","result":"failed",
+  "code":"store_clear_failed"}` (exit 10). An API-key provider or unknown name exits 2 with
+  `{"schema":1,"result":"failed","code":"unsupported_provider"}`. Text mode prints one line
+  such as `codex: signed out`. `login --json` is not part of this command.
 - `chela usage --json` returns `providers`; `chela usage grok --json` returns just
   the Grok row. Rows include `provider` and `status`: `unsupported`, `signed_out`,
   `error` (with `error_kind`: `auth`, `network`, or `parse`), or `ok` (with Grok
