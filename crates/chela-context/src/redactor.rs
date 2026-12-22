@@ -319,7 +319,7 @@ impl SecretRedactor {
     fn run(&self, sink: Sink, text: &str) -> String {
         match current_only() {
             Some(Only::Main) => return self.main_sink(sink, text),
-            Some(Only::New) => return replace_spans(text, self.new_spans(sink, text)),
+            Some(Only::New) => return replace_spans(text, self.new_spans(sink, text, true)),
             None => {}
         }
         // One text, no stage after the masks: both rule sets find their spans on the original
@@ -332,7 +332,10 @@ impl SecretRedactor {
         // and their spans are placed on main's output by origin; they read that output too, for
         // what only it shows (a json view, a joined form).
         let (mut spans, on_main) = only_rules(Only::New, || {
-            (self.new_spans(sink, text), self.new_spans(sink, &main))
+            (
+                self.new_spans(sink, text, true),
+                self.new_spans(sink, &main, false),
+            )
         });
         spans = spans_by_alignment(text, &main, spans);
         spans.extend(on_main);
@@ -350,14 +353,19 @@ impl SecretRedactor {
     }
 
     /// The new rules' spans over `out`, a sink's output (main's markers in it are text).
-    fn new_spans(&self, sink: Sink, out: &str) -> Vec<Span> {
+    fn new_spans(&self, sink: Sink, out: &str, on_original: bool) -> Vec<Span> {
         match sink {
             Sink::Display => self.display_spans(out),
             Sink::DisplayJson => self.display_json_spans(out),
             Sink::DisplaySafe | Sink::OneLineSafe | Sink::Separated => {
                 let mut spans = self.display_json_spans(out);
-                spans.extend(self.json_joined_spans(out));
-                spans.extend(self.joined_spans(out));
+                // The forms with the separators deleted are for text the sink has already
+                // made control-free; on the original they would join a token to the next
+                // word across a tab or CR that main shows as a blank.
+                if !on_original {
+                    spans.extend(self.json_joined_spans(out));
+                    spans.extend(self.joined_spans(out));
+                }
                 if sink == Sink::OneLineSafe {
                     // The line breaks are gone: a block scalar's end cannot be told.
                     spans.extend(flat_block_spans(out));
@@ -1268,6 +1276,137 @@ mod tests {
                 n >= total / 50,
                 "{name}: the new rules ran on {n} of {total} inputs only"
             );
+        }
+    }
+
+    /// chela#66 round 3: text with no credential key and no credential shape comes out of
+    /// every sink exactly as main's rules leave it (review B2 I1: a word after a token and a
+    /// control char was masked). Fixed rows for a token, a control char and a word, then a
+    /// seeded loop over words, blanks, control chars, quotes and breaks.
+    #[test]
+    fn text_without_credentials_is_main_s_exactly() {
+        use chela_transport::scrub::{pattern_scrub, scrub_one_line};
+        let redactor = SecretRedactor::new(&HashMap::new());
+        let call = |name: &str, text: &str| -> String {
+            match name {
+                "pattern_scrub" => pattern_scrub(text),
+                "scrub_one_line" => scrub_one_line(text),
+                "redact_for_display" => redactor.redact_for_display(text),
+                "redact_for_display_json" => redactor.redact_for_display_json(text),
+                "display_safe" => redactor.display_safe(text),
+                "one_line_safe" => redactor.one_line_safe(text),
+                "redact_separated" => redactor.redact_separated(text),
+                "preview" => match redactor.preview(text) {
+                    Preview::Lines { lines, .. } => lines.join("\n"),
+                    Preview::Unavailable => String::new(),
+                },
+                other => panic!("unknown sink {other}"),
+            }
+        };
+        let names = [
+            "pattern_scrub",
+            "scrub_one_line",
+            "redact_for_display",
+            "redact_for_display_json",
+            "display_safe",
+            "one_line_safe",
+            "redact_separated",
+            "preview",
+        ];
+        let same = |text: &str| {
+            for name in names {
+                let main = only_rules(Only::Main, || call(name, text));
+                assert_eq!(call(name, text), main, "{name} {text:?}");
+            }
+        };
+        let ghp = format!("ghp_{}", "M".repeat(36));
+        let sk = format!("sk-{}", "a1".repeat(20));
+        let bearer = "Bearer Zq8Zq8Zq8Zq8Zq8Zq8Zq8";
+        for token in [ghp.as_str(), sk.as_str(), bearer] {
+            for sep in [
+                "\t", "\r", "\r\r", "\0", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}", " ",
+            ] {
+                for tail in ["X", "XY Z", "word.", "x=1"] {
+                    same(&format!("{token}{sep}{tail}"));
+                    same(&format!("see {token}{sep}{tail}\nnext line"));
+                }
+            }
+        }
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let parts = [
+            "hello",
+            "world",
+            "X",
+            "the",
+            "ok",
+            "done",
+            "12",
+            "a.b",
+            "-",
+            "=",
+            ":",
+            "\n",
+            "\r\n",
+            "\r",
+            "\t",
+            " ",
+            "  ",
+            "\0",
+            "\u{b}",
+            "\u{c}",
+            "\u{85}",
+            "\u{2028}",
+            "\u{2029}",
+            "\u{a0}",
+            "\u{200b}",
+            "\u{1b}[0m",
+            "\"",
+            "'",
+            "|",
+            ">",
+            "#",
+            "\\n",
+            "\\r",
+            "{",
+            "}",
+            "[",
+            "]",
+            ",",
+            "/",
+            "ก",
+            "é",
+        ];
+        for _ in 0..4000 {
+            let text: String = (0..1 + next(14))
+                .map(|_| parts[next(parts.len())])
+                .collect();
+            same(&text);
+        }
+    }
+
+    /// chela#66 round 3: a registered value that holds a char the text repeats right after it
+    /// (`-`) is placed whole; the char after it stays (the `chela` msg test).
+    #[test]
+    fn a_known_value_with_a_repeated_char_is_placed_whole() {
+        let redactor = SecretRedactor::new(&HashMap::from([(
+            "MSG_SECRET".to_string(),
+            "msg-secret-value-p2c1".to_string(),
+        )]));
+        let ghp = format!("ghp_{}", "K".repeat(36));
+        for text in [
+            format!("b-msg-secret-value-p2c1-{ghp}"),
+            format!("f-msg-secret-value-p2c1 b-msg-secret-value-p2c1-{ghp}-x"),
+        ] {
+            for sink in Sink::ALL {
+                let main = only_rules(Only::Main, || redactor.main_sink(sink, &text));
+                assert_eq!(redactor.run(sink, &text), main, "{sink:?} {text:?}");
+            }
         }
     }
 

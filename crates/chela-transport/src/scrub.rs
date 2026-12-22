@@ -1795,7 +1795,7 @@ fn canon_run(text: &str) -> Vec<Option<char>> {
 /// runs. Returns the origins and the marker ranges of `out`. Alignment only places the new
 /// masks; `out` itself is main's, so a wrong guess can never show a byte main hides. Where it
 /// cannot place a byte its origin reads as the whole input (more masking, never less).
-fn align_origin(original: &str, out: &str) -> (Org, Vec<Range<usize>>) {
+fn align_origin(original: &str, out: &str, ends: &[u32]) -> (Org, Vec<Range<usize>>) {
     const MARK: &str = "[REDACTED:";
     let src: Vec<(char, u32, u32)> = original
         .char_indices()
@@ -1856,13 +1856,33 @@ fn align_origin(original: &str, out: &str) -> (Org, Vec<Range<usize>>) {
             failed |= end.is_none();
         } else if !want.is_empty() && !failed {
             let first_marker = pos == 0;
-            while start < src.len() && !probe(start) && !first_marker {
+            // The first place it is found, unless a place within the next few thousand chars
+            // starts where a new span ends: a marker main wrote ends where its span does, and
+            // a repeated char inside the hidden text (`-` in `secret-val-9-`) must not pass for
+            // the literal after it.
+            let mut best = None;
+            let mut seen = 0;
+            while start < src.len() && !first_marker {
+                if probe(start) {
+                    best.get_or_insert(start);
+                    if ends.binary_search(&src[start].1).is_ok() {
+                        best = Some(start);
+                        break;
+                    }
+                }
                 start += 1;
+                seen += 1;
                 work += want.len().min(8);
                 if work > budget {
                     failed = true;
                     break;
                 }
+                if best.is_some() && seen > 4096 {
+                    break;
+                }
+            }
+            if let Some(b) = best {
+                start = b;
             }
             failed |= !hit(start);
         } else if !want.is_empty() {
@@ -1935,7 +1955,9 @@ pub fn spans_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Sp
     if extra.is_empty() {
         return Vec::new();
     }
-    let (org, markers) = align_origin(original, out);
+    let mut ends: Vec<u32> = extra.iter().map(|s| s.range.end as u32).collect();
+    ends.sort_unstable();
+    let (org, markers) = align_origin(original, out, &ends);
     spans_from_origin(out, &org, &markers, extra)
 }
 
