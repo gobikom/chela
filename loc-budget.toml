@@ -2204,7 +2204,8 @@ chela-tui = 3959
 # 24640 -> 24667 (chela#145 items 2 7 9 10a, synced over #307, Refs #43): budget drift notice, typed BudgetCause, startup unenforced-budget warning on both paths. Measured via scripts/loc-gate.sh.
 # 24667 -> 25016 (chela#281 part a, synced over #145, Refs #43): /orchestrate start status stop in the plain REPL with session-narrowing refusals, main + PR delta. Measured via scripts/loc-gate.sh.
 # 25016 -> 25142 (chela#281 part b, Refs #43): /tasks passthrough child with bounded output, command_reply routing in say, input_kind arm. Measured via scripts/loc-gate.sh.
-chela = 25142
+# 25142 -> 25191 (chela#281 part b round 1, Refs #43): per-line reply cap, 20-line failure cap with quote hint, test seam for the /tasks timeout. Measured via scripts/loc-gate.sh.
+chela = 25191
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

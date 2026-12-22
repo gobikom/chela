@@ -1014,6 +1014,16 @@ code is not 0 (for example a usage error). The same one-typed-line rules apply (
 paste is never this command), and a session that refuses `/orchestrate` for CLI restrictions
 refuses `/tasks` too: `approve` can release a gated task that session could not have started.
 
+`/tasks` splits what you type on whitespace and has no quoting (the same rule as `/orchestrate`),
+so `--reason "too risky"` becomes three words and the CLI rejects it. `chela tasks deny` and
+`cancel` take `--reason TEXT` as a separate word (there is no `--reason=TEXT` form), so
+`/tasks deny 1 --reason too_risky` works; a reason with spaces needs `chela tasks deny 1 --reason
+"too risky"` from a shell. A failed command shows its first 20 lines and how many were left out
+(a successful one shows up to 200); a line longer than 4096 bytes is cut with a marker. The REPL
+waits for the child (up to about 34 seconds: the 30 second limit plus up to 4 seconds to collect
+its output) and Ctrl-C does not cut that wait short. `chela-tui` scrubs each reply line again
+before showing it.
+
 ### Issue intake
 
 ```

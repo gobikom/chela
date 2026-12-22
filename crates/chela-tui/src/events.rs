@@ -580,13 +580,13 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             dim(),
         )]],
         // chela#281 PR-281b: a REPL command's reply (the plain REPL prints it to stderr, which
-        // this client never shows); the child already redacted each line.
+        // this client never shows); the child redacts each line, and this consumer scrubs again.
         "command_reply" => v["lines"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|l| l.as_str())
-            .map(|l| vec![s(l.to_string(), dim())])
+            .map(|l| vec![s(crate::scrub::scrub(&sanitize(l.to_string())), dim())])
             .collect(),
         "input_received" if live.input_events && InputFact::parse(&v).is_none() => {
             live.input_facts.push(InputFact::Unpaired);
@@ -2091,6 +2091,24 @@ mod tests {
             text.contains("[tasks] one") && text.contains("[tasks] two"),
             "{text}"
         );
+    }
+
+    /// A reply line is scrubbed and sanitised here too: a producer that skipped its own
+    /// redaction (older version, replayed log) cannot put a credential or an escape on screen.
+    #[test]
+    fn command_reply_lines_are_scrubbed_and_sanitised_by_the_consumer() {
+        let mut live = Live::default();
+        let key = "sk-ant-0123456789abcdefghijklmnopqrstuvwxyz";
+        let frame = serde_json::json!({
+            "type": "command_reply",
+            "command": "tasks",
+            "lines": [format!("key {key}"), "red\u{1b}[31m text"],
+        })
+        .to_string();
+        let text = plain(&line(&frame, &mut live));
+        assert!(!text.contains(key), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(text.contains("key ") && text.contains("red"), "{text}");
     }
 
     /// A reply with no `lines` (or a hostile shape) renders nothing and never panics.

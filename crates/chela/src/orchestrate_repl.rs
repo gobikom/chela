@@ -26,10 +26,27 @@ fn word_arg<'a>(trimmed: &'a str, word: &str, wake: bool) -> Option<&'a str> {
     (!wake && one_line && word).then(|| rest.trim())
 }
 
-/// The one place a reply is shown, every line redacted. Text mode (`sink` is `None`) prints to
-/// stderr; stream-json mode emits one `command_reply` event, which chela-tui renders.
+/// The widest one reply line may be, in bytes; a longer one is cut (after redaction) so no
+/// single `command_reply` event grows with a hostile or runaway child line.
+const LINE_MAX_BYTES: usize = 4096;
+
+/// `line` cut at `LINE_MAX_BYTES` on a char boundary, with a marker saying so.
+fn cap_line(mut line: String) -> String {
+    if line.len() > LINE_MAX_BYTES {
+        let mut end = LINE_MAX_BYTES;
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        line.truncate(end);
+        line.push_str(" ...[line truncated]");
+    }
+    line
+}
+
+/// The one place a reply is shown, every line redacted and capped. Text mode (`sink` is `None`)
+/// prints to stderr; stream-json mode emits one `command_reply` event, which chela-tui renders.
 pub(crate) fn say(r: &SecretRedactor, sink: Option<&StreamEmitter>, command: &str, text: &str) {
-    let lines: Vec<String> = text.lines().map(|l| r.one_line_safe(l)).collect();
+    let lines: Vec<String> = text.lines().map(|l| cap_line(r.one_line_safe(l))).collect();
     match sink {
         None => lines.iter().for_each(|l| eprintln!("{l}")),
         Some(_) if lines.is_empty() => {}
@@ -86,6 +103,9 @@ mod imp {
     const TASKS_RESTRICTED: &str = "[tasks] this session runs with CLI restrictions; `chela tasks approve` could release a gated task this session could not start, so /tasks is off here; run `chela tasks` from a shell";
     const TASKS_TIMEOUT: Duration = Duration::from_secs(30);
     const TASKS_MAX_LINES: usize = 200;
+    /// A non-zero exit shows fewer lines: it is usually the CLI's usage text.
+    const TASKS_FAIL_MAX_LINES: usize = 20;
+    const TASKS_QUOTE_HINT: &str = "[tasks] note: /tasks splits arguments on whitespace and has no quoting; a value with spaces (for example a --reason) cannot be typed here, run `chela tasks` from a shell";
     const TASKS_MAX_BYTES: u64 = 256 * 1024;
     const RESTRICTED: &str = "[orchestrate] this session runs with CLI restrictions the batch cannot inherit; run `chela orchestrate` from a shell";
 
@@ -171,6 +191,18 @@ mod imp {
     /// session) and reaped at `timeout`. Returns stdout then stderr, capped, plus a note for a
     /// non-zero exit; the caller redacts.
     fn run_tasks(exe: &Path, words: &[String], cwd: &Path, timeout: Duration) -> String {
+        run_tasks_until(exe, words, cwd, timeout, &|| false)
+    }
+
+    /// `run_tasks` with a seam: `expired` is polled with the clock, so a test can end the wait
+    /// the moment its stub is ready instead of racing the real bound.
+    fn run_tasks_until(
+        exe: &Path,
+        words: &[String],
+        cwd: &Path,
+        timeout: Duration,
+        expired: &dyn Fn() -> bool,
+    ) -> String {
         let mut cmd = build_command(exe, "tasks", words, cwd);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match cmd.spawn() {
@@ -182,7 +214,7 @@ mod imp {
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
-                Ok(None) if start.elapsed() < timeout => {
+                Ok(None) if start.elapsed() < timeout && !expired() => {
                     std::thread::sleep(Duration::from_millis(10))
                 }
                 Ok(None) => break Err("timed out".to_string()),
@@ -203,13 +235,6 @@ mod imp {
         let text = [out, err]
             .map(|rx| rx.recv_timeout(grace).unwrap_or_default())
             .concat();
-        let mut lines: Vec<&str> = text.lines().collect();
-        let more = lines.len().saturating_sub(TASKS_MAX_LINES);
-        lines.truncate(TASKS_MAX_LINES);
-        let mut reply = lines.join("\n");
-        if more > 0 {
-            reply += &format!("\n[tasks] ... {more} more line(s) not shown");
-        }
         let note = match status {
             Ok(s) if s.success() => None,
             Ok(s) => Some(match s.code() {
@@ -218,12 +243,39 @@ mod imp {
             }),
             Err(why) => Some(format!("{why} after {}s; killed", timeout.as_secs())),
         };
-        match (note, reply.is_empty()) {
+        // A failure is mostly CLI usage text: keep the first lines (the error) and say how many
+        // were left out, so it does not push the transcript away.
+        let cap = if note.is_some() {
+            TASKS_FAIL_MAX_LINES
+        } else {
+            TASKS_MAX_LINES
+        };
+        let mut lines: Vec<&str> = text.lines().collect();
+        let more = lines.len().saturating_sub(cap);
+        lines.truncate(cap);
+        let mut reply = lines.join("\n");
+        if more > 0 {
+            let what = if note.is_some() {
+                "omitted"
+            } else {
+                "not shown"
+            };
+            reply += &format!("\n[tasks] ... {more} more line(s) {what}");
+        }
+        let quoted = words
+            .iter()
+            .any(|w| w.starts_with(['"', '\'']) || w.ends_with(['"', '\'']));
+        let hint = (note.is_some() && quoted).then_some(TASKS_QUOTE_HINT);
+        let mut out = match (&note, reply.is_empty()) {
             (Some(note), true) => format!("[tasks] {note}"),
             (Some(note), false) => format!("{reply}\n[tasks] {note}"),
             (None, true) => "[tasks] (no output)".into(),
             (None, false) => reply,
+        };
+        if let Some(hint) = hint {
+            out = format!("{out}\n{hint}");
         }
+        out
     }
 
     impl Runs {
@@ -531,27 +583,71 @@ mod imp {
             assert!(out.contains("eof"), "{out}");
         }
 
+        /// Reads a pid a stub wrote, waiting (bounded, generously) for it to appear.
+        fn wait_pid(path: &Path) -> Option<i32> {
+            let end = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < end {
+                if let Some(pid) = std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                {
+                    return Some(pid);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            None
+        }
+
+        fn gone(pid: i32) -> bool {
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end {
+                // SAFETY: signal 0 only probes.
+                if unsafe { libc::kill(pid, 0) } != 0 {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        }
+
         /// The child is killed and reaped at the bound, grandchildren in its session included.
+        /// The timeout is injected the moment the stub has written both pids (no clock race).
         #[test]
         fn tasks_timeout_kills_and_reaps_the_child() {
             let dir = tempfile::tempdir().unwrap();
-            let pidfile = dir.path().join("pid");
+            let (pidfile, gpidfile) = (dir.path().join("pid"), dir.path().join("gpid"));
             let exe = stub(
                 dir.path(),
-                &format!("echo $$ > {}\n/bin/sleep 60 &\nwait", pidfile.display()),
+                &format!(
+                    "echo $$ > {p}.tmp && mv {p}.tmp {p}\n/bin/sleep 60 &\necho $! > {g}.tmp && mv {g}.tmp {g}\nwait",
+                    p = pidfile.display(),
+                    g = gpidfile.display()
+                ),
             );
-            let start = std::time::Instant::now();
-            let out = run_tasks(&exe, &argv("list"), dir.path(), Duration::from_millis(500));
-            assert!(start.elapsed() < Duration::from_secs(20), "{out}");
+            let ready = || {
+                let up = |f: &Path| {
+                    std::fs::read_to_string(f).is_ok_and(|s| s.trim().parse::<i32>().is_ok())
+                };
+                up(&pidfile) && up(&gpidfile)
+            };
+            let start = Instant::now();
+            // The real clock never fires (an hour); `ready` ends the wait.
+            let out = run_tasks_until(
+                &exe,
+                &argv("list"),
+                dir.path(),
+                Duration::from_secs(3600),
+                &ready,
+            );
+            assert!(start.elapsed() < Duration::from_secs(60), "{out}");
             assert!(out.contains("[tasks] timed out"), "{out}");
-            let pid: i32 = std::fs::read_to_string(&pidfile)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
-            // SAFETY: signal 0 only probes; the child was reaped, so the pid is gone.
-            let alive = unsafe { libc::kill(pid, 0) } == 0;
-            assert!(!alive, "the timed-out child is still alive");
+            let pid = wait_pid(&pidfile).expect("leader pid");
+            let gpid = wait_pid(&gpidfile).expect("grandchild pid");
+            assert!(gone(pid), "the timed-out child is still alive");
+            assert!(
+                gone(gpid),
+                "the grandchild in the child's session survived the timeout (leader-only kill)"
+            );
         }
 
         /// Output is bounded: a flood is cut with a note, and the child is not left blocked.
@@ -569,6 +665,50 @@ mod imp {
                 out.lines().count()
             );
             assert!(out.contains("more line"), "{out}");
+        }
+
+        /// The byte cap: one 1 MiB line (no newline) keeps at most `TASKS_MAX_BYTES`.
+        #[test]
+        fn tasks_byte_cap_bounds_what_is_kept() {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = stub(
+                dir.path(),
+                "head -c 1048576 /dev/zero | tr '\\0' x; echo; echo tail",
+            );
+            let out = run_tasks(&exe, &[], dir.path(), Duration::from_secs(60));
+            assert!(out.len() <= TASKS_MAX_BYTES as usize + 64, "{}", out.len());
+            assert!(!out.contains("tail"), "the tail past the cap was kept");
+        }
+
+        /// A failing child shows 20 lines and says how many were left out; a success keeps 200.
+        #[test]
+        fn tasks_failure_output_is_capped_at_twenty_lines() {
+            let dir = tempfile::tempdir().unwrap();
+            let flood = "i=0; while [ $i -lt 150 ]; do echo line$i; i=$((i+1)); done";
+            let bad = stub(dir.path(), &format!("{flood}\nexit 10"));
+            let out = run_tasks(&bad, &[], dir.path(), Duration::from_secs(20));
+            assert!(out.contains("line19") && !out.contains("line20\n"), "{out}");
+            assert!(out.contains("130 more line(s) omitted"), "{out}");
+            assert!(out.ends_with("[tasks] exited 10"), "{out}");
+            let ok = stub(dir.path(), flood);
+            let out = run_tasks(&ok, &[], dir.path(), Duration::from_secs(20));
+            assert!(out.contains("line149") && !out.contains("omitted"), "{out}");
+        }
+
+        /// A failed `/tasks` whose words carry a quote says there is no quoting; a clean run or
+        /// plain words add nothing.
+        #[test]
+        fn tasks_failure_with_quoted_words_gets_the_no_quoting_hint() {
+            let dir = tempfile::tempdir().unwrap();
+            let bad = stub(dir.path(), "echo usage >&2; exit 10");
+            let quoted = argv("deny 1 --reason \"too risky\"");
+            let out = run_tasks(&bad, &quoted, dir.path(), Duration::from_secs(20));
+            assert!(out.contains("no quoting"), "{out}");
+            let out = run_tasks(&bad, &argv("deny 1"), dir.path(), Duration::from_secs(20));
+            assert!(!out.contains("no quoting"), "{out}");
+            let ok = stub(dir.path(), "echo fine");
+            let out = run_tasks(&ok, &quoted, dir.path(), Duration::from_secs(20));
+            assert!(!out.contains("no quoting"), "{out}");
         }
 
         /// 6C + the safety rule: a narrowed session may not approve what it could not start.
@@ -592,7 +732,7 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_line, say, tasks_arg};
+    use super::{cap_line, command_line, say, tasks_arg, LINE_MAX_BYTES};
     use chela_context::redactor::SecretRedactor;
     use chela_transport::StreamEmitter;
     use std::sync::{Arc, Mutex};
@@ -632,6 +772,34 @@ mod tests {
         assert_eq!(tasks_arg("/tasks approve 1", true), None);
         assert_eq!(command_line("/tasks list", false), None);
         assert_eq!(tasks_arg("/orchestrate status", false), None);
+    }
+
+    /// One reply line is cut at `LINE_MAX_BYTES` on a char boundary, with a marker; short
+    /// lines are untouched.
+    #[test]
+    fn cap_line_cuts_on_a_char_boundary_and_marks_it() {
+        assert_eq!(cap_line("short".into()), "short");
+        let at_cap = "x".repeat(LINE_MAX_BYTES);
+        assert_eq!(cap_line(at_cap.clone()), at_cap);
+        // 'ก' is 3 bytes: the cap falls inside a char and must back up.
+        let thai = "ก".repeat(LINE_MAX_BYTES);
+        let cut = cap_line(thai);
+        assert!(cut.ends_with("...[line truncated]"), "{cut}");
+        assert!(cut.len() <= LINE_MAX_BYTES + 32, "{}", cut.len());
+        let huge = cap_line("y".repeat(1 << 20));
+        assert!(huge.len() <= LINE_MAX_BYTES + 32);
+    }
+
+    /// The event carries the capped line, not the 512 KB one.
+    #[test]
+    fn say_caps_each_line_in_the_event() {
+        let rec = Recorder::default();
+        let emitter = StreamEmitter::new(Box::new(rec.clone()), "test-agent");
+        let r = SecretRedactor::new(&Default::default());
+        say(&r, Some(&emitter), "tasks", &"z".repeat(300_000));
+        let wire = String::from_utf8(rec.0.lock().unwrap().clone()).unwrap();
+        assert!(wire.len() < 2 * LINE_MAX_BYTES, "{}", wire.len());
+        assert!(wire.contains("line truncated"), "{wire}");
     }
 
     #[derive(Clone, Default)]
