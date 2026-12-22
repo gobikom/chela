@@ -558,6 +558,13 @@ fn mock_provider_with(first: String, bodies: Arc<Mutex<Vec<String>>>) -> String 
             let Ok(mut stream) = stream else { break };
             let (first, bodies) = (first.clone(), bodies.clone());
             std::thread::spawn(move || {
+                // chela#51: a script that starts with `\u{1d}` is answered with the
+                // model the request named (in `message_start`), so a test can see
+                // which model a call was priced at.
+                let (echo_model, first) = match first.strip_prefix('\u{1d}') {
+                    Some(rest) => (true, rest.to_string()),
+                    None => (false, first),
+                };
                 let Some(body) = read_request(&mut stream) else {
                     return;
                 };
@@ -582,6 +589,15 @@ fn mock_provider_with(first: String, bodies: Arc<Mutex<Vec<String>>>) -> String 
                         .split('\u{1e}')
                         .nth(results)
                         .map_or_else(text_sse, str::to_string)
+                };
+                let reply = if echo_model {
+                    let named = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v["model"].as_str().map(str::to_string))
+                        .unwrap_or_default();
+                    reply.replace(r#""model":"mock""#, &format!(r#""model":"{named}""#))
+                } else {
+                    reply
                 };
                 let _ = write!(
                     stream,
@@ -2458,5 +2474,260 @@ fn t1202_attended_parent_child_cannot_run_bash_e2e() {
         bodies.iter().any(|b| b.contains("no human is attached")),
         "the child's model was not told why: {bodies:#?}"
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// ---- chela#51: the `set_model` frame ------------------------------------------------
+
+/// A session on the default model (`claude-opus-5`) whose mock answers every request
+/// with plain text, started with the human channel.
+#[cfg(target_os = "linux")]
+fn model_session(tag: &str, env: &[(&str, &str)]) -> Session {
+    Session::start_env(tag, |_| text_sse(), true, env)
+}
+
+fn set_model(session: &mut Session, id: &str, model: &str) {
+    session.send(json!({"type": "set_model", "id": id, "model": model}));
+}
+
+fn switch_result(session: &mut Session, id: &str) -> Value {
+    let id = id.to_string();
+    session.wait_for(&format!("model_switch_result {id}"), move |e| {
+        e["type"] == "model_switch_result" && e["id"] == id.as_str()
+    })
+}
+
+/// The `model` each provider request named, in arrival order.
+fn request_models(session: &Session) -> Vec<String> {
+    session
+        .bodies
+        .lock()
+        .expect("bodies")
+        .iter()
+        .map(|body| {
+            serde_json::from_str::<Value>(body).expect("request json")["model"]
+                .as_str()
+                .expect("model")
+                .to_string()
+        })
+        .collect()
+}
+
+/// Without `--approval-channel` a `set_model` is refused `not_permitted`, nothing is
+/// switched, and the next prompt still runs on the startup model.
+#[test]
+fn set_model_without_the_channel_is_not_permitted() {
+    let mut session = Session::start_with("sm-nochannel", |_| text_sse(), false);
+    set_model(&mut session, "m1", "claude-sonnet-5");
+    let ack = session.ack("m1");
+    assert_eq!(ack["status"], "rejected");
+    assert_eq!(ack["reason"], "not_permitted");
+    session.send(json!({"type": "prompt", "id": "p1", "text": "still here"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    assert_eq!(request_models(&session), ["claude-opus-5"]);
+    let (events, _, root) = session.finish();
+    assert!(!events
+        .iter()
+        .any(|e| e["type"] == "model_switch" || e["type"] == "model_switch_result"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A same-provider switch applies to the NEXT prompt: request 1 names A, request 2
+/// names B and still carries turn 1's text (history kept); the audit `model_switch`
+/// precedes the result, and the result follows turn 1's `turn_end`.
+// Linux-only (chela#1008): uses --approval-channel.
+#[cfg(target_os = "linux")]
+#[test]
+fn set_model_same_provider_applies_to_next_prompt() {
+    let mut session = model_session("sm-same", &[]);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "first-question-text"}));
+    session.wait_for("turn_end 1", |e| e["type"] == "turn_end");
+    set_model(&mut session, "s3", "claude-sonnet-5");
+    assert_eq!(session.ack("s3")["status"], "accepted");
+    let result = switch_result(&mut session, "s3");
+    assert_eq!(result["code"], "switched", "{result}");
+    assert_eq!(result["from"], "claude-opus-5");
+    assert_eq!(result["to"], "claude-sonnet-5");
+    assert_eq!(result["provider"], "anthropic");
+    assert_eq!(result["provider_changed"], false);
+    assert_eq!(result["in_chain"], false);
+    session.send(json!({"type": "prompt", "id": "p2", "text": "second-question-text"}));
+    session.wait_for("turn_end 2", |e| e["type"] == "turn_end");
+    assert_eq!(
+        request_models(&session),
+        ["claude-opus-5", "claude-sonnet-5"]
+    );
+    let bodies = session.bodies.lock().expect("bodies").clone();
+    assert!(bodies[1].contains("first-question-text"), "history kept");
+    assert!(bodies[1].contains("second-question-text"));
+    let (events, _, root) = session.finish();
+    let audit = seq_of(&events, "model_switch", None);
+    let result_seq = events
+        .iter()
+        .find(|e| e["type"] == "model_switch_result")
+        .and_then(|e| e["seq"].as_u64())
+        .expect("result seq");
+    let first_turn_end = seq_of(&events, "turn_end", None);
+    assert!(first_turn_end < audit && audit < result_seq, "{events:#?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A `set_model` sent while a turn waits for approval is acked at once but applied
+/// only after that turn ends; the turn's own requests used the old model, and the
+/// prompt queued behind it runs on the new one (FIFO with prompts).
+// Linux-only (chela#1008): uses --approval-channel.
+#[cfg(target_os = "linux")]
+#[test]
+fn set_model_queued_during_a_running_turn_applies_after_turn_end() {
+    let mut session = Session::start("sm-queued", "echo queued-ran >> {root}/ran.log", true);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "run it"}));
+    let request = session.wait_for("approval_request", |e| e["type"] == "approval_request");
+    set_model(&mut session, "s1", "claude-sonnet-5");
+    session.send(json!({"type": "prompt", "id": "p2", "text": "after the switch"}));
+    assert_eq!(session.ack("s1")["status"], "accepted");
+    assert_eq!(session.ack("p2")["status"], "accepted");
+    assert!(
+        !session
+            .seen
+            .iter()
+            .any(|e| e["type"] == "model_switch_result"),
+        "the switch must wait for the running turn"
+    );
+    session.send(answer(&request, "a1", "allow"));
+    session.wait_for("turn_end 1", |e| e["type"] == "turn_end");
+    let result = switch_result(&mut session, "s1");
+    assert_eq!(result["code"], "switched", "{result}");
+    session.wait_for("turn_end 2", |e| e["type"] == "turn_end");
+    assert_eq!(
+        request_models(&session),
+        ["claude-opus-5", "claude-opus-5", "claude-sonnet-5"]
+    );
+    let (events, _, root) = session.finish();
+    let first_turn_end = seq_of(&events, "turn_end", None);
+    let result_seq = events
+        .iter()
+        .find(|e| e["type"] == "model_switch_result")
+        .and_then(|e| e["seq"].as_u64())
+        .expect("result seq");
+    assert!(first_turn_end < result_seq, "{events:#?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// After a switch the turn is priced at the new model, not the startup one: the same
+/// mock usage costs differently on `claude-opus-5` and `claude-haiku-4-5` (the mock
+/// names the requested model in its reply, as a real provider does).
+// Linux-only (chela#1008): uses --approval-channel.
+#[cfg(target_os = "linux")]
+#[test]
+fn turn_cost_uses_the_new_model_after_a_switch() {
+    let mut session = Session::start_with("sm-cost", |_| format!("\u{1d}{}", text_sse()), true);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "one"}));
+    let first = session.wait_for("turn_end 1", |e| e["type"] == "turn_end");
+    set_model(&mut session, "s1", "claude-haiku-4-5");
+    assert_eq!(switch_result(&mut session, "s1")["code"], "switched");
+    session.send(json!({"type": "prompt", "id": "p2", "text": "two"}));
+    let second = session.wait_for("turn_end 2", |e| e["type"] == "turn_end");
+    let (a, b) = (first["cost_usd"].as_f64(), second["cost_usd"].as_f64());
+    assert!(a.is_some() && b.is_some(), "priced turns: {first} {second}");
+    assert!(
+        a.unwrap() > b.unwrap(),
+        "opus costs more than haiku: {a:?} {b:?}"
+    );
+    let (_, _, root) = session.finish();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// An `agent/` model that is not in the chain is `restart_required`; the active model
+/// (named by its alias) is `already_active` with `to == from`. Neither echoes the
+/// request on a failure, and the session keeps its model.
+// Linux-only (chela#1008): uses --approval-channel.
+#[cfg(target_os = "linux")]
+#[test]
+fn set_model_agent_prefix_is_restart_required_and_current_is_already_active() {
+    let mut session = model_session("sm-refusals", &[]);
+    set_model(&mut session, "s1", "agent/claude-opus-4-6");
+    let restart = switch_result(&mut session, "s1");
+    assert_eq!(restart["code"], "restart_required", "{restart}");
+    assert!(restart.get("to").is_none() && restart.get("from").is_none());
+    assert!(!restart.to_string().contains("agent/claude-opus-4-6"));
+    set_model(&mut session, "s2", "opus");
+    let same = switch_result(&mut session, "s2");
+    assert_eq!(same["code"], "already_active", "{same}");
+    assert_eq!(same["from"], "claude-opus-5");
+    assert_eq!(same["to"], "claude-opus-5");
+    session.send(json!({"type": "prompt", "id": "p1", "text": "hi"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    assert_eq!(request_models(&session), ["claude-opus-5"]);
+    let (events, _, root) = session.finish();
+    assert!(!events.iter().any(|e| e["type"] == "model_switch"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A cross-provider switch to a codex model whose stored login has expired is
+/// `sign_in_required` with `provider: codex`, before any build; nothing changes, the
+/// queued prompt behind it still runs on the startup model (FIFO), and no seeded token
+/// or the requested name leaks into stdout or stderr.
+// Linux-only (chela#1008): uses --approval-channel.
+#[cfg(target_os = "linux")]
+#[test]
+fn set_model_to_expired_codex_is_sign_in_required_and_leaks_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::env::temp_dir().join(format!("chela-51-home-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let auth_dir = home.join("codex-auth");
+    std::fs::create_dir_all(&auth_dir).expect("auth dir");
+    std::fs::set_permissions(&auth_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let auth = auth_dir.join("default.json");
+    std::fs::write(
+        &auth,
+        r#"{"access_token":"canary-access-token-51","refresh_token":"canary-refresh-token-51","expires_at":1,"account_id":"canary-account-51"}"#,
+    )
+    .expect("write expired login");
+    std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let home_str = home.to_str().expect("utf8").to_string();
+    let mut session = Session::start_env(
+        "sm-codex",
+        |_| text_sse(),
+        true,
+        &[("CHELA_HOME", home_str.as_str())],
+    );
+    session.send(json!({"type": "prompt", "id": "p1", "text": "before"}));
+    set_model(&mut session, "s1", "chatgpt-codex/gpt-canary-model");
+    session.send(json!({"type": "prompt", "id": "p2", "text": "after"}));
+    let result = switch_result(&mut session, "s1");
+    assert_eq!(result["code"], "sign_in_required", "{result}");
+    assert_eq!(result["provider"], "codex");
+    assert!(!result.to_string().contains("gpt-canary-model"));
+    session.wait_for("turn_end 1", |e| e["type"] == "turn_end");
+    session.wait_for("turn_end 2", |e| e["type"] == "turn_end");
+    assert_eq!(request_models(&session), ["claude-opus-5", "claude-opus-5"]);
+    let (events, stderr, _root) = session.finish();
+    assert!(!events.iter().any(|e| e["type"] == "model_switch"));
+    let stream = events.iter().map(Value::to_string).collect::<String>();
+    for text in [&stream, &stderr] {
+        assert!(!text.contains("canary-access-token-51"));
+        assert!(!text.contains("canary-refresh-token-51"));
+    }
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// chela#627: only an explicit frame switches the model. A session that only sends
+/// prompts keeps the startup model for every request and never emits a switch.
+// Linux-only (chela#1008): uses --approval-channel.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_switch_without_a_frame() {
+    let mut session = model_session("sm-none", &[]);
+    for n in 1..=3 {
+        session.send(
+            json!({"type": "prompt", "id": format!("p{n}"), "text": format!("question {n}")}),
+        );
+        session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    }
+    assert_eq!(request_models(&session), ["claude-opus-5"; 3]);
+    let (events, _, root) = session.finish();
+    assert!(!events
+        .iter()
+        .any(|e| e["type"] == "model_switch" || e["type"] == "model_switch_result"));
     let _ = std::fs::remove_dir_all(root);
 }

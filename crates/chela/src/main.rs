@@ -10898,6 +10898,132 @@ fn switch_model_with_guidance(
     }
 }
 
+/// chela#51: what one framed `set_model` request came to. Failures name no model
+/// and carry no free text; `BuildFailed` keeps its detail for the caller's stderr.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SetModelOutcome {
+    Switched {
+        from: String,
+        to: String,
+        in_chain: bool,
+        provider_changed: bool,
+        /// `ok`, `expired` or `unknown`, from the on-disk credential stores.
+        auth: &'static str,
+    },
+    AlreadyActive {
+        model: String,
+    },
+    /// The name is empty or unusable once the alias is resolved.
+    Invalid,
+    RestartRequired,
+    SignInRequired,
+    BuildFailed(String),
+}
+
+/// The outcome plus the target's provider label (`None` for `Invalid`).
+#[derive(Debug, PartialEq)]
+pub(crate) struct SetModelResolved {
+    pub(crate) outcome: SetModelOutcome,
+    pub(crate) provider: Option<&'static str>,
+}
+
+/// chela#51: the framed `set_model` switch: the same resolver `/model <name>` uses
+/// (alias, normalize, find-or-build, guidance rebuild), reported as a typed outcome
+/// instead of text. `auth` and `build` are injected so a test needs no credential
+/// store or provider. On any failure nothing changes: the active model, the pricing
+/// model and the event stream are untouched (the caller emits on `Switched` only).
+pub(crate) fn resolve_set_model_with(
+    runtime: &mut ConversationRuntime<Box<dyn chela_kernel::ApiClient>, ChelaToolExecutor>,
+    model_for_pricing: &mut String,
+    registry: Option<&Registry>,
+    requested: &str,
+    auth: &dyn Fn(&str, &str) -> Option<bool>,
+    build: ClientBuilder<'_>,
+) -> SetModelResolved {
+    let normalized = chela_providers::fallback::normalize_model_name(
+        &registry.map_or(requested.to_string(), |r| r.resolve(requested)),
+    );
+    if normalized.is_empty()
+        || normalized.starts_with('-')
+        || normalized.chars().any(char::is_control)
+    {
+        return SetModelResolved {
+            outcome: SetModelOutcome::Invalid,
+            provider: None,
+        };
+    }
+    let provider = chela_providers::provider_name_for_model(&normalized);
+    // A stored credential that is already expired is told apart before any build,
+    // so the client can offer the sign-in; no error text is parsed.
+    let sign_in = std::cell::Cell::new(false);
+    let mut guarded = |model: &str| {
+        if auth(provider, model) == Some(false) {
+            sign_in.set(true);
+            return Err("sign-in required".to_string());
+        }
+        build(model)
+    };
+    let switched =
+        switch_model_with_guidance(runtime, &mut guarded, &normalized, model_for_pricing);
+    let outcome = match switched {
+        ModelSwitch::Switched { from, to, in_chain } => {
+            let to_provider = chela_providers::provider_name_for_model(&to);
+            let provider_changed = chela_providers::provider_name_for_model(&from) != to_provider;
+            let auth = match auth(to_provider, &to) {
+                Some(true) => "ok",
+                Some(false) => "expired",
+                None => "unknown",
+            };
+            *model_for_pricing = to.clone();
+            SetModelOutcome::Switched {
+                from,
+                to,
+                in_chain,
+                provider_changed,
+                auth,
+            }
+        }
+        ModelSwitch::AlreadyActive => SetModelOutcome::AlreadyActive { model: normalized },
+        ModelSwitch::RestartRequired => SetModelOutcome::RestartRequired,
+        ModelSwitch::Failed(_) if sign_in.get() => SetModelOutcome::SignInRequired,
+        ModelSwitch::Failed(detail) => SetModelOutcome::BuildFailed(detail),
+    };
+    SetModelResolved {
+        outcome,
+        provider: Some(provider),
+    }
+}
+
+/// [`resolve_set_model_with`] with the session's real credential check and client
+/// builder (the one `/model` uses, carrying the active client's extra tools).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_set_model(
+    runtime: &mut ConversationRuntime<Box<dyn chela_kernel::ApiClient>, ChelaToolExecutor>,
+    model_for_pricing: &mut String,
+    config: &ChelaConfig,
+    allowed: &BTreeSet<String>,
+    use_subscription_auth: bool,
+    secret_redactor: &chela_context::redactor::SecretRedactor,
+    registry: Option<&Registry>,
+    requested: &str,
+) -> SetModelResolved {
+    let mut build = model_switch_inputs(
+        runtime.api_client_mut().as_mut(),
+        config,
+        allowed,
+        use_subscription_auth,
+        secret_redactor,
+    );
+    resolve_set_model_with(
+        runtime,
+        model_for_pricing,
+        registry,
+        requested,
+        &model_auth_status,
+        &mut build,
+    )
+}
+
 /// chela#131 v3 (C3): the stored ping-reply mailbox root (`ConfinementContext::mailbox`),
 /// recorded once at startup; the delegation callback's only reply root, the same value the
 /// tools use, or the same off cause (chela#131 A1, M6). Unset (a session built without
@@ -20247,6 +20373,14 @@ truncated-stream gap"
             self.active = self.candidates[model].clone();
             Ok(self.active.clone())
         }
+        fn add_model_runtime(
+            &mut self,
+            _client: Box<dyn chela_kernel::ApiClient>,
+            model: String,
+        ) -> Result<(), String> {
+            self.candidates.push(model);
+            Ok(())
+        }
     }
 
     fn chain_runtime(
@@ -20399,6 +20533,202 @@ truncated-stream gap"
                 _ => panic!("expected already-active"),
             };
         assert_eq!(active.as_deref(), Some("[model] glm-5.2 is already active"));
+    }
+
+    /// A builder that hands back a scripted client, and counts how often it ran.
+    fn scripted_builder(
+        calls: &std::cell::Cell<u32>,
+    ) -> impl FnMut(&str) -> Result<Box<dyn chela_kernel::ApiClient>, String> + '_ {
+        move |model: &str| {
+            calls.set(calls.get() + 1);
+            let client: Box<dyn chela_kernel::ApiClient> = Box::new(ChainModelClient {
+                active: model.to_string(),
+                candidates: vec![model.to_string()],
+                seen: std::rc::Rc::default(),
+            });
+            Ok(client)
+        }
+    }
+
+    fn resolve(
+        runtime: &mut TestRuntime,
+        pricing: &mut String,
+        registry: Option<&super::Registry>,
+        requested: &str,
+        auth: &dyn Fn(&str, &str) -> Option<bool>,
+        build: super::ClientBuilder<'_>,
+    ) -> super::SetModelResolved {
+        super::resolve_set_model_with(runtime, pricing, registry, requested, auth, build)
+    }
+
+    fn active_of(runtime: &mut TestRuntime) -> String {
+        runtime
+            .api_client_mut()
+            .active_model()
+            .expect("active")
+            .to_string()
+    }
+
+    /// chela#51: every outcome of the framed resolver, and that a failure changes
+    /// nothing (active model, pricing model, builder calls). Mutant: let the
+    /// sign-in check run after the build.
+    #[test]
+    fn set_model_resolver_reports_every_outcome_and_failures_change_nothing() {
+        use super::SetModelOutcome as Outcome;
+        let ok = |_: &str, _: &str| Some(true);
+        let expired = |_: &str, _: &str| Some(false);
+        let calls = std::cell::Cell::new(0);
+        let (mut runtime, _seen) =
+            chain_runtime("glm-5.2", &["glm-5.2"], fresh_prompt(false), None);
+        let mut pricing = "glm-5.2".to_string();
+
+        let r = resolve(
+            &mut runtime,
+            &mut pricing,
+            None,
+            "glm-5.2",
+            &ok,
+            &mut scripted_builder(&calls),
+        );
+        assert_eq!(
+            r.outcome,
+            Outcome::AlreadyActive {
+                model: "glm-5.2".into()
+            }
+        );
+        assert_eq!(r.provider, Some("zai"));
+
+        let r = resolve(
+            &mut runtime,
+            &mut pricing,
+            None,
+            "agent/claude-opus-4-6",
+            &ok,
+            &mut scripted_builder(&calls),
+        );
+        assert_eq!(r.outcome, Outcome::RestartRequired);
+
+        let r = resolve(
+            &mut runtime,
+            &mut pricing,
+            None,
+            "chatgpt-codex/gpt-5.5",
+            &expired,
+            &mut scripted_builder(&calls),
+        );
+        assert_eq!(r.outcome, Outcome::SignInRequired);
+        assert_eq!(r.provider, Some("codex"));
+
+        let mut failing = |_: &str| -> Result<Box<dyn chela_kernel::ApiClient>, String> {
+            Err("boom".to_string())
+        };
+        let r = resolve(
+            &mut runtime,
+            &mut pricing,
+            None,
+            "claude-opus-5",
+            &ok,
+            &mut failing,
+        );
+        assert!(matches!(r.outcome, Outcome::BuildFailed(ref d) if d.contains("boom")));
+        assert_eq!(r.provider, Some("anthropic"));
+
+        for requested in ["", "-x"] {
+            let r = resolve(
+                &mut runtime,
+                &mut pricing,
+                None,
+                requested,
+                &ok,
+                &mut scripted_builder(&calls),
+            );
+            assert_eq!(r.outcome, Outcome::Invalid);
+            assert_eq!(r.provider, None);
+        }
+        assert_eq!(calls.get(), 0, "no build ran for any refusal");
+        assert_eq!(active_of(&mut runtime), "glm-5.2");
+        assert_eq!(pricing, "glm-5.2");
+
+        // A new name from another provider: built, switched, pricing follows.
+        let r = resolve(
+            &mut runtime,
+            &mut pricing,
+            None,
+            "claude-opus-5",
+            &ok,
+            &mut scripted_builder(&calls),
+        );
+        assert_eq!(
+            r.outcome,
+            Outcome::Switched {
+                from: "glm-5.2".into(),
+                to: "claude-opus-5".into(),
+                in_chain: false,
+                provider_changed: true,
+                auth: "ok",
+            }
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(active_of(&mut runtime), "claude-opus-5");
+        assert_eq!(pricing, "claude-opus-5");
+
+        // Back to the first model, which is in the chain: no build, same provider flag false
+        // for a same-provider hop.
+        let r = resolve(
+            &mut runtime,
+            &mut pricing,
+            None,
+            "glm-5.2",
+            &|_, _| None,
+            &mut scripted_builder(&calls),
+        );
+        assert_eq!(
+            r.outcome,
+            Outcome::Switched {
+                from: "claude-opus-5".into(),
+                to: "glm-5.2".into(),
+                in_chain: true,
+                provider_changed: true,
+                auth: "unknown",
+            }
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(pricing, "glm-5.2");
+    }
+
+    /// chela#51: a registry alias resolves exactly as `/model` resolves it.
+    #[test]
+    fn set_model_resolver_accepts_registry_aliases() {
+        let registry = super::Registry {
+            aliases: [(
+                "fast".to_string(),
+                chela_providers::model_registry::Alias {
+                    model: "glm-5.1".to_string(),
+                    paid: false,
+                },
+            )]
+            .into(),
+            fallbacks: Default::default(),
+            platform_defaults: Default::default(),
+            models: Default::default(),
+            warnings: Vec::new(),
+        };
+        let calls = std::cell::Cell::new(0);
+        let (mut runtime, _seen) =
+            chain_runtime("glm-5.2", &["glm-5.2"], fresh_prompt(false), None);
+        let mut pricing = "glm-5.2".to_string();
+        let r = resolve(
+            &mut runtime,
+            &mut pricing,
+            Some(&registry),
+            "fast",
+            &|_, _| Some(true),
+            &mut scripted_builder(&calls),
+        );
+        assert!(
+            matches!(&r.outcome, super::SetModelOutcome::Switched { to, provider_changed: false, .. } if to == "glm-5.1"),
+            "{r:?}"
+        );
     }
 
     /// I2 (review round 1): session start and a crossing switch build the
