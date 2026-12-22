@@ -114,7 +114,88 @@ pub mod bounded_stderr {
         if let Some(factory) = OVERRIDE.with(|o| o.borrow().clone()) {
             return factory();
         }
+        process_stderr()
+    }
+
+    #[cfg(unix)]
+    fn process_stderr() -> Box<dyn Write + Send> {
+        Box::new(RawStderr { fd: 2 })
+    }
+
+    #[cfg(not(unix))]
+    fn process_stderr() -> Box<dyn Write + Send> {
         Box::new(std::io::stderr())
+    }
+
+    /// chela#339: process stderr written straight to its descriptor, never through
+    /// `std::io::stderr()`. A helper thread abandoned on a stalled pipe used to hold the std
+    /// stderr lock inside `write(2)`, so the main thread's own `eprintln!` could never
+    /// proceed. This writer takes no lock; each write first waits at most
+    /// [`FORCE_EXIT_STDERR_WAIT`] for the descriptor to become writable and fails with
+    /// `TimedOut` after it, and writes at most [`RAW_CHUNK`] bytes (never more than a pipe
+    /// accepts atomically), so a ready descriptor cannot block the `write(2)` that follows.
+    /// The helper therefore returns by itself instead of sitting in the kernel holding a lock.
+    #[cfg(unix)]
+    pub(crate) struct RawStderr {
+        pub(crate) fd: libc::c_int,
+    }
+
+    /// The smallest `PIPE_BUF` POSIX allows (macOS uses it): a write this size to a pipe
+    /// that polled writable completes without blocking.
+    #[cfg(unix)]
+    const RAW_CHUNK: usize = 512;
+
+    #[cfg(unix)]
+    impl Write for RawStderr {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let deadline = std::time::Instant::now() + FORCE_EXIT_STDERR_WAIT;
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                let mut poll = libc::pollfd {
+                    fd: self.fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let millis = i32::try_from(left.as_millis().max(1)).unwrap_or(i32::MAX);
+                // SAFETY: one valid pollfd, count 1.
+                let ready = unsafe { libc::poll(&raw mut poll, 1, millis) };
+                if ready < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                if ready == 0 {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                let chunk = &buf[..buf.len().min(RAW_CHUNK)];
+                // SAFETY: `chunk` is a live slice of `chunk.len()` bytes.
+                let written = unsafe { libc::write(self.fd, chunk.as_ptr().cast(), chunk.len()) };
+                if written >= 0 {
+                    return Ok(written.cast_unsigned());
+                }
+                let error = std::io::Error::last_os_error();
+                // A shared non-blocking descriptor can still say EAGAIN after a poll.
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) {
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     /// Write `line` plus a newline to `writer` on a helper thread; wait at most `wait`.
@@ -136,6 +217,99 @@ pub mod bounded_stderr {
     /// [`bounded_line_to`] on [`stderr_writer`]; never panics.
     pub fn bounded_stderr_line(line: &str, wait: Duration) -> bool {
         bounded_line_to(stderr_writer(), line, wait)
+    }
+
+    #[cfg(test)]
+    #[cfg(unix)]
+    mod raw_tests {
+        use super::{RawStderr, FORCE_EXIT_STDERR_WAIT};
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::time::{Duration, Instant};
+
+        fn pipe() -> (std::fs::File, std::fs::File) {
+            let mut fds = [0; 2];
+            // SAFETY: fds is a two-int array.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            // SAFETY: both descriptors are fresh and owned here.
+            unsafe {
+                (
+                    std::fs::File::from_raw_fd(fds[0]),
+                    std::fs::File::from_raw_fd(fds[1]),
+                )
+            }
+        }
+
+        fn set_nonblocking(file: &std::fs::File, on: bool) {
+            // SAFETY: plain fcntl on an owned descriptor.
+            unsafe {
+                let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+                let flags = if on {
+                    flags | libc::O_NONBLOCK
+                } else {
+                    flags & !libc::O_NONBLOCK
+                };
+                libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags);
+            }
+        }
+
+        /// A writable descriptor delivers the bytes.
+        #[test]
+        fn raw_stderr_writes_to_a_healthy_descriptor() {
+            let (mut read, write) = pipe();
+            let mut raw = RawStderr {
+                fd: write.as_raw_fd(),
+            };
+            writeln!(raw, "hello").expect("write");
+            let mut got = [0u8; 6];
+            read.read_exact(&mut got).expect("read");
+            assert_eq!(&got, b"hello\n");
+        }
+
+        /// A full pipe makes the write fail with `TimedOut` inside the bound; it never blocks.
+        #[test]
+        fn raw_stderr_on_a_full_pipe_times_out_within_the_bound() {
+            let (_read, mut write) = pipe();
+            set_nonblocking(&write, true);
+            while write.write(&[b'x'; 4096]).is_ok() {}
+            while write.write(b"x").is_ok() {}
+            set_nonblocking(&write, false);
+            let mut raw = RawStderr {
+                fd: write.as_raw_fd(),
+            };
+            let started = Instant::now();
+            let error = writeln!(raw, "blocked").expect_err("a full pipe must not accept");
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            assert!(
+                started.elapsed() < FORCE_EXIT_STDERR_WAIT + Duration::from_millis(300),
+                "took {:?}",
+                started.elapsed()
+            );
+        }
+
+        /// The writer never takes the std stderr lock: a thread holding it does not delay it.
+        #[test]
+        fn raw_stderr_does_not_take_the_std_stderr_lock() {
+            let (mut read, write) = pipe();
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn(move || {
+                let _lock = std::io::stderr().lock();
+                locked_tx.send(()).expect("signal");
+                let _ = release_rx.recv();
+            });
+            locked_rx.recv().expect("lock held");
+            let mut raw = RawStderr {
+                fd: write.as_raw_fd(),
+            };
+            let started = Instant::now();
+            writeln!(raw, "x").expect("write while the std lock is held elsewhere");
+            assert!(started.elapsed() < Duration::from_millis(100));
+            let mut got = [0u8; 2];
+            read.read_exact(&mut got).expect("read");
+            release_tx.send(()).expect("release");
+            holder.join().expect("holder");
+        }
     }
 }
 
