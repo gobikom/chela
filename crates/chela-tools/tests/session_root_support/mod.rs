@@ -38,7 +38,12 @@ impl Drop for Scenario {
 
 /// A fresh canonical workspace holding `a.txt`, made the cwd and pinned as the session root.
 pub fn pinned(label: &str) -> Scenario {
-    let base = std::env::temp_dir().join(format!("chela-41-{label}-{}", std::process::id()));
+    // Unique per process and per call: no fixed path is shared between test binaries.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base =
+        std::env::temp_dir().join(format!("chela-41-{label}-{}-{nanos}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let ws = base.join(format!("ws-{MARK}"));
     std::fs::create_dir_all(&ws).expect("workspace");

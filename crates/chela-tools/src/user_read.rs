@@ -67,6 +67,24 @@ impl PinnedRoot {
         Ok(())
     }
 
+    /// `fchdir` to the pinned fd in the child, right before exec. Async-signal-safe: one
+    /// `fchdir` and an errno read, no allocation and no lock after the fork. The fd is
+    /// `O_CLOEXEC` and lives for the process (`SESSION_ROOT` is never dropped).
+    pub(crate) fn pin_child(&self, cmd: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt as _;
+        let fd = self.fd.as_raw_fd();
+        // SAFETY: the closure only calls `fchdir` and reads errno.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fchdir(fd) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+    }
+
     /// [`Self::unchanged`] for the file tools: an `io::Error`, the same fixed reason.
     fn check_unchanged(&self) -> std::io::Result<()> {
         self.unchanged()
@@ -134,6 +152,28 @@ pub(crate) fn session_root_check() -> std::io::Result<()> {
         Some(root) => root.check_unchanged(),
     }
 }
+
+/// chela#41 slice 2: run the child in the pinned session root by handle. When a root is
+/// pinned and `cwd` is that root's path, the child `fchdir`s to the pinned fd after std's own
+/// `chdir(cwd)`, so a pathname swapped in between the check and the exec is never entered.
+/// Any other `cwd` (no pin, or a different directory) is left exactly as it was.
+#[cfg(unix)]
+pub(crate) fn pin_child_cwd(cmd: &mut std::process::Command, cwd: &Path) {
+    if let Some(root) = installed_session_root() {
+        pin_child_cwd_for(root, cmd, cwd);
+    }
+}
+
+/// [`pin_child_cwd`] under an explicit root, so the wiring condition is testable.
+#[cfg(unix)]
+fn pin_child_cwd_for(root: &PinnedRoot, cmd: &mut std::process::Command, cwd: &Path) {
+    if root.path == cwd {
+        root.pin_child(cmd);
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn pin_child_cwd(_cmd: &mut std::process::Command, _cwd: &Path) {}
 
 /// Off unix nothing is pinned, so there is nothing to check.
 ///
@@ -942,5 +982,63 @@ mod tests {
             dir.join("sub/b.txt")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#41 slice 2: the child lands in the pinned directory by handle. std's own
+    /// `chdir("/")` runs first, so only the pre-exec `fchdir` can bring it back. After the
+    /// root is renamed it is still the original directory (now under its new name): the
+    /// pathname is never re-walked. Mutant: drop the `fchdir` and the child stays at `/`.
+    #[test]
+    fn pinned_child_runs_in_the_original_directory_by_handle() {
+        let dir = root("pin-child");
+        let pinned = pin(&dir);
+        let moved = dir.with_file_name(format!(
+            "{}-moved",
+            dir.file_name().expect("name").to_string_lossy()
+        ));
+        std::fs::rename(&dir, &moved).expect("rename the root");
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "pwd -P; ls"]).current_dir("/");
+        pinned.pin_child(&mut cmd);
+        let out = cmd.output().expect("spawn");
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).expect("utf8");
+        assert_eq!(text.lines().next(), moved.to_str(), "{text}");
+        assert!(text.lines().any(|l| l == "sub"), "{text}");
+        let _ = std::fs::remove_dir_all(&moved);
+    }
+
+    /// chela#41 slice 2: the wiring. `pin_child_cwd_for` pins the child only when `cwd` is
+    /// the pinned path, and then by handle: after a rename the child is still in the old
+    /// directory. A different `cwd` leaves the child where std put it. Mutant: force the
+    /// condition false (`root.path == cwd && false`) and the first half fails; force it
+    /// true and the second half fails.
+    #[test]
+    fn pin_child_cwd_for_pins_only_the_pinned_path() {
+        let dir = root("pin-child-wiring");
+        let pinned = pin(&dir);
+        let moved = dir.with_file_name(format!(
+            "{}-moved",
+            dir.file_name().expect("name").to_string_lossy()
+        ));
+        std::fs::rename(&dir, &moved).expect("rename the root");
+        let run = |cwd: &Path| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", "pwd -P"]).current_dir("/");
+            super::pin_child_cwd_for(&pinned, &mut cmd, cwd);
+            let out = cmd.output().expect("spawn");
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).expect("utf8")
+        };
+        assert_eq!(run(&pinned.path).trim_end(), moved.to_str().expect("utf8"));
+        let elsewhere = run(Path::new("/tmp"));
+        assert_eq!(
+            elsewhere.trim_end(),
+            std::fs::canonicalize("/")
+                .expect("root")
+                .to_str()
+                .expect("utf8")
+        );
+        let _ = std::fs::remove_dir_all(&moved);
     }
 }
