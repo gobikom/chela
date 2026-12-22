@@ -441,6 +441,11 @@ pub enum Event {
         path: String,
         errno: i32,
     },
+    /// chela#65 item 6: a framed `prompt` carrying `skill` loaded that skill for the turn
+    /// that follows. `name` is the validated registry name; the skill text is never sent.
+    SkillLoaded {
+        name: String,
+    },
     /// chela#281 PR-281b: what a REPL slash command (`/orchestrate`, `/tasks`) answered, so a
     /// client that never sees the child's stderr (chela-tui) can show it. Each line is already
     /// redacted and one line long.
@@ -878,6 +883,7 @@ impl Event {
             Self::UserShellResult { .. } => "user_shell_result",
             Self::ReadFileResult { .. } => "read_file_result",
             Self::SessionNote { .. } => "session_note",
+            Self::SkillLoaded { .. } => "skill_loaded",
             Self::CommandReply { .. } => "command_reply",
             Self::PlanProposed { .. } => "plan_proposed",
             Self::PlanResolved { .. } => "plan_resolved",
