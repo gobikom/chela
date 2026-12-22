@@ -94,9 +94,7 @@ LR_REPEAT = "${{ github.event_name == 'pull_request' && '3' || '1' }}"
 LR_RUN = """failed=0
 for i in $(seq 1 "$REPEAT_COUNT"); do
   echo "::group::cargo test run $i of $REPEAT_COUNT"
-  if ! cargo test --workspace --locked --no-fail-fast -- --exact \\
-       --skip t9_text_mode_is_byte_identical_with_the_env_set \\
-       --skip text::bux_goldens::run_summary_fits_every_width; then
+  if ! cargo test --workspace --locked --no-fail-fast -- --exact; then
     echo "::error::cargo test run $i of $REPEAT_COUNT failed"
     failed=$((failed + 1))
   fi
@@ -678,12 +676,11 @@ def lr_cache(doc):
 mutate("M51 linux-repeat loop reduced to one run", CI, lr_run_edit('seq 1 "$REPEAT_COUNT"', "seq 1 1"), "G8")
 mutate("M52 linux-repeat masks a failing run (exit 0)", CI, lr_run_edit("  exit 1\n", "  exit 0\n"), "G8")
 mutate("M53 linux-repeat failure count not incremented", CI, lr_run_edit("failed=$((failed + 1))", "true"), "G8")
-mutate("M54 linux-repeat skip deleted", CI,
-       lr_run_edit(" \\\n       --skip t9_text_mode_is_byte_identical_with_the_env_set", ""), "G8")
+mutate("M54 linux-repeat skips a test by exact name again (chela#366)", CI,
+       lr_run_edit("-- --exact;", "-- --exact \\\n       --skip t9_text_mode_is_byte_identical_with_the_env_set;"), "G8")
 mutate("M55 linux-repeat --exact removed (substring skips)", CI, lr_run_edit(" --exact", ""), "G8")
-mutate("M56 linux-repeat skip list widened by a substring", CI,
-       lr_run_edit("--skip text::bux_goldens::run_summary_fits_every_width",
-                   "--skip text::bux_goldens::run_summary_fits_every_width --skip run_summary"), "G8")
+mutate("M56 linux-repeat skips a whole family by a substring", CI,
+       lr_run_edit("-- --exact;", "-- --exact --skip run_summary;"), "G8")
 mutate("M57 linux-repeat REPEAT_COUNT 1 on a pull_request", CI,
        lambda d: d["jobs"][LR_ID]["env"].__setitem__("REPEAT_COUNT", "1"), "G8")
 mutate("M58 linux-repeat REPEAT_COUNT 3 on push too", CI,

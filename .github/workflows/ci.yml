@@ -535,19 +535,15 @@ jobs:
         run: cargo test --workspace --locked --no-fail-fast --no-run
       # REPEAT_COUNT consecutive runs of the same binaries; all always run so the log shows
       # which failed, and the step fails if any did.
-      # Skipped, by EXACT full test path (`--exact` makes `--skip` an equality match, not a
-      # substring one, so a future test whose name merely contains these cannot be skipped by
-      # accident): two tests that hang under this threaded runner. Tracked in chela#366: remove
-      # the skips there, not here. `check` (nextest) still runs both once. G8 pins this whole
-      # step text, so a changed loop count, exit status or skip list fails the guard.
+      # Nothing is skipped (chela#366): the threaded runner runs the same tests as `check`.
+      # `--exact` stays so a future `--skip` is an equality match, not a substring one. G8 pins this whole step text, so a changed
+      # loop count, exit status or skip list fails the guard.
       - name: cargo test repeat
         run: |
           failed=0
           for i in $(seq 1 "$REPEAT_COUNT"); do
             echo "::group::cargo test run $i of $REPEAT_COUNT"
-            if ! cargo test --workspace --locked --no-fail-fast -- --exact \
-                 --skip t9_text_mode_is_byte_identical_with_the_env_set \
-                 --skip text::bux_goldens::run_summary_fits_every_width; then
+            if ! cargo test --workspace --locked --no-fail-fast -- --exact; then
               echo "::error::cargo test run $i of $REPEAT_COUNT failed"
               failed=$((failed + 1))
             fi

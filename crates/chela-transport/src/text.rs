@@ -2425,6 +2425,13 @@ impl TextRenderer {
         self.stop_spinner();
         self.spinner_label = label.to_string();
         self.spinner_started = started;
+        // chela#366: the spinner thread draws on the process's real stdout, which no fake
+        // terminal or test capture covers. Tests with a fake terminal get no thread, so
+        // they do not flood the shared stdout or wait on a 100 ms tick at every call.
+        #[cfg(test)]
+        if self.tty.is_some() {
+            return;
+        }
         let stop = Arc::new(AtomicBool::new(false));
         self.spinner_stop = stop.clone();
         let label = label.to_string();
@@ -8707,6 +8714,21 @@ mod bux_goldens {
         }
         r.render_message("Done.");
         r
+    }
+
+    /// chela#366: a renderer with the fake terminal installed starts no spinner thread, at
+    /// any call. The thread draws on the process's real stdout and ticks every 100 ms, so
+    /// the width sweeps, which build thousands of renderers, flooded the shared stdout and
+    /// waited on a tick at every call under the threaded runner.
+    #[test]
+    fn fake_terminal_renderers_start_no_spinner_thread() {
+        let mut r = renderer(80);
+        assert!(r.spinner_handle.is_none(), "turn start");
+        r.render_tool_call("c1", "bash", r#"{"command":"ls"}"#);
+        assert!(r.spinner_handle.is_none(), "tool call");
+        let ok = shown(ResultStatus::Clean, lines(&[], 0));
+        r.render_tool_result_display("c1", "", "", false, Duration::from_millis(5), Some(&ok));
+        assert!(r.spinner_handle.is_none(), "tool result");
     }
 
     /// G3-T6 (PR #1353 r6, tester r5 B2): the run summary rows, every form, from the
