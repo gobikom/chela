@@ -2243,7 +2243,8 @@ chela-tui = 4001
 # 25332 -> 25368 (chela#73, Refs #75 #76 #77, Refs #43): attachments wiring in session mode. Measured via scripts/loc-gate.sh.
 # 25368 -> 25384 (chela#73 r2, Refs #75 #76 #77, Refs #43): the attachment_denied notice in session mode. Measured via scripts/loc-gate.sh.
 # 25384 -> 25596 (chela#51, Refs #65): typed /model outcomes, the framed set_model resolver and its model_switch_result mapping in session mode. Measured via scripts/loc-gate.sh.
-chela = 25596
+# 25596 -> 25677 (chela#51 fix round 1, Refs #65): set_model sign-in decision mirrors the build credential resolution, unknown names are invalid_model, build detail scrubbed of the requested name. Measured via scripts/loc-gate.sh.
+chela = 25677
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

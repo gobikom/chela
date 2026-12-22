@@ -1008,8 +1008,8 @@ fn run_framed_loop(
                         );
                         if let crate::SetModelOutcome::BuildFailed(detail) = &resolved.outcome {
                             elog!(
-                                "chela: set_model failed: {}",
-                                bundle.secret_redactor.redact(detail)
+                                "{}",
+                                set_model_failure_line(detail, &bundle.secret_redactor)
                             );
                         }
                         let (audit, result) = model_switch_result(id, resolved);
@@ -1173,6 +1173,15 @@ fn read_file_result(
         refused,
         reason,
     }
+}
+
+/// chela#51: the stderr line for a failed switch: the build's detail with every known
+/// secret redacted (the resolver already removed the requested model name).
+fn set_model_failure_line(
+    detail: &str,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> String {
+    format!("chela: set_model failed: {}", redactor.redact(detail))
 }
 
 /// chela#51: the `model_switch_result` for frame `id`, plus the audit `model_switch`
@@ -1620,6 +1629,22 @@ fn session_failure(exit_code: i64, reason: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// chela#51 M2: a secret in a build failure's detail never reaches the stderr line.
+    #[test]
+    fn set_model_failure_line_redacts_known_secrets() {
+        let secrets = std::collections::HashMap::from([(
+            "UPSTREAM_TOKEN".to_string(),
+            "sk-detail-canary-value-51".to_string(),
+        )]);
+        let redactor = chela_context::redactor::SecretRedactor::new(&secrets);
+        let line = super::set_model_failure_line(
+            "init candidate <model>: bad header sk-detail-canary-value-51",
+            &redactor,
+        );
+        assert!(line.starts_with("chela: set_model failed: "), "{line}");
+        assert!(!line.contains("sk-detail-canary-value-51"), "{line}");
+    }
+
     use super::*;
 
     /// chela#1120 (Q13 A): the parent drains the warning queue before `fork`, and every

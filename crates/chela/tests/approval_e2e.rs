@@ -2680,7 +2680,7 @@ fn set_model_to_expired_codex_is_sign_in_required_and_leaks_nothing() {
     let auth = auth_dir.join("default.json");
     std::fs::write(
         &auth,
-        r#"{"access_token":"canary-access-token-51","refresh_token":"canary-refresh-token-51","expires_at":1,"account_id":"canary-account-51"}"#,
+        r#"{"access_token":"canary-access-token-51","refresh_token":"","expires_at":1,"account_id":"canary-account-51"}"#,
     )
     .expect("write expired login");
     std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o600)).expect("chmod");
@@ -2730,4 +2730,109 @@ fn no_switch_without_a_frame() {
         .iter()
         .any(|e| e["type"] == "model_switch" || e["type"] == "model_switch_result"));
     let _ = std::fs::remove_dir_all(root);
+}
+
+// ---- chela#51 fix round 1 ----------------------------------------------------------
+
+/// A private CHELA_HOME for one session, optionally holding a stale OAuth store
+/// (`expiresAt: 1`, no refresh token).
+#[cfg(target_os = "linux")]
+fn private_chela_home(tag: &str, stale_oauth: bool) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::env::temp_dir().join(format!("chela-51-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    if stale_oauth {
+        let file = home.join("credentials.json");
+        std::fs::write(
+            &file,
+            r#"{"oauth":{"accessToken":"stale-oauth-canary-51","expiresAt":1}}"#,
+        )
+        .expect("write stale oauth");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    home
+}
+
+/// I1: a session that authenticates with an API key is not blocked by a stale OAuth file
+/// it never uses; the switch succeeds and the next prompt runs on the new model.
+// Linux-only (chela#1008): uses --approval-channel.
+#[cfg(target_os = "linux")]
+#[test]
+fn set_model_with_an_api_key_ignores_a_stale_oauth_file() {
+    let home = private_chela_home("apikey", true);
+    let home_str = home.to_str().expect("utf8").to_string();
+    let mut session = Session::start_env(
+        "sm-apikey",
+        |_| text_sse(),
+        true,
+        &[("CHELA_HOME", home_str.as_str())],
+    );
+    set_model(&mut session, "s1", "claude-sonnet-5");
+    let result = switch_result(&mut session, "s1");
+    assert_eq!(result["code"], "switched", "{result}");
+    assert_eq!(result["to"], "claude-sonnet-5");
+    session.send(json!({"type": "prompt", "id": "p1", "text": "hello"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    assert_eq!(request_models(&session), ["claude-sonnet-5"]);
+    let (_, _, root) = session.finish();
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// M1: a name no provider table recognises is `invalid_model` (no guessed provider), and
+/// the session keeps its model.
+// Linux-only (chela#1008): uses --approval-channel.
+#[cfg(target_os = "linux")]
+#[test]
+fn set_model_unknown_name_is_invalid_model() {
+    let mut session = model_session("sm-unknown", &[]);
+    set_model(&mut session, "s1", "totally-unknown-name-xyz");
+    let result = switch_result(&mut session, "s1");
+    assert_eq!(result["code"], "invalid_model", "{result}");
+    assert!(result.get("provider").is_none(), "{result}");
+    assert!(!result.to_string().contains("totally-unknown-name-xyz"));
+    session.send(json!({"type": "prompt", "id": "p1", "text": "hello"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    assert_eq!(request_models(&session), ["claude-opus-5"]);
+    let (_, _, root) = session.finish();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// M2: a `build_failed` (codex model, nothing stored) names the target's provider, logs a
+/// line on stderr, and the requested model name appears in neither stdout nor stderr.
+// Linux-only (chela#1008): uses --approval-channel.
+#[cfg(target_os = "linux")]
+#[test]
+fn set_model_build_failed_never_echoes_the_requested_name() {
+    let home = private_chela_home("buildfail", false);
+    let home_str = home.to_str().expect("utf8").to_string();
+    let mut session = Session::start_env(
+        "sm-buildfail",
+        |_| text_sse(),
+        true,
+        &[("CHELA_HOME", home_str.as_str())],
+    );
+    set_model(&mut session, "s1", "chatgpt-codex/gpt-canary-model-51");
+    let result = switch_result(&mut session, "s1");
+    assert_eq!(result["code"], "build_failed", "{result}");
+    assert_eq!(result["provider"], "codex");
+    session.send(json!({"type": "prompt", "id": "p1", "text": "hello"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    assert_eq!(request_models(&session), ["claude-opus-5"]);
+    let (events, stderr, root) = session.finish();
+    assert!(
+        stderr.contains("set_model failed"),
+        "the detail is logged: {stderr}"
+    );
+    let stream = events.iter().map(Value::to_string).collect::<String>();
+    for (text, what) in [(&stream, "stdout events"), (&stderr, "stderr")] {
+        assert!(
+            !text.contains("gpt-canary-model-51"),
+            "name leaked into {what}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(home);
 }

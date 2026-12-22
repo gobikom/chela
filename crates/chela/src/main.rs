@@ -10938,6 +10938,7 @@ pub(crate) fn resolve_set_model_with(
     registry: Option<&Registry>,
     requested: &str,
     auth: &dyn Fn(&str, &str) -> Option<bool>,
+    needs_sign_in: &dyn Fn(&str) -> bool,
     build: ClientBuilder<'_>,
 ) -> SetModelResolved {
     let normalized = chela_providers::fallback::normalize_model_name(
@@ -10952,12 +10953,26 @@ pub(crate) fn resolve_set_model_with(
             provider: None,
         };
     }
+    // No provider table recognises the name (the detector would guess Anthropic for
+    // anything): refuse it rather than report a guessed provider. A name already in
+    // the chain was accepted at startup or earlier, so it is exempt.
+    let known = normalized.starts_with(chela_providers::AGENT_MODEL_PREFIX)
+        || normalized.starts_with(chela_providers::CHELA_MODEL_PREFIX)
+        || normalized.starts_with("claude-")
+        || chela_providers::ProviderKind::detect(&normalized)
+            != chela_providers::ProviderKind::Anthropic;
+    if !known && runtime.api_client_mut().find_model(&normalized).is_none() {
+        return SetModelResolved {
+            outcome: SetModelOutcome::Invalid,
+            provider: None,
+        };
+    }
     let provider = chela_providers::provider_name_for_model(&normalized);
-    // A stored credential that is already expired is told apart before any build,
+    // A stored login the build would itself refuse is told apart before the build,
     // so the client can offer the sign-in; no error text is parsed.
     let sign_in = std::cell::Cell::new(false);
     let mut guarded = |model: &str| {
-        if auth(provider, model) == Some(false) {
+        if needs_sign_in(model) {
             sign_in.set(true);
             return Err("sign-in required".to_string());
         }
@@ -10986,7 +11001,12 @@ pub(crate) fn resolve_set_model_with(
         ModelSwitch::AlreadyActive => SetModelOutcome::AlreadyActive { model: normalized },
         ModelSwitch::RestartRequired => SetModelOutcome::RestartRequired,
         ModelSwitch::Failed(_) if sign_in.get() => SetModelOutcome::SignInRequired,
-        ModelSwitch::Failed(detail) => SetModelOutcome::BuildFailed(detail),
+        // The detail goes to stderr: it never carries the requested name.
+        ModelSwitch::Failed(detail) => SetModelOutcome::BuildFailed(
+            detail
+                .replace(&normalized, "<model>")
+                .replace(requested, "<model>"),
+        ),
     };
     SetModelResolved {
         outcome,
@@ -11014,14 +11034,68 @@ pub(crate) fn resolve_set_model(
         use_subscription_auth,
         secret_redactor,
     );
+    // An API key or token from the environment is what an Anthropic client uses
+    // unless the session runs on `--auth subscription`; a stored OAuth file is then
+    // not consulted, so it must not colour the reported auth state either.
+    let display_auth = |provider: &str, model: &str| {
+        if provider == "anthropic" && !use_subscription_auth {
+            return None;
+        }
+        model_auth_status(provider, model)
+    };
+    let needs_sign_in =
+        |model: &str| stored_login_needs_sign_in(model, use_subscription_auth, config);
     resolve_set_model_with(
         runtime,
         model_for_pricing,
         registry,
         requested,
-        &model_auth_status,
+        &display_auth,
+        &needs_sign_in,
         &mut build,
     )
+}
+
+/// chela#51: whether the credential the build for `model` would use is a stored login
+/// that cannot be used or renewed, so the user must sign in. Mirrors the build's own
+/// resolution (`build_bare_client`) instead of a parallel heuristic: an Anthropic model
+/// needs a stored login only under `--auth subscription`, and then the same resolver the
+/// build calls decides (it refreshes an expired token when it can); Codex and Grok
+/// refresh at build time, so only an expired login with no refresh token counts. Any
+/// other failure is left to the build and reported as `build_failed`.
+fn stored_login_needs_sign_in(
+    model: &str,
+    use_subscription_auth: bool,
+    config: &ChelaConfig,
+) -> bool {
+    use chela_providers::ProviderKind;
+    match ProviderKind::detect(model) {
+        ProviderKind::Anthropic => chela_tools::fallback_client::subscription_oauth_for(
+            model,
+            use_subscription_auth,
+            config,
+        )
+        .is_some_and(|oauth| {
+            matches!(
+                chela_providers::resolve_saved_oauth_token(&oauth),
+                Ok(None) | Err(chela_providers::ApiError::ExpiredOAuthToken)
+            )
+        }),
+        ProviderKind::ChatGptCodex => {
+            chela_providers::codex_auth_store::load_for_profile("default")
+                .ok()
+                .flatten()
+                .is_some_and(|auth| auth.is_expired(30) && auth.refresh_token.is_empty())
+        }
+        ProviderKind::Grok => chela_providers::codex_auth_store::load_in(
+            chela_providers::codex_auth_store::AuthStore::Grok,
+            "default",
+        )
+        .ok()
+        .flatten()
+        .is_some_and(|auth| auth.is_expired(30) && auth.refresh_token.is_empty()),
+        _ => false,
+    }
 }
 
 /// chela#131 v3 (C3): the stored ping-reply mailbox root (`ConfinementContext::mailbox`),
@@ -20555,10 +20629,19 @@ truncated-stream gap"
         pricing: &mut String,
         registry: Option<&super::Registry>,
         requested: &str,
-        auth: &dyn Fn(&str, &str) -> Option<bool>,
+        needs_sign_in: &dyn Fn(&str) -> bool,
         build: super::ClientBuilder<'_>,
     ) -> super::SetModelResolved {
-        super::resolve_set_model_with(runtime, pricing, registry, requested, auth, build)
+        let auth = |_: &str, _: &str| Some(true);
+        super::resolve_set_model_with(
+            runtime,
+            pricing,
+            registry,
+            requested,
+            &auth,
+            needs_sign_in,
+            build,
+        )
     }
 
     fn active_of(runtime: &mut TestRuntime) -> String {
@@ -20575,8 +20658,8 @@ truncated-stream gap"
     #[test]
     fn set_model_resolver_reports_every_outcome_and_failures_change_nothing() {
         use super::SetModelOutcome as Outcome;
-        let ok = |_: &str, _: &str| Some(true);
-        let expired = |_: &str, _: &str| Some(false);
+        let ok = |_: &str| false;
+        let expired = |_: &str| true;
         let calls = std::cell::Cell::new(0);
         let (mut runtime, _seen) =
             chain_runtime("glm-5.2", &["glm-5.2"], fresh_prompt(false), None);
@@ -20679,7 +20762,7 @@ truncated-stream gap"
             &mut pricing,
             None,
             "glm-5.2",
-            &|_, _| None,
+            &|_| false,
             &mut scripted_builder(&calls),
         );
         assert_eq!(
@@ -20689,11 +20772,58 @@ truncated-stream gap"
                 to: "glm-5.2".into(),
                 in_chain: true,
                 provider_changed: true,
-                auth: "unknown",
+                auth: "ok",
             }
         );
         assert_eq!(calls.get(), 1);
         assert_eq!(pricing, "glm-5.2");
+    }
+
+    /// chela#51 M1: a name no provider table recognises is `invalid_model` with no
+    /// guessed provider and no build; a name already in the chain is exempt, and a
+    /// build failure's detail never carries the requested name.
+    #[test]
+    fn set_model_resolver_refuses_unknown_names_and_scrubs_the_build_detail() {
+        use super::SetModelOutcome as Outcome;
+        let calls = std::cell::Cell::new(0);
+        let (mut runtime, _seen) =
+            chain_runtime("mystery-9", &["mystery-9"], fresh_prompt(false), None);
+        let mut pricing = "mystery-9".to_string();
+        let r = resolve(
+            &mut runtime,
+            &mut pricing,
+            None,
+            "totally-unknown-name-xyz",
+            &|_| false,
+            &mut scripted_builder(&calls),
+        );
+        assert_eq!(r.outcome, Outcome::Invalid);
+        assert_eq!(r.provider, None);
+        assert_eq!(calls.get(), 0);
+        let r = resolve(
+            &mut runtime,
+            &mut pricing,
+            None,
+            "mystery-9",
+            &|_| false,
+            &mut scripted_builder(&calls),
+        );
+        assert!(matches!(r.outcome, Outcome::AlreadyActive { .. }), "{r:?}");
+        let mut failing = |model: &str| -> Result<Box<dyn chela_kernel::ApiClient>, String> {
+            Err(format!("boom for {model}"))
+        };
+        let r = resolve(
+            &mut runtime,
+            &mut pricing,
+            None,
+            "chatgpt-codex/gpt-zzz",
+            &|_| false,
+            &mut failing,
+        );
+        match r.outcome {
+            Outcome::BuildFailed(detail) => assert!(!detail.contains("gpt-zzz"), "{detail}"),
+            other => panic!("expected BuildFailed, got {other:?}"),
+        }
     }
 
     /// chela#51: a registry alias resolves exactly as `/model` resolves it.
@@ -20722,7 +20852,7 @@ truncated-stream gap"
             &mut pricing,
             Some(&registry),
             "fast",
-            &|_, _| Some(true),
+            &|_| false,
             &mut scripted_builder(&calls),
         );
         assert!(
