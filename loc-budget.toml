@@ -1594,7 +1594,8 @@ chela-policy = 4768
 # 9280 -> 9284 (chela#80 items 10 and 11, synced over #342 and #344, Refs #43): session forced exit restores the tty before kill_all, honest missed-flush report, docs. Measured via scripts/loc-gate.sh.
 # 9284 -> 9292 (chela#281 part b incl. round 1, synced over #343 and #345, Refs #43): /tasks passthrough and command_reply event, rendered and scrubbed in chela-tui. Measured via scripts/loc-gate.sh.
 # 9292 -> 9325 (chela#73, Refs #75 #76 #77, Refs #43): the prompt attachments member in the session spool reader. Measured via scripts/loc-gate.sh.
-chela-transport = 9325
+# 9325 -> 9335 (chela#65 item mcp_servers): process_start gains connector names and an unlisted count. Measured via scripts/loc-gate.sh.
+chela-transport = 9335
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -2233,7 +2234,8 @@ chela-tui = 3959
 # 25322 -> 25332 (chela#338, synced over #357, Refs #282, Refs #43): reclaim_expired_excluding and the pool live-slot exclusion. Measured via scripts/loc-gate.sh.
 # 25332 -> 25368 (chela#73, Refs #75 #76 #77, Refs #43): attachments wiring in session mode. Measured via scripts/loc-gate.sh.
 # 25368 -> 25384 (chela#73 r2, Refs #75 #76 #77, Refs #43): the attachment_denied notice in session mode. Measured via scripts/loc-gate.sh.
-chela = 25384
+# 25384 -> 25428 (chela#65 item mcp_servers): loaded connector names collected once at build and carried to the three process_start sites. Measured via scripts/loc-gate.sh.
+chela = 25428
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

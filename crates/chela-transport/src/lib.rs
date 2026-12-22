@@ -150,6 +150,10 @@ pub struct ErrorClass {
     pub retryable: bool,
 }
 
+fn no_unlisted(n: &usize) -> bool {
+    *n == 0
+}
+
 /// A discovered skill's public name and source category, without file metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkillEntry {
@@ -557,6 +561,13 @@ pub enum Event {
         #[serde(skip_serializing_if = "Vec::is_empty", default)]
         instructions: Vec<InstructionLayer>,
         mcp_server_count: usize,
+        /// chela#65: names of the connectors this session loaded (memory ones included),
+        /// sorted. Names only: no transport, command, URL, env, token or path.
+        #[serde(skip_serializing_if = "Vec::is_empty", default)]
+        mcp_servers: Vec<String>,
+        /// chela#65: loaded connectors left out of `mcp_servers` (unsafe name, or over the cap).
+        #[serde(skip_serializing_if = "no_unlisted", default)]
+        mcp_servers_unlisted: usize,
         /// chela#750: the parent's `agent` tool_use id when this process is a subagent.
         #[serde(skip_serializing_if = "Option::is_none")]
         parent_call_id: Option<String>,
@@ -2100,6 +2111,8 @@ mod tests {
                 skills: Vec::new(),
                 instructions: Vec::new(),
                 mcp_server_count: 0,
+                mcp_servers: Vec::new(),
+                mcp_servers_unlisted: 0,
                 parent_call_id: None,
                 input_events: false,
             })
@@ -2289,6 +2302,8 @@ mod tests {
             skills: Vec::new(),
             instructions: Vec::new(),
             mcp_server_count: 0,
+            mcp_servers: Vec::new(),
+            mcp_servers_unlisted: 0,
             parent_call_id: None,
             input_events: false,
         }
@@ -3634,6 +3649,8 @@ mod tests {
                 skills: Vec::new(),
                 instructions: Vec::new(),
                 mcp_server_count: 2,
+                mcp_servers: Vec::new(),
+                mcp_servers_unlisted: 0,
                 parent_call_id: None,
                 input_events: false,
             })
@@ -4604,6 +4621,8 @@ mod subagent_event_tests {
             skills: Vec::new(),
             instructions: Vec::new(),
             mcp_server_count: 0,
+            mcp_servers: Vec::new(),
+            mcp_servers_unlisted: 0,
             parent_call_id: None,
             input_events,
         }
@@ -4661,6 +4680,31 @@ mod subagent_event_tests {
                 {"name": "format", "source": "project_skills"}
             ])
         );
+    }
+
+    // chela#65: connector names only; both keys are omitted when there is nothing to say.
+    #[test]
+    fn process_start_serializes_mcp_servers_only_when_present() {
+        let mut start = process_start(false);
+        let plain = json_of(&start);
+        assert!(plain.get("mcp_servers").is_none());
+        assert!(plain.get("mcp_servers_unlisted").is_none());
+        let Event::ProcessStart {
+            mcp_servers,
+            mcp_servers_unlisted,
+            mcp_server_count,
+            ..
+        } = &mut start
+        else {
+            unreachable!("process_start() returns process_start")
+        };
+        *mcp_server_count = 3;
+        *mcp_servers = vec!["files".into(), "mem".into()];
+        *mcp_servers_unlisted = 1;
+        let value = json_of(&start);
+        assert_eq!(value["mcp_server_count"], 3);
+        assert_eq!(value["mcp_servers"], serde_json::json!(["files", "mem"]));
+        assert_eq!(value["mcp_servers_unlisted"], 1);
     }
 
     // I-T: report only layer metadata, including layers that were not loaded.
@@ -4768,6 +4812,8 @@ mod subagent_event_tests {
             skills: Vec::new(),
             instructions: Vec::new(),
             mcp_server_count: 0,
+            mcp_servers: Vec::new(),
+            mcp_servers_unlisted: 0,
             parent_call_id: Some("toolu_1".to_string()),
             input_events: false,
         };
@@ -4784,6 +4830,8 @@ mod subagent_event_tests {
             skills: Vec::new(),
             instructions: Vec::new(),
             mcp_server_count: 0,
+            mcp_servers: Vec::new(),
+            mcp_servers_unlisted: 0,
         };
         assert!(json_of(&plain).get("parent_call_id").is_none());
         let begin = Event::SubagentStart {
