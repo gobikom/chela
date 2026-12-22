@@ -591,6 +591,14 @@ plus optional `--autoload true|false`, `--timeout-secs 1..86400`, and `--replace
 `chela mcp remove NAME` deletes a definition. For HTTP servers, `add --url URL`
 accepts `--auth-token-file PATH`: a regular UTF-8 file of at most 8 KiB, not a
 symlink. Trailing newlines are stripped; the token is stored in `config.json`.
+For a caller that has authorised one specific file, `--auth-token-file-id DEV:INO` and
+`--env-file-id DEV:INO` (decimal `st_dev:st_ino`, each requires its file flag) open the path
+component by component without following any symlink, then compare the same descriptor's
+dev and inode and require a regular file. A symlink anywhere in the path (pass a canonical
+path; parent components are opened directory-only), a path ending in `/` or `/.`, a `..`
+component, a non-regular file (a socket included) or a different file is refused with exit 2
+and a message naming the cause (`symlink in path (not followed)`, `not a regular file`,
+`file identity mismatch`, ...). Without the flags behaviour is unchanged.
 `chela mcp check` checks executable paths and HTTP(S) URL syntax in name order.
 It does not launch servers, use the network, or support `--probe`.
 
@@ -602,9 +610,9 @@ Keep secrets in `env`, not arguments, and keep config and backups private. Edits
 
 | Exit | Errors |
 | --- | --- |
-| 1 | `check` found an invalid server definition (E0). |
-| 2 | Invalid flags or configuration; the edit was refused. Token-file errors identify the path and cause (E11); values starting with `-` are invalid for `--command`, `--url`, and `--auth-token-file` (E13). |
-| 3 | Config path, lock, concurrent edit, or I/O failure. If directory sync fails after rename, the CLI reports that the config was updated. |
+| 1 | `check` found an invalid server definition (E0); an `add --env-file` read or parse failure (without `--env-file-id`). |
+| 2 | Invalid flags or configuration; the edit was refused, including a file-identity refusal. Token-file errors identify the path and cause (E11); values starting with `-` are invalid for `--command`, `--url`, and `--auth-token-file` (E13). |
+| 3 | Config path, lock, concurrent edit, or I/O failure. If directory sync fails after rename, the edit is committed but not confirmed durable: stderr says `config.json updated, but directory sync failed`. |
 
 ## Model registry (agent-devops#1348)
 

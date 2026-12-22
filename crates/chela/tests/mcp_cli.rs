@@ -699,3 +699,121 @@ fn probe_counts_tools_even_for_disabled_servers() {
     probe(home, "x", "ok", Some(2));
     assert_eq!(cli(home, &["test", "x"], 0).trim(), "x: ok (2 tools)");
 }
+
+fn file_id(path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).unwrap();
+    format!("{}:{}", meta.dev(), meta.ino())
+}
+
+#[test]
+fn expected_file_identity_is_enforced_on_the_descriptor_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(dir.path()).unwrap();
+    let token = home.join("token");
+    let envfile = home.join("env");
+    fs::write(&token, "CANARY-TOK\n").unwrap();
+    fs::write(&envfile, "A=CANARY-ENV\n").unwrap();
+    let (tok, env) = (token.to_str().unwrap(), envfile.to_str().unwrap());
+    let (tid, eid) = (file_id(&token), file_id(&envfile));
+    let remote = |id: &str, path: &str, code| {
+        let args = [
+            "add",
+            "r",
+            "--url",
+            "https://example.test",
+            "--auth-token-file",
+            path,
+        ];
+        cli(
+            &home,
+            &[&args[..], &["--auth-token-file-id", id, "--replace"]].concat(),
+            code,
+        )
+    };
+    remote(&tid, tok, 0);
+    assert!(fs::read_to_string(home.join("config.json"))
+        .unwrap()
+        .contains("CANARY-TOK"));
+    let before = fs::read(home.join("config.json")).unwrap();
+    // Wrong inode, another file's identity and malformed ids are refused.
+    assert!(remote("1:1", tok, 2).contains("file identity mismatch"));
+    assert!(remote(&eid, tok, 2).contains("file identity mismatch"));
+    for bad in [
+        "x",
+        "1",
+        "1:",
+        ":1",
+        "-1:2",
+        "1:2:3",
+        "99999999999999999999:1",
+        "1:99999999999999999999",
+    ] {
+        remote(bad, tok, 2);
+    }
+    // A replaced file (same path, new inode) is refused.
+    // The replacement exists while the original inode is still allocated, then is renamed over it.
+    let other = home.join("other");
+    fs::write(&other, "CANARY-OTHER\n").unwrap();
+    fs::rename(&other, &token).unwrap();
+    assert!(remote(&tid, tok, 2).contains("file identity mismatch"));
+    // Non-regular files are refused even when the identity matches.
+    let sub = home.join("dir");
+    fs::create_dir(&sub).unwrap();
+    assert!(remote(&file_id(&sub), sub.to_str().unwrap(), 2).contains("not a regular file"));
+    // A symlinked parent component and a symlinked last component are refused.
+    let link = home.join("link");
+    std::os::unix::fs::symlink(&home, &link).unwrap();
+    let via = link.join("token");
+    let tid = file_id(&token);
+    assert!(remote(&tid, via.to_str().unwrap(), 2).contains("symlink in path"));
+    let last = home.join("last");
+    std::os::unix::fs::symlink(&token, &last).unwrap();
+    assert!(remote(&tid, last.to_str().unwrap(), 2).contains("symlink in path"));
+    // Trailing `/` and `/.`, `..`, and a socket are refused, not normalised into the file.
+    for spelled in [
+        format!("{tok}/"),
+        format!("{tok}/."),
+        format!("{}/sub/../token", home.display()),
+    ] {
+        remote(&tid, &spelled, 2);
+    }
+    let socket = home.join("sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert!(remote(&file_id(&socket), socket.to_str().unwrap(), 2).contains("not a regular file"));
+    assert_eq!(fs::read(home.join("config.json")).unwrap(), before);
+    // The id flag needs its file flag; without an id behaviour is unchanged.
+    let lone = [
+        "add",
+        "r",
+        "--url",
+        "https://example.test",
+        "--auth-token-file-id",
+        &tid,
+    ];
+    assert!(cli(&home, &lone, 2).contains("requires"));
+    let plain = [
+        "add",
+        "r",
+        "--url",
+        "https://example.test",
+        "--auth-token-file",
+    ];
+    cli(
+        &home,
+        &[&plain[..], &[via.to_str().unwrap(), "--replace"]].concat(),
+        0,
+    );
+    // --env-file-id: match, mismatch, symlinked parent.
+    let env_add = |id: &str, path: &str, code| {
+        let args = ["add", "s", "--command", "/usr/bin/true", "--env-file", path];
+        cli(
+            &home,
+            &[&args[..], &["--env-file-id", id, "--replace"]].concat(),
+            code,
+        )
+    };
+    env_add(&eid, env, 0);
+    assert!(env_add("1:1", env, 2).contains("file identity mismatch"));
+    assert!(env_add(&eid, link.join("env").to_str().unwrap(), 2).contains("symlink in path"));
+}
