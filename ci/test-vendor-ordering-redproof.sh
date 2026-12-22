@@ -132,7 +132,16 @@ old_digest_ok=0
 scripts/vendor-blobs-digest.sh "$ANCHOR" > /dev/null 2>&1 && old_digest_ok=1
 cp "$LAUNDERED_SHA" "$BLOBS"                         # attacker's second extra `run:` step
 old_audit_ok=0
-scripts/vendor-audit.sh > /dev/null 2>&1 && old_audit_ok=1
+# The pre-fix attack ran where the audit's UPSTREAM cross-check (BLOBS.sha vs the pinned
+# claw-code commit) had nothing to compare against: the old pin was unreachable. Once the pin
+# is reachable (the CI fetch-upstreams step puts it under $HOME/repos/agents),
+# that cross-check independently rejects a laundered BLOBS.sha, so the audit-alone half of the
+# RED reproduction fails for a reason that has nothing to do with the step-ordering seam under
+# test (chela#375). Point CLAW_CODE_REPO at a path with no repo and clear the require-upstream
+# list so this reproduction isolates exactly the BLOBS.sha-only shape chela#84 describes. The
+# GREEN cases below run with the environment as-is (upstream present), unchanged.
+CLAW_CODE_REPO=/nonexistent-chela375-no-upstream VENDOR_AUDIT_REQUIRE_UPSTREAM= \
+  scripts/vendor-audit.sh > /dev/null 2>&1 && old_audit_ok=1
 
 if [ "$old_digest_ok" != 1 ] || [ "$old_audit_ok" != 1 ]; then
   echo "RED-PROOF SETUP FAIL: the pre-fix two-step shape must itself be attackable, or this"

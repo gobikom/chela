@@ -337,9 +337,8 @@ jobs:
           fi
       # chela#362 review B Important 1: a hosted runner has no ~/repos/agents/<upstream>
       # checkout, so the audit's pin cross-check used to be skipped with a log note. Fetch the
-      # pinned commits (public repos, by SHA, no token) so it runs again. thclaws is required.
-      # The claw-code pin is not reachable on any public ref (see the script header), so it is a
-      # named ::warning:: waiver and the next step requires thclaws only.
+      # pinned commits (public repos, by SHA, no token) so it runs again. thclaws and claw-code are
+      # both required (chela#367: the claw-code waiver is gone).
       - name: fetch vendored upstreams at their pins
         run: bash scripts/ci-fetch-upstreams.sh
       - name: vendor verify (digest + audit share one BLOBS.sha read — chela#84)
@@ -415,8 +414,8 @@ jobs:
         #   gh variable set EXPECTED_BLOBS_SHA256 -R gobikom/chela --body "$(scripts/vendor-blobs-digest.sh)"
         env:
           EXPECTED_BLOBS_SHA256: ${{ vars.EXPECTED_BLOBS_SHA256 }}
-          # Fail closed (not a log note) when the fetched thclaws upstream is missing.
-          VENDOR_AUDIT_REQUIRE_UPSTREAM: thclaws
+          # Fail closed (not a log note) when a fetched upstream is missing.
+          VENDOR_AUDIT_REQUIRE_UPSTREAM: thclaws,claw-code
         shell: bash
         run: |
           BLOBS_CONTENT_B64=$(base64 -w0 vendor/claw-code-f77886a/BLOBS.sha) || {
