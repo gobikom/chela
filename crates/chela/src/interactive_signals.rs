@@ -381,6 +381,8 @@ pub(crate) fn spawn_plain_signal_thread(
             terminal_interrupt_hook(&last, &token, &running, &*hint, plain_force_exit);
         }));
     }
+    // chela#337: the reader's own notes use the same sink.
+    crate::plain_input::set_reader_note(Arc::clone(&hint));
     let guard = PlainSignalGuard {
         exited: exited.clone(),
         cancel: move || cancel_token.cancel(),

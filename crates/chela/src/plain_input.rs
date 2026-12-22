@@ -1188,6 +1188,23 @@ pub(crate) fn set_terminal_interrupt(decide: Box<dyn Fn() + Send + Sync>) {
     let _ = TERMINAL_INTERRUPT.set(decide);
 }
 
+/// chela#337: the signal thread's off-thread hint sink, for the reader's own notes. The reader
+/// is the only reader of the tty's `0x03`: a note that blocks on a stalled stderr would keep a
+/// second Ctrl-C from being read.
+type NoteSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+static READER_NOTE: std::sync::OnceLock<NoteSink> = std::sync::OnceLock::new();
+
+pub(crate) fn set_reader_note(sink: NoteSink) {
+    let _ = READER_NOTE.set(sink);
+}
+
+/// The sink when registered, else the queue's own note path (no signal thread, no forced exit).
+fn reader_note(queue: &InputQueue, line: &str) {
+    READER_NOTE
+        .get()
+        .map_or_else(|| queue.note(line), |sink| sink(line));
+}
+
 const ESC: u8 = 0x1b;
 const ETX: u8 = 0x03;
 /// A typed line is bounded like the kernel's canonical 4096 bytes; a paste line
@@ -1576,7 +1593,7 @@ pub(crate) fn spawn_plain_input_thread(
                                 echo_idle(tty, bytes, &turn_running, &queue);
                             }
                         },
-                        &|line: &str| queue.note(line),
+                        &|line: &str| reader_note(&queue, line),
                     )
                 } else {
                     stdin.lock().read_line(&mut line)
