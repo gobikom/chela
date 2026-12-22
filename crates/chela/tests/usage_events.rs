@@ -2063,6 +2063,80 @@ fn one_shot_process_start_lists_public_skills_and_instruction_layers() {
     }
 }
 
+/// chela#65: `process_start` names the connectors this session is configured to use, and nothing else.
+fn process_start_of(config: &str, tag: &str, extra: &[&str]) -> (Value, String) {
+    let root = std::env::temp_dir().join(format!("chela-65-{tag}-{}", std::process::id()));
+    let mut args = vec!["-p", "hi"];
+    args.extend_from_slice(extra);
+    let (stdout, stderr, code) = run_raw(
+        &root,
+        Some(config),
+        MODEL,
+        tag,
+        vec![text(CACHED)],
+        &args,
+        "",
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    let line = stdout
+        .lines()
+        .find(|line| line.contains("\"type\":\"process_start\""))
+        .unwrap_or_else(|| panic!("missing process_start: {stdout}\n{stderr}"));
+    (
+        serde_json::from_str(line).expect("process_start"),
+        line.to_string(),
+    )
+}
+
+#[test]
+fn process_start_names_loaded_mcp_servers_without_paths_or_secrets() {
+    let config = serde_json::json!({"mcp_servers": {
+        "zeta": {"command": "/CANARY-bin/CANARY-cmd", "args": ["CANARY-arg"],
+                 "env": {"CANARY-KEY": "CANARY-ENV"}, "cwd": "/CANARY-cwd"},
+        "alpha": {"url": "http://127.0.0.1:9/CANARY-path?k=CANARY-query",
+                  "auth_token": "CANARY-TOK", "timeout_secs": 1},
+        "Bad Name": {"command": "/CANARY-bad"},
+        "off": {"command": "/CANARY-off", "autoload": false}
+    }})
+    .to_string();
+    let (start, wire) = process_start_of(&config, "mcp-names", &[]);
+    assert_eq!(
+        start["mcp_servers"],
+        serde_json::json!(["alpha", "zeta"]),
+        "{wire}"
+    );
+    assert_eq!(start["mcp_servers_unlisted"], 1, "{wire}");
+    for private in ["CANARY", "/CANARY", "127.0.0.1", "Bad Name", "off\""] {
+        assert!(!wire.contains(private), "leaked {private:?}: {wire}");
+    }
+}
+
+#[test]
+fn process_start_omits_mcp_servers_when_none_are_loaded() {
+    let (start, wire) = process_start_of("{}", "mcp-none", &[]);
+    assert!(start.get("mcp_servers").is_none(), "{wire}");
+    assert!(start.get("mcp_servers_unlisted").is_none(), "{wire}");
+    assert_eq!(start["mcp_server_count"], 0);
+}
+
+#[test]
+fn process_start_includes_memory_servers_admitted_by_recall() {
+    let config = serde_json::json!({
+        "mcp_servers": {
+            "mem": {"command": "/CANARY-mem", "autoload": false},
+            "files": {"command": "/CANARY-files"}
+        },
+        "memory_servers": {"mem": {"recall_tool": "r", "learn_tool": "l"}}
+    })
+    .to_string();
+    // `--mcp none` loads no ordinary connector; `--recall mem` admits the memory one.
+    let (start, wire) =
+        process_start_of(&config, "mcp-memory", &["--mcp", "none", "--recall", "mem"]);
+    assert_eq!(start["mcp_servers"], serde_json::json!(["mem"]), "{wire}");
+    assert!(!wire.contains("CANARY"), "{wire}");
+}
+
 #[test]
 fn one_shot_skips_malformed_global_instruction_layers() {
     const CANARY: &str = "w3f-private-instruction-text";

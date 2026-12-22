@@ -277,6 +277,25 @@ fn agents_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{home}/repos/agents/soul-orchestra/agents"))
 }
 
+/// chela#65: the connector names `process_start` reports: those this session is configured to use (ordinary
+/// and memory), sorted and de-duplicated. Only names `mcp_cli::valid_name` accepts are listed, at
+/// most `MCP_NAMES_CAP`; the rest are counted, never shown.
+const MCP_NAMES_CAP: usize = 64;
+fn loaded_mcp_names<'a>(names: impl Iterator<Item = &'a str>) -> (Vec<String>, usize) {
+    let all: std::collections::BTreeSet<&str> = names.collect();
+    let (valid, invalid): (Vec<&str>, Vec<&str>) =
+        all.into_iter().partition(|name| mcp_cli::valid_name(name));
+    let unlisted = invalid.len() + valid.len().saturating_sub(MCP_NAMES_CAP);
+    (
+        valid
+            .into_iter()
+            .take(MCP_NAMES_CAP)
+            .map(String::from)
+            .collect(),
+        unlisted,
+    )
+}
+
 /// chela#578: select which MCP servers to connect based on `--mcp` flag or
 /// `autoload` config. `--mcp` flag wins over autoload; disabled = not connected.
 fn select_mcp_servers(
@@ -5527,6 +5546,8 @@ struct RuntimeBundle {
     skill_files: std::collections::HashMap<String, std::path::PathBuf>,
     is_agent_model: bool,
     mcp_server_count: usize,
+    mcp_servers: Vec<String>,
+    mcp_servers_unlisted: usize,
     /// chela#518: kept so `/model <name>` can build a client for a model not
     /// already a candidate — the same inputs `wrap_with_fallback`
     /// used at startup.
@@ -7112,6 +7133,7 @@ fn build_runtime_with_emitter(
 
     // chela#288: connect a separate McpRegistry for kernel-internal memory calls.
     // chela#412 Phase 4: uses effective_memory (respects --recall override).
+    let mut memory_loaded: Vec<String> = Vec::new();
     if !effective_memory.servers.is_empty() {
         let memory_server_names: std::collections::HashSet<&str> = effective_memory
             .servers
@@ -7171,6 +7193,7 @@ fn build_runtime_with_emitter(
                 .filter(|(name, _)| admitted_names.contains(name.as_str()))
                 .map(|(name, entry)| (name.clone(), mcp_server_config(entry, options.verbose)))
                 .collect();
+        memory_loaded = memory_mcp_configs.keys().cloned().collect();
         if !memory_mcp_configs.is_empty() {
             let memory_rt = if lifetime.is_some() {
                 build_mcp_runtime(lifetime, &emitter)?
@@ -7253,6 +7276,12 @@ fn build_runtime_with_emitter(
     );
     runtime = runtime.with_observer(observer);
     runtime = runtime.with_context_window(model_context_window);
+    let (mcp_names, mcp_names_unlisted) = loaded_mcp_names(
+        mcp_servers
+            .keys()
+            .map(String::as_str)
+            .chain(memory_loaded.iter().map(String::as_str)),
+    );
 
     Ok(RuntimeBundle {
         registry: options.registry,
@@ -7273,6 +7302,8 @@ fn build_runtime_with_emitter(
         skill_files,
         is_agent_model,
         mcp_server_count,
+        mcp_servers: mcp_names,
+        mcp_servers_unlisted: mcp_names_unlisted,
         config: config.clone(),
         allowed_tools: allowed.clone(),
         use_subscription_auth,
@@ -7873,6 +7904,8 @@ fn run_one_shot_with_lifetime(
         skill_files: _,
         is_agent_model: _,
         mcp_server_count,
+        mcp_servers,
+        mcp_servers_unlisted,
         // chela#518: one-shot mode has no REPL — runtime switching inputs unused.
         config: _,
         allowed_tools: _,
@@ -8058,6 +8091,8 @@ fn run_one_shot_with_lifetime(
         skills,
         instructions,
         mcp_server_count,
+        mcp_servers,
+        mcp_servers_unlisted,
         parent_call_id: parent_call_id(),
         input_events: false,
     });
@@ -8743,6 +8778,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         skill_files,
         is_agent_model,
         mcp_server_count,
+        mcp_servers,
+        mcp_servers_unlisted,
         // chela#518: runtime model construction inputs for /model <name>.
         config,
         allowed_tools,
@@ -9064,6 +9101,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         skills,
         instructions,
         mcp_server_count,
+        mcp_servers,
+        mcp_servers_unlisted,
         parent_call_id: None,
         input_events: input_events.is_some(),
     });
@@ -12127,6 +12166,21 @@ fn wake_gate(
 
 #[cfg(test)]
 mod tests {
+    // chela#65: sorted, de-duplicated, valid names only, capped; the rest are counted.
+    #[test]
+    fn loaded_mcp_names_sorts_dedups_filters_and_caps() {
+        use super::loaded_mcp_names;
+        let (names, unlisted) =
+            loaded_mcp_names(["zeta", "alpha", "zeta", "bad name", "a/b"].into_iter());
+        assert_eq!(names, ["alpha", "zeta"]);
+        assert_eq!(unlisted, 2);
+        let many: Vec<String> = (0..65).map(|n| format!("s{n:02}")).collect();
+        let (names, unlisted) = loaded_mcp_names(many.iter().map(String::as_str));
+        assert_eq!((names.len(), unlisted), (64, 1));
+        assert_eq!(names[63], "s63");
+        assert_eq!(loaded_mcp_names(std::iter::empty()), (Vec::new(), 0));
+    }
+
     #[test]
     fn f219_supervisor_render_scrubs_legacy_roots() {
         use chela_kernel::capability::{Request, PING_REPLY_ROOT_ENV, TASK_STATE_ROOT_ENV};
