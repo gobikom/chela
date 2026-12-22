@@ -561,11 +561,13 @@ pub enum Event {
         #[serde(skip_serializing_if = "Vec::is_empty", default)]
         instructions: Vec<InstructionLayer>,
         mcp_server_count: usize,
-        /// chela#65: names of the connectors this session loaded (memory ones included),
-        /// sorted. Names only: no transport, command, URL, env, token or path.
+        /// chela#65: names of the connectors this session was configured to use (memory ones
+        /// included), sorted. Configured, not connected: a server that fails to start is still
+        /// listed, while `mcp_server_count` counts only the started ones. Names only: no
+        /// transport, command, URL, env, token or path.
         #[serde(skip_serializing_if = "Vec::is_empty", default)]
         mcp_servers: Vec<String>,
-        /// chela#65: loaded connectors left out of `mcp_servers` (unsafe name, or over the cap).
+        /// chela#65: configured connectors left out of `mcp_servers` (unsafe name, or over the cap).
         #[serde(skip_serializing_if = "no_unlisted", default)]
         mcp_servers_unlisted: usize,
         /// chela#750: the parent's `agent` tool_use id when this process is a subagent.

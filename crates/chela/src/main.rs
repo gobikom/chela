@@ -264,7 +264,7 @@ fn agents_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{home}/repos/agents/soul-orchestra/agents"))
 }
 
-/// chela#65: the connector names `process_start` reports: those this session loaded (ordinary
+/// chela#65: the connector names `process_start` reports: those this session is configured to use (ordinary
 /// and memory), sorted and de-duplicated. Only names `mcp_cli::valid_name` accepts are listed, at
 /// most `MCP_NAMES_CAP`; the rest are counted, never shown.
 const MCP_NAMES_CAP: usize = 64;

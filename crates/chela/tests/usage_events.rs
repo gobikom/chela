@@ -2063,7 +2063,7 @@ fn one_shot_process_start_lists_public_skills_and_instruction_layers() {
     }
 }
 
-/// chela#65: `process_start` names the connectors this session loaded, and nothing else.
+/// chela#65: `process_start` names the connectors this session is configured to use, and nothing else.
 fn process_start_of(config: &str, tag: &str, extra: &[&str]) -> (Value, String) {
     let root = std::env::temp_dir().join(format!("chela-65-{tag}-{}", std::process::id()));
     let mut args = vec!["-p", "hi"];
