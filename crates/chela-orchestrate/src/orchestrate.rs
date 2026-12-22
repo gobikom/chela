@@ -1117,15 +1117,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn llm_decide_aborts_without_spawning_when_the_prompt_cannot_be_written() {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("chela-469-wfail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         // The fake only leaves a 0-byte marker (allowed under the limit) if it is ever run.
         let (fake, marker) = (root.join("fake-chela"), root.join("spawned"));
         let script = format!("#!/bin/sh\n: > '{}'\n", marker.display());
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&fake, script);
 
         let out = Command::new("sh")
             .arg("-c")
@@ -1187,7 +1185,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn llm_decide_uses_a_fresh_private_unpredictable_result_dir() {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("chela-469-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -1211,8 +1208,7 @@ printf '%s' "$dir" > SEEN
 "#
         .replace("SEEN", &seen.display().to_string())
         .replace("ARGV", &argv.display().to_string());
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&fake, script);
 
         let task = Task {
             dedupe_id: "abc123def456".to_string(),
@@ -1590,7 +1586,6 @@ printf '%s' "$dir" > SEEN
         first_exit: i32,
         later_exit: i32,
     ) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let argv = root.join("argv");
         let count = root.join("count");
         let fake = root.join("fake-chela");
@@ -1625,8 +1620,7 @@ exit LATER_EXIT
         .replace("FIRST_RESULT", first_result)
         .replace("FIRST_EXIT", &first_exit.to_string())
         .replace("LATER_EXIT", &later_exit.to_string());
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&fake, script);
         (fake, argv)
     }
 
@@ -1823,7 +1817,6 @@ exit LATER_EXIT
     #[cfg(unix)]
     #[test]
     fn orchestrate_no_terminal_result_never_retries_from_a_stale_file() {
-        use std::os::unix::fs::PermissionsExt;
         let root = fresh_root("o5");
         let argv = root.join("argv");
         // Answers the decision call with RETRY, writes no worker result at all.
@@ -1847,8 +1840,7 @@ fi
 exit 1
 "#
         .replace("ARGV", &argv.display().to_string());
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&fake, script);
         let tasks = root.join("tasks.md");
         std::fs::write(
             &tasks,
@@ -1966,7 +1958,6 @@ exit 1
     #[cfg(unix)]
     #[test]
     fn orchestrate_ignores_a_stale_result_at_the_terminals_exact_name() {
-        use std::os::unix::fs::PermissionsExt;
         let root = fresh_root("o6");
         let argv = root.join("argv");
         // Answers the decision with RETRY and writes no worker result at all.
@@ -1990,8 +1981,7 @@ fi
 exit 1
 "#
         .replace("ARGV", &argv.display().to_string());
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&fake, script);
         let tasks = root.join("tasks.md");
         std::fs::write(&tasks, "# Tasks\n\n- [ ] do the thing\n").unwrap();
         let result_dir = root.join("results");
@@ -2043,7 +2033,6 @@ exit 1
     #[cfg(unix)]
     #[test]
     fn orchestrate_parallel_does_not_read_a_stale_result() {
-        use std::os::unix::fs::PermissionsExt;
         let root = fresh_root("o7");
         let argv = root.join("argv");
         let fake = root.join("fake-chela");
@@ -2066,8 +2055,7 @@ fi
 exit 1
 "#
         .replace("ARGV", &argv.display().to_string());
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&fake, script);
         let tasks = root.join("tasks.md");
         std::fs::write(&tasks, "## Parallel\n\n- [ ] do the thing\n").unwrap();
         let result_dir = root.join("results");
@@ -2187,7 +2175,6 @@ exit 1
     #[cfg(unix)]
     #[test]
     fn orchestrate_parallel_tasks_use_disjoint_attempt_dirs() {
-        use std::os::unix::fs::PermissionsExt;
         let root = fresh_root("a1-par");
         let rendezvous = root.join("rendezvous");
         std::fs::create_dir_all(&rendezvous).unwrap();
@@ -2214,8 +2201,7 @@ printf '{"session_id":"%s","cost":{"output_tokens":1}}' "$result" > "$result"
 exit 0
 "#
         .replace("RENDEZVOUS", &rendezvous.display().to_string());
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&fake, script);
         let tasks = root.join("tasks.md");
         std::fs::write(
             &tasks,
