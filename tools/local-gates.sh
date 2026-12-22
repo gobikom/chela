@@ -84,14 +84,14 @@
 #   - `github.*` context and the GITHUB_*/RUNNER_* variables. None are set.
 #   - `uses: actions/checkout` with no other key — reported, never run. A checkout with
 #     `with:`/`if:`, or any other `uses:` step, is refused. The one exception is the
-#     pull_request-gated `uses: Swatinem/rust-cache@<40-hex sha>` step from ci.yml, also
-#     reported, never run: a local run is not a pull_request event and the cache is hosted-only.
+#     `uses: Swatinem/rust-cache@<40-hex sha>` step from ci.yml (no `if:`), also reported,
+#     never run: the cache is a hosted-runner service.
 #   - background processes a step leaves behind. The runner reaps them at job end; this
 #     script kills what is left in each step's process group after the last step, before it
 #     exits. A process that left the group (setsid, a daemon) is not reached.
 #
-# Anything else the workflow asks for that cannot be honoured is refused: a step `if:` (other
-# than the literal pull_request guard on that cache action) or a job `if:` other than the
+# Anything else the workflow asks for that cannot be honoured is refused: a step `if:` (the
+# cache action included) or a job `if:` other than the
 # literal CI draft guard,
 # `continue-on-error`, `defaults:`, `container:`/`services:`/`strategy:`/`needs:`, a shell
 # other than bash or sh, a non-string scalar where the runner reads a string (YAML turns
@@ -217,8 +217,9 @@ SHELLS = {
 JOB_KEYS = {"name", "runs-on", "timeout-minutes", "steps", "env", "permissions"}
 RUN_STEP_KEYS = {"name", "id", "run", "env", "shell", "working-directory"}
 CHECKOUT = re.compile(r"^actions/checkout@")
+# `shared-key` and `save-if` only change which remote cache entry is read or written.
+CACHE_WITH_KEYS = {"cache-targets", "cache-directories", "cache-bin", "shared-key", "save-if"}
 CACHE_ACTION = re.compile(r"^Swatinem/rust-cache@[0-9a-f]{40}$")
-CACHE_IF = "github.event_name == 'pull_request'"
 PASSTHROUGH = {"HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR", "PATH",
                "XDG_RUNTIME_DIR", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"}
 
@@ -368,26 +369,31 @@ def refusals(doc, job, steps, run_steps, skipped):
         elif "run" not in step:
             uses = str(step.get("uses", ""))
             if CHECKOUT.match(uses):
-                if set(step) - {"uses", "name", "id"}:
+                # `with: {persist-credentials: false}` only drops the token from .git/config,
+                # which a local checkout never has: not a change this script has to reproduce.
+                extra = set(step) - {"uses", "name", "id"}
+                if step.get("with") == {"persist-credentials": False}:
+                    extra -= {"with"}
+                if extra:
                     found.append(f"step uses {step.get('uses')!r}: keys"
-                                 f" {sorted(map(str, set(step) - {'uses', 'name', 'id'}))} change"
+                                 f" {sorted(map(str, extra))} change"
                                  " the checkout, which this script does not reproduce")
             elif CACHE_ACTION.match(uses):
-                # The hosted pull_request-only cargo cache: a local run is not a pull_request
-                # event, so it is reported and never run. Condition and inputs are pinned so an
-                # ungated or differently shaped cache step cannot slip past this script.
-                if step.get("if") != CACHE_IF:
-                    found.append(f"step uses {uses!r}: the cache step must be gated on"
-                                 f" `{CACHE_IF}`")
+                # The hosted cargo cache: it is reported and never run. It must carry no `if:`
+                # (it runs on every event), and its inputs are pinned, so a conditional or
+                # differently shaped cache step cannot slip past this script.
+                if "if" in step:
+                    found.append(f"step uses {uses!r}: the cache step must not carry an `if:`"
+                                 " (it runs on every event)")
                 elif not isinstance(step.get("with"), dict):
                     found.append(f"step uses {uses!r}: with: is not a mapping")
-                elif set(step) - {"uses", "name", "id", "if", "with"}:
+                elif set(step) - {"uses", "name", "id", "with"}:
                     found.append(f"step uses {uses!r}: keys"
-                                 f" {sorted(map(str, set(step) - {'uses', 'name', 'id', 'if', 'with'}))}"
+                                 f" {sorted(map(str, set(step) - {'uses', 'name', 'id', 'with'}))}"
                                  " are not supported")
-                elif set(step["with"]) - {"cache-targets", "cache-directories", "cache-bin"}:
+                elif set(step["with"]) - CACHE_WITH_KEYS:
                     found.append(f"step uses {uses!r}: with keys"
-                                 f" {sorted(map(str, set(step['with']) - {'cache-targets', 'cache-directories', 'cache-bin'}))}"
+                                 f" {sorted(map(str, set(step['with']) - CACHE_WITH_KEYS))}"
                                  " are not supported")
             elif uses.startswith("Swatinem/rust-cache@"):
                 found.append(f"step uses {uses!r}: cache action must be pinned to a 40-hex"
@@ -831,7 +837,7 @@ def main():
     for step in steps:
         if isinstance(step, dict) and "run" not in step:
             how = ("the working tree is used as-is" if CHECKOUT.match(str(step.get("uses", "")))
-                   else "pull_request-only; not run locally")
+                   else "hosted-runner cache; not run locally")
             print(f"  not run: uses {step.get('uses')} ({how})")
     for note in sorted(notes):
         print(f"  note: {note}")

@@ -2,13 +2,12 @@
 # The `cargo test` step of ci.yml `check`, one script so the runner decides, not the workflow
 # (tools/local-gates.sh refuses a step `if:` and a run: that reads runner variables).
 #
-#   GitHub-hosted runner (the pull_request arm of the runs-on split): install the pinned
+#   GitHub-hosted runner (every ci.yml event: pull_request, push to main, workflow_dispatch): install the pinned
 #       cargo-nextest, then `cargo nextest run --workspace --no-fail-fast` and the doctests
 #       (`cargo test --workspace --doc`; nextest does not run doctests).
-#   anywhere else (goko push run, a local tools/local-gates.sh run): plain
+#   anywhere else (a local tools/local-gates.sh run): plain
 #       `cargo test --workspace --locked`, exactly the command this step ran before nextest.
-#       goko is provisioned by hand and keeps the proven runner until nextest has run there;
-#       a local run needs no nextest install.
+#       A local run needs no nextest install.
 #
 # The two runners differ: nextest runs every test in its own process, `cargo test` runs them
 # as threads of one process. Env-mutating tests (chela#279) must hold under both, so the rule:

@@ -36,38 +36,44 @@ env:
   # itself has always been able to confine (`kernel.unprivileged_userns_clone=1`).
   # No bun: it served only the vendored gate-skill tests, removed with the .claude/.codex
   # trees (B2-P0).
-  # CI-HOSTED: `/home/runner/.cargo/bin` is the same dir on a GitHub-hosted runner (user
-  # `runner`), where pull_request runs go; `scripts/ci-provision.sh` installs the pinned
-  # toolchain there. Neither home exists on the other runner (and /home holds only root-made
-  # dirs), so each entry is inert where it does not belong.
-  PATH: /home/goko/.cargo/bin:/home/runner/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin
+  # CI-HOSTED: every job in this file runs on a GitHub-hosted ubuntu-24.04 VM, for pull_request,
+  # push and workflow_dispatch alike (no self-hosted runner: ci/test-runs-on-split.sh G9).
+  # `/home/runner/.cargo/bin` is the hosted runner's cargo dir (user `runner`);
+  # `scripts/ci-provision.sh` installs the pinned toolchain there. The goko cargo dir that used
+  # to lead this list is gone with the runner.
+  PATH: /home/runner/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin
   # chela#667: CARGO_TARGET_DIR is a persistent dir outside the workspace so incremental
   # cargo builds survive checkout's `git clean -ffdx` (~25 min cold → ~15 min warm). It is
-  # set per runner by the `ensure cargo target cache dir` step below, not here (chela#708).
-  # Disk: that step caps only the running runner's own dir. Nothing in this repo bounds a dir
-  # no runner uses any more (the #706 shared ~/.cache/chela-ci/target, or the dir of a runner
-  # that is offline). Host cleanup (~/ops/scripts/disk-hygiene.sh) is outside this repo and
-  # not verified by it (chela#708 item 1).
+  # set per run by the `ensure cargo target cache dir` step below, not here (chela#708). On a
+  # hosted VM that is $RUNNER_TEMP/target: single-use, so there is no per-runner dir to cap or
+  # to clean up, and no host-side cleanup script to rely on.
 
 jobs:
   check:
-    # CI-HOSTED: pull_request runs on a GitHub-hosted ubuntu-24.04 VM, so this workflow does not
-    # send PR code to goko, and PRs no longer queue behind one runner. push and
-    # workflow_dispatch, which only maintainers trigger, keep [self-hosted, goko]. This is not a
-    # boundary against a hostile PR: GitHub runs the PR's own copy of this file, which can name
-    # any runner. That control lives outside the repo (goko's runner group limited to
-    # push/workflow_dispatch, and approval for outside collaborators' workflows; plan §12).
-    # 24.04, not ubuntu-latest: 26.04's uutils coreutils break a copied-binary tmux test and
-    # tools/local-gates.sh's `timeout`. One job, not two with `if:` (a skipped twin would show
-    # as a red `check` row); the job id, events and draft guard are unchanged. Guarded against
-    # accidental regressions by ci/test-runs-on-split.sh, which fails if a job a PR-derived
-    # event starts can resolve to self-hosted.
-    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || fromJSON('["self-hosted","goko"]') }}
+    # CI-HOSTED: every job of this workflow runs on a GitHub-hosted ubuntu-24.04 VM, on
+    # pull_request, push to main and workflow_dispatch alike: no self-hosted runner, so no CI
+    # code ever reaches goko from this file. (bench.yml keeps its push run on goko: benchmarks
+    # need stable hardware.) The runner is the literal `ubuntu-24.04` on every job, not an
+    # expression. 24.04, not ubuntu-latest: 26.04's uutils coreutils break a copied-binary tmux
+    # test and tools/local-gates.sh's `timeout`. The job id, events and draft guard are
+    # unchanged (check name = job id). Guarded against accidental regressions by
+    # ci/test-runs-on-split.sh (G9): no self-hosted label anywhere in this file, read-only
+    # token, no secrets.
+    runs-on: ubuntu-24.04
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    # Least privilege on every event, push to main included: the workflow-level default is
+    # repeated here so the job states it, and G9 pins both. No secret is read by any step
+    # (`vars.EXPECTED_BLOBS_SHA256` is a repository variable, not a secret).
+    permissions:
+      contents: read
     # A backstop, not a performance target. Per-test defences only cover the failure modes
     # someone anticipated; a job-level bound covers the ones nobody did, which is the whole
     # point (chela#36 — during PR #29 a harness bug made a mutation run hang instead of going
     # red, and it burned seven minutes before a manual kill).
+    #
+    # The measurements below were taken on the self-hosted goko runners that ran push to main
+    # until the move to GitHub-hosted (2026-12). Hosted VMs have 4 vCPUs and start cold, so
+    # re-measure before tuning this again.
     #
     # Measured end-to-end on self-hosted (8-core, cold target dir): cargo check 19s, cargo
     # test ~2m, all gate self-tests ~5m (gate-dependency self-test alone ~5m after chela#84
@@ -112,12 +118,14 @@ jobs:
     # The samples above predate batch BCI (2026-12-10): PR jobs now skip the gate self-tests
     # whose inputs they do not touch, so PR and main jobs differ in length; push to main and
     # gate-path PRs still run the full job this timeout is sized for.
-    # 90m keeps the 60m execution budget above plus three 10m slot waits.
-    timeout-minutes: 90
+    # 60m is the execution budget above. It was 90m only to leave room for three 10m waits on the
+    # goko slot throttle (scripts/ci-heavy.sh, retired with the move to hosted CI). Measured on
+    # a hosted VM (chela#362 run 50974842293, cold cache, PR event): 18m28s.
+    timeout-minutes: 60
     # Batch BCI (gate change approved by the operator 2026-12-10: run gate self-tests on PRs
     # only when gate files change). A step whose run: invokes scripts/ci-selftest-scope.sh
     # is a self-test of CI tooling. On a pull_request it runs when the PR's merge diff
-    # touches a path that self-test exercises (or .github/, the filter, ci-heavy, the gate
+    # touches a path that self-test exercises (or .github/, the filter, the gate
     # requirements, .gitmodules, .gitattributes) or on any doubt; otherwise the step prints
     # a ::notice:: and exits 0. Push to main,
     # workflow_dispatch and local runs (tools/local-gates.sh) run every one. Gates and
@@ -125,11 +133,12 @@ jobs:
     # ci/test-ci-selftest-scope.sh.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # CI-HOSTED: on a GitHub-hosted VM, install what goko has by hand: the toolchain pinned by
+        with:
+          persist-credentials: false
+      # CI-HOSTED: a fresh GitHub-hosted VM needs the toolchain pinned by
       # ci/rust-toolchain.version (provisioned by ci/provision-toolchain.sh, which exports
       # RUSTUP_TOOLCHAIN for later steps), tmux/bubblewrap/util-linux/lsof and the userns
-      # sysctls. On goko it only installs the pinned toolchain and exports RUSTUP_TOOLCHAIN
-      # (idempotent; rustup's default unchanged); a no-op in local runs. The pin is a plain
+      # sysctls, all installed here; a no-op in local runs. The pin is a plain
       # data file, not rust-toolchain.toml: chela-deploy rule I9 refuses that file (chela#146).
       # The script decides from RUNNER_ENVIRONMENT, so this run: reads no runner variable.
       # Self-test: ci/test-ci-provision.sh.
@@ -147,24 +156,31 @@ jobs:
             *) echo "::error::rustc reports '$got', expected $pin"; exit 1 ;;
           esac
           cargo --version
-      # chela#708: one target dir per gate run's owner — per runner here, the checkout's own
-      # target/ under tools/local-gates.sh. A dir shared by goko-runner-chela,
-      # goko-runner-chela-2 and local runs let one execute binaries another compiled, with
-      # env!("CARGO_MANIFEST_DIR") baked to the other checkout (run 38374250347). The logic and
-      # its refusals live in the script, so this run: text reads no runner variable and
-      # local-gates can reproduce the step. Self-test: ci/test-ci-target-dir.sh.
-      # The script also caps the dir at CHELA_CI_TARGET_CAP_MB MB (default 16384) before any
-      # cargo command runs — agent-devops#1347 item 2.
+      # chela#708: one target dir per gate run's owner — here the single-use VM's
+      # $RUNNER_TEMP/target, the checkout's own target/ under tools/local-gates.sh. A dir
+      # shared between runners let one execute binaries another compiled, with
+      # env!("CARGO_MANIFEST_DIR") baked to the other checkout (run 38374250347); a fresh VM
+      # cannot share one. The logic and its refusals live in the script, so this run: text
+      # reads no runner variable and local-gates can reproduce the step. The hosted arm needs
+      # no size cap (the VM is discarded). Self-test: ci/test-ci-target-dir.sh.
       - name: ensure cargo target cache dir
         run: bash scripts/ci-target-dir.sh
-      # Hosted PR runs start cold every time; cache cargo and the hosted target dir only for
-      # pull_request runs (never on goko/push, so a PR-scoped cache can never feed a push run).
-      # rust-cache exports CARGO_INCREMENTAL=0 (restore.ts) so hosted PR builds are
-      # non-incremental; goko push keeps its default. Intentional (chela#195).
-      - name: cargo cache (hosted PR only)
-        if: github.event_name == 'pull_request'
+      # Hosted runs start cold every time, so cache cargo and the hosted target dir on every
+      # event. Push to main is the normal cache-warming source: it saves a cache scoped to
+      # refs/heads/main, which every PR can restore (a PR cannot write to main's scope).
+      # There is no `if:` on purpose and `save-if` is pinned: ci/test-runs-on-split.sh G7 pins
+      # both, so a later edit cannot stop the push save. `save-if` is the one allowed
+      # condition: it saves ONLY on a ref that is main, so a PR run restores but never writes a cache. PR-written caches
+      # (about 1 GB each) would otherwise fill the 10 GB repo quota and evict main's warm one
+      # (chela#362 review A Medium-1). `shared-key` makes `linux-repeat` restore this very
+      # cache (same key family: shared-key, runner image, rustc, lockfile hashes) instead of
+      # starting cold on every PR. rust-cache exports CARGO_INCREMENTAL=0 (restore.ts), so
+      # every run is non-incremental. Intentional (chela#195).
+      - name: cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: ci-hosted
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           # The hosted arm of scripts/ci-target-dir.sh sets CARGO_TARGET_DIR outside the
           # workspace ($RUNNER_TEMP/target). v2.9.3 cannot use it as workspaces[].target:
           # src/config.ts:148-149 does path.join(path.resolve(root), target), which nests an
@@ -194,9 +210,10 @@ jobs:
       # FAILS (does not skip) when tmux is missing, so install it here.
       # The check is on those two paths, NOT `command -v tmux`: a tmux that exists only in
       # /usr/local/bin would pass a `command -v` check and then fail the test. On the
-      # self-hosted goko runner this step needs passwordless sudo whenever tmux is absent;
-      # the apt branch also no-ops where apt-get is missing (macOS local runs), so
-      # tools/local-gates.sh stays runnable off Linux.
+      # hosted runner `scripts/ci-provision.sh` has already installed tmux, so this exits at
+      # once; it stays as the assertion for the test's lookup paths, and because the apt branch
+      # no-ops where apt-get is missing (macOS local runs), so tools/local-gates.sh stays
+      # runnable off Linux.
       - name: install tmux for the confined-tmux test
         run: |
           if [ -x /usr/bin/tmux ] || [ -x /bin/tmux ]; then exit 0; fi
@@ -223,9 +240,10 @@ jobs:
         run: ci/test-gates-wired.sh
       - name: PR-guard workflow shape self-test (Actions-cost batch)
         run: ci/test-guard-workflow.sh
-      # CI-HOSTED Invariant (a regression guard, not a hostile-PR boundary): no job a PR-derived
-      # event starts can resolve to a self-hosted runner; the gate
-      # check names, events and draft guard are unchanged.
+      # CI-HOSTED Invariant (a regression guard, not a hostile-PR boundary): no job in this file
+      # can resolve to a self-hosted runner on any event, and every job is read-only with no
+      # secrets; bench.yml keeps its pinning; the gate check names, events and draft guard are
+      # unchanged.
       - name: runs-on split self-test (CI-HOSTED)
         run: ci/test-runs-on-split.sh
       # chela#272: the release workflow builds what users install. Its shape (tag-only triggers,
@@ -250,7 +268,7 @@ jobs:
       # not); it skips only scripts that still run as their own step. Push to main runs it in
       # full.
       - name: gate-dependency self-test
-        run: bash scripts/ci-selftest-scope.sh bash scripts/ci-heavy.sh ci/test-gate-dependencies.sh
+        run: bash scripts/ci-selftest-scope.sh ci/test-gate-dependencies.sh
       - name: claim-drift gate
         run: scripts/claim-drift-gate.sh
       - name: claim-drift self-test
@@ -270,11 +288,11 @@ jobs:
       # (same package, target and feature selection), so a separate cargo check step after
       # it only repeated that work.
       - name: cargo clippy
-        run: bash scripts/ci-heavy.sh cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo test
-        # This runner (`[self-hosted, goko]`, not GitHub's `ubuntu-latest` — that was
-        # never what `runs-on:` above named) CAN create unprivileged user namespaces
-        # (`kernel.unprivileged_userns_clone=1`). `CHELA_EXPECT_CONFINEMENT: unavailable`
+        # This runner (the GitHub-hosted ubuntu-24.04 VM; before the move to hosted CI, the
+        # self-hosted goko runner) CAN create unprivileged user namespaces (the provision step
+        # sets `kernel.apparmor_restrict_unprivileged_userns=0`). `CHELA_EXPECT_CONFINEMENT: unavailable`
         # was passing here for the wrong reason: the job PATH carried neither `/sbin` nor
         # `/usr/sbin`, so the probe's `pivot_root` call failed with `not found` (exit 127)
         # before it ever reached a real capability check, and the two end-to-end
@@ -285,10 +303,15 @@ jobs:
         # CI runs the confinement tests to completion instead of stepping over them.
         env:
           CHELA_REQUIRE_CONFINEMENT: "1"
-        # scripts/ci-test.sh: on the hosted pull_request runner it installs the pinned
+        # Runner note (chela#362 review A Medium-2): this step is nextest, one process per test.
+        # Env-mutating tests (chela#279) must also hold under plain `cargo test` (all tests of
+        # a binary in one process, threads). That runner is exercised by `linux-repeat`: x3 on
+        # every PR and x1 on every push to main. Whether `linux-repeat` is a required check
+        # is the operator's call (branch protection keys on the job id).
+        # scripts/ci-test.sh: on the hosted runner (every event) it installs the pinned
         # cargo-nextest and runs `cargo nextest run --workspace --no-fail-fast` plus the
-        # doctests; on goko (push) and locally it is plain `cargo test --workspace --locked`.
-        run: bash scripts/ci-heavy.sh bash scripts/ci-test.sh
+        # doctests; locally (tools/local-gates.sh) it is plain `cargo test --workspace --locked`.
+        run: bash scripts/ci-test.sh
       - name: LOC gate
         run: scripts/loc-gate.sh
       - name: LOC gate self-test
@@ -312,6 +335,13 @@ jobs:
           elif [ "$rc" -ne 0 ]; then
             exit "$rc"
           fi
+      # chela#362 review B Important 1: a hosted runner has no ~/repos/agents/<upstream>
+      # checkout, so the audit's pin cross-check used to be skipped with a log note. Fetch the
+      # pinned commits (public repos, by SHA, no token) so it runs again. thclaws is required.
+      # The claw-code pin is not reachable on any public ref (see the script header), so it is a
+      # named ::warning:: waiver and the next step requires thclaws only.
+      - name: fetch vendored upstreams at their pins
+        run: bash scripts/ci-fetch-upstreams.sh
       - name: vendor verify (digest + audit share one BLOBS.sha read — chela#84)
         # Expected SHA-256 of vendor/<pin>/BLOBS.sha, read from the EXPECTED_BLOBS_SHA256
         # repository variable (Settings > Actions > Variables on gobikom/chela), not from a
@@ -345,10 +375,9 @@ jobs:
         # property wrong in two different ways, both caught by review: first, `cp` into a
         # `mktemp -d` path with both scripts pointed at it — a same-uid, PR-authored
         # background process (started in an earlier, ordinary `run:` step, and not torn down
-        # between steps of the same job on this repo's self-hosted runners; see
-        # `~/ops/scripts/runner-orphan-cleanup.sh`, which exists BECAUSE such processes
-        # survive) can race a swap into the gap between two independent reads of a shared
-        # path. Then, a plain-text capture plus a SEPARATE `wc -c` read to detect embedded
+        # between steps of the same job: a hosted VM is single-use, but its steps share one VM
+        # and processes started by an earlier step survive until the job ends)
+        # can race a swap into the gap between two independent reads of a shared path. Then, a plain-text capture plus a SEPARATE `wc -c` read to detect embedded
         # NUL-byte loss — which is itself a second, independent `openat()` of the live path,
         # reintroducing exactly the shape the first fix closed (even though, unlike the first
         # version, both scripts still only ever see the ONE value `base64` captured — the
@@ -386,6 +415,8 @@ jobs:
         #   gh variable set EXPECTED_BLOBS_SHA256 -R gobikom/chela --body "$(scripts/vendor-blobs-digest.sh)"
         env:
           EXPECTED_BLOBS_SHA256: ${{ vars.EXPECTED_BLOBS_SHA256 }}
+          # Fail closed (not a log note) when the fetched thclaws upstream is missing.
+          VENDOR_AUDIT_REQUIRE_UPSTREAM: thclaws
         shell: bash
         run: |
           BLOBS_CONTENT_B64=$(base64 -w0 vendor/claw-code-f77886a/BLOBS.sha) || {
@@ -440,6 +471,93 @@ jobs:
       - name: ci-selftest-scope self-test (batch BCI)
         run: bash scripts/ci-selftest-scope.sh ci/test-ci-selftest-scope.sh
 
+  # chela#43: the "Linux run x3" verification, formerly a manual step on a self-hosted box, as a
+  # job on a GitHub-hosted VM. Builds the test binaries once, then runs the whole workspace test
+  # suite with plain `cargo test` (the threaded, one-process-per-binary runner: complementary
+  # to nextest in `check`, see the runner note there). REPEAT_COUNT is 3 on a pull_request and
+  # 1 on a push to main (the merge result still gets one threaded run; x3 is for PRs); any
+  # failing run fails the job. The runner is the literal `ubuntu-24.04`:
+  # ci/test-runs-on-split.sh (G8, G9) pins that, the `if:`, `permissions: contents: read`, the
+  # loop and skip list below, and the absence of secrets. No secrets are passed to any step.
+  linux-repeat:
+    if: (github.event_name == 'pull_request' && github.event.pull_request.draft == false) || github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    # Measured on a cold hosted VM, PR event, same image: 35m59s (run 50974842293, 3 test runs
+    # of 10m33s to 10m43s) and 39m27s (run 50984036650, 3 runs of 11m46s to 12m03s). So 36 to
+    # 39.5 min, about 4m of it setup and build, and 10% run-to-run variance. 60m is 1.5x the
+    # slower one. A push to main runs one iteration (about 16m). workflow_dispatch does not
+    # run this job (the `if:` below names pull_request and push only).
+    timeout-minutes: 60
+    env:
+      CHELA_REQUIRE_CONFINEMENT: "1"
+      REPEAT_COUNT: ${{ github.event_name == 'pull_request' && '3' || '1' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # The next four steps are byte-identical to `check`'s (ci/test-runs-on-split.sh G10
+      # fails if they drift apart).
+      - name: provision runner
+        run: bash scripts/ci-provision.sh
+      - name: toolchain
+        run: |
+          pin=$(tr -d '\r' < ci/rust-toolchain.version)
+          want="rustc $pin "
+          got=$(rustc --version)
+          case "$got" in
+            "$want"*) echo "toolchain: $got" ;;
+            *) echo "::error::rustc reports '$got', expected $pin"; exit 1 ;;
+          esac
+          cargo --version
+      - name: ensure cargo target cache dir
+        run: bash scripts/ci-target-dir.sh
+      # Restore only: this job reads the cache `check` saves on main (same shared-key) and
+      # never writes one (`save-if: "false"`), so it is warm on a PR and adds nothing to the
+      # 10 GB quota. G7 pins every rust-cache step in this file.
+      - name: cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-hosted
+          save-if: "false"
+          cache-targets: "false"
+          cache-directories: ${{ env.CARGO_TARGET_DIR }}
+          cache-bin: "false"
+      - name: install tmux for the confined-tmux test
+        run: |
+          if [ -x /usr/bin/tmux ] || [ -x /bin/tmux ]; then exit 0; fi
+          if command -v apt-get >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends tmux
+          fi
+      - name: build test binaries once
+        run: cargo test --workspace --locked --no-fail-fast --no-run
+      # REPEAT_COUNT consecutive runs of the same binaries; all always run so the log shows
+      # which failed, and the step fails if any did.
+      # Skipped, by EXACT full test path (`--exact` makes `--skip` an equality match, not a
+      # substring one, so a future test whose name merely contains these cannot be skipped by
+      # accident): two tests that hang under this threaded runner. Tracked in chela#366: remove
+      # the skips there, not here. `check` (nextest) still runs both once. G8 pins this whole
+      # step text, so a changed loop count, exit status or skip list fails the guard.
+      - name: cargo test repeat
+        run: |
+          failed=0
+          for i in $(seq 1 "$REPEAT_COUNT"); do
+            echo "::group::cargo test run $i of $REPEAT_COUNT"
+            if ! cargo test --workspace --locked --no-fail-fast -- --exact \
+                 --skip t9_text_mode_is_byte_identical_with_the_env_set \
+                 --skip text::bux_goldens::run_summary_fits_every_width; then
+              echo "::error::cargo test run $i of $REPEAT_COUNT failed"
+              failed=$((failed + 1))
+            fi
+            echo "::endgroup::"
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::$failed of $REPEAT_COUNT runs failed"
+            exit 1
+          fi
+
   # Goodhart guard 3 (approved plan): the executor must not be able to edit the benchmark
   # that grades it. PR-only — a push to main has no meaningful base to diff against.
   bench-separation:
@@ -447,8 +565,11 @@ jobs:
     # agent-devops#1109: GitHub-hosted, not self-hosted. This job never compiles — a git
     # diff and a bash self-test, 0.4 min end to end — and it was queuing behind `check` on
     # the two shared self-hosted runners (p90 36.6 min, max 55.9 min measured 2026-11-16).
+    # Pinned to the literal ubuntu-24.04 like every job here (was ubuntu-latest).
     # A fresh hosted VM has git and bash on PATH and needs nothing else these steps use.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     # No compilation in this job — a git diff and a bash self-test, both a few seconds. Five
     # minutes is already an order of magnitude of headroom.
     timeout-minutes: 5
@@ -456,6 +577,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: executor/bench separation gate
         # Refs arrive as env values, never as interpolated code. See the note above.
         # chela#647: rule B (branch-name) is NOT applied here — PR metadata must not steer a

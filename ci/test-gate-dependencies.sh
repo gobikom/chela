@@ -174,14 +174,17 @@ ci/test-release-publish.sh
 #   bench-separation-gate.sh  needs <base-ref> <head-ref>; pure bash + git
 #   gate-rules-guard.sh       needs <base-ref> <head-ref>; pure bash + git (chela#417)
 #   bench-branch-check.sh     needs <files.tsv> <count> <branch>; pure bash + grep/tr (chela#647)
-#   ci-heavy.sh               needs a command; exercised by ci/test-local-gates.sh
+#   ci-fetch-upstreams.sh     fetches the vendored upstream pins over the network into
+#                             $HOME/repos/agents (CI only): a probe run would touch the network
+#                             and the caller's home; exercised by the ci.yml step itself and
+#                             the vendor-audit REQUIRE test in ci/test-vendor-audit.sh
 #   ci-test.sh                runs the workspace tests (cargo test / nextest): invoking it
 #                             would run the whole suite, not probe a dependency; exercised by
 #                             ci/test-ci-provision.sh (P15-P17)
 #   ci-selftest-scope.sh      needs a command (no-arg run is a usage error, exit 2); bash + git
 #                             + coreutils/awk; exercised by ci/test-ci-selftest-scope.sh (batch BCI)
 NOT_DEPENDENCY_TESTABLE="
-scripts/ci-heavy.sh
+scripts/ci-fetch-upstreams.sh
 scripts/ci-selftest-scope.sh
 scripts/ci-test.sh
 scripts/bench-separation-gate.sh
@@ -663,7 +666,7 @@ fi
 # runs this harness. Built in a scratch tree with its own workflow.
 OWN="$PROBE_TREE/own"
 mkdir -p "$OWN/.github/workflows" "$OWN/ci" "$OWN/scripts"
-for s in ci/test-gate-dependencies.sh scripts/ci-heavy.sh ci/a.sh ci/b.sh ci/c.sh ci/d.sh ci/e.sh \
+for s in ci/test-gate-dependencies.sh scripts/ci-selftest-scope.sh ci/a.sh ci/b.sh ci/c.sh ci/d.sh ci/e.sh \
          ci/f.sh ci/g.sh ci/h.sh ci/i.sh ci/j.sh ci/k.sh ci/l.sh; do : > "$OWN/$s"; done
 cat > "$OWN/.github/workflows/ci.yml" <<'YML'
 on: [pull_request]
@@ -671,7 +674,7 @@ jobs:
   check:
     if: github.event_name != 'x'
     steps:
-      - run: bash scripts/ci-heavy.sh ci/test-gate-dependencies.sh
+      - run: bash scripts/ci-selftest-scope.sh ci/test-gate-dependencies.sh
       - run: ci/a.sh
       - run: bash ./ci/b.sh --flag
       - run: echo ci/c.sh

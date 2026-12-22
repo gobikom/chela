@@ -80,12 +80,15 @@ Notes. The Linux binaries are built against glibc 2.35 (Ubuntu 22.04), so they n
   `.githooks/pre-commit` export `RUSTUP_TOOLCHAIN` from the pin when it is unset; a plain
   shell can run `export RUSTUP_TOOLCHAIN=$(cat ci/rust-toolchain.version)` or
   `cargo +$(cat ci/rust-toolchain.version)`.
-- Hosted `pull_request` CI cache (`Swatinem/rust-cache`, `check` job only): caches cargo plus the
+- Hosted CI cache (`Swatinem/rust-cache`, `check` and `linux-repeat`): caches cargo plus the
   hosted `$CARGO_TARGET_DIR` through `cache-directories` (v2.9.3 joins an absolute `workspaces`
   target under the checkout, so the target cannot be a workspace target) and leaves `cache-bin`
-  off. Trade-off: the target dir is not pre-cleaned on a prefix restore or pruned at save (first
-  save ≈1.07 GB of the 10 GB cache quota); the action also exports `CARGO_INCREMENTAL=0` on
-  hosted PR builds (chela#195).
+  off. Only `check` on main writes it (`save-if` is `github.ref == 'refs/heads/main'`, so PR
+  runs never fill the quota); pull requests and `linux-repeat` (restore only, `save-if: "false"`,
+  same `shared-key`) restore it. No `if:` (guarded by `ci/test-runs-on-split.sh`, G7).
+  Trade-off: the target dir is not pre-cleaned on a prefix restore or pruned at save (first
+  save ≈1.07 GB of the 10 GB cache quota); the action also exports `CARGO_INCREMENTAL=0`
+  (chela#195).
 
 ## Bench quickstart
 
@@ -101,17 +104,20 @@ The `cargo test` step of CI is `scripts/ci-test.sh`, and its runner depends on w
 
 | Where | Command |
 | --- | --- |
-| Pull-request CI (GitHub-hosted `ubuntu-24.04`) | pinned `cargo nextest run --workspace --locked --no-fail-fast`, plus `cargo test --workspace --locked --doc` (nextest does not run doctests). nextest runs each test in its own process. |
-| Push CI (self-hosted goko), `tools/local-gates.sh`, `tools/prepush-fast.sh` (workspace scope) | threaded `cargo test --workspace --locked`: every test is a thread of one process. |
+| CI (GitHub-hosted `ubuntu-24.04`, every `ci.yml` job on pull_request, push to main and manual runs) | pinned `cargo nextest run --workspace --locked --no-fail-fast`, plus `cargo test --workspace --locked --doc` (nextest does not run doctests). nextest runs each test in its own process. |
+| `tools/local-gates.sh`, `tools/prepush-fast.sh` (workspace scope) | threaded `cargo test --workspace --locked`: every test is a thread of one process. |
 
 `tools/local-gates.sh` reads its steps from `.github/workflows/ci.yml`, so it runs `scripts/ci-test.sh`
 and takes the threaded branch off the hosted runner. `tools/prepush-fast.sh` runs `cargo test --locked`
 (`--workspace`, or `-p <crate>` for the crates the branch touches).
 
-Push keeps the threaded run because goko is provisioned by hand and keeps the proven runner
-(`scripts/ci-test.sh`). A side effect: a shared-process run is the only CI run that catches a
-test that leaks process state into another. A pull request can therefore pass under nextest while `main`
-catches a race. A test that changes process environment (`set_var`/`remove_var`) must hold under
+All of `ci.yml` runs on GitHub-hosted runners, push to main included; only `bench.yml` keeps a
+self-hosted goko run on push (benchmarks need stable hardware). The `check` job therefore runs nextest on every event;
+the threaded branch of `scripts/ci-test.sh` runs only locally, and the `linux-repeat` job runs
+the threaded `cargo test --workspace --locked` three times on a pull request and once on a push to main
+(two tests that hang there are skipped by exact name, tracked in chela#366). A shared-process run is the only
+run that catches a test that leaks process state into another, so a test that passes under nextest
+in `check` can still race there. A test that changes process environment (`set_var`/`remove_var`) must hold under
 both runners: take the crate's `test_env_lock` and restore the variable with a drop guard, or run
 the check in a child process with the variables set on the child `Command` only. Never a bare
 `set_var`. The rule is also stated in the header of `scripts/ci-test.sh`.
