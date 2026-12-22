@@ -2298,15 +2298,18 @@ mod tests {
     const SMALL_BOUND: Duration = Duration::from_secs(5);
     /// Measurement rounds for `scales_linearly`; each round only adds samples.
     const SCALE_ROUNDS: usize = 8;
-    /// After `SCALE_MIN_ROUNDS` rounds, a still-failing check stops once it has run this long,
-    /// so a real quadratic reports well under a minute instead of running every round. A
-    /// passing check never reaches this: it stops at its first passing round.
-    const SCALE_BUDGET: Duration = Duration::from_secs(20);
+    /// After `SCALE_MIN_ROUNDS` rounds, a still-failing check stops once it has run for its
+    /// budget, so a real quadratic reports well under a minute instead of running every round.
+    /// A passing check never reaches this: it stops at its first passing round. The budget is
+    /// `SCALE_BUDGET_ROUNDS` times the measured small-size round (never under this floor), so
+    /// a loaded host that slows every sample also stretches the budget (chela#370).
+    const SCALE_BUDGET_FLOOR: Duration = Duration::from_secs(20);
+    const SCALE_BUDGET_ROUNDS: u32 = 30;
     const SCALE_MIN_ROUNDS: usize = 3;
 
     /// Why `scales_linearly` failed. `big` is `None` when the small size already overran.
-    /// `ratio` is the measured big/small time ratio (0 when there is no big sample), so a
-    /// flake shows how far over the bound it was.
+    /// `ratio` is the measured big/small time ratio (0 when there is no big sample or no small
+    /// one), so a flake shows how far over the bound it was.
     #[derive(Debug, PartialEq)]
     struct ScaleFail {
         small: Duration,
@@ -2316,7 +2319,12 @@ mod tests {
 
     impl ScaleFail {
         fn new(small: Duration, big: Option<Duration>) -> Self {
-            let ratio = big.map_or(0.0, |b| b.as_secs_f64() / small.as_secs_f64().max(1e-9));
+            // No ratio without both samples: a zero small time (the 1 MiB ceiling has no
+            // small-size run) would divide by ~0 and print a meaningless ~3e10 (chela#370).
+            let ratio = match big {
+                Some(b) if !small.is_zero() => b.as_secs_f64() / small.as_secs_f64(),
+                _ => 0.0,
+            };
             Self { small, big, ratio }
         }
     }
@@ -2329,15 +2337,42 @@ mod tests {
     /// every sample of every round to fail it, while a real quadratic fails all rounds. A
     /// small-size run over `SMALL_BOUND`, or a big-size run over `HANG_BOUND`, fails at once.
     fn scales_linearly(
-        mut run: impl FnMut(usize) -> Duration,
+        run: impl FnMut(usize) -> Duration,
         small: usize,
         big: usize,
         ratio: u32,
     ) -> Result<(), ScaleFail> {
+        let origin = std::time::Instant::now();
+        scales_linearly_with(run, small, big, ratio, SCALE_BUDGET_FLOOR, || {
+            origin.elapsed()
+        })
+    }
+
+    /// The wall budget of a still-failing check: `SCALE_BUDGET_ROUNDS` times the wall time of
+    /// its first small-size round, and never under `floor` (chela#370).
+    fn scale_budget(small_round: Duration, floor: Duration) -> Duration {
+        small_round.saturating_mul(SCALE_BUDGET_ROUNDS).max(floor)
+    }
+
+    /// `scales_linearly` with the budget floor and the wall clock given (time since any fixed
+    /// origin), so a test can drive both without sleeping (chela#370).
+    fn scales_linearly_with(
+        mut run: impl FnMut(usize) -> Duration,
+        small: usize,
+        big: usize,
+        ratio: u32,
+        floor: Duration,
+        mut clock: impl FnMut() -> Duration,
+    ) -> Result<(), ScaleFail> {
         let (mut s, mut b) = (Duration::MAX, Duration::MAX);
-        let started = std::time::Instant::now();
+        let started = clock();
+        let mut budget = floor;
         for round in 1..=SCALE_ROUNDS {
+            let round_start = clock();
             s = s.min(best_of_bounded(|| run(small), 3, SMALL_BOUND));
+            if round == 1 {
+                budget = scale_budget(clock() - round_start, floor);
+            }
             if s > SMALL_BOUND {
                 return Err(ScaleFail::new(s, None));
             }
@@ -2349,7 +2384,7 @@ mod tests {
                     Ok(())
                 };
             }
-            if round >= SCALE_MIN_ROUNDS && started.elapsed() > SCALE_BUDGET {
+            if round >= SCALE_MIN_ROUNDS && clock() - started > budget {
                 break;
             }
         }
@@ -2411,6 +2446,86 @@ mod tests {
         };
         assert!(scales_linearly(hang, 16_000, 128_000, 16).is_err());
         assert_eq!(calls, 3 + 1);
+    }
+
+    /// chela#370: the wall budget is a multiple of the measured small-size round, so a load
+    /// that slows every sample cannot cut the later rounds that absorb the noise. The floor
+    /// still holds when the round is fast.
+    #[test]
+    fn scale_budget_follows_the_small_round_with_a_floor() {
+        let floor = SCALE_BUDGET_FLOOR;
+        assert_eq!(scale_budget(Duration::from_millis(100), floor), floor);
+        assert_eq!(
+            scale_budget(Duration::from_secs(2), floor),
+            Duration::from_secs(60)
+        );
+        assert_eq!(scale_budget(Duration::ZERO, floor), floor);
+        assert_eq!(scale_budget(Duration::MAX, floor), Duration::MAX);
+    }
+
+    /// chela#370: a check whose early rounds are all loaded and whose later round is quiet
+    /// passes, even when the elapsed time is already over the floor. The clock is a fake one
+    /// that every sample advances by 10 ms, so the test is exact on any host. With the old
+    /// fixed budget (the floor alone) this stops after round 3 and fails.
+    #[test]
+    fn a_late_quiet_round_is_not_cut_by_the_floor() {
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let mut big_calls = 0;
+        let run = |n: usize| {
+            now.set(now.get() + Duration::from_millis(10));
+            if n < 100_000 {
+                return Duration::from_micros(n as u64);
+            }
+            big_calls += 1;
+            // Rounds 1 to 3 (2 big samples each) are loaded; round 4 is quiet.
+            if big_calls <= 6 {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_micros(n as u64)
+            }
+        };
+        // Round 1 small = 3 x 10 ms, so the budget is 900 ms; rounds 1 to 3 end at 150 ms
+        // (over the 1 ms floor, under the budget), round 4 passes.
+        let floor = Duration::from_millis(1);
+        let got = scales_linearly_with(run, 16_000, 128_000, 16, floor, || now.get());
+        assert_eq!(got, Ok(()));
+        assert_eq!(big_calls, 8);
+    }
+
+    /// chela#370: the budget still ends a check that keeps failing. On the fake clock a small
+    /// sample takes 10 ms, so the budget is 30 x 30 ms = 900 ms. Big samples of 10 ms make
+    /// 150 ms by round 3 (under the budget), so all 8 rounds run. Big samples of 1 s make
+    /// about 6 s by round 3 (over it), so the check stops after round 3.
+    #[test]
+    fn a_failing_check_stops_once_over_its_budget() {
+        let rounds = |big_ms: u64| {
+            let now = std::cell::Cell::new(Duration::ZERO);
+            let mut big_calls = 0;
+            let run = |n: usize| {
+                let big = n > 100_000;
+                big_calls += usize::from(big);
+                now.set(now.get() + Duration::from_millis(if big { big_ms } else { 10 }));
+                // Never linear: the big size reports 20 s against 10 ms.
+                Duration::from_millis(if big { 20_000 } else { 10 })
+            };
+            let floor = Duration::from_millis(1);
+            let got = scales_linearly_with(run, 16_000, 128_000, 16, floor, || now.get());
+            assert!(got.is_err());
+            big_calls / 2
+        };
+        assert_eq!(rounds(10), 8);
+        assert_eq!(rounds(1000), 3);
+    }
+
+    /// chela#370: a failure with no small-size run (the 1 MiB ceiling) has no ratio. It
+    /// used to divide by ~0 and print ~3e10.
+    #[test]
+    fn a_failure_without_a_small_time_has_no_ratio() {
+        let fail = ScaleFail::new(Duration::ZERO, Some(HANG_BOUND + Duration::from_secs(1)));
+        assert_eq!(fail.ratio, 0.0, "{fail:?}");
+        let fail = ScaleFail::new(Duration::from_secs(2), Some(Duration::from_secs(40)));
+        assert_eq!(fail.ratio, 20.0);
+        assert_eq!(ScaleFail::new(Duration::from_secs(2), None).ratio, 0.0);
     }
 
     // chela#1295 (tester round 3, F4): every adversarial shape scrubs in linear time. The

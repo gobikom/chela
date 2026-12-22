@@ -574,29 +574,70 @@ fn t8_env_unset_stream_json_matches_the_base_golden() {
     }
 }
 
+/// Runs `body` on its own thread and fails the test when it has not finished within `limit`,
+/// so a stuck test fails fast with a clear message instead of burning the whole CI job
+/// timeout (chela#366: t9 hung under the threaded runner with no proven root cause). A panic
+/// in `body` is re-raised here unchanged. The stuck thread is left behind; the process ends
+/// with the test run.
+fn within(limit: Duration, what: &str, body: impl FnOnce() + Send + 'static) {
+    let (done, finished) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        body();
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(limit) {
+        Ok(()) => thread.join().expect("joined"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(thread.join().expect_err("a body that did not finish"))
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("{what} did not finish within {limit:?}"),
+    }
+}
+
+/// chela#366: a body that never finishes fails the test instead of hanging it.
+#[test]
+#[should_panic(expected = "stuck body did not finish within")]
+fn a_stuck_body_fails_fast_instead_of_hanging() {
+    within(Duration::from_millis(100), "stuck body", || {
+        std::thread::sleep(Duration::from_secs(30))
+    });
+}
+
+/// chela#366: a panic in the body reaches the test unchanged.
+#[test]
+#[should_panic(expected = "boom from the body")]
+fn a_panicking_body_is_reraised_by_within() {
+    within(Duration::from_secs(10), "panicking body", || {
+        panic!("boom from the body")
+    });
+}
+
 /// T9 (AC-A3, B9): text mode over a pipe ignores `CHELA_INPUT_EVENTS=1`:
 /// stdout and stderr are the same bytes as with it unset (digits normalised,
 /// since the text renderer prints clock times and durations).
 #[test]
 fn t9_text_mode_is_byte_identical_with_the_env_set() {
-    let digits = |bytes: Vec<u8>| -> Vec<u8> {
-        bytes
-            .into_iter()
-            .map(|b| if b.is_ascii_digit() { b'0' } else { b })
-            .collect()
-    };
-    let bin = env!("CARGO_BIN_EXE_chela");
-    let (out_unset, err_unset) = two_prompt_session(bin, "t9u", Format::Text, None);
-    let (out_set, err_set) = two_prompt_session(bin, "t9s", Format::Text, Some("1"));
-    assert!(!out_unset.is_empty(), "the text session printed nothing");
-    assert_eq!(
-        String::from_utf8_lossy(&digits(out_set)),
-        String::from_utf8_lossy(&digits(out_unset)),
-        "text stdout changed with the env set"
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&digits(err_set)),
-        String::from_utf8_lossy(&digits(err_unset)),
-        "text stderr changed with the env set"
-    );
+    // A hang under the threaded runner was never explained (chela#366); bound it.
+    within(Duration::from_secs(120), "t9", || {
+        let digits = |bytes: Vec<u8>| -> Vec<u8> {
+            bytes
+                .into_iter()
+                .map(|b| if b.is_ascii_digit() { b'0' } else { b })
+                .collect()
+        };
+        let bin = env!("CARGO_BIN_EXE_chela");
+        let (out_unset, err_unset) = two_prompt_session(bin, "t9u", Format::Text, None);
+        let (out_set, err_set) = two_prompt_session(bin, "t9s", Format::Text, Some("1"));
+        assert!(!out_unset.is_empty(), "the text session printed nothing");
+        assert_eq!(
+            String::from_utf8_lossy(&digits(out_set)),
+            String::from_utf8_lossy(&digits(out_unset)),
+            "text stdout changed with the env set"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&digits(err_set)),
+            String::from_utf8_lossy(&digits(err_unset)),
+            "text stderr changed with the env set"
+        );
+    });
 }
