@@ -259,6 +259,12 @@ struct Balance {
     running: i64,
     /// Charges of children of an earlier generation that are still running (chela#145 item 3).
     live_reserved: i64,
+    /// Micro-USD of reserves leaked by [`ChildReserve::leak`] over the life of this guard. It
+    /// only grows: a leaked reserve is never freed, so it stays inside `live_reserved` (or
+    /// `running`) for good.
+    leaked: i64,
+    /// The part of `leaked` an earlier [`TaskGuard::reset`] already reported.
+    leaked_reported: i64,
     generation: u64,
 }
 
@@ -293,9 +299,16 @@ impl Balance {
 /// What [`TaskGuard::reset`] left held for live children (chela#47.1, A2 D1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResetOutcome {
-    /// Micro-USD still held by children not yet started or still running: the new task's
-    /// remaining allowance is the cap less this, until each such child ends.
+    /// Micro-USD held by children not yet started or still running, NOT counting leaked
+    /// reserves (see [`Self::leaked`]): each is freed when its child is confirmed reaped.
     pub held_by_live_children: i64,
+    /// Micro-USD of reserves leaked over the life of the guard (never freed, so this only
+    /// grows). The new task's remaining allowance is the cap less `held_by_live_children` and
+    /// this, for good. Zero when nothing leaked.
+    pub leaked: i64,
+    /// The part of [`Self::leaked`] that leaked since the previous `reset`, so a caller can
+    /// report a leak once instead of at every later task end. Zero when nothing new leaked.
+    pub newly_leaked: i64,
 }
 
 /// A read-only view of the task balance, for tests under the `test-hooks` feature (chela#47.4).
@@ -430,8 +443,13 @@ impl TaskGuard {
         balance.running = 0;
         balance.spent = 0;
         balance.generation += 1;
+        let held = balance.carved.saturating_add(balance.live_reserved);
+        let newly_leaked = balance.leaked.saturating_sub(balance.leaked_reported);
+        balance.leaked_reported = balance.leaked;
         ResetOutcome {
-            held_by_live_children: balance.carved.saturating_add(balance.live_reserved),
+            held_by_live_children: held.saturating_sub(balance.leaked).max(0),
+            leaked: balance.leaked,
+            newly_leaked,
         }
     }
 
@@ -560,6 +578,17 @@ pub struct ChildReserve {
     guard: std::sync::Arc<TaskGuard>,
     micros: i64,
     generation: u64,
+}
+
+impl ChildReserve {
+    /// Keep the reserve charged for the life of the process (fail closed), and record that it
+    /// leaked so a reset can say so. For a child not confirmed reaped.
+    pub fn leak(self) {
+        let mut balance = self.guard.lock_balance();
+        balance.leaked = balance.leaked.saturating_add(self.micros);
+        drop(balance);
+        std::mem::forget(self);
+    }
 }
 
 impl Drop for ChildReserve {
@@ -2224,12 +2253,56 @@ mod tests {
         drop(zero);
     }
 
+    /// chela#353: a leaked reserve is reported by `reset` and stays held; a freed one is not.
+    #[test]
+    fn leaked_reserve_is_reported_and_stays_held() {
+        let db = Db::new();
+        let guard = guard10(&db);
+        let freed = guard.carve(Some(2)).unwrap().charge();
+        assert_eq!(guard.reset().leaked, 0);
+        drop(freed);
+        guard.carve(Some(4)).unwrap().charge().leak();
+        let outcome = guard.reset();
+        assert_eq!(
+            (
+                outcome.held_by_live_children,
+                outcome.leaked,
+                outcome.newly_leaked
+            ),
+            (0, 4, 4)
+        );
+        // The leak is lifetime and monotonic: still held, still counted, but reported once.
+        let again = guard.reset();
+        assert_eq!(
+            (
+                again.held_by_live_children,
+                again.leaked,
+                again.newly_leaked
+            ),
+            (0, 4, 0)
+        );
+        assert_eq!(guard.remaining(), Some(6));
+        // A live child and a later leak are told apart; the live one is not counted as leaked.
+        let live = guard.carve(Some(1)).unwrap().charge();
+        guard.carve(Some(2)).unwrap().charge().leak();
+        let mixed = guard.reset();
+        assert_eq!(
+            (
+                mixed.held_by_live_children,
+                mixed.leaked,
+                mixed.newly_leaked
+            ),
+            (1, 6, 2)
+        );
+        drop(live);
+    }
+
     /// A2-B1 (I2-budget across resets): a reset while a charged child runs keeps its charge
     /// reserved, so the new task's spend plus every live reserve stays within the cap; when the
-    /// child ends its reserve is freed and the new task's own spend is untouched. Mutation: a
-    /// reset that drops `running` instead of moving it to `live_reserved` reds this.
+    /// child is confirmed reaped its reserve is freed and the new task's own spend is untouched.
+    /// Mutation: a reset that drops `running` instead of moving it to `live_reserved` reds this.
     #[test]
-    fn a2_b1_reset_keeps_a_running_child_reserved_until_it_ends() {
+    fn a2_b1_reset_keeps_a_running_child_reserved_until_it_is_confirmed_reaped() {
         let db = Db::new();
         let guard = guard10(&db);
         let running = guard.carve(Some(4)).unwrap().charge();

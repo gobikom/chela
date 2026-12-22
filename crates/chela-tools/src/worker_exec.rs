@@ -1226,7 +1226,8 @@ mod tests {
         let result = wait_result(&mut worker, &handle);
         assert_eq!(result.exit_reason, "wait_failed", "{result:?}");
         assert_eq!(guard.remaining(), Some(50), "the carve stays charged");
-        assert_eq!(guard.reset().held_by_live_children, 50);
+        let outcome = guard.reset();
+        assert_eq!((outcome.held_by_live_children, outcome.leaked), (0, 50));
         assert_eq!(guard.remaining(), Some(50), "and across another reset");
     }
 

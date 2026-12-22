@@ -146,11 +146,19 @@ pub(crate) fn run_pool<W: Worker>(
             if !was_active[i]
                 && (!clean
                     || carves_block(ceiling, &slots)
-                    || live_lease_expired(&watch, &cfg, &slots, stderr, redactor))
+                    || (!SKIP_EXPIRY_CHECK.with(std::cell::Cell::get)
+                        && live_lease_expired(&watch, &cfg, &slots, stderr, redactor)))
             {
                 continue;
             }
+            // The leases live siblings hold are never swept by this slot (chela#338): the
+            // check above is a snapshot, a stall can expire a lease right after it.
+            let owned: Vec<i64> = (0..slots.len())
+                .filter(|&j| j != i)
+                .filter_map(|j| slots[j].sup.active_task_id())
+                .collect();
             let slot = &mut slots[i];
+            slot.sup.set_reclaim_exclude(owned);
             // After a terminal signal only an active slot keeps ticking: no new lease.
             if Instant::now() < slot.due || (token.is_cancelled() && !slot.active) {
                 clean &= !was_active[i];
@@ -244,6 +252,9 @@ pub(crate) fn run_pool<W: Worker>(
         }
     }
 }
+
+// Test seam: pretend the expiry check above passed just before a stall expired a lease.
+thread_local!(static SKIP_EXPIRY_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 /// Whether any active slot's own lease has expired in the ledger: an idle slot's
 /// `reclaim_expired` sweeps the whole queue and would requeue it while that worker still runs.
@@ -985,6 +996,58 @@ mod tests {
         let db = open(&env.path);
         let starts = ledger::events_of_kind(&db, 2, EventKind::DispatchStarted).unwrap();
         assert_eq!(starts.len(), 2, "expired once, then run again: {err}");
+    }
+
+    /// T13 (chela#338): the pool's expiry check passed, then a stall expired slot 1's lease
+    /// before idle slot 0 swept. The sweep must leave that lease to its owner: the task never
+    /// has two workers, and slot 1 (refused on heartbeat) cancels before it runs again.
+    #[test]
+    fn t13_a_sweep_after_the_check_never_reclaims_a_stalled_siblings_lease() {
+        SKIP_EXPIRY_CHECK.with(|f| f.set(true));
+        let env = env_with(3, 3);
+        let shared = Arc::new(Shared::default());
+        let permits: Vec<_> = (0..3).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let workers = permits
+            .iter()
+            .map(|p| Held::new(&shared, false).with_own(p))
+            .collect();
+        let driver = {
+            let (shared, permits) = (Arc::clone(&shared), permits.clone());
+            std::thread::spawn(move || {
+                wait_until("three dispatches", || {
+                    shared.started.load(Ordering::SeqCst) >= 3
+                });
+                permits[0].store(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(300));
+                permits[2].store(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(600));
+                permits.iter().for_each(|p| p.store(1000, Ordering::SeqCst));
+            })
+        };
+        let clock = StepCadence(std::sync::atomic::AtomicU64::new(0));
+        let tune = Tune {
+            cadence: &clock,
+            poll_ms: 50,
+            expire: Some((3, 2)),
+        };
+        let (exit, err) = pool_with(
+            &env,
+            workers,
+            &ceiling(None),
+            &CancellationToken::new(),
+            Duration::from_secs(1),
+            3,
+            tune,
+        );
+        SKIP_EXPIRY_CHECK.with(|f| f.set(false));
+        driver.join().unwrap();
+        assert_eq!(exit, SupervisorExit::Code(ExitCode::Clean), "{err}");
+        assert_eq!(
+            shared.max_per_task.load(Ordering::SeqCst),
+            1,
+            "a task ran on two workers at once: {err}"
+        );
+        assert_eq!(statuses(&env), vec![TaskStatus::Done; 3], "{err}");
     }
 
     /// T12: grace expiry with two slots still active returns the signal exit (130) and drops

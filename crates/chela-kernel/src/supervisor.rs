@@ -336,6 +336,9 @@ pub struct Supervisor<'a, W: Worker> {
     /// The most recent committed nudge attempt `(task_id, n, outcome)`, drained by
     /// [`Self::take_last_nudge`] (P6-e2a: a same-tick renewal returns `Renewed`).
     last_nudge: Option<(i64, u32, NudgeKind)>,
+    /// Task ids the idle sweep must not reclaim: leases held by live sibling slots of the
+    /// same driver (chela#338). Empty (the default) is the plain sweep.
+    reclaim_exclude: Vec<i64>,
     active: Option<Active<W::Handle>>,
     // Observation retries may outlive the active dispatch and its terminal write.
     pending_obs: VecDeque<BudgetObservation>,
@@ -520,6 +523,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             gate: Composed::new(Vec::new()),
             nudge: None,
             last_nudge: None,
+            reclaim_exclude: Vec::new(),
             active: None,
             pending_obs: VecDeque::new(),
             #[cfg(test)]
@@ -566,6 +570,19 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         self.last_nudge.take()
     }
 
+    /// The task id of the active dispatch, if any (a pool reads it to protect the lease from
+    /// its siblings' sweeps).
+    #[must_use]
+    pub fn active_task_id(&self) -> Option<i64> {
+        self.active.as_ref().map(|a| a.job.task_id)
+    }
+
+    /// Set the task ids this supervisor's idle sweep leaves alone (chela#338): the leases live
+    /// sibling slots of the same driver hold. Replaces the previous set.
+    pub fn set_reclaim_exclude(&mut self, owned: Vec<i64>) {
+        self.reclaim_exclude = owned;
+    }
+
     /// Advance the supervisor one step (see the module documentation for the order).
     ///
     /// # Errors
@@ -577,7 +594,12 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         let outcome = if self.active.is_none() {
             // Sweep our own (cwd, queue) before leasing: the first tick and every idle tick.
             self.ledger
-                .reclaim_expired(&self.cfg.cwd, &self.cfg.queue, &self.cfg.owner)
+                .reclaim_expired_excluding(
+                    &self.cfg.cwd,
+                    &self.cfg.queue,
+                    &self.cfg.owner,
+                    &self.reclaim_exclude,
+                )
                 .map_err(SupervisorError::Ledger)?;
             self.lease_and_dispatch()?
         } else {
