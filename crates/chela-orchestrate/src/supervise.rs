@@ -652,7 +652,6 @@ mod retry_tests {
         later_sid: &str,
         first_exit: i32,
     ) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = root.join("fake-chela");
         let script = r#"#!/bin/sh
 for a in "$@"; do printf '%s\0' "$a"; done >> ARGV
@@ -677,8 +676,7 @@ exit 0
         .replace("FIRST_SID", first_sid)
         .replace("LATER_SID", later_sid)
         .replace("FIRST_EXIT", &first_exit.to_string());
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&path, script);
         path
     }
 
@@ -846,12 +844,10 @@ exit 0
     #[cfg(unix)]
     #[test]
     fn supervise_outcome_is_none_without_a_result_file() {
-        use std::os::unix::fs::PermissionsExt;
         let root = fresh_root("s4");
         let bin = root.join("fake-chela");
         // Exits 0 and writes no result file at all.
-        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&bin, "#!/bin/sh\nexit 0\n");
         let mut a = args(bin.to_str().unwrap(), &root);
         a.prompt = "p".to_string();
 
@@ -867,7 +863,6 @@ exit 0
     #[cfg(unix)]
     #[test]
     fn supervise_ignores_a_stale_result_at_the_migration_links_name() {
-        use std::os::unix::fs::PermissionsExt;
         let root = fresh_root("s5");
         let (argv, count) = (root.join("argv"), root.join("count"));
         let bin = root.join("fake-chela");
@@ -891,8 +886,7 @@ exit 0
 "#
         .replace("ARGV", &argv.display().to_string())
         .replace("COUNT", &count.display().to_string());
-        std::fs::write(&bin, script).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&bin, script);
         // The stale file at link 1's exact name, as an earlier run would leave it.
         std::fs::write(root.join("result-1.json"), r#"{"session_id":"stale"}"#).unwrap();
         let mut a = args(bin.to_str().unwrap(), &root);
@@ -928,7 +922,6 @@ exit 0
     #[cfg(unix)]
     #[test]
     fn supervise_fails_closed_when_the_result_path_cannot_be_cleared() {
-        use std::os::unix::fs::PermissionsExt;
         let root = fresh_root("s6");
         let argv = root.join("argv");
         let (count, bin) = (root.join("count"), root.join("fake-chela"));
@@ -938,8 +931,7 @@ printf '\036' >> ARGV
 exit 0
 "#
         .replace("ARGV", &argv.display().to_string());
-        std::fs::write(&bin, script).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(&bin, script);
         // `remove_file` on a directory fails with a non-NotFound error.
         std::fs::create_dir(root.join("result-0.json")).unwrap();
         let mut a = args(bin.to_str().unwrap(), &root);

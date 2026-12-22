@@ -43,6 +43,30 @@ pub(crate) fn argv_calls(path: &Path) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Write `content` to `path` as an executable fake (chela#384).
+///
+/// Never `fs::write` + `chmod` + exec in-process: tests run threaded in one process, and
+/// any other test's `fork` that lands while this thread holds the script open for write
+/// copies that descriptor into the child until its `exec`. Executing the script in that
+/// window fails with ETXTBSY ("Text file busy"), the supervisor reports a failed spawn
+/// (exit 10), and the test flakes. The script is instead created by a short-lived child
+/// (`install`), whose write descriptor never exists in this process, so no sibling fork
+/// can inherit it. The staging copy is never executed, so a leaked handle on it is harmless.
+#[cfg(unix)]
+pub(crate) fn write_executable(path: &Path, content: impl AsRef<[u8]>) {
+    let staging = path.with_extension("staging");
+    std::fs::write(&staging, content).unwrap();
+    let status = std::process::Command::new("install")
+        .arg("-m")
+        .arg("755")
+        .arg(&staging)
+        .arg(path)
+        .status()
+        .expect("spawn install");
+    assert!(status.success(), "install -m 755 failed for {path:?}");
+    let _ = std::fs::remove_file(&staging);
+}
+
 /// A fresh per-test directory under the system temp dir.
 #[cfg(unix)]
 pub(crate) fn fresh_root(tag: &str) -> PathBuf {
