@@ -1320,7 +1320,10 @@ chela-providers = 12637
 # 12245 -> 12261 (chela#338, synced over #357, Refs #282, Refs #43): reclaim_expired_excluding and the pool live-slot exclusion. Measured via scripts/loc-gate.sh.
 # 12261 -> 12289 (chela#353, synced over #359 #360, Refs #347, Refs #43): kernel-owned reap binding, leak accounting and tests. Measured via scripts/loc-gate.sh.
 # 12289 -> 12296 (chela#73, Refs #75 #76 #77, Refs #43): the attachment-scan window on the redactor and the public chars-per-token constant the attachment estimate uses. Measured via scripts/loc-gate.sh.
-chela-context = 12296
+# 12296 -> 12306 (chela#66 incl. fix round 1, synced over #73, Refs #67 #54, Refs #43): display sinks replay main rules alone for main spans. Measured via scripts/loc-gate.sh.
+# 12306 -> 12395 (chela#66, Refs #67 #54, Refs #43): fix round 2: every display sink runs through one combinator, main stages first, new masks placed by origin. Measured via scripts/loc-gate.sh.
+# 12395 -> 12403 (chela#66, Refs #67 #54, Refs #43): fix round 3: the forms with separators deleted are read on main's output only. Measured via scripts/loc-gate.sh.
+chela-context = 12403
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1594,8 +1597,11 @@ chela-policy = 4768
 # 9280 -> 9284 (chela#80 items 10 and 11, synced over #342 and #344, Refs #43): session forced exit restores the tty before kill_all, honest missed-flush report, docs. Measured via scripts/loc-gate.sh.
 # 9284 -> 9292 (chela#281 part b incl. round 1, synced over #343 and #345, Refs #43): /tasks passthrough and command_reply event, rendered and scrubbed in chela-tui. Measured via scripts/loc-gate.sh.
 # 9292 -> 9325 (chela#73, Refs #75 #76 #77, Refs #43): the prompt attachments member in the session spool reader. Measured via scripts/loc-gate.sh.
-# 9325 -> 9383 (chela#51, Refs #65): the set_model frame kind, its not_permitted refusal and name-shape check in the session spool reader, and the model_switch_result event. Measured via scripts/loc-gate.sh.
-chela-transport = 9383
+# 9325 -> 9886 (chela#66 incl. fix round 1, synced over #73, Refs #67 #54, Refs #43): structural block-scalar and next-line masking, escaped-break normalisation, marker provenance, main pipeline first with new masks mapped by byte origin, linear block scan. Measured via scripts/loc-gate.sh.
+# 9886 -> 10087 (chela#66, Refs #67 #54, Refs #43): fix round 2: origin placement for multi-stage sinks, scalar-only next-line values, flat block rule, scoped main-only switch. Measured via scripts/loc-gate.sh.
+# 10087 -> 10109 (chela#66, Refs #67 #54, Refs #43): fix round 3: the alignment prefers a place where a new span ends. Measured via scripts/loc-gate.sh.
+# 10109 -> 10167 (chela#51, synced over #365, Refs #65): the set_model frame kind, its not_permitted refusal and name-shape check in the session spool reader, and the model_switch_result event. Measured via scripts/loc-gate.sh.
+chela-transport = 10167
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -1606,7 +1612,9 @@ chela-rpc = 1177
 # 2026-10-09, chela#649). T1 itself measures far below it; the rest is drawn by T2-T6 under this same
 # cap, none of which may raise it without its own justification. The total table rose by exactly this C.
 # 3950 -> 3959 (chela#281 part b incl. round 1, synced over #343 and #345, Refs #43): /tasks passthrough and command_reply event, rendered and scrubbed in chela-tui. Measured via scripts/loc-gate.sh.
-chela-tui = 3959
+# 3959 -> 3996 (chela#66 incl. fix round 1, synced over #73, Refs #67 #54, Refs #43): escaped-break word start, marker-run exemption and legacy reference switch for the superset test. Measured via scripts/loc-gate.sh.
+# 3996 -> 4001 (chela#66, Refs #67 #54, Refs #43): fix round 2: legacy and new spans merged once. Measured via scripts/loc-gate.sh.
+chela-tui = 4001
 # 530 -> 545 (chela#181): CHELA_EVENT_LOG CLI wiring (build_emitter + the Event::Compact tee
 # in StreamObserver::on_compact). Path/timestamp resolution itself lives in chela-kernel and
 # the emitter tee in chela-transport, both far under budget — this is only the CLI glue that
