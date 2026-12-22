@@ -6,12 +6,28 @@
 //!
 //! chela#327: a registration whose worktree dir was removed without `git worktree prune` still
 //! validates when an untrusted repo is later placed at the same path with a gitfile naming it
-//! (git itself only checks that the back-pointer target exists). The structural binding is a
-//! time order only the real `git worktree add` can satisfy: the gitfile's ctime (the kernel
-//! sets it and userspace can only move it forward, unlike mtime or macOS birthtime) must not
-//! be later than the mtime of `G/HEAD`, which lives in C where the confined child cannot
-//! write. A gitfile created after the registration went quiet fails it, and so does any case
-//! we cannot decide (no HEAD, a worktree added with `--no-checkout`, odd file types): no grant.
+//! (git itself only checks that the back-pointer target exists). As defence in depth the
+//! gitfile's ctime (the kernel sets it and userspace can only move it forward, unlike mtime or
+//! macOS birthtime) must not be later than the mtime of `G/HEAD`, which lives in C where the
+//! confined child cannot write. Anything we cannot decide (no HEAD, odd file types) is no grant.
+//!
+//! Threat model of that check. It stops: a clone or extract (new file, new ctime) at a stale
+//! registration path. It does NOT stop, and is not meant to: (I1) a directory that already
+//! existed before the registration and is then `mv`ed onto the path, because a directory rename
+//! keeps the child's ctime; (M1) `git branch -m` (or any git write that rewrites `G/HEAD`) run in
+//! C by the user, which refreshes the stale registration's HEAD. Both need an attacker-prepared
+//! tree plus a predicted registration name, or a user action in C. The impact of either is
+//! read-only access to C's git data (refs, objects, config); nothing in C becomes writable.
+//! No further timestamp heuristics are planned.
+//!
+//! Fail-closed side effects on a LEGITIMATE worktree: anything that bumps the gitfile's ctime
+//! without rewriting `G/HEAD` silently drops the grant (chmod, touch, xattr or quarantine
+//! changes on `.git`, `git worktree move`, `git worktree repair`, restoring from a backup). The
+//! child then sees a plain permission denied on C; no diagnostic is emitted, because the crate
+//! has no logging facility and refusals elsewhere in this module are silent too. To re-arm, make
+//! git rewrite `G/HEAD` (any `git checkout` or `git switch` in the worktree). Whether
+//! `git worktree add --no-checkout` keeps the grant depends on git's write order; current git
+//! (2.54) keeps it.
 //!
 //! Known limit (Q8): `objects/info/alternates` targets are not granted, so a repository that
 //! borrows objects from another directory still cannot read them from inside the sandbox.
@@ -527,11 +543,20 @@ pub(super) mod tests {
         let (main, home) = (base.join("main"), base.join("home"));
         mkdir(&home);
         mkdir(&main);
-        if !git(&main, &["init", "-q"])
-            || !git(&main, &["commit", "-q", "--allow-empty", "-m", "i"])
-        {
-            return; // no usable git on this host
+        let has_git = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_git {
+            eprintln!("skipping b327 real-git test: git is not installed");
+            return;
         }
+        // git exists: a failure from here on is a broken host or a real regression, not a skip.
+        assert!(git(&main, &["init", "-q"]), "git init failed");
+        assert!(
+            git(&main, &["commit", "-q", "--allow-empty", "-m", "i"]),
+            "git commit failed"
+        );
         for i in 0..8 {
             let wt = base.join(format!("wt{i}"));
             assert!(git(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]));
@@ -544,7 +569,9 @@ pub(super) mod tests {
         let wt = base.join("wt0");
         let gitfile = fs::read_to_string(wt.join(".git")).unwrap();
         fs::remove_dir_all(&wt).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Longer than the coarsest timestamp granularity (1 s: HFS+, ext3, some network
+        // filesystems), so the recreated gitfile is strictly newer than the registration.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
         mkdir(&wt);
         put(&wt.join(".git"), &gitfile);
         assert_eq!(
