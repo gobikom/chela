@@ -406,6 +406,7 @@ ok "notice: both pins present, claw-code recorded as MIT only"
 pin_checked=0
 pin_resolved=0
 pin_skipped=0
+pin_resolved_names=","
 while IFS='|' read -r _ name repo sha _ _; do
   name=$(echo "$name" | xargs)
   sha=$(echo "$sha" | sed 's/`//g' | xargs)
@@ -435,6 +436,7 @@ while IFS='|' read -r _ name repo sha _ _; do
     pin_skipped=$((pin_skipped + 1))
   elif git -C "$local_repo" cat-file -e "${sha}^{commit}" 2>/dev/null; then
     pin_resolved=$((pin_resolved + 1))
+    pin_resolved_names="$pin_resolved_names,$name,"
   else
     fail "MANIFEST pin for $name ($sha) does not resolve at $local_repo"
   fi
@@ -461,6 +463,18 @@ if [ "$pin_checked" -gt 0 ]; then
   elif [ "$pin_resolved" -gt 0 ]; then
     ok "pins:   $pin_resolved/$pin_present present MANIFEST pins resolved (see notes/failures above)"
   fi
+fi
+
+# chela#362 fix r2: a REQUIRED upstream must have been cross-checked, whatever the MANIFEST says.
+# The per-row check above never runs for a row with no `local:` hint (or no row, or a short
+# pin), so the requirement is settled here, against what was actually resolved.
+if [ "$REQUIRE_UPSTREAM" != "," ]; then
+  for req in $(printf '%s' "${REQUIRE_UPSTREAM#,}" | tr ',' ' '); do
+    case "$pin_resolved_names" in
+      *",$req,"*) ;;
+      *) fail "required upstream $req was not cross-checked: no MANIFEST pin row with a local hint resolved for it (VENDOR_AUDIT_REQUIRE_UPSTREAM)" ;;
+    esac
+  done
 fi
 
 if [ "$FAIL" -eq 0 ]; then

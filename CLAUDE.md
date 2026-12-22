@@ -32,7 +32,7 @@ or the merger instead of by the executor, during chela#545 and after it:
 - **macOS:** `tools/local-gates.sh` does not run there. It exits 2 at once on
   `os.waitid`, which is Linux-only. Even with that shimmed, 19 steps failed on the
   dev Mac (chela#1284) because the steps assume the goko runner's tools: the Mac's
-  system Python 3.9 lacks `-P`, bash is 3.2, and `ci-slot` is missing. Do not patch or
+  system Python 3.9 lacks `-P` and bash is 3.2. Do not patch or
   shim it locally. On a Mac, run
   `tools/prepush-fast.sh`, open the PR, and treat CI's `check` job as the full gate.
   In the PR body, write "local-gates: not run (macOS); CI `check` is the gate" in place

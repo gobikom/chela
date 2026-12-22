@@ -484,10 +484,11 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    # Measured on a cold hosted VM (chela#362 run 50974842293, PR event): job 35m59s, of which
-    # about 4m is setup and build and 3 test runs of about 10.5m each (10m33s to 10m43s);
-    # `check` took 18m28s. 60m is 1.67x that, so a slow runner day still has headroom. A push
-    # to main runs one iteration (about 15m).
+    # Measured on a cold hosted VM, PR event, same image: 35m59s (run 50974842293, 3 test runs
+    # of 10m33s to 10m43s) and 39m27s (run 50984036650, 3 runs of 11m46s to 12m03s). So 36 to
+    # 39.5 min, about 4m of it setup and build, and 10% run-to-run variance. 60m is 1.5x the
+    # slower one. A push to main runs one iteration (about 16m). workflow_dispatch does not
+    # run this job (the `if:` below names pull_request and push only).
     timeout-minutes: 60
     env:
       CHELA_REQUIRE_CONFINEMENT: "1"

@@ -8,9 +8,11 @@
 # pinned commit or the fetch fails. Public repos, no token needed.
 #   thclaws   : reachable. Required: a failed fetch fails the job.
 #   claw-code : the pin f77886a7... is NOT reachable on any public ref of instructkr/claw-code
-#               ("not our ref", GitHub API: no commit found; checked 2026-12-22). Best effort:
-#               a failed fetch is a ::warning:: naming the waiver, never silent. The ci.yml
-#               vendor step therefore requires thclaws only (VENDOR_AUDIT_REQUIRE_UPSTREAM).
+#               ("not our ref", GitHub API: no commit found; checked 2026-12-22; chela#367).
+#               The waiver is tied to that exact SHA: a failed fetch of it is a ::warning::
+#               naming the waiver, never silent. After a re-pin the new SHA is not waived, so
+#               a failed fetch of it fails the job. The ci.yml vendor step requires thclaws only
+#               (VENDOR_AUDIT_REQUIRE_UPSTREAM).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -28,6 +30,10 @@ pin_of() { # $1 = name -> the 40-hex pinned SHA in the MANIFEST "Upstream pins" 
   awk -F'|' -v n="$1" '{ name=$2; gsub(/ /, "", name); if (name == n) { sha=$4; gsub(/[ `]/, "", sha); print sha; exit } }' "$manifest"
 }
 
+# The one pin that is known to be unreachable, and so the only one that may be waived.
+WAIVED_SHA=f77886a712461a464bec546c0edf9ef46821d146
+export GIT_TERMINAL_PROMPT=0
+
 fetch_pin() { # $1 = name, $2 = clone URL, $3 = required (1/0)
   local name=$1 url=$2 required=$3 sha dir
   sha=$(pin_of "$name")
@@ -38,10 +44,10 @@ fetch_pin() { # $1 = name, $2 = clone URL, $3 = required (1/0)
   dir="$root/$name"
   mkdir -p "$dir"
   git init -q "$dir"
-  if git -C "$dir" fetch -q --depth=1 "$url" "$sha" 2>/dev/null && git -C "$dir" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+  if timeout 120 git -C "$dir" fetch -q --depth=1 "$url" "$sha" 2>/dev/null && git -C "$dir" cat-file -e "${sha}^{commit}" 2>/dev/null; then
     echo "ci-fetch-upstreams: $name pinned commit ${sha:0:7} fetched into $dir"
-  elif [ "$required" = 1 ]; then
-    echo "::error::ci-fetch-upstreams: could not fetch required upstream $name at ${sha:0:7} from $url"
+  elif [ "$required" = 1 ] || [ "$sha" != "$WAIVED_SHA" ]; then
+    echo "::error::ci-fetch-upstreams: could not fetch upstream $name at ${sha:0:7} from $url"
     return 1
   else
     rm -rf "$dir"

@@ -527,9 +527,9 @@ if [ "$req_rc" -eq 0 ] || ! grep -q "VENDOR-AUDIT FAIL: pin check for thclaws is
   printf '%s\n' "$req_output"; exit 1
 fi
 req_other_rc=0
-(cd "$REQ_TREE" && HOME="$REQ_HOME" GITHUB_ACTIONS=true VENDOR_AUDIT_REQUIRE_UPSTREAM=no-such-name scripts/vendor-audit.sh > /dev/null 2>&1) || req_other_rc=$?
-if [ "$req_other_rc" -ne "$req_base_rc" ]; then
-  echo "SELF-TEST FAIL: requiring an unrelated name changed the exit code ($req_base_rc -> $req_other_rc)"; exit 1
+req_other_output=$(cd "$REQ_TREE" && HOME="$REQ_HOME" GITHUB_ACTIONS=true VENDOR_AUDIT_REQUIRE_UPSTREAM=no-such-name scripts/vendor-audit.sh 2>&1) || req_other_rc=$?
+if [ "$req_other_rc" -eq 0 ] || ! grep -q "required upstream no-such-name was not cross-checked" <<<"$req_other_output"; then
+  echo "SELF-TEST FAIL: a required name with no pin row at all must fail, got rc=$req_other_rc"; exit 1
 fi
 req_claw_rc=0
 req_claw_output=$(cd "$REQ_TREE" && HOME="$REQ_HOME" GITHUB_ACTIONS=true VENDOR_AUDIT_REQUIRE_UPSTREAM=claw-code scripts/vendor-audit.sh 2>&1) || req_claw_rc=$?
@@ -542,6 +542,22 @@ req_local_rc=0
 (cd "$REQ_TREE" && HOME="$REQ_HOME" env -u GITHUB_ACTIONS VENDOR_AUDIT_REQUIRE_UPSTREAM=thclaws scripts/vendor-audit.sh > /dev/null 2>&1) || req_local_rc=$?
 if [ "$req_local_rc" -ne "$req_base_rc" ]; then
   echo "SELF-TEST FAIL: outside GitHub Actions the REQUIRE variable must be ignored ($req_base_rc -> $req_local_rc)"; exit 1
+fi
+
+# 7i. chela#362 fix r2: the requirement must not depend on MANIFEST text. Strip the thclaws
+#     row's `local:` hint (no per-row check then runs for it); a required thclaws must still
+#     fail, because no pin for it was cross-checked. Control: without the requirement it passes
+#     as before.
+mk_tmp_dir REQ2_TREE
+cp -r scripts ci crates vendor NOTICE PATCHES.md "$REQ2_TREE/" 2>/dev/null
+sed_i 's# (local: ~/repos/agents/thclaws)##' "$REQ2_TREE/vendor/MANIFEST.md"
+req2_base_rc=0
+(cd "$REQ2_TREE" && HOME="$REQ_HOME" scripts/vendor-audit.sh > /dev/null 2>&1) || req2_base_rc=$?
+req2_rc=0
+req2_output=$(cd "$REQ2_TREE" && HOME="$REQ_HOME" GITHUB_ACTIONS=true VENDOR_AUDIT_REQUIRE_UPSTREAM=thclaws scripts/vendor-audit.sh 2>&1) || req2_rc=$?
+if [ "$req2_rc" -eq 0 ] || ! grep -q "VENDOR-AUDIT FAIL: required upstream thclaws was not cross-checked" <<<"$req2_output"; then
+  echo "SELF-TEST FAIL: a required upstream whose MANIFEST hint is stripped must fail, got rc=$req2_rc (control rc=$req2_base_rc):"
+  printf '%s\n' "$req2_output"; exit 1
 fi
 
 # 8. Clean tree must pass both the audit and the digest binding.

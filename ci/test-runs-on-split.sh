@@ -43,6 +43,9 @@
 # REPEAT_COUNT expression (3 on a pull_request, 1 on a push), and the whole text of the repeat
 # step: loop count, exit-status propagation (any failing iteration fails the job), `--exact`
 # and the exact skip list (chela#366).
+# G11 is the structural contract for the whole file (chela#362 fix r2): per job and step, no
+# continue-on-error, only allowlisted `if:` strings, env keys, step keys and `with:` keys, no
+# runner env-file writes in a `run:`, per-job timeout and job set pinned.
 # G10 pins the rest of chela#362 fix r1: linux-repeat's four setup steps stay byte-identical to
 # check's, every actions/checkout sets `persist-credentials: false`, and the vendor audit
 # step fetches its upstreams first and requires thclaws.
@@ -51,7 +54,7 @@
 # workflow, the workflow and every job carry exactly `permissions: {contents: read}`, and no
 # `secrets`, GITHUB_TOKEN, `github.token` or `token:` input exists anywhere (push to main runs
 # the same jobs).
-# Mutations M1-M83 below prove each rule rejects what it should.
+# Mutations M1-M111 below prove each rule rejects what it should.
 # Plain `python3` (not -I), as in ci/test-guard-workflow.sh; missing PyYAML fails closed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -108,7 +111,34 @@ SAME_SETUP = ("provision runner", "toolchain", "ensure cargo target cache dir",
               "install tmux for the confined-tmux test")
 CACHE_SAVE_IF = {"check": "${{ github.ref == 'refs/heads/main' }}", LR_ID: "false"}
 CACHE_KEY = "ci-hosted"
-TOKEN_RE = re.compile(r"\bsecrets\b|GITHUB_TOKEN|github\.token|\"token\"\s*:", re.I)
+TOKEN_RE = re.compile(r"\bsecrets\b|GITHUB_TOKEN|github\.token|github\[|toJSON\(\s*(github|secrets|env)"
+                      r"|\"[A-Za-z-]*-?token\"\s*:", re.I)
+# G11: ci.yml-wide structural contract (chela#362 fix r2). Not a text pin of any one step: for
+# EVERY job and step, only the keys, conditions, env keys and env-file writes listed here exist.
+# A new shape therefore fails closed until it is added here, in review.
+WF_KEYS = {"name", "on", True, "permissions", "concurrency", "env", "jobs"}
+WF_ENV = {"PATH"}
+JOB_CONTRACT = {  # job id -> (allowed job keys, allowed job env keys, exact timeout or None)
+    "check": ({"if", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 60),
+    LR_ID: ({"if", "permissions", "runs-on", "steps", "timeout-minutes", "env"},
+            {"CHELA_REQUIRE_CONFINEMENT", "REPEAT_COUNT"}, None),
+    "bench-separation": ({"if", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 5),
+}
+JOB_IFS = {DRAFT_GUARD, "github.event_name == 'pull_request'", LR_IF}
+STEP_IFS = set()  # no step-level `if:` is in use; `save-if` is a `with:` input, not an `if:`
+STEP_KEYS = {"name", "run", "uses", "with", "env", "shell"}
+STEP_SHELLS = {"vendor verify (digest + audit share one BLOBS.sha read \u2014 chela#84)": "bash"}
+STEP_ENV = {  # step label (name, else uses) -> allowed step env keys; other steps allow none
+    "cargo test": {"CHELA_REQUIRE_CONFINEMENT"},
+    "vendor verify (digest + audit share one BLOBS.sha read \u2014 chela#84)":
+        {"EXPECTED_BLOBS_SHA256", "VENDOR_AUDIT_REQUIRE_UPSTREAM"},
+    "vendor audit self-test": {"EXPECTED_BLOBS_SHA256"},
+    "executor/bench separation gate": {"BASE_REF"},
+}
+WITH_KEYS = {"actions/checkout": {"persist-credentials", "fetch-depth"},
+             "Swatinem/rust-cache": {"shared-key", "save-if", "cache-targets", "cache-directories", "cache-bin"}}
+ENV_WRITE_OK = set()  # step names whose `run:` may write GITHUB_ENV / GITHUB_PATH / GITHUB_OUTPUT
+ENV_WRITE = re.compile(r"GITHUB_(ENV|PATH|OUTPUT|STATE)\b|::(set-env|add-path|set-output|save-state)")
 LR_ACTION = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 CARGO_CMD = re.compile(r"\bcargo\s+(fmt|clippy|check|test)\b")
 
@@ -353,6 +383,54 @@ def check(docs):
             found.append("G10 ci.yml check: the fetch-upstreams step must run bash scripts/ci-fetch-upstreams.sh")
         if (csteps[names.index(vend_n)].get("env") or {}).get("VENDOR_AUDIT_REQUIRE_UPSTREAM") != "thclaws":
             found.append("G10 ci.yml check: the vendor verify step must set VENDOR_AUDIT_REQUIRE_UPSTREAM: thclaws")
+    # G11: the structural contract. Parsed YAML, every job and step; see JOB_CONTRACT above.
+    # (a) continue-on-error nowhere. (b) `if:` only from the exact allowlists. (c) env only for
+    # allowlisted keys. (d) no run: text that writes the runner env files, unless the step is
+    # allowlisted. (e) timeout and runs-on pinned per job. Scripts a step calls are not read
+    # here (ci-provision.sh writes GITHUB_ENV by design); only the workflow text is.
+    if set(ci) - WF_KEYS:
+        found.append(f"G11 ci.yml: workflow keys {sorted(map(str, set(ci) - WF_KEYS))} are not allowed")
+    if set(ci.get("env") or {}) != WF_ENV:
+        found.append(f"G11 ci.yml: workflow env keys must be exactly {sorted(WF_ENV)}, got {sorted(map(str, ci.get('env') or {}))}")
+    if set(jobs) != set(JOB_CONTRACT):
+        found.append(f"G11 ci.yml: jobs must be exactly {sorted(JOB_CONTRACT)}, got {sorted(jobs)}")
+    for jid, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        keys, env_keys, want_timeout = JOB_CONTRACT.get(jid, (set(), set(), None))
+        if "continue-on-error" in job:
+            found.append(f"G11 ci.yml job {jid}: continue-on-error is not allowed")
+        if set(job) - keys:
+            found.append(f"G11 ci.yml job {jid}: job keys {sorted(set(job) - keys)} are not allowed")
+        if job.get("if") is not None and job.get("if") not in JOB_IFS:
+            found.append(f"G11 ci.yml job {jid}: job if {job.get('if')!r} is not on the allowlist")
+        if set(job.get("env") or {}) - env_keys:
+            found.append(f"G11 ci.yml job {jid}: job env keys {sorted(set(job.get('env') or {}) - env_keys)} are not allowed")
+        if want_timeout is not None and job.get("timeout-minutes") != want_timeout:
+            found.append(f"G11 ci.yml job {jid}: timeout-minutes must be {want_timeout}, got {job.get('timeout-minutes')!r}")
+        for st in job.get("steps") or []:
+            if not isinstance(st, dict):
+                found.append(f"G11 ci.yml job {jid}: a step is not a mapping")
+                continue
+            label = str(st.get("name") or st.get("uses"))
+            if "continue-on-error" in st:
+                found.append(f"G11 ci.yml job {jid} step {label!r}: continue-on-error is not allowed")
+            if set(st) - STEP_KEYS:
+                found.append(f"G11 ci.yml job {jid} step {label!r}: step keys {sorted(set(st) - STEP_KEYS)} are not allowed")
+            if "if" in st and st["if"] not in STEP_IFS:
+                found.append(f"G11 ci.yml job {jid} step {label!r}: step if {st['if']!r} is not on the allowlist")
+            if "shell" in st and STEP_SHELLS.get(label) != st["shell"]:
+                found.append(f"G11 ci.yml job {jid} step {label!r}: shell {st['shell']!r} is not allowed")
+            if set(st.get("env") or {}) - STEP_ENV.get(label, set()):
+                found.append(f"G11 ci.yml job {jid} step {label!r}: env keys "
+                             f"{sorted(set(st.get('env') or {}) - STEP_ENV.get(label, set()))} are not allowed")
+            if ENV_WRITE.search(str(st.get("run", ""))) and label not in ENV_WRITE_OK:
+                found.append(f"G11 ci.yml job {jid} step {label!r}: run: writes a runner env file (GITHUB_ENV/PATH/OUTPUT)")
+            use = str(st.get("uses", ""))
+            for action, allowed in WITH_KEYS.items():
+                if use.startswith(action + "@") and set(st.get("with") or {}) - allowed:
+                    found.append(f"G11 ci.yml job {jid} step {label!r}: with keys "
+                                 f"{sorted(set(st.get('with') or {}) - allowed)} are not allowed")
     # G9: ci.yml has no self-hosted runner at all, on any event, and is read-only with no secrets.
     for jid, job in jobs.items():
         if not isinstance(job, dict):
@@ -658,6 +736,59 @@ mutate("M82 vendor upstream fetch moved after the audit", CI,
 mutate("M83 vendor fetch step runs something else", CI,
        lambda d: step_named(d, "check", "fetch vendored upstreams at their pins").__setitem__("run", "true"), "G10")
 
+
+# chela#362 fix r2: G11, the structural contract (delta review A's surviving shapes first).
+def step_set(jid, name, key, value):
+    def edit(doc):
+        step_named(doc, jid, name)[key] = value
+    return edit
+
+
+def job_env_add(jid, key, value):
+    def edit(doc):
+        doc["jobs"][jid].setdefault("env", {})[key] = value
+    return edit
+
+
+CARGO_TEST, CLIPPY = "cargo test", "cargo clippy"
+mutate("M84 continue-on-error on the linux-repeat job", CI, set_job(LR_ID, "continue-on-error", True), "G11")
+mutate("M85 continue-on-error on the check job", CI, set_job("check", "continue-on-error", True), "G11")
+mutate("M86 continue-on-error on check's cargo clippy", CI, step_set("check", CLIPPY, "continue-on-error", True), "G11")
+mutate("M87 continue-on-error on vendor verify", CI, step_set("check", VEND, "continue-on-error", True), "G11")
+mutate("M88 continue-on-error as an expression", CI,
+       step_set("check", CLIPPY, "continue-on-error", "${{ github.event_name == 'push' }}"), "G11")
+mutate("M89 if: false on check's cargo test", CI, step_set("check", CARGO_TEST, "if", "false"), "G11")
+mutate("M90 if: false (string) on the linux-repeat build step", CI, step_set(LR_ID, "build test binaries once", "if", "false"), "G11")
+mutate("M91 job if widened on bench-separation", CI, set_job("bench-separation", "if", "github.event_name != 'push'"), "G11")
+mutate("M92 RUST_TEST_THREADS in linux-repeat env", CI, job_env_add(LR_ID, "RUST_TEST_THREADS", "1"), "G11")
+mutate("M93 BASH_ENV in linux-repeat env", CI, job_env_add(LR_ID, "BASH_ENV", "/tmp/x"), "G11")
+mutate("M94 LD_PRELOAD in a job env on check", CI, job_env_add("check", "LD_PRELOAD", "/tmp/x.so"), "G11")
+mutate("M95 RUSTFLAGS in the workflow env", CI, lambda d: d["env"].__setitem__("RUSTFLAGS", "--cap-lints allow"), "G11")
+mutate("M96 PATH-like override RUSTC_WRAPPER in a step env", CI,
+       lambda d: step_named(d, "check", CARGO_TEST)["env"].__setitem__("RUSTC_WRAPPER", "true"), "G11")
+mutate("M97 GITHUB_ACTIONS=false on the vendor verify step", CI,
+       lambda d: step_named(d, "check", VEND)["env"].__setitem__("GITHUB_ACTIONS", "false"), "G11")
+mutate("M98 GITHUB_ENV write of REPEAT_COUNT in a new step", CI,
+       lambda d: d["jobs"][LR_ID]["steps"].insert(1, {"name": "x", "run": "echo REPEAT_COUNT=1 >> $GITHUB_ENV"}), "G11")
+mutate("M99 GITHUB_PATH write via braces", CI,
+       lambda d: step_set("check", "cargo fmt", "run", 'echo /tmp/evil >> "${GITHUB_PATH}"')(d), "G11")
+mutate("M100 deprecated ::set-env command", CI,
+       lambda d: step_set("check", "cargo fmt", "run", "echo '::set-env name=A::b'")(d), "G11")
+mutate("M101 check timeout raised to 1000", CI, set_job("check", "timeout-minutes", 1000), "G11")
+mutate("M102 defaults.run.shell on linux-repeat", CI, set_job(LR_ID, "defaults", {"run": {"shell": "bash {0}"}}), "G11")
+mutate("M103 container on linux-repeat", CI, set_job(LR_ID, "container", "evil:latest"), "G11")
+mutate("M104 needs on linux-repeat", CI, set_job(LR_ID, "needs", ["bench-separation"]), "G11")
+mutate("M105 strategy matrix on linux-repeat", CI, set_job(LR_ID, "strategy", {"matrix": {"x": [1]}}), "G11")
+mutate("M106 extra rust-cache input (lookup-only)", CI,
+       lambda d: lr_cache(d)["with"].__setitem__("lookup-only", "true"), "G11")
+mutate("M107 workflow-level defaults", CI, lambda d: d.__setitem__("defaults", {"run": {"shell": "bash {0}"}}), "G11")
+mutate("M108 github['token'] reference", CI,
+       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("env", {"T": "${{ github['token'] }}"}), "G9")
+mutate("M109 toJSON(github) reference", CI,
+       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("env", {"T": "${{ toJSON(github) }}"}), "G9")
+mutate("M110 github-token: input", CI,
+       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("with", {"github-token": "x"}), "G9")
+mutate("M111 unknown step key (working-directory)", CI, step_set("check", "cargo fmt", "working-directory", "/"), "G11")
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")
