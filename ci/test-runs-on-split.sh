@@ -30,7 +30,10 @@
 # On top: the gate jobs keep their ids (= check names), events and guards (G1-G5), the hosted
 # pull_request-only cargo cache step keeps its `if:`, its SHA pin, its target shape and
 # `cache-bin: "false"` (G7), and bench.yml's events are pinned (G6), as G2 pins ci.yml's.
-# Mutations M1-M24 below prove each rule rejects what it should.
+# G8 pins the PR-only `linux-repeat` job (chela#43): the literal runner `ubuntu-24.04`, the
+# pull_request-only `if:`, `permissions: {contents: read}`, a timeout, SHA-pinned actions, and
+# no `secrets` anywhere in the job.
+# Mutations M1-M33 below prove each rule rejects what it should.
 # Plain `python3` (not -I), as in ci/test-guard-workflow.sh; missing PyYAML fails closed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -64,6 +67,9 @@ BENCH_ON = {"pull_request": {"paths": BENCH_PATHS},
 DRAFT_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.draft == false"
 CACHE_IF = "github.event_name == 'pull_request'"
 CACHE_USES = re.compile(r"^Swatinem/rust-cache@[0-9a-f]{40}$")
+LR_ID = "linux-repeat"
+LR_IF = "github.event_name == 'pull_request' && github.event.pull_request.draft == false"
+LR_ACTION = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 CARGO_CMD = re.compile(r"\bcargo\s+(fmt|clippy|check|test)\b")
 
 
@@ -231,6 +237,29 @@ def check(docs):
             found.append("G7 ci.yml check cache step must not set workspaces (path.join nests an absolute target)")
         if cwith.get("cache-bin") != "false":
             found.append(f"G7 ci.yml check cache step must set cache-bin 'false', got {cwith.get('cache-bin')!r}")
+    # G8: the PR-only linux-repeat job can only ever run on a GitHub-hosted VM, with read-only
+    # token permissions, no secrets, a bounded runtime and SHA-pinned actions.
+    lr = jobs.get(LR_ID)
+    if not isinstance(lr, dict):
+        found.append(f"G8 ci.yml: job {LR_ID} is missing")
+    else:
+        if lr.get("runs-on") != "ubuntu-24.04":
+            found.append(f"G8 ci.yml {LR_ID}: runs-on must be the literal 'ubuntu-24.04', got {lr.get('runs-on')!r}")
+        if lr.get("if") != LR_IF:
+            found.append(f"G8 ci.yml {LR_ID}: if must be {LR_IF!r}, got {lr.get('if')!r}")
+        if lr.get("permissions") != {"contents": "read"}:
+            found.append(f"G8 ci.yml {LR_ID}: permissions must be exactly contents: read, got {lr.get('permissions')!r}")
+        tm = lr.get("timeout-minutes")
+        if not isinstance(tm, int) or isinstance(tm, bool) or not 0 < tm <= 60:
+            found.append(f"G8 ci.yml {LR_ID}: timeout-minutes must be an int in 1..60, got {tm!r}")
+        if "name" in lr:
+            found.append(f"G8 ci.yml {LR_ID}: name: override ({lr['name']!r})")
+        if re.search(r"\bsecrets\b|GITHUB_TOKEN", json.dumps(lr)):
+            found.append(f"G8 ci.yml {LR_ID}: must not reference secrets or GITHUB_TOKEN")
+        for step in lr.get("steps") or []:
+            use = step.get("uses") if isinstance(step, dict) else None
+            if use is not None and not LR_ACTION.match(str(use)):
+                found.append(f"G8 ci.yml {LR_ID}: action {use!r} is not a 40-hex commit SHA pin")
     return found
 
 
@@ -372,6 +401,34 @@ mutate("M21 cache action not SHA-pinned", CI, cache_unpin, "G7")
 mutate("M22 cache step stops caching CARGO_TARGET_DIR", CI, cache_wrong_dir, "G7")
 mutate("M23 cache-targets flipped alone", CI, cache_targets_flipped, "G7")
 mutate("M24 cache-bin turned on", CI, cache_bin_on, "G7")
+
+def lr_set(key, value):
+    def edit(doc):
+        doc["jobs"][LR_ID][key] = value
+    return edit
+
+
+def lr_secret(doc):
+    doc["jobs"][LR_ID]["steps"][0]["env"] = {"T": "${{ secrets.X }}"}
+
+
+def lr_unpin(doc):
+    doc["jobs"][LR_ID]["steps"][0]["uses"] = "actions/checkout@v4"
+
+
+def lr_removed(doc):
+    del doc["jobs"][LR_ID]
+
+
+mutate("M25 linux-repeat on self-hosted", CI, lr_set("runs-on", GOKO), "not GitHub-hosted")
+mutate("M26 linux-repeat on the goko split", CI, lr_set("runs-on", SPLIT), "G8")
+mutate("M27 linux-repeat no longer PR-only", CI, lr_set("if", None), "G8")
+mutate("M28 linux-repeat permissions widened", CI, lr_set("permissions", {"contents": "write"}), "G8")
+mutate("M29 linux-repeat timeout dropped", CI, lr_set("timeout-minutes", None), "G8")
+mutate("M30 linux-repeat references secrets", CI, lr_secret, "G8")
+mutate("M31 linux-repeat action not SHA-pinned", CI, lr_unpin, "G8")
+mutate("M32 linux-repeat removed", CI, lr_removed, "G8")
+mutate("M33 linux-repeat reusable workflow", CI, lambda d: d["jobs"].__setitem__(LR_ID, {"uses": "./x.yml"}), "reusable workflow")
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")

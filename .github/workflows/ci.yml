@@ -440,6 +440,75 @@ jobs:
       - name: ci-selftest-scope self-test (batch BCI)
         run: bash scripts/ci-selftest-scope.sh ci/test-ci-selftest-scope.sh
 
+  # chela#43: the "Linux run x3" verification, formerly a manual step on a self-hosted box, as a
+  # PR-only job on a GitHub-hosted VM. Builds the test binaries once, then runs the whole
+  # workspace test suite three times; any failing run fails the job. The runner is the literal
+  # `ubuntu-24.04` (never the goko split): ci/test-runs-on-split.sh (G8) pins that, the PR-only
+  # `if:`, `permissions: contents: read` and the absence of secrets. Not part of `check`, so the
+  # `check` row and its runs-on split are untouched. No secrets are passed to any step.
+  linux-repeat:
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    # `check` runs about 20 min end to end on a cold hosted VM; this job skips the gates and
+    # self-tests, builds once and repeats only the test run (3-7 min each), so 45 min is headroom.
+    timeout-minutes: 45
+    env:
+      CHELA_REQUIRE_CONFINEMENT: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: provision runner
+        run: bash scripts/ci-provision.sh
+      - name: toolchain
+        run: |
+          pin=$(tr -d '\r' < ci/rust-toolchain.version)
+          want="rustc $pin "
+          got=$(rustc --version)
+          case "$got" in
+            "$want"*) echo "toolchain: $got" ;;
+            *) echo "::error::rustc reports '$got', expected $pin"; exit 1 ;;
+          esac
+          cargo --version
+      - name: ensure cargo target cache dir
+        run: bash scripts/ci-target-dir.sh
+      - name: cargo cache (hosted PR only)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: "false"
+          cache-directories: ${{ env.CARGO_TARGET_DIR }}
+          cache-bin: "false"
+      # tmux in /usr/bin or /bin is what the confined-tmux test looks for; under
+      # CHELA_REQUIRE_CONFINEMENT it fails, not skips, when missing (same as `check`).
+      - name: install tmux for the confined-tmux test
+        run: |
+          if [ -x /usr/bin/tmux ] || [ -x /bin/tmux ]; then exit 0; fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends tmux
+      - name: build test binaries once
+        run: cargo test --workspace --locked --no-fail-fast --no-run
+      # Three consecutive runs of the same binaries; all three always run so the log shows
+      # which failed, and the step fails if any did. Two tests the operator lists as known to
+      # hang in the repeat verification are skipped by exact name. `check` is unchanged and
+      # still runs them once.
+      - name: cargo test x3
+        run: |
+          failed=0
+          for i in 1 2 3; do
+            echo "::group::cargo test run $i of 3"
+            if ! cargo test --workspace --locked --no-fail-fast -- \
+                 --skip t9_text_mode_is_byte_identical_with_the_env_set \
+                 --skip run_summary_fits_every_width; then
+              echo "::error::cargo test run $i of 3 failed"
+              failed=$((failed + 1))
+            fi
+            echo "::endgroup::"
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::$failed of 3 runs failed"
+            exit 1
+          fi
+
   # Goodhart guard 3 (approved plan): the executor must not be able to edit the benchmark
   # that grades it. PR-only — a push to main has no meaningful base to diff against.
   bench-separation:
