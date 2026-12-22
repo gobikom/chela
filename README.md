@@ -999,9 +999,30 @@ stdout and stderr go to `orchestrate-runs/` next to `sessions.db` (directory `07
 A session started with `--sandbox`, `--policy`, `--profile`, `--mcp`, `--no-gh`,
 `--no-user-instructions`, `--proactive` or under an attended parent refuses `/orchestrate`, because the batch builds its worker context from
 configuration defaults and would be wider than the session; run `chela orchestrate` from a
-shell instead. A `--batch` path must be a regular file. A wake turn or a pasted text with any line break is never read as this command. Replies
-go to stderr, so `chela-tui` does not show them yet; there is no `/tasks` command yet, so gate
-decisions still use `chela tasks approve|deny` in a shell.
+shell instead. A `--batch` path must be a regular file. A wake turn or a pasted text with any line break is never read as this command.
+
+Replies go to stderr in the plain REPL. In `--output-format stream-json` (how `chela-tui` runs
+the session) each reply is one `command_reply` event (`command`, redacted `lines`), which
+`chela-tui` shows as dim transcript lines.
+
+`/tasks <args>` runs `chela tasks <args>` for you, so a gate decision needs no shell:
+`/tasks list`, `/tasks show ID`, `/tasks approve ID`, `/tasks deny ID`, `/tasks cancel ID`.
+It is the CLI itself (same flags, same errors), with the same environment rules as the
+`/orchestrate` child, stdin closed and a 30 second limit after which it is killed. Its stdout
+and stderr are shown redacted (at most 200 lines), followed by `[tasks] exited N` when the exit
+code is not 0 (for example a usage error). The same one-typed-line rules apply (a wake turn or a
+paste is never this command), and a session that refuses `/orchestrate` for CLI restrictions
+refuses `/tasks` too: `approve` can release a gated task that session could not have started.
+
+`/tasks` splits what you type on whitespace and has no quoting (the same rule as `/orchestrate`),
+so `--reason "too risky"` becomes three words and the CLI rejects it. `chela tasks deny` and
+`cancel` take `--reason TEXT` as a separate word (there is no `--reason=TEXT` form), so
+`/tasks deny 1 --reason too_risky` works; a reason with spaces needs `chela tasks deny 1 --reason
+"too risky"` from a shell. A failed command shows its first 20 lines and how many were left out
+(a successful one shows up to 200); a line longer than 4096 bytes is cut with a marker. The REPL
+waits for the child (up to about 34 seconds: the 30 second limit plus up to 4 seconds to collect
+its output) and Ctrl-C does not cut that wait short. `chela-tui` scrubs each reply line again
+before showing it.
 
 ### Issue intake
 
@@ -1085,7 +1106,7 @@ Items 1–5 and 7–11 are **amended (approved 2026-12-20, see [#219](https://gi
 10. Custom-gate wiring is built as an operator rule file ([Operator gate file](#operator-gate-file)) and I3 composition is re-proven through `chela orchestrate` (`orchestrate_gate_*`). Orchestrate is the root of the chain (`chain` is `[]`); nested supervised trees and parent-supplied gates remain unsupported. Tracked in [#257](https://github.com/gobikom/chela/issues/257).
 11. I5 is inherited only; mail is a notification channel, not task state.
 
-Other limits: `/orchestrate` replies are not shown in `chela-tui` yet; no task-follow mode, per-task worktrees, or `tasks submit`. `chela supervisor run` has no `--max-parallel`.
+Other limits: no task-follow mode, per-task worktrees, or `tasks submit`. `chela supervisor run` has no `--max-parallel`.
 Duplicate keys inside `caps` keep the last value, as in dispatch. Reported budget observations
 are best effort and unavailable inside the foreign harness.
 

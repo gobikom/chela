@@ -9099,6 +9099,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // during the turn; reported once after the loop.
     let mut not_run: Vec<String> = Vec::new();
     let mut orchestrate_runs = orchestrate_repl::Runs::new(orchestrate_restricted);
+    // chela#281 PR-281b: stream-json mode (no text renderer) shows command replies as events.
+    let reply_json = text_renderer.is_none();
     loop {
         // chela#827 PR-A review (round 1): the signal collector dying (sigwait
         // error or panic) would otherwise go undetected, leaving chela
@@ -9292,7 +9294,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             ),
         );
         for notice in orchestrate_runs.poll() {
-            orchestrate_repl::say(&secret_redactor, &notice);
+            let sink = reply_json.then_some(&emitter);
+            orchestrate_repl::say(&secret_redactor, sink, "orchestrate", &notice);
         }
         let prompt = match action {
             LineAction::Skip => continue,
@@ -9519,10 +9522,19 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         }
         // chela#281: `/orchestrate` starts, lists and stops detached batches; human lines only.
         if let Some(arg) = orchestrate_repl::command_line(trimmed, wake_source.is_some()) {
-            orchestrate_repl::say(
-                &secret_redactor,
-                &orchestrate_runs.command(arg, &secret_redactor),
-            );
+            let reply = orchestrate_runs.command(arg, &secret_redactor);
+            let sink = reply_json.then_some(&emitter);
+            orchestrate_repl::say(&secret_redactor, sink, "orchestrate", &reply);
+            if let Some(ref renderer) = text_renderer {
+                lock_renderer(renderer).render_prompt_block();
+            }
+            continue;
+        }
+        // chela#281 PR-281b: `/tasks <args>` runs `chela tasks <args>` (bounded) and shows it.
+        if let Some(arg) = orchestrate_repl::tasks_arg(trimmed, wake_source.is_some()) {
+            let reply = orchestrate_runs.tasks(arg);
+            let sink = reply_json.then_some(&emitter);
+            orchestrate_repl::say(&secret_redactor, sink, "tasks", &reply);
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_prompt_block();
             }
@@ -10187,7 +10199,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         note_above_block(text_renderer.as_deref(), &note);
     }
     for notice in orchestrate_runs.exit_notice() {
-        orchestrate_repl::say(&secret_redactor, &notice);
+        let sink = reply_json.then_some(&emitter);
+        orchestrate_repl::say(&secret_redactor, sink, "orchestrate", &notice);
     }
     // S2 (chela#1360): every loop break lands here; drain notes the renderer still holds
     // before the process ends (a forced `_exit` has its own flush hook).
@@ -10420,6 +10433,7 @@ fn input_kind(
                 || (proactive && proactive_arg(t).is_some())
                 || (unattended && proposals::proposals_arg(t).is_some())
                 || orchestrate_repl::command_line(t, false).is_some()
+                || orchestrate_repl::tasks_arg(t, false).is_some()
             {
                 InputKind::Command
             } else {
@@ -18947,6 +18961,18 @@ truncated-stream gap"
             assert_eq!(kind(line), chela_transport::InputKind::Command, "{line}");
         }
         for line in ["/orchestratex", "/orchestrate a\nb", "do /orchestrate"] {
+            assert_eq!(kind(line), chela_transport::InputKind::Turn, "{line}");
+        }
+    }
+
+    /// chela#281 PR-281b: `/tasks …` is a command for `input_taken`, like `/orchestrate`.
+    #[test]
+    fn input_kind_names_tasks_a_command() {
+        let kind = |line: &str| super::input_kind(&classify_line(line), false, false);
+        for line in ["/tasks", "/tasks list", "/tasks approve 3 --actor me"] {
+            assert_eq!(kind(line), chela_transport::InputKind::Command, "{line}");
+        }
+        for line in ["/tasksx", "/tasks a\nb", "do /tasks list"] {
             assert_eq!(kind(line), chela_transport::InputKind::Turn, "{line}");
         }
     }
