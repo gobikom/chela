@@ -23,8 +23,22 @@ value, and record the pin bump in PATCHES.md.
 
 | Source | Repo | Pinned SHA | License | Copied files |
 |---|---|---|---|---|
-| claw-code | instructkr claw-code (local: ~/repos/agents/claw-code) | `f77886a712461a464bec546c0edf9ef46821d146` | **MIT** (see licence note below) | 20 mapped files → `crates/`; 25 files snapshotted in `vendor/claw-code-f77886a/` |
+| claw-code | instructkr claw-code (local: ~/repos/agents/claw-code) | `6b5331576e8f2d2246205cc6587e22e3ea2fbd8e` | **MIT** (see licence note below) | 20 mapped files → `crates/`; 25 files snapshotted in `vendor/claw-code-f77886a/` |
 | thclaws | thClaws/thClaws (local: ~/repos/agents/thclaws) | `2f7e253b4b71a854c581532a58fca9e16717a93e` | MIT OR Apache-2.0 | **v0: none (F1); M3: `crates/core/src/compaction.rs` (962), PARTIAL → chela-context + chela-kernel.** Later candidates: `confine.rs`, `hooks.rs` |
+
+### F3 — the claw-code pin was re-pointed (chela#367); the snapshot is unchanged
+
+Until 2026-12-22 this row pinned `f77886a712461a464bec546c0edf9ef46821d146`, which is not on
+any public ref of instructkr/claw-code (`git fetch <sha>` → "not our ref"), so hosted CI could
+only waive the upstream cross-check. Every one of the 25 blobs recorded in
+`vendor/claw-code-f77886a/BLOBS.sha` is byte-identical (same git blob SHA-1) at
+`6b5331576e8f2d2246205cc6587e22e3ea2fbd8e`, which is on `refs/heads/main` of
+instructkr/claw-code ("fix: auto compaction threshold default 200k tokens", 2026-04-01; the
+same commit message and date as the old pin, so a rebased copy), and `git fetch --depth=1
+<url> <sha>` resolves it. The vendored files are untouched; only the pin changed. The
+directory keeps its original `claw-code-f77886a` name so every path stays stable; the
+directory suffix is a label, the pin is the row below. The claw-code waiver is gone: CI now
+requires claw-code the same way as thclaws.
 
 ### F2 — the thclaws pin was re-pointed in M3, because the old one does not exist
 
@@ -73,8 +87,8 @@ pinned SHAs.
 ### Licence note (verified at the pin, 2026-07-25)
 
 claw-code declares `license = "MIT"` in `rust/Cargo.toml` `[workspace.package]` and ships
-**no LICENSE text file anywhere in the tree** at `f77886a`
-(`git ls-tree -r f77886a | grep -iE 'licen|notice|copying'` → empty). So:
+**no LICENSE text file anywhere in the tree** at `6b53315`
+(`git ls-tree -r 6b53315 | grep -iE 'licen|notice|copying'` → empty). So:
 
 - claw-code-derived code is **MIT only**. It is NOT dual MIT/Apache-2.0 — an earlier
   NOTICE claimed that in error; corrected in this PR.
@@ -88,7 +102,7 @@ claw-code declares `license = "MIT"` in `rust/Cargo.toml` `[workspace.package]` 
   MIT OR Apache-2.0. chela's own dual-licence posture is unchanged; MIT-only vendored
   portions are compatible with it.
 
-## Per-file mapping — claw-code @ `f77886a`
+## Per-file mapping — claw-code @ `6b53315`
 
 `Treatment` is one of COPY (byte-identical), SLIM (copy minus deleted code),
 MODIFIED (copy with behavioural change), PARTIAL (only a named block copied),

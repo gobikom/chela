@@ -1,4 +1,4 @@
-# Blob SHA-1s of every file in this snapshot, as recorded at claw-code@f77886a712461a464bec546c0edf9ef46821d146.
+# Blob SHA-1s of every file in this snapshot, as recorded at claw-code@6b5331576e8f2d2246205cc6587e22e3ea2fbd8e.
 # Lets scripts/vendor-audit.sh verify pristineness WITHOUT the upstream repo
 # (git hash-object <file> must equal the listed blob). When the upstream repo IS
 # present the audit also re-verifies this list against the pin, so a forged entry

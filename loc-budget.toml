@@ -1603,7 +1603,8 @@ chela-policy = 4768
 # 9325 -> 9886 (chela#66 incl. fix round 1, synced over #73, Refs #67 #54, Refs #43): structural block-scalar and next-line masking, escaped-break normalisation, marker provenance, main pipeline first with new masks mapped by byte origin, linear block scan. Measured via scripts/loc-gate.sh.
 # 9886 -> 10087 (chela#66, Refs #67 #54, Refs #43): fix round 2: origin placement for multi-stage sinks, scalar-only next-line values, flat block rule, scoped main-only switch. Measured via scripts/loc-gate.sh.
 # 10087 -> 10109 (chela#66, Refs #67 #54, Refs #43): fix round 3: the alignment prefers a place where a new span ends. Measured via scripts/loc-gate.sh.
-chela-transport = 10109
+# 10109 -> 10167 (chela#51, synced over #365, Refs #65): the set_model frame kind, its not_permitted refusal and name-shape check in the session spool reader, and the model_switch_result event. Measured via scripts/loc-gate.sh.
+chela-transport = 10167
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -2245,10 +2246,9 @@ chela-tui = 4001
 # 25332 -> 25368 (chela#73, Refs #75 #76 #77, Refs #43): attachments wiring in session mode. Measured via scripts/loc-gate.sh.
 # 25368 -> 25384 (chela#73 r2, Refs #75 #76 #77, Refs #43): the attachment_denied notice in session mode. Measured via scripts/loc-gate.sh.
 # 25384 -> 25507 (Refs #373, loc_bump; fix r1 added +12: env-file id I/O exit 2, O_NOCTTY): exact +123 in mcp_cli.rs, the --auth-token-file-id/--env-file-id no-follow openat walk with fstat dev+ino check (trailing slash, directory-only parents, sockets). Measured 25384 at public/main, 25507 at this head via scripts/loc-gate.sh. The total is derived from the rows. No cap lowered.
-# 25507 -> 25642 (chela#50 part A, Refs #65): the logout command module, parser and dispatch. Measured via scripts/loc-gate.sh.
-# 25642 -> 25655 (chela#50 part A fix round 1, Refs #65): fixed store codes and the refresh-save guard wiring. Measured via scripts/loc-gate.sh.
-# 25655 -> 25666 (chela#50 part A fix round 2, Refs #65): retry guidance in the text-mode logout failure messages. Measured via scripts/loc-gate.sh.
-chela = 25666
+# 25507 -> 25800 (chela#51 incl. fix round 1, synced over #374, Refs #65): typed /model outcomes, the framed set_model resolver, its model_switch_result mapping and the sign-in decision that mirrors the build credential resolution. Measured via scripts/loc-gate.sh.
+# 25800 -> 25959 (chela#50 part A incl. fix rounds 1 and 2, synced over #378, Refs #65): the logout command module, parser, dispatch, fixed store codes, refresh-save guard wiring and retry guidance. Measured via scripts/loc-gate.sh.
+chela = 25959
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

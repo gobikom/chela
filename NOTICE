@@ -8,7 +8,7 @@ verified at the pinned SHAs on 2026-07-25; they are NOT identical, and the diffe
 is deliberate rather than an oversight.
 
 - claw-code (clean-room Claude Code architecture rewrite)
-  Pinned: f77886a712461a464bec546c0edf9ef46821d146
+  Pinned: 6b5331576e8f2d2246205cc6587e22e3ea2fbd8e
   Licence: MIT
     Declared as `license = "MIT"` in rust/Cargo.toml [workspace.package]. Upstream ships
     no LICENSE text file at this SHA, so chela preserves the MIT text on its behalf at
