@@ -1,7 +1,7 @@
 use chela_transport::main_compat;
 pub use chela_transport::scrub::pattern_scrub;
 use chela_transport::scrub::{
-    is_marker_label, is_pattern_label, pattern_spans, replace_spans, Span,
+    is_marker_label, is_pattern_label, only_rules, pattern_spans, replace_spans, Only, Span,
 };
 use chela_transport::text::{joined_keeps, sanitize_one_line, separator_forms, Preview};
 use std::cell::Cell;
@@ -510,6 +510,17 @@ impl SecretRedactor {
         spans
     }
 
+    /// [`Self::main_display_spans`] with main's rules alone, from main's own first redaction.
+    /// chela#66 round 1: with the new rules in that first redaction the text it rewrites is not
+    /// the text main rewrites, and main's later rules would read a different one (a block
+    /// mask swallowing the key `x-api-key:` main's header rule needs). The new rules join in
+    /// the caller's union on the original text, never inside this replay of main.
+    fn main_only_display_spans(&self, text: &str) -> Vec<Span> {
+        only_rules(Only::Main, || {
+            self.main_display_spans(text, &self.display_spans(text))
+        })
+    }
+
     /// Main's `redact_separated` (be86f77b) spans: on the spaced form, and on the
     /// separator-deleted form mapped onto it (`joined_at`).
     fn separated_spans(&self, spaced: &str, joined: &str, joined_at: &[usize]) -> Vec<Span> {
@@ -554,7 +565,7 @@ impl SecretRedactor {
     #[must_use]
     pub fn display_safe(&self, text: &str) -> String {
         let mut spans = self.display_json_spans(text);
-        spans.extend(self.main_display_spans(text, &self.display_spans(text)));
+        spans.extend(self.main_only_display_spans(text));
         let redacted = replace_spans(text, spans);
         let lines: Vec<String> = redacted
             .lines()
@@ -582,11 +593,11 @@ impl SecretRedactor {
     pub fn one_line_safe(&self, text: &str) -> String {
         let mut spans = self.display_json_spans(text);
         let clean = main_compat::sanitize_one_line(text);
-        let mut main = self.display_spans(&clean);
-        main.extend(self.main_display_spans(&clean, &main));
+        let mut main = only_rules(Only::Main, || self.display_spans(&clean));
+        main.extend(self.main_only_display_spans(&clean));
         let visible = main_compat::visible_one_line(text);
         spans.extend(spans_from_aligned(text, &clean, main));
-        let visible_spans = self.display_spans(&visible);
+        let visible_spans = only_rules(Only::Main, || self.display_spans(&visible));
         spans.extend(spans_from_aligned(text, &visible, visible_spans));
         self.display_safe(&sanitize_one_line(&replace_spans(text, spans)))
     }
@@ -962,6 +973,102 @@ mod tests {
     /// credential-shape pass masks the bytes after marker-shaped text (a pattern label or a
     /// registered key), and a known value that lies inside the marker is still the only
     /// exemption: it cannot shield what follows.
+    /// chela#66 round 1 (review B H2): the display sinks hide every byte main's rules hide.
+    /// Main's rules run alone, over the whole pipeline of the sink, for the reference; the new
+    /// rules only add masks to it.
+    #[test]
+    fn the_display_sinks_hide_every_byte_main_hides() {
+        let redactor = SecretRedactor::new(&HashMap::from([(
+            "DB".to_string(),
+            "hunter2value".to_string(),
+        )]));
+        let v = "Zq8Zq8Zq8Zq8Zq8Zq8Zq8";
+        let bare = |t: &str| {
+            let mut out = String::new();
+            let mut rest = t;
+            while let Some(i) = rest.find("[REDACTED:") {
+                out.push_str(&rest[..i]);
+                rest = rest[i..].find(']').map_or("", |j| &rest[i + j + 1..]);
+            }
+            out + rest
+        };
+        let hides = |main: &str, new: &str| {
+            let mut m = bare(main).chars().collect::<Vec<_>>().into_iter();
+            bare(new).chars().all(|c| m.any(|d| d == c))
+        };
+        let check = |text: &str| {
+            type Sink = fn(&SecretRedactor, &str) -> String;
+            let sinks: [(&str, Sink); 4] = [
+                ("display_safe", |r, t| r.display_safe(t)),
+                ("one_line_safe", |r, t| r.one_line_safe(t)),
+                ("redact_for_display", |r, t| r.redact_for_display(t)),
+                ("redact_for_display_json", |r, t| {
+                    r.redact_for_display_json(t)
+                }),
+            ];
+            for (name, sink) in sinks {
+                let main = only_rules(Only::Main, || sink(&redactor, text));
+                let new = sink(&redactor, text);
+                assert!(hides(&main, &new), "{name} {text:?}: {main:?} / {new:?}");
+            }
+        };
+        for text in [
+            format!("x\\npassword:\nx-api-key:'abc\\n{v}\"}}"),
+            format!("password: |\n  a\nprivate_key = {v}"),
+            format!("password:\nx-api-key:'abc\nAuthorization: Basic {v}"),
+            format!("Authorization: [REDACTED:auth-header]{v}"),
+        ] {
+            check(&text);
+        }
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let parts = [
+            "password: |",
+            "password:",
+            "token: >-",
+            "api_key: &a |",
+            "Authorization: ",
+            "x-api-key:",
+            "X-Api-Key: ",
+            "Bearer ",
+            "Foo ",
+            "\n",
+            "\r\n",
+            "\\n",
+            "\\r\\n",
+            "\t",
+            "  ",
+            " ",
+            "[REDACTED:auth-header]",
+            "\"",
+            "'",
+            v,
+            "private_key = ",
+            "session_cookie=",
+            "api-key=",
+            ",",
+            ":",
+            "=",
+            "a,b:c",
+            "hunter2value",
+            "\u{200b}",
+            "\u{1b}[0m",
+            "{\"",
+            "curl -H ",
+        ];
+        for _ in 0..1500 {
+            let text: String = (0..1 + next(10))
+                .map(|_| parts[next(parts.len())])
+                .collect();
+            check(&text);
+        }
+    }
+
     #[test]
     fn marker_shaped_input_exempts_only_its_own_bytes() {
         let r = SecretRedactor::new(&secrets(&[("DB", "hunter2value"), ("K", "REDACTED")]));

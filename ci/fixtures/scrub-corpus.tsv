@@ -59,6 +59,9 @@ full	password=[REDACTED:auth-param]Zq8Zq8Zq8Zq8Zq8Zq8	Zq8Zq8Zq8Zq8Zq8Zq8
 full	{"o":"password: |\n  Zq8Zq8Zq8Zq8\n  more Zq8Zq8\nnext: ok"}	Zq8Zq8Zq8Zq8
 full	{"o":"client_secret: >-\n  Zq8Zq8Zq8Zq8\nnext: ok"}	Zq8Zq8Zq8Zq8
 full	{"o":"password:\n  Zq8Zq8Zq8Zq8\nnext: ok"}	Zq8Zq8Zq8Zq8
+full	{"o":"password: &a |\n  Zq8Zq8Zq8Zq8\nnext: ok"}	Zq8Zq8Zq8Zq8
+full	{"o":"token: !!binary >-\n  Zq8Zq8Zq8Zq8\nnext: ok"}	Zq8Zq8Zq8Zq8
+full	{"o":"api_key:\n  Zq8Zq8Zq8Zq8\nnext: ok"}	Zq8Zq8Zq8Zq8
 full	Authorization: Foo Zq8Zq8Zq8Zq8,Zq8Zq8:Zq8Zq8	Zq8Zq8Zq8Zq8,Zq8Zq8:Zq8Zq8
 full	Authorization: Foo Zq8Zq8Zq8Zq8Zq8Zq8==	Zq8Zq8Zq8Zq8Zq8Zq8==
 stays	{"o":"password:\nnext: ok"}	

@@ -1315,7 +1315,8 @@ chela-providers = 12637
 # 12199 -> 12245 (chela#145 items 2 7 9 10a, synced over #307, Refs #43): budget drift notice, typed BudgetCause, startup unenforced-budget warning on both paths. Measured via scripts/loc-gate.sh.
 # 12245 -> 12261 (chela#338, synced over #357, Refs #282, Refs #43): reclaim_expired_excluding and the pool live-slot exclusion. Measured via scripts/loc-gate.sh.
 # 12261 -> 12289 (chela#353, synced over #359 #360, Refs #347, Refs #43): kernel-owned reap binding, leak accounting and tests. Measured via scripts/loc-gate.sh.
-chela-context = 12289
+# 12289 -> 12299 (chela#66, Refs #67 #54, Refs #43): fix round 1: the display sinks replay main's rules alone for main's own spans. Measured via scripts/loc-gate.sh.
+chela-context = 12299
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>
@@ -1589,7 +1590,8 @@ chela-policy = 4768
 # 9280 -> 9284 (chela#80 items 10 and 11, synced over #342 and #344, Refs #43): session forced exit restores the tty before kill_all, honest missed-flush report, docs. Measured via scripts/loc-gate.sh.
 # 9284 -> 9292 (chela#281 part b incl. round 1, synced over #343 and #345, Refs #43): /tasks passthrough and command_reply event, rendered and scrubbed in chela-tui. Measured via scripts/loc-gate.sh.
 # 9292 -> 9672 (chela#66, Refs #67 #54, Refs #43): structural block-scalar and next-line masking, escaped-break normalisation, marker provenance, Main and New rule split for superset safety. Measured via scripts/loc-gate.sh.
-chela-transport = 9672
+# 9672 -> 9853 (chela#66, Refs #67 #54, Refs #43): fix round 1: main's pipeline runs first and the new masks map onto its output by byte origin, linear block scan, anchors and tags, next-line under any credential key. Measured via scripts/loc-gate.sh.
+chela-transport = 9853
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -1601,7 +1603,8 @@ chela-rpc = 1177
 # cap, none of which may raise it without its own justification. The total table rose by exactly this C.
 # 3950 -> 3959 (chela#281 part b incl. round 1, synced over #343 and #345, Refs #43): /tasks passthrough and command_reply event, rendered and scrubbed in chela-tui. Measured via scripts/loc-gate.sh.
 # 3959 -> 3982 (chela#66, Refs #67 #54, Refs #43): escaped-break word start and marker-run exemption in the TUI scrub. Measured via scripts/loc-gate.sh.
-chela-tui = 3982
+# 3982 -> 3996 (chela#66, Refs #67 #54, Refs #43): fix round 1: legacy reference switch for the superset test. Measured via scripts/loc-gate.sh.
+chela-tui = 3996
 # 530 -> 545 (chela#181): CHELA_EVENT_LOG CLI wiring (build_emitter + the Event::Compact tee
 # in StreamObserver::on_compact). Path/timestamp resolution itself lives in chela-kernel and
 # the emitter tee in chela-transport, both far under budget — this is only the CLI glue that

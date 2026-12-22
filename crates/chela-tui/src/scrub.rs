@@ -111,6 +111,13 @@ impl<F: Fn(u8) -> bool> Memo<F> {
 
 /// `text` with credential shapes replaced by `[REDACTED:<label>]`, and how many were.
 pub fn scrub_counted(text: &str) -> (String, usize) {
+    scrub_with(text, false)
+}
+
+/// [`scrub_counted`]; `legacy` reads origin/main's rules before chela#67 and #54 (a word starts
+/// after a non-word byte only, a marker prefix exempts the whole value). It is the reference
+/// the tests hold the new scrub to: it must hide every byte the legacy one hides.
+fn scrub_with(text: &str, legacy: bool) -> (String, usize) {
     let b = text.as_bytes();
     let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
     let (mut keys, mut slack, mut bearer, mut tokens) = (
@@ -120,8 +127,12 @@ pub fn scrub_counted(text: &str) -> (String, usize) {
         Memo::new(token_char),
     );
     for i in 0..b.len() {
-        let word_start = word_start(b, i);
-        if let Some((from, to)) = header_value(b, i, word_start, &mut tokens) {
+        let word_start = if legacy {
+            i == 0 || !is_word(b[i - 1])
+        } else {
+            word_start(b, i)
+        };
+        if let Some((from, to)) = header_value(b, i, word_start, &mut tokens, legacy) {
             spans.push((from, to, "auth-header"));
         }
         if word_start && b[i..].len() >= 7 && b[i..i + 6].eq_ignore_ascii_case(b"bearer") {
@@ -183,6 +194,7 @@ fn header_value(
     i: usize,
     word_start: bool,
     tokens: &mut Memo<impl Fn(u8) -> bool>,
+    legacy: bool,
 ) -> Option<(usize, usize)> {
     if !word_start {
         return None;
@@ -211,6 +223,9 @@ fn header_value(
     }
     // chela#54: whole markers alone are a masked value; a marker with bytes glued to it is not.
     let marked = marker_run(b, at);
+    if legacy && b[at..].starts_with(b"[REDACTED:") {
+        return None;
+    }
     if quoted {
         let n = run(b, at, |c| {
             !matches!(c, b'"' | b'\'' | b'\\' | b'\r' | b'\n')
@@ -467,6 +482,69 @@ mod tests {
             r#"{"x-api-key":"[REDACTED:auth-header]"}"#,
         ] {
             assert_eq!(scrub(same), same);
+        }
+    }
+
+    /// chela#66 round 1: the new scrub hides every byte the legacy one (origin/main's rules)
+    /// hides, on seeded random text mixing the shapes.
+    #[test]
+    fn the_scrub_is_a_superset_of_the_legacy_one() {
+        let (mut x, mut leaked) = (0x2545_f491_4f6c_dd1du64, 0);
+        let mut next = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let parts = [
+            "Authorization: ",
+            "x-api-key:",
+            "X-Api-Key: ",
+            "Bearer ",
+            "Basic ",
+            "Foo ",
+            "\\n",
+            "\\r\\n",
+            "\\t",
+            "\n",
+            " ",
+            "[REDACTED:auth-header]",
+            "[REDACTED:x]",
+            "\"",
+            "'",
+            "Zq8Zq8Zq8Zq8Zq8Zq8",
+            "ghp_Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8",
+            ",",
+            ":",
+            "=",
+            "tail",
+            "password: ",
+            "token=",
+            ";rm",
+            "{\"",
+            "curl -H ",
+        ];
+        for _ in 0..4000 {
+            let text: String = (0..1 + next(9)).map(|_| parts[next(parts.len())]).collect();
+            let (old, new) = (scrub_with(&text, true).0, scrub_with(&text, false).0);
+            let strip = |t: &str| {
+                let (mut out, mut rest) = (String::new(), t);
+                while let Some(i) = rest.find("[REDACTED:") {
+                    out.push_str(&rest[..i]);
+                    rest = rest[i..].find(']').map_or("", |j| &rest[i + j + 1..]);
+                }
+                out + rest
+            };
+            // Every byte of the input visible in the new output is visible in the old one.
+            let (o, n) = (strip(&old), strip(&new));
+            let mut it = o.chars();
+            if !n.chars().all(|c| it.any(|d| d == c)) {
+                leaked += 1;
+                assert!(
+                    leaked < 1,
+                    "new shows what legacy hides: {text:?} -> {old:?} / {new:?}"
+                );
+            }
         }
     }
 
