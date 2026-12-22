@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "Usage: chela mcp list [--json] | add NAME [options] | remove NAME | check | enable NAME [--json] | disable NAME [--json] | test NAME [--json]";
+const USAGE: &str = "Usage: chela mcp list [--json] | add NAME [options] | remove NAME | check | enable NAME [--json] | disable NAME [--json] | test NAME [--json]\nadd file identity: --auth-token-file-id DEV:INO (with --auth-token-file) and --env-file-id DEV:INO (with --env-file), decimal st_dev:st_ino; every path component is opened without following symlinks and a non-regular file or an identity mismatch is refused (exit 2)";
 type Failure = (u8, String);
 
 fn usage(message: &str) -> Failure {
@@ -103,9 +103,17 @@ fn http_url(value: &str) -> Option<url::Url> {
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
 }
 
+fn parse_id(value: &str) -> Option<(u64, u64)> {
+    let (dev, ino) = value.split_once(':')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(dev) && digits(ino)).then_some(())?;
+    Some((dev.parse().ok()?, ino.parse().ok()?))
+}
+
 fn parse_add(flags: &[&str]) -> Result<(Value, bool), Failure> {
     let mut entry = serde_json::Map::new();
     let (mut args, mut token_file, mut env_file, mut replace) = (Vec::new(), None, None, false);
+    let (mut token_id, mut env_id) = (None, None);
     let mut iter = flags.iter().copied().enumerate();
     while let Some((index, flag)) = iter.next() {
         let (key, expected) = match flag {
@@ -113,6 +121,7 @@ fn parse_add(flags: &[&str]) -> Result<(Value, bool), Failure> {
             "--url" => ("url", "http(s) URL"),
             "--auth-token-file" => ("auth_token", "non-empty file path"),
             "--env-file" => ("env", "non-empty file path"),
+            "--auth-token-file-id" | "--env-file-id" => ("", "<dev>:<ino> in decimal"),
             "--arg" => ("args", "argument string"),
             "--autoload" => ("autoload", "true or false"),
             "--timeout-secs" => ("timeout_secs", "integer 1..=86400"),
@@ -126,6 +135,8 @@ fn parse_add(flags: &[&str]) -> Result<(Value, bool), Failure> {
         if entry.contains_key(key)
             || (flag == "--auth-token-file" && token_file.is_some())
             || (flag == "--env-file" && env_file.is_some())
+            || (flag == "--auth-token-file-id" && token_id.is_some())
+            || (flag == "--env-file-id" && env_id.is_some())
         {
             return Err(usage(&format!("{flag} given more than once")));
         }
@@ -141,6 +152,15 @@ fn parse_add(flags: &[&str]) -> Result<(Value, bool), Failure> {
             }
             "--env-file" if !value.is_empty() && !value.starts_with('-') => {
                 env_file = Some(Path::new(value));
+                continue;
+            }
+            "--auth-token-file-id" | "--env-file-id" => {
+                let id = Some(parse_id(value).ok_or_else(invalid)?);
+                *if flag == "--env-file-id" {
+                    &mut env_id
+                } else {
+                    &mut token_id
+                } = id;
                 continue;
             }
             "--command" if !value.is_empty() => json!(value),
@@ -168,21 +188,44 @@ fn parse_add(flags: &[&str]) -> Result<(Value, bool), Failure> {
             "--auth-token-file requires --url and cannot be used with --command",
         ));
     }
+    for (id, file, flag) in [
+        (token_id, token_file, "--auth-token-file-id"),
+        (env_id, env_file, "--env-file-id"),
+    ] {
+        if id.is_some() && file.is_none() {
+            return Err(usage(&format!("{flag} requires its matching file flag")));
+        }
+    }
     if !args.is_empty() {
         entry.insert("args".into(), json!(args));
     }
     if let Some(path) = token_file {
-        entry.insert("auth_token".into(), json!(read_token(path)?));
+        entry.insert("auth_token".into(), json!(read_token(path, token_id)?));
     }
     if let Some(path) = env_file {
-        entry.insert("env".into(), Value::Object(read_env(path)?));
+        entry.insert("env".into(), Value::Object(read_env(path, env_id)?));
     }
     Ok((Value::Object(entry), replace))
 }
 
-fn read_env(path: &Path) -> Result<serde_json::Map<String, Value>, Failure> {
+fn read_env(
+    path: &Path,
+    id: Option<(u64, u64)>,
+) -> Result<serde_json::Map<String, Value>, Failure> {
     let unreadable = |_| (1, "error: cannot read --env-file".into());
-    let mut file = open_read(path).map_err(unreadable)?;
+    let mut file = open_checked(path, id).map_err(|e| match e {
+        OpenError::Refused(why) => usage(&format!("--env-file: {why}")),
+        OpenError::Io(e) if id.is_some() => usage(&format!(
+            "--env-file {}: {}",
+            path.display(),
+            match e.kind() {
+                io::ErrorKind::NotFound => "not found".to_string(),
+                io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+                _ => format!("cannot read: {}", cause(&e)),
+            }
+        )),
+        OpenError::Io(e) => unreadable(e),
+    })?;
     if !file.metadata().map_err(unreadable)?.is_file() {
         return Err(unreadable(io::Error::other("not a regular file")));
     }
@@ -217,7 +260,7 @@ fn config_home() -> Result<PathBuf, Failure> {
     default_home().map_err(|_| usage("cannot resolve CHELA_HOME"))
 }
 
-fn read_token(path: &Path) -> Result<String, Failure> {
+fn read_token(path: &Path, id: Option<(u64, u64)>) -> Result<String, Failure> {
     const LIMIT: u64 = 8192;
     let reject = |reason: &str| usage(&format!("--auth-token-file {}: {reason}", path.display()));
     let failed = |error: io::Error| match (error.raw_os_error(), error.kind()) {
@@ -226,7 +269,10 @@ fn read_token(path: &Path) -> Result<String, Failure> {
         (_, io::ErrorKind::PermissionDenied) => reject("permission denied"),
         _ => reject(&format!("cannot read: {}", cause(&error))),
     };
-    let file = open_read(path).map_err(failed)?;
+    let file = open_checked(path, id).map_err(|e| match e {
+        OpenError::Refused(why) => reject(why),
+        OpenError::Io(e) => failed(e),
+    })?;
     let meta = file.metadata().map_err(failed)?;
     if !meta.is_file() {
         return Err(reject("not a regular file"));
@@ -249,6 +295,86 @@ fn read_token(path: &Path) -> Result<String, Failure> {
         return Err(reject("empty"));
     }
     Ok(token)
+}
+
+enum OpenError {
+    Refused(&'static str),
+    Io(io::Error),
+}
+
+/// With an expected `dev:ino`, opens `path` so the check holds for the bytes read: every
+/// component is opened relative to the previous descriptor with `O_NOFOLLOW` (no symlink
+/// anywhere in the path), then fstat on that same descriptor must be a regular file with
+/// the expected identity. Without one, behaves as `open_read`.
+fn open_checked(path: &Path, id: Option<(u64, u64)>) -> Result<File, OpenError> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let Some((dev, ino)) = id else {
+        return open_read(path).map_err(OpenError::Io);
+    };
+    // `components()` would silently drop a trailing `/` or `/.`; a file path has neither.
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.ends_with(b"/") || bytes.ends_with(b"/.") || bytes == b"." {
+        return Err(OpenError::Refused(
+            "path must name a file, not end in / or /.",
+        ));
+    }
+    let mut current =
+        open_read(Path::new(if path.is_absolute() { "/" } else { "." })).map_err(OpenError::Io)?;
+    let names: Vec<_> = path.components().collect();
+    for (index, part) in names.iter().enumerate() {
+        let name = match part {
+            std::path::Component::Normal(name) => name,
+            std::path::Component::RootDir | std::path::Component::CurDir => continue,
+            _ => return Err(OpenError::Refused("path must not contain ..")),
+        };
+        let name = std::ffi::CString::new(name.as_bytes())
+            .map_err(|_| OpenError::Refused("path contains NUL"))?;
+        let last = index + 1 == names.len();
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        if last {
+            flags |= libc::O_NOCTTY;
+        }
+        if !last {
+            flags |= libc::O_DIRECTORY;
+        }
+        // SAFETY: `current` is a live descriptor and `name` a NUL-terminated C string; a
+        // non-negative result is a new descriptor this function owns.
+        let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            let errno = error.raw_os_error();
+            // O_DIRECTORY|O_NOFOLLOW reports a symlink as ENOTDIR on some kernels: look.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `st` is a valid out-parameter; AT_SYMLINK_NOFOLLOW inspects the link itself.
+            let is_link = unsafe {
+                libc::fstatat(
+                    current.as_raw_fd(),
+                    name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } == 0
+                && st.st_mode & libc::S_IFMT == libc::S_IFLNK;
+            return Err(if errno == Some(libc::ELOOP) || is_link {
+                OpenError::Refused("symlink in path (not followed)")
+            } else if last && matches!(errno, Some(libc::ENXIO | libc::EOPNOTSUPP)) {
+                OpenError::Refused("not a regular file")
+            } else {
+                OpenError::Io(error)
+            });
+        }
+        // SAFETY: `fd` was just returned by openat and is owned by nothing else.
+        current = unsafe { File::from_raw_fd(fd) };
+    }
+    let meta = current.metadata().map_err(OpenError::Io)?;
+    if !meta.is_file() {
+        return Err(OpenError::Refused("not a regular file"));
+    }
+    if (meta.dev(), meta.ino()) != (dev, ino) {
+        return Err(OpenError::Refused("file identity mismatch"));
+    }
+    Ok(current)
 }
 
 fn open_read(path: &Path) -> io::Result<File> {
