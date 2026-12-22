@@ -129,7 +129,16 @@ pub(crate) fn run_logout(target: LogoutTarget, json: bool) -> i32 {
     match doc["result"].as_str() {
         Some("signed_out") => println!("{label}: signed out"),
         Some("already_signed_out") => println!("{label}: already signed out"),
-        _ => eprintln!("chela: {label}: could not clear the stored login"),
+        _ => eprintln!(
+            "chela: {label}: {}",
+            match doc["code"].as_str() {
+                Some("store_locked") =>
+                    "the store is locked by another process; retry (a stale \
+                    lock from a crashed process clears after about 30 s)",
+                Some("store_unsafe") => "refusing a symlinked store; the stored login was kept",
+                _ => "could not clear the stored login",
+            }
+        ),
     }
     if code == 0 && state.0 == Some(true) {
         println!("{label}: still signed in (source: {})", state.1);

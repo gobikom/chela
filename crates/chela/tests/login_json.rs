@@ -327,6 +327,7 @@ fn help_documents_logout_and_the_running_session_caveat() {
     assert!(text.contains("chela logout <claude|codex|grok> [--json]"));
     assert!(text.contains("A running session keeps its in-memory token until it exits;"));
     assert!(text.contains("does not\n    write the cleared login back"));
+    assert!(text.contains("clears after about 30 s, so retry."));
 }
 
 fn failed(out: &Output, provider: &str, code: &str) {
@@ -372,6 +373,10 @@ fn logout_claude_fails_closed_when_the_credentials_lock_is_held() {
     let out = s.run(&["logout", "claude", "--json"], 10);
     failed(&out, "anthropic", "store_locked");
     assert_eq!(fs::read(&own).unwrap(), before);
+    let text = s.run(&["logout", "claude"], 10);
+    let err = String::from_utf8_lossy(&text.stderr);
+    assert!(err.contains("retry") && err.contains("about 30 s"), "{err}");
+    assert_no_path(&text, &[&s.base]);
     assert_hidden(&out, &s.home);
 }
 

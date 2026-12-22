@@ -1163,7 +1163,8 @@ chela-tools = 26124
 # 12617 -> 12637 (chela#353, synced over #359 #360, Refs #347, Refs #43): kernel-owned reap binding, leak accounting and tests. Measured via scripts/loc-gate.sh.
 # 12637 -> 12666 (chela#50 part A, Refs #65): the locked logout clear and the chela-only oauth clear. Measured via scripts/loc-gate.sh.
 # 12666 -> 12776 (chela#50 part A fix round 1, Refs #65): one locked credential write path, fail-closed clear, compare-and-save refresh. Measured via scripts/loc-gate.sh.
-chela-providers = 12776
+# 12776 -> 12842 (chela#50 part A fix round 2, Refs #65): saves never write unlocked, symlink refusal limited to logout. Measured via scripts/loc-gate.sh.
+chela-providers = 12842
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -2246,7 +2247,8 @@ chela-tui = 4001
 # 25384 -> 25507 (Refs #373, loc_bump; fix r1 added +12: env-file id I/O exit 2, O_NOCTTY): exact +123 in mcp_cli.rs, the --auth-token-file-id/--env-file-id no-follow openat walk with fstat dev+ino check (trailing slash, directory-only parents, sockets). Measured 25384 at public/main, 25507 at this head via scripts/loc-gate.sh. The total is derived from the rows. No cap lowered.
 # 25507 -> 25642 (chela#50 part A, Refs #65): the logout command module, parser and dispatch. Measured via scripts/loc-gate.sh.
 # 25642 -> 25655 (chela#50 part A fix round 1, Refs #65): fixed store codes and the refresh-save guard wiring. Measured via scripts/loc-gate.sh.
-chela = 25655
+# 25655 -> 25666 (chela#50 part A fix round 2, Refs #65): retry guidance in the text-mode logout failure messages. Measured via scripts/loc-gate.sh.
+chela = 25666
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

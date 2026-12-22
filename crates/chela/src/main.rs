@@ -227,7 +227,9 @@ AUTH:
     accepts anthropic and claude-sub); an API key in the environment or a Claude Code
     credential still signs the provider in, and `--json` reports the state that remains.
     A running session keeps its in-memory token until it exits; its token refresh does not
-    write the cleared login back. logout takes the store's lock and refuses a symlinked store.
+    write the cleared login back. logout takes the store's lock and refuses a symlinked store;
+    if the lock is busy it fails with store_locked, and a stale lock from a crashed process
+    clears after about 30 s, so retry.
 
 TOOLS:
     agent                     Run an isolated subagent (not a tmux peer; see agent_send).

@@ -218,7 +218,9 @@ Each `--json` status command prints one JSON object followed by a newline.
   keeps its in-memory token until it exits; its refresh save writes only while the store still
   holds the login it refreshed, so it never recreates a cleared login. Every write to a
   credential store (login, refresh, logout) takes the store's lock; logout fails closed: a lock
-  that cannot be taken is `store_locked`, a symlinked store file or directory is
+  that cannot be taken is `store_locked` (retryable: a stale lock from a crashed process is taken
+  over after about 30 s), and no save ever writes without the lock (a busy lock skips a refresh
+  save, which keeps its in-memory token, and fails a login save), a symlinked store file or directory is
   `store_unsafe` (exit 10, nothing deleted, no path printed). A `null` or empty `oauth` value
   is `already_signed_out`; an unparseable credentials file is refused, never rewritten. `--json` prints one document, never a token, a
   store path or an error text: `{"schema":1,"provider","result","signed_in","source"}` where
