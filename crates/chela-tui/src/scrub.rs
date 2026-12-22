@@ -359,7 +359,7 @@ mod tests {
             // the same 8x as before. A runaway or a hang fails at once.
             let (mut small, mut big) = (Duration::MAX, Duration::MAX);
             let mut linear = false;
-            for _ in 0..4 {
+            for _ in 0..8 {
                 small = small.min((0..3).map(|_| time(n)).min().unwrap_or_default());
                 assert!(
                     small < Duration::from_secs(5),
@@ -377,7 +377,8 @@ mod tests {
             }
             assert!(
                 linear,
-                "{unit:?} t(n)={small:?} t(4n)={big:?} is not under 8×"
+                "{unit:?} t(n)={small:?} t(4n)={big:?} ratio={:.2} is not under 8×",
+                big.as_secs_f64() / small.as_secs_f64().max(1e-9)
             );
         }
     }

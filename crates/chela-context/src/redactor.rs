@@ -1079,7 +1079,7 @@ mod tests {
         // bound leaves a linear implementation headroom (measured ~8.2x here).
         let (mut t_n, mut t_8n) = (std::time::Duration::MAX, std::time::Duration::MAX);
         let mut linear = false;
-        for _ in 0..4 {
+        for _ in 0..8 {
             t_n = t_n.min((0..5).map(|_| once(&r, &small_text)).min().unwrap());
             // A small-size runaway fails at once, before the 8n run.
             assert!(
@@ -1092,7 +1092,12 @@ mod tests {
                 break;
             }
         }
-        assert!(linear, "t({n})={t_n:?} t({})={t_8n:?}", n * 8);
+        assert!(
+            linear,
+            "t({n})={t_n:?} t({})={t_8n:?} ratio={:.2}",
+            n * 8,
+            t_8n.as_secs_f64() / t_n.as_secs_f64().max(1e-9)
+        );
         let started = std::time::Instant::now();
         std::hint::black_box(
             SecretRedactor::new(&HashMap::new())

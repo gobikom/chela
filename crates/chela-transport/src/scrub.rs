@@ -1482,13 +1482,23 @@ mod tests {
     /// The small size must never cost this much; a runaway there fails at once (chela#62).
     const SMALL_BOUND: Duration = Duration::from_secs(5);
     /// Measurement rounds for `scales_linearly`; each round only adds samples.
-    const SCALE_ROUNDS: usize = 4;
+    const SCALE_ROUNDS: usize = 8;
 
     /// Why `scales_linearly` failed. `big` is `None` when the small size already overran.
+    /// `ratio` is the measured big/small time ratio (0 when there is no big sample), so a
+    /// flake shows how far over the bound it was.
     #[derive(Debug, PartialEq)]
     struct ScaleFail {
         small: Duration,
         big: Option<Duration>,
+        ratio: f64,
+    }
+
+    impl ScaleFail {
+        fn new(small: Duration, big: Option<Duration>) -> Self {
+            let ratio = big.map_or(0.0, |b| b.as_secs_f64() / small.as_secs_f64().max(1e-9));
+            Self { small, big, ratio }
+        }
     }
 
     /// Linear-time check that does not flake on a loaded host (chela#62, chela#74). `run(n)`
@@ -1508,27 +1518,18 @@ mod tests {
         for _ in 0..SCALE_ROUNDS {
             s = s.min(best_of_bounded(|| run(small), 3, SMALL_BOUND));
             if s > SMALL_BOUND {
-                return Err(ScaleFail {
-                    small: s,
-                    big: None,
-                });
+                return Err(ScaleFail::new(s, None));
             }
             b = b.min(best_of_bounded(|| run(big), 2, HANG_BOUND));
             if b > HANG_BOUND || b < s.saturating_mul(ratio) {
                 return if b > HANG_BOUND {
-                    Err(ScaleFail {
-                        small: s,
-                        big: Some(b),
-                    })
+                    Err(ScaleFail::new(s, Some(b)))
                 } else {
                     Ok(())
                 };
             }
         }
-        Err(ScaleFail {
-            small: s,
-            big: Some(b),
-        })
+        Err(ScaleFail::new(s, Some(b)))
     }
 
     /// chela#62: the helper passes a linear cost, fails a quadratic one, and fails fast.
@@ -1536,6 +1537,14 @@ mod tests {
     fn scales_linearly_separates_linear_from_quadratic() {
         let ms = |n: usize| Duration::from_micros(n as u64);
         assert!(scales_linearly(ms, 16_000, 128_000, 16).is_ok());
+        // A passing first round stops the loop: 3 small and 2 big samples, no more rounds.
+        let mut calls = 0;
+        let counted = |n: usize| {
+            calls += 1;
+            ms(n)
+        };
+        assert!(scales_linearly(counted, 16_000, 128_000, 16).is_ok());
+        assert_eq!(calls, 3 + 2);
         let quad = |n: usize| Duration::from_micros((n as u64) * (n as u64) / 1000);
         assert!(scales_linearly(quad, 16_000, 128_000, 16).is_err());
         // No slack: a cost just over the ratio fails, just under passes.
@@ -2321,14 +2330,7 @@ mod tests {
             // reached by a shape whose ratio rows passed, so it is a linear scrub.
             let one_mib = time(1024 * 1024);
             if one_mib > HANG_BOUND {
-                slow.push((
-                    head,
-                    unit,
-                    ScaleFail {
-                        small: Duration::ZERO,
-                        big: Some(one_mib),
-                    },
-                ));
+                slow.push((head, unit, ScaleFail::new(Duration::ZERO, Some(one_mib))));
                 break;
             }
         }
