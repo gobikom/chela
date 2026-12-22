@@ -10780,8 +10780,10 @@ fn handle_model_command(
                 ));
             }
         }
-        ModelSwitch::Message(message) => {
-            out(&message);
+        refusal @ (ModelSwitch::AlreadyActive | ModelSwitch::RestartRequired) => {
+            if let Some(message) = model_refusal_line(&refusal, &normalized) {
+                out(&message);
+            }
         }
         ModelSwitch::Failed(message) => {
             if let Some(ref renderer) = text_renderer {
@@ -10835,10 +10837,25 @@ enum ModelSwitch {
         to: String,
         in_chain: bool,
     },
-    /// An ordinary refusal; `message` is already the `[model]` line to print.
-    Message(String),
+    /// The requested model is the active one.
+    AlreadyActive,
+    /// An `agent/` or `chela/` model that is not already in the chain: a client
+    /// for it is never built at runtime (chela#639).
+    RestartRequired,
     /// `apply_model_switch` failed; the caller renders this like an error.
     Failed(String),
+}
+
+/// chela#51: the REPL's one-line text for the two typed refusals, byte for byte
+/// what `switch_model_with_guidance` used to return as a string.
+fn model_refusal_line(outcome: &ModelSwitch, normalized: &str) -> Option<String> {
+    match outcome {
+        ModelSwitch::RestartRequired => Some(format!(
+            "[model] agent/ models cannot be switched to at runtime — restart with --model {normalized}"
+        )),
+        ModelSwitch::AlreadyActive => Some(format!("[model] {normalized} is already active")),
+        ModelSwitch::Switched { .. } | ModelSwitch::Failed(_) => None,
+    }
 }
 
 /// chela#1346: apply a `/model <name>` switch and rebuild the model-mode
@@ -10858,9 +10875,7 @@ fn switch_model_with_guidance(
     if normalized.starts_with(chela_providers::CHELA_MODEL_PREFIX)
         || (normalized.starts_with(chela_providers::AGENT_MODEL_PREFIX) && !in_chain)
     {
-        return ModelSwitch::Message(format!(
-            "[model] agent/ models cannot be switched to at runtime — restart with --model {normalized}"
-        ));
+        return ModelSwitch::RestartRequired;
     }
     let from = runtime
         .api_client_mut()
@@ -10868,7 +10883,7 @@ fn switch_model_with_guidance(
         .map(str::to_string)
         .unwrap_or_else(|| fallback_model.to_string());
     if from == normalized {
-        return ModelSwitch::Message(format!("[model] {normalized} is already active"));
+        return ModelSwitch::AlreadyActive;
     }
     match apply_model_switch(runtime.api_client_mut().as_mut(), &from, normalized, build) {
         Ok(to) => {
@@ -20346,12 +20361,44 @@ truncated-stream gap"
             "agent/claude-opus-4-6",
             "glm-5.2",
         ) {
-            super::ModelSwitch::Message(message) => assert!(
-                message.contains("cannot be switched to at runtime"),
-                "{message}"
-            ),
+            super::ModelSwitch::RestartRequired => {}
             _ => panic!("a new agent/ client must stay refused"),
         }
+    }
+
+    /// chela#51: the REPL `/model` refusal lines, byte for byte (a golden for the
+    /// typed-outcome refactor): an unbuilt `agent/` model and the active model.
+    #[test]
+    fn repl_model_refusal_lines_are_unchanged() {
+        let (mut runtime, _seen) =
+            chain_runtime("glm-5.2", &["glm-5.2"], fresh_prompt(false), None);
+        let mut build = |_: &str| -> Result<Box<dyn chela_kernel::ApiClient>, String> {
+            Err("must not build".to_string())
+        };
+        let refused = match super::switch_model_with_guidance(
+            &mut runtime,
+            &mut build,
+            "agent/claude-opus-4-6",
+            "glm-5.2",
+        ) {
+            outcome @ super::ModelSwitch::RestartRequired => {
+                super::model_refusal_line(&outcome, "agent/claude-opus-4-6")
+            }
+            _ => panic!("expected the refusal"),
+        };
+        assert_eq!(
+            refused.as_deref(),
+            Some(
+            "[model] agent/ models cannot be switched to at runtime — restart with --model agent/claude-opus-4-6")
+        );
+        let active =
+            match super::switch_model_with_guidance(&mut runtime, &mut build, "glm-5.2", "x") {
+                outcome @ super::ModelSwitch::AlreadyActive => {
+                    super::model_refusal_line(&outcome, "glm-5.2")
+                }
+                _ => panic!("expected already-active"),
+            };
+        assert_eq!(active.as_deref(), Some("[model] glm-5.2 is already active"));
     }
 
     /// I2 (review round 1): session start and a crossing switch build the
