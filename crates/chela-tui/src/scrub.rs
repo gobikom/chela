@@ -355,12 +355,12 @@ mod tests {
                 elapsed
             };
             // chela#62: minimums over several rounds, so one stalled sample under load does
-            // not fail the ratio; a quadratic (~16x) still fails every round.
+            // not fail the ratio; a quadratic (~16x) fails every round. No slack: the bound is
+            // the same 8x as before. A runaway or a hang fails at once.
             let (mut small, mut big) = (Duration::MAX, Duration::MAX);
             let mut linear = false;
             for _ in 0..4 {
                 small = small.min((0..3).map(|_| time(n)).min().unwrap_or_default());
-                // A small-size runaway fails at once, before the 4n run.
                 assert!(
                     small < Duration::from_secs(5),
                     "{unit:?} t(n)={small:?} is over the small-size ceiling"
@@ -370,11 +370,7 @@ mod tests {
                     big < Duration::from_secs(10),
                     "{unit:?} t(4n)={big:?} over the absolute ceiling"
                 );
-                if big
-                    < small
-                        .saturating_mul(8)
-                        .saturating_add(Duration::from_millis(50))
-                {
+                if big < small.saturating_mul(8) {
                     linear = true;
                     break;
                 }

@@ -1077,7 +1077,6 @@ mod tests {
         // every round to fail it; the quadratic scan (~62x on main) fails all rounds.
         // r1 S1: an 8x larger n. A linear scan grows ~8x; a quadratic one grows ~64x. A 16x
         // bound leaves a linear implementation headroom (measured ~8.2x here).
-        let slack = std::time::Duration::from_millis(50);
         let (mut t_n, mut t_8n) = (std::time::Duration::MAX, std::time::Duration::MAX);
         let mut linear = false;
         for _ in 0..4 {
@@ -1088,7 +1087,7 @@ mod tests {
                 "t({n})={t_n:?} is over the small-size ceiling"
             );
             t_8n = t_8n.min((0..3).map(|_| once(&r, &big_text)).min().unwrap());
-            if t_8n < t_n.saturating_mul(16).saturating_add(slack) {
+            if t_8n < t_n.saturating_mul(16) {
                 linear = true;
                 break;
             }
