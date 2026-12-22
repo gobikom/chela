@@ -28,7 +28,7 @@ cd "$(dirname "$0")/.."
 
 MANIFEST=vendor/MANIFEST.md
 PATCHES=PATCHES.md
-CLAW_SHA=f77886a712461a464bec546c0edf9ef46821d146
+CLAW_SHA=6b5331576e8f2d2246205cc6587e22e3ea2fbd8e
 CLAW_REPO="${CLAW_CODE_REPO:-$HOME/repos/agents/claw-code}"
 VENDOR_DIR=vendor/claw-code-f77886a
 FAIL=0
@@ -385,7 +385,7 @@ done
 ok "patches: $(printf '%s\n' "$modified_dests" | grep -c .) modified files each have a dated entry"
 
 # NOTICE must name both upstreams with their verified licences.
-grep -q 'f77886a712461a464bec546c0edf9ef46821d146' NOTICE || fail "NOTICE missing claw-code pin"
+grep -q '6b5331576e8f2d2246205cc6587e22e3ea2fbd8e' NOTICE || fail "NOTICE missing claw-code pin"
 # Both pins are literals here rather than read from the MANIFEST, so that editing the
 # MANIFEST alone cannot make NOTICE agree with it. Re-pinning therefore means changing this
 # line in the same commit — which is the intended cost, not an obstacle. Bumped for M3

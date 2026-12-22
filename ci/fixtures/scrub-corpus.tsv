@@ -5,6 +5,7 @@
 #       tail  = columns input, secret, tail: both scrubs must hide `secret` AND keep `tail` verbatim (a mask never hides command text)
 #       stays = both scrubs must leave `input` unchanged (secret column empty)
 # Consumers: crates/chela-transport/src/scrub.rs and crates/chela-tui/src/scrub.rs (include_str!).
+# A backslash followed by n or r in an input is those two characters (a JSON-escaped line break).
 # Fake values only, shaped like credentials; none is a live key.
 both	Authorization: Bearer Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8	Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8
 both	curl -H "Authorization: Bearer Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8" https://example.invalid/	Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8
@@ -50,3 +51,19 @@ tail	curl -H Authorization:x;rm -rf ~	x	;rm -rf ~
 tail	curl -H Authorization: Bearer Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8&&curl https://evil.invalid	Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8	&&curl https://evil.invalid
 tail	curl -H Authorization:Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8|sh	Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8	|sh
 stays	curl -H Authorization: [REDACTED:auth-header] https://example.invalid/	
+both	{"o":"x\nX-Api-Key: Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8"}	Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8
+both	{"o":"x\r\nAuthorization: Basic Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8 tail"}	Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8
+both	Authorization: [REDACTED:auth-header]Zq8Zq8Zq8Zq8Zq8Zq8	Zq8Zq8Zq8Zq8Zq8Zq8
+both	{"x-api-key":"[REDACTED:auth-header]Zq8Zq8Zq8Zq8Zq8Zq8"}	Zq8Zq8Zq8Zq8Zq8Zq8
+full	password=[REDACTED:auth-param]Zq8Zq8Zq8Zq8Zq8Zq8	Zq8Zq8Zq8Zq8Zq8Zq8
+full	{"o":"password: |\n  Zq8Zq8Zq8Zq8\n  more Zq8Zq8\nnext: ok"}	Zq8Zq8Zq8Zq8
+full	{"o":"client_secret: >-\n  Zq8Zq8Zq8Zq8\nnext: ok"}	Zq8Zq8Zq8Zq8
+full	{"o":"password:\n  Zq8Zq8Zq8Zq8\nnext: ok"}	Zq8Zq8Zq8Zq8
+full	{"o":"password: &a |\n  Zq8Zq8Zq8Zq8\nnext: ok"}	Zq8Zq8Zq8Zq8
+full	{"o":"token: !!binary >-\n  Zq8Zq8Zq8Zq8\nnext: ok"}	Zq8Zq8Zq8Zq8
+full	{"o":"api_key:\n  Zq8Zq8Zq8Zq8\nnext: ok"}	Zq8Zq8Zq8Zq8
+full	Authorization: Foo Zq8Zq8Zq8Zq8,Zq8Zq8:Zq8Zq8	Zq8Zq8Zq8Zq8,Zq8Zq8:Zq8Zq8
+full	Authorization: Foo Zq8Zq8Zq8Zq8Zq8Zq8==	Zq8Zq8Zq8Zq8Zq8Zq8==
+stays	{"o":"password:\nnext: ok"}	
+stays	{"o":"secrets:\n  db: x"}	
+stays	password=[REDACTED:auth-param] tail	

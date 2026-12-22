@@ -322,6 +322,28 @@ pub enum Event {
         from: String,
         to: String,
     },
+    /// chela#51: the outcome of a `set_model` frame `id`; exactly one per frame that
+    /// reaches execution. `code` is one of `switched`, `already_active`, `invalid_model`,
+    /// `sign_in_required`, `restart_required`, `build_failed`. `from`/`to` appear on
+    /// `switched` and `already_active` only (a failure never echoes the requested name);
+    /// `provider` is the target's provider label; `provider_changed`, `in_chain` and `auth`
+    /// appear on `switched` only. Failures carry no free text.
+    ModelSwitchResult {
+        id: String,
+        code: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_changed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        in_chain: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+    },
     /// chela#651 P1a: ack for an authenticated input frame — every `prompt`,
     /// `interrupt`, `end` and P1b–P1d type, and every authenticated rejection —
     /// so a reattached client knows which inputs were consumed. An accepted
@@ -862,6 +884,7 @@ impl Event {
             Self::PlanProgress { .. } => "plan_progress",
             Self::TurnRetry { .. } => "turn_retry",
             Self::ModelSwitch { .. } => "model_switch",
+            Self::ModelSwitchResult { .. } => "model_switch_result",
             Self::InputAck { .. } => "input_ack",
             Self::InputReceived { .. } => "input_received",
             Self::InputTaken { .. } => "input_taken",
@@ -2701,6 +2724,69 @@ mod tests {
         assert_eq!(value["type"], "model_switch");
         assert_eq!(value["from"], "chatgpt-codex/gpt-5.5");
         assert_eq!(value["to"], "claude-sonnet-5");
+    }
+
+    /// chela#51: the success shape carries every field; a failure carries only `id`, `code`
+    /// and the target's `provider` — optional members are absent (not null) and there is no
+    /// free-text `message`. Mutant: drop a `skip_serializing_if`.
+    #[test]
+    fn model_switch_result_serializes_success_and_failure_shapes() {
+        let (emitter, recorder) = emitter();
+        emitter
+            .emit(&Event::ModelSwitchResult {
+                id: "s3".to_string(),
+                code: "switched".to_string(),
+                from: Some("claude-opus-5".to_string()),
+                to: Some("codex/example".to_string()),
+                provider: Some("codex".to_string()),
+                provider_changed: Some(true),
+                in_chain: Some(false),
+                auth: Some("ok".to_string()),
+            })
+            .expect("emit");
+        emitter
+            .emit(&Event::ModelSwitchResult {
+                id: "s4".to_string(),
+                code: "sign_in_required".to_string(),
+                from: None,
+                to: None,
+                provider: Some("codex".to_string()),
+                provider_changed: None,
+                in_chain: None,
+                auth: None,
+            })
+            .expect("emit");
+        let text = recorder.text();
+        let mut lines = text.lines();
+        let ok: serde_json::Value =
+            serde_json::from_str(lines.next().expect("line")).expect("json");
+        let fail: serde_json::Value =
+            serde_json::from_str(lines.next().expect("line")).expect("json");
+        assert_eq!(ok["type"], "model_switch_result");
+        assert_eq!(ok["id"], "s3");
+        assert_eq!(ok["code"], "switched");
+        assert_eq!(ok["from"], "claude-opus-5");
+        assert_eq!(ok["to"], "codex/example");
+        assert_eq!(ok["provider"], "codex");
+        assert_eq!(ok["provider_changed"], true);
+        assert_eq!(ok["in_chain"], false);
+        assert_eq!(ok["auth"], "ok");
+        assert_eq!(fail["type"], "model_switch_result");
+        assert_eq!(fail["code"], "sign_in_required");
+        assert_eq!(fail["provider"], "codex");
+        for absent in [
+            "from",
+            "to",
+            "provider_changed",
+            "in_chain",
+            "auth",
+            "message",
+        ] {
+            assert!(
+                fail.get(absent).is_none(),
+                "{absent} must be absent: {fail}"
+            );
+        }
     }
 
     #[test]
