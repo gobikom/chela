@@ -618,6 +618,16 @@ pub enum Event {
         model: String,
         child_agent_id: String,
     },
+    /// chela#65 item 8b: a running helper's counts, at most one per 2 s per helper and
+    /// never after `subagent_end`. `state`: running. `last_tool_kind`: read | search |
+    /// edit | command | web | connector | other. Never a tool name, argument or path.
+    SubagentProgress {
+        call_id: String,
+        state: String,
+        tools: usize,
+        last_tool_kind: String,
+        elapsed_secs: f64,
+    },
     /// chela#750: the subagent ended. `status`: ok | error | timeout | interrupted.
     SubagentEnd {
         call_id: String,
@@ -866,6 +876,7 @@ impl Event {
             Self::ProcessStart { .. } => "process_start",
             Self::SpawnDecision { .. } => "spawn_decision",
             Self::SubagentStart { .. } => "subagent_start",
+            Self::SubagentProgress { .. } => "subagent_progress",
             Self::SubagentEnd { .. } => "subagent_end",
             Self::ProcessEnd { .. } => "process_end",
             Self::TaskStart { .. } => "task_start",
@@ -4949,6 +4960,35 @@ mod subagent_event_tests {
         assert_eq!(v["type"], "subagent_end");
         assert_eq!(v["status"], "timeout");
         assert!(v.get("cost_usd").is_none());
+        // chela#65 item 8b: the wire shape of `subagent_progress` is fixed.
+        let progress = Event::SubagentProgress {
+            call_id: "toolu_1".to_string(),
+            state: "running".to_string(),
+            tools: 7,
+            last_tool_kind: "read".to_string(),
+            elapsed_secs: 42.5,
+        };
+        let v = json_of(&progress);
+        assert_eq!(progress.type_name(), "subagent_progress");
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "call_id",
+                "elapsed_secs",
+                "last_tool_kind",
+                "state",
+                "tools",
+                "type"
+            ]
+        );
+        assert_eq!(v["type"], "subagent_progress");
+        assert_eq!(v["call_id"], "toolu_1");
+        assert_eq!(v["state"], "running");
+        assert_eq!(v["tools"], 7);
+        assert_eq!(v["last_tool_kind"], "read");
+        assert_eq!(v["elapsed_secs"], 42.5);
     }
 }
 

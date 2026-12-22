@@ -123,6 +123,40 @@ pub enum SubagentNote {
     BudgetExhausted {
         reason: String,
     },
+    /// chela#65 item 8b: a running helper's counts (throttled; lossy on the wire). Only
+    /// a count, a fixed kind word and the elapsed time: never a tool name or argument.
+    Progress {
+        call_id: String,
+        tools: usize,
+        last_tool_kind: &'static str,
+        elapsed: Duration,
+    },
+}
+
+/// chela#65 item 8b: at most one `Progress` note per helper per this long.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
+
+/// chela#65 item 8b: the fixed word for a tool, the ONLY place a helper's tool name is
+/// read for the wire. Unknown names never come back verbatim.
+#[must_use]
+pub fn tool_kind(name: &str) -> &'static str {
+    match name {
+        "read_file" | "read_files" | "content_peek" | "content_load" => "read",
+        "grep_search" | "glob_search" => "search",
+        "edit_file" | "write_file" | "content_store" => "edit",
+        "bash" => "command",
+        "http_fetch" | "web_search" | "x_search" => "web",
+        _ if name.starts_with("mcp__") => "connector",
+        _ => "other",
+    }
+}
+
+/// What `child_tools` hands back when a progress note is due.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgressSample {
+    pub tools: usize,
+    pub last_tool_kind: &'static str,
+    pub elapsed: Duration,
 }
 
 /// The proposal row id [`SubagentContext::gate`] records for an unattended write-capable
@@ -276,6 +310,8 @@ struct BackgroundState {
     entries: HashMap<String, BgEntry>,
     /// chela#759: every running child (foreground too), keyed by call id; display only.
     live: HashMap<String, ChildProgress>,
+    /// chela#65 item 8b: per child, when and what the last progress note said.
+    sent: HashMap<String, (Instant, usize, &'static str)>,
     done: Vec<String>,
     /// chela#999: children holding a slot, and accepted calls waiting for one.
     active: usize,
@@ -406,22 +442,51 @@ impl Background {
         self.emit(ChildEvent::Changed);
     }
 
-    fn child_tools(&self, id: &str, tools: usize, last: Option<String>) {
-        let changed = self.lock().live.get_mut(id).is_some_and(|c| {
-            let changed = c.tools != tools || last.is_some() && c.last_tool != last;
-            c.tools = tools;
-            c.last_tool = last.or(c.last_tool.take());
-            changed
-        });
+    /// Updates the row; returns a sample when a `Progress` note is due (chela#65 item 8b).
+    fn child_tools(&self, id: &str, tools: usize, last: Option<String>) -> Option<ProgressSample> {
+        self.child_tools_at(id, tools, last, Instant::now())
+    }
+
+    /// [`Self::child_tools`] with the clock passed in (tests drive the throttle with it).
+    fn child_tools_at(
+        &self,
+        id: &str,
+        tools: usize,
+        last: Option<String>,
+        now: Instant,
+    ) -> Option<ProgressSample> {
+        let mut state = self.lock();
+        let c = state.live.get_mut(id)?;
+        let changed = c.tools != tools || last.is_some() && c.last_tool != last;
+        c.tools = tools;
+        c.last_tool = last.or(c.last_tool.take());
+        let kind = c.last_tool.as_deref().map_or("other", tool_kind);
+        let elapsed = now.saturating_duration_since(c.started);
+        let due = tools > 0
+            && state.sent.get(id).is_none_or(|(at, n, k)| {
+                (*n, *k) != (tools, kind) && now.saturating_duration_since(*at) >= PROGRESS_INTERVAL
+            });
+        if due {
+            state.sent.insert(id.to_string(), (now, tools, kind));
+        }
+        drop(state);
         if changed {
             self.emit(ChildEvent::Changed);
         }
+        due.then_some(ProgressSample {
+            tools,
+            last_tool_kind: kind,
+            elapsed,
+        })
     }
 
     fn child_end(&self, id: &str, status: &'static str, took: Duration, cost: Option<f64>) {
-        let Some(c) = self.lock().live.remove(id) else {
+        let mut state = self.lock();
+        state.sent.remove(id);
+        let Some(c) = state.live.remove(id) else {
             return;
         };
+        drop(state);
         let (label, background, tools) = (c.label, c.background, c.tools);
         self.emit(ChildEvent::Done(ChildDone {
             label,
@@ -1306,6 +1371,18 @@ impl SubagentContext {
                 decision,
             })
         })
+    }
+
+    /// Updates the child row and sends a throttled `Progress` note when one is due.
+    fn progress_note(&self, call_id: &str, tools: usize, last: Option<String>) {
+        if let Some(p) = self.background.child_tools(call_id, tools, last) {
+            self.note(SubagentNote::Progress {
+                call_id: call_id.to_string(),
+                tools: p.tools,
+                last_tool_kind: p.last_tool_kind,
+                elapsed: p.elapsed,
+            });
+        }
     }
 
     fn note(&self, note: SubagentNote) {
@@ -2629,7 +2706,7 @@ impl SubagentContext {
                         if let Some(counter) = progress_counter {
                             counter.fetch_add(1, Ordering::Relaxed);
                         }
-                        self.background.child_tools(call_id, tools, last);
+                        self.progress_note(call_id, tools, last);
                     }
                     return Wait::Exited(status);
                 }
@@ -2667,7 +2744,7 @@ impl SubagentContext {
                 }
                 last_progress = Instant::now();
                 self.background.touch(call_id);
-                self.background.child_tools(call_id, tools, last);
+                self.progress_note(call_id, tools, last);
             }
             tick = tick.wrapping_add(1);
             let capped = cap.filter(|c| began.elapsed() >= *c);
@@ -8248,6 +8325,73 @@ pub(crate) mod tests {
                 ChildEvent::Changed | ChildEvent::Note => None,
             })
             .collect()
+    }
+
+    /// chela#65 item 8b: every built-in tool name maps to its documented kind; an unknown
+    /// or MCP-style name never comes back verbatim.
+    #[test]
+    fn tool_kind_maps_builtins_and_never_echoes_a_name() {
+        let table = [
+            ("read_file", "read"),
+            ("read_files", "read"),
+            ("content_peek", "read"),
+            ("content_load", "read"),
+            ("grep_search", "search"),
+            ("glob_search", "search"),
+            ("edit_file", "edit"),
+            ("write_file", "edit"),
+            ("content_store", "edit"),
+            ("bash", "command"),
+            ("http_fetch", "web"),
+            ("web_search", "web"),
+            ("x_search", "web"),
+            ("mcp__canary_srv__canary_tool", "connector"),
+            ("canary_unknown_tool", "other"),
+            ("agent", "other"),
+            ("", "other"),
+        ];
+        for (name, kind) in table {
+            assert_eq!(tool_kind(name), kind, "{name}");
+        }
+        for name in ["mcp__canary_srv__canary_tool", "canary_unknown_tool"] {
+            assert_ne!(tool_kind(name), name);
+        }
+    }
+
+    /// chela#65 item 8b: 20 updates inside the interval give one sample; one after the
+    /// interval gives another; none once the child ended or for an unknown id.
+    #[test]
+    fn child_progress_is_throttled_to_one_per_interval() {
+        let bg = Background::default();
+        bg.child_start("t", "rev", false);
+        let t0 = Instant::now();
+        let mut due = Vec::new();
+        for n in 1..=20usize {
+            let at = t0 + Duration::from_millis(90 * n as u64);
+            if let Some(p) = bg.child_tools_at("t", n, Some("grep_search".into()), at) {
+                due.push(p);
+            }
+        }
+        assert_eq!(due.len(), 1, "{due:?}");
+        assert_eq!((due[0].tools, due[0].last_tool_kind), (1, "search"));
+        let later = bg
+            .child_tools_at(
+                "t",
+                21,
+                Some("bash".into()),
+                t0 + Duration::from_millis(1800 + 2000),
+            )
+            .expect("one after the interval");
+        assert_eq!((later.tools, later.last_tool_kind), (21, "command"));
+        let same = bg.child_tools_at("t", 21, None, t0 + Duration::from_secs(60));
+        assert!(same.is_none(), "an unchanged state is not re-sent");
+        bg.child_end("t", "ok", Duration::from_secs(1), None);
+        assert!(bg
+            .child_tools_at("t", 22, None, t0 + Duration::from_secs(120))
+            .is_none());
+        assert!(bg
+            .child_tools_at("nope", 1, None, t0 + Duration::from_secs(120))
+            .is_none());
     }
 
     /// B-S1: start two, progress one, end it: one entry left, one `Done` with the count.
