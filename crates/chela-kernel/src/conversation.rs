@@ -160,7 +160,8 @@ pub enum TaskBudgetReset {
     /// The task balance was reset; no subagent holds any of it.
     Applied,
     /// The task balance was reset, and subagents still starting or running keep their carves
-    /// reserved against the next task until each ends; the observer is told so now.
+    /// reserved against the next task until each is confirmed reaped (a leaked one stays held
+    /// until the process exits); the observer is told so now.
     KeptLiveReserve,
 }
 
@@ -348,7 +349,7 @@ pub trait ApiClient {
     fn set_attempt_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
 
     /// chela#47.1: reset the task balance at task end, now. Live child carves stay reserved
-    /// ([`TaskBudgetReset::KeptLiveReserve`]) until each child ends; the runtime tells the
+    /// ([`TaskBudgetReset::KeptLiveReserve`]) until each child is confirmed reaped; the runtime tells the
     /// observer.
     fn reset_task_budget(&mut self) -> TaskBudgetReset {
         TaskBudgetReset::NoBudget
@@ -5330,12 +5331,12 @@ where
         };
         self.completed_tasks.push(completed.clone());
         // chela#47.1 (chela#149 A2): the reset is immediate; live subagents keep their carves
-        // reserved until each ends, and the observer sees that at task end.
+        // reserved until each is confirmed reaped, and the observer sees that at task end.
         if self.api_client.reset_task_budget() == TaskBudgetReset::KeptLiveReserve {
             self.observer.on_kernel_note(
                 "budget_reset_kept_live_reserve",
                 "task budget reset: subagents still starting or running keep their carves \
-                 reserved until each ends",
+                 reserved until each is confirmed reaped (a leaked one stays held until the process exits)",
             );
         }
 

@@ -20,7 +20,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
-use chela_kernel::capability::{ReapReserve, SpawnedChild};
+use chela_kernel::capability::{ReapReserve, ReapWitness, SpawnedChild};
 #[cfg(unix)]
 use chela_kernel::interrupt::TERM_GRACE;
 use chela_policy::process_registry::SweepTarget;
@@ -79,6 +79,9 @@ impl Held {
 struct Inner {
     child: Held,
     state: LeaderState,
+    /// chela#347: made in `reap_step`, right after `try_wait` reaped the leader, and nowhere
+    /// else; `ReapOwner::drop` hands it to the reserve. `None` unless we reaped the leader.
+    witness: Option<ReapWitness>,
 }
 
 pub(crate) struct ReapOwner {
@@ -103,10 +106,27 @@ pub(crate) struct ReapOwner {
 thread_local! {
     static BEFORE_GRACE_POLL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Same, just before the post-loop `live()` match (chela#351): the leader exited, or was
+    /// reaped elsewhere, after the last grace poll.
+    static BEFORE_POST_LOOP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Clears both test hooks when `terminate` exits by any path, so a hook set on a path that
+/// never consumes it cannot leak into a later test on the same thread (chela#351).
+#[cfg(test)]
+struct HookReset;
+
+#[cfg(test)]
+impl Drop for HookReset {
+    fn drop(&mut self) {
+        let _ = BEFORE_GRACE_POLL.try_with(|h| h.borrow_mut().take());
+        let _ = BEFORE_POST_LOOP.try_with(|h| h.borrow_mut().take());
+    }
 }
 
 /// chela#145 item 8 (I2-budget): the task-budget reserve is freed ONLY when the leader was
-/// reaped by us (`Reaped`, which carries the exit status). Any other end, a `waitpid` error,
+/// reaped by us (`Reaped`, whose `reap_step` made the kernel's `ReapWitness`). Any other end, a `waitpid` error,
 /// ECHILD (reaped elsewhere, no status) or an owner dropped while the leader is unreaped,
 /// leaves the child possibly still spending, so the reserve is leaked: the carve stays charged
 /// (fail closed) and ONE bounded line says so.
@@ -116,9 +136,9 @@ impl Drop for ReapOwner {
         let Some(reserve) = inner.child.take_reserve() else {
             return;
         };
-        match inner.state {
-            LeaderState::Reaped(status) => reserve.release_reaped(status),
-            state => {
+        match (inner.state, inner.witness.take()) {
+            (LeaderState::Reaped(_), Some(witness)) => reserve.release_reaped(witness),
+            (state, _) => {
                 log_bounded(&format!(
                     "[agents] child pid {} not confirmed reaped ({}): its task-budget reserve stays charged",
                     self.pid,
@@ -205,6 +225,8 @@ impl Inner {
         match self.child.child().try_wait() {
             Ok(Some(status)) => {
                 self.state = LeaderState::Reaped(status);
+                // SAFETY: `try_wait` just returned `Ok(Some(status))`, so we reaped the leader.
+                self.witness = Some(unsafe { ReapWitness::from_confirmed_reap(status) });
                 Ok(Some(status))
             }
             Ok(None) => Ok(None),
@@ -284,6 +306,7 @@ impl ReapOwner {
             inner: Mutex::new(Inner {
                 child,
                 state: LeaderState::Live,
+                witness: None,
             }),
         })
     }
@@ -456,6 +479,8 @@ impl ReapOwner {
     /// that kill can never reach a reused group, and no signal follows the reap.
     #[cfg(unix)]
     pub(crate) fn terminate(&self) -> Option<String> {
+        #[cfg(test)]
+        let _hooks = HookReset;
         let mut errors = Vec::new();
         let kill_error = |sig: libc::c_int| {
             let error = std::io::Error::last_os_error();
@@ -488,6 +513,10 @@ impl ReapOwner {
                 break;
             }
             std::thread::sleep(POLL);
+        }
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_POST_LOOP.with(|h| h.borrow_mut().take()) {
+            hook(); // no lock held
         }
         match self.live() {
             Err(Gone::Elsewhere) => return self.gone_note(Gone::Elsewhere),
@@ -834,6 +863,93 @@ mod tests {
         );
         // SAFETY: cleanup of the group this test spawned.
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+
+    /// A leader that ignores TERM and leaves a TERM-ignoring straggler, so only a SIGKILL
+    /// could end the straggler (chela#351).
+    fn owned_with_straggler() -> (Arc<ReapOwner>, TrackedGroup, i32, tempfile::TempDir) {
+        let dir = temp_dir();
+        let ready = dir.path().join("ready");
+        let (owner, group, pgid) = owned(&format!(
+            "trap '' TERM; sleep 30 & touch '{}'; sleep 0.3",
+            ready.display()
+        ));
+        wait_for(&ready);
+        (owner, group, pgid, dir)
+    }
+
+    fn assert_term_only(pgid: i32) {
+        let sent = recorded_signals_for_tests(pgid);
+        assert!(sent.contains(&libc::SIGTERM), "control: TERM was sent");
+        assert!(
+            !sent.contains(&libc::SIGKILL),
+            "SIGKILL after the leader was gone"
+        );
+        // SAFETY: cleanup of the group this test spawned.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+
+    /// chela#351: the leader is reaped elsewhere AFTER the last grace poll, before the
+    /// post-loop `live()`. Same outcome as the in-loop arm: no SIGKILL (the pgid may be
+    /// reused), the "reaped elsewhere" note, and `ReapedElsewhere` (which leaks the reserve).
+    #[test]
+    fn owner_terminate_stops_when_the_leader_is_reaped_after_the_last_poll() {
+        let (owner, _group, pgid, _dir) = owned_with_straggler();
+        BEFORE_POST_LOOP.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                // SAFETY: blocking WNOWAIT probe, then a raw reap, of the leader this test spawned.
+                unsafe {
+                    let mut info: libc::siginfo_t = std::mem::zeroed();
+                    let id = pgid as libc::id_t;
+                    let flags = libc::WEXITED | libc::WNOWAIT;
+                    assert_eq!(libc::waitid(libc::P_PID, id, &mut info, flags), 0);
+                    assert_eq!(libc::waitpid(pgid, std::ptr::null_mut(), 0), pgid);
+                }
+            }));
+        });
+        let note = owner.terminate().unwrap_or_default();
+        assert!(note.contains("reaped elsewhere"), "{note}");
+        assert_eq!(owner.state(), LeaderState::ReapedElsewhere);
+        assert_term_only(pgid);
+    }
+
+    /// chela#351: the owner itself reaps the leader after the last grace poll (`Gone::Ours`):
+    /// no SIGKILL, no error note, state `Reaped` (which frees the reserve).
+    #[test]
+    fn owner_terminate_sends_no_kill_when_the_leader_is_reaped_by_us_after_the_last_poll() {
+        let (owner, _group, pgid, _dir) = owned_with_straggler();
+        let reaper = Arc::clone(&owner);
+        BEFORE_POST_LOOP.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while reaper.try_reap().expect("reap").is_none() {
+                    assert!(Instant::now() < deadline, "the leader never exited");
+                    std::thread::sleep(POLL);
+                }
+            }));
+        });
+        let note = owner.terminate();
+        assert!(matches!(owner.state(), LeaderState::Reaped(_)));
+        assert!(note.is_none(), "{note:?}");
+        assert_term_only(pgid);
+    }
+
+    /// chela#351: `terminate` clears both test hooks on every exit, consumed or not, so an
+    /// unconsumed hook cannot leak into a later test on this thread. Here `terminate` returns
+    /// at once (the leader is already gone), before either hook point.
+    #[test]
+    fn terminate_clears_unconsumed_test_hooks_on_early_return() {
+        let (owner, _group, _pgid) = owned("exit 0");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while owner.try_reap().expect("reap").is_none() {
+            assert!(Instant::now() < deadline, "the leader never exited");
+            std::thread::sleep(POLL);
+        }
+        BEFORE_GRACE_POLL.with(|h| *h.borrow_mut() = Some(Box::new(|| panic!("leaked hook"))));
+        BEFORE_POST_LOOP.with(|h| *h.borrow_mut() = Some(Box::new(|| panic!("leaked hook"))));
+        assert!(owner.terminate().is_none());
+        assert!(BEFORE_GRACE_POLL.with(|h| h.borrow().is_none()));
+        assert!(BEFORE_POST_LOOP.with(|h| h.borrow().is_none()));
     }
 
     /// R5: the exit sweep lands exactly between `terminate`'s reap and its return (the

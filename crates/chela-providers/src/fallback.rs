@@ -403,7 +403,7 @@ pub struct FallbackApiClient {
 impl FallbackApiClient {
     /// chela#149 A2 (D1): the task budget reset is immediate and cannot fail. Children not
     /// yet started or still running keep their carves reserved against the next task until
-    /// each ends; one stderr line says how much stays held, and the returned
+    /// each is confirmed reaped (a leaked one stays held until the process exits); one stderr line says how much stays held, and the returned
     /// [`TaskBudgetReset::KeptLiveReserve`] lets the runtime tell the observer (chela#47.1).
     fn reset_task_budget_now(&self) -> TaskBudgetReset {
         let Some(guard) = &self.paid_budget else {
@@ -417,7 +417,8 @@ impl FallbackApiClient {
             &self.notes,
             format!(
                 "[chela] WARNING: task budget reset: {} USD stays reserved by subagents still \
-                 starting or running, until each ends",
+                 starting or running, freed only when each is confirmed reaped, and held until the \
+                 process exits if leaked",
                 chela_context::paid_budget::micros_to_usd(held)
             ),
         );
