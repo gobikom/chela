@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Provision a GitHub-hosted runner for ci.yml `check` and bench.yml (CI-HOSTED).
 #
-# pull_request jobs run on ubuntu-24.04 hosted VMs; push and workflow_dispatch stay on the
-# self-hosted goko runner, which is provisioned by hand. This script is what makes a fresh
-# hosted VM equivalent for the steps that follow. Three cases, from variables the runner sets
+# Every ci.yml job runs on an ubuntu-24.04 hosted VM (pull_request, push and workflow_dispatch);
+# bench.yml runs pull_request on a hosted VM and push on the self-hosted goko runner, which is
+# provisioned by hand. This script is what makes a fresh hosted VM equivalent for the steps
+# that follow. Three cases, from variables the runner sets
 # (tools/local-gates.sh passes none of them through to a step):
 #   local run (no GITHUB_ACTIONS=true)   a NO-OP.
 #   self-hosted runner (goko)            step 3 only: install the toolchain pinned by

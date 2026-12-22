@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# CI-HOSTED Invariant: no job a PR-derived event can start resolves to a self-hosted runner, and
-# the three gate check names, their events and the draft guard are unchanged.
+# CI-HOSTED Invariant: no job a PR-derived event can start resolves to a self-hosted runner,
+# ci.yml has no self-hosted runner AT ALL (every job is the literal `ubuntu-24.04` on pull_request,
+# push and workflow_dispatch), and the three gate check names, their events and the draft guard
+# are unchanged. bench.yml keeps its pull_request-hosted / push-goko split (benchmarks need
+# stable hardware): G5 pins it.
 #
 # What this is: a guard against ACCIDENTAL regressions in this repo's own workflows (a later
-# edit that puts a PR job back on goko, or adds a trigger the split does not cover). It is NOT
+# edit that puts a job back on goko, or adds a trigger the split does not cover). It is NOT
 # a boundary against a hostile PR: for pull_request GitHub runs the workflow file from the PR's
 # own merge ref, so a fork can rewrite runs-on, and its job starts on the runner it names before
 # this self-test (a step of the same job) can run. The real control is outside this repo: the
@@ -27,13 +30,19 @@
 #       expression that reads only github.event_name and the PR's label names, calls only
 #       fromJSON/contains, and whose JSON-list literals are all hosted labels.
 # A job-level `uses:` (reusable workflow) fails: its runner is not visible here.
-# On top: the gate jobs keep their ids (= check names), events and guards (G1-G5), the hosted
-# pull_request-only cargo cache step keeps its `if:`, its SHA pin, its target shape and
-# `cache-bin: "false"` (G7), and bench.yml's events are pinned (G6), as G2 pins ci.yml's.
+# On top: the gate jobs keep their ids (= check names), events and guards (G1-G4), bench.yml's
+# events (G6) and its pull_request-hosted / push-goko runs-on (G5) are pinned, as G2 pins ci.yml's.
+# G7 pins ci.yml's cargo cache step: no `if:` and no `save-if:` (so it restores AND saves on
+# every event, push to main being the cache-warming source), its SHA pin, its target shape and
+# `cache-bin: "false"`.
 # G8 pins the PR-only `linux-repeat` job (chela#43): the literal runner `ubuntu-24.04`, the
 # pull_request-only `if:`, `permissions: {contents: read}`, a timeout, SHA-pinned actions, and
 # no `secrets` anywhere in the job.
-# Mutations M1-M33 below prove each rule rejects what it should.
+# G9 pins ci.yml as a whole: every job runs-on the literal `ubuntu-24.04` (so no self-hosted or
+# goko label, and no expression), the string self-hosted / goko appears nowhere in the parsed
+# workflow, the workflow and every job carry exactly `permissions: {contents: read}`, and no
+# `secrets` or GITHUB_TOKEN reference exists anywhere (push to main runs the same jobs).
+# Mutations M1-M50 below prove each rule rejects what it should.
 # Plain `python3` (not -I), as in ci/test-guard-workflow.sh; missing PyYAML fails closed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -65,7 +74,6 @@ BENCH_PATHS = ["bench/**", "ci/**", "scripts/**", "tools/**", ".github/workflows
 BENCH_ON = {"pull_request": {"paths": BENCH_PATHS},
             "push": {"branches": ["main"], "paths": BENCH_PATHS}}
 DRAFT_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.draft == false"
-CACHE_IF = "github.event_name == 'pull_request'"
 CACHE_USES = re.compile(r"^Swatinem/rust-cache@[0-9a-f]{40}$")
 LR_ID = "linux-repeat"
 LR_IF = "github.event_name == 'pull_request' && github.event.pull_request.draft == false"
@@ -190,19 +198,19 @@ def check(docs):
     bon = bench.get("on", bench.get(True))
     if bon != BENCH_ON:
         found.append(f"G6 bench.yml events changed: {bon!r}")
-    # G5: trusted events of check and bench stay on goko.
-    for path, jid in ((".github/workflows/ci.yml", "check"), (".github/workflows/bench.yml", "bench")):
+    # G5: bench's trusted events stay on goko (ci.yml no longer has any goko run: G9).
+    for path, jid in ((".github/workflows/bench.yml", "bench"),):
         value = (((docs.get(path) or {}).get("jobs") or {}).get(jid) or {}).get("runs-on")
         m = S2.match(value) if isinstance(value, str) else None
         if not m:
             found.append(f"G5 {path} job {jid}: runs-on is not the pull_request/goko split: {value!r}")
         elif json.loads(m.group(2)) != GOKO:
             found.append(f"G5 {path} job {jid}: push/workflow_dispatch runner is {m.group(2)}, not {GOKO}")
-    # G7: the hosted pull_request-only cargo cache step: present once, SHA-pinned, after the
-    # ensure-target-dir step and before the first cargo command, gated on pull_request so it can
-    # never run on the self-hosted goko runner (push/workflow_dispatch), caching CARGO_TARGET_DIR
-    # via cache-directories (an absolute workspaces target is nested by path.join in v2.9.3) and
-    # leaving cache-bin off.
+    # G7: the cargo cache step: present once, SHA-pinned, after the ensure-target-dir step and
+    # before the first cargo command, with no `if:` and no `save-if:` so it runs and saves on
+    # every event (push to main is the cache-warming source, rust-cache's default saves on any
+    # event), caching CARGO_TARGET_DIR via cache-directories (an absolute workspaces target is
+    # nested by path.join in v2.9.3) and leaving cache-bin off.
     check_job = jobs.get("check")
     check_steps = check_job.get("steps") if isinstance(check_job, dict) else None
     if not isinstance(check_steps, list):
@@ -213,8 +221,10 @@ def check(docs):
         found.append(f"G7 ci.yml check: expected exactly one Swatinem/rust-cache step, found {len(caches)}")
     else:
         cstep = caches[0]
-        if cstep.get("if") != CACHE_IF:
-            found.append(f"G7 ci.yml check cache step must be gated on `{CACHE_IF}`, got {cstep.get('if')!r}")
+        if "if" in cstep:
+            found.append(f"G7 ci.yml check cache step must have no `if:` (it must save on push to main), got {cstep.get('if')!r}")
+        if "save-if" in (cstep.get("with") or {}):
+            found.append(f"G7 ci.yml check cache step must have no `save-if:` (default saves on push to main), got {cstep['with']['save-if']!r}")
         if not CACHE_USES.match(str(cstep.get("uses", ""))):
             found.append(f"G7 ci.yml check cache step uses {cstep.get('uses')!r} is not a 40-hex commit SHA pin")
         ensure_at = next((i for i, s in enumerate(check_steps)
@@ -260,6 +270,22 @@ def check(docs):
             use = step.get("uses") if isinstance(step, dict) else None
             if use is not None and not LR_ACTION.match(str(use)):
                 found.append(f"G8 ci.yml {LR_ID}: action {use!r} is not a 40-hex commit SHA pin")
+    # G9: ci.yml has no self-hosted runner at all, on any event, and is read-only with no secrets.
+    for jid, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        if job.get("runs-on") != "ubuntu-24.04":
+            found.append(f"G9 ci.yml job {jid}: runs-on must be the literal 'ubuntu-24.04', got {job.get('runs-on')!r}")
+        if job.get("permissions") != {"contents": "read"}:
+            found.append(f"G9 ci.yml job {jid}: permissions must be exactly contents: read, got {job.get('permissions')!r}")
+    if ci.get("permissions") != {"contents": "read"}:
+        found.append(f"G9 ci.yml: workflow permissions must be exactly contents: read, got {ci.get('permissions')!r}")
+    dump = json.dumps(ci)
+    for word in ("self-hosted", "goko"):
+        if word in dump:
+            found.append(f"G9 ci.yml: `{word}` must not appear anywhere in the workflow")
+    if re.search(r"\bsecrets\b|GITHUB_TOKEN", dump):
+        found.append("G9 ci.yml: must not reference secrets or GITHUB_TOKEN (push to main runs these jobs)")
     return found
 
 
@@ -329,8 +355,8 @@ def grg_self(doc):
     doc["jobs"]["gate-rules-guard"]["runs-on"] = GOKO
 
 
-def push_hosted(doc):
-    doc["jobs"]["check"]["runs-on"] = SPLIT.replace('["self-hosted","goko"]', '["ubuntu-24.04"]')
+def bench_push_hosted(doc):
+    doc["jobs"]["bench"]["runs-on"] = SPLIT.replace('["self-hosted","goko"]', '["ubuntu-24.04"]')
 
 
 mutate("M8 matrix read from vars", ".github/workflows/tui-matrix.yml", tui_vars, "reads vars.OS")
@@ -338,7 +364,7 @@ mutate("M9 matrix list with self-hosted", ".github/workflows/tui-matrix.yml", tu
 mutate("M10 pull_request_target job on goko", ".github/workflows/gate-rules-guard.yml", grg_self, "not GitHub-hosted")
 mutate("M11 draft guard dropped", CI, set_job("check", "if", "github.event_name != 'pull_request'"), "G3")
 mutate("M12 check renamed", CI, set_job("check", "name", "Check"), "G1")
-mutate("M13 push moved off goko", CI, push_hosted, "G5")
+mutate("M13 bench push moved off goko", BENCH, bench_push_hosted, "G5")
 
 
 def reusable(doc):
@@ -370,8 +396,16 @@ def cache_step(doc):
                 if str(s.get("uses", "")).startswith("Swatinem/rust-cache@"))
 
 
-def cache_drop_if(doc):
-    cache_step(doc).pop("if", None)
+def cache_pr_only(doc):
+    cache_step(doc)["if"] = "github.event_name == 'pull_request'"
+
+
+def cache_save_if_off(doc):
+    cache_step(doc)["with"]["save-if"] = "false"
+
+
+def cache_save_if_pr_only(doc):
+    cache_step(doc)["with"]["save-if"] = "${{ github.event_name == 'pull_request' }}"
 
 
 def cache_broaden_if(doc):
@@ -395,12 +429,14 @@ def cache_bin_on(doc):
     cache_step(doc)["with"]["cache-bin"] = "true"
 
 
-mutate("M19 cache step if dropped (would run on goko)", CI, cache_drop_if, "G7")
+mutate("M19 cache step gated to pull_request (would not save on push to main)", CI, cache_pr_only, "G7")
 mutate("M20 cache step condition broadened to all but push", CI, cache_broaden_if, "G7")
 mutate("M21 cache action not SHA-pinned", CI, cache_unpin, "G7")
 mutate("M22 cache step stops caching CARGO_TARGET_DIR", CI, cache_wrong_dir, "G7")
 mutate("M23 cache-targets flipped alone", CI, cache_targets_flipped, "G7")
 mutate("M24 cache-bin turned on", CI, cache_bin_on, "G7")
+mutate("M34 cache save-if false", CI, cache_save_if_off, "G7")
+mutate("M35 cache save-if pull_request only", CI, cache_save_if_pr_only, "G7")
 
 def lr_set(key, value):
     def edit(doc):
@@ -429,6 +465,36 @@ mutate("M30 linux-repeat references secrets", CI, lr_secret, "G8")
 mutate("M31 linux-repeat action not SHA-pinned", CI, lr_unpin, "G8")
 mutate("M32 linux-repeat removed", CI, lr_removed, "G8")
 mutate("M33 linux-repeat reusable workflow", CI, lambda d: d["jobs"].__setitem__(LR_ID, {"uses": "./x.yml"}), "reusable workflow")
+
+
+
+# G9: ci.yml has no self-hosted runner at all.
+def add_job(runs_on, **extra):
+    def edit(doc):
+        doc["jobs"]["extra"] = {"runs-on": runs_on, "permissions": {"contents": "read"},
+                                "steps": [{"run": "true"}], **extra}
+    return edit
+
+
+mutate("M36 check on the old pull_request/goko split", CI, set_job("check", "runs-on", SPLIT), "G9")
+mutate("M37 check on [self-hosted, goko]", CI, set_job("check", "runs-on", GOKO), "G9")
+mutate("M38 check on a hosted label plus self-hosted", CI, set_job("check", "runs-on", ["ubuntu-24.04", "self-hosted"]), "G9")
+mutate("M39 check on ubuntu-latest (not the literal ubuntu-24.04)", CI, set_job("check", "runs-on", "ubuntu-latest"), "G9")
+mutate("M40 bench-separation back on ubuntu-latest", CI, set_job("bench-separation", "runs-on", "ubuntu-latest"), "G9")
+mutate("M41 new push-only job on [self-hosted, goko]", CI,
+       add_job(GOKO, **{"if": "github.event_name == 'push'"}), "G9")
+mutate("M42 new job on bare self-hosted", CI, add_job("self-hosted"), "not GitHub-hosted")
+mutate("M43 new job on a custom self-hosted label", CI, add_job("goko-runner-chela"), "G9")
+mutate("M44 new job with the goko split expression", CI, add_job(SPLIT), "G9")
+mutate("M45 check permissions widened", CI, set_job("check", "permissions", {"contents": "write"}), "G9")
+mutate("M46 check permissions dropped", CI, set_job("check", "permissions", None), "G9")
+mutate("M47 workflow permissions widened", CI, lambda d: d.__setitem__("permissions", {"contents": "read", "id-token": "write"}), "G9")
+mutate("M48 check step reads a secret", CI,
+       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("env", {"T": "${{ secrets.X }}"}), "G9")
+mutate("M49 check step reads GITHUB_TOKEN", CI,
+       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("env", {"T": "${{ github.token }} GITHUB_TOKEN"}), "G9")
+mutate("M50 self-hosted label hidden in a matrix", CI,
+       lambda d: d["jobs"]["check"].__setitem__("strategy", {"matrix": {"os": ["self-hosted"]}}), "G9")
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")

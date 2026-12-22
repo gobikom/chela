@@ -12,7 +12,9 @@
 # Three arms, chosen by GITHUB_ACTIONS and RUNNER_ENVIRONMENT (the runner sets both;
 # tools/local-gates.sh never passes them
 # through to a step):
-#   CI     one persistent dir per runner, $HOME/.cache/chela-ci/$RUNNER_NAME/target, exported
+#   CI     (self-hosted arm; no workflow in this repo reaches it since ci.yml moved to hosted
+#          runners, it stays for a self-hosted runner a fork or operator registers)
+#          one persistent dir per runner, $HOME/.cache/chela-ci/$RUNNER_NAME/target, exported
 #          to later steps via GITHUB_ENV. Successive jobs on one runner reuse it (the #667
 #          incremental cache). An empty or unsafe RUNNER_NAME, or no GITHUB_ENV, fails the job:
 #          never a shared fallback. Before the export the dir is capped at

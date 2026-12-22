@@ -645,8 +645,7 @@ wf accept-cache <<YML
 jobs:
   check:
     steps:
-      - name: cargo cache (hosted PR only)
-        if: github.event_name == 'pull_request'
+      - name: cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-targets: "false"
@@ -656,15 +655,16 @@ $FIRST
 YML
 reset_markers
 if run_tool "accept-cache" 0 --workflow "$SCRATCH/accept-cache.yml"; then
-  if marker first && has 'not run: uses Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 .*pull_request-only'; then
-    pass "accept-cache: the pull_request-gated cache action is reported, not run, and the run step still runs"
+  if marker first && has 'not run: uses Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 .*hosted-runner cache'; then
+    pass "accept-cache: the cache action is reported, not run, and the run step still runs"
   else fail "accept-cache: the cache step was not reported or the run step did not run"; fi
 fi
-refuse_case refuse-cache-if "the cache step must be gated on" <<YML
+refuse_case refuse-cache-if "the cache step must not carry an .if:." <<YML
 jobs:
   check:
     steps:
       - name: cargo cache
+        if: github.event_name == 'pull_request'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-targets: "false"
@@ -676,7 +676,6 @@ jobs:
   check:
     steps:
       - name: cargo cache
-        if: github.event_name == 'pull_request'
         uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-targets: "false"
