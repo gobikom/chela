@@ -1166,7 +1166,8 @@ chela-tools = 26124
 # 12776 -> 12842 (chela#50 part A fix round 2, Refs #65): saves never write unlocked, symlink refusal limited to logout. Measured via scripts/loc-gate.sh.
 # 12842 -> 12853 (chela#50 part B, Refs #65): the checked login save that keeps the lock and the failure kind. Measured via scripts/loc-gate.sh.
 # 12853 -> 12857 (chela#50 part B fix round 1, Refs #65): the shared login timeout marker used by both polls and the classifier. Measured via scripts/loc-gate.sh.
-chela-providers = 12857
+# 12857 -> 12987 (chela#50 part C, Refs #65): the login progress observer, the run_login_with wrapper and the split bind and store errors. Measured via scripts/loc-gate.sh.
+chela-providers = 12987
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -2254,7 +2255,8 @@ chela-tui = 4001
 # 25800 -> 25959 (chela#50 part A incl. fix rounds 1 and 2, synced over #378, Refs #65): the logout command module, parser, dispatch, fixed store codes, refresh-save guard wiring and retry guidance. Measured via scripts/loc-gate.sh.
 # 25959 -> 26003 (chela#65 item mcp_servers, synced over #379 and #380, Refs #43): configured connector names collected once at build and carried to the three process_start sites. Measured via scripts/loc-gate.sh.
 # 26003 -> 26222 (chela#50 part B incl. fix round 1, synced over #376, Refs #65): login --json NDJSON flow for codex and grok, store_for wiring, authorized probe, URL normalisation and fixed failure codes. Measured via scripts/loc-gate.sh.
-chela = 26222
+# 26222 -> 26340 (chela#50 part C, Refs #65): login claude --json flow, pinned authorize URL and the LoginError code map. Measured via scripts/loc-gate.sh.
+chela = 26340
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

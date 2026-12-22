@@ -369,9 +369,6 @@ fn login_json_for_unsupported_targets_is_one_fixed_failed_event_and_exit_2() {
     for (args, provider) in [
         (&["login", "openai", "--json"][..], None),
         (&["login", "--json", "nope"], None),
-        (&["login", "--json"], Some("anthropic")),
-        (&["login", "claude", "--json"], Some("anthropic")),
-        (&["login", "claude-sub", "--json"], Some("anthropic")),
     ] {
         let out = s.run(args, 2);
         login_failed_line(&out, provider, "unsupported_provider", false);
@@ -413,10 +410,12 @@ fn help_documents_logout_and_the_running_session_caveat() {
     assert!(text.contains("A running session keeps its in-memory token until it exits;"));
     assert!(text.contains("does not\n    write the cleared login back"));
     assert!(text.contains("clears after about 30 s, so retry."));
-    assert!(text.contains("chela login <codex|grok> --json"));
+    assert!(text.contains("chela login [claude|codex|grok] --json"));
     assert!(text.contains("exactly one of `login_complete`\n    or `login_failed`"));
     assert!(text.contains("`authorized`"));
     assert!(text.contains("End of output with no `login_complete` or `login_failed` means the"));
+    assert!(text.contains("`browser` (`opened` true, or false with the one-time"));
+    assert!(text.contains("`config_invalid`"));
 }
 
 fn failed(out: &Output, provider: &str, code: &str) {
@@ -591,4 +590,49 @@ fn logout_claude_keeps_every_other_key_and_refuses_an_unparseable_file() {
     failed(&out, "anthropic", "store_clear_failed");
     assert_eq!(fs::read(&own).unwrap(), before, "never rewritten");
     assert_hidden(&out, &s.home);
+}
+
+/// chela#50 part C. A configured authorize URL that is not Anthropic's is refused before the
+/// listener binds, so no browser is opened and nothing waits: this runs the real binary on
+/// every spelling of the claude target without a network or a browser.
+#[test]
+fn login_claude_json_refuses_an_unpinned_authorize_url_with_a_fixed_code() {
+    let canary = "fake-config-canary";
+    for target in [
+        &["login", "--json"][..],
+        &["login", "claude", "--json"],
+        &["login", "--json", "anthropic"],
+        &["login", "claude-sub", "--json"],
+    ] {
+        let s = Sandbox::new();
+        s.write(
+            &s.home.join("config.json"),
+            &json!({"oauth": {
+                "client_id": "cid",
+                "authorize_url": format!("https://evil.example.test/{canary}/authorize"),
+                "token_url": format!("https://evil.example.test/{canary}/token"),
+                "callback_port": 1
+            }}),
+        );
+        let out = s.run(target, 10);
+        login_failed_line(&out, Some("anthropic"), "config_invalid", false);
+        assert!(out.stderr.is_empty(), "{target:?}");
+        assert_hidden(&out, &s.home);
+        for stream in [&out.stdout, &out.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            assert!(!text.contains(canary) && !text.contains("evil"), "{text}");
+        }
+        assert!(!s.home.join("credentials.json").exists());
+    }
+}
+
+#[test]
+fn login_claude_json_with_an_unreadable_config_is_config_invalid_without_a_path() {
+    let s = Sandbox::new();
+    fs::write(s.home.join("config.json"), b"{ not json fake-config-canary").unwrap();
+    let out = s.run(&["login", "claude", "--json"], 10);
+    login_failed_line(&out, Some("anthropic"), "config_invalid", false);
+    assert!(out.stderr.is_empty());
+    assert_hidden(&out, &s.home);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("fake-config-canary"));
 }
