@@ -160,9 +160,11 @@ pub enum TaskBudgetReset {
     /// The task balance was reset; no subagent holds any of it.
     Applied,
     /// The task balance was reset, and subagents still starting or running keep their carves
-    /// reserved against the next task until each is confirmed reaped (a leaked one stays held
-    /// until the process exits); the observer is told so now.
+    /// reserved against the next task until each is confirmed reaped; the observer is told so now.
     KeptLiveReserve,
+    /// As [`Self::KeptLiveReserve`], and at least one reserve leaked (its child was not
+    /// confirmed reaped), so that part stays held until the process exits.
+    KeptLeakedReserve,
 }
 
 pub trait ApiClient {
@@ -349,8 +351,8 @@ pub trait ApiClient {
     fn set_attempt_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
 
     /// chela#47.1: reset the task balance at task end, now. Live child carves stay reserved
-    /// ([`TaskBudgetReset::KeptLiveReserve`]) until each child is confirmed reaped; the runtime tells the
-    /// observer.
+    /// ([`TaskBudgetReset::KeptLiveReserve`]) until each child is confirmed reaped; the runtime
+    /// tells the observer.
     fn reset_task_budget(&mut self) -> TaskBudgetReset {
         TaskBudgetReset::NoBudget
     }
@@ -5332,12 +5334,19 @@ where
         self.completed_tasks.push(completed.clone());
         // chela#47.1 (chela#149 A2): the reset is immediate; live subagents keep their carves
         // reserved until each is confirmed reaped, and the observer sees that at task end.
-        if self.api_client.reset_task_budget() == TaskBudgetReset::KeptLiveReserve {
-            self.observer.on_kernel_note(
+        match self.api_client.reset_task_budget() {
+            TaskBudgetReset::KeptLiveReserve => self.observer.on_kernel_note(
                 "budget_reset_kept_live_reserve",
                 "task budget reset: subagents still starting or running keep their carves \
-                 reserved until each is confirmed reaped (a leaked one stays held until the process exits)",
-            );
+                 reserved until each is confirmed reaped",
+            ),
+            TaskBudgetReset::KeptLeakedReserve => self.observer.on_kernel_note(
+                "budget_reset_kept_live_reserve",
+                "task budget reset: subagents still starting or running keep their carves \
+                 reserved until each is confirmed reaped; a leaked reserve stays held until the \
+                 process exits",
+            ),
+            TaskBudgetReset::NoBudget | TaskBudgetReset::Applied => {}
         }
 
         // chela#554 review I1: the archived task's step tracking must not
@@ -17430,13 +17439,13 @@ for line in sys.stdin:
     /// chela#47.1: a task-end budget reset that kept a live reserve tells the observer.
     #[test]
     fn archive_completed_task_reports_a_kept_live_reserve_to_the_observer() {
-        struct KeptReserve;
+        struct KeptReserve(TaskBudgetReset);
         impl ApiClient for KeptReserve {
             fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
                 unreachable!("not streamed in this test")
             }
             fn reset_task_budget(&mut self) -> TaskBudgetReset {
-                TaskBudgetReset::KeptLiveReserve
+                self.0
             }
         }
         struct Notes(Rc<RefCell<Vec<(String, String)>>>);
@@ -17447,20 +17456,26 @@ for line in sys.stdin:
                     .push((code.to_string(), message.to_string()));
             }
         }
-        let notes = Rc::new(RefCell::new(Vec::new()));
-        let mut runtime = ConversationRuntime::new(
-            Session::new(),
-            KeptReserve,
-            StaticToolExecutor::new(),
-            PermissionPolicy::allow_all(),
-            vec!["system".to_string()],
-        )
-        .with_observer(Box::new(Notes(notes.clone())));
-        runtime.archive_completed_task(crate::TaskOutcome::Done);
-        let seen = notes.borrow();
-        assert_eq!(seen.len(), 1, "{seen:?}");
-        assert_eq!(seen[0].0, "budget_reset_kept_live_reserve");
-        assert!(seen[0].1.contains("reserved"), "{seen:?}");
+        for (reset, leak) in [
+            (TaskBudgetReset::KeptLiveReserve, false),
+            (TaskBudgetReset::KeptLeakedReserve, true),
+        ] {
+            let notes = Rc::new(RefCell::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                KeptReserve(reset),
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_observer(Box::new(Notes(notes.clone())));
+            runtime.archive_completed_task(crate::TaskOutcome::Done);
+            let seen = notes.borrow();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert_eq!(seen[0].0, "budget_reset_kept_live_reserve");
+            assert!(seen[0].1.contains("reserved"), "{seen:?}");
+            assert_eq!(seen[0].1.contains("leaked"), leak, "{seen:?}");
+        }
     }
 
     // Warden I1 (review): archiving a task must reset step tracking — a

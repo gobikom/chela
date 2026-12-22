@@ -20,7 +20,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
-use chela_kernel::capability::{ReapReserve, ReapWitness, SpawnedChild};
+use chela_kernel::capability::{ReapReserve, SpawnedChild};
 #[cfg(unix)]
 use chela_kernel::interrupt::TERM_GRACE;
 use chela_policy::process_registry::SweepTarget;
@@ -68,6 +68,15 @@ impl Held {
         }
     }
 
+    /// One non-blocking reap attempt. A launch's child is reaped through its reserve, so the
+    /// kernel marks the reserve reaped itself (chela#353); no other path can.
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        match self {
+            Self::Spawned(child, Some(reserve)) => reserve.try_reap(child),
+            Self::Plain(child) | Self::Spawned(child, None) => child.try_wait(),
+        }
+    }
+
     fn take_reserve(&mut self) -> Option<ReapReserve> {
         match self {
             Self::Plain(_) => None,
@@ -79,9 +88,6 @@ impl Held {
 struct Inner {
     child: Held,
     state: LeaderState,
-    /// chela#347: made in `reap_step`, right after `try_wait` reaped the leader, and nowhere
-    /// else; `ReapOwner::drop` hands it to the reserve. `None` unless we reaped the leader.
-    witness: Option<ReapWitness>,
 }
 
 pub(crate) struct ReapOwner {
@@ -126,7 +132,8 @@ impl Drop for HookReset {
 }
 
 /// chela#145 item 8 (I2-budget): the task-budget reserve is freed ONLY when the leader was
-/// reaped by us (`Reaped`, whose `reap_step` made the kernel's `ReapWitness`). Any other end, a `waitpid` error,
+/// reaped by us (`Reaped`, through the reserve's own `try_reap`, which
+/// records the reap). Any other end, a `waitpid` error,
 /// ECHILD (reaped elsewhere, no status) or an owner dropped while the leader is unreaped,
 /// leaves the child possibly still spending, so the reserve is leaked: the carve stays charged
 /// (fail closed) and ONE bounded line says so.
@@ -136,17 +143,17 @@ impl Drop for ReapOwner {
         let Some(reserve) = inner.child.take_reserve() else {
             return;
         };
-        match (inner.state, inner.witness.take()) {
-            (LeaderState::Reaped(_), Some(witness)) => reserve.release_reaped(witness),
-            (state, _) => {
-                log_bounded(&format!(
-                    "[agents] child pid {} not confirmed reaped ({}): its task-budget reserve stays charged",
-                    self.pid,
-                    if state == LeaderState::Live { "still unreaped" } else { "reaped elsewhere" },
-                ));
-                drop(reserve); // leaks by design
-            }
+        let state = inner.state;
+        if matches!(state, LeaderState::Reaped(_)) && reserve.release_if_reaped() {
+            return;
         }
+        // Not confirmed reaped (a `Reaped` state with an unmarked reserve cannot happen: both
+        // are set by the one `try_reap`): the dropped reserve leaks by design.
+        log_bounded(&format!(
+            "[agents] child pid {} not confirmed reaped ({}): its task-budget reserve stays charged",
+            self.pid,
+            if state == LeaderState::Live { "still unreaped" } else { "reaped elsewhere" },
+        ));
     }
 }
 
@@ -222,11 +229,9 @@ impl Inner {
             LeaderState::ReapedElsewhere => return Err(echild()),
             LeaderState::Live => {}
         }
-        match self.child.child().try_wait() {
+        match self.child.try_wait() {
             Ok(Some(status)) => {
                 self.state = LeaderState::Reaped(status);
-                // SAFETY: `try_wait` just returned `Ok(Some(status))`, so we reaped the leader.
-                self.witness = Some(unsafe { ReapWitness::from_confirmed_reap(status) });
                 Ok(Some(status))
             }
             Ok(None) => Ok(None),
@@ -306,7 +311,6 @@ impl ReapOwner {
             inner: Mutex::new(Inner {
                 child,
                 state: LeaderState::Live,
-                witness: None,
             }),
         })
     }

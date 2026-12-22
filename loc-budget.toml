@@ -492,7 +492,8 @@
 # 21075 -> 21115 (chela#145 items 2 7 9 10a, synced over #307, Refs #43): budget drift notice, typed BudgetCause, startup unenforced-budget warning on both paths. Measured via scripts/loc-gate.sh.
 # 21115 -> 21153 (chela#145 items 8 10b, synced over #41, Refs #43): the child reserve is released only on a confirmed reap and leaks otherwise. Measured via scripts/loc-gate.sh.
 # 21153 -> 21215 (chela#347 and #351, Refs #43): ReapWitness (private field, unsafe constructor) taken by release_reaped, and its docs, plus the reset note wording. Measured via scripts/loc-gate.sh.
-chela-kernel = 21215
+# 21215 -> 21249 (chela#353, Refs #347, Refs #43): the reap witness and its unsafe constructor are replaced by a pid-bound ReapReserve try_reap and release_if_reaped, SpawnedChild frees its reserve on drop only when reaped, a leaked reserve is recorded, and the reset note mentions a leak only when one happened. Measured via scripts/loc-gate.sh.
+chela-kernel = 21249
 # 4000 -> 5000 (chela#290): tools gap PR1 — write_file (TOCTOU-safe openat create),
 # glob_search (canonicalized confinement), http_fetch (SSRF-gated minimal GET).
 # ~590 prod LOC; PR2 (spawn_agent, ~200 LOC) lands inside the same headroom
@@ -949,7 +950,8 @@ chela-kernel = 21215
 # 25789 -> 25570 (chela#328, Refs #59, Refs #43): worker_exec moves onto the shared reap owner and the duplicated PanicKillGuard, free terminate and leader_gone leave subagent.rs. Measured via scripts/loc-gate.sh.
 # 25570 -> 25577 (chela#328 round 1, Refs #59, Refs #43): the cfg(test) before-grace-poll seam and the reaped-during-grace owner test, plus the macOS survivor probe. Measured via scripts/loc-gate.sh.
 # 25577 -> 25589 (chela#347 and #351, Refs #43): the reap_step witness and the drop hand-off; the cfg(test) post-loop hook call and the hook reset guard count the rest. Measured via scripts/loc-gate.sh.
-chela-tools = 25589
+# 25589 -> 25592 (chela#353, Refs #347, Refs #43): the reap owner reaps through the reserve, so the witness field and the unsafe call are removed. Measured via scripts/loc-gate.sh.
+chela-tools = 25592
 # 6370 -> 6400 (chela#286 Step 6): OverridePolicy bridge drain (+20 LOC)
 # 5000 -> 6200 (chela#222): ChatGPT/Codex subscription provider — 4 new modules
 # (codex_auth, codex_auth_store, login_codex, responses_api ~870 prod LOC) ported
@@ -1152,7 +1154,8 @@ chela-tools = 25589
 # chela#1316 loc_bump: typed Grok usage, billing redaction, and read-only auth peek; 12508 to 12599.
 # 12599 -> 12616 (chela#43 P3-a2b-2 rebuilt on main d28f0f21 after #143, Refs #47, loc_bump): +17, fallback.rs immediate task budget reset that reports a kept live reserve, reset_conversation order. Measured via scripts/loc-gate.sh. No cap lowered.
 # 12616 -> 12617 (chela#347 and #351, Refs #43): the reset warning says a reserve is freed only when its child is confirmed reaped. Measured via scripts/loc-gate.sh.
-chela-providers = 12617
+# 12617 -> 12628 (chela#353, Refs #347, Refs #43): the reset warning mentions a leaked reserve only when one leaked, and returns KeptLeakedReserve then. Measured via scripts/loc-gate.sh.
+chela-providers = 12628
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
@@ -1308,7 +1311,8 @@ chela-providers = 12617
 # 12196 -> 12204 (chela#294, synced over #305): main value plus the PR delta +8
 # 12204 -> 12199 (chela#68, Refs #43): walk uses chela_policy::repo_root. Measured via scripts/loc-gate.sh.
 # 12199 -> 12245 (chela#145 items 2 7 9 10a, synced over #307, Refs #43): budget drift notice, typed BudgetCause, startup unenforced-budget warning on both paths. Measured via scripts/loc-gate.sh.
-chela-context = 12245
+# 12245 -> 12261 (chela#353, Refs #347, Refs #43): ChildReserve leak records the leaked amount and ResetOutcome reports it. Measured via scripts/loc-gate.sh.
+chela-context = 12261
 # chela#844 W3-3: 300 -> 427, measured 293 at base and 427 at head; PreCompact config, payload, stderr capture and process gate (+134).
 # 427 -> 464 (chela#844 W3-3 re-plan, Invariant O): run_pre_compact returns a typed
 # PreCompactOutcome (Allow/Blocked/HookFailedOpen/NoHook) instead of Result<(),String>

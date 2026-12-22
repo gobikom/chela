@@ -9171,7 +9171,7 @@ pub(crate) mod tests {
         }
 
         /// The missing coverage: a real subagent with a live child across a reset. The next
-        /// task cannot spend the carve while the child runs; it is freed when the run ends.
+        /// task cannot spend the carve while the child runs; it is freed only when the child is confirmed reaped; a leaked reserve stays held until the process exits.
         #[test]
         fn live_child_keeps_its_carve_across_a_reset() {
             let (_tmp, guard) = guard("live-reset");
