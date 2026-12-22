@@ -4,7 +4,7 @@ MIT License
 #
 # claw-code (https://github.com/instructkr/claw-code) declares
 # `license = "MIT"` in rust/Cargo.toml [workspace.package] but ships no
-# LICENSE text file at the pinned SHA f77886a712461a464bec546c0edf9ef46821d146.
+# LICENSE text file at the pinned SHA 6b5331576e8f2d2246205cc6587e22e3ea2fbd8e.
 # MIT requires this text to accompany substantial portions of the software, so
 # chela includes the standard text here for the claw-code-derived code vendored
 # under vendor/claw-code-f77886a/ and extracted into crates/. The copyright

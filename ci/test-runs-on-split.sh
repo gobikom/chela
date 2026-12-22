@@ -48,19 +48,22 @@
 # runner env-file writes in a `run:`, per-job timeout and job set pinned.
 # G10 pins the rest of chela#362 fix r1: linux-repeat's four setup steps stay byte-identical to
 # check's, every actions/checkout sets `persist-credentials: false`, and the vendor audit
-# step fetches its upstreams first and requires thclaws.
+# step fetches its upstreams first and requires thclaws and claw-code (chela#367).
 # G9 pins ci.yml as a whole: every job runs-on the literal `ubuntu-24.04` (so no self-hosted or
 # goko label, and no expression), the string self-hosted / goko appears nowhere in the parsed
 # workflow, the workflow and every job carry exactly `permissions: {contents: read}`, and no
 # `secrets`, GITHUB_TOKEN, `github.token` or `token:` input exists anywhere (push to main runs
 # the same jobs).
-# Mutations M1-M111 below prove each rule rejects what it should.
+# G12 (chela#371) pins every `uses:` to an allowlisted action at a commit SHA and the exact
+# `run:` text of every step of `check` and `linux-repeat`; the workflow files are also loaded
+# with a loader that rejects duplicate YAML keys (M112-M114 prove it).
+# Mutations M1-M119 below prove each rule rejects what it should.
 # Plain `python3` (not -I), as in ci/test-guard-workflow.sh; missing PyYAML fails closed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 python3 - <<'PY'
-import copy, glob, json, re, sys
+import copy, glob, hashlib, json, re, sys
 
 try:
     import yaml
@@ -141,6 +144,72 @@ ENV_WRITE_OK = set()  # step names whose `run:` may write GITHUB_ENV / GITHUB_PA
 ENV_WRITE = re.compile(r"GITHUB_(ENV|PATH|OUTPUT|STATE)\b|::(set-env|add-path|set-output|save-state)")
 LR_ACTION = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 CARGO_CMD = re.compile(r"\bcargo\s+(fmt|clippy|check|test)\b")
+
+# G12 (chela#371): the exact `run:` text of EVERY step of `check` and `linux-repeat`, pinned per
+# step name as its SHA-256 (hex), in step order; None = a step with no `run:` (a `uses:` step).
+# A changed, added, removed or reordered step fails until its entry is updated here, in review.
+# Regenerate one value: python3 -c "import yaml,hashlib;d=yaml.safe_load(open('.github/workflows/ci.yml'));
+#   print(hashlib.sha256(next(s for s in d['jobs']['check']['steps'] if s.get('name')=='<name>')['run'].encode()).hexdigest())"
+RUN_PINS_CHECK = {
+    'actions/checkout@11d5960a326750d5838078e36cf38b85af677262': None,
+    'provision runner': '093e1639af387916df4c5c1ab4cb6cba27f84819265f358552f8e89305f41c2a',
+    'toolchain': '4ca457b326af3c0433c69a941f120b44edcdee8de65e87e975b458a6ea069310',
+    'ensure cargo target cache dir': '33dfa49a8c03a6adfd633128ec14d10862f863f75fc95252674b06264bbe9823',
+    'cargo cache': None,
+    'install gate dependencies': 'a7477de26b4d1ec02e515a8e67c3e09a5296732911fd5e292404996493332409',
+    'install tmux for the confined-tmux test': '9c8940cf6cff682b8379de0136a063b20ce0867a5a063c8e384adcb88c804f16',
+    'workflow injection gate': '606b3d557a38c390c137975931d474f8f96157d4890e91cac79d58491ce3eda6',
+    'workflow injection self-test': 'ce93091f0ecf0c63c3d47060053d445f2c8133d933b56c6d79bc4a74950912b1',
+    'workflow ref-write gate (chela#713)': '7f5a65dd80af962d79292cbb27b09fb126e1df70b6c32c18ddb040c4bf305e55',
+    'workflow ref-write self-test (chela#713)': '5e220eaf92a451da62b2c279b0df0d3ba3bd095555476209c210c901fbe93713',
+    'gates-wired self-test': 'aceddeb317555da0254ac9b2410dc10669d04506d6ae3105e5006ba102d8e3d1',
+    'PR-guard workflow shape self-test (Actions-cost batch)': 'fd11d6083345418cfb07774fb7266ea07e94142edba45e74eb14c99df022be1b',
+    'runs-on split self-test (CI-HOSTED)': '9399e3fa5b5b6db72286fdeaa2b5c2e5988decfde5178e5044f8ec6c029b5088',
+    'release workflow shape self-test (chela#272)': 'd95521500f9d1dcbfbaf52c13eb48f22fb054dec5e1e53b70b6b61e75c2a0726',
+    'release-publish self-test (chela#272)': '0973244aa7eba8a242f629c40690093774ac969dc0eba0a7dc7f881f11dbe536',
+    'ci-provision self-test (CI-HOSTED)': 'fc639b2ac58047c5507071a9f34683cebbce9ec7a25ce9d24e769f59074af1c1',
+    'gate-dependency self-test': '81bbd5b68ebd68e709b5278796f490a8b4603b5be267c49412bec30de96ecd20',
+    'claim-drift gate': '4eb5e925fafdf593521c9a1dc1137613786bed9d647fe2dea674f042b5a2f506',
+    'claim-drift self-test': '4f3dec64fb522ea928f73aa7e0574f3b91de81c473d2726c2cbc9746a1683852',
+    'vendored-skills gate': '98c9bf27c0dbe5c7924d9887627832815c436e0a009d7395916414d71a4a86e7',
+    'cargo fmt': '2d009b4c2fff7c140a0e853344ad59d7dd2bd2a362627a962da72a2e39704a8f',
+    'cargo clippy': 'ec397e8b4beaadb5db7cac9a59a8db6988f8c165f89b7735e768e14f1693356b',
+    'cargo test': '341cdb973ad4c9ff1ebf103d6d380d3133787bd5d7cf5da01b8b54a7e8e6b131',
+    'LOC gate': 'ecf8d5f0b8640138f2e1c4655297ba50784775a776b695da6d1f625211c70dbe',
+    'LOC gate self-test': 'facd8a13eb33b324c472f6b3817d370f7421d7e5ca9ba06e8e11a1ef436860a6',
+    'busy-paste repro script (chela#876, self-skipping)': 'abcf59a1520d2a2b63b6b8fb0619569ddc3720e0048174eda527b6ca71330b1d',
+    'LOC baselines drift check (advisory, chela#574)': '99102bcb0660056b2057ce7ab1a4565f0b430bdd130624b461ca0c3d3129a41b',
+    'fetch vendored upstreams at their pins': 'db7b8b42586a3cf1a6afcecef5eae02d548d9fc89909cf5e81872aaa2b97d951',
+    'vendor verify (digest + audit share one BLOBS.sha read \u2014 chela#84)': '5840c2e94d0005a8346749c1201c1cd82b1f399afac6ddb053e973da436d5845',
+    'vendor audit self-test': 'd4033da4e7481f83021d57b6b417a44b4c9d19be7a0ff6512e99abebc8e4d2d8',
+    'vendor step-ordering red-proof (chela#84)': 'c88e229c54fd59abab2925d7ad249a959dac2b7f3ac30ac76298fa330cbc402c',
+    'auth negative test (AC4)': '97eac46386fe3aadb40ec95d701ff493faf9e21337a7dc45f5afbe9ef19a79e2',
+    'worker result contract test (chela#412 P1)': 'c66cecbbf9c1fe3731573d472703f49817c9146bd00c1e85f54597ead185f028',
+    'policy headless enforcement test (chela#103 M1b)': 'ddc1f9f4d8da822b2ccb1b9d1ed889e6862faeb5e5ef3d7a06a35f0d580f0af9',
+    'orchestrate black-box test (chela#412 Phase 3)': '7c7294479c122dc17102d26191122f4c40c5b33931e2c3bf31a8cd7808ade79b',
+    'session-dir CLI contract test (chela#651 P1a)': '42118115a61c90be5c248612012a6322d1760690daa6ab8d804bc9f76a9a03ea',
+    'plan mode end to end (chela#651 P1d)': '1cf4f1cc3f44794642310db931b55929a93570b20b34883506d6a537a1cef34e',
+    'local-gates self-test (chela#631)': 'b85129f1b9cf30da213014d7d294dae5891f102977aa6dba9c82ca226b353647',
+    'ci-target-dir self-test (chela#708)': 'c248ffbb240dcc749ffb2b5778bb1ddbd474a925b2171e649e045ce324a7f97f',
+    'prepush-fast self-test': '322d627d55afa431b2897e6fe2dc28e3043e0f9a3f7878449c95158b886e10b7',
+    'ci-selftest-scope self-test (batch BCI)': '297aaa731abe71e466f3bdf2c953ba6407bd0653347cf41fc709a1c0ca978c43',
+}
+RUN_PINS_LR = {
+    'actions/checkout@11d5960a326750d5838078e36cf38b85af677262': None,
+    'provision runner': '093e1639af387916df4c5c1ab4cb6cba27f84819265f358552f8e89305f41c2a',
+    'toolchain': '4ca457b326af3c0433c69a941f120b44edcdee8de65e87e975b458a6ea069310',
+    'ensure cargo target cache dir': '33dfa49a8c03a6adfd633128ec14d10862f863f75fc95252674b06264bbe9823',
+    'cargo cache': None,
+    'install tmux for the confined-tmux test': '9c8940cf6cff682b8379de0136a063b20ce0867a5a063c8e384adcb88c804f16',
+    'build test binaries once': '5f50c8240dcfd2162605a27b5d8922c837cb86b5222d2d6ec7416d623d622d9c',
+    'cargo test repeat': 'ce9cd58a0b3724399999be9f6f206eb7bfe458298c06e4f64e883d07d6c6b896',
+}
+RUN_PINS = {"check": RUN_PINS_CHECK, LR_ID: RUN_PINS_LR}
+# G12: every `uses:` in ci.yml is one of these actions at a 40-hex commit SHA. No step is
+# tag-pinned today (checked 2026-12-22: both actions are `@<sha> # vX`), so TAG_USES_ALLOW,
+# the exact `uses:` strings allowed WITHOUT a SHA pin, is empty.
+USES_SHA = re.compile(r"^(actions/checkout|Swatinem/rust-cache)@[0-9a-f]{40}$")
+TAG_USES_ALLOW = frozenset()
 
 
 def triggers(doc):
@@ -357,7 +426,7 @@ def check(docs):
                 found.append(f"G8 ci.yml {LR_ID}: action {use!r} is not a 40-hex commit SHA pin")
     # G10: linux-repeat's setup steps are byte-identical to check's (no drift between the two
     # copies), every checkout drops the token from .git/config, and the vendor audit step gets
-    # its upstreams fetched first and requires thclaws (a missing upstream fails, not skips).
+    # its upstreams fetched first and requires thclaws and claw-code (a missing upstream fails).
     def step_by_name(jid, name):
         job = jobs.get(jid)
         for st in (job.get("steps") if isinstance(job, dict) else None) or []:
@@ -381,8 +450,8 @@ def check(docs):
     else:
         if csteps[names.index(fetch_n)].get("run") != "bash scripts/ci-fetch-upstreams.sh":
             found.append("G10 ci.yml check: the fetch-upstreams step must run bash scripts/ci-fetch-upstreams.sh")
-        if (csteps[names.index(vend_n)].get("env") or {}).get("VENDOR_AUDIT_REQUIRE_UPSTREAM") != "thclaws":
-            found.append("G10 ci.yml check: the vendor verify step must set VENDOR_AUDIT_REQUIRE_UPSTREAM: thclaws")
+        if (csteps[names.index(vend_n)].get("env") or {}).get("VENDOR_AUDIT_REQUIRE_UPSTREAM") != "thclaws,claw-code":
+            found.append("G10 ci.yml check: the vendor verify step must set VENDOR_AUDIT_REQUIRE_UPSTREAM: thclaws,claw-code")
     # G11: the structural contract. Parsed YAML, every job and step; see JOB_CONTRACT above.
     # (a) continue-on-error nowhere. (b) `if:` only from the exact allowlists. (c) env only for
     # allowlisted keys. (d) no run: text that writes the runner env files, unless the step is
@@ -431,6 +500,26 @@ def check(docs):
                 if use.startswith(action + "@") and set(st.get("with") or {}) - allowed:
                     found.append(f"G11 ci.yml job {jid} step {label!r}: with keys "
                                  f"{sorted(set(st.get('with') or {}) - allowed)} are not allowed")
+    # G12 (chela#371): every `uses:` is SHA-pinned to an allowlisted action, and every step of
+    # check and linux-repeat keeps its exact name, order and `run:` text (pinned by SHA-256).
+    for jid, job in jobs.items():
+        for st in (job.get("steps") if isinstance(job, dict) else None) or []:
+            use = st.get("uses") if isinstance(st, dict) else None
+            if use is not None and not USES_SHA.match(str(use)) and str(use) not in TAG_USES_ALLOW:
+                found.append(f"G12 ci.yml {jid}: uses {use!r} is not an allowlisted action at a 40-hex SHA")
+    for jid, pins in RUN_PINS.items():
+        steps = [st for st in ((jobs.get(jid) or {}).get("steps") or []) if isinstance(st, dict)]
+        labels = [str(st.get("name") or st.get("uses")) for st in steps]
+        if labels != list(pins):
+            added = [l for l in labels if l not in pins]
+            gone = [l for l in pins if l not in labels]
+            found.append(f"G12 ci.yml {jid}: step list/order changed (new {added}, missing {gone})")
+            continue
+        for st, label in zip(steps, labels):
+            run = st.get("run")
+            got = hashlib.sha256(run.encode()).hexdigest() if isinstance(run, str) else None
+            if got != pins[label]:
+                found.append(f"G12 ci.yml {jid} step {label!r}: run text differs from the pinned text")
     # G9: ci.yml has no self-hosted runner at all, on any event, and is read-only with no secrets.
     for jid, job in jobs.items():
         if not isinstance(job, dict):
@@ -450,9 +539,29 @@ def check(docs):
     return found
 
 
+class UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that raises on a duplicate mapping key (chela#371 a). PyYAML otherwise keeps
+    the LAST value silently, so `timeout-minutes: 5` ... `timeout-minutes: 60` would be read as
+    60 here while a reader of the file sees 5 first."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"duplicate mapping key {key!r}", key_node.start_mark)
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+def strict_load(text):
+    return yaml.load(text, Loader=UniqueKeyLoader)
+
+
 def load(path):
     with open(path) as handle:
-        return yaml.safe_load(handle)
+        return strict_load(handle.read())
 
 
 docs = {p: load(p) for p in sorted(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))}
@@ -789,6 +898,44 @@ mutate("M109 toJSON(github) reference", CI,
 mutate("M110 github-token: input", CI,
        lambda d: d["jobs"]["check"]["steps"][0].__setitem__("with", {"github-token": "x"}), "G9")
 mutate("M111 unknown step key (working-directory)", CI, step_set("check", "cargo fmt", "working-directory", "/"), "G11")
+
+
+# chela#371: duplicate YAML keys (text-level: a parsed dict cannot hold one) and G12.
+def dup_text(old, new):
+    text = open(CI).read()
+    assert text.count(old) >= 1, old
+    return text.replace(old, new, 1)
+
+
+def mutate_text(name, text):
+    global fails
+    plain = yaml.safe_load(text)  # the stock loader accepts it: the guard is what rejects it
+    try:
+        strict_load(text)
+    except yaml.YAMLError as err:
+        print(f"RUNS-ON-SPLIT ok:   {name} rejected ({str(err).splitlines()[2].strip()})")
+        return
+    fails += 1
+    print(f"RUNS-ON-SPLIT FAIL: {name} was not rejected by the duplicate-key loader (stock loader read {type(plain).__name__})")
+
+
+mutate_text("M112 duplicate timeout-minutes in a job", dup_text("    timeout-minutes: 5\n", "    timeout-minutes: 600\n    timeout-minutes: 5\n"))
+mutate_text("M113 duplicate top-level permissions", dup_text("\njobs:\n", "\npermissions:\n  contents: write\n\njobs:\n"))
+mutate_text("M114 duplicate step key (run)", dup_text("      - name: cargo fmt\n", "      - name: cargo fmt\n        run: 'true'\n"))
+mutate("M115 clippy masked with || true", CI,
+       lambda d: step_set("check", CLIPPY, "run", step_named(d, "check", CLIPPY)["run"].rstrip("\n") + " || true\n")(d), "G12")
+mutate("M116 new unpinned `uses: x/y@main` step", CI,
+       lambda d: d["jobs"]["check"]["steps"].append({"uses": "x/y@main"}), "G12")
+mutate("M117 allowlisted action at a tag, not a SHA", CI,
+       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("uses", "actions/checkout@v4"), "G12")
+mutate("M118 SHA-pinned but not an allowlisted action", CI,
+       lambda d: d["jobs"][LR_ID]["steps"].append({"uses": "evil/act@" + "a" * 40}), "G12")
+mutate("M119 edited run text (gate self-test step)", CI,
+       lambda d: step_set("check", "claim-drift gate", "run", step_named(d, "check", "claim-drift gate")["run"] + "echo x\n")(d), "G12")
+mutate("M120 a step reordered", CI,
+       lambda d: d["jobs"]["check"]["steps"].insert(1, d["jobs"]["check"]["steps"].pop(2)), "G12")
+mutate("M121 linux-repeat build step edited", CI,
+       lambda d: step_set(LR_ID, "build test binaries once", "run", "cargo --version\n")(d), "G12")
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")
