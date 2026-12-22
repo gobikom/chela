@@ -1605,7 +1605,8 @@ chela-policy = 4768
 # 10087 -> 10109 (chela#66, Refs #67 #54, Refs #43): fix round 3: the alignment prefers a place where a new span ends. Measured via scripts/loc-gate.sh.
 # 10109 -> 10167 (chela#51, synced over #365, Refs #65): the set_model frame kind, its not_permitted refusal and name-shape check in the session spool reader, and the model_switch_result event. Measured via scripts/loc-gate.sh.
 # 10167 -> 10173 (chela#366 #370, synced over #375 and #378, Refs #43): the cfg-test guard in start_spinner_at, so a renderer with the fake terminal starts no spinner thread. Measured via scripts/loc-gate.sh.
-chela-transport = 10173
+# 10173 -> 10185 (chela#65 item mcp_servers incl. doc reword, synced over #379 and #380, Refs #43): process_start gains connector names and an unlisted count. Measured via scripts/loc-gate.sh.
+chela-transport = 10185
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -2249,7 +2250,8 @@ chela-tui = 4001
 # 25384 -> 25507 (Refs #373, loc_bump; fix r1 added +12: env-file id I/O exit 2, O_NOCTTY): exact +123 in mcp_cli.rs, the --auth-token-file-id/--env-file-id no-follow openat walk with fstat dev+ino check (trailing slash, directory-only parents, sockets). Measured 25384 at public/main, 25507 at this head via scripts/loc-gate.sh. The total is derived from the rows. No cap lowered.
 # 25507 -> 25800 (chela#51 incl. fix round 1, synced over #374, Refs #65): typed /model outcomes, the framed set_model resolver, its model_switch_result mapping and the sign-in decision that mirrors the build credential resolution. Measured via scripts/loc-gate.sh.
 # 25800 -> 25959 (chela#50 part A incl. fix rounds 1 and 2, synced over #378, Refs #65): the logout command module, parser, dispatch, fixed store codes, refresh-save guard wiring and retry guidance. Measured via scripts/loc-gate.sh.
-chela = 25959
+# 25959 -> 26003 (chela#65 item mcp_servers, synced over #379 and #380, Refs #43): configured connector names collected once at build and carried to the three process_start sites. Measured via scripts/loc-gate.sh.
+chela = 26003
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +

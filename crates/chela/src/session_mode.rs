@@ -849,6 +849,8 @@ fn run_framed_loop(
         skills: std::mem::take(&mut bundle.skills),
         instructions: std::mem::take(&mut bundle.instructions),
         mcp_server_count: bundle.mcp_server_count,
+        mcp_servers: std::mem::take(&mut bundle.mcp_servers),
+        mcp_servers_unlisted: bundle.mcp_servers_unlisted,
     }));
     // chela#758: the observer fills it per response; each turn_end and process_end drains it.
     let usage_ledger = bundle.usage_ledger.clone();
@@ -1272,6 +1274,8 @@ struct ProcessStartInfo {
     provider: Option<String>,
     skill_count: usize,
     mcp_server_count: usize,
+    mcp_servers: Vec<String>,
+    mcp_servers_unlisted: usize,
     skills: Vec<chela_transport::SkillEntry>,
     instructions: Vec<chela_transport::InstructionLayer>,
 }
@@ -1287,6 +1291,8 @@ fn process_start(info: ProcessStartInfo) -> Event {
         interactive: true,
         skill_count: info.skill_count,
         mcp_server_count: info.mcp_server_count,
+        mcp_servers: info.mcp_servers,
+        mcp_servers_unlisted: info.mcp_servers_unlisted,
         skills: info.skills,
         instructions: info.instructions,
         parent_call_id: None,

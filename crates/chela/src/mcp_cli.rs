@@ -90,7 +90,7 @@ fn run_command(args: &[String]) -> Result<u8, Failure> {
     Ok(0)
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
