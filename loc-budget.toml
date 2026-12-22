@@ -1608,7 +1608,8 @@ chela-policy = 4768
 # 10109 -> 10167 (chela#51, synced over #365, Refs #65): the set_model frame kind, its not_permitted refusal and name-shape check in the session spool reader, and the model_switch_result event. Measured via scripts/loc-gate.sh.
 # 10167 -> 10173 (chela#366 #370, synced over #375 and #378, Refs #43): the cfg-test guard in start_spinner_at, so a renderer with the fake terminal starts no spinner thread. Measured via scripts/loc-gate.sh.
 # 10173 -> 10185 (chela#65 item mcp_servers incl. doc reword, synced over #379 and #380, Refs #43): process_start gains connector names and an unlisted count. Measured via scripts/loc-gate.sh.
-chela-transport = 10185
+# 10185 -> 10214 (chela#65 item 6 prompt.skill): reader accepts a skill member with a name check, and the skill_loaded event. Measured via scripts/loc-gate.sh.
+chela-transport = 10214
 # 1500 -> 1540 (chela#517): 17 kernel+UX improvements — B5 MCP stderr verbose gate:
 # verbose field on McpServerConfig, bounded stderr accumulation buffer, dump-on-error
 # (~40). Approved: นุด 2026-09-22.
@@ -2254,7 +2255,8 @@ chela-tui = 4001
 # 25800 -> 25959 (chela#50 part A incl. fix rounds 1 and 2, synced over #378, Refs #65): the logout command module, parser, dispatch, fixed store codes, refresh-save guard wiring and retry guidance. Measured via scripts/loc-gate.sh.
 # 25959 -> 26003 (chela#65 item mcp_servers, synced over #379 and #380, Refs #43): configured connector names collected once at build and carried to the three process_start sites. Measured via scripts/loc-gate.sh.
 # 26003 -> 26222 (chela#50 part B incl. fix round 1, synced over #376, Refs #65): login --json NDJSON flow for codex and grok, store_for wiring, authorized probe, URL normalisation and fixed failure codes. Measured via scripts/loc-gate.sh.
-chela = 26222
+# 26222 -> 26286 (chela#65 item 6 prompt.skill incl. fix round 1): shared build_skill_turn extracted from the REPL, the framed skill branch in session_mode, and the pending-notes prefix on a skill turn. Measured via scripts/loc-gate.sh.
+chela = 26286
 
 # 26200 -> 26450 (chela#382 L2): task-as-bookmark archives completed
 # task metadata while preserving the conversation (kernel + context store +
