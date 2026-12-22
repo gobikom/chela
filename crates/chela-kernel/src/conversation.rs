@@ -1028,7 +1028,7 @@ pub trait ToolExecutor {
         &mut self,
         paths: &[String],
         _check: &mut dyn FnMut(&std::path::Path) -> Result<(), UserReadRefusal>,
-    ) -> Result<String, AttachmentRefusal> {
+    ) -> Result<AttachmentBlock, AttachmentRefusal> {
         Err(AttachmentRefusal {
             index: 1,
             total: paths.len(),
@@ -1060,11 +1060,42 @@ const ATTACHMENT_DROPPED_NOTE: &str = "Note: this turn's prompt attachments were
 #[derive(Debug, Clone)]
 struct AttachmentSlot {
     index: usize,
+    /// The stable id of the user message that holds the placeholder (chela#73 r2): a
+    /// message with the same text but another id or role is never this turn's.
+    id: u64,
     /// The text stored in the session: the prompt plus a byte-count note.
     placeholder: String,
     /// The text the provider sees for this turn: the prompt plus the block.
     expanded: String,
 }
+
+/// chela#73 r2: a prompt attachment the `read_file` gate denied. It is not inlined and
+/// the turn goes on with the others. `label` is the one-line path label and
+/// `policy_id` the rule (`attachment.<rule>`): neither carries file content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentDenial {
+    pub index: usize,
+    pub total: usize,
+    pub label: String,
+    pub policy_id: String,
+}
+
+/// The attachments of a prompt: the text to append to it, and the attachments the
+/// gate denied (not in `text`, except as a content-free note).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AttachmentBlock {
+    pub text: String,
+    pub denied: Vec<AttachmentDenial>,
+}
+
+/// The attachment refusal ids that are the N2 gate's (not the path rules'): they
+/// are `policy_block`s, as the `read_file` ones in `READ_FILE_BLOCK_IDS` are.
+pub const ATTACHMENT_GATE_IDS: &[&str] = &[
+    "attachment.not_admitted",
+    "attachment.git_unavailable",
+    "attachment.git_object_mismatch",
+    "attachment.unverifiable",
+];
 
 /// chela#1330: which prompt attachment was refused (1-based `index` of `total`)
 /// and by which rule (`attachment.<rule>`). It carries no file content.
@@ -3901,7 +3932,10 @@ where
     ///
     /// # Errors
     /// The first refused attachment.
-    pub fn prompt_attachments(&mut self, paths: &[String]) -> Result<String, AttachmentRefusal> {
+    pub fn prompt_attachments(
+        &mut self,
+        paths: &[String],
+    ) -> Result<AttachmentBlock, AttachmentRefusal> {
         let ctx = self.task_policy_context();
         let engine = self.policy_engine.as_ref();
         let observer = &mut self.observer;
@@ -3963,7 +3997,18 @@ where
                 }
             }
         };
-        self.tool_executor.prompt_attachments(paths, &mut check)
+        let block = self.tool_executor.prompt_attachments(paths, &mut check)?;
+        // A denial by the N2 gate is a policy block, as for `read_user_file`; the
+        // path-rule denials were emitted by `check`. Fixed reason: no path.
+        for denial in &block.denied {
+            if ATTACHMENT_GATE_IDS.contains(&denial.policy_id.as_str()) {
+                self.observer.on_policy_block(
+                    &denial.policy_id,
+                    "a prompt attachment was denied by the read_file gate",
+                );
+            }
+        }
+        Ok(block)
     }
 
     /// chela#651 P1c (K4): read a file for the user. The complete `read_file`
@@ -5608,15 +5653,20 @@ where
     /// into a summary (it is gone). The last match wins: it is this turn's.
     fn attachment_slot_position(&self) -> Option<usize> {
         let slot = self.turn_attachment_slot.as_ref()?;
+        // The exact message: its id (never renumbered by compaction), the user role
+        // and the placeholder text. An older identical placeholder or an assistant
+        // echo of it is not a match.
         let is_slot = |m: &ConversationMessage| {
-            matches!(
-                m.blocks.as_slice(),
-                [ContentBlock::Text { text }] if *text == slot.placeholder
-            )
+            m.id == slot.id
+                && m.role == chela_context::MessageRole::User
+                && matches!(
+                    m.blocks.as_slice(),
+                    [ContentBlock::Text { text }] if *text == slot.placeholder
+                )
         };
         match self.session.messages.get(slot.index) {
             Some(m) if is_slot(m) => Some(slot.index),
-            _ => self.session.messages.iter().rposition(is_slot),
+            _ => self.session.messages.iter().position(is_slot),
         }
     }
 
@@ -7005,13 +7055,16 @@ where
                 "{user_input}\n\n[prompt attachments: {} bytes, sent with this turn only and not kept in history]",
                 self.turn_attachment_block.len()
             );
+            let index = self.session.messages.len();
+            let id = self
+                .session
+                .push(ConversationMessage::user_text(placeholder.clone()));
             self.turn_attachment_slot = Some(AttachmentSlot {
-                index: self.session.messages.len(),
-                placeholder: placeholder.clone(),
+                index,
+                id,
+                placeholder,
                 expanded: format!("{user_input}{}", self.turn_attachment_block),
             });
-            self.session
-                .push(ConversationMessage::user_text(placeholder));
         }
 
         let mut assistant_messages = Vec::new();
@@ -17525,14 +17578,16 @@ for line in sys.stdin:
             vec!["sys".to_string()],
         );
         let placeholder = "ask\n\n[prompt attachments: 90000 bytes, sent with this turn only and not kept in history]".to_string();
+        let index = runtime.session.messages.len();
+        let id = runtime
+            .session
+            .push(ConversationMessage::user_text(placeholder.clone()));
         runtime.turn_attachment_slot = Some(crate::conversation::AttachmentSlot {
-            index: runtime.session.messages.len(),
-            placeholder: placeholder.clone(),
+            index,
+            id,
+            placeholder,
             expanded: format!("ask{}", "x".repeat(90_000)),
         });
-        runtime
-            .session
-            .push(ConversationMessage::user_text(placeholder));
         runtime
     }
 
@@ -17588,6 +17643,38 @@ for line in sys.stdin:
                 .is_some_and(|s| s.contains("no longer available")),
             "the model is told the attachment is gone: {system:?}"
         );
+        assert_eq!(runtime.attachment_extra_tokens(), 0);
+    }
+
+    /// Invariant (chela#73 r2): the block binds to the turn's own user message. An
+    /// older user message with the same placeholder text, or an assistant message
+    /// that echoes it, never takes the block; the model is told it is gone.
+    /// Mutant: match on text alone (the block lands on the impostor).
+    #[test]
+    fn the_attachment_block_binds_to_its_own_user_message() {
+        let mut runtime = runtime_with_attachment_slot();
+        let text = runtime
+            .turn_attachment_slot
+            .as_ref()
+            .expect("slot")
+            .placeholder
+            .clone();
+        // The turn's own message is folded away; an older identical user message
+        // (other id) and an assistant echo of the placeholder remain.
+        let mut older = ConversationMessage::user_text(text.clone());
+        older.id = 9_001;
+        let mut echo = ConversationMessage::assistant(vec![ContentBlock::Text { text }]);
+        echo.id = 9_002;
+        runtime.session.messages = vec![older, echo];
+        let sent = format!("{:?}", runtime.request_messages());
+        assert!(
+            !sent.contains(&"x".repeat(100)),
+            "the block landed on an impostor"
+        );
+        assert!(runtime
+            .request_system_prompt()
+            .last()
+            .is_some_and(|s| s.contains("no longer available")));
         assert_eq!(runtime.attachment_extra_tokens(), 0);
     }
 
@@ -23916,8 +24003,11 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 &mut self,
                 paths: &[String],
                 check: &mut dyn FnMut(&std::path::Path) -> Result<(), crate::UserReadRefusal>,
-            ) -> Result<String, crate::AttachmentRefusal> {
-                CheckingReader::attach(paths, check)
+            ) -> Result<crate::AttachmentBlock, crate::AttachmentRefusal> {
+                CheckingReader::attach(paths, check).map(|text| crate::AttachmentBlock {
+                    text,
+                    denied: Vec::new(),
+                })
             }
         }
         impl CheckingReader {
@@ -24086,7 +24176,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 .with_observer(Box::new(Blocks(blocks.clone())));
                 let paths: Vec<String> = paths.iter().map(ToString::to_string).collect();
                 let got = match runtime.prompt_attachments(&paths) {
-                    Ok(block) => block,
+                    Ok(block) => block.text,
                     Err(r) => format!("{}:{}/{}", r.policy_id, r.index, r.total),
                 };
                 assert_eq!(got, expected, "{label}");
@@ -24136,7 +24226,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             let block = runtime
                 .prompt_attachments(&["/w/README.md".to_string()])
                 .expect("allowed");
-            assert_eq!(block, "block");
+            assert_eq!(block.text, "block");
             assert_eq!(*events.borrow(), vec!["allow|None".to_string()]);
         }
 

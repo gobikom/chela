@@ -57,7 +57,7 @@ fn rule(executor: &mut ChelaToolExecutor, path: &str) -> String {
 /// chela#1330: a prompt attachment through the executor, as a rule or the block.
 fn attach(executor: &mut ChelaToolExecutor, path: &str) -> String {
     match executor.prompt_attachments(&[path.to_string()], &mut |_| Ok(())) {
-        Ok(block) => format!("ok:{block}"),
+        Ok(block) => format!("ok:{}", block.text),
         Err(refusal) => refusal.policy_id,
     }
 }
@@ -120,6 +120,73 @@ fn a_user_read_is_confined_to_the_pinned_session_root() {
         attach(&mut scanning("hello"), "public.txt"),
         "attachment.secret_content"
     );
+
+    // chela#73 r2: attachments go through the SAME N2 gate as `read_file`. Files that
+    // were not written through the session (so, here, not admitted) are left out with
+    // a content-free note; the sibling the session wrote is still inlined; an alias of
+    // a denied file is denied. Mutant: skip `admit` for attachments.
+    for (name, body) in [
+        (".env.local", "ENVLOCAL-SENTINEL"),
+        (".npmrc", "NPMRC-SENTINEL"),
+        ("id_rsa", "IDRSA-SENTINEL"),
+        ("main.tfstate", "TFSTATE-SENTINEL"),
+    ] {
+        std::fs::write(ws.join(name), body).expect("plant");
+        assert_eq!(
+            rule(&mut executor, name),
+            "read_file.not_admitted",
+            "{name}"
+        );
+    }
+    std::os::unix::fs::symlink(ws.join(".env.local"), ws.join("link.txt")).expect("symlink");
+    std::fs::hard_link(ws.join("id_rsa"), ws.join("alias.txt")).expect("hard link");
+    let paths: Vec<String> = [
+        ".env.local",
+        ".npmrc",
+        "id_rsa",
+        "main.tfstate",
+        "./.env.local",
+        "alias.txt",
+        "public.txt",
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    let seen_gate = Rc::new(RefCell::new(Vec::new()));
+    let mut runtime = ConversationRuntime::new(
+        chela_context::Session::new(),
+        NoModel,
+        scanning(""),
+        Box::new(chela_policy::AllowAllPolicy) as Box<dyn chela_policy::PolicyEngine>,
+        vec!["system".to_string()],
+    )
+    .with_observer(Box::new(Everything(Rc::clone(&seen_gate))));
+    let block = runtime
+        .prompt_attachments(&paths)
+        .expect("denials do not refuse");
+    for sentinel in ["ENVLOCAL", "NPMRC", "IDRSA", "TFSTATE"] {
+        assert!(!block.text.contains(sentinel), "{}", block.text);
+        assert!(!format!("{:?}", block.denied).contains(sentinel));
+        assert!(!seen_gate.borrow().join("\n").contains(sentinel));
+    }
+    assert!(
+        block.text.contains("\nhello\n"),
+        "the allowed sibling is inlined"
+    );
+    assert_eq!(block.denied.len(), 6, "{:?}", block.denied);
+    assert!(block
+        .denied
+        .iter()
+        .all(|d| d.policy_id == "attachment.not_admitted"));
+    assert!(
+        seen_gate
+            .borrow()
+            .iter()
+            .any(|e| e.starts_with("block attachment.not_admitted")),
+        "the gate's denial is a policy block: {:?}",
+        seen_gate.borrow()
+    );
+    assert_eq!(attach(&mut executor, "link.txt"), "attachment.symlink");
 
     std::fs::rename(&ws, base.join(format!("away-{NEW_MARK}"))).expect("rename the root");
     std::fs::create_dir_all(&ws).expect("stand-in root");

@@ -113,6 +113,20 @@ struct Session {
 impl Session {
     /// `secret_env`: dotenv lines whose values the redactor must treat as secret.
     fn start(tag: &str, channel: bool, secret_env: Option<&str>) -> Self {
+        Self::start_with(tag, channel, secret_env, &[])
+    }
+
+    /// `committed`: files written into the session root and committed to a git repo
+    /// there BEFORE the kernel starts. The kernel pins the repo at start, and an
+    /// attachment passes the same N2 gate as `read_file`: only a file committed at
+    /// session start (byte-identical, not ignored) or written by the session is
+    /// admitted. Anything created later is untracked, so it is denied.
+    fn start_with(
+        tag: &str,
+        channel: bool,
+        secret_env: Option<&str>,
+        committed: &[(&str, &[u8])],
+    ) -> Self {
         let root =
             std::env::temp_dir().join(format!("chela-1330-e2e-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -134,6 +148,32 @@ impl Session {
         std::fs::write(root.join("chela-home/config.json"), "{}").expect("config");
         // The session root is the process cwd, which the kernel reports canonical.
         let root = root.canonicalize().expect("canonical root");
+        if !committed.is_empty() {
+            for (name, bytes) in committed {
+                std::fs::write(root.join(name), bytes).expect("committed file");
+            }
+            let names: Vec<&str> = committed.iter().map(|(n, _)| *n).collect();
+            for args in [
+                vec!["init", "-q", "."],
+                [vec!["add", "--"], names].concat(),
+                vec![
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-qm",
+                    "init",
+                ],
+            ] {
+                let status = Command::new("git")
+                    .args(&args)
+                    .current_dir(&root)
+                    .status()
+                    .expect("git");
+                assert!(status.success(), "git {args:?}");
+            }
+        }
         let bodies = Arc::default();
         let url = mock_provider(Arc::clone(&bodies));
         let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
@@ -282,8 +322,12 @@ fn a_prompt_without_attachments_is_unchanged() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_text_attachment_reaches_the_provider() {
-    let mut session = Session::start("inline", true, None);
-    std::fs::write(session.root.join("notes.md"), "line one\nline two\n").expect("file");
+    let mut session = Session::start_with(
+        "inline",
+        true,
+        None,
+        &[("notes.md", b"line one\nline two\n")],
+    );
     session.send(json!({
         "type": "prompt", "id": "p1", "text": "summarise",
         "attachments": ["notes.md"],
@@ -387,12 +431,16 @@ fn a_configured_secret_straddling_the_cut_or_in_a_name_is_refused() {
     let value = format!("SECRETVALUE{}END", "q".repeat(1600));
     let name_value = "Zq7f3a91c2xk";
     let env = format!("TOKEN_A={value}\nTOKEN_B={name_value}\n");
-    let mut session = Session::start("leak", true, Some(&env));
     // 1600+ bytes of value, 700 of them before the 100000-byte cut.
     let mut bytes = vec![b'a'; 100_000 - 700];
     bytes.extend_from_slice(value.as_bytes());
-    std::fs::write(session.root.join("straddle.txt"), &bytes).expect("straddle");
-    std::fs::write(session.root.join(format!("{name_value}.txt")), "hi\n").expect("named");
+    let named = format!("{name_value}.txt");
+    let mut session = Session::start_with(
+        "leak",
+        true,
+        Some(&env),
+        &[("straddle.txt", &bytes), (named.as_str(), b"hi\n")],
+    );
     for (id, path, rule) in [
         (
             "p1",
@@ -417,5 +465,55 @@ fn a_configured_secret_straddling_the_cut_or_in_a_name_is_refused() {
     let (events, root) = session.finish();
     let dump = serde_json::to_string(&events).expect("events");
     assert!(!dump.contains(&value[..40]) && !dump.contains(name_value));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Invariant (chela#73 r2, M2): an attachment passes the same N2 gate as `read_file`.
+/// A file that is not committed at session start (here `.env.local`, `.npmrc`,
+/// `id_rsa`, `x.tfstate`, created after it) is left out of the request, the user gets
+/// one non-fatal `attachment_denied` error per file naming the label and the rule and
+/// no content, and the turn still runs with the allowed sibling inlined.
+#[cfg(target_os = "linux")]
+#[test]
+fn files_the_read_gate_denies_are_left_out_and_the_turn_goes_on() {
+    let mut session = Session::start_with("gate", true, None, &[("ok.txt", b"ALLOWED-SIBLING\n")]);
+    let denied = [
+        (".env.local", "ENVLOCAL-SENTINEL"),
+        (".npmrc", "NPMRC-SENTINEL"),
+        ("id_rsa", "IDRSA-SENTINEL"),
+        ("x.tfstate", "TFSTATE-SENTINEL"),
+    ];
+    for (name, body) in denied {
+        std::fs::write(session.root.join(name), body).expect("planted");
+    }
+    session.send(json!({
+        "type": "prompt", "id": "p1", "text": "go",
+        "attachments": [".env.local", ".npmrc", "id_rsa", "x.tfstate", "ok.txt"],
+    }));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let bodies = session.bodies();
+    assert_eq!(bodies.len(), 1, "the turn ran");
+    assert!(
+        bodies[0].contains("ALLOWED-SIBLING"),
+        "the sibling is inlined"
+    );
+    for (_, body) in denied {
+        assert!(!bodies[0].contains(body), "{body} reached the provider");
+    }
+    let (events, root) = session.finish();
+    let messages: Vec<&str> = events
+        .iter()
+        .filter(|e| e["type"] == "error" && e["code"] == "attachment_denied")
+        .filter_map(|e| e["message"].as_str())
+        .collect();
+    assert_eq!(messages.len(), 4, "{events:#?}");
+    assert_eq!(
+        messages[0],
+        "attachment 1/5 (.env.local) not attached: denied by the read policy (attachment.not_admitted)"
+    );
+    let dump = serde_json::to_string(&events).expect("events");
+    for (_, body) in denied {
+        assert!(!dump.contains(body), "{body} leaked into an event");
+    }
     let _ = std::fs::remove_dir_all(root);
 }

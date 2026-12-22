@@ -52,12 +52,13 @@ pub use config::{
 pub use conversation::{
     apply_task_tool_call, done_reported_success, evaluate_policy, evaluate_with_approval,
     is_goal_tool, is_task_state_tool, parse_ping_prefix, ApiClient, ApiRequest, ApprovedOutcome,
-    AssistantEvent, AttachmentRefusal, BridgeCallResult, BridgeTool, BridgeToolHandler,
-    ConversationRuntime, FailedCall, LiveSink, NoLiveSink, NoopObserver, PingContext, RuntimeError,
-    SkillExecution, SkillPreparer, StaticToolExecutor, StreamOutcome, TaskBudgetReset, TaskOutcome,
-    ToolError, ToolExecutor, TurnEnd, TurnObserver, TurnSummary, UserFileRead, UserReadRefusal,
-    UserShellLedger, UserShellOutcome, UserShellRun, DONE_TOOL, READ_FILE_BLOCK_IDS,
-    USER_SHELL_OUTPUT_MAX_BYTES, USER_SHELL_SHAREABLE,
+    AssistantEvent, AttachmentBlock, AttachmentDenial, AttachmentRefusal, BridgeCallResult,
+    BridgeTool, BridgeToolHandler, ConversationRuntime, FailedCall, LiveSink, NoLiveSink,
+    NoopObserver, PingContext, RuntimeError, SkillExecution, SkillPreparer, StaticToolExecutor,
+    StreamOutcome, TaskBudgetReset, TaskOutcome, ToolError, ToolExecutor, TurnEnd, TurnObserver,
+    TurnSummary, UserFileRead, UserReadRefusal, UserShellLedger, UserShellOutcome, UserShellRun,
+    ATTACHMENT_GATE_IDS, DONE_TOOL, READ_FILE_BLOCK_IDS, USER_SHELL_OUTPUT_MAX_BYTES,
+    USER_SHELL_SHAREABLE,
 };
 pub use gate::{
     Composed, Gate, GateCtx, GateDecision, GateError, GatePoint, Verdict, REASON_MAX_BYTES,

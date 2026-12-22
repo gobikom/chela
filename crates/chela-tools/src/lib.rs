@@ -3099,26 +3099,17 @@ impl ToolExecutor for ChelaToolExecutor {
         // chela#1433: the root pinned at session start, never the cwd as it is now.
         let root = user_read::installed_session_root().ok_or_else(user_read::root_unpinned)?;
         let has_secret = |text: &str| !redactor.is_empty() && redactor.contains_secret(text);
-        // chela#705: name the cause. The pin is taken only when the session is
-        // created with a human approval channel (`--approval-channel`).
-        let unpinned = ReadPin::Unavailable(
-            "no read pin was taken at session creation: read_file needs --approval-channel, \
-             where a human answers"
-                .into(),
-        );
-        let gate = user_read_gate::Gate {
-            pin: user_read_gate::installed_read_pin().unwrap_or(&unpinned),
-            written: &user_read_gate::written,
-        };
-        user_read::read_user_file(
-            root,
-            path,
-            max_bytes,
-            check,
-            &has_secret,
-            &gate,
-            &mut |_, _| {},
-        )
+        user_read_gate::with_session_gate(|gate| {
+            user_read::read_user_file(
+                root,
+                path,
+                max_bytes,
+                check,
+                &has_secret,
+                gate,
+                &mut |_, _| {},
+            )
+        })
     }
 
     /// chela#1330: the files a framed prompt attaches, under the session root pinned
@@ -3130,7 +3121,7 @@ impl ToolExecutor for ChelaToolExecutor {
         &mut self,
         paths: &[String],
         check: &mut dyn FnMut(&std::path::Path) -> Result<(), chela_kernel::UserReadRefusal>,
-    ) -> Result<String, chela_kernel::AttachmentRefusal> {
+    ) -> Result<chela_kernel::AttachmentBlock, chela_kernel::AttachmentRefusal> {
         // Off unix the refusal comes first (as for `read_file`), so a missing
         // redactor or an unreadable cwd cannot name a different rule.
         #[cfg(not(unix))]
@@ -3154,15 +3145,19 @@ impl ToolExecutor for ChelaToolExecutor {
         let root = user_read::installed_session_root()
             .ok_or_else(|| refused("attachment.root_unpinned"))?;
         let has_secret = |text: &str| !redactor.is_empty() && redactor.contains_secret(text);
-        attachments::build_attachment_block(
-            root,
-            paths,
-            Some(attachments::SecretScan {
-                has_secret: &has_secret,
-                max_value_len: redactor.max_value_len(),
-            }),
-            check,
-        )
+        // The same gate as `read_file` (N2 = B), built in one place.
+        user_read_gate::with_session_gate(|gate| {
+            attachments::build_attachment_block(
+                root,
+                paths,
+                Some(attachments::SecretScan {
+                    has_secret: &has_secret,
+                    max_value_len: redactor.max_value_len(),
+                }),
+                check,
+                gate,
+            )
+        })
     }
 }
 
@@ -6860,7 +6855,7 @@ mod tests {
         let rule = |executor: &mut ChelaToolExecutor| {
             let mut allow = |_: &std::path::Path| Ok(());
             match executor.prompt_attachments(&paths, &mut allow) {
-                Ok(block) => format!("ok:{}", block.contains("[package]")),
+                Ok(block) => format!("ok:{}", block.text.contains("[package]")),
                 Err(refusal) => format!("{}:{}", refusal.policy_id, refusal.index),
             }
         };

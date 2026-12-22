@@ -1030,7 +1030,23 @@ fn run_framed_loop(
                         .filter_map(|v| v.as_str().map(str::to_string))
                         .collect();
                     match runtime.prompt_attachments(&paths) {
-                        Ok(block) => runtime.set_attachment_block(block),
+                        Ok(block) => {
+                            // chela#73 r2: an attachment the read gate denied is left out
+                            // and the turn goes on; the user is told which one and why
+                            // (label and rule only, never content).
+                            for denial in &block.denied {
+                                emitter.emit_lossy(&Event::Error {
+                                    code: "attachment_denied".to_string(),
+                                    fatal: false,
+                                    message: format!(
+                                        "attachment {}/{} ({}) not attached: denied by the read policy ({})",
+                                        denial.index, denial.total, denial.label, denial.policy_id
+                                    ),
+                                    class: None,
+                                });
+                            }
+                            runtime.set_attachment_block(block.text);
+                        }
                         Err(refusal) => {
                             demux.set_turn_running(false);
                             emitter.emit_lossy(&Event::Error {
