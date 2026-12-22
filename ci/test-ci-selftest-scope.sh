@@ -91,7 +91,6 @@ expect workflow-ci ALL .github/workflows/ci.yml crates/chela/src/lib.rs
 expect github-other ALL .github/CODEOWNERS
 expect filter-script ALL scripts/ci-selftest-scope.sh
 expect filter-self-test ALL ci/test-ci-selftest-scope.sh
-expect ci-heavy ALL scripts/ci-heavy.sh
 expect gate-requirements ALL ci/gate-requirements.txt
 expect gitmodules ALL .gitmodules
 expect gitattributes ALL .gitattributes
@@ -179,9 +178,7 @@ fixture() {
   git -C "$d" init -q || cant_run "fixture $d: init"
   git -C "$d" symbolic-ref HEAD refs/heads/main || cant_run "fixture $d: symbolic-ref"
   printf '#!/bin/sh\necho "stub-ran LC_ALL=${LC_ALL-unset}" >"$MARK"\nexit "${STUB_RC:-0}"\n' >"$d/ci/test-loc-gate.sh" || cant_run "fixture $d: stub"
-  # Stands in for the CI slot wrapper: runs its command, as ci-heavy.sh does without a slot.
-  printf '#!/bin/sh\nexec "$@"\n' >"$d/scripts/ci-heavy.sh" || cant_run "fixture $d: ci-heavy stub"
-  chmod +x "$d/ci/test-loc-gate.sh" "$d/scripts/ci-heavy.sh" || cant_run "fixture $d: chmod"
+  chmod +x "$d/ci/test-loc-gate.sh" || cant_run "fixture $d: chmod"
   g "$d" add -A || cant_run "fixture $d: add"
   g "$d" commit -q -m base || cant_run "fixture $d: commit base"
   if [ -z "$2" ]; then
@@ -263,12 +260,12 @@ e2e shallow-unreachable-runs "$SCRATCH/shallow-bad" pull_request true 0 ran "fet
 (export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
  git clone -q --depth=1 "file://$SCRATCH/product" "$SCRATCH/shallow-ok" 2>/dev/null) || cant_run "could not build the shallow-ok fixture"
 e2e shallow-deepened-skips "$SCRATCH/shallow-ok" pull_request true 0 none "::notice" ci/test-loc-gate.sh
-# The exact shape ci.yml uses for the gate-dependency step: scope first, then the CI slot.
-e2e ci-heavy-product-skips "$SCRATCH/product" pull_request true 0 none "::notice" bash scripts/ci-heavy.sh ci/test-loc-gate.sh
-e2e ci-heavy-dotslash-skips "$SCRATCH/product" pull_request true 0 none "::notice" bash ./scripts/ci-heavy.sh sh ci/test-loc-gate.sh
-e2e ci-heavy-gate-runs "$SCRATCH/gate" pull_request true 0 ran "trigger-path scripts/loc-gate.sh" bash scripts/ci-heavy.sh ci/test-loc-gate.sh
+# The exact shape ci.yml uses for the gate-dependency step (and every other wrapped step).
+e2e wrapped-product-skips "$SCRATCH/product" pull_request true 0 none "::notice" ci/test-loc-gate.sh
+e2e wrapped-dotslash-skips "$SCRATCH/product" pull_request true 0 none "::notice" ./ci/test-loc-gate.sh
+e2e wrapped-gate-runs "$SCRATCH/gate" pull_request true 0 ran "trigger-path scripts/loc-gate.sh" ci/test-loc-gate.sh
 STUB_RC=5
-e2e ci-heavy-exit-code-propagates "$SCRATCH/gate" pull_request true 5 ran "" bash scripts/ci-heavy.sh ci/test-loc-gate.sh extra-arg
+e2e wrapped-exit-code-propagates "$SCRATCH/gate" pull_request true 5 ran "" ci/test-loc-gate.sh extra-arg
 STUB_RC=""
 e2e actions-not-true-runs "$SCRATCH/product" pull_request false 0 ran "not-actions" ci/test-loc-gate.sh
 # Three parents is not the merge GitHub makes.
@@ -365,7 +362,7 @@ e2e refuses-a-gate "$SCRATCH/product" push true 2 none "not a mapped self-test" 
 e2e refuses-gate-before-key "$SCRATCH/product" push true 2 none "not a mapped self-test" scripts/loc-gate.sh ci/test-loc-gate.sh
 e2e refuses-cargo "$SCRATCH/product" pull_request true 2 none "not a mapped self-test" cargo test
 e2e refuses-unmapped-test "$SCRATCH/product" push true 2 none "not a mapped self-test" ci/test-not-mapped.sh
-e2e refuses-cargo-behind-ci-heavy "$SCRATCH/product" pull_request true 2 none "not a mapped self-test" bash scripts/ci-heavy.sh cargo test
+e2e refuses-slot-wrapper-prefix "$SCRATCH/product" pull_request true 2 none "not a mapped self-test" bash scripts/ci-heavy.sh ci/test-loc-gate.sh
 e2e refuses-bash-c "$SCRATCH/product" push true 2 none "not a mapped self-test" bash -c 'true' ci/test-loc-gate.sh
 
 # ── T3: wiring over the real ci.yml ─────────────────────────────────────────────────────────
@@ -392,8 +389,8 @@ else
 fi
 # Product checks and the LOC gate stay unconditional: present, and never behind the wrapper.
 for want in 'run: cargo fmt --all --check' \
-            'run: bash scripts/ci-heavy.sh cargo clippy --workspace --all-targets --locked -- -D warnings' \
-            'run: bash scripts/ci-heavy.sh bash scripts/ci-test.sh' \
+            'run: cargo clippy --workspace --all-targets --locked -- -D warnings' \
+            'run: bash scripts/ci-test.sh' \
             'run: scripts/loc-gate.sh'; do
   CASES=$((CASES + 1))
   if grep -qxE " +$(printf '%s' "$want" | sed 's/[][\.*^$+?(){}|]/\\&/g')" "$WORKFLOW"; then
@@ -447,15 +444,13 @@ if [ -z "$bad_steps" ]; then
 else
   fail "T3 wrapped step shape: $bad_steps"
 fi
-# The word after the wrapper is a self-test (optionally behind bash/sh and the CI slot
-# wrapper), never an option: --decide/--keys exit 0 without running anything.
+# The word after the wrapper is a self-test (optionally behind bash/sh), never an option: --decide/--keys exit 0 without running anything.
 CASES=$((CASES + 1))
 bad_first=""
 while IFS= read -r line; do
   rest=${line#*scripts/ci-selftest-scope.sh}
   set -- $rest
   [ "${1:-}" = bash ] || [ "${1:-}" = sh ] && shift
-  if [ "${1:-}" = scripts/ci-heavy.sh ]; then shift; { [ "${1:-}" = bash ] || [ "${1:-}" = sh ]; } && shift; fi
   grep -qxF -- "${1:-}" <<<"$ALL" || bad_first="$bad_first [$line]"
 done <<<"$WRAPPED"
 set --
@@ -472,9 +467,9 @@ if [ -z "$bad_env" ]; then
 else
   fail "T3 ci.yml sets env or defaults the wrapper depends on: $bad_env"
 fi
-# Behind the wrapper, the only scripts/ path allowed is the CI slot wrapper: no gate.
+# Behind the wrapper, the only scripts/ path allowed is the wrapper itself: no gate.
 CASES=$((CASES + 1))
-extra=$(printf '%s\n' "$WRAPPED" | grep -oE 'scripts/[A-Za-z0-9_.-]+' | grep -vxE 'scripts/(ci-selftest-scope|ci-heavy)\.sh' || true)
+extra=$(printf '%s\n' "$WRAPPED" | grep -oE 'scripts/[A-Za-z0-9_.-]+' | grep -vxE 'scripts/ci-selftest-scope\.sh' || true)
 if [ -z "$extra" ]; then
   pass "T3 no scripts/ gate runs behind the wrapper"
 else

@@ -217,6 +217,8 @@ SHELLS = {
 JOB_KEYS = {"name", "runs-on", "timeout-minutes", "steps", "env", "permissions"}
 RUN_STEP_KEYS = {"name", "id", "run", "env", "shell", "working-directory"}
 CHECKOUT = re.compile(r"^actions/checkout@")
+# `shared-key` and `save-if` only change which remote cache entry is read or written.
+CACHE_WITH_KEYS = {"cache-targets", "cache-directories", "cache-bin", "shared-key", "save-if"}
 CACHE_ACTION = re.compile(r"^Swatinem/rust-cache@[0-9a-f]{40}$")
 PASSTHROUGH = {"HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR", "PATH",
                "XDG_RUNTIME_DIR", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"}
@@ -367,9 +369,14 @@ def refusals(doc, job, steps, run_steps, skipped):
         elif "run" not in step:
             uses = str(step.get("uses", ""))
             if CHECKOUT.match(uses):
-                if set(step) - {"uses", "name", "id"}:
+                # `with: {persist-credentials: false}` only drops the token from .git/config,
+                # which a local checkout never has: not a change this script has to reproduce.
+                extra = set(step) - {"uses", "name", "id"}
+                if step.get("with") == {"persist-credentials": False}:
+                    extra -= {"with"}
+                if extra:
                     found.append(f"step uses {step.get('uses')!r}: keys"
-                                 f" {sorted(map(str, set(step) - {'uses', 'name', 'id'}))} change"
+                                 f" {sorted(map(str, extra))} change"
                                  " the checkout, which this script does not reproduce")
             elif CACHE_ACTION.match(uses):
                 # The hosted cargo cache: it is reported and never run. It must carry no `if:`
@@ -384,9 +391,9 @@ def refusals(doc, job, steps, run_steps, skipped):
                     found.append(f"step uses {uses!r}: keys"
                                  f" {sorted(map(str, set(step) - {'uses', 'name', 'id', 'with'}))}"
                                  " are not supported")
-                elif set(step["with"]) - {"cache-targets", "cache-directories", "cache-bin"}:
+                elif set(step["with"]) - CACHE_WITH_KEYS:
                     found.append(f"step uses {uses!r}: with keys"
-                                 f" {sorted(map(str, set(step['with']) - {'cache-targets', 'cache-directories', 'cache-bin'}))}"
+                                 f" {sorted(map(str, set(step['with']) - CACHE_WITH_KEYS))}"
                                  " are not supported")
             elif uses.startswith("Swatinem/rust-cache@"):
                 found.append(f"step uses {uses!r}: cache action must be pinned to a 40-hex"

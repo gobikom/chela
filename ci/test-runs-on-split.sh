@@ -32,17 +32,26 @@
 # A job-level `uses:` (reusable workflow) fails: its runner is not visible here.
 # On top: the gate jobs keep their ids (= check names), events and guards (G1-G4), bench.yml's
 # events (G6) and its pull_request-hosted / push-goko runs-on (G5) are pinned, as G2 pins ci.yml's.
-# G7 pins ci.yml's cargo cache step: no `if:` and no `save-if:` (so it restores AND saves on
-# every event, push to main being the cache-warming source), its SHA pin, its target shape and
+# G7 pins the cargo cache step of BOTH `check` and `linux-repeat`: no `if:`, one shared-key
+# (`ci-hosted`, so linux-repeat restores check's cache), `check` saves only on main
+# (`save-if` exactly `github.ref == 'refs/heads/main'`, so PR runs never write a cache) and
+# `linux-repeat` never saves (`save-if: "false"`), plus the SHA pin, target shape and
 # `cache-bin: "false"`.
-# G8 pins the PR-only `linux-repeat` job (chela#43): the literal runner `ubuntu-24.04`, the
-# pull_request-only `if:`, `permissions: {contents: read}`, a timeout, SHA-pinned actions, and
-# no `secrets` anywhere in the job.
+# G8 pins the `linux-repeat` job (chela#43): the literal runner `ubuntu-24.04`, the `if:`
+# (pull_request non-draft, or push), `permissions: {contents: read}`, a timeout in 54..60 (50%
+# headroom over the measured 36 min), SHA-pinned actions, no secrets or tokens, the
+# REPEAT_COUNT expression (3 on a pull_request, 1 on a push), and the whole text of the repeat
+# step: loop count, exit-status propagation (any failing iteration fails the job), `--exact`
+# and the exact skip list (chela#366).
+# G10 pins the rest of chela#362 fix r1: linux-repeat's four setup steps stay byte-identical to
+# check's, every actions/checkout sets `persist-credentials: false`, and the vendor audit
+# step fetches its upstreams first and requires thclaws.
 # G9 pins ci.yml as a whole: every job runs-on the literal `ubuntu-24.04` (so no self-hosted or
 # goko label, and no expression), the string self-hosted / goko appears nowhere in the parsed
 # workflow, the workflow and every job carry exactly `permissions: {contents: read}`, and no
-# `secrets` or GITHUB_TOKEN reference exists anywhere (push to main runs the same jobs).
-# Mutations M1-M50 below prove each rule rejects what it should.
+# `secrets`, GITHUB_TOKEN, `github.token` or `token:` input exists anywhere (push to main runs
+# the same jobs).
+# Mutations M1-M83 below prove each rule rejects what it should.
 # Plain `python3` (not -I), as in ci/test-guard-workflow.sh; missing PyYAML fails closed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -76,7 +85,30 @@ BENCH_ON = {"pull_request": {"paths": BENCH_PATHS},
 DRAFT_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.draft == false"
 CACHE_USES = re.compile(r"^Swatinem/rust-cache@[0-9a-f]{40}$")
 LR_ID = "linux-repeat"
-LR_IF = "github.event_name == 'pull_request' && github.event.pull_request.draft == false"
+LR_IF = ("(github.event_name == 'pull_request' && github.event.pull_request.draft == false)"
+         " || github.event_name == 'push'")
+LR_REPEAT = "${{ github.event_name == 'pull_request' && '3' || '1' }}"
+LR_RUN = """failed=0
+for i in $(seq 1 "$REPEAT_COUNT"); do
+  echo "::group::cargo test run $i of $REPEAT_COUNT"
+  if ! cargo test --workspace --locked --no-fail-fast -- --exact \\
+       --skip t9_text_mode_is_byte_identical_with_the_env_set \\
+       --skip text::bux_goldens::run_summary_fits_every_width; then
+    echo "::error::cargo test run $i of $REPEAT_COUNT failed"
+    failed=$((failed + 1))
+  fi
+  echo "::endgroup::"
+done
+if [ "$failed" -ne 0 ]; then
+  echo "::error::$failed of $REPEAT_COUNT runs failed"
+  exit 1
+fi
+"""
+SAME_SETUP = ("provision runner", "toolchain", "ensure cargo target cache dir",
+              "install tmux for the confined-tmux test")
+CACHE_SAVE_IF = {"check": "${{ github.ref == 'refs/heads/main' }}", LR_ID: "false"}
+CACHE_KEY = "ci-hosted"
+TOKEN_RE = re.compile(r"\bsecrets\b|GITHUB_TOKEN|github\.token|\"token\"\s*:", re.I)
 LR_ACTION = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 CARGO_CMD = re.compile(r"\bcargo\s+(fmt|clippy|check|test)\b")
 
@@ -206,49 +238,61 @@ def check(docs):
             found.append(f"G5 {path} job {jid}: runs-on is not the pull_request/goko split: {value!r}")
         elif json.loads(m.group(2)) != GOKO:
             found.append(f"G5 {path} job {jid}: push/workflow_dispatch runner is {m.group(2)}, not {GOKO}")
-    # G7: the cargo cache step: present once, SHA-pinned, after the ensure-target-dir step and
-    # before the first cargo command, with no `if:` and no `save-if:` so it runs and saves on
-    # every event (push to main is the cache-warming source, rust-cache's default saves on any
-    # event), caching CARGO_TARGET_DIR via cache-directories (an absolute workspaces target is
-    # nested by path.join in v2.9.3) and leaving cache-bin off.
-    check_job = jobs.get("check")
-    check_steps = check_job.get("steps") if isinstance(check_job, dict) else None
-    if not isinstance(check_steps, list):
-        check_steps = []
-    caches = [s for s in check_steps
-              if isinstance(s, dict) and str(s.get("uses", "")).startswith("Swatinem/rust-cache@")]
-    if len(caches) != 1:
-        found.append(f"G7 ci.yml check: expected exactly one Swatinem/rust-cache step, found {len(caches)}")
-    else:
+    # G7: the cargo cache step of `check` and of `linux-repeat`: exactly one each, SHA-pinned,
+    # after the ensure-target-dir step and before the first cargo command, with no `if:`, the
+    # shared key (linux-repeat restores check's cache), `save-if` exactly CACHE_SAVE_IF[job]
+    # (check: only on main, so PR runs never write a cache and cannot evict main's; linux-repeat:
+    # never), caching CARGO_TARGET_DIR via cache-directories (an absolute workspaces target is
+    # nested by path.join in v2.9.3) and leaving cache-bin off. No other job may cache.
+    for gid, want_save in CACHE_SAVE_IF.items():
+        gjob = jobs.get(gid)
+        gsteps = gjob.get("steps") if isinstance(gjob, dict) else None
+        if not isinstance(gsteps, list):
+            gsteps = []
+        caches = [s for s in gsteps
+                  if isinstance(s, dict) and str(s.get("uses", "")).startswith("Swatinem/rust-cache@")]
+        if len(caches) != 1:
+            found.append(f"G7 ci.yml {gid}: expected exactly one Swatinem/rust-cache step, found {len(caches)}")
+            continue
         cstep = caches[0]
+        cwith = cstep.get("with") or {}
         if "if" in cstep:
-            found.append(f"G7 ci.yml check cache step must have no `if:` (it must save on push to main), got {cstep.get('if')!r}")
-        if "save-if" in (cstep.get("with") or {}):
-            found.append(f"G7 ci.yml check cache step must have no `save-if:` (default saves on push to main), got {cstep['with']['save-if']!r}")
+            found.append(f"G7 ci.yml {gid} cache step must have no `if:`, got {cstep.get('if')!r}")
+        if cwith.get("save-if") != want_save:
+            found.append(f"G7 ci.yml {gid} cache step save-if must be {want_save!r}, got {cwith.get('save-if')!r}")
+        if cwith.get("shared-key") != CACHE_KEY:
+            found.append(f"G7 ci.yml {gid} cache step shared-key must be {CACHE_KEY!r}, got {cwith.get('shared-key')!r}")
         if not CACHE_USES.match(str(cstep.get("uses", ""))):
-            found.append(f"G7 ci.yml check cache step uses {cstep.get('uses')!r} is not a 40-hex commit SHA pin")
-        ensure_at = next((i for i, s in enumerate(check_steps)
+            found.append(f"G7 ci.yml {gid} cache step uses {cstep.get('uses')!r} is not a 40-hex commit SHA pin")
+        ensure_at = next((i for i, s in enumerate(gsteps)
                           if isinstance(s, dict) and s.get("name") == "ensure cargo target cache dir"), None)
-        cargo_at = next((i for i, s in enumerate(check_steps)
+        cargo_at = next((i for i, s in enumerate(gsteps)
                          if isinstance(s, dict) and "run" in s
                          and CARGO_CMD.search(str(s.get("run", "")))), None)
-        pos = check_steps.index(cstep)
+        pos = gsteps.index(cstep)
         if ensure_at is None or pos < ensure_at:
-            found.append("G7 ci.yml check cache step must come after 'ensure cargo target cache dir'")
+            found.append(f"G7 ci.yml {gid} cache step must come after 'ensure cargo target cache dir'")
         if cargo_at is None or pos > cargo_at:
-            found.append("G7 ci.yml check cache step must come before the first cargo command")
-        if (cstep.get("with") or {}).get("cache-directories") != "${{ env.CARGO_TARGET_DIR }}":
-            found.append("G7 ci.yml check cache step must cache env.CARGO_TARGET_DIR")
-        cwith = cstep.get("with") or {}
+            found.append(f"G7 ci.yml {gid} cache step must come before the first cargo command")
+        if cwith.get("cache-directories") != "${{ env.CARGO_TARGET_DIR }}":
+            found.append(f"G7 ci.yml {gid} cache step must cache env.CARGO_TARGET_DIR")
         if cwith.get("cache-targets") != "false":
             found.append(
-                f"G7 ci.yml check cache step must keep cache-targets 'false', got {cwith.get('cache-targets')!r}")
+                f"G7 ci.yml {gid} cache step must keep cache-targets 'false', got {cwith.get('cache-targets')!r}")
         if "workspaces" in cwith:
-            found.append("G7 ci.yml check cache step must not set workspaces (path.join nests an absolute target)")
+            found.append(f"G7 ci.yml {gid} cache step must not set workspaces (path.join nests an absolute target)")
         if cwith.get("cache-bin") != "false":
-            found.append(f"G7 ci.yml check cache step must set cache-bin 'false', got {cwith.get('cache-bin')!r}")
-    # G8: the PR-only linux-repeat job can only ever run on a GitHub-hosted VM, with read-only
-    # token permissions, no secrets, a bounded runtime and SHA-pinned actions.
+            found.append(f"G7 ci.yml {gid} cache step must set cache-bin 'false', got {cwith.get('cache-bin')!r}")
+    for jid, job in jobs.items():
+        if jid in CACHE_SAVE_IF or not isinstance(job, dict):
+            continue
+        if any(isinstance(s, dict) and str(s.get("uses", "")).startswith("Swatinem/rust-cache@")
+               for s in job.get("steps") or []):
+            found.append(f"G7 ci.yml {jid}: only check and {LR_ID} may use a rust-cache step")
+    # G8: the linux-repeat job can only ever run on a GitHub-hosted VM, with read-only token
+    # permissions, no secrets or tokens, a bounded runtime, SHA-pinned actions, and a repeat
+    # step whose loop count, exit status and skip list are pinned (a changed one is a guard
+    # failure, so the "x3, not masked" property is checked, not only claimed).
     lr = jobs.get(LR_ID)
     if not isinstance(lr, dict):
         found.append(f"G8 ci.yml: job {LR_ID} is missing")
@@ -260,16 +304,55 @@ def check(docs):
         if lr.get("permissions") != {"contents": "read"}:
             found.append(f"G8 ci.yml {LR_ID}: permissions must be exactly contents: read, got {lr.get('permissions')!r}")
         tm = lr.get("timeout-minutes")
-        if not isinstance(tm, int) or isinstance(tm, bool) or not 0 < tm <= 60:
-            found.append(f"G8 ci.yml {LR_ID}: timeout-minutes must be an int in 1..60, got {tm!r}")
+        if not isinstance(tm, int) or isinstance(tm, bool) or not 54 <= tm <= 60:
+            found.append(f"G8 ci.yml {LR_ID}: timeout-minutes must be an int in 54..60 (50% over the measured 36m), got {tm!r}")
         if "name" in lr:
             found.append(f"G8 ci.yml {LR_ID}: name: override ({lr['name']!r})")
-        if re.search(r"\bsecrets\b|GITHUB_TOKEN", json.dumps(lr)):
-            found.append(f"G8 ci.yml {LR_ID}: must not reference secrets or GITHUB_TOKEN")
+        if TOKEN_RE.search(json.dumps(lr)):
+            found.append(f"G8 ci.yml {LR_ID}: must not reference secrets, GITHUB_TOKEN, github.token or a token: input")
+        lenv = lr.get("env") or {}
+        if lenv.get("REPEAT_COUNT") != LR_REPEAT:
+            found.append(f"G8 ci.yml {LR_ID}: env REPEAT_COUNT must be {LR_REPEAT!r}, got {lenv.get('REPEAT_COUNT')!r}")
+        if lenv.get("CHELA_REQUIRE_CONFINEMENT") != "1":
+            found.append(f"G8 ci.yml {LR_ID}: env CHELA_REQUIRE_CONFINEMENT must be '1'")
+        repeat = [s for s in lr.get("steps") or [] if isinstance(s, dict) and s.get("name") == "cargo test repeat"]
+        if len(repeat) != 1 or repeat[0].get("run") != LR_RUN:
+            found.append(f"G8 ci.yml {LR_ID}: the `cargo test repeat` step must be exactly one step with the pinned "
+                         "loop, exit status and --exact skip list")
+        elif set(repeat[0]) != {"name", "run"}:
+            found.append(f"G8 ci.yml {LR_ID}: the `cargo test repeat` step must have only name and run keys")
         for step in lr.get("steps") or []:
             use = step.get("uses") if isinstance(step, dict) else None
             if use is not None and not LR_ACTION.match(str(use)):
                 found.append(f"G8 ci.yml {LR_ID}: action {use!r} is not a 40-hex commit SHA pin")
+    # G10: linux-repeat's setup steps are byte-identical to check's (no drift between the two
+    # copies), every checkout drops the token from .git/config, and the vendor audit step gets
+    # its upstreams fetched first and requires thclaws (a missing upstream fails, not skips).
+    def step_by_name(jid, name):
+        job = jobs.get(jid)
+        for st in (job.get("steps") if isinstance(job, dict) else None) or []:
+            if isinstance(st, dict) and st.get("name") == name:
+                return st
+        return None
+    for name in SAME_SETUP:
+        a, b = step_by_name("check", name), step_by_name(LR_ID, name)
+        if a is None or b is None or a.get("run") != b.get("run") or set(a) != set(b):
+            found.append(f"G10 ci.yml: setup step {name!r} must exist in check and {LR_ID} and be identical")
+    for jid, job in jobs.items():
+        for st in (job.get("steps") if isinstance(job, dict) else None) or []:
+            if isinstance(st, dict) and str(st.get("uses", "")).startswith("actions/checkout@") \
+                    and (st.get("with") or {}).get("persist-credentials") is not False:
+                found.append(f"G10 ci.yml {jid}: actions/checkout must set persist-credentials: false")
+    csteps = [st for st in (jobs.get("check") or {}).get("steps") or [] if isinstance(st, dict)]
+    names = [st.get("name") for st in csteps]
+    fetch_n, vend_n = "fetch vendored upstreams at their pins", "vendor verify (digest + audit share one BLOBS.sha read \u2014 chela#84)"
+    if fetch_n not in names or vend_n not in names or names.index(fetch_n) > names.index(vend_n):
+        found.append("G10 ci.yml check: the fetch-upstreams step must exist and come before the vendor verify step")
+    else:
+        if csteps[names.index(fetch_n)].get("run") != "bash scripts/ci-fetch-upstreams.sh":
+            found.append("G10 ci.yml check: the fetch-upstreams step must run bash scripts/ci-fetch-upstreams.sh")
+        if (csteps[names.index(vend_n)].get("env") or {}).get("VENDOR_AUDIT_REQUIRE_UPSTREAM") != "thclaws":
+            found.append("G10 ci.yml check: the vendor verify step must set VENDOR_AUDIT_REQUIRE_UPSTREAM: thclaws")
     # G9: ci.yml has no self-hosted runner at all, on any event, and is read-only with no secrets.
     for jid, job in jobs.items():
         if not isinstance(job, dict):
@@ -284,8 +367,8 @@ def check(docs):
     for word in ("self-hosted", "goko"):
         if word in dump:
             found.append(f"G9 ci.yml: `{word}` must not appear anywhere in the workflow")
-    if re.search(r"\bsecrets\b|GITHUB_TOKEN", dump):
-        found.append("G9 ci.yml: must not reference secrets or GITHUB_TOKEN (push to main runs these jobs)")
+    if TOKEN_RE.search(dump):
+        found.append("G9 ci.yml: must not reference secrets, GITHUB_TOKEN, github.token or a token: input (push to main runs these jobs)")
     return found
 
 
@@ -495,6 +578,86 @@ mutate("M49 check step reads GITHUB_TOKEN", CI,
        lambda d: d["jobs"]["check"]["steps"][0].__setitem__("env", {"T": "${{ github.token }} GITHUB_TOKEN"}), "G9")
 mutate("M50 self-hosted label hidden in a matrix", CI,
        lambda d: d["jobs"]["check"].__setitem__("strategy", {"matrix": {"os": ["self-hosted"]}}), "G9")
+
+# chela#362 fix r1: guards for the repeat step, both cache steps, token references, the setup
+# duplication, persist-credentials and the vendor upstream fetch.
+def step_named(doc, jid, name):
+    return next(st for st in doc["jobs"][jid]["steps"] if st.get("name") == name)
+
+
+def lr_run_edit(old, new):
+    def edit(doc):
+        st = step_named(doc, LR_ID, "cargo test repeat")
+        assert old in st["run"], old
+        st["run"] = st["run"].replace(old, new, 1)
+    return edit
+
+
+def lr_cache(doc):
+    return next(st for st in doc["jobs"][LR_ID]["steps"] if str(st.get("uses", "")).startswith("Swatinem/rust-cache@"))
+
+
+mutate("M51 linux-repeat loop reduced to one run", CI, lr_run_edit('seq 1 "$REPEAT_COUNT"', "seq 1 1"), "G8")
+mutate("M52 linux-repeat masks a failing run (exit 0)", CI, lr_run_edit("  exit 1\n", "  exit 0\n"), "G8")
+mutate("M53 linux-repeat failure count not incremented", CI, lr_run_edit("failed=$((failed + 1))", "true"), "G8")
+mutate("M54 linux-repeat skip deleted", CI,
+       lr_run_edit(" \\\n       --skip t9_text_mode_is_byte_identical_with_the_env_set", ""), "G8")
+mutate("M55 linux-repeat --exact removed (substring skips)", CI, lr_run_edit(" --exact", ""), "G8")
+mutate("M56 linux-repeat skip list widened by a substring", CI,
+       lr_run_edit("--skip text::bux_goldens::run_summary_fits_every_width",
+                   "--skip text::bux_goldens::run_summary_fits_every_width --skip run_summary"), "G8")
+mutate("M57 linux-repeat REPEAT_COUNT 1 on a pull_request", CI,
+       lambda d: d["jobs"][LR_ID]["env"].__setitem__("REPEAT_COUNT", "1"), "G8")
+mutate("M58 linux-repeat REPEAT_COUNT 3 on push too", CI,
+       lambda d: d["jobs"][LR_ID]["env"].__setitem__("REPEAT_COUNT", "3"), "G8")
+mutate("M59 linux-repeat PR-only again (no threaded run on push to main)", CI,
+       lr_set("if", "github.event_name == 'pull_request' && github.event.pull_request.draft == false"), "G8")
+mutate("M60 linux-repeat runs on a draft pull_request", CI,
+       lr_set("if", "github.event_name == 'pull_request' || github.event_name == 'push'"), "G8")
+mutate("M61 linux-repeat timeout back to 45", CI, lr_set("timeout-minutes", 45), "G8")
+mutate("M62 linux-repeat timeout above the 60 cap", CI, lr_set("timeout-minutes", 90), "G8")
+mutate("M63 linux-repeat cache saves (save-if dropped)", CI, lambda d: lr_cache(d)["with"].pop("save-if"), "G7")
+mutate("M64 linux-repeat cache save-if true", CI, lambda d: lr_cache(d)["with"].__setitem__("save-if", "true"), "G7")
+mutate("M65 linux-repeat cache gated with if", CI, lambda d: lr_cache(d).__setitem__("if", "always()"), "G7")
+mutate("M66 linux-repeat cache key diverges from check's", CI,
+       lambda d: lr_cache(d)["with"].__setitem__("shared-key", "linux-repeat"), "G7")
+mutate("M67 linux-repeat cache step removed", CI,
+       lambda d: d["jobs"][LR_ID]["steps"].remove(lr_cache(d)), "G7")
+mutate("M68 check cache saves on every ref (PR runs write the cache)", CI,
+       lambda d: cache_step(d)["with"].pop("save-if"), "G7")
+mutate("M69 check cache shared-key dropped", CI, lambda d: cache_step(d)["with"].pop("shared-key"), "G7")
+mutate("M70 bench-separation gains a cache step", CI,
+       lambda d: d["jobs"]["bench-separation"]["steps"].append({"uses": "Swatinem/rust-cache@" + "a" * 40}), "G7")
+mutate("M71 github.token alone in a check step", CI,
+       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("env", {"T": "${{ github.token }}"}), "G9")
+mutate("M72 token: input on a check step", CI,
+       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("with", {"token": "abc"}), "G9")
+mutate("M73 github.token in linux-repeat", CI,
+       lambda d: d["jobs"][LR_ID]["steps"][0].__setitem__("env", {"T": "${{ github.token }}"}), "G8")
+mutate("M74 linux-repeat toolchain step drifts from check's", CI,
+       lambda d: step_named(d, LR_ID, "toolchain").__setitem__("run", "cargo --version"), "G10")
+mutate("M75 check tmux step drifts from linux-repeat's", CI,
+       lambda d: step_named(d, "check", "install tmux for the confined-tmux test").__setitem__("run", "true"), "G10")
+mutate("M76 linux-repeat provision step removed", CI,
+       lambda d: d["jobs"][LR_ID]["steps"].remove(step_named(d, LR_ID, "provision runner")), "G10")
+mutate("M77 check checkout keeps credentials", CI,
+       lambda d: d["jobs"]["check"]["steps"][0].pop("with"), "G10")
+mutate("M78 linux-repeat checkout persists credentials", CI,
+       lambda d: d["jobs"][LR_ID]["steps"][0]["with"].__setitem__("persist-credentials", True), "G10")
+mutate("M79 bench-separation checkout keeps credentials", CI,
+       lambda d: d["jobs"]["bench-separation"]["steps"][0]["with"].pop("persist-credentials"), "G10")
+VEND = "vendor verify (digest + audit share one BLOBS.sha read \u2014 chela#84)"
+mutate("M80 vendor verify no longer requires thclaws", CI,
+       lambda d: step_named(d, "check", VEND)["env"].pop("VENDOR_AUDIT_REQUIRE_UPSTREAM"), "G10")
+mutate("M81 vendor upstream fetch step removed", CI,
+       lambda d: d["jobs"]["check"]["steps"].remove(step_named(d, "check", "fetch vendored upstreams at their pins")), "G10")
+mutate("M82 vendor upstream fetch moved after the audit", CI,
+       lambda d: d["jobs"]["check"]["steps"].append(
+           d["jobs"]["check"]["steps"].pop(d["jobs"]["check"]["steps"].index(
+               step_named(d, "check", "fetch vendored upstreams at their pins")))), "G10")
+mutate("M83 vendor fetch step runs something else", CI,
+       lambda d: step_named(d, "check", "fetch vendored upstreams at their pins").__setitem__("run", "true"), "G10")
+
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")

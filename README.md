@@ -83,8 +83,9 @@ Notes. The Linux binaries are built against glibc 2.35 (Ubuntu 22.04), so they n
 - Hosted CI cache (`Swatinem/rust-cache`, `check` and `linux-repeat`): caches cargo plus the
   hosted `$CARGO_TARGET_DIR` through `cache-directories` (v2.9.3 joins an absolute `workspaces`
   target under the checkout, so the target cannot be a workspace target) and leaves `cache-bin`
-  off. It runs on every event, push to main included: a push to main saves the cache that pull
-  requests restore. It has no `if:` or `save-if:` (guarded by `ci/test-runs-on-split.sh`).
+  off. Only `check` on main writes it (`save-if` is `github.ref == 'refs/heads/main'`, so PR
+  runs never fill the quota); pull requests and `linux-repeat` (restore only, `save-if: "false"`,
+  same `shared-key`) restore it. No `if:` (guarded by `ci/test-runs-on-split.sh`, G7).
   Trade-off: the target dir is not pre-cleaned on a prefix restore or pruned at save (first
   save ≈1.07 GB of the 10 GB cache quota); the action also exports `CARGO_INCREMENTAL=0`
   (chela#195).
@@ -112,8 +113,9 @@ and takes the threaded branch off the hosted runner. `tools/prepush-fast.sh` run
 
 All of `ci.yml` runs on GitHub-hosted runners, push to main included; only `bench.yml` keeps a
 self-hosted goko run on push (benchmarks need stable hardware). The `check` job therefore runs nextest on every event;
-the threaded branch of `scripts/ci-test.sh` runs only locally, and the PR-only `linux-repeat` job runs
-the threaded `cargo test --workspace --locked` three times. A shared-process run is the only
+the threaded branch of `scripts/ci-test.sh` runs only locally, and the `linux-repeat` job runs
+the threaded `cargo test --workspace --locked` three times on a pull request and once on a push to main
+(two tests that hang there are skipped by exact name, tracked in chela#366). A shared-process run is the only
 run that catches a test that leaks process state into another, so a test that passes under nextest
 in `check` can still race there. A test that changes process environment (`set_var`/`remove_var`) must hold under
 both runners: take the crate's `test_env_lock` and restore the variable with a drop guard, or run
