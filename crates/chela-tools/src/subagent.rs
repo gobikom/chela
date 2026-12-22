@@ -9171,7 +9171,8 @@ pub(crate) mod tests {
         }
 
         /// The missing coverage: a real subagent with a live child across a reset. The next
-        /// task cannot spend the carve while the child runs; it is freed when the run ends.
+        /// task cannot spend the carve while the child runs. It is freed only when the child is
+        /// confirmed reaped; a leaked reserve stays held until the process exits.
         #[test]
         fn live_child_keeps_its_carve_across_a_reset() {
             let (_tmp, guard) = guard("live-reset");
@@ -9243,7 +9244,8 @@ pub(crate) mod tests {
             assert!(matches!(owner.state(), reap::LeaderState::ReapedElsewhere));
             drop(owner);
             assert_eq!(guard.remaining(), Some(50), "the carve stays charged");
-            assert_eq!(guard.reset().held_by_live_children, 50);
+            let outcome = guard.reset();
+            assert_eq!((outcome.held_by_live_children, outcome.leaked), (0, 50));
             assert_eq!(guard.remaining(), Some(50), "and across a reset");
         }
 
@@ -9256,7 +9258,8 @@ pub(crate) mod tests {
             let owner = ReapOwner::new(spawn_carved(&f, &guard));
             let pid = owner.pid() as i32;
             drop(owner);
-            assert_eq!(guard.reset().held_by_live_children, 50);
+            let outcome = guard.reset();
+            assert_eq!((outcome.held_by_live_children, outcome.leaked), (0, 50));
             assert_eq!(guard.remaining(), Some(50));
             kill_and_reap(pid);
         }

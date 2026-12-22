@@ -403,26 +403,46 @@ pub struct FallbackApiClient {
 impl FallbackApiClient {
     /// chela#149 A2 (D1): the task budget reset is immediate and cannot fail. Children not
     /// yet started or still running keep their carves reserved against the next task until
-    /// each is confirmed reaped (a leaked one stays held until the process exits); one stderr line says how much stays held, and the returned
-    /// [`TaskBudgetReset::KeptLiveReserve`] lets the runtime tell the observer (chela#47.1).
+    /// each is confirmed reaped. A reserve that leaked (its child was not confirmed reaped) is
+    /// never freed; it is reported once, at the first reset after it leaked (the guard's leak
+    /// total is lifetime and monotonic). One stderr line says how much of each stays held, and
+    /// the returned [`TaskBudgetReset::KeptLiveReserve`] (or `KeptLeakedReserve` when a reserve
+    /// newly leaked) lets the runtime tell the observer (chela#47.1).
     fn reset_task_budget_now(&self) -> TaskBudgetReset {
         let Some(guard) = &self.paid_budget else {
             return TaskBudgetReset::NoBudget;
         };
-        let held = guard.reset().held_by_live_children;
-        if held == 0 {
+        let outcome = guard.reset();
+        let live = outcome.held_by_live_children;
+        let newly_leaked = outcome.newly_leaked;
+        if live == 0 && newly_leaked == 0 {
             return TaskBudgetReset::Applied;
+        }
+        let usd = chela_context::paid_budget::micros_to_usd;
+        let mut parts = Vec::new();
+        if live > 0 {
+            parts.push(format!(
+                "{} USD stays reserved by subagents still starting or running, freed only when \
+                 each is confirmed reaped",
+                usd(live)
+            ));
+        }
+        if newly_leaked > 0 {
+            parts.push(format!(
+                "{} USD leaked (a subagent was not confirmed reaped) and stays held until the \
+                 process exits",
+                usd(newly_leaked)
+            ));
         }
         push_note(
             &self.notes,
-            format!(
-                "[chela] WARNING: task budget reset: {} USD stays reserved by subagents still \
-                 starting or running, freed only when each is confirmed reaped, and held until the \
-                 process exits if leaked",
-                chela_context::paid_budget::micros_to_usd(held)
-            ),
+            format!("[chela] WARNING: task budget reset: {}", parts.join("; ")),
         );
-        TaskBudgetReset::KeptLiveReserve
+        if newly_leaked > 0 {
+            TaskBudgetReset::KeptLeakedReserve
+        } else {
+            TaskBudgetReset::KeptLiveReserve
+        }
     }
 
     pub fn with_paid_budget(
@@ -1843,9 +1863,10 @@ mod tests {
     }
 
     /// chela#47.1 (chela#149 A2, D1): a task-end reset while a child is live is immediate; the
-    /// child's carve stays reserved until it ends, one stderr line says so, and task end is
-    /// told `KeptLiveReserve`. Whether the child starts (charge) or not (refund), its end frees
-    /// the reserve and leaves the new task's own spend alone.
+    /// child's carve stays reserved (freed only when the child is confirmed reaped), one stderr
+    /// line says so, and task end is
+    /// told `KeptLiveReserve`. Whether the child starts (charge) or not (refund), its confirmed reap
+    /// frees the reserve and leaves the new task's own spend alone.
     #[test]
     fn reset_task_budget_is_immediate_and_keeps_live_children_reserved() {
         use chela_context::paid_budget::{BudgetLedger, SendGuard, Settlement, TaskGuard};
@@ -1879,6 +1900,46 @@ mod tests {
             drop((running, unstarted));
             assert_eq!(guard.remaining(), Some(6), "started={started}");
         }
+    }
+
+    /// chela#353: the leak wording and `KeptLeakedReserve` appear only when a reserve newly
+    /// leaked, once; later resets (leak total is lifetime) stay quiet, and a live child is
+    /// worded as live, never as leaked.
+    #[test]
+    fn reset_task_budget_mentions_a_leak_only_when_one_happened() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        use chela_kernel::TaskBudgetReset;
+        let ledger = BudgetLedger::new(
+            std::env::temp_dir().join(format!("reset-leak-{}.db", std::process::id())),
+            1_000_000,
+        );
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(10)));
+        let client = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(vec![client], vec![1], RecordingSleeper::default())
+            .with_paid_budget(Some(guard.clone()));
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        fb.notes = Some(notes.clone());
+        let live = guard.carve(Some(3)).unwrap().charge();
+        assert_eq!(fb.reset_task_budget(), TaskBudgetReset::KeptLiveReserve);
+        guard.carve(Some(2)).unwrap().charge().leak();
+        assert_eq!(fb.reset_task_budget(), TaskBudgetReset::KeptLeakedReserve);
+        // Same leak, no new one: only the live child is reported.
+        assert_eq!(fb.reset_task_budget(), TaskBudgetReset::KeptLiveReserve);
+        drop(live);
+        // Nothing live, nothing new: the old leak is not repeated.
+        assert_eq!(fb.reset_task_budget(), TaskBudgetReset::Applied);
+        let lines = notes.lock().unwrap().clone();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(!lines[0].contains("leaked"), "{lines:?}");
+        assert!(
+            lines[1].contains("stays reserved by subagents"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("0.000002 USD leaked (a subagent was not confirmed reaped)"),
+            "{lines:?}"
+        );
+        assert!(!lines[2].contains("leaked"), "{lines:?}");
     }
 
     /// chela#47.1: with no live child, reset_task_budget just resets (no stderr line).
