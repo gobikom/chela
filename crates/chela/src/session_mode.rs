@@ -993,6 +993,30 @@ fn run_framed_loop(
                         let (path, read) =
                             (field("path"), runtime.read_user_file(field("path"), max));
                         emitter.emit_lossy(&read_file_result(id, path, read));
+                    } else if frame.kind == FrameKind::SetModel {
+                        // chela#51: applied here, between turns, in arrival order with
+                        // prompts; the history is never touched.
+                        let resolved = crate::resolve_set_model(
+                            runtime,
+                            &mut bundle.model_for_pricing,
+                            &bundle.config,
+                            &bundle.allowed_tools,
+                            bundle.use_subscription_auth,
+                            &bundle.secret_redactor,
+                            bundle.registry.as_ref(),
+                            field("model"),
+                        );
+                        if let crate::SetModelOutcome::BuildFailed(detail) = &resolved.outcome {
+                            elog!(
+                                "{}",
+                                set_model_failure_line(detail, &bundle.secret_redactor)
+                            );
+                        }
+                        let (audit, result) = model_switch_result(id, resolved);
+                        if let Some(audit) = audit {
+                            emitter.emit_lossy(&audit);
+                        }
+                        emitter.emit_lossy(&result);
                     } else if frame.kind == FrameKind::ExternalEdit {
                         // P1c 3b: the user edited it in their own editor; no
                         // identity is recorded (only Edit/Write records one).
@@ -1148,6 +1172,68 @@ fn read_file_result(
         size,
         refused,
         reason,
+    }
+}
+
+/// chela#51: the stderr line for a failed switch: the build's detail with every known
+/// secret redacted (the resolver already removed the requested model name).
+fn set_model_failure_line(
+    detail: &str,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> String {
+    format!("chela: set_model failed: {}", redactor.redact(detail))
+}
+
+/// chela#51: the `model_switch_result` for frame `id`, plus the audit `model_switch`
+/// event that precedes it on a success. A failure result names no model and has no
+/// free text: the code and the target's provider label only.
+fn model_switch_result(id: &str, resolved: crate::SetModelResolved) -> (Option<Event>, Event) {
+    use crate::SetModelOutcome as Outcome;
+    let provider = resolved.provider.map(str::to_string);
+    let result = |code: &str, from: Option<String>, to: Option<String>| Event::ModelSwitchResult {
+        id: id.to_string(),
+        code: code.to_string(),
+        from,
+        to,
+        provider: provider.clone(),
+        provider_changed: None,
+        in_chain: None,
+        auth: None,
+    };
+    match resolved.outcome {
+        Outcome::Switched {
+            from,
+            to,
+            in_chain,
+            provider_changed,
+            auth,
+        } => {
+            let audit = Event::ModelSwitch {
+                from: from.clone(),
+                to: to.clone(),
+            };
+            let mut event = result("switched", Some(from), Some(to));
+            if let Event::ModelSwitchResult {
+                provider_changed: changed,
+                in_chain: chain,
+                auth: auth_field,
+                ..
+            } = &mut event
+            {
+                *changed = Some(provider_changed);
+                *chain = Some(in_chain);
+                *auth_field = Some(auth.to_string());
+            }
+            (Some(audit), event)
+        }
+        Outcome::AlreadyActive { model } => (
+            None,
+            result("already_active", Some(model.clone()), Some(model)),
+        ),
+        Outcome::Invalid => (None, result("invalid_model", None, None)),
+        Outcome::RestartRequired => (None, result("restart_required", None, None)),
+        Outcome::SignInRequired => (None, result("sign_in_required", None, None)),
+        Outcome::BuildFailed(_) => (None, result("build_failed", None, None)),
     }
 }
 
@@ -1543,6 +1629,22 @@ fn session_failure(exit_code: i64, reason: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// chela#51 M2: a secret in a build failure's detail never reaches the stderr line.
+    #[test]
+    fn set_model_failure_line_redacts_known_secrets() {
+        let secrets = std::collections::HashMap::from([(
+            "UPSTREAM_TOKEN".to_string(),
+            "sk-detail-canary-value-51".to_string(),
+        )]);
+        let redactor = chela_context::redactor::SecretRedactor::new(&secrets);
+        let line = super::set_model_failure_line(
+            "init candidate <model>: bad header sk-detail-canary-value-51",
+            &redactor,
+        );
+        assert!(line.starts_with("chela: set_model failed: "), "{line}");
+        assert!(!line.contains("sk-detail-canary-value-51"), "{line}");
+    }
+
     use super::*;
 
     /// chela#1120 (Q13 A): the parent drains the warning queue before `fork`, and every

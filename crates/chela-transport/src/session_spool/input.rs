@@ -348,6 +348,8 @@ pub enum FrameKind {
     ExternalEdit,
     Share,
     PlanDecision,
+    /// chela#51: switch the active model between turns; answered by `model_switch_result`.
+    SetModel,
     End,
     AttachHello,
 }
@@ -363,6 +365,7 @@ impl FrameKind {
             "external_edit" => Self::ExternalEdit,
             "share" => Self::Share,
             "plan_decision" => Self::PlanDecision,
+            "set_model" => Self::SetModel,
             "end" => Self::End,
             "attach_hello" => Self::AttachHello,
             _ => return None,
@@ -407,6 +410,9 @@ pub enum RejectReason {
     /// chela#651 P1d-2: a step decision the step's status does not allow (a retry
     /// of a step that has not failed, a cancel of a terminal step).
     InvalidTransition,
+    /// chela#51: a frame whose kind this session does not let the client use
+    /// (today `set_model` without `--approval-channel`; see `set_model_permitted`).
+    NotPermitted,
 }
 
 /// What the verifier did with one input line.
@@ -747,6 +753,41 @@ mod tests {
             }
             other => panic!("expected Frame, got {other:?}"),
         }
+    }
+
+    /// chela#51: a signed `set_model` frame parses to `SetModel` and its `model` is covered
+    /// by the MAC (a changed name no longer verifies). Mutant: leave `set_model` out of
+    /// `FrameKind::parse` (the frame is then refused `malformed`).
+    #[test]
+    fn a_set_model_frame_verifies_and_its_model_is_covered_by_the_mac() {
+        let value = serde_json::json!(
+            {"type": "set_model", "id": "m1", "epoch": 0, "n": 1, "model": "codex/example"}
+        );
+        let line = sign_frame(&key(), &value);
+        match FrameVerifier::new(key()).verify_line(&line) {
+            Verified::Frame(frame) => {
+                assert_eq!(frame.kind, FrameKind::SetModel);
+                assert_eq!(
+                    frame.payload.get("model").and_then(|m| m.as_str()),
+                    Some("codex/example")
+                );
+            }
+            other => panic!("expected Frame, got {other:?}"),
+        }
+        let tampered = line.replace("codex/example", "codex/another");
+        assert_ne!(tampered, line);
+        assert_eq!(
+            FrameVerifier::new(key()).verify_line(&tampered),
+            Verified::Unauthenticated
+        );
+    }
+
+    #[test]
+    fn not_permitted_is_the_wire_name() {
+        assert_eq!(
+            serde_json::to_value(RejectReason::NotPermitted).expect("json"),
+            "not_permitted"
+        );
     }
 
     #[test]
