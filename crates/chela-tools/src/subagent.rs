@@ -3037,6 +3037,8 @@ pub(crate) fn terminate(child: &mut Child, pgid: i32) -> Option<String> {
     let deadline = Instant::now() + TERM_GRACE;
     let mut reaped = false;
     while Instant::now() < deadline && !reaped {
+        #[cfg(test)]
+        before_term_poll(child.id() as i32);
         match child.try_wait() {
             Ok(Some(_)) => reaped = true,
             Ok(None) => std::thread::sleep(POLL),
@@ -3061,6 +3063,21 @@ pub(crate) fn terminate(child: &mut Child, pgid: i32) -> Option<String> {
         }
     }
     terminate_note(reaped, errors)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once, on this thread, ahead of `terminate`'s first grace poll. A test reaps the
+    /// leader here so the poll can never win the race (chela#346).
+    static BEFORE_TERM_POLL: std::cell::Cell<Option<fn(i32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs the test's one-shot [`BEFORE_TERM_POLL`] hook, if set.
+#[cfg(test)]
+fn before_term_poll(pid: i32) {
+    if let Some(hook) = BEFORE_TERM_POLL.with(std::cell::Cell::take) {
+        hook(pid);
+    }
 }
 
 #[cfg(test)]
@@ -5112,10 +5129,9 @@ pub(crate) mod tests {
     }
 
     /// Review B M1: the leader is reaped elsewhere during the TERM grace. The poll-loop arm
-    /// must stop before SIGKILL, so the TERM-ignoring straggler survives. A helper thread
-    /// reaps the leader the moment it exits (waitid WNOWAIT, then waitpid); only a poll
-    /// landing inside that microsecond gap could reap first, which cannot fail the arm check
-    /// the wrong way except as a rare false red.
+    /// must stop before SIGKILL, so the TERM-ignoring straggler survives. chela#346: the
+    /// reap runs in a `cfg(test)` hook on `terminate`'s own thread, ahead of its first
+    /// poll, so no poll can reap first and the scenario is deterministic.
     #[cfg(unix)]
     #[test]
     fn f296_terminate_stops_when_the_leader_is_reaped_during_the_grace() {
@@ -5126,14 +5142,19 @@ pub(crate) mod tests {
         while !dir.path().join("ready").exists() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let reaper = std::thread::spawn(move || {
-            wait_for_zombie(pid);
-            let mut status = 0;
-            // SAFETY: reaps the leader this test spawned.
-            unsafe { libc::waitpid(pid, &mut status, 0) };
+        BEFORE_TERM_POLL.with(|h| {
+            h.set(Some(|pid| {
+                wait_for_zombie(pid);
+                let mut status = 0;
+                // SAFETY: reaps the leader this test spawned.
+                assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            }))
         });
         let note = terminate(&mut child, pid);
-        reaper.join().unwrap();
+        assert!(
+            BEFORE_TERM_POLL.with(std::cell::Cell::take).is_none(),
+            "the hook never ran"
+        );
         std::thread::sleep(Duration::from_millis(300)); // let a stray SIGKILL land
         let alive = unsafe { libc::kill(-pid, 0) } == 0;
         assert!(
