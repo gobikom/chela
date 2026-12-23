@@ -1057,6 +1057,31 @@ fn wire_safe(event: &Event) -> std::borrow::Cow<'_, Event> {
             message: scrub::scrub_one_line(message),
             class: class.clone(),
         }),
+        // chela#34: a second scrub of each plan title (idempotent defence in depth).
+        Event::Plan {
+            schema,
+            revision,
+            task,
+            turn,
+            steps,
+            truncated,
+            replay,
+        } => std::borrow::Cow::Owned(Event::Plan {
+            schema: *schema,
+            revision: *revision,
+            task: *task,
+            turn: *turn,
+            steps: steps
+                .iter()
+                .map(|s| plan_snapshot::PlanStepWire {
+                    id: s.id.clone(),
+                    title: scrub::scrub_one_line(&s.title),
+                    status: s.status,
+                })
+                .collect(),
+            truncated: *truncated,
+            replay: *replay,
+        }),
         _ => std::borrow::Cow::Borrowed(event),
     }
 }

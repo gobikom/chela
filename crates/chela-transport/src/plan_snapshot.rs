@@ -49,6 +49,8 @@ struct Latest {
     steps: Vec<PlanStepWire>,
     truncated: bool,
     task: Option<u32>,
+    /// The turn current when this snapshot was emitted; a replay repeats it.
+    turn: u32,
 }
 
 /// Per-session plan state, shared by every clone of the emitter.
@@ -58,6 +60,13 @@ pub(crate) struct PlanState {
     task: Option<u32>,
     turn: u32,
     latest: Option<Latest>,
+    /// A `task_start` has been seen; nothing is emitted before it.
+    started: bool,
+    /// The last `turn_end` closed the plan; nothing is emitted until the next `turn_start`.
+    closed: bool,
+    /// The latest offer made before any `task_start` (a restored plan); emitted at the first
+    /// `turn_start`, so it is not lost.
+    deferred: Option<(Vec<PlanStepWire>, bool)>,
 }
 
 impl PlanState {
@@ -67,7 +76,7 @@ impl PlanState {
             schema: PLAN_SCHEMA,
             revision: self.revision,
             task: latest.task,
-            turn: self.turn,
+            turn: latest.turn,
             steps: latest.steps.clone(),
             truncated: latest.truncated,
             replay,
@@ -110,6 +119,19 @@ impl StreamEmitter {
                 status,
             })
             .collect();
+        if !state.started {
+            state.deferred = Some((steps, truncated));
+            return;
+        }
+        if state.closed {
+            return;
+        }
+        self.plan_commit(&mut state, steps, truncated);
+    }
+
+    /// Record `steps` as the latest snapshot and emit it with the next revision, unless it
+    /// equals the latest one (same steps, flag and task).
+    fn plan_commit(&self, state: &mut PlanState, steps: Vec<PlanStepWire>, truncated: bool) {
         let same = match &state.latest {
             Some(l) => l.steps == steps && l.truncated == truncated && l.task == state.task,
             None => steps.is_empty(),
@@ -118,11 +140,12 @@ impl StreamEmitter {
             return;
         }
         state.revision += 1;
-        let task = state.task;
+        let (task, turn) = (state.task, state.turn);
         state.latest = Some(Latest {
             steps,
             truncated,
             task,
+            turn,
         });
         if let Some(event) = state.event(false) {
             self.emit_lossy(&event);
@@ -143,8 +166,19 @@ impl StreamEmitter {
     /// `task_end` and `process_end` after it).
     pub(crate) fn plan_observe(&self, event: &Event) {
         match event {
-            Event::TaskStart { task_number, .. } => self.plan_state().task = Some(*task_number),
-            Event::TurnStart { turn } => self.plan_state().turn = *turn,
+            Event::TaskStart { task_number, .. } => {
+                let mut state = self.plan_state();
+                state.task = Some(*task_number);
+                state.started = true;
+            }
+            Event::TurnStart { turn } => {
+                let mut state = self.plan_state();
+                state.turn = *turn;
+                state.closed = false;
+                if let Some((steps, truncated)) = state.deferred.take() {
+                    self.plan_commit(&mut state, steps, truncated);
+                }
+            }
             Event::TurnEnd { stop_reason, .. } => self.plan_close(stop_reason),
             _ => {}
         }
@@ -157,8 +191,11 @@ impl StreamEmitter {
         } else {
             StepStatus::Failed
         };
+        state.closed = true;
+        let turn = state.turn;
         let mut changed = false;
         if let Some(latest) = state.latest.as_mut() {
+            latest.turn = turn;
             for step in latest.steps.iter_mut().filter(|s| s.status.is_open()) {
                 step.status = to;
                 changed = true;
@@ -212,6 +249,14 @@ mod tests {
         (StreamEmitter::new(Box::new(sink.clone()), "t"), sink)
     }
 
+    /// An emitter inside a session: task 1, turn 1 started.
+    fn live() -> (StreamEmitter, Capture) {
+        let (emitter, sink) = fresh();
+        task_start(&emitter, 1);
+        emitter.emit_lossy(&Event::TurnStart { turn: 1 });
+        (emitter, sink)
+    }
+
     fn items(list: &[(&str, StepStatus)]) -> Vec<(String, StepStatus)> {
         list.iter().map(|(t, s)| ((*t).to_string(), *s)).collect()
     }
@@ -228,7 +273,7 @@ mod tests {
     /// The exact wire shape: schema, revision, task null before any task, turn, steps.
     #[test]
     fn plan_wire_shape() {
-        let (emitter, sink) = fresh();
+        let (emitter, sink) = live();
         emitter.plan_snapshot(items(&[("Read", InProgress), ("Edit", Pending)]));
         assert_eq!(
             sink.plans()[0]["steps"],
@@ -240,15 +285,14 @@ mod tests {
         let e = &sink.plans()[0];
         assert_eq!(e["schema"], 1);
         assert_eq!(e["revision"], 1);
-        assert!(e["task"].is_null() && e.get("task").is_some());
-        assert_eq!(e["turn"], 0);
+        assert_eq!((e["task"].as_u64(), e["turn"].as_u64()), (Some(1), Some(1)));
         assert!(e.get("truncated").is_none() && e.get("replay").is_none());
     }
 
     /// Revision rises on every change and never on an unchanged offer.
     #[test]
     fn revision_is_monotone_and_unchanged_offers_emit_nothing() {
-        let (emitter, sink) = fresh();
+        let (emitter, sink) = live();
         emitter.plan_snapshot(items(&[("a", Pending)]));
         emitter.plan_snapshot(items(&[("a", Pending)]));
         emitter.plan_snapshot(items(&[("a", InProgress)]));
@@ -265,7 +309,7 @@ mod tests {
     /// An empty plan is emitted only to replace a non-empty one.
     #[test]
     fn empty_plan_only_replaces_a_plan() {
-        let (emitter, sink) = fresh();
+        let (emitter, sink) = live();
         emitter.plan_snapshot(vec![]);
         assert!(sink.plans().is_empty());
         emitter.plan_snapshot(items(&[("a", Pending)]));
@@ -278,7 +322,7 @@ mod tests {
     /// characters on a character boundary.
     #[test]
     fn caps_steps_and_titles() {
-        let (emitter, sink) = fresh();
+        let (emitter, sink) = live();
         let long = "é".repeat(300);
         let mut list: Vec<(String, StepStatus)> =
             (0..25).map(|i| (format!("step {i}"), Pending)).collect();
@@ -292,7 +336,7 @@ mod tests {
         assert_eq!(title.chars().count(), MAX_STEP_TITLE_CHARS);
         assert!(title.chars().all(|c| c == 'é'));
         // Exactly 20 is not truncated.
-        let (emitter, sink) = fresh();
+        let (emitter, sink) = live();
         emitter.plan_snapshot((0..20).map(|i| (format!("s{i}"), Pending)).collect());
         assert!(sink.plans()[0].get("truncated").is_none());
     }
@@ -301,7 +345,7 @@ mod tests {
     /// a credential shape is masked, and a title that ends up empty is named by position.
     #[test]
     fn titles_are_plain_masked_lines() {
-        let (emitter, sink) = fresh();
+        let (emitter, sink) = live();
         let canary = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghij";
         emitter.plan_snapshot(items(&[
             ("line one\nline two\t\u{0}\u{202e}x\u{200b}y", Pending),
@@ -320,6 +364,81 @@ mod tests {
             );
         }
         assert_eq!(steps[2]["title"], "Step 3");
+    }
+
+    fn task_start(emitter: &StreamEmitter, n: u32) {
+        emitter.emit_lossy(&Event::TaskStart {
+            task_number: n,
+            prompt: None,
+            prompt_truncated: false,
+            model: None,
+            wake_source: None,
+        });
+    }
+
+    /// r2 item 1: after a `turn_end` nothing is emitted until the next `turn_start`, so a
+    /// callback or state change that lands after the close cannot re-open the closed steps.
+    #[test]
+    fn nothing_after_turn_end_until_turn_start() {
+        let (emitter, sink) = fresh();
+        task_start(&emitter, 1);
+        emitter.emit_lossy(&Event::TurnStart { turn: 1 });
+        emitter.plan_snapshot(items(&[("a", InProgress), ("b", Pending)]));
+        emitter.emit_lossy(&turn_end("done"));
+        let before = sink.plans().len();
+        emitter.plan_snapshot(items(&[("a", Done), ("b", InProgress)]));
+        emitter.plan_snapshot(items(&[("a", Done), ("b", Done)]));
+        assert_eq!(sink.plans().len(), before);
+        assert_eq!(
+            sink.plans().last().unwrap()["steps"][0]["status"],
+            "skipped"
+        );
+        emitter.emit_lossy(&Event::TurnStart { turn: 2 });
+        emitter.plan_snapshot(items(&[("a", Done), ("b", Done)]));
+        assert_eq!(sink.plans().len(), before + 1);
+    }
+
+    /// r2 item 2: a plan offered before any `task_start` (a restored plan) is held, then
+    /// emitted at the first `turn_start` with the task and turn set.
+    #[test]
+    fn plan_before_task_start_is_held_until_turn_start() {
+        let (emitter, sink) = fresh();
+        emitter.plan_snapshot(items(&[("a", Pending)]));
+        emitter.plan_snapshot(items(&[("a", InProgress)]));
+        assert!(sink.plans().is_empty());
+        emitter.replay_plan();
+        assert!(sink.plans().is_empty());
+        task_start(&emitter, 1);
+        assert!(sink.plans().is_empty());
+        emitter.emit_lossy(&Event::TurnStart { turn: 1 });
+        let plans = sink.plans();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(
+            (plans[0]["task"].as_u64(), plans[0]["turn"].as_u64()),
+            (Some(1), Some(1))
+        );
+        assert_eq!(plans[0]["steps"][0]["status"], "in_progress");
+        let types: Vec<String> = sink
+            .events()
+            .iter()
+            .map(|e| e["type"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(types, ["task_start", "plan", "turn_start"]);
+    }
+
+    /// r2 item 4: a replay repeats the snapshot's own `turn`, not the turn current at replay.
+    #[test]
+    fn replay_carries_the_snapshot_turn() {
+        let (emitter, sink) = fresh();
+        task_start(&emitter, 1);
+        emitter.emit_lossy(&Event::TurnStart { turn: 1 });
+        emitter.plan_snapshot(items(&[("a", Done)]));
+        emitter.emit_lossy(&Event::TurnStart { turn: 5 });
+        emitter.replay_plan();
+        let plans = sink.plans();
+        assert_eq!(plans[0]["turn"], 1);
+        assert_eq!(plans[1]["turn"], 1);
+        assert_eq!(plans[1]["replay"], true);
     }
 
     /// `task` and `turn` come from the events that pass through the emitter.
@@ -354,13 +473,17 @@ mod tests {
             ("context_exhausted", Failed),
             ("something_new", Failed),
         ] {
-            let (emitter, sink) = fresh();
+            let (emitter, sink) = live();
             emitter.plan_snapshot(items(&[("a", Done), ("b", InProgress), ("c", Pending)]));
             emitter.emit_lossy(&turn_end(reason));
             let events = sink.events();
             let types: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
-            assert_eq!(types, ["plan", "plan", "turn_end"], "{reason}");
-            let last = &events[1];
+            assert_eq!(
+                types,
+                ["task_start", "turn_start", "plan", "plan", "turn_end"],
+                "{reason}"
+            );
+            let last = &events[3];
             assert_eq!(last["revision"], 2, "{reason}");
             let want = serde_json::to_value(closed).unwrap();
             assert_eq!(last["steps"][0]["status"], "done", "{reason}");
@@ -372,8 +495,9 @@ mod tests {
     /// Nothing is emitted at turn end when no step is open or no plan exists.
     #[test]
     fn turn_end_without_open_steps_emits_no_plan() {
-        let (emitter, sink) = fresh();
+        let (emitter, sink) = live();
         emitter.emit_lossy(&turn_end("done"));
+        emitter.emit_lossy(&Event::TurnStart { turn: 2 });
         emitter.plan_snapshot(items(&[("a", Done)]));
         emitter.emit_lossy(&turn_end("done"));
         assert_eq!(sink.plans().len(), 1);
@@ -382,9 +506,10 @@ mod tests {
     /// A plan that picks up again after a turn end gets a new, higher revision.
     #[test]
     fn plan_resumes_after_a_closed_turn() {
-        let (emitter, sink) = fresh();
+        let (emitter, sink) = live();
         emitter.plan_snapshot(items(&[("a", InProgress)]));
         emitter.emit_lossy(&turn_end("assistant_stopped"));
+        emitter.emit_lossy(&Event::TurnStart { turn: 2 });
         emitter.plan_snapshot(items(&[("a", InProgress)]));
         let revisions: Vec<u64> = sink
             .plans()
@@ -399,7 +524,7 @@ mod tests {
     /// does not change the revision; with no plan it emits nothing.
     #[test]
     fn replay_repeats_the_latest_snapshot() {
-        let (emitter, sink) = fresh();
+        let (emitter, sink) = live();
         emitter.replay_plan();
         assert!(sink.plans().is_empty());
         emitter.plan_snapshot(items(&[("a", InProgress)]));
@@ -417,10 +542,37 @@ mod tests {
         assert!(plans[3].get("replay").is_none());
     }
 
+    /// A plan title that reaches the wire unscrubbed (an `Event::Plan` built elsewhere) is
+    /// scrubbed again by the emitter's final pass.
+    #[test]
+    fn wire_safe_scrubs_plan_titles_again() {
+        let (emitter, sink) = fresh();
+        let canary = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghij";
+        emitter.emit_lossy(&Event::Plan {
+            schema: PLAN_SCHEMA,
+            revision: 1,
+            task: Some(1),
+            turn: 1,
+            steps: vec![PlanStepWire {
+                id: "s1".into(),
+                title: format!("a\nb {canary}\u{202e}"),
+                status: Pending,
+            }],
+            truncated: false,
+            replay: false,
+        });
+        let raw = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(!raw.contains(canary) && !raw.contains('\u{202e}'), "{raw}");
+        assert!(!sink.plans()[0]["steps"][0]["title"]
+            .as_str()
+            .unwrap()
+            .contains('\n'));
+    }
+
     /// The task is part of the content: the same steps under a new task are a new snapshot.
     #[test]
     fn same_steps_under_a_new_task_are_a_new_revision() {
-        let (emitter, sink) = fresh();
+        let (emitter, sink) = live();
         emitter.plan_snapshot(items(&[("a", Done)]));
         emitter.emit_lossy(&Event::TaskStart {
             task_number: 2,

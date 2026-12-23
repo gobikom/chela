@@ -1723,15 +1723,31 @@ mod tests {
         };
         sink.attach_changed(1, "n1");
         assert_eq!(events().len(), 1);
+        emitter.emit_lossy(&chela_transport::Event::TaskStart {
+            task_number: 1,
+            prompt: None,
+            prompt_truncated: false,
+            model: None,
+            wake_source: None,
+        });
         emitter.plan_snapshot(vec![("a".into(), StepStatus::InProgress)]);
         sink.attach_changed(2, "n2");
         let all = events();
         let types: Vec<&str> = all.iter().map(|e| e["type"].as_str().unwrap()).collect();
-        assert_eq!(types, ["attach_changed", "plan", "attach_changed", "plan"]);
-        assert_eq!(all[3]["revision"], all[1]["revision"]);
-        assert_eq!(all[3]["replay"], true);
-        assert!(all[1].get("replay").is_none());
-        assert_eq!(all[3]["steps"], all[1]["steps"]);
+        assert_eq!(
+            types,
+            [
+                "attach_changed",
+                "task_start",
+                "plan",
+                "attach_changed",
+                "plan"
+            ]
+        );
+        assert_eq!(all[4]["revision"], all[2]["revision"]);
+        assert_eq!(all[4]["replay"], true);
+        assert!(all[2].get("replay").is_none());
+        assert_eq!(all[4]["steps"], all[2]["steps"]);
     }
 
     /// chela#51 M2: a secret in a build failure's detail never reaches the stderr line.

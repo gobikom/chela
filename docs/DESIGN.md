@@ -459,12 +459,16 @@ resume(session_id) -> session                           # reattach from SQLite s
     that shows a step checklist: `{type: "plan", schema, revision, task, turn, steps:
     [{id, title, status}], truncated?, replay?}`. Fields: `schema` is the wire version (`1`;
     a client ignores fields it does not know, so later versions add fields only);
-    `revision` is a number that only rises within a session, bumped on every change of the
-    steps, the truncation flag or the task, and never on a replay (a client replaces its
-    copy and ignores a lower revision); `task` is the `task_start.task_number` the plan
-    belongs to, or `null` before any task; `turn` is the `turn_start.turn` iteration
-    current when the snapshot was emitted (there is no user-turn counter on the wire, so
-    `task` plus `turn` is the ownership key); `steps[].id` is `s1`, `s2`, ... by position;
+    `revision` is a number that only rises within one process (it starts again at 1 in a
+    new process, also on `--continue`), bumped on every change of the steps, the
+    truncation flag or the task, and never on a replay (a client replaces its copy and
+    ignores a lower revision); `task` is the `task_start.task_number` the plan belongs to
+    (no `plan` is emitted before the first `task_start`; a plan restored by `--continue`
+    or a retry is held and emitted just before the first `turn_start`, so `task` is set);
+    `task` is the ownership key: the latest `plan` is kept after its task ends, so a `plan`
+    whose `task` is older than the current task is history, not the current plan; `turn` is
+    the `turn_start.turn` iteration current when that snapshot was emitted, and a replay
+    repeats it unchanged (there is no user-turn counter on the wire); `steps[].id` is `s1`, `s2`, ... by position;
     `steps[].title` is one plain line (control and bidi characters removed, credential
     shapes and registered secret values masked first, then cut to 120 characters, or
     `Step N` when nothing is left); `steps[].status` is exactly one of `pending`,
@@ -480,7 +484,13 @@ resume(session_id) -> session                           # reattach from SQLite s
     `in_progress` step is closed with a new revision, `skipped` when `stop_reason` is `done`,
     `assistant_stopped` or `duplicate_skipped`, otherwise `failed` (`error`, `interrupted`,
     `panic`, `done_failure`, `context_exhausted`); no `pending` or `in_progress` step is left
-    at a `turn_end`. **Replay:** an accepted `attach_hello` is answered by `attach_changed`
+    at a `turn_end`, and nothing more is emitted after a `turn_end` until the next
+    `turn_start` (a task-state change that lands after the close, such as the delegation
+    callback, is not shown, so closed steps are never re-opened). **Verification:** a
+    verification that fails after the model reported the `done` phase puts the task phase
+    back to `executing`; the plan is re-emitted for that through the observer hook
+    `on_task_phase_reopened`, which only the stream observer implements. With a log file in
+    text mode the `plan` events also go to the log; stdout is unchanged. **Replay:** an accepted `attach_hello` is answered by `attach_changed`
     and then by the latest snapshot unchanged (same `revision`) with `replay: true`; a client
     that reconnects with `--attach --from-seq n` past the original event still gets it this
     way, and the attach client itself does not synthesize one. Not in this version:

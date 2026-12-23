@@ -2959,6 +2959,9 @@ pub trait TurnObserver {
     /// callback AC passed, or state restored). Observers re-render their
     /// persistent status surfaces from the full snapshot.
     fn on_task_state(&mut self, _state: &TaskState) {}
+    /// chela#34: a failed or interrupted verify-before-done gate moved the task phase back to
+    /// `Executing` without any other state change. Only an observer that shows a plan needs it.
+    fn on_task_phase_reopened(&mut self, _state: &TaskState) {}
     /// chela#287: verify-before-done gate started a verification pass.
     fn on_verify_started(&mut self, _attempt: u32) {}
     /// chela#287: verify-before-done gate completed.
@@ -7969,6 +7972,9 @@ where
                                         if let Some(ref mut ts) = self.task_state {
                                             ts.phase = TaskPhase::Executing;
                                         }
+                                        if let Some(state) = self.task_state.clone() {
+                                            self.observer.on_task_phase_reopened(&state);
+                                        }
                                         let error_msg = format!(
                                             "Verification interrupted (turn stopped; not counted against attempts):\n{}",
                                             failures.join("\n")
@@ -7987,6 +7993,9 @@ where
                                         self.verify_attempt_count += 1;
                                         if let Some(ref mut ts) = self.task_state {
                                             ts.phase = TaskPhase::Executing;
+                                        }
+                                        if let Some(state) = self.task_state.clone() {
+                                            self.observer.on_task_phase_reopened(&state);
                                         }
                                         let error_msg = format!(
                                             "Verification failed (attempt {}/{}):\n{}",
@@ -9919,7 +9928,7 @@ mod tests {
             }
         }
         for with_tool in [false, true] {
-            let seen = Rc::new(RefCell::new(Vec::new()));
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let mut runtime = ConversationRuntime::new(
                 Session::new(),
                 Unfinished(with_tool),
@@ -9992,7 +10001,7 @@ mod tests {
             }
         }
         let run = |client: Live| {
-            let seen = Rc::new(RefCell::new(Vec::new()));
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let mut runtime = ConversationRuntime::new(
                 Session::new(),
                 client,
@@ -10043,7 +10052,7 @@ mod tests {
             }
         }
 
-        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut runtime = ConversationRuntime::new(
             Session::new(),
             Warns,
@@ -16653,7 +16662,7 @@ mod tests {
             }
         }
         for (flat, fail) in [(true, false), (false, false), (true, true), (false, true)] {
-            let seen = Rc::new(RefCell::new(Vec::new()));
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let mut runtime = spend_runtime(fail, Some(MILLION_IN));
             runtime.api_client.flat = flat;
             runtime = runtime.with_observer(Box::new(Flats(seen.clone())));
@@ -22082,6 +22091,49 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             ));
         }
 
+        /// chela#34 r2: a failed verification moves the phase back to `Executing`; an
+        /// observer hears it once, with the reopened state, through `on_task_phase_reopened`
+        /// (and `on_task_state` is not called for it, so other observers are unchanged).
+        #[test]
+        fn failed_verification_notifies_phase_reopened_only() {
+            struct Seen(std::rc::Rc<std::cell::RefCell<Vec<(&'static str, TaskPhase)>>>);
+            impl super::super::TurnObserver for Seen {
+                fn on_task_state(&mut self, s: &TaskState) {
+                    self.0.borrow_mut().push(("state", s.phase));
+                }
+                fn on_task_phase_reopened(&mut self, s: &TaskState) {
+                    self.0.borrow_mut().push(("reopened", s.phase));
+                }
+            }
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneApi::success(),
+                done_executor(),
+                PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_verify_config(verify_config_with_failing_cmd())
+            .with_observer(Box::new(Seen(seen.clone())));
+            runtime.restore_task_state(TaskState {
+                goal: "g".to_string(),
+                plan: vec!["a".to_string()],
+                acceptance_criteria: vec![],
+                phase: TaskPhase::Done,
+                phase_step: Some(1),
+                phase_total: Some(1),
+            });
+            seen.borrow_mut().clear();
+            runtime.run_turn("finish").expect("turn");
+            let reopened: Vec<_> = seen
+                .borrow()
+                .iter()
+                .filter(|(k, _)| *k == "reopened")
+                .cloned()
+                .collect();
+            assert_eq!(reopened, [("reopened", TaskPhase::Executing)]);
+        }
+
         /// AC4: verify enabled + command succeeds → done accepted normally.
         #[test]
         fn verify_done_passes_when_commands_succeed() {
@@ -25783,7 +25835,7 @@ mod policy_summary_tests {
 
         /// Drive the site with `arg` and return the summaries it reported for its tool.
         fn summaries(self, value: &str, arg: &str) -> Vec<String> {
-            let seen = Rc::new(RefCell::new(Vec::new()));
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let (name, input) = match self {
                 Self::SkillBash => ("skill", r#"{"skill":"s"}"#.to_string()),
                 _ => ("bash", Self::Dispatch.input(arg)),

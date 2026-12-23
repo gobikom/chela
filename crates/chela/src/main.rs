@@ -3473,6 +3473,9 @@ impl TurnObserver for StreamObserver {
             .collect();
         self.emitter.plan_snapshot(items);
     }
+    fn on_task_phase_reopened(&mut self, state: &TaskState) {
+        self.on_task_state(state);
+    }
     fn on_context_usage(&mut self, pct: u8) {
         self.context_gauge.store(pct.max(1), Ordering::Relaxed);
     }
@@ -3726,6 +3729,10 @@ impl TurnObserver for CompositeObserver {
     fn on_task_state(&mut self, state: &TaskState) {
         self.a.on_task_state(state);
         call_b_safe!(self, on_task_state, state);
+    }
+    fn on_task_phase_reopened(&mut self, state: &TaskState) {
+        self.a.on_task_phase_reopened(state);
+        call_b_safe!(self, on_task_phase_reopened, state);
     }
     fn on_verify_started(&mut self, attempt: u32) {
         self.a.on_verify_started(attempt);
@@ -15386,6 +15393,51 @@ mod tests {
         assert!(statuses(&task_state_with(&[], P::Executing, Some(1))).is_empty());
     }
 
+    fn start_task(observer: &super::StreamObserver) {
+        observer
+            .emitter
+            .emit_lossy(&chela_transport::Event::TaskStart {
+                task_number: 1,
+                prompt: None,
+                prompt_truncated: false,
+                model: None,
+                wake_source: None,
+            });
+    }
+
+    /// chela#34 r2: a task state that arrives after the turn closed (the delegation callback
+    /// marks its AC passed after `turn_end`) emits no `plan`; a reopened phase after a failed
+    /// verification re-emits the plan through the observer's plan path.
+    #[test]
+    fn stream_plan_after_turn_end_and_phase_reopened() {
+        use chela_kernel::TurnObserver;
+        let (mut observer, recorder) = redacting_stream_observer(&[], None);
+        start_task(&observer);
+        observer.on_turn_start(1);
+        let mut state = task_state_with(&["a", "b"], chela_context::TaskPhase::Done, Some(2));
+        observer.on_task_state(&state);
+        state.phase = chela_context::TaskPhase::Executing;
+        observer.on_task_phase_reopened(&state);
+        observer
+            .emitter
+            .emit_lossy(&chela_transport::Event::TurnEnd {
+                stop_reason: "done".into(),
+                cost_usd: None,
+                context_exhausted: false,
+                usage: None,
+            });
+        let count = || recorder.events().filter(|e| e["type"] == "plan").count();
+        let after_close = count();
+        // The callback path: a task state after the turn closed.
+        state.phase = chela_context::TaskPhase::Done;
+        observer.on_task_state(&state);
+        assert_eq!(count(), after_close);
+        let plans: Vec<serde_json::Value> =
+            recorder.events().filter(|e| e["type"] == "plan").collect();
+        assert_eq!(plans[0]["steps"][1]["status"], "done");
+        assert_eq!(plans[1]["steps"][1]["status"], "in_progress");
+    }
+
     /// chela#34: the observer emits one `plan` per change with the title redacted, and
     /// nothing for a repeated, identical task state.
     #[test]
@@ -15393,6 +15445,7 @@ mod tests {
         use chela_kernel::TurnObserver;
         let (mut observer, recorder) =
             redacting_stream_observer(&[("API_KEY", "canary-plan-secret-9f3a")], None);
+        start_task(&observer);
         observer.on_turn_start(1);
         let mut state = task_state_with(
             &["use canary-plan-secret-9f3a to deploy", "check"],
