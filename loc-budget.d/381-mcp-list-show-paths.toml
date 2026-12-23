@@ -1,0 +1,4 @@
+# chela#381: mcp list --json --show-paths adds the opt-in command field (flag parser, row field).
+# Measured chela production LOC 26480 -> 26503 before the fragment; delta 23.
+[budgets]
+chela = 23

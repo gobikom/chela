@@ -285,6 +285,13 @@ Each `--json` status command prints one JSON object followed by a newline.
   are command basenames matching `[A-Za-z0-9._+-]{1,64}`. Environment keys must match
   `[A-Za-z_][A-Za-z0-9_]{0,63}`; other keys are counted, not shown. Text `list` shows
   the argument count instead of the argument contents.
+- `chela mcp list --json --show-paths` (opt-in, JSON only; `--show-paths` alone or
+  repeated is a usage error) adds `command` to each stdio row: the command string as
+  stored in `config.json`, for local clients such as a GUI details page. Url rows get no
+  `command`, and arguments, environment values, token data and headers are never added.
+  The default output and the text `list` are unchanged and keep the public-labels rule;
+  the flag is an explicit exception because a command path can reveal a home directory
+  or an install location, so do not paste its output into shared logs.
 - `chela mcp add NAME --command COMMAND --env-file FILE` imports `KEY=VALUE` lines
   without putting values in argv. Blank and comment lines are ignored, duplicate or
   invalid keys are rejected, and values may contain `=`. No env values are echoed.
