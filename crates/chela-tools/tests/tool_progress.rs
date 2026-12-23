@@ -92,9 +92,9 @@ fn no_sink_means_no_progress_and_a_sink_ignores_other_tools() {
 fn a_timeout_kills_the_command_as_without_the_flag() {
     let (_lock, _token) = lock();
     let (sink, seen) = collecting();
-    let command = "echo started; sleep 30";
-    let (with, took) = run(Some(sink), "c3", command, 1_500);
-    let (without, base) = run(None, "c3", command, 1_500);
+    let command = "echo started; sleep 1.1; echo two; sleep 1.1; echo three; sleep 30";
+    let (with, took) = run(Some(sink), "c3", command, 3_500);
+    let (without, base) = run(None, "c3", command, 3_500);
     assert_eq!(with, without);
     assert!(
         with.contains("timeout") || with.contains("exceeded"),
@@ -137,7 +137,12 @@ fn an_interrupt_ends_the_command_as_without_the_flag() {
         }
         cancel.cancel();
     });
-    let (with, took) = run(Some(sink), "c5", "echo up; sleep 30", 60_000);
+    let (with, took) = run(
+        Some(sink),
+        "c5",
+        "echo up; sleep 1.2; echo up2; sleep 1.2; echo up3; sleep 30",
+        60_000,
+    );
     canceller.join().unwrap();
     token.reset();
     assert!(with.contains("nterrupted"), "{with}");
@@ -209,7 +214,7 @@ fn a_secret_and_a_key_block_never_reach_a_chunk() {
     let (sink, seen) = collecting();
     let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
     let command = format!(
-        "echo token {secret}; echo err-{secret} >&2; sleep 1.2; \
+        "echo b1; sleep 1.2; echo b2; sleep 1.2; echo token {secret}; echo err-{secret} >&2; sleep 1.2; \
          echo '-----BEGIN RSA PRIVATE KEY-----'; echo MIIEowIBAAKCAQEAxxxx; sleep 1.2; echo after"
     );
     let (result, _) = run(Some(sink), "c8", &command, 20_000);

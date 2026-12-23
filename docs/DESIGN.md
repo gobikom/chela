@@ -833,13 +833,16 @@ resume(session_id) -> session                           # reattach from SQLite s
     other stream) is applied to the chunk too. It sends only complete lines that sit behind
     a hold-back (appending blank lines and a credential-looking value leaves them unchanged;
     a tail that could still become a known value, a line break or separator inside it
-    included, is held) and are the same in two consecutive snapshots. If a line already sent
+    included, is held) and are the same in two consecutive snapshots, where consecutive
+    means different sequence numbers: new input arrived between them, and the worker never
+    counts a re-run of the same snapshot as a second look. If a line already sent
     later redacts differently, or the document cannot be read back (a mask ran across the
     `stdout`/`stderr` boundary), progress for the whole call stops, never re-sent or patched;
     it also stops on a line over 64 KiB with no newline, more than 256 KiB of output, or a
-    panic in the tap. One case no hold-back can prevent: text a later `stdout` opener masks
-    to the end of the document, stderr included, was already sent; the final result is what
-    to trust. Redaction runs on a worker thread, never in the loop that reads the pipes
+    panic in the tap. One class no hold-back can prevent: text that a later `stdout` opener masks, to the end
+    of the document and so stderr included, when it was sent before the opener was read: an
+    unterminated PEM header, an unterminated quote, a `key:` or `key: |` block header, or a
+    known value split across the streams. The final result is what to trust. Redaction runs on a worker thread, never in the loop that reads the pipes
     (it only copies at most 256 KiB, once a second, dropped when the worker is busy), and
     the sink runs there too (no pipe fds), so a slow consumer cannot delay the child. A
     delivery is made under a lock the call's end takes (it waits for one already running, at
@@ -847,8 +850,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     `tool_progress` for an id that already has a `tool_result`. `tool_result` stays the only
     complete output and is unchanged by the flag; the command's timeout, output cap,
     interrupt and process-group kill are the ones it has without the flag. Without the flag
-    no sink exists and the wire is unchanged. A line is shown once it has been seen twice, so
-    a quiet command shows its last line about a second after it was written; progress stops
+    no sink exists and the wire is unchanged. A line is shown once it has been seen in two
+    snapshots, so the last line of a command that then goes quiet is not shown until more
+    output arrives, and a command under about a second shows nothing; progress stops
     after the 256 KiB cap (a rolling window is a follow-up). A command that ends before the
     next one-second window sends its last lines only in `tool_result`;
     **user requests** (P1c, `--approval-channel` only, queued as work and run between turns

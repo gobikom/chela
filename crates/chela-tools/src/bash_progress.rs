@@ -12,7 +12,9 @@
 //! * behind a hold-back: a cut is used only if appending a worst-case continuation (blank
 //!   lines, then a credential-looking value) leaves the redacted text before it unchanged,
 //!   and a tail that could still grow into a known value is held,
-//! * that are identical in two consecutive snapshots and in the full snapshot.
+//! * that are identical in two consecutive snapshots (two with different sequence numbers:
+//!   new input arrived between them; a re-run of the same snapshot is never a second look)
+//!   and in the full snapshot.
 //!
 //! Fail closed: if a line already emitted later redacts differently, or the document cannot be
 //! read back (a mask ran across a stream boundary), the whole call's progress stops for good;
@@ -30,7 +32,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -125,15 +127,18 @@ fn line_start(text: &str, at: usize) -> usize {
     text[..at].rfind('\n').map_or(0, |i| i + 1)
 }
 
+/// `(sequence number, stdout, stderr)`: the complete lines of each stream so far.
+type Snapshot = (u64, Vec<u8>, Vec<u8>);
+
 /// The worker's state: what each stream has shown, and whether progress has stopped.
 struct Progress {
     redactor: Option<SecretRedactor>,
     wire: SecretRedactor,
     prev: [String; 2],
     emitted: [String; 2],
-    /// A line is waiting for a second look (it is not yet stable), so the worker looks again
-    /// after a quiet second instead of waiting for more output.
-    pending: bool,
+    /// The sequence number of the last snapshot run. A line is stable only across snapshots
+    /// with different numbers, that is, when new input arrived between them.
+    seq: u64,
     dead: bool,
 }
 
@@ -144,7 +149,7 @@ impl Progress {
             wire,
             prev: Default::default(),
             emitted: Default::default(),
-            pending: false,
+            seq: 0,
             dead: false,
         }
     }
@@ -210,7 +215,6 @@ impl Progress {
 
     fn stop(&mut self) -> Option<String> {
         self.dead = true;
-        self.pending = false;
         None
     }
 
@@ -225,11 +229,12 @@ impl Progress {
     }
 
     /// One snapshot (the complete lines of each stream so far): the chunk now safe to send.
-    fn run(&mut self, out: &str, err: &str) -> Option<String> {
-        if self.dead {
+    /// A snapshot with the number of the last one adds no input, so it is never a second look.
+    fn run(&mut self, seq: u64, out: &str, err: &str) -> Option<String> {
+        if self.dead || seq == self.seq {
             return None;
         }
-        self.pending = false;
+        self.seq = seq;
         let Some(full) = self.view(out, err) else {
             return self.lose();
         };
@@ -246,7 +251,6 @@ impl Progress {
                 return self.stop();
             }
             let stable = common_lines(&shown, &self.prev[lane]).to_string();
-            self.pending |= shown.len() > stable.len();
             if stable.len() > self.emitted[lane].len() {
                 fresh[lane] = stable[self.emitted[lane].len()..].to_string();
                 self.emitted[lane] = stable;
@@ -272,7 +276,9 @@ pub struct ProgressTap {
     fresh: bool,
     dead: bool,
     last: Option<Instant>,
-    tx: Option<SyncSender<(Vec<u8>, Vec<u8>)>>,
+    tx: Option<SyncSender<Snapshot>>,
+    /// Numbers the snapshots: each one holds input the one before did not.
+    seq: u64,
     closed: Arc<AtomicBool>,
     gate: Arc<Mutex<()>>,
     #[cfg(test)]
@@ -295,6 +301,7 @@ impl ProgressTap {
             dead: false,
             last: None,
             tx: None,
+            seq: 0,
             closed: Arc::new(AtomicBool::new(false)),
             gate: Arc::new(Mutex::new(())),
             #[cfg(test)]
@@ -349,7 +356,7 @@ impl ProgressTap {
     }
 
     /// A copy of the complete lines of both streams, when one is due.
-    fn snapshot(&mut self, now: Instant) -> Option<(Vec<u8>, Vec<u8>)> {
+    fn snapshot(&mut self, now: Instant) -> Option<Snapshot> {
         if self.dead || !self.fresh {
             return None;
         }
@@ -362,42 +369,32 @@ impl ProgressTap {
         // Delivered or dropped, this was an attempt.
         self.last = Some(now);
         self.fresh = false;
+        self.seq += 1;
         Some((
+            self.seq,
             complete_lines(&self.out).to_vec(),
             complete_lines(&self.err).to_vec(),
         ))
     }
 
-    fn queue(&mut self, snapshot: (Vec<u8>, Vec<u8>)) {
+    fn queue(&mut self, snapshot: Snapshot) {
         if self.tx.is_none() {
-            let (tx, rx) = sync_channel::<(Vec<u8>, Vec<u8>)>(1);
+            let (tx, rx) = sync_channel::<Snapshot>(1);
             let mut work = Progress::new(self.redactor.clone(), self.wire.clone());
             let (sink, id) = (self.sink.clone(), self.id.clone());
             let (closed, gate) = (self.closed.clone(), self.gate.clone());
             let spawned = std::thread::Builder::new()
                 .name("chela-tool-progress".into())
                 .spawn(move || {
-                    let mut current = (String::new(), String::new());
-                    let mut again = false;
                     while !closed.load(Ordering::Acquire) {
-                        let wait = if work.pending && again {
-                            rx.recv_timeout(MIN_INTERVAL)
-                        } else {
-                            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                        let Ok((seq, out, err)) = rx.recv() else {
+                            break;
                         };
-                        match wait {
-                            Ok((out, err)) => {
-                                current = (
-                                    String::from_utf8_lossy(&out).into_owned(),
-                                    String::from_utf8_lossy(&err).into_owned(),
-                                );
-                                again = true;
-                            }
-                            Err(RecvTimeoutError::Timeout) => again = false,
-                            Err(RecvTimeoutError::Disconnected) => break,
-                        }
-                        let step =
-                            catch_unwind(AssertUnwindSafe(|| work.run(&current.0, &current.1)));
+                        let (out, err) = (
+                            String::from_utf8_lossy(&out).into_owned(),
+                            String::from_utf8_lossy(&err).into_owned(),
+                        );
+                        let step = catch_unwind(AssertUnwindSafe(|| work.run(seq, &out, &err)));
                         let Ok(chunk) = step else {
                             work.stop();
                             break;

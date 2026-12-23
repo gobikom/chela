@@ -14,6 +14,7 @@ struct Sim {
     tap: ProgressTap,
     work: Progress,
     cur: (String, String),
+    seq: u64,
 }
 
 impl Sim {
@@ -23,25 +24,30 @@ impl Sim {
             tap: ProgressTap::new(Arc::new(|_, _| {}), "call-1", Some(&r)),
             work: Progress::new(Some(r.clone()), r),
             cur: Default::default(),
+            seq: 0,
         }
     }
 
     fn step(&mut self, stream: Stream, bytes: &[u8], now: Instant) -> Option<String> {
         self.tap.append(stream, bytes);
-        let (out, err) = self.tap.snapshot(now)?;
+        let (seq, out, err) = self.tap.snapshot(now)?;
+        self.seq = seq;
         self.cur = (
             String::from_utf8_lossy(&out).into_owned(),
             String::from_utf8_lossy(&err).into_owned(),
         );
-        self.work.run(&self.cur.0, &self.cur.1)
+        self.work.run(self.seq, &self.cur.0, &self.cur.1)
     }
 
-    /// The worker's second look after a quiet second.
-    fn idle(&mut self) -> Option<String> {
-        if !self.work.pending {
-            return None;
-        }
-        self.work.run(&self.cur.0, &self.cur.1)
+    /// The worker's quiet-second re-check: the same snapshot, the same number.
+    fn recheck(&mut self) -> Option<String> {
+        self.work.run(self.seq, &self.cur.0, &self.cur.1)
+    }
+
+    /// More input (a blank line on stdout) a second later: a new snapshot, so a second look.
+    fn settle(&mut self) -> Option<String> {
+        let now = self.tap.last.unwrap() + Duration::from_secs(2);
+        self.step(Stream::Out, b"\n", now)
     }
 }
 
@@ -55,7 +61,7 @@ fn a_partial_trailing_line_is_never_emitted() {
     assert_eq!(sim.step(Stream::Out, b"half a li", t0), None);
     assert_eq!(sim.step(Stream::Out, b"ne", at(t0, 2)), None);
     sim.step(Stream::Out, b"\nnext part", at(t0, 4));
-    assert_eq!(sim.idle().as_deref(), Some("half a line"));
+    assert_eq!(sim.settle().as_deref(), Some("half a line"));
 }
 
 #[test]
@@ -74,11 +80,11 @@ fn a_line_is_sent_once_two_snapshots_agree_and_not_repeated() {
 }
 
 #[test]
-fn a_quiet_command_still_shows_its_last_line() {
+fn a_quiet_command_shows_its_last_line_once_new_input_arrives() {
     let (mut sim, t0) = (Sim::new(&[]), Instant::now());
     assert_eq!(sim.step(Stream::Out, b"only line\n", t0), None);
-    assert_eq!(sim.idle().as_deref(), Some("only line"));
-    assert_eq!(sim.idle(), None);
+    assert_eq!(sim.recheck(), None);
+    assert_eq!(sim.settle().as_deref(), Some("only line"));
 }
 
 #[test]
@@ -107,7 +113,7 @@ fn stderr_is_tailed_and_redacted_like_stdout() {
     let key = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
     let (mut sim, t0) = (Sim::new(&[]), Instant::now());
     sim.step(Stream::Err, format!("oops {key}\n").as_bytes(), t0);
-    let chunk = sim.idle().unwrap();
+    let chunk = sim.settle().unwrap();
     assert!(!chunk.contains("0123456789abcdef"), "{chunk}");
     assert!(chunk.starts_with("oops [REDACTED"), "{chunk}");
 }
@@ -120,7 +126,7 @@ fn a_known_value_split_across_reads_is_masked_or_held() {
     let text = format!("start {known} end\nmore\n");
     for (i, byte) in text.bytes().enumerate() {
         out.extend(sim.step(Stream::Out, &[byte], t0 + Duration::from_secs(i as u64 * 2)));
-        out.extend(sim.idle());
+        out.extend(sim.recheck());
     }
     assert!(!out.contains("9f8e7d"), "{out}");
     assert!(out.contains("[REDACTED:K]"), "{out}");
@@ -136,9 +142,9 @@ fn a_registered_value_wrapped_over_lines_is_never_released_in_part() {
         let (mut sim, t0) = (Sim::new(&[("V", &known)]), Instant::now());
         let mut out = String::new();
         out.extend(sim.step(Stream::Out, format!("{x}{eol}b{x}{eol}").as_bytes(), t0));
-        out.extend(sim.idle());
+        out.extend(sim.recheck());
         out.extend(sim.step(Stream::Out, format!("b{eol}").as_bytes(), at(t0, 2)));
-        out.extend(sim.idle());
+        out.extend(sim.recheck());
         assert!(!out.contains(&x[..12]), "{eol:?}: {out:?}");
     }
 }
@@ -148,7 +154,7 @@ fn truncation_is_after_redaction_on_a_char_boundary() {
     let (mut sim, t0) = (Sim::new(&[]), Instant::now());
     let line = format!("{}\n", "é".repeat(2000));
     sim.step(Stream::Out, line.as_bytes(), t0);
-    let chunk = sim.idle().unwrap();
+    let chunk = sim.settle().unwrap();
     assert!(chunk.len() <= MAX_CHUNK_BYTES, "{}", chunk.len());
     assert!(chunk.chars().all(|c| c == 'é'));
     assert_eq!(truncate_chunk(&"x".repeat(5000)).len(), MAX_CHUNK_BYTES);
@@ -163,13 +169,13 @@ fn multibyte_lines_past_4_kib_and_64_kib_are_fine() {
         let line = format!("{} {i}\n", "ก".repeat(300 + i as usize * 7));
         sent += line.len();
         sim.step(Stream::Out, line.as_bytes(), at(t0, i * 2));
-        sim.idle();
+        sim.recheck();
     }
     assert!(sent > 12_000);
     assert!(!sim.tap.dead && !sim.work.dead);
     let line = format!("{}\n", "é".repeat(2500));
     sim.step(Stream::Out, line.as_bytes(), at(t0, 200));
-    assert!(sim.idle().is_some() || !sim.work.dead);
+    assert!(sim.recheck().is_some() || !sim.work.dead);
 }
 
 #[test]
@@ -180,7 +186,7 @@ fn a_secret_cut_by_the_byte_bound_is_still_masked() {
         let mut sim = Sim::new(&[]);
         let line = format!("{}{key}\n", "p".repeat(pad));
         sim.step(Stream::Out, line.as_bytes(), t0);
-        let chunk = sim.idle().unwrap();
+        let chunk = sim.settle().unwrap();
         assert!(chunk.len() <= MAX_CHUNK_BYTES);
         assert!(!chunk.contains("ghp_0123"), "pad {pad}: {chunk}");
     }
@@ -191,11 +197,11 @@ fn a_private_key_block_shows_nothing_of_its_body_on_either_stream() {
     let (mut sim, t0) = (Sim::new(&[]), Instant::now());
     let mut out = String::new();
     out.extend(sim.step(Stream::Out, b"before\n", t0));
-    out.extend(sim.idle());
+    out.extend(sim.settle());
     let pem = b"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\nmore\n";
     out.extend(sim.step(Stream::Out, pem, at(t0, 2)));
     out.extend(sim.step(Stream::Err, b"MIIEowIBBBKCAQEB\n", at(t0, 4)));
-    out.extend(sim.idle());
+    out.extend(sim.recheck());
     assert_eq!(out, "before");
 }
 
@@ -216,7 +222,7 @@ fn a_stream_over_the_raw_cap_stops_and_cannot_be_woken() {
     let mut sent = 0;
     for i in 0..20u64 {
         sim.step(Stream::Out, line.as_bytes(), at(t0, i * 2));
-        sim.idle();
+        sim.recheck();
         sent += line.len();
         if sent > RAW_CAP {
             assert!(sim.tap.dead, "read {i}");
@@ -297,7 +303,10 @@ fn nothing_is_delivered_after_the_tap_is_dropped() {
         let _ = tx.lock().unwrap().send(chunk.to_string());
     });
     let mut tap = ProgressTap::new(sink, "c", None);
-    tap.feed(Stream::Out, b"one\n", Instant::now());
+    let t0 = Instant::now();
+    tap.feed(Stream::Out, b"one\n", t0);
+    std::thread::sleep(Duration::from_millis(500));
+    tap.feed(Stream::Out, b"two\n", t0 + Duration::from_secs(2));
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "one");
     drop(tap);
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
@@ -669,7 +678,7 @@ fn superset(seed: u64, runs: usize) -> (Tally, Vec<String>) {
                 chunks.push((chunk, sim.cur.0.clone()));
             }
             if rng.below(4) == 0 {
-                if let Some(chunk) = sim.idle() {
+                if let Some(chunk) = sim.recheck() {
                     chunks.push((chunk, sim.cur.0.clone()));
                 }
             }
@@ -767,4 +776,23 @@ fn no_canary_the_final_document_masks_reaches_a_chunk() {
         "progress must still flow: {}",
         total.chunks
     );
+}
+
+/// Round 2 review B: the quiet-second re-check ran on the SAME snapshot and counted as the
+/// second look, so a stderr key body read before the stdout `-----BEGIN` written first went
+/// out. The two reads are fed in the bad order, no timing involved.
+#[test]
+fn a_recheck_of_the_same_snapshot_is_not_a_second_look() {
+    let (mut sim, t0) = (Sim::new(&[]), Instant::now());
+    assert_eq!(
+        sim.step(Stream::Err, b"MIIEowIBAAKCAQEAsplitBody0001\n", t0),
+        None
+    );
+    assert_eq!(sim.recheck(), None, "an unchanged snapshot");
+    assert_eq!(sim.recheck(), None);
+    // The stdout header, written first, is read second; the final masks the body.
+    let out = sim.step(Stream::Out, b"-----BEGIN PRIVATE KEY-----\n", at(t0, 2));
+    assert_eq!(out, None);
+    assert_eq!(sim.recheck(), None);
+    assert!(sim.work.dead || sim.work.emitted[1].is_empty());
 }
