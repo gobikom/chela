@@ -73,6 +73,8 @@ OPTIONAL_PATHS=(
 #
 #   PATCHES.md    a dated changelog MUST be able to record "this previously claimed X, which
 #                 was false" — that is the correction, not a relapse.
+#   patches.d     the same dated log, one row per file (chela#419): new rows land here
+#                 instead of at the end of PATCHES.md, so it is excluded for the same reason.
 #   .prp-output   review artifacts are verbatim copies of external documents.
 #   vendor        pristine upstream snapshots, not ours to edit. vendor/MANIFEST.md IS ours
 #                 and IS scanned, above.
@@ -114,6 +116,7 @@ NOT_SCANNED=(
   LICENSE-APACHE
   LICENSE-MIT
   PATCHES.md
+  patches.d
 )
 
 # Files inside the scanned set that HOLD the phrases rather than ASSERT them:

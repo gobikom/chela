@@ -431,7 +431,7 @@ INVOKED_SCRIPTS=$(reverse_check "$REPO")
 # Accepted residual: if crate code driven by a cargo-running allowlisted script starts
 # shelling out to a new tool, that script's own step catches it on the real runner, not this
 # shim repeat.
-GATE_PATH_RE='^(scripts|ci|tools|\.github|\.githooks|\.claude|\.codex|\.cargo|vendor|loc-budget\.d)/|^(Cargo\.lock|loc-budget\.toml|PATCHES\.md|\.?clippy\.toml|\.?rustfmt\.toml)$|^rust-toolchain'
+GATE_PATH_RE='^(scripts|ci|tools|\.github|\.githooks|\.claude|\.codex|\.cargo|vendor|loc-budget\.d|patches\.d)/|^(Cargo\.lock|loc-budget\.toml|PATCHES\.md|\.?clippy\.toml|\.?rustfmt\.toml)$|^rust-toolchain'
 SCOPE_DIFF="$PROBE_TREE/scope-diff"
 SCOPE_ERR="$PROBE_TREE/scope-err"   # git stderr of the last fetch/diff, for the scope note
 
@@ -594,13 +594,13 @@ scope_case B3 "$SCOPE_ROOT/crates" pull_request SCOPED
 # dropped prefix or a widened anchor fails here (not only `ci/`).
 n=0
 for p in ci/a.sh scripts/a.sh tools/a.sh .github/workflows/a.yml .githooks/a .claude/a .codex/a \
-         vendor/a Cargo.lock loc-budget.toml loc-budget.d/a.toml PATCHES.md .cargo/config.toml rust-toolchain.toml \
+         vendor/a Cargo.lock loc-budget.toml loc-budget.d/a.toml patches.d/a.md PATCHES.md .cargo/config.toml rust-toolchain.toml \
          clippy.toml .rustfmt.toml 'ci/a"b.sh' "scripts/$(printf '\303\251').sh"; do
   n=$((n + 1)); scope_repo "$SCOPE_ROOT/gate$n" "$p"
   scope_case "B2[$p]" "$SCOPE_ROOT/gate$n" pull_request "FULL gate-path $p"
 done
 for p in Cargo.toml docs/PATCHES.md crates/a/ci/x.sh ciX/a docs/Cargo.lock docs/rust-toolchain.toml \
-         crates/a/clippy.toml PATCHES.md.orig; do
+         crates/a/clippy.toml PATCHES.md.orig patches.dx/a.md docs/patches.d/a.md; do
   n=$((n + 1)); scope_repo "$SCOPE_ROOT/gate$n" "$p"
   scope_case "B3[$p]" "$SCOPE_ROOT/gate$n" pull_request SCOPED
 done

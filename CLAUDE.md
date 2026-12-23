@@ -80,6 +80,7 @@ or the merger instead of by the executor, during chela#545 and after it:
   table of non-negative per-crate deltas added to the base row) instead of an edit of the shared row, so
   parallel PRs do not conflict; format and rules are in the `loc-budget.toml` header. Folding the
   fragments into the base rows is a separate periodic PR.
+- A new `PATCHES.md` row is a new file `patches.d/<NNN>-<slug>.md` holding exactly one `| YYYY-MM-DD | file | change | why |` line (no `|` inside a cell, no tabs; a deleted file is written `removed:<path>`), not an append to `PATCHES.md`; `scripts/vendor-audit.sh` validates the shape and reads both as one log.
 - Never edit `[budgets]` in `loc-budget.toml` except as a justified bump; the total is the sum of the row caps (`scripts/loc-gate.sh`), so bump only the crate row(s), exactly. If
   the LOC gate blocks you, report the per-crate numbers from `scripts/loc-gate.sh` in the
   PR. A cap raise lands in the PR that first uses it, with a comment next to each raised

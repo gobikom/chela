@@ -54,7 +54,7 @@ ALWAYS_RE='^\.github/|^scripts/ci-selftest-scope\.sh$|^ci/test-ci-selftest-scope
 ACTION_RE='(^|/)action\.ya?ml$'
 # Byte-identical to ci/test-gate-dependencies.sh (asserted by the self-test), so whenever the
 # gate-dependency harness runs on a PR its own pr_scope is FULL.
-GATE_PATH_RE='^(scripts|ci|tools|\.github|\.githooks|\.claude|\.codex|\.cargo|vendor|loc-budget\.d)/|^(Cargo\.lock|loc-budget\.toml|PATCHES\.md|\.?clippy\.toml|\.?rustfmt\.toml)$|^rust-toolchain'
+GATE_PATH_RE='^(scripts|ci|tools|\.github|\.githooks|\.claude|\.codex|\.cargo|vendor|loc-budget\.d|patches\.d)/|^(Cargo\.lock|loc-budget\.toml|PATCHES\.md|\.?clippy\.toml|\.?rustfmt\.toml)$|^rust-toolchain'
 
 KEYS='ci/test-workflow-injection.sh
 ci/test-workflow-ref-write-gate.sh
@@ -87,11 +87,11 @@ triggers() {
     ci/test-gate-dependencies.sh)
       printf '%s' "$GATE_PATH_RE" ;;
     ci/test-claim-drift.sh)
-      printf '%s' '^scripts/claim-drift-gate\.sh$|^ci/test-claim-drift\.sh$|^scripts/vendor-blobs-digest\.sh$|^scripts/vendor-audit\.sh$|^ci/test-vendor-audit\.sh$|^tools/local-gates\.sh$|^(CLAUDE|PROJECT|README|PATCHES)\.md$|^NOTICE$|^Cargo\.toml$|^loc-budget\.toml$|^loc-budget\.d/|^vendor/MANIFEST\.md$|^docs/DESIGN\.md$|^crates/chela-providers/src/oauth\.rs$|^crates/chela-tools/src/bash\.rs$' ;;
+      printf '%s' '^scripts/claim-drift-gate\.sh$|^ci/test-claim-drift\.sh$|^scripts/vendor-blobs-digest\.sh$|^scripts/vendor-audit\.sh$|^ci/test-vendor-audit\.sh$|^tools/local-gates\.sh$|^(CLAUDE|PROJECT|README|PATCHES)\.md$|^NOTICE$|^Cargo\.toml$|^loc-budget\.toml$|^loc-budget\.d/|^patches\.d/|^vendor/MANIFEST\.md$|^docs/DESIGN\.md$|^crates/chela-providers/src/oauth\.rs$|^crates/chela-tools/src/bash\.rs$' ;;
     ci/test-loc-gate.sh)
       printf '%s' '^scripts/loc-gate\.sh$|^scripts/loc-count\.py$|^ci/test-loc-gate\.sh$|^loc-budget\.toml$|^loc-budget\.d/|^crates/chela-policy/src/lib\.rs$|^crates/chela-rpc/src/lib\.rs$' ;;
     ci/test-vendor-audit.sh)
-      printf '%s' '^scripts/vendor-audit\.sh$|^scripts/vendor-blobs-digest\.sh$|^ci/test-vendor-audit\.sh$|^vendor/|^PATCHES\.md$|^NOTICE$|^crates/chela-transport/src/|^crates/chela-providers/src/sse\.rs$' ;;
+      printf '%s' '^scripts/vendor-audit\.sh$|^scripts/vendor-blobs-digest\.sh$|^ci/test-vendor-audit\.sh$|^vendor/|^PATCHES\.md$|^patches\.d/|^NOTICE$|^crates/chela-transport/src/|^crates/chela-providers/src/sse\.rs$|^crates/chela-context/src/usage\.rs$' ;;
     ci/test-vendor-ordering-redproof.sh)
       printf '%s' '^scripts/vendor-audit\.sh$|^scripts/vendor-blobs-digest\.sh$|^ci/test-vendor-audit\.sh$|^ci/test-vendor-ordering-redproof\.sh$|^vendor/' ;;
     ci/test-local-gates.sh)

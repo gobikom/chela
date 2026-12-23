@@ -98,6 +98,8 @@ expect gitattributes ALL .gitattributes
 expect gitattributes-nested ALL crates/chela-policy/.gitattributes
 expect loc-budget "$GD ci/test-loc-gate.sh ci/test-claim-drift.sh" loc-budget.toml
 expect loc-budget-fragment "$GD ci/test-loc-gate.sh ci/test-claim-drift.sh" loc-budget.d/100-x.toml
+expect patches-fragment "$GD ci/test-claim-drift.sh ci/test-vendor-audit.sh" patches.d/100-x.md
+expect patches-log "$GD ci/test-claim-drift.sh ci/test-vendor-audit.sh" PATCHES.md
 expect vendor-manifest "$GD ci/test-vendor-audit.sh ci/test-vendor-ordering-redproof.sh ci/test-claim-drift.sh" vendor/MANIFEST.md
 expect claim-drift-data "ci/test-claim-drift.sh" README.md docs/DESIGN.md crates/chela-providers/src/oauth.rs
 expect cargo-toml "ci/test-claim-drift.sh" Cargo.toml

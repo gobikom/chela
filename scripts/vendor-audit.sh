@@ -48,6 +48,117 @@ for required in "$MANIFEST" "$PATCHES" NOTICE vendor/LICENSE-MIT-clawcode; do
   [ -f "$required" ] || fail "missing required governance file: $required"
 done
 
+# ------------------------------------------------------------ 0. PATCHES LOG
+# chela#419 (refs #43): a new PATCHES row is a per-PR fragment `patches.d/<NNN>-<slug>.md`, not an
+# append to the end of PATCHES.md's table, so two open PRs never touch the same line. PATCHES.md
+# keeps its history. Every check below reads ONE log: PATCHES.md followed by every fragment in
+# sorted order (PATCHES_LOG), so no reader can see fewer rows than a single file would give.
+# A fragment is exactly one table row `| YYYY-MM-DD | file | change | why |` and nothing else.
+# Fail closed: a fragment this check does not recognise fails the audit and is NOT added to the
+# log, so a malformed one can only refuse a PR, never supply a verdict or a dated entry.
+# Character classes are spelled out (no [0-9] / [a-z] ranges): a range means whatever the active
+# locale's collation says.
+P_DIG=0123456789
+P_LOW=abcdefghijklmnopqrstuvwxyz
+P_CELL="[^| ]([^|]*[^| ])?"  # one cell: never empty, never whitespace-only, no inner '|'
+P_NAME_RE="^[${P_DIG}]+-[${P_LOW}${P_DIG}][${P_LOW}${P_DIG}-]*\\.md\$"
+P_ROW_RE="^\\| 20[${P_DIG}]{2}-(0[1-9]|1[012])-(0[1-9]|[12][${P_DIG}]|3[01]) \\| ${P_CELL} \\| ${P_CELL} \\| ${P_CELL} \\|\$"
+PATCHES_DIR=patches.d
+PATCHES_LOG=""  # PATCHES.md only (legacy rows, legacy substring matching, history semantics unchanged: #164)
+PATCHES_FRAG_PATHS=""  # newline list: the plain (non-removed:) file-cell tokens of every valid fragment
+PATCHES_FRAG_CHANGES=""  # newline list of "<plain token><TAB><change cell>", one per plain token of a fragment
+[ -f "$PATCHES" ] && PATCHES_LOG=$(cat "$PATCHES")
+patches_frag_check() { # $1 = regular file; prints the reason and returns 1 when it is not a valid fragment
+  local f=$1 line n tok y m d dim
+  # NUL bytes are dropped by `read`, so the text checked would differ from the bytes on disk.
+  if [ "$(LC_ALL=C tr -d '\0' < "$f" | wc -c)" -ne "$(wc -c < "$f")" ]; then echo "contains a NUL byte"; return 1; fi
+  if [ "$(LC_ALL=C tr -d '\000-\011\013-\037\177' < "$f" | wc -c)" -ne "$(wc -c < "$f")" ]; then
+    echo "contains a control character (a tab or carriage return counts)"; return 1
+  fi
+  n=$(wc -l < "$f"); n=$((n + 0))
+  [ -n "$(LC_ALL=C tail -c1 "$f")" ] && n=$((n + 1))
+  if [ "$n" -ne 1 ]; then echo "must hold exactly one row, found $n line(s)"; return 1; fi
+  IFS= read -r line < "$f" || true
+  if [[ ! "$line" =~ $P_ROW_RE ]]; then
+    echo "not a '| YYYY-MM-DD | file | change | why |' row (exactly four non-blank cells, no '|' inside a cell)"; return 1
+  fi
+  # A real calendar date (the row regex only bounds the month and day separately). Plain bash
+  # arithmetic, so there is no dependency on GNU or BSD `date`.
+  y=$((10#${line:2:4})); m=$((10#${line:7:2})); d=$((10#${line:10:2}))
+  case $m in 4|6|9|11) dim=30 ;; 2) dim=28; if [ $((y % 4)) -eq 0 ] && { [ $((y % 100)) -ne 0 ] || [ $((y % 400)) -eq 0 ]; }; then dim=29; fi ;; *) dim=31 ;; esac
+  if [ "$d" -gt "$dim" ]; then echo "${line:2:10} is not a real calendar date"; return 1; fi
+  # File cell: comma-separated tokens, each a plain repo-relative path that exists, or
+  # `removed:<repo-relative path>` that no longer exists. No spaces, no leading '/', no '..'
+  # or empty segment, no other ':'. Paths use [A-Za-z0-9_./-] only.
+  # `removed:` is checked against git history when this tree has full history (a repository whose
+  # history is not shallow): the path must have existed once, so a typo cannot pass as "removed".
+  # FALLBACK, documented: with no .git or a shallow clone (CI checks out depth 1, and the scratch
+  # trees of ci/test-vendor-audit.sh are not repositories) only non-existence is required.
+  # Why absence-only is acceptable in CI (chela#419 r3, decision recorded; ci.yml is deliberately
+  # NOT changed to fetch full history): a `removed:` token grants NOTHING. The dated-entry check
+  # below counts only the plain, exact-path tokens of a fragment (PATCHES_FRAG_PATHS), so a row
+  # naming a ghost path as `removed:` cannot satisfy any check for an existing file. The history
+  # test is therefore a typo guard run where history exists, not a control CI depends on.
+  # History is read from HEAD (`git log HEAD`), not `--all`: a path that exists only on an
+  # unmerged branch or a stray ref does not count as having existed in this tree.
+  local cell=${line:15} toks path removed have_hist=0
+  cell=${cell%% | *}
+  if [ -e .git ] && [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = false ]; then have_hist=1; fi
+  IFS=',' read -ra toks <<<"$cell,"
+  for tok in ${toks[@]+"${toks[@]}"}; do
+    tok=${tok#"${tok%%[! ]*}"}; tok=${tok%"${tok##*[! ]}"}
+    removed=0; path=$tok
+    case $tok in removed:*) removed=1; path=${tok#removed:} ;; esac
+    if [[ ! "$path" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]] || [[ "$path" == */ || "$path" == *//* || "/$path/" == */../* || "/$path/" == */./* ]]; then
+      echo "file cell token '$tok' is not a repo-relative path or removed:<path> (no spaces, leading '/', '..', empty token or other ':')"; return 1
+    fi
+    if [ "$removed" -eq 0 ]; then
+      [ -e "$path" ] || { echo "file cell names '$path', which does not exist (write removed:$path for a deleted file)"; return 1; }
+    else
+      [ ! -e "$path" ] && [ ! -L "$path" ] || { echo "file cell says removed:$path but it still exists"; return 1; }
+      if [ "$have_hist" -eq 1 ] && [ -z "$(git log HEAD -1 --format=%H -- "$path" 2>/dev/null)" ]; then
+        echo "file cell says removed:$path but that path never existed in git history"; return 1
+      fi
+    fi
+  done
+  return 0
+}
+patches_load_fragments() { # appends every valid fragment row to PATCHES_LOG; fail()s on any problem
+  [ -e "$PATCHES_DIR" ] || [ -L "$PATCHES_DIR" ] || return 0
+  if [ -L "$PATCHES_DIR" ] || [ ! -d "$PATCHES_DIR" ]; then
+    fail "$PATCHES_DIR exists but is not a plain directory"; return 0
+  fi
+  local path name nnn why n=0 line cell chg toks tok
+  local seen_nnn=" "  # ' <number>:<name> ...', an associative array would need bash 4
+  while IFS= read -r -d '' path; do
+    name=${path#"$PATCHES_DIR"/}
+    if [ -L "$path" ]; then fail "$PATCHES_DIR/$name is a symlink"; continue; fi
+    if [ -d "$path" ]; then fail "$PATCHES_DIR/$name is a subdirectory"; continue; fi
+    if [ ! -f "$path" ]; then fail "$PATCHES_DIR/$name is not a regular file"; continue; fi
+    if [[ ! "$name" =~ $P_NAME_RE ]]; then fail "$PATCHES_DIR/$name does not match <NNN>-<slug>.md"; continue; fi
+    nnn=$((10#${name%%-*}))
+    case $seen_nnn in
+      *" $nnn:"*) why=${seen_nnn#* $nnn:}; fail "$PATCHES_DIR/$name: number $nnn is already used by ${why%% *}"; continue ;;
+    esac
+    seen_nnn+="$nnn:$name "
+    if ! why=$(patches_frag_check "$path"); then fail "$PATCHES_DIR/$name: $why"; continue; fi
+    # Fragment rows are NOT appended to PATCHES_LOG: every read of a fragment is by exact token
+    # (PATCHES_FRAG_PATHS for the dated check, PATCHES_FRAG_CHANGES for the verdict check), never
+    # by substring over the merged text. `removed:` tokens are skipped everywhere: they grant nothing.
+    # The file cell was validated above, so each token is a strict path or removed:<path>.
+    IFS= read -r line < "$path" || true
+    cell=${line:15}; chg=${cell#* | }; chg=${chg%% | *}; cell=${cell%% | *}
+    IFS=',' read -ra toks <<<"$cell"
+    for tok in ${toks[@]+"${toks[@]}"}; do
+      tok=${tok#"${tok%%[! ]*}"}; tok=${tok%"${tok##*[! ]}"}
+      case $tok in removed:*) ;; *) PATCHES_FRAG_PATHS+=$tok$'\n'; PATCHES_FRAG_CHANGES+=$tok$'\t'$chg$'\n' ;; esac
+    done
+    n=$((n + 1))
+  done < <(LC_ALL=C find "$PATCHES_DIR" -mindepth 1 -maxdepth 1 -print0 | LC_ALL=C sort -z)
+  ok "patches.d: $n fragment(s) validated and merged into the PATCHES log"
+}
+patches_load_fragments
+
 # ---------------------------------------------------------------- 1. PRISTINE
 # Checked against the recorded blob list, so this works with no upstream repo (CI).
 #
@@ -359,10 +470,22 @@ runtime/usage.rs runtime/session.rs runtime/sandbox.rs runtime/json.rs"
 # every verdict row and watching it pass. Requiring name AND verdict on the same line is
 # what the check always claimed to be doing.
 VERDICT_RE='(REWRITE|DELETE|STUB|COPY|RE-POINTED)'
+# Legacy PATCHES.md lines: unchanged matching. A fragment row counts only when the module is an
+# EXACT plain file-cell token of that fragment and a verdict word stands alone (whole word) in its
+# change cell (chela#419 r4; verdict vocabulary as VERDICT_RE). Verdict words in the why cell, the
+# module only as a substring of another token, and removed:<module> grant nothing.
+VERDICT_WORD_RE="(^|[^A-Za-z0-9_-])${VERDICT_RE}(\$|[^A-Za-z0-9_-])"
 verdict_count=0
 for module in $SUPPORT_MODULES; do
-  module_lines=$(grep -F "$module" "$PATCHES" || true)
-  if [ -z "$module_lines" ]; then
+  module_lines=$(grep -F "$module" <<<"$PATCHES_LOG" || true)
+  frag_verdict=0
+  while IFS=$'\t' read -r ftok fchg; do
+    [ "$ftok" = "$module" ] || continue
+    if [[ "$fchg" =~ $VERDICT_WORD_RE ]]; then frag_verdict=1; break; fi
+  done <<<"$PATCHES_FRAG_CHANGES"
+  if [ "$frag_verdict" -eq 1 ]; then
+    verdict_count=$((verdict_count + 1))
+  elif [ -z "$module_lines" ]; then
     fail "support module absent from PATCHES.md: $module"
   elif ! grep -qE "$VERDICT_RE" <<<"$module_lines"; then
     fail "support module named in PATCHES.md but with no verdict on that line: $module"
@@ -376,9 +499,12 @@ ok "verdicts: $verdict_count support modules each carry a verdict on their own l
 modified_dests=$(printf '%s\n' "$mapping_rows" \
                  | awk -F'|' '$5 ~ /(MODIFIED|SLIM|PARTIAL)/ {gsub(/ /,"",$4); print $4}' \
                  | grep -E '^crates/.*\.rs$' | sort -u)
+# Legacy PATCHES.md rows keep their substring matching (history semantics unchanged). A fragment
+# row counts only through an EXACT, plain (non-removed:) file-cell token, so neither a prefix
+# (`usage.rs.old`), a mention in prose, nor a `removed:` token can stand in for the file.
 dated_rows=$(grep -E '^\| 20[0-9]{2}-[0-9]{2}-[0-9]{2} \|' "$PATCHES" || true)
 for d in $modified_dests; do
-  if ! grep -qF "$d" <<<"$dated_rows"; then
+  if ! grep -qF "$d" <<<"$dated_rows" && ! grep -qxF "$d" <<<"$PATCHES_FRAG_PATHS"; then
     fail "modified vendored file has no dated PATCHES entry: $d"
   fi
 done
