@@ -1,5 +1,10 @@
 # chela#402: every reqwest client goes through chela_rpc::tls::client_builder (OS trust store,
 # CHELA_CA_BUNDLE). Only crates/chela-rpc/src/tls.rs may call these.
+#
+# Scope: the async constructors. `reqwest::blocking` is not compiled in (the `blocking` feature is
+# off), so a blocking client cannot be built at all; clippy rejects a config path that does not
+# resolve, so those paths are not listed. `Client::default()` is a trait method that a
+# disallowed-methods path cannot name, so it is the one constructor left to review.
 disallowed-methods = [
   { path = "reqwest::Client::new", reason = "use chela_rpc::tls::client_builder() (chela#402)" },
   { path = "reqwest::Client::builder", reason = "use chela_rpc::tls::client_builder() (chela#402)" },

@@ -417,11 +417,11 @@ z.ai pricing) and all `glm-*` models report the 1M context window.
 
 ### TLS trust (corporate proxies, `CHELA_CA_BUNDLE`)
 
-chela verifies provider and tool servers with the operating system's trust store: the Keychain and MDM profiles on macOS, the distro CA store on Linux (where `SSL_CERT_FILE` and `SSL_CERT_DIR`, when set, replace the system store). If the system store cannot be read, chela falls back to its bundled Mozilla roots and prints one warning.
+chela verifies provider and tool servers with the operating system's trust store: the Keychain and MDM profiles on macOS, the distro CA store on Linux (where `SSL_CERT_FILE` and `SSL_CERT_DIR`, when set, replace the system store). If the system store cannot be read, chela falls back to its bundled Mozilla roots and prints one warning; if `SSL_CERT_FILE` or `SSL_CERT_DIR` is set but unusable, it trusts no system certificate at all (no fallback) and says so.
 
-`CHELA_CA_BUNDLE=/abs/path/ca.pem` adds the PEM certificates in that file to the trust. It is additive, read once at startup, and an empty value counts as unset. A bad file (missing, not PEM, no certificate, over 4 MiB) prints `CHELA_CA_BUNDLE not used: <reason>` and is ignored; it never widens trust. A child chela inherits the variable.
+`CHELA_CA_BUNDLE=/abs/path/ca.pem` adds the PEM certificates in that file to the trust. It is additive, read once at startup, and an empty value counts as unset. A bad file (missing, not PEM, no certificate, over 4 MiB, or a certificate the verifier rejects) prints `CHELA_CA_BUNDLE not used: <reason>` (never the path) and the whole file is ignored; it never widens trust. A child chela inherits the variable.
 
-A certificate failure reads `http error: error sending request for url (...): untrusted TLS certificate (...) - a network proxy may be intercepting TLS; trust its root CA in the system store or set CHELA_CA_BUNDLE to a PEM file`. Other send failures now carry their cause after the same prefix.
+A certificate failure reads `http error: error sending request for url (...): untrusted TLS certificate (<class>) - a network proxy may be intercepting TLS; trust its root CA in the system store or set CHELA_CA_BUNDLE to a PEM file`. Other send failures now carry their cause after the same prefix.
 
 chela เชื่อถือ CA ตาม trust store ของระบบปฏิบัติการ (Keychain/MDM บน macOS, CA store ของ distro บน Linux) ถ้าอ่าน store ไม่ได้จะใช้ root ที่แถมมาและเตือนหนึ่งบรรทัด
 ตั้ง `CHELA_CA_BUNDLE=/path/ca.pem` เพื่อ **เพิ่ม** root จากไฟล์ PEM (อ่านครั้งเดียวตอนเริ่ม; ค่าว่าง = ไม่ตั้ง) ไฟล์ที่ใช้ไม่ได้จะถูกข้ามพร้อมข้อความ `CHELA_CA_BUNDLE not used: <เหตุผล>` โดยไม่ขยายความเชื่อถือ

@@ -3750,4 +3750,6 @@ New direct dependencies (chela#402):
 - `rustls-platform-verifier` 0.7.1 (new, MIT OR Apache-2.0). It adds its target crates to `Cargo.lock`: `security-framework` and `core-foundation` (macOS), `rustls-native-certs` and `openssl-probe` (Linux), `jni` and its Android helper, and a `windows-sys` reuse.
 - `rcgen` 0.14 (dev only, new, MIT OR Apache-2.0), with `pem` and `yasna`. TLS tests mint a CA at run time.
 
-`clippy.toml` (new) denies a bare `reqwest::Client::new`, `::builder`, `ClientBuilder::new` and `reqwest::get`.
+`clippy.toml` (new) denies a bare `reqwest::Client::new`, `::builder`, `ClientBuilder::new` and `reqwest::get` (async only: `reqwest::blocking` is not compiled in, and `Client::default()` cannot be named in the config).
+
+Trust decision: the platform verifier built with no extra roots decides whether the native store works; the bundled webpki roots are the fallback only when it does not and no `SSL_CERT_FILE` / `SSL_CERT_DIR` override is set; `CHELA_CA_BUNDLE` is added on top and any failure discards the whole file. The rendered certificate error carries a fixed class word, never a name the peer presented.

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# chela#402: `tls::client_builder_trusting`, for another crate's TLS regression tests.
+test-support = []
+
 [dependencies]
 chela-policy = { workspace = true }
 libc = { workspace = true }

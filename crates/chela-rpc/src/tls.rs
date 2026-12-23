@@ -13,14 +13,26 @@ const RENDER_MAX_CHARS: usize = 600;
 
 enum Mode {
     Platform(Box<rustls::ClientConfig>),
-    Bundled(Vec<reqwest::Certificate>),
+    /// The platform verifier is unusable: `builtin` keeps reqwest's bundled webpki roots (only
+    /// when no explicit trust-store override is set), `certs` are the `CHELA_CA_BUNDLE` roots.
+    Roots {
+        certs: Vec<reqwest::Certificate>,
+        builtin: bool,
+    },
 }
 
 struct TlsSetup {
     mode: Mode,
-    bundle: Option<PathBuf>,
     bundle_problem: Option<String>,
     platform_problem: Option<String>,
+}
+
+/// An explicit trust-store override (`SSL_CERT_FILE` / `SSL_CERT_DIR`, non-Apple unix only).
+#[derive(Clone, Copy, PartialEq)]
+enum Override {
+    Unset,
+    Usable,
+    Unusable,
 }
 
 type PlatformFn =
@@ -37,21 +49,31 @@ static SETUP: OnceLock<TlsSetup> = OnceLock::new();
 
 fn setup() -> &'static TlsSetup {
     SETUP.get_or_init(|| {
-        let setup = setup_from(
-            bundle_path(std::env::var_os(CA_BUNDLE_ENV)),
-            &platform_config,
-        );
-        let path = setup.bundle.as_deref().map(|p| p.display().to_string());
-        if let (Some(reason), Some(path)) = (&setup.bundle_problem, path) {
-            warn(&format!("{CA_BUNDLE_ENV} not used: {reason} ({path})"));
+        let var = |name| std::env::var_os(name);
+        let ov = override_from(var("SSL_CERT_FILE"), var("SSL_CERT_DIR"));
+        let setup = setup_from(bundle_path(var(CA_BUNDLE_ENV)), &platform_config, ov);
+        // Fixed reasons only: neither the bundle path nor a peer string reaches stderr.
+        if let Some(reason) = &setup.bundle_problem {
+            warn(&format!("{CA_BUNDLE_ENV} not used: {reason}"));
         }
         if let Some(problem) = &setup.platform_problem {
-            warn(&format!(
-                "system trust store unavailable ({problem}); using bundled root certificates"
-            ));
+            warn(problem);
         }
         setup
     })
+}
+
+fn override_from(file: Option<OsString>, dir: Option<OsString>) -> Override {
+    let set = |v: Option<OsString>| v.filter(|s| !s.is_empty()).map(PathBuf::from);
+    let (file, dir) = (set(file), set(dir));
+    if !cfg!(all(unix, not(target_vendor = "apple"))) || (file.is_none() && dir.is_none()) {
+        return Override::Unset;
+    }
+    if file.is_some_and(|f| f.is_file()) || dir.is_some_and(|d| d.is_dir()) {
+        Override::Usable
+    } else {
+        Override::Unusable
+    }
 }
 
 fn warn(text: &str) {
@@ -59,38 +81,65 @@ fn warn(text: &str) {
     let _ = writeln!(std::io::stderr(), "[chela] WARNING: {text}");
 }
 
-/// Pure seam for tests: the platform verifier is injected.
-fn setup_from(bundle: Option<PathBuf>, platform: &PlatformFn) -> TlsSetup {
+/// Pure seam for tests: the platform verifier and the override state are injected.
+///
+/// The trust decision is made in three steps, and the bundle never influences the first two:
+/// (a) the platform verifier built with NO extra roots decides whether the native store works;
+/// (b) if it does not, bundled webpki roots are used unless an explicit override is set (then
+///     nothing but the bundle is trusted: fail closed);
+/// (c) the bundle is added on top; any failure discards the whole bundle.
+fn setup_from(bundle: Option<PathBuf>, platform: &PlatformFn, ov: Override) -> TlsSetup {
     let (extra, mut bundle_problem) = match bundle.as_deref().map(load_bundle) {
         Some(Ok(certs)) => (certs, None),
         Some(Err(reason)) => (Vec::new(), Some(reason)),
         None => (Vec::new(), None),
     };
-    let (mode, platform_problem) = match platform(extra.clone()) {
+    let base = match ov {
+        Override::Unusable => Err(rustls::Error::General(String::new())),
+        _ => platform(Vec::new()),
+    };
+    let (mut mode, platform_problem) = match base {
         Ok(config) => (Mode::Platform(Box::new(config)), None),
-        Err(rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))
-            if !extra.is_empty() =>
-        {
-            // macOS rejects a DER the PEM parser accepted: drop the bundle, keep the OS store.
-            bundle_problem = Some(REJECTED.to_string());
-            match platform(Vec::new()) {
-                Ok(config) => (Mode::Platform(Box::new(config)), None),
-                Err(error) => (Mode::Bundled(Vec::new()), Some(error.to_string())),
-            }
-        }
         Err(error) => {
-            // `build()` fails on an unparseable root, so keep only anchors rustls accepts.
-            let certs = extra
-                .iter()
-                .filter(|der| rustls::RootCertStore::empty().add((*der).clone()).is_ok())
-                .filter_map(|der| reqwest::Certificate::from_der(der).ok())
-                .collect();
-            (Mode::Bundled(certs), Some(error.to_string()))
+            let builtin = ov == Override::Unset;
+            let note = if builtin {
+                format!("system trust store unavailable ({error}); using bundled root certificates")
+            } else {
+                "SSL_CERT_FILE or SSL_CERT_DIR is set but unusable; no system certificates are trusted".to_string()
+            };
+            (
+                Mode::Roots {
+                    certs: Vec::new(),
+                    builtin,
+                },
+                Some(note),
+            )
         }
     };
+    if !extra.is_empty() {
+        let added = match &mode {
+            Mode::Platform(_) => platform(extra.clone())
+                .ok()
+                .map(|c| Mode::Platform(Box::new(c))),
+            Mode::Roots { builtin, .. } => extra
+                .iter()
+                .map(|der| {
+                    rustls::RootCertStore::empty().add(der.clone()).ok()?;
+                    reqwest::Certificate::from_der(der).ok()
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|certs| Mode::Roots {
+                    certs,
+                    builtin: *builtin,
+                }),
+        };
+        match added {
+            Some(m) => mode = m,
+            None => bundle_problem = Some(REJECTED.to_string()),
+        }
+    }
     TlsSetup {
         mode,
-        bundle,
         bundle_problem,
         platform_problem,
     }
@@ -119,10 +168,12 @@ fn apply(builder: reqwest::ClientBuilder, setup: &TlsSetup) -> reqwest::ClientBu
         Mode::Platform(config) => {
             builder.use_preconfigured_tls(rustls::ClientConfig::clone(config))
         }
-        Mode::Bundled(certs) => certs
+        Mode::Roots { certs, builtin } => certs
             .iter()
             .cloned()
-            .fold(builder, |b, c| b.add_root_certificate(c)),
+            .fold(builder.tls_built_in_root_certs(*builtin), |b, c| {
+                b.add_root_certificate(c)
+            }),
     }
 }
 
@@ -136,18 +187,27 @@ fn bundle_path(raw: Option<OsString>) -> Option<PathBuf> {
 }
 
 fn load_bundle(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    use std::io::Read;
     let read_err = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::NotFound => "file not found".to_string(),
         kind => format!("cannot read it ({kind})"),
     };
-    let meta = std::fs::metadata(path).map_err(read_err)?;
-    if !meta.is_file() {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK); // a FIFO must not block the open
+                                                                                     // One handle: the type check and the read see the same file.
+    let file = options.open(path).map_err(read_err)?;
+    if !file.metadata().map_err(read_err)?.is_file() {
         return Err("not a regular file".into());
     }
-    if meta.len() > BUNDLE_MAX_BYTES {
+    let mut bytes = Vec::new();
+    file.take(BUNDLE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_err)?;
+    if bytes.len() as u64 > BUNDLE_MAX_BYTES {
         return Err("larger than 4 MiB".into());
     }
-    let bytes = std::fs::read(path).map_err(read_err)?;
     let certs = CertificateDer::pem_slice_iter(&bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "not valid PEM".to_string())?;
@@ -173,10 +233,12 @@ fn render_with(error: &reqwest::Error, bundle_problem: Option<&str>) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut node = std::error::Error::source(error);
     while let Some(n) = node {
-        if let Some(rustls::Error::InvalidCertificate(detail)) = rustls_cause(n) {
-            let detail = rustls::Error::InvalidCertificate(detail.clone());
+        if let Some(rustls::Error::InvalidCertificate(kind)) = rustls_cause(n) {
+            // A fixed class word only: the details carry names the peer presented, and an
+            // attacker-chosen string must never reach fallback.rs's phrase classifier.
+            let class = cert_class(kind);
             let mut text = format!(
-                "untrusted TLS certificate ({detail}) \u{2014} a network proxy may be intercepting TLS; trust its root CA in the system store or set {CA_BUNDLE_ENV} to a PEM file"
+                "untrusted TLS certificate ({class}) \u{2014} a network proxy may be intercepting TLS; trust its root CA in the system store or set {CA_BUNDLE_ENV} to a PEM file"
             );
             if let Some(reason) = bundle_problem {
                 text.push_str(&format!("; {CA_BUNDLE_ENV} not used: {reason}"));
@@ -206,6 +268,28 @@ fn rustls_cause<'a>(node: &'a (dyn std::error::Error + 'static)) -> Option<&'a r
         }
         current = current.downcast_ref::<std::io::Error>()?.get_ref()?;
     }
+}
+
+fn cert_class(kind: &rustls::CertificateError) -> &'static str {
+    use rustls::CertificateError as C;
+    match kind {
+        C::UnknownIssuer => "UnknownIssuer",
+        C::NotValidForName | C::NotValidForNameContext { .. } => "NotValidForName",
+        C::Expired | C::ExpiredContext { .. } => "Expired",
+        C::NotValidYet | C::NotValidYetContext { .. } => "NotValidYet",
+        C::Revoked => "Revoked",
+        C::BadEncoding => "BadEncoding",
+        _ => "Other",
+    }
+}
+
+/// A client that trusts `ca_der` through the real platform verifier (chela#402 regression tests
+/// in other crates; the feature is off in release builds).
+#[cfg(feature = "test-support")]
+#[allow(clippy::disallowed_methods)]
+pub fn client_builder_trusting(ca_der: &[u8]) -> reqwest::ClientBuilder {
+    let config = platform_config(vec![CertificateDer::from(ca_der.to_vec())]).expect("verifier");
+    reqwest::Client::builder().use_preconfigured_tls(config)
 }
 
 fn bound(text: &str) -> String {
@@ -314,14 +398,6 @@ mod tests {
         port
     }
 
-    fn closed_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
-
     fn run<T>(future: impl std::future::Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -347,7 +423,7 @@ mod tests {
     }
 
     fn real(bundle: Option<PathBuf>) -> TlsSetup {
-        setup_from(bundle, &platform_config)
+        setup_from(bundle, &platform_config, Override::Unset)
     }
 
     fn assert_cert_failure(error: &reqwest::Error, bundle_problem: Option<&str>) {
@@ -407,13 +483,41 @@ mod tests {
         }
     }
 
+    /// A bundle with one valid CA and one DER-garbage certificate: whatever error kind the
+    /// verifier reports (BadEncoding on macOS, anything on Linux), the WHOLE bundle is dropped.
     #[test]
-    fn undecodable_certificate_in_bundle_is_dropped() {
-        // PEM-valid, DER-garbage: the platform verifier or the fallback rejects it; never a panic.
-        let file = ca_file("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+    fn any_init_failure_discards_the_whole_bundle() {
+        let ca = test_ca();
+        let pem = format!(
+            "{}-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+            ca.pem()
+        );
+        let file = ca_file(&pem);
         let setup = real(Some(file.path().to_path_buf()));
-        let (cert, key) = leaf(&test_ca(), "localhost");
-        assert!(https(&setup, serve_tls(cert, key)).is_err());
+        assert_eq!(setup.bundle_problem.as_deref(), Some(REJECTED));
+        let (cert, key) = leaf(&ca, "localhost");
+        let error = https(&setup, serve_tls(cert, key)).unwrap_err();
+        assert_cert_failure(&error, setup.bundle_problem.as_deref());
+    }
+
+    #[test]
+    fn other_certificate_error_kind_also_discards_the_bundle() {
+        let ca = test_ca();
+        let file = ca_file(&ca.pem());
+        let other = rustls::OtherError(Arc::new(std::io::Error::other("x")));
+        let picky = move |extra: Vec<CertificateDer<'static>>| {
+            if extra.is_empty() {
+                platform_config(extra)
+            } else {
+                Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::Other(other.clone()),
+                ))
+            }
+        };
+        let setup = setup_from(Some(file.path().to_path_buf()), &picky, Override::Unset);
+        assert!(matches!(setup.mode, Mode::Platform(_)));
+        assert_eq!(setup.bundle_problem.as_deref(), Some(REJECTED));
+        assert_eq!(setup.platform_problem, None);
     }
 
     #[cfg(unix)]
@@ -439,27 +543,92 @@ mod tests {
     fn hostname_mismatch_rejected_even_with_bundle() {
         let ca = test_ca();
         let file = ca_file(&ca.pem());
-        let (cert, key) = leaf(&ca, "other.test");
+        // A peer-chosen name that the phrase classifier would act on (chela#472).
+        let (cert, key) = leaf(&ca, "context_length_exceeded.test");
         let setup = real(Some(file.path().to_path_buf()));
         // The URL host is `localhost`, which the certificate does not carry.
         let error = https(&setup, serve_tls(cert, key)).unwrap_err();
         assert_cert_failure(&error, None);
+        let text = render_with(&error, None);
+        assert!(!text.contains("context_length_exceeded"), "{text}");
+        assert!(
+            text.contains("(NotValidForName)") || text.contains("(Other)"),
+            "{text}"
+        );
     }
 
+    fn no_roots(_: Vec<CertificateDer<'static>>) -> Result<rustls::ClientConfig, rustls::Error> {
+        Err(rustls::Error::General("no roots".into()))
+    }
+
+    /// (d): a valid bundle on a host with no native roots must not suppress the webpki roots.
     #[test]
     fn webpki_fallback_still_verifies() {
         let ca = test_ca();
         let file = ca_file(&ca.pem());
-        let no_roots =
-            |_: Vec<CertificateDer<'static>>| Err(rustls::Error::General("no roots".into()));
-        let setup = setup_from(Some(file.path().to_path_buf()), &no_roots);
-        assert!(matches!(setup.mode, Mode::Bundled(_)));
+        let setup = setup_from(Some(file.path().to_path_buf()), &no_roots, Override::Unset);
+        assert!(matches!(&setup.mode, Mode::Roots { certs, builtin: true } if certs.len() == 1));
         assert!(setup.platform_problem.is_some());
+        assert_eq!(setup.bundle_problem, None);
         let (cert, key) = leaf(&ca, "localhost");
         assert_eq!(https(&setup, serve_tls(cert, key)).unwrap(), "ok");
         let (cert, key) = leaf(&ca, "localhost");
-        let bare = setup_from(None, &no_roots);
+        let bare = setup_from(None, &no_roots, Override::Unset);
         assert_cert_failure(&https(&bare, serve_tls(cert, key)).unwrap_err(), None);
+    }
+
+    /// (b): an explicit override that is set but unusable fails closed (no webpki), whether the
+    /// verifier errors or the override is found unusable up front; the bundle still applies.
+    #[test]
+    fn unusable_override_fails_closed_without_webpki() {
+        let ca = test_ca();
+        let file = ca_file(&ca.pem());
+        for (ov, platform) in [
+            (Override::Unusable, &platform_config as &PlatformFn),
+            (Override::Usable, &no_roots as &PlatformFn),
+        ] {
+            let bare = setup_from(None, platform, ov);
+            assert!(matches!(&bare.mode, Mode::Roots { builtin: false, .. }));
+            let note = bare.platform_problem.as_deref().unwrap();
+            assert!(note.contains("SSL_CERT_FILE"), "{note}");
+            let (cert, key) = leaf(&ca, "localhost");
+            assert_cert_failure(&https(&bare, serve_tls(cert, key)).unwrap_err(), None);
+            let with = setup_from(Some(file.path().to_path_buf()), platform, ov);
+            let (cert, key) = leaf(&ca, "localhost");
+            assert_eq!(https(&with, serve_tls(cert, key)).unwrap(), "ok");
+        }
+    }
+
+    #[test]
+    fn override_state_follows_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = ca_file("");
+        let missing = dir.path().join("gone.pem");
+        let os = |p: &Path| Some(p.as_os_str().to_owned());
+        assert!(override_from(None, None) == Override::Unset);
+        assert!(override_from(Some("".into()), Some("".into())) == Override::Unset);
+        if cfg!(all(unix, not(target_vendor = "apple"))) {
+            assert!(override_from(os(file.path()), None) == Override::Usable);
+            assert!(override_from(None, os(dir.path())) == Override::Usable);
+            assert!(override_from(os(&missing), None) == Override::Unusable);
+            assert!(override_from(os(&missing), os(&missing)) == Override::Unusable);
+            assert!(override_from(os(&missing), os(dir.path())) == Override::Usable);
+        } else {
+            assert!(override_from(os(&missing), None) == Override::Unset);
+        }
+    }
+
+    /// The real verifier with an `SSL_CERT_FILE` that has gone missing (Linux only).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_ssl_cert_file_fails_closed_on_the_real_verifier() {
+        let gone = tempfile::tempdir().unwrap().path().join("gone.pem");
+        let ov = override_from(Some(gone.into_os_string()), None);
+        assert!(ov == Override::Unusable);
+        let setup = setup_from(None, &platform_config, ov);
+        assert!(matches!(&setup.mode, Mode::Roots { builtin: false, .. }));
+        let (cert, key) = leaf(&test_ca(), "localhost");
+        assert_cert_failure(&https(&setup, serve_tls(cert, key)).unwrap_err(), None);
     }
 
     #[cfg(target_os = "linux")]
@@ -470,8 +639,10 @@ mod tests {
 
     #[test]
     fn refused_connect_keeps_prefix_and_appends_chain() {
-        let port = closed_port();
+        // The server accepts and drops the connection: a fixed outcome, with no port race.
+        let port = serve_plain(b"");
         let error = get(&real(None), &format!("http://127.0.0.1:{port}/"), port).unwrap_err();
+        assert!(error.is_request());
         let text = render_send_error(&error);
         assert!(text.starts_with(&error.to_string()), "{text}");
         assert!(text.len() > error.to_string().len(), "{text}");

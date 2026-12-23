@@ -1356,11 +1356,10 @@ mod tests {
     fn http_display_keeps_prefix_under_wrappers() {
         // chela#402: the cause is appended after `http error: error sending request`, so the
         // chela-app and fallback.rs prefix matches still hold under both retry wrappers.
-        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .expect("bind")
-            .local_addr()
-            .expect("addr")
-            .port();
+        // The server accepts and drops the connection: a fixed outcome, with no port race.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || drop(listener.accept()));
         let client = chela_rpc::tls::client_builder()
             .no_proxy()
             .build()
@@ -1368,7 +1367,8 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let send = runtime
             .block_on(client.get(format!("http://127.0.0.1:{port}/")).send())
-            .expect_err("closed port");
+            .expect_err("connection dropped");
+        server.join().expect("server");
         let http = ApiError::Http(send);
         let text = http.to_string();
         assert!(
@@ -1391,8 +1391,16 @@ mod tests {
                 .contains("codex failed after 3 attempts: http error: error sending request"),
             "{wrapped_text}"
         );
-        assert!(format!("retries exhausted: {text}")
-            .contains("retries exhausted: http error: error sending request"));
+        // The kernel's real wrapper, not a hand-built string.
+        let exhausted = chela_kernel::RuntimeError::exhausted_retries(
+            chela_kernel::RuntimeError::transient(text),
+        );
+        assert!(
+            exhausted
+                .to_string()
+                .starts_with("retries exhausted: http error: error sending request"),
+            "{exhausted}"
+        );
     }
 
     #[test]
