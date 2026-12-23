@@ -17,13 +17,21 @@ Provider, model and credentials come from the usual config and environment (`CHE
 - `--model <id>` tests that model instead of the configured one. It is resolved exactly like
   `--model` on a normal run (same prefix handling, `agent/` detection), and the one resolved id
   drives the credential check, the runtime, the `/model` check and the report. The id is
-  printable ASCII, 1–128 bytes, and does not start with `-`. Its provider's credential must be
-  available (for a key passed by an app: as the provider's usual environment variable); with
-  none the run fails at startup before any request is made. `agent/` models stay refused.
+  printable ASCII, 1–128 bytes, and does not start with `-`. Model-registry aliases are not
+  expanded (a normal run expands them). Its provider's credential must be available (for a key
+  passed by an app: as the provider's usual environment variable); with none the run fails at
+  startup before any request is made. `agent/` models stay refused, and so do the subscription
+  providers `chatgpt-codex/…` and `grok-sub/…`: their credential is a file under `HOME` or
+  `CHELA_HOME` that a run would import or refresh outside the scratch directory, so they fail
+  with reason `unsupported_model` before any runtime is built. Such a model can still be
+  tested by setting `CHELA_MODEL`, as before.
 - `--json` also prints one JSON object on stdout (below). The stderr lines are unchanged.
 
 Anything else (an unknown argument, a repeated flag, a missing or invalid model id) is a usage
-error, exit `10`. A bare `--self-test` behaves exactly as before.
+error, exit `10`. A bare `--self-test` behaves as before, with one exception: the credential
+check now uses the resolved model id, so a configured model with a `chela/` prefix
+(`CHELA_MODEL=chela/glm-5.2`) is checked against its own provider's key (`GLM_API_KEY`) instead
+of the Anthropic one, and `chela/agent/…` is refused as an `agent/` model.
 
 ## Checks
 
@@ -50,8 +58,10 @@ With `--json`, file descriptor 1 is pointed at `/dev/null` for the whole run (th
 the run, also after a timeout:
 
 ```json
-{"ok":true,"model":"claude-opus-5","provider":"anthropic","reason":null,"latency_ms":812}
+{"latency_ms":812,"model":"claude-opus-5","ok":true,"provider":"anthropic","reason":null}
 ```
+
+The keys are printed in this (alphabetical) order; consumers should not depend on it.
 
 | Field | Value |
 |-------|-------|
@@ -69,7 +79,7 @@ credential; the detail stays on stderr as before.
 | `provider_auth`, `credential_unreadable`, `provider_unreachable` | startup credential failure, the code `classify_auth_failure` gives (the same one in `FAIL startup: provider unavailable (<code>)`) |
 | `config` | the config could not be loaded |
 | `runtime_init` | the runtime failed to start |
-| `unsupported_model` | an `agent/` model |
+| `unsupported_model` | an `agent/` model, or a `chatgpt-codex/` / `grok-sub/` model given with `--model` |
 | `scratch` | the scratch directory could not be created |
 | `check_failed:model`, `check_failed:status`, `check_failed:echo` | that check failed (the first failing check names it) |
 | `timeout` | the 25 s limit was hit |

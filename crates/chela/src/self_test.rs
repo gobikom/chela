@@ -243,6 +243,15 @@ impl Drop for Scratch {
     }
 }
 
+/// Providers whose credential is read from a file under HOME/CHELA_HOME, not the environment.
+fn file_backed(model: &str) -> bool {
+    use chela_providers::ProviderKind::{ChatGptCodex, Grok};
+    matches!(
+        chela_providers::ProviderKind::detect(model),
+        ChatGptCodex | Grok
+    )
+}
+
 /// Startup + checks against the real provider, all inside `scratch`.
 fn real_checks(
     (scratch, requested): (std::path::PathBuf, Option<String>),
@@ -302,6 +311,13 @@ fn real_checks(
         let mut m = meta(shared);
         m.model = plain_id(&model).then(|| model.clone());
         m.provider = (!is_agent).then(|| chela_providers::ProviderKind::detect(&model).label());
+    }
+    // chela#383: their credential is a file under HOME/CHELA_HOME that `build_runtime` would
+    // import and refresh outside the scratch dir, so a caller passing argv may not select them.
+    // Only `--model` is refused: a configured (CHELA_MODEL) one behaves as it always did.
+    if options.model.is_some() && !is_agent && file_backed(&model) {
+        let why = "subscription models (chatgpt-codex/, grok-sub/) are not supported with --model — set CHELA_MODEL";
+        return startup(emit, "unsupported_model", why.into());
     }
     if let Err(e) = chela_providers::resolve_startup_auth(&model) {
         let (code, msg) = chela_providers::classify_auth_failure(&e);
@@ -977,6 +993,22 @@ mod tests {
     }
 
     // chela#383: a model id that is not plain printable ASCII is never echoed.
+    #[test]
+    fn subscription_providers_are_file_backed_and_others_are_not() {
+        for m in ["chatgpt-codex/gpt-5.5", "grok-sub/grok-4"] {
+            assert!(file_backed(m), "{m}");
+        }
+        for m in [
+            "claude-opus-5",
+            "gpt-5",
+            "glm-5.2",
+            "deepseek-v4",
+            "opencode/x",
+        ] {
+            assert!(!file_backed(m), "{m}");
+        }
+    }
+
     #[test]
     fn plain_id_refuses_control_and_unicode_shapes() {
         assert!(plain_id("claude-opus-5") && plain_id("opencode/glm-5.2") && plain_id("a[1m]"));

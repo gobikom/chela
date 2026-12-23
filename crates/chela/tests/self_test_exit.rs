@@ -658,11 +658,20 @@ const VERDICT_OK: &str =
 fn bare_self_test_output_is_unchanged() {
     let sandbox = Sandbox::new("bare");
     let (out, _) = sandbox.run(Some(&mock_provider(Mode::Echo)));
-    assert!(
-        stderr(&out).ends_with(VERDICT_OK),
-        "stderr:\n{}",
-        stderr(&out)
+    // Every self-test line, exactly; the startup noise before them is not ours.
+    let verdict: String = stderr(&out)
+        .lines()
+        .filter(|l| l.starts_with("self-test:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_eq!(verdict, VERDICT_OK, "stderr:\n{}", stderr(&out));
+    // The whole stderr is the same with --json: the flag only adds the stdout object.
+    let (json, _) = sandbox.run_args(
+        &["--self-test", "--json"],
+        Some(&mock_provider(Mode::Echo)),
+        &[],
     );
+    assert_eq!(stderr(&json), stderr(&out), "stderr differs under --json");
     assert_eq!(out.status.code(), Some(0));
     assert!(
         !String::from_utf8_lossy(&out.stdout).contains("{\"ok\""),
@@ -841,4 +850,71 @@ fn malformed_self_test_arguments_are_usage_errors() {
             stderr(&out)
         );
     }
+}
+
+// chela#383 round 2: a subscription provider keeps its credential in a file under HOME, which
+// the runtime would import outside the scratch dir. `--model` refuses it before any runtime
+// is built: nothing is read or written under HOME / CHELA_HOME, and no request is made.
+#[test]
+fn model_flag_refuses_file_backed_subscription_providers() {
+    for model in ["chatgpt-codex/gpt-5.5", "grok-sub/grok-4"] {
+        let sandbox = Sandbox::new("subscription");
+        let planted = sandbox.0.join("home/.codex/auth.json");
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        let body =
+            r#"{"tokens":{"access_token":"fake-a","refresh_token":"fake-r","id_token":"fake-i"}}"#;
+        std::fs::write(&planted, body).unwrap();
+        let before = sandbox.entries();
+        let (out, _) = sandbox.run_args(&["--self-test", "--model", model, "--json"], None, &[]);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{model} stderr:\n{err}");
+        assert!(err.contains("FAIL startup: subscription models"), "{err}");
+        assert!(!err.contains("fake-"), "{err}");
+        let v = json_out(&out);
+        assert_eq!(
+            (v["ok"].clone(), v["reason"].clone()),
+            (false.into(), "unsupported_model".into()),
+            "{model}"
+        );
+        assert!(v["latency_ms"].is_null(), "{v}");
+        assert_eq!(
+            sandbox.entries(),
+            before,
+            "{model}: HOME/CHELA_HOME touched"
+        );
+        assert_eq!(std::fs::read_to_string(&planted).unwrap(), body);
+    }
+}
+
+// The same models are still selectable the old way, CHELA_MODEL: the refusal is for argv only.
+#[test]
+fn configured_subscription_model_is_not_refused_by_the_model_flag_rule() {
+    let sandbox = Sandbox::new("subcfg");
+    let (out, _) = sandbox.run_args(
+        &["--self-test"],
+        None,
+        &[("CHELA_MODEL", Path::new("chatgpt-codex/gpt-5.5"))],
+    );
+    assert!(
+        !stderr(&out).contains("not supported with --model"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+// A bare run whose configured model carries the `chela/` prefix is checked against that
+// model's own provider (main asked for the Anthropic key). The one documented exception to
+// "a bare --self-test behaves as before".
+#[test]
+fn bare_prefixed_model_is_checked_against_its_own_provider() {
+    let sandbox = Sandbox::new("prefix");
+    let (out, _) = sandbox.run_args(
+        &["--self-test"],
+        None,
+        &[("CHELA_MODEL", Path::new("chela/glm-5.2"))],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("GLM_API_KEY"), "{err}");
+    assert!(!err.contains("ANTHROPIC_API_KEY"), "{err}");
 }
