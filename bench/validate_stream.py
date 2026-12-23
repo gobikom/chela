@@ -42,7 +42,7 @@ import sys
 SCHEMA = {
     "turn_start": ({"turn"}, set()),
     "tool_call": ({"id", "name", "input"}, set()),
-    "tool_result": ({"id", "output", "is_error"}, set()),
+    "tool_result": ({"id", "output", "is_error"}, {"status"}),
     "message": ({"text"}, set()),
     "heartbeat": ({"ts"}, {"context_pct"}),
     "turn_end": ({"stop_reason"}, {"cost_usd", "context_exhausted", "usage"}),
@@ -78,6 +78,32 @@ ENVELOPE = {"seq", "ts", "agent"}
 # `RuntimeError::kind()` that arm returns. Source of the wire shape: ErrorClass is
 # flattened onto the error event at crates/chela-transport/src/lib.rs:148; the test
 # `turn_failure_class_serializes_inline` (lib.rs:4478) shows both keys on the wire.
+# chela#394: tool_result.status is {"code": <one of these>} plus one integer for exit/signal.
+_STATUS_CODES = {
+    "ok": None,
+    "exit": "exit",
+    "timeout": None,
+    "interrupted": None,
+    "signal": "signal",
+    "blocked": None,
+    "error": None,
+}
+
+
+def _status_problem(status):
+    """Why a tool_result status is malformed, or None."""
+    code = status.get("code")
+    if not isinstance(code, str) or code not in _STATUS_CODES:
+        return f"code {code!r} is not in the documented set"
+    extra = _STATUS_CODES[code]
+    allowed = {"code"} | ({extra} if extra else set())
+    if set(status) != allowed:
+        return f"fields {sorted(status)} do not match code {code!r} (expected {sorted(allowed)})"
+    if extra and (isinstance(status[extra], bool) or not isinstance(status[extra], int)):
+        return f"{extra} is not an integer"
+    return None
+
+
 _ERROR_KINDS = frozenset({
     "turn_failed",
     "provider_auth",
@@ -94,7 +120,7 @@ _ERROR_KINDS = frozenset({
 TYPES = {
     "turn_start": {"turn": int},
     "tool_call": {"id": str, "name": str, "input": str},
-    "tool_result": {"id": str, "output": str, "is_error": bool},
+    "tool_result": {"id": str, "output": str, "is_error": bool, "status": dict},
     "message": {"text": str},
     "heartbeat": {"ts": int, "context_pct": int},
     "turn_end": {"stop_reason": str, "cost_usd": (int, float), "context_exhausted": bool,
@@ -257,6 +283,10 @@ def validate(stream):
                     f"line {lineno}: {kind}.{field} is {type(value).__name__}, "
                     f"expected {_type_name(expected)}"
                 )
+        if kind == "tool_result" and isinstance(event.get("status"), dict):
+            problem = _status_problem(event["status"])
+            if problem:
+                errors.append(f"line {lineno}: tool_result.status {problem}")
         if kind == "error" and "kind" in event and isinstance(event["kind"], str):
             if event["kind"] not in _ERROR_KINDS:
                 errors.append(

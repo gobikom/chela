@@ -171,6 +171,27 @@ pub struct InstructionLayer {
     pub deduplicated: bool,
 }
 
+/// chela#394: the structured outcome of one tool call, carried on `tool_result`. Fixed
+/// words and small integers only; never tool output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ToolStatus {
+    Ok,
+    /// The command ended with this exit code.
+    Exit {
+        exit: i32,
+    },
+    Timeout,
+    Interrupted,
+    /// The command was ended by this signal.
+    Signal {
+        signal: i32,
+    },
+    /// A policy engine refused the call.
+    Blocked,
+    Error,
+}
+
 /// ARI stream events.
 ///
 /// `#[non_exhaustive]`: additive variants must not break consumers (binding requirement
@@ -199,6 +220,9 @@ pub enum Event {
         /// Already rendered by chela-context. Not truncated here.
         output: String,
         is_error: bool,
+        /// chela#394: additive; absent when nothing is known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<ToolStatus>,
     },
     /// A tool call was denied by the active policy engine (design §7).
     ///
@@ -2181,6 +2205,7 @@ mod tests {
                 id: "call_1".to_string(),
                 output: "ok".to_string(),
                 is_error: false,
+                status: None,
             })
             .expect("emit");
         emitter
@@ -2820,6 +2845,7 @@ mod tests {
                 id: "t1".to_string(),
                 output: "contents".to_string(),
                 is_error: false,
+                status: None,
             },
             Event::PolicyBlock {
                 policy_id: "headless".to_string(),
@@ -2973,6 +2999,7 @@ mod tests {
                 id: "t1".to_string(),
                 output: long.clone(),
                 is_error: false,
+                status: None,
             })
             .expect("emit");
 
@@ -4044,6 +4071,7 @@ mod tests {
             id: "t1".to_string(),
             output: "ok".to_string(),
             is_error: false,
+            status: None,
         });
         emitter.emit_lossy(&Event::TurnStart { turn: 2 });
         emitter.emit_lossy(&Event::TurnEnd {
@@ -5191,6 +5219,52 @@ mod usage_event_tests {
         assert_eq!(
             serde_json::to_value(event).unwrap(),
             serde_json::json!({"type": "approval_cancelled", "id": "a1", "reason": "interrupted"})
+        );
+    }
+
+    /// chela#394: each `status` code has one exact wire shape; absent when `None`.
+    #[test]
+    fn tool_result_status_wire_shapes() {
+        let wire = |status: Option<ToolStatus>| {
+            serde_json::to_value(Event::ToolResult {
+                id: "t1".into(),
+                output: "o".into(),
+                is_error: true,
+                status,
+            })
+            .unwrap()
+        };
+        let base = |status: serde_json::Value| {
+            serde_json::json!({
+                "type": "tool_result", "id": "t1", "output": "o", "is_error": true,
+                "status": status,
+            })
+        };
+        assert_eq!(
+            wire(Some(ToolStatus::Ok)),
+            base(serde_json::json!({"code": "ok"}))
+        );
+        assert_eq!(
+            wire(Some(ToolStatus::Exit { exit: 2 })),
+            base(serde_json::json!({"code": "exit", "exit": 2}))
+        );
+        assert_eq!(
+            wire(Some(ToolStatus::Signal { signal: 9 })),
+            base(serde_json::json!({"code": "signal", "signal": 9}))
+        );
+        for (status, code) in [
+            (ToolStatus::Timeout, "timeout"),
+            (ToolStatus::Interrupted, "interrupted"),
+            (ToolStatus::Blocked, "blocked"),
+            (ToolStatus::Error, "error"),
+        ] {
+            assert_eq!(wire(Some(status)), base(serde_json::json!({"code": code})));
+        }
+        assert_eq!(
+            wire(None),
+            serde_json::json!({
+                "type": "tool_result", "id": "t1", "output": "o", "is_error": true,
+            })
         );
     }
 }

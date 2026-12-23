@@ -476,6 +476,28 @@ def test_validator_accepts_turn_failure_class_and_rejects_a_wrong_type():
     assert any("not in the documented set" in e for e in errors), errors
 
 
+def test_validator_checks_tool_result_status():
+    """chela#394: status is optional; a known code with its integer passes, others fail."""
+    def run(status):
+        event = {"type": "tool_result", "id": "t1", "output": "o", "is_error": True}
+        if status is not None:
+            event["status"] = status
+        lines = [{"type": "turn_start", "turn": 1}, event,
+                 {"type": "turn_end", "stop_reason": "x"}]
+        return validate_stream.validate(json.dumps(x) for x in lines)[0]
+
+    for good in (None, {"code": "ok"}, {"code": "exit", "exit": 2},
+                 {"code": "signal", "signal": 9}, {"code": "timeout"},
+                 {"code": "interrupted"}, {"code": "blocked"}, {"code": "error"}):
+        assert run(good) == [], good
+    assert any("not in the documented set" in e for e in run({"code": "weird"}))
+    assert any("not an integer" in e for e in run({"code": "exit", "exit": "2"}))
+    assert any("not an integer" in e for e in run({"code": "exit", "exit": True}))
+    assert any("do not match" in e for e in run({"code": "exit"}))
+    assert any("do not match" in e for e in run({"code": "ok", "exit": 2}))
+    assert any("tool_result.status is str" in e for e in run("ok"))
+
+
 def test_validator_checks_close_events_after_turn_end():
     lines = [{"type": "turn_start", "turn": 1}, {"type": "turn_end", "stop_reason": "x"},
              {"type": "task_end", "task_number": 1, "turns": 1, "cost_usd": "free",

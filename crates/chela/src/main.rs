@@ -2902,6 +2902,47 @@ struct StreamObserver {
     /// redactor's own record, so a retraction after a block boundary or a validation failure
     /// must ask this flag, not `has_emitted()`.
     wire_emitted: bool,
+    /// chela#394: what `tool_result.status` is derived from.
+    tool_status: ToolStatusTracker,
+}
+
+/// chela#394: the typed facts behind a `tool_result`'s `status`, per turn. A policy block and
+/// its `tool_result` come strictly one after the other for a call (the dispatch loop decides,
+/// then reports, before the next call), so one pending flag is enough; it is cleared at every
+/// turn start and tool call so a block that has no result of its own (a human action, a
+/// terminal deny) never marks a later call.
+#[derive(Default)]
+struct ToolStatusTracker {
+    displays: HashMap<String, chela_context::ResultStatus>,
+    blocked: bool,
+}
+
+impl ToolStatusTracker {
+    fn clear(&mut self) {
+        self.displays.clear();
+        self.blocked = false;
+    }
+
+    /// The wire status of the call `id`, consuming what was remembered for it.
+    fn take(&mut self, id: &str, is_error: bool) -> chela_transport::ToolStatus {
+        use chela_context::ResultStatus as R;
+        use chela_transport::ToolStatus as S;
+        let blocked = std::mem::take(&mut self.blocked);
+        let display = self.displays.remove(id);
+        if blocked && is_error {
+            return S::Blocked;
+        }
+        match display {
+            Some(R::Clean) => S::Ok,
+            Some(R::Exit(exit)) => S::Exit { exit },
+            Some(R::Signal(signal)) => S::Signal { signal },
+            Some(R::Timeout) => S::Timeout,
+            Some(R::Interrupted) => S::Interrupted,
+            Some(R::OutputLimit | R::ReadError | R::ReapFailed | R::Unknown) => S::Error,
+            None if is_error => S::Error,
+            None => S::Ok,
+        }
+    }
 }
 
 /// Object keys whose string value is a credential whole, whatever its shape.
@@ -3277,7 +3318,14 @@ impl TurnObserver for StreamObserver {
     }
 
     fn on_turn_start(&mut self, turn: u32) {
+        self.tool_status.clear();
         self.emitter.emit_lossy(&Event::TurnStart { turn });
+    }
+
+    fn on_tool_display(&mut self, id: &str, display: &chela_context::ToolDisplay) {
+        self.tool_status
+            .displays
+            .insert(id.to_string(), display.status);
     }
 
     fn on_text_delta(&mut self, delta: &str) {
@@ -3326,6 +3374,7 @@ impl TurnObserver for StreamObserver {
     }
 
     fn on_tool_call(&mut self, id: &str, name: &str, input: &str) {
+        self.tool_status.blocked = false;
         // B65 #1352: a provider id or tool name can carry a token. Review r1 S3a: a changed
         // id becomes a placeholder unique to the raw id, so tool_call and tool_result still
         // correlate. S3c: the name is shape-scrubbed only, never known-value redacted.
@@ -3345,10 +3394,12 @@ impl TurnObserver for StreamObserver {
             id: wire_id(&self.redactor, id),
             output: self.redactor.redact_for_display_json(output),
             is_error,
+            status: Some(self.tool_status.take(id, is_error)),
         });
     }
 
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
+        self.tool_status.blocked = true;
         // B65 #1352: `reason` is JSON-aware, so an escaped spelling of a secret is masked.
         self.emitter.emit_lossy(&Event::PolicyBlock {
             policy_id: policy_id.to_string(),
@@ -7278,6 +7329,7 @@ fn build_runtime_with_emitter(
             .include_partial_messages
             .then(|| chela_context::redactor::StreamingRedactor::new(secret_redactor.clone())),
         wire_emitted: false,
+        tool_status: Default::default(),
     });
     let observer = session_observer(
         text_renderer.as_ref(),
@@ -13560,6 +13612,7 @@ mod tests {
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
             partial: None,
             wire_emitted: false,
+            tool_status: Default::default(),
         };
         let model = Some("claude-sonnet-5-5");
 
@@ -14041,6 +14094,7 @@ mod tests {
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
             partial: None,
             wire_emitted: false,
+            tool_status: Default::default(),
         };
         let mut rt = chela_kernel::ConversationRuntime::new(
             chela_context::Session::new(),
@@ -14323,6 +14377,7 @@ mod tests {
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
             partial: None,
             wire_emitted: false,
+            tool_status: Default::default(),
         }));
         rt.run_turn("fan out").unwrap();
         let rows = store.proposal_book().unwrap().list().unwrap();
@@ -14472,6 +14527,7 @@ mod tests {
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
             partial: None,
             wire_emitted: false,
+            tool_status: Default::default(),
         };
         let mut broken_pipe = mk();
         broken_pipe.warn_to(&mut ClosedSink(std::io::ErrorKind::BrokenPipe), "w");
@@ -14654,6 +14710,7 @@ mod tests {
                 redactor: redactor.clone(),
                 partial: None,
                 wire_emitted: false,
+                tool_status: Default::default(),
             };
             let out: super::SharedWriter =
                 std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
@@ -14709,6 +14766,7 @@ mod tests {
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
             partial: None,
             wire_emitted: false,
+            tool_status: Default::default(),
         };
         chela_kernel::TurnObserver::on_provider_warning(&mut observer, "dropped delta");
         let events: Vec<serde_json::Value> = recorder.events().collect();
@@ -14806,6 +14864,7 @@ mod tests {
             redactor: chela_context::redactor::SecretRedactor::new(&secrets),
             partial: None,
             wire_emitted: false,
+            tool_status: Default::default(),
         };
         (observer, recorder)
     }
@@ -15142,6 +15201,192 @@ mod tests {
         let out = events[0]["output"].as_str().expect("output");
         assert!(!out.contains(&known) && !out.contains(&ghp), "{out}");
         assert!(out.contains("[REDACTED:"), "{out}");
+    }
+
+    /// chela#394: `tool_result.status` from the observer callbacks, in the kernel's order
+    /// (`on_tool_call`, then `on_tool_display` or `on_policy_block`, then `on_tool_result`).
+    #[test]
+    fn stream_tool_result_status_per_outcome() {
+        use chela_context::{Preview, ResultStatus, ToolDisplay};
+        use chela_kernel::TurnObserver;
+        let (mut observer, recorder) = redacting_stream_observer(&[], None);
+        let display = |status| ToolDisplay {
+            status,
+            preview: Preview::Unavailable,
+            milestone: None,
+        };
+        observer.on_turn_start(1);
+        let shown = [
+            ("ok", ResultStatus::Clean, false),
+            ("exit", ResultStatus::Exit(2), true),
+            ("sig", ResultStatus::Signal(9), true),
+            ("time", ResultStatus::Timeout, true),
+            ("intr", ResultStatus::Interrupted, true),
+            ("lim", ResultStatus::OutputLimit, true),
+            ("unk", ResultStatus::Unknown, true),
+        ];
+        for (id, status, is_error) in shown {
+            observer.on_tool_call(id, "bash", "{}");
+            observer.on_tool_display(id, &display(status));
+            observer.on_tool_result(id, "text", is_error);
+        }
+        observer.on_tool_call("plain_err", "grep_search", "{}");
+        observer.on_tool_result("plain_err", "boom", true);
+        observer.on_tool_call("plain_ok", "grep_search", "{}");
+        observer.on_tool_result("plain_ok", "fine", false);
+        observer.on_tool_call("deny", "read_file", "{}");
+        observer.on_policy_block("P1", "no");
+        observer.on_tool_result("deny", "no", true);
+        // The block does not outlive its own result.
+        observer.on_tool_call("after", "bash", "{}");
+        observer.on_tool_result("after", "x", true);
+        let got: Vec<(String, serde_json::Value)> = recorder
+            .events()
+            .filter(|e| e["type"] == "tool_result")
+            .map(|e| (e["id"].as_str().unwrap().to_string(), e["status"].clone()))
+            .collect();
+        let want = [
+            ("ok", serde_json::json!({"code": "ok"})),
+            ("exit", serde_json::json!({"code": "exit", "exit": 2})),
+            ("sig", serde_json::json!({"code": "signal", "signal": 9})),
+            ("time", serde_json::json!({"code": "timeout"})),
+            ("intr", serde_json::json!({"code": "interrupted"})),
+            ("lim", serde_json::json!({"code": "error"})),
+            ("unk", serde_json::json!({"code": "error"})),
+            ("plain_err", serde_json::json!({"code": "error"})),
+            ("plain_ok", serde_json::json!({"code": "ok"})),
+            ("deny", serde_json::json!({"code": "blocked"})),
+            ("after", serde_json::json!({"code": "error"})),
+        ];
+        let want: Vec<(String, serde_json::Value)> =
+            want.into_iter().map(|(i, v)| (i.to_string(), v)).collect();
+        assert_eq!(got, want);
+    }
+
+    /// chela#394: a block with no result of its own (a human action, a terminal deny) and a
+    /// display that never got its result neither mark nor leak into a later call or turn.
+    #[test]
+    fn stream_tool_status_does_not_leak_across_calls_or_turns() {
+        use chela_context::{Preview, ResultStatus, ToolDisplay};
+        use chela_kernel::TurnObserver;
+        let (mut observer, recorder) = redacting_stream_observer(&[], None);
+        observer.on_policy_block("P1", "human action");
+        observer.on_tool_display(
+            "orphan",
+            &ToolDisplay {
+                status: ResultStatus::Exit(7),
+                preview: Preview::Unavailable,
+                milestone: None,
+            },
+        );
+        observer.on_turn_start(2);
+        observer.on_tool_call("orphan", "bash", "{}");
+        observer.on_tool_result("orphan", "x", false);
+        observer.on_policy_block("P1", "subprocess");
+        observer.on_tool_call("next", "bash", "{}");
+        observer.on_tool_result("next", "x", true);
+        let statuses: Vec<serde_json::Value> = recorder
+            .events()
+            .filter(|e| e["type"] == "tool_result")
+            .map(|e| e["status"].clone())
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                serde_json::json!({"code": "ok"}),
+                serde_json::json!({"code": "error"}),
+            ]
+        );
+    }
+
+    /// chela#394: through the real runtime, bash exit 2, a timeout and a clean run carry
+    /// their status, a forbidden tool is `blocked`, and `output` is unchanged by it.
+    #[cfg(unix)]
+    #[test]
+    fn stream_tool_result_status_end_to_end() {
+        use chela_kernel::{ApiClient, ApiRequest, AssistantEvent, RuntimeError, StreamOutcome};
+        use chela_policy::{TierPolicy, ToolTier};
+        struct Script(Vec<Vec<AssistantEvent>>);
+        impl ApiClient for Script {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if self.0.is_empty() {
+                    return Err(RuntimeError::new("script exhausted"));
+                }
+                Ok(StreamOutcome {
+                    events: self.0.remove(0),
+                    provider_finished: true,
+                })
+            }
+        }
+        let call = |id: &str, name: &str, input: &str| AssistantEvent::ToolUse {
+            id: id.into(),
+            name: name.into(),
+            input: input.into(),
+        };
+        let script = Script(vec![
+            vec![
+                call("c_exit", "bash", r#"{"command":"exit 2"}"#),
+                call("c_deny", "read_file", r#"{"path":"a.txt"}"#),
+                call("c_ok", "bash", r#"{"command":"true"}"#),
+                call("c_time", "bash", r#"{"command":"sleep 30","timeout":1000}"#),
+                AssistantEvent::MessageStop,
+            ],
+            vec![
+                AssistantEvent::TextDelta("done".into()),
+                AssistantEvent::MessageStop,
+            ],
+        ]);
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let emitter = chela_transport::StreamEmitter::new(
+            Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
+            "test-agent",
+        );
+        let policy: Box<dyn chela_policy::PolicyEngine> = Box::new(TierPolicy::new(
+            [("read_file".into(), ToolTier::RequireApproval)].into(),
+            ToolTier::AutoAllow,
+        ));
+        let mut rt = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            script,
+            chela_tools::ChelaToolExecutor::new(),
+            policy,
+            vec![],
+        )
+        .with_observer(Box::new(super::StreamObserver {
+            emitter,
+            context_gauge: std::sync::Arc::default(),
+            usage: Default::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+            partial: None,
+            wire_emitted: false,
+            tool_status: Default::default(),
+        }));
+        rt.run_turn("go").unwrap();
+        let results: std::collections::HashMap<String, serde_json::Value> = recorder
+            .events()
+            .filter(|e| e["type"] == "tool_result")
+            .map(|e| (e["id"].as_str().unwrap().to_string(), e))
+            .collect();
+        assert_eq!(results.len(), 4, "{results:?}");
+        assert_eq!(
+            results["c_exit"]["status"],
+            serde_json::json!({"code": "exit", "exit": 2})
+        );
+        assert_eq!(
+            results["c_deny"]["status"],
+            serde_json::json!({"code": "blocked"})
+        );
+        assert_eq!(results["c_deny"]["is_error"], true);
+        assert_eq!(results["c_ok"]["status"]["code"], "ok");
+        assert_eq!(
+            results["c_time"]["status"],
+            serde_json::json!({"code": "timeout"})
+        );
+        // The model-facing text is not replaced by the status.
+        assert!(results["c_exit"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("exit_code:2"));
     }
 
     /// B16 T2 (AC2, chela#1042): the event-log file line is redacted too.
@@ -16327,6 +16572,7 @@ mod tests {
             redactor: bux3_redactor(),
             partial: None,
             wire_emitted: false,
+            tool_status: Default::default(),
         };
         let pretty = serde_json::to_string_pretty(&serde_json::json!({
             "stdout": "a sektab\tvalue777 b\nseknl\nvalue888\n", "stderr": "",
@@ -16380,6 +16626,7 @@ mod tests {
                 redactor: bux3_redactor(),
                 partial: None,
                 wire_emitted: false,
+                tool_status: Default::default(),
             };
             obs.on_tool_result("c1", &input, false);
             let wire = String::from_utf8(out.lock().unwrap().clone()).unwrap();
