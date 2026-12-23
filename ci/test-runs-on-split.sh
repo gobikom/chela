@@ -32,21 +32,25 @@
 # A job-level `uses:` (reusable workflow) fails: its runner is not visible here.
 # On top: the gate jobs keep their ids (= check names), events and guards (G1-G4), bench.yml's
 # events (G6) and its pull_request-hosted / push-goko runs-on (G5) are pinned, as G2 pins ci.yml's.
-# G7 pins the cargo cache step of BOTH `check` and `linux-repeat`: no `if:`, one shared-key
-# (`ci-hosted`, so linux-repeat restores check's cache), `check` saves only on main
+# G7 pins the cargo cache step of BOTH `check` and `linux-repeat-shard`: no `if:`, one shared-key
+# (`ci-hosted`, so the shards restore check's cache), `check` saves only on main
 # (`save-if` exactly `github.ref == 'refs/heads/main'`, so PR runs never write a cache) and
-# `linux-repeat` never saves (`save-if: "false"`), plus the SHA pin, target shape and
+# `linux-repeat-shard` never saves (`save-if: "false"`), plus the SHA pin, target shape and
 # `cache-bin: "false"`.
-# G8 pins the `linux-repeat` job (chela#43): the literal runner `ubuntu-24.04`, the `if:`
-# (pull_request non-draft, or push), `permissions: {contents: read}`, a timeout in 54..60 (50%
-# headroom over the measured 36 min), SHA-pinned actions, no secrets or tokens, the
-# REPEAT_COUNT expression (3 on a pull_request, 1 on a push), and the whole text of the repeat
-# step: loop count, exit-status propagation (any failing iteration fails the job), `--exact`
+# G8 pins the `linux-repeat-shard` job (chela#43): the literal runner `ubuntu-24.04`, the `if:`
+# (pull_request non-draft, or push), `permissions: {contents: read}`, a timeout in 25..35 (about
+# 1.9x the measured 16 min shard), SHA-pinned actions, no secrets or tokens, the exact strategy
+# (`fail-fast: false`, matrix of 3 shards on a pull_request and 1 on a push), REPEAT_COUNT "1",
+# a parsed coverage property (shards x REPEAT_COUNT = 3 full passes on a pull_request, 1 on a
+# push), and the whole text of the repeat step: loop count, exit-status propagation (any failing iteration fails the job), `--exact`
 # and no `--skip` at all (chela#366: the threaded runner runs the same tests as `check`).
+# G13 pins the aggregate job `linux-repeat` (the required check context, so branch protection
+# is unchanged): needs exactly the shard job, `always()` AND the same guard as the shards,
+# fails unless the shard result is `success`, one step, no checkout, cache or secret.
 # G11 is the structural contract for the whole file (chela#362 fix r2): per job and step, no
 # continue-on-error, only allowlisted `if:` strings, env keys, step keys and `with:` keys, no
 # runner env-file writes in a `run:`, per-job timeout and job set pinned.
-# G10 pins the rest of chela#362 fix r1: linux-repeat's four setup steps stay byte-identical to
+# G10 pins the rest of chela#362 fix r1: linux-repeat-shard's four setup steps stay byte-identical to
 # check's, every actions/checkout sets `persist-credentials: false`, and the vendor audit
 # step fetches its upstreams first and requires thclaws and claw-code (chela#367).
 # G9 pins ci.yml as a whole: every job runs-on the literal `ubuntu-24.04` (so no self-hosted or
@@ -91,10 +95,32 @@ BENCH_ON = {"pull_request": {"paths": BENCH_PATHS},
             "push": {"branches": ["main"], "paths": BENCH_PATHS}}
 DRAFT_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.draft == false"
 CACHE_USES = re.compile(r"^Swatinem/rust-cache@[0-9a-f]{40}$")
-LR_ID = "linux-repeat"
+LR_ID = "linux-repeat-shard"  # the matrix job: one threaded test pass per shard
+AGG_ID = "linux-repeat"  # the aggregate job: the required check context
 LR_IF = ("(github.event_name == 'pull_request' && github.event.pull_request.draft == false)"
          " || github.event_name == 'push'")
-LR_REPEAT = "${{ github.event_name == 'pull_request' && '3' || '1' }}"
+LR_REPEAT = "1"
+LR_MATRIX = "${{ fromJSON(github.event_name == 'pull_request' && '[1,2,3]' || '[1]') }}"
+LR_STRATEGY = {"fail-fast": False, "matrix": {"shard": LR_MATRIX}}
+LR_MATRIX_RE = re.compile(
+    r"^\$\{\{ fromJSON\(github\.event_name == 'pull_request' && '(\[[0-9,]*\])' \|\| '(\[[0-9,]*\])'\) \}\}$")
+LR_PASSES = {"pull_request": 3, "push": 1}  # full test passes per event: shards x REPEAT_COUNT
+AGG_IF = "always() && (" + LR_IF + ")"
+AGG_RUN = """if [ "$SHARD_RESULT" != "success" ]; then
+  echo "::error::linux-repeat shards finished with result: $SHARD_RESULT"
+  exit 1
+fi
+"""
+AGG_JOB = {
+    "needs": "linux-repeat-shard",
+    "if": AGG_IF,
+    "runs-on": "ubuntu-24.04",
+    "permissions": {"contents": "read"},
+    "timeout-minutes": 5,
+    "steps": [{"name": "require every shard to succeed",
+               "env": {"SHARD_RESULT": "${{ needs.linux-repeat-shard.result }}"},
+               "run": AGG_RUN}],
+}
 LR_RUN = """failed=0
 for i in $(seq 1 "$REPEAT_COUNT"); do
   echo "::group::cargo test run $i of $REPEAT_COUNT"
@@ -122,16 +148,18 @@ WF_KEYS = {"name", "on", True, "permissions", "concurrency", "env", "jobs"}
 WF_ENV = {"PATH"}
 JOB_CONTRACT = {  # job id -> (allowed job keys, allowed job env keys, exact timeout or None)
     "check": ({"if", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 60),
-    LR_ID: ({"if", "permissions", "runs-on", "steps", "timeout-minutes", "env"},
+    LR_ID: ({"if", "permissions", "runs-on", "steps", "timeout-minutes", "env", "strategy"},
             {"CHELA_REQUIRE_CONFINEMENT", "REPEAT_COUNT"}, None),
+    AGG_ID: ({"if", "needs", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 5),
     "bench-separation": ({"if", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 5),
 }
-JOB_IFS = {DRAFT_GUARD, "github.event_name == 'pull_request'", LR_IF}
+JOB_IFS = {DRAFT_GUARD, "github.event_name == 'pull_request'", LR_IF, AGG_IF}
 STEP_IFS = set()  # no step-level `if:` is in use; `save-if` is a `with:` input, not an `if:`
 STEP_KEYS = {"name", "run", "uses", "with", "env", "shell"}
 STEP_SHELLS = {"vendor verify (digest + audit share one BLOBS.sha read \u2014 chela#84)": "bash"}
 STEP_ENV = {  # step label (name, else uses) -> allowed step env keys; other steps allow none
     "cargo test": {"CHELA_REQUIRE_CONFINEMENT"},
+    "require every shard to succeed": {"SHARD_RESULT"},
     "vendor verify (digest + audit share one BLOBS.sha read \u2014 chela#84)":
         {"EXPECTED_BLOBS_SHA256", "VENDOR_AUDIT_REQUIRE_UPSTREAM"},
     "vendor audit self-test": {"EXPECTED_BLOBS_SHA256"},
@@ -225,10 +253,15 @@ STEP_PINS_BENCH = {
     'bench separation self-test': '4e542d483669e33a45640f671ade1f539b4a0b20cf86f3c963d0258d504eef9b',
     'bench branch-rule self-test (chela#647)': 'ca5ecec91e02054b141faab5604680bc604a0db6485e9b8cf658f4d37f41eca7',
 }
-STEP_PINS = {"check": STEP_PINS_CHECK, LR_ID: STEP_PINS_LR, "bench-separation": STEP_PINS_BENCH}
+STEP_PINS_AGG = {
+    'require every shard to succeed': '8ecc6a26dd2f9f92b9166c382de886689b81bc83487577a52b562d58cfac0ab2',
+}
+STEP_PINS = {"check": STEP_PINS_CHECK, LR_ID: STEP_PINS_LR, AGG_ID: STEP_PINS_AGG,
+             "bench-separation": STEP_PINS_BENCH}
 JOB_PINS = {
     'check': 'a2716dab4a783dca855152cfcad03902b92209dcbbfc06e262d80e3af4b3755f',
-    'linux-repeat': 'e38465fa66163bd9e232967973eb2acdfa56fc108d4a0cc92be9e68b1628883d',
+    'linux-repeat-shard': 'bae26e2e92dff5ee18a85929cc8399bfc80d6393377f72d0f86f29b4487ad171',
+    'linux-repeat': 'ca47b119130ef5c32711e5cb66a063e8cd58d43c0424a333a4f0dca0faae05a2',
     'bench-separation': '22a6287ec143bde79e2f166f61fefb2cde3daca894f2be3194e7785464e0ee70',
 }
 WF_PINS = {
@@ -432,12 +465,26 @@ def check(docs):
         if lr.get("permissions") != {"contents": "read"}:
             found.append(f"G8 ci.yml {LR_ID}: permissions must be exactly contents: read, got {lr.get('permissions')!r}")
         tm = lr.get("timeout-minutes")
-        if not isinstance(tm, int) or isinstance(tm, bool) or not 54 <= tm <= 60:
-            found.append(f"G8 ci.yml {LR_ID}: timeout-minutes must be an int in 54..60 (50% over the measured 36m), got {tm!r}")
+        if not isinstance(tm, int) or isinstance(tm, bool) or not 25 <= tm <= 35:
+            found.append(f"G8 ci.yml {LR_ID}: timeout-minutes must be an int in 25..35 (about 1.9x the measured 16m shard), got {tm!r}")
         if "name" in lr:
             found.append(f"G8 ci.yml {LR_ID}: name: override ({lr['name']!r})")
         if TOKEN_RE.search(json.dumps(lr)):
             found.append(f"G8 ci.yml {LR_ID}: must not reference secrets, GITHUB_TOKEN, github.token or a token: input")
+        if lr.get("strategy") != LR_STRATEGY:
+            found.append(f"G8 ci.yml {LR_ID}: strategy must be exactly {LR_STRATEGY!r}, got {lr.get('strategy')!r}")
+        # Coverage property: the matrix expression is parsed, not only compared. Shards x
+        # REPEAT_COUNT must be 3 full passes on a pull_request and 1 on a push, on distinct shards.
+        mexpr = ((lr.get("strategy") or {}).get("matrix") or {}).get("shard")
+        mm = LR_MATRIX_RE.match(mexpr) if isinstance(mexpr, str) else None
+        rc = (lr.get("env") or {}).get("REPEAT_COUNT")
+        if not mm or not isinstance(rc, str) or not rc.isdigit():
+            found.append(f"G8 ci.yml {LR_ID}: coverage: matrix {mexpr!r} or REPEAT_COUNT {rc!r} is not parseable")
+        else:
+            for event, entries in (("pull_request", json.loads(mm.group(1))), ("push", json.loads(mm.group(2)))):
+                if len(set(entries)) != len(entries) or len(entries) * int(rc) != LR_PASSES[event]:
+                    found.append(f"G8 ci.yml {LR_ID}: coverage: {event} runs {len(set(entries))} shards x "
+                                 f"REPEAT_COUNT {rc}, must be {LR_PASSES[event]} full passes")
         lenv = lr.get("env") or {}
         if lenv.get("REPEAT_COUNT") != LR_REPEAT:
             found.append(f"G8 ci.yml {LR_ID}: env REPEAT_COUNT must be {LR_REPEAT!r}, got {lenv.get('REPEAT_COUNT')!r}")
@@ -453,6 +500,22 @@ def check(docs):
             use = step.get("uses") if isinstance(step, dict) else None
             if use is not None and not LR_ACTION.match(str(use)):
                 found.append(f"G8 ci.yml {LR_ID}: action {use!r} is not a 40-hex commit SHA pin")
+    # G13: the aggregate job `linux-repeat` (the required check context) is pinned whole: it needs
+    # exactly the shard job, runs under `always()` AND the same pull_request-non-draft-or-push
+    # guard (so a draft gets no run and a failed shard still reports), turns anything but
+    # `success` into a failure, reads the result through env (never `${{ }}` in `run:`), and has
+    # no checkout, cache, secret or token.
+    agg = jobs.get(AGG_ID)
+    if not isinstance(agg, dict):
+        found.append(f"G13 ci.yml: job {AGG_ID} is missing")
+    else:
+        if agg != AGG_JOB:
+            found.append(f"G13 ci.yml {AGG_ID}: the job must be exactly the pinned aggregate, got {agg!r}")
+        if TOKEN_RE.search(json.dumps(agg)):
+            found.append(f"G13 ci.yml {AGG_ID}: must not reference secrets, GITHUB_TOKEN, github.token or a token: input")
+        for st in agg.get("steps") or []:
+            if isinstance(st, dict) and "${{" in str(st.get("run", "")):
+                found.append(f"G13 ci.yml {AGG_ID}: a run: text must not interpolate ${{{{ }}}}")
     # G10: linux-repeat's setup steps are byte-identical to check's (no drift between the two
     # copies), every checkout drops the token from .git/config, and the vendor audit step gets
     # its upstreams fetched first and requires thclaws and claw-code (a missing upstream fails).
@@ -835,16 +898,16 @@ mutate("M54 linux-repeat skips a test by exact name again (chela#366)", CI,
 mutate("M55 linux-repeat --exact removed (substring skips)", CI, lr_run_edit(" --exact", ""), "G8")
 mutate("M56 linux-repeat skips a whole family by a substring", CI,
        lr_run_edit("-- --exact;", "-- --exact --skip run_summary;"), "G8")
-mutate("M57 linux-repeat REPEAT_COUNT 1 on a pull_request", CI,
-       lambda d: d["jobs"][LR_ID]["env"].__setitem__("REPEAT_COUNT", "1"), "G8")
-mutate("M58 linux-repeat REPEAT_COUNT 3 on push too", CI,
+mutate("M57 linux-repeat-shard REPEAT_COUNT 3 (9 passes on a pull_request)", CI,
        lambda d: d["jobs"][LR_ID]["env"].__setitem__("REPEAT_COUNT", "3"), "G8")
+mutate("M58 linux-repeat-shard REPEAT_COUNT back to the old per-event expression", CI,
+       lambda d: d["jobs"][LR_ID]["env"].__setitem__("REPEAT_COUNT", "${{ github.event_name == 'pull_request' && '3' || '1' }}"), "G8")
 mutate("M59 linux-repeat PR-only again (no threaded run on push to main)", CI,
        lr_set("if", "github.event_name == 'pull_request' && github.event.pull_request.draft == false"), "G8")
 mutate("M60 linux-repeat runs on a draft pull_request", CI,
        lr_set("if", "github.event_name == 'pull_request' || github.event_name == 'push'"), "G8")
-mutate("M61 linux-repeat timeout back to 45", CI, lr_set("timeout-minutes", 45), "G8")
-mutate("M62 linux-repeat timeout above the 60 cap", CI, lr_set("timeout-minutes", 90), "G8")
+mutate("M61 linux-repeat-shard timeout back to the old 60", CI, lr_set("timeout-minutes", 60), "G8")
+mutate("M62 linux-repeat-shard timeout below the 25 floor", CI, lr_set("timeout-minutes", 10), "G8")
 mutate("M63 linux-repeat cache saves (save-if dropped)", CI, lambda d: lr_cache(d)["with"].pop("save-if"), "G7")
 mutate("M64 linux-repeat cache save-if true", CI, lambda d: lr_cache(d)["with"].__setitem__("save-if", "true"), "G7")
 mutate("M65 linux-repeat cache gated with if", CI, lambda d: lr_cache(d).__setitem__("if", "always()"), "G7")
@@ -929,7 +992,62 @@ mutate("M101 check timeout raised to 1000", CI, set_job("check", "timeout-minute
 mutate("M102 defaults.run.shell on linux-repeat", CI, set_job(LR_ID, "defaults", {"run": {"shell": "bash {0}"}}), "G11")
 mutate("M103 container on linux-repeat", CI, set_job(LR_ID, "container", "evil:latest"), "G11")
 mutate("M104 needs on linux-repeat", CI, set_job(LR_ID, "needs", ["bench-separation"]), "G11")
-mutate("M105 strategy matrix on linux-repeat", CI, set_job(LR_ID, "strategy", {"matrix": {"x": [1]}}), "G11")
+# M105 (was: any matrix on linux-repeat is forbidden) is now: the shard matrix may not change.
+LR_STRAT = "${{ fromJSON(github.event_name == 'pull_request' && '%s' || '%s') }}"
+mutate("M105 shard matrix replaced by an unrelated one", CI,
+       set_job(LR_ID, "strategy", {"fail-fast": False, "matrix": {"x": [1]}}), "G8")
+mutate("M127 shard matrix has 2 shards on a pull_request", CI,
+       set_job(LR_ID, "strategy", {"fail-fast": False, "matrix": {"shard": LR_STRAT % ("[1,2]", "[1]")}}), "G8 ci.yml linux-repeat-shard: coverage")
+mutate("M128 shard matrix has 3 shards on a push to main", CI,
+       set_job(LR_ID, "strategy", {"fail-fast": False, "matrix": {"shard": LR_STRAT % ("[1,2,3]", "[1,2,3]")}}), "G8 ci.yml linux-repeat-shard: coverage")
+mutate("M129 shard matrix repeats a shard id (3 entries, 2 distinct)", CI,
+       set_job(LR_ID, "strategy", {"fail-fast": False, "matrix": {"shard": LR_STRAT % ("[1,1,2]", "[1]")}}), "G8 ci.yml linux-repeat-shard: coverage")
+mutate("M130 shard strategy fail-fast true", CI,
+       set_job(LR_ID, "strategy", {"fail-fast": True, "matrix": {"shard": LR_MATRIX}}), "G8")
+mutate("M131 shard strategy removed", CI, lambda d: d["jobs"][LR_ID].pop("strategy"), "G8")
+mutate("M132 shard strategy gains max-parallel", CI,
+       set_job(LR_ID, "strategy", {**LR_STRATEGY, "max-parallel": 1}), "G8")
+mutate("M133 shard matrix gains include", CI,
+       set_job(LR_ID, "strategy", {"fail-fast": False, "matrix": {"shard": LR_MATRIX, "include": [{"shard": 9}]}}), "G8")
+
+
+# G13: the aggregate job `linux-repeat`.
+def agg_set(key, value):
+    def edit(doc):
+        doc["jobs"][AGG_ID][key] = value
+    return edit
+
+
+def agg_step(doc):
+    return doc["jobs"][AGG_ID]["steps"][0]
+
+
+mutate("M134 aggregate removed (required context never reports)", CI, lambda d: d["jobs"].pop(AGG_ID), "G13")
+mutate("M135 aggregate if without the pull_request/push guard (runs on a draft)", CI,
+       agg_set("if", "always()"), "G13")
+mutate("M136 aggregate if without always() (skipped when a shard fails)", CI,
+       agg_set("if", LR_IF), "G13")
+mutate("M137 aggregate needs removed", CI, lambda d: d["jobs"][AGG_ID].pop("needs"), "G13")
+mutate("M138 aggregate needs another job", CI, agg_set("needs", "check"), "G13")
+mutate("M139 aggregate checks != failure instead of == success", CI,
+       lambda d: agg_step(d).__setitem__("run", agg_step(d)["run"].replace('!= "success"', '== "failure"')), "G13")
+mutate("M140 aggregate interpolates the result inside run:", CI,
+       lambda d: agg_step(d).__setitem__("run", agg_step(d)["run"].replace('"$SHARD_RESULT"', '"${{ needs.linux-repeat-shard.result }}"')), "G13 ci.yml linux-repeat: a run: text must not interpolate")
+mutate("M141 aggregate exits 0", CI,
+       lambda d: agg_step(d).__setitem__("run", agg_step(d)["run"].replace("exit 1", "exit 0")), "G13")
+mutate("M142 aggregate reads the wrong needs result", CI,
+       lambda d: agg_step(d)["env"].__setitem__("SHARD_RESULT", "${{ needs.check.result }}"), "G13")
+mutate("M143 aggregate gains a checkout step", CI,
+       lambda d: d["jobs"][AGG_ID]["steps"].insert(0, {"uses": "actions/checkout@" + "a" * 40}), "G13")
+mutate("M144 aggregate gains a cache step", CI,
+       lambda d: d["jobs"][AGG_ID]["steps"].append({"uses": "Swatinem/rust-cache@" + "a" * 40}), "G7")
+mutate("M145 aggregate step reads a secret", CI,
+       lambda d: agg_step(d)["env"].__setitem__("T", "${{ secrets.X }}"), "G13")
+mutate("M146 aggregate continue-on-error", CI, agg_set("continue-on-error", True), "G11")
+mutate("M147 aggregate renamed (required context lost)", CI, agg_set("name", "linux-repeat-ok"), "G13")
+mutate("M148 aggregate timeout raised", CI, agg_set("timeout-minutes", 60), "G11")
+mutate("M149 aggregate permissions widened", CI, agg_set("permissions", {"contents": "write"}), "G13")
+mutate("M150 aggregate on another runner", CI, agg_set("runs-on", "ubuntu-latest"), "G13")
 mutate("M106 extra rust-cache input (lookup-only)", CI,
        lambda d: lr_cache(d)["with"].__setitem__("lookup-only", "true"), "G11")
 mutate("M107 workflow-level defaults", CI, lambda d: d.__setitem__("defaults", {"run": {"shell": "bash {0}"}}), "G11")

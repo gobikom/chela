@@ -172,7 +172,7 @@ jobs:
       # both, so a later edit cannot stop the push save. `save-if` is the one allowed
       # condition: it saves ONLY on a ref that is main, so a PR run restores but never writes a cache. PR-written caches
       # (about 1 GB each) would otherwise fill the 10 GB repo quota and evict main's warm one
-      # (chela#362 review A Medium-1). `shared-key` makes `linux-repeat` restore this very
+      # (chela#362 review A Medium-1). `shared-key` makes `linux-repeat-shard` restore this very
       # cache (same key family: shared-key, runner image, rustc, lockfile hashes) instead of
       # starting cold on every PR. rust-cache exports CARGO_INCREMENTAL=0 (restore.ts), so
       # every run is non-incremental. Intentional (chela#195).
@@ -305,8 +305,9 @@ jobs:
           CHELA_REQUIRE_CONFINEMENT: "1"
         # Runner note (chela#362 review A Medium-2): this step is nextest, one process per test.
         # Env-mutating tests (chela#279) must also hold under plain `cargo test` (all tests of
-        # a binary in one process, threads). That runner is exercised by `linux-repeat`: x3 on
-        # every PR and x1 on every push to main. Whether `linux-repeat` is a required check
+        # a binary in one process, threads). That runner is exercised by the `linux-repeat-shard`
+        # jobs: 3 parallel shards of one pass on every PR and 1 on every push to main. The
+        # `linux-repeat` job aggregates them. Whether `linux-repeat` is a required check
         # is the operator's call (branch protection keys on the job id).
         # scripts/ci-test.sh: on the hosted runner (every event) it installs the pinned
         # cargo-nextest and runs `cargo nextest run --workspace --no-fail-fast` plus the
@@ -470,28 +471,34 @@ jobs:
       - name: ci-selftest-scope self-test (batch BCI)
         run: bash scripts/ci-selftest-scope.sh ci/test-ci-selftest-scope.sh
 
-  # chela#43: the "Linux run x3" verification, formerly a manual step on a self-hosted box, as a
-  # job on a GitHub-hosted VM. Builds the test binaries once, then runs the whole workspace test
-  # suite with plain `cargo test` (the threaded, one-process-per-binary runner: complementary
-  # to nextest in `check`, see the runner note there). REPEAT_COUNT is 3 on a pull_request and
-  # 1 on a push to main (the merge result still gets one threaded run; x3 is for PRs); any
-  # failing run fails the job. The runner is the literal `ubuntu-24.04`:
-  # ci/test-runs-on-split.sh (G8, G9) pins that, the `if:`, `permissions: contents: read`, the
-  # loop below (no `--skip`), and the absence of secrets. No secrets are passed to any step.
-  linux-repeat:
+  # chela#43: the "Linux run x3" verification, formerly a manual step on a self-hosted box, as
+  # jobs on GitHub-hosted VMs. Each shard builds the test binaries once, then runs the whole
+  # workspace test suite once with plain `cargo test` (the threaded, one-process-per-binary
+  # runner: complementary to nextest in `check`, see the runner note there). A pull_request
+  # fans out to 3 parallel shards on 3 fresh runners (3 full passes, same coverage as the
+  # former 3 sequential passes in one job); a push to main runs 1 shard (the merge result still
+  # gets one threaded run). `fail-fast: false` so every shard reports. The aggregate job
+  # `linux-repeat` below keeps the required check name and is green only if every shard
+  # succeeded. The runner is the literal `ubuntu-24.04`: ci/test-runs-on-split.sh (G8, G9, G13)
+  # pins that, the `if:`, `permissions: contents: read`, the matrix, the step text below (no
+  # `--skip`), and the absence of secrets. No secrets are passed to any step.
+  linux-repeat-shard:
     if: (github.event_name == 'pull_request' && github.event.pull_request.draft == false) || github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    # Measured on a cold hosted VM, PR event, same image: 35m59s (run 50974842293, 3 test runs
-    # of 10m33s to 10m43s) and 39m27s (run 50984036650, 3 runs of 11m46s to 12m03s). So 36 to
-    # 39.5 min, about 4m of it setup and build, and 10% run-to-run variance. 60m is 1.5x the
-    # slower one. A push to main runs one iteration (about 16m). workflow_dispatch does not
-    # run this job (the `if:` below names pull_request and push only).
-    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[1,2,3]' || '[1]') }}
+    # Measured on a cold hosted VM, PR event, same image: one test pass is 10m33s to 12m03s
+    # (runs 50974842293 and 50984036650) plus about 4m of setup and build, so a shard is about
+    # 15 to 16 min, with 10% run-to-run variance. 30m is about 1.9x that. workflow_dispatch does
+    # not run this job (the `if:` above names pull_request and push only).
+    timeout-minutes: 30
     env:
       CHELA_REQUIRE_CONFINEMENT: "1"
-      REPEAT_COUNT: ${{ github.event_name == 'pull_request' && '3' || '1' }}
+      REPEAT_COUNT: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -532,8 +539,8 @@ jobs:
           fi
       - name: build test binaries once
         run: cargo test --workspace --locked --no-fail-fast --no-run
-      # REPEAT_COUNT consecutive runs of the same binaries; all always run so the log shows
-      # which failed, and the step fails if any did.
+      # REPEAT_COUNT (1 per shard) consecutive runs of the same binaries; all always run so the
+      # log shows which failed, and the step fails if any did.
       # Nothing is skipped (chela#366): the threaded runner runs the same tests as `check`.
       # `--exact` stays so a future `--skip` is an equality match, not a substring one. G8 pins
       # this whole step text, so a changed loop count or exit status, or any added `--skip`,
@@ -551,6 +558,28 @@ jobs:
           done
           if [ "$failed" -ne 0 ]; then
             echo "::error::$failed of $REPEAT_COUNT runs failed"
+            exit 1
+          fi
+
+  # The required check context (branch protection requires `linux-repeat`): green only if every
+  # shard above succeeded. A failed, cancelled or skipped shard makes it red. `always()` so it
+  # still reports when a shard failed; the same `if:` guard as the shards keeps it from running
+  # on a draft pull_request. The result reaches the step through `env:`, never through `${{ }}`
+  # inside `run:`. No checkout, cache or secrets. ci/test-runs-on-split.sh (G13) pins the job.
+  linux-repeat:
+    needs: linux-repeat-shard
+    if: always() && ((github.event_name == 'pull_request' && github.event.pull_request.draft == false) || github.event_name == 'push')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - name: require every shard to succeed
+        env:
+          SHARD_RESULT: ${{ needs.linux-repeat-shard.result }}
+        run: |
+          if [ "$SHARD_RESULT" != "success" ]; then
+            echo "::error::linux-repeat shards finished with result: $SHARD_RESULT"
             exit 1
           fi
 
