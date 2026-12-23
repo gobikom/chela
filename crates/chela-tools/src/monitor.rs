@@ -1490,6 +1490,13 @@ fn build_finished_result(
         let redacted =
             chela_transport::scrub::credential_scrub_carry(&redacted, &mut pipe.pem_open);
         combined.extend_from_slice(redacted.as_bytes());
+        // chela#404: the stream ended inside a PEM block: say so, the rest was withheld.
+        if pipe.pem_open {
+            if combined.last().is_some_and(|b| *b != b'\n') {
+                combined.push(b'\n');
+            }
+            combined.extend_from_slice(chela_transport::scrub::PEM_NO_END_MARKER.as_bytes());
+        }
         dropped_final += buf.pending_bytes() + pipe.dropped_bytes();
     }
     let (exit_code, signal) = match status {
@@ -3157,10 +3164,176 @@ mod tests_isolation {
                 // The stream reads as the single-shot scrub of the whole text.
                 assert_eq!(
                     pages.concat(),
-                    chela_transport::scrub::credential_scrub(&input),
+                    r5_norm(&chela_transport::scrub::credential_scrub(&input)),
                     "{name} budget {budget}"
                 );
                 assert!(seen.contains("before"), "{name}");
+            }
+        }
+    }
+
+    /// The single-shot scrub writes the no-END note where a block runs to the end of the text;
+    /// a paged reader writes the plain marker there (its END may still come) and the finished
+    /// result appends the note. The normal form of the single-shot text compares them.
+    fn r5_norm(single_shot: &str) -> String {
+        single_shot.replace(
+            chela_transport::scrub::PEM_NO_END_MARKER,
+            "[REDACTED:private-key]",
+        )
+    }
+
+    // ---- chela#404 round 5: a header with ANY trailing text is an open block ----------------
+
+    const R5_SUFFIXES: [&str; 10] = [
+        "$",
+        "^M$",
+        "\x1b[0m",
+        "  # comment",
+        " 2026-12-24T10:00:00Z",
+        " ```",
+        " (key)",
+        ":",
+        " [pid 42]",
+        "",
+    ];
+
+    fn r5_key(suffix: &str, end: bool) -> String {
+        let mut t = format!("before\n-----BEGIN PRIVATE KEY-----{suffix}\n");
+        for i in 0..8 {
+            t.push_str(&format!("MIIEJ9kQ{i:03}{}{suffix}\n", "Zz09".repeat(10)));
+        }
+        if end {
+            t.push_str(&format!("-----END PRIVATE KEY-----{suffix}\nafter\n"));
+        }
+        t
+    }
+
+    #[test]
+    fn r5_a_header_with_trailing_text_leaks_no_body_through_check_handle() {
+        for suffix in R5_SUFFIXES {
+            for end in [true, false] {
+                let input = r5_key(suffix, end);
+                for budget in [100usize, 32_768] {
+                    let (pages, seen) = r4_view(&input, budget);
+                    let ctx = format!("{suffix:?} end={end} budget {budget}");
+                    assert!(
+                        !seen.contains("MIIEJ9kQ") && !seen.contains("Zz09"),
+                        "body visible: {ctx}"
+                    );
+                    assert_eq!(
+                        pages.concat(),
+                        r5_norm(&chela_transport::scrub::credential_scrub(&input)),
+                        "{ctx}"
+                    );
+                    assert!(seen.contains("before"), "{ctx}");
+                    assert_eq!(seen.contains("after"), end, "{ctx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r5_a_finished_result_masks_a_suffixed_header_and_says_when_the_end_never_came() {
+        for suffix in R5_SUFFIXES {
+            for end in [true, false] {
+                let input = r5_key(suffix, end);
+                let mut handle = disarmed_handle(BoundedBuffer::new());
+                handle.stdout_buf.lock().unwrap().push(input.as_bytes());
+                // A check that stops after the header, then the handoff.
+                let first = check_handle(&mut handle, 12).expect("check");
+                let result = finish(&mut handle);
+                let all = format!("{}{}", first.output, result.output);
+                let ctx = format!("{suffix:?} end={end}");
+                assert!(
+                    !all.contains("MIIEJ9kQ") && !all.contains("Zz09"),
+                    "{ctx}: {all:?}"
+                );
+                assert_eq!(
+                    all.contains(chela_transport::scrub::PEM_NO_END_MARKER),
+                    !end,
+                    "{ctx}: {all:?}"
+                );
+                assert!(all.contains("[REDACTED:private-key"), "{ctx}");
+                if end {
+                    assert!(all.contains("after"), "{ctx}: {all:?}");
+                }
+            }
+        }
+    }
+
+    /// A `grep -n "BEGIN PRIVATE KEY"` listing: a lone header with no END withholds the rest,
+    /// and the output says so. A documented trade-off, the safe direction.
+    #[test]
+    fn r5_a_listing_that_shows_a_lone_header_withholds_the_rest_and_says_so() {
+        let input = "a.pem:1:-----BEGIN PRIVATE KEY-----\nb.pem:1:-----BEGIN PRIVATE KEY-----\nc.txt:9:done\n";
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        handle.stdout_buf.lock().unwrap().push(input.as_bytes());
+        let first = check_handle(&mut handle, 32_768).expect("check");
+        let result = finish(&mut handle);
+        let all = format!("{}{}", first.output, result.output);
+        assert!(!all.contains("c.txt"), "{all:?}");
+        assert!(
+            all.ends_with(chela_transport::scrub::PEM_NO_END_MARKER),
+            "{all:?}"
+        );
+    }
+
+    /// For ANY input the paged monitor output is the single-shot scrub (modulo the no-END note,
+    /// which the paged reader appends when the stream ends).
+    #[test]
+    fn r5_property_paged_output_equals_the_single_shot_scrub() {
+        let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![11, 2_026, 777_001, 5_150, 8_086, 6_502]);
+        let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40);
+        let gh = format!("ghp_{}", "J9kQ".repeat(9));
+        let pool: Vec<String> = [
+            "plain output line",
+            "-----BEGIN PRIVATE KEY-----",
+            "-----BEGIN RSA PRIVATE KEY-----$",
+            "  -----BEGIN OPENSSH PRIVATE KEY-----\x1b[0m",
+            "2026-12-24 INFO -----BEGIN PRIVATE KEY----- [pid 42]",
+            "let k = \"-----BEGIN PRIVATE KEY-----\\n\";",
+            "k = '-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0B' + z",
+            "{\"k\":\"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0B\",\"x\":1}",
+            "MIIEJ9kQZz09Zz09Zz09Zz09Zz09Zz09Zz09",
+            "MIIEJ9kQZz09Zz09Zz09$",
+            "-----END PRIVATE KEY-----",
+            "-----END RSA PRIVATE KEY-----$",
+            "token ",
+            "// -----BEGIN PRIVATE KEY----- is the header",
+            "\"-----BEGIN PRIVATE KEY-----\" and \"-----END PRIVATE KEY-----\"",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .chain([format!("ghp token {gh}"), format!("x {gh}")])
+        .collect();
+        for seed in seeds {
+            let mut state = seed;
+            let mut next = move |n: u64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % n
+            };
+            for run in 0..runs {
+                let n = 1 + next(30) as usize;
+                let mut input = String::new();
+                for _ in 0..n {
+                    input.push_str(&pool[next(pool.len() as u64) as usize]);
+                    input.push_str(if next(4) == 0 { "\r\n" } else { "\n" });
+                }
+                let budget = 20 + next(400) as usize;
+                let (pages, _) = r4_view(&input, budget);
+                assert_eq!(
+                    pages.concat(),
+                    r5_norm(&chela_transport::scrub::credential_scrub(&input)),
+                    "seed {seed} run {run} budget {budget} input {input:?}"
+                );
             }
         }
     }
@@ -3221,7 +3394,7 @@ mod tests_isolation {
                 );
                 assert_eq!(
                     pages.concat(),
-                    chela_transport::scrub::credential_scrub(&input),
+                    r5_norm(&chela_transport::scrub::credential_scrub(&input)),
                     "seed {seed} run {run}"
                 );
             }

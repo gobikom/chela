@@ -1425,7 +1425,7 @@ mod tests {
     fn tool_result_masks_a_pem_block_even_without_its_end_marker() {
         let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(4);
         let out = masked(&format!("-----BEGIN PRIVATE KEY-----\n{body}"));
-        assert_eq!(out, "[REDACTED:private-key]");
+        assert_eq!(out, chela_transport::scrub::PEM_NO_END_MARKER);
     }
 
     #[test]
@@ -1718,7 +1718,8 @@ mod tests {
             text.push_str(&format!("{prefix}-----END {kind}-----{eol}after line{eol}"));
             (text, format!("{start}{eol}after line{eol}"), true)
         } else {
-            (text, start, false)
+            let note = chela_transport::scrub::PEM_NO_END_MARKER;
+            (text, start.replace("[REDACTED:private-key]", note), false)
         }
     }
 
@@ -1754,12 +1755,51 @@ mod tests {
 
     #[test]
     fn r4_credential_free_source_with_inline_pem_literals_keeps_every_byte_but_the_header() {
-        let src = "const A: &str = \"-----BEGIN PRIVATE KEY-----\\n\";\nfn main() {\n    println!(\"hi\");\n}\n// -----BEGIN RSA PRIVATE KEY----- in a comment, then code\nlet z = 1;\n";
+        let src = "const A: &str = \"-----BEGIN PRIVATE KEY-----\\n\";\nfn main() {\n    println!(\"hi\");\n}\n// a comment, then code\nlet z = 1;\n";
         let out = masked(src);
         assert_eq!(
             out,
             src.replace("-----BEGIN PRIVATE KEY-----", "[REDACTED:private-key]")
-                .replace("-----BEGIN RSA PRIVATE KEY-----", "[REDACTED:private-key]")
         );
+    }
+
+    // ---- chela#404 round 5: a header with trailing text is an open block ---------------------
+
+    #[test]
+    fn r5_a_header_with_trailing_text_leaks_no_body_through_tool_result_or_append() {
+        let note = chela_transport::scrub::PEM_NO_END_MARKER;
+        for suffix in [
+            "$",
+            "^M$",
+            "\x1b[0m",
+            "  # comment",
+            " 2026-12-24T10:00:00Z",
+            " ```",
+            " (key)",
+            ":",
+        ] {
+            for end in [true, false] {
+                let mut text = format!("before\n-----BEGIN PRIVATE KEY-----{suffix}\n");
+                for i in 0..6 {
+                    text.push_str(&format!("MIIEJ9kQ{i:03}{}{suffix}\n", "Zz09".repeat(10)));
+                }
+                if end {
+                    text.push_str(&format!("-----END PRIVATE KEY-----{suffix}\nafter\n"));
+                }
+                let want = if end {
+                    format!("before\n[REDACTED:private-key]{suffix}\nafter\n")
+                } else {
+                    format!("before\n{note}")
+                };
+                assert_eq!(masked(&text), want, "{suffix:?} end={end}");
+                let mut m = ConversationMessage::tool_result("i", "bash", "head\n", false);
+                m.append_tool_result_text(&text);
+                assert_eq!(
+                    result_output(&m),
+                    format!("head\n{want}"),
+                    "append {suffix:?}"
+                );
+            }
+        }
     }
 }
