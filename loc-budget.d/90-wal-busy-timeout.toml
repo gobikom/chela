@@ -1,0 +1,3 @@
+# chela#162 item 90 (loc_bump): busy_timeout before WAL on a new sessions.db, bounded BUSY-only retry for the WAL switch, unique make_token. chela-context 12451 to 12471.
+[budgets]
+chela-context = 20

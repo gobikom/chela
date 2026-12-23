@@ -2283,9 +2283,27 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
 const SPEND_SET: &str =
     "spend_usd=?3, spend_calls=?4, spend_usage_missing_calls=?5, spend_unpriced_calls=?6";
 
+/// SQLite does not run the busy handler for the journal-mode change, so racing first opens of a
+/// new file can still see BUSY: retry that code only (<= 50 x 20 ms), any other error as is.
+fn enable_wal(db: &Connection) -> Result<()> {
+    let mut tries = 0;
+    loop {
+        match db.pragma_update(None, "journal_mode", "WAL") {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy && tries < 50 =>
+            {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            other => return Ok(other?),
+        }
+    }
+}
+
 fn init_db(db: &Connection) -> Result<()> {
-    db.pragma_update(None, "journal_mode", "WAL")?;
+    // chela#162 item 90: the timeout comes first so the WAL switch on a brand-new file waits.
     db.pragma_update(None, "busy_timeout", 5000)?;
+    enable_wal(db)?;
     db.execute_batch(r#"
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, model TEXT NOT NULL, cwd TEXT NOT NULL, status TEXT DEFAULT 'active', task_count INTEGER DEFAULT 0, owner_token TEXT, heartbeat_at TEXT, subprocess_session_id TEXT);
 CREATE TABLE IF NOT EXISTS messages (rowid INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), message_id INTEGER NOT NULL, message_json TEXT NOT NULL, plain_text TEXT NOT NULL, turn_number INTEGER, created_at TEXT NOT NULL, UNIQUE(session_id, message_id));
@@ -3129,11 +3147,14 @@ fn insert_fresh_row(db: &Connection, model: &str, cwd: &str, owner_token: &str) 
 }
 
 fn make_token() -> String {
+    // A per-process counter keeps two threads in the same nanosecond from minting one id.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("{}-{nanos}", std::process::id())
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{seq}", std::process::id())
 }
 
 #[cfg(test)]
@@ -3143,6 +3164,33 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("chela-store-{name}-{}", make_token()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("sessions.db")
+    }
+
+    /// chela#162 item 90: several threads opening one brand-new sessions.db at once must all
+    /// succeed (the WAL switch runs under the busy timeout, not before it).
+    #[test]
+    fn concurrent_first_open_of_new_db_all_succeed() {
+        const THREADS: usize = 8;
+        for round in 0..20 {
+            let path = temp_db(&format!("first-open-{round}"));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let (path, barrier) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        SessionStore::open_or_create(&path, "m", "/tmp/chela-first-open")
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join()
+                    .unwrap()
+                    .unwrap_or_else(|e| panic!("round {round}: concurrent first open failed: {e}"));
+            }
+        }
     }
 
     /// Serialises tests that hold an in-process scratch copy, so the eight-slot
