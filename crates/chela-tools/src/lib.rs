@@ -2180,6 +2180,8 @@ impl ChelaToolExecutor {
                     Some("output_limit") => ResultStatus::OutputLimit,
                     Some("output_read_error") => ResultStatus::ReadError,
                     Some("reap_failed") => ResultStatus::ReapFailed,
+                    // chela#394: a time limit is its own status; a user interrupt is not.
+                    Some("timeout") => ResultStatus::Timeout,
                     _ if out.interrupted => ResultStatus::Interrupted,
                     None => ResultStatus::Clean,
                     Some(code) => {
@@ -13184,7 +13186,8 @@ mod bux3_display_tests {
         assert_eq!(status(Some("exit_code:3"), false), ResultStatus::Exit(3));
         assert_eq!(status(Some("exit_code:x"), false), ResultStatus::Unknown);
         assert_eq!(status(Some("signal:9"), false), ResultStatus::Signal(9));
-        assert_eq!(status(Some("timeout"), true), ResultStatus::Interrupted);
+        assert_eq!(status(Some("timeout"), true), ResultStatus::Timeout);
+        assert_eq!(status(Some("interrupted"), true), ResultStatus::Interrupted);
         assert_eq!(status(Some("odd"), false), ResultStatus::Unknown);
         // An incomplete capture or a failed reap also sets `interrupted`; the label stays.
         assert_eq!(

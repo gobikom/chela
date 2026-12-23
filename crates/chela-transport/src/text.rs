@@ -102,6 +102,8 @@ pub enum ResultStatus {
     Clean,
     Exit(i32),
     Signal(i32),
+    /// chela#394: the command hit its time limit.
+    Timeout,
     Interrupted,
     OutputLimit,
     ReadError,
@@ -117,6 +119,7 @@ impl ResultStatus {
             Self::Clean => return None,
             Self::Exit(n) => format!("exit {n}"),
             Self::Signal(n) => format!("signal {n}"),
+            Self::Timeout => "timed out".into(),
             Self::Interrupted => "interrupted".into(),
             Self::OutputLimit => "output limit".into(),
             Self::ReadError => "read error".into(),
@@ -129,7 +132,7 @@ impl ResultStatus {
     #[must_use]
     pub fn failed(self) -> bool {
         matches!(self, Self::Exit(n) if n != 0)
-            || matches!(self, Self::Signal(_) | Self::Interrupted)
+            || matches!(self, Self::Signal(_) | Self::Timeout | Self::Interrupted)
     }
 
     /// The outcome is not known (shown as `!`).
@@ -3812,10 +3815,11 @@ fn fit_run_reason(reason: &str, room: usize) -> Option<String> {
     if fitted == reason {
         return (!fitted.is_empty()).then_some(fitted);
     }
-    let label = reason
-        .split(": ")
-        .next()
-        .filter(|l| l.starts_with("exit ") || l.starts_with("signal ") || *l == "interrupted");
+    let label = reason.split(": ").next().filter(|l| {
+        l.starts_with("exit ")
+            || l.starts_with("signal ")
+            || matches!(*l, "interrupted" | "timed out")
+    });
     match label {
         Some(l) if fitted.starts_with(&format!("{l}:")) || fitted.starts_with(&format!("{l}…")) => {
             Some(fitted)
@@ -8442,6 +8446,18 @@ mod bux_goldens {
         let mcp = shown(ResultStatus::Clean, lines(&[&long], 0));
         printed(&mut r, "c3", "mcp__srv__get", "{}", &long, &mcp);
         r
+    }
+
+    /// chela#394: a time limit has its own fixed label and counts as a failure.
+    #[test]
+    fn result_status_timeout_label_and_failure() {
+        assert_eq!(ResultStatus::Timeout.label().as_deref(), Some("timed out"));
+        assert!(ResultStatus::Timeout.failed());
+        assert!(!ResultStatus::Timeout.unknown());
+        assert_eq!(
+            fit_run_reason("timed out: some long reason", 12).as_deref(),
+            Some("timed out:…")
+        );
     }
 
     /// The G3-T2 screen: exit 3 (stderr first; the text says `exit 99`), signal 9, interrupted.

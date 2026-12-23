@@ -421,7 +421,13 @@ resume(session_id) -> session                           # reattach from SQLite s
   own instruction files: the flag does not reach it. `--self-test` reads cwd files only,
   with no global layers and no git status snapshot.
 - **Event schema (stream-json, one JSON object per line):** `turn_start`, `thinking`,
-  `tool_call {id, name, input}`, `tool_result {id, output, is_error}`,
+  `tool_call {id, name, input}`, `tool_result {id, output, is_error, status?}` (chela#394: `status` is the call's structured
+  outcome, so a client need not parse `output`: `{code}` with `code` one of `ok`,
+  `exit` (adds `exit`, the integer exit code), `signal` (adds `signal`, the integer),
+  `timeout`, `interrupted`, `blocked` (a policy engine refused the call) or `error`; fixed
+  words and integers only, never output text, and absent when nothing is known. `exit` and
+  `timeout` come from a bash result, `error` also covers an incomplete capture and any other
+  failed call, and a sandbox refusal is `error`, not `blocked`),
   `policy_block {policy_id, reason}`, `policy_evaluated {tool_name, verdict:
   allow|deny|deny_terminal, policy_id, reason?, input_summary?}` (one per tool-call policy
   outcome; `policy_id` is the deciding engine's id, e.g. `chain`, `allow-all` or `headless`),
