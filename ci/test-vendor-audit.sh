@@ -695,11 +695,36 @@ for i in reversed(n): del lines[i]
 open(p, "w", encoding="utf-8").write("\n".join(lines))
 PY
 pt_expect_fail "runtime/hooks.rs with no verdict anywhere" "support module absent from PATCHES.md: runtime/hooks.rs"
-mkdir -p "$PT_TREE/patches.d"
-printf '| 2026-01-02 | vendor/MANIFEST.md | runtime/hooks.rs mentioned here with no verdict word | probe |\n' > "$PT_TREE/patches.d/8001-hooks.md"
-pt_expect_fail "runtime/hooks.rs named in a fragment without a verdict" "no verdict on that line: runtime/hooks.rs"
-printf '| 2026-01-02 | vendor/MANIFEST.md | runtime/hooks.rs verdict: DELETE | probe |\n' > "$PT_TREE/patches.d/8001-hooks.md"
-if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d (b): a verdict carried by a fragment must satisfy the verdict check"; pt_run; exit 1; fi
+# r4 (r427b M): a fragment supplies a verdict ONLY when the module is an exact plain file-cell token
+# of that fragment AND a verdict word stands alone in its change cell. The token must exist, so the
+# probe tree carries a runtime/hooks.rs file (and an xruntime/hooks.rs.bak look-alike).
+mkdir -p "$PT_TREE/patches.d" "$PT_TREE/runtime" "$PT_TREE/xruntime"
+: > "$PT_TREE/runtime/hooks.rs"; : > "$PT_TREE/xruntime/hooks.rs.bak"
+pt_vfrag() { printf '%s\n' "$1" > "$PT_TREE/patches.d/8001-hooks.md"; }
+pt_vfrag '| 2026-01-02 | runtime/hooks.rs | mentioned here with no verdict word | probe |'
+pt_expect_fail "runtime/hooks.rs as a token with no verdict" "support module absent from PATCHES.md: runtime/hooks.rs"
+pt_vfrag '| 2026-01-02 | vendor/MANIFEST.md | runtime/hooks.rs verdict: DELETE | probe |'
+pt_expect_fail "module and verdict only in the change text, not the file cell" "support module absent from PATCHES.md: runtime/hooks.rs"
+pt_vfrag '| 2026-01-02 | runtime/hooks.rs | changed | not a STUB |'
+pt_expect_fail "verdict word only in the why cell" "support module absent from PATCHES.md: runtime/hooks.rs"
+pt_vfrag '| 2026-01-02 | xruntime/hooks.rs.bak | REWRITE | probe |'
+pt_expect_fail "xruntime/hooks.rs.bak with REWRITE (module only as a substring)" "support module absent from PATCHES.md: runtime/hooks.rs"
+pt_vfrag '| 2026-01-02 | runtime/hooks.rs | the hooks were DELETED here | probe |'
+pt_expect_fail "DELETED is not the whole word DELETE" "support module absent from PATCHES.md: runtime/hooks.rs"
+pt_vfrag '| 2026-01-02 | runtime/hooks.rs | UNSTUBBED again | probe |'
+pt_expect_fail "UNSTUBBED is not the whole word STUB" "support module absent from PATCHES.md: runtime/hooks.rs"
+rm -f "$PT_TREE/runtime/hooks.rs"
+pt_vfrag '| 2026-01-02 | removed:runtime/hooks.rs | DELETE | probe |'
+pt_expect_fail "removed:<module> carrying a verdict word" "support module absent from PATCHES.md: runtime/hooks.rs"
+: > "$PT_TREE/runtime/hooks.rs"
+pt_vfrag '| 2026-01-02 | runtime/hooks.rs | verdict: DELETE (call sites stripped) | probe |'
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d (b): an exact module token with a whole-word verdict must satisfy the verdict check"; pt_run; exit 1; fi
+# Dates follow the legacy reader's 20xx rule.
+pt_vfrag '| 1999-01-02 | vendor/MANIFEST.md | runtime/hooks.rs DELETE | probe |'
+pt_expect_fail "a 1999 date" "not a '| YYYY-MM-DD"
+pt_vfrag '| 2100-01-02 | vendor/MANIFEST.md | c | w |'
+pt_expect_fail "a 2100 date" "not a '| YYYY-MM-DD"
+rm -rf "$PT_TREE/runtime" "$PT_TREE/xruntime"
 
 # (c) Fragment shape. Each case plants ONE defect in an otherwise valid fragment.
 GOOD_ROW='| 2026-01-02 | vendor/MANIFEST.md | change text | why text |'

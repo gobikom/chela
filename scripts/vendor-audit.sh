@@ -62,10 +62,11 @@ P_DIG=0123456789
 P_LOW=abcdefghijklmnopqrstuvwxyz
 P_CELL="[^| ]([^|]*[^| ])?"  # one cell: never empty, never whitespace-only, no inner '|'
 P_NAME_RE="^[${P_DIG}]+-[${P_LOW}${P_DIG}][${P_LOW}${P_DIG}-]*\\.md\$"
-P_ROW_RE="^\\| [${P_DIG}]{4}-(0[1-9]|1[012])-(0[1-9]|[12][${P_DIG}]|3[01]) \\| ${P_CELL} \\| ${P_CELL} \\| ${P_CELL} \\|\$"
+P_ROW_RE="^\\| 20[${P_DIG}]{2}-(0[1-9]|1[012])-(0[1-9]|[12][${P_DIG}]|3[01]) \\| ${P_CELL} \\| ${P_CELL} \\| ${P_CELL} \\|\$"
 PATCHES_DIR=patches.d
-PATCHES_LOG=""
+PATCHES_LOG=""  # PATCHES.md only (legacy rows, legacy substring matching, history semantics unchanged: #164)
 PATCHES_FRAG_PATHS=""  # newline list: the plain (non-removed:) file-cell tokens of every valid fragment
+PATCHES_FRAG_CHANGES=""  # newline list of "<plain token><TAB><change cell>", one per plain token of a fragment
 [ -f "$PATCHES" ] && PATCHES_LOG=$(cat "$PATCHES")
 patches_frag_check() { # $1 = regular file; prints the reason and returns 1 when it is not a valid fragment
   local f=$1 line n tok y m d dim
@@ -127,7 +128,7 @@ patches_load_fragments() { # appends every valid fragment row to PATCHES_LOG; fa
   if [ -L "$PATCHES_DIR" ] || [ ! -d "$PATCHES_DIR" ]; then
     fail "$PATCHES_DIR exists but is not a plain directory"; return 0
   fi
-  local path name nnn why n=0 line cell toks tok
+  local path name nnn why n=0 line cell chg toks tok
   local seen_nnn=" "  # ' <number>:<name> ...', an associative array would need bash 4
   while IFS= read -r -d '' path; do
     name=${path#"$PATCHES_DIR"/}
@@ -141,14 +142,16 @@ patches_load_fragments() { # appends every valid fragment row to PATCHES_LOG; fa
     esac
     seen_nnn+="$nnn:$name "
     if ! why=$(patches_frag_check "$path"); then fail "$PATCHES_DIR/$name: $why"; continue; fi
-    PATCHES_LOG+=$'\n'$(cat "$path")
+    # Fragment rows are NOT appended to PATCHES_LOG: every read of a fragment is by exact token
+    # (PATCHES_FRAG_PATHS for the dated check, PATCHES_FRAG_CHANGES for the verdict check), never
+    # by substring over the merged text. `removed:` tokens are skipped everywhere: they grant nothing.
     # The file cell was validated above, so each token is a strict path or removed:<path>.
     IFS= read -r line < "$path" || true
-    cell=${line:15}; cell=${cell%% | *}
+    cell=${line:15}; chg=${cell#* | }; chg=${chg%% | *}; cell=${cell%% | *}
     IFS=',' read -ra toks <<<"$cell"
     for tok in ${toks[@]+"${toks[@]}"}; do
       tok=${tok#"${tok%%[! ]*}"}; tok=${tok%"${tok##*[! ]}"}
-      case $tok in removed:*) ;; *) PATCHES_FRAG_PATHS+=$tok$'\n' ;; esac
+      case $tok in removed:*) ;; *) PATCHES_FRAG_PATHS+=$tok$'\n'; PATCHES_FRAG_CHANGES+=$tok$'\t'$chg$'\n' ;; esac
     done
     n=$((n + 1))
   done < <(LC_ALL=C find "$PATCHES_DIR" -mindepth 1 -maxdepth 1 -print0 | LC_ALL=C sort -z)
@@ -467,10 +470,22 @@ runtime/usage.rs runtime/session.rs runtime/sandbox.rs runtime/json.rs"
 # every verdict row and watching it pass. Requiring name AND verdict on the same line is
 # what the check always claimed to be doing.
 VERDICT_RE='(REWRITE|DELETE|STUB|COPY|RE-POINTED)'
+# Legacy PATCHES.md lines: unchanged matching. A fragment row counts only when the module is an
+# EXACT plain file-cell token of that fragment and a verdict word stands alone (whole word) in its
+# change cell (chela#419 r4; verdict vocabulary as VERDICT_RE). Verdict words in the why cell, the
+# module only as a substring of another token, and removed:<module> grant nothing.
+VERDICT_WORD_RE="(^|[^A-Za-z0-9_-])${VERDICT_RE}(\$|[^A-Za-z0-9_-])"
 verdict_count=0
 for module in $SUPPORT_MODULES; do
   module_lines=$(grep -F "$module" <<<"$PATCHES_LOG" || true)
-  if [ -z "$module_lines" ]; then
+  frag_verdict=0
+  while IFS=$'\t' read -r ftok fchg; do
+    [ "$ftok" = "$module" ] || continue
+    if [[ "$fchg" =~ $VERDICT_WORD_RE ]]; then frag_verdict=1; break; fi
+  done <<<"$PATCHES_FRAG_CHANGES"
+  if [ "$frag_verdict" -eq 1 ]; then
+    verdict_count=$((verdict_count + 1))
+  elif [ -z "$module_lines" ]; then
     fail "support module absent from PATCHES.md: $module"
   elif ! grep -qE "$VERDICT_RE" <<<"$module_lines"; then
     fail "support module named in PATCHES.md but with no verdict on that line: $module"
