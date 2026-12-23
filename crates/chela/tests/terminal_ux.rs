@@ -185,3 +185,300 @@ fn near_miss_command_piped_is_unchanged() {
     );
     assert!(!stderr.contains("did you mean"));
 }
+
+// ---- chela doctor (chela#425) ----
+
+mod doctor {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    const KEY_ENVS: [&str; 8] = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "GLM_API_KEY",
+        "CHATGPT_CODEX_TOKEN",
+        "GROK_SUB_TOKEN",
+        "DEEPSEEK_API_KEY",
+        "OPENCODE_API_KEY",
+    ];
+    const BASE_ENVS: [&str; 7] = [
+        "ANTHROPIC_BASE_URL",
+        "OPENAI_BASE_URL",
+        "GLM_BASE_URL",
+        "CHATGPT_CODEX_BASE_URL",
+        "GROK_SUB_BASE_URL",
+        "DEEPSEEK_BASE_URL",
+        "OPENCODE_BASE_URL",
+    ];
+    const FUTURE: i64 = 4_102_444_800;
+
+    struct Sandbox {
+        root: tempfile::TempDir,
+        home: PathBuf,
+    }
+
+    impl Sandbox {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().canonicalize().unwrap();
+            for dir in ["home", "chela-home", "cwd", "tmp"] {
+                fs::create_dir(path.join(dir)).unwrap();
+            }
+            let home = path.join("chela-home");
+            #[cfg(unix)]
+            set_mode(&home, 0o700);
+            Self { root, home }
+        }
+
+        fn command(&self, args: &[&str]) -> Command {
+            let root = self.home.parent().unwrap();
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+            cmd.args(args)
+                .current_dir(root.join("cwd"))
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", root.join("home"))
+                .env("CHELA_HOME", &self.home)
+                .env("TMPDIR", root.join("tmp"));
+            cmd
+        }
+
+        fn write(&self, relative: &str, contents: &str) {
+            let path = self.home.join(relative);
+            let parent = path.parent().unwrap();
+            fs::create_dir_all(parent).unwrap();
+            #[cfg(unix)]
+            set_mode(parent, 0o700);
+            fs::write(&path, contents).unwrap();
+            #[cfg(unix)]
+            set_mode(&path, 0o600);
+        }
+
+        fn device_auth(&self, provider: &str, canary: &str) {
+            self.write(
+                &format!("{provider}-auth/default.json"),
+                &format!(
+                    "{{\"access_token\":\"{canary}-a\",\"refresh_token\":\"{canary}-r\",\"account_id\":\"{canary}-id\",\"expires_at\":{FUTURE}}}"
+                ),
+            );
+        }
+
+        /// Every path under the sandbox with its bytes and (on unix) its mode.
+        fn snapshot(&self) -> BTreeMap<PathBuf, (Vec<u8>, u32)> {
+            fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, (Vec<u8>, u32)>) {
+                for entry in fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    let meta = fs::symlink_metadata(&path).unwrap();
+                    #[cfg(unix)]
+                    let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+                    #[cfg(not(unix))]
+                    let mode = 0;
+                    if meta.is_dir() {
+                        out.insert(path.clone(), (Vec::new(), mode));
+                        walk(&path, out);
+                    } else {
+                        out.insert(path.clone(), (fs::read(&path).unwrap(), mode));
+                    }
+                }
+            }
+            let mut out = BTreeMap::new();
+            walk(self.root.path(), &mut out);
+            out
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn run(mut cmd: Command, code: i32) -> Output {
+        let out = cmd.output().expect("run chela");
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{cmd:?}\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    fn stdout(out: &Output) -> String {
+        String::from_utf8(out.stdout.clone()).unwrap()
+    }
+
+    fn canary(label: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("chela-canary-{label}-{nanos:x}-{}", std::process::id())
+    }
+
+    /// V10: an empty home is not ready, says what to do, and the command writes nothing.
+    #[test]
+    fn doctor_in_an_empty_home_is_not_ready_and_writes_nothing() {
+        let s = Sandbox::new();
+        let before = s.snapshot();
+        let out = run(s.command(&["doctor"]), 1);
+        assert_eq!(s.snapshot(), before, "doctor created or changed a file");
+        let text = stdout(&out);
+        assert!(
+            out.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.starts_with("chela "), "{text}");
+        assert!(
+            text.contains(
+                "config     $CHELA_HOME/config.json (not found, built-in defaults in use)"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("\nproviders\n"), "{text}");
+        for provider in ["anthropic", "codex", "grok", "openai"] {
+            assert!(text.contains(&format!("  {provider}")), "{text}");
+        }
+        let next = text.lines().last().unwrap();
+        assert!(next.starts_with("next: "), "{text}");
+        assert!(
+            next.starts_with("next: set ") && next.contains("_API_KEY"),
+            "{next}"
+        );
+        assert!(text.contains("chela-tui not installed"), "{text}");
+    }
+
+    /// V10: the sibling check looks next to the running executable only: a copy of `chela`
+    /// with a `chela-tui` file beside it reports the terminal UI as installed, and a
+    /// `chela-tui` on `PATH` alone does not.
+    #[test]
+    fn doctor_finds_chela_tui_next_to_the_executable_and_nowhere_else() {
+        let s = Sandbox::new();
+        let on_path = s.root.path().join("on-path");
+        fs::create_dir(&on_path).unwrap();
+        fs::write(on_path.join("chela-tui"), "").unwrap();
+        let mut cmd = s.command(&["doctor"]);
+        cmd.env("PATH", &on_path);
+        assert!(stdout(&run(cmd, 1)).contains("chela-tui not installed"));
+
+        let install = s.root.path().join("install");
+        fs::create_dir(&install).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_chela"), install.join("chela")).unwrap();
+        fs::write(install.join("chela-tui"), "").unwrap();
+        let mut cmd = Command::new(install.join("chela"));
+        cmd.arg("doctor")
+            .env_clear()
+            .env("HOME", s.root.path().join("home"))
+            .env("CHELA_HOME", &s.home);
+        assert!(stdout(&run(cmd, 1)).contains("terminal   chela-tui installed"));
+    }
+
+    /// V10: a signed-in provider for the configured model is ready, exit 0.
+    #[test]
+    fn doctor_is_ready_when_the_models_provider_is_signed_in() {
+        let s = Sandbox::new();
+        s.write("config.json", "{\"model\":\"chatgpt-codex/gpt-x\"}");
+        s.device_auth("codex", "chela-canary-ready");
+        let before = s.snapshot();
+        let out = run(s.command(&["doctor"]), 0);
+        assert_eq!(s.snapshot(), before);
+        let text = stdout(&out);
+        assert!(text.contains("(found)"), "{text}");
+        assert!(
+            text.contains("model      chatgpt-codex/gpt-x  -> provider codex"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  codex      signed in (device_auth)"),
+            "{text}"
+        );
+        assert!(text.ends_with("next: run chela\n"), "{text}");
+        // The same home signed out of that provider: not ready, and the step is the login.
+        let signed_out = Sandbox::new();
+        signed_out.write("config.json", "{\"model\":\"chatgpt-codex/gpt-x\"}");
+        let text = stdout(&run(signed_out.command(&["doctor"]), 1));
+        assert!(text.ends_with("next: chela login codex\n"), "{text}");
+    }
+
+    /// V10: a bad form is a one-line usage error, exit 2, and `--help` still wins.
+    #[test]
+    fn doctor_rejects_extra_arguments_and_help_wins() {
+        let s = Sandbox::new();
+        let out = run(s.command(&["doctor", "extra"]), 2);
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(stderr, "chela: supported: `doctor`\n");
+        let help = run(s.command(&["doctor", "--help"]), 0);
+        assert_eq!(help.stdout, run(s.command(&["--help"]), 0).stdout);
+    }
+
+    /// V11: no planted secret, in the environment or in any file the doctor reads, is printed;
+    /// neither is the sandbox path. Covers a healthy config, a broken one and a broken store.
+    #[test]
+    fn doctor_never_prints_a_planted_secret() {
+        let key = canary("env");
+        let base = canary("base");
+        let (oauth, codex, grok, cfg) = (
+            canary("oauth"),
+            canary("codex"),
+            canary("grok"),
+            canary("config"),
+        );
+        let secrets = [&key, &base, &oauth, &codex, &grok, &cfg];
+        for variant in ["healthy", "broken-config", "broken-store"] {
+            let s = Sandbox::new();
+            s.write(
+                "credentials.json",
+                &if variant == "broken-store" {
+                    format!("{{ not json {oauth}")
+                } else {
+                    format!(
+                        "{{\"oauth\":{{\"accessToken\":\"{oauth}-a\",\"refreshToken\":\"{oauth}-r\",\"expiresAt\":{FUTURE}}}}}"
+                    )
+                },
+            );
+            s.device_auth("codex", &codex);
+            s.device_auth("grok", &grok);
+            s.write(
+                "config.json",
+                &if variant == "broken-config" {
+                    format!("{{ \"model\": \"{cfg}\", ")
+                } else {
+                    format!("{{\"model\":\"claude-sonnet-5\",\"note\":\"{cfg}\"}}")
+                },
+            );
+            let mut cmd = s.command(&["doctor"]);
+            for name in KEY_ENVS {
+                cmd.env(name, &key);
+            }
+            for name in BASE_ENVS {
+                cmd.env(name, format!("http://127.0.0.1:9/{base}"));
+            }
+            let before = s.snapshot();
+            let out = cmd.output().expect("run chela");
+            assert!(
+                matches!(out.status.code(), Some(0 | 1)),
+                "{variant}: {:?}",
+                out.status
+            );
+            assert_eq!(s.snapshot(), before, "{variant}: doctor wrote a file");
+            let home = s.home.to_str().unwrap();
+            for stream in [&out.stdout, &out.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                for needle in secrets.iter().map(|secret| secret.as_str()).chain([home]) {
+                    assert!(!text.contains(needle), "{variant}: doctor leaked {needle}");
+                }
+            }
+            if variant == "broken-config" {
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(text.contains("could not be loaded"), "{text}");
+                assert_eq!(out.status.code(), Some(1));
+            }
+        }
+    }
+}
