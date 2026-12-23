@@ -252,16 +252,27 @@ fn clean_user_code(value: &str) -> Option<String> {
 }
 
 /// An `https` URL pinned to the issuer's registrable `domain`: the parsed host is the domain or
-/// one of its subdomains and the port is the default one, so a server-supplied URL cannot send
+/// one of its subdomains (no empty label) and the port is the default one, so a server-supplied URL cannot send
 /// the person to another site (chela#396). The printed string is the parsed copy.
 fn pinned_uri(value: &str, domain: &str) -> Option<String> {
+    // A control or invisible character inside the URL is refused, not deleted (edge
+    // whitespace is trimmed): deleting one could turn `evil.com<TAB>.x.ai` into a real host.
+    if value.trim().chars().any(is_hidden) {
+        return None;
+    }
     let url = normalise_https(value, MAX_FIELD)?;
     let host = url.host_str()?;
     let on_domain = host == domain
         || host
             .strip_suffix(domain)
             .is_some_and(|front| front.ends_with('.'));
-    (url.port().is_none() && on_domain).then(|| url.to_string())
+    let whole_labels = host.split('.').all(|label| !label.is_empty());
+    (url.port().is_none() && on_domain && whole_labels).then(|| url.to_string())
+}
+
+/// The Grok verification URL for the text login, pinned like the JSON one (chela#396).
+pub(crate) fn grok_verification_uri(value: &str) -> Option<String> {
+    pinned_uri(value, chela_providers::grok_auth::GROK_VERIFY_DOMAIN)
 }
 
 /// The parsed `https` URL (punycode, ASCII, at most `cap` bytes once printed), or `None`.
@@ -291,8 +302,10 @@ fn normalise_https(value: &str, cap: usize) -> Option<url::Url> {
 }
 
 /// The poll's failure as a fixed code. A timeout is the only Auth text told apart, and a
-/// transport failure (`ApiError::Http`) is `network_error`; every other poll error (rejected,
-/// 5xx cap, malformed token response) is `exchange_failed`.
+/// transport failure (`ApiError::Http` that is a connect, timeout or request error, in practice
+/// the final token exchange: the poll retries those until the deadline) is `network_error`;
+/// every other poll error (rejected, 5xx cap, a response body that does not decode) is
+/// `exchange_failed`.
 fn classify_poll_error(error: &ApiError) -> &'static str {
     match error {
         ApiError::Auth(message)
@@ -300,7 +313,8 @@ fn classify_poll_error(error: &ApiError) -> &'static str {
         {
             "timed_out"
         }
-        ApiError::Http(_) => "network_error",
+        // Only a transport failure; a body that could not be decoded stays `exchange_failed`.
+        ApiError::Http(e) if e.is_connect() || e.is_timeout() || e.is_request() => "network_error",
         _ => "exchange_failed",
     }
 }
@@ -824,11 +838,7 @@ mod tests {
         let idn = idn.as_str();
         assert!(idn.is_ascii() && idn.starts_with("https://xn--"), "{idn}");
         let (exit, text, _) = drive(
-            start_with(
-                "ABCD-1234",
-                "https://auth.example.test/d\r\n\u{200b}\u{202e}",
-                Ok(auth()),
-            ),
+            start_with("ABCD-1234", "https://auth.example.test/d\r\n", Ok(auth())),
             Ok(()),
         );
         assert_eq!(exit, 0);
@@ -836,7 +846,9 @@ mod tests {
         assert_eq!(first["user_code"], "ABCD-1234");
         assert_eq!(first["verification_uri"], "https://auth.example.test/d");
         assert!(text.chars().all(|c| !is_hidden(c) || c == '\n'), "{text:?}");
-        let url = clean_uri("https://auth.example.test/\u{202e}txt\u{200b}").unwrap();
+        let url =
+            normalise_https("https://auth.example.test/\u{202e}txt\u{200b}", MAX_FIELD).unwrap();
+        let url = url.as_str();
         assert_eq!(url, "https://auth.example.test/txt");
     }
 
@@ -1817,5 +1829,77 @@ mod tests {
             events.iter().all(|e| e["provider"] == CLAUDE_LABEL),
             "{events:?}"
         );
+    }
+
+    /// A real decode error: a reachable local server answers 200 with a body that is not JSON.
+    fn decode_error() -> ApiError {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.read(&mut [0_u8; 1024]);
+                let body = "not json";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime
+            .block_on(async {
+                let response = chela_rpc::tls::client_builder()
+                    .build()
+                    .unwrap()
+                    .get(format!("http://127.0.0.1:{port}/"))
+                    .send()
+                    .await
+                    .unwrap();
+                response.json::<serde_json::Value>().await
+            })
+            .expect_err("not json");
+        ApiError::Http(error)
+    }
+
+    #[test]
+    fn a_body_that_does_not_decode_stays_exchange_failed() {
+        let error = decode_error();
+        assert!(matches!(&error, ApiError::Http(e) if e.is_decode()));
+        assert_eq!(classify_poll_error(&error), "exchange_failed");
+    }
+
+    #[test]
+    fn the_text_login_pins_the_grok_url_like_the_json_login() {
+        for ok in [
+            "https://accounts.x.ai/device?user_code=AB",
+            "https://x.ai/d",
+        ] {
+            assert!(grok_verification_uri(ok).is_some(), "{ok}");
+        }
+        for bad in [
+            "https://evil.example/device",
+            "https://x.ai.evil.example/d",
+            "http://accounts.x.ai/d",
+            "https://accounts.x.ai:8443/d",
+        ] {
+            assert!(grok_verification_uri(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn empty_labels_and_hidden_characters_inside_the_url_are_refused_not_repaired() {
+        for bad in [
+            "https://.x.ai/d",
+            "https://a..x.ai/d",
+            "https://evil.com\t.x.ai/d",
+            "https://accounts.x.ai/d\u{200b}",
+            "https://acc\u{202e}ounts.x.ai/d",
+            "https://accounts.x.ai/\u{ad}d",
+        ] {
+            assert!(pinned_uri(bad, "x.ai").is_none(), "{bad:?}");
+        }
+        assert!(pinned_uri(" https://accounts.x.ai/d\r\n", "x.ai").is_some());
     }
 }

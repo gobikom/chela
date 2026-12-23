@@ -763,4 +763,33 @@ mod tests {
         let jwt = jwt_with_claims(serde_json::json!({ "exp": 1 }));
         assert!(extract_account_id(&jwt).is_err());
     }
+
+    /// chela#396: the final exchange step, end to end against loopback. A refused connection
+    /// is a transport failure; a 200 whose body is not JSON is a decode failure. The CLI maps
+    /// the first to `network_error` and the second to `exchange_failed`.
+    #[test]
+    fn exchange_code_tells_a_transport_failure_from_an_undecodable_body() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let client = || chela_rpc::tls::client_builder().build().expect("client");
+        let refused = runtime
+            .block_on(exchange_code(
+                "http://127.0.0.1:1",
+                client(),
+                "c".into(),
+                "v".into(),
+            ))
+            .expect_err("refused");
+        assert!(
+            matches!(&refused, ApiError::Http(e) if e.is_connect()),
+            "{refused:?}"
+        );
+        let issuer = serve_script(vec![("200 OK", "not json".to_string())]);
+        let garbled = runtime
+            .block_on(exchange_code(&issuer, client(), "c".into(), "v".into()))
+            .expect_err("garbled");
+        assert!(
+            matches!(&garbled, ApiError::Http(e) if e.is_decode()),
+            "{garbled:?}"
+        );
+    }
 }

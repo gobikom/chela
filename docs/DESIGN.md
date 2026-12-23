@@ -265,8 +265,7 @@ Each `--json` status command prints one JSON object followed by a newline.
   stored even if stdout closes afterwards, and then only the `login_complete` write fails, exit
   1), then exactly one terminal event, `login_complete` or `login_failed` (`code`, `retryable`;
   `provider` is omitted for an unknown name). Codes: `device_code_request_failed`,
-  `provider_response_invalid`, `exchange_failed`, `network_error` (the exchange could not reach
-  the issuer or the transport failed), `timed_out` (all exit 3), `store_locked`,
+  `provider_response_invalid`, `exchange_failed`, `network_error` (the final token exchange could not reach the issuer: a connect, timeout or request failure; connect and timeout errors while polling keep retrying until the deadline and end as `timed_out`, and a response body that does not decode is `exchange_failed`), `timed_out` (all exit 3), `store_locked`,
   `store_unsafe`, `store_write_failed`, `internal_error` (exit 10), `unsupported_provider`
   (exit 2: API-key providers have no stored login). A
   response body, device code, token or path is never printed, and nothing is stored before the
