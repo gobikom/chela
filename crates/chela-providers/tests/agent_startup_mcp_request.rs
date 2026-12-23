@@ -77,6 +77,7 @@ printf '%s\n' '{{"type":"result","session_id":"s1","subtype":"success"}}'
     let request = ApiRequest {
         system_prompt: Vec::new(),
         task_state: None,
+        ledger_block: None,
         messages: vec![ConversationMessage::user_text("say hi")],
     };
     let outcome = session
