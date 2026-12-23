@@ -1372,6 +1372,203 @@ impl AgentSession {
         }
     }
 
+    /// chela#1478: the one `control_request` handler, for the turn loop and the startup loop.
+    async fn answer_control_request(
+        &mut self,
+        v: &Value,
+        bridge: &mut dyn chela_kernel::BridgeToolHandler,
+        events: &mut Vec<AssistantEvent>,
+    ) -> Result<(), RuntimeError> {
+        let request_id = v
+            .get("request_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let subtype = v
+            .pointer("/request/subtype")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        if subtype == "mcp_message" {
+            let mcp_msg = v
+                .pointer("/request/message")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let method = mcp_msg.get("method").and_then(Value::as_str).unwrap_or("");
+            let mcp_id = mcp_msg.get("id").cloned().unwrap_or(Value::Null);
+
+            let mcp_response = match method {
+                "initialize" => {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": mcp_id,
+                        "result": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": {
+                                "name": "chela",
+                                "version": chela_transport::BUILD_VERSION,
+                            },
+                        },
+                    })
+                }
+                "notifications/initialized" => {
+                    json!({ "jsonrpc": "2.0", "id": mcp_id, "result": {} })
+                }
+                "tools/list" => {
+                    let tools = bridge.list_tools();
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": mcp_id,
+                        "result": {
+                            "tools": tools.iter().map(|t| json!({
+                                "name": t.bridge_name,
+                                "description": t.description,
+                                "inputSchema": t.input_schema,
+                            })).collect::<Vec<_>>()
+                        }
+                    })
+                }
+                "tools/call" => {
+                    let params = mcp_msg.get("params").cloned().unwrap_or(Value::Null);
+                    let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                    let arguments = params
+                        .get("arguments")
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "{}".to_string());
+
+                    match bridge.call_tool(tool_name, &arguments) {
+                        chela_kernel::BridgeCallResult::Ok(output) => {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": mcp_id,
+                                "result": {
+                                    "content": [{"type": "text", "text": output}],
+                                    "isError": false,
+                                }
+                            })
+                        }
+                        chela_kernel::BridgeCallResult::ToolError(msg) => {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": mcp_id,
+                                "result": {
+                                    "content": [{"type": "text", "text": msg}],
+                                    "isError": true,
+                                }
+                            })
+                        }
+                        chela_kernel::BridgeCallResult::PolicyDenied { policy_id, reason } => {
+                            events.push(AssistantEvent::SubprocessPolicyBlock {
+                                policy_id,
+                                reason: reason.clone(),
+                            });
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": mcp_id,
+                                "result": {
+                                    "content": [{"type": "text", "text": reason}],
+                                    "isError": true,
+                                }
+                            })
+                        }
+                        chela_kernel::BridgeCallResult::PolicyDeniedTerminal {
+                            policy_id,
+                            reason,
+                        } => {
+                            events.push(AssistantEvent::SubprocessPolicyBlock {
+                                policy_id: policy_id.clone(),
+                                reason: reason.clone(),
+                            });
+                            let deny_resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": mcp_id,
+                                "result": {
+                                    "content": [{"type": "text", "text": reason}],
+                                    "isError": true,
+                                }
+                            });
+                            let response = json!({
+                                "type": "control_response",
+                                "response": {
+                                    "request_id": request_id,
+                                    "subtype": "success",
+                                    "response": { "mcp_response": deny_resp }
+                                }
+                            });
+                            if let Err(e) =
+                                self.stdin.write_all(response.to_string().as_bytes()).await
+                            {
+                                eprintln!(
+                                    "[agent_sdk] warning: could not send terminal-deny \
+                                     response to subprocess: {e}"
+                                );
+                            }
+                            let _ = self.stdin.write_all(b"\n").await;
+                            if let Err(e) = self.child.start_kill() {
+                                eprintln!(
+                                    "[agent_sdk] warning: start_kill failed after \
+                                     terminal policy denial: {e}"
+                                );
+                            }
+                            return Err(RuntimeError::policy_blocked(&policy_id, &reason));
+                        }
+                    }
+                }
+                _ => {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": mcp_id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("unsupported method '{method}'"),
+                        }
+                    })
+                }
+            };
+
+            let response = json!({
+                "type": "control_response",
+                "response": {
+                    "request_id": request_id,
+                    "subtype": "success",
+                    "response": { "mcp_response": mcp_response }
+                }
+            });
+            if let Err(e) = self.stdin.write_all(response.to_string().as_bytes()).await {
+                return Err(RuntimeError::new(format!(
+                    "agent_sdk: failed to write control_response: {e}"
+                )));
+            }
+            if let Err(e) = self.stdin.write_all(b"\n").await {
+                return Err(RuntimeError::new(format!(
+                    "agent_sdk: failed to write control_response newline: {e}"
+                )));
+            }
+        } else {
+            eprintln!("{}", unsupported_subtype_line(subtype));
+            let error_response = json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "error",
+                    "request_id": request_id,
+                    "error": {
+                        "code": -32601,
+                        "message": format!(
+                            "unsupported control_request subtype: {subtype}"
+                        )
+                    }
+                }
+            });
+            let _ = self
+                .stdin
+                .write_all(error_response.to_string().as_bytes())
+                .await;
+            let _ = self.stdin.write_all(b"\n").await;
+        }
+        Ok(())
+    }
+
     /// Core turn handler: init handshake (if needed), send user text, stream response.
     async fn send_turn_text(
         &mut self,
@@ -1382,6 +1579,7 @@ impl AgentSession {
         let mut line_buf = String::new();
         (self.turn_sent, self.turn_model_output, self.turn_rejected) = (false, false, false);
         self.turn_calls.clear();
+        let mut events: Vec<AssistantEvent> = Vec::new();
 
         if !self.initialized {
             let init_req = json!({
@@ -1442,6 +1640,11 @@ impl AgentSession {
                     );
                     continue;
                 };
+                // chela#1478: claude asks about the MCP bridge before it answers ours.
+                if v.get("type").and_then(Value::as_str) == Some("control_request") {
+                    self.answer_control_request(&v, bridge, &mut events).await?;
+                    continue;
+                }
                 if v.get("type").and_then(Value::as_str) == Some("control_response") {
                     let success = v.get("success").and_then(Value::as_bool).unwrap_or(true);
                     if !success {
@@ -1485,7 +1688,6 @@ impl AgentSession {
             .map_err(|e| RuntimeError::new(format!("agent_sdk: write user newline: {e}")))?;
         self.turn_sent = true;
 
-        let mut events: Vec<AssistantEvent> = Vec::new();
         let mut latest_turn_usage: Option<TokenUsage> = None;
         // R11: each stream's current call (index), keyed by `parent_tool_use_id`.
         let mut streams: Vec<(Option<String>, usize)> = Vec::new();
@@ -1762,202 +1964,7 @@ impl AgentSession {
                     }
                 }
                 "control_request" => {
-                    let request_id = v
-                        .get("request_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let subtype = v
-                        .pointer("/request/subtype")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-
-                    if subtype == "mcp_message" {
-                        let mcp_msg = v
-                            .pointer("/request/message")
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        let method = mcp_msg.get("method").and_then(Value::as_str).unwrap_or("");
-                        let mcp_id = mcp_msg.get("id").cloned().unwrap_or(Value::Null);
-
-                        let mcp_response = match method {
-                            "initialize" => {
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": mcp_id,
-                                    "result": {
-                                        "protocolVersion": "2024-11-05",
-                                        "capabilities": { "tools": {} },
-                                        "serverInfo": {
-                                            "name": "chela",
-                                            "version": chela_transport::BUILD_VERSION,
-                                        },
-                                    },
-                                })
-                            }
-                            "notifications/initialized" => {
-                                json!({ "jsonrpc": "2.0", "id": mcp_id, "result": {} })
-                            }
-                            "tools/list" => {
-                                let tools = bridge.list_tools();
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": mcp_id,
-                                    "result": {
-                                        "tools": tools.iter().map(|t| json!({
-                                            "name": t.bridge_name,
-                                            "description": t.description,
-                                            "inputSchema": t.input_schema,
-                                        })).collect::<Vec<_>>()
-                                    }
-                                })
-                            }
-                            "tools/call" => {
-                                let params = mcp_msg.get("params").cloned().unwrap_or(Value::Null);
-                                let tool_name =
-                                    params.get("name").and_then(Value::as_str).unwrap_or("");
-                                let arguments = params
-                                    .get("arguments")
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_else(|| "{}".to_string());
-
-                                match bridge.call_tool(tool_name, &arguments) {
-                                    chela_kernel::BridgeCallResult::Ok(output) => {
-                                        json!({
-                                            "jsonrpc": "2.0",
-                                            "id": mcp_id,
-                                            "result": {
-                                                "content": [{"type": "text", "text": output}],
-                                                "isError": false,
-                                            }
-                                        })
-                                    }
-                                    chela_kernel::BridgeCallResult::ToolError(msg) => {
-                                        json!({
-                                            "jsonrpc": "2.0",
-                                            "id": mcp_id,
-                                            "result": {
-                                                "content": [{"type": "text", "text": msg}],
-                                                "isError": true,
-                                            }
-                                        })
-                                    }
-                                    chela_kernel::BridgeCallResult::PolicyDenied {
-                                        policy_id,
-                                        reason,
-                                    } => {
-                                        events.push(AssistantEvent::SubprocessPolicyBlock {
-                                            policy_id,
-                                            reason: reason.clone(),
-                                        });
-                                        json!({
-                                            "jsonrpc": "2.0",
-                                            "id": mcp_id,
-                                            "result": {
-                                                "content": [{"type": "text", "text": reason}],
-                                                "isError": true,
-                                            }
-                                        })
-                                    }
-                                    chela_kernel::BridgeCallResult::PolicyDeniedTerminal {
-                                        policy_id,
-                                        reason,
-                                    } => {
-                                        events.push(AssistantEvent::SubprocessPolicyBlock {
-                                            policy_id: policy_id.clone(),
-                                            reason: reason.clone(),
-                                        });
-                                        let deny_resp = json!({
-                                            "jsonrpc": "2.0",
-                                            "id": mcp_id,
-                                            "result": {
-                                                "content": [{"type": "text", "text": reason}],
-                                                "isError": true,
-                                            }
-                                        });
-                                        let response = json!({
-                                            "type": "control_response",
-                                            "response": {
-                                                "request_id": request_id,
-                                                "subtype": "success",
-                                                "response": { "mcp_response": deny_resp }
-                                            }
-                                        });
-                                        if let Err(e) = self
-                                            .stdin
-                                            .write_all(response.to_string().as_bytes())
-                                            .await
-                                        {
-                                            eprintln!(
-                                                "[agent_sdk] warning: could not send terminal-deny \
-                                                 response to subprocess: {e}"
-                                            );
-                                        }
-                                        let _ = self.stdin.write_all(b"\n").await;
-                                        if let Err(e) = self.child.start_kill() {
-                                            eprintln!(
-                                                "[agent_sdk] warning: start_kill failed after \
-                                                 terminal policy denial: {e}"
-                                            );
-                                        }
-                                        return Err(RuntimeError::policy_blocked(
-                                            &policy_id, &reason,
-                                        ));
-                                    }
-                                }
-                            }
-                            _ => {
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": mcp_id,
-                                    "error": {
-                                        "code": -32601,
-                                        "message": format!("unsupported method '{method}'"),
-                                    }
-                                })
-                            }
-                        };
-
-                        let response = json!({
-                            "type": "control_response",
-                            "response": {
-                                "request_id": request_id,
-                                "subtype": "success",
-                                "response": { "mcp_response": mcp_response }
-                            }
-                        });
-                        if let Err(e) = self.stdin.write_all(response.to_string().as_bytes()).await
-                        {
-                            return Err(RuntimeError::new(format!(
-                                "agent_sdk: failed to write control_response: {e}"
-                            )));
-                        }
-                        if let Err(e) = self.stdin.write_all(b"\n").await {
-                            return Err(RuntimeError::new(format!(
-                                "agent_sdk: failed to write control_response newline: {e}"
-                            )));
-                        }
-                    } else {
-                        eprintln!("{}", unsupported_subtype_line(subtype));
-                        let error_response = json!({
-                            "type": "control_response",
-                            "response": {
-                                "subtype": "error",
-                                "request_id": request_id,
-                                "error": {
-                                    "code": -32601,
-                                    "message": format!(
-                                        "unsupported control_request subtype: {subtype}"
-                                    )
-                                }
-                            }
-                        });
-                        let _ = self
-                            .stdin
-                            .write_all(error_response.to_string().as_bytes())
-                            .await;
-                        let _ = self.stdin.write_all(b"\n").await;
-                    }
+                    self.answer_control_request(&v, bridge, &mut events).await?;
                 }
                 "result" => {
                     if let Some(sid) = v.get("session_id").and_then(Value::as_str) {

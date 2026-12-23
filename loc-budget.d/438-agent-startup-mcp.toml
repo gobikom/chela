@@ -1,0 +1,3 @@
+# chela#438: the startup loop answers claude's MCP control_request through the one handler the turn loop uses. chela-providers 12990 -> 12996 (+6). Measured via scripts/loc-gate.sh on base 8e1ba093 plus this change.
+[budgets]
+chela-providers = 6
