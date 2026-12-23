@@ -728,9 +728,10 @@ jobs:
           fi
 
   # Goodhart guard 3 (approved plan): the executor must not be able to edit the benchmark
-  # that grades it. PR-only — a push to main has no meaningful base to diff against.
+  # that grades it. PR-only — a push to main has no meaningful base to diff against — and
+  # skipped on a draft PR like the other gates (chela#329); it runs when the PR is marked ready.
   bench-separation:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
     # agent-devops#1109: GitHub-hosted, not self-hosted. This job never compiles — a git
     # diff and a bash self-test, 0.4 min end to end — and it was queuing behind `check` on
     # the two shared self-hosted runners (p90 36.6 min, max 55.9 min measured 2026-11-16).
