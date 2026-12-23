@@ -12,6 +12,7 @@
 //! reaching for a truncation constant in this file, the logic belongs one crate down.
 
 pub mod main_compat;
+pub mod plan_snapshot;
 pub mod scrub;
 pub mod session_spool;
 pub mod text;
@@ -504,6 +505,21 @@ pub enum Event {
         step_id: Option<String>,
         status: String,
     },
+    /// chela#34: the agent's plan as a full snapshot. `revision` only rises (a replay
+    /// repeats it); `task` and `turn` say what it belongs to; every `turn_end` is preceded
+    /// by a snapshot with no `pending` or `in_progress` step left. See
+    /// [`plan_snapshot`] and docs/DESIGN.md.
+    Plan {
+        schema: u32,
+        revision: u64,
+        task: Option<u32>,
+        turn: u32,
+        steps: Vec<plan_snapshot::PlanStepWire>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        replay: bool,
+    },
     /// chela#651 P1a-int: an interrupt arrived while a tool that cannot be
     /// pre-empted runs; the turn ends `interrupted` when that tool returns.
     InterruptPending {
@@ -933,6 +949,7 @@ impl Event {
             Self::AttachChanged { .. } => "attach_changed",
             Self::InputRejected { .. } => "input_rejected",
             Self::AttachRejected { .. } => "attach_rejected",
+            Self::Plan { .. } => "plan",
         }
     }
 }
@@ -1040,6 +1057,31 @@ fn wire_safe(event: &Event) -> std::borrow::Cow<'_, Event> {
             message: scrub::scrub_one_line(message),
             class: class.clone(),
         }),
+        // chela#34: a second scrub of each plan title (idempotent defence in depth).
+        Event::Plan {
+            schema,
+            revision,
+            task,
+            turn,
+            steps,
+            truncated,
+            replay,
+        } => std::borrow::Cow::Owned(Event::Plan {
+            schema: *schema,
+            revision: *revision,
+            task: *task,
+            turn: *turn,
+            steps: steps
+                .iter()
+                .map(|s| plan_snapshot::PlanStepWire {
+                    id: s.id.clone(),
+                    title: scrub::scrub_one_line(&s.title),
+                    status: s.status,
+                })
+                .collect(),
+            truncated: *truncated,
+            replay: *replay,
+        }),
         _ => std::borrow::Cow::Borrowed(event),
     }
 }
@@ -1102,6 +1144,8 @@ pub struct StreamEmitter {
     /// see that field's doc.
     log_failed: Arc<AtomicBool>,
     strict: Arc<Mutex<StrictDelivery>>,
+    /// chela#34: revision and latest snapshot of the `plan` event.
+    plan: Arc<Mutex<plan_snapshot::PlanState>>,
 }
 
 impl StreamEmitter {
@@ -1184,6 +1228,7 @@ impl StreamEmitter {
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            plan: Arc::default(),
             log_failed: Arc::new(AtomicBool::new(false)),
             strict: Arc::default(),
         }
@@ -1224,6 +1269,7 @@ impl StreamEmitter {
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            plan: Arc::default(),
             log_failed: Arc::new(AtomicBool::new(false)),
             strict: Arc::default(),
         })
@@ -1272,6 +1318,7 @@ impl StreamEmitter {
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            plan: Arc::default(),
             log_failed: Arc::new(AtomicBool::new(log_failed)),
             strict: Arc::default(),
         }
@@ -1342,6 +1389,7 @@ impl StreamEmitter {
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            plan: Arc::default(),
             log_failed: Arc::new(AtomicBool::new(false)),
             strict: Arc::default(),
         }
@@ -1415,6 +1463,7 @@ impl StreamEmitter {
         // see the scrubbed event.
         let safe = wire_safe(event);
         let event: &Event = &safe;
+        self.plan_observe(event);
         let recorder = {
             let strict = self.lock_strict();
             if strict.sealed {
@@ -3185,6 +3234,7 @@ mod tests {
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            plan: Arc::default(),
             log_failed: Arc::new(AtomicBool::new(false)),
             strict: Arc::default(),
         };
@@ -3228,6 +3278,7 @@ mod tests {
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            plan: Arc::default(),
             log_failed: Arc::new(AtomicBool::new(false)),
             strict: Arc::default(),
         };
@@ -3267,6 +3318,7 @@ mod tests {
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            plan: Arc::default(),
             log_failed: Arc::new(AtomicBool::new(false)),
             strict: Arc::default(),
         };
@@ -3308,6 +3360,7 @@ mod tests {
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            plan: Arc::default(),
             log_failed: Arc::new(AtomicBool::new(false)),
             strict: Arc::default(),
         };
@@ -3471,6 +3524,7 @@ mod tests {
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            plan: Arc::default(),
             log_failed: Arc::new(AtomicBool::new(false)),
             strict: Arc::default(),
         };
@@ -3567,6 +3621,7 @@ mod tests {
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            plan: Arc::default(),
             log_failed: Arc::new(AtomicBool::new(false)),
             strict: Arc::default(),
         };
@@ -3639,6 +3694,7 @@ mod tests {
             delivery_failed: Arc::new(AtomicBool::new(false)),
             spool_failed: Arc::new(AtomicBool::new(false)),
             last_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            plan: Arc::default(),
             log_failed: Arc::new(AtomicBool::new(true)),
             strict: Arc::default(),
         };
