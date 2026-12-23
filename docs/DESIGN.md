@@ -474,8 +474,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     set, because no `plan` precedes the first `task_start`; a plan restored by `--continue`
     or a retry is held and emitted just before the first `turn_start`, so it carries the
     number of the task that is starting. In `--session-dir` (attach) mode `task_start` is
-    never emitted (chela#417), so `task` stays `null` until that is fixed and the held plan
-    goes out at the first `turn_start` with `task: null`; there a client keys on the latest
+    never emitted (chela#417), so `task` stays `null` until that is fixed; the first
+    offer before any `turn_start` is held and goes out at that `turn_start` with `task: null`,
+    and later offers go out at once; there a client keys on the latest
     `revision`, since every snapshot is full and the latest wins. Where `task` is set it is
     the ownership key: the latest `plan` is kept after its task ends, so a `plan`
     whose `task` is older than the current task is history, not the current plan; `turn` is

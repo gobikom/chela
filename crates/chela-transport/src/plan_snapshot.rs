@@ -60,7 +60,8 @@ pub(crate) struct PlanState {
     task: Option<u32>,
     turn: u32,
     latest: Option<Latest>,
-    /// A `task_start` has been seen; nothing is emitted before it.
+    /// A `task_start` or a `turn_start` has been seen; nothing is emitted before the first.
+    /// `--session-dir` mode emits no `task_start` (chela#417), so a `turn_start` opens it too.
     started: bool,
     /// The last `turn_end` closed the plan; nothing is emitted until the next `turn_start`.
     closed: bool,
@@ -178,6 +179,7 @@ impl StreamEmitter {
                 if let Some((steps, truncated)) = state.deferred.take() {
                     self.plan_commit(&mut state, steps, truncated);
                 }
+                state.started = true;
             }
             Event::TurnEnd { stop_reason, .. } => self.plan_close(stop_reason),
             _ => {}
@@ -424,6 +426,24 @@ mod tests {
             .map(|e| e["type"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(types, ["task_start", "plan", "turn_start"]);
+    }
+
+    /// r4: with no `task_start` at all (`--session-dir` mode), the first `turn_start` opens
+    /// the gate: later offers go out at once with `task: null`, and `turn_end` closes them.
+    #[test]
+    fn no_task_start_turn_start_opens_the_gate() {
+        let (emitter, sink) = fresh();
+        emitter.emit_lossy(&Event::TurnStart { turn: 1 });
+        emitter.plan_snapshot(items(&[("a", Pending)]));
+        assert_eq!(sink.plans().len(), 1);
+        emitter.plan_snapshot(items(&[("a", InProgress)]));
+        assert_eq!(sink.plans().len(), 2);
+        emitter.emit_lossy(&turn_end("done"));
+        let plans = sink.plans();
+        assert_eq!(plans.len(), 3);
+        assert!(plans.iter().all(|p| p["task"].is_null()));
+        assert_eq!(plans[2]["steps"][0]["status"], "skipped");
+        assert_eq!(plans[2]["revision"], 3);
     }
 
     /// r2 item 4: a replay repeats the snapshot's own `turn`, not the turn current at replay.
