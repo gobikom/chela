@@ -104,19 +104,24 @@ The `cargo test` step of CI is `scripts/ci-test.sh`, and its runner depends on w
 
 | Where | Command |
 | --- | --- |
-| CI (GitHub-hosted `ubuntu-24.04`, every `ci.yml` job on pull_request, push to main and manual runs) | pinned `cargo nextest run --workspace --locked --no-fail-fast`, plus `cargo test --workspace --locked --doc` (nextest does not run doctests). nextest runs each test in its own process. |
+| CI (GitHub-hosted `ubuntu-24.04`, every `ci.yml` job on pull_request, push to main and manual runs) | pinned `cargo nextest run --workspace --locked --no-fail-fast --partition hash:K/3` in each of 3 parallel `check-test` parts, plus `cargo test --workspace --locked --doc` (nextest does not run doctests) in part 1. Over the three parts every test runs once. nextest runs each test in its own process. |
 | `tools/local-gates.sh`, `tools/prepush-fast.sh` (workspace scope) | threaded `cargo test --workspace --locked`: every test is a thread of one process. |
 
-`tools/local-gates.sh` reads its steps from `.github/workflows/ci.yml`, so it runs `scripts/ci-test.sh`
-and takes the threaded branch off the hosted runner. `tools/prepush-fast.sh` runs `cargo test --locked`
+`tools/local-gates.sh` reads its steps from `.github/workflows/ci.yml` (job `check-gates`, the gates and
+self-tests), then runs the workspace tests once: the one `scripts/ci-test.sh` step of the matrix job
+`check-test`, unpartitioned (threaded `cargo test --workspace --locked` off the hosted runner).
+`tools/prepush-fast.sh` runs `cargo test --locked`
 (`--workspace`, or `-p <crate>` for the crates the branch touches).
 
 All of `ci.yml` runs on GitHub-hosted runners, push to main included; only `bench.yml` keeps a
-self-hosted goko run on push (benchmarks need stable hardware). The `check` job therefore runs nextest on every event;
-the threaded branch of `scripts/ci-test.sh` runs only locally, and the `linux-repeat-shard` job runs
-the threaded `cargo test --workspace --locked`: three parallel shards of one pass each on a pull request
-(three full passes on three fresh runners) and one shard on a push to main. Nothing is skipped
-(chela#366). The `linux-repeat` job aggregates the shards and is green only if every shard succeeded. A shared-process run is the only
+self-hosted goko run on push (benchmarks need stable hardware). The `check` job is an aggregate of
+`check-gates` (every gate and self-test) and `check-test` (nextest in 3 parallel parts, on every event); it is
+green only if both succeeded. The threaded branch of `scripts/ci-test.sh` runs only locally, and the
+`linux-repeat-shard` job runs the threaded `cargo test` (`--exact`): a pull request runs 3 passes
+(matrix `shard`), each split into 2 parts by target kind (matrix `part`: unit tests, then integration tests and doctests, every
+invocation `--workspace`; `scripts/ci-test-parts.sh` holds the table and proves it covers every target kind), 6 jobs on 6 fresh runners; a push to main runs 1
+pass in 2 jobs. Nothing is skipped (chela#366). The `linux-repeat` job aggregates them and is green
+only if every job succeeded. A shared-process run is the only
 run that catches a test that leaks process state into another, so a test that passes under nextest
 in `check` can still race there. A test that changes process environment (`set_var`/`remove_var`) must hold under
 both runners: take the crate's `test_env_lock` and restore the variable with a drop guard, or run

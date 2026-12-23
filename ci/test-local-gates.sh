@@ -116,17 +116,23 @@ wf_raw() { sed "s|@SCRATCH@|$SCRATCH|g" > "$SCRATCH/$1.yml"; }
 marker() { [ -e "$SCRATCH/m-$1" ]; }
 reset_markers() { rm -f "$SCRATCH"/m-*; }
 
-# --- listing: --list is exactly the check job's run steps, in order -----------------------
+# --- listing: --list is exactly the check-gates job's run steps, in order -----------------
+# chela#43: `check` is an aggregate; the gates the tool runs by default are `check-gates`.
 EXPECTED=$(python3 - <<'PY'
 import yaml
-job = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["check"]
-for i, s in enumerate([s for s in job["steps"] if "run" in s], 1):
+job = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["check-gates"]
+# Default run = the gates + the workspace tests once: check-test's one ci-test.sh step is
+# appended (a pre-split `check` ran `cargo test` last; so does this).
+test_job = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["check-test"]
+tests = [s for s in test_job["steps"] if "scripts/ci-test.sh" in s.get("run", "")]
+assert len(tests) == 1
+for i, s in enumerate([s for s in job["steps"] if "run" in s] + tests, 1):
     print(f"{i}\t{s.get('name') or 'Run ' + s['run'].strip().splitlines()[0]}")
 PY
-) || cant_run "the check job of .github/workflows/ci.yml could not be read"
+) || cant_run "the check-gates job of .github/workflows/ci.yml could not be read"
 # A count taken with no YAML parser at all, so a misreading shared by the tool and the
-# comparison above cannot make the two agree: step-level `run:` keys inside the check job.
-RAW_COUNT=$(awk '/^  check:/{f=1;next} f&&/^  [A-Za-z_-]+:/{f=0} f&&/^ +(- )?run:/{n++} END{print n+0}' \
+# comparison above cannot make the two agree: step-level `run:` keys inside the check-gates job.
+RAW_COUNT=$(awk '/^  check-gates:/{f=1;next} f&&/^  [A-Za-z_-]+:/{f=0} f&&/^ +(- )?run:/{n++} END{print n+0}' \
             .github/workflows/ci.yml)
 TOOL_RUN=$TOOL
 TOOL=$REAL_TOOL
@@ -136,14 +142,14 @@ if run_tool "list-real" 0 --list; then
   elif [ "$OUT" != "$EXPECTED" ]; then
     fail "list-real: --list differs from the check job's run steps"
     diff <(printf '%s\n' "$EXPECTED") <(printf '%s\n' "$OUT") | sed 's/^/    | /' || true
-  elif [ "$have" -ne "$RAW_COUNT" ]; then fail "list-real: $have steps listed, $RAW_COUNT run: keys in the raw text"
-  else pass "list-real: --list equals all $have run steps of the check job (parsed and raw count)"; fi
+  elif [ "$have" -ne $((RAW_COUNT + 1)) ]; then fail "list-real: $have steps listed, $RAW_COUNT run: keys in check-gates + the 1 test step"
+  else pass "list-real: --list equals all $have steps: the check-gates run steps then the workspace-tests step (parsed and raw count)"; fi
 fi
 
 PLANTED_AT=$(python3 - "$SCRATCH/planted.yml" <<'PY'
 import sys, yaml
 doc = yaml.safe_load(open(".github/workflows/ci.yml"))
-steps = doc["jobs"]["check"]["steps"]
+steps = doc["jobs"]["check-gates"]["steps"]
 steps.insert(3, {"name": "planted step", "run": "true"})
 yaml.safe_dump(doc, open(sys.argv[1], "w"), sort_keys=False)
 print(sum(1 for s in steps[:4] if "run" in s))
@@ -169,6 +175,102 @@ YML
 if run_tool "list-unnamed" 0 --list --workflow "$SCRATCH/unnamed.yml"; then
   if [ "$OUT" = "$(printf '1\tRun echo first line')" ]; then pass "list-unnamed: an unnamed step is labelled like the runner labels it"
   else fail "list-unnamed: got '$OUT'"; fi
+fi
+
+# --- chela#43: the default job is check-gates when the workflow has it, else check ---------
+# `check` became an aggregate (needs: the gates job and the test matrix), which the tool refuses;
+# the gates it used to run are `check-gates`. A workflow without `check-gates` keeps `check`.
+wf aggsplit <<'YML'
+jobs:
+  check-gates:
+    steps:
+      - name: gate step
+        run: "true"
+  check-test:
+    strategy:
+      matrix:
+        part: ["1/3"]
+    steps:
+      - name: setup that must not be borrowed
+        run: "true"
+      - name: test step
+        run: bash scripts/ci-test.sh
+        env:
+          CI_TEST_PARTITION: ${{ matrix.part }}
+  check:
+    needs: [check-gates, check-test]
+    steps:
+      - name: aggregate step
+        run: "true"
+YML
+if run_tool "default-job-check-gates" 0 --list --workflow "$SCRATCH/aggsplit.yml"; then
+  if [ "$OUT" = "$(printf '1\tgate step\n2\ttest step')" ]; then pass "default-job-check-gates: with a check-gates job, --list defaults to its gates plus check-test's one ci-test.sh step, not the aggregate"
+  else fail "default-job-check-gates: got '$OUT'"; fi
+fi
+if run_tool "explicit-job-check" 0 --list --job check --workflow "$SCRATCH/aggsplit.yml"; then
+  if [ "$OUT" = "$(printf '1\taggregate step')" ]; then pass "explicit-job-check: --job check still selects check"
+  else fail "explicit-job-check: got '$OUT'"; fi
+fi
+if run_tool "aggregate-refused" 2 --job check --workflow "$SCRATCH/aggsplit.yml"; then
+  if has "job key 'needs' is not supported"; then pass "aggregate-refused: running the aggregate job is refused (its needs are not reproducible), exit 2"
+  else fail "aggregate-refused: wrong refusal: $OUT"; fi
+fi
+if run_tool "matrix-job-refused" 2 --job check-test --workflow "$SCRATCH/aggsplit.yml"; then
+  if has "job key 'strategy' is not supported"; then pass "matrix-job-refused: the test matrix job is refused, so a green run never claims to include it, exit 2"
+  else fail "matrix-job-refused: wrong refusal: $OUT"; fi
+fi
+
+# A local pre-push run must not lose the workspace tests (chela#43 round 2): the default run is the
+# gates, then check-test's ci-test.sh step once, with the matrix-only CI_TEST_PARTITION dropped.
+wf_raw defrun <<'YML'
+env:
+  PATH: @SCRATCH@/stubs:/usr/bin:/bin
+jobs:
+  check-gates:
+    steps:
+      - name: gate step
+        run: echo gate >> @SCRATCH@/m-order
+  check-test:
+    strategy:
+      matrix:
+        part: ["1/3", "2/3", "3/3"]
+    steps:
+      - name: test step
+        run: echo "scripts/ci-test.sh partition=[$CI_TEST_PARTITION] confine=[$CHELA_REQUIRE_CONFINEMENT]" >> @SCRATCH@/m-order
+        env:
+          CHELA_REQUIRE_CONFINEMENT: "1"
+          CI_TEST_PARTITION: ${{ matrix.part }}
+YML
+reset_markers
+if run_tool "default-runs-tests" 0 --workflow "$SCRATCH/defrun.yml"; then
+  if [ "$(cat "$SCRATCH/m-order" 2>/dev/null)" = "$(printf 'gate\nscripts/ci-test.sh partition=[] confine=[1]')" ]; then
+    pass "default-runs-tests: the default run is the gates, then the workspace tests once, unpartitioned, with the job's env"
+  else fail "default-runs-tests: got '$(cat "$SCRATCH/m-order" 2>/dev/null)'"; fi
+fi
+reset_markers
+if run_tool "explicit-gates-alone" 0 --job check-gates --workflow "$SCRATCH/defrun.yml"; then
+  if [ "$(cat "$SCRATCH/m-order" 2>/dev/null)" = "gate" ]; then pass "explicit-gates-alone: --job check-gates runs the gates only"
+  else fail "explicit-gates-alone: got '$(cat "$SCRATCH/m-order" 2>/dev/null)'"; fi
+fi
+reset_markers
+if run_tool "skip-tests" 3 --skip 'test step' --workflow "$SCRATCH/defrun.yml"; then
+  if [ "$(cat "$SCRATCH/m-order" 2>/dev/null)" = "gate" ] && has "SKIPPED.*test step"; then pass "skip-tests: the test step can be skipped by name (exit 3, partial)"
+  else fail "skip-tests: got '$(cat "$SCRATCH/m-order" 2>/dev/null)'"; fi
+fi
+wf notests <<'YML'
+jobs:
+  check-gates:
+    steps:
+      - name: gate step
+        run: "true"
+  check-test:
+    steps:
+      - name: not the tests
+        run: "true"
+YML
+if run_tool "default-without-tests-refused" 2 --workflow "$SCRATCH/notests.yml"; then
+  if has "refusing to run gates without the tests"; then pass "default-without-tests-refused: a workflow whose check-test has no ci-test.sh step is refused, never a gates-only green"
+  else fail "default-without-tests-refused: wrong message: $OUT"; fi
 fi
 
 # --- I1/I2: pass, fail, stop-at-first-failure, keep-going, skip ---------------------------
@@ -1156,7 +1258,7 @@ DRIFT_PATH="$SCRATCH/driftbin:$(dirname "$(command -v python3)"):$BASEPATH"
 python3 - "$DRIFTREPO/.github/workflows/ci.yml" "$DRIFT_PATH" <<'PY' ||
 import sys, yaml
 out, path = sys.argv[1:]
-steps = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["check"]["steps"]
+steps = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["check-gates"]["steps"]
 want = ["gate-dependency self-test", "LOC baselines drift check (advisory, chela#574)"]
 picked = [s for s in steps if s.get("name") in want]
 if [s["name"] for s in picked] != want:
@@ -1237,8 +1339,8 @@ CASES=$((CASES + 1))
 if python3 - <<'PY'
 import sys, yaml
 wf = yaml.safe_load(open(".github/workflows/ci.yml"))
-layers = [("workflow", wf.get("env") or {}), ("job check", wf["jobs"]["check"].get("env") or {})]
-layers += [("step " + repr(s.get("name")), s.get("env") or {}) for s in wf["jobs"]["check"]["steps"]]
+layers = [("workflow", wf.get("env") or {}), ("job check-gates", wf["jobs"]["check-gates"].get("env") or {})]
+layers += [("step " + repr(s.get("name")), s.get("env") or {}) for s in wf["jobs"]["check-gates"]["steps"]]
 bad = [where for where, env in layers if "CARGO_TARGET_DIR" in env]
 sys.exit("CARGO_TARGET_DIR set in: " + ", ".join(bad) if bad else 0)
 PY
@@ -1253,7 +1355,7 @@ cp -p scripts/ci-target-dir.sh "$TDREPO/scripts/"
 python3 - "$TDREPO/.github/workflows/ci.yml" "$FIXPATH" "$SCRATCH/m-tdprobe" <<'PY' ||
 import sys, yaml
 out, path, probe = sys.argv[1:]
-steps = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["check"]["steps"]
+steps = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]["check-gates"]["steps"]
 ensure = [s for s in steps if s.get("name") == "ensure cargo target cache dir"]
 if len(ensure) != 1:
     sys.exit("step 'ensure cargo target cache dir' not found exactly once in the real check job")

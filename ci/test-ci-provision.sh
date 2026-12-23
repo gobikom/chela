@@ -31,6 +31,9 @@
 #   P15-17 scripts/ci-test.sh (the `cargo test` step): hosted = pinned nextest download + sha256
 #          check + `nextest run --no-fail-fast` + `cargo test --doc`; a sha mismatch runs no cargo;
 #          self-hosted/local = plain `cargo test --workspace --locked`.
+#   P18    CI_TEST_PARTITION=K/N (ci.yml check-test parts): `--partition hash:K/N`, doctests in
+#          part 1 only; a malformed or out-of-range value is refused before any call; unset or
+#          local = unpartitioned.
 #   P13    hosted, full, no GITHUB_ENV: refused before anything is removed.
 #   P10 also checks that --system removes nothing and exports nothing.
 #   P14    every workflow job that runs cargo has a provision step (scripts/ci-provision.sh or
@@ -255,6 +258,41 @@ for arm in "self-hosted:GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted" "loc
     else fail "P17 ${arm%%:*}: calls were: $(cat "$LOG")"; fi
   fi
 done
+
+# P18 (chela#43): CI_TEST_PARTITION=K/N, one matrix entry of ci.yml `check-test` per K. Over K=1..N
+# every nextest test runs once (`--partition hash:K/N`) and the doctests run once (part 1 only).
+for k in 1 2 3; do
+  if ct "P18-ci-test-part-$k" 0 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted CI_TEST_PARTITION="$k/3"; then
+    want="curl https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$PINVER/cargo-nextest-$PINVER-x86_64-unknown-linux-gnu.tar.gz
+sha256sum -c - $PINSHA  cargo-nextest-$PINVER-x86_64-unknown-linux-gnu.tar.gz
+cargo nextest --version
+cargo nextest run --workspace --locked --no-fail-fast --partition hash:$k/3"
+    [ "$k" -ne 1 ] || want="$want
+cargo test --workspace --locked --doc"
+    if [ "$(cat "$LOG")" != "$want" ]; then fail "P18 part $k/3: calls were: $(cat "$LOG")"
+    elif [ "$k" -eq 1 ]; then pass "P18-ci-test-part-1: nextest --partition hash:1/3, then the doctests (exactly once over the parts)"
+    else pass "P18-ci-test-part-$k: nextest --partition hash:$k/3, no doctests (part 1 runs them)"; fi
+  fi
+done
+# A malformed or out-of-range part is refused before any download or cargo call: it must not
+# silently run the whole suite in every part, nor none of it.
+bad_ok=1
+for bad in 0/3 4/3 1/0 3/2 a 1 1/ /3 01/3 1/03 -1/3 '1/3 ' ' 1/3' '1/3;true' '1/3/3' 1.5/3 1000/3 '$(id)/3'; do
+  if ct "P18-ci-test-bad-part" 1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted CI_TEST_PARTITION="$bad"; then
+    if [ -s "$LOG" ]; then fail "P18 part '$bad': a tool was invoked before the refusal: $(cat "$LOG")"; bad_ok=0
+    elif ! grep -q '^::error::CI_TEST_PARTITION=.* is not K/N with 1 <= K <= N' <<<"$OUT"; then fail "P18 part '$bad': wrong message: $OUT"; bad_ok=0; fi
+  else bad_ok=0; fi
+done
+[ "$bad_ok" -eq 1 ] && pass "P18-ci-test-bad-part: 0/3 4/3 1/0 3/2 a 1 1/ /3 01/3 1/03 -1/3 '1/3 ' ' 1/3' 1/3;true 1/3/3 1.5/3 1000/3 and a command substitution are refused, exit 1, nothing invoked"
+# Unset means unpartitioned (everything, once, plus the doctests); a local run ignores it.
+if ct P18-ci-test-unpartitioned 0 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted CI_TEST_PARTITION=; then
+  if grep -q -- '--partition' "$LOG" || ! grep -q '^cargo test --workspace --locked --doc$' "$LOG"; then fail "P18 empty CI_TEST_PARTITION: calls were: $(cat "$LOG")"
+  else pass "P18-ci-test-unpartitioned: an empty CI_TEST_PARTITION runs the whole suite and the doctests"; fi
+fi
+if ct P18-ci-test-local-ignores 0 CT_LOCAL=1 CI_TEST_PARTITION=2/3; then
+  if [ "$(cat "$LOG")" = "cargo test --workspace --locked" ]; then pass "P18-ci-test-local-ignores: a local run ignores CI_TEST_PARTITION (plain cargo test, no download)"
+  else fail "P18 local: calls were: $(cat "$LOG")"; fi
+fi
 
 # P11: usage error.
 if run P11-bad-arg 2 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted -- --bogus; then

@@ -178,14 +178,29 @@ except (OSError, yaml.YAMLError) as error:
           f"{type(error).__name__}: {error}", file=sys.stderr)
     sys.exit(2)
 
-steps = doc["jobs"]["check"]["steps"]
-matches = [s for s in steps if isinstance(s, dict)
-           and str(s.get("name", "")).startswith("vendor verify")]
+# chela#43 split the old `check` job: the gates live in `check-gates`, `check` is only an aggregate.
+# The step is searched in EVERY job (a copy left behind in another job, or a rename, is not
+# silently ignored) and must be exactly one, and it must live in the gates job: the job whose
+# result the required `check` context aggregates.
+GATES_JOB = "check-gates"
+matches = []
+for job_id, job in (doc.get("jobs") or {}).items():
+    for s in (job.get("steps") or []) if isinstance(job, dict) else []:
+        if isinstance(s, dict) and str(s.get("name", "")).startswith("vendor verify"):
+            matches.append((job_id, s))
 if len(matches) != 1:
     print(f"RED-PROOF SETUP FAIL: expected exactly one 'vendor verify' step in ci.yml, "
           f"found {len(matches)}", file=sys.stderr)
     sys.exit(1)
-step = matches[0]
+job_id, step = matches[0]
+if job_id != GATES_JOB:
+    print(f"RED-PROOF SETUP FAIL: the 'vendor verify' step is in job {job_id!r}, expected "
+          f"{GATES_JOB!r} (the gates job the required `check` aggregate needs)", file=sys.stderr)
+    sys.exit(1)
+if doc["jobs"][job_id].get("continue-on-error"):
+    print(f"RED-PROOF SETUP FAIL: job {job_id!r} carries `continue-on-error`, so a failing "
+          f"'vendor verify' would not fail it", file=sys.stderr)
+    sys.exit(1)
 
 # A step-level `if:` can disable this gate on PRs entirely (e.g. `if:
 # github.event_name == 'push'`) while every case below, which only ever executes the

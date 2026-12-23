@@ -38,7 +38,9 @@ or the merger instead of by the executor, during chela#545 and after it:
   In the PR body, write "local-gates: not run (macOS); CI `check` is the gate" in place
   of the LOCAL-GATES block. The orchestrator can still run it on goko.
 - Merge or rebase onto current `origin/main`, then run `tools/local-gates.sh` before
-  opening the PR. It runs every `run:` step of CI's `check` job, in order, read from
+  opening the PR. It runs every `run:` step of CI's `check-gates` job (the gates and self-tests),
+  then the workspace tests once (`bash scripts/ci-test.sh` borrowed from the matrix job
+  `check-test`, unpartitioned; `--job check-gates` runs the gates alone), in order, read from
   `.github/workflows/ci.yml` (`--list` shows them). Off the goko runner the workflow's
   PATH does not exist, so add `--caller-path`; the result is then at most PARTIAL.
   Commit first: a dirty tree, or a HEAD behind `origin/main`, is at most PARTIAL. Paste
