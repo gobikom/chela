@@ -80,11 +80,11 @@ Notes. The Linux binaries are built against glibc 2.35 (Ubuntu 22.04), so they n
   `.githooks/pre-commit` export `RUSTUP_TOOLCHAIN` from the pin when it is unset; a plain
   shell can run `export RUSTUP_TOOLCHAIN=$(cat ci/rust-toolchain.version)` or
   `cargo +$(cat ci/rust-toolchain.version)`.
-- Hosted CI cache (`Swatinem/rust-cache`, `check` and `linux-repeat`): caches cargo plus the
+- Hosted CI cache (`Swatinem/rust-cache`, `check` and `linux-repeat-shard`): caches cargo plus the
   hosted `$CARGO_TARGET_DIR` through `cache-directories` (v2.9.3 joins an absolute `workspaces`
   target under the checkout, so the target cannot be a workspace target) and leaves `cache-bin`
   off. Only `check` on main writes it (`save-if` is `github.ref == 'refs/heads/main'`, so PR
-  runs never fill the quota); pull requests and `linux-repeat` (restore only, `save-if: "false"`,
+  runs never fill the quota); pull requests and `linux-repeat-shard` (restore only, `save-if: "false"`,
   same `shared-key`) restore it. No `if:` (guarded by `ci/test-runs-on-split.sh`, G7).
   Trade-off: the target dir is not pre-cleaned on a prefix restore or pruned at save (first
   save ≈1.07 GB of the 10 GB cache quota); the action also exports `CARGO_INCREMENTAL=0`
@@ -113,9 +113,10 @@ and takes the threaded branch off the hosted runner. `tools/prepush-fast.sh` run
 
 All of `ci.yml` runs on GitHub-hosted runners, push to main included; only `bench.yml` keeps a
 self-hosted goko run on push (benchmarks need stable hardware). The `check` job therefore runs nextest on every event;
-the threaded branch of `scripts/ci-test.sh` runs only locally, and the `linux-repeat` job runs
-the threaded `cargo test --workspace --locked` three times on a pull request and once on a push to main
-(two tests that hang there are skipped by exact name, tracked in chela#366). A shared-process run is the only
+the threaded branch of `scripts/ci-test.sh` runs only locally, and the `linux-repeat-shard` job runs
+the threaded `cargo test --workspace --locked`: three parallel shards of one pass each on a pull request
+(three full passes on three fresh runners) and one shard on a push to main. Nothing is skipped
+(chela#366). The `linux-repeat` job aggregates the shards and is green only if every shard succeeded. A shared-process run is the only
 run that catches a test that leaks process state into another, so a test that passes under nextest
 in `check` can still race there. A test that changes process environment (`set_var`/`remove_var`) must hold under
 both runners: take the crate's `test_env_lock` and restore the variable with a drop guard, or run
