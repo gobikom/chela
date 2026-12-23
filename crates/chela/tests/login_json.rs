@@ -666,7 +666,6 @@ fn login_claude_json_off_host_url_with_manual_fallback_is_config_invalid_without
 #[test]
 fn login_claude_json_off_host_url_with_a_browser_reaches_the_flow() {
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
 
     let s = Sandbox::new();
@@ -677,12 +676,10 @@ fn login_claude_json_off_host_url_with_a_browser_reaches_the_flow() {
     let seen = s.base.join("opened-url");
     for opener in ["open", "xdg-open", "www-browser"] {
         let script = bin.join(opener);
-        fs::write(
+        exec_support::write_executable(
             &script,
             format!("#!/bin/sh\nprintf '%s' \"$1\" > '{}'\n", seen.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
     let path = bin.display().to_string();
     let mut cmd = s.command(&["login", "claude", "--json"]);
@@ -766,4 +763,10 @@ fn login_claude_json_with_an_unreadable_config_is_config_invalid_without_a_path(
     assert!(out.stderr.is_empty());
     assert_hidden(&out, &s.home);
     assert!(!String::from_utf8_lossy(&out.stdout).contains("fake-config-canary"));
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

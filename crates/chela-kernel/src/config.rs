@@ -2624,15 +2624,13 @@ mod tests {
 
     #[test]
     fn f223_bin_owner_refused() {
-        use std::os::unix::fs::PermissionsExt;
         // SAFETY: geteuid has no preconditions; root owners are accepted by design.
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("claude");
-        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::exec_support::write_executable(&bin, "#!/bin/sh\n");
         let home = catalog_home();
         write_catalog(
             home.path(),
@@ -2661,8 +2659,7 @@ mod tests {
         }
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("claude");
-        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::exec_support::write_executable(&bin, "#!/bin/sh\n");
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let ok = super::trusted_worker_bin(&bin, "the binary").unwrap();
         assert_eq!(ok, bin.canonicalize().unwrap());

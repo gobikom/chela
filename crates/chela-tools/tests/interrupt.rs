@@ -671,20 +671,9 @@ done
     .replace("INIT", init)
     .replace("TURN", turn);
     let fake = dir.join(name);
-    std::fs::write(&fake, script).expect("fake claude");
-    make_executable(&fake);
+    exec_support::write_executable(&fake, script);
     fake
 }
-
-/// chmod 755 on unix; elsewhere a no-op (the fake is a `/bin/sh` script that only runs on unix).
-#[cfg(unix)]
-fn make_executable(path: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-}
-
-#[cfg(not(unix))]
-fn make_executable(_path: &std::path::Path) {}
 
 const INIT_OK: &str = r#"echo '{"type":"control_response","success":true}'"#;
 
@@ -1273,12 +1262,10 @@ fn interrupt_tears_down_the_agent_subprocess_group_within_6s() {
     std::fs::create_dir_all(&dir).expect("dir");
     let marker = format!("sleep {}", 9000 + std::process::id() % 1000);
     let fake = dir.join("claude");
-    std::fs::write(
+    exec_support::write_executable(
         &fake,
         format!("#!/bin/sh\ntrap '' TERM\n{marker} &\nwhile :; do sleep 1; done\n"),
-    )
-    .expect("fake claude");
-    make_executable(&fake);
+    );
     let previous_bin = std::env::var_os("CLAUDE_BIN");
     std::env::set_var("CLAUDE_BIN", &fake);
 
@@ -2983,4 +2970,10 @@ fn agent_synthetic_clean_eof_reads_every_text_of_the_message() {
             assert!(msg.len() < 1024, "{mode}: unbounded ({} bytes)", msg.len());
         }
     });
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

@@ -119,3 +119,9 @@ impl Drop for CwdGuard {
         let _ = std::env::set_current_dir(&self.0);
     }
 }
+
+#[cfg(test)]
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
+}

@@ -236,8 +236,7 @@ fn check_reports_sorted_offline_results() {
     let path = home.join("config.json");
     let executable = home.join("executable");
     let ordinary = home.join("ordinary");
-    fs::write(&executable, "not an executable image").unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    exec_support::write_executable_mode(&executable, "not an executable image", 0o700);
     fs::write(&ordinary, b"").unwrap();
     let entries = json!({"mcp_servers": {
         "a-abs": {"command": executable}, "b-path": {"command": "sh"},
@@ -898,4 +897,10 @@ fn file_identity_refusals_name_the_cause_and_never_leak_the_secret() {
     let out = env_add("1:1", &envfile, 2);
     assert!(out.contains("file identity mismatch"));
     assert!(!out.contains("CANARY"), "{out}");
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

@@ -1570,16 +1570,10 @@ mod tests {
     fn p4b_t3_unapproved_program_is_refused_before_any_process() {
         let f = Fixture::new("p4b-t3", "exit 0");
         let unapproved = f.dir.join("unapproved-chela");
-        std::fs::write(
+        crate::exec_support::write_executable(
             &unapproved,
             "#!/bin/sh\ntouch \"$(dirname \"$0\")/marker\"\nexit 0\n",
-        )
-        .expect("script");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&unapproved, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
+        );
         let mut worker = ExecWorker::new(ChelaPrint::new(unapproved));
         let err = worker
             .dispatch(&job(3, &spec("look", None)), grant_for(&f))

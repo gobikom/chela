@@ -953,14 +953,12 @@ mod tests {
     /// A fake tmux that accepts every step and records the injected text in `capture`.
     #[cfg(unix)]
     fn recording_tmux(home: &TempHome, capture: &Path) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         let script = home.path().join("fake-tmux");
         let body = format!(
             "#!/bin/sh\ncase \"$1\" in\n  load-buffer) cat > '{}' ;;\nesac\nexit 0\n",
             capture.display()
         );
-        std::fs::write(&script, body).expect("fake tmux");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::exec_support::write_executable(&script, body);
         script
     }
 
@@ -1720,16 +1718,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tmux_only_callback_with_a_failed_enter_is_an_error() {
-        use std::os::unix::fs::PermissionsExt as _;
         let _env = crate::test_env_lock();
         let home = TempHome::new("tmux-enter-fail");
         let script = home.path().join("fake-tmux");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\ncase \"$1\" in\n  send-keys) exit 1 ;;\n  load-buffer) cat >/dev/null ;;\nesac\nexit 0\n",
-        )
-        .expect("fake tmux");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::exec_support::write_executable(&script, "#!/bin/sh\ncase \"$1\" in\n  send-keys) exit 1 ;;\n  load-buffer) cat >/dev/null ;;\nesac\nexit 0\n");
         let _fake = FakeTmux::new(&script);
         let mut deleg = delegation_with_reply("unused");
         deleg.reply_path = None;

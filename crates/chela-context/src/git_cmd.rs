@@ -584,6 +584,7 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
+                // exec-ok: a trap script that must never run (the test asserts it was not executed)
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
                     .expect("chmod");
             }

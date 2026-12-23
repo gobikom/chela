@@ -12,7 +12,6 @@
 // The fake subagent is a `/bin/sh` script: unix only (chela#1178 T4).
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -86,15 +85,13 @@ impl Fixture {
         )
         .expect("definition");
         let bin = dir.join("fake-chela");
-        std::fs::write(
+        exec_support::write_executable(
             &bin,
             format!(
                 "#!/bin/sh\necho started >> \"{}/runs\"\n{script}\n",
                 dir.display()
             ),
-        )
-        .expect("script");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         Self {
             dir,
             notes: Arc::default(),
@@ -473,4 +470,10 @@ fn t_sync_shutdown_before_the_call_spends_nothing() {
         "a refused call began no Start, so it has no End"
     );
     assert!(!ctx.background.outstanding(), "a slot leaked");
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

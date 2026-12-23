@@ -14447,3 +14447,9 @@ mod msg_send_gate_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
+}

@@ -378,9 +378,7 @@ fn an_agent_model_is_refused_before_it_can_run() {
         let sandbox = Sandbox::new(tag);
         let sentinel = sandbox.0.join("claude-ran");
         let fake = sandbox.0.join("fake-claude");
-        std::fs::write(&fake, format!("#!/bin/sh\ntouch {}\n", sentinel.display())).unwrap();
-        let exec = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755);
-        std::fs::set_permissions(&fake, exec).unwrap();
+        exec_support::write_executable(&fake, format!("#!/bin/sh\ntouch {}\n", sentinel.display()));
         let (out, _) = sandbox.run_with(
             None,
             &[
@@ -601,4 +599,10 @@ fn a_skill_in_the_scratch_parent_never_reaches_the_system_prompt() {
         !bodies.contains("planted-skill-629"),
         "a parent's skill leaked"
     );
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

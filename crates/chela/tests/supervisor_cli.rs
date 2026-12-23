@@ -331,10 +331,8 @@ fn stderr_text(out: &Output) -> String {
 }
 
 fn write_script(sandbox: &Sandbox, name: &str, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = sandbox.0.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write script");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    exec_support::write_executable(&path, format!("#!/bin/sh\n{body}"));
     path
 }
 
@@ -1682,4 +1680,10 @@ fn p4c3_t17_require_confinement_spellings_match_the_canonical_switch() {
             "{value:?}"
         );
     }
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

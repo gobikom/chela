@@ -44,7 +44,7 @@ expect_rc() {
 # Mirror everything the gate declares it reads. Kept in step with SEARCH_PATHS by the gate
 # itself: a path declared there and missing here makes the baseline below exit 2.
 mkdir -p "$SCRATCH"
-cp -r scripts ci crates .github docs tools "$SCRATCH/"
+cp -r scripts ci crates .github docs test-support tools "$SCRATCH/"
 # loc-budget.d is declared in SEARCH_PATHS and may be absent (no pending raise): mirror it when present.
 [ ! -d loc-budget.d ] || cp -r loc-budget.d "$SCRATCH/"
 cp CLAUDE.md Cargo.toml NOTICE PROJECT.md README.md loc-budget.toml "$SCRATCH/"

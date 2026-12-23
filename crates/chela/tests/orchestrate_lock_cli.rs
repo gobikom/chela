@@ -1,6 +1,5 @@
 //! One driver per batch (chela#256): a second `chela orchestrate --batch` is refused.
 use std::fs::{self, File};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -20,7 +19,7 @@ impl Sandbox {
         }
         let bin = root.join("stub");
         // Marks `started`, then blocks until `release` exists.
-        fs::write(
+        exec_support::write_executable_mode(
             &bin,
             r#"#!/bin/sh
 /bin/cat >/dev/null
@@ -31,9 +30,8 @@ i=0
 while [ ! -e "$d/release" ] && [ "$i" -lt 600 ]; do /bin/sleep 0.05; i=$((i+1)); done
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"inert","total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"session_id":"stub"}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         let sb = Self { root, _dir: dir };
         sb.batch("rel");
         sb
@@ -224,4 +222,10 @@ fn cancelled_task_settles_the_batch_without_a_worker() {
     assert_eq!(sb.wait(&mut driver, "a", 60), 1, "{}", sb.text("a"));
     assert!(sb.text("a").contains("1 cancelled"), "{}", sb.text("a"));
     assert!(!sb.p("spawned").exists(), "a cancelled task was dispatched");
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }
