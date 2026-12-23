@@ -61,13 +61,16 @@ pub(crate) struct PlanState {
     turn: u32,
     latest: Option<Latest>,
     /// A `task_start` or a `turn_start` has been seen; nothing is emitted before the first.
-    /// `--session-dir` mode emits no `task_start` (chela#417), so a `turn_start` opens it too.
+    /// A `turn_start` opens it too, as a fallback for a stream with no `task_start`
+    /// (`--session-dir` mode emits one per prompt since chela#417).
     started: bool,
     /// The last `turn_end` closed the plan; nothing is emitted until the next `turn_start`.
     closed: bool,
     /// The latest offer made before any `task_start` (a restored plan); emitted at the first
     /// `turn_start`, so it is not lost.
     deferred: Option<(Vec<PlanStepWire>, bool)>,
+    /// chela#417: a `task_start` held until the prompt's first `turn_start`.
+    pending_task_start: Option<Event>,
 }
 
 impl PlanState {
@@ -162,6 +165,18 @@ impl StreamEmitter {
         }
     }
 
+    /// chela#417: hold a `task_start` and emit it right before the next `turn_start`, once.
+    /// A prompt that never reaches a turn (a duplicate, a goal-load refusal, a failure
+    /// before the first iteration) so emits none; a held one is replaced by the next call.
+    pub fn defer_task_start(&self, event: Event) {
+        self.plan_state().pending_task_start = Some(event);
+    }
+
+    /// chela#417: drop a held `task_start` the prompt's turn never used.
+    pub fn discard_deferred_task_start(&self) {
+        self.plan_state().pending_task_start = None;
+    }
+
     /// Called for every event before it is written: keeps the task and turn the plan belongs
     /// to, and closes open steps right before a `turn_end` (the validator allows only
     /// `task_end` and `process_end` after it).
@@ -173,6 +188,10 @@ impl StreamEmitter {
                 state.started = true;
             }
             Event::TurnStart { turn } => {
+                let pending = self.plan_state().pending_task_start.take();
+                if let Some(task_start) = pending {
+                    self.emit_lossy(&task_start);
+                }
                 let mut state = self.plan_state();
                 state.turn = *turn;
                 state.closed = false;
@@ -249,6 +268,68 @@ mod tests {
     fn fresh() -> (StreamEmitter, Capture) {
         let sink = Capture::default();
         (StreamEmitter::new(Box::new(sink.clone()), "t"), sink)
+    }
+
+    fn held_task_start(n: u32) -> Event {
+        Event::TaskStart {
+            task_number: n,
+            prompt: None,
+            prompt_truncated: false,
+            model: Some("m".into()),
+            wake_source: None,
+        }
+    }
+
+    fn kinds(sink: &Capture) -> Vec<String> {
+        sink.events()
+            .iter()
+            .map(|e| e["type"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// chela#417: a held task_start is written right before the first turn_start, once,
+    /// and a plan offered before it carries the task.
+    #[test]
+    fn a_held_task_start_goes_out_right_before_the_first_turn_start() {
+        let (emitter, sink) = fresh();
+        emitter.defer_task_start(held_task_start(4));
+        assert!(sink.events().is_empty(), "nothing before the turn opens");
+        emitter.plan_snapshot(vec![("a".into(), Pending)]);
+        emitter.emit_lossy(&Event::TurnStart { turn: 1 });
+        emitter.emit_lossy(&Event::TurnStart { turn: 2 });
+        assert_eq!(
+            kinds(&sink),
+            ["task_start", "plan", "turn_start", "turn_start"]
+        );
+        assert_eq!(sink.plans()[0]["task"], 4);
+    }
+
+    /// chela#417: a prompt that never opens a turn (duplicate, goal-load refusal, an
+    /// error before the first iteration) emits error + turn_end and no task_start, and
+    /// the held one does not leak into the next prompt.
+    #[test]
+    fn a_prompt_that_never_opens_a_turn_emits_no_task_start() {
+        let (emitter, sink) = fresh();
+        emitter.defer_task_start(held_task_start(1));
+        emitter.emit_lossy(&Event::Error {
+            code: "turn_error".into(),
+            fatal: false,
+            message: "goal load failed".into(),
+            class: None,
+        });
+        emitter.emit_lossy(&Event::TurnEnd {
+            stop_reason: "error".into(),
+            cost_usd: None,
+            context_exhausted: false,
+            usage: None,
+        });
+        emitter.discard_deferred_task_start();
+        emitter.defer_task_start(held_task_start(1));
+        emitter.emit_lossy(&Event::TurnStart { turn: 1 });
+        assert_eq!(
+            kinds(&sink),
+            ["error", "turn_end", "task_start", "turn_start"]
+        );
     }
 
     /// An emitter inside a session: task 1, turn 1 started.

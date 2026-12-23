@@ -493,14 +493,15 @@ resume(session_id) -> session                           # reattach from SQLite s
     new process, also on `--continue`), bumped on every change of the steps, the
     truncation flag or the task, and never on a replay (a client replaces its copy and
     ignores a lower revision); `task` is the `task_start.task_number` the plan belongs to,
-    or `null` when no `task_start` has been seen. Outside `--session-dir` mode `task` is
-    set, because no `plan` precedes the first `task_start`; a plan restored by `--continue`
-    or a retry is held and emitted just before the first `turn_start`, so it carries the
-    number of the task that is starting. In `--session-dir` (attach) mode `task_start` is
-    never emitted (chela#417), so `task` stays `null` until that is fixed; the first
-    offer before any `turn_start` is held and goes out at that `turn_start` with `task: null`,
-    and later offers go out at once; there a client keys on the latest
-    `revision`, since every snapshot is full and the latest wins. Where `task` is set it is
+    or `null` when no `task_start` has been seen. No `plan` precedes the first `task_start`
+    (every mode, `--session-dir` included, emits one per prompt before its first
+    `turn_start`; chela#417), so `task` is set; a plan restored by `--continue` or a retry
+    is held and emitted just before the first `turn_start`, so it carries the number of
+    the task that is starting. In `--session-dir` (attach) mode the task number is per session, not per prompt: a
+    `task_start` is emitted once per prompt that reaches a turn (right before its first
+    `turn_start`; a duplicate or refused prompt emits none) and is not paired with a
+    `task_end`. A client keys a prompt's plan by `(task, revision)` and treats a new
+    `task_start` as a new prompt; the latest `revision` wins. Where `task` is set it is
     the ownership key: the latest `plan` is kept after its task ends, so a `plan`
     whose `task` is older than the current task is history, not the current plan; `turn` is
     the `turn_start.turn` iteration current when that snapshot was emitted, and a replay
