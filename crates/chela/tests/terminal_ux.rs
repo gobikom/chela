@@ -186,6 +186,12 @@ fn near_miss_command_piped_is_unchanged() {
     assert!(!stderr.contains("did you mean"));
 }
 
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
+}
+
 // ---- chela doctor (chela#425) ----
 
 mod doctor {
@@ -233,7 +239,10 @@ mod doctor {
             // Run a private copy of chela: a workspace build puts `chela-tui` next to the
             // built binary, and these tests must not depend on whether it was built.
             fs::create_dir(path.join("bin")).unwrap();
-            fs::copy(env!("CARGO_BIN_EXE_chela"), path.join("bin/chela")).unwrap();
+            // Written by the ETXTBSY-safe helper: a plain `fs::copy` here leaves a write
+            // descriptor another test's fork can inherit, and exec then fails "Text file busy".
+            let bytes = fs::read(env!("CARGO_BIN_EXE_chela")).unwrap();
+            super::exec_support::write_executable(&path.join("bin/chela"), bytes);
             Self { root, home }
         }
 
