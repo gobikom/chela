@@ -417,7 +417,7 @@ z.ai pricing) and all `glm-*` models report the 1M context window.
 
 ### TLS trust (corporate proxies, `CHELA_CA_BUNDLE`)
 
-chela verifies provider and tool servers with the operating system's trust store: the Keychain and MDM profiles on macOS, the distro CA store on Linux (where `SSL_CERT_FILE` and `SSL_CERT_DIR`, when set, replace the system store). If the system store cannot be read, chela falls back to its bundled Mozilla roots and prints one warning; if `SSL_CERT_FILE` or `SSL_CERT_DIR` is set but unusable, it trusts no system certificate at all (no fallback) and says so.
+chela verifies provider and tool servers with the operating system's trust store: the Keychain and MDM profiles on macOS, the distro CA store on Linux (where `SSL_CERT_FILE` and `SSL_CERT_DIR`, when set, replace the system store). If the system store cannot be read, chela falls back to its bundled Mozilla roots and prints one warning; if `SSL_CERT_FILE` or `SSL_CERT_DIR` is present (even empty) and the system store is unusable, it trusts no system certificate at all (no fallback) and says so.
 
 `CHELA_CA_BUNDLE=/abs/path/ca.pem` adds the PEM certificates in that file to the trust. It is additive, read once at startup, and an empty value counts as unset. A bad file (missing, not PEM, no certificate, over 4 MiB, or a certificate the verifier rejects) prints `CHELA_CA_BUNDLE not used: <reason>` (never the path) and the whole file is ignored; it never widens trust. A child chela inherits the variable.
 

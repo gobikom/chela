@@ -3752,4 +3752,4 @@ New direct dependencies (chela#402):
 
 `clippy.toml` (new) denies a bare `reqwest::Client::new`, `::builder`, `ClientBuilder::new` and `reqwest::get` (async only: `reqwest::blocking` is not compiled in, and `Client::default()` cannot be named in the config).
 
-Trust decision: the platform verifier built with no extra roots decides whether the native store works; the bundled webpki roots are the fallback only when it does not and no `SSL_CERT_FILE` / `SSL_CERT_DIR` override is set; `CHELA_CA_BUNDLE` is added on top and any failure discards the whole file. The rendered certificate error carries a fixed class word, never a name the peer presented.
+Trust decision: the platform verifier built with no extra roots decides whether the native store works; the bundled webpki roots are the fallback only when it does not and no `SSL_CERT_FILE` / `SSL_CERT_DIR` variable is present at all (then the verifier alone decides and a failure fails closed); `CHELA_CA_BUNDLE` is added on top and any failure discards the whole file. The rendered certificate error carries a fixed class word, never a name the peer presented.
