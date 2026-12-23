@@ -60,13 +60,14 @@ done
 # locale's collation says.
 P_DIG=0123456789
 P_LOW=abcdefghijklmnopqrstuvwxyz
+P_CELL="[^| ]([^|]*[^| ])?"  # one cell: never empty, never whitespace-only, no inner '|'
 P_NAME_RE="^[${P_DIG}]+-[${P_LOW}${P_DIG}][${P_LOW}${P_DIG}-]*\\.md\$"
-P_ROW_RE="^\\| [${P_DIG}]{4}-(0[1-9]|1[012])-(0[1-9]|[12][${P_DIG}]|3[01]) \\| [^|]+ \\| [^|]+ \\| [^|]+ \\|\$"
+P_ROW_RE="^\\| [${P_DIG}]{4}-(0[1-9]|1[012])-(0[1-9]|[12][${P_DIG}]|3[01]) \\| ${P_CELL} \\| ${P_CELL} \\| ${P_CELL} \\|\$"
 PATCHES_DIR=patches.d
 PATCHES_LOG=""
 [ -f "$PATCHES" ] && PATCHES_LOG=$(cat "$PATCHES")
 patches_frag_check() { # $1 = regular file; prints the reason and returns 1 when it is not a valid fragment
-  local f=$1 line n tok
+  local f=$1 line n tok y m d dim
   # NUL bytes are dropped by `read`, so the text checked would differ from the bytes on disk.
   if [ "$(LC_ALL=C tr -d '\0' < "$f" | wc -c)" -ne "$(wc -c < "$f")" ]; then echo "contains a NUL byte"; return 1; fi
   if [ "$(LC_ALL=C tr -d '\000-\011\013-\037\177' < "$f" | wc -c)" -ne "$(wc -c < "$f")" ]; then
@@ -77,16 +78,38 @@ patches_frag_check() { # $1 = regular file; prints the reason and returns 1 when
   if [ "$n" -ne 1 ]; then echo "must hold exactly one row, found $n line(s)"; return 1; fi
   IFS= read -r line < "$f" || true
   if [[ ! "$line" =~ $P_ROW_RE ]]; then
-    echo "not a '| YYYY-MM-DD | file | change | why |' row (exactly four non-empty cells, no '|' inside a cell)"; return 1
+    echo "not a '| YYYY-MM-DD | file | change | why |' row (exactly four non-blank cells, no '|' inside a cell)"; return 1
   fi
-  # Every path-looking token of the file cell must exist; a removed file is written `removed:<path>`.
-  local cell=${line:15} toks
+  # A real calendar date (the row regex only bounds the month and day separately). Plain bash
+  # arithmetic, so there is no dependency on GNU or BSD `date`.
+  y=$((10#${line:2:4})); m=$((10#${line:7:2})); d=$((10#${line:10:2}))
+  case $m in 4|6|9|11) dim=30 ;; 2) dim=28; if [ $((y % 4)) -eq 0 ] && { [ $((y % 100)) -ne 0 ] || [ $((y % 400)) -eq 0 ]; }; then dim=29; fi ;; *) dim=31 ;; esac
+  if [ "$d" -gt "$dim" ]; then echo "${line:2:10} is not a real calendar date"; return 1; fi
+  # File cell: comma-separated tokens, each a plain repo-relative path that exists, or
+  # `removed:<repo-relative path>` that no longer exists. No spaces, no leading '/', no '..'
+  # or empty segment, no other ':'. Paths use [A-Za-z0-9_./-] only.
+  # `removed:` is checked against git history when this tree has full history (a repository whose
+  # history is not shallow): the path must have existed once, so a typo cannot pass as "removed".
+  # FALLBACK, documented: with no .git or a shallow clone (CI checks out depth 1, and the scratch
+  # trees of ci/test-vendor-audit.sh are not repositories) only non-existence is required.
+  local cell=${line:15} toks path removed have_hist=0
   cell=${cell%% | *}
-  IFS=',' read -ra toks <<<"$cell"
+  if [ -e .git ] && [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = false ]; then have_hist=1; fi
+  IFS=',' read -ra toks <<<"$cell,"
   for tok in ${toks[@]+"${toks[@]}"}; do
     tok=${tok#"${tok%%[! ]*}"}; tok=${tok%"${tok##*[! ]}"}
-    if [[ "$tok" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]] && [[ "$tok" == */* || "$tok" =~ \.(rs|md|sh|toml|yml|yaml|py|json)$ ]]; then
-      [ -e "$tok" ] || { echo "file cell names '$tok', which does not exist (write removed:$tok for a deleted file)"; return 1; }
+    removed=0; path=$tok
+    case $tok in removed:*) removed=1; path=${tok#removed:} ;; esac
+    if [[ ! "$path" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]] || [[ "$path" == */ || "$path" == *//* || "/$path/" == */../* || "/$path/" == */./* ]]; then
+      echo "file cell token '$tok' is not a repo-relative path or removed:<path> (no spaces, leading '/', '..', empty token or other ':')"; return 1
+    fi
+    if [ "$removed" -eq 0 ]; then
+      [ -e "$path" ] || { echo "file cell names '$path', which does not exist (write removed:$path for a deleted file)"; return 1; }
+    else
+      [ ! -e "$path" ] && [ ! -L "$path" ] || { echo "file cell says removed:$path but it still exists"; return 1; }
+      if [ "$have_hist" -eq 1 ] && [ -z "$(git log --all -1 --format=%H -- "$path" 2>/dev/null)" ]; then
+        echo "file cell says removed:$path but that path never existed in git history"; return 1
+      fi
     fi
   done
   return 0
@@ -97,7 +120,7 @@ patches_load_fragments() { # appends every valid fragment row to PATCHES_LOG; fa
     fail "$PATCHES_DIR exists but is not a plain directory"; return 0
   fi
   local path name nnn why n=0
-  local -A seen_nnn=()
+  local seen_nnn=" "  # ' <number>:<name> ...', an associative array would need bash 4
   while IFS= read -r -d '' path; do
     name=${path#"$PATCHES_DIR"/}
     if [ -L "$path" ]; then fail "$PATCHES_DIR/$name is a symlink"; continue; fi
@@ -105,10 +128,10 @@ patches_load_fragments() { # appends every valid fragment row to PATCHES_LOG; fa
     if [ ! -f "$path" ]; then fail "$PATCHES_DIR/$name is not a regular file"; continue; fi
     if [[ ! "$name" =~ $P_NAME_RE ]]; then fail "$PATCHES_DIR/$name does not match <NNN>-<slug>.md"; continue; fi
     nnn=$((10#${name%%-*}))
-    if [ -n "${seen_nnn[$nnn]+set}" ]; then
-      fail "$PATCHES_DIR/$name: number $nnn is already used by ${seen_nnn[$nnn]}"; continue
-    fi
-    seen_nnn[$nnn]=$name
+    case $seen_nnn in
+      *" $nnn:"*) why=${seen_nnn#* $nnn:}; fail "$PATCHES_DIR/$name: number $nnn is already used by ${why%% *}"; continue ;;
+    esac
+    seen_nnn+="$nnn:$name "
     if ! why=$(patches_frag_check "$path"); then fail "$PATCHES_DIR/$name: $why"; continue; fi
     PATCHES_LOG+=$'\n'$(cat "$path")
     n=$((n + 1))

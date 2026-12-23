@@ -616,10 +616,9 @@ def splittable(l):
         return False
     cell = l.split(" | ")[1]
     for t in (x.strip() for x in cell.split(",")):
-        if re.match(r"^[A-Za-z0-9_.][A-Za-z0-9_./-]*$", t) and ("/" in t or re.search(r"\.(rs|md|sh|toml|yml|yaml|py|json)$", t)):
-            if not os.path.exists(os.path.join(two, t)):
-                return False
-    return all(c.strip() for c in l.split(" | "))
+        if not re.match(r"^[A-Za-z0-9_.][A-Za-z0-9_./-]*$", t) or ".." in t.split("/") or not os.path.exists(os.path.join(two, t)):
+            return False
+    return all(c.strip() for c in l.split(" | ")) and re.match(r"^\| 20\d\d-(0[1-9]|1[012])-(0[1-9]|[12]\d|3[01]) ", l) is not None
 keep, moved = [], []
 for l in base:
     (moved if splittable(l) else keep).append(l)
@@ -726,6 +725,42 @@ pt_frag 9000-tab.md '| 2026-01-02 | vendor/MANIFEST.md | c\tx | w |\n'; pt_expec
 pt_frag 9000-cr.md '| 2026-01-02 | vendor/MANIFEST.md | c | w |\r\n'; pt_expect_fail "a carriage return" "control character"
 pt_frag 9000-nul.md '| 2026-01-02 | vendor/MANIFEST.md | c\0x | w |\n'; pt_expect_fail "a NUL byte" "NUL byte"
 pt_frag 9000-ghost.md '| 2026-01-02 | crates/nope/src/ghost.rs | c | w |\n'; pt_expect_fail "a file that does not exist" "crates/nope/src/ghost.rs"
+# Round 2 (r427 A L2/M1, B Low): the file cell is strict, `removed:` is checked against history,
+# dates are real calendar dates, and a blank cell is refused in every column.
+pt_frag 9000-sp.md '| 2026-01-02 | vendor/MANIFEST.md (new) | c | w |\n'; pt_expect_fail "a space inside a file token" "file cell"
+pt_frag 9000-prose.md '| 2026-01-02 | monthly review | c | w |\n'; pt_expect_fail "prose in the file cell" "file cell"
+pt_frag 9000-abs.md '| 2026-01-02 | /etc/hosts | c | w |\n'; pt_expect_fail "an absolute path" "file cell"
+pt_frag 9000-dd.md '| 2026-01-02 | crates/../NOTICE | c | w |\n'; pt_expect_fail "a .. segment (the target exists, so only the segment rule can refuse it)" "is not a repo-relative path"
+pt_frag 9000-colon.md '| 2026-01-02 | http:vendor/MANIFEST.md | c | w |\n'; pt_expect_fail "a colon token that is not removed:" "file cell"
+pt_frag 9000-rmempty.md '| 2026-01-02 | removed: | c | w |\n'; pt_expect_fail "removed: with no path" "file cell"
+pt_frag 9000-rmabs.md '| 2026-01-02 | removed:/tmp/x | c | w |\n'; pt_expect_fail "removed: with an absolute path" "file cell"
+pt_frag 9000-rmdd.md '| 2026-01-02 | removed:a/../b.md | c | w |\n'; pt_expect_fail "removed: with a .. segment" "file cell"
+pt_frag 9000-comma.md '| 2026-01-02 | vendor/MANIFEST.md,, NOTICE | c | w |\n'; pt_expect_fail "an empty token in the file cell" "file cell"
+pt_frag 9000-plain.md '| 2026-01-02 | Makefile.nope | c | w |\n'; pt_expect_fail "a plain path that does not exist (no extension, no slash)" "does not exist"
+pt_frag 9000-b1.md '| 2026-01-02 |   | c | w |\n'; pt_expect_fail "a whitespace-only file cell" "not a '| YYYY-MM-DD"
+pt_frag 9000-b2.md '| 2026-01-02 | vendor/MANIFEST.md |   | w |\n'; pt_expect_fail "a whitespace-only change cell" "not a '| YYYY-MM-DD"
+pt_frag 9000-b3.md '| 2026-01-02 | vendor/MANIFEST.md | c |   |\n'; pt_expect_fail "a whitespace-only why cell" "not a '| YYYY-MM-DD"
+pt_frag 9000-d1.md '| 2026-02-31 | vendor/MANIFEST.md | c | w |\n'; pt_expect_fail "2026-02-31" "not a real calendar date"
+pt_frag 9000-d2.md '| 2025-02-29 | vendor/MANIFEST.md | c | w |\n'; pt_expect_fail "2025-02-29 (not a leap year)" "not a real calendar date"
+pt_frag 9000-d3.md '| 2026-04-31 | vendor/MANIFEST.md | c | w |\n'; pt_expect_fail "2026-04-31" "not a real calendar date"
+pt_frag 9000-d4.md '| 2024-02-29 | vendor/MANIFEST.md | c | w |\n'
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d (c): 2024-02-29 is a real date and must pass"; pt_run; exit 1; fi
+# removed:<path> with NO git history available (these scratch trees are not repositories): the
+# documented fallback is non-existence only.
+pt_frag 9000-rm1.md '| 2026-01-02 | removed:never/was/here.md | c | w |\n'
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d (c): without git history removed:<absent path> must pass (fallback)"; pt_run; exit 1; fi
+pt_frag 9000-rm2.md '| 2026-01-02 | removed:vendor/MANIFEST.md | c | w |\n'; pt_expect_fail "removed: naming a file that still exists" "still exists"
+# With history: a real repository holding one probe file that was added and then deleted.
+pt_frag 9000-rm3.md '| 2026-01-02 | removed:probe/gone.txt | c | w |\n'
+mkdir -p "$PT_TREE/probe"; echo x > "$PT_TREE/probe/gone.txt"
+PT_GIT=(git -C "$PT_TREE" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false)
+"${PT_GIT[@]}" init -q . && "${PT_GIT[@]}" add probe/gone.txt && "${PT_GIT[@]}" commit -q -m add \
+  && "${PT_GIT[@]}" rm -q probe/gone.txt && "${PT_GIT[@]}" commit -q -m remove || { echo "SELF-TEST FAIL: could not build the probe repository"; exit 1; }
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d (c): removed:<path> that existed in history must pass"; pt_run; exit 1; fi
+pt_frag 9000-rm4.md '| 2026-01-02 | removed:never/was/here.md | c | w |\n'; pt_expect_fail "removed: naming a path that never existed in history" "never existed in git history"
+rm -rf "$PT_TREE/.git" "$PT_TREE/probe"
+pt_reset
+
 pt_frag Bad_Name.md "$GOOD_ROW\n";                        pt_expect_fail "an upper-case name" "does not match <NNN>-<slug>.md"
 pt_frag no-number.md "$GOOD_ROW\n";                        pt_expect_fail "a name with no number" "does not match <NNN>-<slug>.md"
 pt_frag 9000-x.txt "$GOOD_ROW\n";                          pt_expect_fail "a non-.md name" "does not match <NNN>-<slug>.md"
