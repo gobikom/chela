@@ -8,7 +8,6 @@
 // The fake subagent is a `/bin/sh` script: unix only (chela#1178 T4).
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -27,8 +26,7 @@ fn scratch() -> PathBuf {
     )
     .expect("definition");
     let bin = dir.join("fake-chela");
-    std::fs::write(&bin, "#!/bin/sh\nsleep 30\n").expect("script");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    exec_support::write_executable(&bin, "#!/bin/sh\nsleep 30\n");
     dir
 }
 
@@ -98,4 +96,10 @@ fn a_session_token_installed_after_the_context_was_built_still_kills_the_subagen
         "{:?}",
         started.elapsed()
     );
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

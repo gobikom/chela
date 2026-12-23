@@ -29,12 +29,14 @@ impl Sandbox {
         }
         fs::set_permissions(path.join("home/.chela"), fs::Permissions::from_mode(0o700)).unwrap();
         let bin = path.join("stub");
-        fs::write(&bin, r#"#!/bin/sh
+        exec_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
 /bin/cat >/dev/null
 printf 'spawn\n' >> "${0%/*}/spawned"
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"inert","total_cost_usd":0.02,"usage":{"input_tokens":5,"output_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"session_id":"stub"}'
-"#).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+"#,
+        );
         Self {
             root,
             cwd: path.join("cwd"),
@@ -395,6 +397,7 @@ fn trace_preconditions_reject_unsupported_hosts_and_missing_strace() {
     File::create(&fake).unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(trace_strace("linux", path).unwrap_err(), missing);
+    // exec-ok: an empty file whose mode is only inspected (strace lookup), never executed
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
     // The sandbox PATH spells the temp dir as given (`/var`); the fixture is canonical.
     let found = trace_strace("linux", path).unwrap();
@@ -490,8 +493,11 @@ fn native_run(sb: &Sandbox, extra: &[&str]) -> ((i32, String, String), Vec<Strin
     fs::create_dir_all(&defs).unwrap();
     fs::write(defs.join("writer.md"), "---\nname: writer\ndescription: Writer fixture\ntools: Bash, done\nmodel: sonnet\n---\nUse the fixture tool only.\n").unwrap();
     let git = sb.cwd.join("git");
-    fs::write(&git, "#!/bin/sh\nprintf 'stub only\\n' > ran.txt\n").unwrap();
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    exec_support::write_executable_mode(
+        &git,
+        "#!/bin/sh\nprintf 'stub only\\n' > ran.txt\n",
+        0o700,
+    );
     fs::write(
         sb.path("chela-home/config.json"),
         r#"{"sandbox":{"preset":"workspace-write"}}"#,
@@ -1575,8 +1581,7 @@ impl Sandbox {
     /// A stub `gh`: logs argv and env, then prints `gh-<N>.json` (exit 3 when there is none).
     fn gh(&self) -> PathBuf {
         let gh = self.path("gh");
-        fs::write(&gh, "#!/bin/sh\nd=\"${0%/*}\"\n{ echo \"argv: $*\"; /usr/bin/env; } >> \"$d/gh.log\"\nf=\"$d/gh-${2##*/}.json\"\n[ -f \"$f\" ] || exit 3\n/bin/cat \"$f\"\n").unwrap();
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+        exec_support::write_executable_mode(&gh, "#!/bin/sh\nd=\"${0%/*}\"\n{ echo \"argv: $*\"; /usr/bin/env; } >> \"$d/gh.log\"\nf=\"$d/gh-${2##*/}.json\"\n[ -f \"$f\" ] || exit 3\n/bin/cat \"$f\"\n", 0o700);
         gh
     }
     fn issue(&self, n: u64, title: &str, body: &str, assoc: &str) {
@@ -2104,8 +2109,7 @@ fn orchestrate_issues_over_cap_reports_the_cap_not_the_exit_status() {
     sb.issue(1, "ok", "ok", "OWNER");
     // A gh that streams far more than the cap, so the reader stops and gh dies of SIGPIPE.
     let gh = sb.path("flood");
-    fs::write(&gh, "#!/bin/sh\n/usr/bin/yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n").unwrap();
-    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+    exec_support::write_executable_mode(&gh, "#!/bin/sh\n/usr/bin/yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", 0o700);
     let (code, out, err) = sb.run(&[
         "orchestrate",
         "--issues",
@@ -2883,4 +2887,10 @@ fn orchestrate_issues_max_parallel_runs_and_validates() {
             .count(),
         2
     );
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

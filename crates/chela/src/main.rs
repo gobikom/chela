@@ -13969,7 +13969,6 @@ mod tests {
         use chela_policy::{TierPolicy, ToolTier};
         use chela_tools::budget::ProactiveBudget;
         use chela_tools::subagent::{SubagentContext, STALL};
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
         struct NoApi;
         impl ApiClient for NoApi {
@@ -13979,8 +13978,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let child = dir.path().join("child");
-        std::fs::write(&child, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\nif [ \"$1\" = --result ]; then printf '{\"summary\":\"replayed\"}' > \"$2\"; fi\nshift\ndone\n").unwrap();
-        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::exec_support::write_executable_mode(&child, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\nif [ \"$1\" = --result ]; then printf '{\"summary\":\"replayed\"}' > \"$2\"; fi\nshift\ndone\n", 0o700);
         let store =
             chela_context::SessionStore::open_or_create(&dir.path().join("s.db"), "m", "/tmp")
                 .unwrap();
@@ -14164,11 +14162,9 @@ mod tests {
     ) {
         use chela_tools::budget::{Limits, ProactiveBudget};
         use chela_tools::subagent::{Background, SubagentContext, STALL};
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
         let child = dir.join("child");
-        std::fs::write(&child, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\nif [ \"$1\" = --result ]; then printf '{\"summary\":\"done\"}' > \"$2\"; fi\nshift\ndone\n").unwrap();
-        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::exec_support::write_executable_mode(&child, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\nif [ \"$1\" = --result ]; then printf '{\"summary\":\"done\"}' > \"$2\"; fi\nshift\ndone\n", 0o700);
         let recorder = Arc::new(EventRecorder::new());
         let emitter =
             chela_transport::StreamEmitter::new(Box::new(WriteInto(recorder.clone())), "test");
@@ -24821,10 +24817,8 @@ mod p3b1b_ceiling_tests {
 
     /// A `/bin/sh` stand-in for chela that prints its argv, NUL-separated.
     fn dump_script(dir: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("dump");
-        std::fs::write(&path, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::exec_support::write_executable(&path, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n");
         path
     }
 
@@ -25329,9 +25323,7 @@ mod p3b1b_ceiling_tests {
         assert_ne!(first.session_id(), last.session_id());
         let dump = tmp.path().canonicalize().unwrap().join("dump-sid");
         let sh = "#!/bin/sh\nprintf '%s\\0' \"$@\" \"${CHELA_PARENT_SESSION_ID-unset}\"\n";
-        std::fs::write(&dump, sh).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dump, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::exec_support::write_executable(&dump, sh);
         let argv = rendered(plain_in(&set(&["bash"]), Some(&last)), &dump, None);
         assert_eq!(argv[..2], ["--tools", "bash,msg_send"]);
         assert_eq!(argv.last().map(String::as_str), Some(last.session_id()));
@@ -25723,7 +25715,7 @@ mod p3b1b_ceiling_tests {
         .unwrap();
         let carves = base.join("carves");
         let bin = base.join("fake-chela");
-        std::fs::write(
+        crate::exec_support::write_executable(
             &bin,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"${{CHELA_TASK_BUDGET_USD-unset}}\" >> '{}'\n\
@@ -25731,10 +25723,7 @@ mod p3b1b_ceiling_tests {
                  echo '{{\"summary\":\"ok\"}}' > \"$R\"\n",
                 carves.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let cap: i64 = 1_000_000;
         let ledger = BudgetLedger::new(base.join("budget.db"), 1_000_000);
         let guard = Arc::new(TaskGuard::new(ledger, None, Some(cap)));
@@ -25790,4 +25779,10 @@ mod p3b1b_ceiling_tests {
         // Both carves were charged to the one guard: what remains is cap minus both.
         assert_eq!(guard.remaining(), Some(cap - first - second));
     }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

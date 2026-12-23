@@ -3314,7 +3314,6 @@ pub(crate) mod tests {
     use chela_kernel::capability::{Capabilities, PolicyLevel};
     use chela_kernel::interrupt::TERM_GRACE;
     use std::collections::BTreeSet;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
 
     /// The ceiling of a fixture runner in `dir`: `read_file`, `bash` and `agent`, the canonical
@@ -3382,15 +3381,10 @@ pub(crate) mod tests {
             )
             .expect("def");
             let bin = dir.join("fake-chela");
-            std::fs::write(
-                &bin,
-                format!(
+            crate::exec_support::write_executable(&bin, format!(
                     "#!/bin/sh\necho \"$@\" > \"{0}/argv\"\nprintf '%s\\0' \"$@\" > \"{0}/argv0\"\n{script}\n",
                     dir.display()
-                ),
-            )
-            .expect("script");
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+                ));
             Self { dir }
         }
 
@@ -3451,9 +3445,7 @@ pub(crate) mod tests {
         let mut ctx = f.ctx();
         // Exists and is executable, but is not in the ceiling's approved programs.
         let unapproved = f.dir.join("unapproved-chela");
-        std::fs::write(&unapproved, "#!/bin/sh\nexit 0\n").expect("script");
-        std::fs::set_permissions(&unapproved, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod");
+        crate::exec_support::write_executable(&unapproved, "#!/bin/sh\nexit 0\n");
         ctx.chela_bin = unapproved.clone();
         let error = ctx.run_blocking("c", CALL).expect_err("unapproved program");
         assert!(error.to_string().contains("refused"), "{error}");

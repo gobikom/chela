@@ -47,6 +47,7 @@ SEARCH_PATHS=(
   crates
   docs
   scripts
+  test-support
   tools
   CLAUDE.md
   Cargo.toml

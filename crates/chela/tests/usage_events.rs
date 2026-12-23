@@ -1133,15 +1133,13 @@ fn fake_sdk(dir: &std::path::Path, name: &str, calls: &[(&str, &str, &str)], tot
 
 /// R8: a fake `claude` that answers each user message with the shell commands `turn`.
 fn fake_sdk_turn(dir: &std::path::Path, name: &str, turn: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let script = format!(
         "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    \
          *'\"type\":\"control_request\"'*) echo '{{\"type\":\"control_response\",\"success\":true}}' ;;\n    \
          *'\"type\":\"user\"'*) {turn} ;;\n  esac\ndone\n"
     );
     let fake = dir.join(name);
-    std::fs::write(&fake, script).expect("fake claude");
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    exec_support::write_executable(&fake, script);
     CLAUDE_BIN.with(|b| *b.borrow_mut() = Some(fake));
 }
 
@@ -2372,7 +2370,6 @@ fn agent_result_only_turn_with_several_models_sums_or_is_usage_missing() {
 /// frame) to `log`, and answers every turn with one assistant message + a result so the
 /// `agent/` turn completes and advances the replay high-water mark.
 fn write_recording_claude(dir: &std::path::Path, log: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let script = r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
@@ -2383,8 +2380,7 @@ done
 "#
     .replace("__LOG__", &format!("'{}'", log.display()));
     let path = dir.join("claude");
-    std::fs::write(&path, script).expect("write fake claude");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    exec_support::write_executable(&path, script);
     path
 }
 
@@ -2459,4 +2455,10 @@ fn agent_switch_back_replays_unseen_turns_without_double_replay() {
         "live turn replayed context: {}",
         frames[2]
     );
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

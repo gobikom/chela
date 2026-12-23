@@ -513,9 +513,11 @@ mod imp {
             let dir = tempfile::tempdir().unwrap();
             let cwd = dir.path().to_path_buf();
             let stub = cwd.join("stub");
-            std::fs::write(&stub, "#!/bin/sh\n: > \"$PWD/up\"\nexec /bin/sleep 30\n").unwrap();
-            std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-                .unwrap();
+            crate::exec_support::write_executable_mode(
+                &stub,
+                "#!/bin/sh\n: > \"$PWD/up\"\nexec /bin/sleep 30\n",
+                0o700,
+            );
             let mut child = build_command(&stub, "orchestrate", &[], &cwd)
                 .spawn()
                 .unwrap();
@@ -546,9 +548,11 @@ mod imp {
 
         fn stub(dir: &Path, body: &str) -> PathBuf {
             let path = dir.join("stub");
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-                .unwrap();
+            crate::exec_support::write_executable_mode(
+                &path,
+                format!("#!/bin/sh\n{body}\n"),
+                0o700,
+            );
             path
         }
 

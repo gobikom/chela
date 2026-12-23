@@ -332,21 +332,15 @@ fn reply_to_another_caller_does_not_close_the_delegation() {
 /// `Sandbox::run_with_path` and the recorded calls carry no socket dir (the default socket).
 #[test]
 fn every_tmux_call_of_a_delegation_stays_on_the_test_owned_socket() {
-    use std::os::unix::fs::PermissionsExt;
     let sandbox = Sandbox::new("x1");
     let bin = sandbox.0.join("bin");
     std::fs::create_dir_all(&bin).expect("wrapper dir");
     let trace = sandbox.0.join("tmux-trace");
     let wrapper = bin.join("tmux");
-    std::fs::write(
-        &wrapper,
-        format!(
+    exec_support::write_executable(&wrapper, format!(
             "#!/bin/sh\nprintf '%s|%s|%s\\n' \"${{TMUX_TMPDIR-}}\" \"${{TMUX-}}\" \"$*\" >> '{}'\nexit 1\n",
             trace.display()
-        ),
-    )
-    .expect("write the tmux wrapper");
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ));
     let mut path = bin.into_os_string();
     path.push(":");
     path.push(std::env::var_os("PATH").unwrap_or_default());
@@ -369,4 +363,10 @@ fn every_tmux_call_of_a_delegation_stays_on_the_test_owned_socket() {
             "a tmux call left the test-owned socket: {call}"
         );
     }
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

@@ -1679,6 +1679,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
+            // exec-ok: a trap script that must never run (the test asserts it was not executed)
             fs::set_permissions(&trap, fs::Permissions::from_mode(0o700)).expect("chmod");
         }
         let mut config = fs::read_to_string(root.join(".git/config")).expect("config");

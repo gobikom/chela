@@ -27,7 +27,7 @@ impl Repl {
             fs::create_dir_all(root.join(name)).unwrap();
         }
         let stub = root.join("stub");
-        fs::write(
+        exec_support::write_executable_mode(
             &stub,
             r#"#!/bin/sh
 /bin/cat >/dev/null
@@ -38,9 +38,8 @@ i=0
 while [ ! -e "$d/release" ] && [ "$i" -lt 600 ]; do /bin/sleep 0.05; i=$((i+1)); done
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"inert","total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"session_id":"stub"}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         let mut repl = Self {
             child: Command::new("true").spawn().unwrap(),
             stdin: None,
@@ -404,4 +403,10 @@ fn stream_json_mode_carries_replies_as_command_reply_events() {
             .contains("no batch was started"),
         "stream-json replies must not also go to stderr"
     );
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

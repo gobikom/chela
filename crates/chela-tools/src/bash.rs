@@ -2740,12 +2740,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn e237_git_warning_reaches_operator_when_spawn_fails() {
-        use std::os::unix::fs::PermissionsExt;
         supervised_fixture(|root| {
             let bin = git_bin(root, Some("echo 'git version 9.9.9'"));
             let shell = bin.join("bash");
-            std::fs::write(&shell, "#!/nonexistent/interp\n").unwrap();
-            std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::exec_support::write_executable(&shell, "#!/nonexistent/interp\n");
             let mut command = input("true");
             command.extra_env = Some(std::collections::HashMap::from([(
                 "PATH".to_string(),
@@ -3807,14 +3805,12 @@ mod tests {
 
     #[cfg(unix)]
     fn marker_script(root: &std::path::Path, name: &str, tail: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = root.join(name);
         let body = format!(
             "#!/bin/sh\ntouch '{}'\n{tail}\n",
             root.join("marker").display()
         );
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::exec_support::write_executable(&path, body);
         path
     }
 

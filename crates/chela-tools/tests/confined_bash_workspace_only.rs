@@ -132,12 +132,10 @@ fn confined_gh_token_mode_never_falls_back() {
     let token = host.join("token");
     std::fs::write(&token, "  chela-gh-fixture-token\n").unwrap();
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
-    std::fs::write(
-        ws.join("gh"),
+    exec_support::write_executable(
+        &ws.join("gh"),
         "#!/bin/sh\ntest \"$*\" = 'api user' && test -n \"$GH_TOKEN\" && echo token-present\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(ws.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     for (enabled, tail) in [
         (None, "./gh api user"),
         (Some(false), "test -z \"${GH_TOKEN+x}\""),
@@ -1017,4 +1015,10 @@ fn confined_tmux_grant_permits_unconfined_host_exec() {
     let _ = std::fs::remove_file(&socket);
     let _ = std::fs::remove_file(&host_file);
     let _ = std::fs::remove_dir_all(&host_dir);
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }
