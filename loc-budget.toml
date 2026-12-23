@@ -19,6 +19,19 @@
 # cuts that region at its first square bracket. Comments above the budgets table header must
 # also not spell that header literally, because ci/test-loc-gate.sh splits on its first
 # occurrence.
+#
+# Per-PR raises (chela#43): a PR may raise a cap by adding its OWN file loc-budget.d/NNN-slug.toml
+# (NNN is the issue or PR number, slug is lower-case letters, digits and hyphens) instead of
+# editing the shared row, so two open PRs never touch the same line. A fragment holds at least one
+# comment line (issue, reason, measured before/after LOC), the budgets table header, then rows
+# written as crate name, equals sign, a non-negative whole number. Each number is a DELTA added to
+# that crate's row here; effective cap = this row + every fragment row for the crate, and the
+# total is still the sum of effective caps. Only that one table is allowed: a key with no row
+# here (a new crate adds its row here), max, a total table, a duplicate key, a symlink, a
+# subdirectory or any other file name fails the gate. Comments in a fragment follow the same
+# rule as above (no equals sign, no square bracket). Lowering a cap stays an edit of this file.
+# Consolidation: periodically (for example at each release) a separate PR folds every fragment
+# into the rows here, with the history comment, and deletes the fragments.
 
 #
 # Approval notes below are HISTORY (chela#668 decision 3, 2026-10-12): a row comment saying a

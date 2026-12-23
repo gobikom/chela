@@ -1060,11 +1060,210 @@ for depth in 1 2; do
   rm -rf "$MR_CLONE" "$MR_SRC" "$mr_bin"
 done
 
-# The real tree: the printed sum must equal the sum of the real [budgets] rows.
-real_sum=$(python3 - <<'PY'
+# (F) Per-PR fragments under loc-budget.d/ (chela#43). A fragment is a new file holding
+# non-negative deltas on top of the base rows, so parallel cap raises never touch the same line.
+# Every case below fails on a gate that ignores loc-budget.d/ (the raise would not apply, and a
+# bad fragment would pass unseen).
+put_frag() { # $1 = tree, $2 = file name, $3 = content (printf %b)
+  mkdir -p "$1/loc-budget.d"
+  printf '%b' "$3" > "$1/loc-budget.d/$2"
+}
+GOOD_FRAG='# chela#100: raise alpha. Measured 5 -> 5 via scripts/loc-gate.sh.\n[budgets]\nalpha = 3\n'
+# (F1) alone the base cap fails; with the fragment the cap rises and the gate passes.
+T=$(derived_tree 'alpha = 2\nbeta = 5' alpha:5 beta:1)
+f1_ec=0; (cd "$T" && scripts/loc-gate.sh > /dev/null 2>&1) || f1_ec=$?
+[ "$f1_ec" -ne 0 ] || { echo "SELF-TEST FAIL: fixture alpha=5 over base cap 2 must fail without a fragment"; exit 1; }
+put_frag "$T" 100-raise-alpha.toml "$GOOD_FRAG"
+f1_out=$(cd "$T" && scripts/loc-gate.sh 2>&1) \
+  || { echo "SELF-TEST FAIL: a fragment raising alpha 2 -> 5 must pass, got:"; printf '%s\n' "$f1_out"; exit 1; }
+for want in "^LOC-GATE ok:   alpha = 5 / 5 " "^loc-gate: fragment 100-raise-alpha.toml: alpha [+]3$" \
+            "^loc-gate: sum of caps 10, measured total 6$"; do
+  grep -q "$want" <<<"$f1_out" || { echo "SELF-TEST FAIL: fragment run must print /$want/, got:"; printf '%s\n' "$f1_out"; exit 1; }
+done
+rm -rf "$T"
+# (F2) two fragments for one crate sum; an empty directory is fine.
+T=$(derived_tree 'alpha = 2\nbeta = 5' alpha:7 beta:1)
+put_frag "$T" 100-a.toml '# chela#100: first.\n[budgets]\nalpha = 3\n'
+put_frag "$T" 101-b.toml '# chela#101: second.\n[budgets]\nalpha = 2\nbeta = 1\n'
+f2_out=$(cd "$T" && scripts/loc-gate.sh 2>&1) \
+  || { echo "SELF-TEST FAIL: two fragments for one crate must sum, got:"; printf '%s\n' "$f2_out"; exit 1; }
+grep -q "^LOC-GATE ok:   alpha = 7 / 7 " <<<"$f2_out" && grep -q "^loc-gate: sum of caps 13, " <<<"$f2_out" \
+  || { echo "SELF-TEST FAIL: 2+3+2 must give cap 7 and sum 13, got:"; printf '%s\n' "$f2_out"; exit 1; }
+rm -rf "$T"
+T=$(derived_tree 'alpha = 2' alpha:2); mkdir "$T/loc-budget.d"
+(cd "$T" && scripts/loc-gate.sh > /dev/null 2>&1) || { echo "SELF-TEST FAIL: an empty loc-budget.d/ must pass"; exit 1; }
+rm -rf "$T"
+# A leading zero is decimal: `010` adds ten, not an octal eight.
+T=$(derived_tree 'alpha = 2' alpha:12)
+put_frag "$T" 100-zero.toml '# chela#100: leading zero.\n[budgets]\nalpha = 010\n'
+f2z_out=$(cd "$T" && scripts/loc-gate.sh 2>&1) \
+  || { echo "SELF-TEST FAIL: alpha = 010 must add ten (cap 12), got:"; printf '%s\n' "$f2z_out"; exit 1; }
+grep -q "^LOC-GATE ok:   alpha = 12 / 12 " <<<"$f2z_out" || { echo "SELF-TEST FAIL: 010 must be decimal"; exit 1; }
+rm -rf "$T"
+# (F3) a fragment never lowers the total below a measured breach: one still over its cap fails.
+T=$(derived_tree 'alpha = 2' alpha:9)
+put_frag "$T" 100-a.toml "$GOOD_FRAG"
+expect_fail "a fragment that does not raise far enough" "$T" "LOC-GATE FAIL: alpha = 9 LOC > budget 5"
+# (F4) every malformed fragment fails closed and names the file.
+bad_frag() { # $1 = label, $2 = file name, $3 = content, $4 = message regex
+  local t; t=$(derived_tree 'alpha = 10' alpha:3)
+  put_frag "$t" "$2" "$3"
+  expect_fail "$1" "$t" "loc-budget.d/$2.*$4"
+}
+bad_frag "an unknown crate"          100-x.toml '# c.\n[budgets]\nghost = 1\n'               "no row in loc-budget.toml"
+bad_frag "a max row"                 100-x.toml '# c.\n[budgets]\nmax = 1\n'                  "not a crate"
+bad_frag "a total header"            100-x.toml '# c.\n[total]\nalpha = 1\n'                  "unrecognised line"
+bad_frag "another header"            100-x.toml '# c.\n[budgets]\nalpha = 1\n[other]\nx = 1\n' "unrecognised line"
+bad_frag "a duplicate key"           100-x.toml '# c.\n[budgets]\nalpha = 1\nalpha = 2\n'     "more than one row"
+bad_frag "a non-numeric value"       100-x.toml '# c.\n[budgets]\nalpha = lots\n'             "unrecognised line"
+bad_frag "a negative value"          100-x.toml '# c.\n[budgets]\nalpha = -5\n'              "unrecognised line"
+bad_frag "a quoted value"            100-x.toml '# c.\n[budgets]\nalpha = "5"\n'             "unrecognised line"
+bad_frag "an inline comment"         100-x.toml '# c.\n[budgets]\nalpha = 5 # why\n'         "unrecognised line"
+bad_frag "ten digits"                100-x.toml '# c.\n[budgets]\nalpha = 1234567890\n'      "unrecognised line"
+bad_frag "an equals sign in a comment" 100-x.toml '# c: a = 1.\n[budgets]\nalpha = 1\n'      "comment contains"
+bad_frag "a bracket in a comment"    100-x.toml '# c [x].\n[budgets]\nalpha = 1\n'           "comment contains"
+bad_frag "no comment"                100-x.toml '[budgets]\nalpha = 1\n'                      "no comment line"
+bad_frag "no rows"                   100-x.toml '# c.\n[budgets]\n'                           "no rows"
+bad_frag "a row before the header"   100-x.toml '# c.\nalpha = 1\n[budgets]\n'               "before the"
+bad_frag "two budgets headers"       100-x.toml '# c.\n[budgets]\nalpha = 1\n[budgets]\n'    "more than one"
+bad_frag "a NUL byte"                100-x.toml '# c.\n[budgets]\nalpha = 1\n\0'             "NUL byte"
+bad_frag "a CRLF line"               100-x.toml '# c.\r\n[budgets]\r\nalpha = 1\r\n'         "unrecognised line"
+bad_frag "a non-ASCII digit"         100-x.toml '# c.\n[budgets]\nalpha = \xd9\xa3\n'    "unrecognised line"
+bad_frag "a byte-order mark"         100-x.toml '\xef\xbb\xbf# c.\n[budgets]\nalpha = 1\n' "unrecognised line"
+bad_frag "a zero-width space in a key" 100-x.toml '# c.\n[budgets]\nalp\xe2\x80\x8bha = 1\n' "unrecognised line"
+bad_frag "a non-ASCII file name"     $'100-\xc3\xa9.toml' "$GOOD_FRAG"                    "does not match"
+bad_frag "an upper-case name"        100-X.toml "$GOOD_FRAG"                                 "does not match"
+bad_frag "a name without a number"   raise.toml  "$GOOD_FRAG"                                "does not match"
+bad_frag "a non-toml file"           README.md   "$GOOD_FRAG"                                "does not match"
+bad_frag "a hidden file"             .gitkeep    ''                                          "does not match"
+# A fragment that is a symlink, a subdirectory, or a non-directory loc-budget.d.
+T=$(derived_tree 'alpha = 10' alpha:3); mkdir "$T/loc-budget.d"
+printf '%b' "$GOOD_FRAG" > "$T/real.txt"; ln -s ../real.txt "$T/loc-budget.d/100-link.toml"
+expect_fail "a symlinked fragment" "$T" "100-link.toml is a symlink"
+T=$(derived_tree 'alpha = 10' alpha:3); mkdir -p "$T/loc-budget.d/100-dir.toml"
+expect_fail "a subdirectory" "$T" "100-dir.toml is a subdirectory"
+T=$(derived_tree 'alpha = 10' alpha:3); printf 'x\n' > "$T/loc-budget.d"
+expect_fail "loc-budget.d as a file" "$T" "loc-budget.d exists but is not a plain directory"
+T=$(derived_tree 'alpha = 10' alpha:3); mkdir "$T/elsewhere"; ln -s elsewhere "$T/loc-budget.d"
+expect_fail "loc-budget.d as a symlink" "$T" "loc-budget.d exists but is not a plain directory"
+# A good fragment does not excuse a bad sibling.
+T=$(derived_tree 'alpha = 10' alpha:3)
+put_frag "$T" 100-good.toml "$GOOD_FRAG"; put_frag "$T" 101-bad.toml '# c.\n[budgets]\nghost = 1\n'
+expect_fail "a bad fragment next to a good one" "$T" "101-bad.toml.*no row"
+# (F5) base -> head delta counts fragments at the merge-base AND at head.
+frag_git_tree() { # $1 = base fragment content or '', $2 = head-only fragment content or ''; crates alpha:3 beta:2
+  local t; t=$(derived_tree 'alpha = 10\nbeta = 5' alpha:3 beta:2)
+  [ -z "$1" ] || put_frag "$t" 100-base.toml "$1"
+  ( cd "$t" && git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -q -m base && git tag locbase )
+  [ -z "$2" ] || put_frag "$t" 200-head.toml "$2"
+  printf '%s' "$t"
+}
+T=$(frag_git_tree '# chela#100: base.\n[budgets]\nalpha = 2\n' '# chela#200: head.\n[budgets]\nbeta = 4\n')
+f5_out=$(cd "$T" && LOC_GATE_BASE_REF=locbase scripts/loc-gate.sh 2>&1) \
+  || { echo "SELF-TEST FAIL: base and head fragments must pass, got:"; printf '%s\n' "$f5_out"; exit 1; }
+grep -qxF "loc-gate: sum of caps: base 17 -> head 21 (+4)" <<<"$f5_out" \
+  || { echo "SELF-TEST FAIL: delta must be base 10+5+2=17 -> head 21 (+4), got:"; printf '%s\n' "$f5_out"; exit 1; }
+rm -rf "$T"
+# Only at the merge-base: the head dropped it, so the sum falls by its delta.
+T=$(frag_git_tree '# chela#100: base.\n[budgets]\nalpha = 2\n' '')
+rm "$T/loc-budget.d/100-base.toml"
+f5_out=$(cd "$T" && LOC_GATE_BASE_REF=locbase scripts/loc-gate.sh 2>&1 || true)
+grep -qxF "loc-gate: sum of caps: base 17 -> head 15 (-2)" <<<"$f5_out" \
+  || { echo "SELF-TEST FAIL: a fragment only at the merge-base must count there, got:"; printf '%s\n' "$f5_out"; exit 1; }
+rm -rf "$T"
+# An invalid fragment at the merge-base makes the base unavailable (a note), never a guess.
+T=$(frag_git_tree '# c.\n[budgets]\nghost = 2\n' '')
+rm "$T/loc-budget.d/100-base.toml"
+f5_ec=0; f5_out=$(cd "$T" && LOC_GATE_BASE_REF=locbase scripts/loc-gate.sh 2>&1) || f5_ec=$?
+if [ "$f5_ec" -ne 0 ] || ! grep -q "^loc-gate: sum of caps: head 15 (base unavailable: .*fragment" <<<"$f5_out"; then
+  echo "SELF-TEST FAIL: a bad merge-base fragment must be a note (exit $f5_ec), got:"; printf '%s\n' "$f5_out"; exit 1
+fi
+rm -rf "$T"
+# (F6) real tree + a scratch fragment: every real crate still gets an ok line and the sum of
+# caps is the real sum plus the delta (the real tree itself ships no fragments yet).
+T=$(new_scratch); mkdir -p "$T/scripts"
+cp scripts/loc-gate.sh scripts/loc-count.py "$T/scripts/"; cp loc-budget.toml "$T/"; ln -s "$PWD/crates" "$T/crates"
+put_frag "$T" 100-real.toml '# chela#100: raise two real crates.\n[budgets]\nchela-tools = 11\nchela = 7\n'
+f6_out=$(cd "$T" && scripts/loc-gate.sh 2>&1) \
+  || { echo "SELF-TEST FAIL: the real tree plus a fragment must pass, got:"; printf '%s\n' "$f6_out" | tail -8; exit 1; }
+f6_base=$(python3 - <<'PY'
 import re
 body = open("loc-budget.toml").read().split("[budgets]", 1)[1].split("\n[", 1)[0]
 print(sum(int(m.group(1)) for m in re.finditer(r"^[A-Za-z0-9_-]+\s*=\s*(\d+)\s*$", body, re.M)))
+PY
+)
+grep -q "^loc-gate: sum of caps $((f6_base + 18)), measured total " <<<"$f6_out" \
+  || { echo "SELF-TEST FAIL: real tree + 11 + 7 must give sum $((f6_base + 18)), got:"; printf '%s\n' "$f6_out" | tail -6; exit 1; }
+rm -rf "$T"
+# (F7) property test (seeded): random base rows and random fragment sets must give EXACTLY the
+# result of one loc-budget.toml with the deltas folded in: same exit status, same per-crate ok
+# and FAIL lines, same sum of caps. A fragment can neither lose nor invent budget.
+F7_COUNT=$(python3 - "$PWD" <<'PY'
+import os, random, re, shutil, subprocess, sys, tempfile
+repo = sys.argv[1]
+rng = random.Random(20261223)
+tmp = os.environ.get("TMPDIR", "/tmp")
+def build(root, rows, crates, frags):
+    os.makedirs(os.path.join(root, "scripts"))
+    for f in ("loc-gate.sh", "loc-count.py"):
+        shutil.copy(os.path.join(repo, "scripts", f), os.path.join(root, "scripts", f))
+    with open(os.path.join(root, "loc-budget.toml"), "w") as fh:
+        fh.write("[budgets]\n" + "".join(f"{k} = {v}\n" for k, v in rows.items()))
+    for k, n in crates.items():
+        os.makedirs(os.path.join(root, "crates", k, "src"))
+        with open(os.path.join(root, "crates", k, "src", "lib.rs"), "w") as fh:
+            fh.write("".join(f"const C{i}: u8 = 0;\n" for i in range(n)))
+    if frags:
+        os.makedirs(os.path.join(root, "loc-budget.d"))
+        for name, body in frags.items():
+            with open(os.path.join(root, "loc-budget.d", name), "w") as fh:
+                fh.write(body)
+def run(root):
+    p = subprocess.run(["bash", "scripts/loc-gate.sh"], cwd=root, capture_output=True, text=True)
+    keep = [l for l in p.stdout.splitlines() if re.match(r"^(LOC-GATE (ok|FAIL):|loc-gate: sum of caps [0-9])", l)]
+    return p.returncode, sorted(keep)
+runs = 0
+for it in range(40):
+    names = [f"c{i}" for i in range(rng.randint(1, 5))]
+    base = {n: rng.randint(0, 6) for n in names}
+    crates = {n: rng.randint(1, 12) for n in names}
+    deltas = {n: 0 for n in names}
+    frags = {}
+    for j in range(rng.randint(0, 5)):
+        picked = rng.sample(names, rng.randint(1, len(names)))
+        rows = {n: rng.randint(0, 4) for n in picked}
+        for n, v in rows.items():
+            deltas[n] += v
+        frags[f"{100 + j}-f{j}.toml"] = "# chela#43: property case.\n[budgets]\n" + "".join(f"{n} = {v}\n" for n, v in rows.items())
+    folded = {n: base[n] + deltas[n] for n in names}
+    a = tempfile.mkdtemp(prefix="locgate-prop-a-", dir=tmp)
+    b = tempfile.mkdtemp(prefix="locgate-prop-b-", dir=tmp)
+    try:
+        build(a, base, crates, frags)
+        build(b, folded, crates, {})
+        ra, rb = run(a), run(b)
+        if ra != rb:
+            print(f"MISMATCH iteration {it}\nfragments: {ra}\nfolded:    {rb}", file=sys.stderr)
+            sys.exit(1)
+        runs += 1
+    finally:
+        shutil.rmtree(a, ignore_errors=True); shutil.rmtree(b, ignore_errors=True)
+print(runs)
+PY
+) || { echo "SELF-TEST FAIL: fragment property test (seed 20261223) found a mismatch"; exit 1; }
+[ "$F7_COUNT" = 40 ] || { echo "SELF-TEST FAIL: property test ran '$F7_COUNT' of 40 iterations"; exit 1; }
+echo "SELF-TEST ok: loc-budget.d fragments (raise, sum, malformed refused, merge-base delta, real tree, $F7_COUNT property runs)"
+
+# The real tree: the printed sum must equal the sum of the real [budgets] rows plus every real
+# loc-budget.d/ fragment row.
+real_sum=$(python3 - <<'PY'
+import glob, re
+row = r"^[A-Za-z0-9_-]+\s*=\s*(\d+)\s*$"
+body = open("loc-budget.toml").read().split("[budgets]", 1)[1].split("\n[", 1)[0]
+total = sum(int(m.group(1)) for m in re.finditer(row, body, re.M))
+for f in sorted(glob.glob("loc-budget.d/*.toml")):
+    total += sum(int(m.group(1)) for m in re.finditer(row, open(f).read(), re.M))
+print(total)
 PY
 )
 real_output=$(scripts/loc-gate.sh 2>&1 || true)

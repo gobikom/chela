@@ -58,6 +58,14 @@ SEARCH_PATHS=(
   vendor/MANIFEST.md
 )
 
+# Scanned when present, absent tolerated: loc-budget.d holds per-PR LOC cap raises and does not
+# exist while none is pending (scripts/loc-gate.sh treats a missing directory as no fragments).
+# Unlike SEARCH_PATHS, a missing entry here is not coverage lost, because nothing is there to
+# scan. It still counts as classified, so the directory cannot arrive unscanned.
+OPTIONAL_PATHS=(
+  loc-budget.d
+)
+
 # Deliberately NOT scanned, each for a stated reason. Absence is tolerated here — these are
 # exclusions, not coverage — but an UNLISTED top-level entry is a hard failure, because that
 # is how README.md and docs/ went unscanned for an entire review arc without anyone noticing.
@@ -150,7 +158,7 @@ fi
 # ARCHITECTURE.md at the root fails this gate until someone decides which side it is on.
 covered_root() {
   local entry=$1 declared
-  for declared in "${SEARCH_PATHS[@]}" "${NOT_SCANNED[@]}"; do
+  for declared in "${SEARCH_PATHS[@]}" "${OPTIONAL_PATHS[@]}" "${NOT_SCANNED[@]}"; do
     [ "$entry" = "${declared%%/*}" ] && return 0
   done
   return 1
@@ -209,6 +217,13 @@ REQUIRED=(
   "crates/chela-providers/src/oauth.rs::PR #20 review F4"
 )
 
+# What is actually grepped: every declared path (all verified present above) plus each optional
+# path that exists.
+SCAN_PATHS=("${SEARCH_PATHS[@]}")
+for optional in "${OPTIONAL_PATHS[@]}"; do
+  [ ! -e "$optional" ] || SCAN_PATHS+=("$optional")
+done
+
 STDERR=$(mktemp)
 trap 'rm -f "$STDERR"' EXIT
 
@@ -229,7 +244,7 @@ for phrase in "${BANNED[@]}"; do
   # link sees the false claim; the gate did not. Same incompleteness class as F3, one
   # mechanism further down: the coverage question is not only WHICH paths are declared but
   # whether the tool traverses what they contain.
-  raw_hits=$(grep -RilF -- "$phrase" "${SEARCH_PATHS[@]}" 2>"$STDERR")
+  raw_hits=$(grep -RilF -- "$phrase" "${SCAN_PATHS[@]}" 2>"$STDERR")
   rc=$?
   if [ "$rc" -gt 1 ]; then
     # grep: 0 = matched, 1 = no match, >1 = could not read something. The old form sent that

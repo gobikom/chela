@@ -45,6 +45,8 @@ expect_rc() {
 # itself: a path declared there and missing here makes the baseline below exit 2.
 mkdir -p "$SCRATCH"
 cp -r scripts ci crates .github docs test-support tools "$SCRATCH/"
+# loc-budget.d is declared in SEARCH_PATHS and may be absent (no pending raise): mirror it when present.
+[ ! -d loc-budget.d ] || cp -r loc-budget.d "$SCRATCH/"
 cp CLAUDE.md Cargo.toml NOTICE PROJECT.md README.md loc-budget.toml "$SCRATCH/"
 mkdir -p "$SCRATCH/vendor"
 cp vendor/MANIFEST.md "$SCRATCH/vendor/"
@@ -76,6 +78,18 @@ cp "$REPO/crates/chela-tools/src/bash.rs" "$SCRATCH/crates/chela-tools/src/"
 
 # 4. Restored copy passes again.
 expect_rc 0 "restored copy should pass"
+
+# 4b. loc-budget.d (per-PR LOC cap raises) is optional but scanned when present. The baseline
+#     above has none and passed, so absence is tolerated; a clean fragment passes; a disproven
+#     phrase inside one fails, so the directory cannot become an unscanned surface.
+rm -rf "$SCRATCH/loc-budget.d"
+mkdir "$SCRATCH/loc-budget.d"
+printf '# chela#100: raise alpha.\n[budgets]\nalpha = 1\n' > "$SCRATCH/loc-budget.d/100-x.toml"
+expect_rc 0 "a clean loc-budget.d fragment should pass"
+printf '# This binding defeats BLOBS.sha laundering.\n' >> "$SCRATCH/loc-budget.d/100-x.toml"
+expect_rc 1 "gate did not scan loc-budget.d for disproven claims"
+rm -rf "$SCRATCH/loc-budget.d"
+expect_rc 0 "removing loc-budget.d again should pass"
 
 # 5. T1 — the workflow-YAML surface, in the BANNED direction. A step NAME is the most-read
 #    text in CI: it is printed beside the green tick, and nobody greps it. The phrase is
