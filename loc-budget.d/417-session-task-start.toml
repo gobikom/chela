@@ -1,0 +1,4 @@
+# chela#417 and chela#418 (loc_bump): session mode emits task_start per framed prompt (task_start_event helper), and the status bar goal and AC text are redacted before the cut (redacted_cut replaces truncate_chars). Measured with scripts/loc-gate.sh on base 696d8947 plus this change: chela 26755 to 26791, chela-transport one comment line.
+[budgets]
+chela = 36
+chela-transport = 1

@@ -61,7 +61,8 @@ pub(crate) struct PlanState {
     turn: u32,
     latest: Option<Latest>,
     /// A `task_start` or a `turn_start` has been seen; nothing is emitted before the first.
-    /// `--session-dir` mode emits no `task_start` (chela#417), so a `turn_start` opens it too.
+    /// A `turn_start` opens it too, as a fallback for a stream with no `task_start`
+    /// (`--session-dir` mode emits one per prompt since chela#417).
     started: bool,
     /// The last `turn_end` closed the plan; nothing is emitted until the next `turn_start`.
     closed: bool,
