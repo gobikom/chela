@@ -230,12 +230,16 @@ mod doctor {
             let home = path.join("chela-home");
             #[cfg(unix)]
             set_mode(&home, 0o700);
+            // Run a private copy of chela: a workspace build puts `chela-tui` next to the
+            // built binary, and these tests must not depend on whether it was built.
+            fs::create_dir(path.join("bin")).unwrap();
+            fs::copy(env!("CARGO_BIN_EXE_chela"), path.join("bin/chela")).unwrap();
             Self { root, home }
         }
 
         fn command(&self, args: &[&str]) -> Command {
             let root = self.home.parent().unwrap();
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+            let mut cmd = Command::new(root.join("bin/chela"));
             cmd.args(args)
                 .current_dir(root.join("cwd"))
                 .env_clear()
@@ -347,7 +351,7 @@ mod doctor {
         let next = text.lines().last().unwrap();
         assert!(next.starts_with("next: "), "{text}");
         assert!(
-            next.starts_with("next: set ") && next.contains("_API_KEY"),
+            next.starts_with("next: export ") && next.contains("_API_KEY"),
             "{next}"
         );
         assert!(text.contains("chela-tui not installed"), "{text}");
@@ -366,16 +370,8 @@ mod doctor {
         cmd.env("PATH", &on_path);
         assert!(stdout(&run(cmd, 1)).contains("chela-tui not installed"));
 
-        let install = s.root.path().join("install");
-        fs::create_dir(&install).unwrap();
-        fs::copy(env!("CARGO_BIN_EXE_chela"), install.join("chela")).unwrap();
-        fs::write(install.join("chela-tui"), "").unwrap();
-        let mut cmd = Command::new(install.join("chela"));
-        cmd.arg("doctor")
-            .env_clear()
-            .env("HOME", s.root.path().join("home"))
-            .env("CHELA_HOME", &s.home);
-        assert!(stdout(&run(cmd, 1)).contains("terminal   chela-tui installed"));
+        fs::write(s.root.path().join("bin/chela-tui"), "").unwrap();
+        assert!(stdout(&run(s.command(&["doctor"]), 1)).contains("terminal   chela-tui installed"));
     }
 
     /// V10: a signed-in provider for the configured model is ready, exit 0.
@@ -413,8 +409,14 @@ mod doctor {
         assert!(out.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
         assert_eq!(stderr, "chela: supported: `doctor`\n");
-        let help = run(s.command(&["doctor", "--help"]), 0);
-        assert_eq!(help.stdout, run(s.command(&["--help"]), 0).stdout);
+        // `doctor --help` is the doctor's own short help; `--help` elsewhere is unchanged.
+        let help = stdout(&run(s.command(&["doctor", "--help"]), 0));
+        assert!(
+            help.starts_with("chela doctor:") && help.lines().count() <= 10,
+            "{help}"
+        );
+        assert_eq!(stdout(&run(s.command(&["help", "doctor"]), 0)), help);
+        assert!(stdout(&run(s.command(&["--help"]), 0)).contains("USAGE:"));
     }
 
     /// V11: no planted secret, in the environment or in any file the doctor reads, is printed;
@@ -480,5 +482,64 @@ mod doctor {
                 assert_eq!(out.status.code(), Some(1));
             }
         }
+    }
+
+    /// M1: the default model's provider is signed out but another one is signed in: the
+    /// next step says how to use the signed-in one, and how to sign in to the default.
+    #[test]
+    fn doctor_offers_the_signed_in_provider_when_the_default_models_is_signed_out() {
+        let s = Sandbox::new();
+        let mut cmd = s.command(&["doctor"]);
+        cmd.env("ANTHROPIC_API_KEY", canary("m1"));
+        let text = stdout(&run(cmd, 1));
+        let next = text.lines().last().unwrap();
+        assert!(next.contains("export OPENAI_API_KEY=<your key>"), "{next}");
+        assert!(
+            next.contains("signed in to (anthropic)") && next.contains("--model"),
+            "{next}"
+        );
+    }
+
+    /// M2: no usable HOME is reported as HOME, not as a config problem; no path or value shown.
+    #[test]
+    fn doctor_says_home_is_not_set_instead_of_blaming_the_config() {
+        let s = Sandbox::new();
+        let mut cmd = s.command(&["doctor"]);
+        cmd.env_remove("HOME");
+        let out = run(cmd, 1);
+        let text = stdout(&out);
+        assert!(
+            text.contains("HOME is not set to an absolute path"),
+            "{text}"
+        );
+        assert!(
+            text.contains("next: set HOME to an absolute path"),
+            "{text}"
+        );
+        assert!(!text.contains("fix or remove"), "{text}");
+        let mut cmd = s.command(&["doctor"]);
+        cmd.env("HOME", "relative/secret-dir");
+        let text = stdout(&run(cmd, 1));
+        assert!(
+            text.contains("HOME is not set to an absolute path"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("secret-dir") && !text.contains(s.home.to_str().unwrap()),
+            "{text}"
+        );
+    }
+
+    /// r439a L1: an opaque model string from the environment is not echoed.
+    #[test]
+    fn doctor_does_not_echo_an_opaque_model_string() {
+        let s = Sandbox::new();
+        let secret = canary("model");
+        let mut cmd = s.command(&["doctor"]);
+        cmd.env("CHELA_MODEL", format!("Bearer {secret}"));
+        let out = run(cmd, 1);
+        let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+        assert!(!text.contains(&secret), "{text}");
+        assert!(text.contains("model      (custom)  -> provider"), "{text}");
     }
 }

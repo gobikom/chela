@@ -1207,6 +1207,9 @@ impl Cli {
             return Ok(Self::Mcp(args[1..].to_vec()));
         }
         if args.iter().any(|a| a == "-h" || a == "--help") {
+            if args[0] == "doctor" && args.len() == 2 {
+                return Ok(Self::HelpTopic(Some("doctor".into())));
+            }
             return Ok(Self::Help);
         }
         if args.iter().any(|a| a == "-V" || a == "--version") {
@@ -2802,19 +2805,26 @@ fn run_doctor() -> i32 {
         .collect();
     let chela_home_set = std::env::var_os("CHELA_HOME").is_some_and(|v| !v.is_empty());
     let config = ChelaConfig::load();
-    let loaded = config.as_ref().map(|config| {
-        let found = config.home().join("config.json").is_file();
-        (
-            chela_transport::scrub::scrub_one_line(config.model()),
-            found,
-        )
+    // The provider comes from the raw model; only the shown name is scrubbed.
+    let provider = config.as_ref().map_or("", |config| {
+        chela_providers::provider_name_for_model(config.model())
     });
-    let model = loaded.as_ref().map(|(model, _)| model.as_str());
-    let provider = model.map_or("", chela_providers::provider_name_for_model);
-    let summary = loaded
+    let shown = config.as_ref().map(|config| {
+        let found = config.home().join("config.json").is_file();
+        (terminal_ux::model_label(config.model()), found)
+    });
+    let home_ok =
+        std::env::var_os("HOME").is_some_and(|home| std::path::Path::new(&home).is_absolute());
+    let summary = shown
         .as_ref()
         .map(|(model, found)| (model.as_str(), *found))
-        .map_err(|_| ());
+        .map_err(|_| {
+            if home_ok {
+                terminal_ux::ConfigProblem::Invalid
+            } else {
+                terminal_ux::ConfigProblem::HomeUnset
+            }
+        });
     let (text, ready) = terminal_ux::doctor_report(
         chela_policy::BUILD_VERSION,
         &rows,

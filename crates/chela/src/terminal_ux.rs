@@ -7,7 +7,7 @@
 //! sees the same bytes as before; only a person at a terminal gets the shorter page.
 
 /// The topics `chela help <topic>` accepts, in the order the help lists them.
-pub const TOPICS: &str = "commands, options, auth, tools, exit-codes, login-json, all";
+pub const TOPICS: &str = "commands, options, auth, tools, exit-codes, login-json, doctor, all";
 
 /// Printed after the usage text by an explicit `--help`, ahead of the login JSON block.
 const PROACTIVE_HELP: &str = "\nPROACTIVE ONE-SHOT:\n    -p <task> --proactive --proactive-max-wall <duration>\n    Use -p - to read stdin. STOP exits 8; the wall limit exits 9.\n";
@@ -54,6 +54,7 @@ pub fn help_topic(topic: Option<&str>, usage: &str, login_json: &str) -> Result<
         "tools" => 3,
         "exit-codes" => 4,
         "login-json" => return Ok(login_json.trim_start_matches('\n').to_string()),
+        "doctor" => return Ok(DOCTOR_HELP.to_string()),
         "all" => return Ok(full_help(usage, login_json)),
         other => return Err(format!("unknown help topic {other}; topics: {TOPICS}")),
     };
@@ -264,8 +265,35 @@ fn start_tui(path: &std::path::Path) -> std::io::Error {
 pub type DoctorRow<'a> = (&'a str, Option<bool>, &'a str);
 
 /// The config as the doctor reports it: the model, and whether a config file exists.
-/// `Err` is a config that did not load; its text is never shown.
-pub type DoctorConfig<'a> = Result<(&'a str, bool), ()>;
+/// `Err` is a config that did not load; its text is never shown, only which kind it was.
+pub type DoctorConfig<'a> = Result<(&'a str, bool), ConfigProblem>;
+
+/// Why the config did not load, as far as the doctor says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ConfigProblem {
+    /// `HOME` is unset or not an absolute path, so no config location can be resolved.
+    HomeUnset,
+    /// The file or a `CHELA_` setting is unusable.
+    Invalid,
+}
+
+/// The model as shown: scrubbed, or `(custom)` when it holds whitespace or is very long, so
+/// an opaque string set in the environment is not echoed.
+pub fn model_label(raw: &str) -> String {
+    if raw.chars().count() > 100 || raw.contains(char::is_whitespace) {
+        return "(custom)".to_string();
+    }
+    chela_transport::scrub::scrub_one_line(raw)
+}
+
+/// Help for `chela doctor --help`.
+const DOCTOR_HELP: &str = "chela doctor: check that chela is ready to run
+
+Prints the config in use, the model and its provider, whether chela-tui is installed, the
+sign-in state of each provider, and the next step. It only reads: no file is written, no
+network is used, no key or token is shown.
+Exit 0: ready. Exit 1: not ready. Exit 2: bad arguments.
+";
 
 /// Where the config file lives, by name: never the path, so no home directory or user name
 /// reaches the report.
@@ -293,14 +321,15 @@ pub fn doctor_report(
     let found = match config {
         Ok((_, true)) => "found",
         Ok((_, false)) => "not found, built-in defaults in use",
-        Err(()) => "could not be loaded",
+        Err(ConfigProblem::Invalid) => "could not be loaded",
+        Err(ConfigProblem::HomeUnset) => "unknown, HOME is not set to an absolute path",
     };
     text.push_str(&format!("config     {config_at} ({found})\n"));
     match config {
         Ok((model, _)) => text.push_str(&format!(
             "model      {model}  -> provider {model_provider}\n"
         )),
-        Err(()) => text.push_str("model      unknown (the config did not load)\n"),
+        Err(_) => text.push_str("model      unknown (the config did not load)\n"),
     }
     text.push_str(if tui {
         "terminal   chela-tui installed\n"
@@ -323,10 +352,25 @@ pub fn doctor_report(
     let ready = config.is_ok() && signed_in;
     let next = if ready {
         "run chela".to_string()
+    } else if config == Err(ConfigProblem::HomeUnset) {
+        "set HOME to an absolute path (chela keeps its config and logins under it)".to_string()
     } else if config.is_err() {
         format!("fix or remove {config_at}, or check the CHELA_ settings in the environment")
     } else {
-        sign_in_step(model_provider)
+        let step = sign_in_step(model_provider);
+        let others: Vec<&str> = rows
+            .iter()
+            .filter(|(provider, state, _)| *provider != model_provider && *state == Some(true))
+            .map(|(provider, _, _)| *provider)
+            .collect();
+        if others.is_empty() {
+            step
+        } else {
+            format!(
+                "{step}, or use a provider you are signed in to ({}): chela --model <id>, or set model in the config (chela models lists them)",
+                others.join(", ")
+            )
+        }
     };
     text.push_str(&format!("next: {next}\n"));
     (text, ready)
@@ -339,10 +383,11 @@ fn sign_in_step(provider: &str) -> String {
         "codex" => "chela login codex".to_string(),
         "grok" => "chela login grok".to_string(),
         "anthropic" => {
-            "set ANTHROPIC_API_KEY (or chela login, then --auth subscription)".to_string()
+            "export ANTHROPIC_API_KEY=<your key>, or run chela login and use --auth subscription"
+                .to_string()
         }
         other => match ProviderKind::ALL.into_iter().find(|p| p.label() == other) {
-            Some(kind) => format!("set {}", kind.api_key_env()),
+            Some(kind) => format!("export {}=<your key>", kind.api_key_env()),
             None => "run chela auth status".to_string(),
         },
     }
@@ -354,13 +399,14 @@ mod tests {
 
     const LOGIN_JSON: &str = crate::LOGIN_JSON_HELP;
     const USAGE: &str = crate::USAGE;
-    const TOPIC_NAMES: [&str; 7] = [
+    const TOPIC_NAMES: [&str; 8] = [
         "commands",
         "options",
         "auth",
         "tools",
         "exit-codes",
         "login-json",
+        "doctor",
         "all",
     ];
 
@@ -668,19 +714,18 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("chela-tui not installed"), "{text}");
-        assert!(text
-            .ends_with("next: set ANTHROPIC_API_KEY (or chela login, then --auth subscription)\n"));
+        assert!(text.contains("next: export ANTHROPIC_API_KEY=<your key>, or run chela login and use --auth subscription"), "{text}");
         // An unknown sign-in state is not ready.
         let (text, ready) = report(Ok(("grok-sub/x", true)), "grok", true);
         assert!(
-            !ready && text.ends_with("next: chela login grok\n"),
+            !ready && text.contains("next: chela login grok, or use a provider"),
             "{text}"
         );
     }
 
     #[test]
     fn doctor_names_the_next_step_for_an_unloadable_config_and_other_providers() {
-        let (text, ready) = report(Err(()), "codex", true);
+        let (text, ready) = report(Err(ConfigProblem::Invalid), "codex", true);
         assert!(!ready);
         assert!(text.contains("(could not be loaded)") && text.contains("model      unknown"));
         assert!(
@@ -688,7 +733,7 @@ mod tests {
             "{text}"
         );
         assert_eq!(sign_in_step("codex"), "chela login codex");
-        assert_eq!(sign_in_step("openai"), "set OPENAI_API_KEY");
+        assert_eq!(sign_in_step("openai"), "export OPENAI_API_KEY=<your key>");
         assert_eq!(sign_in_step("nothing"), "run chela auth status");
         assert_eq!(config_label(false), "~/.chela/config.json");
     }
@@ -700,5 +745,65 @@ mod tests {
         assert!(short_help().contains("chela doctor"));
         assert!(topic("commands").contains("chela doctor"));
         assert!(short_help().lines().count() <= 16);
+    }
+
+    /// A signed-in provider other than the model's is named, with how to use it.
+    #[test]
+    fn doctor_points_at_a_signed_in_provider_when_the_models_one_is_signed_out() {
+        // ROWS has codex signed in; the model belongs to anthropic, which is signed out.
+        let (text, ready) = report(Ok(("claude-x", true)), "anthropic", true);
+        assert!(!ready);
+        let next = text.lines().last().unwrap();
+        assert!(
+            next.contains("export ANTHROPIC_API_KEY=<your key>"),
+            "{next}"
+        );
+        assert!(
+            next.contains("signed in to (codex)") && next.contains("chela --model <id>"),
+            "{next}"
+        );
+        // Nothing else signed in: no such hint.
+        let rows = [
+            ("anthropic", Some(false), "none"),
+            ("codex", Some(false), "none"),
+        ];
+        let (text, _) = doctor_report("1", &rows, Ok(("m", true)), "x", "codex", true);
+        assert!(!text.contains("signed in to"), "{text}");
+    }
+
+    /// HOME unset is reported as HOME, not as a config file problem.
+    #[test]
+    fn doctor_blames_home_when_home_is_unset() {
+        let (text, ready) = report(Err(ConfigProblem::HomeUnset), "openai", true);
+        assert!(!ready);
+        assert!(
+            text.contains("HOME is not set to an absolute path"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "next: set HOME to an absolute path (chela keeps its config and logins under it)\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("fix or remove"), "{text}");
+    }
+
+    #[test]
+    fn an_opaque_or_long_model_string_is_not_echoed() {
+        assert_eq!(model_label("gpt-5.5"), "gpt-5.5");
+        assert_eq!(model_label("Bearer abc123"), "(custom)");
+        assert_eq!(model_label(&"a".repeat(101)), "(custom)");
+        assert_eq!(model_label(&"a".repeat(100)), "a".repeat(100));
+        assert_eq!(model_label("a\tb"), "(custom)");
+    }
+
+    #[test]
+    fn the_doctor_topic_is_specific_and_short() {
+        let text = topic("doctor");
+        assert!(
+            text.starts_with("chela doctor:") && text.lines().count() <= 10,
+            "{text}"
+        );
     }
 }
