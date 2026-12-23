@@ -5196,11 +5196,16 @@ mod tests {
         let out = credential_scrub(&blob);
         let took = start.elapsed();
         assert_eq!(out, blob);
+        eprintln!("credential_scrub 1 MiB benign, no opener: {took:?}");
         assert!(took < SMALL_BOUND, "{took:?}");
         // With one opener present the full engine runs: still bounded, still exact elsewhere.
         let with_token = format!("{blob}{}", credential_kinds().remove(0).0);
         let start = std::time::Instant::now();
         let out = credential_scrub(&with_token);
+        eprintln!(
+            "credential_scrub 1 MiB benign + one token (full engine): {:?}",
+            start.elapsed()
+        );
         assert!(start.elapsed() < HANG_BOUND);
         assert!(out.ends_with("[REDACTED:github-token]") && out.starts_with(line));
     }
