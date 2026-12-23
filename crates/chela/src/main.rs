@@ -15302,9 +15302,11 @@ mod tests {
         assert!(chunk.len() <= 1024, "{}", chunk.len());
     }
 
-    /// chela#386: through the real runtime and the real sink wiring, a command printing lines
-    /// over about 2 s yields `tool_progress` (redacted, bounded, the call's id) before its
-    /// normal `tool_result`; without the sink the wire has none and the result is the same.
+    /// chela#386: an end-to-end catch-all, not a guard for each redaction layer (the unit tests
+    /// cover those). Through the real runtime and sink wiring, a command printing lines over
+    /// about 5 s yields `tool_progress` (bounded, the call's id, the canary line only redacted)
+    /// before its normal `tool_result`; without the sink the wire has none and the result is the
+    /// same. Timing decides which lines are confirmed, so no exact snapshot is asserted.
     #[cfg(unix)]
     #[test]
     fn stream_tool_progress_end_to_end() {
@@ -15322,8 +15324,10 @@ mod tests {
             }
         }
         let secret = format!("ghp_{}", "B".repeat(36));
-        let command =
-            format!("echo first; echo tok-{secret}; sleep 1.3; echo second; sleep 1.3; echo last");
+        let command = format!(
+            "echo first; echo tok-{secret}; sleep 1.3; echo a; sleep 1.3; echo b; sleep 1.3; \
+             echo c; sleep 1.3; echo last"
+        );
         let input = serde_json::json!({ "command": command, "timeout": 20_000 }).to_string();
         let run = |with_sink: bool| {
             let script = Script(vec![
@@ -15417,6 +15421,21 @@ mod tests {
         assert!(
             rendered.contains("tok-[REDACTED:github-token]"),
             "{rendered}"
+        );
+        let all: Vec<&str> = progress
+            .iter()
+            .map(|e| e["chunk"].as_str().unwrap())
+            .collect();
+        // The canary line has ample later output, so it was confirmed and sent (redacted).
+        assert!(
+            all.iter()
+                .any(|c| c.contains("tok-[REDACTED:github-token]")),
+            "{all:?}"
+        );
+        // The last lines of a command travel only in `tool_result`.
+        assert!(
+            !all.iter().any(|c| c.lines().any(|l| l == "last")),
+            "{all:?}"
         );
         let mut cursor = 0;
         for event in &progress {
