@@ -824,19 +824,33 @@ resume(session_id) -> session                           # reattach from SQLite s
     (joined by `\n`) a running call wrote to stdout or stderr since its previous
     `tool_progress`, at most 1024 bytes (cut on a char boundary after redaction), at most one
     event per call per second, lossy. `id` is the call's `tool_call` id. A partial trailing line
-    is never sent. The chunk is redacted the way the final `tool_result` is (the JSON display
-    redaction: known values and credential shapes), per stream, as a prefix of what the whole
-    output will show: a tail that could still become a known value (a line break or separator
-    inside it included) and a line that opens a shape its next line completes (`password:`
-    then the value) are held until the next line arrives. A stream stops sending for the rest
-    of the call on a `-----BEGIN` line, a line over 64 KiB with no newline, more than 256 KiB
-    of its output, or a redaction that rewrites a line it already sent; the other stream and
-    the final result are unaffected. `tool_result` stays the only complete output and is
-    unchanged by the flag; the command's timeout, output cap, interrupt and process-group kill
-    are the ones it has without the flag. The sink runs on its own thread (no pipe fds),
-    so a slow consumer cannot delay the child; a chunk still queued when the call ends is dropped, so
-    `tool_result`. Without the flag no sink exists and the wire is unchanged. A command that
-    ends before the next one-second window sends its last lines only in `tool_result`;
+    is never sent. The chunk is read back from the same pipeline as the final `tool_result`:
+    at each drain a worker builds the `bash` output document a clean exit would produce from
+    both streams so far, redacts it as the call and the wire do (the one serialisation, the
+    JSON display redaction), and takes the redacted `stdout` and `stderr` strings out of it,
+    so a mask that reads the pretty-printed document (a quote or `key: |` block over several
+    lines, a `-----BEGIN` marker with a zero-width char, a key block whose header is on the
+    other stream) is applied to the chunk too. It sends only complete lines that sit behind
+    a hold-back (appending blank lines and a credential-looking value leaves them unchanged;
+    a tail that could still become a known value, a line break or separator inside it
+    included, is held) and are the same in two consecutive snapshots. If a line already sent
+    later redacts differently, or the document cannot be read back (a mask ran across the
+    `stdout`/`stderr` boundary), progress for the whole call stops, never re-sent or patched;
+    it also stops on a line over 64 KiB with no newline, more than 256 KiB of output, or a
+    panic in the tap. One case no hold-back can prevent: text a later `stdout` opener masks
+    to the end of the document, stderr included, was already sent; the final result is what
+    to trust. Redaction runs on a worker thread, never in the loop that reads the pipes
+    (it only copies at most 256 KiB, once a second, dropped when the worker is busy), and
+    the sink runs there too (no pipe fds), so a slow consumer cannot delay the child. A
+    delivery is made under a lock the call's end takes (it waits for one already running, at
+    most 250 ms), and a chunk still queued is dropped; a client must still ignore a
+    `tool_progress` for an id that already has a `tool_result`. `tool_result` stays the only
+    complete output and is unchanged by the flag; the command's timeout, output cap,
+    interrupt and process-group kill are the ones it has without the flag. Without the flag
+    no sink exists and the wire is unchanged. A line is shown once it has been seen twice, so
+    a quiet command shows its last line about a second after it was written; progress stops
+    after the 256 KiB cap (a rolling window is a follow-up). A command that ends before the
+    next one-second window sends its last lines only in `tool_result`;
     **user requests** (P1c, `--approval-channel` only, queued as work and run between turns
     in arrival order): `user_shell {command}` runs a command the user typed through the
     complete `bash` policy chain with one waiver, the tier rule's `require_approval` (the user

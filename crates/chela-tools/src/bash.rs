@@ -1757,6 +1757,41 @@ async fn execute_bash_async(
     })
 }
 
+/// chela#386: the `tool_result` document a clean exit would show for these two streams so far,
+/// redacted as the wire redacts it. The `bash` call's own redaction, the one serialisation
+/// every tool result goes through, then the wire's display redaction: the pieces the final
+/// output is made of, in the same order, so a progress chunk read back from it can only show
+/// what the final output shows. `None` when the document cannot be built.
+pub(crate) fn progress_document(
+    redactor: &Option<SecretRedactor>,
+    wire: &SecretRedactor,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
+    let (stdout, stderr) = redact_output(redactor, stdout.to_owned(), stderr.to_owned(), false);
+    let output = BashCommandOutput {
+        no_output_expected: Some(stdout.trim().is_empty() && stderr.trim().is_empty()),
+        stdout,
+        stderr,
+        raw_output_path: None,
+        interrupted: false,
+        is_image: None,
+        background_task_id: None,
+        backgrounded_by_user: None,
+        assistant_auto_backgrounded: None,
+        dangerously_disable_sandbox: None,
+        return_code_interpretation: None,
+        structured_content: None,
+        persisted_output_path: None,
+        persisted_output_size: None,
+        sandbox_status: None,
+        output_truncated: Some(false),
+    };
+    let rendered =
+        chela_context::render_tool_output_with_limit(&output, chela_context::NO_TRUNCATION).ok()?;
+    Some(wire.redact_for_display_json(&rendered.text))
+}
+
 /// Apply secret redaction to stdout/stderr when a redactor is present.
 fn redact_output(
     redactor: &Option<SecretRedactor>,

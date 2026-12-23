@@ -5762,9 +5762,9 @@ fn with_spawn_policy(
     (sections, boundary.is_none().then_some(notice))
 }
 
-/// chela#386: the `tool_progress` writer. The chunk is already redacted line by line in
-/// chela-tools; it is redacted again here with the same pass the final `tool_result` gets
-/// (the JSON view included), and cut to the wire bound after that.
+/// chela#386: the `tool_progress` writer. The chunk is already read back from the redacted
+/// `bash` output document in chela-tools; it is redacted again here with the same pass the
+/// final `tool_result` gets (the JSON view included), and cut to the wire bound after that.
 fn tool_progress_sink(
     emitter: StreamEmitter,
     redactor: chela_context::redactor::SecretRedactor,

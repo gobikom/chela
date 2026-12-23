@@ -224,3 +224,109 @@ fn a_secret_and_a_key_block_never_reach_a_chunk() {
         );
     }
 }
+
+// ---- round 2 (#411): the chunk is read back from the same pipeline as the final result ----
+
+fn run_redacted(command: &str, id: &str) -> (String, Vec<String>) {
+    use chela_context::redactor::SecretRedactor;
+    let redactor = SecretRedactor::new(&std::collections::HashMap::new());
+    let (sink, seen) = collecting();
+    let mut executor = ChelaToolExecutor::new()
+        .with_redactor(redactor.clone())
+        .with_progress_sink(sink);
+    let input = serde_json::json!({ "command": command, "timeout": 30_000 }).to_string();
+    let result = executor.execute_call(id, "bash", &input);
+    let output = result.unwrap_or_else(|error| format!("{error:?}"));
+    let wire = redactor.redact_for_display_json(&output);
+    let chunks = seen.lock().unwrap().iter().map(|s| s.1.clone()).collect();
+    (wire, chunks)
+}
+
+/// A canary the final `tool_result` masks (an 8-char window of it is gone from the wire
+/// output) must not be in any chunk.
+fn assert_no_leak(wire: &str, chunks: &[String], canary: &str) {
+    let all = chunks.join("\u{1}");
+    let mut masked = 0;
+    for window in canary.as_bytes().windows(8) {
+        let window = std::str::from_utf8(window).unwrap();
+        if wire.contains(window) {
+            continue;
+        }
+        masked += 1;
+        assert!(
+            !all.contains(window),
+            "{window:?} is masked in {wire:?} but in {chunks:?}"
+        );
+    }
+    assert!(masked > 0, "the final did not mask the canary: {wire}");
+}
+
+/// C1 (round 1): a multibyte line over 4 KiB panicked out of `execute_call`.
+#[test]
+fn multibyte_output_over_4_kib_neither_panics_nor_changes_the_result() {
+    let (_lock, _token) = lock();
+    let (sink, _seen) = collecting();
+    let command = "for i in $(seq 1 2500); do printf 'é'; done; echo; sleep 1.2; \
+                   for i in $(seq 1 1500); do printf 'ก'; done; echo; sleep 1.2; echo end";
+    let (with, _) = run(Some(sink), "c9", command, 30_000);
+    let (without, _) = run(None, "c9", command, 30_000);
+    assert_eq!(with, without);
+    assert!(with.contains("end"), "{with}");
+}
+
+#[test]
+fn a_zero_width_private_key_marker_is_not_streamed() {
+    let (_lock, _token) = lock();
+    let command = "printf 'start\\n-----BE\\xe2\\x80\\x8bGIN PRIVATE KEY-----\\n\
+                   MIIEowIBAAKCAQEAcanaryBodyLine01\\nMIIEowIBAAKCAQEAcanaryBodyLine02\\n\
+                   -----END PRIVATE KEY-----\\n'; sleep 1.3; echo x; sleep 1.3; echo y; sleep 1.3; echo z";
+    let (wire, chunks) = run_redacted(command, "c10");
+    assert!(!chunks.is_empty(), "progress should have started");
+    assert_no_leak(&wire, &chunks, "MIIEowIBAAKCAQEAcanaryBodyLine01");
+    assert_no_leak(&wire, &chunks, "MIIEowIBAAKCAQEAcanaryBodyLine02");
+}
+
+#[test]
+fn a_private_key_split_across_the_streams_is_not_streamed() {
+    let (_lock, _token) = lock();
+    let command = "echo start; echo '-----BEGIN PRIVATE KEY-----'; \
+                   echo MIIEowIBAAKCAQEAsplitBodyLine0001 >&2; sleep 1.3; \
+                   echo MIIEowIBAAKCAQEAsplitBodyLine0002 >&2; sleep 1.3; echo y; sleep 1.3; echo z";
+    let (wire, chunks) = run_redacted(command, "c11");
+    assert_no_leak(&wire, &chunks, "MIIEowIBAAKCAQEAsplitBodyLine0001");
+    assert_no_leak(&wire, &chunks, "MIIEowIBAAKCAQEAsplitBodyLine0002");
+}
+
+#[test]
+fn a_multi_line_quoted_value_is_not_streamed() {
+    let (_lock, _token) = lock();
+    let command = "printf 'DB_PASSWORD=\"abc123Xq\\ncorrect-horse-battery-staple-9X\"\\n'; \
+                   sleep 1.3; echo x; sleep 1.3; echo y; sleep 1.3; echo z";
+    let (wire, chunks) = run_redacted(command, "c12");
+    assert_no_leak(&wire, &chunks, "correct-horse-battery-staple-9X");
+    assert_no_leak(&wire, &chunks, "abc123Xq");
+}
+
+/// B Medium (round 1): a sink call already past the closed check finished after the result.
+#[test]
+fn no_delivery_finishes_after_the_call_returns() {
+    let (_lock, _token) = lock();
+    let ends: Arc<Mutex<Vec<Instant>>> = Arc::default();
+    let into = ends.clone();
+    let sink: ProgressSink = Arc::new(move |_, _| {
+        std::thread::sleep(Duration::from_millis(150));
+        into.lock().unwrap().push(Instant::now());
+    });
+    let command = "echo a; sleep 1.1; echo b; sleep 1.1; echo c; sleep 1.1; echo d";
+    let mut executor = ChelaToolExecutor::new().with_progress_sink(sink);
+    let input = serde_json::json!({ "command": command, "timeout": 30_000 }).to_string();
+    let _ = executor.execute_call("c13", "bash", &input);
+    let returned = Instant::now();
+    std::thread::sleep(Duration::from_millis(500));
+    let ends = ends.lock().unwrap();
+    assert!(!ends.is_empty());
+    assert!(
+        ends.iter().all(|at| *at <= returned),
+        "a delivery ended after the return"
+    );
+}
