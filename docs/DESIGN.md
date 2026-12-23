@@ -150,8 +150,15 @@ command that would run a credential printer with the soft deny `credential-comma
 `gh-token` (`gh auth token`, `gh auth status -t`), `git-credential` (`git credential fill`,
 `git credential-* get`), `credential-file` (`~/.git-credentials`, `.../gh/hosts.yml`,
 `.secrets/`, `/proc/*/environ`), `env-dump` (bare `env`, `printenv`, `set`, `export`,
-`declare -p`) and `unparsable` (the lexer failed or hit the depth cap, and the text holds a
-printer). A human lifts one class with `CHELA_POLICY_OVERRIDE=credential-command.<class>`; the
+`declare -p`, `ps e`) and `unparsable`. The layer fails closed: a command that does not lex
+completely (unterminated quote or substitution, nesting past 4, over 64 KiB, an unterminated
+heredoc) or a script piped into a shell that cannot be read ahead of time (`curl .. | sh`) is
+refused as `unparsable` whatever it holds; a literal piped or here-doc'd into a shell
+(`echo env | sh`) is lexed with every class. Launchers (`sudo`, `timeout`, `xargs`, `ssh`,
+`find -exec`, `watch`, ...) are walked for the command they run. `credential-file` fires for
+readers and unknown commands, not for housekeeping verbs (`rm`, `mkdir`, `ls`, `git add`),
+and `gh/hosts.yml` and `/proc/*/environ` count only when anchored (`~`, `$HOME`, absolute).
+A human lifts one class with `CHELA_POLICY_OVERRIDE=credential-command.<class>`; the
 model cannot. The `policy_evaluated` event for such a refusal carries the class and the summary
 `[omitted: credential-command]`, never the command. This is a speed bump for accidents like
 agent-devops#1567, not a boundary: interpreter payloads, variable indirection and script files
