@@ -449,6 +449,71 @@ fn list_text_and_json_emit_only_public_labels() {
 }
 
 #[test]
+fn list_show_paths_adds_the_stored_command_only_for_stdio_json_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    config(
+        home,
+        json!({
+            "a-stdio": {"command":"/opt/tools/bin/srv", "args":["--key", "CANARY-ARG-381"],
+                "cwd":"/tmp/CANARY-CWD-381", "env":{"A":"CANARY-ENV-381"}, "auth_token":"CANARY-TOK-381"},
+            "b-http": {"url":"https://h.example/p?k=1", "auth_token":"CANARY-TOK-381"}
+        }),
+    );
+    let plain = cli(home, &["list", "--json"], 0);
+    assert!(!plain.contains("/opt/tools"), "{plain}");
+    assert!(!cli(home, &["list"], 0).contains("/opt/tools"));
+    let paths = cli_json(home, &["list", "--json", "--show-paths"], 0);
+    let swapped = cli_json(home, &["list", "--show-paths", "--json"], 0);
+    assert_eq!(paths, swapped);
+    let rows = paths["servers"].as_array().unwrap();
+    assert_eq!(
+        rows[0],
+        json!({"name":"a-stdio", "valid":true, "transport":"stdio", "target":"srv",
+        "command":"/opt/tools/bin/srv", "enabled":true, "auth_token":true, "env_keys":["A"],
+        "invalid_env_keys":0, "timeout_secs":null})
+    );
+    assert!(rows[1].get("command").is_none(), "{}", rows[1]);
+    let mut stripped = paths.clone();
+    stripped["servers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("command");
+    assert_eq!(
+        stripped,
+        serde_json::from_str::<Value>(plain.trim()).unwrap()
+    );
+}
+
+#[test]
+fn list_show_paths_requires_json_and_is_not_repeatable() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    config(home, json!({"x": {"command": "/usr/bin/true"}}));
+    let twice = "--show-paths given more than once";
+    for (args, reason) in [
+        (
+            &["list", "--show-paths"][..],
+            "--show-paths requires --json",
+        ),
+        (&["list", "--show-paths", "--show-paths"], twice),
+        (&["list", "--json", "--show-paths", "--show-paths"], twice),
+        (
+            &["list", "--json", "--json", "--show-paths"],
+            "--json given more than once",
+        ),
+        (
+            &["list", "--json", "--show-paths", "extra"],
+            "Usage: chela mcp list",
+        ),
+    ] {
+        let (stdout, stderr) = streams(home, args, 2);
+        assert!(stdout.is_empty(), "{args:?}");
+        assert!(stderr.contains(reason), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
 fn toggles_persist_autoload_without_rewriting_on_noop() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
