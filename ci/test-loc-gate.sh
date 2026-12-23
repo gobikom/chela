@@ -1180,16 +1180,22 @@ if [ "$f5_ec" -ne 0 ] || ! grep -q "^loc-gate: sum of caps: head 15 (base unavai
 fi
 rm -rf "$T"
 # (F6) real tree + a scratch fragment: every real crate still gets an ok line and the sum of
-# caps is the real sum plus the delta (the real tree itself ships no fragments yet).
-T=$(new_scratch); mkdir -p "$T/scripts"
+# caps is the real sum (base rows plus the real tree's own fragments) plus the delta.
+T=$(new_scratch); mkdir -p "$T/scripts" "$T/loc-budget.d"
 cp scripts/loc-gate.sh scripts/loc-count.py "$T/scripts/"; cp loc-budget.toml "$T/"; ln -s "$PWD/crates" "$T/crates"
+for f in loc-budget.d/*.toml; do [ -e "$f" ] && cp "$f" "$T/loc-budget.d/"; done
 put_frag "$T" 100-real.toml '# chela#100: raise two real crates.\n[budgets]\nchela-tools = 11\nchela = 7\n'
 f6_out=$(cd "$T" && scripts/loc-gate.sh 2>&1) \
   || { echo "SELF-TEST FAIL: the real tree plus a fragment must pass, got:"; printf '%s\n' "$f6_out" | tail -8; exit 1; }
 f6_base=$(python3 - <<'PY'
 import re
 body = open("loc-budget.toml").read().split("[budgets]", 1)[1].split("\n[", 1)[0]
-print(sum(int(m.group(1)) for m in re.finditer(r"^[A-Za-z0-9_-]+\s*=\s*(\d+)\s*$", body, re.M)))
+total = sum(int(m.group(1)) for m in re.finditer(r"^[A-Za-z0-9_-]+\s*=\s*(\d+)\s*$", body, re.M))
+import glob
+for frag in sorted(glob.glob("loc-budget.d/*.toml")):
+    fb = open(frag).read().split("[budgets]", 1)[1]
+    total += sum(int(m.group(1)) for m in re.finditer(r"^[A-Za-z0-9_-]+\s*=\s*(\d+)\s*$", fb, re.M))
+print(total)
 PY
 )
 grep -q "^loc-gate: sum of caps $((f6_base + 18)), measured total " <<<"$f6_out" \
