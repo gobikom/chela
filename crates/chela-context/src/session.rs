@@ -1754,7 +1754,7 @@ mod tests {
 
     #[test]
     fn r4_credential_free_source_with_inline_pem_literals_keeps_every_byte_but_the_header() {
-        let src = "const A: &str = \"-----BEGIN PRIVATE KEY-----\\nMIIE\\n\";\nfn main() {\n    println!(\"hi\");\n}\n// -----BEGIN RSA PRIVATE KEY----- in a comment, then code\nlet z = 1;\n";
+        let src = "const A: &str = \"-----BEGIN PRIVATE KEY-----\\n\";\nfn main() {\n    println!(\"hi\");\n}\n// -----BEGIN RSA PRIVATE KEY----- in a comment, then code\nlet z = 1;\n";
         let out = masked(src);
         assert_eq!(
             out,

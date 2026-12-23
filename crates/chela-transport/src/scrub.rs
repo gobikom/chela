@@ -1609,6 +1609,57 @@ fn pem_regexes() -> &'static (Regex, Regex) {
 /// How far past an INLINE header an END marker is looked for.
 const PEM_END_WINDOW: usize = 32 * 1024;
 
+/// An INLINE header with no END: when its closing dashes are followed by an escaped newline
+/// (`\n`, `\r\n` as text), or by a long base64 run (glued, or after one space), the key
+/// body follows in the same string, so everything up to the end of that string is key material:
+/// the next unescaped quote (the one that opened the literal, `"` by default), the end of the
+/// line, or the end of the text. Only escaped line breaks before the quote
+/// (`"-----BEGIN ...-----\n"`, a source literal) keep the header-only mask, as does anything else.
+fn inline_open_end(text: &str, start: usize, hdr_end: usize) -> usize {
+    let rest = &text.as_bytes()[hdr_end..];
+    let b64 = |b: &[u8]| {
+        b.iter()
+            .take_while(|&&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
+            .count()
+    };
+    let body_follows = rest.starts_with(b"\\n")
+        || rest.starts_with(b"\\r")
+        || b64(rest) >= 16
+        || (rest.first() == Some(&b' ') && b64(&rest[1..]) >= 16);
+    if !body_follows {
+        return hdr_end;
+    }
+    let quote = start
+        .checked_sub(1)
+        .map(|i| text.as_bytes()[i])
+        .filter(|q| matches!(q, b'"' | b'\''))
+        .unwrap_or(b'"');
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i] {
+            b'\\' => i += 1,
+            b'\n' => break,
+            c if c == quote => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    let mut end = hdr_end + i.min(rest.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    // Only escaped line breaks up to the string end: a source literal, header only.
+    if text[hdr_end..end]
+        .replace("\\n", "")
+        .replace("\\r", "")
+        .trim()
+        .is_empty()
+    {
+        return hdr_end;
+    }
+    end
+}
+
 /// PEM spans. A STANDALONE header (nothing but whitespace after its closing dashes on its
 /// line; any prefix before it is fine: indent, log prefix, `> `, YAML) masks through the
 /// matching END, or to the end of the text when there is none: whatever follows a header on
@@ -1636,8 +1687,10 @@ fn pem_spans(text: &str, out: &mut Vec<Span>) -> bool {
             while !text.is_char_boundary(w) {
                 w -= 1;
             }
-            tail.find(&text[m.end()..w])
-                .map_or(m.end(), |t| m.end() + t.end())
+            tail.find(&text[m.end()..w]).map_or_else(
+                || inline_open_end(text, m.start(), m.end()),
+                |t| m.end() + t.end(),
+            )
         };
         out.push(Span {
             range: m.start()..end,
@@ -5649,5 +5702,91 @@ mod tests {
             credential_scrub(&format!("100%ghp_{}", "J9kQ".repeat(8))),
             "100%[REDACTED:github-token]"
         );
+    }
+
+    // ---- chela#404 round 4b: an inline header with no END masks to the end of its string ----
+
+    #[test]
+    fn r4b_an_inline_header_without_end_masks_through_the_end_of_its_string() {
+        let b = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+        // A JSON-escaped dump cut before its END, and one that closes its string.
+        assert_eq!(
+            credential_scrub(&format!(
+                "{{\"k\":\"-----BEGIN PRIVATE KEY-----\\n{b}\\n{b}"
+            )),
+            "{\"k\":\"[REDACTED:private-key]"
+        );
+        assert_eq!(
+            credential_scrub(&format!(
+                "{{\"k\":\"-----BEGIN PRIVATE KEY-----\\n{b}\\n{b}\",\"x\":1}}"
+            )),
+            "{\"k\":\"[REDACTED:private-key]\",\"x\":1}"
+        );
+        assert_eq!(
+            credential_scrub(&format!(
+                "{{\"k\":\"-----BEGIN PRIVATE KEY-----\\r\\n{b}\\r\\n\",\"x\":1}}"
+            )),
+            "{\"k\":\"[REDACTED:private-key]\",\"x\":1}"
+        );
+        // A space-joined key, and a header glued to its body.
+        assert_eq!(
+            credential_scrub(&format!("KEY=-----BEGIN PRIVATE KEY----- {b} {b}")),
+            "KEY=[REDACTED:private-key]"
+        );
+        assert_eq!(
+            credential_scrub(&format!("-----BEGIN PRIVATE KEY-----{b}{b}\nnext line\n")),
+            "[REDACTED:private-key]\nnext line\n"
+        );
+        // The literal that opened the string closes it: single quotes.
+        assert_eq!(
+            credential_scrub(&format!("k = '-----BEGIN PRIVATE KEY-----\\n{b}' + z")),
+            "k = '[REDACTED:private-key]' + z"
+        );
+    }
+
+    #[test]
+    fn r4b_a_service_account_json_is_masked_full_and_truncated_and_keeps_its_other_fields() {
+        let b = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+        let head =
+            "{\"type\":\"service_account\",\"project_id\":\"p-1\",\"private_key_id\":\"abc123\",";
+        let tail = ",\"client_email\":\"svc@p-1.iam.example.com\",\"client_id\":\"42\"}";
+        let full = format!("{head}\"private_key\":\"-----BEGIN PRIVATE KEY-----\\n{b}\\n{b}\\n-----END PRIVATE KEY-----\\n\"{tail}");
+        assert_eq!(
+            credential_scrub(&full),
+            format!("{head}\"private_key\":\"[REDACTED:private-key]\\n\"{tail}")
+        );
+        let cut = format!(
+            "{head}\"private_key\":\"-----BEGIN PRIVATE KEY-----\\n{b}\\n{}",
+            &b[..20]
+        );
+        assert_eq!(
+            credential_scrub(&cut),
+            format!("{head}\"private_key\":\"[REDACTED:private-key]")
+        );
+        let closed = format!("{head}\"private_key\":\"-----BEGIN PRIVATE KEY-----\\n{b}\"{tail}");
+        assert_eq!(
+            credential_scrub(&closed),
+            format!("{head}\"private_key\":\"[REDACTED:private-key]\"{tail}")
+        );
+    }
+
+    #[test]
+    fn r4b_a_source_literal_and_prose_after_a_header_stay_header_only() {
+        for (src, want) in [
+            (
+                "let a = \"-----BEGIN RSA PRIVATE KEY-----\\n\";\nlet b = 2;\n",
+                "let a = \"[REDACTED:private-key]\\n\";\nlet b = 2;\n",
+            ),
+            (
+                "// -----BEGIN PRIVATE KEY----- is the header, then code\nfn f() {}\n",
+                "// [REDACTED:private-key] is the header, then code\nfn f() {}\n",
+            ),
+            (
+                "\"-----BEGIN PRIVATE KEY-----\\r\\n\" + rest\n",
+                "\"[REDACTED:private-key]\\r\\n\" + rest\n",
+            ),
+        ] {
+            assert_eq!(credential_scrub(src), want);
+        }
     }
 }
