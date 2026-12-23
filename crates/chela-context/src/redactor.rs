@@ -795,6 +795,37 @@ impl SecretRedactor {
         }
     }
 
+    /// chela#386: where the tail of `text` that could still grow into a known value starts,
+    /// matched as display redaction matches: line breaks, separators and zero-width chars
+    /// deleted from the text and from each value. `None` when no tail can. A caller that
+    /// releases text before it must keep everything from here on back.
+    #[must_use]
+    pub fn folded_overlap_start(&self, text: &str) -> Option<usize> {
+        let keeps = |c: char| c != '\n' && joined_keeps(c);
+        let (mut folded, mut at) = (String::new(), Vec::new());
+        for (i, c) in text.char_indices().filter(|(_, c)| keeps(*c)) {
+            folded.push(c);
+            at.extend(i..i + c.len_utf8());
+        }
+        let mut start: Option<usize> = None;
+        for (_, value) in self.entries.iter() {
+            let form: String = value.chars().filter(|c| keeps(*c)).collect();
+            // A whole value is masked, not held: only a proper prefix can still grow.
+            let max = form.len().saturating_sub(1).min(folded.len());
+            for len in (1..=max).rev() {
+                let from = folded.len() - len;
+                if folded.is_char_boundary(from)
+                    && form.is_char_boundary(len)
+                    && folded[from..] == form[..len]
+                {
+                    start = Some(start.map_or(at[from], |s| s.min(at[from])));
+                    break;
+                }
+            }
+        }
+        start
+    }
+
     /// Find the longest tail of `text` that is a prefix of any secret value.
     /// Returns `Some(safe_end)` — the byte index to truncate at — if found.
     pub(crate) fn longest_suffix_prefix_overlap(&self, text: &str) -> Option<usize> {
@@ -836,6 +867,25 @@ impl std::fmt::Debug for SecretRedactor {
             .finish()
     }
 }
+
+/// chela#386: what a `bash_progress` hold-back probe appends to a cut: blank lines (none, a
+/// few, many) then a credential-looking value bare, indented, quoted or after an auth scheme.
+pub const PROBE_GAPS: [&str; 4] = [
+    "",
+    "\n",
+    "\n\n   \n",
+    "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+];
+pub const PROBE_VALUES: [&str; 6] = [
+    "Aq7Zk3Wm9Xc2Vb5Nt8Ry4Lp6Hd1Jf0Gs",
+    "  Aq7Zk3Wm9Xc2Vb5Nt8Ry4Lp6Hd1Jf0Gs",
+    "\tAq7Zk3Wm9Xc2Vb5Nt8Ry4Lp6Hd1Jf0Gs",
+    "\"Aq7Zk3Wm9Xc2Vb5Nt8Ry4Lp6Hd1Jf0Gs\"",
+    "Bearer Aq7Zk3Wm9Xc2Vb5Nt8Ry4Lp6Hd1Jf0Gs",
+    "  Basic Aq7Zk3Wm9Xc2Vb5Nt8Ry4Lp6Hd1Jf0Gs==",
+];
+/// How many trailing lines a stability probe may hold back.
+pub const PROBE_LINES: usize = 8;
 
 /// chela#1192 K1: line-granular display redaction of a text stream. Raw provider deltas go
 /// in; only text that is a prefix of `redact_for_display(<everything pushed>)` comes out, so a
@@ -2926,5 +2976,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// chela#386: a known value cut by a line break (or a separator) is found as a held tail.
+    #[test]
+    fn folded_overlap_start_finds_a_value_cut_by_a_line_break() {
+        let r = SecretRedactor::new(&secrets(&[("K", "Zq9-known-secret-value-4417")]));
+        assert_eq!(r.folded_overlap_start("a\nZq9-kn"), Some(2));
+        assert_eq!(
+            r.folded_overlap_start("a\nZq9-known-secret-value-4417"),
+            None
+        );
+        assert_eq!(r.folded_overlap_start("nothing here\n"), None);
     }
 }

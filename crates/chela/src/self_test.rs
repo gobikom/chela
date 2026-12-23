@@ -303,6 +303,7 @@ fn real_checks(
         proactive_raise_limits: false,
         unattended_idle_min: None,
         include_partial_messages: false,
+        include_tool_progress: false,
     };
     // chela#383: the same resolution as a normal run, used for the credential check, the
     // runtime and the report alike, so what is checked is what is run.

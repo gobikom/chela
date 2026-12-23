@@ -1032,7 +1032,8 @@ async fn run_capped_if(
             return Err(refusal_error(refused, &kill, reaped, wait_error));
         }
     };
-    let outcome = capture_streams(&mut child, deadline).await;
+    // chela#386: armed only by the executor around a model `bash` call under the flag.
+    let outcome = capture_streams(&mut child, deadline, crate::bash_progress::take()).await;
     let mut user_interrupted = matches!(&outcome, Ok(capture) if capture.user_interrupted);
     // The reap is interruptible as well: a child that closed both pipes ends
     // the capture loop, and must not be able to outwait the interrupt here.
@@ -1278,7 +1279,9 @@ struct CaptureOutcome {
 async fn capture_streams(
     child: &mut tokio::process::Child,
     deadline: tokio::time::Instant,
+    mut progress: Option<crate::bash_progress::ProgressTap>,
 ) -> io::Result<CaptureOutcome> {
+    use crate::bash_progress::Stream;
     let mut child_stdout = child.stdout.take().ok_or_else(|| pipe_missing("stdout"))?;
     let mut child_stderr = child.stderr.take().ok_or_else(|| pipe_missing("stderr"))?;
 
@@ -1305,12 +1308,24 @@ async fn capture_streams(
         let read_error = tokio::select! {
             read = child_stdout.read(&mut stdout_chunk), if stdout_open => match read {
                 Ok(0) => { stdout_open = false; None }
-                Ok(count) => { stdout.extend_from_slice(&stdout_chunk[..count]); None }
+                Ok(count) => {
+                    stdout.extend_from_slice(&stdout_chunk[..count]);
+                    if let Some(tap) = progress.as_mut() {
+                        tap.feed(Stream::Out, &stdout_chunk[..count], std::time::Instant::now());
+                    }
+                    None
+                }
                 Err(error) => Some(error),
             },
             read = child_stderr.read(&mut stderr_chunk), if stderr_open => match read {
                 Ok(0) => { stderr_open = false; None }
-                Ok(count) => { stderr.extend_from_slice(&stderr_chunk[..count]); None }
+                Ok(count) => {
+                    stderr.extend_from_slice(&stderr_chunk[..count]);
+                    if let Some(tap) = progress.as_mut() {
+                        tap.feed(Stream::Err, &stderr_chunk[..count], std::time::Instant::now());
+                    }
+                    None
+                }
                 Err(error) => Some(error),
             },
             () = &mut sleep => {
@@ -1740,6 +1755,41 @@ async fn execute_bash_async(
         sandbox_status: Some(sandbox_status),
         output_truncated: Some(run.incomplete.is_some()),
     })
+}
+
+/// chela#386: the `tool_result` document a clean exit would show for these two streams so far,
+/// redacted as the wire redacts it. The `bash` call's own redaction, the one serialisation
+/// every tool result goes through, then the wire's display redaction: the pieces the final
+/// output is made of, in the same order, so a progress chunk read back from it can only show
+/// what the final output shows. `None` when the document cannot be built.
+pub(crate) fn progress_document(
+    redactor: &Option<SecretRedactor>,
+    wire: &SecretRedactor,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
+    let (stdout, stderr) = redact_output(redactor, stdout.to_owned(), stderr.to_owned(), false);
+    let output = BashCommandOutput {
+        no_output_expected: Some(stdout.trim().is_empty() && stderr.trim().is_empty()),
+        stdout,
+        stderr,
+        raw_output_path: None,
+        interrupted: false,
+        is_image: None,
+        background_task_id: None,
+        backgrounded_by_user: None,
+        assistant_auto_backgrounded: None,
+        dangerously_disable_sandbox: None,
+        return_code_interpretation: None,
+        structured_content: None,
+        persisted_output_path: None,
+        persisted_output_size: None,
+        sandbox_status: None,
+        output_truncated: Some(false),
+    };
+    let rendered =
+        chela_context::render_tool_output_with_limit(&output, chela_context::NO_TRUNCATION).ok()?;
+    Some(wire.redact_for_display_json(&rendered.text))
 }
 
 /// Apply secret redaction to stdout/stderr when a redactor is present.

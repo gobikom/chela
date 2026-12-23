@@ -61,6 +61,7 @@ pub mod agent_defs;
 pub mod agents;
 pub mod attachments;
 pub mod bash;
+pub mod bash_progress;
 pub mod budget;
 pub mod exec_kind;
 pub mod fallback_client;
@@ -1916,6 +1917,8 @@ pub struct ChelaToolExecutor {
     content_store: Option<std::sync::Arc<std::sync::Mutex<chela_store::ContentStore>>>,
     /// chela#491: secret redactor for output sanitization.
     redactor: Option<chela_context::redactor::SecretRedactor>,
+    /// chela#386: `Some` only under `--include-tool-progress`; receives a bash call's live tail.
+    progress_sink: Option<bash_progress::ProgressSink>,
     /// chela#651 P1c review r2: the secret config failed to load, so whatever
     /// redactor is installed is a stand-in — a user read must not trust it.
     secret_scan_unavailable: bool,
@@ -2120,6 +2123,13 @@ impl ChelaToolExecutor {
         store: std::sync::Arc<std::sync::Mutex<chela_store::ContentStore>>,
     ) -> Self {
         self.content_store = Some(store);
+        self
+    }
+
+    /// chela#386: send each model `bash` call's bounded, redacted live tail to `sink`.
+    #[must_use]
+    pub fn with_progress_sink(mut self, sink: bash_progress::ProgressSink) -> Self {
+        self.progress_sink = Some(sink);
         self
     }
 
@@ -2583,6 +2593,11 @@ impl ToolExecutor for ChelaToolExecutor {
             return self.send_mail(Some(call_id), input);
         }
         if tool_name != agent_defs::AGENT_TOOL {
+            // chela#386: arm the live tail for this call only; the scope clears it on return.
+            let _progress = (tool_name == "bash")
+                .then(|| self.progress_sink.clone())
+                .flatten()
+                .map(|sink| bash_progress::install(sink, call_id, self.redactor.as_ref()));
             return self.execute(tool_name, input);
         }
         // chela#750: same enabled gate as `execute`, then the subagent runner. Never
