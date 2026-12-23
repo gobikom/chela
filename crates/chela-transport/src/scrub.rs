@@ -1508,51 +1508,248 @@ pub fn pattern_scrub(text: &str) -> String {
     replace_spans(text, pattern_spans(text))
 }
 
-/// chela#404: the high-confidence subset of [`PATTERNS`] labels that is also masked in text
-/// bound for the model and the session store. The heuristic shapes (auth headers, password
-/// fields, URL userinfo, JWT) stay display-only: source code the model must edit byte-exactly
-/// contains them far too often.
-const CREDENTIAL_LABELS: [&str; 6] = [
-    "github-token",
-    "gitlab-token",
-    "api-key",
-    "slack-token",
-    "aws-key-id",
-    "private-key",
+/// chela#404: one credential shape of the model-path subset. This table is the single source
+/// for the matcher, the literal pre-filter and the cut-tail guard, so a label cannot be in
+/// the subset without a needle. `strict` shapes also refuse a `-` or `.` before the opener
+/// (`--sk-foo`, a CSS class). The display engine ([`PATTERNS`]) is a separate, wider list and
+/// is unchanged.
+struct Shape {
+    label: &'static str,
+    openers: &'static [&'static str],
+    /// Regex for what follows the opener.
+    body: &'static str,
+    strict: bool,
+}
+
+const SHAPES: [Shape; 5] = [
+    Shape {
+        label: "github-token",
+        openers: &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"],
+        body: r"[A-Za-z0-9_]{20,}",
+        strict: false,
+    },
+    Shape {
+        label: "gitlab-token",
+        openers: &["glpat-", "glptt-", "gldt-", "glrt-"],
+        body: r"[A-Za-z0-9_\-]{20,}",
+        strict: false,
+    },
+    Shape {
+        label: "api-key",
+        openers: &["sk-"],
+        body: r"[A-Za-z0-9_\-]{20,}",
+        strict: true,
+    },
+    Shape {
+        label: "slack-token",
+        openers: &[
+            "xoxa-", "xoxb-", "xoxc-", "xoxd-", "xoxe-", "xoxo-", "xoxp-", "xoxr-", "xoxs-",
+            "xapp-",
+        ],
+        body: r"[A-Za-z0-9\-]{10,}",
+        strict: false,
+    },
+    Shape {
+        label: "aws-key-id",
+        openers: &["AKIA", "ASIA"],
+        // A 17th upper-case/digit means a longer word, not a key id (dropped below).
+        body: r"[A-Z0-9]{16}[A-Z0-9]?",
+        strict: false,
+    },
 ];
 
-/// Literal openers of every [`CREDENTIAL_LABELS`] shape. Text with none of them cannot hold a
-/// subset match, so [`credential_spans`] skips the regex pass (a large benign output costs
-/// one multi-needle scan).
-const CREDENTIAL_NEEDLES: [&str; 12] = [
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "glpat-",
-    "sk-",
-    "xox",
-    "AKIA",
-    "ASIA",
-    "-----BEGIN",
-];
+/// The subset labels: every [`SHAPES`] label plus the PEM `private-key`.
+#[cfg(test)]
+fn credential_labels() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = SHAPES.iter().map(|s| s.label).collect();
+    v.push("private-key");
+    v
+}
 
-/// [`pattern_spans`] reduced to [`CREDENTIAL_LABELS`]. Filtered after the full pass so the
-/// merge, JSON-escape and glue handling are the engine's own, unchanged.
+/// What may stand before an opener: the text start, a non-word character, a JSON-escaped
+/// `\n` `\r` `\t` (as text) or an ANSI SGR sequence. A strict shape also refuses `-` and `.`.
+fn shape_regexes() -> &'static [Regex] {
+    static COMPILED: OnceLock<Vec<Regex>> = OnceLock::new();
+    COMPILED.get_or_init(|| {
+        SHAPES
+            .iter()
+            .map(|sh| {
+                let before = if sh.strict {
+                    r"[^A-Za-z0-9_.\-]"
+                } else {
+                    r"[^A-Za-z0-9_]"
+                };
+                let openers: Vec<String> = sh.openers.iter().map(|o| regex::escape(o)).collect();
+                Regex::new(&format!(
+                    r"(?:^|{before}|\\[nrt]|\x1b\[[0-9;]*m)(?P<t>(?:{}){})",
+                    openers.join("|"),
+                    sh.body
+                ))
+                .expect("credential shape compiles")
+            })
+            .collect()
+    })
+}
+
+fn pem_regexes() -> &'static (Regex, Regex) {
+    static COMPILED: OnceLock<(Regex, Regex)> = OnceLock::new();
+    COMPILED.get_or_init(|| {
+        (
+            Regex::new(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----").expect("pem head"),
+            Regex::new(r"(?i)-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----").expect("pem end"),
+        )
+    })
+}
+
+/// How far past a PEM header an END marker is looked for.
+const PEM_END_WINDOW: usize = 32 * 1024;
+/// A header with no END masks at most this many bytes of key-looking body ...
+const PEM_OPEN_MAX_BYTES: usize = 8 * 1024;
+/// ... and this many lines.
+const PEM_OPEN_MAX_LINES: usize = 100;
+
+fn is_b64(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=')
+}
+
+/// Whether the line starting at `at` is key material: a run of base64 characters (long, or
+/// short and `=` padded) or a `Proc-Type:` / `DEK-Info:` style header.
+fn pem_key_line(b: &[u8], at: usize) -> bool {
+    let end = b[at..]
+        .iter()
+        .position(|&c| c == b'\n')
+        .map_or(b.len(), |p| at + p);
+    let line = &b[at..end];
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if line.len() >= 16 && line.iter().all(|&c| is_b64(c)) {
+        return true;
+    }
+    if !line.is_empty() && line.len() < 16 && line.iter().all(|&c| is_b64(c)) {
+        return line.ends_with(b"=");
+    }
+    let word = line
+        .iter()
+        .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'-')
+        .count();
+    word > 0 && line[word..].starts_with(b": ")
+}
+
+/// End of the key-looking body that follows an unterminated header ending at `from`.
+fn pem_open_end(text: &str, from: usize) -> usize {
+    let b = text.as_bytes();
+    let cap = (from + PEM_OPEN_MAX_BYTES).min(b.len());
+    let (mut i, mut end, mut lines) = (from, from, 0);
+    while i < cap && lines < PEM_OPEN_MAX_LINES {
+        match b[i] {
+            b'\\' if i + 1 < cap && matches!(b[i + 1], b'n' | b'r' | b't') => i += 2,
+            c if is_b64(c) => i += 1,
+            b' ' if i + 17 < cap && b[i + 1..i + 17].iter().all(|&c| is_b64(c)) => i += 1,
+            b'\r' | b'\n' => {
+                // A line break goes on only into another key line (one blank line allowed).
+                let mut next = i;
+                for _ in 0..2 {
+                    while next < b.len() && matches!(b[next], b'\r' | b'\n') {
+                        next += 1;
+                    }
+                    if next >= b.len() || pem_key_line(b, next) {
+                        break;
+                    }
+                }
+                if next >= b.len() || next >= cap || !pem_key_line(b, next) {
+                    break;
+                }
+                lines += 1;
+                i = next;
+            }
+            _ => break,
+        }
+        end = i;
+    }
+    end.min(cap)
+}
+
+fn pem_spans(text: &str, out: &mut Vec<Span>) {
+    let (head, tail) = pem_regexes();
+    let mut at = 0;
+    while let Some(m) = head.find_at(text, at) {
+        let window_end = {
+            let mut w = (m.end() + PEM_END_WINDOW).min(text.len());
+            while !text.is_char_boundary(w) {
+                w -= 1;
+            }
+            w
+        };
+        let end = match tail.find(&text[m.end()..window_end]) {
+            Some(t) => m.end() + t.end(),
+            None => {
+                let mut e = pem_open_end(text, m.end());
+                while !text.is_char_boundary(e) {
+                    e -= 1;
+                }
+                e
+            }
+        };
+        out.push(Span {
+            range: m.start()..end,
+            label: "private-key".to_string(),
+            known: false,
+        });
+        at = end.max(m.end());
+    }
+}
+
+/// A body of only `x` / `X` (`ghp_xxxx…`) or the AWS documentation key is a placeholder,
+/// not a credential.
+fn is_placeholder(token: &str, opener_len: usize) -> bool {
+    let body = &token.as_bytes()[opener_len..];
+    token == "AKIAIOSFODNN7EXAMPLE" || body.iter().all(|&c| matches!(c, b'x' | b'X'))
+}
+
+/// Every [`SHAPES`] / PEM span in `text`, on the original bytes.
 #[must_use]
 pub fn credential_spans(text: &str) -> Vec<Span> {
-    if !CREDENTIAL_NEEDLES.iter().any(|n| text.contains(n)) {
+    let literal = SHAPES
+        .iter()
+        .flat_map(|s| s.openers.iter())
+        .any(|o| text.contains(o));
+    if !literal && !text.contains("-----") {
         return Vec::new();
     }
-    let mut spans = pattern_spans(text);
-    spans.retain(|s| CREDENTIAL_LABELS.contains(&s.label.as_str()));
+    let mut spans = Vec::new();
+    if literal {
+        for (shape, re) in SHAPES.iter().zip(shape_regexes()) {
+            for caps in re.captures_iter(text) {
+                let t = caps.name("t").expect("token group");
+                let token = t.as_str();
+                let opener = shape
+                    .openers
+                    .iter()
+                    .find(|o| token.starts_with(**o))
+                    .map_or(0, |o| o.len());
+                if shape.label == "aws-key-id" && token.len() == opener + 17 {
+                    continue;
+                }
+                if is_placeholder(token, opener) {
+                    continue;
+                }
+                spans.push(Span {
+                    range: t.range(),
+                    label: shape.label.to_string(),
+                    known: false,
+                });
+            }
+        }
+    }
+    if text.contains("-----") {
+        pem_spans(text, &mut spans);
+    }
     spans
 }
 
-/// Replace every [`CREDENTIAL_LABELS`] shape in `text` with `[REDACTED:<label>]`; every other
-/// byte is unchanged. A pure function of `text`: no config, env or file read.
+/// Replace every credential-shaped span in `text` with `[REDACTED:<label>]`; every other
+/// byte is unchanged. A pure function of `text`: no config, env or file read. The model path
+/// is lossy by design: a credential-shaped literal in a file the model reads shows as a
+/// marker, so an Edit `old_string` taken from that view will not match the file.
 #[must_use]
 pub fn credential_scrub(text: &str) -> String {
     let spans = credential_spans(text);
@@ -1562,27 +1759,13 @@ pub fn credential_scrub(text: &str) -> String {
     replace_spans(text, spans)
 }
 
-/// Openers a token shape starts with (the PEM opener is handled apart).
-const TOKEN_OPENERS: [&str; 10] = [
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "glpat-",
-    "sk-",
-    "xox",
-    "AKIA",
-];
-
 /// Longest trailing run [`credential_prefix_tail`] looks at.
 const TAIL_SCAN_MAX: usize = 256;
 
 /// chela#404: byte index where a trailing credential opener that does not match yet starts
 /// in `text`, or `None`. For a capture cut short (timeout, size cap): `ghp_abc` at the cut
 /// matches nothing, but the rest of the token was lost, not absent. Reads at most the last
-/// [`TAIL_SCAN_MAX`] bytes; a tail the engine already masks is not reported.
+/// [`TAIL_SCAN_MAX`] bytes; a tail the scrub already masks is not reported.
 #[must_use]
 pub fn credential_prefix_tail(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
@@ -1601,8 +1784,9 @@ pub fn credential_prefix_tail(text: &str) -> Option<usize> {
     if start > floor || floor == 0 {
         let run = &text[start..];
         let is_opener_front = run.len() >= 2
-            && TOKEN_OPENERS
+            && SHAPES
                 .iter()
+                .flat_map(|s| s.openers.iter())
                 .any(|o| o.starts_with(run) || run.starts_with(o))
             && credential_scrub(run) == run;
         if is_opener_front {
@@ -5208,5 +5392,160 @@ mod tests {
         );
         assert!(start.elapsed() < HANG_BOUND);
         assert!(out.ends_with("[REDACTED:github-token]") && out.starts_with(line));
+    }
+
+    // ---- chela#404 round 3: one table, boundaries, bounded PEM ----------------------------
+
+    /// One synthetic token per subset kind (every opener), built at runtime.
+    fn r3_kinds() -> Vec<(&'static str, String)> {
+        let a = |n: usize| "J9kQ".repeat(n / 4 + 1)[..n].to_string();
+        let mut v: Vec<(&'static str, String)> = Vec::new();
+        for o in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+            v.push(("github-token", format!("{o}{}", a(36))));
+        }
+        v.push(("github-token", format!("github_pat_{}", a(40))));
+        for o in ["glpat-", "glptt-", "gldt-", "glrt-"] {
+            v.push(("gitlab-token", format!("{o}{}", a(24))));
+        }
+        for o in [
+            "sk-",
+            "sk-ant-api03-",
+            "sk-proj-",
+            "sk-svcacct-",
+            "sk-or-v1-",
+        ] {
+            v.push(("api-key", format!("{o}{}", a(48))));
+        }
+        for o in [
+            "xoxa-", "xoxb-", "xoxc-", "xoxd-", "xoxe-", "xoxo-", "xoxp-", "xoxr-", "xoxs-",
+            "xapp-",
+        ] {
+            v.push(("slack-token", format!("{o}1-{}", a(30))));
+        }
+        v.push(("aws-key-id", format!("AKIA{}", "Q7".repeat(8))));
+        v.push(("aws-key-id", format!("ASIA{}", "Q7".repeat(8))));
+        v
+    }
+
+    #[test]
+    fn r3_every_subset_kind_alone_is_masked_with_no_other_opener_in_the_text() {
+        for (label, token) in r3_kinds() {
+            let out = credential_scrub(&format!("v = {token}\n"));
+            assert_eq!(out, format!("v = [REDACTED:{label}]\n"), "{token}");
+        }
+        let pem = credential_scrub("-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIJ9kQJ9kQJ9kQJ9kQJ9k\n-----END EC PRIVATE KEY-----\n");
+        assert_eq!(pem, "[REDACTED:private-key]\n");
+    }
+
+    #[test]
+    fn r3_lower_case_pem_is_masked() {
+        let out = credential_scrub("a\n-----begin private key-----\nMHcCAQEEIJ9kQJ9kQJ9kQJ9kQJ9k\n-----end private key-----\nb");
+        assert_eq!(out, "a\n[REDACTED:private-key]\nb");
+    }
+
+    #[test]
+    fn r3_an_unterminated_pem_keeps_the_text_after_its_key_lines() {
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+        let text = format!(
+            "cat key\n-----BEGIN PRIVATE KEY-----\n{body}{body}\n{body}{body}\nBuild finished: 3 tests ok\nmore output\n"
+        );
+        assert_eq!(
+            credential_scrub(&text),
+            "cat key\n[REDACTED:private-key]\nBuild finished: 3 tests ok\nmore output\n"
+        );
+        // Header and body on one line, then ordinary text on the same line.
+        let one = format!("-----BEGIN PRIVATE KEY----- {body}{body} and then prose");
+        assert_eq!(
+            credential_scrub(&one),
+            "[REDACTED:private-key] and then prose"
+        );
+        // A JSON-escaped dump cut before its END marker.
+        let json = format!("{{\"o\":\"-----BEGIN PRIVATE KEY-----\\n{body}{body}\\n\",\"x\":1}}");
+        assert_eq!(
+            credential_scrub(&json),
+            "{\"o\":\"[REDACTED:private-key]\",\"x\":1}"
+        );
+    }
+
+    #[test]
+    fn r3_an_unterminated_pem_is_bounded_by_lines_and_bytes() {
+        let line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+        let many = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}tail text\n",
+            format!("{line}\n").repeat(300)
+        );
+        let out = credential_scrub(&many);
+        assert!(out.starts_with("[REDACTED:private-key]"), "{out:.80}");
+        assert!(out.ends_with("tail text\n"));
+        let kept = out.matches(line).count();
+        assert!(
+            kept >= 150,
+            "lines after the 100-line cap stay visible: {kept}"
+        );
+        assert!(out.len() < many.len());
+    }
+
+    #[test]
+    fn r3_word_boundary_keeps_identifiers_flags_and_placeholders_exact() {
+        let x36 = "x".repeat(36);
+        let keep = [
+            "fn weighs_the_total_items_in_cart() {}".to_string(),
+            "let laughs_at_the_long_identifier_names = 1;".to_string(),
+            "fn the_ghp_helper_function_name_long_enough() {}".to_string(),
+            "abcdefghp_helper_function_name_long_enough".to_string(),
+            "highs_and_lows_of_the_market_report_summary".to_string(),
+            "--sk-learn-pipeline-utilities-extra-long-flag".to_string(),
+            ".sk-circle-fade-animation-delay-1 { color: red }".to_string(),
+            "id AKIAIOSFODNN7EXAMPLE and ghp_".to_string() + &x36,
+            "AKIAXXXXXXXXXXXXXXXX glpat-xxxxxxxxxxxxxxxxxxxx".to_string(),
+            "MY_TOKEN_ghp_".to_string() + &"aB3dE5gH7jK9mN1pQ2rS".repeat(2),
+        ];
+        for text in keep {
+            assert_eq!(credential_scrub(&text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn r3_ansi_json_escape_and_non_ascii_count_as_boundaries() {
+        let a = "J9kQ".repeat(16);
+        for (before, label, tok) in [
+            ("\u{1b}[32m", "api-key", format!("sk-or-v1-{a}")),
+            ("a\\t", "api-key", format!("sk-or-v1-{a}")),
+            ("a\\n", "github-token", format!("ghp_{a}")),
+            ("\u{e9}", "api-key", format!("sk-or-v1-{a}")),
+            ("\"", "slack-token", format!("xoxe-1-{a}")),
+        ] {
+            let out = credential_scrub(&format!("{before}{tok} end"));
+            assert_eq!(out, format!("{before}[REDACTED:{label}] end"), "{before:?}");
+        }
+    }
+
+    #[test]
+    fn r3_the_display_engine_is_unchanged_by_the_subset_table() {
+        // The wider display list still masks what the model path leaves alone.
+        let text = format!("password=hunter2hunter2 xapp-1-{}", "Ab9".repeat(8));
+        assert_ne!(pattern_scrub(&text), text);
+    }
+
+    /// The test kinds follow the table: a new opener or label with no kind here fails.
+    #[test]
+    fn r3_the_test_kinds_cover_every_opener_and_label_of_the_table() {
+        let kinds = r3_kinds();
+        for shape in &SHAPES {
+            for opener in shape.openers {
+                assert!(
+                    kinds
+                        .iter()
+                        .any(|(l, t)| *l == shape.label && t.starts_with(opener)),
+                    "no test kind for {opener}"
+                );
+            }
+        }
+        for label in credential_labels() {
+            assert!(
+                label == "private-key" || kinds.iter().any(|(l, _)| *l == label),
+                "{label}"
+            );
+        }
     }
 }

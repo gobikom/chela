@@ -496,25 +496,47 @@ impl RedactionPipeline {
     /// incomplete-guard applies.
     fn redact_segment(redactor: &Option<SecretRedactor>, segment: &[u8]) -> Vec<u8> {
         let text = String::from_utf8_lossy(segment).into_owned();
+        let incomplete = !segment.ends_with(b"\n");
         let redacted = match redactor {
-            Some(r) if !r.is_empty() => {
-                let incomplete = !segment.ends_with(b"\n");
-                r.redact_with_incomplete_guard(&text, incomplete)
-            }
-            // chela#404: no secret loaded, but a cut segment may still end in a credential opener.
-            _ if !segment.ends_with(b"\n") => SecretRedactor::incomplete_credential_guard(&text),
+            Some(r) if !r.is_empty() => r.redact_with_incomplete_guard(&text, incomplete),
+            _ if incomplete => SecretRedactor::incomplete_credential_guard(&text),
             _ => text,
         };
-        redacted.into_bytes()
+        // chela#404: mask credential shapes on the WHOLE segment, before the queue is paged
+        // by byte budget, so a page boundary can never split an unmasked token.
+        chela_transport::scrub::credential_scrub(&redacted).into_bytes()
     }
 
     /// Drain up to `budget` redacted bytes. Step A of the per-check loop.
     pub(crate) fn drain_redacted(&mut self, budget: usize) -> Vec<u8> {
         let take = budget.min(self.redacted_pending.len());
-        let mut out = Vec::with_capacity(take);
-        for _ in 0..take {
-            if let Some(b) = self.redacted_pending.pop_front() {
-                out.push(b);
+        let mut out: Vec<u8> = self.redacted_pending.drain(..take).collect();
+        // chela#404: a page never ends inside a `[REDACTED:...]` marker. Hand the marker
+        // to the next page; if it alone exceeds the budget, deliver it whole.
+        const OPEN: &[u8] = b"[REDACTED:";
+        let whole = out.windows(OPEN.len()).rposition(|w| w == OPEN);
+        let cut = match whole {
+            Some(i) if !out[i..].contains(&b']') => Some(i),
+            Some(_) => None,
+            // The page may end inside the opener itself (`[RED`).
+            None => (1..OPEN.len())
+                .rev()
+                .find(|&k| out.ends_with(&OPEN[..k]))
+                .map(|k| out.len() - k),
+        };
+        if let Some(i) = cut {
+            if i > 0 {
+                for &b in out[i..].iter().rev() {
+                    self.redacted_pending.push_front(b);
+                }
+                out.truncate(i);
+            } else {
+                while let Some(b) = self.redacted_pending.pop_front() {
+                    out.push(b);
+                    if b == b']' {
+                        break;
+                    }
+                }
             }
         }
         out
@@ -1213,7 +1235,7 @@ fn check_handle(handle: &mut MonitorHandle, budget: usize) -> Result<MonitorChec
         let worker_tail_frozen = pipe.is_worker_owned();
         loop {
             // Step A: drain already-redacted bytes first.
-            let room = budget - delivered;
+            let room = budget.saturating_sub(delivered);
             if room == 0 {
                 break;
             }
@@ -1226,6 +1248,9 @@ fn check_handle(handle: &mut MonitorHandle, budget: usize) -> Result<MonitorChec
                 break;
             }
             if pipe.pending_len() > 0 {
+                if page.len() < room {
+                    break; // a marker kept the page short; it opens the next page
+                }
                 continue; // queue still has data but budget is done
             }
             // Queue empty — pull one more raw segment (Step B).
@@ -1442,6 +1467,7 @@ fn build_finished_result(
             // chela#404: the final tail may end mid-token even with no secret loaded.
             _ => SecretRedactor::incomplete_credential_guard(&text),
         };
+        let redacted = chela_transport::scrub::credential_scrub(&redacted);
         combined.extend_from_slice(redacted.as_bytes());
         dropped_final += buf.pending_bytes() + pipe.dropped_bytes();
     }
@@ -2859,6 +2885,184 @@ mod tests_isolation {
         assert!(result
             .output
             .contains(chela_context::redactor::INCOMPLETE_GUARD_NOTICE));
+    }
+
+    /// chela#404 round 3: the real `check_handle` pages a token at 4, 10, 19 and 22 bytes
+    /// before the page boundary; no page shows a token body and none ends inside a marker.
+    #[test]
+    fn r3_a_token_near_a_page_boundary_is_masked_on_every_page() {
+        const PAGE: usize = 100;
+        let body = "J9kQ".repeat(9);
+        let token = format!("ghp_{body}");
+        for n in [4usize, 10, 19, 22] {
+            let mut handle = disarmed_handle(BoundedBuffer::new());
+            let pad = format!("{} ", "p".repeat(PAGE - n - 1));
+            handle
+                .stdout_buf
+                .lock()
+                .unwrap()
+                .push(format!("{pad}{token}\nnext line\n").as_bytes());
+            let mut pages = Vec::new();
+            loop {
+                let r = check_handle(&mut handle, PAGE).expect("check");
+                if r.output.is_empty() {
+                    break;
+                }
+                pages.push(r.output);
+            }
+            assert!(pages.len() >= 2, "n={n}: the token straddles a page");
+            for page in &pages {
+                let seen = chela_context::ConversationMessage::tool_result(
+                    "i",
+                    "monitor_check",
+                    page.as_str(),
+                    false,
+                );
+                let text = seen.plain_text();
+                assert!(
+                    !text.contains("J9kQJ9kQ"),
+                    "n={n}: token body on a page: {page:?}"
+                );
+                assert!(!text.contains("ghp_"), "n={n}: opener on a page: {page:?}");
+                let opens = page.matches("[REDACTED:").count();
+                let closes = page.matches(']').count();
+                assert_eq!(opens, closes, "n={n}: a page cut a marker: {page:?}");
+            }
+            assert_eq!(
+                pages.concat(),
+                format!("{pad}[REDACTED:github-token]\nnext line\n"),
+                "n={n}"
+            );
+        }
+    }
+
+    #[test]
+    fn r3_a_marker_larger_than_the_budget_is_delivered_whole() {
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        handle
+            .stdout_buf
+            .lock()
+            .unwrap()
+            .push(format!("a ghp_{}\n", "J9kQ".repeat(9)).as_bytes());
+        let mut pages = Vec::new();
+        for _ in 0..10 {
+            let r = check_handle(&mut handle, 5).expect("check");
+            if r.output.is_empty() {
+                break;
+            }
+            pages.push(r.output);
+        }
+        for page in &pages {
+            assert_eq!(
+                page.matches("[REDACTED:").count(),
+                page.matches(']').count(),
+                "{page:?}"
+            );
+        }
+        assert_eq!(pages.concat(), "a [REDACTED:github-token]\n");
+    }
+
+    #[test]
+    fn r3_a_finished_result_masks_a_whole_segment_token() {
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        handle
+            .stdout_buf
+            .lock()
+            .unwrap()
+            .push(format!("k glrt-{}\nok\n", "J9kQ".repeat(6)).as_bytes());
+        let result = finish(&mut handle);
+        assert!(
+            result.output.contains("[REDACTED:gitlab-token]") && !result.output.contains("J9kQ"),
+            "{:?}",
+            result.output
+        );
+    }
+
+    /// chela#404 round 3 superset: random tokens of every kind at random offsets against
+    /// random page budgets, through the real `check_handle`. Seeds from `CHELA_SUPERSET_SEEDS`,
+    /// runs from `CHELA_SUPERSET_RUNS`.
+    fn r3_page_superset(seed: u64, runs: usize) -> usize {
+        let mut state = seed;
+        let mut next = move |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let kinds: [(&str, &str, usize); 9] = [
+            ("ghp_", "github-token", 36),
+            ("github_pat_", "github-token", 50),
+            ("glpat-", "gitlab-token", 24),
+            ("gldt-", "gitlab-token", 24),
+            ("sk-ant-api03-", "api-key", 60),
+            ("sk-or-v1-", "api-key", 64),
+            ("xoxb-1-", "slack-token", 30),
+            ("xapp-1-", "slack-token", 30),
+            ("AKIA", "aws-key-id", 16),
+        ];
+        let alphabet: Vec<char> = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz0123456789"
+            .chars()
+            .collect();
+        let upper: Vec<char> = "ABCDEFGHJKLMNPQRSTUVWXYZ0123456789".chars().collect();
+        let mut tokens = 0;
+        for run in 0..runs {
+            let budget = 40 + next(120) as usize;
+            let mut handle = disarmed_handle(BoundedBuffer::new());
+            let (mut input, mut expected) = (String::new(), String::new());
+            for _ in 0..(2 + next(5)) {
+                let pad = " ".to_string() + &"p".repeat(next(budget as u64 * 2) as usize);
+                input.push_str(&pad);
+                expected.push_str(&pad);
+                let (opener, label, len) = kinds[next(kinds.len() as u64) as usize];
+                let alpha: &[char] = if opener == "AKIA" { &upper } else { &alphabet };
+                let body: String = (0..len)
+                    .map(|_| alpha[next(alpha.len() as u64) as usize])
+                    .collect();
+                input.push_str(&format!(" {opener}{body}\n"));
+                expected.push_str(&format!(" [REDACTED:{label}]\n"));
+                tokens += 1;
+            }
+            handle.stdout_buf.lock().unwrap().push(input.as_bytes());
+            let mut pages = Vec::new();
+            for _ in 0..10_000 {
+                let r = check_handle(&mut handle, budget).expect("check");
+                if r.output.is_empty() {
+                    break;
+                }
+                pages.push(r.output);
+            }
+            for page in &pages {
+                assert_eq!(
+                    page.matches("[REDACTED:").count(),
+                    page.matches(']').count(),
+                    "seed {seed} run {run} budget {budget}: a page cut a marker: {page:?}"
+                );
+            }
+            assert_eq!(
+                pages.concat(),
+                expected,
+                "seed {seed} run {run} budget {budget}"
+            );
+        }
+        tokens
+    }
+
+    #[test]
+    fn r3_superset_pages_never_show_a_token_or_cut_a_marker() {
+        let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![11, 2027, 90_210, 4_000_001, 777, 31_337]);
+        let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40);
+        let tokens: usize = seeds.iter().map(|s| r3_page_superset(*s, runs)).sum();
+        eprintln!(
+            "superset404-pages: {} seeds x {runs} runs; tokens paged {tokens}",
+            seeds.len()
+        );
+        assert!(tokens > 100);
     }
 
     fn lines(n: usize, width: usize) -> Vec<u8> {
