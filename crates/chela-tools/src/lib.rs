@@ -6188,7 +6188,7 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(2));
             }
         });
-        let client = reqwest::Client::builder()
+        let client = chela_rpc::tls::client_builder()
             .timeout(Duration::from_millis(200))
             .build()
             .expect("client");

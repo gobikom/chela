@@ -69,7 +69,7 @@ const TOKEN_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// with no diagnostic". That was fixed at the loopback socket and never reached the network
 /// call the whole flow depends on.
 fn build_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    chela_rpc::tls::client_builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .build()
@@ -1886,7 +1886,12 @@ mod tests {
         assert_eq!(auth.bearer_token(), None);
 
         let request = auth
-            .apply(reqwest::Client::new().post("https://example.test"))
+            .apply(
+                chela_rpc::tls::client_builder()
+                    .build()
+                    .expect("HTTP client")
+                    .post("https://example.test"),
+            )
             .expect("a valid credential must build a header")
             .build()
             .expect("request build");
@@ -1924,7 +1929,12 @@ mod tests {
         assert_eq!(auth.api_key(), None);
 
         let request = auth
-            .apply(reqwest::Client::new().post("https://example.test"))
+            .apply(
+                chela_rpc::tls::client_builder()
+                    .build()
+                    .expect("HTTP client")
+                    .post("https://example.test"),
+            )
             .expect("a valid credential must build a header")
             .build()
             .expect("request build");
@@ -2665,7 +2675,12 @@ mod tests {
             bearer_token: Credential::new(SECRET),
         };
         let request = auth
-            .apply(reqwest::Client::new().post("https://example.test"))
+            .apply(
+                chela_rpc::tls::client_builder()
+                    .build()
+                    .expect("HTTP client")
+                    .post("https://example.test"),
+            )
             .expect("a valid credential must build a header")
             .build()
             .expect("request build");
@@ -2900,7 +2915,12 @@ mod tests {
             AuthSource::ApiKey(Credential::new(SECRET)),
             AuthSource::BearerToken(Credential::new(SECRET)),
         ] {
-            let outcome = auth.apply(reqwest::Client::new().post("https://example.test"));
+            let outcome = auth.apply(
+                chela_rpc::tls::client_builder()
+                    .build()
+                    .expect("HTTP client")
+                    .post("https://example.test"),
+            );
             let error = match outcome {
                 Ok(_) => panic!("a credential with a newline must not build a request"),
                 Err(error) => error,
@@ -2930,7 +2950,12 @@ mod tests {
             bearer_token: Credential::new("proxy-token"),
         };
         let request = auth
-            .apply(reqwest::Client::new().post("https://example.test"))
+            .apply(
+                chela_rpc::tls::client_builder()
+                    .build()
+                    .expect("HTTP client")
+                    .post("https://example.test"),
+            )
             .expect("a valid credential must build a header")
             .build()
             .expect("request build");

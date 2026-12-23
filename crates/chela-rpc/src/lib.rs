@@ -7,6 +7,7 @@ pub mod jsonrpc;
 pub mod mcp;
 pub mod names;
 pub mod registry;
+pub mod tls;
 
 pub use mcp::{McpClient, McpDiagnostics, McpError, McpServerConfig, McpToolDef};
 pub use names::ToolNameMap;

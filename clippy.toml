@@ -1,0 +1,8 @@
+# chela#402: every reqwest client goes through chela_rpc::tls::client_builder (OS trust store,
+# CHELA_CA_BUNDLE). Only crates/chela-rpc/src/tls.rs may call these.
+disallowed-methods = [
+  { path = "reqwest::Client::new", reason = "use chela_rpc::tls::client_builder() (chela#402)" },
+  { path = "reqwest::Client::builder", reason = "use chela_rpc::tls::client_builder() (chela#402)" },
+  { path = "reqwest::ClientBuilder::new", reason = "use chela_rpc::tls::client_builder() (chela#402)" },
+  { path = "reqwest::get", reason = "use chela_rpc::tls::client_builder() (chela#402)" },
+]
