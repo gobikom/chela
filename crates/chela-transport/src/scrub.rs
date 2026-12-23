@@ -1616,18 +1616,35 @@ const PEM_NOTE_LABEL: &str = "private-key \u{2014} no END marker; rest of output
 pub const PEM_NO_END_MARKER: &str =
     "[REDACTED:private-key \u{2014} no END marker; rest of output withheld]";
 
+/// Option B switch: `false` makes every header an open block (no inline rule at all).
+const PEM_INLINE_LITERALS: bool = true;
+/// How far behind a header its opening quote is looked for.
+const PEM_LOOKBACK: usize = 4 * 1024;
+/// How far ahead a header's closing quote, line end and next non-blank line are looked for.
+/// Evidence outside these windows is no evidence: the header is an open block.
+const PEM_LOOKAHEAD: usize = 64 * 1024;
+
 /// The closing quote of the string literal an INLINE header sits in: a `"` or `'` opens it
-/// earlier on the header's line (the nearest unescaped one), and the same quote closes it
-/// (an escaped one does not) later on the SAME line. `None` when either is missing: the
-/// header is then not positively a source literal.
+/// earlier on the header's line (the nearest unescaped one, within [`PEM_LOOKBACK`]), and the
+/// same quote closes it (an escaped one does not) later on the SAME line, within
+/// [`PEM_LOOKAHEAD`]. `None` when either is missing: the header is then not positively a
+/// source literal.
 fn inline_string_close(text: &str, start: usize, hdr_end: usize) -> Option<usize> {
+    if !PEM_INLINE_LITERALS {
+        return None;
+    }
     let bytes = text.as_bytes();
-    let line_start = text[..start].rfind('\n').map_or(0, |p| p + 1);
-    let open = (line_start..start).rev().find(|&i| {
-        matches!(bytes[i], b'"' | b'\'') && (i == line_start || bytes[i - 1] != b'\\')
+    let lo = start.saturating_sub(PEM_LOOKBACK);
+    let window = &bytes[lo..start];
+    let line_start = window
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |p| p + 1);
+    let open = (line_start..window.len()).rev().find(|&i| {
+        matches!(window[i], b'"' | b'\'') && (lo + i == 0 || bytes[lo + i - 1] != b'\\')
     })?;
-    let quote = bytes[open];
-    let rest = &text.as_bytes()[hdr_end..];
+    let quote = window[open];
+    let rest = &bytes[hdr_end..(hdr_end + PEM_LOOKAHEAD).min(bytes.len())];
     let mut i = 0;
     while i < rest.len() {
         match rest[i] {
@@ -1641,14 +1658,72 @@ fn inline_string_close(text: &str, start: usize, hdr_end: usize) -> Option<usize
     None
 }
 
+/// What follows an inline header's line.
+enum NextLine {
+    /// The first non-blank line starts here.
+    At(usize),
+    /// No non-blank line follows in the text (a streaming reader may still get one).
+    None,
+    /// The line or the blank run outgrows the window: no evidence.
+    Far,
+}
+
+fn next_nonblank_line(text: &str, from: usize) -> NextLine {
+    let bytes = text.as_bytes();
+    let limit = (from + PEM_LOOKAHEAD).min(bytes.len());
+    let Some(nl) = bytes[from..limit].iter().position(|&b| b == b'\n') else {
+        return if limit == bytes.len() {
+            NextLine::None
+        } else {
+            NextLine::Far
+        };
+    };
+    let mut p = from + nl + 1;
+    let limit = (p + PEM_LOOKAHEAD).min(bytes.len());
+    while p < limit {
+        let line_end = bytes[p..limit]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(limit, |n| p + n);
+        if bytes[p..line_end].iter().any(|b| !b.is_ascii_whitespace()) {
+            return NextLine::At(p);
+        }
+        p = line_end + 1;
+    }
+    if p >= bytes.len() {
+        NextLine::None
+    } else {
+        NextLine::Far
+    }
+}
+
+/// A line that looks like key body: a run of 16+ base64-alphabet characters, or an armor
+/// header (`Proc-Type:`, `DEK-Info:`). Looks at the first [`PEM_LOOKAHEAD`] bytes.
+fn body_evidence(line: &str) -> bool {
+    let b = &line.as_bytes()[..line.len().min(PEM_LOOKAHEAD)];
+    let mut run = 0;
+    for &c in b {
+        if c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=') {
+            run += 1;
+            if run >= 16 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    b.windows(9).any(|w| w.eq_ignore_ascii_case(b"dek-info:"))
+        || b.windows(10).any(|w| w.eq_ignore_ascii_case(b"proc-type:"))
+}
+
 /// The end of an INLINE header's span, `close` being its string's closing quote. An END inside
 /// the string pairs with the header. Without one, a body that follows (an escaped newline, or
 /// a base64 run of 16+, glued or after one space) is key material up to the quote; escaped
 /// line breaks alone (`"-----BEGIN ...-----\n"`, a source literal) keep the header-only mask.
-fn inline_end(text: &str, hdr_end: usize, close: usize) -> usize {
+fn inline_end(text: &str, hdr_end: usize, close: usize) -> (usize, bool) {
     let body = &text[hdr_end..close];
     if let Some(t) = pem_regexes().1.find(body) {
-        return hdr_end + t.end();
+        return (hdr_end + t.end(), true);
     }
     let b = body.as_bytes();
     let b64 = |b: &[u8]| {
@@ -1661,46 +1736,112 @@ fn inline_end(text: &str, hdr_end: usize, close: usize) -> usize {
         || b64(b) >= 16
         || (b.first() == Some(&b' ') && b64(&b[1..]) >= 16);
     if !body_follows || body.replace("\\n", "").replace("\\r", "").trim().is_empty() {
-        return hdr_end;
+        return (hdr_end, false);
     }
-    close
+    (close, false)
+}
+
+/// What a PEM scan leaves open at the end of the text.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum PemCarry {
+    /// Nothing is open.
+    #[default]
+    Clear,
+    /// A quoted header is the last non-blank line: the next non-blank line decides whether it
+    /// was a source literal or the start of a key.
+    Pending,
+    /// An open block has no END yet: everything is withheld until one.
+    Inside,
 }
 
 /// PEM spans. A header is INLINE only with positive source-literal evidence: it sits inside a
-/// quoted string that closes on the same line ([`inline_string_close`]); it masks only the
-/// header (or the string's body, see [`inline_end`]). EVERY other header is an OPEN BLOCK, whatever
-/// follows it on its line (`$` from `cat -A`, an ANSI reset, a comment, a timestamp, a fence)
-/// and whatever precedes it (indent, log prefix, `> `, YAML): it masks through the matching END,
-/// or to the end of the text, where the marker says the rest was withheld. This is the single
-/// authority for the one-shot scrub and the monitor's per-line carry, so the two agree.
-/// `note` writes the no-END label when a block runs to the end of `text`.
-/// Returns true when an open block was left open (no END in `text`).
-fn pem_spans(text: &str, note: bool, out: &mut Vec<Span>) -> bool {
+/// quoted string that closes on the same line ([`inline_string_close`]) AND, when no END sits
+/// inside that string, the next non-blank line shows no body ([`body_evidence`]); it masks only
+/// the header (or the string's body, see [`inline_end`]). EVERY other header is an OPEN BLOCK,
+/// whatever follows it on its line (`$` from `cat -A`, an ANSI reset, a comment, a timestamp,
+/// a fence) and whatever precedes it (indent, log prefix, `> `, YAML): it masks through the
+/// matching END, or to the end of the text, where the marker says the rest was withheld. A
+/// quoted header whose next line shows a body masks that line to the END as an open block.
+/// This is the single authority for the one-shot scrub and the monitor's per-line carry, so
+/// the two agree. `note` writes the no-END label when a block runs to the end of `text`.
+fn pem_spans(text: &str, note: bool, out: &mut Vec<Span>) -> PemCarry {
     let (head, tail) = pem_regexes();
-    let (mut at, mut open) = (0, false);
-    while let Some(m) = head.find_at(text, at) {
-        let (end, label) = match inline_string_close(text, m.start(), m.end()) {
-            Some(close) => (inline_end(text, m.end(), close), "private-key"),
-            None => match tail.find(&text[m.end()..]) {
-                Some(t) => (m.end() + t.end(), "private-key"),
-                None => {
-                    open = true;
-                    (
-                        text.len(),
-                        if note { PEM_NOTE_LABEL } else { "private-key" },
-                    )
-                }
-            },
-        };
+    let (mut at, mut state) = (0, PemCarry::Clear);
+    let label_for = |open: bool| {
+        if open && note {
+            PEM_NOTE_LABEL
+        } else {
+            "private-key"
+        }
+    };
+    let mut push = |range: std::ops::Range<usize>, label: &str| {
         out.push(Span {
-            range: m.start()..end,
+            range,
             label: label.to_string(),
             known: false,
         });
-        at = end;
-        open = open && end == text.len();
+    };
+    while let Some(m) = head.find_at(text, at) {
+        state = PemCarry::Clear;
+        let inline = inline_string_close(text, m.start(), m.end()).map(|close| {
+            let (end, paired) = inline_end(text, m.end(), close);
+            let next = if paired {
+                NextLine::None
+            } else {
+                next_nonblank_line(text, close)
+            };
+            (end, paired, next)
+        });
+        at = match inline {
+            Some((end, paired, NextLine::None)) => {
+                push(m.start()..end, "private-key");
+                state = if paired {
+                    PemCarry::Clear
+                } else {
+                    PemCarry::Pending
+                };
+                end
+            }
+            Some((end, _, NextLine::At(ls))) if !body_evidence(next_line(text, ls)) => {
+                push(m.start()..end, "private-key");
+                end
+            }
+            Some((end, _, NextLine::At(ls))) => {
+                push(m.start()..end, "private-key");
+                let (block_end, open) = block_end(text, ls, tail);
+                state = if open {
+                    PemCarry::Inside
+                } else {
+                    PemCarry::Clear
+                };
+                push(ls..block_end, label_for(open));
+                block_end
+            }
+            _ => {
+                let (block_end, open) = block_end(text, m.end(), tail);
+                state = if open {
+                    PemCarry::Inside
+                } else {
+                    PemCarry::Clear
+                };
+                push(m.start()..block_end, label_for(open));
+                block_end
+            }
+        };
     }
-    open
+    state
+}
+
+/// The line starting at `ls`.
+fn next_line(text: &str, ls: usize) -> &str {
+    &text[ls..text[ls..].find('\n').map_or(text.len(), |n| ls + n)]
+}
+
+/// Where an open block starting at `from` ends: after the END marker, or the end of the text
+/// (`true`: no END, the block stays open).
+fn block_end(text: &str, from: usize, tail: &Regex) -> (usize, bool) {
+    tail.find(&text[from..])
+        .map_or((text.len(), true), |t| (from + t.end(), false))
 }
 
 /// A body of only `x` / `X` (`ghp_xxxx…`) or the AWS documentation key is a placeholder,
@@ -1717,13 +1858,13 @@ pub fn credential_spans(text: &str) -> Vec<Span> {
 }
 
 /// [`credential_spans`] and whether the text ends inside a standalone PEM block.
-fn credential_spans_open(text: &str, note: bool) -> (Vec<Span>, bool) {
+fn credential_spans_open(text: &str, note: bool) -> (Vec<Span>, PemCarry) {
     let literal = SHAPES
         .iter()
         .flat_map(|s| s.openers.iter())
         .any(|o| text.contains(o));
     if !literal && !text.contains("-----") {
-        return (Vec::new(), false);
+        return (Vec::new(), PemCarry::Clear);
     }
     let mut spans = Vec::new();
     if literal {
@@ -1750,32 +1891,49 @@ fn credential_spans_open(text: &str, note: bool) -> (Vec<Span>, bool) {
             }
         }
     }
-    let open = text.contains("-----") && pem_spans(text, note, &mut spans);
-    (spans, open)
+    let state = if text.contains("-----") {
+        pem_spans(text, note, &mut spans)
+    } else {
+        PemCarry::Clear
+    };
+    (spans, state)
 }
 
-/// [`credential_scrub`] for a text that arrives in segments (monitor lines). `inside` carries
-/// "a standalone PEM block is open" across calls: while it is set, everything up to the END
-/// marker is dropped (the marker for the block was already written with its header), so a
-/// header masked in one segment cannot leave its body to the next.
+/// [`credential_scrub`] for a text that arrives in segments (monitor lines). `state` carries
+/// the PEM block across calls: while [`PemCarry::Inside`], everything up to the END marker is
+/// dropped (the marker for the block was already written with its header), so a header masked
+/// in one segment cannot leave its body to the next. [`PemCarry::Pending`] (a quoted header on
+/// the last non-blank line) is decided by the next non-blank segment, exactly as the one-shot
+/// scrub decides it by the next non-blank line, so the two agree.
 #[must_use]
-pub fn credential_scrub_carry(text: &str, inside: &mut bool) -> String {
+pub fn credential_scrub_carry(text: &str, state: &mut PemCarry) -> String {
     let mut text = text;
-    if *inside {
-        match pem_regexes().1.find(text) {
+    let mut lead = "";
+    match *state {
+        PemCarry::Clear => {}
+        PemCarry::Inside => match pem_regexes().1.find(text) {
             None => return String::new(),
+            Some(m) => text = &text[m.end()..],
+        },
+        PemCarry::Pending if text.trim().is_empty() => return text.to_string(),
+        PemCarry::Pending if body_evidence(text) => match pem_regexes().1.find(text) {
+            None => {
+                *state = PemCarry::Inside;
+                return "[REDACTED:private-key]".to_string();
+            }
             Some(m) => {
-                *inside = false;
+                lead = "[REDACTED:private-key]";
                 text = &text[m.end()..];
             }
-        }
+        },
+        PemCarry::Pending => {}
     }
-    let (spans, open) = credential_spans_open(text, false);
-    *inside = open;
+    let (spans, next) = credential_spans_open(text, false);
+    *state = next;
     if spans.is_empty() {
-        text.to_string()
+        format!("{lead}{text}")
     } else {
-        replace_spans(text, spans)
+        format!("{lead}{}", replace_spans(text, spans))
     }
 }
 
@@ -5646,7 +5804,7 @@ mod tests {
 
     #[test]
     fn r4_the_carry_masks_segments_until_the_end_marker_and_not_beyond() {
-        let mut inside = false;
+        let mut inside = PemCarry::Clear;
         let out = [
             "ok\n",
             "-----BEGIN PRIVATE KEY-----\n",
@@ -5658,14 +5816,15 @@ mod tests {
         .map(|seg| credential_scrub_carry(seg, &mut inside))
         .concat();
         assert_eq!(out, "ok\n[REDACTED:private-key]\nafter\n");
-        assert!(!inside);
-        let mut inside = false;
+        assert_eq!(inside, PemCarry::Clear);
+        let mut inside = PemCarry::Clear;
         let open = ["-----BEGIN PRIVATE KEY-----\n", "MIIEJ9kQ000\n"]
             .map(|seg| credential_scrub_carry(seg, &mut inside))
             .concat();
         assert_eq!(open, "[REDACTED:private-key]");
-        assert!(
+        assert_eq!(
             inside,
+            PemCarry::Inside,
             "an unterminated block stays open to the end of the stream"
         );
     }
@@ -5801,7 +5960,7 @@ mod tests {
 
     /// The text cut into lines and fed through the carry, as the monitor does.
     fn r5_segmented(text: &str) -> String {
-        let mut inside = false;
+        let mut inside = PemCarry::Clear;
         text.split_inclusive('\n')
             .map(|seg| credential_scrub_carry(seg, &mut inside))
             .collect()
@@ -5948,5 +6107,230 @@ mod tests {
                 "run {run}: {t:?}"
             );
         }
+    }
+
+    // ---- chela#404 round 6: a quoted header followed by raw body lines is an open block ------
+
+    const R6_HDR: &str = "-----BEGIN PRIVATE KEY-----";
+    const R6_END: &str = "-----END PRIVATE KEY-----";
+
+    fn r6_body(prefix: &str, n: usize, eol: &str) -> String {
+        (0..n)
+            .map(|i| format!("{prefix}MIIEJ9kQ{i:03}{}{eol}", "Zz09".repeat(10)))
+            .collect()
+    }
+
+    #[test]
+    fn r6_a_quoted_header_followed_by_raw_body_lines_leaks_no_body() {
+        let h = R6_HDR;
+        let rsa = "-----BEGIN RSA PRIVATE KEY-----";
+        let ec = "-----BEGIN EC PRIVATE KEY-----";
+        let end = R6_END;
+        let b = r6_body("", 3, "\n");
+        let crlf = r6_body("", 3, "\r\n");
+        let indented = r6_body("  ", 3, "\n");
+        let cases = [
+            format!("x='{h}'\n\n{indented}{end}\nafter\n"),
+            format!("k: \"{rsa}\" and 'x'\r\n{crlf}{end}\r\nafter\r\n"),
+            format!("echo \"{h} # \"\n{}", r6_body("> ", 3, "\n")),
+            format!("printf '%s' '{ec}'\n\n{}", r6_body("\"", 3, "\n")),
+            format!("{{\"key\":\"{h}\",\n{b}{end}\nafter\n"),
+            format!("{{\"key\":\"{h}\",\n{}{end}\nafter\n", r6_body("> ", 3, "\n")),
+            format!("{{\"key\":\"{h}\",\n{}{end}\nafter\n", r6_body("# ", 3, "\n")),
+            format!("{{\"key\":\"{h}\",\n{}{end}\nafter\n", r6_body("| ", 3, "\n")),
+            format!("{{\"key\":\"{h}\",\n{}{end}\nafter\n", r6_body("\x1b[0m", 3, "\n")),
+            format!("{{\"key\":\"{h}\",\n{}{end}\nafter\n", r6_body("2026-12-24T10:00:00Z ", 3, "\n")),
+            format!("{{\"key\":\"{h}\",\n{}{end}\nafter\n", r6_body("k.pem:2:", 3, "\n")),
+            format!("don't \"{h}\" it's here\n{b}{end}\nafter\n"),
+            format!("\"a\" '{rsa} it's\n{b}"),
+            format!("x = '{h}'\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B\n\n{b}{end}\nafter\n"),
+        ];
+        for (n, t) in cases.iter().enumerate() {
+            let out = credential_scrub(t);
+            assert!(
+                !out.contains("MIIEJ9kQ") && !out.contains("Zz09"),
+                "case {n}: {out:?}"
+            );
+            assert!(!out.contains("Proc-Type"), "case {n}: {out:?}");
+            assert_eq!(
+                out.contains("after"),
+                t.contains("after"),
+                "case {n}: {out:?}"
+            );
+            assert_eq!(r5_segmented(t), r5_plain(&out), "carry case {n}");
+        }
+    }
+
+    /// A header that really is a source literal keeps its next lines, whatever they are, as long
+    /// as they carry no body.
+    #[test]
+    fn r6_a_quoted_header_followed_by_code_stays_header_only() {
+        for (src, want) in [
+            (
+                "x = '-----BEGIN PRIVATE KEY-----'\n\nlet y = 2;\nfn main() {}\n",
+                "x = '[REDACTED:private-key]'\n\nlet y = 2;\nfn main() {}\n",
+            ),
+            (
+                "{\"key\":\"-----BEGIN PRIVATE KEY-----\",\n\"other\": 1}\n",
+                "{\"key\":\"[REDACTED:private-key]\",\n\"other\": 1}\n",
+            ),
+            // The header on the last non-blank line: no evidence either way.
+            (
+                "x = '-----BEGIN PRIVATE KEY-----'\n\n\n",
+                "x = '[REDACTED:private-key]'\n\n\n",
+            ),
+        ] {
+            assert_eq!(credential_scrub(src), want, "{src:?}");
+            assert_eq!(r5_segmented(src), want, "carry {src:?}");
+        }
+    }
+
+    #[test]
+    fn r6_the_carry_decides_a_pending_header_on_the_next_non_blank_segment() {
+        let mut st = PemCarry::Clear;
+        let hdr = credential_scrub_carry("k = '-----BEGIN PRIVATE KEY-----'\n", &mut st);
+        assert_eq!(hdr, "k = '[REDACTED:private-key]'\n");
+        assert_eq!(st, PemCarry::Pending);
+        assert_eq!(credential_scrub_carry("\n", &mut st), "\n");
+        assert_eq!(st, PemCarry::Pending);
+        assert_eq!(
+            credential_scrub_carry(&r6_body("", 1, "\n"), &mut st),
+            "[REDACTED:private-key]"
+        );
+        assert_eq!(st, PemCarry::Inside);
+        let mut st = PemCarry::Pending;
+        assert_eq!(
+            credential_scrub_carry("let a = 1;\n", &mut st),
+            "let a = 1;\n"
+        );
+        assert_eq!(st, PemCarry::Clear);
+    }
+
+    /// Reviewer A's generator idea: quote pairs and apostrophes on the header line, body on the
+    /// next lines with every prefix. No body line may survive; the one-shot and the carry agree.
+    #[test]
+    fn r6_generated_documents_leak_no_body_and_the_carry_agrees() {
+        let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![6_060_842, 1_729, 299_792, 4_815_162, 2_342, 8_675_309]);
+        let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(500);
+        let kinds = [
+            "PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+        ];
+        let heads = [
+            "",
+            "x='",
+            "k: \"",
+            "don't \"",
+            "it's '",
+            "\"a\" '",
+            "{\"key\":\"",
+            "echo \"",
+            "printf '%s' '",
+            "> ",
+            "  ",
+            "# ",
+            "2026-12-24 INFO ",
+            "k.pem:1:",
+            "`",
+            "\x1b[1m",
+        ];
+        let tails = [
+            "", "'", "\"", "\",", "' it's", "\" # ", "' \"b\"", " it's", "$", ":",
+        ];
+        let line_prefixes = [
+            "",
+            "> ",
+            "# ",
+            "| ",
+            "\x1b[0m",
+            "2026-12-24T10:00:00Z ",
+            "k.pem:2:",
+            "  ",
+            "\"",
+        ];
+        let (mut docs, mut leaks) = (0, 0);
+        for seed in seeds {
+            let mut state = seed;
+            let mut next = move |n: u64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % n
+            };
+            for _ in 0..runs {
+                let kind = kinds[next(4) as usize];
+                let eol = if next(3) == 0 { "\r\n" } else { "\n" };
+                let pre = line_prefixes[next(line_prefixes.len() as u64) as usize];
+                let mut t = format!(
+                    "before{eol}{}-----BEGIN {kind}-----{}{eol}",
+                    heads[next(heads.len() as u64) as usize],
+                    tails[next(tails.len() as u64) as usize]
+                );
+                for _ in 0..next(3) {
+                    t.push_str(eol);
+                }
+                t.push_str(&r6_body(pre, 2 + next(4) as usize, eol));
+                let end = next(3) != 0;
+                if end {
+                    t.push_str(&format!("{pre}-----END {kind}-----{eol}after{eol}"));
+                }
+                let out = credential_scrub(&t);
+                docs += 1;
+                if out.contains("MIIEJ9kQ") || out.contains("Zz09") {
+                    leaks += 1;
+                    eprintln!("LEAK {t:?} -> {out:?}");
+                }
+                assert_eq!(r5_segmented(&t), r5_plain(&out), "carry: {t:?}");
+            }
+        }
+        eprintln!("r6 generated: {docs} documents, {leaks} leaks");
+        assert_eq!(leaks, 0);
+    }
+
+    /// A header whose evidence lies outside the windows is an open block, and a multi-megabyte
+    /// single line stays linear.
+    #[test]
+    fn r6_a_huge_single_line_scrubs_in_bounded_time_and_far_evidence_is_open() {
+        let limit = std::time::Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 2 });
+        for unit in [
+            format!("x {R6_HDR} {R6_END} "),
+            format!("\"{R6_HDR}\" "),
+            format!("'{R6_HDR}' \"{R6_HDR}\\n\" "),
+            format!("\"{R6_HDR} "),
+        ] {
+            let text = unit.repeat(4_000_000 / unit.len());
+            let t0 = std::time::Instant::now();
+            let out = credential_scrub(&text);
+            assert!(
+                t0.elapsed() < limit,
+                "{:?}: {:?}",
+                &unit[..12],
+                t0.elapsed()
+            );
+            assert!(!out.contains("BEGIN PRIVATE"), "{:?}", &unit[..12]);
+        }
+        // The opening quote is further back than the window: not a source literal.
+        let far = format!(
+            "\"{}{R6_HDR}\"\n{}",
+            "y".repeat(PEM_LOOKBACK + 8),
+            r6_body("", 2, "\n")
+        );
+        let out = credential_scrub(&far);
+        assert!(!out.contains("MIIEJ9kQ"), "{out:?}");
+        // The closing quote is further ahead than the window.
+        let far = format!(
+            "\"{R6_HDR}{}\"\n{}",
+            "y".repeat(PEM_LOOKAHEAD + 8),
+            r6_body("", 2, "\n")
+        );
+        assert!(!credential_scrub(&far).contains("MIIEJ9kQ"));
     }
 }

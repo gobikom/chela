@@ -412,7 +412,7 @@ pub(crate) struct RedactionPipeline {
     worker_owned: bool,
     /// chela#404: inside a standalone PEM block whose header was already masked; the
     /// segments up to its END marker are dropped.
-    pem_open: bool,
+    pem_open: chela_transport::scrub::PemCarry,
 }
 
 impl RedactionPipeline {
@@ -428,7 +428,7 @@ impl RedactionPipeline {
             dropped_bytes: 0,
             max_redacted,
             worker_owned: false,
-            pem_open: false,
+            pem_open: chela_transport::scrub::PemCarry::Clear,
         }
     }
 
@@ -501,7 +501,11 @@ impl RedactionPipeline {
     /// incomplete-guard applies.
     #[cfg(test)]
     fn redact_segment(redactor: &Option<SecretRedactor>, segment: &[u8]) -> Vec<u8> {
-        Self::redact_segment_carry(redactor, segment, &mut false)
+        Self::redact_segment_carry(
+            redactor,
+            segment,
+            &mut chela_transport::scrub::PemCarry::Clear,
+        )
     }
 
     /// [`Self::redact_segment`] with the PEM state of the stream: a standalone header masked
@@ -509,7 +513,7 @@ impl RedactionPipeline {
     fn redact_segment_carry(
         redactor: &Option<SecretRedactor>,
         segment: &[u8],
-        pem_open: &mut bool,
+        pem_open: &mut chela_transport::scrub::PemCarry,
     ) -> Vec<u8> {
         let text = String::from_utf8_lossy(segment).into_owned();
         let incomplete = !segment.ends_with(b"\n");
@@ -1491,7 +1495,7 @@ fn build_finished_result(
             chela_transport::scrub::credential_scrub_carry(&redacted, &mut pipe.pem_open);
         combined.extend_from_slice(redacted.as_bytes());
         // chela#404: the stream ended inside a PEM block: say so, the rest was withheld.
-        if pipe.pem_open {
+        if pipe.pem_open == chela_transport::scrub::PemCarry::Inside {
             if combined.last().is_some_and(|b| *b != b'\n') {
                 combined.push(b'\n');
             }
@@ -1510,7 +1514,26 @@ fn build_finished_result(
         None => (None, None),
     };
     // Split the combined tail: first page inline, rest retained for pagination.
-    let retain_total = FINISHED_RETAIN_BYTES.min(combined.len());
+    let mut retain_total = FINISHED_RETAIN_BYTES.min(combined.len());
+    // chela#404: the cut never lands inside a `[REDACTED:...]` marker (opener included) or a
+    // UTF-8 character.
+    const OPEN: &[u8] = b"[REDACTED:";
+    let head = &combined[..retain_total];
+    let whole = head
+        .windows(OPEN.len())
+        .rposition(|w| w == OPEN)
+        .filter(|&i| !head[i..].contains(&b']'));
+    let partial = (1..OPEN.len())
+        .rev()
+        .find(|&k| head.ends_with(&OPEN[..k]))
+        .map(|k| retain_total - k);
+    if let Some(i) = whole.or(partial) {
+        retain_total = i;
+    }
+    while retain_total > 0 && retain_total < combined.len() && combined[retain_total] & 0xC0 == 0x80
+    {
+        retain_total -= 1;
+    }
     let inline = combined.split_off(retain_total);
     let output = String::from_utf8_lossy(&combined).into_owned();
     let remainder = inline;
@@ -3304,6 +3327,15 @@ mod tests_isolation {
             "MIIEJ9kQZz09Zz09Zz09$",
             "-----END PRIVATE KEY-----",
             "-----END RSA PRIVATE KEY-----$",
+            "x = '-----BEGIN PRIVATE KEY-----'",
+            "{\"key\":\"-----BEGIN PRIVATE KEY-----\",",
+            "don't \"-----BEGIN RSA PRIVATE KEY-----\" it's",
+            "",
+            "   ",
+            "  MIIEJ9kQZz09Zz09Zz09Zz09",
+            "> MIIEvQIBADANBgkqhkiG9w0B",
+            "let y = 2;",
+            "Proc-Type: 4,ENCRYPTED",
             "token ",
             "// -----BEGIN PRIVATE KEY----- is the header",
             "\"-----BEGIN PRIVATE KEY-----\" and \"-----END PRIVATE KEY-----\"",
@@ -3333,6 +3365,132 @@ mod tests_isolation {
                     pages.concat(),
                     r5_norm(&chela_transport::scrub::credential_scrub(&input)),
                     "seed {seed} run {run} budget {budget} input {input:?}"
+                );
+            }
+        }
+    }
+
+    // ---- chela#404 round 6: a quoted header followed by raw body lines ------------------------
+
+    fn r6_lines(prefix: &str, n: usize) -> String {
+        (0..n)
+            .map(|i| format!("{prefix}MIIEJ9kQ{i:03}{}\n", "Zz09".repeat(10)))
+            .collect()
+    }
+
+    fn r6_repros() -> Vec<String> {
+        let h = "-----BEGIN PRIVATE KEY-----";
+        let end = "-----END PRIVATE KEY-----";
+        let mut v = vec![
+            format!("x='{h}'\n\n{}{end}\nafter\n", r6_lines("  ", 4)),
+            format!("echo \"{h} # \"\n{}", r6_lines("> ", 4)),
+            format!("printf '%s' '{h}'\n\n{}", r6_lines("\"", 4)),
+            format!("don't \"{h}\" it's\n{}{end}\nafter\n", r6_lines("", 4)),
+        ];
+        for p in [
+            "",
+            "> ",
+            "# ",
+            "| ",
+            "\x1b[0m",
+            "2026-12-24T10:00:00Z ",
+            "k.pem:2:",
+        ] {
+            v.push(format!(
+                "{{\"key\":\"{h}\",\n{}{end}\nafter\n",
+                r6_lines(p, 4)
+            ));
+        }
+        v
+    }
+
+    #[test]
+    fn r6_a_quoted_header_followed_by_body_lines_leaks_nothing_through_check_handle() {
+        for (n, input) in r6_repros().iter().enumerate() {
+            for budget in [100usize, 32_768] {
+                let (pages, seen) = r4_view(input, budget);
+                assert!(
+                    !seen.contains("MIIEJ9kQ") && !seen.contains("Zz09"),
+                    "repro {n} budget {budget}: {seen:?}"
+                );
+                assert_eq!(
+                    pages.concat(),
+                    r5_norm(&chela_transport::scrub::credential_scrub(input)),
+                    "repro {n} budget {budget}"
+                );
+                assert_eq!(seen.contains("after"), input.contains("after"), "repro {n}");
+            }
+        }
+    }
+
+    /// A quoted header that is the LAST non-blank line of the stream is a source literal: no
+    /// body ever arrived, so nothing is withheld and no note is written.
+    #[test]
+    fn r6_a_pending_quoted_header_at_the_end_of_the_stream_is_header_only() {
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        handle
+            .stdout_buf
+            .lock()
+            .unwrap()
+            .push(b"k = '-----BEGIN PRIVATE KEY-----'\n\n");
+        let first = check_handle(&mut handle, 32_768).expect("check");
+        let result = finish(&mut handle);
+        let all = format!("{}{}", first.output, result.output);
+        assert_eq!(all, "k = '[REDACTED:private-key]'\n\n");
+    }
+
+    /// Both streams ending inside a block each get the note.
+    #[test]
+    fn r6_stderr_and_stdout_ending_open_each_say_so() {
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        let note = chela_transport::scrub::PEM_NO_END_MARKER;
+        let key = format!("-----BEGIN PRIVATE KEY-----\n{}", r6_lines("", 3));
+        handle
+            .stdout_buf
+            .lock()
+            .unwrap()
+            .push(format!("out\n{key}").as_bytes());
+        handle
+            .stderr_buf
+            .lock()
+            .unwrap()
+            .push(format!("err\n{key}").as_bytes());
+        let result = finish(&mut handle);
+        assert_eq!(
+            result.output.matches(note).count(),
+            2,
+            "{:?}",
+            result.output
+        );
+        assert!(!result.output.contains("MIIEJ9kQ"), "{:?}", result.output);
+        assert!(result.output.contains("out") && result.output.contains("err"));
+    }
+
+    /// The retained-output cut never splits the note marker or its em dash.
+    #[test]
+    fn r6_the_finished_split_never_cuts_a_marker() {
+        let note = chela_transport::scrub::PEM_NO_END_MARKER;
+        // The raw tail is capped at the retain size, then the note is appended: it can straddle
+        // the cut. Sweep the head length so every cut position inside it is hit.
+        for head_len in FINISHED_RETAIN_BYTES - 90..=FINISHED_RETAIN_BYTES - 40 {
+            let mut handle = disarmed_handle(BoundedBuffer::with_caps(1 << 20, 1 << 20));
+            let key = format!(
+                "{}\n-----BEGIN PRIVATE KEY-----\n{}",
+                "a".repeat(head_len),
+                r6_lines("", 2)
+            );
+            handle.stdout_buf.lock().unwrap().push(key.as_bytes());
+            let result = finish(&mut handle);
+            let rest = String::from_utf8_lossy(&result.remainder).into_owned();
+            let all = format!("{}{rest}", result.output);
+            assert!(!all.contains('\u{fffd}'), "head {head_len}");
+            assert_eq!(all.matches(note).count(), 1, "head {head_len}");
+            // Each half holds whole markers only.
+            for half in [&result.output, &rest] {
+                assert_eq!(
+                    half.matches("[REDACTED:").count(),
+                    half.matches(']').count(),
+                    "head {head_len}"
                 );
             }
         }
