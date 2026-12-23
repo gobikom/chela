@@ -67,6 +67,10 @@ GUARDED_FILES=(
   ci/provision-toolchain.sh
   # B2-P0: the gate that keeps agent skill trees (.claude/, .codex/) out of the repo.
   ci/test-vendored-skills.sh
+  # #164: local readers of ci/rust-toolchain.version.
+  .githooks/pre-commit
+  tools/local-gates.sh
+  tools/prepush-fast.sh
 )
 is_guarded_file() {
   local g

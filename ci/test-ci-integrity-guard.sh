@@ -95,6 +95,15 @@ for own in ci/test-gates-wired.sh ci/test-gate-dependencies.sh scripts/workflow-
   expect_reject "an unlabelled edit to $own" "$own"
 done
 
+# 7a. #164: the local readers of ci/rust-toolchain.version are guarded too. Unlabelled edit is
+# rejected; the same edit with the label passes and names the file.
+for own in .githooks/pre-commit tools/local-gates.sh tools/prepush-fast.sh; do
+  commit_on "feat/reader-$(basename "$own" | tr -c 'A-Za-z0-9\n' '-')" "$own"
+  expect_reject "an unlabelled edit to $own" "$own"
+  out=$(HAS_LABEL=true "$GATE" "$BASE" HEAD 2>&1) || fail "guard rejected a labelled edit to $own: $out"
+  grep -qF "$own" <<<"$out" || fail "guard passed a labelled edit without naming $own: $out"
+done
+
 # 7b. F2: the same toolchain-installer edit with the label passes and names the file.
 commit_on feat/meta-provision-labelled ci/provision-toolchain.sh
 out=$(HAS_LABEL=true "$GATE" "$BASE" HEAD 2>&1) || fail "guard rejected a labelled edit to ci/provision-toolchain.sh: $out"
