@@ -6433,18 +6433,6 @@ where
         self.pending_attachment_block = block;
     }
 
-    /// chela#417: whether `run_turn(user_input)` would skip this input as a recent content
-    /// duplicate (same attachment block queued by `set_attachment_block`), so a caller can
-    /// leave a skipped turn without a `task_start`. Read-only; same window as the skip itself.
-    #[must_use]
-    pub fn would_skip_as_duplicate(&self, user_input: &str) -> bool {
-        let hash = hash_input_with_attachments(user_input, &self.pending_attachment_block);
-        let now = std::time::Instant::now();
-        self.seen_user_inputs.iter().any(|(h, at)| {
-            *h == hash && now.duration_since(*at).as_secs() < INPUT_DEDUP_WINDOW_SECS
-        })
-    }
-
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
         // Taken first: a refused or skipped turn must not leave it for the next one.
         self.turn_attachment_block = std::mem::take(&mut self.pending_attachment_block);
@@ -9450,31 +9438,6 @@ mod tests {
         let before = runtime.session().messages.len();
         runtime.run_turn("hello").expect("dup skip");
         // No user message, no assistant reply — session unchanged by the skip.
-        assert_eq!(runtime.session().messages.len(), before);
-    }
-
-    /// chela#417: the read-only probe agrees with the skip itself, attachments included.
-    #[test]
-    fn would_skip_as_duplicate_matches_the_skip() {
-        let mut runtime = ConversationRuntime::new(
-            Session::new(),
-            SimpleApi,
-            StaticToolExecutor::new(),
-            PermissionPolicy::allow_all(),
-            vec!["system".to_string()],
-        );
-        assert!(!runtime.would_skip_as_duplicate("hello"));
-        runtime.run_turn("hello").expect("first");
-        assert!(runtime.would_skip_as_duplicate("hello"));
-        assert!(!runtime.would_skip_as_duplicate("other"));
-        // The same text with an attachment queued is a different input.
-        runtime.set_attachment_block("file body".to_string());
-        assert!(!runtime.would_skip_as_duplicate("hello"));
-        // The probe changes nothing: the skip still happens, and the first input stays seen.
-        runtime.set_attachment_block(String::new());
-        let before = runtime.session().messages.len();
-        let skipped = runtime.run_turn("hello").expect("dup skip");
-        assert_eq!(skipped.ended, TurnEnd::DuplicateSkipped);
         assert_eq!(runtime.session().messages.len(), before);
     }
 

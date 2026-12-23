@@ -474,11 +474,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     (every mode, `--session-dir` included, emits one per prompt before its first
     `turn_start`; chela#417), so `task` is set; a plan restored by `--continue` or a retry
     is held and emitted just before the first `turn_start`, so it carries the number of
-    the task that is starting. In `--session-dir` (attach) mode a prompt is not a task
-    boundary: no `task_end` follows and the task is not archived per prompt, so the
-    `task_start.task_number` stays the same across prompts until a task is archived;
-    a client keys on the latest `revision`, since every snapshot is full and the latest
-    wins. Where `task` is set it is
+    the task that is starting. In `--session-dir` (attach) mode the task number is per session, not per prompt: a
+    `task_start` is emitted once per prompt that reaches a turn (right before its first
+    `turn_start`; a duplicate or refused prompt emits none) and is not paired with a
+    `task_end`. A client keys a prompt's plan by `(task, revision)` and treats a new
+    `task_start` as a new prompt; the latest `revision` wins. Where `task` is set it is
     the ownership key: the latest `plan` is kept after its task ends, so a `plan`
     whose `task` is older than the current task is history, not the current plan; `turn` is
     the `turn_start.turn` iteration current when that snapshot was emitted, and a replay

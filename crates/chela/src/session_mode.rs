@@ -1153,22 +1153,20 @@ fn run_framed_loop(
                     }
                     None => (ledger.prompt_with_shared(field("text")), None),
                 };
-                // chela#417: every `turn_start` belongs to a task. Emitted here, after the
-                // refusal and early-`continue` paths, so a `task_start` is followed by a
-                // turn; a duplicate the kernel will skip (`turn_end` only, no `turn_start`)
-                // gets none. No `task_end`: see `task_start_event`.
-                if !runtime.would_skip_as_duplicate(&input) {
-                    emitter.emit_lossy(&task_start_event(
-                        runtime.current_task_number(),
-                        field("text"),
-                        bundle.log_prompts,
-                        &bundle.model_for_pricing,
-                    ));
-                }
+                // chela#417: held, and written by the emitter right before this prompt's
+                // first `turn_start`, so a prompt the kernel never opens a turn for
+                // (duplicate, goal-load refusal, early failure) emits no `task_start`.
+                emitter.defer_task_start(task_start_event(
+                    runtime.current_task_number(),
+                    field("text"),
+                    bundle.log_prompts,
+                    &bundle.model_for_pricing,
+                ));
                 let result = match skill {
                     Some(skill_context) => runtime.run_turn_with_skill(&input, &skill_context),
                     None => runtime.run_turn(input),
                 };
+                emitter.discard_deferred_task_start();
                 demux.set_turn_running(false);
                 tasks_completed += 1;
                 last_work = Instant::now();
@@ -1418,7 +1416,7 @@ fn begin_turn(
 /// (`wake_source` is `None`: a framed prompt is never a wake). No `task_end` and no
 /// `archive_completed_task` follow in this mode: archiving writes an archive record to the
 /// session file and clears the task state and budget, which a framed session has never done
-/// per prompt, so the task number stays the kernel's current one until a task is archived.
+/// per prompt, so the task number is per session (the kernel's current task number).
 fn task_start_event(task_number: u32, prompt: &str, log_prompts: bool, model: &str) -> Event {
     let (prompt, prompt_truncated) = crate::truncate_prompt(prompt, log_prompts);
     Event::TaskStart {
