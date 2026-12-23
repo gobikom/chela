@@ -3245,6 +3245,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let mut file = std::fs::File::create(path).unwrap();
         writeln!(file, "#!/bin/sh\n{body}").unwrap();
+        // exec-ok: holds the write fd open on purpose: it tests the ETXTBSY retry itself
         let mode = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(path, mode).unwrap();
         file

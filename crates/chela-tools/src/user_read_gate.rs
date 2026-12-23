@@ -1432,16 +1432,11 @@ mod tests {
             &format!("git cat-file tree {forged_tree} > '{}'", body.display()),
         );
         let serving = tools.0.join("git-serving");
-        std::fs::write(
-            &serving,
-            format!(
+        crate::exec_support::write_executable(&serving, format!(
                 "#!/bin/sh\ncase \"$*\" in *\"cat-file tree {pinned_tree}\"*) exec cat '{}';; esac\nexec {} \"$@\"\n",
                 body.display(),
                 real.display()
-            ),
-        )
-        .expect("wrapper");
-        std::fs::set_permissions(&serving, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            ));
         let doctored = ReadPin::Repo {
             git: serving,
             gitdir: gitdir.clone(),
@@ -1630,7 +1625,6 @@ mod tests {
     /// PATH, the locale and the git guards). Mutant: drop `env_clear`.
     #[test]
     fn the_gate_git_gets_none_of_the_kernel_env() {
-        use std::os::unix::fs::PermissionsExt as _;
         let d = dir("env", true);
         let ReadPin::Repo {
             gitdir, top, head, ..
@@ -1641,12 +1635,10 @@ mod tests {
         let tools = dir("env-tools", false);
         let dump = tools.0.join("env.txt");
         let script = tools.0.join("git-env");
-        std::fs::write(
+        crate::exec_support::write_executable(
             &script,
             format!("#!/bin/sh\nenv > '{}'\nexit 128\n", dump.display()),
-        )
-        .expect("fake");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         let p = ReadPin::Repo {
             git: script,
             gitdir,
@@ -1858,9 +1850,7 @@ mod tests {
         let r = &d.0;
         std::fs::create_dir_all(r.join("bin")).expect("bin");
         for planted in [r.join("bin/git"), r.join("git")] {
-            std::fs::write(&planted, "#!/bin/sh\nexit 0\n").expect("plant");
-            std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
+            crate::exec_support::write_executable(&planted, "#!/bin/sh\nexit 0\n");
         }
         let real = real_git();
         let original = std::env::var_os("PATH").expect("PATH");
@@ -1874,8 +1864,7 @@ mod tests {
         // A git this uid could rewrite, outside the root, is skipped too.
         let mine = dir("plant-mine", false);
         let writable = mine.0.join("git");
-        std::fs::write(&writable, "#!/bin/sh\nexit 0\n").expect("plant");
-        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::exec_support::write_executable(&writable, "#!/bin/sh\nexit 0\n");
         let path = std::env::join_paths(
             [mine.0.clone()]
                 .into_iter()
@@ -2180,7 +2169,6 @@ mod tests {
     /// repository"; no timeout; no output cap.
     #[test]
     fn every_git_failure_refuses_as_git_unavailable() {
-        use std::os::unix::fs::PermissionsExt as _;
         let d = dir("h", true);
         let r = d.0.clone();
         let real = real_git();
@@ -2193,9 +2181,7 @@ mod tests {
         let tools = dir("h-tools", false);
         let fake = |name: &str, body: String| {
             let script = tools.0.join(format!("git-{name}"));
-            std::fs::write(&script, format!("#!/bin/sh\n{body}")).expect("fake");
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
+            crate::exec_support::write_executable(&script, format!("#!/bin/sh\n{body}"));
             ReadPin::Repo {
                 git: script,
                 gitdir: gitdir.clone(),

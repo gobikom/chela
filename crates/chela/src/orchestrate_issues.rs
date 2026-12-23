@@ -386,19 +386,17 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn timeout_kills_the_group_and_does_not_wait_for_a_grandchild() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let gh = dir.path().join("gh");
         let pid_file = dir.path().join("grandchild.pid");
-        std::fs::write(
+        crate::exec_support::write_executable_mode(
             &gh,
             format!(
                 "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nsleep 30\n",
                 pid_file.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         let started = Instant::now();
         let err = fetch_with_timeout(&gh, "o/r", 1, true, Duration::from_secs(1)).unwrap_err();
         let took = started.elapsed();

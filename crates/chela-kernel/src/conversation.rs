@@ -23127,12 +23127,14 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         #[test]
         fn p5d_t7b_child_exact_once() {
             use sha2::{Digest, Sha256};
-            use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().unwrap();
             let stub = dir.path().join("chela");
             let marker = dir.path().join("runs");
-            std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> runs\n").unwrap();
-            std::fs::set_permissions(stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+            crate::exec_support::write_executable_mode(
+                &stub,
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> runs\n",
+                0o700,
+            );
             let mut runtime = gate_runtime(vec![], true);
             runtime.tool_executor.stub_path = Some(dir.path().to_owned());
             let grant = crate::worker::IrreversibleGrant {

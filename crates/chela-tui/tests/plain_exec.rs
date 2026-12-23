@@ -2,7 +2,6 @@
 //! arguments, and the TUI writes nothing before that.
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 
 /// Run chela-tui against a fake `chela` that echoes its argv (and exits with `code`).
@@ -10,8 +9,7 @@ fn run_with_fake_chela(tag: &str, args: &[&str], code: i32) -> Output {
     let dir = std::env::temp_dir().join(format!("chela-tui-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let fake = dir.join("chela");
-    std::fs::write(&fake, format!("#!/bin/sh\necho \"ARGV:$*\"\nexit {code}\n")).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    exec_support::write_executable(&fake, format!("#!/bin/sh\necho \"ARGV:$*\"\nexit {code}\n"));
     let out = Command::new(env!("CARGO_BIN_EXE_chela-tui"))
         .args(args)
         .env("CHELA_BIN", &fake)
@@ -50,4 +48,10 @@ fn missing_binary_names_it_and_exits_127() {
         .unwrap();
     assert_eq!(out.status.code(), Some(127));
     assert!(String::from_utf8_lossy(&out.stderr).contains("/nonexistent/chela-651"));
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

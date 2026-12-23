@@ -7,7 +7,6 @@
 //! Unix only: it drives a fake `claude` shell script (chela#1178 T4: no spawn off unix).
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use tokio::sync::Mutex;
 
 // `CLAUDE_BIN` is a process-global env var; serialize against any other test that sets it.
@@ -27,15 +26,10 @@ async fn bridge_spawn_passes_empty_tools_flag() {
     // Logs each argv entry on its own line (unlike `$*`, `"$@"` keeps an empty
     // positional argument as its own field instead of dropping it), then idles so
     // `AgentSession::spawn` (which only wires up pipes, never waits) returns promptly.
-    std::fs::write(
-        &fake,
-        format!(
+    exec_support::write_executable(&fake, format!(
             "#!/bin/sh\n: > {log}\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {log}; done\nwhile :; do sleep 1; done\n",
             log = log.display()
-        ),
-    )
-    .expect("write fake claude");
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ));
 
     let previous_bin = std::env::var_os("CLAUDE_BIN");
     unsafe { std::env::set_var("CLAUDE_BIN", &fake) };
@@ -82,4 +76,10 @@ async fn bridge_spawn_passes_empty_tools_flag() {
         Some(""),
         "--tools must be followed by an empty string (disables all built-in tools): {lines:?}"
     );
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

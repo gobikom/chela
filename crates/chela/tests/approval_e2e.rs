@@ -259,7 +259,6 @@ fn p5c2b2b_chela_print_child_honours_grant_once() {
     use chela_kernel::worker::{DispatchId, IrreversibleGrant, Job, IRREVERSIBLE_GRANT_ENV};
     use chela_tools::exec_kind::{ChelaPrint, ExecKind, ExecPaths, ExecSpec};
     use sha2::{Digest, Sha256};
-    use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().canonicalize().unwrap();
@@ -273,8 +272,7 @@ fn p5c2b2b_chela_print_child_honours_grant_once() {
     .unwrap();
     // A private stub is the only executable named in the provider's command.
     let stub = dir.join("git");
-    std::fs::write(&stub, "#!/bin/sh\nprintf 'ran\\n' >> ran.txt\n").unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    exec_support::write_executable(&stub, "#!/bin/sh\nprintf 'ran\\n' >> ran.txt\n");
     let command = "./git push local-fixture topic";
     let paths = ExecPaths {
         prompt_file: dir.join("prompt"),
@@ -391,7 +389,6 @@ fn p5c2b2b_chela_print_child_honours_grant_once() {
 /// grants it, and the child executes the command exactly once. Nothing runs before approval.
 #[test]
 fn p240_supervisor_run_inproc_child_honours_grant_once() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let base = root.path().canonicalize().unwrap();
     for name in ["home", "chela-home", "tmp", "cwd/.claude/agents"] {
@@ -405,8 +402,7 @@ fn p240_supervisor_run_inproc_child_honours_grant_once() {
     .unwrap();
     // A private stub is the only executable named in the provider's command.
     let stub = cwd.join("git");
-    std::fs::write(&stub, "#!/bin/sh\nprintf 'ran\\n' >> ran.txt\n").unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    exec_support::write_executable_mode(&stub, "#!/bin/sh\nprintf 'ran\\n' >> ran.txt\n", 0o700);
     std::fs::write(
         base.join("chela-home/config.json"),
         r#"{"sandbox":{"preset":"workspace-write"}}"#,
@@ -2835,4 +2831,10 @@ fn set_model_build_failed_never_echoes_the_requested_name() {
     }
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(home);
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

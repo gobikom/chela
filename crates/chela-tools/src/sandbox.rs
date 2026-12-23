@@ -3208,6 +3208,7 @@ mod tests {
             std::fs::create_dir_all(dir).expect("dir");
         }
         std::fs::write(with_bash.join("bash"), "").expect("file");
+        // exec-ok: an empty file whose mode is only inspected, never executed
         let exec = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(with_bash.join("bash"), exec).expect("chmod");
         std::fs::write(not_exec.join("bash"), "").expect("file");
@@ -4907,9 +4908,7 @@ mod tests {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         }
         for planted in [ws.join("bin/unshare"), elsewhere.join("unshare")] {
-            std::fs::write(&planted, "#!/bin/sh\n").expect("write");
-            std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
+            crate::exec_support::write_executable(&planted, "#!/bin/sh\n");
         }
         let me = std::fs::metadata(&root).expect("meta").uid();
         let ws_canon = ws.canonicalize().expect("canon");
