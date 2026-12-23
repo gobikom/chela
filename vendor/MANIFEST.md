@@ -204,6 +204,7 @@ traceability.
 | crates/chela/src/main.rs | CLI arg parsing — M2 |
 | crates/chela/src/logs.rs | `chela logs` CLI subcommand — JSONL session query, agent filter, summary stats (#280). No claw-code counterpart |
 | crates/chela/src/sessions.rs | chela sessions search and show over the existing FTS5 index (#996). Written fresh. No claw-code counterpart |
+| crates/chela/src/terminal_ux.rs | terminal ease-of-use: the short `--help` page, `chela help <topic>` sections cut from the help text, the did-you-mean candidates read from the same text, and the usage-error report for a terminal (chela#424, chela#426). Written fresh. No claw-code counterpart |
 | crates/chela/src/login_cli.rs | `chela logout` subcommand — clears chela's own stored login per provider (#50). Written fresh. No claw-code counterpart |
 | crates/chela/src/mcp_cli.rs | `chela mcp` CLI subcommand — list, add, remove and offline check (#929). Written fresh. No claw-code counterpart |
 | crates/chela/src/self_test.rs | `chela --self-test` post-deploy smoke checks — /model, /status, echo task, 25 s timeout, hermetic scratch dir (#545). No claw-code counterpart |
