@@ -605,13 +605,6 @@ jobs:
     env:
       CHELA_REQUIRE_CONFINEMENT: "1"
       REPEAT_COUNT: "1"
-      # A part selects packages with `-p`, and cargo unifies features over the SELECTED packages:
-      # without this, `-p chela-policy` builds it without `test-support` (which its dependents
-      # enable), a different build than `--workspace`, uncached, and tests gated on such a
-      # feature would vanish from a part with no failure. `workspace` unifies over the whole
-      # workspace whatever is selected, so a part compiles exactly what `--workspace` does
-      # (cargo >= 1.85). ci/test-runs-on-split.sh (G8) pins the value (chela#43, coverage).
-      CARGO_RESOLVER_FEATURE_UNIFICATION: workspace
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -632,7 +625,7 @@ jobs:
           cargo --version
       - name: ensure cargo target cache dir
         run: bash scripts/ci-target-dir.sh
-      # Restore only: this job reads the cache `check` saves on main (same shared-key) and
+      # Restore only: this job reads the cache `check-test` part 1 saves on main (same shared-key) and
       # never writes one (`save-if: "false"`), so it is warm on a PR and adds nothing to the
       # 10 GB quota. G7 pins every rust-cache step in this file.
       - name: cargo cache

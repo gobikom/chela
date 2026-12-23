@@ -13,6 +13,8 @@
 #   C6  `packages` refuses every part that is not K/PARTS with 1 <= K <= PARTS (exit 2, prints
 #       nothing on stdout), and refuses to print for a table that is not a partition
 #   C7  unreadable, missing or empty metadata fails (never an "ok" over zero members)
+#   C9  a feature edge crossing parts (a member's features under `-p` differ from `--workspace`)
+#       fails; fixtures; the check's own mutation proof
 #   C8  mutation proof: the script itself is weakened one check at a time; each weakened copy
 #       must FAIL the negative case that the check exists for (a check no row notices is dead)
 #
@@ -216,8 +218,56 @@ OUT=$(bash "$MUT" packages 3/2 2>/dev/null) || got=$?
 if [ "$got" -ne 2 ]; then pass "C8 mutation 'part-range' (removes: the K/PARTS range check) is caught: 3/2 no longer exits 2 (exit $got)"
 else fail "C8 mutation 'part-range' is NOT caught: 3/2 still exits 2"; fi
 
+# --- C9: features (chela#43 review): a part must resolve each member's features as --workspace does ---
+# `CARGO_RESOLVER_FEATURE_UNIFICATION=workspace` is nightly-only (a no-op on the pinned stable
+# cargo), so a `-p` part unifies features over its own selection. A feature edge that crosses parts
+# would build a crate without the feature and drop the tests gated on it, silently. `check` compares
+# `cargo tree -e features` per member under `--workspace` and under each part's `-p` selection.
+if run "$SCRIPT" 0 check; then
+  if grep -q "every member's features match --workspace in its part" <<<"$OUT"; then pass "C9 the real workspace: every member's features under its part's -p equal --workspace"
+  else fail "C9 the real check did not report the feature comparison: $OUT"; fi
+else fail "C9 real check: exit $RUN_GOT: $OUT"; fi
+# A real feature edge crossing parts: chela-rpc needs a feature (test-support) that chela-policy
+# or chela-tools in part 1 enables for it; moved to part 2 alone it loses the feature.
+CROSS_EDIT='s.replace("chela-policy chela-rpc chela-tui", "chela-policy chela-tui", 1).replace("2 chela chela-context", "2 chela-rpc chela chela-context", 1)'
+mutant cross "$CROSS_EDIT"
+CROSS_MUT=$MUT
+if run "$CROSS_MUT" 1 check; then
+  if grep -q "chela-rpc resolves different features under -p than under --workspace (missing \['test-support'\]" <<<"$OUT"; then pass "C9 a feature edge crossing parts (chela-rpc moved away from its enabler) fails and names the member and feature"
+  else fail "C9 wrong message: $OUT"; fi
+else fail "C9 a crossing feature edge did not fail (exit $RUN_GOT): $OUT"; fi
+# Fixtures (no cargo): equal passes; a feature missing in a part fails; a vacuous tree fails closed.
+mkdir -p "$SCRATCH/trees"
+printf '%s\n' 'chela-policy v1.0.0 (/x)' 'chela-policy feature "test-support"' 'chela-rpc v1.0.0 (/x)' 'chela-rpc feature "default" (command-line)' > "$SCRATCH/trees/ws.txt"
+cp "$SCRATCH/trees/ws.txt" "$SCRATCH/trees/part1.txt"
+cp "$SCRATCH/trees/ws.txt" "$SCRATCH/trees/part2.txt"
+if run "$SCRIPT" 0 check --metadata "$REAL_META" --tree-dir "$SCRATCH/trees"; then pass "C9 fixture: identical feature sets pass"
+else fail "C9 fixture: identical feature sets: exit $RUN_GOT: $OUT"; fi
+grep -v 'feature "test-support"' "$SCRATCH/trees/ws.txt" > "$SCRATCH/trees/part1.txt"
+if run "$SCRIPT" 1 check --metadata "$REAL_META" --tree-dir "$SCRATCH/trees"; then
+  if grep -q "part 1/2: chela-policy resolves different features" <<<"$OUT"; then pass "C9 fixture: a feature a part loses is named (exit 1)"
+  else fail "C9 fixture: wrong message: $OUT"; fi
+else fail "C9 fixture: a lost feature did not fail (exit $RUN_GOT): $OUT"; fi
+printf '%s\n' 'chela-policy v1.0.0 (/x)' > "$SCRATCH/trees/ws.txt"
+if run "$SCRIPT" 2 check --metadata "$REAL_META" --tree-dir "$SCRATCH/trees"; then pass "C9 fixture: a tree that lists no member feature fails closed (exit 2), never empty = empty"
+else fail "C9 fixture: vacuous tree: exit $RUN_GOT: $OUT"; fi
+# Mutation proof of this check: with the comparison removed, the crossing case goes green.
+mutant weak-features "($CROSS_EDIT).replace('if got[name] != whole[name]:', 'if False:', 1)"
+CASES=$((CASES + 1))
+got=0
+OUT=$(bash "$MUT" check 2>/dev/null) || got=$?
+if [ "$got" -eq 0 ]; then pass "C9 mutation 'no-feature-compare' is caught: the crossing case passes where the real script fails"
+else fail "C9 mutation 'no-feature-compare' is NOT caught (exit $got): $OUT"; fi
+# And with the whole stage switched off.
+mutant weak-feature-stage "($CROSS_EDIT).replace('if cmd == \"check\" and os.environ[\"FEAT_ENV\"]:', 'if False:', 1)"
+CASES=$((CASES + 1))
+got=0
+OUT=$(bash "$MUT" check 2>/dev/null) || got=$?
+if [ "$got" -eq 0 ]; then pass "C9 mutation 'no-feature-stage' is caught: the crossing case passes where the real script fails"
+else fail "C9 mutation 'no-feature-stage' is NOT caught (exit $got): $OUT"; fi
+
 if [ "$FAILS" -ne 0 ]; then
   echo "CI-TEST-PARTS-TEST FAILED: $FAILS of $CASES case(s)"
   exit 1
 fi
-echo "CI-TEST-PARTS-TEST ok: $CASES case(s) — real workspace, metadata gaps, table shapes, part refusals, mutation proof"
+echo "CI-TEST-PARTS-TEST ok: $CASES case(s) — real workspace, metadata gaps, table shapes, part refusals, features, mutation proof"

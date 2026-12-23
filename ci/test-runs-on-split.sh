@@ -49,8 +49,8 @@
 # a parsed coverage property (shards x REPEAT_COUNT = 3 full passes on a pull_request, 1 on a
 # push), the part matrix (exactly 1/N..N/N, each once: every pass runs every part, so one pass is the
 # whole workspace), the `partition completeness` step (I3: scripts/ci-test-parts.sh check, before the
-# build), CARGO_RESOLVER_FEATURE_UNIFICATION=workspace (a `-p` part must build what `--workspace`
-# builds), and the whole text of the repeat step: loop count, exit-status propagation (any failing iteration fails the job), `--exact`
+# build; it also compares every member's resolved features under `-p` with `--workspace`), and
+# the whole text of the repeat step: loop count, exit-status propagation (any failing iteration fails the job), `--exact`
 # and no `--skip` at all (chela#366: the threaded runner runs the same tests as `check`).
 # G13 pins the aggregate jobs `linux-repeat` and `check` (the required check contexts, so branch
 # protection is unchanged): `linux-repeat` needs exactly the shard job, `check` exactly `check-gates`
@@ -172,7 +172,6 @@ LR_PART_ENV = {"TEST_PART": "${{ matrix.part }}"}
 LR_COMPLETE_STEP = "partition completeness (chela#43)"
 LR_COMPLETE_RUN = "bash scripts/ci-test-parts.sh check"
 LR_BUILD_RUN = LR_PKGS + 'cargo test --locked --no-fail-fast --no-run "${pkg_args[@]}"\n'
-LR_FEATURES = {"CARGO_RESOLVER_FEATURE_UNIFICATION": "workspace"}
 LR_RUN = LR_PKGS + """failed=0
 for i in $(seq 1 "$REPEAT_COUNT"); do
   echo "::group::cargo test run $i of $REPEAT_COUNT"
@@ -237,7 +236,7 @@ JOB_CONTRACT = {  # job id -> (allowed job keys, allowed job env keys, exact tim
     TEST_ID: ({"if", "permissions", "runs-on", "steps", "timeout-minutes", "strategy"}, set(), 30),
     CHECK_ID: ({"if", "needs", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 5),
     LR_ID: ({"if", "permissions", "runs-on", "steps", "timeout-minutes", "env", "strategy"},
-            {"CHELA_REQUIRE_CONFINEMENT", "REPEAT_COUNT", "CARGO_RESOLVER_FEATURE_UNIFICATION"}, None),
+            {"CHELA_REQUIRE_CONFINEMENT", "REPEAT_COUNT"}, None),
     AGG_ID: ({"if", "needs", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 5),
     "bench-separation": ({"if", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 5),
 }
@@ -366,7 +365,7 @@ JOB_PINS = {
     'check': '0fb07304cd05819873c0a704466cc3c1fc73d0af36b605cf54f7ca8c423f1b5c',
     'check-gates': 'a2716dab4a783dca855152cfcad03902b92209dcbbfc06e262d80e3af4b3755f',
     'check-test': '03c42b2c4f825a8ff563adf80ac10ba5f39fd57ed803147799f59853d69afdb9',
-    'linux-repeat-shard': '959cc6c5486b3866cedf8f60fb3e833cb64a2ef25222e562f05c25cb2d2cce35',
+    'linux-repeat-shard': '07b441e6cae96ac9c41d22c80e990a38e4ea23373515a6db3b3154097f16742f',
     'linux-repeat': 'ca47b119130ef5c32711e5cb66a063e8cd58d43c0424a333a4f0dca0faae05a2',
     'bench-separation': '22a6287ec143bde79e2f166f61fefb2cde3daca894f2be3194e7785464e0ee70',
 }
@@ -604,12 +603,6 @@ def check(docs):
         if pproblem:
             found.append(f"G8 ci.yml {LR_ID}: coverage: part matrix {pproblem}")
         lenv = lr.get("env") or {}
-        # A part selects packages with -p; without workspace-wide feature unification it builds a
-        # different feature set than `--workspace` (tests gated on a feature vanish, no failure).
-        for fkey, fval in LR_FEATURES.items():
-            if lenv.get(fkey) != fval:
-                found.append(f"G8 ci.yml {LR_ID}: coverage: env {fkey} must be {fval!r} (a -p part must build "
-                             f"what --workspace builds), got {lenv.get(fkey)!r}")
         if lenv.get("REPEAT_COUNT") != LR_REPEAT:
             found.append(f"G8 ci.yml {LR_ID}: env REPEAT_COUNT must be {LR_REPEAT!r}, got {lenv.get('REPEAT_COUNT')!r}")
         if lenv.get("CHELA_REQUIRE_CONFINEMENT") != "1":
@@ -1451,18 +1444,13 @@ mutate("M213 build step builds the whole workspace in every part (not the part)"
        lr_step_edit("build test binaries once", "run", "cargo test --workspace --locked --no-fail-fast --no-run"), "G8 ci.yml linux-repeat-shard: the `build test binaries once` step")
 mutate("M214 build step env removed", CI,
        lambda d: step_named(d, LR_ID, "build test binaries once").pop("env"), "G8 ci.yml linux-repeat-shard: the `build test binaries once` step")
-# I1, feature unification: a -p part must build what --workspace builds.
-mutate("M215 feature unification off (a -p part would build a different feature set)", CI,
-       lambda d: d["jobs"][LR_ID]["env"].pop("CARGO_RESOLVER_FEATURE_UNIFICATION"), "G8 ci.yml linux-repeat-shard: coverage: env CARGO_RESOLVER_FEATURE_UNIFICATION")
-mutate("M216 feature unification set to `selected`", CI,
-       lr_env_set("CARGO_RESOLVER_FEATURE_UNIFICATION", "selected"), "G8 ci.yml linux-repeat-shard: coverage: env CARGO_RESOLVER_FEATURE_UNIFICATION")
-mutate("M217 feature unification set to `package`", CI,
-       lr_env_set("CARGO_RESOLVER_FEATURE_UNIFICATION", "package"), "G8 ci.yml linux-repeat-shard: coverage: env CARGO_RESOLVER_FEATURE_UNIFICATION")
+# The feature-unification env var is nightly-only (a silent no-op on stable): the guard is the
+# feature comparison in scripts/ci-test-parts.sh (ci/test-ci-test-parts.sh C9), and the knob must not creep back.
 mutate("M218 another env knob in the shard job (RUSTFLAGS)", CI, job_env_add(LR_ID, "RUSTFLAGS", "--cap-lints allow"), "G11")
-mutate("M219 feature unification added to check-test (not on the allowlist there)", CI,
+mutate("M219 the no-op feature-unification knob added to the shard job", CI,
+       job_env_add(LR_ID, "CARGO_RESOLVER_FEATURE_UNIFICATION", "workspace"), "G11")
+mutate("M220 the no-op feature-unification knob added to check-test", CI,
        job_env_add(TEST_ID, "CARGO_RESOLVER_FEATURE_UNIFICATION", "workspace"), "G11")
-mutate("M220 feature unification turned off through a step env", CI,
-       lambda d: step_named(d, LR_ID, "cargo test repeat")["env"].__setitem__("CARGO_RESOLVER_FEATURE_UNIFICATION", "selected"), "G8")
 
 # I1/I5: passes per event unchanged (3 on a pull_request, 1 on a push) with the parts added.
 mutate("M221 push to main runs 3 passes of 2 parts", CI,
@@ -1490,6 +1478,44 @@ mutate("M231 check aggregate gains a cache step", CI,
        lambda d: d["jobs"][CHECK_ID]["steps"].append({"uses": "Swatinem/rust-cache@" + "a" * 40}), "G7")
 mutate("M232 check-gates reads a token", CI,
        lambda d: d["jobs"][GATES_ID]["steps"][0].__setitem__("env", {"T": "${{ github.token }}"}), "G9")
+
+# G15 (chela#43 review L1): doctests run in part 1 ONLY. nextest does not run doctests, so
+# scripts/ci-test.sh runs `cargo test --workspace --locked --doc` once; over K=1..N that is exactly
+# once only if the gate is `K == 1`. Doctests in every part would triple the cost, in none would
+# lose coverage. ci/test-ci-provision.sh P18 exercises the behaviour; this pins the text, so the
+# rule is also caught by the guard that reads ci.yml.
+DOC_RULES = (
+    '[ "$part_k" -eq 1 ] || run_doctests=0',
+    'if [ "$run_doctests" -eq 1 ]; then\n  cargo test --workspace --locked --doc\nfi',
+)
+
+
+def doctest_problems(text):
+    return [f"G15 scripts/ci-test.sh: missing the doctests-in-part-1-only rule line {r!r}"
+            for r in DOC_RULES if r not in text] + (
+        [] if text.count("cargo test --workspace --locked --doc") == 1 else ["G15 scripts/ci-test.sh: the doctest command must appear exactly once"])
+
+
+CITEST = open("scripts/ci-test.sh").read()
+if doctest_problems(CITEST):
+    fails += 1
+    print("RUNS-ON-SPLIT FAIL: " + "; ".join(doctest_problems(CITEST)))
+else:
+    print("RUNS-ON-SPLIT ok:   scripts/ci-test.sh runs the doctests in part 1 only (G15)")
+for name, edit in (
+    ("M233 doctests run in every part", lambda t: t.replace('[ "$part_k" -eq 1 ] || run_doctests=0', ':', 1)),
+    ("M234 doctests run in part 2, not 1", lambda t: t.replace('"$part_k" -eq 1', '"$part_k" -eq 2', 1)),
+    ("M235 doctests never run", lambda t: t.replace('if [ "$run_doctests" -eq 1 ]; then', 'if false; then', 1)),
+    ("M236 doctests run twice", lambda t: t + "cargo test --workspace --locked --doc\n"),
+):
+    mutated = edit(CITEST)
+    assert mutated != CITEST, name
+    if doctest_problems(mutated):
+        print(f"RUNS-ON-SPLIT ok:   {name} rejected")
+    else:
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: {name} was not rejected")
+
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")
