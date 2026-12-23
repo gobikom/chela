@@ -33,8 +33,8 @@ use chela_kernel::{
     TaskOutcome, TaskState, TurnEnd, TurnObserver, TurnSummary,
 };
 use chela_policy::{
-    AllowAllPolicy, BudgetPolicy, GitSafetyPolicy, HeadlessPolicy, PhasePolicyLayer, PolicyChain,
-    PolicyContext, PolicyEngine, SelfTestPolicy,
+    AllowAllPolicy, BudgetPolicy, CredentialCommandPolicy, GitSafetyPolicy, HeadlessPolicy,
+    PhasePolicyLayer, PolicyChain, PolicyContext, PolicyEngine, SelfTestPolicy,
 };
 use chela_providers::model_registry::{self, Lookup, Registry};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
@@ -5211,7 +5211,11 @@ fn policy_base_chain(
     selected: Box<dyn PolicyEngine>,
     approval_tiers: Option<std::collections::HashMap<String, chela_policy::ToolTier>>,
 ) -> PolicyChain {
-    let mut chain = PolicyChain::new().push(GitSafetyPolicy).push(BudgetPolicy);
+    // chela#403: always on, so it holds under every `--policy` choice and on both chain paths.
+    let mut chain = PolicyChain::new()
+        .push(GitSafetyPolicy)
+        .push(CredentialCommandPolicy)
+        .push(BudgetPolicy);
     if let Some(profile_name) = profile {
         if let Some(tiers) = chela_policy::profile_tiers(profile_name) {
             chain = chain.push(chela_policy::TierPolicy::new(
@@ -13154,6 +13158,64 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn policy_base_chain_refuses_credential_printers_under_allow_all() {
+        // chela#403: the credential-command layer is part of the shared base chain, so it
+        // holds under allow-all (the fleet default) and headless, and for both command tools.
+        use super::{AllowAllPolicy, HeadlessPolicy, PolicyEngine};
+        use chela_policy::PolicyDecision;
+        let denied = |chain: &chela_policy::PolicyChain, tool: &str, cmd: &str| {
+            matches!(
+                chain.check(tool, &serde_json::json!({"command": cmd}), None),
+                PolicyDecision::Deny { ref policy_id, .. }
+                    if policy_id == "credential-command.gh-token"
+            )
+        };
+        for headless in [false, true] {
+            let selected: Box<dyn PolicyEngine> = if headless {
+                Box::new(HeadlessPolicy)
+            } else {
+                Box::new(AllowAllPolicy)
+            };
+            let empty = chela_policy::TierPolicy::new(
+                std::collections::HashMap::new(),
+                chela_policy::ToolTier::AutoAllow,
+            );
+            let chain = super::policy_base_chain(None, empty, selected, None);
+            for tool in ["bash", "monitor_start"] {
+                assert!(
+                    denied(&chain, tool, "echo $(gh auth token)"),
+                    "{tool} headless={headless}"
+                );
+                for ok in ["gh auth status", "gh pr view 1"] {
+                    let got = chain.check(tool, &serde_json::json!({"command": ok}), None);
+                    assert!(
+                        !matches!(got, PolicyDecision::Deny { ref policy_id, .. }
+                            if policy_id.starts_with("credential-command")),
+                        "{tool} {ok}: {got:?}"
+                    );
+                }
+            }
+        }
+        // The approval-channel path asks for approval on bash; the refusal must still win.
+        let tiers = super::approval_default_for_commands(true, &std::collections::HashMap::new());
+        let empty = chela_policy::TierPolicy::new(
+            std::collections::HashMap::new(),
+            chela_policy::ToolTier::AutoAllow,
+        );
+        let chain = super::policy_base_chain(None, empty, Box::new(AllowAllPolicy), tiers);
+        let got = chain.check_with_approval(
+            "bash",
+            &serde_json::json!({"command": "env | grep TOKEN"}),
+            None,
+        );
+        assert!(
+            matches!(&got, chela_policy::Approval::Decided(PolicyDecision::Deny { policy_id, .. })
+                if policy_id == "credential-command.env-dump"),
+            "{got:?}"
+        );
+    }
+
     // ---- chela#1192 K3: approval-channel default tier (decision matrix B1-B13) ----
 
     mod approval_default {
@@ -13405,6 +13467,7 @@ mod tests {
                             // The pre-change construction, spelled out.
                             let mut old = chela_policy::PolicyChain::new()
                                 .push(chela_policy::GitSafetyPolicy)
+                                .push(chela_policy::CredentialCommandPolicy)
                                 .push(chela_policy::BudgetPolicy);
                             if let Some(p) = profile {
                                 if let Some(t) = chela_policy::profile_tiers(p) {
