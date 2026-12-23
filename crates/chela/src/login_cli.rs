@@ -251,16 +251,17 @@ fn clean_user_code(value: &str) -> Option<String> {
     ok.then(|| value.to_string())
 }
 
-/// [`clean_uri`] pinned to the issuer: the host must be exactly `host` and the port the
-/// default one, so a server-supplied URL cannot send the person to another site (chela#396).
-fn pinned_uri(value: &str, host: &str) -> Option<String> {
+/// An `https` URL pinned to the issuer's registrable `domain`: the parsed host is the domain or
+/// one of its subdomains and the port is the default one, so a server-supplied URL cannot send
+/// the person to another site (chela#396). The printed string is the parsed copy.
+fn pinned_uri(value: &str, domain: &str) -> Option<String> {
     let url = normalise_https(value, MAX_FIELD)?;
-    (url.port().is_none() && url.host_str() == Some(host)).then(|| url.to_string())
-}
-
-/// The host of an issuer constant, for [`pinned_uri`].
-fn issuer_host(issuer: &str) -> Option<String> {
-    url::Url::parse(issuer).ok()?.host_str().map(str::to_string)
+    let host = url.host_str()?;
+    let on_domain = host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|front| front.ends_with('.'));
+    (url.port().is_none() && on_domain).then(|| url.to_string())
 }
 
 /// The parsed `https` URL (punycode, ASCII, at most `cap` bytes once printed), or `None`.
@@ -307,7 +308,7 @@ fn classify_poll_error(error: &ApiError) -> &'static str {
 /// One device-code login over injected `start` and `save`. Returns the exit code.
 async fn device_flow<W, Fut>(
     label: &'static str,
-    host: &str,
+    domain: &str,
     retry_pause: std::time::Duration,
     out: &mut W,
     start: impl FnOnce() -> Fut,
@@ -321,7 +322,7 @@ where
         return login_failed(out, Some(label), "device_code_request_failed");
     };
     let (Some(user_code), Some(verification_uri)) =
-        (clean_user_code(&code), pinned_uri(&uri, host))
+        (clean_user_code(&code), pinned_uri(&uri, domain))
     else {
         return login_failed(out, Some(label), "provider_response_invalid");
     };
@@ -399,13 +400,10 @@ pub(crate) fn run_login_json(target: LoginTarget) -> i32 {
         drop(chela_providers::codex_auth::take_pending_warnings());
         save_login_checked(store, "default", auth)
     };
-    let issuer = if target == LoginTarget::Codex {
-        chela_providers::codex_auth::CODEX_ISSUER
+    let host = if target == LoginTarget::Codex {
+        chela_providers::codex_auth::CODEX_VERIFY_DOMAIN
     } else {
-        chela_providers::grok_auth::GROK_ISSUER
-    };
-    let Some(host) = issuer_host(issuer) else {
-        return login_failed(&mut out, Some(label), "internal_error");
+        chela_providers::grok_auth::GROK_VERIFY_DOMAIN
     };
 
     if target == LoginTarget::Codex {
@@ -415,7 +413,7 @@ pub(crate) fn run_login_json(target: LoginTarget) -> i32 {
         };
         runtime.block_on(device_flow(
             label,
-            &host,
+            host,
             SAVE_RETRY_PAUSE,
             &mut out,
             start,
@@ -428,7 +426,7 @@ pub(crate) fn run_login_json(target: LoginTarget) -> i32 {
         };
         runtime.block_on(device_flow(
             label,
-            &host,
+            host,
             SAVE_RETRY_PAUSE,
             &mut out,
             start,
@@ -575,7 +573,7 @@ mod tests {
 
     /// The pinned form of `uri` for the test issuer host.
     fn clean_uri(uri: &str) -> Option<String> {
-        pinned_uri(uri, "auth.example.test")
+        pinned_uri(uri, "example.test")
     }
 
     fn words(args: &[&str]) -> Vec<String> {
@@ -682,7 +680,7 @@ mod tests {
             .unwrap()
             .block_on(device_flow(
                 "codex",
-                "auth.example.test",
+                "example.test",
                 std::time::Duration::ZERO,
                 &mut out,
                 || async { start },
@@ -885,7 +883,7 @@ mod tests {
                 .unwrap()
                 .block_on(device_flow(
                     "codex",
-                    "auth.example.test",
+                    "example.test",
                     std::time::Duration::ZERO,
                     &mut out,
                     || async {
@@ -928,7 +926,7 @@ mod tests {
             .unwrap()
             .block_on(device_flow(
                 "grok",
-                "auth.example.test",
+                "example.test",
                 std::time::Duration::ZERO,
                 &mut out,
                 || async { start_with("ABCD", "https://auth.example.test/d", Ok(auth())) },
@@ -976,7 +974,7 @@ mod tests {
                 .unwrap()
                 .block_on(device_flow(
                     "codex",
-                    "auth.example.test",
+                    "example.test",
                     std::time::Duration::ZERO,
                     &mut DiesAfter { ok_lines, lines: 0 },
                     || async { start_with("ABCD", "https://auth.example.test/d", Ok(auth())) },
@@ -1002,7 +1000,7 @@ mod tests {
             .unwrap()
             .block_on(device_flow(
                 "codex",
-                "auth.example.test",
+                "example.test",
                 std::time::Duration::ZERO,
                 &mut DiesAfter {
                     ok_lines: 3,
@@ -1084,7 +1082,7 @@ mod tests {
             .unwrap()
             .block_on(device_flow(
                 "grok",
-                "auth.example.test",
+                "example.test",
                 std::time::Duration::ZERO,
                 &mut Closed,
                 || async { start_with("ABCD", "https://auth.example.test/d", Ok(auth())) },
@@ -1595,7 +1593,7 @@ mod tests {
             .unwrap()
             .block_on(device_flow(
                 "codex",
-                "auth.example.test",
+                "example.test",
                 std::time::Duration::ZERO,
                 &mut out,
                 || async { start_with("ABCD", "https://auth.example.test/d", Ok(auth())) },
@@ -1616,11 +1614,12 @@ mod tests {
             "https://user@auth.example.test/d",
             "https://auth.example.test@evil.test/d",
             "https://auth.example.test.evil/d",
-            "https://xauth.example.test/d",
+            "https://evilexample.test/d",
+            "https://example.test.evil/d",
+            "https://127.0.0.1/d",
             "https://evil.test/auth.example.test",
-            "https://sub.auth.example.test/d",
             "https://auth.example.test:8443/d",
-            "https://\u{430}uth.example.test/d",
+            "https://\u{435}xample.test/d",
         ] {
             let (exit, text, saved) = drive(start_with("ABCD", uri, Ok(auth())), Ok(()));
             assert_eq!(
@@ -1640,6 +1639,8 @@ mod tests {
             "https://auth.example.test/d",
             "HTTPS://AUTH.Example.TEST/d?user_code=AB",
             "https://auth.example.test:443/d",
+            "https://accounts.example.test/d",
+            "https://example.test/d",
         ] {
             let (exit, text, _) = drive(start_with("ABCD", uri, Ok(auth())), Ok(()));
             assert_eq!(exit, 0, "{uri}");
@@ -1647,19 +1648,48 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .to_string();
-            assert!(shown.starts_with("https://auth.example.test/"), "{shown}");
+            assert!(shown.starts_with("https://"), "{shown}");
+            assert!(shown.contains("example.test/"), "{shown}");
         }
     }
 
     #[test]
-    fn the_issuer_hosts_come_from_the_shipped_constants() {
+    fn the_shipped_domains_accept_their_subdomains_and_refuse_foreign_hosts() {
+        use chela_providers::codex_auth::{CODEX_ISSUER, CODEX_VERIFY_DOMAIN};
+        use chela_providers::grok_auth::{GROK_ISSUER, GROK_VERIFY_DOMAIN};
+        for (domain, issuer) in [
+            (GROK_VERIFY_DOMAIN, GROK_ISSUER),
+            (CODEX_VERIFY_DOMAIN, CODEX_ISSUER),
+        ] {
+            // The issuer itself is on its own domain.
+            assert!(
+                pinned_uri(&format!("{issuer}/d"), domain).is_some(),
+                "{issuer}"
+            );
+            for ok in [
+                format!("https://accounts.{domain}/d?user_code=AB"),
+                format!("https://{domain}/d"),
+                format!("HTTPS://A.B.{}/d", domain.to_uppercase()),
+            ] {
+                assert!(pinned_uri(&ok, domain).is_some(), "{ok}");
+            }
+            for bad in [
+                format!("https://{domain}.evil.com/d"),
+                format!("https://evil{domain}/d"),
+                format!("https://{domain}@evil.com/d"),
+                format!("https://evil.com/{domain}"),
+                format!("https://evil.com/d?h={domain}"),
+                format!("http://accounts.{domain}/d"),
+                format!("https://accounts.{domain}:8443/d"),
+                "https://127.0.0.1/d".to_string(),
+                "https://[::1]/d".to_string(),
+            ] {
+                assert!(pinned_uri(&bad, domain).is_none(), "{bad}");
+            }
+        }
         assert_eq!(
-            issuer_host(chela_providers::grok_auth::GROK_ISSUER).as_deref(),
-            Some("auth.x.ai")
-        );
-        assert_eq!(
-            issuer_host(chela_providers::codex_auth::CODEX_ISSUER).as_deref(),
-            Some("auth.openai.com")
+            (GROK_VERIFY_DOMAIN, CODEX_VERIFY_DOMAIN),
+            ("x.ai", "openai.com")
         );
     }
 

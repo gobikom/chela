@@ -257,8 +257,8 @@ Each `--json` status command prints one JSON object followed by a newline.
   `user_code`, `verification_uri`: the only provider text printed). The `user_code` is checked
   against an allowlist, not cleaned: ASCII letters, digits and `-`, 1 to 32 characters, else the
   login is refused as `provider_response_invalid`. The URL is printed in its parsed, ASCII
-  (punycode) form, at most 200 characters, `https` only, on the issuer's own host (`auth.openai.com`
-  for codex, `auth.x.ai` for grok) on the default port, no userinfo in any form and no backslash,
+  (punycode) form, at most 200 characters, `https` only, on the issuer's registrable domain (`openai.com`
+  for codex, `x.ai` for grok: the domain itself or a subdomain) on the default port, no userinfo in any form and no backslash,
   else it is refused as `provider_response_invalid` and never printed), `waiting`, `authorized`
   (the sign-in was approved; written before the store is touched, so a closed stdout at that
   write stops the flow with nothing stored; once `authorized` was written the credential is
