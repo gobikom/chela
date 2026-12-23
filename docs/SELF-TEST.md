@@ -7,8 +7,23 @@ switching it in:
 chela.new --self-test || { echo "SMOKE FAIL"; exit 1; }
 ```
 
-It takes no other arguments. Provider, model and credentials come from the usual config and
-environment (`CHELA_MODEL`, `ANTHROPIC_API_KEY`, …).
+```text
+chela --self-test [--model <id>] [--json]
+```
+
+Provider, model and credentials come from the usual config and environment (`CHELA_MODEL`,
+`ANTHROPIC_API_KEY`, …). Two optional flags, in any order, each at most once (chela#383):
+
+- `--model <id>` tests that model instead of the configured one. It is resolved exactly like
+  `--model` on a normal run (same prefix handling, `agent/` detection), and the one resolved id
+  drives the credential check, the runtime, the `/model` check and the report. The id is
+  printable ASCII, 1–128 bytes, and does not start with `-`. Its provider's credential must be
+  available (for a key passed by an app: as the provider's usual environment variable); with
+  none the run fails at startup before any request is made. `agent/` models stay refused.
+- `--json` also prints one JSON object on stdout (below). The stderr lines are unchanged.
+
+Anything else (an unknown argument, a repeated flag, a missing or invalid model id) is a usage
+error, exit `10`. A bare `--self-test` behaves exactly as before.
 
 ## Checks
 
@@ -24,9 +39,44 @@ environment (`CHELA_MODEL`, `ANTHROPIC_API_KEY`, …).
   failed, or the run timed out (a panic in the run is reported as `worker panicked`, not as a timeout). A usage error (extra arguments) is `10`, like any other
   argument error.
 - One line per check on **stderr**: `self-test: PASS <check>` or `self-test: FAIL <check>: <detail>`,
-  then `self-test: OK` / `self-test: FAILED`. The echo task's progress output may also appear on stdout; only stderr is part of the contract.
+  then `self-test: OK` / `self-test: FAILED`. Without `--json` the echo task's progress output may also appear on stdout; only stderr is part of the contract.
 - No credential for the configured model → `FAIL startup: provider unavailable (…)`, not a hang.
 - Any other startup failure names its cause: `FAIL startup: runtime init failed (exit code N): [<code>] <message>` — for example `[provider_init] ANTHROPIC_BASE_URL rejected: …` (chela#626).
+
+## `--json`
+
+With `--json`, file descriptor 1 is pointed at `/dev/null` for the whole run (the echo turn and its
+`bash` child write their progress there) and the original stdout receives exactly one line after
+the run, also after a timeout:
+
+```json
+{"ok":true,"model":"claude-opus-5","provider":"anthropic","reason":null,"latency_ms":812}
+```
+
+| Field | Value |
+|-------|-------|
+| `ok` | `true` only when every check passed (same as exit `0`) |
+| `model` | the resolved model id, or `null` before it is known or when it is not plain printable ASCII |
+| `provider` | the provider label (`anthropic`, `openai`, `zai`, `codex`, `grok`, `deepseek`, `opencode`), or `null` before the model is known and for `agent/` models |
+| `reason` | `null` on a pass, else one fixed code from the table below |
+| `latency_ms` | wall time of the echo turn in milliseconds, or `null` when the turn did not finish (startup failure, timeout) |
+
+`reason` is a fixed word, never a message, provider response text, path, environment value or
+credential; the detail stays on stderr as before.
+
+| `reason` | Meaning |
+|----------|---------|
+| `provider_auth`, `credential_unreadable`, `provider_unreachable` | startup credential failure, the code `classify_auth_failure` gives (the same one in `FAIL startup: provider unavailable (<code>)`) |
+| `config` | the config could not be loaded |
+| `runtime_init` | the runtime failed to start |
+| `unsupported_model` | an `agent/` model |
+| `scratch` | the scratch directory could not be created |
+| `check_failed:model`, `check_failed:status`, `check_failed:echo` | that check failed (the first failing check names it) |
+| `timeout` | the 25 s limit was hit |
+| `worker_failed` | the worker panicked or ran no check |
+
+If stdout cannot be guarded (no `/dev/null`, no spare descriptor) the run refuses with
+`FAIL startup: cannot keep stdout clean for --json`, exit `1`, and prints no object.
 
 ## Time limit
 

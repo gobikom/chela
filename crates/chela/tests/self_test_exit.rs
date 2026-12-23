@@ -93,8 +93,17 @@ impl Sandbox {
     }
 
     fn run_with(&self, base_url: Option<&str>, extra_env: &[(&str, &Path)]) -> (Output, Duration) {
+        self.run_args(&["--self-test"], base_url, extra_env)
+    }
+
+    fn run_args(
+        &self,
+        args: &[&str],
+        base_url: Option<&str>,
+        extra_env: &[(&str, &Path)],
+    ) -> (Output, Duration) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
-        cmd.arg("--self-test")
+        cmd.args(args)
             .current_dir(self.0.join("cwd"))
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -164,7 +173,14 @@ enum Mode {
     Rogue,
     /// Answers every request with a rogue bash call, even after a refusal (chela#625).
     Relentless,
+    /// Answers every request HTTP 400 (not retried) with a body carrying [`BODY_CANARY`] (chela#383).
+    Reject,
 }
+
+/// A marker that must never reach `--json` output: it is the provider's error body.
+const BODY_CANARY: &str = "CANARY-PROVIDER-BODY-7731";
+/// A marker that must never reach any output: it is the credential the run is given.
+const KEY_CANARY: &str = "sk-ant-CANARY-KEY-5519";
 
 /// Loopback Anthropic mock.
 fn mock_provider(mode: Mode) -> String {
@@ -186,6 +202,17 @@ fn mock_provider_capturing(mode: Mode) -> (String, Arc<Mutex<Vec<String>>>) {
                     return;
                 };
                 captured.lock().unwrap().push(body.clone());
+                if mode == Mode::Reject {
+                    let msg = format!(
+                        r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"{BODY_CANARY}"}}}}"#
+                    );
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{msg}",
+                        msg.len()
+                    );
+                    return;
+                }
                 if mode == Mode::Hang {
                     std::thread::sleep(Duration::from_secs(120));
                     return;
@@ -605,4 +632,213 @@ fn a_skill_in_the_scratch_parent_never_reaches_the_system_prompt() {
 #[allow(dead_code)]
 mod exec_support {
     include!("../../../test-support/write_executable.rs");
+}
+
+// ---- chela#383: `--self-test --model <id> --json` -------------------------------------------
+
+/// The one JSON object on stdout; fails the test if stdout is anything else.
+fn json_out(out: &Output) -> serde_json::Value {
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(text.lines().count(), 1, "stdout must be one line:\n{text}");
+    serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("stdout not JSON ({e}):\n{text}"))
+}
+
+fn model_of(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body).unwrap()["model"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+const VERDICT_OK: &str =
+    "self-test: PASS /model\nself-test: PASS /status\nself-test: PASS echo task\nself-test: OK\n";
+
+// The stderr contract of a bare run is unchanged: exactly these lines, nothing on stdout.
+#[test]
+fn bare_self_test_output_is_unchanged() {
+    let sandbox = Sandbox::new("bare");
+    let (out, _) = sandbox.run(Some(&mock_provider(Mode::Echo)));
+    assert!(
+        stderr(&out).ends_with(VERDICT_OK),
+        "stderr:\n{}",
+        stderr(&out)
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("{\"ok\""),
+        "json without --json"
+    );
+}
+
+#[test]
+fn json_pass_reports_the_shape_on_stdout_only() {
+    let sandbox = Sandbox::new("jsonpass");
+    let (out, _) = sandbox.run_args(
+        &["--self-test", "--json"],
+        Some(&mock_provider(Mode::Echo)),
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{}", stderr(&out));
+    let v = json_out(&out);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["model"], "claude-opus-5");
+    assert_eq!(v["provider"], "anthropic");
+    assert!(v["reason"].is_null(), "{v}");
+    assert!(v["latency_ms"].is_u64(), "{v}");
+    // stderr stays the same contract in json mode.
+    assert!(
+        stderr(&out).ends_with(VERDICT_OK),
+        "stderr:\n{}",
+        stderr(&out)
+    );
+    assert_eq!(sandbox.entries(), Vec::<String>::new(), "left files behind");
+}
+
+#[test]
+fn model_flag_selects_the_model_in_either_order() {
+    for args in [
+        ["--self-test", "--model", "claude-test-model-9", "--json"],
+        ["--json", "--model", "claude-test-model-9", "--self-test"],
+    ] {
+        let sandbox = Sandbox::new("model");
+        let (url, seen) = mock_provider_capturing(Mode::Echo);
+        let (out, _) = sandbox.run_args(&args, Some(&url), &[]);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(0), "{args:?} stderr:\n{err}");
+        let bodies = seen.lock().unwrap().clone();
+        assert!(!bodies.is_empty(), "mock saw no request");
+        for body in &bodies {
+            assert_eq!(model_of(body), "claude-test-model-9", "{args:?}");
+        }
+        assert!(err.contains("PASS /model"), "{args:?} stderr:\n{err}");
+        assert_eq!(json_out(&out)["model"], "claude-test-model-9");
+    }
+}
+
+// No credential for the requested provider: ok false, the classified code, exit 1, and the
+// provider mock (which holds the Anthropic key) is never contacted.
+#[test]
+fn json_failure_without_credentials_makes_no_request() {
+    let sandbox = Sandbox::new("jsonnocred");
+    let (url, seen) = mock_provider_capturing(Mode::Echo);
+    let (out, _) = sandbox.run_args(
+        &["--self-test", "--model", "glm-5.2", "--json"],
+        Some(&url),
+        &[],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
+    assert!(
+        err.contains("FAIL startup: provider unavailable (provider_auth)"),
+        "{err}"
+    );
+    let v = json_out(&out);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["model"], "glm-5.2");
+    assert_eq!(v["provider"], "zai");
+    assert_eq!(v["reason"], "provider_auth");
+    assert!(v["latency_ms"].is_null(), "{v}");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "a request reached the mock"
+    );
+}
+
+#[test]
+fn json_agent_model_is_refused_as_unsupported() {
+    let sandbox = Sandbox::new("jsonagent");
+    let (out, _) = sandbox.run_args(
+        &["--self-test", "--model", "agent/claude-sonnet-5", "--json"],
+        None,
+        &[("ANTHROPIC_API_KEY", Path::new("sk-ant-mock"))],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "stderr:\n{err}");
+    assert!(
+        err.contains("FAIL startup: agent/ models are not supported"),
+        "{err}"
+    );
+    let v = json_out(&out);
+    assert_eq!(
+        (v["ok"].clone(), v["reason"].clone()),
+        (false.into(), "unsupported_model".into())
+    );
+    assert!(v["provider"].is_null() && v["latency_ms"].is_null(), "{v}");
+}
+
+// A failed echo check keeps the latency (the turn ran) and names the check, not its detail.
+#[test]
+fn json_check_failure_names_the_check() {
+    let sandbox = Sandbox::new("jsoncheck");
+    let (out, _) = sandbox.run_args(
+        &["--self-test", "--json"],
+        Some(&mock_provider(Mode::TextOnly)),
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let v = json_out(&out);
+    assert_eq!(v["reason"], "check_failed:echo");
+    assert!(v["latency_ms"].is_u64(), "{v}");
+}
+
+// Canaries: the credential never appears on either stream, and neither the provider's error
+// body nor the credential appears in the JSON object.
+#[test]
+fn json_never_carries_credentials_or_provider_text() {
+    let sandbox = Sandbox::new("canary");
+    let (out, _) = sandbox.run_args(
+        &["--self-test", "--json"],
+        Some(&mock_provider(Mode::Reject)),
+        &[("ANTHROPIC_API_KEY", Path::new(KEY_CANARY))],
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr:\n{}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    for canary in [KEY_CANARY, BODY_CANARY, "CANARY"] {
+        assert!(!stdout.contains(canary), "{canary} on stdout:\n{stdout}");
+    }
+    assert!(!stderr(&out).contains(KEY_CANARY), "credential on stderr");
+    let v = json_out(&out);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["reason"], "check_failed:echo");
+    let sandbox_root = sandbox.0.display().to_string();
+    assert!(!stdout.contains(&sandbox_root), "path on stdout:\n{stdout}");
+}
+
+// A canary in an environment variable the run does not need never reaches stdout.
+#[test]
+fn json_does_not_echo_unrelated_environment() {
+    let sandbox = Sandbox::new("envcanary");
+    let (out, _) = sandbox.run_args(
+        &["--self-test", "--json"],
+        Some(&mock_provider(Mode::Echo)),
+        &[("CANARY_ENV_TOKEN", Path::new("CANARY-ENV-VALUE-4242"))],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{}", stderr(&out));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("CANARY"));
+}
+
+#[test]
+fn malformed_self_test_arguments_are_usage_errors() {
+    for args in [
+        vec!["--self-test", "--model"],
+        vec!["--self-test", "--model", ""],
+        vec!["--self-test", "--model", "--json"],
+        vec!["--self-test", "--model", "a", "--model", "b"],
+        vec!["--self-test", "--json", "--json"],
+        vec!["--self-test", "--self-test"],
+        vec!["--self-test", "--bogus"],
+        vec!["--self-test", "-p", "hi"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args(&args)
+            .env_clear()
+            .output()
+            .expect("spawn");
+        assert_eq!(out.status.code(), Some(10), "{args:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("--self-test"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
 }
