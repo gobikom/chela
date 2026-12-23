@@ -2294,9 +2294,9 @@ const SPEND_SET: &str =
     "spend_usd=?3, spend_calls=?4, spend_usage_missing_calls=?5, spend_unpriced_calls=?6";
 
 /// SQLite does not always run the busy handler for the journal-mode change, so racing first
-/// opens of a new file can still see BUSY: retry that code only (<= 50 x 20 ms, and never past
-/// 5 s in all, since a held lock can make each attempt wait the whole busy timeout), then report
-/// the WAL switch. Any other error is returned as is.
+/// opens of a new file can still see BUSY: retry BUSY and LOCKED only (<= 50 x 20 ms). The 5 s
+/// cap is checked between attempts and one attempt can wait the 5 s busy timeout, so the worst
+/// case is about 10 s; then report the WAL switch. Any other error is returned as is.
 fn enable_wal(db: &Connection) -> Result<()> {
     let start = std::time::Instant::now();
     let mut tries = 0;
