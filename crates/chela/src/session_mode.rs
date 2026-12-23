@@ -1143,24 +1143,31 @@ fn run_framed_loop(
                         }
                     }
                 }
-                // chela#417: every `turn_start` below belongs to a task. Emitted only here,
-                // after the refusal and early-`continue` paths, so a `task_start` is always
-                // followed by a turn. No `task_end`: see `task_start_event`.
-                emitter.emit_lossy(&task_start_event(
-                    runtime.current_task_number(),
-                    field("text"),
-                    bundle.log_prompts,
-                    &bundle.model_for_pricing,
-                ));
                 // The kernel prepends the plan notes queued since the last turn.
-                let result = if let Some((name, (user_msg, skill_context))) = skill_turn {
-                    emitter.emit_lossy(&Event::SkillLoaded { name });
-                    // The same pending edit notes and shared shell blocks a plain
-                    // prompt gets, so a skill turn is not run on stale file knowledge.
-                    let user_msg = ledger.prompt_with_shared(&user_msg);
-                    runtime.run_turn_with_skill(&user_msg, &skill_context)
-                } else {
-                    runtime.run_turn(ledger.prompt_with_shared(field("text")))
+                let (input, skill) = match skill_turn {
+                    Some((name, (user_msg, skill_context))) => {
+                        emitter.emit_lossy(&Event::SkillLoaded { name });
+                        // The same pending edit notes and shared shell blocks a plain
+                        // prompt gets, so a skill turn is not run on stale file knowledge.
+                        (ledger.prompt_with_shared(&user_msg), Some(skill_context))
+                    }
+                    None => (ledger.prompt_with_shared(field("text")), None),
+                };
+                // chela#417: every `turn_start` belongs to a task. Emitted here, after the
+                // refusal and early-`continue` paths, so a `task_start` is followed by a
+                // turn; a duplicate the kernel will skip (`turn_end` only, no `turn_start`)
+                // gets none. No `task_end`: see `task_start_event`.
+                if !runtime.would_skip_as_duplicate(&input) {
+                    emitter.emit_lossy(&task_start_event(
+                        runtime.current_task_number(),
+                        field("text"),
+                        bundle.log_prompts,
+                        &bundle.model_for_pricing,
+                    ));
+                }
+                let result = match skill {
+                    Some(skill_context) => runtime.run_turn_with_skill(&input, &skill_context),
+                    None => runtime.run_turn(input),
                 };
                 demux.set_turn_running(false);
                 tasks_completed += 1;
