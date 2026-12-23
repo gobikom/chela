@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the CI `check` job's gates locally, in CI order, from the workflow itself.
+# Run the CI `check-gates` job's gates locally, in CI order, from the workflow itself.
 #
 # Why this exists: chela#545 was implemented by a remote (cloud) session that ran the gates it
 # was told about and none of the others. `vendor-audit` was not on its list, so a missing
@@ -8,7 +8,7 @@
 # drifts the first time a step is added to ci.yml and nobody remembers the list.
 #
 # So there is no list here. The steps are read from `.github/workflows/ci.yml` on every run
-# (job `check` by default) and executed in order. `--list` prints the job's run steps as the
+# (job `check-gates` by default, else `check`) and executed in order. `--list` prints the job's run steps as the
 # workflow declares them, before any refusal check or `--skip` is applied.
 #
 # ## What a result means
@@ -82,6 +82,11 @@
 #   - the host. A step that fails only elsewhere (a cloud VM, macOS) is UNVERIFIED on the
 #     runner, not "pre-existing" — run it on goko.
 #   - `github.*` context and the GITHUB_*/RUNNER_* variables. None are set.
+#   - the workspace tests. Since chela#43 they are the matrix job `check-test` (nextest in 3
+#     parts), which this script cannot read (it refuses `strategy:`), so a green here no
+#     longer includes `cargo test`. Run `bash scripts/ci-test.sh` (off a hosted runner it is
+#     plain `cargo test --workspace --locked`, what this script used to run) or
+#     tools/prepush-fast.sh. CI's `check` aggregate needs both jobs.
 #   - `uses: actions/checkout` with no other key — reported, never run. A checkout with
 #     `with:`/`if:`, or any other `uses:` step, is refused. The one exception is the
 #     `uses: Swatinem/rust-cache@<40-hex sha>` step from ci.yml (no `if:`), also reported,
@@ -105,7 +110,7 @@
 # Usage: tools/local-gates.sh [--list] [--job NAME] [--skip STEP]... [--keep-going]
 #                             [--caller-path] [--workflow PATH]
 #   --list         print the job's run steps (index TAB name) and exit; runs no step
-#   --job NAME     job to run (default: check)
+#   --job NAME     job to run (default: check-gates when the workflow has it, else check)
 #   --skip STEP    skip the step with this exact name (repeatable); unknown name -> exit 2
 #   --keep-going   run every step even after a failure (CI stops at the first one)
 #   --caller-path  append the caller's PATH to the workflow's (off goko); result <= PARTIAL
@@ -266,7 +271,7 @@ def die(message, code=2):
 
 
 def parse_args(argv):
-    opts = {"list": False, "job": "check", "skip": [], "keep_going": False,
+    opts = {"list": False, "job": None, "skip": [], "keep_going": False,
             "caller_path": False, "workflow": ".github/workflows/ci.yml"}
     i = 0
     while i < len(argv):
@@ -313,6 +318,11 @@ def load_job(opts):
     except (OSError, yaml.YAMLError) as error:
         die(f"{opts['workflow']} could not be read ({type(error).__name__}: {error})")
     jobs = doc.get("jobs") if isinstance(doc, dict) else None
+    if opts["job"] is None:
+        # chela#43: `check` is now an aggregate (needs: both jobs it summarises), which this
+        # script refuses; the gates it ran before are the `check-gates` job. A workflow with no
+        # `check-gates` job (a fixture, an older ref) keeps `check` as the default.
+        opts["job"] = "check-gates" if isinstance(jobs, dict) and "check-gates" in jobs else "check"
     if not isinstance(jobs, dict) or not isinstance(jobs.get(opts["job"]), dict):
         names = ", ".join(sorted(map(str, jobs))) if isinstance(jobs, dict) else "none"
         die(f"job {opts['job']!r} not found in {opts['workflow']} (jobs: {names})")

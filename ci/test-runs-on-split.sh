@@ -32,21 +32,33 @@
 # A job-level `uses:` (reusable workflow) fails: its runner is not visible here.
 # On top: the gate jobs keep their ids (= check names), events and guards (G1-G4), bench.yml's
 # events (G6) and its pull_request-hosted / push-goko runs-on (G5) are pinned, as G2 pins ci.yml's.
-# G7 pins the cargo cache step of BOTH `check` and `linux-repeat-shard`: no `if:`, one shared-key
-# (`ci-hosted`, so the shards restore check's cache), `check` saves only on main
-# (`save-if` exactly `github.ref == 'refs/heads/main'`, so PR runs never write a cache) and
-# `linux-repeat-shard` never saves (`save-if: "false"`), plus the SHA pin, target shape and
-# `cache-bin: "false"`.
+# chela#43 (CI wall time) split the old `check` job in three and the `linux-repeat` passes in parts:
+# `check-gates` (every gate and self-test), `check-test` (nextest in 3 parts) and the aggregate
+# `check` (the required context); `linux-repeat-shard` is a matrix of pass x part. G1, G3, G7, G8,
+# G10, G11, G12, G13 and G14 below carry that, and M151-M232 prove each new rule rejects what it
+# should (one group per Invariant: I1 coverage, I2 required contexts, I3 completeness, I4 guards).
+# G7 pins the cargo cache step of `check-gates`, `check-test` and `linux-repeat-shard`: no `if:`, a
+# pinned shared-key per job (`ci-hosted-gates` for the gates; `ci-hosted` for the test builds, which
+# `check-test` and the shards share), `save-if` exactly CACHE_SAVE_IF[job] (the gates save only on
+# main; `check-test` saves only on main and only from part 1, so three parts do not race one key;
+# `linux-repeat-shard` never saves), plus the SHA pin, target shape and `cache-bin: "false"`.
 # G8 pins the `linux-repeat-shard` job (chela#43): the literal runner `ubuntu-24.04`, the `if:`
 # (pull_request non-draft, or push), `permissions: {contents: read}`, a timeout in 25..35 (about
 # 1.9x the measured 16 min shard), SHA-pinned actions, no secrets or tokens, the exact strategy
 # (`fail-fast: false`, matrix of 3 shards on a pull_request and 1 on a push), REPEAT_COUNT "1",
 # a parsed coverage property (shards x REPEAT_COUNT = 3 full passes on a pull_request, 1 on a
-# push), and the whole text of the repeat step: loop count, exit-status propagation (any failing iteration fails the job), `--exact`
+# push), the part matrix (exactly 1/N..N/N, each once: every pass runs every part, so one pass is the
+# whole workspace), the `partition completeness` step (I3: scripts/ci-test-parts.sh check, before the
+# build), CARGO_RESOLVER_FEATURE_UNIFICATION=workspace (a `-p` part must build what `--workspace`
+# builds), and the whole text of the repeat step: loop count, exit-status propagation (any failing iteration fails the job), `--exact`
 # and no `--skip` at all (chela#366: the threaded runner runs the same tests as `check`).
-# G13 pins the aggregate job `linux-repeat` (the required check context, so branch protection
-# is unchanged): needs exactly the shard job, `always()` AND the same guard as the shards,
-# fails unless the shard result is `success`, one step, no checkout, cache or secret.
+# G13 pins the aggregate jobs `linux-repeat` and `check` (the required check contexts, so branch
+# protection is unchanged): `linux-repeat` needs exactly the shard job, `check` exactly `check-gates`
+# and `check-test`; `always()` AND the same guard as the jobs they aggregate; red unless every result
+# is `success`, one step, no checkout, cache or secret.
+# G14 pins `check-test`: the part matrix is exactly 1/N..N/N (a literal list, no include/exclude),
+# part K reaches scripts/ci-test.sh as CI_TEST_PARTITION=${{ matrix.part }} (never a literal), and
+# the step is exactly `bash scripts/ci-test.sh`, so over the parts every nextest test runs once.
 # G11 is the structural contract for the whole file (chela#362 fix r2): per job and step, no
 # continue-on-error, only allowlisted `if:` strings, env keys, step keys and `with:` keys, no
 # runner env-file writes in a `run:`, per-job timeout and job set pinned.
@@ -62,7 +74,7 @@
 # on/env/permissions/concurrency, by hash of the full parsed mapping (run, env, with, uses, ...);
 # the workflow files are also loaded
 # with a loader that rejects duplicate YAML keys (M112-M114 prove it).
-# Mutations M1-M126 below prove each rule rejects what it should.
+# Mutations M1-M232 below prove each rule rejects what it should.
 # Plain `python3` (not -I), as in ci/test-guard-workflow.sh; missing PyYAML fails closed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -95,13 +107,38 @@ BENCH_ON = {"pull_request": {"paths": BENCH_PATHS},
             "push": {"branches": ["main"], "paths": BENCH_PATHS}}
 DRAFT_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.draft == false"
 CACHE_USES = re.compile(r"^Swatinem/rust-cache@[0-9a-f]{40}$")
-LR_ID = "linux-repeat-shard"  # the matrix job: one threaded test pass per shard
+LR_ID = "linux-repeat-shard"  # the matrix job: one threaded test pass per shard, in parts
 AGG_ID = "linux-repeat"  # the aggregate job: the required check context
+# chela#43 (CI wall time): `check` is an aggregate of two jobs, like `linux-repeat`.
+GATES_ID = "check-gates"  # every gate and self-test (the former `check` minus its test step)
+TEST_ID = "check-test"  # the nextest suite, one matrix entry per part
+CHECK_ID = "check"  # the aggregate job: the required check context
 LR_IF = ("(github.event_name == 'pull_request' && github.event.pull_request.draft == false)"
          " || github.event_name == 'push'")
 LR_REPEAT = "1"
 LR_MATRIX = "${{ fromJSON(github.event_name == 'pull_request' && '[1,2,3]' || '[1]') }}"
-LR_STRATEGY = {"fail-fast": False, "matrix": {"shard": LR_MATRIX}}
+LR_PARTS = ["1/2", "2/2"]  # packages of the workspace, in 2 halves (scripts/ci-test-parts.sh)
+LR_STRATEGY = {"fail-fast": False, "matrix": {"shard": LR_MATRIX, "part": LR_PARTS}}
+TEST_PARTS = ["1/3", "2/3", "3/3"]  # nextest `--partition hash:K/3`
+TEST_STRATEGY = {"fail-fast": False, "matrix": {"part": TEST_PARTS}}
+PART_RE = re.compile(r"^([1-9][0-9]{0,2})/([1-9][0-9]{0,2})$")
+
+
+def parts_problem(parts):
+    """None when `parts` is exactly 1/N..N/N for one N, each once; else why not (I1, I3)."""
+    if not isinstance(parts, list) or not parts or not all(isinstance(p, str) for p in parts):
+        return f"{parts!r} is not a literal list of 'K/N' strings"
+    found = [PART_RE.match(p) for p in parts]
+    if not all(found):
+        return f"{parts!r} holds an entry that is not 'K/N' (decimal, no sign, no leading zero)"
+    counts = {int(m.group(2)) for m in found}
+    if len(counts) != 1:
+        return f"{parts!r} mixes part counts {sorted(counts)}"
+    n = counts.pop()
+    ks = sorted(int(m.group(1)) for m in found)
+    if ks != list(range(1, n + 1)):
+        return f"{parts!r} is not each of 1/{n}..{n}/{n} exactly once (parts run: {ks})"
+    return None
 LR_MATRIX_RE = re.compile(
     r"^\$\{\{ fromJSON\(github\.event_name == 'pull_request' && '(\[[0-9,]*\])' \|\| '(\[[0-9,]*\])'\) \}\}$")
 LR_PASSES = {"pull_request": 3, "push": 1}  # full test passes per event: shards x REPEAT_COUNT
@@ -121,10 +158,25 @@ AGG_JOB = {
                "env": {"SHARD_RESULT": "${{ needs.linux-repeat-shard.result }}"},
                "run": AGG_RUN}],
 }
-LR_RUN = """failed=0
+# The package selection of a part comes from scripts/ci-test-parts.sh (which proves the table is a
+# partition of the workspace); a selection of fewer than one `-p <name>` pair fails the step
+# rather than falling through to cargo's default (the whole workspace).
+LR_PKGS = """pkgs=$(bash scripts/ci-test-parts.sh packages "$TEST_PART")
+read -r -d '' -a pkg_args <<< "$pkgs" || true
+if [ "${#pkg_args[@]}" -lt 2 ]; then
+  echo "::error::no -p package selection for part $TEST_PART"
+  exit 1
+fi
+"""
+LR_PART_ENV = {"TEST_PART": "${{ matrix.part }}"}
+LR_COMPLETE_STEP = "partition completeness (chela#43)"
+LR_COMPLETE_RUN = "bash scripts/ci-test-parts.sh check"
+LR_BUILD_RUN = LR_PKGS + 'cargo test --locked --no-fail-fast --no-run "${pkg_args[@]}"\n'
+LR_FEATURES = {"CARGO_RESOLVER_FEATURE_UNIFICATION": "workspace"}
+LR_RUN = LR_PKGS + """failed=0
 for i in $(seq 1 "$REPEAT_COUNT"); do
   echo "::group::cargo test run $i of $REPEAT_COUNT"
-  if ! cargo test --workspace --locked --no-fail-fast -- --exact; then
+  if ! cargo test --locked --no-fail-fast "${pkg_args[@]}" -- --exact; then
     echo "::error::cargo test run $i of $REPEAT_COUNT failed"
     failed=$((failed + 1))
   fi
@@ -137,8 +189,42 @@ fi
 """
 SAME_SETUP = ("provision runner", "toolchain", "ensure cargo target cache dir",
               "install tmux for the confined-tmux test")
-CACHE_SAVE_IF = {"check": "${{ github.ref == 'refs/heads/main' }}", LR_ID: "false"}
-CACHE_KEY = "ci-hosted"
+SETUP_JOBS = (GATES_ID, TEST_ID, LR_ID)  # the jobs whose SAME_SETUP steps must be identical
+# job -> (cache save-if, shared-key). Two cache families (chela#43): `ci-hosted-gates` is the clippy
+# and gate-test builds (saved on main by check-gates); `ci-hosted` is the test builds (saved on main
+# by check-test part 1, restored by every check-test part and every linux-repeat-shard).
+CACHE_SAVE_IF = {GATES_ID: "${{ github.ref == 'refs/heads/main' }}",
+                 TEST_ID: "${{ github.ref == 'refs/heads/main' && matrix.part == '1/3' }}",
+                 LR_ID: "false"}
+CACHE_KEY = {GATES_ID: "ci-hosted-gates", TEST_ID: "ci-hosted", LR_ID: "ci-hosted"}
+# The aggregate `check` (the required context): needs both jobs, red unless both succeeded.
+CHECK_IF = "always() && (" + DRAFT_GUARD + ")"
+CHECK_RUN = """failed=0
+if [ "$GATES_RESULT" != "success" ]; then
+  echo "::error::check-gates finished with result: $GATES_RESULT"
+  failed=1
+fi
+if [ "$TEST_RESULT" != "success" ]; then
+  echo "::error::check-test parts finished with result: $TEST_RESULT"
+  failed=1
+fi
+if [ "$failed" -ne 0 ]; then
+  exit 1
+fi
+"""
+CHECK_JOB = {
+    "needs": [GATES_ID, TEST_ID],
+    "if": CHECK_IF,
+    "runs-on": "ubuntu-24.04",
+    "permissions": {"contents": "read"},
+    "timeout-minutes": 5,
+    "steps": [{"name": "require every check part to succeed",
+               "env": {"GATES_RESULT": "${{ needs.check-gates.result }}",
+                       "TEST_RESULT": "${{ needs.check-test.result }}"},
+               "run": CHECK_RUN}],
+}
+TEST_RUN = "bash scripts/ci-test.sh"
+TEST_ENV = {"CHELA_REQUIRE_CONFINEMENT": "1", "CI_TEST_PARTITION": "${{ matrix.part }}"}
 TOKEN_RE = re.compile(r"\bsecrets\b|GITHUB_TOKEN|github\.token|github\[|toJSON\(\s*(github|secrets|env)"
                       r"|\"[A-Za-z-]*-?token\"\s*:", re.I)
 # G11: ci.yml-wide structural contract (chela#362 fix r2). Not a text pin of any one step: for
@@ -147,19 +233,24 @@ TOKEN_RE = re.compile(r"\bsecrets\b|GITHUB_TOKEN|github\.token|github\[|toJSON\(
 WF_KEYS = {"name", "on", True, "permissions", "concurrency", "env", "jobs"}
 WF_ENV = {"PATH"}
 JOB_CONTRACT = {  # job id -> (allowed job keys, allowed job env keys, exact timeout or None)
-    "check": ({"if", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 60),
+    GATES_ID: ({"if", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 60),
+    TEST_ID: ({"if", "permissions", "runs-on", "steps", "timeout-minutes", "strategy"}, set(), 30),
+    CHECK_ID: ({"if", "needs", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 5),
     LR_ID: ({"if", "permissions", "runs-on", "steps", "timeout-minutes", "env", "strategy"},
-            {"CHELA_REQUIRE_CONFINEMENT", "REPEAT_COUNT"}, None),
+            {"CHELA_REQUIRE_CONFINEMENT", "REPEAT_COUNT", "CARGO_RESOLVER_FEATURE_UNIFICATION"}, None),
     AGG_ID: ({"if", "needs", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 5),
     "bench-separation": ({"if", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 5),
 }
-JOB_IFS = {DRAFT_GUARD, "github.event_name == 'pull_request'", LR_IF, AGG_IF}
+JOB_IFS = {DRAFT_GUARD, "github.event_name == 'pull_request'", LR_IF, AGG_IF, CHECK_IF}
 STEP_IFS = set()  # no step-level `if:` is in use; `save-if` is a `with:` input, not an `if:`
 STEP_KEYS = {"name", "run", "uses", "with", "env", "shell"}
 STEP_SHELLS = {"vendor verify (digest + audit share one BLOBS.sha read \u2014 chela#84)": "bash"}
 STEP_ENV = {  # step label (name, else uses) -> allowed step env keys; other steps allow none
-    "cargo test": {"CHELA_REQUIRE_CONFINEMENT"},
+    "cargo test": {"CHELA_REQUIRE_CONFINEMENT", "CI_TEST_PARTITION"},
     "require every shard to succeed": {"SHARD_RESULT"},
+    "require every check part to succeed": {"GATES_RESULT", "TEST_RESULT"},
+    "build test binaries once": {"TEST_PART"},
+    "cargo test repeat": {"TEST_PART"},
     "vendor verify (digest + audit share one BLOBS.sha read \u2014 chela#84)":
         {"EXPECTED_BLOBS_SHA256", "VENDOR_AUDIT_REQUIRE_UPSTREAM"},
     "vendor audit self-test": {"EXPECTED_BLOBS_SHA256"},
@@ -170,7 +261,7 @@ WITH_KEYS = {"actions/checkout": {"persist-credentials", "fetch-depth"},
 ENV_WRITE_OK = set()  # step names whose `run:` may write GITHUB_ENV / GITHUB_PATH / GITHUB_OUTPUT
 ENV_WRITE = re.compile(r"GITHUB_(ENV|PATH|OUTPUT|STATE)\b|::(set-env|add-path|set-output|save-state)")
 LR_ACTION = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
-CARGO_CMD = re.compile(r"\bcargo\s+(fmt|clippy|check|test)\b")
+CARGO_CMD = re.compile(r"\bcargo\s+(fmt|clippy|check|test)\b|\bscripts/ci-test\.sh\b")
 
 # G12 (chela#371, widened in fix round 1): the WHOLE of ci.yml is pinned, not individual fields.
 # For every step of every job, the SHA-256 of its full mapping as PyYAML parsed it
@@ -198,7 +289,7 @@ STEP_PINS_CHECK = {
     'provision runner': '5b52e450bd0fe81e40674375220330dd8bf8b8bfbb56d5efd52e18398a2a9a3d',
     'toolchain': '7e801e9d9bba9f40f8a2200c8f2b38fad1298a287c751a3a0d34c82c8670ccc7',
     'ensure cargo target cache dir': '404d61e9e5bbc3a06d94051ba9662a3a692294785127669d6e7357f96943237f',
-    'cargo cache': 'dca85d2083d84bae48ecc5f1955f3e47cceb503fdcb15f2247de180fb067c5c8',
+    'cargo cache': '7ae6fe3f63d3318ed39713b84aaf264fe666a0cb47b2c4513d852f29705f70f3',
     'install gate dependencies': 'b4a4672a5b25c89226892e6fb27fb97646c8c3c11ee272d446961dfc5d6fbb0b',
     'install tmux for the confined-tmux test': '3e8b248066a9818e39ca420017616de4b18f47b3b03a1f8fa6f5662f5ab8cd6c',
     'workflow injection gate': 'd6ec2abf35e9a5cbf742e6bb29fbff1e44f715457f143f6c21701806495bd17d',
@@ -211,19 +302,19 @@ STEP_PINS_CHECK = {
     'release workflow shape self-test (chela#272)': '6d0265060a56fe0a4e1f1376afc52207ab59ae59b2b04e4638d331fe4c21d04d',
     'release-publish self-test (chela#272)': '9732061635afdfc989a717af5a27d91089c3de1ee47e375d330397d8df17dc7e',
     'ci-provision self-test (CI-HOSTED)': 'e81940dba0b1abb0ca2640ec7c1affe3d26b51e922542255830d40b2128da2cb',
+    'ci-test-parts self-test (chela#43)': 'a253b545b9e639435a22996594a05bf8c3402bcfe8e5a51c84da419c56adafc7',
     'gate-dependency self-test': 'ec9ccee85e0dc0625528cfb4a08b2f413db85aabf228d1891c071b794f5ff724',
     'claim-drift gate': '35a162443a28aa0fc868b610ee2d9849249e47b225c5906337288f4ebc5e1a83',
     'claim-drift self-test': 'd06687bf867a31429ce79729083fe78e340951d037733c6e9d60125f5eaeb5e6',
     'vendored-skills gate': '25e631acfa57f5348160e9a484c53319419a295d2fec035af07e069fe1424730',
     'cargo fmt': 'ea0804a81102e28473dd49c558b22121e1e66fe053b511ed70c400943de1a0f6',
     'cargo clippy': '7fabd9b7a4c79f505e1b10a35cbf2e02f02d5306f07115aaa844891e6e34a76c',
-    'cargo test': '9bd556050357e35112ab45b8fe39ab3dff00c5a56e17b7d4fadfda39df055b06',
     'LOC gate': '92d22d7beb9875832cb79e10957ae4fa9034f94d24f91ee7811199a3fb543414',
     'LOC gate self-test': '9a291462c54d5b3ebec7be219e42777c8034a78f628ad423f9f7563519ab7d7c',
     'busy-paste repro script (chela#876, self-skipping)': '817f9a135c0a57aeeb34db4e41e637a3d007ad9dfa8aa84f4831f31342fa183a',
     'LOC baselines drift check (advisory, chela#574)': 'ad93934f42cae130bf4e71ac6a2c6fc79898bd3d3f301ed8f27190435f4bf6ec',
     'fetch vendored upstreams at their pins': '797ba628b62baba8337c78a728466e97d8b56b6c81523b0fdc11a3d4ac3ae830',
-    'vendor verify (digest + audit share one BLOBS.sha read \u2014 chela#84)': 'dcdece1e897c35d865995bbf78987ee30bc10890100e3277507ad5af3a462cee',
+    'vendor verify (digest + audit share one BLOBS.sha read — chela#84)': 'dcdece1e897c35d865995bbf78987ee30bc10890100e3277507ad5af3a462cee',
     'vendor audit self-test': 'c3b4e1e0828ae58ad255515e24223c825f8fc9e73b41f3a05adbb360ccb003b9',
     'vendor step-ordering red-proof (chela#84)': '2ffef5b0b43f6d11a2fe436eb67581452e5cd8e7d08ac2fecb2edbce06557932',
     'auth negative test (AC4)': 'a3aed73654f699fb269016f52d16aef5bac2dfd999927b0a0ea0ba4d436e9423',
@@ -244,8 +335,9 @@ STEP_PINS_LR = {
     'ensure cargo target cache dir': '404d61e9e5bbc3a06d94051ba9662a3a692294785127669d6e7357f96943237f',
     'cargo cache': 'a772869d3a901600f7d4ae9451bbe53ccb4445df83ff328df96cb68a301038ee',
     'install tmux for the confined-tmux test': '3e8b248066a9818e39ca420017616de4b18f47b3b03a1f8fa6f5662f5ab8cd6c',
-    'build test binaries once': '9a87b50755767226c12b5ba79eb89083ff73b73beff12ca73d9e26be140a1047',
-    'cargo test repeat': 'edbb7d39477aa9bf63d6081278541eb3246195158893df98a3229b1a32be111b',
+    'partition completeness (chela#43)': '69236a6dc1d0ab13d21ebc203c69c04fd1bfe7011b69e51d3e122154d9078b98',
+    'build test binaries once': 'b494c3e336e9bcccd0eb7a310acc319a2fe880ca7ffdfe71bda85c7185d15ff2',
+    'cargo test repeat': '094b1d1387308af08ec9a79abeef5cb1805b39d43e27343d49d26065a0a7c40d',
 }
 STEP_PINS_BENCH = {
     'actions/checkout@11d5960a326750d5838078e36cf38b85af677262': '22103c7b71f6c198d2e5da423880c9e19fe5f4e0322294375aba82cba775082d',
@@ -253,14 +345,28 @@ STEP_PINS_BENCH = {
     'bench separation self-test': '4e542d483669e33a45640f671ade1f539b4a0b20cf86f3c963d0258d504eef9b',
     'bench branch-rule self-test (chela#647)': 'ca5ecec91e02054b141faab5604680bc604a0db6485e9b8cf658f4d37f41eca7',
 }
+STEP_PINS_TEST = {
+    'actions/checkout@11d5960a326750d5838078e36cf38b85af677262': 'e2832866ea44f894dfacfeaba3d6ca66585772cf73fe123d5b5ca6d661db3bf0',
+    'provision runner': '5b52e450bd0fe81e40674375220330dd8bf8b8bfbb56d5efd52e18398a2a9a3d',
+    'toolchain': '7e801e9d9bba9f40f8a2200c8f2b38fad1298a287c751a3a0d34c82c8670ccc7',
+    'ensure cargo target cache dir': '404d61e9e5bbc3a06d94051ba9662a3a692294785127669d6e7357f96943237f',
+    'cargo cache': '169f9a63718cc837a76edca54f9fe91dd4154ed4b79386ea6e4c14767eb6ae9f',
+    'install tmux for the confined-tmux test': '3e8b248066a9818e39ca420017616de4b18f47b3b03a1f8fa6f5662f5ab8cd6c',
+    'cargo test': '6117efd44b10883db3484fad16fd9fdd71d4e5b2d7ad269bc32bb19b6822fd1e',
+}
+STEP_PINS_CHECKAGG = {
+    'require every check part to succeed': '8b44586b7dfc61525c2705123d6a67c7607e7f5e306ae248dc0382fd29d7f920',
+}
 STEP_PINS_AGG = {
     'require every shard to succeed': '8ecc6a26dd2f9f92b9166c382de886689b81bc83487577a52b562d58cfac0ab2',
 }
-STEP_PINS = {"check": STEP_PINS_CHECK, LR_ID: STEP_PINS_LR, AGG_ID: STEP_PINS_AGG,
-             "bench-separation": STEP_PINS_BENCH}
+STEP_PINS = {GATES_ID: STEP_PINS_CHECK, TEST_ID: STEP_PINS_TEST, CHECK_ID: STEP_PINS_CHECKAGG,
+             LR_ID: STEP_PINS_LR, AGG_ID: STEP_PINS_AGG, "bench-separation": STEP_PINS_BENCH}
 JOB_PINS = {
-    'check': 'a2716dab4a783dca855152cfcad03902b92209dcbbfc06e262d80e3af4b3755f',
-    'linux-repeat-shard': 'bae26e2e92dff5ee18a85929cc8399bfc80d6393377f72d0f86f29b4487ad171',
+    'check': '0fb07304cd05819873c0a704466cc3c1fc73d0af36b605cf54f7ca8c423f1b5c',
+    'check-gates': 'a2716dab4a783dca855152cfcad03902b92209dcbbfc06e262d80e3af4b3755f',
+    'check-test': '03c42b2c4f825a8ff563adf80ac10ba5f39fd57ed803147799f59853d69afdb9',
+    'linux-repeat-shard': '959cc6c5486b3866cedf8f60fb3e833cb64a2ef25222e562f05c25cb2d2cce35',
     'linux-repeat': 'ca47b119130ef5c32711e5cb66a063e8cd58d43c0424a333a4f0dca0faae05a2',
     'bench-separation': '22a6287ec143bde79e2f166f61fefb2cde3daca894f2be3194e7785464e0ee70',
 }
@@ -365,7 +471,9 @@ def check(docs):
     ci = docs.get(".github/workflows/ci.yml") or {}
     jobs = ci.get("jobs") or {}
     # G1: the gate jobs exist under their ids, which are their check names (no name: override).
-    for path, jid in ((".github/workflows/ci.yml", "check"),
+    for path, jid in ((".github/workflows/ci.yml", CHECK_ID),
+                      (".github/workflows/ci.yml", GATES_ID),
+                      (".github/workflows/ci.yml", TEST_ID),
                       (".github/workflows/ci.yml", "bench-separation"),
                       (".github/workflows/gate-rules-guard.yml", "gate-rules-guard")):
         job = ((docs.get(path) or {}).get("jobs") or {}).get(jid)
@@ -378,8 +486,11 @@ def check(docs):
     if on != CI_ON:
         found.append(f"G2 ci.yml events changed: {on!r}")
     # G3: the draft guard and the bench-separation guard.
-    if (jobs.get("check") or {}).get("if") != DRAFT_GUARD:
-        found.append(f"G3 check draft guard changed: {(jobs.get('check') or {}).get('if')!r}")
+    for gid in (GATES_ID, TEST_ID):
+        if (jobs.get(gid) or {}).get("if") != DRAFT_GUARD:
+            found.append(f"G3 {gid} draft guard changed: {(jobs.get(gid) or {}).get('if')!r}")
+    if (jobs.get(CHECK_ID) or {}).get("if") != CHECK_IF:
+        found.append(f"G3 check draft guard changed: {(jobs.get(CHECK_ID) or {}).get('if')!r}")
     if (jobs.get("bench-separation") or {}).get("if") != "github.event_name == 'pull_request'":
         found.append("G3 bench-separation guard changed")
     # G4: gate-rules-guard keeps its one trusted trigger.
@@ -406,6 +517,7 @@ def check(docs):
     # never), caching CARGO_TARGET_DIR via cache-directories (an absolute workspaces target is
     # nested by path.join in v2.9.3) and leaving cache-bin off. No other job may cache.
     for gid, want_save in CACHE_SAVE_IF.items():
+        want_key = CACHE_KEY[gid]
         gjob = jobs.get(gid)
         gsteps = gjob.get("steps") if isinstance(gjob, dict) else None
         if not isinstance(gsteps, list):
@@ -421,8 +533,8 @@ def check(docs):
             found.append(f"G7 ci.yml {gid} cache step must have no `if:`, got {cstep.get('if')!r}")
         if cwith.get("save-if") != want_save:
             found.append(f"G7 ci.yml {gid} cache step save-if must be {want_save!r}, got {cwith.get('save-if')!r}")
-        if cwith.get("shared-key") != CACHE_KEY:
-            found.append(f"G7 ci.yml {gid} cache step shared-key must be {CACHE_KEY!r}, got {cwith.get('shared-key')!r}")
+        if cwith.get("shared-key") != want_key:
+            found.append(f"G7 ci.yml {gid} cache step shared-key must be {want_key!r}, got {cwith.get('shared-key')!r}")
         if not CACHE_USES.match(str(cstep.get("uses", ""))):
             found.append(f"G7 ci.yml {gid} cache step uses {cstep.get('uses')!r} is not a 40-hex commit SHA pin")
         ensure_at = next((i for i, s in enumerate(gsteps)
@@ -449,7 +561,7 @@ def check(docs):
             continue
         if any(isinstance(s, dict) and str(s.get("uses", "")).startswith("Swatinem/rust-cache@")
                for s in job.get("steps") or []):
-            found.append(f"G7 ci.yml {jid}: only check and {LR_ID} may use a rust-cache step")
+            found.append(f"G7 ci.yml {jid}: only {sorted(CACHE_SAVE_IF)} may use a rust-cache step")
     # G8: the linux-repeat job can only ever run on a GitHub-hosted VM, with read-only token
     # permissions, no secrets or tokens, a bounded runtime, SHA-pinned actions, and a repeat
     # step whose loop count, exit status, `--exact` and the absence of any `--skip` are pinned (a changed one is a guard
@@ -485,7 +597,19 @@ def check(docs):
                 if len(set(entries)) != len(entries) or len(entries) * int(rc) != LR_PASSES[event]:
                     found.append(f"G8 ci.yml {LR_ID}: coverage: {event} runs {len(set(entries))} shards x "
                                  f"REPEAT_COUNT {rc}, must be {LR_PASSES[event]} full passes")
+        # Coverage, second half: every pass runs EVERY part (the part matrix is exactly 1/N..N/N,
+        # each once), so one pass is the whole workspace. A dropped or repeated part is a hole or
+        # a double run.
+        pproblem = parts_problem(((lr.get("strategy") or {}).get("matrix") or {}).get("part"))
+        if pproblem:
+            found.append(f"G8 ci.yml {LR_ID}: coverage: part matrix {pproblem}")
         lenv = lr.get("env") or {}
+        # A part selects packages with -p; without workspace-wide feature unification it builds a
+        # different feature set than `--workspace` (tests gated on a feature vanish, no failure).
+        for fkey, fval in LR_FEATURES.items():
+            if lenv.get(fkey) != fval:
+                found.append(f"G8 ci.yml {LR_ID}: coverage: env {fkey} must be {fval!r} (a -p part must build "
+                             f"what --workspace builds), got {lenv.get(fkey)!r}")
         if lenv.get("REPEAT_COUNT") != LR_REPEAT:
             found.append(f"G8 ci.yml {LR_ID}: env REPEAT_COUNT must be {LR_REPEAT!r}, got {lenv.get('REPEAT_COUNT')!r}")
         if lenv.get("CHELA_REQUIRE_CONFINEMENT") != "1":
@@ -494,8 +618,24 @@ def check(docs):
         if len(repeat) != 1 or repeat[0].get("run") != LR_RUN:
             found.append(f"G8 ci.yml {LR_ID}: the `cargo test repeat` step must be exactly one step with the pinned "
                          "loop, exit status and `--exact`, with no `--skip` (nothing is skipped)")
-        elif set(repeat[0]) != {"name", "run"}:
-            found.append(f"G8 ci.yml {LR_ID}: the `cargo test repeat` step must have only name and run keys")
+        elif set(repeat[0]) != {"name", "env", "run"} or repeat[0].get("env") != LR_PART_ENV:
+            found.append(f"G8 ci.yml {LR_ID}: the `cargo test repeat` step must have only name, env and run keys, "
+                         f"env exactly {LR_PART_ENV!r} (every part runs ITS part, not a fixed one)")
+        # I3: the completeness step exists once, runs unconditionally before the build, and the build
+        # step selects the same part from the same table.
+        lsteps = [st for st in lr.get("steps") or [] if isinstance(st, dict)]
+        lnames = [st.get("name") for st in lsteps]
+        comp = [st for st in lsteps if st.get("name") == LR_COMPLETE_STEP]
+        if len(comp) != 1 or comp[0].get("run") != LR_COMPLETE_RUN or set(comp[0]) != {"name", "run"}:
+            found.append(f"G8 ci.yml {LR_ID}: coverage: step {LR_COMPLETE_STEP!r} must exist once, with only name and "
+                         f"run, run exactly {LR_COMPLETE_RUN!r} (the partition is checked, not assumed)")
+        elif "build test binaries once" not in lnames or lnames.index(LR_COMPLETE_STEP) > lnames.index("build test binaries once"):
+            found.append(f"G8 ci.yml {LR_ID}: coverage: the partition completeness step must come before the build")
+        build = [st for st in lsteps if st.get("name") == "build test binaries once"]
+        if len(build) != 1 or build[0].get("run") != LR_BUILD_RUN or build[0].get("env") != LR_PART_ENV \
+                or set(build[0]) != {"name", "env", "run"}:
+            found.append(f"G8 ci.yml {LR_ID}: the `build test binaries once` step must select its part with the pinned "
+                         "script call and env, and build exactly the selected packages")
         for step in lr.get("steps") or []:
             use = step.get("uses") if isinstance(step, dict) else None
             if use is not None and not LR_ACTION.match(str(use)):
@@ -516,9 +656,47 @@ def check(docs):
         for st in agg.get("steps") or []:
             if isinstance(st, dict) and "${{" in str(st.get("run", "")):
                 found.append(f"G13 ci.yml {AGG_ID}: a run: text must not interpolate ${{{{ }}}}")
-    # G10: linux-repeat's setup steps are byte-identical to check's (no drift between the two
-    # copies), every checkout drops the token from .git/config, and the vendor audit step gets
-    # its upstreams fetched first and requires thclaws and claw-code (a missing upstream fails).
+    # G13 (chela#43), second aggregate: `check`, the required context, needs exactly `check-gates` and
+    # `check-test`, runs under always() AND the draft guard, and is red unless BOTH results are
+    # `success` (a failed, cancelled or skipped need is red). It reads the results through env, has
+    # no checkout, cache, secret or token.
+    chk = jobs.get(CHECK_ID)
+    if not isinstance(chk, dict):
+        found.append(f"G13 ci.yml: job {CHECK_ID} is missing (the required check context)")
+    else:
+        if chk != CHECK_JOB:
+            found.append(f"G13 ci.yml {CHECK_ID}: the job must be exactly the pinned aggregate of {GATES_ID} and "
+                         f"{TEST_ID}, got {chk!r}")
+        if TOKEN_RE.search(json.dumps(chk)):
+            found.append(f"G13 ci.yml {CHECK_ID}: must not reference secrets, GITHUB_TOKEN, github.token or a token: input")
+        for st in chk.get("steps") or []:
+            if isinstance(st, dict) and "${{" in str(st.get("run", "")):
+                found.append(f"G13 ci.yml {CHECK_ID}: a run: text must not interpolate ${{{{ }}}}")
+    # G14 (chela#43): the nextest parts. check-test runs the whole nextest suite as the part matrix
+    # (1/N..N/N, each once, a literal list), part K passes K/N to scripts/ci-test.sh through env, and
+    # the step is exactly the script call. So over the parts every test runs once, and a dropped,
+    # repeated or fixed part is a failure here, not a silent hole in coverage.
+    tj = jobs.get(TEST_ID)
+    if not isinstance(tj, dict):
+        found.append(f"G14 ci.yml: job {TEST_ID} is missing")
+    else:
+        if tj.get("strategy") != TEST_STRATEGY:
+            found.append(f"G14 ci.yml {TEST_ID}: strategy must be exactly {TEST_STRATEGY!r}, got {tj.get('strategy')!r}")
+        tproblem = parts_problem(((tj.get("strategy") or {}).get("matrix") or {}).get("part"))
+        if tproblem:
+            found.append(f"G14 ci.yml {TEST_ID}: coverage: part matrix {tproblem}")
+        tsteps = [st for st in tj.get("steps") or [] if isinstance(st, dict) and st.get("name") == "cargo test"]
+        if len(tsteps) != 1 or tsteps[0].get("run") != TEST_RUN or tsteps[0].get("env") != TEST_ENV \
+                or set(tsteps[0]) != {"name", "env", "run"}:
+            found.append(f"G14 ci.yml {TEST_ID}: coverage: the `cargo test` step must be exactly one step running "
+                         f"{TEST_RUN!r} with env {TEST_ENV!r} (CI_TEST_PARTITION is the matrix part, never a literal)")
+        if "name" in tj:
+            found.append(f"G14 ci.yml {TEST_ID}: name: override ({tj['name']!r})")
+        if TOKEN_RE.search(json.dumps(tj)):
+            found.append(f"G14 ci.yml {TEST_ID}: must not reference secrets, GITHUB_TOKEN, github.token or a token: input")
+    # G10: the setup steps are byte-identical across check-gates, check-test and linux-repeat-shard (no
+    # drift between the copies), every checkout drops the token from .git/config, and the vendor audit
+    # step gets its upstreams fetched first and requires thclaws and claw-code (a missing upstream fails).
     def step_by_name(jid, name):
         job = jobs.get(jid)
         for st in (job.get("steps") if isinstance(job, dict) else None) or []:
@@ -526,24 +704,25 @@ def check(docs):
                 return st
         return None
     for name in SAME_SETUP:
-        a, b = step_by_name("check", name), step_by_name(LR_ID, name)
-        if a is None or b is None or a.get("run") != b.get("run") or set(a) != set(b):
-            found.append(f"G10 ci.yml: setup step {name!r} must exist in check and {LR_ID} and be identical")
+        copies = [step_by_name(jid, name) for jid in SETUP_JOBS]
+        if any(c is None for c in copies) or any(c.get("run") != copies[0].get("run") or set(c) != set(copies[0])
+                                                 for c in copies):
+            found.append(f"G10 ci.yml: setup step {name!r} must exist in {', '.join(SETUP_JOBS)} and be identical")
     for jid, job in jobs.items():
         for st in (job.get("steps") if isinstance(job, dict) else None) or []:
             if isinstance(st, dict) and str(st.get("uses", "")).startswith("actions/checkout@") \
                     and (st.get("with") or {}).get("persist-credentials") is not False:
                 found.append(f"G10 ci.yml {jid}: actions/checkout must set persist-credentials: false")
-    csteps = [st for st in (jobs.get("check") or {}).get("steps") or [] if isinstance(st, dict)]
+    csteps = [st for st in (jobs.get(GATES_ID) or {}).get("steps") or [] if isinstance(st, dict)]
     names = [st.get("name") for st in csteps]
     fetch_n, vend_n = "fetch vendored upstreams at their pins", "vendor verify (digest + audit share one BLOBS.sha read \u2014 chela#84)"
     if fetch_n not in names or vend_n not in names or names.index(fetch_n) > names.index(vend_n):
-        found.append("G10 ci.yml check: the fetch-upstreams step must exist and come before the vendor verify step")
+        found.append("G10 ci.yml check-gates: the fetch-upstreams step must exist and come before the vendor verify step")
     else:
         if csteps[names.index(fetch_n)].get("run") != "bash scripts/ci-fetch-upstreams.sh":
-            found.append("G10 ci.yml check: the fetch-upstreams step must run bash scripts/ci-fetch-upstreams.sh")
+            found.append("G10 ci.yml check-gates: the fetch-upstreams step must run bash scripts/ci-fetch-upstreams.sh")
         if (csteps[names.index(vend_n)].get("env") or {}).get("VENDOR_AUDIT_REQUIRE_UPSTREAM") != "thclaws,claw-code":
-            found.append("G10 ci.yml check: the vendor verify step must set VENDOR_AUDIT_REQUIRE_UPSTREAM: thclaws,claw-code")
+            found.append("G10 ci.yml check-gates: the vendor verify step must set VENDOR_AUDIT_REQUIRE_UPSTREAM: thclaws,claw-code")
     # G11: the structural contract. Parsed YAML, every job and step; see JOB_CONTRACT above.
     # (a) continue-on-error nowhere. (b) `if:` only from the exact allowlists. (c) env only for
     # allowlisted keys. (d) no run: text that writes the runner env files, unless the step is
@@ -707,15 +886,15 @@ def set_job(jid, key, value):
 
 CI, BENCH = ".github/workflows/ci.yml", ".github/workflows/bench.yml"
 SPLIT = "${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || fromJSON('[\"self-hosted\",\"goko\"]') }}"
-mutate("M1 check on [self-hosted, goko] (main's shape)", CI, set_job("check", "runs-on", GOKO), "not GitHub-hosted")
+mutate("M1 check on [self-hosted, goko] (main's shape)", CI, set_job(GATES_ID, "runs-on", GOKO), "not GitHub-hosted")
 mutate("M2 bench on [self-hosted, goko] (main's shape)", BENCH, set_job("bench", "runs-on", GOKO), "not GitHub-hosted")
-mutate("M3 branches swapped", CI, set_job("check", "runs-on",
+mutate("M3 branches swapped", CI, set_job(GATES_ID, "runs-on",
        "${{ github.event_name != 'pull_request' && 'ubuntu-24.04' || fromJSON('[\"self-hosted\",\"goko\"]') }}"), "not an allowed shape")
-mutate("M4 self-hosted on the pull_request branch", CI, set_job("check", "runs-on",
+mutate("M4 self-hosted on the pull_request branch", CI, set_job(GATES_ID, "runs-on",
        "${{ github.event_name == 'pull_request' && 'self-hosted' || fromJSON('[\"self-hosted\",\"goko\"]') }}"), "not GitHub-hosted")
-mutate("M5 empty pull_request branch (falls through to ||)", CI, set_job("check", "runs-on",
+mutate("M5 empty pull_request branch (falls through to ||)", CI, set_job(GATES_ID, "runs-on",
        "${{ github.event_name == 'pull_request' && '' || fromJSON('[\"self-hosted\",\"goko\"]') }}"), "not GitHub-hosted")
-mutate("M6 runs-on read from vars", CI, set_job("check", "runs-on", "${{ vars.RUNNER }}"), "not an allowed shape")
+mutate("M6 runs-on read from vars", CI, set_job(GATES_ID, "runs-on", "${{ vars.RUNNER }}"), "not an allowed shape")
 mutate("M7 hosted label list with goko", CI, set_job("bench-separation", "runs-on", ["ubuntu-latest", "goko"]), "not GitHub-hosted")
 
 
@@ -738,13 +917,13 @@ def bench_push_hosted(doc):
 mutate("M8 matrix read from vars", ".github/workflows/tui-matrix.yml", tui_vars, "reads vars.OS")
 mutate("M9 matrix list with self-hosted", ".github/workflows/tui-matrix.yml", tui_self, "not GitHub-hosted")
 mutate("M10 pull_request_target job on goko", ".github/workflows/gate-rules-guard.yml", grg_self, "not GitHub-hosted")
-mutate("M11 draft guard dropped", CI, set_job("check", "if", "github.event_name != 'pull_request'"), "G3")
-mutate("M12 check renamed", CI, set_job("check", "name", "Check"), "G1")
+mutate("M11 draft guard dropped", CI, set_job(GATES_ID, "if", "github.event_name != 'pull_request'"), "G3")
+mutate("M12 check renamed", CI, set_job(GATES_ID, "name", "Check"), "G1")
 mutate("M13 bench push moved off goko", BENCH, bench_push_hosted, "G5")
 
 
 def reusable(doc):
-    doc["jobs"]["check"] = {"uses": "./.github/workflows/other.yml"}
+    doc["jobs"][GATES_ID] = {"uses": "./.github/workflows/other.yml"}
 
 
 mutate("M14 reusable workflow job", CI, reusable, "reusable workflow")
@@ -768,7 +947,7 @@ mutate("M18 bench events changed (workflow_dispatch added)", BENCH, add_trigger(
 
 
 def cache_step(doc):
-    return next(s for s in doc["jobs"]["check"]["steps"]
+    return next(s for s in doc["jobs"][GATES_ID]["steps"]
                 if str(s.get("uses", "")).startswith("Swatinem/rust-cache@"))
 
 
@@ -852,25 +1031,25 @@ def add_job(runs_on, **extra):
     return edit
 
 
-mutate("M36 check on the old pull_request/goko split", CI, set_job("check", "runs-on", SPLIT), "G9")
-mutate("M37 check on [self-hosted, goko]", CI, set_job("check", "runs-on", GOKO), "G9")
-mutate("M38 check on a hosted label plus self-hosted", CI, set_job("check", "runs-on", ["ubuntu-24.04", "self-hosted"]), "G9")
-mutate("M39 check on ubuntu-latest (not the literal ubuntu-24.04)", CI, set_job("check", "runs-on", "ubuntu-latest"), "G9")
+mutate("M36 check on the old pull_request/goko split", CI, set_job(GATES_ID, "runs-on", SPLIT), "G9")
+mutate("M37 check on [self-hosted, goko]", CI, set_job(GATES_ID, "runs-on", GOKO), "G9")
+mutate("M38 check on a hosted label plus self-hosted", CI, set_job(GATES_ID, "runs-on", ["ubuntu-24.04", "self-hosted"]), "G9")
+mutate("M39 check on ubuntu-latest (not the literal ubuntu-24.04)", CI, set_job(GATES_ID, "runs-on", "ubuntu-latest"), "G9")
 mutate("M40 bench-separation back on ubuntu-latest", CI, set_job("bench-separation", "runs-on", "ubuntu-latest"), "G9")
 mutate("M41 new push-only job on [self-hosted, goko]", CI,
        add_job(GOKO, **{"if": "github.event_name == 'push'"}), "G9")
 mutate("M42 new job on bare self-hosted", CI, add_job("self-hosted"), "not GitHub-hosted")
 mutate("M43 new job on a custom self-hosted label", CI, add_job("goko-runner-chela"), "G9")
 mutate("M44 new job with the goko split expression", CI, add_job(SPLIT), "G9")
-mutate("M45 check permissions widened", CI, set_job("check", "permissions", {"contents": "write"}), "G9")
-mutate("M46 check permissions dropped", CI, set_job("check", "permissions", None), "G9")
+mutate("M45 check permissions widened", CI, set_job(GATES_ID, "permissions", {"contents": "write"}), "G9")
+mutate("M46 check permissions dropped", CI, set_job(GATES_ID, "permissions", None), "G9")
 mutate("M47 workflow permissions widened", CI, lambda d: d.__setitem__("permissions", {"contents": "read", "id-token": "write"}), "G9")
 mutate("M48 check step reads a secret", CI,
-       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("env", {"T": "${{ secrets.X }}"}), "G9")
+       lambda d: d["jobs"][GATES_ID]["steps"][0].__setitem__("env", {"T": "${{ secrets.X }}"}), "G9")
 mutate("M49 check step reads GITHUB_TOKEN", CI,
-       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("env", {"T": "${{ github.token }} GITHUB_TOKEN"}), "G9")
+       lambda d: d["jobs"][GATES_ID]["steps"][0].__setitem__("env", {"T": "${{ github.token }} GITHUB_TOKEN"}), "G9")
 mutate("M50 self-hosted label hidden in a matrix", CI,
-       lambda d: d["jobs"]["check"].__setitem__("strategy", {"matrix": {"os": ["self-hosted"]}}), "G9")
+       lambda d: d["jobs"][GATES_ID].__setitem__("strategy", {"matrix": {"os": ["self-hosted"]}}), "G9")
 
 # chela#362 fix r1: guards for the repeat step, both cache steps, token references, the setup
 # duplication, persist-credentials and the vendor upstream fetch.
@@ -921,34 +1100,34 @@ mutate("M69 check cache shared-key dropped", CI, lambda d: cache_step(d)["with"]
 mutate("M70 bench-separation gains a cache step", CI,
        lambda d: d["jobs"]["bench-separation"]["steps"].append({"uses": "Swatinem/rust-cache@" + "a" * 40}), "G7")
 mutate("M71 github.token alone in a check step", CI,
-       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("env", {"T": "${{ github.token }}"}), "G9")
+       lambda d: d["jobs"][GATES_ID]["steps"][0].__setitem__("env", {"T": "${{ github.token }}"}), "G9")
 mutate("M72 token: input on a check step", CI,
-       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("with", {"token": "abc"}), "G9")
+       lambda d: d["jobs"][GATES_ID]["steps"][0].__setitem__("with", {"token": "abc"}), "G9")
 mutate("M73 github.token in linux-repeat", CI,
        lambda d: d["jobs"][LR_ID]["steps"][0].__setitem__("env", {"T": "${{ github.token }}"}), "G8")
 mutate("M74 linux-repeat toolchain step drifts from check's", CI,
        lambda d: step_named(d, LR_ID, "toolchain").__setitem__("run", "cargo --version"), "G10")
 mutate("M75 check tmux step drifts from linux-repeat's", CI,
-       lambda d: step_named(d, "check", "install tmux for the confined-tmux test").__setitem__("run", "true"), "G10")
+       lambda d: step_named(d, GATES_ID, "install tmux for the confined-tmux test").__setitem__("run", "true"), "G10")
 mutate("M76 linux-repeat provision step removed", CI,
        lambda d: d["jobs"][LR_ID]["steps"].remove(step_named(d, LR_ID, "provision runner")), "G10")
 mutate("M77 check checkout keeps credentials", CI,
-       lambda d: d["jobs"]["check"]["steps"][0].pop("with"), "G10")
+       lambda d: d["jobs"][GATES_ID]["steps"][0].pop("with"), "G10")
 mutate("M78 linux-repeat checkout persists credentials", CI,
        lambda d: d["jobs"][LR_ID]["steps"][0]["with"].__setitem__("persist-credentials", True), "G10")
 mutate("M79 bench-separation checkout keeps credentials", CI,
        lambda d: d["jobs"]["bench-separation"]["steps"][0]["with"].pop("persist-credentials"), "G10")
 VEND = "vendor verify (digest + audit share one BLOBS.sha read \u2014 chela#84)"
 mutate("M80 vendor verify no longer requires thclaws", CI,
-       lambda d: step_named(d, "check", VEND)["env"].pop("VENDOR_AUDIT_REQUIRE_UPSTREAM"), "G10")
+       lambda d: step_named(d, GATES_ID, VEND)["env"].pop("VENDOR_AUDIT_REQUIRE_UPSTREAM"), "G10")
 mutate("M81 vendor upstream fetch step removed", CI,
-       lambda d: d["jobs"]["check"]["steps"].remove(step_named(d, "check", "fetch vendored upstreams at their pins")), "G10")
+       lambda d: d["jobs"][GATES_ID]["steps"].remove(step_named(d, GATES_ID, "fetch vendored upstreams at their pins")), "G10")
 mutate("M82 vendor upstream fetch moved after the audit", CI,
-       lambda d: d["jobs"]["check"]["steps"].append(
-           d["jobs"]["check"]["steps"].pop(d["jobs"]["check"]["steps"].index(
-               step_named(d, "check", "fetch vendored upstreams at their pins")))), "G10")
+       lambda d: d["jobs"][GATES_ID]["steps"].append(
+           d["jobs"][GATES_ID]["steps"].pop(d["jobs"][GATES_ID]["steps"].index(
+               step_named(d, GATES_ID, "fetch vendored upstreams at their pins")))), "G10")
 mutate("M83 vendor fetch step runs something else", CI,
-       lambda d: step_named(d, "check", "fetch vendored upstreams at their pins").__setitem__("run", "true"), "G10")
+       lambda d: step_named(d, GATES_ID, "fetch vendored upstreams at their pins").__setitem__("run", "true"), "G10")
 
 
 # chela#362 fix r2: G11, the structural contract (delta review A's surviving shapes first).
@@ -966,29 +1145,29 @@ def job_env_add(jid, key, value):
 
 CARGO_TEST, CLIPPY = "cargo test", "cargo clippy"
 mutate("M84 continue-on-error on the linux-repeat job", CI, set_job(LR_ID, "continue-on-error", True), "G11")
-mutate("M85 continue-on-error on the check job", CI, set_job("check", "continue-on-error", True), "G11")
-mutate("M86 continue-on-error on check's cargo clippy", CI, step_set("check", CLIPPY, "continue-on-error", True), "G11")
-mutate("M87 continue-on-error on vendor verify", CI, step_set("check", VEND, "continue-on-error", True), "G11")
+mutate("M85 continue-on-error on the check job", CI, set_job(GATES_ID, "continue-on-error", True), "G11")
+mutate("M86 continue-on-error on check's cargo clippy", CI, step_set(GATES_ID, CLIPPY, "continue-on-error", True), "G11")
+mutate("M87 continue-on-error on vendor verify", CI, step_set(GATES_ID, VEND, "continue-on-error", True), "G11")
 mutate("M88 continue-on-error as an expression", CI,
-       step_set("check", CLIPPY, "continue-on-error", "${{ github.event_name == 'push' }}"), "G11")
-mutate("M89 if: false on check's cargo test", CI, step_set("check", CARGO_TEST, "if", "false"), "G11")
+       step_set(GATES_ID, CLIPPY, "continue-on-error", "${{ github.event_name == 'push' }}"), "G11")
+mutate("M89 if: false on check-test's cargo test", CI, step_set(TEST_ID, CARGO_TEST, "if", "false"), "G11")
 mutate("M90 if: false (string) on the linux-repeat build step", CI, step_set(LR_ID, "build test binaries once", "if", "false"), "G11")
 mutate("M91 job if widened on bench-separation", CI, set_job("bench-separation", "if", "github.event_name != 'push'"), "G11")
 mutate("M92 RUST_TEST_THREADS in linux-repeat env", CI, job_env_add(LR_ID, "RUST_TEST_THREADS", "1"), "G11")
 mutate("M93 BASH_ENV in linux-repeat env", CI, job_env_add(LR_ID, "BASH_ENV", "/tmp/x"), "G11")
-mutate("M94 LD_PRELOAD in a job env on check", CI, job_env_add("check", "LD_PRELOAD", "/tmp/x.so"), "G11")
+mutate("M94 LD_PRELOAD in a job env on check", CI, job_env_add(GATES_ID, "LD_PRELOAD", "/tmp/x.so"), "G11")
 mutate("M95 RUSTFLAGS in the workflow env", CI, lambda d: d["env"].__setitem__("RUSTFLAGS", "--cap-lints allow"), "G11")
 mutate("M96 PATH-like override RUSTC_WRAPPER in a step env", CI,
-       lambda d: step_named(d, "check", CARGO_TEST)["env"].__setitem__("RUSTC_WRAPPER", "true"), "G11")
+       lambda d: step_named(d, TEST_ID, CARGO_TEST)["env"].__setitem__("RUSTC_WRAPPER", "true"), "G11")
 mutate("M97 GITHUB_ACTIONS=false on the vendor verify step", CI,
-       lambda d: step_named(d, "check", VEND)["env"].__setitem__("GITHUB_ACTIONS", "false"), "G11")
+       lambda d: step_named(d, GATES_ID, VEND)["env"].__setitem__("GITHUB_ACTIONS", "false"), "G11")
 mutate("M98 GITHUB_ENV write of REPEAT_COUNT in a new step", CI,
        lambda d: d["jobs"][LR_ID]["steps"].insert(1, {"name": "x", "run": "echo REPEAT_COUNT=1 >> $GITHUB_ENV"}), "G11")
 mutate("M99 GITHUB_PATH write via braces", CI,
-       lambda d: step_set("check", "cargo fmt", "run", 'echo /tmp/evil >> "${GITHUB_PATH}"')(d), "G11")
+       lambda d: step_set(GATES_ID, "cargo fmt", "run", 'echo /tmp/evil >> "${GITHUB_PATH}"')(d), "G11")
 mutate("M100 deprecated ::set-env command", CI,
-       lambda d: step_set("check", "cargo fmt", "run", "echo '::set-env name=A::b'")(d), "G11")
-mutate("M101 check timeout raised to 1000", CI, set_job("check", "timeout-minutes", 1000), "G11")
+       lambda d: step_set(GATES_ID, "cargo fmt", "run", "echo '::set-env name=A::b'")(d), "G11")
+mutate("M101 check timeout raised to 1000", CI, set_job(GATES_ID, "timeout-minutes", 1000), "G11")
 mutate("M102 defaults.run.shell on linux-repeat", CI, set_job(LR_ID, "defaults", {"run": {"shell": "bash {0}"}}), "G11")
 mutate("M103 container on linux-repeat", CI, set_job(LR_ID, "container", "evil:latest"), "G11")
 mutate("M104 needs on linux-repeat", CI, set_job(LR_ID, "needs", ["bench-separation"]), "G11")
@@ -1052,12 +1231,12 @@ mutate("M106 extra rust-cache input (lookup-only)", CI,
        lambda d: lr_cache(d)["with"].__setitem__("lookup-only", "true"), "G11")
 mutate("M107 workflow-level defaults", CI, lambda d: d.__setitem__("defaults", {"run": {"shell": "bash {0}"}}), "G11")
 mutate("M108 github['token'] reference", CI,
-       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("env", {"T": "${{ github['token'] }}"}), "G9")
+       lambda d: d["jobs"][GATES_ID]["steps"][0].__setitem__("env", {"T": "${{ github['token'] }}"}), "G9")
 mutate("M109 toJSON(github) reference", CI,
-       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("env", {"T": "${{ toJSON(github) }}"}), "G9")
+       lambda d: d["jobs"][GATES_ID]["steps"][0].__setitem__("env", {"T": "${{ toJSON(github) }}"}), "G9")
 mutate("M110 github-token: input", CI,
-       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("with", {"github-token": "x"}), "G9")
-mutate("M111 unknown step key (working-directory)", CI, step_set("check", "cargo fmt", "working-directory", "/"), "G11")
+       lambda d: d["jobs"][GATES_ID]["steps"][0].__setitem__("with", {"github-token": "x"}), "G9")
+mutate("M111 unknown step key (working-directory)", CI, step_set(GATES_ID, "cargo fmt", "working-directory", "/"), "G11")
 
 
 # chela#371: duplicate YAML keys (text-level: a parsed dict cannot hold one) and G12.
@@ -1083,30 +1262,234 @@ mutate_text("M112 duplicate timeout-minutes in a job", dup_text("    timeout-min
 mutate_text("M113 duplicate top-level permissions", dup_text("\njobs:\n", "\npermissions:\n  contents: write\n\njobs:\n"))
 mutate_text("M114 duplicate step key (run)", dup_text("      - name: cargo fmt\n", "      - name: cargo fmt\n        run: 'true'\n"))
 mutate("M115 clippy masked with || true", CI,
-       lambda d: step_set("check", CLIPPY, "run", step_named(d, "check", CLIPPY)["run"].rstrip("\n") + " || true\n")(d), "G12")
+       lambda d: step_set(GATES_ID, CLIPPY, "run", step_named(d, GATES_ID, CLIPPY)["run"].rstrip("\n") + " || true\n")(d), "G12")
 mutate("M116 new unpinned `uses: x/y@main` step", CI,
-       lambda d: d["jobs"]["check"]["steps"].append({"uses": "x/y@main"}), "G12")
+       lambda d: d["jobs"][GATES_ID]["steps"].append({"uses": "x/y@main"}), "G12")
 mutate("M117 allowlisted action at a tag, not a SHA", CI,
-       lambda d: d["jobs"]["check"]["steps"][0].__setitem__("uses", "actions/checkout@v4"), "G12")
+       lambda d: d["jobs"][GATES_ID]["steps"][0].__setitem__("uses", "actions/checkout@v4"), "G12")
 mutate("M118 SHA-pinned but not an allowlisted action", CI,
        lambda d: d["jobs"][LR_ID]["steps"].append({"uses": "evil/act@" + "a" * 40}), "G12")
 mutate("M119 edited run text (gate self-test step)", CI,
-       lambda d: step_set("check", "claim-drift gate", "run", step_named(d, "check", "claim-drift gate")["run"] + "echo x\n")(d), "G12")
+       lambda d: step_set(GATES_ID, "claim-drift gate", "run", step_named(d, GATES_ID, "claim-drift gate")["run"] + "echo x\n")(d), "G12")
 mutate("M120 a step reordered", CI,
-       lambda d: d["jobs"]["check"]["steps"].insert(1, d["jobs"]["check"]["steps"].pop(2)), "G12")
+       lambda d: d["jobs"][GATES_ID]["steps"].insert(1, d["jobs"][GATES_ID]["steps"].pop(2)), "G12")
 mutate("M121 linux-repeat build step edited", CI,
        lambda d: step_set(LR_ID, "build test binaries once", "run", "cargo --version\n")(d), "G12")
 
 mutate("M122 literal EXPECTED_BLOBS_SHA256 in place of the repo variable", CI,
-       lambda d: step_named(d, "check", VEND)["env"].__setitem__("EXPECTED_BLOBS_SHA256", "0" * 64), "G12")
+       lambda d: step_named(d, GATES_ID, VEND)["env"].__setitem__("EXPECTED_BLOBS_SHA256", "0" * 64), "G12")
 mutate("M123 CHELA_REQUIRE_CONFINEMENT 0 on cargo test", CI,
-       lambda d: step_named(d, "check", CARGO_TEST)["env"].__setitem__("CHELA_REQUIRE_CONFINEMENT", "0"), "G12")
+       lambda d: step_named(d, TEST_ID, CARGO_TEST)["env"].__setitem__("CHELA_REQUIRE_CONFINEMENT", "0"), "G12")
 mutate("M124 a different 40-hex rust-cache SHA", CI,
        lambda d: cache_step(d).__setitem__("uses", "Swatinem/rust-cache@" + "a" * 40), "G12")
 mutate("M125 edited bench-separation step", CI,
        lambda d: d["jobs"]["bench-separation"]["steps"][-1].__setitem__("run", "echo pwn; " + str(d["jobs"]["bench-separation"]["steps"][-1].get("run", "true"))), "G12")
 mutate("M126 changed job-level permissions on bench-separation", CI,
        lambda d: d["jobs"]["bench-separation"].__setitem__("permissions", {"contents": "read", "actions": "read"}), "G12")
+
+# ---- chela#43 (CI wall time): the check split into check-gates / check-test / check, and the
+# linux-repeat passes into parts. One group per Invariant, each row a mutation the guard must reject.
+
+def test_set(key, value):
+    return set_job(TEST_ID, key, value)
+
+
+def test_part_matrix(parts):
+    return test_set("strategy", {"fail-fast": False, "matrix": {"part": parts}})
+
+
+def step_cache(doc, jid):
+    return next(st for st in doc["jobs"][jid]["steps"] if str(st.get("uses", "")).startswith("Swatinem/rust-cache@"))
+
+
+def lr_part_matrix(parts):
+    return set_job(LR_ID, "strategy", {"fail-fast": False, "matrix": {"shard": LR_MATRIX, "part": parts}})
+
+
+def chk_set(key, value):
+    def edit(doc):
+        doc["jobs"][CHECK_ID][key] = value
+    return edit
+
+
+def chk_step(doc):
+    return doc["jobs"][CHECK_ID]["steps"][0]
+
+
+def test_cargo_step(doc):
+    return step_named(doc, TEST_ID, CARGO_TEST)
+
+
+def lr_env_set(key, value):
+    def edit(doc):
+        doc["jobs"][LR_ID]["env"][key] = value
+    return edit
+
+
+def lr_step_edit(name, key, value):
+    def edit(doc):
+        step_named(doc, LR_ID, name)[key] = value
+    return edit
+
+
+# I1 (coverage unchanged), nextest side: every part runs, each once, with its own K/N.
+mutate("M151 check-test part 3/3 dropped (a third of the tests never run)", CI,
+       test_part_matrix(["1/3", "2/3"]), "G14 ci.yml check-test: coverage: part matrix")
+mutate("M152 check-test part 2/3 repeated, 3/3 gone", CI,
+       test_part_matrix(["1/3", "2/3", "2/3"]), "G14 ci.yml check-test: coverage: part matrix")
+mutate("M153 check-test parts of two different N (1/3, 2/3, 3/4)", CI,
+       test_part_matrix(["1/3", "2/3", "3/4"]), "mixes part counts")
+mutate("M154 check-test part 0/3 (not a part)", CI,
+       test_part_matrix(["0/3", "1/3", "2/3"]), "not 'K/N'")
+mutate("M155 check-test part matrix is an expression, not a literal list", CI,
+       test_part_matrix("${{ fromJSON('[\"1/3\",\"2/3\"]') }}"), "G14 ci.yml check-test: coverage: part matrix")
+mutate("M156 check-test matrix gains include", CI,
+       test_set("strategy", {"fail-fast": False, "matrix": {"part": TEST_PARTS, "include": [{"part": "9/9"}]}}), "G14 ci.yml check-test: strategy")
+mutate("M157 check-test matrix gains exclude (drops a part at run time)", CI,
+       test_set("strategy", {"fail-fast": False, "matrix": {"part": TEST_PARTS, "exclude": [{"part": "3/3"}]}}), "G14 ci.yml check-test: strategy")
+mutate("M158 check-test fail-fast true", CI,
+       test_set("strategy", {"fail-fast": True, "matrix": {"part": TEST_PARTS}}), "G14 ci.yml check-test: strategy")
+mutate("M159 check-test strategy removed (one unpartitioned job, no matrix)", CI,
+       lambda d: d["jobs"][TEST_ID].pop("strategy"), "G14 ci.yml check-test: strategy")
+mutate("M160 check-test passes a fixed partition (every part runs 1/3)", CI,
+       lambda d: test_cargo_step(d)["env"].__setitem__("CI_TEST_PARTITION", "1/3"), "G14 ci.yml check-test: coverage: the `cargo test` step")
+mutate("M161 check-test partition env removed (each part runs everything)", CI,
+       lambda d: test_cargo_step(d)["env"].pop("CI_TEST_PARTITION"), "G14 ci.yml check-test: coverage: the `cargo test` step")
+mutate("M162 check-test runs nextest inline with a filter", CI,
+       lambda d: test_cargo_step(d).__setitem__("run", "cargo nextest run --workspace --partition hash:${{ matrix.part }} -E 'not test(x)'\n"), "G14 ci.yml check-test: coverage: the `cargo test` step")
+mutate("M163 check-test cargo test step masked with || true", CI,
+       lambda d: test_cargo_step(d).__setitem__("run", "bash scripts/ci-test.sh || true"), "G14 ci.yml check-test: coverage: the `cargo test` step")
+mutate("M164 check-test CHELA_REQUIRE_CONFINEMENT dropped", CI,
+       lambda d: test_cargo_step(d)["env"].pop("CHELA_REQUIRE_CONFINEMENT"), "G14 ci.yml check-test: coverage: the `cargo test` step")
+mutate("M165 check-test cargo test step removed", CI,
+       lambda d: d["jobs"][TEST_ID]["steps"].remove(test_cargo_step(d)), "G14 ci.yml check-test: coverage: the `cargo test` step")
+mutate("M166 check-test is skipped on push (draft guard replaced)", CI,
+       test_set("if", "github.event_name == 'pull_request'"), "G3 check-test draft guard changed")
+mutate("M167 check-test job removed", CI, lambda d: d["jobs"].pop(TEST_ID), "G1 .github/workflows/ci.yml")
+mutate("M168 check-test continue-on-error", CI, test_set("continue-on-error", True), "G11")
+mutate("M169 check-test timeout raised", CI, test_set("timeout-minutes", 300), "G11")
+mutate("M170 check-test on self-hosted", CI, test_set("runs-on", GOKO), "not GitHub-hosted")
+mutate("M171 check-test permissions widened", CI, test_set("permissions", {"contents": "write"}), "G9")
+mutate("M172 check-test step reads a secret", CI,
+       lambda d: d["jobs"][TEST_ID]["steps"][0].__setitem__("env", {"T": "${{ secrets.X }}"}), "G14")
+mutate("M173 check-test checkout persists credentials", CI,
+       lambda d: d["jobs"][TEST_ID]["steps"][0]["with"].__setitem__("persist-credentials", True), "G10")
+mutate("M174 check-test toolchain step drifts from check-gates'", CI,
+       lambda d: step_named(d, TEST_ID, "toolchain").__setitem__("run", "cargo --version"), "G10")
+mutate("M175 check-gates provision step drifts from check-test's", CI,
+       lambda d: step_named(d, GATES_ID, "provision runner").__setitem__("run", "true"), "G10")
+mutate("M176 check-test action not SHA-pinned", CI,
+       lambda d: d["jobs"][TEST_ID]["steps"][0].__setitem__("uses", "actions/checkout@v4"), "G12")
+
+# I2 (required contexts unchanged): `check` is red unless both check-gates and every check-test part.
+mutate("M177 aggregate check removed (the required context never reports)", CI, lambda d: d["jobs"].pop(CHECK_ID), "G1 .github/workflows/ci.yml")
+mutate("M178 aggregate check needs only check-gates (test failures never turn it red)", CI, chk_set("needs", [GATES_ID]), "G13 ci.yml check")
+mutate("M179 aggregate check needs only check-test", CI, chk_set("needs", [TEST_ID]), "G13 ci.yml check")
+mutate("M180 aggregate check needs removed (runs at once, reads empty results)", CI, lambda d: d["jobs"][CHECK_ID].pop("needs"), "G13 ci.yml check")
+mutate("M181 aggregate check if without always() (skipped when a part fails)", CI,
+       chk_set("if", DRAFT_GUARD), "G13 ci.yml check")
+mutate("M182 aggregate check if without the draft guard (runs on a draft)", CI, chk_set("if", "always()"), "G13 ci.yml check")
+mutate("M183 aggregate check accepts a skipped test job (only `failure` is red)", CI,
+       lambda d: chk_step(d).__setitem__("run", chk_step(d)["run"].replace('"$TEST_RESULT" != "success"', '"$TEST_RESULT" == "failure"')), "G13 ci.yml check")
+mutate("M184 aggregate check accepts a cancelled gates job (only `failure` is red)", CI,
+       lambda d: chk_step(d).__setitem__("run", chk_step(d)["run"].replace('"$GATES_RESULT" != "success"', '"$GATES_RESULT" == "failure"')), "G13 ci.yml check")
+mutate("M185 aggregate check ignores the test result", CI,
+       lambda d: chk_step(d).__setitem__("run", chk_step(d)["run"].replace('  failed=1\nfi\nif [ "$failed"', '  true\nfi\nif [ "$failed"')), "G13 ci.yml check")
+mutate("M186 aggregate check exits 0", CI,
+       lambda d: chk_step(d).__setitem__("run", chk_step(d)["run"].replace("  exit 1\n", "  exit 0\n")), "G13 ci.yml check")
+mutate("M187 aggregate check reads the wrong need", CI,
+       lambda d: chk_step(d)["env"].__setitem__("TEST_RESULT", "${{ needs.check-gates.result }}"), "G13 ci.yml check")
+mutate("M188 aggregate check interpolates a result inside run:", CI,
+       lambda d: chk_step(d).__setitem__("run", chk_step(d)["run"].replace('"$TEST_RESULT"', '"${{ needs.check-test.result }}"')), "G13 ci.yml check: a run: text must not interpolate")
+mutate("M189 aggregate check renamed (required context lost)", CI, chk_set("name", "check-ok"), "G1 .github/workflows/ci.yml")
+mutate("M190 aggregate check gains a checkout step", CI,
+       lambda d: d["jobs"][CHECK_ID]["steps"].insert(0, {"uses": "actions/checkout@" + "a" * 40}), "G13 ci.yml check")
+mutate("M191 aggregate check continue-on-error", CI, chk_set("continue-on-error", True), "G11")
+mutate("M192 aggregate check on another runner", CI, chk_set("runs-on", "ubuntu-latest"), "G13 ci.yml check")
+mutate("M193 aggregate check step reads a secret", CI,
+       lambda d: chk_step(d)["env"].__setitem__("T", "${{ secrets.X }}"), "G13 ci.yml check")
+mutate("M194 check-gates job removed (its gates never run, check would see an empty need)", CI,
+       lambda d: d["jobs"].pop(GATES_ID), "G1 .github/workflows/ci.yml")
+mutate("M195 check-gates draft guard dropped", CI, set_job(GATES_ID, "if", None), "G3 check-gates draft guard changed")
+mutate("M196 check-gates gains a name override (the check name is the job id)", CI, set_job(GATES_ID, "name", "gates"), "G1 .github/workflows/ci.yml")
+
+# I3 (partition completeness is checked, not assumed), libtest side.
+mutate("M197 linux-repeat part 2/2 dropped (half of every pass never runs)", CI,
+       lr_part_matrix(["1/2"]), "G8 ci.yml linux-repeat-shard: coverage: part matrix")
+mutate("M198 linux-repeat part 1/2 repeated, 2/2 gone", CI,
+       lr_part_matrix(["1/2", "1/2"]), "G8 ci.yml linux-repeat-shard: coverage: part matrix")
+mutate("M199 linux-repeat parts of two different N (1/2, 2/3)", CI,
+       lr_part_matrix(["1/2", "2/3"]), "mixes part counts")
+mutate("M200 linux-repeat part matrix is an expression", CI,
+       lr_part_matrix("${{ fromJSON('[\"1/2\"]') }}"), "G8 ci.yml linux-repeat-shard: coverage: part matrix")
+mutate("M201 linux-repeat matrix has no part axis (every shard runs whole, or none)", CI,
+       set_job(LR_ID, "strategy", {"fail-fast": False, "matrix": {"shard": LR_MATRIX}}), "G8 ci.yml linux-repeat-shard: coverage: part matrix")
+mutate("M202 linux-repeat matrix gains exclude (drops a part at run time)", CI,
+       set_job(LR_ID, "strategy", {"fail-fast": False, "matrix": {"shard": LR_MATRIX, "part": LR_PARTS, "exclude": [{"part": "2/2"}]}}), "G8")
+mutate("M203 completeness step removed", CI,
+       lambda d: d["jobs"][LR_ID]["steps"].remove(step_named(d, LR_ID, LR_COMPLETE_STEP)), "G8 ci.yml linux-repeat-shard: coverage: step")
+mutate("M204 completeness step masked with || true", CI,
+       lr_step_edit(LR_COMPLETE_STEP, "run", LR_COMPLETE_RUN + " || true"), "G8 ci.yml linux-repeat-shard: coverage: step")
+mutate("M205 completeness step runs something else", CI,
+       lr_step_edit(LR_COMPLETE_STEP, "run", "true"), "G8 ci.yml linux-repeat-shard: coverage: step")
+mutate("M206 completeness step made conditional", CI,
+       lr_step_edit(LR_COMPLETE_STEP, "if", "github.event_name == 'push'"), "G8 ci.yml linux-repeat-shard: coverage: step")
+mutate("M207 completeness step moved after the build", CI,
+       lambda d: d["jobs"][LR_ID]["steps"].append(d["jobs"][LR_ID]["steps"].pop(
+           d["jobs"][LR_ID]["steps"].index(step_named(d, LR_ID, LR_COMPLETE_STEP)))), "G8 ci.yml linux-repeat-shard: coverage: the partition completeness step must come before the build")
+mutate("M208 repeat step runs a fixed part (every job runs part 1)", CI,
+       lambda d: step_named(d, LR_ID, "cargo test repeat")["env"].__setitem__("TEST_PART", "1/2"), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
+mutate("M209 repeat step env removed (empty part)", CI,
+       lambda d: step_named(d, LR_ID, "cargo test repeat").pop("env"), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
+mutate("M210 repeat step selects no packages (-p arguments dropped)", CI,
+       lr_run_edit('"${pkg_args[@]}" -- --exact', "-- --exact"), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
+mutate("M211 repeat step no longer fails on an empty package selection", CI,
+       lr_run_edit('if [ "${#pkg_args[@]}" -lt 2 ]; then', "if false; then"), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
+mutate("M212 repeat step selects from the wrong part", CI,
+       lr_run_edit('packages "$TEST_PART"', 'packages 1/2'), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
+mutate("M213 build step builds the whole workspace in every part (not the part)", CI,
+       lr_step_edit("build test binaries once", "run", "cargo test --workspace --locked --no-fail-fast --no-run"), "G8 ci.yml linux-repeat-shard: the `build test binaries once` step")
+mutate("M214 build step env removed", CI,
+       lambda d: step_named(d, LR_ID, "build test binaries once").pop("env"), "G8 ci.yml linux-repeat-shard: the `build test binaries once` step")
+# I1, feature unification: a -p part must build what --workspace builds.
+mutate("M215 feature unification off (a -p part would build a different feature set)", CI,
+       lambda d: d["jobs"][LR_ID]["env"].pop("CARGO_RESOLVER_FEATURE_UNIFICATION"), "G8 ci.yml linux-repeat-shard: coverage: env CARGO_RESOLVER_FEATURE_UNIFICATION")
+mutate("M216 feature unification set to `selected`", CI,
+       lr_env_set("CARGO_RESOLVER_FEATURE_UNIFICATION", "selected"), "G8 ci.yml linux-repeat-shard: coverage: env CARGO_RESOLVER_FEATURE_UNIFICATION")
+mutate("M217 feature unification set to `package`", CI,
+       lr_env_set("CARGO_RESOLVER_FEATURE_UNIFICATION", "package"), "G8 ci.yml linux-repeat-shard: coverage: env CARGO_RESOLVER_FEATURE_UNIFICATION")
+mutate("M218 another env knob in the shard job (RUSTFLAGS)", CI, job_env_add(LR_ID, "RUSTFLAGS", "--cap-lints allow"), "G11")
+mutate("M219 feature unification added to check-test (not on the allowlist there)", CI,
+       job_env_add(TEST_ID, "CARGO_RESOLVER_FEATURE_UNIFICATION", "workspace"), "G11")
+mutate("M220 feature unification turned off through a step env", CI,
+       lambda d: step_named(d, LR_ID, "cargo test repeat")["env"].__setitem__("CARGO_RESOLVER_FEATURE_UNIFICATION", "selected"), "G8")
+
+# I1/I5: passes per event unchanged (3 on a pull_request, 1 on a push) with the parts added.
+mutate("M221 push to main runs 3 passes of 2 parts", CI,
+       set_job(LR_ID, "strategy", {"fail-fast": False, "matrix": {"shard": LR_STRAT % ("[1,2,3]", "[1,2,3]"), "part": LR_PARTS}}), "G8 ci.yml linux-repeat-shard: coverage: push runs 3 shards")
+mutate("M222 a pull_request runs 2 passes of 2 parts", CI,
+       set_job(LR_ID, "strategy", {"fail-fast": False, "matrix": {"shard": LR_STRAT % ("[1,2]", "[1]"), "part": LR_PARTS}}), "G8 ci.yml linux-repeat-shard: coverage: pull_request runs 2 shards")
+mutate("M223 linux-repeat aggregate no longer needs the shard job", CI, agg_set("needs", GATES_ID), "G13")
+
+# I4 (the guards keep their intent): cache families, one per job, with the pinned save rule.
+mutate("M224 check-gates cache shares the test-build key (one family, last saver wins)", CI,
+       lambda d: cache_step(d)["with"].__setitem__("shared-key", "ci-hosted"), "G7 ci.yml check-gates cache step shared-key")
+mutate("M225 check-test cache saves on every ref (PR runs write a cache)", CI,
+       lambda d: step_cache(d, TEST_ID)["with"].__setitem__("save-if", "true"), "G7 ci.yml check-test cache step save-if")
+mutate("M226 check-test cache saves from every part on main (three racing saves)", CI,
+       lambda d: step_cache(d, TEST_ID)["with"].__setitem__("save-if", "${{ github.ref == 'refs/heads/main' }}"), "G7 ci.yml check-test cache step save-if")
+mutate("M227 check-test cache key diverges from linux-repeat-shard's", CI,
+       lambda d: step_cache(d, TEST_ID)["with"].__setitem__("shared-key", "ci-hosted-gates"), "G7 ci.yml check-test cache step shared-key")
+mutate("M228 check-test cache step gated with if", CI,
+       lambda d: step_cache(d, TEST_ID).__setitem__("if", "always()"), "G7 ci.yml check-test cache step must have no `if:`")
+mutate("M229 check-test cache step removed", CI,
+       lambda d: d["jobs"][TEST_ID]["steps"].remove(step_cache(d, TEST_ID)), "G7 ci.yml check-test: expected exactly one")
+mutate("M230 check-test cache step moved after the test run", CI,
+       lambda d: d["jobs"][TEST_ID]["steps"].append(d["jobs"][TEST_ID]["steps"].pop(d["jobs"][TEST_ID]["steps"].index(step_cache(d, TEST_ID)))), "G7 ci.yml check-test cache step must come before the first cargo command")
+mutate("M231 check aggregate gains a cache step", CI,
+       lambda d: d["jobs"][CHECK_ID]["steps"].append({"uses": "Swatinem/rust-cache@" + "a" * 40}), "G7")
+mutate("M232 check-gates reads a token", CI,
+       lambda d: d["jobs"][GATES_ID]["steps"][0].__setitem__("env", {"T": "${{ github.token }}"}), "G9")
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")

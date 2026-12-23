@@ -64,6 +64,9 @@ GUARDED_FILES=(
   tools/release-publish.sh
   scripts/ci-provision.sh
   scripts/ci-test.sh
+  # chela#43: the package partition of the threaded test parts, and its self-test.
+  scripts/ci-test-parts.sh
+  ci/test-ci-test-parts.sh
   ci/provision-toolchain.sh
   # B2-P0: the gate that keeps agent skill trees (.claude/, .codex/) out of the repo.
   ci/test-vendored-skills.sh

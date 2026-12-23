@@ -89,6 +89,7 @@ for own in ci/test-gates-wired.sh ci/test-gate-dependencies.sh scripts/workflow-
            scripts/workflow-ref-write-gate.sh ci/test-workflow-ref-write-gate.sh ci/test-guard-workflow.sh \
            scripts/ci-selftest-scope.sh ci/test-ci-selftest-scope.sh \
            ci/test-runs-on-split.sh scripts/ci-provision.sh scripts/ci-test.sh ci/provision-toolchain.sh \
+           scripts/ci-test-parts.sh ci/test-ci-test-parts.sh \
            ci/test-vendored-skills.sh ci/test-release-workflow.sh \
            ci/test-release-publish.sh tools/release-publish.sh; do
   commit_on "feat/meta-$(basename "$own" | tr -c 'A-Za-z0-9\n' '-')" "$own"
