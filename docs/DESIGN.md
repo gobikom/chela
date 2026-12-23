@@ -469,10 +469,15 @@ resume(session_id) -> session                           # reattach from SQLite s
     `revision` is a number that only rises within one process (it starts again at 1 in a
     new process, also on `--continue`), bumped on every change of the steps, the
     truncation flag or the task, and never on a replay (a client replaces its copy and
-    ignores a lower revision); `task` is the `task_start.task_number` the plan belongs to
-    (no `plan` is emitted before the first `task_start`; a plan restored by `--continue`
-    or a retry is held and emitted just before the first `turn_start`, so `task` is set);
-    `task` is the ownership key: the latest `plan` is kept after its task ends, so a `plan`
+    ignores a lower revision); `task` is the `task_start.task_number` the plan belongs to,
+    or `null` when no `task_start` has been seen. Outside `--session-dir` mode `task` is
+    set, because no `plan` precedes the first `task_start`; a plan restored by `--continue`
+    or a retry is held and emitted just before the first `turn_start`, so it carries the
+    number of the task that is starting. In `--session-dir` (attach) mode `task_start` is
+    never emitted (chela#417), so `task` stays `null` until that is fixed and the held plan
+    goes out at the first `turn_start` with `task: null`; there a client keys on the latest
+    `revision`, since every snapshot is full and the latest wins. Where `task` is set it is
+    the ownership key: the latest `plan` is kept after its task ends, so a `plan`
     whose `task` is older than the current task is history, not the current plan; `turn` is
     the `turn_start.turn` iteration current when that snapshot was emitted, and a replay
     repeats it unchanged (there is no user-turn counter on the wire); `steps[].id` is `s1`, `s2`, ... by position;
@@ -497,10 +502,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     verification that fails after the model reported the `done` phase puts the task phase
     back to `executing`; the plan is re-emitted for that through the observer hook
     `on_task_phase_reopened`, which only the stream observer implements. With a log file in
-    text mode the `plan` events also go to the log; stdout is unchanged. **Replay:** an accepted `attach_hello` is answered by `attach_changed`
-    and then by the latest snapshot unchanged (same `revision`) with `replay: true`; a client
-    that reconnects with `--attach --from-seq n` past the original event still gets it this
-    way, and the attach client itself does not synthesize one. Not in this version:
+    text mode the `plan` events also go to the log; stdout is unchanged.
+    **Replay:** an accepted `attach_hello` is answered by `attach_changed` and then by the
+    latest snapshot unchanged (same `revision`) with `replay: true`. A client that
+    reconnects with `--attach --from-seq n` past the original event still gets it this way;
+    the attach client itself does not synthesize one. Not in this version:
     `tool_call.step_id`. Fixture: `crates/chela-transport/tests/golden/plan_events.jsonl`
     (one session; the test `fixture_matches_the_emitter` pins it byte for byte).
   - **`process_start` discovery metadata (chela#1392, chela#1322).** `skill_count` still
