@@ -3423,10 +3423,10 @@ mod tests_isolation {
         }
     }
 
-    /// A quoted header that is the LAST non-blank line of the stream is a source literal: no
-    /// body ever arrived, so nothing is withheld and no note is written.
+    /// Round 7: a quoted header at the end of the stream is an open block like any other: it is
+    /// masked and the finished result says the rest was withheld.
     #[test]
-    fn r6_a_pending_quoted_header_at_the_end_of_the_stream_is_header_only() {
+    fn r7_a_quoted_header_at_the_end_of_the_stream_is_an_open_block() {
         let mut handle = disarmed_handle(BoundedBuffer::new());
         handle
             .stdout_buf
@@ -3436,7 +3436,13 @@ mod tests_isolation {
         let first = check_handle(&mut handle, 32_768).expect("check");
         let result = finish(&mut handle);
         let all = format!("{}{}", first.output, result.output);
-        assert_eq!(all, "k = '[REDACTED:private-key]'\n\n");
+        assert_eq!(
+            all,
+            format!(
+                "k = '[REDACTED:private-key]{}",
+                chela_transport::scrub::PEM_NO_END_MARKER
+            )
+        );
     }
 
     /// Both streams ending inside a block each get the note.
@@ -3491,6 +3497,48 @@ mod tests_isolation {
                     half.matches("[REDACTED:").count(),
                     half.matches(']').count(),
                     "head {head_len}"
+                );
+            }
+        }
+    }
+
+    // ---- chela#404 round 7: every header is an open block -------------------------------------
+
+    #[test]
+    fn r7_short_wrapped_interposed_glued_and_bare_cr_bodies_leak_nothing_through_the_monitor() {
+        let h = "-----BEGIN PRIVATE KEY-----";
+        let end = "-----END PRIVATE KEY-----";
+        let short = "Zz09Zz\nZz09Zz09\nZz09Zz09Zz\n".repeat(3);
+        let wrapped = "Zz09Zz09Zz09Zz0\n".repeat(6);
+        let spaced = "Zz09Zz09 Zz09Zz09Zz\\\nZz09Zz09 Zz09\n".repeat(3);
+        let url = "Zz-_Zz-_Zz-_Zz-_Zz-_Zz-_Zz-_Zz-_Zz-_Zz-_Zz-_\n".repeat(3);
+        let docs = [
+            format!("x='{h}'\n{short}{end}\nafter\n"),
+            format!("{{\"key\":\"{h}\",\n{wrapped}{end}\nafter\n"),
+            format!("x='{h}'\n\",\n{short}"),
+            format!("x='{h}'\n]\n{spaced}{end}\nafter\n"),
+            format!("echo \"{h}\" Zz09Zz09Zz09\n{url}{end}\nafter\n"),
+            format!("x='{h}'\r{}{end}\rafter\r", "Zz09Zz09\r".repeat(4)),
+            format!("{h}\r{}", "Zz09Zz09Zz09Zz09\r".repeat(4)),
+        ];
+        for (n, input) in docs.iter().enumerate() {
+            for budget in [100usize, 32_768] {
+                let mut handle = disarmed_handle(BoundedBuffer::new());
+                handle.stdout_buf.lock().unwrap().push(input.as_bytes());
+                let mut all = String::new();
+                for _ in 0..10_000 {
+                    let r = check_handle(&mut handle, budget).expect("check");
+                    if r.output.is_empty() {
+                        break;
+                    }
+                    all.push_str(&r.output);
+                }
+                all.push_str(&finish(&mut handle).output);
+                assert!(
+                    !["Zz0", "z09", "09Z", "9Zz", "Zz-", "z-_", "-_Z"]
+                        .iter()
+                        .any(|k| all.contains(k)),
+                    "doc {n} budget {budget}: {all:?}"
                 );
             }
         }

@@ -1497,6 +1497,9 @@ mod tests {
     #[test]
     fn r3_repo_sources_survive_tool_result_apart_from_masked_token_spans() {
         for (name, text) in R3_FILES {
+            // Headers in test literals open blocks (round 7); defuse them so the token
+            // accounting below stays about tokens.
+            let text = &text.replace("-----BEGIN", "-----BEGIM");
             let out = masked(text);
             let markers = out.matches("[REDACTED:").count();
             // Every masked span is a whole token or a bounded key header; nothing else moves.
@@ -1754,12 +1757,15 @@ mod tests {
     }
 
     #[test]
-    fn r4_credential_free_source_with_inline_pem_literals_keeps_every_byte_but_the_header() {
-        let src = "const A: &str = \"-----BEGIN PRIVATE KEY-----\\n\";\nfn main() {\n    println!(\"hi\");\n}\n// a comment, then code\nlet z = 1;\n";
-        let out = masked(src);
+    fn r7_a_credential_free_source_with_a_pem_header_literal_withholds_the_rest_visibly() {
+        let src = "const A: &str = \"-----BEGIN PRIVATE KEY-----\\n\";\nfn main() {\n    println!(\"hi\");\n}\nlet z = 1;\n";
+        // Round 7: a source literal opens a block like any header; the rest is withheld, visibly.
         assert_eq!(
-            out,
-            src.replace("-----BEGIN PRIVATE KEY-----", "[REDACTED:private-key]")
+            masked(src),
+            format!(
+                "const A: &str = \"{}",
+                chela_transport::scrub::PEM_NO_END_MARKER
+            )
         );
     }
 

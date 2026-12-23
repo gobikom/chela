@@ -1617,7 +1617,7 @@ pub const PEM_NO_END_MARKER: &str =
     "[REDACTED:private-key \u{2014} no END marker; rest of output withheld]";
 
 /// Option B switch: `false` makes every header an open block (no inline rule at all).
-const PEM_INLINE_LITERALS: bool = true;
+const PEM_INLINE_LITERALS: bool = false;
 /// How far behind a header its opening quote is looked for.
 const PEM_LOOKBACK: usize = 4 * 1024;
 /// How far ahead a header's closing quote, line end and next non-blank line are looked for.
@@ -5642,11 +5642,11 @@ mod tests {
             credential_scrub(&text),
             format!("cat key\n{PEM_NO_END_MARKER}")
         );
-        // An inline header (a source literal) keeps everything after it.
+        // Round 7: a source literal is no exception, the header opens a block too.
         let src = "let k = \"-----BEGIN PRIVATE KEY-----\\n\";\nlet next = 1;\nfn main() {}\n";
         assert_eq!(
             credential_scrub(src),
-            "let k = \"[REDACTED:private-key]\\n\";\nlet next = 1;\nfn main() {}\n"
+            format!("let k = \"{PEM_NO_END_MARKER}")
         );
     }
 
@@ -5783,26 +5783,6 @@ mod tests {
     }
 
     #[test]
-    fn r4_an_inline_pem_header_masks_the_header_not_the_rest_of_the_source() {
-        let src = "let a = \"-----BEGIN PRIVATE KEY-----\\n\";\nlet b = 2;\nfn main() { run(); }\n";
-        assert_eq!(
-            credential_scrub(src),
-            "let a = \"[REDACTED:private-key]\\n\";\nlet b = 2;\nfn main() { run(); }\n"
-        );
-        let two = "x = '-----BEGIN RSA PRIVATE KEY-----'; y = 1;\n// tail\n";
-        assert_eq!(
-            credential_scrub(two),
-            "x = '[REDACTED:private-key]'; y = 1;\n// tail\n"
-        );
-        // A literal pair still masks through its END (as the display engine pairs them).
-        let pair = "p = \"-----BEGIN PRIVATE KEY-----\\nAAAA\\n-----END PRIVATE KEY-----\"; z\n";
-        assert_eq!(
-            credential_scrub(pair),
-            "p = \"[REDACTED:private-key]\"; z\n"
-        );
-    }
-
-    #[test]
     fn r4_the_carry_masks_segments_until_the_end_marker_and_not_beyond() {
         let mut inside = PemCarry::Clear;
         let out = [
@@ -5871,44 +5851,6 @@ mod tests {
     // ---- chela#404 round 4b: an inline header with no END masks to the end of its string ----
 
     #[test]
-    fn r4b_an_inline_header_without_end_masks_through_the_end_of_its_string() {
-        let b = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
-        // A JSON-escaped dump cut before its END, and one that closes its string.
-        assert_eq!(
-            credential_scrub(&format!(
-                "{{\"k\":\"-----BEGIN PRIVATE KEY-----\\n{b}\\n{b}"
-            )),
-            format!("{{\"k\":\"{PEM_NO_END_MARKER}")
-        );
-        assert_eq!(
-            credential_scrub(&format!(
-                "{{\"k\":\"-----BEGIN PRIVATE KEY-----\\n{b}\\n{b}\",\"x\":1}}"
-            )),
-            "{\"k\":\"[REDACTED:private-key]\",\"x\":1}"
-        );
-        assert_eq!(
-            credential_scrub(&format!(
-                "{{\"k\":\"-----BEGIN PRIVATE KEY-----\\r\\n{b}\\r\\n\",\"x\":1}}"
-            )),
-            "{\"k\":\"[REDACTED:private-key]\",\"x\":1}"
-        );
-        // A space-joined key, and a header glued to its body.
-        assert_eq!(
-            credential_scrub(&format!("KEY=-----BEGIN PRIVATE KEY----- {b} {b}")),
-            format!("KEY={PEM_NO_END_MARKER}")
-        );
-        assert_eq!(
-            credential_scrub(&format!("-----BEGIN PRIVATE KEY-----{b}{b}\nnext line\n")),
-            PEM_NO_END_MARKER
-        );
-        // The literal that opened the string closes it: single quotes.
-        assert_eq!(
-            credential_scrub(&format!("k = '-----BEGIN PRIVATE KEY-----\\n{b}' + z")),
-            "k = '[REDACTED:private-key]' + z"
-        );
-    }
-
-    #[test]
     fn r4b_a_service_account_json_is_masked_full_and_truncated_and_keeps_its_other_fields() {
         let b = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
         let head =
@@ -5927,27 +5869,12 @@ mod tests {
             credential_scrub(&cut),
             format!("{head}\"private_key\":\"{PEM_NO_END_MARKER}")
         );
+        // No END: the block runs to the end of the text, the closing quote does not stop it.
         let closed = format!("{head}\"private_key\":\"-----BEGIN PRIVATE KEY-----\\n{b}\"{tail}");
         assert_eq!(
             credential_scrub(&closed),
-            format!("{head}\"private_key\":\"[REDACTED:private-key]\"{tail}")
+            format!("{head}\"private_key\":\"{PEM_NO_END_MARKER}")
         );
-    }
-
-    #[test]
-    fn r4b_a_source_literal_and_prose_after_a_header_stay_header_only() {
-        for (src, want) in [
-            (
-                "let a = \"-----BEGIN RSA PRIVATE KEY-----\\n\";\nlet b = 2;\n",
-                "let a = \"[REDACTED:private-key]\\n\";\nlet b = 2;\n",
-            ),
-            (
-                "\"-----BEGIN PRIVATE KEY-----\\r\\n\" + rest\n",
-                "\"[REDACTED:private-key]\\r\\n\" + rest\n",
-            ),
-        ] {
-            assert_eq!(credential_scrub(src), want);
-        }
     }
 
     // ---- chela#404 round 5: INLINE needs source-literal evidence, everything else is open ----
@@ -6032,36 +5959,6 @@ mod tests {
         ] {
             let out = credential_scrub(&t);
             assert!(!out.contains("MIIEvQ"), "{t:?}: {out:?}");
-        }
-    }
-
-    #[test]
-    fn r5_a_source_literal_stays_header_or_string_only() {
-        for (src, want) in [
-            (
-                "let a = \"-----BEGIN RSA PRIVATE KEY-----\\n\";\nlet b = 2;\n",
-                "let a = \"[REDACTED:private-key]\\n\";\nlet b = 2;\n",
-            ),
-            (
-                "\"-----BEGIN PRIVATE KEY-----\\r\\n\" + rest\n",
-                "\"[REDACTED:private-key]\\r\\n\" + rest\n",
-            ),
-            (
-                "x = '-----BEGIN RSA PRIVATE KEY-----'; y = 1;\n// tail\n",
-                "x = '[REDACTED:private-key]'; y = 1;\n// tail\n",
-            ),
-            (
-                "p = \"-----BEGIN PRIVATE KEY-----\\nAAAA\\n-----END PRIVATE KEY-----\"; z\n",
-                "p = \"[REDACTED:private-key]\"; z\n",
-            ),
-            // Two literals: the END of the second one does not pair with the first header.
-            (
-                "a = \"-----BEGIN PRIVATE KEY-----\\n\";\nb = \"-----END PRIVATE KEY-----\\n\";\nc\n",
-                "a = \"[REDACTED:private-key]\\n\";\nb = \"-----END PRIVATE KEY-----\\n\";\nc\n",
-            ),
-        ] {
-            assert_eq!(credential_scrub(src), want, "{src:?}");
-            assert_eq!(r5_segmented(src), want, "carry {src:?}");
         }
     }
 
@@ -6159,51 +6056,6 @@ mod tests {
             );
             assert_eq!(r5_segmented(t), r5_plain(&out), "carry case {n}");
         }
-    }
-
-    /// A header that really is a source literal keeps its next lines, whatever they are, as long
-    /// as they carry no body.
-    #[test]
-    fn r6_a_quoted_header_followed_by_code_stays_header_only() {
-        for (src, want) in [
-            (
-                "x = '-----BEGIN PRIVATE KEY-----'\n\nlet y = 2;\nfn main() {}\n",
-                "x = '[REDACTED:private-key]'\n\nlet y = 2;\nfn main() {}\n",
-            ),
-            (
-                "{\"key\":\"-----BEGIN PRIVATE KEY-----\",\n\"other\": 1}\n",
-                "{\"key\":\"[REDACTED:private-key]\",\n\"other\": 1}\n",
-            ),
-            // The header on the last non-blank line: no evidence either way.
-            (
-                "x = '-----BEGIN PRIVATE KEY-----'\n\n\n",
-                "x = '[REDACTED:private-key]'\n\n\n",
-            ),
-        ] {
-            assert_eq!(credential_scrub(src), want, "{src:?}");
-            assert_eq!(r5_segmented(src), want, "carry {src:?}");
-        }
-    }
-
-    #[test]
-    fn r6_the_carry_decides_a_pending_header_on_the_next_non_blank_segment() {
-        let mut st = PemCarry::Clear;
-        let hdr = credential_scrub_carry("k = '-----BEGIN PRIVATE KEY-----'\n", &mut st);
-        assert_eq!(hdr, "k = '[REDACTED:private-key]'\n");
-        assert_eq!(st, PemCarry::Pending);
-        assert_eq!(credential_scrub_carry("\n", &mut st), "\n");
-        assert_eq!(st, PemCarry::Pending);
-        assert_eq!(
-            credential_scrub_carry(&r6_body("", 1, "\n"), &mut st),
-            "[REDACTED:private-key]"
-        );
-        assert_eq!(st, PemCarry::Inside);
-        let mut st = PemCarry::Pending;
-        assert_eq!(
-            credential_scrub_carry("let a = 1;\n", &mut st),
-            "let a = 1;\n"
-        );
-        assert_eq!(st, PemCarry::Clear);
     }
 
     /// Reviewer A's generator idea: quote pairs and apostrophes on the header line, body on the
@@ -6332,5 +6184,93 @@ mod tests {
             r6_body("", 2, "\n")
         );
         assert!(!credential_scrub(&far).contains("MIIEJ9kQ"));
+    }
+
+    // ---- chela#404 round 7: every header is an open block (reviewer A's r6 shapes) -----------
+
+    fn r7_leaks(out: &str) -> bool {
+        ["Zz0", "z09", "09Z", "9Zz", "Zz-", "z-_", "-_Z"]
+            .iter()
+            .any(|n| out.contains(n))
+    }
+
+    /// Body text in the shape `shape`, `n` lines, lines joined with `eol`.
+    fn r7_body(shape: usize, n: usize, eol: &str) -> String {
+        let run = |w: usize, alpha: &str| -> String { alpha.chars().cycle().take(w).collect() };
+        (0..n)
+            .map(|i| match shape {
+                0 => run(6 + i % 10, "Zz09"),
+                1 => run(15, "Zz09"),
+                2 => format!("{} {}\\{}", run(8, "Zz09"), run(9, "Zz09"), run(12, "Zz09")),
+                3 if i == 0 => run(8, "Zz09"),
+                4 if i == 0 => ["\",", "'", "]", "},", "// note", "```"][n % 6].to_string(),
+                7 => run(64, "Zz-_"),
+                _ => run(64, "Zz09"),
+            })
+            .map(|l| format!("{l}{eol}"))
+            .collect()
+    }
+
+    #[test]
+    fn r7_header_open_block_leaks_no_body_whatever_the_shape_of_the_body() {
+        let h = R6_HDR;
+        let end = R6_END;
+        let heads = [
+            format!("x='{h}'"),
+            format!("{{\"key\":\"{h}\","),
+            format!("don't \"{h}\" it's"),
+            format!("echo \"{h}\""),
+            h.to_string(),
+            // The body glued after the closing quote of the header line.
+            format!("x = \"{h}\" ZzZz09Zz09Zz09"),
+        ];
+        let mut docs = 0;
+        for head in &heads {
+            for shape in 0..8 {
+                for (n, eol) in [(1, "\n"), (4, "\n"), (4, "\r\n"), (8, "\r"), (2, "\r")] {
+                    for with_end in [true, false] {
+                        let sep = if eol == "\r" { "\r" } else { "\n" };
+                        let mut t = format!("before{sep}{head}{sep}");
+                        t.push_str(&r7_body(shape, n.max(2), eol));
+                        if with_end {
+                            t.push_str(&format!("{end}{sep}after{sep}"));
+                        }
+                        let out = credential_scrub(&t);
+                        docs += 1;
+                        assert!(!r7_leaks(&out), "shape {shape} {head:?} {eol:?}: {out:?}");
+                        assert_eq!(out.contains("after"), with_end, "{out:?}");
+                        assert_eq!(r5_segmented(&t), r5_plain(&out), "carry {t:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(docs, 480);
+    }
+
+    #[test]
+    fn r7_every_header_is_an_open_block_even_a_source_literal() {
+        for (src, want) in [
+            (
+                "let a = \"-----BEGIN RSA PRIVATE KEY-----\\n\";\nlet b = 2;\n".to_string(),
+                format!("let a = \"{PEM_NO_END_MARKER}"),
+            ),
+            (
+                "p = \"-----BEGIN PRIVATE KEY-----\\nAAAA\\n-----END PRIVATE KEY-----\"; z\n"
+                    .to_string(),
+                "p = \"[REDACTED:private-key]\"; z\n".to_string(),
+            ),
+            (
+                "x = '-----BEGIN PRIVATE KEY-----'\n\nlet y = 2;\n".to_string(),
+                format!("x = '{PEM_NO_END_MARKER}"),
+            ),
+        ] {
+            assert_eq!(credential_scrub(&src), want, "{src:?}");
+            assert_eq!(r5_segmented(&src), r5_plain(&want), "carry {src:?}");
+        }
+        // Round 7: the inline rule is off (option B), `PEM_INLINE_LITERALS = false`.
+        assert_eq!(
+            inline_string_close("'-----BEGIN PRIVATE KEY-----'", 1, 28),
+            None
+        );
     }
 }
