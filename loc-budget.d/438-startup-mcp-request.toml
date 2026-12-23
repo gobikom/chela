@@ -1,0 +1,3 @@
+# chela#438 (agent/ startup MCP request): the init handshake loop in AgentSession now answers claude's early `mcp_message` control_request through the helper extracted from the turn loop (no logic copied); the growth is the helper's signature and docs, the startup-loop branch, and the hoisted events vector. Measured with scripts/loc-gate.sh on base 6e3eeba2 plus this change: chela-providers 12994 to 13006.
+[budgets]
+chela-providers = 12
