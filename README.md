@@ -587,6 +587,7 @@ CLI credentials (`OPENAI_API_KEY`, `TAVILY_API_KEY`, `ANTHROPIC_*`,
 its own `env`, which is applied after the scrub.
 
 `chela mcp list` shows arguments, HTTP origins, token presence and environment key names.
+`chela mcp list --json --show-paths` also adds each stdio server's configured `command` path (opt-in, JSON only; it can reveal local directories, so keep it out of shared logs).
 `chela mcp add NAME` takes `--command COMMAND` (with repeatable `--arg`) or `--url URL`,
 plus optional `--autoload true|false`, `--timeout-secs 1..86400`, and `--replace`.
 `chela mcp remove NAME` deletes a definition. For HTTP servers, `add --url URL`

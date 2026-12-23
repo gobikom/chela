@@ -1179,17 +1179,27 @@ if [ "$f5_ec" -ne 0 ] || ! grep -q "^loc-gate: sum of caps: head 15 (base unavai
   echo "SELF-TEST FAIL: a bad merge-base fragment must be a note (exit $f5_ec), got:"; printf '%s\n' "$f5_out"; exit 1
 fi
 rm -rf "$T"
-# (F6) real tree + a scratch fragment: every real crate still gets an ok line and the sum of
-# caps is the real sum plus the delta (the real tree itself ships no fragments yet).
+# (F6) real tree + its real fragments + a scratch fragment: every real crate still gets an ok
+# line, and the sum of caps is the real base sum plus every real fragment plus the scratch delta.
+# The real loc-budget.d/ is copied as well: without it, a PR that raises a cap through a
+# fragment would be measured against the bare base row here and fail.
 T=$(new_scratch); mkdir -p "$T/scripts"
 cp scripts/loc-gate.sh scripts/loc-count.py "$T/scripts/"; cp loc-budget.toml "$T/"; ln -s "$PWD/crates" "$T/crates"
-put_frag "$T" 100-real.toml '# chela#100: raise two real crates.\n[budgets]\nchela-tools = 11\nchela = 7\n'
+if [ -d loc-budget.d ]; then
+  mkdir -p "$T/loc-budget.d"
+  for f in loc-budget.d/*.toml; do [ -f "$f" ] && cp "$f" "$T/loc-budget.d/"; done
+fi
+put_frag "$T" 999-selftest-scratch.toml '# chela#100: raise two real crates.\n[budgets]\nchela-tools = 11\nchela = 7\n'
 f6_out=$(cd "$T" && scripts/loc-gate.sh 2>&1) \
   || { echo "SELF-TEST FAIL: the real tree plus a fragment must pass, got:"; printf '%s\n' "$f6_out" | tail -8; exit 1; }
 f6_base=$(python3 - <<'PY'
 import re
-body = open("loc-budget.toml").read().split("[budgets]", 1)[1].split("\n[", 1)[0]
-print(sum(int(m.group(1)) for m in re.finditer(r"^[A-Za-z0-9_-]+\s*=\s*(\d+)\s*$", body, re.M)))
+import glob
+row = re.compile(r"^[A-Za-z0-9_-]+\s*=\s*(\d+)\s*$", re.M)
+def rows(path):
+    body = open(path).read().split("[budgets]", 1)[1].split("\n[", 1)[0]
+    return sum(int(m.group(1)) for m in row.finditer(body))
+print(rows("loc-budget.toml") + sum(rows(f) for f in sorted(glob.glob("loc-budget.d/*.toml"))))
 PY
 )
 grep -q "^loc-gate: sum of caps $((f6_base + 18)), measured total " <<<"$f6_out" \
