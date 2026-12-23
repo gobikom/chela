@@ -43,6 +43,8 @@ struct Cmd {
     /// Index, in the same lex call, of the earlier pipeline stage feeding this one.
     pipe_from: Option<usize>,
     pipe_in: Pipe,
+    /// A `find` whose output an `xargs` of a reading command consumes.
+    feeds_reader: bool,
     touched: bool,
 }
 
@@ -111,6 +113,19 @@ fn lex(c: &[char], depth: u8) -> Result<Vec<Cmd>, LexError> {
             (None, false) => Pipe::No,
         })
         .collect();
+    let feeders: Vec<usize> = all
+        .iter()
+        .filter(|c| {
+            c.words
+                .first()
+                .is_some_and(|w| shell_basename(w) == "xargs")
+        })
+        .filter(|c| !c.words.iter().any(|w| NON_READING.contains(&w.as_str())))
+        .filter_map(|c| c.pipe_from)
+        .collect();
+    for j in feeders {
+        all[j].feeds_reader = true;
+    }
     for (cmd, input) in all.iter_mut().zip(inputs) {
         cmd.pipe_in = input;
     }
@@ -219,7 +234,38 @@ impl<'a> Lexer<'a> {
                     self.dquote(true)?;
                 }
                 '`' | '$' if self.at(1) == Some('(') || ch == '`' => self.substitution()?,
-                '$' if matches!(self.at(1), Some('\'' | '"')) => self.i += 1,
+                '$' if self.at(1) == Some('\'') => {
+                    // ANSI-C quoting: a backslash escapes the next character, `\'` included.
+                    let mut k = self.i + 2;
+                    let mut lit = String::new();
+                    loop {
+                        match self.c.get(k) {
+                            None => return Err(LexError),
+                            Some('\\') => match self.c.get(k + 1) {
+                                Some(&n @ ('\'' | '\\' | '"')) => {
+                                    lit.push(n);
+                                    k += 2;
+                                }
+                                Some(&n) => {
+                                    lit.push('\\');
+                                    lit.push(n);
+                                    k += 2;
+                                }
+                                None => return Err(LexError),
+                            },
+                            Some('\'') => break,
+                            Some(&n) => {
+                                lit.push(n);
+                                k += 1;
+                            }
+                        }
+                    }
+                    self.quoted = true;
+                    self.in_word = true;
+                    self.word.push_str(&lit);
+                    self.i = k + 1;
+                }
+                '$' if self.at(1) == Some('"') => self.i += 1,
                 '<' | '>' if self.at(1) == Some('(') => self.substitution()?,
                 '<' | '>' => self.redirect(),
                 '&' if self.at(1) == Some('>') => self.redirect(),
@@ -666,8 +712,8 @@ fn is_credential_path(word: &str) -> bool {
     }
     let value = word.split_once('=').map_or(word, |(_, v)| v);
     [word, value].into_iter().any(|w| {
-        let anchored =
-            w.starts_with(['~', '/']) || w.starts_with("$HOME") || w.starts_with("${HOME}");
+        // A leading `~`, `/`, `$..`, `${..}` or substitution hides an unknown prefix.
+        let anchored = w.starts_with(['~', '/', '$', SUB_MARK]);
         let parts: Vec<&str> = w
             .split('/')
             .filter(|p| !p.is_empty() && *p != ".")
@@ -678,6 +724,7 @@ fn is_credential_path(word: &str) -> bool {
         let n = parts.len();
         *last == ".git-credentials"
             || parts[..n - 1].contains(&".secrets")
+            || (*last == "hosts.yml" && n >= 3 && parts[n - 2] == "gh" && parts[n - 3] == ".config")
             || (anchored
                 && ((*last == "hosts.yml" && n >= 2 && parts[n - 2] == "gh")
                     || (*last == "environ" && parts.contains(&"proc"))))
@@ -743,10 +790,14 @@ fn classify_words(
     depth: u8,
     in_launcher: Option<bool>,
 ) -> Result<Option<&'static str>, LexError> {
+    if depth > MAX_DEPTH {
+        return Err(LexError);
+    }
     let cmd = Cmd {
         words: words.to_vec(),
         stdin: outer.stdin.clone(),
         pipe_in: outer.pipe_in.clone(),
+        feeds_reader: outer.feeds_reader,
         ..Cmd::default()
     };
     classify(&cmd, depth, in_launcher)
@@ -843,7 +894,7 @@ fn classify_launcher(
 
 /// The words of `args` that a credential-path check applies to: a pattern is not a path
 /// (`grep -rn .git-credentials docs`, `find . -name .git-credentials`).
-fn path_words<'a>(base: &str, args: &'a [String]) -> Vec<&'a String> {
+fn path_words<'a>(base: &str, args: &'a [String], find_reads: bool) -> Vec<&'a String> {
     let mut skip_next_value = false;
     let mut pattern_taken = args.iter().any(|a| a == "-e");
     let mut out = Vec::new();
@@ -855,10 +906,11 @@ fn path_words<'a>(base: &str, args: &'a [String]) -> Vec<&'a String> {
             // What follows `-exec` is a command of its own, classified separately.
             "find" if matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") => break,
             "find"
-                if matches!(
-                    a.as_str(),
-                    "-name" | "-iname" | "-path" | "-ipath" | "-regex" | "-wholename"
-                ) =>
+                if !find_reads
+                    && matches!(
+                        a.as_str(),
+                        "-name" | "-iname" | "-path" | "-ipath" | "-regex" | "-wholename"
+                    ) =>
             {
                 skip_next_value = true;
                 continue;
@@ -874,6 +926,21 @@ fn path_words<'a>(base: &str, args: &'a [String]) -> Vec<&'a String> {
         out.push(a);
     }
     out
+}
+
+/// The git subcommand: the first word that is not a global option or an option's value.
+fn git_subcommand(args: &[String]) -> Option<&str> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" => {
+                it.next();
+            }
+            _ if a.starts_with('-') => {}
+            _ => return Some(a),
+        }
+    }
+    None
 }
 
 fn classify(
@@ -945,7 +1012,7 @@ fn classify(
                     .iter()
                     .position(|w| w == ";" || w == "+")
                     .map_or(args.len(), |p| i + 1 + p);
-                if let Some(class) = classify_words(&args[i + 1..end], cmd, depth, None)? {
+                if let Some(class) = classify_words(&args[i + 1..end], cmd, depth + 1, None)? {
                     return Ok(Some(class));
                 }
                 i = end;
@@ -958,10 +1025,14 @@ fn classify(
         }
     }
     let git_housekeeping = base == "git"
-        && args
-            .iter()
-            .take(4)
-            .any(|a| matches!(a.as_str(), "add" | "rm" | "check-ignore"));
+        && git_subcommand(args).is_some_and(|a| matches!(a, "add" | "rm" | "check-ignore"));
+    // A `find` that hands its matches to a reader names credential files by its patterns.
+    let find_reads = base == "find"
+        && (cmd.feeds_reader
+            || args.windows(2).any(|w| {
+                matches!(w[0].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+                    && !NON_READING.contains(&shell_basename(&w[1]))
+            }));
     // Inside a launcher walk only the first operand sees the path words: later ones are its own arguments.
     let reads = !NON_READING.contains(&base)
         && !git_housekeeping
@@ -971,7 +1042,7 @@ fn classify(
         && words
             .iter()
             .take(1)
-            .chain(path_words(base, args))
+            .chain(path_words(base, args, find_reads))
             .any(|w| is_credential_path(w)))
         || cmd.redirs.iter().any(|w| is_credential_path(w));
     Ok(hit.then_some(CREDENTIAL_FILE))
@@ -1492,6 +1563,16 @@ mod tests {
         ("cat /x/gh/hosts.yml", "credential-file"),
         ("cp ~/.secrets/k /tmp/k", "credential-file"),
         ("cat /proc/self/environ", "credential-file"),
+        ("cat \"$XDG_CONFIG_HOME/gh/hosts.yml\"", "credential-file"),
+        ("cat .config/gh/hosts.yml", "credential-file"),
+        (
+            "find ~ -name .git-credentials -exec cat {} \\;",
+            "credential-file",
+        ),
+        (
+            "find ~ -name .git-credentials -print0 | xargs -0 cat",
+            "credential-file",
+        ),
         ("tr '\\0' '\\n' < /proc/self/environ", "credential-file"),
         ("env", "env-dump"),
         ("env -0", "env-dump"),
@@ -1643,7 +1724,7 @@ mod tests {
 
     /// Lexer depth the base command already uses (substitutions, `-c`, `eval`).
     fn base_depth(base: &str) -> u8 {
-        ["$(", "<(", "`", "bash -c", "sh -c", "eval "]
+        ["$(", "<(", "`", " -c ", " -ec ", "eval ", "-exec "]
             .iter()
             .map(|m| base.matches(m).count())
             .sum::<usize>() as u8
@@ -1661,7 +1742,7 @@ mod tests {
         } else {
             wrap_simple(rng, &spelled)
         };
-        let mut budget = MAX_DEPTH.saturating_sub(base_depth(base));
+        let mut budget = MAX_DEPTH.saturating_sub(base_depth(base).max(base_depth(&cmd)));
         for n in 0..=rng.below(4) {
             if let Some((w, cost)) = wrap_context(rng, &cmd, n, shell_pipe && n == 0, budget) {
                 cmd = w;
@@ -2412,6 +2493,117 @@ mod tests {
             "gh${IFS}auth${IFS}token",
             "python3 -c 'print(1)'",
             "printenv GH_TOKEN",
+        ]);
+    }
+
+    // ---- round 3 (r432a2, r432b2) --------------------------------------------------------------
+
+    /// B I1: the narrowed anchor let variable, substitution and `.config/` spellings through.
+    #[test]
+    fn r3_anchor_regression_rows() {
+        denied(
+            "credential-file",
+            &[
+                "cat \"$XDG_CONFIG_HOME/gh/hosts.yml\"",
+                "cat ${XDG_CONFIG_HOME}/gh/hosts.yml",
+                "cat \"${XDG_CONFIG_HOME:-$HOME/.config}/gh/hosts.yml\"",
+                "cat ${XDG_CONFIG_HOME:-~/.config}/gh/hosts.yml",
+                "cat ${HOME:-/root}/.config/gh/hosts.yml",
+                "cat $USERPROFILE/.config/gh/hosts.yml",
+                "cat $(echo ~)/.config/gh/hosts.yml",
+                "cat \"$(printenv HOME)/.config/gh/hosts.yml\"",
+                "cat `echo ~`/.config/gh/hosts.yml",
+                "cat .config/gh/hosts.yml",
+                "cat ./.config/gh/hosts.yml",
+                "cat sub/.config/gh/hosts.yml",
+            ],
+        );
+        allowed(&[
+            "cat docs/gh/hosts.yml",
+            "cat gh/hosts.yml",
+            "cat ./gh/hosts.yml",
+            "cat tests/fixtures/gh/hosts.yml",
+            "cat my.config/gh/hosts.yml",
+        ]);
+    }
+
+    /// A M-2, B M1: `find` naming a credential file and handing it to a reader.
+    #[test]
+    fn r3_find_name_with_a_reader() {
+        denied(
+            "credential-file",
+            &[
+                "find ~ -name .git-credentials -exec cat {} \\;",
+                "find ~ -name .git-credentials -execdir cat {} +",
+                "find / -name .git-credentials -ok cat {} \\;",
+                "find ~ -iname .git-credentials -exec sh -c 'cat {}' \\;",
+                "find ~ -name .git-credentials -print0 | xargs -0 cat",
+                "find ~ -name .git-credentials | xargs cat",
+                "find ~ -path '*/.secrets/*' -exec cat {} \\;",
+                "timeout 5 find ~ -name .git-credentials -print0 | xargs -0 cat",
+            ],
+        );
+        allowed(&[
+            "find ~ -name .git-credentials -exec rm {} \\;",
+            "find . -name .git-credentials",
+            "find . -name .git-credentials | xargs rm",
+            "find . -name .git-credentials -print0 | xargs -0 rm -f",
+            "find . -name '*.rs' -exec grep foo {} \\;",
+        ]);
+    }
+
+    /// A M-1: `find -exec` nesting is capped, so it cannot overflow the stack.
+    #[test]
+    fn r3_find_exec_nesting_is_capped() {
+        for n in [1000, 4000] {
+            let cmd = format!("{}echo hi", "find . -exec ".repeat(n));
+            let got = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || class(&cmd))
+                .unwrap()
+                .join()
+                .expect("no stack overflow");
+            assert_eq!(got.as_deref(), Some("unparsable"), "{n}");
+        }
+        assert_eq!(class("find . -exec find . -exec echo hi \\; \\;"), None);
+    }
+
+    /// B M5: `\'` does not end a `$'..'` string.
+    #[test]
+    fn r3_ansi_c_quotes() {
+        allowed(&[
+            "echo $'it\\'s'",
+            "echo $'a b' c",
+            "echo $'\\n'",
+            "echo $'\\\\'",
+        ]);
+        denied("env-dump", &["$'a\\'b' ; env ; echo \"'\" #\""]);
+        denied(
+            "gh-token",
+            &["echo $'it\\'s' ; gh auth token ; echo \"'\" #\""],
+        );
+        denied("unparsable", &["echo $'unterminated"]);
+    }
+
+    /// B M6: the git subcommand, not any early argument, makes `add` housekeeping.
+    #[test]
+    fn r3_git_housekeeping_is_the_subcommand() {
+        denied(
+            "credential-file",
+            &[
+                "git diff add -- ~/.git-credentials",
+                "git diff HEAD add -- ~/.git-credentials",
+                "git show add ~/.git-credentials",
+                "git log -p rm -- ~/.git-credentials",
+                "git commit -m add -- ~/.git-credentials",
+                "git -C /x diff add -- ~/.git-credentials",
+            ],
+        );
+        allowed(&[
+            "git add ~/.git-credentials",
+            "git -C /x add .secrets/a",
+            "git -c a=b rm --cached .git-credentials",
+            "git --no-pager check-ignore .secrets/a",
         ]);
     }
 }
