@@ -277,13 +277,42 @@ pub enum ConfigProblem {
     Invalid,
 }
 
-/// The model as shown: scrubbed, or `(custom)` when it holds whitespace or is very long, so
-/// an opaque string set in the environment is not echoed.
+/// Model-id families chela routes (see `ProviderKind::detect`) plus the short Claude aliases.
+const MODEL_FAMILIES: [&str; 14] = [
+    "claude-",
+    "gpt-",
+    "o1-",
+    "o3-",
+    "o4-",
+    "glm-",
+    "deepseek-",
+    "grok-",
+    "chatgpt-codex/",
+    "grok-sub/",
+    "opencode/",
+    "chela/",
+    "opus",
+    "sonnet",
+];
+
+/// The model as shown, by allowlist: only a string shaped like a model id of a family chela
+/// routes (at most 64 characters of letters, digits and `._:/-`, no run of 25 or more
+/// letters and digits, which is how a pasted key looks). Anything else is `(custom)`, so an
+/// opaque value set in the environment or the config is never echoed.
 pub fn model_label(raw: &str) -> String {
-    if raw.chars().count() > 100 || raw.contains(char::is_whitespace) {
-        return "(custom)".to_string();
+    let shaped = raw.len() <= 64
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c))
+        && raw
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .all(|run| run.len() <= 24)
+        && (MODEL_FAMILIES.iter().any(|family| raw.starts_with(family)) || raw == "haiku");
+    if shaped {
+        chela_transport::scrub::scrub_one_line(raw)
+    } else {
+        "(custom)".to_string()
     }
-    chela_transport::scrub::scrub_one_line(raw)
 }
 
 /// Help for `chela doctor --help`.
@@ -790,12 +819,35 @@ mod tests {
     }
 
     #[test]
-    fn an_opaque_or_long_model_string_is_not_echoed() {
-        assert_eq!(model_label("gpt-5.5"), "gpt-5.5");
-        assert_eq!(model_label("Bearer abc123"), "(custom)");
-        assert_eq!(model_label(&"a".repeat(101)), "(custom)");
-        assert_eq!(model_label(&"a".repeat(100)), "a".repeat(100));
-        assert_eq!(model_label("a\tb"), "(custom)");
+    fn only_a_model_shaped_string_is_echoed() {
+        for shown in [
+            "gpt-5.5",
+            "claude-sonnet-5",
+            "claude-opus-4-1-20250805",
+            "chatgpt-codex/gpt-5.5",
+            "grok-sub/grok-4.7",
+            "opencode/glm-5.2",
+            "deepseek-v4:latest",
+            "sonnet",
+        ] {
+            assert_eq!(model_label(shown), shown);
+        }
+        let hex40 = "0123456789abcdef0123456789abcdef01234567";
+        let b64 = "c2stYW50LWFwaTAzLXNlY3JldHZhbHVlMTIzNA==";
+        for hidden in [
+            "Bearer abc123",
+            "Bearer-0123456789abcdef0123456789abcdef01234567",
+            "sk-0123456789abcdef",
+            hex40,
+            b64,
+            &format!("gpt-{hex40}"),
+            &format!("claude-{b64}"),
+            "a\tb",
+            "",
+            &format!("gpt-{}", "a-".repeat(40)),
+        ] {
+            assert_eq!(model_label(hidden), "(custom)", "{hidden}");
+        }
     }
 
     #[test]

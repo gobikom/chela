@@ -530,16 +530,39 @@ mod doctor {
         );
     }
 
-    /// r439a L1: an opaque model string from the environment is not echoed.
+    /// r439a L1 and round 2 M1: an opaque model value from the environment or the config is
+    /// not echoed, whatever its shape; a normal model id still is.
     #[test]
     fn doctor_does_not_echo_an_opaque_model_string() {
         let s = Sandbox::new();
         let secret = canary("model");
-        let mut cmd = s.command(&["doctor"]);
-        cmd.env("CHELA_MODEL", format!("Bearer {secret}"));
-        let out = run(cmd, 1);
-        let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
-        assert!(!text.contains(&secret), "{text}");
-        assert!(text.contains("model      (custom)  -> provider"), "{text}");
+        let hex = "0123456789abcdef0123456789abcdef01234567";
+        for value in [
+            format!("Bearer {secret}"),
+            format!("Bearer-{hex}"),
+            format!("sk-{}", &hex[..16]),
+            hex.to_string(),
+            secret.clone(),
+            format!("gpt-{hex}"),
+        ] {
+            let mut cmd = s.command(&["doctor"]);
+            cmd.env("CHELA_MODEL", &value);
+            let out = run(cmd, 1);
+            let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+            assert!(
+                !text.contains(&value) && !text.contains(hex),
+                "{value}: {text}"
+            );
+            assert!(text.contains("model      (custom)  -> provider"), "{text}");
+        }
+        for model in ["claude-sonnet-5", "claude-opus-4-1-20250805"] {
+            let mut cmd = s.command(&["doctor"]);
+            cmd.env("CHELA_MODEL", model);
+            let text = stdout(&run(cmd, 1));
+            assert!(
+                text.contains(&format!("model      {model}  -> provider anthropic")),
+                "{text}"
+            );
+        }
     }
 }
