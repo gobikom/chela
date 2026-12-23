@@ -72,6 +72,7 @@ mod sessions;
 mod supervisor_cli;
 mod supervisor_pool;
 mod tasks_cli;
+mod terminal_ux;
 use outcome::{Reply, Terminal};
 #[cfg(unix)]
 mod plain_input;
@@ -99,7 +100,7 @@ chela — the lean, learning agent harness
 USAGE:
     chela -p <task> [--output-format stream-json] [--model <model>] [--cwd <dir>]
     chela --interactive [--model <model>] [--cwd <dir>]
-    chela login               # writes a credential v1 does NOT consume — see AUTH
+    chela login               # Claude subscription sign-in, used with --auth subscription — see AUTH
     chela login codex         # ChatGPT/Codex subscription device-code login
     chela login grok          # xAI Grok subscription device-code login
     chela logout <claude|codex|grok> [--json]  # Clear chela's stored login for one provider
@@ -126,7 +127,8 @@ USAGE:
     chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
     chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
     chela --self-test [--model ID] [--json]  # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr; --json adds one JSON line on stdout)
-    chela mcp list|add|remove|check|enable|disable|test\n    chela --help | --version
+    chela mcp list|add|remove|check|enable|disable|test\n    chela help [topic]        # a short page, or one section: commands options auth tools exit-codes login-json all
+    chela --help | --version
 
 OPTIONS:
     -p, --prompt <task>       Task to run (required for a one-shot run)
@@ -163,7 +165,7 @@ OPTIONS:
         --gh-token-file <path>  Grant confined Bash a GitHub token from an absolute file path
         --no-gh                Keep confined Bash logged out (default; conflicts with a token file)
         --fallback <m[,m]>    Pre-build extra /model candidates (repeatable; no agent/ models).
-                          chela never switches models automatically (chela#627)
+                          chela never switches models automatically
         --model-registry <path>  Read model aliases and fallback chains from YAML.
                           Default: ~/.config/soul-orchestra/models.lastgood.yaml
         --cwd <dir>           Run with this working directory
@@ -229,7 +231,7 @@ AUTH:
     chela's own or otherwise — unless --auth subscription: then a bare Anthropic model (and
     every Anthropic --fallback candidate) uses the stored OAuth token, and the request is sent
     in Claude Code's shape (identity system line + oauth beta header), which Anthropic
-    requires for that token. Non-Anthropic primaries ignore the flag (chela#247, #473).
+    requires for that token. Non-Anthropic primaries ignore the flag.
     `chela logout <claude|codex|grok>` removes only chela's own stored login (claude also
     accepts anthropic and claude-sub); an API key in the environment or a Claude Code
     credential still signs the provider in, and `--json` reports the state that remains.
@@ -496,9 +498,24 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
     match parsed {
         Ok(Cli::Help) => {
             // Append only to explicit help so legacy parse-error stderr stays byte-identical.
-            print!("{USAGE}\nPROACTIVE ONE-SHOT:\n    -p <task> --proactive --proactive-max-wall <duration>\n    Use -p - to read stdin. STOP exits 8; the wall limit exits 9.\n");
-            print!("{LOGIN_JSON_HELP}");
+            if std::io::stdout().is_terminal() {
+                print!("{}", terminal_ux::short_help());
+            } else {
+                print!("{}", terminal_ux::full_help(USAGE, LOGIN_JSON_HELP));
+            }
             ProcessExitCode::SUCCESS
+        }
+        Ok(Cli::HelpTopic(topic)) => {
+            match terminal_ux::help_topic(topic.as_deref(), USAGE, LOGIN_JSON_HELP) {
+                Ok(text) => {
+                    print!("{text}");
+                    ProcessExitCode::SUCCESS
+                }
+                Err(line) => {
+                    eprintln!("chela: {line}");
+                    exit(ExitCode::PolicyBlock)
+                }
+            }
         }
         Ok(Cli::Version) => {
             println!("chela {}", chela_policy::BUILD_VERSION);
@@ -667,7 +684,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             }
             if matches!(
                 args.first().map(String::as_str),
-                Some("models" | "auth" | "logout")
+                Some("models" | "auth" | "logout" | "help")
             ) || (args.first().is_some_and(|arg| arg == "login")
                 && args.iter().any(|arg| arg == "--json"))
                 || (args.first().is_some_and(|arg| arg == "usage")
@@ -1078,6 +1095,8 @@ struct SuperviseCliOptions {
 #[derive(Debug, PartialEq)]
 enum Cli {
     Help,
+    /// chela#424: `chela help [topic]`.
+    HelpTopic(Option<String>),
     Version,
     Login,
     LoginCodex,
@@ -1221,6 +1240,13 @@ impl Cli {
         if args[0] == "logout" {
             let (target, json) = login_cli::parse_logout(&args[1..])?;
             return Ok(Self::Logout { target, json });
+        }
+        if args[0] == "help" {
+            return match &args[1..] {
+                [] => Ok(Self::HelpTopic(None)),
+                [topic] => Ok(Self::HelpTopic(Some(topic.clone()))),
+                _ => Err("supported: `help [topic]`".into()),
+            };
         }
         if args[0] == "models" {
             return parse_models_status(&args[1..]);
