@@ -501,6 +501,8 @@ impl RedactionPipeline {
                 let incomplete = !segment.ends_with(b"\n");
                 r.redact_with_incomplete_guard(&text, incomplete)
             }
+            // chela#404: no secret loaded, but a cut segment may still end in a credential opener.
+            _ if !segment.ends_with(b"\n") => SecretRedactor::incomplete_credential_guard(&text),
             _ => text,
         };
         redacted.into_bytes()
@@ -1437,7 +1439,8 @@ fn build_finished_result(
         let text = String::from_utf8_lossy(&tail).into_owned();
         let redacted = match &redactor {
             Some(r) if !r.is_empty() => r.redact_with_incomplete_guard(&text, true),
-            _ => text,
+            // chela#404: the final tail may end mid-token even with no secret loaded.
+            _ => SecretRedactor::incomplete_credential_guard(&text),
         };
         combined.extend_from_slice(redacted.as_bytes());
         dropped_final += buf.pending_bytes() + pipe.dropped_bytes();
@@ -1871,6 +1874,23 @@ mod tests {
             !String::from_utf8_lossy(&redacted).contains("sekr"),
             "partial secret prefix must be truncated: {redacted:?}"
         );
+    }
+
+    #[test]
+    fn a_segment_cut_in_a_credential_opener_is_cut_with_or_without_a_secret() {
+        let notice = chela_context::redactor::INCOMPLETE_GUARD_NOTICE;
+        let secrets =
+            std::collections::HashMap::from([("K".to_string(), "sekritvalue".to_string())]);
+        for redactor in [None, Some(SecretRedactor::new(&secrets))] {
+            let cut = RedactionPipeline::redact_segment(&redactor, b"built\nusing ghp_abcdefghij");
+            assert_eq!(
+                String::from_utf8(cut).unwrap(),
+                format!("built\nusing \n{notice}")
+            );
+            // A segment ending in a newline is complete: nothing is cut.
+            let whole = RedactionPipeline::redact_segment(&redactor, b"using ghp_abcdefghij\n");
+            assert_eq!(whole, b"using ghp_abcdefghij\n".to_vec());
+        }
     }
 
     // ---------------- supervisor: start/check/stop (AC1-AC4, AC8, AC14, AC30) ----------------
@@ -2823,6 +2843,22 @@ mod tests_isolation {
             None,
             false,
         )
+    }
+
+    /// chela#404: the final tail of a stream cut mid-token loses the token front, no secret loaded.
+    #[test]
+    fn a_finished_tail_cut_in_a_credential_opener_is_cut() {
+        let mut handle = disarmed_handle(BoundedBuffer::with_caps(4096, 4096));
+        handle
+            .stdout_buf
+            .lock()
+            .unwrap()
+            .push(b"ok\nkey ghp_abcdefghij");
+        let result = finish(&mut handle);
+        assert!(!result.output.contains("ghp_"), "{:?}", result.output);
+        assert!(result
+            .output
+            .contains(chela_context::redactor::INCOMPLETE_GUARD_NOTICE));
     }
 
     fn lines(n: usize, width: usize) -> Vec<u8> {
