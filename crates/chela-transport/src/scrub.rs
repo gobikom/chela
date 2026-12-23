@@ -1566,8 +1566,13 @@ fn credential_labels() -> Vec<&'static str> {
     v
 }
 
+/// A complete ANSI escape: CSI (`\x1b[K`, `\x1b[2K`, `\x1b[?25l`, SGR), OSC (hyperlinks, titles)
+/// or a charset designation.
+const ESC: &str = r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][0-9A-Za-z])";
+
 /// What may stand before an opener: the text start, a non-word character, a JSON-escaped
-/// `\n` `\r` `\t` (as text) or an ANSI SGR sequence. A strict shape also refuses `-` and `.`.
+/// `\n` `\r` `\t` or `\uXXXX` (as text), a URL `%XX` escape or a complete ANSI escape. A strict
+/// shape also refuses `-` and `.`.
 fn shape_regexes() -> &'static [Regex] {
     static COMPILED: OnceLock<Vec<Regex>> = OnceLock::new();
     COMPILED.get_or_init(|| {
@@ -1581,7 +1586,7 @@ fn shape_regexes() -> &'static [Regex] {
                 };
                 let openers: Vec<String> = sh.openers.iter().map(|o| regex::escape(o)).collect();
                 Regex::new(&format!(
-                    r"(?:^|{before}|\\[nrt]|\x1b\[[0-9;]*m)(?P<t>(?:{}){})",
+                    r"(?:^|{before}|\\[nrt]|\\u[0-9a-fA-F]{{4}}|%[0-9a-fA-F]{{2}}|{ESC})(?P<t>(?:{}){})",
                     openers.join("|"),
                     sh.body
                 ))
@@ -1601,101 +1606,48 @@ fn pem_regexes() -> &'static (Regex, Regex) {
     })
 }
 
-/// How far past a PEM header an END marker is looked for.
+/// How far past an INLINE header an END marker is looked for.
 const PEM_END_WINDOW: usize = 32 * 1024;
-/// A header with no END masks at most this many bytes of key-looking body ...
-const PEM_OPEN_MAX_BYTES: usize = 8 * 1024;
-/// ... and this many lines.
-const PEM_OPEN_MAX_LINES: usize = 100;
 
-fn is_b64(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=')
-}
-
-/// Whether the line starting at `at` is key material: a run of base64 characters (long, or
-/// short and `=` padded) or a `Proc-Type:` / `DEK-Info:` style header.
-fn pem_key_line(b: &[u8], at: usize) -> bool {
-    let end = b[at..]
-        .iter()
-        .position(|&c| c == b'\n')
-        .map_or(b.len(), |p| at + p);
-    let line = &b[at..end];
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    if line.len() >= 16 && line.iter().all(|&c| is_b64(c)) {
-        return true;
-    }
-    if !line.is_empty() && line.len() < 16 && line.iter().all(|&c| is_b64(c)) {
-        return line.ends_with(b"=");
-    }
-    let word = line
-        .iter()
-        .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'-')
-        .count();
-    word > 0 && line[word..].starts_with(b": ")
-}
-
-/// End of the key-looking body that follows an unterminated header ending at `from`.
-fn pem_open_end(text: &str, from: usize) -> usize {
-    let b = text.as_bytes();
-    let cap = (from + PEM_OPEN_MAX_BYTES).min(b.len());
-    let (mut i, mut end, mut lines) = (from, from, 0);
-    while i < cap && lines < PEM_OPEN_MAX_LINES {
-        match b[i] {
-            b'\\' if i + 1 < cap && matches!(b[i + 1], b'n' | b'r' | b't') => i += 2,
-            c if is_b64(c) => i += 1,
-            b' ' if i + 17 < cap && b[i + 1..i + 17].iter().all(|&c| is_b64(c)) => i += 1,
-            b'\r' | b'\n' => {
-                // A line break goes on only into another key line (one blank line allowed).
-                let mut next = i;
-                for _ in 0..2 {
-                    while next < b.len() && matches!(b[next], b'\r' | b'\n') {
-                        next += 1;
-                    }
-                    if next >= b.len() || pem_key_line(b, next) {
-                        break;
-                    }
-                }
-                if next >= b.len() || next >= cap || !pem_key_line(b, next) {
-                    break;
-                }
-                lines += 1;
-                i = next;
-            }
-            _ => break,
-        }
-        end = i;
-    }
-    end.min(cap)
-}
-
-fn pem_spans(text: &str, out: &mut Vec<Span>) {
+/// PEM spans. A STANDALONE header (nothing but whitespace after its closing dashes on its
+/// line; any prefix before it is fine: indent, log prefix, `> `, YAML) masks through the
+/// matching END, or to the end of the text when there is none: whatever follows a header on
+/// its own line is key material, so no heuristic about the body lines is needed. An INLINE
+/// header (a source string literal, `"-----BEGIN ...-----\n"`) masks only the header, plus
+/// the BEGIN..END pairing within [`PEM_END_WINDOW`] as the display engine pairs them.
+/// Returns true when a standalone block was left open (no END in `text`).
+fn pem_spans(text: &str, out: &mut Vec<Span>) -> bool {
     let (head, tail) = pem_regexes();
-    let mut at = 0;
+    let (mut at, mut open) = (0, false);
     while let Some(m) = head.find_at(text, at) {
-        let window_end = {
+        let line_end = text[m.end()..]
+            .find('\n')
+            .map_or(text.len(), |p| m.end() + p);
+        let end = if text[m.end()..line_end].trim().is_empty() {
+            match tail.find(&text[m.end()..]) {
+                Some(t) => m.end() + t.end(),
+                None => {
+                    open = true;
+                    text.len()
+                }
+            }
+        } else {
             let mut w = (m.end() + PEM_END_WINDOW).min(text.len());
             while !text.is_char_boundary(w) {
                 w -= 1;
             }
-            w
-        };
-        let end = match tail.find(&text[m.end()..window_end]) {
-            Some(t) => m.end() + t.end(),
-            None => {
-                let mut e = pem_open_end(text, m.end());
-                while !text.is_char_boundary(e) {
-                    e -= 1;
-                }
-                e
-            }
+            tail.find(&text[m.end()..w])
+                .map_or(m.end(), |t| m.end() + t.end())
         };
         out.push(Span {
             range: m.start()..end,
             label: "private-key".to_string(),
             known: false,
         });
-        at = end.max(m.end());
+        at = end;
+        open = open && end == text.len();
     }
+    open
 }
 
 /// A body of only `x` / `X` (`ghp_xxxx…`) or the AWS documentation key is a placeholder,
@@ -1708,12 +1660,17 @@ fn is_placeholder(token: &str, opener_len: usize) -> bool {
 /// Every [`SHAPES`] / PEM span in `text`, on the original bytes.
 #[must_use]
 pub fn credential_spans(text: &str) -> Vec<Span> {
+    credential_spans_open(text).0
+}
+
+/// [`credential_spans`] and whether the text ends inside a standalone PEM block.
+fn credential_spans_open(text: &str) -> (Vec<Span>, bool) {
     let literal = SHAPES
         .iter()
         .flat_map(|s| s.openers.iter())
         .any(|o| text.contains(o));
     if !literal && !text.contains("-----") {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let mut spans = Vec::new();
     if literal {
@@ -1740,10 +1697,33 @@ pub fn credential_spans(text: &str) -> Vec<Span> {
             }
         }
     }
-    if text.contains("-----") {
-        pem_spans(text, &mut spans);
+    let open = text.contains("-----") && pem_spans(text, &mut spans);
+    (spans, open)
+}
+
+/// [`credential_scrub`] for a text that arrives in segments (monitor lines). `inside` carries
+/// "a standalone PEM block is open" across calls: while it is set, everything up to the END
+/// marker is dropped (the marker for the block was already written with its header), so a
+/// header masked in one segment cannot leave its body to the next.
+#[must_use]
+pub fn credential_scrub_carry(text: &str, inside: &mut bool) -> String {
+    let mut text = text;
+    if *inside {
+        match pem_regexes().1.find(text) {
+            None => return String::new(),
+            Some(m) => {
+                *inside = false;
+                text = &text[m.end()..];
+            }
+        }
     }
-    spans
+    let (spans, open) = credential_spans_open(text);
+    *inside = open;
+    if spans.is_empty() {
+        text.to_string()
+    } else {
+        replace_spans(text, spans)
+    }
 }
 
 /// Replace every credential-shaped span in `text` with `[REDACTED:<label>]`; every other
@@ -5444,45 +5424,16 @@ mod tests {
     }
 
     #[test]
-    fn r3_an_unterminated_pem_keeps_the_text_after_its_key_lines() {
+    fn r3_a_standalone_unterminated_pem_masks_to_the_end_and_an_inline_one_masks_its_header() {
         let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
-        let text = format!(
-            "cat key\n-----BEGIN PRIVATE KEY-----\n{body}{body}\n{body}{body}\nBuild finished: 3 tests ok\nmore output\n"
-        );
+        let text = format!("cat key\n-----BEGIN PRIVATE KEY-----\n{body}{body}\nBuild finished\n");
+        assert_eq!(credential_scrub(&text), "cat key\n[REDACTED:private-key]");
+        // An inline header (a source literal) keeps everything after it.
+        let src = "let k = \"-----BEGIN PRIVATE KEY-----\\n\";\nlet next = 1;\nfn main() {}\n";
         assert_eq!(
-            credential_scrub(&text),
-            "cat key\n[REDACTED:private-key]\nBuild finished: 3 tests ok\nmore output\n"
+            credential_scrub(src),
+            "let k = \"[REDACTED:private-key]\\n\";\nlet next = 1;\nfn main() {}\n"
         );
-        // Header and body on one line, then ordinary text on the same line.
-        let one = format!("-----BEGIN PRIVATE KEY----- {body}{body} and then prose");
-        assert_eq!(
-            credential_scrub(&one),
-            "[REDACTED:private-key] and then prose"
-        );
-        // A JSON-escaped dump cut before its END marker.
-        let json = format!("{{\"o\":\"-----BEGIN PRIVATE KEY-----\\n{body}{body}\\n\",\"x\":1}}");
-        assert_eq!(
-            credential_scrub(&json),
-            "{\"o\":\"[REDACTED:private-key]\",\"x\":1}"
-        );
-    }
-
-    #[test]
-    fn r3_an_unterminated_pem_is_bounded_by_lines_and_bytes() {
-        let line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
-        let many = format!(
-            "-----BEGIN PRIVATE KEY-----\n{}tail text\n",
-            format!("{line}\n").repeat(300)
-        );
-        let out = credential_scrub(&many);
-        assert!(out.starts_with("[REDACTED:private-key]"), "{out:.80}");
-        assert!(out.ends_with("tail text\n"));
-        let kept = out.matches(line).count();
-        assert!(
-            kept >= 150,
-            "lines after the 100-line cap stay visible: {kept}"
-        );
-        assert!(out.len() < many.len());
     }
 
     #[test]
@@ -5547,5 +5498,156 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    // ---- chela#404 round 4: standalone vs inline PEM header, escape boundaries ----------------
+
+    /// A PEM dump as a tool prints it: `before`, the block (prefix on every line), `after`.
+    fn r4_pem(
+        prefix: &str,
+        eol: &str,
+        kind: &str,
+        hdr: &str,
+        lines: usize,
+        end: bool,
+    ) -> (String, String) {
+        let key: String = (0..lines)
+            .map(|i| format!("{prefix}MIIEJ9kQ{i:03}{}{eol}", "Zz09".repeat(10)))
+            .collect();
+        let mut t = format!("build ok{eol}{prefix}-----BEGIN {kind}-----{eol}");
+        for h in hdr.lines() {
+            t.push_str(&format!("{prefix}{h}{eol}"));
+        }
+        t.push_str(&key);
+        if end {
+            t.push_str(&format!("{prefix}-----END {kind}-----{eol}after line{eol}"));
+        }
+        (t, format!("build ok{eol}{prefix}[REDACTED:private-key]"))
+    }
+
+    #[test]
+    fn r4_a_standalone_pem_header_masks_to_its_end_whatever_the_body_looks_like() {
+        let hdrs = [
+            "",
+            "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B2C3D\n",
+            "Version: GnuPG v2\n",
+        ];
+        for prefix in ["", "    ", "2026-12-24 INFO ", "> ", "  ", "\t"] {
+            for eol in ["\n", "\r\n"] {
+                for kind in [
+                    "RSA PRIVATE KEY",
+                    "PRIVATE KEY",
+                    "PGP PRIVATE KEY BLOCK",
+                    "OPENSSH PRIVATE KEY",
+                ] {
+                    for hdr in hdrs {
+                        for lines in [1, 3, 150] {
+                            for end in [true, false] {
+                                let (text, start) = r4_pem(prefix, eol, kind, hdr, lines, end);
+                                let out = credential_scrub(&text);
+                                let ctx =
+                                    format!("{prefix:?} {eol:?} {kind} {hdr:?} {lines} {end}");
+                                assert!(!out.contains("MIIEJ9kQ"), "key body visible: {ctx}");
+                                assert!(!out.contains("Zz09"), "key body visible: {ctx}");
+                                if end {
+                                    assert_eq!(
+                                        out,
+                                        format!("{start}{eol}after line{eol}"),
+                                        "{ctx}"
+                                    );
+                                } else {
+                                    assert_eq!(out, start, "{ctx}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r4_an_inline_pem_header_masks_the_header_not_the_rest_of_the_source() {
+        let src = "let a = \"-----BEGIN PRIVATE KEY-----\\n\";\nlet b = 2;\nfn main() { run(); }\n";
+        assert_eq!(
+            credential_scrub(src),
+            "let a = \"[REDACTED:private-key]\\n\";\nlet b = 2;\nfn main() { run(); }\n"
+        );
+        let two = "x = '-----BEGIN RSA PRIVATE KEY-----'; y = 1;\n// tail\n";
+        assert_eq!(
+            credential_scrub(two),
+            "x = '[REDACTED:private-key]'; y = 1;\n// tail\n"
+        );
+        // A literal pair still masks through its END (as the display engine pairs them).
+        let pair = "p = \"-----BEGIN PRIVATE KEY-----\\nAAAA\\n-----END PRIVATE KEY-----\"; z\n";
+        assert_eq!(
+            credential_scrub(pair),
+            "p = \"[REDACTED:private-key]\"; z\n"
+        );
+    }
+
+    #[test]
+    fn r4_the_carry_masks_segments_until_the_end_marker_and_not_beyond() {
+        let mut inside = false;
+        let out = [
+            "ok\n",
+            "-----BEGIN PRIVATE KEY-----\n",
+            "MIIEJ9kQ000\n",
+            "  MIIEJ9kQ001\n",
+            "-----END PRIVATE KEY-----\n",
+            "after\n",
+        ]
+        .map(|seg| credential_scrub_carry(seg, &mut inside))
+        .concat();
+        assert_eq!(out, "ok\n[REDACTED:private-key]\nafter\n");
+        assert!(!inside);
+        let mut inside = false;
+        let open = ["-----BEGIN PRIVATE KEY-----\n", "MIIEJ9kQ000\n"]
+            .map(|seg| credential_scrub_carry(seg, &mut inside))
+            .concat();
+        assert_eq!(open, "[REDACTED:private-key]");
+        assert!(
+            inside,
+            "an unterminated block stays open to the end of the stream"
+        );
+    }
+
+    #[test]
+    fn r4_every_complete_escape_json_unicode_or_url_escape_is_a_boundary() {
+        let a = "J9kQ".repeat(16);
+        for before in [
+            "\x1b[K",
+            "\x1b[2K",
+            "\x1b[?25l",
+            "\x1b[0m",
+            "\x1b(B",
+            "\x1b]8;;http://x\x07",
+            "\x1b]0;title\x1b\\",
+            "\\u0022",
+            "\\u003c",
+            "\\u003D",
+            "%3D",
+            "%20",
+            "%3d",
+        ] {
+            for (label, tok) in [
+                ("github-token", format!("ghp_{a}")),
+                ("api-key", format!("sk-or-v1-{a}")),
+                ("slack-token", format!("xoxb-1-{a}")),
+                ("aws-key-id", format!("AKIA{}", "Q7".repeat(8))),
+            ] {
+                let out = credential_scrub(&format!("{before}{tok} end"));
+                assert_eq!(
+                    out,
+                    format!("{before}[REDACTED:{label}] end"),
+                    "{before:?} {label}"
+                );
+            }
+        }
+        // A bare `%` is a non-word character, a boundary on its own.
+        assert_eq!(
+            credential_scrub(&format!("100%ghp_{}", "J9kQ".repeat(8))),
+            "100%[REDACTED:github-token]"
+        );
     }
 }

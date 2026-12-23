@@ -410,6 +410,9 @@ pub(crate) struct RedactionPipeline {
     /// Set by `take_for_worker` — raw pulls are frozen while a cleanup worker
     /// owns the stream tail (tombstone window between handoff and push_finished).
     worker_owned: bool,
+    /// chela#404: inside a standalone PEM block whose header was already masked; the
+    /// segments up to its END marker are dropped.
+    pem_open: bool,
 }
 
 impl RedactionPipeline {
@@ -425,6 +428,7 @@ impl RedactionPipeline {
             dropped_bytes: 0,
             max_redacted,
             worker_owned: false,
+            pem_open: false,
         }
     }
 
@@ -456,6 +460,7 @@ impl RedactionPipeline {
             dropped_bytes: self.dropped_bytes,
             max_redacted: self.max_redacted,
             worker_owned: false,
+            pem_open: self.pem_open,
         }
     }
 
@@ -494,7 +499,18 @@ impl RedactionPipeline {
     /// Redact one raw segment in full. Complete lines redact plainly; a segment not
     /// ending in `\n` is treated as potentially incomplete so the redactor's
     /// incomplete-guard applies.
+    #[cfg(test)]
     fn redact_segment(redactor: &Option<SecretRedactor>, segment: &[u8]) -> Vec<u8> {
+        Self::redact_segment_carry(redactor, segment, &mut false)
+    }
+
+    /// [`Self::redact_segment`] with the PEM state of the stream: a standalone header masked
+    /// in one segment keeps masking until its END (chela#404).
+    fn redact_segment_carry(
+        redactor: &Option<SecretRedactor>,
+        segment: &[u8],
+        pem_open: &mut bool,
+    ) -> Vec<u8> {
         let text = String::from_utf8_lossy(segment).into_owned();
         let incomplete = !segment.ends_with(b"\n");
         let redacted = match redactor {
@@ -504,7 +520,7 @@ impl RedactionPipeline {
         };
         // chela#404: mask credential shapes on the WHOLE segment, before the queue is paged
         // by byte budget, so a page boundary can never split an unmasked token.
-        chela_transport::scrub::credential_scrub(&redacted).into_bytes()
+        chela_transport::scrub::credential_scrub_carry(&redacted, pem_open).into_bytes()
     }
 
     /// Drain up to `budget` redacted bytes. Step A of the per-check loop.
@@ -1268,7 +1284,11 @@ fn check_handle(handle: &mut MonitorHandle, budget: usize) -> Result<MonitorChec
             };
             let segment = buf.read_abs(pipe.raw_cursor(), len);
             // Step C: redact the FULL segment.
-            let redacted = RedactionPipeline::redact_segment(&handle.redactor, &segment);
+            let redacted = RedactionPipeline::redact_segment_carry(
+                &handle.redactor,
+                &segment,
+                &mut pipe.pem_open,
+            );
             // Step D: queue under the cap.
             pipe.queue_redacted(&redacted);
             pipe.advance_raw(len);
@@ -1467,7 +1487,8 @@ fn build_finished_result(
             // chela#404: the final tail may end mid-token even with no secret loaded.
             _ => SecretRedactor::incomplete_credential_guard(&text),
         };
-        let redacted = chela_transport::scrub::credential_scrub(&redacted);
+        let redacted =
+            chela_transport::scrub::credential_scrub_carry(&redacted, &mut pipe.pem_open);
         combined.extend_from_slice(redacted.as_bytes());
         dropped_final += buf.pending_bytes() + pipe.dropped_bytes();
     }
@@ -3063,6 +3084,148 @@ mod tests_isolation {
             seeds.len()
         );
         assert!(tokens > 100);
+    }
+
+    // ---- chela#404 round 4: a multi-line private key through the real monitor paging -------
+
+    /// `cat key.pem`: all lines pushed, every page read through `check_handle` and `tool_result`.
+    fn r4_view(input: &str, budget: usize) -> (Vec<String>, String) {
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        handle.stdout_buf.lock().unwrap().push(input.as_bytes());
+        let mut pages = Vec::new();
+        for _ in 0..100_000 {
+            let r = check_handle(&mut handle, budget).expect("check");
+            if r.output.is_empty() {
+                break;
+            }
+            pages.push(r.output);
+        }
+        let seen: String = pages
+            .iter()
+            .map(|p| {
+                chela_context::ConversationMessage::tool_result(
+                    "i",
+                    "monitor_check",
+                    p.as_str(),
+                    false,
+                )
+                .plain_text()
+            })
+            .collect();
+        (pages, seen)
+    }
+
+    fn r4_key(prefix: &str, eol: &str, hdr: &str, lines: usize, end: bool) -> String {
+        let mut t = format!("before{eol}{prefix}-----BEGIN RSA PRIVATE KEY-----{eol}");
+        for h in hdr.lines() {
+            t.push_str(&format!("{prefix}{h}{eol}"));
+        }
+        for i in 0..lines {
+            t.push_str(&format!("{prefix}MIIEJ9kQ{i:03}{}{eol}", "Zz09".repeat(10)));
+        }
+        if end {
+            t.push_str(&format!(
+                "{prefix}-----END RSA PRIVATE KEY-----{eol}after{eol}"
+            ));
+        }
+        t
+    }
+
+    #[test]
+    fn r4_cat_key_pem_leaks_no_body_through_check_handle_at_any_budget() {
+        let hdr = "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B2C3D\n";
+        let cases = [
+            ("plain", r4_key("", "\n", "", 25, true)),
+            ("crlf", r4_key("", "\r\n", "", 25, true)),
+            ("indented", r4_key("    ", "\n", "", 25, true)),
+            ("proc-type", r4_key("", "\n", hdr, 25, true)),
+            ("unterminated", r4_key("", "\n", "", 25, false)),
+            ("unterminated-indented", r4_key("  ", "\n", hdr, 25, false)),
+            ("over-100-lines", r4_key("", "\n", "", 150, true)),
+            (
+                "over-100-lines-unterminated",
+                r4_key("", "\n", "", 150, false),
+            ),
+        ];
+        for (name, input) in cases {
+            for budget in [100usize, 32_768] {
+                let (pages, seen) = r4_view(&input, budget);
+                assert!(
+                    !seen.contains("MIIEJ9kQ") && !seen.contains("Zz09"),
+                    "{name} budget {budget}: body visible"
+                );
+                // The stream reads as the single-shot scrub of the whole text.
+                assert_eq!(
+                    pages.concat(),
+                    chela_transport::scrub::credential_scrub(&input),
+                    "{name} budget {budget}"
+                );
+                assert!(seen.contains("before"), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn r4_a_finished_result_keeps_masking_a_key_whose_header_a_check_already_consumed() {
+        let input = r4_key("", "\n", "", 20, true);
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        handle.stdout_buf.lock().unwrap().push(input.as_bytes());
+        // One check, a budget that stops after the first segments: the header is masked here.
+        let first = check_handle(&mut handle, 12).expect("check");
+        let result = finish(&mut handle);
+        let all = format!("{}{}", first.output, result.output);
+        assert!(
+            !all.contains("MIIEJ9kQ") && !all.contains("Zz09"),
+            "{all:?}"
+        );
+        assert!(all.contains("[REDACTED:private-key]"), "{all:?}");
+    }
+
+    #[test]
+    fn r4_superset_pem_through_pages_matches_the_single_shot_scrub() {
+        let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![1001, 20_261_224, 99_991, 424_243, 7_777_777, 31_415_926]);
+        let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30);
+        let hdrs = [
+            "",
+            "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B\n",
+            "Version: GnuPG v2\n",
+        ];
+        let prefixes = ["", "    ", "2026-12-24 INFO ", "> ", "  "];
+        for seed in seeds {
+            let mut state = seed;
+            let mut next = move |n: u64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % n
+            };
+            for run in 0..runs {
+                let input = r4_key(
+                    prefixes[next(prefixes.len() as u64) as usize],
+                    if next(2) == 0 { "\n" } else { "\r\n" },
+                    hdrs[next(hdrs.len() as u64) as usize],
+                    1 + next(140) as usize,
+                    next(2) == 0,
+                );
+                let budget = 40 + next(300) as usize;
+                let (pages, seen) = r4_view(&input, budget);
+                assert!(
+                    !seen.contains("MIIEJ9kQ"),
+                    "seed {seed} run {run} budget {budget}"
+                );
+                assert_eq!(
+                    pages.concat(),
+                    chela_transport::scrub::credential_scrub(&input),
+                    "seed {seed} run {run}"
+                );
+            }
+        }
     }
 
     fn lines(n: usize, width: usize) -> Vec<u8> {

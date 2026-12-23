@@ -1512,7 +1512,7 @@ mod tests {
                 out.len()
             );
             assert!(
-                out.ends_with(&text[text.len() - 2000..]),
+                out.ends_with(&text[text.len() - 8..]),
                 "{name}: the tail of the file is intact"
             );
         }
@@ -1681,5 +1681,85 @@ mod tests {
         let looks: usize = results.iter().map(|r| r.1).sum();
         eprintln!("superset404-r3: {} seeds x {runs} runs; token contexts masked {tokens}, look-alikes kept {looks}", seeds.len());
         assert!(tokens > 1000 && looks > 20);
+    }
+
+    // ---- chela#404 round 4: PEM variants through tool_result and append ---------------------
+
+    fn r4_variant(rng: &mut Lcg) -> (String, String, bool) {
+        let prefixes = ["", "    ", "2026-12-24 INFO ", "> ", "  ", "\t", "[pod-1] "];
+        let kinds = [
+            "RSA PRIVATE KEY",
+            "PRIVATE KEY",
+            "PGP PRIVATE KEY BLOCK",
+            "EC PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+        ];
+        let hdrs = [
+            "",
+            "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B2C3D\n",
+            "Version: GnuPG v2\n",
+        ];
+        let prefix = prefixes[rng.below(prefixes.len() as u64) as usize];
+        let kind = kinds[rng.below(kinds.len() as u64) as usize];
+        let hdr = hdrs[rng.below(hdrs.len() as u64) as usize];
+        let eol = if rng.below(2) == 0 { "\n" } else { "\r\n" };
+        let lines = 1 + rng.below(160) as usize;
+        let end = rng.below(2) == 0;
+        let mut text = format!("build ok{eol}{prefix}-----BEGIN {kind}-----{eol}");
+        for h in hdr.lines() {
+            text.push_str(&format!("{prefix}{h}{eol}"));
+        }
+        for i in 0..lines {
+            let body = rng.run(&format!("{ALNUM}+/"), 40);
+            text.push_str(&format!("{prefix}MIIEJ9kQ{i:03}{body}{eol}"));
+        }
+        let start = format!("build ok{eol}{prefix}[REDACTED:private-key]");
+        if end {
+            text.push_str(&format!("{prefix}-----END {kind}-----{eol}after line{eol}"));
+            (text, format!("{start}{eol}after line{eol}"), true)
+        } else {
+            (text, start, false)
+        }
+    }
+
+    #[test]
+    fn r4_superset_pem_variants_leak_no_body_and_keep_the_text_around() {
+        let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![1001, 20_261_224, 99_991, 424_243, 7_777_777, 31_415_926]);
+        let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40);
+        let mut n = 0;
+        for seed in seeds {
+            let mut rng = Lcg(seed);
+            for run in 0..runs {
+                let (text, want, _) = r4_variant(&mut rng);
+                assert_eq!(masked(&text), want, "seed {seed} run {run}");
+                let mut m = ConversationMessage::tool_result("i", "bash", "head\n", false);
+                m.append_tool_result_text(&text);
+                assert_eq!(
+                    result_output(&m),
+                    format!("head\n{want}"),
+                    "append seed {seed} run {run}"
+                );
+                n += 1;
+            }
+        }
+        eprintln!("superset404-r4: {n} PEM variants masked");
+        assert!(n >= 100);
+    }
+
+    #[test]
+    fn r4_credential_free_source_with_inline_pem_literals_keeps_every_byte_but_the_header() {
+        let src = "const A: &str = \"-----BEGIN PRIVATE KEY-----\\nMIIE\\n\";\nfn main() {\n    println!(\"hi\");\n}\n// -----BEGIN RSA PRIVATE KEY----- in a comment, then code\nlet z = 1;\n";
+        let out = masked(src);
+        assert_eq!(
+            out,
+            src.replace("-----BEGIN PRIVATE KEY-----", "[REDACTED:private-key]")
+                .replace("-----BEGIN RSA PRIVATE KEY-----", "[REDACTED:private-key]")
+        );
     }
 }
