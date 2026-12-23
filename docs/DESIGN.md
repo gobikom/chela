@@ -285,6 +285,13 @@ Each `--json` status command prints one JSON object followed by a newline.
   are command basenames matching `[A-Za-z0-9._+-]{1,64}`. Environment keys must match
   `[A-Za-z_][A-Za-z0-9_]{0,63}`; other keys are counted, not shown. Text `list` shows
   the argument count instead of the argument contents.
+- `chela mcp list --json --show-paths` (opt-in, JSON only; `--show-paths` alone or
+  repeated is a usage error) adds `command` to each stdio row: the command string as
+  stored in `config.json`, for local clients such as a GUI details page. Url rows get no
+  `command`, and arguments, environment values, token data and headers are never added.
+  The default output and the text `list` are unchanged and keep the public-labels rule;
+  the flag is an explicit exception because a command path can reveal a home directory
+  or an install location, so do not paste its output into shared logs.
 - `chela mcp add NAME --command COMMAND --env-file FILE` imports `KEY=VALUE` lines
   without putting values in argv. Blank and comment lines are ignored, duplicate or
   invalid keys are rejected, and values may contain `=`. No env values are echoed.
@@ -455,6 +462,54 @@ resume(session_id) -> session                           # reattach from SQLite s
   `context_exhausted`, a budget or credit code, or `model_unavailable` from a typed provider
   signal only: Anthropic 404 `not_found_error`, an error `code` of `model_not_found`, z.ai
   code `1211`; chela#1309) and `retryable`; both are absent elsewhere (chela#1299).
+  - **`plan` event (chela#34, schema 1).** The agent's plan as a full snapshot, for a client
+    that shows a step checklist: `{type: "plan", schema, revision, task, turn, steps:
+    [{id, title, status}], truncated?, replay?}`. Fields: `schema` is the wire version (`1`;
+    a client ignores fields it does not know, so later versions add fields only);
+    `revision` is a number that only rises within one process (it starts again at 1 in a
+    new process, also on `--continue`), bumped on every change of the steps, the
+    truncation flag or the task, and never on a replay (a client replaces its copy and
+    ignores a lower revision); `task` is the `task_start.task_number` the plan belongs to,
+    or `null` when no `task_start` has been seen. Outside `--session-dir` mode `task` is
+    set, because no `plan` precedes the first `task_start`; a plan restored by `--continue`
+    or a retry is held and emitted just before the first `turn_start`, so it carries the
+    number of the task that is starting. In `--session-dir` (attach) mode `task_start` is
+    never emitted (chela#417), so `task` stays `null` until that is fixed; the first
+    offer before any `turn_start` is held and goes out at that `turn_start` with `task: null`,
+    and later offers go out at once; there a client keys on the latest
+    `revision`, since every snapshot is full and the latest wins. Where `task` is set it is
+    the ownership key: the latest `plan` is kept after its task ends, so a `plan`
+    whose `task` is older than the current task is history, not the current plan; `turn` is
+    the `turn_start.turn` iteration current when that snapshot was emitted, and a replay
+    repeats it unchanged (there is no user-turn counter on the wire); `steps[].id` is `s1`, `s2`, ... by position;
+    `steps[].title` is one plain line (control and bidi characters removed, credential
+    shapes and registered secret values masked first, then cut to 120 characters, or
+    `Step N` when nothing is left); `steps[].status` is exactly one of `pending`,
+    `in_progress`, `done`, `failed`, `skipped`; `truncated: true` when the plan had more than
+    20 steps (the first 20 are sent); `replay: true` on a re-emission. Emitted in stream-json
+    mode only, with no flag. **Source (this version):** the task state of `set_task_goal`
+    (the plan strings), `report_phase` (`step` k, 1-based: steps before k are `done`, step
+    k is `in_progress`, later ones `pending`; with no step every step is `pending`) and
+    task phase `done` (every step `done`). **Statuses are inferred from the task phase in this
+    version:** the model never reports a step as `failed` or `skipped`, and ids are positional,
+    so a new `set_task_goal` that reorders steps renumbers them. **Turn end:** before every
+    `turn_end` (the emitter does it, so each emit site is covered) any `pending` or
+    `in_progress` step is closed with a new revision, `skipped` when `stop_reason` is `done`,
+    `assistant_stopped` or `duplicate_skipped`, otherwise `failed` (`error`, `interrupted`,
+    `panic`, `done_failure`, `context_exhausted`); no `pending` or `in_progress` step is left
+    at a `turn_end`, and nothing more is emitted after a `turn_end` until the next
+    `turn_start` (a task-state change that lands after the close, such as the delegation
+    callback, is not shown, so closed steps are never re-opened). **Verification:** a
+    verification that fails after the model reported the `done` phase puts the task phase
+    back to `executing`; the plan is re-emitted for that through the observer hook
+    `on_task_phase_reopened`, which only the stream observer implements. With a log file in
+    text mode the `plan` events also go to the log; stdout is unchanged.
+    **Replay:** an accepted `attach_hello` is answered by `attach_changed` and then by the
+    latest snapshot unchanged (same `revision`) with `replay: true`. A client that
+    reconnects with `--attach --from-seq n` past the original event still gets it this way;
+    the attach client itself does not synthesize one. Not in this version:
+    `tool_call.step_id`. Fixture: `crates/chela-transport/tests/golden/plan_events.jsonl`
+    (one session; the test `fixture_matches_the_emitter` pins it byte for byte).
   - **`process_start` discovery metadata (chela#1392, chela#1322).** `skill_count` still
     counts all discovered filesystem skills, including names omitted from `skills`.
     `skills` is an array of `{name, source}` in `/skills` order, restricted to names matching
@@ -971,7 +1026,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     `input_rejected {count, bytes, since_seq}` and
     `attach_rejected {reason: stale_hello, epoch, count}` aggregate unauthenticated lines
     and stale hello copies, at most one of each per second; `attach_changed {epoch, nonce_c}`
-    answers an accepted hello; `process_end.reason` (only when not a user `end`) is one of
+    answers an accepted hello (followed by the latest `plan` snapshot as a replay when one
+    was emitted); `process_end.reason` (only when not a user `end`) is one of
     `input_spool_overflow`, `idle_timeout`, `signal`, `reader_dead`, `signal_thread_dead`,
     `startup_failed`, `delivery_failed`. The `--session-dir` spool (`<dir>/events.ndjson`)
     is then the authoritative sink and stdout is unused. **Interrupt** (P1a + P1a-int) ends

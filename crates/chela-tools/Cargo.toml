@@ -38,3 +38,8 @@ chela-policy = { workspace = true, features = ["test-support"] }
 rusqlite = { workspace = true }
 # chela#43 P2-c2b: msg_send tests (already in the tree as a dev-dependency of chela-kernel).
 tempfile = "3"
+# chela#402: the TLS regression test below mints a CA at run time and trusts it through the real
+# platform verifier (`client_builder_trusting`, test-support only).
+chela-rpc = { workspace = true, features = ["test-support"] }
+rcgen = { workspace = true }
+rustls = { workspace = true }

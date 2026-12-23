@@ -125,7 +125,7 @@ USAGE:
     chela msg send --to <session-id> [--from L] [--key K] [--all-cwd] (<body> | -)
     chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
     chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
-    chela --self-test         # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr)
+    chela --self-test [--model ID] [--json]  # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr; --json adds one JSON line on stdout)
     chela mcp list|add|remove|check|enable|disable|test\n    chela --help | --version
 
 OPTIONS:
@@ -535,9 +535,9 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             Err(code) => exit(code),
         },
         #[cfg(unix)]
-        Ok(Cli::SelfTest) => ProcessExitCode::from(self_test::run()),
+        Ok(Cli::SelfTest(args)) => ProcessExitCode::from(self_test::run(args)),
         #[cfg(not(unix))]
-        Ok(Cli::SelfTest) => refuse_unsupported_mode("self-test"),
+        Ok(Cli::SelfTest(_)) => refuse_unsupported_mode("self-test"),
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::Sessions(options)) => exit(sessions::run(options)),
         Ok(Cli::Tasks(options)) => exit(tasks_cli::run(options)),
@@ -1108,7 +1108,7 @@ enum Cli {
     },
     UsageBudget,
     /// chela#545: post-deploy smoke test.
-    SelfTest,
+    SelfTest(self_test::Args),
     Logs(logs::LogsOptions),
     /// chela#996: read-only FTS search and replay. Never opens a write connection.
     Sessions(sessions::SessionsOptions),
@@ -1267,11 +1267,7 @@ impl Cli {
             return Ok(command);
         }
         if args.iter().any(|a| a == "--self-test") {
-            return if args.len() == 1 {
-                Ok(Self::SelfTest)
-            } else {
-                Err("--self-test takes no other arguments".to_string())
-            };
+            return self_test::Args::parse(args).map(Self::SelfTest);
         }
         if args[0] == "logs" {
             let options = logs::LogsOptions::parse(&args[1..])?;
@@ -2959,6 +2955,33 @@ impl ToolStatusTracker {
     }
 }
 
+/// chela#34: the plan steps of `state` with the status each one has in this version. The
+/// statuses are inferred from the task state: `report_phase` step `k` (1-based) means the
+/// steps before `k` are done and step `k` is in progress; with no step number every step is
+/// pending; task phase `done` finishes them all. A step cannot be `failed` or `skipped`
+/// here; the emitter closes open steps at turn end.
+fn plan_snapshot_items(
+    state: &TaskState,
+) -> Vec<(String, chela_transport::plan_snapshot::StepStatus)> {
+    use chela_transport::plan_snapshot::StepStatus as S;
+    let current = usize::try_from(state.phase_step.unwrap_or(0)).unwrap_or(usize::MAX);
+    let finished = state.phase == chela_context::TaskPhase::Done;
+    state
+        .plan
+        .iter()
+        .enumerate()
+        .map(|(i, title)| {
+            let status = match (i + 1).cmp(&current) {
+                _ if finished => S::Done,
+                std::cmp::Ordering::Less => S::Done,
+                std::cmp::Ordering::Equal => S::InProgress,
+                std::cmp::Ordering::Greater => S::Pending,
+            };
+            (title.clone(), status)
+        })
+        .collect()
+}
+
 /// Object keys whose string value is a credential whole, whatever its shape.
 const AUTH_HEADER_KEYS: [&str; 4] = [
     "authorization",
@@ -3451,6 +3474,18 @@ impl TurnObserver for StreamObserver {
             override_reason: self.redactor.redact_for_display_json(override_reason),
         });
     }
+    fn on_task_state(&mut self, state: &TaskState) {
+        // chela#34: titles are model text, so they pass the display redaction first; the
+        // emitter then scrubs and cuts them.
+        let items = plan_snapshot_items(state)
+            .into_iter()
+            .map(|(title, status)| (self.redactor.redact_for_display(&title), status))
+            .collect();
+        self.emitter.plan_snapshot(items);
+    }
+    fn on_task_phase_reopened(&mut self, state: &TaskState) {
+        self.on_task_state(state);
+    }
     fn on_context_usage(&mut self, pct: u8) {
         self.context_gauge.store(pct.max(1), Ordering::Relaxed);
     }
@@ -3704,6 +3739,10 @@ impl TurnObserver for CompositeObserver {
     fn on_task_state(&mut self, state: &TaskState) {
         self.a.on_task_state(state);
         call_b_safe!(self, on_task_state, state);
+    }
+    fn on_task_phase_reopened(&mut self, state: &TaskState) {
+        self.a.on_task_phase_reopened(state);
+        call_b_safe!(self, on_task_phase_reopened, state);
     }
     fn on_verify_started(&mut self, attempt: u32) {
         self.a.on_verify_started(attempt);
@@ -15482,6 +15521,249 @@ mod tests {
                 serde_json::json!({"code": "error"}),
             ]
         );
+    }
+
+    fn task_state_with(
+        plan: &[&str],
+        phase: chela_context::TaskPhase,
+        step: Option<u32>,
+    ) -> chela_context::TaskState {
+        let mut state = chela_context::TaskState::new("goal");
+        state.plan = plan.iter().map(|s| (*s).to_string()).collect();
+        state.phase = phase;
+        state.phase_step = step;
+        state
+    }
+
+    /// chela#34: statuses come from `report_phase` step (1-based) and the task phase.
+    #[test]
+    fn plan_items_infer_status_from_step_and_phase() {
+        use chela_context::TaskPhase as P;
+        use chela_transport::plan_snapshot::StepStatus::{Done, InProgress, Pending};
+        let statuses = |state: &chela_context::TaskState| -> Vec<_> {
+            super::plan_snapshot_items(state)
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect()
+        };
+        let plan = ["a", "b", "c"];
+        assert_eq!(
+            statuses(&task_state_with(&plan, P::Planning, None)),
+            [Pending, Pending, Pending]
+        );
+        assert_eq!(
+            statuses(&task_state_with(&plan, P::Executing, Some(0))),
+            [Pending, Pending, Pending]
+        );
+        assert_eq!(
+            statuses(&task_state_with(&plan, P::Executing, Some(1))),
+            [InProgress, Pending, Pending]
+        );
+        assert_eq!(
+            statuses(&task_state_with(&plan, P::Executing, Some(3))),
+            [Done, Done, InProgress]
+        );
+        assert_eq!(
+            statuses(&task_state_with(&plan, P::Verifying, Some(9))),
+            [Done, Done, Done]
+        );
+        assert_eq!(
+            statuses(&task_state_with(&plan, P::Done, Some(1))),
+            [Done, Done, Done]
+        );
+        assert!(statuses(&task_state_with(&[], P::Executing, Some(1))).is_empty());
+    }
+
+    fn start_task(observer: &super::StreamObserver) {
+        observer
+            .emitter
+            .emit_lossy(&chela_transport::Event::TaskStart {
+                task_number: 1,
+                prompt: None,
+                prompt_truncated: false,
+                model: None,
+                wake_source: None,
+            });
+    }
+
+    /// chela#34 r2: a task state that arrives after the turn closed (the delegation callback
+    /// marks its AC passed after `turn_end`) emits no `plan`; a reopened phase after a failed
+    /// verification re-emits the plan through the observer's plan path.
+    #[test]
+    fn stream_plan_after_turn_end_and_phase_reopened() {
+        use chela_kernel::TurnObserver;
+        let (mut observer, recorder) = redacting_stream_observer(&[], None);
+        start_task(&observer);
+        observer.on_turn_start(1);
+        let mut state = task_state_with(&["a", "b"], chela_context::TaskPhase::Done, Some(2));
+        observer.on_task_state(&state);
+        state.phase = chela_context::TaskPhase::Executing;
+        observer.on_task_phase_reopened(&state);
+        observer
+            .emitter
+            .emit_lossy(&chela_transport::Event::TurnEnd {
+                stop_reason: "done".into(),
+                cost_usd: None,
+                context_exhausted: false,
+                usage: None,
+            });
+        let count = || recorder.events().filter(|e| e["type"] == "plan").count();
+        let after_close = count();
+        // The callback path: a task state after the turn closed.
+        state.phase = chela_context::TaskPhase::Done;
+        observer.on_task_state(&state);
+        assert_eq!(count(), after_close);
+        let plans: Vec<serde_json::Value> =
+            recorder.events().filter(|e| e["type"] == "plan").collect();
+        assert_eq!(plans[0]["steps"][1]["status"], "done");
+        assert_eq!(plans[1]["steps"][1]["status"], "in_progress");
+    }
+
+    /// chela#34: the observer emits one `plan` per change with the title redacted, and
+    /// nothing for a repeated, identical task state.
+    #[test]
+    fn stream_plan_event_redacts_titles_and_skips_repeats() {
+        use chela_kernel::TurnObserver;
+        let (mut observer, recorder) =
+            redacting_stream_observer(&[("API_KEY", "canary-plan-secret-9f3a")], None);
+        start_task(&observer);
+        observer.on_turn_start(1);
+        let mut state = task_state_with(
+            &["use canary-plan-secret-9f3a to deploy", "check"],
+            chela_context::TaskPhase::Executing,
+            Some(1),
+        );
+        observer.on_task_state(&state);
+        observer.on_task_state(&state);
+        state.phase_step = Some(2);
+        observer.on_task_state(&state);
+        let text = recorder.text.lock().unwrap().clone();
+        assert!(!text.contains("canary-plan-secret-9f3a"), "{text}");
+        let plans: Vec<serde_json::Value> =
+            recorder.events().filter(|e| e["type"] == "plan").collect();
+        assert_eq!(plans.len(), 2, "{plans:?}");
+        assert_eq!(plans[0]["revision"], 1);
+        assert_eq!(plans[1]["revision"], 2);
+        assert_eq!(plans[0]["steps"][0]["status"], "in_progress");
+        assert_eq!(plans[1]["steps"][0]["status"], "done");
+        assert_eq!(plans[1]["steps"][1]["status"], "in_progress");
+        assert_eq!(plans[1]["steps"][1]["title"], "check");
+        assert_eq!(plans[1]["turn"], 1);
+    }
+
+    /// chela#34: through the real runtime, `set_task_goal` + `report_phase` give plan
+    /// snapshots in order, and the turn's end closes what is still open before `turn_end`.
+    #[test]
+    fn stream_plan_end_to_end_closes_open_steps_before_turn_end() {
+        use chela_kernel::{ApiClient, ApiRequest, AssistantEvent, RuntimeError, StreamOutcome};
+        struct Script(Vec<Vec<AssistantEvent>>);
+        impl ApiClient for Script {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if self.0.is_empty() {
+                    return Err(RuntimeError::new("script exhausted"));
+                }
+                Ok(StreamOutcome {
+                    events: self.0.remove(0),
+                    provider_finished: true,
+                })
+            }
+        }
+        let call = |id: &str, name: &str, input: &str| AssistantEvent::ToolUse {
+            id: id.into(),
+            name: name.into(),
+            input: input.into(),
+        };
+        let script = Script(vec![
+            vec![
+                call(
+                    "g",
+                    "set_task_goal",
+                    r#"{"goal":"ship","plan":["read","edit","test"],"acceptance_criteria":[{"id":"ac1","description":"tests pass"}]}"#,
+                ),
+                AssistantEvent::MessageStop,
+            ],
+            vec![
+                call(
+                    "p1",
+                    "report_phase",
+                    r#"{"phase":"planning","step":1,"total":3}"#,
+                ),
+                AssistantEvent::MessageStop,
+            ],
+            vec![
+                call(
+                    "p2",
+                    "report_phase",
+                    r#"{"phase":"planning","step":2,"total":3}"#,
+                ),
+                AssistantEvent::MessageStop,
+            ],
+            vec![
+                AssistantEvent::TextDelta("stopping".into()),
+                AssistantEvent::MessageStop,
+            ],
+        ]);
+        let recorder = std::sync::Arc::new(EventRecorder::new());
+        let emitter = chela_transport::StreamEmitter::new(
+            Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
+            "test-agent",
+        );
+        let policy: Box<dyn chela_policy::PolicyEngine> = Box::new(chela_policy::TierPolicy::new(
+            Default::default(),
+            chela_policy::ToolTier::AutoAllow,
+        ));
+        let mut rt = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            script,
+            chela_tools::ChelaToolExecutor::new(),
+            policy,
+            vec![],
+        )
+        .with_observer(Box::new(super::StreamObserver {
+            emitter: emitter.clone(),
+            context_gauge: std::sync::Arc::default(),
+            usage: Default::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+            partial: None,
+            wire_emitted: false,
+            tool_status: Default::default(),
+        }));
+        rt.run_turn("go").unwrap();
+        emitter.emit_lossy(&chela_transport::Event::TurnEnd {
+            stop_reason: "done".into(),
+            cost_usd: None,
+            context_exhausted: false,
+            usage: None,
+        });
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        let types: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+        let plans: Vec<&serde_json::Value> =
+            events.iter().filter(|e| e["type"] == "plan").collect();
+        let statuses = |e: &serde_json::Value| -> Vec<String> {
+            e["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["status"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let got: Vec<(u64, Vec<String>)> = plans
+            .iter()
+            .map(|e| (e["revision"].as_u64().unwrap(), statuses(e)))
+            .collect();
+        let v = |list: [&str; 3]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            got,
+            [
+                (1, v(["pending", "pending", "pending"])),
+                (2, v(["in_progress", "pending", "pending"])),
+                (3, v(["done", "in_progress", "pending"])),
+                (4, v(["done", "skipped", "skipped"])),
+            ],
+            "{types:?}"
+        );
+        assert_eq!(types.last(), Some(&"turn_end"), "{types:?}");
+        assert_eq!(types[types.len() - 2], "plan", "{types:?}");
     }
 
     /// chela#394: through the real runtime, bash exit 2, a timeout and a clean run carry

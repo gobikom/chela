@@ -79,6 +79,8 @@ impl ReaderEventSink for EmitterSink {
             epoch,
             nonce_c: nonce_c.to_string(),
         });
+        // chela#34: a client that attaches or reconnects gets the latest plan again.
+        self.emitter.replay_plan();
     }
 }
 
@@ -1690,6 +1692,64 @@ fn session_failure(exit_code: i64, reason: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// chela#34: an accepted attach re-emits the latest plan snapshot, same revision, flagged
+    /// `replay`, right after `attach_changed`; with no plan yet only `attach_changed` goes out.
+    #[test]
+    fn attach_replays_the_latest_plan() {
+        use chela_transport::plan_snapshot::StepStatus;
+        use chela_transport::session_spool::reader::ReaderEventSink;
+        #[derive(Clone, Default)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = Capture::default();
+        let emitter = StreamEmitter::new(Box::new(capture.clone()), "t");
+        let events = || -> Vec<serde_json::Value> {
+            String::from_utf8(capture.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        };
+        let sink = super::EmitterSink {
+            emitter: emitter.clone(),
+        };
+        sink.attach_changed(1, "n1");
+        assert_eq!(events().len(), 1);
+        emitter.emit_lossy(&chela_transport::Event::TaskStart {
+            task_number: 1,
+            prompt: None,
+            prompt_truncated: false,
+            model: None,
+            wake_source: None,
+        });
+        emitter.plan_snapshot(vec![("a".into(), StepStatus::InProgress)]);
+        sink.attach_changed(2, "n2");
+        let all = events();
+        let types: Vec<&str> = all.iter().map(|e| e["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            types,
+            [
+                "attach_changed",
+                "task_start",
+                "plan",
+                "attach_changed",
+                "plan"
+            ]
+        );
+        assert_eq!(all[4]["revision"], all[2]["revision"]);
+        assert_eq!(all[4]["replay"], true);
+        assert!(all[2].get("replay").is_none());
+        assert_eq!(all[4]["steps"], all[2]["steps"]);
+    }
+
     /// chela#51 M2: a secret in a build failure's detail never reaches the stderr line.
     #[test]
     fn set_model_failure_line_redacts_known_secrets() {

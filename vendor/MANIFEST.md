@@ -174,6 +174,7 @@ traceability.
 | crates/chela-transport/src/text.rs | human-readable terminal renderer — text output format with braille spinner, ANSI colors, tool call display (#226) |
 | crates/chela-transport/src/scrub.rs | credential-shape scrub shared by tool-result display and provider/subprocess stderr: patterns found on the original text, overlapping spans (known values included) merged and replaced once; `scrub_one_line` = scrub then `sanitize_one_line` (chela#1012/#1014). Written fresh. No claw-code counterpart |
 | crates/chela-transport/src/main_compat.rs | frozen byte-for-byte copies of the be86f77b (origin/main) display helpers (visible_one_line, is_token_separator, sanitize_line, sanitize_one_line, SeparatorForms, separator_forms, emoji_tag_len, is_bidi_or_invisible) used only by the superset-of-main display-redaction union and its differential test (chela#1353 BUX-3). Copied from chela itself, not claw-code. Written fresh. No claw-code counterpart |
+| crates/chela-transport/src/plan_snapshot.rs | `plan` stream event state (chela#34): per-session revision, the latest snapshot with its task and turn, the step and title caps, the close of open steps before `turn_end`, and the replay re-emission. Written fresh. No claw-code counterpart |
 | crates/chela-tui/src/main.rs | binary entry: arg parsing, inline viewport event loop, strip/input/status draw (epic chela#651 T1; trimmed from the chela#649 spike). No vendored source |
 | crates/chela-tui/src/plain.rs | `--plain` / no-TTY exec of `chela --interactive` with the same arguments (AC-651-E). No vendored source |
 | crates/chela-tui/src/events.rs | stream-json event to transcript lines and live-strip state (from the chela#649 spike). No vendored source |
@@ -224,6 +225,7 @@ traceability.
 | crates/chela-rpc/src/mcp.rs | MCP client — stdio transport, tool discovery, tool call dispatch (v1.1, #186). No claw-code counterpart |
 | crates/chela-rpc/src/names.rs | Tool name prefixing, validation, and reverse mapping for MCP server namespacing (v1.1, #186). No claw-code counterpart |
 | crates/chela-rpc/src/registry.rs | Multi-server MCP registry — manages multiple MCP server connections, aggregates tool lists (v1.2, #207). No claw-code counterpart |
+| crates/chela-rpc/src/tls.rs | shared reqwest builder: OS trust store via rustls-platform-verifier with a bundled-roots fallback, CHELA_CA_BUNDLE extra roots, and the send-error cause renderer (chela#402). Written fresh. No claw-code counterpart |
 | crates/chela-kernel/src/secrets.rs | SecretLoader — config parser for ~/.config/chela/secrets.yaml, reserved key validation matching env_keys_to_scrub predicate, dotenv/raw format support, YAML subset parser (chela#491). No claw-code counterpart |
 | crates/chela-kernel/src/skills.rs | Skill/slash-command discovery — walks `.claude/commands/` and `.claude/skills/` to find skill definitions, parses YAML frontmatter for descriptions (#187). No claw-code counterpart |
 | crates/chela-kernel/src/skill_engine.rs | L2 skill execution engine — parses skill markdown into bash steps + instruction steps, argument substitution. Runtime drives execution with policy (#303). No claw-code counterpart |

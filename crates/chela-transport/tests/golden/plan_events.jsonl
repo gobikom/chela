@@ -1,0 +1,8 @@
+{"seq":0,"ts":"*","agent":"t","type":"task_start","task_number":1}
+{"seq":1,"ts":"*","agent":"t","type":"turn_start","turn":1}
+{"seq":2,"ts":"*","agent":"t","type":"plan","schema":1,"revision":1,"task":1,"turn":1,"steps":[{"id":"s1","title":"Read the module","status":"pending"},{"id":"s2","title":"Change the parser","status":"pending"},{"id":"s3","title":"Run the tests","status":"pending"}]}
+{"seq":3,"ts":"*","agent":"t","type":"plan","schema":1,"revision":2,"task":1,"turn":1,"steps":[{"id":"s1","title":"Read the module","status":"in_progress"},{"id":"s2","title":"Change the parser","status":"pending"},{"id":"s3","title":"Run the tests","status":"pending"}]}
+{"seq":4,"ts":"*","agent":"t","type":"plan","schema":1,"revision":3,"task":1,"turn":1,"steps":[{"id":"s1","title":"Read the module","status":"done"},{"id":"s2","title":"Change the parser","status":"in_progress"},{"id":"s3","title":"Run the tests","status":"pending"}]}
+{"seq":5,"ts":"*","agent":"t","type":"plan","schema":1,"revision":3,"task":1,"turn":1,"steps":[{"id":"s1","title":"Read the module","status":"done"},{"id":"s2","title":"Change the parser","status":"in_progress"},{"id":"s3","title":"Run the tests","status":"pending"}],"replay":true}
+{"seq":6,"ts":"*","agent":"t","type":"plan","schema":1,"revision":4,"task":1,"turn":1,"steps":[{"id":"s1","title":"Read the module","status":"done"},{"id":"s2","title":"Change the parser","status":"failed"},{"id":"s3","title":"Run the tests","status":"failed"}]}
+{"seq":7,"ts":"*","agent":"t","type":"turn_end","stop_reason":"interrupted"}

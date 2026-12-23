@@ -1,0 +1,3 @@
+# chela#383: --self-test takes --model and --json (arguments, one JSON line, stdout guard); round 2 refuses file-backed subscription providers with --model. Measured chela 26480 -> 26650, delta 170.
+[budgets]
+chela = 170

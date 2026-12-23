@@ -6203,7 +6203,7 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(2));
             }
         });
-        let client = reqwest::Client::builder()
+        let client = chela_rpc::tls::client_builder()
             .timeout(Duration::from_millis(200))
             .build()
             .expect("client");
@@ -6219,6 +6219,77 @@ mod tests {
 
         let auth = super::codex_reload_error(chela_providers::ApiError::MissingCodexAuth);
         assert!(auth.is_auth_failure());
+    }
+
+    /// chela#402: a certificate whose names carry a phrase the request-error classifier acts on
+    /// (`context_length_exceeded`) must not turn a transient transport failure into a terminal
+    /// one. The path is the real one: reqwest error, `ApiError::Http`, `map_provider_error`,
+    /// the kernel's `exhausted_retries` wrapper, then fallback.rs classification.
+    #[test]
+    fn peer_names_never_reach_the_error_classifier() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa,
+            KeyPair, KeyUsagePurpose,
+        };
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::io::{Read, Write};
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
+        let mut leaf =
+            CertificateParams::new(vec!["context_length_exceeded.test".to_string()]).unwrap();
+        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let key = KeyPair::generate().unwrap();
+        let cert = leaf.signed_by(&key, &ca).unwrap();
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(std::sync::Arc::new(config)).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let _ = tls.read(&mut [0u8; 16]);
+            let _ = tls.flush();
+        });
+        let client = chela_rpc::tls::client_builder_trusting(ca.der())
+            .no_proxy()
+            .resolve("localhost", ([127, 0, 0, 1], port).into())
+            .build()
+            .unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let send = runtime
+            .block_on(client.get(format!("https://localhost:{port}/")).send())
+            .expect_err("the certificate does not carry the URL host");
+        server.join().unwrap();
+        let mapped = super::map_provider_error(chela_providers::ApiError::Http(send));
+        let text = mapped.to_string();
+        assert!(
+            text.starts_with("http error: error sending request"),
+            "{text}"
+        );
+        assert!(!text.contains("context_length_exceeded"), "{text}");
+        assert!(mapped.is_transient(), "{text}");
+        assert!(chela_providers::is_retryable_error(&mapped), "{text}");
+        assert!(chela_providers::is_provider_error(&mapped), "{text}");
+        let exhausted = chela_kernel::RuntimeError::exhausted_retries(mapped);
+        let lower = exhausted.to_string().to_lowercase();
+        assert!(chela_context::CONTEXT_OVERFLOW_PHRASES
+            .iter()
+            .all(|phrase| !lower.contains(phrase)));
+        assert!(chela_providers::is_retryable_error(&exhausted), "{lower}");
     }
 
     /// chela#1110: a Codex reload error keeps its class: a rate limit keeps its Retry-After, a

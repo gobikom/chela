@@ -124,7 +124,7 @@ async fn fetch_usage_at<T>(
     let version = crate::grok_auth::client_version_for_build().await;
     let headers = crate::responses_api::grok_proxy_headers(&auth.access_token, &version, None)
         .map_err(|_| failed("request headers rejected"))?;
-    let client = reqwest::Client::builder()
+    let client = chela_rpc::tls::client_builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(GET_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
@@ -762,7 +762,7 @@ mod tests {
             .expect("runtime");
         let error = runtime
             .block_on(async {
-                reqwest::Client::builder()
+                chela_rpc::tls::client_builder()
                     .no_proxy()
                     .connect_timeout(std::time::Duration::from_secs(2))
                     .timeout(std::time::Duration::from_secs(2))

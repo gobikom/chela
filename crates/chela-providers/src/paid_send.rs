@@ -133,7 +133,7 @@ impl Hold {
 pub(crate) fn http() -> &'static reqwest::Client {
     static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     HTTP.get_or_init(|| {
-        reqwest::Client::builder()
+        chela_rpc::tls::client_builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .read_timeout(crate::client::READ_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())

@@ -4077,6 +4077,8 @@ mod tests {
             "status: 529",
             "anthropic api returned 502 Bad Gateway: upstream",
             "http error: error sending request for url (https://x)",
+            "http error: error sending request for url (https://x): untrusted TLS certificate (UnknownIssuer) \u{2014} a network proxy may be intercepting TLS; trust its root CA in the system store or set CHELA_CA_BUNDLE to a PEM file",
+            "http error: error sending request for url (https://x): client error (Connect): tcp connect error: Connection refused (os error 61)",
             "connection refused",
             "connection reset by peer",
             "broken pipe",
@@ -4117,6 +4119,7 @@ mod tests {
     fn retryable_network_errors() {
         for case in [
             "http error: error sending request for url",
+            "http error: error sending request for url (https://x): untrusted TLS certificate (UnknownIssuer) \u{2014} a network proxy may be intercepting TLS; trust its root CA in the system store or set CHELA_CA_BUNDLE to a PEM file",
             "connection refused (os error 111)",
             "dns resolution failure",
             "operation timed out",

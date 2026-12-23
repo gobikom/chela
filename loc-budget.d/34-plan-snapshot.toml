@@ -1,0 +1,5 @@
+# chela#34 plan snapshot event (Refs #43): chela-transport 10252 -> 10498 for the Event Plan variant, the plan_snapshot module (revision, caps, close before turn_end, hold before task_start and after turn_end, replay turn) and the emit hook plus the plan title rescrub; chela-kernel 21559 -> 21568 for the on_task_phase_reopened observer hook; chela 26480 -> 26524 for the on_task_state override and the step status inference. Measured via scripts/loc-gate.sh.
+[budgets]
+chela-transport = 246
+chela-kernel = 9
+chela = 44

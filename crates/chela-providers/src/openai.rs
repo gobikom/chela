@@ -82,7 +82,7 @@ impl OpenAIClient {
     }
 
     pub fn new(api_key: Credential) -> Self {
-        let http = reqwest::Client::builder()
+        let http = chela_rpc::tls::client_builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .build()
@@ -1580,7 +1580,7 @@ mod error_body_deadline {
             let runtime = tokio::runtime::Runtime::new().expect("runtime");
             let mut client =
                 OpenAIClient::new(Credential::new("key")).with_base_url(format!("http://{addr}"));
-            client.http = reqwest::Client::builder()
+            client.http = chela_rpc::tls::client_builder()
                 .connect_timeout(CONNECT_TIMEOUT)
                 .read_timeout(READ_TIMEOUT)
                 .no_proxy()
