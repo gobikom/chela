@@ -1,0 +1,3 @@
+# chela#396 (login --json follow-ups after #392): the verification-URL host pin and the user_code allowlist, the bounded retry of a busy store lock after the one-time approval, the `network_error` code, and dropping the queued warn-once lines in JSON mode, all in the login_cli device flow in the chela crate. They run on the process that holds the one-time approval, so they cannot move to an MCP server. Measured with scripts/loc-gate.sh on base 90dc54c8 plus this change: chela 27276 to 27332.
+[budgets]
+chela = 56

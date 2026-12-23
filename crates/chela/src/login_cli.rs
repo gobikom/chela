@@ -35,7 +35,7 @@ impl LogoutTarget {
     }
 
     /// The `auth status` provider label.
-    fn label(self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
             Self::Claude => "anthropic",
             Self::Codex => "codex",
@@ -164,6 +164,10 @@ pub(crate) fn run_logout(target: LogoutTarget, json: bool) -> i32 {
 pub(crate) type LoginTarget = LogoutTarget;
 
 const LOGIN_JSON_USAGE: &str = "usage: chela login [claude|codex|grok] --json";
+/// How often a login save that found the store lock busy is tried again (chela#396).
+const SAVE_RETRIES: u32 = 4;
+/// The pause between those tries (each try also waits for the lock itself).
+const SAVE_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 /// A device code or URL longer than this is not a real one.
 const MAX_FIELD: usize = 200;
 
@@ -190,7 +194,8 @@ fn code_info(code: &str) -> (bool, chela_transport::ExitCode) {
         "store_unsafe" | "config_invalid" | "internal_error" => (false, Internal),
         "store_locked" | "store_write_failed" | "callback_unavailable" => (true, Internal),
         "cancelled" => (true, Stopped),
-        // device_code_request_failed, exchange_failed, timed_out, authorization_denied
+        // device_code_request_failed, exchange_failed, network_error, timed_out,
+        // authorization_denied
         _ => (true, ProviderAuth),
     }
 }
@@ -234,19 +239,34 @@ fn clean_capped(value: &str, cap: usize) -> Option<String> {
     (!cleaned.is_empty() && cleaned.len() <= cap).then(|| cleaned.to_string())
 }
 
-fn clean_field(value: &str) -> Option<String> {
-    clean_capped(value, MAX_FIELD)
+/// The longest device user code accepted.
+const MAX_USER_CODE: usize = 32;
+
+/// A user code is only what a device code can contain: ASCII letters, digits and `-`, 1 to
+/// [`MAX_USER_CODE`] characters. Anything else is refused whole, never stripped, so no
+/// invisible or formatting character can reach a GUI (chela#396).
+fn clean_user_code(value: &str) -> Option<String> {
+    let ok = (1..=MAX_USER_CODE).contains(&value.len())
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    ok.then(|| value.to_string())
 }
 
-/// The normalised (parsed, punycode, ASCII) form of an `https` URL with a domain host, or
-/// `None`. Rejects whitespace, `\`, userinfo in any form (even an empty `@`), and IP hosts, so
-/// no other parser can read a different host from what is printed. The printed string is the
+/// [`clean_uri`] pinned to the issuer: the host must be exactly `host` and the port the
+/// default one, so a server-supplied URL cannot send the person to another site (chela#396).
+fn pinned_uri(value: &str, host: &str) -> Option<String> {
+    let url = normalise_https(value, MAX_FIELD)?;
+    (url.port().is_none() && url.host_str() == Some(host)).then(|| url.to_string())
+}
+
+/// The host of an issuer constant, for [`pinned_uri`].
+fn issuer_host(issuer: &str) -> Option<String> {
+    url::Url::parse(issuer).ok()?.host_str().map(str::to_string)
+}
+
+/// The parsed `https` URL (punycode, ASCII, at most `cap` bytes once printed), or `None`.
+/// Rejects whitespace, `\`, userinfo in any form (even an empty `@`), and IP hosts, so no
+/// other parser can read a different host from what is printed. The printed string is the
 /// parsed copy, never the original.
-fn clean_uri(value: &str) -> Option<String> {
-    normalise_https(value, MAX_FIELD).map(|url| url.to_string())
-}
-
-/// The parsed `https` URL behind [`clean_uri`], at most `cap` bytes once printed.
 fn normalise_https(value: &str, cap: usize) -> Option<url::Url> {
     let cleaned = clean_capped(value, cap)?;
     if cleaned.contains(char::is_whitespace) || cleaned.contains('\\') {
@@ -269,8 +289,9 @@ fn normalise_https(value: &str, cap: usize) -> Option<url::Url> {
     (normal.is_ascii() && normal.len() <= cap).then_some(url)
 }
 
-/// The poll's failure as a fixed code. A timeout is the only Auth text told apart; every
-/// other poll error (rejected, 5xx cap, network, malformed token response) is `exchange_failed`.
+/// The poll's failure as a fixed code. A timeout is the only Auth text told apart, and a
+/// transport failure (`ApiError::Http`) is `network_error`; every other poll error (rejected,
+/// 5xx cap, malformed token response) is `exchange_failed`.
 fn classify_poll_error(error: &ApiError) -> &'static str {
     match error {
         ApiError::Auth(message)
@@ -278,6 +299,7 @@ fn classify_poll_error(error: &ApiError) -> &'static str {
         {
             "timed_out"
         }
+        ApiError::Http(_) => "network_error",
         _ => "exchange_failed",
     }
 }
@@ -285,9 +307,11 @@ fn classify_poll_error(error: &ApiError) -> &'static str {
 /// One device-code login over injected `start` and `save`. Returns the exit code.
 async fn device_flow<W, Fut>(
     label: &'static str,
+    host: &str,
+    retry_pause: std::time::Duration,
     out: &mut W,
     start: impl FnOnce() -> Fut,
-    save: impl FnOnce(&CodexAuth) -> Result<(), ClearError>,
+    mut save: impl FnMut(&CodexAuth) -> Result<(), ClearError>,
 ) -> i32
 where
     W: Write,
@@ -296,7 +320,9 @@ where
     let Ok(((code, uri), poll)) = start().await else {
         return login_failed(out, Some(label), "device_code_request_failed");
     };
-    let (Some(user_code), Some(verification_uri)) = (clean_field(&code), clean_uri(&uri)) else {
+    let (Some(user_code), Some(verification_uri)) =
+        (clean_user_code(&code), pinned_uri(&uri, host))
+    else {
         return login_failed(out, Some(label), "provider_response_invalid");
     };
     let shown = json!({"schema": 1, "event": "device_code", "provider": label,
@@ -315,7 +341,16 @@ where
     if !emit(out, &authorized) {
         return 1;
     }
-    if let Err(error) = save(&auth) {
+    // The approval is one-time, so a busy lock is waited out a few times before it is given up.
+    let mut saved = save(&auth);
+    for _ in 0..SAVE_RETRIES {
+        if saved != Err(ClearError::Locked) {
+            break;
+        }
+        tokio::time::sleep(retry_pause).await;
+        saved = save(&auth);
+    }
+    if let Err(error) = saved {
         let code = match error {
             ClearError::Locked => "store_locked",
             ClearError::Unsafe => "store_unsafe",
@@ -359,22 +394,46 @@ pub(crate) fn run_login_json(target: LoginTarget) -> i32 {
     };
     let store = store_for(target);
     let save = |auth: &CodexAuth| {
-        // Same queued warn-once lines (no secret) the text login prints, on stderr.
-        chela_providers::codex_auth::flush_pending_warnings_to_stderr();
+        // The queued warn-once lines (such as the slow Grok version lookup) are dropped, not
+        // printed: a client that reads stderr with stdout must only ever see event lines.
+        drop(chela_providers::codex_auth::take_pending_warnings());
         save_login_checked(store, "default", auth)
     };
+    let issuer = if target == LoginTarget::Codex {
+        chela_providers::codex_auth::CODEX_ISSUER
+    } else {
+        chela_providers::grok_auth::GROK_ISSUER
+    };
+    let Some(host) = issuer_host(issuer) else {
+        return login_failed(&mut out, Some(label), "internal_error");
+    };
+
     if target == LoginTarget::Codex {
         let start = || async {
             let (info, poll) = chela_providers::login_codex::start_device_flow().await?;
             Ok(((info.user_code, info.verification_uri), poll as Poll))
         };
-        runtime.block_on(device_flow(label, &mut out, start, save))
+        runtime.block_on(device_flow(
+            label,
+            &host,
+            SAVE_RETRY_PAUSE,
+            &mut out,
+            start,
+            save,
+        ))
     } else {
         let start = || async {
             let (info, poll) = chela_providers::login_grok::start_device_flow().await?;
             Ok(((info.user_code, info.verification_uri), poll as Poll))
         };
-        runtime.block_on(device_flow(label, &mut out, start, save))
+        runtime.block_on(device_flow(
+            label,
+            &host,
+            SAVE_RETRY_PAUSE,
+            &mut out,
+            start,
+            save,
+        ))
     }
 }
 
@@ -386,7 +445,7 @@ pub(crate) fn run_login_json(target: LoginTarget) -> i32 {
 // after the code is exchanged and before the store is touched, so a closed stdout stops the
 // login with nothing stored. No response body, code, token or path is ever printed.
 
-const CLAUDE_LABEL: &str = "anthropic";
+const CLAUDE_LABEL: &str = LogoutTarget::Claude.label();
 /// An authorize URL carries a client id, scopes, a PKCE challenge and a state: longer than a
 /// device-code URL, still bounded.
 const MAX_AUTHORIZE_URL: usize = 2048;
@@ -514,6 +573,11 @@ fn claude_login_checked<W: Write>(
 mod tests {
     use super::*;
 
+    /// The pinned form of `uri` for the test issuer host.
+    fn clean_uri(uri: &str) -> Option<String> {
+        pinned_uri(uri, "auth.example.test")
+    }
+
     fn words(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| (*a).to_string()).collect()
     }
@@ -613,10 +677,13 @@ mod tests {
         let mut out = Vec::new();
         let saved = std::cell::RefCell::new(None);
         let code = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .unwrap()
             .block_on(device_flow(
                 "codex",
+                "auth.example.test",
+                std::time::Duration::ZERO,
                 &mut out,
                 || async { start },
                 |auth: &CodexAuth| {
@@ -706,11 +773,11 @@ mod tests {
     #[test]
     fn unusable_user_code_or_url_is_provider_response_invalid_before_any_event() {
         let long = "x".repeat(MAX_FIELD + 1);
-        let long_url = format!("https://a.example.test/{}", "p".repeat(MAX_FIELD));
+        let long_url = format!("https://auth.example.test/{}", "p".repeat(MAX_FIELD));
         for (code, uri) in [
-            ("", "https://a.example.test/d"),
-            ("   ", "https://a.example.test/d"),
-            (long.as_str(), "https://a.example.test/d"),
+            ("", "https://auth.example.test/d"),
+            ("   ", "https://auth.example.test/d"),
+            (long.as_str(), "https://auth.example.test/d"),
             ("ABCD", "javascript:alert(1)"),
             ("ABCD", "http://auth.example.test/d"),
             ("ABCD", "ftp://auth.example.test/d"),
@@ -755,19 +822,20 @@ mod tests {
             clean_uri("HTTPS://AUTH.Example.test/d").as_deref(),
             Some("https://auth.example.test/d")
         );
-        let idn = clean_uri("https://\u{430}pple.test/d").expect("idn");
+        let idn = normalise_https("https://\u{430}pple.test/d", MAX_FIELD).expect("idn");
+        let idn = idn.as_str();
         assert!(idn.is_ascii() && idn.starts_with("https://xn--"), "{idn}");
         let (exit, text, _) = drive(
             start_with(
-                "AB\u{1b}[31mCD\n\u{200b}\u{202e}\u{feff}\u{2028}\u{2029}",
-                "https://auth.example.test/d\r\n",
+                "ABCD-1234",
+                "https://auth.example.test/d\r\n\u{200b}\u{202e}",
                 Ok(auth()),
             ),
             Ok(()),
         );
         assert_eq!(exit, 0);
         let first = &lines(&text)[0];
-        assert_eq!(first["user_code"], "AB[31mCD");
+        assert_eq!(first["user_code"], "ABCD-1234");
         assert_eq!(first["verification_uri"], "https://auth.example.test/d");
         assert!(text.chars().all(|c| !is_hidden(c) || c == '\n'), "{text:?}");
         let url = clean_uri("https://auth.example.test/\u{202e}txt\u{200b}").unwrap();
@@ -817,6 +885,8 @@ mod tests {
                 .unwrap()
                 .block_on(device_flow(
                     "codex",
+                    "auth.example.test",
+                    std::time::Duration::ZERO,
                     &mut out,
                     || async {
                         Ok((
@@ -858,6 +928,8 @@ mod tests {
             .unwrap()
             .block_on(device_flow(
                 "grok",
+                "auth.example.test",
+                std::time::Duration::ZERO,
                 &mut out,
                 || async { start_with("ABCD", "https://auth.example.test/d", Ok(auth())) },
                 |_: &CodexAuth| Ok(()),
@@ -904,6 +976,8 @@ mod tests {
                 .unwrap()
                 .block_on(device_flow(
                     "codex",
+                    "auth.example.test",
+                    std::time::Duration::ZERO,
                     &mut DiesAfter { ok_lines, lines: 0 },
                     || async { start_with("ABCD", "https://auth.example.test/d", Ok(auth())) },
                     |_: &CodexAuth| {
@@ -928,6 +1002,8 @@ mod tests {
             .unwrap()
             .block_on(device_flow(
                 "codex",
+                "auth.example.test",
+                std::time::Duration::ZERO,
                 &mut DiesAfter {
                     ok_lines: 3,
                     lines: 0,
@@ -1008,6 +1084,8 @@ mod tests {
             .unwrap()
             .block_on(device_flow(
                 "grok",
+                "auth.example.test",
+                std::time::Duration::ZERO,
                 &mut Closed,
                 || async { start_with("ABCD", "https://auth.example.test/d", Ok(auth())) },
                 |_: &CodexAuth| {
@@ -1504,5 +1582,210 @@ mod tests {
             let (r, e) = code_info(code);
             assert_eq!((r, e.code()), (retry, exit.code()), "{code}");
         }
+    }
+
+    /// Runs `device_flow` with `save` called per attempt; returns the exit code, the stdout
+    /// text and how many times `save` ran.
+    fn drive_saves(results: Vec<Result<(), ClearError>>) -> (i32, String, usize) {
+        let mut out = Vec::new();
+        let calls = std::cell::Cell::new(0_usize);
+        let code = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(device_flow(
+                "codex",
+                "auth.example.test",
+                std::time::Duration::ZERO,
+                &mut out,
+                || async { start_with("ABCD", "https://auth.example.test/d", Ok(auth())) },
+                |_: &CodexAuth| {
+                    let at = calls.get();
+                    calls.set(at + 1);
+                    results[at.min(results.len() - 1)]
+                },
+            ));
+        (code, String::from_utf8(out).unwrap(), calls.get())
+    }
+
+    #[test]
+    fn a_verification_url_off_the_issuer_host_is_refused_before_any_event() {
+        for uri in [
+            "https://evil.test/d",
+            "http://auth.example.test/d",
+            "https://user@auth.example.test/d",
+            "https://auth.example.test@evil.test/d",
+            "https://auth.example.test.evil/d",
+            "https://xauth.example.test/d",
+            "https://evil.test/auth.example.test",
+            "https://sub.auth.example.test/d",
+            "https://auth.example.test:8443/d",
+            "https://\u{430}uth.example.test/d",
+        ] {
+            let (exit, text, saved) = drive(start_with("ABCD", uri, Ok(auth())), Ok(()));
+            assert_eq!(
+                lines(&text),
+                vec![json!({"schema":1,"event":"login_failed","provider":"codex",
+                            "code":"provider_response_invalid","retryable":false})],
+                "{uri}"
+            );
+            assert_eq!(
+                exit,
+                chela_transport::ExitCode::ProviderAuth.code(),
+                "{uri}"
+            );
+            assert!(saved.is_none() && !text.contains("evil"), "{uri}");
+        }
+        for uri in [
+            "https://auth.example.test/d",
+            "HTTPS://AUTH.Example.TEST/d?user_code=AB",
+            "https://auth.example.test:443/d",
+        ] {
+            let (exit, text, _) = drive(start_with("ABCD", uri, Ok(auth())), Ok(()));
+            assert_eq!(exit, 0, "{uri}");
+            let shown = lines(&text)[0]["verification_uri"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(shown.starts_with("https://auth.example.test/"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn the_issuer_hosts_come_from_the_shipped_constants() {
+        assert_eq!(
+            issuer_host(chela_providers::grok_auth::GROK_ISSUER).as_deref(),
+            Some("auth.x.ai")
+        );
+        assert_eq!(
+            issuer_host(chela_providers::codex_auth::CODEX_ISSUER).as_deref(),
+            Some("auth.openai.com")
+        );
+    }
+
+    #[test]
+    fn a_user_code_is_an_allowlist_and_one_odd_character_refuses_it() {
+        let long = "A".repeat(MAX_USER_CODE + 1);
+        let bad = [
+            "AB\u{34f}CD",
+            "AB\u{e0041}CD",
+            "AB\u{600}CD",
+            "AB\u{605}CD",
+            "AB\u{200b}CD",
+            "AB\u{202e}CD",
+            "AB\u{2066}CD",
+            "AB\u{feff}CD",
+            "AB\u{1b}[31mCD",
+            "AB CD",
+            "AB\nCD",
+            "ABCD\u{301}",
+            "\u{0410}BCD",
+            "AB_CD",
+            "",
+            long.as_str(),
+        ];
+        for code in bad {
+            let (exit, text, saved) = drive(
+                start_with(code, "https://auth.example.test/d", Ok(auth())),
+                Ok(()),
+            );
+            assert_eq!(
+                lines(&text),
+                vec![json!({"schema":1,"event":"login_failed","provider":"codex",
+                            "code":"provider_response_invalid","retryable":false})],
+                "{code:?}"
+            );
+            assert_eq!(exit, chela_transport::ExitCode::ProviderAuth.code());
+            assert!(saved.is_none());
+        }
+        let top = "A".repeat(MAX_USER_CODE);
+        for code in ["A", "ab12-CD34", "0123456789", top.as_str()] {
+            let (exit, text, _) = drive(
+                start_with(code, "https://auth.example.test/d", Ok(auth())),
+                Ok(()),
+            );
+            assert_eq!(exit, 0, "{code}");
+            assert_eq!(lines(&text)[0]["user_code"], code);
+        }
+    }
+
+    #[test]
+    fn a_busy_store_lock_after_the_exchange_is_waited_out_and_then_saved() {
+        let (exit, text, calls) = drive_saves(vec![
+            Err(ClearError::Locked),
+            Err(ClearError::Locked),
+            Ok(()),
+        ]);
+        assert_eq!(exit, 0, "{text}");
+        assert_eq!(calls, 3);
+        let events = lines(&text);
+        assert_eq!(events.len(), 4, "{text}");
+        assert_eq!(events[3]["event"], "login_complete");
+        // Only a busy lock is retried: another failure is final at once.
+        let (exit, text, calls) = drive_saves(vec![Err(ClearError::Failed), Ok(())]);
+        assert_eq!((exit, calls), (10, 1), "{text}");
+        assert_eq!(lines(&text)[3]["code"], "store_write_failed");
+    }
+
+    #[test]
+    fn a_lock_that_stays_busy_gives_up_after_a_fixed_number_of_tries() {
+        let (exit, text, calls) = drive_saves(vec![Err(ClearError::Locked)]);
+        assert_eq!(calls, 1 + SAVE_RETRIES as usize);
+        assert_eq!(exit, 10);
+        assert_eq!(
+            lines(&text)[3],
+            json!({"schema":1,"event":"login_failed","provider":"codex",
+                   "code":"store_locked","retryable":true})
+        );
+    }
+
+    #[test]
+    fn a_transport_failure_during_the_exchange_is_network_error_not_exchange_failed() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        // Port 1 on loopback: nothing listens, so the request fails to connect. No network.
+        let error = runtime
+            .block_on(
+                chela_rpc::tls::client_builder()
+                    .build()
+                    .unwrap()
+                    .get("http://127.0.0.1:1/")
+                    .send(),
+            )
+            .expect_err("refused");
+        let (exit, text, saved) = drive(
+            start_with(
+                "ABCD",
+                "https://auth.example.test/d",
+                Err(ApiError::Http(error)),
+            ),
+            Ok(()),
+        );
+        let events = lines(&text);
+        assert_eq!(
+            events.last().unwrap(),
+            &json!({"schema":1,"event":"login_failed","provider":"codex",
+                    "code":"network_error","retryable":true})
+        );
+        assert_eq!(exit, chela_transport::ExitCode::ProviderAuth.code());
+        assert!(saved.is_none() && !text.contains("127.0.0.1"), "{text}");
+        assert_eq!(
+            code_info("network_error"),
+            (true, chela_transport::ExitCode::ProviderAuth)
+        );
+    }
+
+    #[test]
+    fn every_claude_event_carries_the_one_provider_label() {
+        assert_eq!(CLAUDE_LABEL, LogoutTarget::Claude.label());
+        let (_, text) = claude_drive(
+            vec![LoginProgress::BrowserOpened, LoginProgress::Authorized],
+            Ok(()),
+        );
+        let events = lines(&text);
+        assert_eq!(events.len(), 3, "{text}");
+        assert!(
+            events.iter().all(|e| e["provider"] == CLAUDE_LABEL),
+            "{events:?}"
+        );
     }
 }
