@@ -560,6 +560,184 @@ if [ "$req2_rc" -eq 0 ] || ! grep -q "VENDOR-AUDIT FAIL: required upstream thcla
   printf '%s\n' "$req2_output"; exit 1
 fi
 
+# 7j. chela#419 (refs #43): PATCHES rows may live in per-PR fragments `patches.d/<NNN>-<slug>.md`.
+#     (a) SUPERSET: today's rows give the same audit result whether they sit in PATCHES.md or are
+#     split across fragments; (b) every verdict / dated-entry reader sees fragment rows, so
+#     removing the row everywhere still fails; (c) every fragment-shape check fails on its mutation.
+mk_tmp_dir PT_TREE
+cp -r scripts ci crates vendor NOTICE "$PT_TREE/"
+cp PATCHES.md "$PT_TREE/PATCHES.base.md"
+[ ! -d patches.d ] || cp -r patches.d "$PT_TREE/patches.real.d"
+# The real fragments name files the audit checks for existence (a tree without them would refuse
+# the fragment, which is the check working); seed every tree that holds them with those files.
+pt_seed() { # $1 = tree directory
+  python3 - "$1" <<'PY'
+import glob, os, re, shutil, sys
+dest = sys.argv[1]
+for f in sorted(glob.glob("patches.d/*.md")):
+    row = open(f, encoding="utf-8").read().rstrip("\n")
+    for t in (x.strip() for x in row[15:].split(" | ")[0].split(",")):
+        if re.match(r"^[A-Za-z0-9_.][A-Za-z0-9_./-]*$", t) and os.path.exists(t) and not os.path.exists(os.path.join(dest, t)):
+            os.makedirs(os.path.dirname(os.path.join(dest, t)) or dest, exist_ok=True)
+            shutil.copy(t, os.path.join(dest, t))
+PY
+}
+pt_seed "$PT_TREE"
+pt_run() { (cd "$PT_TREE" && scripts/vendor-audit.sh 2>&1) || true; }  # output + status line in the text
+pt_rc() { local rc=0; (cd "$PT_TREE" && scripts/vendor-audit.sh > /dev/null 2>&1) || rc=$?; printf '%s' "$rc"; }
+pt_reset() { # PATCHES.md = real history, patches.d = the real fragments (absent when there are none)
+  cp "$PT_TREE/PATCHES.base.md" "$PT_TREE/PATCHES.md"; rm -rf "$PT_TREE/patches.d"
+  if [ -d "$PT_TREE/patches.real.d" ]; then cp -r "$PT_TREE/patches.real.d" "$PT_TREE/patches.d"; fi
+}
+pt_expect_fail() { # $1 = description, $2 = text the failure must name
+  local out rc=0
+  out=$(cd "$PT_TREE" && scripts/vendor-audit.sh 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ] || ! grep -qF "$2" <<<"$out"; then
+    echo "SELF-TEST FAIL: patches.d: $1 must fail naming '$2', got rc=$rc:"; printf '%s\n' "$out" | tail -8; exit 1
+  fi
+}
+pt_reset
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d: control tree (real PATCHES.md + real fragments) must pass"; pt_run; exit 1; fi
+
+# (a) Superset. Tree ONE: every row in PATCHES.md (the real fragments' rows appended to it).
+#     Tree TWO: the same rows, every splittable dated row moved into its own fragment.
+PT_ONE=$(mktemp -d); PT_TWO=$(mktemp -d); TMP_DIRS+=("$PT_ONE" "$PT_TWO")
+for t in "$PT_ONE" "$PT_TWO"; do cp -r "$PT_TREE"/scripts "$PT_TREE"/ci "$PT_TREE"/crates "$PT_TREE"/vendor "$PT_TREE"/NOTICE "$t/"; pt_seed "$t"; done
+PT_SPLIT=$(python3 - "$PT_TREE" "$PT_ONE" "$PT_TWO" <<'PY'
+import os, re, sys, glob
+src, one, two = sys.argv[1:4]
+base = open(os.path.join(src, "PATCHES.base.md"), encoding="utf-8").read().split("\n")
+real = sorted(glob.glob(os.path.join(src, "patches.real.d", "*.md")))
+real_rows = [open(f, encoding="utf-8").read().rstrip("\n") for f in real]
+def splittable(l):
+    if not re.match(r"^\| 20\d\d-\d\d-\d\d \| ", l) or l.count("|") != 5 or not l.endswith(" |"):
+        return False
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", l) or "\t" in l:
+        return False
+    cell = l.split(" | ")[1]
+    for t in (x.strip() for x in cell.split(",")):
+        if re.match(r"^[A-Za-z0-9_.][A-Za-z0-9_./-]*$", t) and ("/" in t or re.search(r"\.(rs|md|sh|toml|yml|yaml|py|json)$", t)):
+            if not os.path.exists(os.path.join(two, t)):
+                return False
+    return all(c.strip() for c in l.split(" | "))
+keep, moved = [], []
+for l in base:
+    (moved if splittable(l) else keep).append(l)
+if len(moved) < 20:
+    sys.exit("superset test would be vacuous: only %d splittable rows" % len(moved))
+open(os.path.join(one, "PATCHES.md"), "w", encoding="utf-8").write("\n".join(base) + "\n" + "\n".join(real_rows) + "\n")
+open(os.path.join(two, "PATCHES.md"), "w", encoding="utf-8").write("\n".join(keep))
+os.makedirs(os.path.join(two, "patches.d"))
+for i, l in enumerate(moved):
+    open(os.path.join(two, "patches.d", "%d-split-row.md" % (5000 + i)), "w", encoding="utf-8").write(l + "\n")
+for j, l in enumerate(real_rows):
+    open(os.path.join(two, "patches.d", "%d-real-row.md" % (6000 + j)), "w", encoding="utf-8").write(l + "\n")
+print(len(moved))
+PY
+)
+echo "SELF-TEST note: patches.d superset split $PT_SPLIT dated rows into fragments"
+one_out=$(cd "$PT_ONE" && scripts/vendor-audit.sh 2>&1; echo "rc=$?")
+two_out=$(cd "$PT_TWO" && scripts/vendor-audit.sh 2>&1; echo "rc=$?")
+# The only line allowed to differ is the fragment count line itself.
+one_cmp=$(grep -v 'patches.d:' <<<"$one_out"); two_cmp=$(grep -v 'patches.d:' <<<"$two_out")
+if [ "$one_cmp" != "$two_cmp" ] || ! grep -q '^rc=0$' <<<"$two_out"; then
+  echo "SELF-TEST FAIL: patches.d superset: the audit differs between rows in PATCHES.md and the same rows split into fragments"
+  diff <(printf '%s\n' "$one_cmp") <(printf '%s\n' "$two_cmp") | head -20; exit 1
+fi
+grep -Eq 'patches.d: [0-9]{2,} fragment' <<<"$two_out" || { echo "SELF-TEST FAIL: patches.d superset: the split tree merged no fragments"; exit 1; }
+rm -rf "$PT_ONE" "$PT_TWO"
+
+# (b) Fragment rows ARE what the readers see. Move every row naming a MODIFIED vendored file
+#     out of PATCHES.md into ONE fragment (the control), then drop that fragment (the mutation).
+pt_reset
+python3 - "$PT_TREE" <<'PY'
+import os, re, sys
+t = sys.argv[1]
+path = os.path.join(t, "PATCHES.md")
+rows = open(path, encoding="utf-8").read().split("\n")
+# a dated single-file row naming a MODIFIED destination that no other dated row names, so
+# removing it must make the dated-entry check fail (otherwise (b) would prove nothing)
+dated = [l for l in rows if l.startswith("| 20")]
+manifest = open(os.path.join(t, "vendor", "MANIFEST.md"), encoding="utf-8").read()
+target = None
+for l in rows:
+    m = re.match(r"^\| 20\d\d-\d\d-\d\d \| (crates/[^ ,|]+\.rs) \| [^|]+ \| [^|]+ \|$", l)
+    if m and l.count("|") == 5 and sum(1 for d in dated if m.group(1) in d) == 1 \
+       and re.search(r"\|\s*" + re.escape(m.group(1)) + r"\s*\|[^\n]*(MODIFIED|SLIM|PARTIAL)", manifest):
+        target = l; break
+if not target: sys.exit("no single-file dated row to use as a (b) probe")
+open(os.path.join(t, "probe-row.txt"), "w", encoding="utf-8").write(target + "\n")
+open(os.path.join(t, "probe-file.txt"), "w", encoding="utf-8").write(target.split(" | ")[1] + "\n")
+PY
+PROBE_FILE=$(cat "$PT_TREE/probe-file.txt")
+python3 - "$PT_TREE" <<'PY'
+import os, sys
+t = sys.argv[1]
+row = open(os.path.join(t, "probe-row.txt"), encoding="utf-8").read().rstrip("\n")
+p = os.path.join(t, "PATCHES.md")
+lines = open(p, encoding="utf-8").read().split("\n")
+lines.remove(row)
+open(p, "w", encoding="utf-8").write("\n".join(lines))
+PY
+pt_expect_fail "a modified vendored file whose only dated row was deleted" "no dated PATCHES entry: $PROBE_FILE"
+mkdir -p "$PT_TREE/patches.d"; cp "$PT_TREE/probe-row.txt" "$PT_TREE/patches.d/8000-probe.md"
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d (b): the dated row moved into a fragment must satisfy the dated-entry check"; pt_run; exit 1; fi
+rm -f "$PT_TREE/patches.d/8000-probe.md"
+pt_expect_fail "the dated row dropped from the fragment too" "no dated PATCHES entry: $PROBE_FILE"
+# Verdict reader: strip the verdict row of runtime/hooks.rs, restore it as a dated fragment row.
+pt_reset
+python3 - "$PT_TREE" <<'PY'
+import os, sys
+p = os.path.join(sys.argv[1], "PATCHES.md")
+lines = open(p, encoding="utf-8").read().split("\n")
+n = [i for i, l in enumerate(lines) if "runtime/hooks.rs" in l]
+if not n: sys.exit("no runtime/hooks.rs line to use as a verdict probe")
+for i in reversed(n): del lines[i]
+open(p, "w", encoding="utf-8").write("\n".join(lines))
+PY
+pt_expect_fail "runtime/hooks.rs with no verdict anywhere" "support module absent from PATCHES.md: runtime/hooks.rs"
+mkdir -p "$PT_TREE/patches.d"
+printf '| 2026-01-02 | vendor/MANIFEST.md | runtime/hooks.rs mentioned here with no verdict word | probe |\n' > "$PT_TREE/patches.d/8001-hooks.md"
+pt_expect_fail "runtime/hooks.rs named in a fragment without a verdict" "no verdict on that line: runtime/hooks.rs"
+printf '| 2026-01-02 | vendor/MANIFEST.md | runtime/hooks.rs verdict: DELETE | probe |\n' > "$PT_TREE/patches.d/8001-hooks.md"
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d (b): a verdict carried by a fragment must satisfy the verdict check"; pt_run; exit 1; fi
+
+# (c) Fragment shape. Each case plants ONE defect in an otherwise valid fragment.
+GOOD_ROW='| 2026-01-02 | vendor/MANIFEST.md | change text | why text |'
+pt_frag() { # $1 = file name, $2 = printf-format content; resets the tree first
+  pt_reset; mkdir -p "$PT_TREE/patches.d"; printf "$2" > "$PT_TREE/patches.d/$1"
+}
+pt_frag 9000-ok.md "$GOOD_ROW\n"
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d (c): a valid fragment must pass"; pt_run; exit 1; fi
+pt_frag 9000-ok.md '| 2026-01-02 | removed:crates/gone/src/x.rs, vendor/MANIFEST.md | change | why |\n'
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d (c): a removed:<path> token must be accepted"; pt_run; exit 1; fi
+pt_reset; mkdir -p "$PT_TREE/patches.d"
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d (c): an empty patches.d/ must pass"; exit 1; fi
+pt_frag 9000-two.md "$GOOD_ROW\n$GOOD_ROW\n";            pt_expect_fail "two rows in one fragment" "must hold exactly one row"
+pt_frag 9000-blank.md "$GOOD_ROW\n\n";                    pt_expect_fail "a trailing blank line" "must hold exactly one row"
+pt_frag 9000-empty.md "";                                 pt_expect_fail "an empty fragment" "must hold exactly one row"
+pt_frag 9000-hdr.md '| Date | file | change | why |\n';    pt_expect_fail "a table header instead of a row" "not a '| YYYY-MM-DD"
+pt_frag 9000-sep.md '|---|---|---|---|\n';                 pt_expect_fail "a table separator" "not a '| YYYY-MM-DD"
+pt_frag 9000-date.md '| 2026-13-02 | vendor/MANIFEST.md | c | w |\n'; pt_expect_fail "month 13" "not a '| YYYY-MM-DD"
+pt_frag 9000-cells.md '| 2026-01-02 | vendor/MANIFEST.md | c | w | extra |\n'; pt_expect_fail "a fifth cell" "not a '| YYYY-MM-DD"
+pt_frag 9000-empty-cell.md '| 2026-01-02 | vendor/MANIFEST.md |  | w |\n'; pt_expect_fail "an empty cell" "not a '| YYYY-MM-DD"
+pt_frag 9000-nopipe.md '2026-01-02 | vendor/MANIFEST.md | c | w\n'; pt_expect_fail "no leading/trailing pipe" "not a '| YYYY-MM-DD"
+pt_frag 9000-tab.md '| 2026-01-02 | vendor/MANIFEST.md | c\tx | w |\n'; pt_expect_fail "a tab" "control character"
+pt_frag 9000-cr.md '| 2026-01-02 | vendor/MANIFEST.md | c | w |\r\n'; pt_expect_fail "a carriage return" "control character"
+pt_frag 9000-nul.md '| 2026-01-02 | vendor/MANIFEST.md | c\0x | w |\n'; pt_expect_fail "a NUL byte" "NUL byte"
+pt_frag 9000-ghost.md '| 2026-01-02 | crates/nope/src/ghost.rs | c | w |\n'; pt_expect_fail "a file that does not exist" "crates/nope/src/ghost.rs"
+pt_frag Bad_Name.md "$GOOD_ROW\n";                        pt_expect_fail "an upper-case name" "does not match <NNN>-<slug>.md"
+pt_frag no-number.md "$GOOD_ROW\n";                        pt_expect_fail "a name with no number" "does not match <NNN>-<slug>.md"
+pt_frag 9000-x.txt "$GOOD_ROW\n";                          pt_expect_fail "a non-.md name" "does not match <NNN>-<slug>.md"
+pt_frag 9000-a.md "$GOOD_ROW\n"; printf '%s\n' "$GOOD_ROW" > "$PT_TREE/patches.d/09000-b.md"
+pt_expect_fail "a duplicate number (9000 and 09000)" "number 9000 is already used by"
+pt_frag 9000-sub.md "$GOOD_ROW\n"; mkdir "$PT_TREE/patches.d/9001-dir.md"; pt_expect_fail "a subdirectory" "is a subdirectory"
+pt_frag 9000-ln.md "$GOOD_ROW\n"; printf '%s\n' "$GOOD_ROW" > "$PT_TREE/elsewhere.md"; ln -s ../elsewhere.md "$PT_TREE/patches.d/9001-link.md"
+pt_expect_fail "a symlink" "is a symlink"
+pt_reset; rm -rf "$PT_TREE/patches.d"; printf 'x\n' > "$PT_TREE/patches.d"; pt_expect_fail "patches.d as a file" "is not a plain directory"
+pt_reset; rm -rf "$PT_TREE/patches.d"; mkdir "$PT_TREE/real-dir"; ln -s real-dir "$PT_TREE/patches.d"; pt_expect_fail "patches.d as a symlink" "is not a plain directory"
+rm -f "$PT_TREE/patches.d"
+
 # 8. Clean tree must pass both the audit and the digest binding.
 rm -f "$BACKUP" "$BLOBS_BACKUP"; trap 'cleanup_tmp_dirs' EXIT
 rm -f "$STRAY"
@@ -593,4 +771,4 @@ if [ "$DIGEST_ANCHOR_AVAILABLE" = 1 ]; then
 else
   DIGEST_VERDICT="digest binding NOT EXERCISED on this run (no anchor available locally — cases 3 and 8 skipped, see the note above)"
 fi
-echo "SELF-TEST ok: vendor audit catches tampered copies, unmapped files, an empty recorded list, an empty crates tree, a perturbed COPY destination (PRISTINE stays green), a missing COPY destination, a COPY row citing a missing upstream source, a COPY row with a blank source column, a COPY row re-pointed outside the vendor snapshot (prefix rejection), a COPY row source containing a traversal segment (dedicated *..* rejection), a COPY row with BOTH columns blank, and a tree with zero COPY rows; ${DIGEST_VERDICT}; clean tree passes"
+echo "SELF-TEST ok: vendor audit catches tampered copies, unmapped files, an empty recorded list, an empty crates tree, a perturbed COPY destination (PRISTINE stays green), a missing COPY destination, a patches.d fragment that is malformed (two rows, header, bad date, extra cell, tab, CR, NUL, missing file, bad or duplicate number, symlink, subdirectory) while rows split into fragments audit identically to the same rows in PATCHES.md, a COPY row citing a missing upstream source, a COPY row with a blank source column, a COPY row re-pointed outside the vendor snapshot (prefix rejection), a COPY row source containing a traversal segment (dedicated *..* rejection), a COPY row with BOTH columns blank, and a tree with zero COPY rows; ${DIGEST_VERDICT}; clean tree passes"

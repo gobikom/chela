@@ -204,10 +204,33 @@ cp "$REPO/ci/test-claim-drift.sh" "$SCRATCH/ci/"
 # 14. Restored copy passes again, so every failure above was the fixture and not the tree.
 expect_rc 0 "restored copy should pass"
 
+# 14b. chela#419: patches.d/ is the same dated log as PATCHES.md, one row per file, so it is OUT of
+#      scope for the same reason. Superset: a quotation of a disproven phrase passes whether it
+#      sits in PATCHES.md or in a fragment; and the gate still classifies the directory (deleting
+#      its NOT_SCANNED entry must stop the gate, exit 2, instead of scanning or ignoring it).
+PHRASE_ROW='| 2026-01-02 | README.md | corrected: it said "This binding defeats BLOBS.sha laundering." | false claim |'
+printf '%s\n' "$PHRASE_ROW" > "$SCRATCH/PATCHES.md"
+expect_rc 0 "a disproven phrase quoted in PATCHES.md must stay out of scope"
+rm -f "$SCRATCH/PATCHES.md"
+mkdir "$SCRATCH/patches.d"; printf '%s\n' "$PHRASE_ROW" > "$SCRATCH/patches.d/100-x.md"
+expect_rc 0 "the same row in a patches.d fragment must give the same result as in PATCHES.md"
+python3 - "$SCRATCH/scripts/claim-drift-gate.sh" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+if "  PATCHES.md\n  patches.d\n)" not in t:
+    sys.exit("patches.d is not in NOT_SCANNED of the gate")
+open(p, "w").write(t.replace("  PATCHES.md\n  patches.d\n)", "  PATCHES.md\n)"))
+PY
+expect_rc 2 "patches.d must be classified by the gate (unclassified top-level entry)"
+cp "$REPO/scripts/claim-drift-gate.sh" "$SCRATCH/scripts/"
+rm -rf "$SCRATCH/patches.d"
+expect_rc 0 "restored copy should pass"
+
 # 15. PATCHES.md must stay OUT of scope: a dated log has to be able to quote the old claim.
 #     (The real PATCHES.md does exactly that, and the gate passes on the real tree.)
 if ! scripts/claim-drift-gate.sh > /dev/null 2>&1; then
   echo "SELF-TEST FAIL: the real tree must pass, PATCHES.md quotations included"; exit 1
 fi
 
-echo "SELF-TEST ok: claim-drift gate catches a reappearing false claim (shell, Rust, workflow step names, README, docs/, CLAUDE.md, PROJECT.md, tools/), catches it under a case-only edit, catches a deleted correction (Rust and workflow), refuses a declared-but-absent path, an unclassified top-level entry and a stale exemption, and tolerates PATCHES.md history"
+echo "SELF-TEST ok: claim-drift gate catches a reappearing false claim (shell, Rust, workflow step names, README, docs/, CLAUDE.md, PROJECT.md, tools/), catches it under a case-only edit, catches a deleted correction (Rust and workflow), refuses a declared-but-absent path, an unclassified top-level entry and a stale exemption, and tolerates PATCHES.md history and patches.d fragments (same result as PATCHES.md, classified by the gate)"

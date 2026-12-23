@@ -2,6 +2,7 @@
 
 Format: `YYYY-MM-DD | file | change | why`
 Monthly upstream-diff reviews are logged here even when nothing is cherry-picked.
+**New rows go in `patches.d/<NNN>-<slug>.md`** (chela#419, refs #43), one file per row holding exactly one line in the format above, so two open PRs never edit the same line. Every reader (`scripts/vendor-audit.sh`) treats this file plus all fragments, in sorted order, as one log; the history below stays here. A removed file in the file cell is written `removed:<path>`. Do not append new rows to this file.
 Per-file provenance (source path, blob SHA, treatment) lives in `vendor/MANIFEST.md`.
 
 ---

@@ -48,6 +48,75 @@ for required in "$MANIFEST" "$PATCHES" NOTICE vendor/LICENSE-MIT-clawcode; do
   [ -f "$required" ] || fail "missing required governance file: $required"
 done
 
+# ------------------------------------------------------------ 0. PATCHES LOG
+# chela#419 (refs #43): a new PATCHES row is a per-PR fragment `patches.d/<NNN>-<slug>.md`, not an
+# append to the end of PATCHES.md's table, so two open PRs never touch the same line. PATCHES.md
+# keeps its history. Every check below reads ONE log: PATCHES.md followed by every fragment in
+# sorted order (PATCHES_LOG), so no reader can see fewer rows than a single file would give.
+# A fragment is exactly one table row `| YYYY-MM-DD | file | change | why |` and nothing else.
+# Fail closed: a fragment this check does not recognise fails the audit and is NOT added to the
+# log, so a malformed one can only refuse a PR, never supply a verdict or a dated entry.
+# Character classes are spelled out (no [0-9] / [a-z] ranges): a range means whatever the active
+# locale's collation says.
+P_DIG=0123456789
+P_LOW=abcdefghijklmnopqrstuvwxyz
+P_NAME_RE="^[${P_DIG}]+-[${P_LOW}${P_DIG}][${P_LOW}${P_DIG}-]*\\.md\$"
+P_ROW_RE="^\\| [${P_DIG}]{4}-(0[1-9]|1[012])-(0[1-9]|[12][${P_DIG}]|3[01]) \\| [^|]+ \\| [^|]+ \\| [^|]+ \\|\$"
+PATCHES_DIR=patches.d
+PATCHES_LOG=""
+[ -f "$PATCHES" ] && PATCHES_LOG=$(cat "$PATCHES")
+patches_frag_check() { # $1 = regular file; prints the reason and returns 1 when it is not a valid fragment
+  local f=$1 line n tok
+  # NUL bytes are dropped by `read`, so the text checked would differ from the bytes on disk.
+  if [ "$(LC_ALL=C tr -d '\0' < "$f" | wc -c)" -ne "$(wc -c < "$f")" ]; then echo "contains a NUL byte"; return 1; fi
+  if [ "$(LC_ALL=C tr -d '\000-\011\013-\037\177' < "$f" | wc -c)" -ne "$(wc -c < "$f")" ]; then
+    echo "contains a control character (a tab or carriage return counts)"; return 1
+  fi
+  n=$(wc -l < "$f"); n=$((n + 0))
+  [ -n "$(LC_ALL=C tail -c1 "$f")" ] && n=$((n + 1))
+  if [ "$n" -ne 1 ]; then echo "must hold exactly one row, found $n line(s)"; return 1; fi
+  IFS= read -r line < "$f" || true
+  if [[ ! "$line" =~ $P_ROW_RE ]]; then
+    echo "not a '| YYYY-MM-DD | file | change | why |' row (exactly four non-empty cells, no '|' inside a cell)"; return 1
+  fi
+  # Every path-looking token of the file cell must exist; a removed file is written `removed:<path>`.
+  local cell=${line:15} toks
+  cell=${cell%% | *}
+  IFS=',' read -ra toks <<<"$cell"
+  for tok in ${toks[@]+"${toks[@]}"}; do
+    tok=${tok#"${tok%%[! ]*}"}; tok=${tok%"${tok##*[! ]}"}
+    if [[ "$tok" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]] && [[ "$tok" == */* || "$tok" =~ \.(rs|md|sh|toml|yml|yaml|py|json)$ ]]; then
+      [ -e "$tok" ] || { echo "file cell names '$tok', which does not exist (write removed:$tok for a deleted file)"; return 1; }
+    fi
+  done
+  return 0
+}
+patches_load_fragments() { # appends every valid fragment row to PATCHES_LOG; fail()s on any problem
+  [ -e "$PATCHES_DIR" ] || [ -L "$PATCHES_DIR" ] || return 0
+  if [ -L "$PATCHES_DIR" ] || [ ! -d "$PATCHES_DIR" ]; then
+    fail "$PATCHES_DIR exists but is not a plain directory"; return 0
+  fi
+  local path name nnn why n=0
+  local -A seen_nnn=()
+  while IFS= read -r -d '' path; do
+    name=${path#"$PATCHES_DIR"/}
+    if [ -L "$path" ]; then fail "$PATCHES_DIR/$name is a symlink"; continue; fi
+    if [ -d "$path" ]; then fail "$PATCHES_DIR/$name is a subdirectory"; continue; fi
+    if [ ! -f "$path" ]; then fail "$PATCHES_DIR/$name is not a regular file"; continue; fi
+    if [[ ! "$name" =~ $P_NAME_RE ]]; then fail "$PATCHES_DIR/$name does not match <NNN>-<slug>.md"; continue; fi
+    nnn=$((10#${name%%-*}))
+    if [ -n "${seen_nnn[$nnn]+set}" ]; then
+      fail "$PATCHES_DIR/$name: number $nnn is already used by ${seen_nnn[$nnn]}"; continue
+    fi
+    seen_nnn[$nnn]=$name
+    if ! why=$(patches_frag_check "$path"); then fail "$PATCHES_DIR/$name: $why"; continue; fi
+    PATCHES_LOG+=$'\n'$(cat "$path")
+    n=$((n + 1))
+  done < <(LC_ALL=C find "$PATCHES_DIR" -mindepth 1 -maxdepth 1 -print0 | LC_ALL=C sort -z)
+  ok "patches.d: $n fragment(s) validated and merged into the PATCHES log"
+}
+patches_load_fragments
+
 # ---------------------------------------------------------------- 1. PRISTINE
 # Checked against the recorded blob list, so this works with no upstream repo (CI).
 #
@@ -361,7 +430,7 @@ runtime/usage.rs runtime/session.rs runtime/sandbox.rs runtime/json.rs"
 VERDICT_RE='(REWRITE|DELETE|STUB|COPY|RE-POINTED)'
 verdict_count=0
 for module in $SUPPORT_MODULES; do
-  module_lines=$(grep -F "$module" "$PATCHES" || true)
+  module_lines=$(grep -F "$module" <<<"$PATCHES_LOG" || true)
   if [ -z "$module_lines" ]; then
     fail "support module absent from PATCHES.md: $module"
   elif ! grep -qE "$VERDICT_RE" <<<"$module_lines"; then
@@ -376,7 +445,7 @@ ok "verdicts: $verdict_count support modules each carry a verdict on their own l
 modified_dests=$(printf '%s\n' "$mapping_rows" \
                  | awk -F'|' '$5 ~ /(MODIFIED|SLIM|PARTIAL)/ {gsub(/ /,"",$4); print $4}' \
                  | grep -E '^crates/.*\.rs$' | sort -u)
-dated_rows=$(grep -E '^\| 20[0-9]{2}-[0-9]{2}-[0-9]{2} \|' "$PATCHES" || true)
+dated_rows=$(grep -E '^\| 20[0-9]{2}-[0-9]{2}-[0-9]{2} \|' <<<"$PATCHES_LOG" || true)
 for d in $modified_dests; do
   if ! grep -qF "$d" <<<"$dated_rows"; then
     fail "modified vendored file has no dated PATCHES entry: $d"
