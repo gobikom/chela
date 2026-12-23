@@ -3,6 +3,8 @@ use std::fmt::{Display, Formatter};
 use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chela_rpc::tls::render_send_error;
+
 /// Why an auth env var could not be read.
 ///
 /// Deliberately carries **no value**. `std::env::VarError::NotUnicode` holds the raw
@@ -685,7 +687,8 @@ impl Display for ApiError {
                 )
             }
             Self::InvalidBaseUrl(var, problem) => write!(f, "{var} rejected: {problem}"),
-            Self::Http(error) => write!(f, "http error: {error}"),
+            // chela-app and fallback.rs match this prefix: the cause is only appended (chela#402).
+            Self::Http(error) => write!(f, "http error: {}", render_send_error(error)),
             Self::Io(error) => write!(f, "io error: {error}"),
             Self::Json(error) => write!(f, "json error: {error}"),
             Self::Api {
@@ -1146,7 +1149,13 @@ mod tests {
         });
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let body = runtime.block_on(async {
-            let response = reqwest::get(format!("http://127.0.0.1:{port}/"))
+            let client = chela_rpc::tls::client_builder()
+                .no_proxy()
+                .build()
+                .expect("client");
+            let response = client
+                .get(format!("http://127.0.0.1:{port}/"))
+                .send()
                 .await
                 .expect("headers arrived");
             super::read_error_body(response).await
@@ -1181,7 +1190,7 @@ mod tests {
         });
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let text = runtime.block_on(async {
-            let response = reqwest::Client::builder()
+            let response = chela_rpc::tls::client_builder()
                 .no_proxy()
                 .build()
                 .expect("client")
@@ -1344,6 +1353,57 @@ mod tests {
     /// constructor: a loopback socket that closes mid-body produces exactly
     /// the body/decode kind the live incident did.
     #[test]
+    fn http_display_keeps_prefix_under_wrappers() {
+        // chela#402: the cause is appended after `http error: error sending request`, so the
+        // chela-app and fallback.rs prefix matches still hold under both retry wrappers.
+        // The server accepts and drops the connection: a fixed outcome, with no port race.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || drop(listener.accept()));
+        let client = chela_rpc::tls::client_builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let send = runtime
+            .block_on(client.get(format!("http://127.0.0.1:{port}/")).send())
+            .expect_err("connection dropped");
+        server.join().expect("server");
+        let http = ApiError::Http(send);
+        let text = http.to_string();
+        assert!(
+            text.starts_with("http error: error sending request"),
+            "{text}"
+        );
+        assert!(
+            text.len() > "http error: error sending request".len() + 30,
+            "{text}"
+        );
+        assert!(http.is_retryable());
+        let wrapped = ApiError::RetriesExhausted {
+            attempts: 3,
+            last_error: Box::new(http),
+            provider: Some("codex".into()),
+        };
+        let wrapped_text = wrapped.to_string();
+        assert!(
+            wrapped_text
+                .contains("codex failed after 3 attempts: http error: error sending request"),
+            "{wrapped_text}"
+        );
+        // The kernel's real wrapper, not a hand-built string.
+        let exhausted = chela_kernel::RuntimeError::exhausted_retries(
+            chela_kernel::RuntimeError::transient(text),
+        );
+        assert!(
+            exhausted
+                .to_string()
+                .starts_with("retries exhausted: http error: error sending request"),
+            "{exhausted}"
+        );
+    }
+
+    #[test]
     fn body_decode_http_error_is_retryable() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -1361,7 +1421,9 @@ mod tests {
             }
         });
 
-        let client = reqwest::Client::new();
+        let client = chela_rpc::tls::client_builder()
+            .build()
+            .expect("HTTP client");
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let result = runtime.block_on(async {
             let response = client

@@ -82,7 +82,8 @@ async fn version_warning_if_slow(http: &reqwest::Client, urls: &[&str]) -> Strin
 /// One version lookup for a provider build arm: [`client_version`] against a short-lived
 /// client. The `chela` crate does not depend on reqwest, so the client is built here.
 pub async fn client_version_for_build() -> String {
-    client_version(&reqwest::Client::new()).await
+    let client = chela_rpc::tls::client_builder().build();
+    client_version(&client.expect("HTTP client")).await
 }
 
 /// [`CLIENT_VERSION_ENV`] when it is only digits and dots, 1–32 characters.
@@ -212,9 +213,15 @@ mod tests {
         let _order = crate::test_warn_queue_lock();
         SLOW_VERSION_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
         let prior = crate::codex_auth::take_pending_warnings();
-        let version = tokio::runtime::Runtime::new()
-            .expect("runtime")
-            .block_on(version_warning_if_slow(&reqwest::Client::new(), urls));
+        let version =
+            tokio::runtime::Runtime::new()
+                .expect("runtime")
+                .block_on(version_warning_if_slow(
+                    &chela_rpc::tls::client_builder()
+                        .build()
+                        .expect("HTTP client"),
+                    urls,
+                ));
         let queued = crate::codex_auth::take_pending_warnings();
         for line in prior {
             crate::codex_auth::push_pending_warning_for_test(&line);
@@ -231,7 +238,12 @@ mod tests {
     fn version_from(urls: &[&str]) -> String {
         tokio::runtime::Runtime::new()
             .expect("runtime")
-            .block_on(client_version_from(&reqwest::Client::new(), urls))
+            .block_on(client_version_from(
+                &chela_rpc::tls::client_builder()
+                    .build()
+                    .expect("HTTP client"),
+                urls,
+            ))
     }
 
     #[test]
@@ -322,7 +334,11 @@ mod tests {
         std::env::set_var(CLIENT_VERSION_ENV, "4.5.6");
         let got = tokio::runtime::Runtime::new()
             .expect("runtime")
-            .block_on(client_version(&reqwest::Client::new()));
+            .block_on(client_version(
+                &chela_rpc::tls::client_builder()
+                    .build()
+                    .expect("HTTP client"),
+            ));
         assert_eq!(got, "4.5.6");
         match old {
             Some(old) => std::env::set_var(CLIENT_VERSION_ENV, old),
@@ -346,7 +362,9 @@ mod tests {
         let _order = crate::test_warn_queue_lock();
         SLOW_VERSION_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
         let prior = crate::codex_auth::take_pending_warnings();
-        let client = reqwest::Client::new();
+        let client = chela_rpc::tls::client_builder()
+            .build()
+            .expect("HTTP client");
         let urls = [url.as_str()];
         let observed = async {
             let lookup = version_warning_if_slow(&client, &urls);

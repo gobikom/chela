@@ -253,7 +253,7 @@ async fn read_capped_bytes(response: reqwest::Response) -> Result<(Vec<u8>, bool
 }
 
 fn build_client() -> Result<reqwest::Client, SearchError> {
-    reqwest::Client::builder()
+    chela_rpc::tls::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| SearchError::Terminal(format!("client build: {e}")))

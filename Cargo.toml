@@ -55,6 +55,16 @@ glob = "0.3"
 regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# chela#402: already in the tree via reqwest 0.12 (0.23.45); the direct edge builds the
+# ClientConfig handed to `use_preconfigured_tls`. Features match reqwest's `rustls-tls` so no
+# second crypto backend is linked.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+# chela#402: new, MIT OR Apache-2.0. OS certificate verification (Security.framework on macOS,
+# native roots on Linux).
+rustls-platform-verifier = "0.7"
+# chela#402: new dev-only, MIT OR Apache-2.0. TLS tests generate a CA at test time (no fixture
+# that expires).
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"

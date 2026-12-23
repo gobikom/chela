@@ -202,7 +202,7 @@ async fn run(input: XSearchInput) -> Result<String, String> {
     let body = request_body(&input, &model);
     let payload = serde_json::to_string(&body)
         .map_err(|_| "x_search failed: could not encode the request".to_string())?;
-    let client = reqwest::Client::builder()
+    let client = chela_rpc::tls::client_builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())

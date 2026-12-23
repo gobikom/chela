@@ -125,7 +125,7 @@ USAGE:
     chela msg send --to <session-id> [--from L] [--key K] [--all-cwd] (<body> | -)
     chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
     chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
-    chela --self-test         # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr)
+    chela --self-test [--model ID] [--json]  # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr; --json adds one JSON line on stdout)
     chela mcp list|add|remove|check|enable|disable|test\n    chela --help | --version
 
 OPTIONS:
@@ -532,9 +532,9 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             Err(code) => exit(code),
         },
         #[cfg(unix)]
-        Ok(Cli::SelfTest) => ProcessExitCode::from(self_test::run()),
+        Ok(Cli::SelfTest(args)) => ProcessExitCode::from(self_test::run(args)),
         #[cfg(not(unix))]
-        Ok(Cli::SelfTest) => refuse_unsupported_mode("self-test"),
+        Ok(Cli::SelfTest(_)) => refuse_unsupported_mode("self-test"),
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::Sessions(options)) => exit(sessions::run(options)),
         Ok(Cli::Tasks(options)) => exit(tasks_cli::run(options)),
@@ -1103,7 +1103,7 @@ enum Cli {
     },
     UsageBudget,
     /// chela#545: post-deploy smoke test.
-    SelfTest,
+    SelfTest(self_test::Args),
     Logs(logs::LogsOptions),
     /// chela#996: read-only FTS search and replay. Never opens a write connection.
     Sessions(sessions::SessionsOptions),
@@ -1262,11 +1262,7 @@ impl Cli {
             return Ok(command);
         }
         if args.iter().any(|a| a == "--self-test") {
-            return if args.len() == 1 {
-                Ok(Self::SelfTest)
-            } else {
-                Err("--self-test takes no other arguments".to_string())
-            };
+            return self_test::Args::parse(args).map(Self::SelfTest);
         }
         if args[0] == "logs" {
             let options = logs::LogsOptions::parse(&args[1..])?;

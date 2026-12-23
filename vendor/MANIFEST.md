@@ -225,6 +225,7 @@ traceability.
 | crates/chela-rpc/src/mcp.rs | MCP client — stdio transport, tool discovery, tool call dispatch (v1.1, #186). No claw-code counterpart |
 | crates/chela-rpc/src/names.rs | Tool name prefixing, validation, and reverse mapping for MCP server namespacing (v1.1, #186). No claw-code counterpart |
 | crates/chela-rpc/src/registry.rs | Multi-server MCP registry — manages multiple MCP server connections, aggregates tool lists (v1.2, #207). No claw-code counterpart |
+| crates/chela-rpc/src/tls.rs | shared reqwest builder: OS trust store via rustls-platform-verifier with a bundled-roots fallback, CHELA_CA_BUNDLE extra roots, and the send-error cause renderer (chela#402). Written fresh. No claw-code counterpart |
 | crates/chela-kernel/src/secrets.rs | SecretLoader — config parser for ~/.config/chela/secrets.yaml, reserved key validation matching env_keys_to_scrub predicate, dotenv/raw format support, YAML subset parser (chela#491). No claw-code counterpart |
 | crates/chela-kernel/src/skills.rs | Skill/slash-command discovery — walks `.claude/commands/` and `.claude/skills/` to find skill definitions, parses YAML frontmatter for descriptions (#187). No claw-code counterpart |
 | crates/chela-kernel/src/skill_engine.rs | L2 skill execution engine — parses skill markdown into bash steps + instruction steps, argument substitution. Runtime drives execution with policy (#303). No claw-code counterpart |
