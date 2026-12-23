@@ -44,6 +44,8 @@ pub struct ArchivedTaskRecord {
 pub enum StoreError {
     Io(std::io::Error),
     Sql(rusqlite::Error),
+    /// The WAL switch of a new sessions.db stayed `BUSY` through every retry (chela#162 item 90).
+    WalSwitch(rusqlite::Error),
     /// A read-only open that failed: the SQLite error (extended code kept) and whether a `stat`
     /// afterwards found no file there. The `stat` only refines the kind; it never replaces the error.
     Open {
@@ -63,6 +65,7 @@ impl Display for StoreError {
         match self {
             Self::Io(e) => write!(f, "{e}"),
             Self::Sql(e) | Self::Open { sql: e, .. } => write!(f, "{e}"),
+            Self::WalSwitch(e) => write!(f, "switching the sessions database to WAL timed out waiting for a lock: {e}"),
             Self::Session(e) => write!(f, "{e}"),
             Self::Clock(e) => write!(f, "ledger clock: {e}"),
             Self::GoalProtected => write!(f, "the session goal was set by the operator or a parent session; set_goal cannot replace it — ask the operator to change it with /goal"),
@@ -171,13 +174,20 @@ impl StoreError {
             Self::Io(e) if e.kind() == PermissionDenied => StoreErrorKind::Permission,
             Self::Io(_) => StoreErrorKind::Io,
             Self::Open { gone: true, .. } => StoreErrorKind::MissingDb,
-            Self::Open { sql, .. } | Self::Sql(sql) => sql_kind(sql),
+            Self::Open { sql, .. } | Self::Sql(sql) | Self::WalSwitch(sql) => sql_kind(sql),
             Self::Clock(_) => StoreErrorKind::Clock,
             Self::Session(_) | Self::OwnershipLost | Self::GoalProtected => StoreErrorKind::Store,
         }
     }
 }
-impl std::error::Error for StoreError {}
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::WalSwitch(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 impl From<std::io::Error> for StoreError {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)
@@ -2283,15 +2293,21 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
 const SPEND_SET: &str =
     "spend_usd=?3, spend_calls=?4, spend_usage_missing_calls=?5, spend_unpriced_calls=?6";
 
-/// SQLite does not run the busy handler for the journal-mode change, so racing first opens of a
-/// new file can still see BUSY: retry that code only (<= 50 x 20 ms), any other error as is.
+/// SQLite does not always run the busy handler for the journal-mode change, so racing first
+/// opens of a new file can still see BUSY: retry that code only (<= 50 x 20 ms, and never past
+/// 5 s in all, since a held lock can make each attempt wait the whole busy timeout), then report
+/// the WAL switch. Any other error is returned as is.
 fn enable_wal(db: &Connection) -> Result<()> {
+    let start = std::time::Instant::now();
     let mut tries = 0;
     loop {
         match db.pragma_update(None, "journal_mode", "WAL") {
-            Err(rusqlite::Error::SqliteFailure(e, _))
-                if e.code == rusqlite::ErrorCode::DatabaseBusy && tries < 50 =>
+            Err(e @ rusqlite::Error::SqliteFailure(..))
+                if sql_kind(&e) == StoreErrorKind::Locked =>
             {
+                if tries >= 50 || start.elapsed() >= std::time::Duration::from_secs(5) {
+                    return Err(StoreError::WalSwitch(e));
+                }
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -3171,7 +3187,7 @@ mod tests {
     #[test]
     fn concurrent_first_open_of_new_db_all_succeed() {
         const THREADS: usize = 8;
-        for round in 0..20 {
+        for round in 0..170 {
             let path = temp_db(&format!("first-open-{round}"));
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
             let handles: Vec<_> = (0..THREADS)
@@ -3190,7 +3206,34 @@ mod tests {
                     .unwrap()
                     .unwrap_or_else(|e| panic!("round {round}: concurrent first open failed: {e}"));
             }
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
+    }
+
+    /// A reader holding a SHARED lock on a rollback-journal file, so the WAL switch cannot
+    /// take its exclusive lock for as long as the returned connection keeps it.
+    fn hold_shared_lock(path: &Path) -> Connection {
+        let holder = Connection::open(path).unwrap();
+        holder.execute_batch("CREATE TABLE held (x)").unwrap();
+        holder.execute_batch("BEGIN; SELECT * FROM held").unwrap();
+        holder
+    }
+
+    /// A lock that outlasts the retries is reported as the WAL switch, the SQLite error kept.
+    #[test]
+    fn first_open_blocked_past_the_retries_names_the_wal_switch() {
+        use std::error::Error as _;
+        let path = temp_db("first-open-blocked");
+        let holder = hold_shared_lock(&path);
+        let err = SessionStore::open_or_create(&path, "m", "/tmp/chela-first-open")
+            .err()
+            .expect("the open must fail while the lock is held");
+        assert!(matches!(err, StoreError::WalSwitch(_)), "{err:?}");
+        assert!(err.to_string().contains("WAL"), "{err}");
+        assert!(err.source().is_some());
+        assert_eq!(err.kind(), StoreErrorKind::Locked);
+        drop(holder);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// Serialises tests that hold an in-process scratch copy, so the eight-slot
