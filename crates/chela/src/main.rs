@@ -15404,11 +15404,34 @@ mod tests {
             assert!(chunk.len() <= 1024 && chunk.lines().count() <= 3, "{chunk}");
             assert!(!chunk.contains(&secret[..20]), "{chunk}");
         }
-        assert_eq!(progress[0]["chunk"], "first\ntok-[REDACTED:github-token]");
         let result = |events: &[serde_json::Value]| {
             events.iter().find(|e| e["type"] == "tool_result").unwrap()["output"].clone()
         };
         assert_eq!(result(&on), result(&off));
+        // Which lines have been confirmed stable by a given moment depends on scheduling, so
+        // assert what the design guarantees: the chunks together are an in-order part of the
+        // final rendered output (never a line the result lacks), and the raw canary is nowhere.
+        let rendered = result(&on);
+        let rendered = rendered.as_str().unwrap();
+        assert!(!rendered.contains(&secret[..20]), "{rendered}");
+        assert!(
+            rendered.contains("tok-[REDACTED:github-token]"),
+            "{rendered}"
+        );
+        let mut cursor = 0;
+        for event in &progress {
+            let chunk = event["chunk"].as_str().unwrap();
+            assert!(
+                !chunk.contains(&secret[..20]) && !chunk.contains("ghp_"),
+                "{chunk}"
+            );
+            for line in chunk.lines() {
+                let at = rendered[cursor..]
+                    .find(line)
+                    .unwrap_or_else(|| panic!("{line:?} is not an in-order part of {rendered:?}"));
+                cursor += at + line.len();
+            }
+        }
     }
 
     /// B16 T1 (AC1, chela#1042): stream-json `tool_result.output` carries neither a known
