@@ -95,6 +95,26 @@ for own in ci/test-gates-wired.sh ci/test-gate-dependencies.sh scripts/workflow-
   expect_reject "an unlabelled edit to $own" "$own"
 done
 
+# 7a. #164: the local readers of ci/rust-toolchain.version are guarded too. Unlabelled edit is
+# rejected; the same edit with the label passes and names the file.
+for own in .githooks/pre-commit tools/local-gates.sh tools/prepush-fast.sh \
+           ci/test-prepush-fast.sh ci/test-local-gates.sh ci/test-ci-provision.sh; do
+  commit_on "feat/reader-$(basename "$own" | tr -c 'A-Za-z0-9\n' '-')" "$own"
+  expect_reject "an unlabelled edit to $own" "$own"
+  out=$(HAS_LABEL=true "$GATE" "$BASE" HEAD 2>&1) || fail "guard rejected a labelled edit to $own: $out"
+  grep -qF "$own" <<<"$out" || fail "guard passed a labelled edit without naming $own: $out"
+done
+
+# 7a2. A newly guarded path deleted, or renamed away, is still a CI change (proves --no-renames).
+git checkout --quiet -b feat/reader-delete "$BASE"
+git rm --quiet -- tools/local-gates.sh
+git commit --quiet --no-verify -m "self-test"
+expect_reject "a deleted pin reader" "tools/local-gates.sh"
+git checkout --quiet -b feat/reader-rename "$BASE"
+git mv tools/prepush-fast.sh tools/prepush-relocated.sh
+git commit --quiet --no-verify -m "self-test"
+expect_reject "a pin reader renamed away" "tools/prepush-fast.sh"
+
 # 7b. F2: the same toolchain-installer edit with the label passes and names the file.
 commit_on feat/meta-provision-labelled ci/provision-toolchain.sh
 out=$(HAS_LABEL=true "$GATE" "$BASE" HEAD 2>&1) || fail "guard rejected a labelled edit to ci/provision-toolchain.sh: $out"
