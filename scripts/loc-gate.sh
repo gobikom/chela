@@ -93,6 +93,99 @@ if [ "${#BUDGET[@]}" -eq 0 ]; then
   echo "LOC-GATE FAIL: no budgets parsed from loc-budget.toml — nothing could be enforced"
   exit 1
 fi
+# Per-PR cap raises (chela#43). A PR that raises a crate cap adds its OWN file under
+# loc-budget.d/ instead of editing the shared row, so two open PRs never touch the same line.
+# Format: loc-budget.d/<NNN>-<slug>.toml holding at least one comment line, then `[budgets]`,
+# then `crate = N` rows. Each N is a non-negative DELTA added to that crate's base row; lowering
+# a cap stays an edit of the base file. Effective cap = base row + every fragment row for it.
+# Fail closed: anything this parser does not recognise fails the gate, so a malformed fragment
+# can only refuse a PR, never raise a cap silently or hide a crate. One validator serves the
+# worktree and the merge-base so the two cannot drift.
+# Character classes are spelled out, not written as ranges: a range such as [0-9] or [a-z] means
+# whatever the active locale's collation says, and must not admit other scripts' digits or letters.
+FRAG_DIG=0123456789
+FRAG_LOW=abcdefghijklmnopqrstuvwxyz
+FRAG_UPP=ABCDEFGHIJKLMNOPQRSTUVWXYZ
+FRAG_NAME_RE="^[${FRAG_DIG}]+-[${FRAG_LOW}${FRAG_DIG}][${FRAG_LOW}${FRAG_DIG}-]*\\.toml\$"
+FRAG_KEY_RE="[${FRAG_UPP}${FRAG_LOW}${FRAG_DIG}_-]+"
+# Space and tab only: [[:space:]] would also accept a carriage return and leave it in the value.
+WS=$' \t'
+FRAG_ROWS=()    # "crate delta" lines of the last frag_check
+FRAG_REASON=""  # why the last frag_check failed
+frag_name_ok() { # $1 = file name without its directory
+  [[ "$1" =~ $FRAG_NAME_RE ]]
+}
+frag_check() { # $1 = path of a regular file; fills FRAG_ROWS, or sets FRAG_REASON and returns 1
+  local f=$1 line key val comments=0 inhdr=0
+  local -A seen=()
+  FRAG_ROWS=(); FRAG_REASON=""
+  # NUL bytes are dropped by `read`, so the text checked would differ from the bytes on disk.
+  if [ "$(LC_ALL=C tr -d '\0' < "$f" | wc -c)" -ne "$(wc -c < "$f")" ]; then
+    FRAG_REASON="contains a NUL byte"; return 1
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ "$line" =~ ^[${WS}]*$ ]]; then continue; fi
+    if [[ "$line" =~ ^[${WS}]*# ]]; then
+      if [[ "$line" == *=* || "$line" == *\[* ]]; then
+        FRAG_REASON="a comment contains '=' or '[' (it would be read as a row or header)"; return 1
+      fi
+      comments=$((comments + 1)); continue
+    fi
+    if [[ "$line" =~ ^\[budgets\][${WS}]*$ ]]; then
+      if [ "$inhdr" -eq 1 ]; then FRAG_REASON="more than one [budgets] header"; return 1; fi
+      inhdr=1; continue
+    fi
+    if [[ "$line" =~ ^${FRAG_KEY_RE}[${WS}]*=[${WS}]*[${FRAG_DIG}]{1,9}[${WS}]*$ ]]; then
+      if [ "$inhdr" -ne 1 ]; then FRAG_REASON="a row before the [budgets] header"; return 1; fi
+      key=${line%%=*}; val=${line#*=}
+      key=$(printf '%s' "$key" | tr -d ' \t'); val=$(printf '%s' "$val" | tr -d ' \t')
+      if [ "$key" = max ] || [ "$key" = total ]; then
+        FRAG_REASON="'$key' is not a crate (max and [total] no longer exist)"; return 1
+      fi
+      if [ -n "${seen[$key]+set}" ]; then
+        FRAG_REASON="crate '$key' has more than one row in this fragment"; return 1
+      fi
+      seen[$key]=1; FRAG_ROWS+=("$key $val"); continue
+    fi
+    FRAG_REASON="unrecognised line (only comments, one [budgets] header and 'crate = N' rows are allowed)"
+    return 1
+  done < "$f"
+  if [ "$comments" -eq 0 ]; then FRAG_REASON="no comment line (state the issue, reason and measured LOC)"; return 1; fi
+  if [ "${#FRAG_ROWS[@]}" -eq 0 ]; then FRAG_REASON="no rows"; return 1; fi
+  return 0
+}
+FRAG_NOTES=()  # one printable line per applied fragment row
+load_fragments() { # adds every loc-budget.d/*.toml delta into BUDGET; exits 1 on any problem
+  [ -e loc-budget.d ] || [ -L loc-budget.d ] || return 0
+  if [ -L loc-budget.d ] || [ ! -d loc-budget.d ]; then
+    echo "LOC-GATE FAIL: loc-budget.d exists but is not a plain directory"; exit 1
+  fi
+  local path name row k v
+  while IFS= read -r -d '' path; do
+    name=${path#loc-budget.d/}
+    if [ -L "$path" ]; then echo "LOC-GATE FAIL: loc-budget.d/$name is a symlink"; exit 1; fi
+    if [ -d "$path" ]; then echo "LOC-GATE FAIL: loc-budget.d/$name is a subdirectory"; exit 1; fi
+    if [ ! -f "$path" ]; then echo "LOC-GATE FAIL: loc-budget.d/$name is not a regular file"; exit 1; fi
+    if ! frag_name_ok "$name"; then
+      echo "LOC-GATE FAIL: loc-budget.d/$name does not match <NNN>-<slug>.toml"; exit 1
+    fi
+    if ! frag_check "$path"; then
+      echo "LOC-GATE FAIL: loc-budget.d/$name: $FRAG_REASON"; exit 1
+    fi
+    for row in "${FRAG_ROWS[@]}"; do
+      k=${row% *}; v=${row#* }
+      if [ -z "${BUDGET[$k]+set}" ]; then
+        echo "LOC-GATE FAIL: loc-budget.d/$name: crate '$k' has no row in loc-budget.toml (a new crate adds a base row)"
+        exit 1
+      fi
+      # 10# so a leading zero (010) is read as decimal ten, never as octal eight.
+      BUDGET[$k]=$((10#${BUDGET[$k]} + 10#$v))
+      FRAG_NOTES+=("loc-gate: fragment $name: $k +$v")
+    done
+  done < <(LC_ALL=C find loc-budget.d -mindepth 1 -maxdepth 1 -print0 | LC_ALL=C sort -z)
+}
+load_fragments
+
 # chela#283: a hosted pull_request run checks out only refs/pull/N/merge at depth 1, so no
 # origin/<base> ref exists, yet HEAD^1 of that merge commit is the base. Prints "HEAD^1" when this
 # is such a run (mirrors merge_diff in ci-selftest-scope.sh) and the parent can be had, else
@@ -138,17 +231,46 @@ base_delta_line() { # $1 = head sum
   if [ -z "$body" ]; then
     echo "loc-gate: sum of caps: head $head (base unavailable: no loc-budget.toml at $ref)"; return 0
   fi
+  local -A mbrow=()
   while IFS= read -r line; do
     k=${line%%=*}; v=${line#*=}; k=$(echo "$k" | tr -d ' "'); v=$(strip_value "$v")
     [ -n "$k" ] || continue
     if [[ ! "$v" =~ ^[0-9]{1,9}$ ]]; then
       echo "loc-gate: sum of caps: head $head (base unavailable: unparseable row '$k' at $ref)"; return 0
     fi
-    base=$((base + v)); n=$((n + 1))
+    mbrow[$k]=$(( 10#${mbrow[$k]:-0} + 10#$v )); base=$((base + v)); n=$((n + 1))
   done < <(printf '%s\n' "$body" | sed -n '/^\[budgets\]/,/^\[/p' | grep '=' || true)
   if [ "$n" -eq 0 ]; then
     echo "loc-gate: sum of caps: head $head (base unavailable: no rows at $ref)"; return 0
   fi
+  # The merge-base's fragments count too, read through the same validator as the worktree's. A
+  # fragment that is not a plain file, or does not validate, makes the base unavailable (display
+  # only), never a guess.
+  local mode type sha path tmp lst row
+  tmp=$(mktemp "${TMPDIR:-/tmp}/locgate-mb.XXXXXX") || {
+    echo "loc-gate: sum of caps: head $head (base unavailable: no scratch file)"; return 0; }
+  lst="$tmp.ls"
+  # Plain (not -z) output, read from a file: git quotes a path with a newline or other odd byte
+  # in double quotes, which the name check below then refuses.
+  git ls-tree "$mb" loc-budget.d/ > "$lst" 2>/dev/null || : > "$lst"
+  while IFS= read -r line; do
+    mode=${line%% *}; line=${line#* }; type=${line%% *}; line=${line#* }; sha=${line%%$'\t'*}; path=${line#*$'\t'}
+    if [ "$type" != blob ] || { [ "$mode" != 100644 ] && [ "$mode" != 100755 ]; } \
+       || ! frag_name_ok "${path#loc-budget.d/}"; then
+      rm -f "$tmp" "$lst"; echo "loc-gate: sum of caps: head $head (base unavailable: bad fragment '$path' at $ref)"; return 0
+    fi
+    if ! git cat-file blob "$sha" > "$tmp" 2>/dev/null || ! frag_check "$tmp"; then
+      rm -f "$tmp" "$lst"; echo "loc-gate: sum of caps: head $head (base unavailable: invalid fragment '$path' at $ref)"; return 0
+    fi
+    for row in "${FRAG_ROWS[@]}"; do
+      k=${row% *}; v=${row#* }
+      if [ -z "${mbrow[$k]+set}" ]; then
+        rm -f "$tmp" "$lst"; echo "loc-gate: sum of caps: head $head (base unavailable: fragment '$path' names unknown crate at $ref)"; return 0
+      fi
+      base=$((base + 10#$v))
+    done
+  done < "$lst"
+  rm -f "$tmp" "$lst"
   local d=$((head - base)) sign=+
   [ "$d" -ge 0 ] || { sign=-; d=$((-d)); }
   echo "loc-gate: sum of caps: base $base -> head $head ($sign$d)"
@@ -323,6 +445,10 @@ done
 if [ "$CRATES_SEEN" -eq 0 ] || [ "$TOTAL" -eq 0 ]; then
   echo "LOC-GATE FAIL: measured $CRATES_SEEN crate(s) totalling 0 LOC — nothing was counted"
   exit 1
+fi
+if [ "${#FRAG_NOTES[@]}" -gt 0 ]; then
+  printf '%s\n' "${FRAG_NOTES[@]}"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '%s\n' "${FRAG_NOTES[@]}" >> "$GITHUB_STEP_SUMMARY" || true; fi
 fi
 SUM_LINE="loc-gate: sum of caps $TOTAL_MAX, measured total $TOTAL"
 echo "$SUM_LINE"

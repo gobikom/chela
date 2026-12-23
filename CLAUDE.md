@@ -74,6 +74,10 @@ or the merger instead of by the executor, during chela#545 and after it:
   - It runs the branch's code with your privileges; it is not a sandbox.
 - A step that fails only on your host is **unverified on the runner**, not
   "pre-existing". Say so and leave it to the orchestrator to run it on goko.
+- A cap raise may be a new file `loc-budget.d/<NNN>-<slug>.toml` (a comment line, then a budgets
+  table of non-negative per-crate deltas added to the base row) instead of an edit of the shared row, so
+  parallel PRs do not conflict; format and rules are in the `loc-budget.toml` header. Folding the
+  fragments into the base rows is a separate periodic PR.
 - Never edit `[budgets]` in `loc-budget.toml` except as a justified bump; the total is the sum of the row caps (`scripts/loc-gate.sh`), so bump only the crate row(s), exactly. If
   the LOC gate blocks you, report the per-crate numbers from `scripts/loc-gate.sh` in the
   PR. A cap raise lands in the PR that first uses it, with a comment next to each raised
