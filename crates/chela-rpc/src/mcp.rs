@@ -733,7 +733,7 @@ async fn read_stdio_response(
 
 impl HttpIo {
     fn new(url: String, auth_token: Option<String>) -> Result<Self, McpError> {
-        let client = reqwest::Client::builder()
+        let client = crate::tls::client_builder()
             .build()
             .map_err(|e| McpError::Spawn(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {

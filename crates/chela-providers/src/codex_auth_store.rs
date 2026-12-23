@@ -715,7 +715,7 @@ pub(crate) const REFRESH_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// which a panic would not allow.
 pub(crate) fn refresh_http_client(total: Duration) -> Result<reqwest::Client, ApiError> {
     client_or_auth_error(
-        reqwest::Client::builder()
+        chela_rpc::tls::client_builder()
             .connect_timeout(REFRESH_CONNECT_TIMEOUT)
             .timeout(total)
             .build(),

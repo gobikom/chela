@@ -51,6 +51,7 @@ SEARCH_PATHS=(
   tools
   CLAUDE.md
   Cargo.toml
+  clippy.toml
   NOTICE
   PROJECT.md
   README.md

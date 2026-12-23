@@ -1,0 +1,4 @@
+# chela#402: shared TLS builder (OS trust store, CHELA_CA_BUNDLE, send-error cause). chela-rpc 1177 -> 1463 (new tls.rs), chela-providers 12987 -> 12990 (Display arm, one import, one client build), chela-tools unchanged. Measured via scripts/loc-gate.sh on base 127f6885 plus this change.
+[budgets]
+chela-rpc = 286
+chela-providers = 3

@@ -327,7 +327,7 @@ fn has_userinfo(url_str: &str) -> bool {
 async fn scrape_via_hal(endpoint: &str, url: &str, max_bytes: usize) -> Result<HalContent, String> {
     let api_key = std::env::var("HAL_API_KEY").map_err(|_| "HAL_API_KEY not set".to_string())?;
     let capped_bytes = max_bytes.min(HAL_MAX_BYTES);
-    let client = reqwest::Client::builder()
+    let client = chela_rpc::tls::client_builder()
         .timeout(HAL_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -474,7 +474,7 @@ async fn fetch_async(
     // gate, the validated address is pinned into that request's client, and
     // the response's Location (if a redirect) starts the next validated hop.
     let client_for = |url: &str, pin: Option<SocketAddr>| -> io::Result<reqwest::Client> {
-        let mut builder = reqwest::Client::builder()
+        let mut builder = chela_rpc::tls::client_builder()
             .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
             // no auto-follow: the loop below is the only follower
             .redirect(reqwest::redirect::Policy::none());

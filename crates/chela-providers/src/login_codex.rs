@@ -37,7 +37,7 @@ fn err(message: impl Into<String>) -> ApiError {
 /// a total timeout, so a slow-but-alive poll is not cut. A build failure is an
 /// [`ApiError::Auth`], not a panic (chela#1088).
 pub(crate) fn login_http_client() -> Result<reqwest::Client, ApiError> {
-    reqwest::Client::builder()
+    chela_rpc::tls::client_builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .read_timeout(std::time::Duration::from_secs(30))
         .build()
@@ -360,7 +360,7 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(2));
             }
         });
-        let client = reqwest::Client::builder()
+        let client = chela_rpc::tls::client_builder()
             .timeout(Duration::from_millis(200))
             .build()
             .expect("client");
@@ -383,14 +383,22 @@ mod tests {
         // Port 1 on loopback: nothing listens, the connect is refused.
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let error = runtime
-            .block_on(reqwest::Client::new().get("http://127.0.0.1:1/").send())
+            .block_on(
+                chela_rpc::tls::client_builder()
+                    .build()
+                    .expect("HTTP client")
+                    .get("http://127.0.0.1:1/")
+                    .send(),
+            )
             .expect_err("refused");
         assert!(poll_error_is_transient(&error));
     }
 
     #[test]
     fn poll_error_is_not_transient_for_a_builder_error() {
-        let error = reqwest::Client::new()
+        let error = chela_rpc::tls::client_builder()
+            .build()
+            .expect("HTTP client")
             .get("not a url")
             .build()
             .expect_err("bad url");

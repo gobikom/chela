@@ -182,7 +182,7 @@ impl ResponsesApiRequest {
 
 impl ResponsesApiClient {
     pub fn new(access_token: Credential, account_id: String) -> Self {
-        let http = reqwest::Client::builder()
+        let http = chela_rpc::tls::client_builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .build()
@@ -214,7 +214,7 @@ impl ResponsesApiClient {
     /// to a loopback mock cannot be routed elsewhere. Production `new` is unchanged.
     #[cfg(test)]
     fn without_system_proxy(mut self) -> Self {
-        self.http = reqwest::Client::builder()
+        self.http = chela_rpc::tls::client_builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .no_proxy()
@@ -3088,7 +3088,7 @@ mod error_body_deadline {
                     version: "1.2.3".into(),
                 });
             }
-            client.http = reqwest::Client::builder()
+            client.http = chela_rpc::tls::client_builder()
                 .connect_timeout(CONNECT_TIMEOUT)
                 .read_timeout(READ_TIMEOUT)
                 .no_proxy()

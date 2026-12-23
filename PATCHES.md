@@ -3733,4 +3733,25 @@ moved it here and added the follow-ups below it.
 | 2026-12-22 | vendor/MANIFEST.md, NOTICE, vendor/LICENSE-MIT-clawcode, vendor/claw-code-f77886a/BLOBS.sha, scripts/vendor-audit.sh, scripts/ci-fetch-upstreams.sh, .github/workflows/ci.yml | claw-code pin re-pointed from `f77886a7…` (on no public ref) to `6b5331576e8f2d2246205cc6587e22e3ea2fbd8e` (refs/heads/main of instructkr/claw-code); the claw-code fetch waiver removed and claw-code added to `VENDOR_AUDIT_REQUIRE_UPSTREAM` | chela#367: all 25 recorded blobs are byte-identical at the new pin, so no vendored file changed. Only the BLOBS.sha header line changed, so `EXPECTED_BLOBS_SHA256` must be updated to `77f4b9c62e64fdb8da4c60fd3afff565ff4c10b71df2eb2155fdd05179be205d` before merge (see vendor/MANIFEST.md F3) |
 | 2026-12-23 | crates/chela-transport/src/lib.rs, crates/chela-tools/src/subagent.rs, crates/chela/src/main.rs | `subagent_progress` event: `{call_id, state: "running", tools, last_tool_kind, elapsed_secs}`, at most one per helper per 2 s, none after `subagent_end`, lossy. `last_tool_kind` is one of `read`, `search`, `edit`, `command`, `web`, `connector`, `other` (`tool_kind` is the only place a tool name is read; never a name, argument or path on the wire) | chela#65 item 8b: a client shows a live row for a running helper |
 | 2026-12-23 | crates/chela-transport/src/lib.rs, crates/chela-transport/src/text.rs, crates/chela-tools/src/lib.rs, crates/chela/src/main.rs, bench/validate_stream.py | `tool_result` gains an optional `status`: `{code}` with `code` one of `ok`, `exit` (+ `exit`), `signal` (+ `signal`), `timeout`, `interrupted`, `blocked`, `error`. `ResultStatus::Timeout` splits a bash time limit from a user interrupt; `StreamObserver` takes the status from `on_tool_display` and a pending policy block. Fixed words and integers only; `output` and its redaction are unchanged | chela#394: a client had to parse `output` to tell exit 2 from a timeout from a policy refusal |
+
+## chela#402 — OS trust store, CHELA_CA_BUNDLE, send-error cause (2026-12-23)
+
+Every reqwest client now comes from `chela_rpc::tls::client_builder()`, which verifies servers with
+the OS trust store (and `CHELA_CA_BUNDLE`), so a corporate TLS-intercepting proxy whose root CA is in
+the system store no longer breaks every provider. `ApiError::Http` appends the cause to a send error.
+
+| Date | File | Change | Why |
+|---|---|---|---|
+| 2026-12-23 | crates/chela-providers/src/error.rs | `ApiError::Http` Display renders through `chela_rpc::tls::render_send_error`; the prefix `http error: error sending request` is unchanged and the cause is only appended | chela#402: a certificate failure read as a bare `error sending request` |
+| 2026-12-23 | crates/chela-providers/src/client.rs | `build_http_client` starts from `chela_rpc::tls::client_builder()`; one doc line | chela#402: OS trust store |
+
+New direct dependencies (chela#402):
+- `rustls` 0.23 (already in the tree via reqwest; same features as reqwest's `rustls-tls`, so no second crypto backend).
+- `rustls-platform-verifier` 0.7.1 (new, MIT OR Apache-2.0). It adds its target crates to `Cargo.lock`: `security-framework` and `core-foundation` (macOS), `rustls-native-certs` and `openssl-probe` (Linux), `jni` and its Android helper, and a `windows-sys` reuse.
+- `rcgen` 0.14 (dev only, new, MIT OR Apache-2.0), with `pem` and `yasna`. TLS tests mint a CA at run time.
+
+`clippy.toml` (new) denies a bare `reqwest::Client::new`, `::builder`, `ClientBuilder::new` and `reqwest::get` (async only: `reqwest::blocking` is not compiled in, and `Client::default()` cannot be named in the config).
+
+Trust decision: the platform verifier built with no extra roots decides whether the native store works; the bundled webpki roots are the fallback only when it does not and no `SSL_CERT_FILE` / `SSL_CERT_DIR` variable is present at all (then the verifier alone decides and a failure fails closed); `CHELA_CA_BUNDLE` is added on top and any failure discards the whole file. The rendered certificate error carries a fixed class word, never a name the peer presented.
+
 | 2026-12-23 | crates/chela/src/mcp_cli.rs, docs/DESIGN.md, README.md | `chela mcp list --json --show-paths` (opt-in, JSON only) adds `command`, the stored command string, to stdio rows; `--show-paths` without `--json` or repeated is a usage error. Default JSON and text output are byte-identical | chela#381: a GUI client needs the full command path; the public-labels rule (chela#1333) still holds for default output |
