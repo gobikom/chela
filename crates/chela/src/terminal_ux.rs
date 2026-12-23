@@ -1,4 +1,5 @@
-//! Terminal ease-of-use: topic help and the short `--help` page (chela#424).
+//! Terminal ease-of-use: topic help, the short `--help` page (chela#424) and the
+//! did-you-mean line after a usage error (chela#426).
 //!
 //! Every decision is a pure function of explicit inputs (the help text, whether a stream is
 //! a terminal), so it is unit-testable without a terminal. A piped or scripted invocation
@@ -67,6 +68,107 @@ fn header_at(usage: &str, header: &str) -> Result<usize, String> {
         .find(&format!("\n{header}\n"))
         .map(|at| at + 1)
         .ok_or_else(|| format!("help section {header} is missing from the help text"))
+}
+
+/// The reason the parser gives for a flag or command it does not know. The parser builds its
+/// message from this, and `suggest` recognises it, so the two cannot drift apart.
+pub const UNRECOGNISED: &str = "unrecognised argument: ";
+
+/// What a usage error writes to stderr. Not a terminal: the reason, a blank line and the
+/// full help, exactly as before. A terminal: the reason, a `did you mean` line when one
+/// known flag or command is close, and one line pointing to `chela help`.
+pub fn usage_report(message: &str, usage: &str, stderr_tty: bool) -> String {
+    if !stderr_tty {
+        return format!("chela: {message}\n\n{usage}");
+    }
+    let mut report = format!("chela: {message}\n");
+    if let Some(candidate) = suggest(message, usage) {
+        report.push_str(&format!("  did you mean {candidate}?\n"));
+    }
+    report.push_str("  run `chela help` for the commands, `chela help options` for every flag\n");
+    report
+}
+
+/// The known flag or command nearest to the one a parse error rejected, read from the help
+/// text so there is no second list to keep in step. `None` when the message is not an
+/// unrecognised argument, nothing is close, or two candidates are equally close.
+pub fn suggest(message: &str, usage: &str) -> Option<String> {
+    let token = message.strip_prefix(UNRECOGNISED)?;
+    if token.len() < 3 || token.len() > 64 || token.contains(char::is_whitespace) {
+        return None;
+    }
+    let known = candidates(usage);
+    if known.iter().any(|candidate| candidate == token) {
+        return None;
+    }
+    let mut longer = known
+        .iter()
+        .filter(|candidate| candidate.starts_with(token));
+    if let (Some(only), None) = (longer.next(), longer.next()) {
+        return Some(only.clone());
+    }
+    let near = |candidate: &String| distance(token, candidate);
+    let best = known.iter().map(near).min()?;
+    let mut closest = known.iter().filter(|candidate| near(candidate) == best);
+    match (closest.next(), closest.next()) {
+        (Some(only), None) if best <= 2 && best * 2 < token.chars().count() => Some(only.clone()),
+        _ => None,
+    }
+}
+
+/// Every `--flag` in the help text, and the word after `    chela ` at the start of a line.
+fn candidates(usage: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut keep = |word: &str| {
+        if !found.iter().any(|known| known == word) {
+            found.push(word.to_string());
+        }
+    };
+    for piece in usage.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+        let name = piece.trim_start_matches('-');
+        let is_flag = piece.len() - name.len() == 2
+            && !piece.ends_with('-')
+            && name.starts_with(|c: char| c.is_ascii_lowercase());
+        if is_flag {
+            keep(piece);
+        }
+    }
+    for line in usage.lines() {
+        let Some(rest) = line.strip_prefix("    chela ") else {
+            continue;
+        };
+        let word: String = rest.chars().take_while(char::is_ascii_lowercase).collect();
+        if !word.is_empty() && rest[word.len()..].starts_with(|c: char| !c.is_ascii_alphanumeric())
+        {
+            keep(&word);
+        }
+    }
+    found
+}
+
+/// Damerau-Levenshtein distance (adjacent swaps count one), optimal string alignment form.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut rows = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=b.len() {
+        rows[0][j] = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (rows[i - 1][j] + 1)
+                .min(rows[i][j - 1] + 1)
+                .min(rows[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(rows[i - 2][j - 2] + 1);
+            }
+            rows[i][j] = best;
+        }
+    }
+    rows[a.len()][b.len()]
 }
 
 #[cfg(test)]
@@ -191,5 +293,86 @@ mod tests {
             "doctor arrives in a later change"
         );
         assert!(!LOGIN_JSON.contains("chela#"));
+    }
+
+    fn hint(token: &str) -> Option<String> {
+        suggest(&format!("{UNRECOGNISED}{token}"), USAGE)
+    }
+
+    /// V7: the nearest known flag or command, nothing when nothing is close.
+    #[test]
+    fn suggest_names_the_nearest_flag_or_command() {
+        assert_eq!(hint("--ouput-format").as_deref(), Some("--output-format"));
+        assert_eq!(hint("--modle").as_deref(), Some("--model"));
+        assert_eq!(hint("sesions").as_deref(), Some("sessions"));
+        assert_eq!(hint("--output").as_deref(), Some("--output-format"));
+        assert_eq!(hint("hlep").as_deref(), Some("help"));
+        assert_eq!(hint("--zzzzzz"), None);
+        assert_eq!(hint("banana"), None);
+    }
+
+    #[test]
+    fn suggest_declines_when_it_would_guess() {
+        // Not an unrecognised argument (a bad value), an empty or odd token, a known flag.
+        assert_eq!(suggest("--model needs a value", USAGE), None);
+        assert_eq!(suggest("unknown login target \"x\"", USAGE), None);
+        assert_eq!(hint(""), None);
+        assert_eq!(hint("two words"), None);
+        assert_eq!(hint("--model"), None);
+        // `--m` starts several flags: no single answer.
+        assert_eq!(hint("--m"), None);
+    }
+
+    #[test]
+    fn candidates_come_from_the_help_text_alone() {
+        let known = candidates("    chela foo [--bar-baz] --qux-\n    chela only|x\n");
+        assert_eq!(known, ["--bar-baz", "foo", "only"]);
+        let all = candidates(USAGE);
+        for expected in [
+            "--output-format",
+            "--model",
+            "sessions",
+            "orchestrate",
+            "help",
+        ] {
+            assert!(all.iter().any(|c| c == expected), "{expected}");
+        }
+    }
+
+    #[test]
+    fn distance_counts_a_swap_as_one() {
+        assert_eq!(distance("model", "modle"), 1);
+        assert_eq!(distance("kitten", "sitting"), 3);
+        assert_eq!(distance("", "abc"), 3);
+    }
+
+    /// V9 (unit half): not a terminal, the report is what `usage_failure` printed on main.
+    #[test]
+    fn a_piped_usage_error_is_the_legacy_text_byte_for_byte() {
+        let message = "unrecognised argument: --ouput-format";
+        assert_eq!(
+            usage_report(message, USAGE, false),
+            format!("chela: {message}\n\n{USAGE}")
+        );
+        assert!(!usage_report(message, USAGE, false).contains("did you mean"));
+    }
+
+    #[test]
+    fn a_terminal_usage_error_is_short_and_suggests() {
+        let report = usage_report("unrecognised argument: --ouput-format", USAGE, true);
+        assert_eq!(
+            report,
+            "chela: unrecognised argument: --ouput-format\n  did you mean --output-format?\n  run `chela help` for the commands, `chela help options` for every flag\n"
+        );
+        let plain = usage_report("no arguments given", USAGE, true);
+        assert_eq!(plain.lines().count(), 2, "{plain}");
+        assert!(!plain.contains("did you mean") && !plain.contains("USAGE:"));
+    }
+
+    /// A suggestion is a candidate from the help text, never the rejected token.
+    #[test]
+    fn the_suggestion_never_repeats_the_rejected_token() {
+        let report = usage_report("unrecognised argument: --modle", USAGE, true);
+        assert_eq!(report.matches("--modle").count(), 1, "{report}");
     }
 }

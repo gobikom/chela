@@ -148,3 +148,40 @@ fn usage_error_piped_still_ends_with_the_full_help() {
     assert!(!stderr.contains("did you mean"));
     assert!(!stderr.contains("run `chela help`"), "{stderr}");
 }
+
+/// V8: piped, an unknown flag with a near match changes nothing a program can read: the
+/// error event carries the same message, the exit code is the same, stderr has no hint.
+#[test]
+fn near_miss_flag_piped_has_the_legacy_message_event_and_exit_code() {
+    let out = chela(&["-p", "x", "--ouput-format", "text"]);
+    assert_eq!(out.status.code(), Some(10));
+    let stdout = text(&out.stdout);
+    let first = stdout.lines().next().unwrap_or_default();
+    let event: serde_json::Value = serde_json::from_str(first).unwrap();
+    assert_eq!(event["type"], "error");
+    assert_eq!(event["code"], "usage");
+    assert_eq!(event["message"], "unrecognised argument: --ouput-format");
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.starts_with("chela: unrecognised argument: --ouput-format\n\nchela — the lean"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("did you mean") && !stderr.contains("run `chela help`"),
+        "{stderr}"
+    );
+    assert!(stderr.ends_with(LAST_USAGE_LINE));
+}
+
+/// An unknown command takes the same path (a command word is rejected as an argument).
+#[test]
+fn near_miss_command_piped_is_unchanged() {
+    let out = chela(&["sesions", "search", "x"]);
+    assert_eq!(out.status.code(), Some(10));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.starts_with("chela: unrecognised argument: sesions\n\n"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("did you mean"));
+}

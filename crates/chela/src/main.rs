@@ -765,8 +765,11 @@ fn refuse_unsupported_mode(mode: &str) -> ProcessExitCode {
 }
 
 fn usage_failure(message: &str) -> ProcessExitCode {
-    eprintln!("chela: {message}\n");
-    eprint!("{USAGE}");
+    // A terminal gets the reason, a suggestion and a pointer; a pipe gets the full help.
+    eprint!(
+        "{}",
+        terminal_ux::usage_report(message, USAGE, std::io::stderr().is_terminal())
+    );
     // Emit a terminal error event so a stream-parsing consumer gets a
     // structured signal rather than an empty stdout + exit code (chela#116 item 2).
     // Parse errors happen before format is resolved — use stream-json (safe default).
@@ -1741,7 +1744,7 @@ impl Cli {
                     attach_dir = Some(std::path::PathBuf::from(value("--attach")?));
                     index += 2;
                 }
-                other => return Err(format!("unrecognised argument: {other}")),
+                other => return Err(format!("{}{other}", terminal_ux::UNRECOGNISED)),
             }
         }
         let one_shot_proactive = proactive && !interactive;
