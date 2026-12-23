@@ -17,6 +17,8 @@ pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
 /// OAuth issuer for the ChatGPT/Codex device flow and token refresh.
 pub const CODEX_ISSUER: &str = "https://auth.openai.com";
+/// The registrable domain a Codex verification URL must be on (the host or a subdomain).
+pub const CODEX_VERIFY_DOMAIN: &str = "openai.com";
 
 /// chela#1110: expiry assumed when a token response has no usable `expires_in` and the token
 /// carries no `exp` claim. Deliberately short, not the old invented hour: the access token

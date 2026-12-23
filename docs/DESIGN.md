@@ -254,21 +254,31 @@ Each `--json` status command prints one JSON object followed by a newline.
   such as `codex: signed out`.
 - `chela login <codex|grok> --json` (chela#50 part B) prints NDJSON on stdout, one object per
   line, flushed per line, every object `{"schema":1,"event",...}`: `device_code` (`provider`,
-  `user_code`, `verification_uri`: the only provider text printed, control characters dropped,
-  at most 200 characters; hidden formatting characters are dropped; the URL is printed in its
-  parsed, ASCII (punycode) form, `https` only, a domain host, no userinfo in any form and no
-  backslash), `waiting`, `authorized` (the sign-in was approved; written before the store is
-  touched, so a closed stdout stops the flow with nothing stored), then exactly one terminal event, `login_complete` or `login_failed` (`code`, `retryable`; `provider`
-  is omitted for an unknown name). Codes: `device_code_request_failed`,
-  `provider_response_invalid`, `exchange_failed`, `timed_out` (all exit 3), `store_locked`,
+  `user_code`, `verification_uri`: the only provider text printed). The `user_code` is checked
+  against an allowlist, not cleaned: ASCII letters, digits and `-`, 1 to 32 characters, else the
+  login is refused as `provider_response_invalid`. The URL is printed in its parsed, ASCII
+  (punycode) form, at most 200 characters, `https` only, on the issuer's registrable domain (`openai.com`
+  for codex, `x.ai` for grok: the domain itself or a subdomain) on the default port, no userinfo in any form and no backslash,
+  else it is refused as `provider_response_invalid` and never printed), `waiting`, `authorized`
+  (the sign-in was approved; written before the store is touched, so a closed stdout at that
+  write stops the flow with nothing stored; once `authorized` was written the credential is
+  stored even if stdout closes afterwards, and then only the `login_complete` write fails, exit
+  1), then exactly one terminal event, `login_complete` or `login_failed` (`code`, `retryable`;
+  `provider` is omitted for an unknown name). Codes: `device_code_request_failed`,
+  `provider_response_invalid`, `exchange_failed`, `network_error` (the final token exchange could not reach the issuer: a connect, timeout or request failure; connect and timeout errors while polling keep retrying until the deadline and end as `timed_out`, and a response body that does not decode is `exchange_failed`), `timed_out` (all exit 3), `store_locked`,
   `store_unsafe`, `store_write_failed`, `internal_error` (exit 10), `unsupported_provider`
   (exit 2: API-key providers have no stored login). A
   response body, device code, token or path is never printed, and nothing is stored before the
-  exchange succeeds; the save takes the store's lock. The existing non-secret stderr
-  diagnostics stay on stderr. Text mode (no `--json`) is unchanged. No `expires_in` yet. A GUI
+  exchange succeeds; the save takes the store's lock, and a busy lock is retried (four more tries,
+  one second apart) before `store_locked`. In JSON mode the queued warn-once diagnostics (such
+  as the slow Grok version lookup) are dropped, so stdout holds only event lines and stderr
+  none of them. Text mode (no `--json`) is unchanged. No `expires_in` yet. A GUI
   must treat end of output with no terminal event as cancelled (signal) or crashed, i.e. failed.
   `store_locked` and `store_write_failed` arrive after the one-time approval, so `retryable`
   means a full new sign-in, not a retry of the save.
+- Readers of any `login --json` stream must ignore an event type or a field they do not know,
+  so a new event can be added without breaking a client. Only `login_complete` and
+  `login_failed` end the stream.
 - `chela login claude --json` (aliases `anthropic`, `claude-sub`, and bare `chela login --json`;
   chela#50 part C) is the browser and loopback login, so there is no `device_code`. The stream is
   `browser` (`provider` `anthropic`, `opened` true: chela opened the page), or `browser` with
@@ -287,7 +297,7 @@ Each `--json` status command prints one JSON object followed by a newline.
   `store_write_failed` (exit 10), `internal_error` (exit 10), `cancelled` (exit 8: the flow was
   stopped from inside). A callback error text, an exchange response body, an authorization
   code or a store path is never printed. The existing non-secret stderr diagnostics stay on
-  stderr. Text mode is byte-identical: `run_login` is `run_login_with` with an observer that
+  stderr (claude only; the device-code logins drop theirs). Text mode is byte-identical: `run_login` is `run_login_with` with an observer that
   prints the same lines.
 - `chela usage --json` returns `providers`; `chela usage grok --json` returns just
   the Grok row. Rows include `provider` and `status`: `unsupported`, `signed_out`,

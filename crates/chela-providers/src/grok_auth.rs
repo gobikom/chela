@@ -9,6 +9,8 @@ use crate::error::ApiError;
 
 /// OAuth issuer for the xAI device flow and token refresh.
 pub const GROK_ISSUER: &str = "https://auth.x.ai";
+/// The registrable domain a Grok verification URL must be on (the host or a subdomain).
+pub const GROK_VERIFY_DOMAIN: &str = "x.ai";
 
 /// The public client id of the official Grok CLI. Using it is an accepted risk recorded on
 /// chela#1240 (xAI may refuse it); the flow is reachable only through `chela login grok`.
