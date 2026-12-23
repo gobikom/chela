@@ -421,7 +421,7 @@ resume(session_id) -> session                           # reattach from SQLite s
   own instruction files: the flag does not reach it. `--self-test` reads cwd files only,
   with no global layers and no git status snapshot.
 - **Event schema (stream-json, one JSON object per line):** `turn_start`, `thinking`,
-  `tool_call {id, name, input}`, `tool_result {id, output, is_error, status?}` (chela#394: `status` is the call's structured
+  `tool_call {id, name, input}`, `tool_progress {id, chunk}` (chela#386, opt-in, see below), `tool_result {id, output, is_error, status?}` (chela#394: `status` is the call's structured
   outcome, so a client need not parse `output`: `{code}` with `code` one of `ok`,
   `exit` (adds `exit`, the integer exit code), `signal` (adds `signal`, the integer),
   `timeout`, `interrupted`, `blocked` (a policy engine refused the call) or `error`; fixed
@@ -819,6 +819,24 @@ resume(session_id) -> session                           # reattach from SQLite s
     only text after it, and a known value is held back while it could still match; the
     streaming property test asserts no corpus latches (#1201). Subprocess (`claude`
     CLI) paths stay non-live;
+    **live command output** (chela#386, opt-in `--include-tool-progress`, with `--interactive`;
+    the model's `bash` tool only): `tool_progress {id, chunk}` carries the last 3 complete lines
+    (joined by `\n`) a running call wrote to stdout or stderr since its previous
+    `tool_progress`, at most 1024 bytes (cut on a char boundary after redaction), at most one
+    event per call per second, lossy. `id` is the call's `tool_call` id. A partial trailing line
+    is never sent. The chunk is redacted the way the final `tool_result` is (the JSON display
+    redaction: known values and credential shapes), per stream, as a prefix of what the whole
+    output will show: a tail that could still become a known value (a line break or separator
+    inside it included) and a line that opens a shape its next line completes (`password:`
+    then the value) are held until the next line arrives. A stream stops sending for the rest
+    of the call on a `-----BEGIN` line, a line over 64 KiB with no newline, more than 256 KiB
+    of its output, or a redaction that rewrites a line it already sent; the other stream and
+    the final result are unaffected. `tool_result` stays the only complete output and is
+    unchanged by the flag; the command's timeout, output cap, interrupt and process-group kill
+    are the ones it has without the flag. The sink runs on its own thread (no pipe fds),
+    so a slow consumer cannot delay the child; a chunk still queued when the call ends is dropped, so
+    `tool_result`. Without the flag no sink exists and the wire is unchanged. A command that
+    ends before the next one-second window sends its last lines only in `tool_result`;
     **user requests** (P1c, `--approval-channel` only, queued as work and run between turns
     in arrival order): `user_shell {command}` runs a command the user typed through the
     complete `bash` policy chain with one waiver, the tier rule's `require_approval` (the user

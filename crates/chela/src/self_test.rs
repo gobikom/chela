@@ -238,6 +238,7 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
         proactive_raise_limits: false,
         unattended_idle_min: None,
         include_partial_messages: false,
+        include_tool_progress: false,
     }) {
         Ok(b) => b,
         Err(code) => {

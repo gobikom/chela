@@ -2933,7 +2933,7 @@ mod tests {
             "sets the session root (SpawnRequest::cwd is checked instead)",
         ),
         (
-            "--output-format --input-format --include-partial-messages",
+            "--output-format --input-format --include-partial-messages --include-tool-progress",
             "the parent's protocol",
         ),
         (

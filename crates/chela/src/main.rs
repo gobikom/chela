@@ -197,6 +197,9 @@ OPTIONS:
         --include-partial-messages  Also emit message_delta events (live text previews)
                           before each message; `message` stays the authoritative
                           full text. Off by default: the wire is unchanged.
+        --include-tool-progress  Also emit tool_progress events (the last 3 redacted output
+                          lines of a running bash call, at most one per second);
+                          `tool_result` stays the authoritative output. Off by default.
         --approval-channel    With --input-format stream-json: a human answers on this
                           authenticated channel (user_shell, plan_decision and
                           approval_answer frames are refused without it). The kernel
@@ -1000,6 +1003,8 @@ struct CommonOptions {
     unattended_idle_min: Option<u32>,
     /// chela#1192 K1: `--include-partial-messages` — emit `message_delta` previews.
     include_partial_messages: bool,
+    /// chela#386: `--include-tool-progress` — emit `tool_progress` for running `bash` calls.
+    include_tool_progress: bool,
 }
 
 /// chela#651 P1a: input framing choice. Only `StreamJson` exists today; the
@@ -1340,6 +1345,7 @@ impl Cli {
         let mut unattended = false;
         let mut idle_min: Option<u32> = None;
         let mut include_partial_messages = false;
+        let mut include_tool_progress = false;
         let mut no_user_instructions = false;
         let mut from_seq: Option<u64> = None;
         let mut steal = false;
@@ -1692,6 +1698,10 @@ impl Cli {
                 }
                 "--include-partial-messages" => {
                     include_partial_messages = true;
+                    index += 1;
+                }
+                "--include-tool-progress" => {
+                    include_tool_progress = true;
                     index += 1;
                 }
                 "--from-seq" => {
@@ -2113,6 +2123,9 @@ impl Cli {
         if include_partial_messages && !interactive {
             return Err("--include-partial-messages requires --interactive".to_string());
         }
+        if include_tool_progress && !interactive {
+            return Err("--include-tool-progress requires --interactive".to_string());
+        }
         if approval_channel && input_format.is_none() {
             return Err(
                 "--approval-channel requires --input-format stream-json (an authenticated, \
@@ -2186,6 +2199,7 @@ impl Cli {
                 proactive_raise_limits,
                 unattended_idle_min: unattended.then(|| idle_min.unwrap_or(10)),
                 include_partial_messages,
+                include_tool_progress,
             }));
         }
 
@@ -5748,6 +5762,23 @@ fn with_spawn_policy(
     (sections, boundary.is_none().then_some(notice))
 }
 
+/// chela#386: the `tool_progress` writer. The chunk is already redacted line by line in
+/// chela-tools; it is redacted again here with the same pass the final `tool_result` gets
+/// (the JSON view included), and cut to the wire bound after that.
+fn tool_progress_sink(
+    emitter: StreamEmitter,
+    redactor: chela_context::redactor::SecretRedactor,
+) -> chela_tools::bash_progress::ProgressSink {
+    Arc::new(move |id, chunk| {
+        emitter.emit_lossy(&Event::ToolProgress {
+            id: wire_id(&redactor, id),
+            chunk: chela_tools::bash_progress::truncate_chunk(
+                &redactor.redact_for_display_json(chunk),
+            ),
+        });
+    })
+}
+
 fn subagent_event_sink(
     emitter: StreamEmitter,
     hub: Option<Arc<chela_kernel::wake::WakeHub>>,
@@ -6664,6 +6695,12 @@ fn build_runtime_with_emitter(
     // soul-orchestra default. A MISSING dir is the safe degradation, not an
     // error — load_agent_yamls returns empty and discovery stays tmux-only.
     let executor = executor.with_agents_dir(agents_dir());
+    // chela#386: the sink exists only under the flag, so flag off means no tap and no change.
+    let executor = if options.include_tool_progress {
+        executor.with_progress_sink(tool_progress_sink(emitter.clone(), secret_redactor.clone()))
+    } else {
+        executor
+    };
     // chela#750: the runner gets the FINAL enabled set, so a restricted parent cannot
     // spawn a less restricted child.
     // chela#999 PR-1: hoisted so the wake thread can see finished background agents.
@@ -7775,7 +7812,7 @@ fn instruction_scope(hermetic: bool, no_user: bool) -> chela_kernel::Instruction
 /// `chela -p` with no flags (no parsing, no registry lookup).
 #[rustfmt::skip] // one line: chela crate LOC budget
 fn supervisor_default_options() -> CommonOptions {
-    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, intent_nudge: false, approval_parent_tools: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false }
+    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, intent_nudge: false, approval_parent_tools: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false, include_tool_progress: false }
 }
 
 /// chela#1202: the one-shot → common options conversion, its own function so a test can pin that
@@ -7822,6 +7859,7 @@ fn one_shot_common(
         proactive_raise_limits: false,
         unattended_idle_min: None,
         include_partial_messages: false,
+        include_tool_progress: false,
     }
 }
 
@@ -15187,6 +15225,153 @@ mod tests {
         assert!(err.contains("requires --interactive"), "{err}");
     }
 
+    #[test]
+    fn include_tool_progress_flag_parses_and_defaults_off() {
+        let flag = |extra: &[&str]| {
+            let mut argv = vec!["--interactive"];
+            argv.extend_from_slice(extra);
+            match Cli::parse(&args(&argv)).unwrap() {
+                Cli::Interactive(options) => options.include_tool_progress,
+                other => panic!("expected interactive, got {other:?}"),
+            }
+        };
+        assert!(flag(&["--include-tool-progress"]));
+        assert!(!flag(&[]));
+        let err = Cli::parse(&args(&["-p", "x", "--include-tool-progress"])).unwrap_err();
+        assert!(err.contains("requires --interactive"), "{err}");
+    }
+
+    /// chela#386: the sink redacts again with the wire's own pass (a known value, a token-shaped
+    /// call id) and cuts to the bound after redacting.
+    #[test]
+    fn tool_progress_sink_redacts_and_bounds() {
+        let known = format!("plain{}", "q".repeat(20));
+        let (observer, recorder) = redacting_stream_observer(&[("MY_SECRET", &known)], None);
+        let redactor = observer.redactor.clone();
+        let sink = super::tool_progress_sink(observer.emitter.clone(), redactor);
+        let ghp = format!("ghp_{}", "A".repeat(36));
+        sink(&ghp, &format!("a {known} b\n{}", "z".repeat(3000)));
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "tool_progress");
+        assert!(events[0]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("[REDACTED:id-"));
+        let chunk = events[0]["chunk"].as_str().unwrap();
+        assert!(chunk.starts_with("a [REDACTED:MY_SECRET] b\n"), "{chunk}");
+        assert!(chunk.len() <= 1024, "{}", chunk.len());
+    }
+
+    /// chela#386: through the real runtime and the real sink wiring, a command printing lines
+    /// over about 2 s yields `tool_progress` (redacted, bounded, the call's id) before its
+    /// normal `tool_result`; without the sink the wire has none and the result is the same.
+    #[cfg(unix)]
+    #[test]
+    fn stream_tool_progress_end_to_end() {
+        use chela_kernel::{ApiClient, ApiRequest, AssistantEvent, RuntimeError, StreamOutcome};
+        struct Script(Vec<Vec<AssistantEvent>>);
+        impl ApiClient for Script {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if self.0.is_empty() {
+                    return Err(RuntimeError::new("script exhausted"));
+                }
+                Ok(StreamOutcome {
+                    events: self.0.remove(0),
+                    provider_finished: true,
+                })
+            }
+        }
+        let secret = format!("ghp_{}", "B".repeat(36));
+        let command =
+            format!("echo first; echo tok-{secret}; sleep 1.3; echo second; sleep 1.3; echo last");
+        let input = serde_json::json!({ "command": command, "timeout": 20_000 }).to_string();
+        let run = |with_sink: bool| {
+            let script = Script(vec![
+                vec![
+                    AssistantEvent::ToolUse {
+                        id: "call_live".into(),
+                        name: "bash".into(),
+                        input: input.clone(),
+                    },
+                    AssistantEvent::MessageStop,
+                ],
+                vec![
+                    AssistantEvent::TextDelta("done".into()),
+                    AssistantEvent::MessageStop,
+                ],
+            ]);
+            let recorder = std::sync::Arc::new(EventRecorder::new());
+            let emitter = chela_transport::StreamEmitter::new(
+                Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
+                "test-agent",
+            );
+            let redactor = chela_context::redactor::SecretRedactor::new(&Default::default());
+            let mut executor = chela_tools::ChelaToolExecutor::new();
+            if with_sink {
+                executor = executor.with_progress_sink(super::tool_progress_sink(
+                    emitter.clone(),
+                    redactor.clone(),
+                ));
+            }
+            let allow_all: Box<dyn chela_policy::PolicyEngine> =
+                Box::new(chela_policy::AllowAllPolicy);
+            let mut rt = chela_kernel::ConversationRuntime::new(
+                chela_context::Session::new(),
+                script,
+                executor,
+                allow_all,
+                vec![],
+            )
+            .with_observer(Box::new(super::StreamObserver {
+                emitter,
+                context_gauge: std::sync::Arc::default(),
+                usage: Default::default(),
+                redactor,
+                partial: None,
+                wire_emitted: false,
+                tool_status: Default::default(),
+            }));
+            rt.run_turn("go").unwrap();
+            recorder.events().collect::<Vec<_>>()
+        };
+        let on = run(true);
+        let off = run(false);
+        let kinds = |events: &[serde_json::Value]| -> Vec<String> {
+            events
+                .iter()
+                .map(|e| e["type"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert!(
+            !kinds(&off).contains(&"tool_progress".to_string()),
+            "{off:?}"
+        );
+        let progress: Vec<&serde_json::Value> =
+            on.iter().filter(|e| e["type"] == "tool_progress").collect();
+        assert!(!progress.is_empty(), "{on:?}");
+        let result_at = kinds(&on).iter().position(|k| k == "tool_result").unwrap();
+        let last_progress = kinds(&on)
+            .iter()
+            .rposition(|k| k == "tool_progress")
+            .unwrap();
+        assert!(
+            last_progress < result_at,
+            "no progress after the result: {on:?}"
+        );
+        for event in &progress {
+            assert_eq!(event["id"], "call_live");
+            let chunk = event["chunk"].as_str().unwrap();
+            assert!(chunk.len() <= 1024 && chunk.lines().count() <= 3, "{chunk}");
+            assert!(!chunk.contains(&secret[..20]), "{chunk}");
+        }
+        assert_eq!(progress[0]["chunk"], "first\ntok-[REDACTED:github-token]");
+        let result = |events: &[serde_json::Value]| {
+            events.iter().find(|e| e["type"] == "tool_result").unwrap()["output"].clone()
+        };
+        assert_eq!(result(&on), result(&off));
+    }
+
     /// B16 T1 (AC1, chela#1042): stream-json `tool_result.output` carries neither a known
     /// value nor a credential shape.
     #[test]
@@ -19256,6 +19441,7 @@ truncated-stream gap"
                 proactive_raise_limits: false,
                 unattended_idle_min: None,
                 include_partial_messages: false,
+                include_tool_progress: false,
             })
         );
     }
@@ -19303,6 +19489,7 @@ truncated-stream gap"
                 proactive_raise_limits: false,
                 unattended_idle_min: None,
                 include_partial_messages: false,
+                include_tool_progress: false,
             })
         );
     }
@@ -19363,6 +19550,7 @@ truncated-stream gap"
                 proactive_raise_limits: false,
                 unattended_idle_min: None,
                 include_partial_messages: false,
+                include_tool_progress: false,
             })
         );
     }
@@ -22110,6 +22298,7 @@ truncated-stream gap"
                 proactive_raise_limits: false,
                 unattended_idle_min: None,
                 include_partial_messages: false,
+                include_tool_progress: false,
             })
         );
     }

@@ -795,6 +795,37 @@ impl SecretRedactor {
         }
     }
 
+    /// chela#386: where the tail of `text` that could still grow into a known value starts,
+    /// matched as display redaction matches: line breaks, separators and zero-width chars
+    /// deleted from the text and from each value. `None` when no tail can. A caller that
+    /// releases text before it must keep everything from here on back.
+    #[must_use]
+    pub fn folded_overlap_start(&self, text: &str) -> Option<usize> {
+        let keeps = |c: char| c != '\n' && joined_keeps(c);
+        let (mut folded, mut at) = (String::new(), Vec::new());
+        for (i, c) in text.char_indices().filter(|(_, c)| keeps(*c)) {
+            folded.push(c);
+            at.extend(i..i + c.len_utf8());
+        }
+        let mut start: Option<usize> = None;
+        for (_, value) in self.entries.iter() {
+            let form: String = value.chars().filter(|c| keeps(*c)).collect();
+            // A whole value is masked, not held: only a proper prefix can still grow.
+            let max = form.len().saturating_sub(1).min(folded.len());
+            for len in (1..=max).rev() {
+                let from = folded.len() - len;
+                if folded.is_char_boundary(from)
+                    && form.is_char_boundary(len)
+                    && folded[from..] == form[..len]
+                {
+                    start = Some(start.map_or(at[from], |s| s.min(at[from])));
+                    break;
+                }
+            }
+        }
+        start
+    }
+
     /// Find the longest tail of `text` that is a prefix of any secret value.
     /// Returns `Some(safe_end)` — the byte index to truncate at — if found.
     pub(crate) fn longest_suffix_prefix_overlap(&self, text: &str) -> Option<usize> {
@@ -837,6 +868,26 @@ impl std::fmt::Debug for SecretRedactor {
     }
 }
 
+/// chela#386: what [`StreamingRedactor::stable_end`] appends to a cut: blank lines (none, a few,
+/// many) then a credential-looking value bare, indented, quoted or after an auth scheme.
+const PROBE_GAPS: [&str; 4] = [
+    "",
+    "\n",
+    "\n\n   \n",
+    "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+];
+const PROBE_VALUES: [&str; 6] = [
+    "Aq7Zk3Wm9Xc2Vb5Nt8Ry4Lp6Hd1Jf0Gs",
+    "  Aq7Zk3Wm9Xc2Vb5Nt8Ry4Lp6Hd1Jf0Gs",
+    "\tAq7Zk3Wm9Xc2Vb5Nt8Ry4Lp6Hd1Jf0Gs",
+    "\"Aq7Zk3Wm9Xc2Vb5Nt8Ry4Lp6Hd1Jf0Gs\"",
+    "Bearer Aq7Zk3Wm9Xc2Vb5Nt8Ry4Lp6Hd1Jf0Gs",
+    "  Basic Aq7Zk3Wm9Xc2Vb5Nt8Ry4Lp6Hd1Jf0Gs==",
+];
+/// How many trailing lines a stability probe may hold back, and how far back it reads.
+const PROBE_LINES: usize = 8;
+const PROBE_WINDOW: usize = 4096;
+
 /// chela#1192 K1: line-granular display redaction of a text stream. Raw provider deltas go
 /// in; only text that is a prefix of `redact_for_display(<everything pushed>)` comes out, so a
 /// preview can never show a byte the final `message` redacts. Emission stops at the last `\n`,
@@ -850,6 +901,10 @@ pub struct StreamingRedactor {
     emitted: String,
     safe_seen: usize,
     latched: bool,
+    /// chela#386: redact as the wire's `tool_result` is ([`SecretRedactor::redact_for_display_json`])
+    /// and also hold back a tail that could become a known value once separators, zero-width
+    /// chars and line breaks are deleted (see [`SecretRedactor::folded_overlap_start`]).
+    fold_holdback: bool,
 }
 
 impl StreamingRedactor {
@@ -861,6 +916,17 @@ impl StreamingRedactor {
             emitted: String::new(),
             safe_seen: 0,
             latched: false,
+            fold_holdback: false,
+        }
+    }
+
+    /// chela#386: [`Self::new`] for text that is shown as `tool_result` output is: the JSON
+    /// display redaction, and a known value cut by a line break (or a separator) is held back.
+    #[must_use]
+    pub fn new_folded(redactor: SecretRedactor) -> Self {
+        Self {
+            fold_holdback: true,
+            ..Self::new(redactor)
         }
     }
 
@@ -894,7 +960,7 @@ impl StreamingRedactor {
             return None;
         }
         self.safe_seen = end;
-        let redacted = self.redactor.redact_for_display(&self.raw[..end]);
+        let redacted = self.shown(&self.raw[..end]);
         self.advance(redacted)
     }
 
@@ -904,11 +970,47 @@ impl StreamingRedactor {
         let out = if self.latched {
             None
         } else {
-            let redacted = self.redactor.redact_for_display(&self.raw);
+            let redacted = self.shown(&self.raw);
             self.advance(redacted)
         };
         self.reset();
         out
+    }
+
+    /// chela#386: the last line start at or before `end` (at most [`PROBE_LINES`] lines back)
+    /// where appending a worst-case continuation leaves what is already shown unchanged. A
+    /// line that opens a shape its next line completes (`password:` then the value, a header
+    /// then its folded credential) is one that changes, so it is held until that line arrives.
+    /// `0` when no cut within the range is stable: nothing is released until one is.
+    fn stable_end(&self, mut end: usize) -> usize {
+        for _ in 0..=PROBE_LINES {
+            let from = self.raw[..end.saturating_sub(PROBE_WINDOW)]
+                .rfind('\n')
+                .map_or(0, |at| at + 1);
+            let context = &self.raw[from..end];
+            let base = self.shown(context);
+            if PROBE_GAPS.iter().all(|gap| {
+                PROBE_VALUES.iter().all(|value| {
+                    self.shown(&format!("{context}{gap}{value}\n"))
+                        .starts_with(&base)
+                })
+            }) {
+                return end;
+            }
+            match self.raw[..end.saturating_sub(1)].rfind('\n') {
+                Some(at) => end = at + 1,
+                None => return 0,
+            }
+        }
+        0
+    }
+
+    fn shown(&self, text: &str) -> String {
+        if self.fold_holdback {
+            self.redactor.redact_for_display_json(text)
+        } else {
+            self.redactor.redact_for_display(text)
+        }
     }
 
     fn advance(&mut self, redacted: String) -> Option<String> {
@@ -940,6 +1042,16 @@ impl StreamingRedactor {
             .longest_suffix_prefix_overlap(&self.raw[..end])
         {
             end = keep;
+        }
+        if self.fold_holdback {
+            if let Some(hold) = self.redactor.folded_overlap_start(&self.raw[..end]) {
+                end = end.min(hold);
+            }
+        }
+        if self.fold_holdback {
+            // Whole lines first, so the cut that is probed is the cut that is released.
+            end = self.raw[..end].rfind('\n').map_or(0, |at| at + 1);
+            end = self.stable_end(end);
         }
         // Release whole lines only: a credential pattern can match once the rest of its line
         // arrives, starting inside text a mid-line cut already sent.
@@ -2926,5 +3038,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// chela#386: a known value cut by a line break (or a separator) is held back by the folded
+    /// stream, and masked once its rest arrives; the plain stream (K1) is unchanged.
+    #[test]
+    fn folded_stream_holds_a_value_cut_by_a_line_break() {
+        let r = SecretRedactor::new(&secrets(&[("K", "Zq9-known-secret-value-4417")]));
+        let mut folded = StreamingRedactor::new_folded(r.clone());
+        assert_eq!(
+            folded.push("ok\nZq9-known-secre\n"),
+            Some("ok\n".to_string())
+        );
+        assert_eq!(
+            folded.push("t-value-4417\n").as_deref(),
+            Some("[REDACTED:K]\n")
+        );
+        assert!(!folded.latched());
+        assert_eq!(r.folded_overlap_start("a\nZq9-kn"), Some(2));
+        assert_eq!(
+            r.folded_overlap_start("a\nZq9-known-secret-value-4417"),
+            None
+        );
+        assert_eq!(r.folded_overlap_start("nothing here\n"), None);
+    }
+
+    /// chela#386: a line that opens a shape its next line completes is held until it arrives,
+    /// so the key line is never shown bare when the final output masks it.
+    #[test]
+    fn folded_stream_holds_a_key_line_until_its_value_arrives() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let mut folded = StreamingRedactor::new_folded(r.clone());
+        assert_eq!(folded.push("hello\n").as_deref(), Some("hello\n"));
+        for gap in ["client_secret: |\n", "\n", "   \n"] {
+            assert_eq!(folded.push(gap), None, "{gap:?}");
+        }
+        let shown = folded.push("  1KvUCzo5bABtXZO3fM7nPm0Z\n").unwrap();
+        assert_eq!(
+            shown,
+            r.redact_for_display_json("client_secret: |\n\n   \n  1KvUCzo5bABtXZO3fM7nPm0Z\n")
+        );
+        assert!(!shown.contains("1KvUCzo5"), "{shown}");
+        assert!(!folded.latched());
     }
 }

@@ -1,0 +1,6 @@
+# chela#386 (loc_bump): tool_progress live bash tail. Measured before to after, all at cap on main: context 12403 to 12510, tools 26198 to 26447, transport 10252 to 10260, chela 26480 to 26518. Deltas below are the measured bumps.
+[budgets]
+chela-context = 107
+chela-tools = 249
+chela-transport = 8
+chela = 38

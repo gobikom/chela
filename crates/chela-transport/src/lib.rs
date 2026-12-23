@@ -266,6 +266,13 @@ pub enum Event {
     MessageDelta {
         text: String,
     },
+    /// chela#386: a bounded, redacted live tail of a running `bash` call, emitted only under
+    /// `--include-tool-progress` (at most one per call per second). Never authoritative: the
+    /// call's `tool_result` follows and is the only complete output.
+    ToolProgress {
+        id: String,
+        chunk: String,
+    },
     /// chela#1192 K1: every `message_delta` emitted since the last `message` (or reset) is
     /// void: the provider call that produced it failed or was retried, so no `message`
     /// will carry that text. Emitted only after at least one `message_delta`.
@@ -890,6 +897,7 @@ impl Event {
             Self::PolicyOverride { .. } => "policy_override",
             Self::Message { .. } => "message",
             Self::MessageDelta { .. } => "message_delta",
+            Self::ToolProgress { .. } => "tool_progress",
             Self::MessageDeltaReset { .. } => "message_delta_reset",
             Self::Heartbeat { .. } => "heartbeat",
             Self::TurnEnd { .. } => "turn_end",
@@ -5219,6 +5227,20 @@ mod usage_event_tests {
         assert_eq!(
             serde_json::to_value(event).unwrap(),
             serde_json::json!({"type": "approval_cancelled", "id": "a1", "reason": "interrupted"})
+        );
+    }
+
+    /// chela#386: `tool_progress` has one exact wire shape and type name.
+    #[test]
+    fn tool_progress_wire_shape() {
+        let event = Event::ToolProgress {
+            id: "t1".into(),
+            chunk: "a\nb".into(),
+        };
+        assert_eq!(event.type_name(), "tool_progress");
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            serde_json::json!({"type": "tool_progress", "id": "t1", "chunk": "a\nb"})
         );
     }
 
