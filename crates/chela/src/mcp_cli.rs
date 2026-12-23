@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "Usage: chela mcp list [--json] | add NAME [options] | remove NAME | check | enable NAME [--json] | disable NAME [--json] | test NAME [--json]\nadd file identity: --auth-token-file-id DEV:INO (with --auth-token-file) and --env-file-id DEV:INO (with --env-file), decimal st_dev:st_ino; every path component is opened without following symlinks and a non-regular file or an identity mismatch is refused (exit 2)";
+const USAGE: &str = "Usage: chela mcp list [--json [--show-paths]] | add NAME [options] | remove NAME | check | enable NAME [--json] | disable NAME [--json] | test NAME [--json]\nadd file identity: --auth-token-file-id DEV:INO (with --auth-token-file) and --env-file-id DEV:INO (with --env-file), decimal st_dev:st_ino; every path component is opened without following symlinks and a non-regular file or an identity mismatch is refused (exit 2)";
 type Failure = (u8, String);
 
 fn usage(message: &str) -> Failure {
@@ -63,7 +63,10 @@ fn run_command(args: &[String]) -> Result<u8, Failure> {
         .as_slice()
     {
         ["--help" | "-h"] => println!("{USAGE}"),
-        ["list"] | ["list", "--json"] => list(&config_home()?, args.len() == 2)?,
+        ["list", flags @ ..] => {
+            let (as_json, show_paths) = parse_list(flags)?;
+            list(&config_home()?, as_json, show_paths)?
+        }
         ["enable" | "disable", name] | ["enable" | "disable", name, "--json"]
             if valid_name(name) =>
         {
@@ -505,12 +508,32 @@ fn check_command(command: &str) -> Result<(), String> {
     ))
 }
 
+fn parse_list(flags: &[&str]) -> Result<(bool, bool), Failure> {
+    let (mut as_json, mut show_paths) = (false, false);
+    for flag in flags {
+        let seen = match *flag {
+            "--json" => &mut as_json,
+            "--show-paths" => &mut show_paths,
+            _ => return Err(usage(USAGE)),
+        };
+        if std::mem::replace(seen, true) {
+            return Err(usage(&format!("{flag} given more than once")));
+        }
+    }
+    if show_paths && !as_json {
+        return Err(usage("--show-paths requires --json"));
+    }
+    Ok((as_json, show_paths))
+}
+
 #[derive(Serialize)]
 struct ListRow<'a> {
     name: Option<&'a str>,
     valid: bool,
     transport: &'static str,
     target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<&'a str>,
     enabled: bool,
     auth_token: bool,
     env_keys: Vec<&'a str>,
@@ -520,7 +543,7 @@ struct ListRow<'a> {
     arg_count: usize,
 }
 
-fn list(home: &Path, as_json: bool) -> Result<(), Failure> {
+fn list(home: &Path, as_json: bool, show_paths: bool) -> Result<(), Failure> {
     let config = read_config(home)?;
     let mut entries: Vec<_> = config.mcp_servers().iter().collect();
     entries.sort_unstable_by_key(|(name, _)| *name);
@@ -559,6 +582,7 @@ fn list(home: &Path, as_json: bool) -> Result<(), Failure> {
             valid: valid_name(name),
             transport,
             target,
+            command: entry.command.as_deref().filter(|_| show_paths),
             enabled: entry.autoload,
             auth_token: entry.auth_token.is_some(),
             invalid_env_keys: entry.env.len() - env_keys.len(),
