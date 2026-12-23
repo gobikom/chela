@@ -49,7 +49,10 @@ env:
   # to clean up, and no host-side cleanup script to rely on.
 
 jobs:
-  check:
+  # chela#43 (CI wall time): the former single `check` job is three jobs. `check-gates` (below) runs
+  # every gate and self-test; `check-test` runs the nextest suite as 3 parallel parts; `check` is
+  # the aggregate that keeps the required check context name and is green only if both are.
+  check-gates:
     # CI-HOSTED: every job of this workflow runs on a GitHub-hosted ubuntu-24.04 VM, on
     # pull_request, push to main and workflow_dispatch alike: no self-hosted runner, so no CI
     # code ever reaches goko from this file. (bench.yml keeps its push run on goko: benchmarks
@@ -172,14 +175,16 @@ jobs:
       # both, so a later edit cannot stop the push save. `save-if` is the one allowed
       # condition: it saves ONLY on a ref that is main, so a PR run restores but never writes a cache. PR-written caches
       # (about 1 GB each) would otherwise fill the 10 GB repo quota and evict main's warm one
-      # (chela#362 review A Medium-1). `shared-key` makes `linux-repeat-shard` restore this very
-      # cache (same key family: shared-key, runner image, rustc, lockfile hashes) instead of
-      # starting cold on every PR. rust-cache exports CARGO_INCREMENTAL=0 (restore.ts), so
+      # (chela#362 review A Medium-1). chela#43 (CI wall time): this job and `check-test` keep
+      # two cache families, `ci-hosted-gates` (this job: the clippy and gate-test builds) and
+      # `ci-hosted` (the test builds, saved by `check-test` part 1, restored by it and by every
+      # `linux-repeat-shard`). One shared key would let whichever job saves first decide what
+      # the cache holds, and the test jobs would restore a cache without test builds. rust-cache exports CARGO_INCREMENTAL=0 (restore.ts), so
       # every run is non-incremental. Intentional (chela#195).
       - name: cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-hosted
+          shared-key: ci-hosted-gates
           save-if: ${{ github.ref == 'refs/heads/main' }}
           # The hosted arm of scripts/ci-target-dir.sh sets CARGO_TARGET_DIR outside the
           # workspace ($RUNNER_TEMP/target). v2.9.3 cannot use it as workspaces[].target:
@@ -255,6 +260,10 @@ jobs:
         run: ci/test-release-publish.sh
       - name: ci-provision self-test (CI-HOSTED)
         run: ci/test-ci-provision.sh
+      # chela#43: the target-kind split of the linux-repeat parts (its table, completeness check
+      # and refusals, with a mutation proof). Unscoped like the runs-on split above.
+      - name: ci-test-parts self-test (chela#43)
+        run: ci/test-ci-test-parts.sh
       # On a pull_request whose merge diff touches no gate-bearing path, the harness skips
       # allowlisted scripts this job also runs as their own step (reported as `--`, never counted
       # as passes). Push to main, runs outside Actions, any gate-path diff and any
@@ -289,30 +298,6 @@ jobs:
       # it only repeated that work.
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: cargo test
-        # This runner (the GitHub-hosted ubuntu-24.04 VM; before the move to hosted CI, the
-        # self-hosted goko runner) CAN create unprivileged user namespaces (the provision step
-        # sets `kernel.apparmor_restrict_unprivileged_userns=0`). `CHELA_EXPECT_CONFINEMENT: unavailable`
-        # was passing here for the wrong reason: the job PATH carried neither `/sbin` nor
-        # `/usr/sbin`, so the probe's `pivot_root` call failed with `not found` (exit 127)
-        # before it ever reached a real capability check, and the two end-to-end
-        # confinement tests were silently skipping — see PATCHES.md (chela#75) for the
-        # reproduction. `/usr/sbin` is now on `PATH` above, and this switches to the strict
-        # variable per the instruction `the_confinement_capability_of_this_host_is_declared`
-        # itself gives once a runner gains the capability: a skip is now a hard failure, and
-        # CI runs the confinement tests to completion instead of stepping over them.
-        env:
-          CHELA_REQUIRE_CONFINEMENT: "1"
-        # Runner note (chela#362 review A Medium-2): this step is nextest, one process per test.
-        # Env-mutating tests (chela#279) must also hold under plain `cargo test` (all tests of
-        # a binary in one process, threads). That runner is exercised by the `linux-repeat-shard`
-        # jobs: 3 parallel shards of one pass on every PR and 1 on every push to main. The
-        # `linux-repeat` job aggregates them. Whether `linux-repeat` is a required check
-        # is the operator's call (branch protection keys on the job id).
-        # scripts/ci-test.sh: on the hosted runner (every event) it installs the pinned
-        # cargo-nextest and runs `cargo nextest run --workspace --no-fail-fast` plus the
-        # doctests; locally (tools/local-gates.sh) it is plain `cargo test --workspace --locked`.
-        run: bash scripts/ci-test.sh
       - name: LOC gate
         run: scripts/loc-gate.sh
       - name: LOC gate self-test
@@ -471,17 +456,138 @@ jobs:
       - name: ci-selftest-scope self-test (batch BCI)
         run: bash scripts/ci-selftest-scope.sh ci/test-ci-selftest-scope.sh
 
+  # chela#43 (CI wall time): the nextest suite of the former single `check` job, as 3 parallel
+  # parts. Part K of 3 runs `cargo nextest run --workspace --partition hash:K/3` (scripts/ci-test.sh),
+  # and part 1 also runs the doctests (nextest does not), so over the three parts every test runs
+  # exactly once and the doctests exactly once. nextest's hash partition assigns every test to
+  # exactly one part by itself, so a new crate or test cannot fall out of every part, and a part
+  # that selects no test fails. ci/test-runs-on-split.sh (G14) pins that the matrix is exactly
+  # 1/N..N/N for the one N the step passes on, so a dropped or duplicated part is a guard
+  # failure. The aggregate job `check` below is green only if every part and `check-gates`
+  # succeeded. Same hosted runner, token, guard and setup steps as `check-gates` (G9, G10); no
+  # secrets. The four setup steps are byte-identical to `check-gates` and `linux-repeat-shard` (G10).
+  check-test:
+    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/3", "2/3", "3/3"]
+    # A backstop like `linux-repeat-shard`'s: chela#362 measured one full nextest pass at 14 min
+    # on a hosted VM; a third of it plus setup and build is well under half of this.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: provision runner
+        run: bash scripts/ci-provision.sh
+      - name: toolchain
+        run: |
+          pin=$(tr -d '\r' < ci/rust-toolchain.version)
+          want="rustc $pin "
+          got=$(rustc --version)
+          case "$got" in
+            "$want"*) echo "toolchain: $got" ;;
+            *) echo "::error::rustc reports '$got', expected $pin"; exit 1 ;;
+          esac
+          cargo --version
+      - name: ensure cargo target cache dir
+        run: bash scripts/ci-target-dir.sh
+      # `ci-hosted` is the test-build cache: restored here and by `linux-repeat-shard`, saved on
+      # main by part 1 only (all three parts build the same test binaries, so one save is
+      # enough and the other two would only race it for the same key). G7 pins this step.
+      - name: cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-hosted
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == '1/3' }}
+          cache-targets: "false"
+          cache-directories: ${{ env.CARGO_TARGET_DIR }}
+          cache-bin: "false"
+      - name: install tmux for the confined-tmux test
+        run: |
+          if [ -x /usr/bin/tmux ] || [ -x /bin/tmux ]; then exit 0; fi
+          if command -v apt-get >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends tmux
+          fi
+      - name: cargo test
+        # This runner (the GitHub-hosted ubuntu-24.04 VM) CAN create unprivileged user
+        # namespaces (the provision step sets `kernel.apparmor_restrict_unprivileged_userns=0`),
+        # so CHELA_REQUIRE_CONFINEMENT makes a skipped confinement test a hard failure and CI
+        # runs the confinement tests to completion (chela#75; PATCHES.md has the reproduction:
+        # `/usr/sbin` must be on PATH for the probe's `pivot_root`).
+        # Runner note (chela#362 review A Medium-2): this step is nextest, one process per test.
+        # Env-mutating tests (chela#279) must also hold under plain `cargo test` (all tests of
+        # a binary in one process, threads). That runner is exercised by the `linux-repeat-shard`
+        # jobs: 3 passes on every PR and 1 on every push to main. The `linux-repeat` job
+        # aggregates them. Whether `linux-repeat` is a required check is the operator's call
+        # (branch protection keys on the job id).
+        # scripts/ci-test.sh: on the hosted runner (every event) it installs the pinned
+        # cargo-nextest and runs this part (`--partition hash:K/N` from CI_TEST_PARTITION)
+        # plus, in part 1, the doctests. The matrix value reaches the script through `env:`,
+        # never through `${{ }}` inside `run:`; locally (tools/local-gates.sh does not read this
+        # matrix job) the script is plain `cargo test --workspace --locked`.
+        env:
+          CHELA_REQUIRE_CONFINEMENT: "1"
+          CI_TEST_PARTITION: ${{ matrix.part }}
+        run: bash scripts/ci-test.sh
+
+  # chela#43 (CI wall time): the required check context `check`, now an aggregate like
+  # `linux-repeat` below. Branch protection keys on the job id, so it is unchanged. Green only
+  # if `check-gates` and every `check-test` part succeeded: a failed, cancelled or skipped need
+  # makes it red. `always()` so it still reports when a need failed; the same draft guard as
+  # the jobs it aggregates keeps it from running on a draft pull_request (and it still runs on
+  # workflow_dispatch, as `check` always did). The results reach the step through `env:`, never
+  # through `${{ }}` inside `run:`. No checkout, cache or secrets. ci/test-runs-on-split.sh
+  # (G13) pins the job whole.
+  check:
+    needs: [check-gates, check-test]
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - name: require every check part to succeed
+        env:
+          GATES_RESULT: ${{ needs.check-gates.result }}
+          TEST_RESULT: ${{ needs.check-test.result }}
+        run: |
+          failed=0
+          if [ "$GATES_RESULT" != "success" ]; then
+            echo "::error::check-gates finished with result: $GATES_RESULT"
+            failed=1
+          fi
+          if [ "$TEST_RESULT" != "success" ]; then
+            echo "::error::check-test parts finished with result: $TEST_RESULT"
+            failed=1
+          fi
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+
   # chela#43: the "Linux run x3" verification, formerly a manual step on a self-hosted box, as
-  # jobs on GitHub-hosted VMs. Each shard builds the test binaries once, then runs the whole
-  # workspace test suite once with plain `cargo test` (the threaded, one-process-per-binary
-  # runner: complementary to nextest in `check`, see the runner note there). A pull_request
-  # fans out to 3 parallel shards on 3 fresh runners (3 full passes, same coverage as the
-  # former 3 sequential passes in one job); a push to main runs 1 shard (the merge result still
-  # gets one threaded run). `fail-fast: false` so every shard reports. The aggregate job
-  # `linux-repeat` below keeps the required check name and is green only if every shard
-  # succeeded. The runner is the literal `ubuntu-24.04`: ci/test-runs-on-split.sh (G8, G9, G13)
-  # pins that, the `if:`, `permissions: contents: read`, the matrix, the step text below (no
-  # `--skip`), and the absence of secrets. No secrets are passed to any step.
+  # jobs on GitHub-hosted VMs. Each shard builds the test binaries once, then runs its part of
+  # the workspace test suite once with plain `cargo test` (the threaded, one-process-per-binary
+  # runner: complementary to nextest in `check-test`, see the runner note there). A pull_request
+  # fans out to 3 passes (matrix `shard`) and every pass to 2 parts (matrix `part`): 6 jobs on 6
+  # fresh runners. The parts split by TARGET KIND, every invocation with `--workspace` (so the
+  # build and every crate's features are exactly plain `cargo test --workspace`'s): part 1 runs
+  # the unit tests (`--lib --bins`), part 2 the integration tests (`--test '*' --examples`) and
+  # the doctests (`--doc`, once). scripts/ci-test-parts.sh holds the table and proves it covers
+  # every target kind of the workspace. Over the 2 parts of one shard every test of the
+  # workspace runs once, and over the 3 shards 3 times: the same coverage as the former 3
+  # sequential passes in one job, and as the 3 whole-suite shards that followed. A push to main
+  # runs 1 pass (2 jobs: the merge result still gets one threaded run). `fail-fast: false` so
+  # every job reports. The aggregate job `linux-repeat` below keeps the required check name and is
+  # green only if every job succeeded. The runner is the literal `ubuntu-24.04`:
+  # ci/test-runs-on-split.sh (G8, G9, G13) pins that, the `if:`, `permissions: contents: read`,
+  # the matrix, the step text below (no `--skip`), and the absence of secrets. No secrets are
+  # passed to any step.
   linux-repeat-shard:
     if: (github.event_name == 'pull_request' && github.event.pull_request.draft == false) || github.event_name == 'push'
     runs-on: ubuntu-24.04
@@ -491,10 +597,13 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(github.event_name == 'pull_request' && '[1,2,3]' || '[1]') }}
-    # Measured on a cold hosted VM, PR event, same image: one test pass is 10m33s to 12m03s
-    # (runs 50974842293 and 50984036650) plus about 4m of setup and build, so a shard is about
-    # 15 to 16 min, with 10% run-to-run variance. 30m is about 1.9x that. workflow_dispatch does
-    # not run this job (the `if:` above names pull_request and push only).
+        part: ["1/2", "2/2"]
+    # Measured on a cold hosted VM, PR event, same image, before the split into parts: one whole
+    # test pass is 10m33s to 12m03s (runs 50974842293 and 50984036650) plus about 4m of setup and
+    # build, so a whole-pass shard was about 15 to 16 min, with 10% run-to-run variance. A part
+    # runs about half of that pass (52% / 48% by measured test time), so 30m is now about 3x; it is kept, not lowered, until a run
+    # measures the parts (a timeout is a hang backstop, not a performance target). workflow_dispatch
+    # does not run this job (the `if:` above names pull_request and push only).
     timeout-minutes: 30
     env:
       CHELA_REQUIRE_CONFINEMENT: "1"
@@ -519,7 +628,7 @@ jobs:
           cargo --version
       - name: ensure cargo target cache dir
         run: bash scripts/ci-target-dir.sh
-      # Restore only: this job reads the cache `check` saves on main (same shared-key) and
+      # Restore only: this job reads the cache `check-test` part 1 saves on main (same shared-key) and
       # never writes one (`save-if: "false"`), so it is warm on a PR and adds nothing to the
       # 10 GB quota. G7 pins every rust-cache step in this file.
       - name: cargo cache
@@ -537,32 +646,67 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends tmux
           fi
+      # chela#43 I3: the split is checked, not assumed. Every target kind of the workspace must be
+      # selected by some part of scripts/ci-test-parts.sh, each flag once and the doctests once, so
+      # a new kind of target cannot fall out of every part. (It runs before the build so a gap
+      # fails in seconds, from `cargo metadata --no-deps`: no build, no resolution.)
+      - name: partition completeness (chela#43)
+        run: bash scripts/ci-test-parts.sh check
+      # The part reaches the script through `env:`, never through `${{ }}` inside `run:`. The
+      # script prints one target selection per line (`--lib --bins`); a bad part prints nothing
+      # and fails the step (the assignment, not a pipe, so its status is the step's). Every
+      # invocation is `cargo test --workspace`: only the selection of test binaries differs. A
+      # doctest invocation has no binary to build, so the build skips it.
       - name: build test binaries once
-        run: cargo test --workspace --locked --no-fail-fast --no-run
+        env:
+          TEST_PART: ${{ matrix.part }}
+        run: |
+          invs=$(bash scripts/ci-test-parts.sh invocations "$TEST_PART")
+          mapfile -t inv_lines <<< "$invs"
+          if [ -z "${inv_lines[0]}" ]; then
+            echo "::error::no target selection for part $TEST_PART"
+            exit 1
+          fi
+          for inv in "${inv_lines[@]}"; do
+            read -r -a sel <<< "$inv"
+            case " $inv " in *" --doc "*) continue ;; esac
+            cargo test --workspace --locked --no-fail-fast --no-run "${sel[@]}"
+          done
       # REPEAT_COUNT (1 per shard) consecutive runs of the same binaries; all always run so the
       # log shows which failed, and the step fails if any did.
-      # Nothing is skipped (chela#366): the threaded runner runs the same tests as `check`.
+      # Nothing is skipped (chela#366): the threaded runner runs the same tests as `check-test`.
       # `--exact` stays so a future `--skip` is an equality match, not a substring one. G8 pins
       # this whole step text, so a changed loop count or exit status, or any added `--skip`,
       # fails the guard.
       - name: cargo test repeat
+        env:
+          TEST_PART: ${{ matrix.part }}
         run: |
+          invs=$(bash scripts/ci-test-parts.sh invocations "$TEST_PART")
+          mapfile -t inv_lines <<< "$invs"
+          if [ -z "${inv_lines[0]}" ]; then
+            echo "::error::no target selection for part $TEST_PART"
+            exit 1
+          fi
           failed=0
           for i in $(seq 1 "$REPEAT_COUNT"); do
             echo "::group::cargo test run $i of $REPEAT_COUNT"
-            if ! cargo test --workspace --locked --no-fail-fast -- --exact; then
-              echo "::error::cargo test run $i of $REPEAT_COUNT failed"
-              failed=$((failed + 1))
-            fi
+            for inv in "${inv_lines[@]}"; do
+              read -r -a sel <<< "$inv"
+              if ! cargo test --workspace --locked --no-fail-fast "${sel[@]}" -- --exact; then
+                echo "::error::cargo test run $i of $REPEAT_COUNT failed ($inv)"
+                failed=$((failed + 1))
+              fi
+            done
             echo "::endgroup::"
           done
           if [ "$failed" -ne 0 ]; then
-            echo "::error::$failed of $REPEAT_COUNT runs failed"
+            echo "::error::$failed cargo test invocation(s) failed"
             exit 1
           fi
 
   # The required check context (branch protection requires `linux-repeat`): green only if every
-  # shard above succeeded. A failed, cancelled or skipped shard makes it red. `always()` so it
+  # job of the shard matrix above (every pass and every part) succeeded. A failed, cancelled or skipped shard makes it red. `always()` so it
   # still reports when a shard failed; the same `if:` guard as the shards keeps it from running
   # on a draft pull_request. The result reaches the step through `env:`, never through `${{ }}`
   # inside `run:`. No checkout, cache or secrets. ci/test-runs-on-split.sh (G13) pins the job.

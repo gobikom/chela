@@ -131,6 +131,11 @@ EXTERNAL_TOOLS="jq yq"
 #                                and hard-fails without it, so it is not listed.)
 #   test-ci-provision.sh         its self-test: bash + coreutils (sed, grep) over stubs in
 #                                scratch dirs; no python, no network, no sudo.
+#   test-ci-test-parts.sh        self-test of the linux-repeat target-kind split (chela#43):
+#                                bash + cargo + python3 STANDARD LIBRARY only (json over
+#                                `cargo metadata --no-deps` output). No third-party module, no
+#                                jq/yq, no network; a missing cargo or python3 exits 2 (harness),
+#                                never a silent pass — the same shape as test-session-dir.sh.
 NO_DEPS_ALLOWLIST="
 scripts/loc-gate.sh
 scripts/vendor-audit.sh
@@ -159,6 +164,7 @@ scripts/ci-provision.sh
 ci/test-ci-provision.sh
 ci/provision-toolchain.sh
 ci/test-release-publish.sh
+ci/test-ci-test-parts.sh
 "
 # chela#876 PR-A: repro-busy-paste.sh is a repro TOOL, not a gate — it exits 0 by
 # design when any prerequisite (CHELA_REPRO=1 opt-in, tmux, a built CHELA_BIN) is
@@ -183,9 +189,13 @@ ci/test-release-publish.sh
 #                             ci/test-ci-provision.sh (P15-P17)
 #   ci-selftest-scope.sh      needs a command (no-arg run is a usage error, exit 2); bash + git
 #                             + coreutils/awk; exercised by ci/test-ci-selftest-scope.sh (batch BCI)
+#   ci-test-parts.sh          needs a command (no-arg run is a usage error, exit 2); bash + cargo
+#                             + python3 stdlib, no third-party module; exercised by
+#                             ci/test-ci-test-parts.sh (chela#43)
 NOT_DEPENDENCY_TESTABLE="
 scripts/ci-fetch-upstreams.sh
 scripts/ci-selftest-scope.sh
+scripts/ci-test-parts.sh
 scripts/ci-test.sh
 scripts/bench-separation-gate.sh
 scripts/gate-rules-guard.sh

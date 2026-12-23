@@ -5,9 +5,16 @@
 #   GitHub-hosted runner (every ci.yml event: pull_request, push to main, workflow_dispatch): install the pinned
 #       cargo-nextest, then `cargo nextest run --workspace --no-fail-fast` and the doctests
 #       (`cargo test --workspace --doc`; nextest does not run doctests).
+#       With CI_TEST_PARTITION=K/N (ci.yml `check-test`, one matrix entry per K) the run is one
+#       part of N: `--partition hash:K/N`, and the doctests run in part 1 only. Over K=1..N every
+#       test runs exactly once and the doctests exactly once (chela#43). nextest's hash
+#       partition puts a new crate or test in exactly one part without any list here, and a part
+#       that selects no test fails (nextest's default `--no-tests=fail`), so a part cannot go
+#       green having run nothing. ci/test-runs-on-split.sh (G14) pins that the matrix is exactly
+#       1/N..N/N for one N. CI_TEST_PARTITION unset runs everything (an unpartitioned run).
 #   anywhere else (a local tools/local-gates.sh run): plain
 #       `cargo test --workspace --locked`, exactly the command this step ran before nextest.
-#       A local run needs no nextest install.
+#       A local run needs no nextest install and ignores CI_TEST_PARTITION.
 #
 # The two runners differ: nextest runs every test in its own process, `cargo test` runs them
 # as threads of one process. Env-mutating tests (chela#279) must hold under both, so the rule:
@@ -30,6 +37,25 @@ if [ "${GITHUB_ACTIONS:-}" != "true" ] || [ "${RUNNER_ENVIRONMENT:-}" != "github
   exec cargo test --workspace --locked
 fi
 
+# CI_TEST_PARTITION: K/N, 1 <= K <= N, plain decimal. Anything else is refused before any
+# download: a malformed value must not silently run the whole suite in every part, nor none.
+part_args=()
+run_doctests=1
+if [ -n "${CI_TEST_PARTITION:-}" ]; then
+  if ! [[ "$CI_TEST_PARTITION" =~ ^([1-9][0-9]{0,2})/([1-9][0-9]{0,2})$ ]]; then
+    printf '%s\n' "::error::CI_TEST_PARTITION='${CI_TEST_PARTITION}' is not K/N with 1 <= K <= N"
+    exit 1
+  fi
+  part_k=${BASH_REMATCH[1]}
+  part_n=${BASH_REMATCH[2]}
+  if [ "$part_k" -gt "$part_n" ]; then
+    printf '%s\n' "::error::CI_TEST_PARTITION='${CI_TEST_PARTITION}' is not K/N with 1 <= K <= N"
+    exit 1
+  fi
+  part_args=(--partition "hash:${part_k}/${part_n}")
+  [ "$part_k" -eq 1 ] || run_doctests=0
+fi
+
 asset="cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/${asset}"
 dir=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/nextest.XXXXXX")
@@ -42,5 +68,7 @@ tar -xzf "$dir/$asset" -C "$dir" cargo-nextest
 export PATH="$dir:$PATH"
 cargo nextest --version
 
-cargo nextest run --workspace --locked --no-fail-fast
-cargo test --workspace --locked --doc
+cargo nextest run --workspace --locked --no-fail-fast ${part_args[@]+"${part_args[@]}"}
+if [ "$run_doctests" -eq 1 ]; then
+  cargo test --workspace --locked --doc
+fi

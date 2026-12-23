@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the CI `check` job's gates locally, in CI order, from the workflow itself.
+# Run the CI `check-gates` job's gates locally, in CI order, from the workflow itself.
 #
 # Why this exists: chela#545 was implemented by a remote (cloud) session that ran the gates it
 # was told about and none of the others. `vendor-audit` was not on its list, so a missing
@@ -8,7 +8,7 @@
 # drifts the first time a step is added to ci.yml and nobody remembers the list.
 #
 # So there is no list here. The steps are read from `.github/workflows/ci.yml` on every run
-# (job `check` by default) and executed in order. `--list` prints the job's run steps as the
+# (job `check-gates` plus the workspace tests by default, else `check`) and executed in order. `--list` prints the job's run steps as the
 # workflow declares them, before any refusal check or `--skip` is applied.
 #
 # ## What a result means
@@ -82,6 +82,12 @@
 #   - the host. A step that fails only elsewhere (a cloud VM, macOS) is UNVERIFIED on the
 #     runner, not "pre-existing" — run it on goko.
 #   - `github.*` context and the GITHUB_*/RUNNER_* variables. None are set.
+#   - the workspace tests in 3 parts. Since chela#43 CI runs them as the matrix job `check-test`
+#     (nextest, `--partition hash:K/3`), which this script cannot read (it refuses `strategy:`).
+#     The default run therefore borrows that job's one `cargo test` step (`bash scripts/ci-test.sh`,
+#     CI_TEST_PARTITION dropped) and runs it once after the gates: off a hosted runner that is plain
+#     `cargo test --workspace --locked`, what this script ran before the split. `--job check-gates`
+#     runs the gates alone; `--skip 'cargo test'` skips the tests. CI's `check` aggregate needs both jobs.
 #   - `uses: actions/checkout` with no other key — reported, never run. A checkout with
 #     `with:`/`if:`, or any other `uses:` step, is refused. The one exception is the
 #     `uses: Swatinem/rust-cache@<40-hex sha>` step from ci.yml (no `if:`), also reported,
@@ -105,7 +111,8 @@
 # Usage: tools/local-gates.sh [--list] [--job NAME] [--skip STEP]... [--keep-going]
 #                             [--caller-path] [--workflow PATH]
 #   --list         print the job's run steps (index TAB name) and exit; runs no step
-#   --job NAME     job to run (default: check)
+#   --job NAME     job to run (default: check-gates + the workspace tests when the workflow has
+#                  check-gates, else check; an explicit --job runs only that job)
 #   --skip STEP    skip the step with this exact name (repeatable); unknown name -> exit 2
 #   --keep-going   run every step even after a failure (CI stops at the first one)
 #   --caller-path  append the caller's PATH to the workflow's (off goko); result <= PARTIAL
@@ -266,7 +273,7 @@ def die(message, code=2):
 
 
 def parse_args(argv):
-    opts = {"list": False, "job": "check", "skip": [], "keep_going": False,
+    opts = {"list": False, "job": None, "skip": [], "keep_going": False,
             "caller_path": False, "workflow": ".github/workflows/ci.yml"}
     i = 0
     while i < len(argv):
@@ -313,12 +320,38 @@ def load_job(opts):
     except (OSError, yaml.YAMLError) as error:
         die(f"{opts['workflow']} could not be read ({type(error).__name__}: {error})")
     jobs = doc.get("jobs") if isinstance(doc, dict) else None
+    defaulted = opts["job"] is None
+    if defaulted:
+        # chela#43: `check` is now an aggregate (needs: both jobs it summarises), which this
+        # script refuses; the gates it ran before are the `check-gates` job. A workflow with no
+        # `check-gates` job (a fixture, an older ref) keeps `check` as the default.
+        opts["job"] = "check-gates" if isinstance(jobs, dict) and "check-gates" in jobs else "check"
     if not isinstance(jobs, dict) or not isinstance(jobs.get(opts["job"]), dict):
         names = ", ".join(sorted(map(str, jobs))) if isinstance(jobs, dict) else "none"
         die(f"job {opts['job']!r} not found in {opts['workflow']} (jobs: {names})")
     job = jobs[opts["job"]]
     steps = job.get("steps") if isinstance(job.get("steps"), list) else []
     run_steps = [s for s in steps if isinstance(s, dict) and "run" in s]
+    if defaulted and opts["job"] == "check-gates":
+        # The default run covers what `check` covered before the split: the gates AND the
+        # workspace tests, once (not per partition). The tests are `check-test`'s ci-test.sh
+        # step, a matrix job this script cannot read, so that one step is borrowed with the
+        # matrix-only CI_TEST_PARTITION dropped (local ci-test.sh runs everything). It is a
+        # step like any other: listed, and `--skip`pable by name. A workflow that has
+        # `check-gates` but no such step is refused: a green must not silently omit the tests.
+        test_job = jobs.get("check-test") if isinstance(jobs, dict) else None
+        tsteps = [s for s in (test_job.get("steps") or [] if isinstance(test_job, dict) else [])
+                  if isinstance(s, dict) and isinstance(s.get("run"), str)
+                  and "scripts/ci-test.sh" in s["run"]]
+        if len(tsteps) != 1:
+            die("the default job check-gates must be run with the workspace tests, but"
+                " check-test has no single `scripts/ci-test.sh` step to borrow"
+                f" (found {len(tsteps)}); refusing to run gates without the tests."
+                " Pass --job check-gates to run the gates alone.")
+        borrowed = dict(tsteps[0])
+        borrowed["env"] = {k: v for k, v in (borrowed.get("env") or {}).items()
+                           if k != "CI_TEST_PARTITION"}
+        run_steps.append(borrowed)
     # Vacuity guard: "all steps passed" over zero steps would be a green that checked nothing.
     if not run_steps:
         die(f"job {opts['job']!r} has no run steps; there is nothing to verify")
