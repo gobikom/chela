@@ -158,7 +158,7 @@ OPTIONS:
         --allow-tmux <socket> Grant confined Bash one named tmux socket (Linux only, off by
                           default). WARNING: a granted socket lets the model run UNCONFINED
                           commands on the host (tmux run-shell/new-window/send-keys) and
-                          reach other tmux servers, including this agent's own; the #1307
+                          reach other tmux servers, including this agent's own; the
                           'cannot type into its own pane' invariant does NOT hold while it
                           is active. Grant only a dedicated worker server you are willing
                           to expose. Inert when Bash runs unconfined. See README.
@@ -1744,7 +1744,7 @@ impl Cli {
                     attach_dir = Some(std::path::PathBuf::from(value("--attach")?));
                     index += 2;
                 }
-                other => return Err(format!("{}{other}", terminal_ux::UNRECOGNISED)),
+                other => return Err(format!("unrecognised argument: {other}")),
             }
         }
         let one_shot_proactive = proactive && !interactive;

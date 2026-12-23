@@ -70,8 +70,8 @@ fn header_at(usage: &str, header: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("help section {header} is missing from the help text"))
 }
 
-/// The reason the parser gives for a flag or command it does not know. The parser builds its
-/// message from this, and `suggest` recognises it, so the two cannot drift apart.
+/// The reason the parser gives for a flag or command it does not know. The parser keeps the
+/// literal (the chela-kernel flag-drift test scans for it); a unit test pins the two together.
 pub const UNRECOGNISED: &str = "unrecognised argument: ";
 
 /// What a usage error writes to stderr. Not a terminal: the reason, a blank line and the
@@ -289,6 +289,16 @@ mod tests {
             "doctor arrives in a later change"
         );
         assert!(!LOGIN_JSON.contains("chela#"));
+    }
+
+    /// The parser's literal and the prefix `suggest` strips must stay equal.
+    #[test]
+    fn the_parser_message_matches_the_suggest_prefix() {
+        let args = ["--zzz-not-a-flag".to_string()];
+        let mut format = None;
+        let error = crate::Cli::parse_with_arm(&args, &mut format, |_, _| Ok(()))
+            .expect_err("unknown flag");
+        assert_eq!(error, format!("{UNRECOGNISED}--zzz-not-a-flag"));
     }
 
     fn hint(token: &str) -> Option<String> {
