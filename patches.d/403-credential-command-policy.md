@@ -1,0 +1,1 @@
+| 2026-12-24 | crates/chela-kernel/src/conversation.rs | policy_input_summary takes the policy id and returns the fixed marker `[omitted: credential-command]` for a `credential-command.*` id at its four call sites; test module gains a stub-engine test | chela#403: a refusal event carries the class, never the command text |

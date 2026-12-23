@@ -141,6 +141,22 @@ explicit override + audit contract, not silent hard-blocking:
   the agent should do when blocked" (e.g. budget cap hit → checkpoint state + handoff,
   not silent death).
 
+**Credential-command refusal (chela#403, L1).** `CredentialCommandPolicy` is always on: it sits
+in `policy_base_chain` right after git-safety, so it holds under `--policy allow-all`,
+`headless` and the approval channel, on the direct path and the agent/ bridge, for `bash` and
+`monitor_start`. It reads the command the way bash does (quotes, `$(..)`, backticks, `sh -c`,
+`eval`, heredocs, wrappers such as `env` and `timeout`, leading assignments) and refuses a
+command that would run a credential printer with the soft deny `credential-command.<class>`:
+`gh-token` (`gh auth token`, `gh auth status -t`), `git-credential` (`git credential fill`,
+`git credential-* get`), `credential-file` (`~/.git-credentials`, `.../gh/hosts.yml`,
+`.secrets/`, `/proc/*/environ`), `env-dump` (bare `env`, `printenv`, `set`, `export`,
+`declare -p`) and `unparsable` (the lexer failed or hit the depth cap, and the text holds a
+printer). A human lifts one class with `CHELA_POLICY_OVERRIDE=credential-command.<class>`; the
+model cannot. The `policy_evaluated` event for such a refusal carries the class and the summary
+`[omitted: credential-command]`, never the command. This is a speed bump for accidents like
+agent-devops#1567, not a boundary: interpreter payloads, variable indirection and script files
+are out of scope (output redaction is chela#404, the ping-reply guard is soul-skills#476).
+
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 
 - **MILESTONE-PROVENANCE.** A milestone (`PR`, `test`, `lint`, `CI`) is set only by the
