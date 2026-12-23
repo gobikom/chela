@@ -410,6 +410,9 @@ pub(crate) struct RedactionPipeline {
     /// Set by `take_for_worker` — raw pulls are frozen while a cleanup worker
     /// owns the stream tail (tombstone window between handoff and push_finished).
     worker_owned: bool,
+    /// chela#404: inside a standalone PEM block whose header was already masked; the
+    /// segments up to its END marker are dropped.
+    pem_open: chela_transport::scrub::PemCarry,
 }
 
 impl RedactionPipeline {
@@ -425,6 +428,7 @@ impl RedactionPipeline {
             dropped_bytes: 0,
             max_redacted,
             worker_owned: false,
+            pem_open: chela_transport::scrub::PemCarry::Clear,
         }
     }
 
@@ -456,6 +460,7 @@ impl RedactionPipeline {
             dropped_bytes: self.dropped_bytes,
             max_redacted: self.max_redacted,
             worker_owned: false,
+            pem_open: self.pem_open,
         }
     }
 
@@ -494,25 +499,64 @@ impl RedactionPipeline {
     /// Redact one raw segment in full. Complete lines redact plainly; a segment not
     /// ending in `\n` is treated as potentially incomplete so the redactor's
     /// incomplete-guard applies.
+    #[cfg(test)]
     fn redact_segment(redactor: &Option<SecretRedactor>, segment: &[u8]) -> Vec<u8> {
+        Self::redact_segment_carry(
+            redactor,
+            segment,
+            &mut chela_transport::scrub::PemCarry::Clear,
+        )
+    }
+
+    /// [`Self::redact_segment`] with the PEM state of the stream: a standalone header masked
+    /// in one segment keeps masking until its END (chela#404).
+    fn redact_segment_carry(
+        redactor: &Option<SecretRedactor>,
+        segment: &[u8],
+        pem_open: &mut chela_transport::scrub::PemCarry,
+    ) -> Vec<u8> {
         let text = String::from_utf8_lossy(segment).into_owned();
+        let incomplete = !segment.ends_with(b"\n");
         let redacted = match redactor {
-            Some(r) if !r.is_empty() => {
-                let incomplete = !segment.ends_with(b"\n");
-                r.redact_with_incomplete_guard(&text, incomplete)
-            }
+            Some(r) if !r.is_empty() => r.redact_with_incomplete_guard(&text, incomplete),
+            _ if incomplete => SecretRedactor::incomplete_credential_guard(&text),
             _ => text,
         };
-        redacted.into_bytes()
+        // chela#404: mask credential shapes on the WHOLE segment, before the queue is paged
+        // by byte budget, so a page boundary can never split an unmasked token.
+        chela_transport::scrub::credential_scrub_carry(&redacted, pem_open).into_bytes()
     }
 
     /// Drain up to `budget` redacted bytes. Step A of the per-check loop.
     pub(crate) fn drain_redacted(&mut self, budget: usize) -> Vec<u8> {
         let take = budget.min(self.redacted_pending.len());
-        let mut out = Vec::with_capacity(take);
-        for _ in 0..take {
-            if let Some(b) = self.redacted_pending.pop_front() {
-                out.push(b);
+        let mut out: Vec<u8> = self.redacted_pending.drain(..take).collect();
+        // chela#404: a page never ends inside a `[REDACTED:...]` marker. Hand the marker
+        // to the next page; if it alone exceeds the budget, deliver it whole.
+        const OPEN: &[u8] = b"[REDACTED:";
+        let whole = out.windows(OPEN.len()).rposition(|w| w == OPEN);
+        let cut = match whole {
+            Some(i) if !out[i..].contains(&b']') => Some(i),
+            Some(_) => None,
+            // The page may end inside the opener itself (`[RED`).
+            None => (1..OPEN.len())
+                .rev()
+                .find(|&k| out.ends_with(&OPEN[..k]))
+                .map(|k| out.len() - k),
+        };
+        if let Some(i) = cut {
+            if i > 0 {
+                for &b in out[i..].iter().rev() {
+                    self.redacted_pending.push_front(b);
+                }
+                out.truncate(i);
+            } else {
+                while let Some(b) = self.redacted_pending.pop_front() {
+                    out.push(b);
+                    if b == b']' {
+                        break;
+                    }
+                }
             }
         }
         out
@@ -1211,7 +1255,7 @@ fn check_handle(handle: &mut MonitorHandle, budget: usize) -> Result<MonitorChec
         let worker_tail_frozen = pipe.is_worker_owned();
         loop {
             // Step A: drain already-redacted bytes first.
-            let room = budget - delivered;
+            let room = budget.saturating_sub(delivered);
             if room == 0 {
                 break;
             }
@@ -1224,6 +1268,9 @@ fn check_handle(handle: &mut MonitorHandle, budget: usize) -> Result<MonitorChec
                 break;
             }
             if pipe.pending_len() > 0 {
+                if page.len() < room {
+                    break; // a marker kept the page short; it opens the next page
+                }
                 continue; // queue still has data but budget is done
             }
             // Queue empty — pull one more raw segment (Step B).
@@ -1241,7 +1288,11 @@ fn check_handle(handle: &mut MonitorHandle, budget: usize) -> Result<MonitorChec
             };
             let segment = buf.read_abs(pipe.raw_cursor(), len);
             // Step C: redact the FULL segment.
-            let redacted = RedactionPipeline::redact_segment(&handle.redactor, &segment);
+            let redacted = RedactionPipeline::redact_segment_carry(
+                &handle.redactor,
+                &segment,
+                &mut pipe.pem_open,
+            );
             // Step D: queue under the cap.
             pipe.queue_redacted(&redacted);
             pipe.advance_raw(len);
@@ -1437,9 +1488,19 @@ fn build_finished_result(
         let text = String::from_utf8_lossy(&tail).into_owned();
         let redacted = match &redactor {
             Some(r) if !r.is_empty() => r.redact_with_incomplete_guard(&text, true),
-            _ => text,
+            // chela#404: the final tail may end mid-token even with no secret loaded.
+            _ => SecretRedactor::incomplete_credential_guard(&text),
         };
+        let redacted =
+            chela_transport::scrub::credential_scrub_carry(&redacted, &mut pipe.pem_open);
         combined.extend_from_slice(redacted.as_bytes());
+        // chela#404: the stream ended inside a PEM block: say so, the rest was withheld.
+        if pipe.pem_open == chela_transport::scrub::PemCarry::Inside {
+            if combined.last().is_some_and(|b| *b != b'\n') {
+                combined.push(b'\n');
+            }
+            combined.extend_from_slice(chela_transport::scrub::PEM_NO_END_MARKER.as_bytes());
+        }
         dropped_final += buf.pending_bytes() + pipe.dropped_bytes();
     }
     let (exit_code, signal) = match status {
@@ -1453,7 +1514,26 @@ fn build_finished_result(
         None => (None, None),
     };
     // Split the combined tail: first page inline, rest retained for pagination.
-    let retain_total = FINISHED_RETAIN_BYTES.min(combined.len());
+    let mut retain_total = FINISHED_RETAIN_BYTES.min(combined.len());
+    // chela#404: the cut never lands inside a `[REDACTED:...]` marker (opener included) or a
+    // UTF-8 character.
+    const OPEN: &[u8] = b"[REDACTED:";
+    let head = &combined[..retain_total];
+    let whole = head
+        .windows(OPEN.len())
+        .rposition(|w| w == OPEN)
+        .filter(|&i| !head[i..].contains(&b']'));
+    let partial = (1..OPEN.len())
+        .rev()
+        .find(|&k| head.ends_with(&OPEN[..k]))
+        .map(|k| retain_total - k);
+    if let Some(i) = whole.or(partial) {
+        retain_total = i;
+    }
+    while retain_total > 0 && retain_total < combined.len() && combined[retain_total] & 0xC0 == 0x80
+    {
+        retain_total -= 1;
+    }
     let inline = combined.split_off(retain_total);
     let output = String::from_utf8_lossy(&combined).into_owned();
     let remainder = inline;
@@ -1871,6 +1951,23 @@ mod tests {
             !String::from_utf8_lossy(&redacted).contains("sekr"),
             "partial secret prefix must be truncated: {redacted:?}"
         );
+    }
+
+    #[test]
+    fn a_segment_cut_in_a_credential_opener_is_cut_with_or_without_a_secret() {
+        let notice = chela_context::redactor::INCOMPLETE_GUARD_NOTICE;
+        let secrets =
+            std::collections::HashMap::from([("K".to_string(), "sekritvalue".to_string())]);
+        for redactor in [None, Some(SecretRedactor::new(&secrets))] {
+            let cut = RedactionPipeline::redact_segment(&redactor, b"built\nusing ghp_abcdefghij");
+            assert_eq!(
+                String::from_utf8(cut).unwrap(),
+                format!("built\nusing \n{notice}")
+            );
+            // A segment ending in a newline is complete: nothing is cut.
+            let whole = RedactionPipeline::redact_segment(&redactor, b"using ghp_abcdefghij\n");
+            assert_eq!(whole, b"using ghp_abcdefghij\n".to_vec());
+        }
     }
 
     // ---------------- supervisor: start/check/stop (AC1-AC4, AC8, AC14, AC30) ----------------
@@ -2823,6 +2920,691 @@ mod tests_isolation {
             None,
             false,
         )
+    }
+
+    /// chela#404: the final tail of a stream cut mid-token loses the token front, no secret loaded.
+    #[test]
+    fn a_finished_tail_cut_in_a_credential_opener_is_cut() {
+        let mut handle = disarmed_handle(BoundedBuffer::with_caps(4096, 4096));
+        handle
+            .stdout_buf
+            .lock()
+            .unwrap()
+            .push(b"ok\nkey ghp_abcdefghij");
+        let result = finish(&mut handle);
+        assert!(!result.output.contains("ghp_"), "{:?}", result.output);
+        assert!(result
+            .output
+            .contains(chela_context::redactor::INCOMPLETE_GUARD_NOTICE));
+    }
+
+    /// chela#404 round 3: the real `check_handle` pages a token at 4, 10, 19 and 22 bytes
+    /// before the page boundary; no page shows a token body and none ends inside a marker.
+    #[test]
+    fn r3_a_token_near_a_page_boundary_is_masked_on_every_page() {
+        const PAGE: usize = 100;
+        let body = "J9kQ".repeat(9);
+        let token = format!("ghp_{body}");
+        for n in [4usize, 10, 19, 22] {
+            let mut handle = disarmed_handle(BoundedBuffer::new());
+            let pad = format!("{} ", "p".repeat(PAGE - n - 1));
+            handle
+                .stdout_buf
+                .lock()
+                .unwrap()
+                .push(format!("{pad}{token}\nnext line\n").as_bytes());
+            let mut pages = Vec::new();
+            loop {
+                let r = check_handle(&mut handle, PAGE).expect("check");
+                if r.output.is_empty() {
+                    break;
+                }
+                pages.push(r.output);
+            }
+            assert!(pages.len() >= 2, "n={n}: the token straddles a page");
+            for page in &pages {
+                let seen = chela_context::ConversationMessage::tool_result(
+                    "i",
+                    "monitor_check",
+                    page.as_str(),
+                    false,
+                );
+                let text = seen.plain_text();
+                assert!(
+                    !text.contains("J9kQJ9kQ"),
+                    "n={n}: token body on a page: {page:?}"
+                );
+                assert!(!text.contains("ghp_"), "n={n}: opener on a page: {page:?}");
+                let opens = page.matches("[REDACTED:").count();
+                let closes = page.matches(']').count();
+                assert_eq!(opens, closes, "n={n}: a page cut a marker: {page:?}");
+            }
+            assert_eq!(
+                pages.concat(),
+                format!("{pad}[REDACTED:github-token]\nnext line\n"),
+                "n={n}"
+            );
+        }
+    }
+
+    #[test]
+    fn r3_a_marker_larger_than_the_budget_is_delivered_whole() {
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        handle
+            .stdout_buf
+            .lock()
+            .unwrap()
+            .push(format!("a ghp_{}\n", "J9kQ".repeat(9)).as_bytes());
+        let mut pages = Vec::new();
+        for _ in 0..10 {
+            let r = check_handle(&mut handle, 5).expect("check");
+            if r.output.is_empty() {
+                break;
+            }
+            pages.push(r.output);
+        }
+        for page in &pages {
+            assert_eq!(
+                page.matches("[REDACTED:").count(),
+                page.matches(']').count(),
+                "{page:?}"
+            );
+        }
+        assert_eq!(pages.concat(), "a [REDACTED:github-token]\n");
+    }
+
+    #[test]
+    fn r3_a_finished_result_masks_a_whole_segment_token() {
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        handle
+            .stdout_buf
+            .lock()
+            .unwrap()
+            .push(format!("k glrt-{}\nok\n", "J9kQ".repeat(6)).as_bytes());
+        let result = finish(&mut handle);
+        assert!(
+            result.output.contains("[REDACTED:gitlab-token]") && !result.output.contains("J9kQ"),
+            "{:?}",
+            result.output
+        );
+    }
+
+    /// chela#404 round 3 superset: random tokens of every kind at random offsets against
+    /// random page budgets, through the real `check_handle`. Seeds from `CHELA_SUPERSET_SEEDS`,
+    /// runs from `CHELA_SUPERSET_RUNS`.
+    fn r3_page_superset(seed: u64, runs: usize) -> usize {
+        let mut state = seed;
+        let mut next = move |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let kinds: [(&str, &str, usize); 9] = [
+            ("ghp_", "github-token", 36),
+            ("github_pat_", "github-token", 50),
+            ("glpat-", "gitlab-token", 24),
+            ("gldt-", "gitlab-token", 24),
+            ("sk-ant-api03-", "api-key", 60),
+            ("sk-or-v1-", "api-key", 64),
+            ("xoxb-1-", "slack-token", 30),
+            ("xapp-1-", "slack-token", 30),
+            ("AKIA", "aws-key-id", 16),
+        ];
+        let alphabet: Vec<char> = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz0123456789"
+            .chars()
+            .collect();
+        let upper: Vec<char> = "ABCDEFGHJKLMNPQRSTUVWXYZ0123456789".chars().collect();
+        let mut tokens = 0;
+        for run in 0..runs {
+            let budget = 40 + next(120) as usize;
+            let mut handle = disarmed_handle(BoundedBuffer::new());
+            let (mut input, mut expected) = (String::new(), String::new());
+            for _ in 0..(2 + next(5)) {
+                let pad = " ".to_string() + &"p".repeat(next(budget as u64 * 2) as usize);
+                input.push_str(&pad);
+                expected.push_str(&pad);
+                let (opener, label, len) = kinds[next(kinds.len() as u64) as usize];
+                let alpha: &[char] = if opener == "AKIA" { &upper } else { &alphabet };
+                let body: String = (0..len)
+                    .map(|_| alpha[next(alpha.len() as u64) as usize])
+                    .collect();
+                input.push_str(&format!(" {opener}{body}\n"));
+                expected.push_str(&format!(" [REDACTED:{label}]\n"));
+                tokens += 1;
+            }
+            handle.stdout_buf.lock().unwrap().push(input.as_bytes());
+            let mut pages = Vec::new();
+            for _ in 0..10_000 {
+                let r = check_handle(&mut handle, budget).expect("check");
+                if r.output.is_empty() {
+                    break;
+                }
+                pages.push(r.output);
+            }
+            for page in &pages {
+                assert_eq!(
+                    page.matches("[REDACTED:").count(),
+                    page.matches(']').count(),
+                    "seed {seed} run {run} budget {budget}: a page cut a marker: {page:?}"
+                );
+            }
+            assert_eq!(
+                pages.concat(),
+                expected,
+                "seed {seed} run {run} budget {budget}"
+            );
+        }
+        tokens
+    }
+
+    #[test]
+    fn r3_superset_pages_never_show_a_token_or_cut_a_marker() {
+        let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![11, 2027, 90_210, 4_000_001, 777, 31_337]);
+        let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40);
+        let tokens: usize = seeds.iter().map(|s| r3_page_superset(*s, runs)).sum();
+        eprintln!(
+            "superset404-pages: {} seeds x {runs} runs; tokens paged {tokens}",
+            seeds.len()
+        );
+        assert!(tokens > 100);
+    }
+
+    // ---- chela#404 round 4: a multi-line private key through the real monitor paging -------
+
+    /// `cat key.pem`: all lines pushed, every page read through `check_handle` and `tool_result`.
+    fn r4_view(input: &str, budget: usize) -> (Vec<String>, String) {
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        handle.stdout_buf.lock().unwrap().push(input.as_bytes());
+        let mut pages = Vec::new();
+        for _ in 0..100_000 {
+            let r = check_handle(&mut handle, budget).expect("check");
+            if r.output.is_empty() {
+                break;
+            }
+            pages.push(r.output);
+        }
+        let seen: String = pages
+            .iter()
+            .map(|p| {
+                chela_context::ConversationMessage::tool_result(
+                    "i",
+                    "monitor_check",
+                    p.as_str(),
+                    false,
+                )
+                .plain_text()
+            })
+            .collect();
+        (pages, seen)
+    }
+
+    fn r4_key(prefix: &str, eol: &str, hdr: &str, lines: usize, end: bool) -> String {
+        let mut t = format!("before{eol}{prefix}-----BEGIN RSA PRIVATE KEY-----{eol}");
+        for h in hdr.lines() {
+            t.push_str(&format!("{prefix}{h}{eol}"));
+        }
+        for i in 0..lines {
+            t.push_str(&format!("{prefix}MIIEJ9kQ{i:03}{}{eol}", "Zz09".repeat(10)));
+        }
+        if end {
+            t.push_str(&format!(
+                "{prefix}-----END RSA PRIVATE KEY-----{eol}after{eol}"
+            ));
+        }
+        t
+    }
+
+    #[test]
+    fn r4_cat_key_pem_leaks_no_body_through_check_handle_at_any_budget() {
+        let hdr = "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B2C3D\n";
+        let cases = [
+            ("plain", r4_key("", "\n", "", 25, true)),
+            ("crlf", r4_key("", "\r\n", "", 25, true)),
+            ("indented", r4_key("    ", "\n", "", 25, true)),
+            ("proc-type", r4_key("", "\n", hdr, 25, true)),
+            ("unterminated", r4_key("", "\n", "", 25, false)),
+            ("unterminated-indented", r4_key("  ", "\n", hdr, 25, false)),
+            ("over-100-lines", r4_key("", "\n", "", 150, true)),
+            (
+                "over-100-lines-unterminated",
+                r4_key("", "\n", "", 150, false),
+            ),
+        ];
+        for (name, input) in cases {
+            for budget in [100usize, 32_768] {
+                let (pages, seen) = r4_view(&input, budget);
+                assert!(
+                    !seen.contains("MIIEJ9kQ") && !seen.contains("Zz09"),
+                    "{name} budget {budget}: body visible"
+                );
+                // The stream reads as the single-shot scrub of the whole text.
+                assert_eq!(
+                    pages.concat(),
+                    r5_norm(&chela_transport::scrub::credential_scrub(&input)),
+                    "{name} budget {budget}"
+                );
+                assert!(seen.contains("before"), "{name}");
+            }
+        }
+    }
+
+    /// The single-shot scrub writes the no-END note where a block runs to the end of the text;
+    /// a paged reader writes the plain marker there (its END may still come) and the finished
+    /// result appends the note. The normal form of the single-shot text compares them.
+    fn r5_norm(single_shot: &str) -> String {
+        single_shot.replace(
+            chela_transport::scrub::PEM_NO_END_MARKER,
+            "[REDACTED:private-key]",
+        )
+    }
+
+    // ---- chela#404 round 5: a header with ANY trailing text is an open block ----------------
+
+    const R5_SUFFIXES: [&str; 10] = [
+        "$",
+        "^M$",
+        "\x1b[0m",
+        "  # comment",
+        " 2026-12-24T10:00:00Z",
+        " ```",
+        " (key)",
+        ":",
+        " [pid 42]",
+        "",
+    ];
+
+    fn r5_key(suffix: &str, end: bool) -> String {
+        let mut t = format!("before\n-----BEGIN PRIVATE KEY-----{suffix}\n");
+        for i in 0..8 {
+            t.push_str(&format!("MIIEJ9kQ{i:03}{}{suffix}\n", "Zz09".repeat(10)));
+        }
+        if end {
+            t.push_str(&format!("-----END PRIVATE KEY-----{suffix}\nafter\n"));
+        }
+        t
+    }
+
+    #[test]
+    fn r5_a_header_with_trailing_text_leaks_no_body_through_check_handle() {
+        for suffix in R5_SUFFIXES {
+            for end in [true, false] {
+                let input = r5_key(suffix, end);
+                for budget in [100usize, 32_768] {
+                    let (pages, seen) = r4_view(&input, budget);
+                    let ctx = format!("{suffix:?} end={end} budget {budget}");
+                    assert!(
+                        !seen.contains("MIIEJ9kQ") && !seen.contains("Zz09"),
+                        "body visible: {ctx}"
+                    );
+                    assert_eq!(
+                        pages.concat(),
+                        r5_norm(&chela_transport::scrub::credential_scrub(&input)),
+                        "{ctx}"
+                    );
+                    assert!(seen.contains("before"), "{ctx}");
+                    assert_eq!(seen.contains("after"), end, "{ctx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r5_a_finished_result_masks_a_suffixed_header_and_says_when_the_end_never_came() {
+        for suffix in R5_SUFFIXES {
+            for end in [true, false] {
+                let input = r5_key(suffix, end);
+                let mut handle = disarmed_handle(BoundedBuffer::new());
+                handle.stdout_buf.lock().unwrap().push(input.as_bytes());
+                // A check that stops after the header, then the handoff.
+                let first = check_handle(&mut handle, 12).expect("check");
+                let result = finish(&mut handle);
+                let all = format!("{}{}", first.output, result.output);
+                let ctx = format!("{suffix:?} end={end}");
+                assert!(
+                    !all.contains("MIIEJ9kQ") && !all.contains("Zz09"),
+                    "{ctx}: {all:?}"
+                );
+                assert_eq!(
+                    all.contains(chela_transport::scrub::PEM_NO_END_MARKER),
+                    !end,
+                    "{ctx}: {all:?}"
+                );
+                assert!(all.contains("[REDACTED:private-key"), "{ctx}");
+                if end {
+                    assert!(all.contains("after"), "{ctx}: {all:?}");
+                }
+            }
+        }
+    }
+
+    /// A `grep -n "BEGIN PRIVATE KEY"` listing: a lone header with no END withholds the rest,
+    /// and the output says so. A documented trade-off, the safe direction.
+    #[test]
+    fn r5_a_listing_that_shows_a_lone_header_withholds_the_rest_and_says_so() {
+        let input = "a.pem:1:-----BEGIN PRIVATE KEY-----\nb.pem:1:-----BEGIN PRIVATE KEY-----\nc.txt:9:done\n";
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        handle.stdout_buf.lock().unwrap().push(input.as_bytes());
+        let first = check_handle(&mut handle, 32_768).expect("check");
+        let result = finish(&mut handle);
+        let all = format!("{}{}", first.output, result.output);
+        assert!(!all.contains("c.txt"), "{all:?}");
+        assert!(
+            all.ends_with(chela_transport::scrub::PEM_NO_END_MARKER),
+            "{all:?}"
+        );
+    }
+
+    /// For ANY input the paged monitor output is the single-shot scrub (modulo the no-END note,
+    /// which the paged reader appends when the stream ends).
+    #[test]
+    fn r5_property_paged_output_equals_the_single_shot_scrub() {
+        let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![11, 2_026, 777_001, 5_150, 8_086, 6_502]);
+        let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40);
+        let gh = format!("ghp_{}", "J9kQ".repeat(9));
+        let pool: Vec<String> = [
+            "plain output line",
+            "-----BEGIN PRIVATE KEY-----",
+            "-----BEGIN RSA PRIVATE KEY-----$",
+            "  -----BEGIN OPENSSH PRIVATE KEY-----\x1b[0m",
+            "2026-12-24 INFO -----BEGIN PRIVATE KEY----- [pid 42]",
+            "let k = \"-----BEGIN PRIVATE KEY-----\\n\";",
+            "k = '-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0B' + z",
+            "{\"k\":\"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0B\",\"x\":1}",
+            "MIIEJ9kQZz09Zz09Zz09Zz09Zz09Zz09Zz09",
+            "MIIEJ9kQZz09Zz09Zz09$",
+            "-----END PRIVATE KEY-----",
+            "-----END RSA PRIVATE KEY-----$",
+            "x = '-----BEGIN PRIVATE KEY-----'",
+            "{\"key\":\"-----BEGIN PRIVATE KEY-----\",",
+            "don't \"-----BEGIN RSA PRIVATE KEY-----\" it's",
+            "",
+            "   ",
+            "  MIIEJ9kQZz09Zz09Zz09Zz09",
+            "> MIIEvQIBADANBgkqhkiG9w0B",
+            "let y = 2;",
+            "Proc-Type: 4,ENCRYPTED",
+            "token ",
+            "// -----BEGIN PRIVATE KEY----- is the header",
+            "\"-----BEGIN PRIVATE KEY-----\" and \"-----END PRIVATE KEY-----\"",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .chain([format!("ghp token {gh}"), format!("x {gh}")])
+        .collect();
+        for seed in seeds {
+            let mut state = seed;
+            let mut next = move |n: u64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % n
+            };
+            for run in 0..runs {
+                let n = 1 + next(30) as usize;
+                let mut input = String::new();
+                for _ in 0..n {
+                    input.push_str(&pool[next(pool.len() as u64) as usize]);
+                    input.push_str(if next(4) == 0 { "\r\n" } else { "\n" });
+                }
+                let budget = 20 + next(400) as usize;
+                let (pages, _) = r4_view(&input, budget);
+                assert_eq!(
+                    pages.concat(),
+                    r5_norm(&chela_transport::scrub::credential_scrub(&input)),
+                    "seed {seed} run {run} budget {budget} input {input:?}"
+                );
+            }
+        }
+    }
+
+    // ---- chela#404 round 6: a quoted header followed by raw body lines ------------------------
+
+    fn r6_lines(prefix: &str, n: usize) -> String {
+        (0..n)
+            .map(|i| format!("{prefix}MIIEJ9kQ{i:03}{}\n", "Zz09".repeat(10)))
+            .collect()
+    }
+
+    fn r6_repros() -> Vec<String> {
+        let h = "-----BEGIN PRIVATE KEY-----";
+        let end = "-----END PRIVATE KEY-----";
+        let mut v = vec![
+            format!("x='{h}'\n\n{}{end}\nafter\n", r6_lines("  ", 4)),
+            format!("echo \"{h} # \"\n{}", r6_lines("> ", 4)),
+            format!("printf '%s' '{h}'\n\n{}", r6_lines("\"", 4)),
+            format!("don't \"{h}\" it's\n{}{end}\nafter\n", r6_lines("", 4)),
+        ];
+        for p in [
+            "",
+            "> ",
+            "# ",
+            "| ",
+            "\x1b[0m",
+            "2026-12-24T10:00:00Z ",
+            "k.pem:2:",
+        ] {
+            v.push(format!(
+                "{{\"key\":\"{h}\",\n{}{end}\nafter\n",
+                r6_lines(p, 4)
+            ));
+        }
+        v
+    }
+
+    #[test]
+    fn r6_a_quoted_header_followed_by_body_lines_leaks_nothing_through_check_handle() {
+        for (n, input) in r6_repros().iter().enumerate() {
+            for budget in [100usize, 32_768] {
+                let (pages, seen) = r4_view(input, budget);
+                assert!(
+                    !seen.contains("MIIEJ9kQ") && !seen.contains("Zz09"),
+                    "repro {n} budget {budget}: {seen:?}"
+                );
+                assert_eq!(
+                    pages.concat(),
+                    r5_norm(&chela_transport::scrub::credential_scrub(input)),
+                    "repro {n} budget {budget}"
+                );
+                assert_eq!(seen.contains("after"), input.contains("after"), "repro {n}");
+            }
+        }
+    }
+
+    /// Round 7: a quoted header at the end of the stream is an open block like any other: it is
+    /// masked and the finished result says the rest was withheld.
+    #[test]
+    fn r7_a_quoted_header_at_the_end_of_the_stream_is_an_open_block() {
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        handle
+            .stdout_buf
+            .lock()
+            .unwrap()
+            .push(b"k = '-----BEGIN PRIVATE KEY-----'\n\n");
+        let first = check_handle(&mut handle, 32_768).expect("check");
+        let result = finish(&mut handle);
+        let all = format!("{}{}", first.output, result.output);
+        assert_eq!(
+            all,
+            format!(
+                "k = '[REDACTED:private-key]{}",
+                chela_transport::scrub::PEM_NO_END_MARKER
+            )
+        );
+    }
+
+    /// Both streams ending inside a block each get the note.
+    #[test]
+    fn r6_stderr_and_stdout_ending_open_each_say_so() {
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        let note = chela_transport::scrub::PEM_NO_END_MARKER;
+        let key = format!("-----BEGIN PRIVATE KEY-----\n{}", r6_lines("", 3));
+        handle
+            .stdout_buf
+            .lock()
+            .unwrap()
+            .push(format!("out\n{key}").as_bytes());
+        handle
+            .stderr_buf
+            .lock()
+            .unwrap()
+            .push(format!("err\n{key}").as_bytes());
+        let result = finish(&mut handle);
+        assert_eq!(
+            result.output.matches(note).count(),
+            2,
+            "{:?}",
+            result.output
+        );
+        assert!(!result.output.contains("MIIEJ9kQ"), "{:?}", result.output);
+        assert!(result.output.contains("out") && result.output.contains("err"));
+    }
+
+    /// The retained-output cut never splits the note marker or its em dash.
+    #[test]
+    fn r6_the_finished_split_never_cuts_a_marker() {
+        let note = chela_transport::scrub::PEM_NO_END_MARKER;
+        // The raw tail is capped at the retain size, then the note is appended: it can straddle
+        // the cut. Sweep the head length so every cut position inside it is hit.
+        for head_len in FINISHED_RETAIN_BYTES - 90..=FINISHED_RETAIN_BYTES - 40 {
+            let mut handle = disarmed_handle(BoundedBuffer::with_caps(1 << 20, 1 << 20));
+            let key = format!(
+                "{}\n-----BEGIN PRIVATE KEY-----\n{}",
+                "a".repeat(head_len),
+                r6_lines("", 2)
+            );
+            handle.stdout_buf.lock().unwrap().push(key.as_bytes());
+            let result = finish(&mut handle);
+            let rest = String::from_utf8_lossy(&result.remainder).into_owned();
+            let all = format!("{}{rest}", result.output);
+            assert!(!all.contains('\u{fffd}'), "head {head_len}");
+            assert_eq!(all.matches(note).count(), 1, "head {head_len}");
+            // Each half holds whole markers only.
+            for half in [&result.output, &rest] {
+                assert_eq!(
+                    half.matches("[REDACTED:").count(),
+                    half.matches(']').count(),
+                    "head {head_len}"
+                );
+            }
+        }
+    }
+
+    // ---- chela#404 round 7: every header is an open block -------------------------------------
+
+    #[test]
+    fn r7_short_wrapped_interposed_glued_and_bare_cr_bodies_leak_nothing_through_the_monitor() {
+        let h = "-----BEGIN PRIVATE KEY-----";
+        let end = "-----END PRIVATE KEY-----";
+        let short = "Zz09Zz\nZz09Zz09\nZz09Zz09Zz\n".repeat(3);
+        let wrapped = "Zz09Zz09Zz09Zz0\n".repeat(6);
+        let spaced = "Zz09Zz09 Zz09Zz09Zz\\\nZz09Zz09 Zz09\n".repeat(3);
+        let url = "Zz-_Zz-_Zz-_Zz-_Zz-_Zz-_Zz-_Zz-_Zz-_Zz-_Zz-_\n".repeat(3);
+        let docs = [
+            format!("x='{h}'\n{short}{end}\nafter\n"),
+            format!("{{\"key\":\"{h}\",\n{wrapped}{end}\nafter\n"),
+            format!("x='{h}'\n\",\n{short}"),
+            format!("x='{h}'\n]\n{spaced}{end}\nafter\n"),
+            format!("echo \"{h}\" Zz09Zz09Zz09\n{url}{end}\nafter\n"),
+            format!("x='{h}'\r{}{end}\rafter\r", "Zz09Zz09\r".repeat(4)),
+            format!("{h}\r{}", "Zz09Zz09Zz09Zz09\r".repeat(4)),
+        ];
+        for (n, input) in docs.iter().enumerate() {
+            for budget in [100usize, 32_768] {
+                let mut handle = disarmed_handle(BoundedBuffer::new());
+                handle.stdout_buf.lock().unwrap().push(input.as_bytes());
+                let mut all = String::new();
+                for _ in 0..10_000 {
+                    let r = check_handle(&mut handle, budget).expect("check");
+                    if r.output.is_empty() {
+                        break;
+                    }
+                    all.push_str(&r.output);
+                }
+                all.push_str(&finish(&mut handle).output);
+                assert!(
+                    !["Zz0", "z09", "09Z", "9Zz", "Zz-", "z-_", "-_Z"]
+                        .iter()
+                        .any(|k| all.contains(k)),
+                    "doc {n} budget {budget}: {all:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r4_a_finished_result_keeps_masking_a_key_whose_header_a_check_already_consumed() {
+        let input = r4_key("", "\n", "", 20, true);
+        let mut handle = disarmed_handle(BoundedBuffer::new());
+        handle.stdout_buf.lock().unwrap().push(input.as_bytes());
+        // One check, a budget that stops after the first segments: the header is masked here.
+        let first = check_handle(&mut handle, 12).expect("check");
+        let result = finish(&mut handle);
+        let all = format!("{}{}", first.output, result.output);
+        assert!(
+            !all.contains("MIIEJ9kQ") && !all.contains("Zz09"),
+            "{all:?}"
+        );
+        assert!(all.contains("[REDACTED:private-key]"), "{all:?}");
+    }
+
+    #[test]
+    fn r4_superset_pem_through_pages_matches_the_single_shot_scrub() {
+        let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![1001, 20_261_224, 99_991, 424_243, 7_777_777, 31_415_926]);
+        let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30);
+        let hdrs = [
+            "",
+            "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B\n",
+            "Version: GnuPG v2\n",
+        ];
+        let prefixes = ["", "    ", "2026-12-24 INFO ", "> ", "  "];
+        for seed in seeds {
+            let mut state = seed;
+            let mut next = move |n: u64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % n
+            };
+            for run in 0..runs {
+                let input = r4_key(
+                    prefixes[next(prefixes.len() as u64) as usize],
+                    if next(2) == 0 { "\n" } else { "\r\n" },
+                    hdrs[next(hdrs.len() as u64) as usize],
+                    1 + next(140) as usize,
+                    next(2) == 0,
+                );
+                let budget = 40 + next(300) as usize;
+                let (pages, seen) = r4_view(&input, budget);
+                assert!(
+                    !seen.contains("MIIEJ9kQ"),
+                    "seed {seed} run {run} budget {budget}"
+                );
+                assert_eq!(
+                    pages.concat(),
+                    r5_norm(&chela_transport::scrub::credential_scrub(&input)),
+                    "seed {seed} run {run}"
+                );
+            }
+        }
     }
 
     fn lines(n: usize, width: usize) -> Vec<u8> {

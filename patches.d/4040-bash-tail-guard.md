@@ -1,0 +1,1 @@
+| 2026-12-24 | crates/chela-tools/src/bash.rs | redact_output cuts a trailing credential opener of an incomplete capture even when no redactor is loaded | chela#404: a timeout or size cap mid-token left the front of a token that no pattern matches yet |

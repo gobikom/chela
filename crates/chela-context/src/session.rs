@@ -429,12 +429,23 @@ impl ConversationMessage {
             blocks: vec![ContentBlock::ToolResult {
                 tool_use_id: tool_use_id.into(),
                 tool_name: tool_name.into(),
-                output: output.into(),
+                // chela#404: the one ingest point of every tool result. Lossy by design: a credential-shaped
+                // literal in a file the model reads shows as a marker, so an Edit old_string from it will not match.
+                output: chela_transport::scrub::credential_scrub(&output.into()),
                 is_error,
             }],
             usage: None,
             origin: MessageOrigin::Prompt,
             mail_ids: Vec::new(),
+        }
+    }
+
+    /// chela#404: append text to the first block when it is a tool result, masking
+    /// credential shapes in the appended text as [`Self::tool_result`] does. Hook and test
+    /// output joins a result after construction; it must not skip the one ingest mask.
+    pub fn append_tool_result_text(&mut self, text: &str) {
+        if let Some(ContentBlock::ToolResult { output, .. }) = self.blocks.first_mut() {
+            output.push_str(&chela_transport::scrub::credential_scrub(text));
         }
     }
 
@@ -1205,5 +1216,596 @@ mod tests {
             assert_eq!(super::TaskPhase::from_wire(phase.as_str()), Some(phase));
         }
         assert_eq!(super::TaskPhase::from_wire("unknown"), None);
+    }
+
+    // ---- chela#404: tool results are masked at the one ingest point -----------------------
+
+    fn result_output(message: &ConversationMessage) -> &str {
+        match &message.blocks[0] {
+            ContentBlock::ToolResult { output, .. } => output,
+            other => panic!("not a tool result: {other:?}"),
+        }
+    }
+
+    fn masked(output: &str) -> String {
+        result_output(&ConversationMessage::tool_result(
+            "id", "bash", output, false,
+        ))
+        .to_string()
+    }
+
+    /// Deterministic generator (the `bash_progress` superset tests use the same LCG).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[self.below(items.len() as u64) as usize]
+        }
+        /// `n` characters from `alphabet`, always holding an upper-case letter, a lower-case
+        /// letter and a digit (a bare lower-case run is a word, not a key).
+        fn run(&mut self, alphabet: &str, n: usize) -> String {
+            let chars: Vec<char> = alphabet.chars().collect();
+            let mut out: Vec<char> = (0..n)
+                .map(|_| chars[self.below(chars.len() as u64) as usize])
+                .collect();
+            for (i, c) in ['Q', 'z', '7'].into_iter().enumerate() {
+                if chars.contains(&c) {
+                    out[i] = c;
+                }
+            }
+            out.into_iter().collect()
+        }
+    }
+
+    const ALNUM: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const UPPER_DIGIT: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+    /// A synthetic token of a random subset kind and the label the engine gives it.
+    fn token(rng: &mut Lcg) -> (String, &'static str) {
+        let len = 20 + rng.below(40) as usize;
+        match rng.below(13) {
+            0 => (
+                format!("ghp_{}", rng.run(&format!("{ALNUM}_"), 36 + len)),
+                "github-token",
+            ),
+            1 => (format!("gho_{}", rng.run(ALNUM, 36)), "github-token"),
+            2 => (format!("ghu_{}", rng.run(ALNUM, 36)), "github-token"),
+            3 => (format!("ghs_{}", rng.run(ALNUM, 36)), "github-token"),
+            4 => (format!("ghr_{}", rng.run(ALNUM, 36)), "github-token"),
+            5 => (
+                format!("github_pat_{}", rng.run(&format!("{ALNUM}_"), 22 + len)),
+                "github-token",
+            ),
+            6 => (
+                format!("glpat-{}", rng.run(&format!("{ALNUM}_-"), len)),
+                "gitlab-token",
+            ),
+            7 => (
+                format!("sk-ant-{}", rng.run(&format!("{ALNUM}_-"), len)),
+                "api-key",
+            ),
+            8 => (
+                format!("sk-proj-{}", rng.run(&format!("{ALNUM}_-"), len)),
+                "api-key",
+            ),
+            9 => (format!("sk-{}", rng.run(ALNUM, len)), "api-key"),
+            10 => (
+                format!(
+                    "xox{}-{}",
+                    rng.pick(&["a", "b", "p", "o", "s", "r"]),
+                    rng.run(&format!("{ALNUM}-"), 10 + len)
+                ),
+                "slack-token",
+            ),
+            11 => (format!("AKIA{}", rng.run(UPPER_DIGIT, 16)), "aws-key-id"),
+            _ => (format!("ASIA{}", rng.run(UPPER_DIGIT, 16)), "aws-key-id"),
+        }
+    }
+
+    /// Prose around a token: whitespace, quote or `=` on the left and a non-token character
+    /// on the right.
+    fn around(rng: &mut Lcg) -> (&'static str, &'static str) {
+        let left = rng.pick(&[
+            "",
+            "\n",
+            " ",
+            "\t",
+            "x=",
+            "\"",
+            "'",
+            "token: ",
+            "(",
+            "$ cat f\n",
+        ]);
+        let right = rng.pick(&["", "\n", " ", "\"", "'", ")", ",", ".\n", "\nmore text"]);
+        (left, right)
+    }
+
+    /// A look-alike that is not a credential: it must come back byte for byte.
+    fn benign(rng: &mut Lcg) -> String {
+        match rng.below(8) {
+            0 => "let key = sk-abc;".to_string(),
+            1 => "pip install sk-learn and task-runner-xyz".to_string(),
+            2 => format!("commit {}", rng.run("0123456789abcdef", 40)),
+            3 => format!(
+                "id {}-{}-4{}-a{}-{}",
+                rng.run("0123456789abcdef", 8),
+                rng.run("0123456789abcdef", 4),
+                rng.run("0123456789abcdef", 3),
+                rng.run("0123456789abcdef", 3),
+                rng.run("0123456789abcdef", 12)
+            ),
+            4 => "ghp_short and gho_ and ghx_0123456789012345678901234567890123456789".to_string(),
+            5 => "ASIAPACIFICREGIONCODES12345 and AKIA short".to_string(),
+            6 => format!(
+                "blob {}==",
+                rng.run(
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+                    44
+                )
+            ),
+            _ => "Plain prose about tokens, keys and skills; nothing secret here.".to_string(),
+        }
+    }
+
+    fn superset(seed: u64, runs: usize) -> (usize, usize) {
+        let mut rng = Lcg(seed);
+        let (mut tokens, mut benigns) = (0, 0);
+        for run in 0..runs {
+            // Several tokens and several look-alikes in one output, in random order.
+            let mut expected = String::new();
+            let mut input = String::new();
+            for _ in 0..(1 + rng.below(6)) {
+                let line = benign(&mut rng);
+                input.push_str(&line);
+                expected.push_str(&line);
+                benigns += 1;
+                let (tok, label) = token(&mut rng);
+                let (left, right) = around(&mut rng);
+                input.push_str(&format!("\n{left}{tok}{right}\n"));
+                expected.push_str(&format!("\n{left}[REDACTED:{label}]{right}\n"));
+                tokens += 1;
+            }
+            let out = masked(&input);
+            assert_eq!(out, expected, "seed {seed} run {run}");
+            // The benign-only half: no token, so the output is the input.
+            let only: String = (0..4).map(|_| benign(&mut rng) + "\n").collect();
+            assert_eq!(masked(&only), only, "seed {seed} run {run} benign");
+            benigns += 4;
+        }
+        (tokens, benigns)
+    }
+
+    /// Seeds and runs per seed come from `CHELA_SUPERSET_SEEDS` (comma list) and
+    /// `CHELA_SUPERSET_RUNS`, as in `chela-tools` `bash_progress`.
+    #[test]
+    fn superset_every_subset_token_is_masked_and_look_alikes_are_exact() {
+        let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![11, 2027, 90_210, 4_000_001]);
+        let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = seeds
+                .iter()
+                .map(|seed| scope.spawn(move || superset(*seed, runs)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let tokens: usize = results.iter().map(|r| r.0).sum();
+        let benigns: usize = results.iter().map(|r| r.1).sum();
+        eprintln!(
+            "superset404: {} seeds x {runs} runs; tokens masked {tokens}, look-alikes kept {benigns}",
+            seeds.len()
+        );
+        assert!(tokens > 50 && benigns > 50, "the run generated too little");
+    }
+
+    #[test]
+    fn tool_result_masks_a_token_with_no_secret_configured() {
+        let token = format!("ghp_{}", "J".repeat(36));
+        let out = masked(&format!("{{\"token\": \"{token}\"}}\n"));
+        assert!(!out.contains(&token), "{out}");
+        assert!(out.contains("[REDACTED:github-token]"), "{out}");
+    }
+
+    #[test]
+    fn tool_result_masks_a_pem_block_even_without_its_end_marker() {
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(4);
+        let out = masked(&format!("-----BEGIN PRIVATE KEY-----\n{body}"));
+        assert_eq!(out, chela_transport::scrub::PEM_NO_END_MARKER);
+    }
+
+    #[test]
+    fn tool_result_keeps_a_credential_free_source_file_byte_exact() {
+        // What the model reads before an Edit: its `old_string` must still match.
+        let source = [
+            "// SHA 0123456789abcdef0123456789abcdef01234567",
+            "const ID: &str = \"123e4567-e89b-42d3-a456-426614174000\";",
+            "fn skill() { let sk = 1; } // task-runner-xyz, sk-abc, ghp_short",
+            "let b64 = \"dGhpcyBpcyBub3QgYSBzZWNyZXQgdmFsdWUgYXQgYWxs==\";",
+            "let url = \"https://user:pass@example.com/\"; // password=hunter2",
+            "\ttab\r\n  trailing  ",
+            "unicode caf\u{e9} \u{1f980}",
+        ]
+        .join("\n");
+        assert_eq!(masked(&source), source);
+        assert_eq!(masked(""), "");
+    }
+
+    #[test]
+    fn tool_result_error_flag_and_ids_are_untouched() {
+        let message = ConversationMessage::tool_result("tu_1", "grep", "oops", true);
+        assert!(matches!(
+            &message.blocks[0],
+            ContentBlock::ToolResult { tool_use_id, tool_name, output, is_error: true }
+                if tool_use_id == "tu_1" && tool_name == "grep" && output == "oops"
+        ));
+    }
+
+    #[test]
+    fn appended_tool_result_text_is_masked_too() {
+        let token = format!("glpat-{}", "Q9".repeat(12));
+        let mut message = ConversationMessage::tool_result("id", "bash", "ok\n", false);
+        message.append_tool_result_text(&format!("[tests]\nkey {token}\n"));
+        assert_eq!(
+            result_output(&message),
+            "ok\n[tests]\nkey [REDACTED:gitlab-token]\n"
+        );
+        // A message that is not a tool result is left alone.
+        let mut user = ConversationMessage::user_text("hi");
+        user.append_tool_result_text("more");
+        assert_eq!(user, ConversationMessage::user_text("hi"));
+    }
+
+    #[test]
+    fn display_scrub_is_not_narrowed_by_the_model_path_subset() {
+        // The model path keeps heuristics; the display engine still masks them.
+        let text = "password=hunter2hunter2";
+        assert_eq!(masked(text), text);
+        assert_ne!(chela_transport::scrub::pattern_scrub(text), text);
+    }
+
+    // ---- chela#404 round 3: superset over kinds x contexts, corpus, look-alikes -----------
+
+    /// Repo sources that hold credential-shaped test literals, read as the model would.
+    const R3_FILES: [(&str, &str); 4] = [
+        (
+            "scrub.rs",
+            include_str!("../../chela-transport/src/scrub.rs"),
+        ),
+        ("redactor.rs", include_str!("redactor.rs")),
+        ("session.rs", include_str!("session.rs")),
+        (
+            "monitor.rs",
+            include_str!("../../chela-tools/src/monitor.rs"),
+        ),
+    ];
+
+    #[test]
+    fn r3_repo_sources_survive_tool_result_apart_from_masked_token_spans() {
+        for (name, text) in R3_FILES {
+            // Headers in test literals open blocks (round 7); defuse them so the token
+            // accounting below stays about tokens.
+            let text = &text.replace("-----BEGIN", "-----BEGIM");
+            let out = masked(text);
+            let markers = out.matches("[REDACTED:").count();
+            // Every masked span is a whole token or a bounded key header; nothing else moves.
+            let lost = text.len() as i64 - out.len() as i64 + 23 * markers as i64;
+            assert!(
+                lost.abs() < 600 * (markers as i64 + 1),
+                "{name}: lost {lost} bytes, {markers} markers"
+            );
+            assert!(
+                out.len() * 10 > text.len() * 9,
+                "{name}: {} -> {}",
+                text.len(),
+                out.len()
+            );
+            assert!(
+                out.ends_with(&text[text.len() - 8..]),
+                "{name}: the tail of the file is intact"
+            );
+        }
+    }
+
+    fn r3_kinds(rng: &mut Lcg) -> Vec<(&'static str, String, String)> {
+        let alnum_us = format!("{ALNUM}_");
+        let alnum_dash = format!("{ALNUM}-_");
+        let mut v = Vec::new();
+        for o in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+            v.push(("github-token", o.to_string(), rng.run(ALNUM, 36)));
+        }
+        v.push(("github-token", "github_pat_".into(), rng.run(&alnum_us, 70)));
+        for o in ["glpat-", "glptt-", "gldt-", "glrt-"] {
+            v.push(("gitlab-token", o.to_string(), rng.run(&alnum_dash, 24)));
+        }
+        for o in ["sk-", "sk-proj-", "sk-ant-api03-", "sk-svcacct-"] {
+            v.push(("api-key", o.to_string(), rng.run(&alnum_dash, 50)));
+        }
+        v.push((
+            "api-key",
+            "sk-or-v1-".into(),
+            rng.run("0123456789abcdef", 64),
+        ));
+        for o in ["xoxb-", "xoxp-", "xoxc-", "xoxe-", "xapp-"] {
+            v.push((
+                "slack-token",
+                o.to_string(),
+                format!("1-{}", rng.run("0123456789abcdef", 40)),
+            ));
+        }
+        v.push(("aws-key-id", "AKIA".into(), rng.run(UPPER_DIGIT, 16)));
+        v.push(("aws-key-id", "ASIA".into(), rng.run(UPPER_DIGIT, 16)));
+        v
+    }
+
+    /// 25 contexts a token meets; the glued ones (a word character before the opener) are
+    /// a documented non-goal and are not listed. `strict` kinds (sk-) skip the `.` contexts.
+    type R3Context = (&'static str, bool, fn(&str) -> String);
+
+    fn r3_contexts() -> Vec<R3Context> {
+        vec![
+            ("bare", false, |t| t.to_string()),
+            ("json", false, |t| {
+                format!("{{\"token\": \"{t}\", \"ok\": true}}")
+            }),
+            ("json-nl", false, |t| {
+                format!("{{\"stdout\":\"line1\\n{t}\\nline3\"}}")
+            }),
+            ("json-tab", false, |t| {
+                format!("{{\"stdout\":\"a\\t{t}\\tb\"}}")
+            }),
+            ("json-crlf", false, |t| {
+                format!("{{\"stdout\":\"a\\r\\n{t}\\r\\n\"}}")
+            }),
+            ("json-in-json", false, |t| {
+                format!("{{\"o\":\"{{\\\"t\\\":\\\"{t}\\\"}}\"}}")
+            }),
+            ("env", false, |t| {
+                format!("HOME=/root\nGITHUB_TOKEN={t}\nPATH=/usr/bin")
+            }),
+            ("export-quoted", false, |t| format!("export API_KEY='{t}'")),
+            ("userinfo", false, |t| {
+                format!("https://x-access-token:{t}@github.com/o/r.git")
+            }),
+            ("query", false, |t| {
+                format!("https://api.example.com/v1?access_token={t}&x=1")
+            }),
+            ("yaml", false, |t| {
+                format!("github.com:\n    oauth_token: {t}\n    user: bob\n")
+            }),
+            ("curl", false, |t| {
+                format!("curl -H 'Authorization: token {t}' https://x")
+            }),
+            ("bearer", false, |t| format!("Authorization: Bearer {t}")),
+            ("crlf", false, |t| format!("a\r\n{t}\r\nb\r\n")),
+            ("unicode", false, |t| {
+                format!("\u{e9}{t}\u{e9} \u{1f980}{t}\u{1f980}")
+            }),
+            ("markdown", false, |t| {
+                format!("`{t}`, **{t}**, <{t}>, [{t}]")
+            }),
+            ("ansi", false, |t| format!("\u{1b}[32m{t}\u{1b}[0m")),
+            ("nul", false, |t| format!("a\0{t}\0b")),
+            ("flag", false, |t| format!("--token={t} --other")),
+            ("comma", false, |t| format!("{t},{t},{t}")),
+            ("slash", false, |t| format!("/home/x/{t}/y")),
+            ("dot", true, |t| format!("v1.{t}.v2")),
+            ("tab-sep", false, |t| format!("k\t{t}\tz")),
+            ("paren", false, |t| format!("f({t})")),
+            ("eof", false, |t| format!("x {t}")),
+        ]
+    }
+
+    fn r3_lookalike(rng: &mut Lcg) -> String {
+        let (wn, tn) = (3 + rng.below(6) as usize, 20 + rng.below(20) as usize);
+        let word = rng.run("abcdefghijklmnopqrstuvwxyz", wn);
+        let tail = rng.run("abcdefghijklmnopqrstuvwxyz_", tn);
+        match rng.below(8) {
+            0 => format!("fn {word}ghs_{tail}() {{}}"),
+            1 => format!("let {word}ghp_{tail} = 1;"),
+            2 => format!("{word}ghr_{tail} {word}ghu_{tail}"),
+            3 => format!("--sk-{}-{tail}", word),
+            4 => format!(".sk-{word}-{tail} {{ color: red }}"),
+            5 => format!("ghp_{}", "x".repeat(36)),
+            6 => "AKIAIOSFODNN7EXAMPLE".to_string(),
+            _ => format!("{word}_xoxb-{tail}-and-{tail}"),
+        }
+    }
+
+    fn r3_superset(seed: u64, runs: usize) -> (usize, usize) {
+        let mut rng = Lcg(seed);
+        let (mut tokens, mut looks) = (0, 0);
+        let contexts = r3_contexts();
+        for run in 0..runs {
+            for (label, opener, body) in r3_kinds(&mut rng) {
+                let token = format!("{opener}{body}");
+                let marker = format!("[REDACTED:{label}]");
+                for (name, skip_strict, ctx) in &contexts {
+                    if *skip_strict && label == "api-key" {
+                        continue;
+                    }
+                    let want = ctx(&marker);
+                    let input = ctx(&token);
+                    assert_eq!(
+                        masked(&input),
+                        want,
+                        "seed {seed} run {run} {opener} in {name}"
+                    );
+                    let mut appended =
+                        ConversationMessage::tool_result("i", "bash", "head\n", false);
+                    appended.append_tool_result_text(&input);
+                    assert_eq!(
+                        result_output(&appended),
+                        format!("head\n{want}"),
+                        "append {name}"
+                    );
+                    tokens += 1;
+                }
+            }
+            let look: String = (0..6).map(|_| r3_lookalike(&mut rng) + "\n").collect();
+            assert_eq!(masked(&look), look, "seed {seed} run {run} look-alikes");
+            looks += 6;
+        }
+        (tokens, looks)
+    }
+
+    #[test]
+    fn r3_superset_kinds_by_contexts_and_look_alikes() {
+        let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![11, 2027, 90_210, 4_000_001, 777, 31_337]);
+        let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = seeds
+                .iter()
+                .map(|seed| scope.spawn(move || r3_superset(*seed, runs)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let tokens: usize = results.iter().map(|r| r.0).sum();
+        let looks: usize = results.iter().map(|r| r.1).sum();
+        eprintln!("superset404-r3: {} seeds x {runs} runs; token contexts masked {tokens}, look-alikes kept {looks}", seeds.len());
+        assert!(tokens > 1000 && looks > 20);
+    }
+
+    // ---- chela#404 round 4: PEM variants through tool_result and append ---------------------
+
+    fn r4_variant(rng: &mut Lcg) -> (String, String, bool) {
+        let prefixes = ["", "    ", "2026-12-24 INFO ", "> ", "  ", "\t", "[pod-1] "];
+        let kinds = [
+            "RSA PRIVATE KEY",
+            "PRIVATE KEY",
+            "PGP PRIVATE KEY BLOCK",
+            "EC PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+        ];
+        let hdrs = [
+            "",
+            "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B2C3D\n",
+            "Version: GnuPG v2\n",
+        ];
+        let prefix = prefixes[rng.below(prefixes.len() as u64) as usize];
+        let kind = kinds[rng.below(kinds.len() as u64) as usize];
+        let hdr = hdrs[rng.below(hdrs.len() as u64) as usize];
+        let eol = if rng.below(2) == 0 { "\n" } else { "\r\n" };
+        let lines = 1 + rng.below(160) as usize;
+        let end = rng.below(2) == 0;
+        let mut text = format!("build ok{eol}{prefix}-----BEGIN {kind}-----{eol}");
+        for h in hdr.lines() {
+            text.push_str(&format!("{prefix}{h}{eol}"));
+        }
+        for i in 0..lines {
+            let body = rng.run(&format!("{ALNUM}+/"), 40);
+            text.push_str(&format!("{prefix}MIIEJ9kQ{i:03}{body}{eol}"));
+        }
+        let start = format!("build ok{eol}{prefix}[REDACTED:private-key]");
+        if end {
+            text.push_str(&format!("{prefix}-----END {kind}-----{eol}after line{eol}"));
+            (text, format!("{start}{eol}after line{eol}"), true)
+        } else {
+            let note = chela_transport::scrub::PEM_NO_END_MARKER;
+            (text, start.replace("[REDACTED:private-key]", note), false)
+        }
+    }
+
+    #[test]
+    fn r4_superset_pem_variants_leak_no_body_and_keep_the_text_around() {
+        let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![1001, 20_261_224, 99_991, 424_243, 7_777_777, 31_415_926]);
+        let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40);
+        let mut n = 0;
+        for seed in seeds {
+            let mut rng = Lcg(seed);
+            for run in 0..runs {
+                let (text, want, _) = r4_variant(&mut rng);
+                assert_eq!(masked(&text), want, "seed {seed} run {run}");
+                let mut m = ConversationMessage::tool_result("i", "bash", "head\n", false);
+                m.append_tool_result_text(&text);
+                assert_eq!(
+                    result_output(&m),
+                    format!("head\n{want}"),
+                    "append seed {seed} run {run}"
+                );
+                n += 1;
+            }
+        }
+        eprintln!("superset404-r4: {n} PEM variants masked");
+        assert!(n >= 100);
+    }
+
+    #[test]
+    fn r7_a_credential_free_source_with_a_pem_header_literal_withholds_the_rest_visibly() {
+        let src = "const A: &str = \"-----BEGIN PRIVATE KEY-----\\n\";\nfn main() {\n    println!(\"hi\");\n}\nlet z = 1;\n";
+        // Round 7: a source literal opens a block like any header; the rest is withheld, visibly.
+        assert_eq!(
+            masked(src),
+            format!(
+                "const A: &str = \"{}",
+                chela_transport::scrub::PEM_NO_END_MARKER
+            )
+        );
+    }
+
+    // ---- chela#404 round 5: a header with trailing text is an open block ---------------------
+
+    #[test]
+    fn r5_a_header_with_trailing_text_leaks_no_body_through_tool_result_or_append() {
+        let note = chela_transport::scrub::PEM_NO_END_MARKER;
+        for suffix in [
+            "$",
+            "^M$",
+            "\x1b[0m",
+            "  # comment",
+            " 2026-12-24T10:00:00Z",
+            " ```",
+            " (key)",
+            ":",
+        ] {
+            for end in [true, false] {
+                let mut text = format!("before\n-----BEGIN PRIVATE KEY-----{suffix}\n");
+                for i in 0..6 {
+                    text.push_str(&format!("MIIEJ9kQ{i:03}{}{suffix}\n", "Zz09".repeat(10)));
+                }
+                if end {
+                    text.push_str(&format!("-----END PRIVATE KEY-----{suffix}\nafter\n"));
+                }
+                let want = if end {
+                    format!("before\n[REDACTED:private-key]{suffix}\nafter\n")
+                } else {
+                    format!("before\n{note}")
+                };
+                assert_eq!(masked(&text), want, "{suffix:?} end={end}");
+                let mut m = ConversationMessage::tool_result("i", "bash", "head\n", false);
+                m.append_tool_result_text(&text);
+                assert_eq!(
+                    result_output(&m),
+                    format!("head\n{want}"),
+                    "append {suffix:?}"
+                );
+            }
+        }
     }
 }

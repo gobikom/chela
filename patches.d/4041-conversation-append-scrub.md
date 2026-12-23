@@ -1,0 +1,1 @@
+| 2026-12-24 | crates/chela-kernel/src/conversation.rs | append_to_tool_result delegates to ConversationMessage::append_tool_result_text so appended hook and test output is masked | chela#404: appended text bypassed the tool_result ingest mask |

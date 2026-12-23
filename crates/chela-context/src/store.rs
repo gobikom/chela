@@ -5420,4 +5420,38 @@ mod tests {
         let got = super::search(&db, "alpha", None, false, 20);
         assert!(matches!(got, Err(SearchError::Store(_))), "{got:?}");
     }
+
+    /// chela#404: a token in a tool result never reaches the `messages` table.
+    #[test]
+    fn a_tool_result_token_is_not_persisted() {
+        let path = temp_db("tool-result-token");
+        let mut store = SessionStore::open_or_create(&path, "m", "/tmp/chela-404").unwrap();
+        let token = format!("ghp_{}", "J".repeat(36));
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("run it"));
+        session.push(ConversationMessage::tool_result(
+            "tu_1",
+            "bash",
+            format!("out {token} end"),
+            false,
+        ));
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
+        let raw = Connection::open(&path).unwrap();
+        let mut stmt = raw
+            .prepare("SELECT message_json || plain_text FROM messages")
+            .unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert!(
+            rows.iter().any(|c| c.contains("[REDACTED:github-token]")),
+            "{rows:?}"
+        );
+        assert!(rows.iter().all(|c| !c.contains(&token)), "{rows:?}");
+        let loaded = store.load_session().unwrap();
+        let json = format!("{:?}", loaded.messages);
+        assert!(!json.contains(&token));
+    }
 }

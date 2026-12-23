@@ -1508,6 +1508,494 @@ pub fn pattern_scrub(text: &str) -> String {
     replace_spans(text, pattern_spans(text))
 }
 
+/// chela#404: one credential shape of the model-path subset. This table is the single source
+/// for the matcher, the literal pre-filter and the cut-tail guard, so a label cannot be in
+/// the subset without a needle. `strict` shapes also refuse a `-` or `.` before the opener
+/// (`--sk-foo`, a CSS class). The display engine ([`PATTERNS`]) is a separate, wider list and
+/// is unchanged.
+struct Shape {
+    label: &'static str,
+    openers: &'static [&'static str],
+    /// Regex for what follows the opener.
+    body: &'static str,
+    strict: bool,
+}
+
+const SHAPES: [Shape; 5] = [
+    Shape {
+        label: "github-token",
+        openers: &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"],
+        body: r"[A-Za-z0-9_]{20,}",
+        strict: false,
+    },
+    Shape {
+        label: "gitlab-token",
+        openers: &["glpat-", "glptt-", "gldt-", "glrt-"],
+        body: r"[A-Za-z0-9_\-]{20,}",
+        strict: false,
+    },
+    Shape {
+        label: "api-key",
+        openers: &["sk-"],
+        body: r"[A-Za-z0-9_\-]{20,}",
+        strict: true,
+    },
+    Shape {
+        label: "slack-token",
+        openers: &[
+            "xoxa-", "xoxb-", "xoxc-", "xoxd-", "xoxe-", "xoxo-", "xoxp-", "xoxr-", "xoxs-",
+            "xapp-",
+        ],
+        body: r"[A-Za-z0-9\-]{10,}",
+        strict: false,
+    },
+    Shape {
+        label: "aws-key-id",
+        openers: &["AKIA", "ASIA"],
+        // A 17th upper-case/digit means a longer word, not a key id (dropped below).
+        body: r"[A-Z0-9]{16}[A-Z0-9]?",
+        strict: false,
+    },
+];
+
+/// The subset labels: every [`SHAPES`] label plus the PEM `private-key`.
+#[cfg(test)]
+fn credential_labels() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = SHAPES.iter().map(|s| s.label).collect();
+    v.push("private-key");
+    v
+}
+
+/// A complete ANSI escape: CSI (`\x1b[K`, `\x1b[2K`, `\x1b[?25l`, SGR), OSC (hyperlinks, titles)
+/// or a charset designation.
+const ESC: &str = r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][0-9A-Za-z])";
+
+/// What may stand before an opener: the text start, a non-word character, a JSON-escaped
+/// `\n` `\r` `\t` or `\uXXXX` (as text), a URL `%XX` escape or a complete ANSI escape. A strict
+/// shape also refuses `-` and `.`.
+fn shape_regexes() -> &'static [Regex] {
+    static COMPILED: OnceLock<Vec<Regex>> = OnceLock::new();
+    COMPILED.get_or_init(|| {
+        SHAPES
+            .iter()
+            .map(|sh| {
+                let before = if sh.strict {
+                    r"[^A-Za-z0-9_.\-]"
+                } else {
+                    r"[^A-Za-z0-9_]"
+                };
+                let openers: Vec<String> = sh.openers.iter().map(|o| regex::escape(o)).collect();
+                Regex::new(&format!(
+                    r"(?:^|{before}|\\[nrt]|\\u[0-9a-fA-F]{{4}}|%[0-9a-fA-F]{{2}}|{ESC})(?P<t>(?:{}){})",
+                    openers.join("|"),
+                    sh.body
+                ))
+                .expect("credential shape compiles")
+            })
+            .collect()
+    })
+}
+
+fn pem_regexes() -> &'static (Regex, Regex) {
+    static COMPILED: OnceLock<(Regex, Regex)> = OnceLock::new();
+    COMPILED.get_or_init(|| {
+        (
+            Regex::new(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----").expect("pem head"),
+            Regex::new(r"(?i)-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----").expect("pem end"),
+        )
+    })
+}
+
+/// Label of a block that ran to the end of the text with no END marker: the marker says so,
+/// so the model knows the rest of the output was withheld, not absent.
+const PEM_NOTE_LABEL: &str = "private-key \u{2014} no END marker; rest of output withheld";
+
+/// The whole marker for [`PEM_NOTE_LABEL`]. A segmented reader (the monitor) cannot know at
+/// a header's segment whether its END arrives later, so it writes the plain
+/// `[REDACTED:private-key]` there and appends this when the stream ends still inside the block.
+pub const PEM_NO_END_MARKER: &str =
+    "[REDACTED:private-key \u{2014} no END marker; rest of output withheld]";
+
+/// Option B switch: `false` makes every header an open block (no inline rule at all).
+const PEM_INLINE_LITERALS: bool = false;
+/// How far behind a header its opening quote is looked for.
+const PEM_LOOKBACK: usize = 4 * 1024;
+/// How far ahead a header's closing quote, line end and next non-blank line are looked for.
+/// Evidence outside these windows is no evidence: the header is an open block.
+const PEM_LOOKAHEAD: usize = 64 * 1024;
+
+/// The closing quote of the string literal an INLINE header sits in: a `"` or `'` opens it
+/// earlier on the header's line (the nearest unescaped one, within [`PEM_LOOKBACK`]), and the
+/// same quote closes it (an escaped one does not) later on the SAME line, within
+/// [`PEM_LOOKAHEAD`]. `None` when either is missing: the header is then not positively a
+/// source literal.
+fn inline_string_close(text: &str, start: usize, hdr_end: usize) -> Option<usize> {
+    if !PEM_INLINE_LITERALS {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let lo = start.saturating_sub(PEM_LOOKBACK);
+    let window = &bytes[lo..start];
+    let line_start = window
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |p| p + 1);
+    let open = (line_start..window.len()).rev().find(|&i| {
+        matches!(window[i], b'"' | b'\'') && (lo + i == 0 || bytes[lo + i - 1] != b'\\')
+    })?;
+    let quote = window[open];
+    let rest = &bytes[hdr_end..(hdr_end + PEM_LOOKAHEAD).min(bytes.len())];
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i] {
+            b'\\' => i += 1,
+            b'\n' => return None,
+            c if c == quote => return Some(hdr_end + i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// What follows an inline header's line.
+enum NextLine {
+    /// The first non-blank line starts here.
+    At(usize),
+    /// No non-blank line follows in the text (a streaming reader may still get one).
+    None,
+    /// The line or the blank run outgrows the window: no evidence.
+    Far,
+}
+
+fn next_nonblank_line(text: &str, from: usize) -> NextLine {
+    let bytes = text.as_bytes();
+    let limit = (from + PEM_LOOKAHEAD).min(bytes.len());
+    let Some(nl) = bytes[from..limit].iter().position(|&b| b == b'\n') else {
+        return if limit == bytes.len() {
+            NextLine::None
+        } else {
+            NextLine::Far
+        };
+    };
+    let mut p = from + nl + 1;
+    let limit = (p + PEM_LOOKAHEAD).min(bytes.len());
+    while p < limit {
+        let line_end = bytes[p..limit]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(limit, |n| p + n);
+        if bytes[p..line_end].iter().any(|b| !b.is_ascii_whitespace()) {
+            return NextLine::At(p);
+        }
+        p = line_end + 1;
+    }
+    if p >= bytes.len() {
+        NextLine::None
+    } else {
+        NextLine::Far
+    }
+}
+
+/// A line that looks like key body: a run of 16+ base64-alphabet characters, or an armor
+/// header (`Proc-Type:`, `DEK-Info:`). Looks at the first [`PEM_LOOKAHEAD`] bytes.
+fn body_evidence(line: &str) -> bool {
+    let b = &line.as_bytes()[..line.len().min(PEM_LOOKAHEAD)];
+    let mut run = 0;
+    for &c in b {
+        if c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=') {
+            run += 1;
+            if run >= 16 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    b.windows(9).any(|w| w.eq_ignore_ascii_case(b"dek-info:"))
+        || b.windows(10).any(|w| w.eq_ignore_ascii_case(b"proc-type:"))
+}
+
+/// The end of an INLINE header's span, `close` being its string's closing quote. An END inside
+/// the string pairs with the header. Without one, a body that follows (an escaped newline, or
+/// a base64 run of 16+, glued or after one space) is key material up to the quote; escaped
+/// line breaks alone (`"-----BEGIN ...-----\n"`, a source literal) keep the header-only mask.
+fn inline_end(text: &str, hdr_end: usize, close: usize) -> (usize, bool) {
+    let body = &text[hdr_end..close];
+    if let Some(t) = pem_regexes().1.find(body) {
+        return (hdr_end + t.end(), true);
+    }
+    let b = body.as_bytes();
+    let b64 = |b: &[u8]| {
+        b.iter()
+            .take_while(|&&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
+            .count()
+    };
+    let body_follows = b.starts_with(b"\\n")
+        || b.starts_with(b"\\r")
+        || b64(b) >= 16
+        || (b.first() == Some(&b' ') && b64(&b[1..]) >= 16);
+    if !body_follows || body.replace("\\n", "").replace("\\r", "").trim().is_empty() {
+        return (hdr_end, false);
+    }
+    (close, false)
+}
+
+/// What a PEM scan leaves open at the end of the text.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum PemCarry {
+    /// Nothing is open.
+    #[default]
+    Clear,
+    /// A quoted header is the last non-blank line: the next non-blank line decides whether it
+    /// was a source literal or the start of a key.
+    Pending,
+    /// An open block has no END yet: everything is withheld until one.
+    Inside,
+}
+
+/// PEM spans. A header is INLINE only with positive source-literal evidence: it sits inside a
+/// quoted string that closes on the same line ([`inline_string_close`]) AND, when no END sits
+/// inside that string, the next non-blank line shows no body ([`body_evidence`]); it masks only
+/// the header (or the string's body, see [`inline_end`]). EVERY other header is an OPEN BLOCK,
+/// whatever follows it on its line (`$` from `cat -A`, an ANSI reset, a comment, a timestamp,
+/// a fence) and whatever precedes it (indent, log prefix, `> `, YAML): it masks through the
+/// matching END, or to the end of the text, where the marker says the rest was withheld. A
+/// quoted header whose next line shows a body masks that line to the END as an open block.
+/// This is the single authority for the one-shot scrub and the monitor's per-line carry, so
+/// the two agree. `note` writes the no-END label when a block runs to the end of `text`.
+fn pem_spans(text: &str, note: bool, out: &mut Vec<Span>) -> PemCarry {
+    let (head, tail) = pem_regexes();
+    let (mut at, mut state) = (0, PemCarry::Clear);
+    let label_for = |open: bool| {
+        if open && note {
+            PEM_NOTE_LABEL
+        } else {
+            "private-key"
+        }
+    };
+    let mut push = |range: std::ops::Range<usize>, label: &str| {
+        out.push(Span {
+            range,
+            label: label.to_string(),
+            known: false,
+        });
+    };
+    while let Some(m) = head.find_at(text, at) {
+        state = PemCarry::Clear;
+        let inline = inline_string_close(text, m.start(), m.end()).map(|close| {
+            let (end, paired) = inline_end(text, m.end(), close);
+            let next = if paired {
+                NextLine::None
+            } else {
+                next_nonblank_line(text, close)
+            };
+            (end, paired, next)
+        });
+        at = match inline {
+            Some((end, paired, NextLine::None)) => {
+                push(m.start()..end, "private-key");
+                state = if paired {
+                    PemCarry::Clear
+                } else {
+                    PemCarry::Pending
+                };
+                end
+            }
+            Some((end, _, NextLine::At(ls))) if !body_evidence(next_line(text, ls)) => {
+                push(m.start()..end, "private-key");
+                end
+            }
+            Some((end, _, NextLine::At(ls))) => {
+                push(m.start()..end, "private-key");
+                let (block_end, open) = block_end(text, ls, tail);
+                state = if open {
+                    PemCarry::Inside
+                } else {
+                    PemCarry::Clear
+                };
+                push(ls..block_end, label_for(open));
+                block_end
+            }
+            _ => {
+                let (block_end, open) = block_end(text, m.end(), tail);
+                state = if open {
+                    PemCarry::Inside
+                } else {
+                    PemCarry::Clear
+                };
+                push(m.start()..block_end, label_for(open));
+                block_end
+            }
+        };
+    }
+    state
+}
+
+/// The line starting at `ls`.
+fn next_line(text: &str, ls: usize) -> &str {
+    &text[ls..text[ls..].find('\n').map_or(text.len(), |n| ls + n)]
+}
+
+/// Where an open block starting at `from` ends: after the END marker, or the end of the text
+/// (`true`: no END, the block stays open).
+fn block_end(text: &str, from: usize, tail: &Regex) -> (usize, bool) {
+    tail.find(&text[from..])
+        .map_or((text.len(), true), |t| (from + t.end(), false))
+}
+
+/// A body of only `x` / `X` (`ghp_xxxx…`) or the AWS documentation key is a placeholder,
+/// not a credential.
+fn is_placeholder(token: &str, opener_len: usize) -> bool {
+    let body = &token.as_bytes()[opener_len..];
+    token == "AKIAIOSFODNN7EXAMPLE" || body.iter().all(|&c| matches!(c, b'x' | b'X'))
+}
+
+/// Every [`SHAPES`] / PEM span in `text`, on the original bytes.
+#[must_use]
+pub fn credential_spans(text: &str) -> Vec<Span> {
+    credential_spans_open(text, true).0
+}
+
+/// [`credential_spans`] and whether the text ends inside a standalone PEM block.
+fn credential_spans_open(text: &str, note: bool) -> (Vec<Span>, PemCarry) {
+    let literal = SHAPES
+        .iter()
+        .flat_map(|s| s.openers.iter())
+        .any(|o| text.contains(o));
+    if !literal && !text.contains("-----") {
+        return (Vec::new(), PemCarry::Clear);
+    }
+    let mut spans = Vec::new();
+    if literal {
+        for (shape, re) in SHAPES.iter().zip(shape_regexes()) {
+            for caps in re.captures_iter(text) {
+                let t = caps.name("t").expect("token group");
+                let token = t.as_str();
+                let opener = shape
+                    .openers
+                    .iter()
+                    .find(|o| token.starts_with(**o))
+                    .map_or(0, |o| o.len());
+                if shape.label == "aws-key-id" && token.len() == opener + 17 {
+                    continue;
+                }
+                if is_placeholder(token, opener) {
+                    continue;
+                }
+                spans.push(Span {
+                    range: t.range(),
+                    label: shape.label.to_string(),
+                    known: false,
+                });
+            }
+        }
+    }
+    let state = if text.contains("-----") {
+        pem_spans(text, note, &mut spans)
+    } else {
+        PemCarry::Clear
+    };
+    (spans, state)
+}
+
+/// [`credential_scrub`] for a text that arrives in segments (monitor lines). `state` carries
+/// the PEM block across calls: while [`PemCarry::Inside`], everything up to the END marker is
+/// dropped (the marker for the block was already written with its header), so a header masked
+/// in one segment cannot leave its body to the next. [`PemCarry::Pending`] (a quoted header on
+/// the last non-blank line) is decided by the next non-blank segment, exactly as the one-shot
+/// scrub decides it by the next non-blank line, so the two agree.
+#[must_use]
+pub fn credential_scrub_carry(text: &str, state: &mut PemCarry) -> String {
+    let mut text = text;
+    let mut lead = "";
+    match *state {
+        PemCarry::Clear => {}
+        PemCarry::Inside => match pem_regexes().1.find(text) {
+            None => return String::new(),
+            Some(m) => text = &text[m.end()..],
+        },
+        PemCarry::Pending if text.trim().is_empty() => return text.to_string(),
+        PemCarry::Pending if body_evidence(text) => match pem_regexes().1.find(text) {
+            None => {
+                *state = PemCarry::Inside;
+                return "[REDACTED:private-key]".to_string();
+            }
+            Some(m) => {
+                lead = "[REDACTED:private-key]";
+                text = &text[m.end()..];
+            }
+        },
+        PemCarry::Pending => {}
+    }
+    let (spans, next) = credential_spans_open(text, false);
+    *state = next;
+    if spans.is_empty() {
+        format!("{lead}{text}")
+    } else {
+        format!("{lead}{}", replace_spans(text, spans))
+    }
+}
+
+/// Replace every credential-shaped span in `text` with `[REDACTED:<label>]`; every other
+/// byte is unchanged. A pure function of `text`: no config, env or file read. The model path
+/// is lossy by design: a credential-shaped literal in a file the model reads shows as a
+/// marker, so an Edit `old_string` taken from that view will not match the file.
+#[must_use]
+pub fn credential_scrub(text: &str) -> String {
+    let spans = credential_spans(text);
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    replace_spans(text, spans)
+}
+
+/// Longest trailing run [`credential_prefix_tail`] looks at.
+const TAIL_SCAN_MAX: usize = 256;
+
+/// chela#404: byte index where a trailing credential opener that does not match yet starts
+/// in `text`, or `None`. For a capture cut short (timeout, size cap): `ghp_abc` at the cut
+/// matches nothing, but the rest of the token was lost, not absent. Reads at most the last
+/// [`TAIL_SCAN_MAX`] bytes; a tail the scrub already masks is not reported.
+#[must_use]
+pub fn credential_prefix_tail(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let floor = bytes.len().saturating_sub(TAIL_SCAN_MAX);
+    let mut start = bytes.len();
+    while start > floor {
+        let b = bytes[start - 1];
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut cut = None;
+    // A run that hit the scan floor is longer than any unmatched opener.
+    if start > floor || floor == 0 {
+        let run = &text[start..];
+        let is_opener_front = run.len() >= 2
+            && SHAPES
+                .iter()
+                .flat_map(|s| s.openers.iter())
+                .any(|o| o.starts_with(run) || run.starts_with(o))
+            && credential_scrub(run) == run;
+        if is_opener_front {
+            cut = Some(start);
+        }
+    }
+    // `-----BEGIN` cut mid-opener (the whole-key rule masks it once complete).
+    let pem = "-----BEGIN";
+    for len in (5..=pem.len().min(bytes.len())).rev() {
+        if text.is_char_boundary(bytes.len() - len) && pem.starts_with(&text[bytes.len() - len..]) {
+            let at = bytes.len() - len;
+            cut = Some(cut.map_or(at, |c: usize| c.min(at)));
+            break;
+        }
+    }
+    cut
+}
+
 /// W3-B (chela#1376): a password-type key (as [`is_password_type_key`]) with a `:`
 /// separator: JSON `"password": "v"`, YAML `password: v`. Blanks may surround the `:`, an
 /// optional (escaped) quote closes the key (`cq`), and the separator itself ends the key
@@ -4942,5 +5430,847 @@ mod tests {
             hidden(&input, v);
         }
         stays("token: abc\nnext: ok");
+    }
+
+    // ---- chela#404: the credential subset -----------------------------------------------
+
+    /// One synthetic token per subset kind, built at runtime (no literal token in source).
+    fn credential_kinds() -> Vec<(String, &'static str)> {
+        let a = |n: usize| "J9".repeat(n / 2 + 1)[..n].to_string();
+        vec![
+            (format!("ghp_{}", a(36)), "github-token"),
+            (format!("gho_{}", a(36)), "github-token"),
+            (format!("ghu_{}", a(36)), "github-token"),
+            (format!("ghs_{}", a(36)), "github-token"),
+            (format!("ghr_{}", a(36)), "github-token"),
+            (format!("github_pat_{}", a(22)), "github-token"),
+            (format!("glpat-{}", a(20)), "gitlab-token"),
+            (format!("sk-ant-{}", a(40)), "api-key"),
+            (format!("sk-proj-{}", a(40)), "api-key"),
+            (format!("sk-{}", a(40)), "api-key"),
+            (format!("xoxb-{}", a(24)), "slack-token"),
+            (format!("AKIA{}", "Q7".repeat(8)), "aws-key-id"),
+            (format!("ASIA{}", "Q7".repeat(8)), "aws-key-id"),
+        ]
+    }
+
+    #[test]
+    fn credential_scrub_masks_every_subset_kind_with_the_engine_label() {
+        for (token, label) in credential_kinds() {
+            let out = credential_scrub(&format!("before {token} after"));
+            assert_eq!(out, format!("before [REDACTED:{label}] after"), "{label}");
+        }
+    }
+
+    #[test]
+    fn credential_scrub_masks_a_pem_block_and_an_unterminated_one() {
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(3);
+        let whole =
+            format!("x\n-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\ny");
+        assert_eq!(credential_scrub(&whole), "x\n[REDACTED:private-key]\ny");
+        let open = format!("x\n-----BEGIN PRIVATE KEY-----\n{body}");
+        let out = credential_scrub(&open);
+        assert_eq!(out, format!("x\n{PEM_NO_END_MARKER}"));
+        assert!(!out.contains(&body[..20]), "{out}");
+    }
+
+    #[test]
+    fn credential_scrub_leaves_the_heuristic_shapes_to_display() {
+        // These are masked by `pattern_scrub` for display; the model path keeps them.
+        let jwt = format!(
+            "eyJ{}.eyJ{}.{}",
+            "a".repeat(20),
+            "b".repeat(20),
+            "c".repeat(20)
+        );
+        for text in [
+            format!("password=hunter2hunter2 {jwt}"),
+            "https://user:passw0rd@example.com/x".to_string(),
+            "Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ1Ng==".to_string(),
+            "api_key: not-a-credential-shape".to_string(),
+        ] {
+            assert_eq!(credential_scrub(&text), text);
+        }
+    }
+
+    #[test]
+    fn credential_scrub_glued_back_to_back_and_json_escaped() {
+        let kinds = credential_kinds();
+        let (g, _) = &kinds[0];
+        let (s, _) = &kinds[7];
+        assert_eq!(
+            credential_scrub(&format!("x={g}")),
+            "x=[REDACTED:github-token]"
+        );
+        let both = credential_scrub(&format!("{g} {s}"));
+        assert_eq!(both, "[REDACTED:github-token] [REDACTED:api-key]");
+        // Two tokens with no separator are one run (`_` is a token character).
+        let glued = credential_scrub(&format!("{g}{g}"));
+        assert!(!glued.contains("J9J9J9"), "{glued}");
+        // A token inside a JSON string, newline escaped as text.
+        let json = format!("{{\"out\":\"line\\n{g}\\nnext\"}}");
+        let out = credential_scrub(&json);
+        assert!(!out.contains(g.as_str()), "{out}");
+        assert!(out.contains("[REDACTED:github-token]"), "{out}");
+    }
+
+    #[test]
+    fn credential_scrub_keeps_look_alikes_byte_exact() {
+        for text in [
+            "short sk-abc and sk-learn and task-runner-xyz-with-many-lowercase-words",
+            "ghp_short gho_ ghx_0123456789012345678901234567890123456789",
+            "git sha 0123456789abcdef0123456789abcdef01234567",
+            "uuid 123e4567-e89b-42d3-a456-426614174000",
+            "ASIAPACIFICREGIONCODES12345 is a word",
+            "base64 dGhpcyBpcyBub3QgYSBzZWNyZXQgdmFsdWUgYXQgYWxs==",
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+            "",
+        ] {
+            assert_eq!(credential_scrub(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn credential_prefix_tail_finds_a_cut_opener() {
+        let cases: [(&str, Option<usize>); 12] = [
+            ("out ghp_abcdefghij", Some(4)),
+            ("out gh", Some(4)),
+            ("out github_pat_AbC", Some(4)),
+            ("out sk-ant-abc", Some(4)),
+            ("out sk", Some(4)),
+            ("out xoxb-12", Some(4)),
+            ("out AKIAQ7Q7", Some(4)),
+            ("out glpat-abc", Some(4)),
+            ("line\n-----BEG", Some(5)),
+            ("ordinary output", None),
+            ("ends with newline ghp_abc\n", None),
+            ("a git sha 0123456789abcdef", None),
+        ];
+        for (text, want) in cases {
+            assert_eq!(credential_prefix_tail(text), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn credential_prefix_tail_ignores_a_tail_already_masked_and_long_runs() {
+        // A complete token is the scrub's job, not the tail guard's.
+        let (token, _) = credential_kinds().remove(0);
+        assert_eq!(credential_prefix_tail(&format!("x {token}")), None);
+        // A run longer than the scan window is not an opener cut.
+        let long = format!("{} {}", "q", "z".repeat(TAIL_SCAN_MAX * 2));
+        assert_eq!(credential_prefix_tail(&long), None);
+        // Multi-byte text before the tail does not panic the boundary math.
+        assert_eq!(credential_prefix_tail("\u{e9}\u{e9}\u{e9} ghp_ab"), Some(7));
+    }
+
+    #[test]
+    fn credential_scrub_one_mib_benign_stays_fast_and_exact() {
+        let line = "fn main() { let x = 0123456789abcdef; // plain source line\n";
+        let blob = line.repeat((1 << 20) / line.len());
+        let start = std::time::Instant::now();
+        let out = credential_scrub(&blob);
+        let took = start.elapsed();
+        assert_eq!(out, blob);
+        eprintln!("credential_scrub 1 MiB benign, no opener: {took:?}");
+        assert!(took < SMALL_BOUND, "{took:?}");
+        // With one opener present the full engine runs: still bounded, still exact elsewhere.
+        let with_token = format!("{blob}{}", credential_kinds().remove(0).0);
+        let start = std::time::Instant::now();
+        let out = credential_scrub(&with_token);
+        eprintln!(
+            "credential_scrub 1 MiB benign + one token (full engine): {:?}",
+            start.elapsed()
+        );
+        assert!(start.elapsed() < HANG_BOUND);
+        assert!(out.ends_with("[REDACTED:github-token]") && out.starts_with(line));
+    }
+
+    // ---- chela#404 round 3: one table, boundaries, bounded PEM ----------------------------
+
+    /// One synthetic token per subset kind (every opener), built at runtime.
+    fn r3_kinds() -> Vec<(&'static str, String)> {
+        let a = |n: usize| "J9kQ".repeat(n / 4 + 1)[..n].to_string();
+        let mut v: Vec<(&'static str, String)> = Vec::new();
+        for o in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+            v.push(("github-token", format!("{o}{}", a(36))));
+        }
+        v.push(("github-token", format!("github_pat_{}", a(40))));
+        for o in ["glpat-", "glptt-", "gldt-", "glrt-"] {
+            v.push(("gitlab-token", format!("{o}{}", a(24))));
+        }
+        for o in [
+            "sk-",
+            "sk-ant-api03-",
+            "sk-proj-",
+            "sk-svcacct-",
+            "sk-or-v1-",
+        ] {
+            v.push(("api-key", format!("{o}{}", a(48))));
+        }
+        for o in [
+            "xoxa-", "xoxb-", "xoxc-", "xoxd-", "xoxe-", "xoxo-", "xoxp-", "xoxr-", "xoxs-",
+            "xapp-",
+        ] {
+            v.push(("slack-token", format!("{o}1-{}", a(30))));
+        }
+        v.push(("aws-key-id", format!("AKIA{}", "Q7".repeat(8))));
+        v.push(("aws-key-id", format!("ASIA{}", "Q7".repeat(8))));
+        v
+    }
+
+    #[test]
+    fn r3_every_subset_kind_alone_is_masked_with_no_other_opener_in_the_text() {
+        for (label, token) in r3_kinds() {
+            let out = credential_scrub(&format!("v = {token}\n"));
+            assert_eq!(out, format!("v = [REDACTED:{label}]\n"), "{token}");
+        }
+        let pem = credential_scrub("-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIJ9kQJ9kQJ9kQJ9kQJ9k\n-----END EC PRIVATE KEY-----\n");
+        assert_eq!(pem, "[REDACTED:private-key]\n");
+    }
+
+    #[test]
+    fn r3_lower_case_pem_is_masked() {
+        let out = credential_scrub("a\n-----begin private key-----\nMHcCAQEEIJ9kQJ9kQJ9kQJ9kQJ9k\n-----end private key-----\nb");
+        assert_eq!(out, "a\n[REDACTED:private-key]\nb");
+    }
+
+    #[test]
+    fn r3_a_standalone_unterminated_pem_masks_to_the_end_and_an_inline_one_masks_its_header() {
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+        let text = format!("cat key\n-----BEGIN PRIVATE KEY-----\n{body}{body}\nBuild finished\n");
+        assert_eq!(
+            credential_scrub(&text),
+            format!("cat key\n{PEM_NO_END_MARKER}")
+        );
+        // Round 7: a source literal is no exception, the header opens a block too.
+        let src = "let k = \"-----BEGIN PRIVATE KEY-----\\n\";\nlet next = 1;\nfn main() {}\n";
+        assert_eq!(
+            credential_scrub(src),
+            format!("let k = \"{PEM_NO_END_MARKER}")
+        );
+    }
+
+    #[test]
+    fn r3_word_boundary_keeps_identifiers_flags_and_placeholders_exact() {
+        let x36 = "x".repeat(36);
+        let keep = [
+            "fn weighs_the_total_items_in_cart() {}".to_string(),
+            "let laughs_at_the_long_identifier_names = 1;".to_string(),
+            "fn the_ghp_helper_function_name_long_enough() {}".to_string(),
+            "abcdefghp_helper_function_name_long_enough".to_string(),
+            "highs_and_lows_of_the_market_report_summary".to_string(),
+            "--sk-learn-pipeline-utilities-extra-long-flag".to_string(),
+            ".sk-circle-fade-animation-delay-1 { color: red }".to_string(),
+            "id AKIAIOSFODNN7EXAMPLE and ghp_".to_string() + &x36,
+            "AKIAXXXXXXXXXXXXXXXX glpat-xxxxxxxxxxxxxxxxxxxx".to_string(),
+            "MY_TOKEN_ghp_".to_string() + &"aB3dE5gH7jK9mN1pQ2rS".repeat(2),
+        ];
+        for text in keep {
+            assert_eq!(credential_scrub(&text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn r3_ansi_json_escape_and_non_ascii_count_as_boundaries() {
+        let a = "J9kQ".repeat(16);
+        for (before, label, tok) in [
+            ("\u{1b}[32m", "api-key", format!("sk-or-v1-{a}")),
+            ("a\\t", "api-key", format!("sk-or-v1-{a}")),
+            ("a\\n", "github-token", format!("ghp_{a}")),
+            ("\u{e9}", "api-key", format!("sk-or-v1-{a}")),
+            ("\"", "slack-token", format!("xoxe-1-{a}")),
+        ] {
+            let out = credential_scrub(&format!("{before}{tok} end"));
+            assert_eq!(out, format!("{before}[REDACTED:{label}] end"), "{before:?}");
+        }
+    }
+
+    #[test]
+    fn r3_the_display_engine_is_unchanged_by_the_subset_table() {
+        // The wider display list still masks what the model path leaves alone.
+        let text = format!("password=hunter2hunter2 xapp-1-{}", "Ab9".repeat(8));
+        assert_ne!(pattern_scrub(&text), text);
+    }
+
+    /// The test kinds follow the table: a new opener or label with no kind here fails.
+    #[test]
+    fn r3_the_test_kinds_cover_every_opener_and_label_of_the_table() {
+        let kinds = r3_kinds();
+        for shape in &SHAPES {
+            for opener in shape.openers {
+                assert!(
+                    kinds
+                        .iter()
+                        .any(|(l, t)| *l == shape.label && t.starts_with(opener)),
+                    "no test kind for {opener}"
+                );
+            }
+        }
+        for label in credential_labels() {
+            assert!(
+                label == "private-key" || kinds.iter().any(|(l, _)| *l == label),
+                "{label}"
+            );
+        }
+    }
+
+    // ---- chela#404 round 4: standalone vs inline PEM header, escape boundaries ----------------
+
+    /// A PEM dump as a tool prints it: `before`, the block (prefix on every line), `after`.
+    fn r4_pem(
+        prefix: &str,
+        eol: &str,
+        kind: &str,
+        hdr: &str,
+        lines: usize,
+        end: bool,
+    ) -> (String, String) {
+        let key: String = (0..lines)
+            .map(|i| format!("{prefix}MIIEJ9kQ{i:03}{}{eol}", "Zz09".repeat(10)))
+            .collect();
+        let mut t = format!("build ok{eol}{prefix}-----BEGIN {kind}-----{eol}");
+        for h in hdr.lines() {
+            t.push_str(&format!("{prefix}{h}{eol}"));
+        }
+        t.push_str(&key);
+        if end {
+            t.push_str(&format!("{prefix}-----END {kind}-----{eol}after line{eol}"));
+        }
+        (t, format!("build ok{eol}{prefix}[REDACTED:private-key]"))
+    }
+
+    #[test]
+    fn r4_a_standalone_pem_header_masks_to_its_end_whatever_the_body_looks_like() {
+        let hdrs = [
+            "",
+            "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B2C3D\n",
+            "Version: GnuPG v2\n",
+        ];
+        for prefix in ["", "    ", "2026-12-24 INFO ", "> ", "  ", "\t"] {
+            for eol in ["\n", "\r\n"] {
+                for kind in [
+                    "RSA PRIVATE KEY",
+                    "PRIVATE KEY",
+                    "PGP PRIVATE KEY BLOCK",
+                    "OPENSSH PRIVATE KEY",
+                ] {
+                    for hdr in hdrs {
+                        for lines in [1, 3, 150] {
+                            for end in [true, false] {
+                                let (text, start) = r4_pem(prefix, eol, kind, hdr, lines, end);
+                                let out = credential_scrub(&text);
+                                let ctx =
+                                    format!("{prefix:?} {eol:?} {kind} {hdr:?} {lines} {end}");
+                                assert!(!out.contains("MIIEJ9kQ"), "key body visible: {ctx}");
+                                assert!(!out.contains("Zz09"), "key body visible: {ctx}");
+                                if end {
+                                    assert_eq!(
+                                        out,
+                                        format!("{start}{eol}after line{eol}"),
+                                        "{ctx}"
+                                    );
+                                } else {
+                                    let want =
+                                        start.replace("[REDACTED:private-key]", PEM_NO_END_MARKER);
+                                    assert_eq!(out, want, "{ctx}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r4_the_carry_masks_segments_until_the_end_marker_and_not_beyond() {
+        let mut inside = PemCarry::Clear;
+        let out = [
+            "ok\n",
+            "-----BEGIN PRIVATE KEY-----\n",
+            "MIIEJ9kQ000\n",
+            "  MIIEJ9kQ001\n",
+            "-----END PRIVATE KEY-----\n",
+            "after\n",
+        ]
+        .map(|seg| credential_scrub_carry(seg, &mut inside))
+        .concat();
+        assert_eq!(out, "ok\n[REDACTED:private-key]\nafter\n");
+        assert_eq!(inside, PemCarry::Clear);
+        let mut inside = PemCarry::Clear;
+        let open = ["-----BEGIN PRIVATE KEY-----\n", "MIIEJ9kQ000\n"]
+            .map(|seg| credential_scrub_carry(seg, &mut inside))
+            .concat();
+        assert_eq!(open, "[REDACTED:private-key]");
+        assert_eq!(
+            inside,
+            PemCarry::Inside,
+            "an unterminated block stays open to the end of the stream"
+        );
+    }
+
+    #[test]
+    fn r4_every_complete_escape_json_unicode_or_url_escape_is_a_boundary() {
+        let a = "J9kQ".repeat(16);
+        for before in [
+            "\x1b[K",
+            "\x1b[2K",
+            "\x1b[?25l",
+            "\x1b[0m",
+            "\x1b(B",
+            "\x1b]8;;http://x\x07",
+            "\x1b]0;title\x1b\\",
+            "\\u0022",
+            "\\u003c",
+            "\\u003D",
+            "%3D",
+            "%20",
+            "%3d",
+        ] {
+            for (label, tok) in [
+                ("github-token", format!("ghp_{a}")),
+                ("api-key", format!("sk-or-v1-{a}")),
+                ("slack-token", format!("xoxb-1-{a}")),
+                ("aws-key-id", format!("AKIA{}", "Q7".repeat(8))),
+            ] {
+                let out = credential_scrub(&format!("{before}{tok} end"));
+                assert_eq!(
+                    out,
+                    format!("{before}[REDACTED:{label}] end"),
+                    "{before:?} {label}"
+                );
+            }
+        }
+        // A bare `%` is a non-word character, a boundary on its own.
+        assert_eq!(
+            credential_scrub(&format!("100%ghp_{}", "J9kQ".repeat(8))),
+            "100%[REDACTED:github-token]"
+        );
+    }
+
+    // ---- chela#404 round 4b: an inline header with no END masks to the end of its string ----
+
+    #[test]
+    fn r4b_a_service_account_json_is_masked_full_and_truncated_and_keeps_its_other_fields() {
+        let b = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+        let head =
+            "{\"type\":\"service_account\",\"project_id\":\"p-1\",\"private_key_id\":\"abc123\",";
+        let tail = ",\"client_email\":\"svc@p-1.iam.example.com\",\"client_id\":\"42\"}";
+        let full = format!("{head}\"private_key\":\"-----BEGIN PRIVATE KEY-----\\n{b}\\n{b}\\n-----END PRIVATE KEY-----\\n\"{tail}");
+        assert_eq!(
+            credential_scrub(&full),
+            format!("{head}\"private_key\":\"[REDACTED:private-key]\\n\"{tail}")
+        );
+        let cut = format!(
+            "{head}\"private_key\":\"-----BEGIN PRIVATE KEY-----\\n{b}\\n{}",
+            &b[..20]
+        );
+        assert_eq!(
+            credential_scrub(&cut),
+            format!("{head}\"private_key\":\"{PEM_NO_END_MARKER}")
+        );
+        // No END: the block runs to the end of the text, the closing quote does not stop it.
+        let closed = format!("{head}\"private_key\":\"-----BEGIN PRIVATE KEY-----\\n{b}\"{tail}");
+        assert_eq!(
+            credential_scrub(&closed),
+            format!("{head}\"private_key\":\"{PEM_NO_END_MARKER}")
+        );
+    }
+
+    // ---- chela#404 round 5: INLINE needs source-literal evidence, everything else is open ----
+
+    const R5_BODY: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+
+    fn r5_plain(single_shot: &str) -> String {
+        single_shot.replace(PEM_NO_END_MARKER, "[REDACTED:private-key]")
+    }
+
+    /// The text cut into lines and fed through the carry, as the monitor does.
+    fn r5_segmented(text: &str) -> String {
+        let mut inside = PemCarry::Clear;
+        text.split_inclusive('\n')
+            .map(|seg| credential_scrub_carry(seg, &mut inside))
+            .collect()
+    }
+
+    #[test]
+    fn r5_a_header_with_any_trailing_text_is_an_open_block() {
+        for suffix in [
+            "$",
+            "^M$",
+            "\x1b[0m",
+            "  # comment",
+            " 2026-12-24T10:00:00Z",
+            " ```",
+            " (key)",
+            ":",
+            " [pid 42]",
+            "\t",
+            "\r",
+        ] {
+            for end in [true, false] {
+                let mut t = format!("before\n-----BEGIN PRIVATE KEY-----{suffix}\n");
+                for _ in 0..4 {
+                    t.push_str(&format!("{R5_BODY}{suffix}\n"));
+                }
+                if end {
+                    t.push_str(&format!("-----END PRIVATE KEY-----{suffix}\nafter\n"));
+                }
+                let one = credential_scrub(&t);
+                let ctx = format!("{suffix:?} end={end}");
+                assert!(!one.contains("MIIEvQ"), "single-shot leaks: {ctx}");
+                let want = if end {
+                    format!("before\n[REDACTED:private-key]{suffix}\nafter\n")
+                } else {
+                    format!("before\n{PEM_NO_END_MARKER}")
+                };
+                assert_eq!(one, want, "{ctx}");
+                assert_eq!(r5_segmented(&t), r5_plain(&want), "carry: {ctx}");
+            }
+        }
+    }
+
+    /// A unterminated block says so in the marker, and keeps the `[REDACTED:private-key` prefix.
+    #[test]
+    fn r5_an_unterminated_block_says_the_rest_was_withheld() {
+        assert!(PEM_NO_END_MARKER.starts_with("[REDACTED:private-key"));
+        assert!(is_marker_label(
+            &PEM_NO_END_MARKER["[REDACTED:".len()..PEM_NO_END_MARKER.len() - 1]
+        ));
+        let out = credential_scrub("grep:\nf.pem:1:-----BEGIN PRIVATE KEY-----\nf2:7:other\n");
+        assert_eq!(out, format!("grep:\nf.pem:1:{PEM_NO_END_MARKER}"));
+    }
+
+    #[test]
+    fn r5_other_separators_between_an_unterminated_header_and_its_body_leak_nothing() {
+        let b = R5_BODY;
+        let h = "-----BEGIN PRIVATE KEY-----";
+        for sep in [
+            "\\\\n", "%0A", "\\u000a", "\t", "  ", "<br>", "|", "\r", "\\n", "\\r\\n", " ", "",
+        ] {
+            let t = format!("{h}{sep}{b}{sep}{b}");
+            let out = credential_scrub(&t);
+            assert!(!out.contains("MIIEvQ"), "{sep:?}: {out:?}");
+            assert_eq!(out, PEM_NO_END_MARKER, "{sep:?}");
+        }
+        for t in [
+            format!("log {{\"msg\":\"{h}\\\\n{b}\\\\n{b}"),
+            format!("\"{h}\\n{b}\\n{b}"),
+        ] {
+            let out = credential_scrub(&t);
+            assert!(!out.contains("MIIEvQ"), "{t:?}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn r5_prose_before_a_header_is_an_open_block_a_documented_trade_off() {
+        let out = credential_scrub("// -----BEGIN PRIVATE KEY----- is the header\nfn f() {}\n");
+        assert_eq!(out, format!("// {PEM_NO_END_MARKER}"));
+    }
+
+    #[test]
+    fn r5_property_the_segmented_carry_equals_the_single_shot_scrub() {
+        let pool = [
+            "plain",
+            "-----BEGIN PRIVATE KEY-----",
+            "-----BEGIN RSA PRIVATE KEY-----$",
+            "  -----BEGIN OPENSSH PRIVATE KEY-----\x1b[0m",
+            "log -----BEGIN PRIVATE KEY----- [pid 1]",
+            "x = \"-----BEGIN PRIVATE KEY-----\\n\";",
+            "k = '-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0B' + z",
+            "{\"k\":\"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0B",
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+            "-----END PRIVATE KEY-----",
+            "-----END RSA PRIVATE KEY-----$",
+            "\"-----BEGIN PRIVATE KEY-----\" \"-----END PRIVATE KEY-----\"",
+            "ghp_J9kQJ9kQJ9kQJ9kQJ9kQJ9kQJ9kQJ9kQJ9kQ",
+        ];
+        let mut state = 20_261_224_u64;
+        let mut next = move |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        for run in 0..3000 {
+            let mut t = String::new();
+            for _ in 0..1 + next(12) {
+                t.push_str(pool[next(pool.len() as u64) as usize]);
+                t.push_str(if next(4) == 0 { "\r\n" } else { "\n" });
+            }
+            assert_eq!(
+                r5_segmented(&t),
+                r5_plain(&credential_scrub(&t)),
+                "run {run}: {t:?}"
+            );
+        }
+    }
+
+    // ---- chela#404 round 6: a quoted header followed by raw body lines is an open block ------
+
+    const R6_HDR: &str = "-----BEGIN PRIVATE KEY-----";
+    const R6_END: &str = "-----END PRIVATE KEY-----";
+
+    fn r6_body(prefix: &str, n: usize, eol: &str) -> String {
+        (0..n)
+            .map(|i| format!("{prefix}MIIEJ9kQ{i:03}{}{eol}", "Zz09".repeat(10)))
+            .collect()
+    }
+
+    #[test]
+    fn r6_a_quoted_header_followed_by_raw_body_lines_leaks_no_body() {
+        let h = R6_HDR;
+        let rsa = "-----BEGIN RSA PRIVATE KEY-----";
+        let ec = "-----BEGIN EC PRIVATE KEY-----";
+        let end = R6_END;
+        let b = r6_body("", 3, "\n");
+        let crlf = r6_body("", 3, "\r\n");
+        let indented = r6_body("  ", 3, "\n");
+        let cases = [
+            format!("x='{h}'\n\n{indented}{end}\nafter\n"),
+            format!("k: \"{rsa}\" and 'x'\r\n{crlf}{end}\r\nafter\r\n"),
+            format!("echo \"{h} # \"\n{}", r6_body("> ", 3, "\n")),
+            format!("printf '%s' '{ec}'\n\n{}", r6_body("\"", 3, "\n")),
+            format!("{{\"key\":\"{h}\",\n{b}{end}\nafter\n"),
+            format!("{{\"key\":\"{h}\",\n{}{end}\nafter\n", r6_body("> ", 3, "\n")),
+            format!("{{\"key\":\"{h}\",\n{}{end}\nafter\n", r6_body("# ", 3, "\n")),
+            format!("{{\"key\":\"{h}\",\n{}{end}\nafter\n", r6_body("| ", 3, "\n")),
+            format!("{{\"key\":\"{h}\",\n{}{end}\nafter\n", r6_body("\x1b[0m", 3, "\n")),
+            format!("{{\"key\":\"{h}\",\n{}{end}\nafter\n", r6_body("2026-12-24T10:00:00Z ", 3, "\n")),
+            format!("{{\"key\":\"{h}\",\n{}{end}\nafter\n", r6_body("k.pem:2:", 3, "\n")),
+            format!("don't \"{h}\" it's here\n{b}{end}\nafter\n"),
+            format!("\"a\" '{rsa} it's\n{b}"),
+            format!("x = '{h}'\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B\n\n{b}{end}\nafter\n"),
+        ];
+        for (n, t) in cases.iter().enumerate() {
+            let out = credential_scrub(t);
+            assert!(
+                !out.contains("MIIEJ9kQ") && !out.contains("Zz09"),
+                "case {n}: {out:?}"
+            );
+            assert!(!out.contains("Proc-Type"), "case {n}: {out:?}");
+            assert_eq!(
+                out.contains("after"),
+                t.contains("after"),
+                "case {n}: {out:?}"
+            );
+            assert_eq!(r5_segmented(t), r5_plain(&out), "carry case {n}");
+        }
+    }
+
+    /// Reviewer A's generator idea: quote pairs and apostrophes on the header line, body on the
+    /// next lines with every prefix. No body line may survive; the one-shot and the carry agree.
+    #[test]
+    fn r6_generated_documents_leak_no_body_and_the_carry_agrees() {
+        let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![6_060_842, 1_729, 299_792, 4_815_162, 2_342, 8_675_309]);
+        let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(500);
+        let kinds = [
+            "PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+        ];
+        let heads = [
+            "",
+            "x='",
+            "k: \"",
+            "don't \"",
+            "it's '",
+            "\"a\" '",
+            "{\"key\":\"",
+            "echo \"",
+            "printf '%s' '",
+            "> ",
+            "  ",
+            "# ",
+            "2026-12-24 INFO ",
+            "k.pem:1:",
+            "`",
+            "\x1b[1m",
+        ];
+        let tails = [
+            "", "'", "\"", "\",", "' it's", "\" # ", "' \"b\"", " it's", "$", ":",
+        ];
+        let line_prefixes = [
+            "",
+            "> ",
+            "# ",
+            "| ",
+            "\x1b[0m",
+            "2026-12-24T10:00:00Z ",
+            "k.pem:2:",
+            "  ",
+            "\"",
+        ];
+        let (mut docs, mut leaks) = (0, 0);
+        for seed in seeds {
+            let mut state = seed;
+            let mut next = move |n: u64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % n
+            };
+            for _ in 0..runs {
+                let kind = kinds[next(4) as usize];
+                let eol = if next(3) == 0 { "\r\n" } else { "\n" };
+                let pre = line_prefixes[next(line_prefixes.len() as u64) as usize];
+                let mut t = format!(
+                    "before{eol}{}-----BEGIN {kind}-----{}{eol}",
+                    heads[next(heads.len() as u64) as usize],
+                    tails[next(tails.len() as u64) as usize]
+                );
+                for _ in 0..next(3) {
+                    t.push_str(eol);
+                }
+                t.push_str(&r6_body(pre, 2 + next(4) as usize, eol));
+                let end = next(3) != 0;
+                if end {
+                    t.push_str(&format!("{pre}-----END {kind}-----{eol}after{eol}"));
+                }
+                let out = credential_scrub(&t);
+                docs += 1;
+                if out.contains("MIIEJ9kQ") || out.contains("Zz09") {
+                    leaks += 1;
+                    eprintln!("LEAK {t:?} -> {out:?}");
+                }
+                assert_eq!(r5_segmented(&t), r5_plain(&out), "carry: {t:?}");
+            }
+        }
+        eprintln!("r6 generated: {docs} documents, {leaks} leaks");
+        assert_eq!(leaks, 0);
+    }
+
+    /// A header whose evidence lies outside the windows is an open block, and a multi-megabyte
+    /// single line stays linear.
+    #[test]
+    fn r6_a_huge_single_line_scrubs_in_bounded_time_and_far_evidence_is_open() {
+        let limit = std::time::Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 2 });
+        for unit in [
+            format!("x {R6_HDR} {R6_END} "),
+            format!("\"{R6_HDR}\" "),
+            format!("'{R6_HDR}' \"{R6_HDR}\\n\" "),
+            format!("\"{R6_HDR} "),
+        ] {
+            let text = unit.repeat(4_000_000 / unit.len());
+            let t0 = std::time::Instant::now();
+            let out = credential_scrub(&text);
+            assert!(
+                t0.elapsed() < limit,
+                "{:?}: {:?}",
+                &unit[..12],
+                t0.elapsed()
+            );
+            assert!(!out.contains("BEGIN PRIVATE"), "{:?}", &unit[..12]);
+        }
+        // The opening quote is further back than the window: not a source literal.
+        let far = format!(
+            "\"{}{R6_HDR}\"\n{}",
+            "y".repeat(PEM_LOOKBACK + 8),
+            r6_body("", 2, "\n")
+        );
+        let out = credential_scrub(&far);
+        assert!(!out.contains("MIIEJ9kQ"), "{out:?}");
+        // The closing quote is further ahead than the window.
+        let far = format!(
+            "\"{R6_HDR}{}\"\n{}",
+            "y".repeat(PEM_LOOKAHEAD + 8),
+            r6_body("", 2, "\n")
+        );
+        assert!(!credential_scrub(&far).contains("MIIEJ9kQ"));
+    }
+
+    // ---- chela#404 round 7: every header is an open block (reviewer A's r6 shapes) -----------
+
+    fn r7_leaks(out: &str) -> bool {
+        ["Zz0", "z09", "09Z", "9Zz", "Zz-", "z-_", "-_Z"]
+            .iter()
+            .any(|n| out.contains(n))
+    }
+
+    /// Body text in the shape `shape`, `n` lines, lines joined with `eol`.
+    fn r7_body(shape: usize, n: usize, eol: &str) -> String {
+        let run = |w: usize, alpha: &str| -> String { alpha.chars().cycle().take(w).collect() };
+        (0..n)
+            .map(|i| match shape {
+                0 => run(6 + i % 10, "Zz09"),
+                1 => run(15, "Zz09"),
+                2 => format!("{} {}\\{}", run(8, "Zz09"), run(9, "Zz09"), run(12, "Zz09")),
+                3 if i == 0 => run(8, "Zz09"),
+                4 if i == 0 => ["\",", "'", "]", "},", "// note", "```"][n % 6].to_string(),
+                7 => run(64, "Zz-_"),
+                _ => run(64, "Zz09"),
+            })
+            .map(|l| format!("{l}{eol}"))
+            .collect()
+    }
+
+    #[test]
+    fn r7_header_open_block_leaks_no_body_whatever_the_shape_of_the_body() {
+        let h = R6_HDR;
+        let end = R6_END;
+        let heads = [
+            format!("x='{h}'"),
+            format!("{{\"key\":\"{h}\","),
+            format!("don't \"{h}\" it's"),
+            format!("echo \"{h}\""),
+            h.to_string(),
+            // The body glued after the closing quote of the header line.
+            format!("x = \"{h}\" ZzZz09Zz09Zz09"),
+        ];
+        let mut docs = 0;
+        for head in &heads {
+            for shape in 0..8 {
+                for (n, eol) in [(1, "\n"), (4, "\n"), (4, "\r\n"), (8, "\r"), (2, "\r")] {
+                    for with_end in [true, false] {
+                        let sep = if eol == "\r" { "\r" } else { "\n" };
+                        let mut t = format!("before{sep}{head}{sep}");
+                        t.push_str(&r7_body(shape, n.max(2), eol));
+                        if with_end {
+                            t.push_str(&format!("{end}{sep}after{sep}"));
+                        }
+                        let out = credential_scrub(&t);
+                        docs += 1;
+                        assert!(!r7_leaks(&out), "shape {shape} {head:?} {eol:?}: {out:?}");
+                        assert_eq!(out.contains("after"), with_end, "{out:?}");
+                        assert_eq!(r5_segmented(&t), r5_plain(&out), "carry {t:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(docs, 480);
+    }
+
+    #[test]
+    fn r7_every_header_is_an_open_block_even_a_source_literal() {
+        for (src, want) in [
+            (
+                "let a = \"-----BEGIN RSA PRIVATE KEY-----\\n\";\nlet b = 2;\n".to_string(),
+                format!("let a = \"{PEM_NO_END_MARKER}"),
+            ),
+            (
+                "p = \"-----BEGIN PRIVATE KEY-----\\nAAAA\\n-----END PRIVATE KEY-----\"; z\n"
+                    .to_string(),
+                "p = \"[REDACTED:private-key]\"; z\n".to_string(),
+            ),
+            (
+                "x = '-----BEGIN PRIVATE KEY-----'\n\nlet y = 2;\n".to_string(),
+                format!("x = '{PEM_NO_END_MARKER}"),
+            ),
+        ] {
+            assert_eq!(credential_scrub(&src), want, "{src:?}");
+            assert_eq!(r5_segmented(&src), r5_plain(&want), "carry {src:?}");
+        }
+        // Round 7: the inline rule is off (option B), `PEM_INLINE_LITERALS = false`.
+        assert_eq!(
+            inline_string_close("'-----BEGIN PRIVATE KEY-----'", 1, 28),
+            None
+        );
     }
 }

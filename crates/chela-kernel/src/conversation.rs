@@ -2485,9 +2485,7 @@ enum VerifyResult {
 
 /// chela#287: append text to a tool result message's output field.
 fn append_to_tool_result(msg: &mut ConversationMessage, text: &str) {
-    if let Some(ContentBlock::ToolResult { output, .. }) = msg.blocks.first_mut() {
-        output.push_str(text);
-    }
+    msg.append_tool_result_text(text);
 }
 
 /// Name of the tool whose successful call ends the turn.

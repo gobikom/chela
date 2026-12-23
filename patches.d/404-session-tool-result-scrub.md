@@ -1,0 +1,1 @@
+| 2026-12-24 | crates/chela-context/src/session.rs | tool_result masks the credential subset of the scrub engine in the output (credential_scrub), and append_tool_result_text masks appended hook and test output the same way | chela#404: tool results reached the model and sessions.db unmasked when no secret was configured |

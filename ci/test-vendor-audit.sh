@@ -657,6 +657,11 @@ rows = open(path, encoding="utf-8").read().split("\n")
 # a dated single-file row naming a MODIFIED destination that no other dated row names, so
 # removing it must make the dated-entry check fail (otherwise (b) would prove nothing)
 dated = [l for l in rows if l.startswith("| 20")]
+# ... counting the fragment rows too: a fragment may add a second dated row for the same file
+pd = os.path.join(t, "patches.d")
+for f in sorted(os.listdir(pd)) if os.path.isdir(pd) else []:
+    if f.endswith(".md"):
+        dated += [l for l in open(os.path.join(pd, f), encoding="utf-8").read().split("\n") if l.startswith("| 20")]
 manifest = open(os.path.join(t, "vendor", "MANIFEST.md"), encoding="utf-8").read()
 target = None
 for l in rows:
