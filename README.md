@@ -49,7 +49,7 @@ Each release on the [releases page](https://github.com/gobikom/chela/releases) c
 1. **Download** the tarball for your platform and `SHA256SUMS` into one directory.
 2. **Check the checksum:** `shasum -a 256 -c --ignore-missing SHA256SUMS`.
 3. **Optionally verify the build provenance** (needs the [GitHub CLI](https://cli.github.com)): `gh attestation verify <tarball> -R gobikom/chela --signer-workflow gobikom/chela/.github/workflows/release.yml --source-ref refs/tags/v<version>`. It proves the tarball was built by this repository's `release.yml` workflow from that tag. Without `--signer-workflow` and `--source-ref` it only proves that some attested workflow of this repository built it.
-4. **Install:** `tar -xzf <tarball>`, then copy `chela` (and `chela-tui` if you want it) from the extracted folder to a directory on your `PATH`, for example `~/.local/bin`. Check with `chela --version`; it prints `chela <version>+<commit>`.
+4. **Install:** `tar -xzf <tarball>`, then copy both `chela` and `chela-tui` from the extracted folder to a directory on your `PATH`, for example `~/.local/bin`. (`chela-tui` is the terminal UI; if you only want the command line, copy `chela` alone.) Check with `chela --version`; it prints `chela <version>+<commit>`.
 
 Notes. The Linux binaries are built against glibc 2.35 (Ubuntu 22.04), so they need glibc 2.35 or newer. The macOS binaries are not signed or notarized. A file downloaded in a browser carries the quarantine flag, and Gatekeeper then refuses to run it; clear the flag on that one file with `xattr -d com.apple.quarantine chela` (a download with `curl` or `gh release download` does not get the flag). Do not turn Gatekeeper off. Apps that bundle chela, such as chela-app, sign the bundled binary with their own identity.
 
@@ -59,12 +59,14 @@ Notes. The Linux binaries are built against glibc 2.35 (Ubuntu 22.04), so they n
 2. **Install.** The repository holds more than one binary package, so name the package:
 
    ```sh
-   cargo install --git https://github.com/gobikom/chela --locked chela
+   cargo install --git https://github.com/gobikom/chela --locked chela chela-tui
    ```
 
-   This puts `chela` in `~/.cargo/bin`; make sure that directory is on your `PATH`, then check with `chela --version`. The terminal UI is a separate, optional package: add `chela-tui` to the same command.
+   This puts `chela` and `chela-tui` (the terminal UI) in `~/.cargo/bin`; make sure that directory is on your `PATH`, then check with `chela --version`. To install the command line alone, name only the one package: `cargo install --git https://github.com/gobikom/chela --locked chela`.
 3. **Sign in.** Run `chela login` for a Claude subscription, `chela login codex` for a ChatGPT Codex subscription, or `chela login grok`. Or skip signing in and set the API key of your provider as an environment variable, see [Providers and model selection](#providers-and-model-selection). `chela login <claude|codex|grok> --json` emits NDJSON progress events with fixed failure codes for wrappers. `chela logout <claude|codex|grok> [--json]` clears chela's stored login again; a running session keeps its in-memory token until it exits.
 4. **Update.** Run the same `cargo install` command again (a prebuilt install: download the newer tarball and copy the binaries over). Apps that drive chela, such as chela-app, check `chela --version` and ask for a newer one when they need it.
+
+Need a reminder of a command or flag later? `chela help` prints a short page and `chela help <topic>` one section (`commands`, `options`, `auth`, `tools`, `exit-codes`, `login-json`, `all`).
 
 ## Layout
 
