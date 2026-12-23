@@ -128,6 +128,7 @@ USAGE:
     chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
     chela --self-test [--model ID] [--json]  # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr; --json adds one JSON line on stdout)
     chela mcp list|add|remove|check|enable|disable|test\n    chela help [topic]        # a short page, or one section: commands options auth tools exit-codes login-json all
+    chela doctor              # check sign-in, model and config (read-only; exit 0 = ready, 1 = not ready)
     chela --help | --version
 
 OPTIONS:
@@ -452,7 +453,7 @@ fn run_main() -> ProcessExitCode {
         eprintln!("chela: subagent parent watch: {message}");
         return exit(ExitCode::Internal);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = terminal_ux::launch_args();
     let recovery = Recovery::default();
     lifetime::Lifetime::panic_boundary(
         || recovery.armed.get().map(|(life, format)| (life, *format)),
@@ -517,6 +518,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 }
             }
         }
+        Ok(Cli::Doctor) => status_exit(run_doctor()),
         Ok(Cli::Version) => {
             println!("chela {}", chela_policy::BUILD_VERSION);
             ProcessExitCode::SUCCESS
@@ -684,7 +686,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             }
             if matches!(
                 args.first().map(String::as_str),
-                Some("models" | "auth" | "logout" | "help")
+                Some("models" | "auth" | "logout" | "help" | "doctor")
             ) || (args.first().is_some_and(|arg| arg == "login")
                 && args.iter().any(|arg| arg == "--json"))
                 || (args.first().is_some_and(|arg| arg == "usage")
@@ -1100,6 +1102,8 @@ enum Cli {
     Help,
     /// chela#424: `chela help [topic]`.
     HelpTopic(Option<String>),
+    /// chela#425: `chela doctor`, a read-only setup check.
+    Doctor,
     Version,
     Login,
     LoginCodex,
@@ -1203,6 +1207,9 @@ impl Cli {
             return Ok(Self::Mcp(args[1..].to_vec()));
         }
         if args.iter().any(|a| a == "-h" || a == "--help") {
+            if args[0] == "doctor" && args.len() == 2 {
+                return Ok(Self::HelpTopic(Some("doctor".into())));
+            }
             return Ok(Self::Help);
         }
         if args.iter().any(|a| a == "-V" || a == "--version") {
@@ -1249,6 +1256,12 @@ impl Cli {
                 [] => Ok(Self::HelpTopic(None)),
                 [topic] => Ok(Self::HelpTopic(Some(topic.clone()))),
                 _ => Err("supported: `help [topic]`".into()),
+            };
+        }
+        if args[0] == "doctor" {
+            return match &args[1..] {
+                [] => Ok(Self::Doctor),
+                _ => Err("supported: `doctor`".into()),
             };
         }
         if args[0] == "models" {
@@ -2779,6 +2792,49 @@ fn provider_auth_rows() -> Vec<AuthRow> {
             }
         })
         .collect()
+}
+
+/// `chela doctor`: where sign-in, model and config stand, and the next step. Read-only like
+/// `auth status` and `models`: no file written, no network, no credential refreshed. The
+/// config error text and every credential value stay out of the report.
+fn run_doctor() -> i32 {
+    let rows = provider_auth_rows();
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|row| (row.provider, row.signed_in, row.source))
+        .collect();
+    let chela_home_set = std::env::var_os("CHELA_HOME").is_some_and(|v| !v.is_empty());
+    let config = ChelaConfig::load();
+    // The provider comes from the raw model; only the shown name is scrubbed.
+    let provider = config.as_ref().map_or("", |config| {
+        chela_providers::provider_name_for_model(config.model())
+    });
+    let shown = config.as_ref().map(|config| {
+        let found = config.home().join("config.json").is_file();
+        (terminal_ux::model_label(config.model()), found)
+    });
+    let home_ok =
+        std::env::var_os("HOME").is_some_and(|home| std::path::Path::new(&home).is_absolute());
+    let summary = shown
+        .as_ref()
+        .map(|(model, found)| (model.as_str(), *found))
+        .map_err(|_| {
+            if home_ok {
+                terminal_ux::ConfigProblem::Invalid
+            } else {
+                terminal_ux::ConfigProblem::HomeUnset
+            }
+        });
+    let (text, ready) = terminal_ux::doctor_report(
+        chela_policy::BUILD_VERSION,
+        &rows,
+        summary,
+        terminal_ux::config_label(chela_home_set),
+        provider,
+        terminal_ux::sibling_tui().is_some(),
+    );
+    print!("{text}");
+    i32::from(!ready)
 }
 
 fn run_auth_status(json: bool) -> i32 {
