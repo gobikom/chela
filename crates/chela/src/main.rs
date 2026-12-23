@@ -4281,10 +4281,16 @@ impl TurnObserver for TextObserver {
         let acs = state
             .acceptance_criteria
             .iter()
-            .map(|ac| (ac.id.clone(), ac.description.clone(), mark(ac.status)))
+            .map(|ac| {
+                (
+                    self.redactor.one_line_safe(&ac.id),
+                    self.redactor.one_line_safe(&ac.description),
+                    mark(ac.status),
+                )
+            })
             .collect();
         lock_renderer(&self.renderer).render_task_status(TaskStatus {
-            label: truncate_chars(&state.goal, 40),
+            label: redacted_cut(&self.redactor, &state.goal, 40),
             phase: state.phase.as_str().to_string(),
             phase_step: state.phase_step,
             phase_total: state.phase_total,
@@ -4355,12 +4361,18 @@ impl TurnObserver for TextObserver {
     }
 }
 
-/// chela#348: label truncation; strips control chars (review M2).
-fn truncate_chars(s: &str, max: usize) -> String {
-    let cleaned: String = s.chars().filter(|c| !c.is_control()).collect();
-    match cleaned.chars().count() <= max {
-        true => cleaned,
-        false => format!("{}…", cleaned.chars().take(max - 1).collect::<String>()),
+/// chela#418: a goal as the status bar shows it - redacted first, then cut to `max`
+/// chars, never inside a `[REDACTED...]` marker (a cut before redaction can leave a
+/// token prefix the redactor no longer matches).
+fn redacted_cut(
+    redactor: &chela_context::redactor::SecretRedactor,
+    text: &str,
+    max: usize,
+) -> String {
+    let shown = redactor.one_line_safe(text);
+    match shown.chars().count() <= max {
+        true => shown,
+        false => format!("{}…", take_keeping_markers(&shown, max - 1)),
     }
 }
 
@@ -16500,6 +16512,85 @@ mod tests {
         }
         assert_eq!(tool, "[tool:x[2Jy z] ");
         assert!(policy.contains("[REDACTED:github-token]"), "{policy}");
+    }
+
+    /// chela#418: drive `on_task_state` and return the pinned status block as text.
+    fn status_block_for(goal: &str, ac_desc: &str) -> String {
+        use chela_kernel::TurnObserver;
+        let renderer = std::sync::Arc::new(std::sync::Mutex::new(
+            chela_transport::text::TextRenderer::new(),
+        ));
+        renderer.lock().unwrap().pin_display_for_tests(200);
+        renderer.lock().unwrap().pin_tty_for_tests();
+        let mut obs = super::TextObserver {
+            displays: Default::default(),
+            renderer: renderer.clone(),
+            tool_starts: std::collections::HashMap::new(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+        };
+        let mut state = chela_context::TaskState::new(goal);
+        state
+            .acceptance_criteria
+            .push(chela_context::AcceptanceCriterion {
+                id: "ac1".into(),
+                description: ac_desc.into(),
+                status: chela_context::AcStatus::Pending,
+            });
+        obs.on_task_state(&state);
+        let block = renderer.lock().unwrap().pin_tty_for_tests().join("\n");
+        block
+    }
+
+    /// chela#418: the status bar goal is redacted, not just cut.
+    #[test]
+    fn status_bar_goal_is_redacted() {
+        let ghp = format!("ghp_{}", "K".repeat(36));
+        let block = status_block_for(&format!("deploy {ghp}"), "ok");
+        assert!(!block.contains("ghp_"), "{block:?}");
+        assert!(block.contains("deploy"), "{block:?}");
+    }
+
+    /// chela#418: a token starting at col 30 straddles the 40-char cut; nothing of it
+    /// shows and no marker is split.
+    #[test]
+    fn status_bar_goal_cut_never_leaks_or_splits_a_marker() {
+        let ghp = format!("ghp_{}", "K".repeat(36));
+        let goal = format!("{}{ghp}", "x".repeat(30));
+        let block = status_block_for(&goal, "ok");
+        assert!(
+            !block.contains("ghp_") && !block.contains("KKKK"),
+            "{block:?}"
+        );
+        assert!(
+            !block.contains("[REDACTED") || block.contains(']'),
+            "{block:?}"
+        );
+        let head = block.lines().next().unwrap_or_default();
+        assert!(
+            !head.contains("[REDACTED:") || head.contains("[REDACTED:github-token]"),
+            "{head:?}"
+        );
+    }
+
+    /// chela#418: AC descriptions are redacted too.
+    #[test]
+    fn status_bar_ac_description_is_redacted() {
+        let ghp = format!("ghp_{}", "K".repeat(36));
+        let block = status_block_for("goal", &format!("check {ghp} works"));
+        assert!(
+            !block.contains("ghp_") && !block.contains("KKKK"),
+            "{block:?}"
+        );
+        assert!(block.contains("check"), "{block:?}");
+    }
+
+    /// chela#418: a plain long goal is still cut to 40 chars.
+    #[test]
+    fn status_bar_plain_goal_still_cut_to_40() {
+        let block = status_block_for(&"g".repeat(100), "ok");
+        let expect = format!("{}…", "g".repeat(39));
+        assert!(block.contains(&expect), "{block:?}");
+        assert!(!block.contains(&"g".repeat(40)), "{block:?}");
     }
 
     /// chela#1075 I2: empty labels name themselves, long ones are capped, and the text
