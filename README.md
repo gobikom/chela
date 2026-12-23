@@ -108,8 +108,8 @@ The `cargo test` step of CI is `scripts/ci-test.sh`, and its runner depends on w
 | `tools/local-gates.sh`, `tools/prepush-fast.sh` (workspace scope) | threaded `cargo test --workspace --locked`: every test is a thread of one process. |
 
 `tools/local-gates.sh` reads its steps from `.github/workflows/ci.yml` (job `check-gates`, the gates and
-self-tests). The workspace tests are the matrix job `check-test`, which it cannot read, so it no
-longer runs them: run `bash scripts/ci-test.sh` for the threaded branch off the hosted runner.
+self-tests), then runs the workspace tests once: the one `scripts/ci-test.sh` step of the matrix job
+`check-test`, unpartitioned (threaded `cargo test --workspace --locked` off the hosted runner).
 `tools/prepush-fast.sh` runs `cargo test --locked`
 (`--workspace`, or `-p <crate>` for the crates the branch touches).
 
