@@ -91,7 +91,7 @@ triggers() {
     ci/test-loc-gate.sh)
       printf '%s' '^scripts/loc-gate\.sh$|^scripts/loc-count\.py$|^ci/test-loc-gate\.sh$|^loc-budget\.toml$|^loc-budget\.d/|^crates/chela-policy/src/lib\.rs$|^crates/chela-rpc/src/lib\.rs$' ;;
     ci/test-vendor-audit.sh)
-      printf '%s' '^scripts/vendor-audit\.sh$|^scripts/vendor-blobs-digest\.sh$|^ci/test-vendor-audit\.sh$|^vendor/|^PATCHES\.md$|^patches\.d/|^NOTICE$|^crates/chela-transport/src/|^crates/chela-providers/src/sse\.rs$' ;;
+      printf '%s' '^scripts/vendor-audit\.sh$|^scripts/vendor-blobs-digest\.sh$|^ci/test-vendor-audit\.sh$|^vendor/|^PATCHES\.md$|^patches\.d/|^NOTICE$|^crates/chela-transport/src/|^crates/chela-providers/src/sse\.rs$|^crates/chela-context/src/usage\.rs$' ;;
     ci/test-vendor-ordering-redproof.sh)
       printf '%s' '^scripts/vendor-audit\.sh$|^scripts/vendor-blobs-digest\.sh$|^ci/test-vendor-audit\.sh$|^ci/test-vendor-ordering-redproof\.sh$|^vendor/' ;;
     ci/test-local-gates.sh)

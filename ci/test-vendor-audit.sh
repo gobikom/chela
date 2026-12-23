@@ -758,7 +758,42 @@ PT_GIT=(git -C "$PT_TREE" -c user.name=t -c user.email=t@example.invalid -c comm
   && "${PT_GIT[@]}" rm -q probe/gone.txt && "${PT_GIT[@]}" commit -q -m remove || { echo "SELF-TEST FAIL: could not build the probe repository"; exit 1; }
 if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d (c): removed:<path> that existed in history must pass"; pt_run; exit 1; fi
 pt_frag 9000-rm4.md '| 2026-01-02 | removed:never/was/here.md | c | w |\n'; pt_expect_fail "removed: naming a path that never existed in history" "never existed in git history"
+# r3 B Low: history is HEAD's, not --all: a path that only ever existed on an unmerged branch is a ghost.
+PT_MAIN=$("${PT_GIT[@]}" symbolic-ref --short HEAD)
+"${PT_GIT[@]}" checkout -q -b side && mkdir -p "$PT_TREE/probe" && echo y > "$PT_TREE/probe/branch-only.txt" \
+  && "${PT_GIT[@]}" add probe/branch-only.txt && "${PT_GIT[@]}" commit -q -m side \
+  && "${PT_GIT[@]}" rm -q probe/branch-only.txt && "${PT_GIT[@]}" commit -q -m side-rm && "${PT_GIT[@]}" checkout -q "$PT_MAIN" \
+  || { echo "SELF-TEST FAIL: could not build the side-branch probe"; exit 1; }
+pt_frag 9000-rm5.md '| 2026-01-02 | removed:probe/branch-only.txt | c | w |\n'
+pt_expect_fail "removed: naming a path that exists only on an unmerged branch" "never existed in git history"
 rm -rf "$PT_TREE/.git" "$PT_TREE/probe"
+pt_reset
+
+# Round 3 (r427a M1): a fragment grants a dated entry only to a file named by EXACT path in a
+# plain (non-removed:) token; legacy PATCHES.md rows keep substring matching. Drop every dated row
+# for usage.rs from PATCHES.md, then try to satisfy the check from a fragment.
+UF=crates/chela-context/src/usage.rs
+pt_usage_reset() {
+  pt_reset
+  python3 - "$PT_TREE/PATCHES.md" "$UF" <<'PY'
+import sys
+p, f = sys.argv[1:3]
+lines = open(p, encoding="utf-8").read().split("\n")
+keep = [l for l in lines if not (l.startswith("| 20") and f in l)]
+if len(keep) == len(lines): sys.exit("no dated row names " + f)
+open(p, "w", encoding="utf-8").write("\n".join(keep))
+PY
+  mkdir -p "$PT_TREE/patches.d"
+}
+pt_usage_reset; pt_expect_fail "usage.rs with no dated row anywhere" "no dated PATCHES entry: $UF"
+pt_usage_reset; printf '| 2026-01-02 | removed:%s.old | c | w |\n' "$UF" > "$PT_TREE/patches.d/9100-probe.md"
+pt_expect_fail "a fragment row removed:usage.rs.old (reviewer probe) standing in for usage.rs" "no dated PATCHES entry: $UF"
+pt_usage_reset; printf '| 2026-01-02 | vendor/MANIFEST.md | mentions %s in the change text only | w |\n' "$UF" > "$PT_TREE/patches.d/9100-prose.md"
+pt_expect_fail "a fragment that names usage.rs only in its change text" "no dated PATCHES entry: $UF"
+pt_usage_reset; printf '| 2026-01-02 | %s.bak, removed:%s | c | w |\n' "$UF" "$UF" > "$PT_TREE/patches.d/9100-sub.md"
+pt_expect_fail "a fragment whose tokens only contain usage.rs as a prefix or in removed:" "$UF"
+pt_usage_reset; printf '| 2026-01-02 | %s | c | w |\n' "$UF" > "$PT_TREE/patches.d/9100-exact.md"
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d (c): an exact plain token for usage.rs must satisfy the dated check"; pt_run; exit 1; fi
 pt_reset
 
 pt_frag Bad_Name.md "$GOOD_ROW\n";                        pt_expect_fail "an upper-case name" "does not match <NNN>-<slug>.md"
