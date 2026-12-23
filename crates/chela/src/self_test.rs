@@ -8,8 +8,8 @@
 //! is connected.
 
 use std::io::Write;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use chela_context::ContentBlock;
 use chela_kernel::{ApiClient, ConversationRuntime, SkillPreparer, ToolExecutor};
@@ -23,6 +23,59 @@ const ECHO_PROMPT: &str =
     "Self-test: run the shell command `echo test` with the bash tool, then reply with its output.";
 
 type Check = (&'static str, Result<(), String>);
+
+/// chela#383: `--self-test [--model <id>] [--json]`.
+#[derive(Debug, Default, PartialEq)]
+pub struct Args {
+    model: Option<String>,
+    json: bool,
+}
+
+/// A model id taken from argv or the environment: printable ASCII, no leading `-`, bounded.
+fn plain_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && !id.starts_with('-')
+        && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
+impl Args {
+    /// `args` is the whole command line; `--self-test` must appear exactly once.
+    pub fn parse(args: &[String]) -> Result<Self, String> {
+        let (mut out, mut seen, mut it) = (Self::default(), false, args.iter());
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--self-test" if !seen => seen = true,
+                "--json" if !out.json => out.json = true,
+                "--model" if out.model.is_none() => match it.next() {
+                    Some(id) if plain_id(id) => out.model = Some(id.clone()),
+                    _ => return Err("--self-test: --model needs a model id".to_string()),
+                },
+                "--self-test" | "--json" | "--model" => {
+                    return Err(format!("--self-test: {arg} given twice"));
+                }
+                _ => return Err("--self-test takes no other arguments".to_string()),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// What the JSON line reports beyond the checks; filled in by the worker thread.
+#[derive(Default)]
+struct Meta {
+    model: Option<String>,
+    provider: Option<&'static str>,
+    /// Fixed code for a startup failure; `None` while startup has not failed.
+    reason: Option<&'static str>,
+    /// Wall time of the echo turn; `None` if it never finished.
+    latency: Option<Duration>,
+}
+
+type Shared = Arc<Mutex<Meta>>;
+
+fn meta(shared: &Shared) -> std::sync::MutexGuard<'_, Meta> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn has_line(lines: &[String], needle: &str, what: &str) -> Result<(), String> {
     if lines.iter().any(|l| l.contains(needle)) {
@@ -190,20 +243,32 @@ impl Drop for Scratch {
     }
 }
 
+/// Providers whose credential is read from a file under HOME/CHELA_HOME, not the environment.
+fn file_backed(model: &str) -> bool {
+    use chela_providers::ProviderKind::{ChatGptCodex, Grok};
+    matches!(
+        chela_providers::ProviderKind::detect(model),
+        ChatGptCodex | Grok
+    )
+}
+
 /// Startup + checks against the real provider, all inside `scratch`.
-fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
+fn real_checks(
+    (scratch, requested): (std::path::PathBuf, Option<String>),
+    shared: &Shared,
+    emit: &mut dyn FnMut(Check),
+) {
     // Credential first for a precise message; later failures are named by last_fatal_error.
-    let mut startup = |reason: String| emit(("startup", Err(reason)));
+    let startup = |emit: &mut dyn FnMut(Check), code: &'static str, reason: String| {
+        meta(shared).reason = Some(code);
+        emit(("startup", Err(reason)));
+    };
     let config = match chela_kernel::ChelaConfig::load() {
         Ok(c) => c,
-        Err(e) => return startup(format!("config: {e}")),
+        Err(e) => return startup(emit, "config", format!("config: {e}")),
     };
-    if let Err(e) = chela_providers::resolve_startup_auth(config.model()) {
-        let (code, msg) = chela_providers::classify_auth_failure(&e);
-        return startup(format!("provider unavailable ({code}): {msg}"));
-    }
-    let bundle = match build_runtime(CommonOptions {
-        model: None,
+    let options = CommonOptions {
+        model: requested,
         model_registry_path: None,
         registry: None,
         cwd: Some(scratch.to_string_lossy().into_owned()),
@@ -238,18 +303,39 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
         proactive_raise_limits: false,
         unattended_idle_min: None,
         include_partial_messages: false,
-    }) {
+    };
+    // chela#383: the same resolution as a normal run, used for the credential check, the
+    // runtime and the report alike, so what is checked is what is run.
+    let (model, is_agent) = super::resolve_model_and_mode(&options, &config);
+    {
+        let mut m = meta(shared);
+        m.model = plain_id(&model).then(|| model.clone());
+        m.provider = (!is_agent).then(|| chela_providers::ProviderKind::detect(&model).label());
+    }
+    // chela#383: their credential is a file under HOME/CHELA_HOME that `build_runtime` would
+    // import and refresh outside the scratch dir, so a caller passing argv may not select them.
+    // Only `--model` is refused: a configured (CHELA_MODEL) one behaves as it always did.
+    if options.model.is_some() && !is_agent && file_backed(&model) {
+        let why = "subscription models (chatgpt-codex/, grok-sub/) are not supported with --model — set CHELA_MODEL";
+        return startup(emit, "unsupported_model", why.into());
+    }
+    if let Err(e) = chela_providers::resolve_startup_auth(&model) {
+        let (code, msg) = chela_providers::classify_auth_failure(&e);
+        return startup(emit, code, format!("provider unavailable ({code}): {msg}"));
+    }
+    let bundle = match build_runtime(options) {
         Ok(b) => b,
         Err(code) => {
             let cause = last_fatal_error().unwrap_or_else(|| "cause unknown".into());
             let why = format!("runtime init failed (exit code {}): {cause}", code.code());
-            return startup(why);
+            return startup(emit, "runtime_init", why);
         }
     };
     // chela#625: agent/ models (also chela/agent/…) run tools in the Claude Code subprocess,
     // out of SelfTestPolicy's reach. Decided on resolved routing, before any turn starts it.
     if bundle.is_agent_model {
-        return startup("agent/ models are not supported — set CHELA_MODEL to an API model".into());
+        let why = "agent/ models are not supported — set CHELA_MODEL to an API model";
+        return startup(emit, "unsupported_model", why.into());
     }
     let mut runtime = bundle.runtime;
     // No fallback name: an unset active model must show as a mismatch, not as the config.
@@ -263,15 +349,107 @@ fn real_checks(scratch: std::path::PathBuf, emit: &mut dyn FnMut(Check)) {
         r.set_session_info(&configured, "API", "self-test", skills, mcp);
         r.status_lines()
     });
-    run_checks((&model, &configured), (&status, mcp), &mut runtime, emit);
+    // The echo turn runs between the `/status` and `echo task` results: time exactly that.
+    let mut turn_start = None;
+    run_checks(
+        (&model, &configured),
+        (&status, mcp),
+        &mut runtime,
+        &mut |check| {
+            match check.0 {
+                "/status" => turn_start = Some(Instant::now()),
+                "echo task" => meta(shared).latency = turn_start.map(|t| t.elapsed()),
+                _ => {}
+            }
+            emit(check);
+        },
+    );
+}
+
+/// The fixed reason code of a failed run; `None` for a pass. Never a message body.
+fn reason_code(checks: &[Check], shared: &Shared) -> Option<String> {
+    let (name, result) = checks.iter().find(|(_, r)| r.is_err())?;
+    Some(match (*name, result) {
+        ("startup", _) => meta(shared).reason.unwrap_or("startup").to_string(),
+        ("self-test", Err(why)) if why.starts_with("timed out") => "timeout".to_string(),
+        ("self-test", _) => "worker_failed".to_string(),
+        ("/model", _) => "check_failed:model".to_string(),
+        ("/status", _) => "check_failed:status".to_string(),
+        _ => "check_failed:echo".to_string(),
+    })
+}
+
+/// The one JSON object printed on stdout by `--json`: fixed words, a validated model id,
+/// a provider label and a number — never a message body, path or credential.
+fn json_line(checks: &[Check], shared: &Shared) -> String {
+    let reason = reason_code(checks, shared);
+    let m = meta(shared);
+    let ms = m
+        .latency
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let ok = reason.is_none() && !checks.is_empty();
+    serde_json::json!({
+        "ok": ok,
+        "model": m.model,
+        "provider": m.provider,
+        "reason": reason.or_else(|| (!ok).then(|| "worker_failed".to_string())),
+        "latency_ms": ms,
+    })
+    .to_string()
+}
+
+/// chela#383: with `--json`, stdout carries the result object and nothing else. The echo
+/// turn writes its progress to fd 1 (its own and its `bash` child's), so point fd 1 at
+/// `/dev/null` for the whole run and keep the original stdout, close-on-exec, for the object.
+/// `None` (no `/dev/null`, no spare fd) means stdout cannot be guaranteed clean: refuse.
+#[cfg(unix)]
+fn claim_stdout() -> Option<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let null = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .ok()?;
+    let _ = std::io::stdout().flush();
+    // SAFETY: fcntl/dup2 act on descriptors this process owns; the duplicate is a fresh fd
+    // that is wrapped by exactly one `File`, and `null` stays open across the dup2 call.
+    unsafe {
+        let saved = libc::fcntl(1, libc::F_DUPFD_CLOEXEC, 3);
+        if saved < 0 {
+            return None;
+        }
+        if libc::dup2(null.as_raw_fd(), 1) < 0 {
+            libc::close(saved);
+            return None;
+        }
+        Some(std::fs::File::from_raw_fd(saved))
+    }
+}
+
+#[cfg(not(unix))]
+fn claim_stdout() -> Option<std::fs::File> {
+    None
 }
 
 /// Entry point for `chela --self-test`; returns the process exit code.
-pub fn run() -> u8 {
+pub fn run(args: Args) -> u8 {
+    let shared = Shared::default();
+    let mut json_out = None;
+    if args.json {
+        json_out = claim_stdout();
+        if json_out.is_none() {
+            eprintln!("self-test: FAIL startup: cannot keep stdout clean for --json");
+            return 1;
+        }
+    }
     let scratch = match Scratch::new() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("self-test: FAIL startup: cannot create scratch dir: {e}");
+            if let Some(out) = json_out.as_mut() {
+                meta(&shared).reason = Some("scratch");
+                let failed: [Check; 1] = [("startup", Err(String::new()))];
+                let _ = writeln!(out, "{}", json_line(&failed, &shared));
+            }
             return 1;
         }
     };
@@ -282,8 +460,15 @@ pub fn run() -> u8 {
     std::env::set_var("CHELA_STORE_DIR", dir.join("store"));
     // A model that keeps retrying refused calls ends the turn, not the 25 s budget.
     std::env::set_var("CHELA_MAX_ITERATIONS", "4");
-    let checks = run_with_timeout(TIMEOUT, move |emit| real_checks(dir, emit));
-    report(&checks, &mut std::io::stderr())
+    let worker = Arc::clone(&shared);
+    let checks = run_with_timeout(TIMEOUT, move |emit| {
+        real_checks((dir, args.model), &worker, emit);
+    });
+    let code = report(&checks, &mut std::io::stderr());
+    if let Some(out) = json_out.as_mut() {
+        let _ = writeln!(out, "{}", json_line(&checks, &shared));
+    }
+    code
 }
 
 #[cfg(test)]
@@ -691,5 +876,156 @@ mod tests {
         assert!(path.exists());
         drop(scratch);
         assert!(!path.exists());
+    }
+
+    fn argv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    // chela#383: any order, at most one of each, a plain model id; everything else is usage.
+    #[test]
+    fn args_parse_in_any_order_and_refuse_the_rest() {
+        let ok = |a: &[&str]| Args::parse(&argv(a));
+        assert_eq!(ok(&["--self-test"]), Ok(Args::default()));
+        let want = Args {
+            model: Some("m-1".into()),
+            json: true,
+        };
+        assert_eq!(ok(&["--self-test", "--model", "m-1", "--json"]), Ok(want));
+        assert_eq!(
+            ok(&["--json", "--model", "m-1", "--self-test"]),
+            Ok(Args {
+                model: Some("m-1".into()),
+                json: true
+            })
+        );
+        for bad in [
+            &["--self-test", "--model"][..],
+            &["--self-test", "--model", ""],
+            &["--self-test", "--model", "--json"],
+            &["--self-test", "--model", "a b"],
+            &["--self-test", "--model", "a\u{200b}b"],
+            &["--self-test", "--model", "a", "--model", "b"],
+            &["--self-test", "--json", "--json"],
+            &["--self-test", "--self-test"],
+            &["--self-test", "x"],
+        ] {
+            assert!(ok(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            ok(&["--self-test", "-p", "hi"]).unwrap_err(),
+            "--self-test takes no other arguments"
+        );
+    }
+
+    fn shared(model: Option<&str>, reason: Option<&'static str>, ms: Option<u64>) -> Shared {
+        let m = Meta {
+            model: model.map(str::to_string),
+            provider: Some("anthropic"),
+            reason,
+            latency: ms.map(Duration::from_millis),
+        };
+        Arc::new(Mutex::new(m))
+    }
+
+    // chela#383: the reason is a fixed code per failure family — never the failure's text.
+    #[test]
+    fn reason_codes_are_fixed_words() {
+        let secret = "sk-secret body /srv/x".to_string();
+        let sh = shared(None, Some("provider_auth"), None);
+        let case = |c: Check| reason_code(&[c], &sh);
+        assert_eq!(
+            case(("startup", Err(secret.clone()))).as_deref(),
+            Some("provider_auth")
+        );
+        assert_eq!(
+            case(("/model", Err(secret.clone()))).as_deref(),
+            Some("check_failed:model")
+        );
+        assert_eq!(
+            case(("/status", Err(secret.clone()))).as_deref(),
+            Some("check_failed:status")
+        );
+        assert_eq!(
+            case(("echo task", Err(secret.clone()))).as_deref(),
+            Some("check_failed:echo")
+        );
+        let timed = ("self-test", Err("timed out after 25s".to_string()));
+        assert_eq!(case(timed).as_deref(), Some("timeout"));
+        assert_eq!(
+            case(("self-test", Err(secret))).as_deref(),
+            Some("worker_failed")
+        );
+        assert_eq!(case(("echo task", Ok(()))), None);
+    }
+
+    #[test]
+    fn json_line_has_the_documented_shape_and_no_detail() {
+        let pass = [("echo task", Ok(()))];
+        let v: serde_json::Value =
+            serde_json::from_str(&json_line(&pass, &shared(Some("m"), None, Some(7)))).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"ok": true, "model": "m", "provider": "anthropic", "reason": null, "latency_ms": 7})
+        );
+        let fail: [Check; 1] = [("echo task", Err("sk-leak /srv/x".into()))];
+        let line = json_line(&fail, &shared(None, None, None));
+        assert!(
+            !line.contains("sk-leak") && !line.contains("/srv"),
+            "{line}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            (&v["ok"], &v["model"], &v["latency_ms"]),
+            (
+                &false.into(),
+                &serde_json::Value::Null,
+                &serde_json::Value::Null
+            )
+        );
+        // No checks at all is a failure, never `ok`.
+        let v: serde_json::Value =
+            serde_json::from_str(&json_line(&[], &shared(None, None, None))).unwrap();
+        assert_eq!(
+            (&v["ok"], &v["reason"]),
+            (&false.into(), &"worker_failed".into())
+        );
+    }
+
+    // chela#383: a model id that is not plain printable ASCII is never echoed.
+    #[test]
+    fn subscription_providers_are_file_backed_and_others_are_not() {
+        for m in ["chatgpt-codex/gpt-5.5", "grok-sub/grok-4"] {
+            assert!(file_backed(m), "{m}");
+        }
+        for m in [
+            "claude-opus-5",
+            "gpt-5",
+            "glm-5.2",
+            "deepseek-v4",
+            "opencode/x",
+        ] {
+            assert!(!file_backed(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn plain_id_refuses_control_and_unicode_shapes() {
+        assert!(plain_id("claude-opus-5") && plain_id("opencode/glm-5.2") && plain_id("a[1m]"));
+        for bad in [
+            "",
+            "-x",
+            "a b",
+            "a\nb",
+            "a\0b",
+            "a\u{200b}b",
+            "a\u{202e}b",
+            "a\u{ad}b",
+            "\u{e0041}",
+            "é",
+        ] {
+            assert!(!plain_id(bad), "{bad:?}");
+        }
+        assert!(!plain_id(&"a".repeat(129)));
     }
 }
