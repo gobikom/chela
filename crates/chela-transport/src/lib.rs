@@ -704,6 +704,9 @@ pub enum Event {
     },
     /// Emitted once per user prompt — the task-level lifecycle boundary (chela#280).
     /// In interactive mode, multiple TaskStart/TaskEnd pairs occur within one process.
+    /// In `--session-dir` mode it is emitted once per prompt that reaches a turn, right
+    /// before that prompt's first `turn_start`, with NO `task_end`; `task_number` is per
+    /// session there, so a new `task_start` marks a new prompt (chela#417).
     /// Prompt is captured HERE (not in TurnStart, which fires per API iteration).
     TaskStart {
         task_number: u32,

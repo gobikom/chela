@@ -197,12 +197,14 @@ traceability.
 | crates/chela-tools/src/sandbox_macos.rs | macOS Seatbelt (sandbox-exec) backend: the two SBPL profiles, the launcher trust check, the fail-closed probe and the resolver (chela#1178 T4 PR-2). Written fresh. No claw-code counterpart |
 | crates/chela-tools/src/sandbox_worktree.rs | Linked-worktree git-metadata read grant shared by the Seatbelt and Linux sandbox backends: resolves and verifies the canonical common git dir of the workspace's own linked worktree, or grants nothing (chela#285). Written fresh. No claw-code counterpart |
 | crates/chela-policy/src/lib.rs | v1 policy engine — placeholder |
+| crates/chela-policy/src/credential_cmd.rs | CredentialCommandPolicy (chela#403, L1): a shell-word lexer (quotes, substitutions, heredocs, `-c`, `eval`, wrappers) and a frozen rule table that refuses commands printing a credential, as `credential-command.<class>`. Written fresh. No claw-code counterpart |
 | crates/chela-policy/src/child_env.rs | Child-process hardening shared by bash, monitor, hooks, MCP stdio and the verify command (chela#893): startup-injection env scrub (BASH_ENV, ENV, BASH_FUNC_*, SHELLOPTS, BASHOPTS, PS4) and the empty signal mask (`clear_signal_mask`, moved from chela-tools). Written fresh. No claw-code counterpart |
 | crates/chela-policy/src/windows_job.rs | Windows process-tree supervision (chela#1178 T4 PR-3): a kill-on-close job object, the suspended-child assign-then-resume and the thread walk. Written fresh. No claw-code counterpart |
 | crates/chela-rpc/src/lib.rs | v1 script-RPC — placeholder |
 | crates/chela/src/main.rs | CLI arg parsing — M2 |
 | crates/chela/src/logs.rs | `chela logs` CLI subcommand — JSONL session query, agent filter, summary stats (#280). No claw-code counterpart |
 | crates/chela/src/sessions.rs | chela sessions search and show over the existing FTS5 index (#996). Written fresh. No claw-code counterpart |
+| crates/chela/src/terminal_ux.rs | terminal ease-of-use: the short `--help` page, `chela help <topic>` sections cut from the help text, the did-you-mean candidates read from the same text, and the usage-error report for a terminal (chela#424, chela#426). Written fresh. No claw-code counterpart |
 | crates/chela/src/login_cli.rs | `chela logout` subcommand — clears chela's own stored login per provider (#50). Written fresh. No claw-code counterpart |
 | crates/chela/src/mcp_cli.rs | `chela mcp` CLI subcommand — list, add, remove and offline check (#929). Written fresh. No claw-code counterpart |
 | crates/chela/src/self_test.rs | `chela --self-test` post-deploy smoke checks — /model, /status, echo task, 25 s timeout, hermetic scratch dir (#545). No claw-code counterpart |

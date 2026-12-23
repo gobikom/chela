@@ -1144,15 +1144,29 @@ fn run_framed_loop(
                     }
                 }
                 // The kernel prepends the plan notes queued since the last turn.
-                let result = if let Some((name, (user_msg, skill_context))) = skill_turn {
-                    emitter.emit_lossy(&Event::SkillLoaded { name });
-                    // The same pending edit notes and shared shell blocks a plain
-                    // prompt gets, so a skill turn is not run on stale file knowledge.
-                    let user_msg = ledger.prompt_with_shared(&user_msg);
-                    runtime.run_turn_with_skill(&user_msg, &skill_context)
-                } else {
-                    runtime.run_turn(ledger.prompt_with_shared(field("text")))
+                let (input, skill) = match skill_turn {
+                    Some((name, (user_msg, skill_context))) => {
+                        emitter.emit_lossy(&Event::SkillLoaded { name });
+                        // The same pending edit notes and shared shell blocks a plain
+                        // prompt gets, so a skill turn is not run on stale file knowledge.
+                        (ledger.prompt_with_shared(&user_msg), Some(skill_context))
+                    }
+                    None => (ledger.prompt_with_shared(field("text")), None),
                 };
+                // chela#417: held, and written by the emitter right before this prompt's
+                // first `turn_start`, so a prompt the kernel never opens a turn for
+                // (duplicate, goal-load refusal, early failure) emits no `task_start`.
+                emitter.defer_task_start(task_start_event(
+                    runtime.current_task_number(),
+                    field("text"),
+                    bundle.log_prompts,
+                    &bundle.model_for_pricing,
+                ));
+                let result = match skill {
+                    Some(skill_context) => runtime.run_turn_with_skill(&input, &skill_context),
+                    None => runtime.run_turn(input),
+                };
+                emitter.discard_deferred_task_start();
                 demux.set_turn_running(false);
                 tasks_completed += 1;
                 last_work = Instant::now();
@@ -1396,6 +1410,22 @@ fn begin_turn(
     }
     demux.set_turn_running(false);
     false
+}
+
+/// chela#417: the `task_start` for one framed prompt, as `-p` and the plain REPL emit it
+/// (`wake_source` is `None`: a framed prompt is never a wake). No `task_end` and no
+/// `archive_completed_task` follow in this mode: archiving writes an archive record to the
+/// session file and clears the task state and budget, which a framed session has never done
+/// per prompt, so the task number is per session (the kernel's current task number).
+fn task_start_event(task_number: u32, prompt: &str, log_prompts: bool, model: &str) -> Event {
+    let (prompt, prompt_truncated) = crate::truncate_prompt(prompt, log_prompts);
+    Event::TaskStart {
+        task_number,
+        prompt,
+        prompt_truncated,
+        model: Some(model.to_string()),
+        wake_source: None,
+    }
 }
 
 /// Report a finished turn. `emit_lossy` records a stdout delivery failure,
@@ -1748,6 +1778,39 @@ mod tests {
         assert_eq!(all[4]["replay"], true);
         assert!(all[2].get("replay").is_none());
         assert_eq!(all[4]["steps"], all[2]["steps"]);
+    }
+
+    /// chela#417: the `task_start` a framed prompt emits gives the plan its task number
+    /// (before this, `task` stayed `null` in session mode), and the event carries the model.
+    #[test]
+    fn framed_task_start_gives_the_plan_a_task_number() {
+        use chela_transport::plan_snapshot::StepStatus;
+        #[derive(Clone, Default)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = Capture::default();
+        let emitter = StreamEmitter::new(Box::new(capture.clone()), "t");
+        emitter.emit_lossy(&super::task_start_event(3, "hello", false, "m-1"));
+        emitter.plan_snapshot(vec![("a".into(), StepStatus::InProgress)]);
+        let out = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let events: Vec<serde_json::Value> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(events[0]["type"], "task_start");
+        assert_eq!(events[0]["task_number"], 3);
+        assert_eq!(events[0]["model"], "m-1");
+        assert!(events[0].get("prompt").is_none(), "prompt is opt-in");
+        assert_eq!(events[1]["type"], "plan");
+        assert_eq!(events[1]["task"], 3);
     }
 
     /// chela#51 M2: a secret in a build failure's detail never reaches the stderr line.

@@ -3908,10 +3908,11 @@ where
             chela_policy::Approval::Ask { .. } => PolicyDecision::Allow,
             chela_policy::Approval::Decided(decision) => decision,
         };
-        let summary = policy_input_summary(self.tool_executor.display_redactor().as_ref(), input);
+        let redactor = self.tool_executor.display_redactor();
         let (verdict, policy_id, reason) = match decision {
             PolicyDecision::Allow => {
                 let id = self.policy_engine.policy_id();
+                let summary = policy_input_summary(redactor.as_ref(), input, id);
                 self.observer
                     .on_policy_evaluated(tool, "allow", id, Some(note), Some(&summary));
                 return None;
@@ -3921,6 +3922,7 @@ where
                 ("deny_terminal", policy_id, reason)
             }
         };
+        let summary = policy_input_summary(redactor.as_ref(), input, &policy_id);
         self.observer
             .on_policy_evaluated(tool, verdict, &policy_id, Some(&reason), Some(&summary));
         self.observer.on_policy_block(&policy_id, &reason);
@@ -4046,7 +4048,10 @@ where
                     | PolicyDecision::DenyTerminal { policy_id, reason },
                 ) => Some(UserReadRefusal { policy_id, reason }),
             };
-            let summary = policy_input_summary(redactor.as_ref(), &input);
+            let summary_id = refusal
+                .as_ref()
+                .map_or_else(|| engine.policy_id(), |r| r.policy_id.as_str());
+            let summary = policy_input_summary(redactor.as_ref(), &input, summary_id);
             match refusal {
                 None => {
                     observer.on_policy_evaluated(
@@ -4977,6 +4982,7 @@ where
                         let summary = policy_input_summary(
                             self.tool_executor.display_redactor().as_ref(),
                             &bash_input,
+                            pid,
                         );
                         self.observer
                             .on_policy_evaluated("bash", v, pid, reason, Some(&summary));
@@ -7555,6 +7561,7 @@ where
                     let summary = policy_input_summary(
                         self.tool_executor.display_redactor().as_ref(),
                         &input,
+                        pid,
                     );
                     self.observer
                         .on_policy_evaluated(&tool_name, v, pid, reason, Some(&summary));
@@ -8792,7 +8799,12 @@ fn ledger_supervised(call_id: Option<&std::ffi::OsStr>) -> bool {
 fn policy_input_summary(
     redactor: Option<&chela_context::redactor::SecretRedactor>,
     input: &str,
+    policy_id: &str,
 ) -> String {
+    // chela#403: a credential-command refusal logs its class (the id), never the command.
+    if policy_id.starts_with(CREDENTIAL_COMMAND_PREFIX) {
+        return "[omitted: credential-command]".to_string();
+    }
     if input.len() > POLICY_SUMMARY_MAX_INPUT {
         return format!("[input omitted: {} bytes]", input.len());
     }
@@ -8801,6 +8813,9 @@ fn policy_input_summary(
         None => truncate_with_marker(input, 200),
     }
 }
+
+/// chela#403: policy ids of the credential-command layer, whose events omit the input.
+const CREDENTIAL_COMMAND_PREFIX: &str = "credential-command.";
 
 /// chela#1432 r1 M7: the largest input a policy summary redacts (64 KiB).
 const POLICY_SUMMARY_MAX_INPUT: usize = 64 * 1024;
@@ -25833,6 +25848,15 @@ mod policy_summary_tests {
 
         /// Drive the site with `arg` and return the summaries it reported for its tool.
         fn summaries(self, value: &str, arg: &str) -> Vec<String> {
+            self.summaries_under(value, arg, Box::new(AllowAllPolicy))
+        }
+
+        fn summaries_under(
+            self,
+            value: &str,
+            arg: &str,
+            engine: Box<dyn PolicyEngine>,
+        ) -> Vec<String> {
             let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let (name, input) = match self {
                 Self::SkillBash => ("skill", r#"{"skill":"s"}"#.to_string()),
@@ -25849,7 +25873,7 @@ mod policy_summary_tests {
                     redactor: redactor(value),
                     skill_command: arg.to_string(),
                 },
-                Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>,
+                engine,
                 vec!["system".to_string()],
             )
             .with_observer(Box::new(Summaries(seen.clone())));
@@ -25972,6 +25996,50 @@ mod policy_summary_tests {
             for summary in site.summaries(VALUE, &long) {
                 let expected: String = site.input(&long).chars().take(200).collect();
                 assert_eq!(summary, format!("{expected}…[truncated]"), "{site:?}");
+            }
+        }
+    }
+
+    /// Denies `bash` with a fixed policy id.
+    struct DenyAs(&'static str);
+    impl PolicyEngine for DenyAs {
+        fn check(
+            &self,
+            tool: &str,
+            _input: &serde_json::Value,
+            _ctx: Option<&chela_policy::PolicyContext>,
+        ) -> PolicyDecision {
+            if tool != "bash" {
+                return PolicyDecision::Allow;
+            }
+            PolicyDecision::Deny {
+                policy_id: self.0.to_string(),
+                reason: "refused".to_string(),
+            }
+        }
+        fn policy_id(&self) -> &'static str {
+            "deny-as"
+        }
+    }
+
+    /// chela#403: a `credential-command.*` refusal logs the omission marker at every bash
+    /// site, never the command text; any other id keeps the redacted, cut input.
+    #[test]
+    fn a_credential_command_refusal_logs_the_marker_not_the_command() {
+        let arg = "echo $(gh auth token)";
+        for site in [Site::HumanGate, Site::SkillBash, Site::Dispatch] {
+            let engine =
+                || Box::new(DenyAs("credential-command.gh-token")) as Box<dyn PolicyEngine>;
+            for summary in site.summaries_under(VALUE, arg, engine()) {
+                assert_eq!(summary, "[omitted: credential-command]", "{site:?}");
+                assert!(
+                    !summary.contains("gh") && !summary.contains("auth"),
+                    "{site:?}"
+                );
+            }
+            let other = Box::new(DenyAs("git-safety.push-main")) as Box<dyn PolicyEngine>;
+            for summary in site.summaries_under(VALUE, arg, other) {
+                assert_eq!(summary, site.input(arg), "{site:?}");
             }
         }
     }

@@ -1,0 +1,4 @@
+# chela#417 and chela#418 (loc_bump): session mode defers task_start to the emitter so it goes out right before a prompt's first turn_start (defer_task_start in chela-transport, task_start_event in chela), and the status bar goal and AC text are redacted before the cut (redacted_cut replaces truncate_chars). Measured with scripts/loc-gate.sh on base 696d8947 plus this change: chela 26755 to 26796, chela-transport 10506 to 10526, chela-kernel unchanged.
+[budgets]
+chela = 41
+chela-transport = 20

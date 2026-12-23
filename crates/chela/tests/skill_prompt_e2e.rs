@@ -411,3 +411,98 @@ fn the_skill_body_never_appears_in_an_event() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// chela#417: a framed turn is announced by exactly one `task_start`, before its
+/// `turn_start`, carrying the task number and the model.
+#[test]
+fn a_framed_turn_emits_one_task_start_before_turn_start() {
+    let mut session = Session::start("task-start", &[]);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "hello"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let (events, root) = session.finish();
+    let kinds = types(&events);
+    let starts: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "task_start")
+        .collect();
+    assert_eq!(starts.len(), 1, "{kinds:?}");
+    let at = |name: &str| kinds.iter().position(|k| k == name).expect(name);
+    assert!(at("task_start") < at("turn_start"), "{kinds:?}");
+    assert!(starts[0]["task_number"].as_u64().is_some_and(|n| n >= 1));
+    assert_eq!(starts[0]["model"], "claude-opus-5", "{}", starts[0]);
+    assert!(
+        starts[0].get("prompt").is_none(),
+        "prompt text is opt-in: {}",
+        starts[0]
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// chela#417: each framed turn gets its own `task_start`, each right before its turn.
+/// The task number is per session in this mode (no per-prompt archive), so it is equal.
+#[test]
+fn two_framed_turns_emit_two_task_starts() {
+    let mut session = Session::start("task-start-two", &[]);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "one"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    session.send(json!({"type": "prompt", "id": "p2", "text": "two"}));
+    session.wait_for("second turn_end", |e| e["type"] == "turn_end");
+    let (events, root) = session.finish();
+    let kinds = types(&events);
+    let numbers: Vec<u64> = events
+        .iter()
+        .filter(|e| e["type"] == "task_start")
+        .map(|e| e["task_number"].as_u64().expect("task_number"))
+        .collect();
+    assert_eq!(numbers.len(), 2, "{kinds:?}");
+    assert!(numbers[0] >= 1 && numbers[1] == numbers[0], "{numbers:?}");
+    let next_after_start: Vec<&str> = kinds
+        .windows(2)
+        .filter(|w| w[0] == "task_start")
+        .map(|w| w[1].as_str())
+        .collect();
+    assert_eq!(next_after_start, ["turn_start", "turn_start"], "{kinds:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// chela#417: an input that is refused before any turn (an unknown skill) emits no
+/// `task_start`, so every `task_start` is followed by a turn.
+#[test]
+fn a_refused_prompt_emits_no_task_start() {
+    let mut session = Session::start("task-start-refused", &[]);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "", "skill": "nope"}));
+    session.wait_for("unknown_skill", |e| {
+        e["type"] == "error" && e["code"] == "unknown_skill"
+    });
+    let (events, root) = session.finish();
+    let kinds = types(&events);
+    assert!(!kinds.iter().any(|k| k == "task_start"), "{kinds:?}");
+    assert!(!kinds.iter().any(|k| k == "turn_start"), "{kinds:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// chela#417: a duplicate prompt (kernel skip: `turn_end` only) emits no `task_start`, and
+/// every `task_start` is directly followed by a `turn_start`.
+#[test]
+fn a_duplicate_prompt_emits_no_task_start() {
+    let mut session = Session::start("task-start-dup", &[]);
+    session.send(json!({"type": "prompt", "id": "p1", "text": "same"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    session.send(json!({"type": "prompt", "id": "p2", "text": "same"}));
+    session.wait_for("duplicate turn_end", |e| {
+        e["type"] == "turn_end" && e["stop_reason"] == "duplicate_skipped"
+    });
+    let (events, root) = session.finish();
+    let kinds = types(&events);
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "task_start").count(),
+        1,
+        "{kinds:?}"
+    );
+    for (at, kind) in kinds.iter().enumerate() {
+        if kind == "task_start" {
+            assert_eq!(kinds[at + 1], "turn_start", "{kinds:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(root);
+}

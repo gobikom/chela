@@ -1,0 +1,3 @@
+# chela#424 and chela#426 (terminal help and usage errors): the new terminal_ux module (short --help page, help topics cut from the help text, did-you-mean candidates read from the help text, the usage-error report) and about 35 wiring lines in main.rs (Cli HelpTopic, its parse and arm, terminal check in the help arm and usage_failure). The logic runs before any session exists, so it cannot move to an MCP server. Measured with scripts/loc-gate.sh on base 8e1ba093 plus this change: chela 26800 to 26983.
+[budgets]
+chela = 183

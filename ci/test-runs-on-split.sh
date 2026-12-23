@@ -106,6 +106,7 @@ BENCH_PATHS = ["bench/**", "ci/**", "scripts/**", "tools/**", ".github/workflows
 BENCH_ON = {"pull_request": {"paths": BENCH_PATHS},
             "push": {"branches": ["main"], "paths": BENCH_PATHS}}
 DRAFT_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.draft == false"
+BENCH_IF = "github.event_name == 'pull_request' && github.event.pull_request.draft == false"  # chela#329
 CACHE_USES = re.compile(r"^Swatinem/rust-cache@[0-9a-f]{40}$")
 LR_ID = "linux-repeat-shard"  # the matrix job: one threaded test pass per shard, in parts
 AGG_ID = "linux-repeat"  # the aggregate job: the required check context
@@ -248,7 +249,7 @@ JOB_CONTRACT = {  # job id -> (allowed job keys, allowed job env keys, exact tim
     AGG_ID: ({"if", "needs", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 5),
     "bench-separation": ({"if", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 5),
 }
-JOB_IFS = {DRAFT_GUARD, "github.event_name == 'pull_request'", LR_IF, AGG_IF, CHECK_IF}
+JOB_IFS = {DRAFT_GUARD, BENCH_IF, LR_IF, AGG_IF, CHECK_IF}
 STEP_IFS = set()  # no step-level `if:` is in use; `save-if` is a `with:` input, not an `if:`
 STEP_KEYS = {"name", "run", "uses", "with", "env", "shell"}
 STEP_SHELLS = {"vendor verify (digest + audit share one BLOBS.sha read \u2014 chela#84)": "bash"}
@@ -375,7 +376,7 @@ JOB_PINS = {
     'check-test': '03c42b2c4f825a8ff563adf80ac10ba5f39fd57ed803147799f59853d69afdb9',
     'linux-repeat-shard': '07b441e6cae96ac9c41d22c80e990a38e4ea23373515a6db3b3154097f16742f',
     'linux-repeat': 'ca47b119130ef5c32711e5cb66a063e8cd58d43c0424a333a4f0dca0faae05a2',
-    'bench-separation': '22a6287ec143bde79e2f166f61fefb2cde3daca894f2be3194e7785464e0ee70',
+    'bench-separation': '8a5fca6f90cc528403dbc61113d6bca4f7fe011c7d1b672b0dd1af1eea3da189',
 }
 WF_PINS = {
     'on': '4d66111a10ea8102c8da15e3969ea8d447af7dfb9148a0cd3083b17fe4bcc2ba',
@@ -498,7 +499,7 @@ def check(docs):
             found.append(f"G3 {gid} draft guard changed: {(jobs.get(gid) or {}).get('if')!r}")
     if (jobs.get(CHECK_ID) or {}).get("if") != CHECK_IF:
         found.append(f"G3 check draft guard changed: {(jobs.get(CHECK_ID) or {}).get('if')!r}")
-    if (jobs.get("bench-separation") or {}).get("if") != "github.event_name == 'pull_request'":
+    if (jobs.get("bench-separation") or {}).get("if") != BENCH_IF:
         found.append("G3 bench-separation guard changed")
     # G4: gate-rules-guard keeps its one trusted trigger.
     grg = docs.get(".github/workflows/gate-rules-guard.yml") or {}
@@ -1153,6 +1154,11 @@ mutate("M88 continue-on-error as an expression", CI,
        step_set(GATES_ID, CLIPPY, "continue-on-error", "${{ github.event_name == 'push' }}"), "G11")
 mutate("M89 if: false on check-test's cargo test", CI, step_set(TEST_ID, CARGO_TEST, "if", "false"), "G11")
 mutate("M90 if: false (string) on the linux-repeat build step", CI, step_set(LR_ID, "build test binaries once", "if", "false"), "G11")
+mutate("M91a bench-separation draft clause removed (chela#329)", CI,
+       set_job("bench-separation", "if", "github.event_name == 'pull_request'"), "G3 bench-separation guard changed")
+mutate("M91b bench-separation runs on push again", CI,
+       set_job("bench-separation", "if", "github.event_name != 'pull_request' || github.event.pull_request.draft == false"),
+       "G3 bench-separation guard changed")
 mutate("M91 job if widened on bench-separation", CI, set_job("bench-separation", "if", "github.event_name != 'push'"), "G11")
 mutate("M92 RUST_TEST_THREADS in linux-repeat env", CI, job_env_add(LR_ID, "RUST_TEST_THREADS", "1"), "G11")
 mutate("M93 BASH_ENV in linux-repeat env", CI, job_env_add(LR_ID, "BASH_ENV", "/tmp/x"), "G11")

@@ -141,6 +141,29 @@ explicit override + audit contract, not silent hard-blocking:
   the agent should do when blocked" (e.g. budget cap hit → checkpoint state + handoff,
   not silent death).
 
+**Credential-command refusal (chela#403, L1).** `CredentialCommandPolicy` is always on: it sits
+in `policy_base_chain` right after git-safety, so it holds under `--policy allow-all`,
+`headless` and the approval channel, on the direct path and the agent/ bridge, for `bash` and
+`monitor_start`. It reads the command the way bash does (quotes, `$(..)`, backticks, `sh -c`,
+`eval`, heredocs, wrappers such as `env` and `timeout`, leading assignments) and refuses a
+command that would run a credential printer with the soft deny `credential-command.<class>`:
+`gh-token` (`gh auth token`, `gh auth status -t`), `git-credential` (`git credential fill`,
+`git credential-* get`), `credential-file` (`~/.git-credentials`, `.../gh/hosts.yml`,
+`.secrets/`, `/proc/*/environ`), `env-dump` (bare `env`, `printenv`, `set`, `export`,
+`declare -p`, `ps e`) and `unparsable`. The layer fails closed: a command that does not lex
+completely (unterminated quote or substitution, nesting past 4, over 64 KiB, an unterminated
+heredoc) or a script piped into a shell that cannot be read ahead of time (`curl .. | sh`) is
+refused as `unparsable` whatever it holds; a literal piped or here-doc'd into a shell
+(`echo env | sh`) is lexed with every class. Launchers (`sudo`, `timeout`, `xargs`, `ssh`,
+`find -exec`, `watch`, ...) are walked for the command they run. `credential-file` fires for
+readers and unknown commands, not for housekeeping verbs (`rm`, `mkdir`, `ls`, `git add`),
+and `gh/hosts.yml` and `/proc/*/environ` count only when anchored (`~`, `$HOME`, absolute).
+A human lifts one class with `CHELA_POLICY_OVERRIDE=credential-command.<class>`; the
+model cannot. The `policy_evaluated` event for such a refusal carries the class and the summary
+`[omitted: credential-command]`, never the command. This is a speed bump for accidents like
+agent-devops#1567, not a boundary: interpreter payloads, variable indirection and script files
+are out of scope (output redaction is chela#404, the ping-reply guard is soul-skills#476).
+
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 
 - **MILESTONE-PROVENANCE.** A milestone (`PR`, `test`, `lint`, `CI`) is set only by the
@@ -470,14 +493,15 @@ resume(session_id) -> session                           # reattach from SQLite s
     new process, also on `--continue`), bumped on every change of the steps, the
     truncation flag or the task, and never on a replay (a client replaces its copy and
     ignores a lower revision); `task` is the `task_start.task_number` the plan belongs to,
-    or `null` when no `task_start` has been seen. Outside `--session-dir` mode `task` is
-    set, because no `plan` precedes the first `task_start`; a plan restored by `--continue`
-    or a retry is held and emitted just before the first `turn_start`, so it carries the
-    number of the task that is starting. In `--session-dir` (attach) mode `task_start` is
-    never emitted (chela#417), so `task` stays `null` until that is fixed; the first
-    offer before any `turn_start` is held and goes out at that `turn_start` with `task: null`,
-    and later offers go out at once; there a client keys on the latest
-    `revision`, since every snapshot is full and the latest wins. Where `task` is set it is
+    or `null` when no `task_start` has been seen. No `plan` precedes the first `task_start`
+    (every mode, `--session-dir` included, emits one per prompt before its first
+    `turn_start`; chela#417), so `task` is set; a plan restored by `--continue` or a retry
+    is held and emitted just before the first `turn_start`, so it carries the number of
+    the task that is starting. In `--session-dir` (attach) mode the task number is per session, not per prompt: a
+    `task_start` is emitted once per prompt that reaches a turn (right before its first
+    `turn_start`; a duplicate or refused prompt emits none) and is not paired with a
+    `task_end`. A client keys a prompt's plan by `(task, revision)` and treats a new
+    `task_start` as a new prompt; the latest `revision` wins. Where `task` is set it is
     the ownership key: the latest `plan` is kept after its task ends, so a `plan`
     whose `task` is older than the current task is history, not the current plan; `turn` is
     the `turn_start.turn` iteration current when that snapshot was emitted, and a replay

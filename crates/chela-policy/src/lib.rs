@@ -7,8 +7,10 @@
 //! (L1) plus a best-effort credential-negative argument matrix (L2).
 
 pub mod child_env;
+pub mod credential_cmd;
 pub mod propose;
 
+pub use credential_cmd::CredentialCommandPolicy;
 pub use propose::{ApprovalPass, Attendance, ProposalSink, ProposePolicy, PROPOSE_POLICY_ID};
 
 /// chela#68: one definition of "this directory is a repository root". A bare `.git` entry is not
