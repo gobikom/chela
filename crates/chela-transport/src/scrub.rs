@@ -1508,6 +1508,119 @@ pub fn pattern_scrub(text: &str) -> String {
     replace_spans(text, pattern_spans(text))
 }
 
+/// chela#404: the high-confidence subset of [`PATTERNS`] labels that is also masked in text
+/// bound for the model and the session store. The heuristic shapes (auth headers, password
+/// fields, URL userinfo, JWT) stay display-only: source code the model must edit byte-exactly
+/// contains them far too often.
+const CREDENTIAL_LABELS: [&str; 6] = [
+    "github-token",
+    "gitlab-token",
+    "api-key",
+    "slack-token",
+    "aws-key-id",
+    "private-key",
+];
+
+/// Literal openers of every [`CREDENTIAL_LABELS`] shape. Text with none of them cannot hold a
+/// subset match, so [`credential_spans`] skips the regex pass (a large benign output costs
+/// one multi-needle scan).
+const CREDENTIAL_NEEDLES: [&str; 12] = [
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "sk-",
+    "xox",
+    "AKIA",
+    "ASIA",
+    "-----BEGIN",
+];
+
+/// [`pattern_spans`] reduced to [`CREDENTIAL_LABELS`]. Filtered after the full pass so the
+/// merge, JSON-escape and glue handling are the engine's own, unchanged.
+#[must_use]
+pub fn credential_spans(text: &str) -> Vec<Span> {
+    if !CREDENTIAL_NEEDLES.iter().any(|n| text.contains(n)) {
+        return Vec::new();
+    }
+    let mut spans = pattern_spans(text);
+    spans.retain(|s| CREDENTIAL_LABELS.contains(&s.label.as_str()));
+    spans
+}
+
+/// Replace every [`CREDENTIAL_LABELS`] shape in `text` with `[REDACTED:<label>]`; every other
+/// byte is unchanged. A pure function of `text`: no config, env or file read.
+#[must_use]
+pub fn credential_scrub(text: &str) -> String {
+    let spans = credential_spans(text);
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    replace_spans(text, spans)
+}
+
+/// Openers a token shape starts with (the PEM opener is handled apart).
+const TOKEN_OPENERS: [&str; 10] = [
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "sk-",
+    "xox",
+    "AKIA",
+];
+
+/// Longest trailing run [`credential_prefix_tail`] looks at.
+const TAIL_SCAN_MAX: usize = 256;
+
+/// chela#404: byte index where a trailing credential opener that does not match yet starts
+/// in `text`, or `None`. For a capture cut short (timeout, size cap): `ghp_abc` at the cut
+/// matches nothing, but the rest of the token was lost, not absent. Reads at most the last
+/// [`TAIL_SCAN_MAX`] bytes; a tail the engine already masks is not reported.
+#[must_use]
+pub fn credential_prefix_tail(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let floor = bytes.len().saturating_sub(TAIL_SCAN_MAX);
+    let mut start = bytes.len();
+    while start > floor {
+        let b = bytes[start - 1];
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut cut = None;
+    // A run that hit the scan floor is longer than any unmatched opener.
+    if start > floor || floor == 0 {
+        let run = &text[start..];
+        let is_opener_front = run.len() >= 2
+            && TOKEN_OPENERS
+                .iter()
+                .any(|o| o.starts_with(run) || run.starts_with(o))
+            && credential_scrub(run) == run;
+        if is_opener_front {
+            cut = Some(start);
+        }
+    }
+    // `-----BEGIN` cut mid-opener (the whole-key rule masks it once complete).
+    let pem = "-----BEGIN";
+    for len in (5..=pem.len().min(bytes.len())).rev() {
+        if text.is_char_boundary(bytes.len() - len) && pem.starts_with(&text[bytes.len() - len..]) {
+            let at = bytes.len() - len;
+            cut = Some(cut.map_or(at, |c: usize| c.min(at)));
+            break;
+        }
+    }
+    cut
+}
+
 /// W3-B (chela#1376): a password-type key (as [`is_password_type_key`]) with a `:`
 /// separator: JSON `"password": "v"`, YAML `password: v`. Blanks may surround the `:`, an
 /// optional (escaped) quote closes the key (`cq`), and the separator itself ends the key
@@ -4942,5 +5055,153 @@ mod tests {
             hidden(&input, v);
         }
         stays("token: abc\nnext: ok");
+    }
+
+    // ---- chela#404: the credential subset -----------------------------------------------
+
+    /// One synthetic token per subset kind, built at runtime (no literal token in source).
+    fn credential_kinds() -> Vec<(String, &'static str)> {
+        let a = |n: usize| "J9".repeat(n / 2 + 1)[..n].to_string();
+        vec![
+            (format!("ghp_{}", a(36)), "github-token"),
+            (format!("gho_{}", a(36)), "github-token"),
+            (format!("ghu_{}", a(36)), "github-token"),
+            (format!("ghs_{}", a(36)), "github-token"),
+            (format!("ghr_{}", a(36)), "github-token"),
+            (format!("github_pat_{}", a(22)), "github-token"),
+            (format!("glpat-{}", a(20)), "gitlab-token"),
+            (format!("sk-ant-{}", a(40)), "api-key"),
+            (format!("sk-proj-{}", a(40)), "api-key"),
+            (format!("sk-{}", a(40)), "api-key"),
+            (format!("xoxb-{}", a(24)), "slack-token"),
+            (format!("AKIA{}", "Q7".repeat(8)), "aws-key-id"),
+            (format!("ASIA{}", "Q7".repeat(8)), "aws-key-id"),
+        ]
+    }
+
+    #[test]
+    fn credential_scrub_masks_every_subset_kind_with_the_engine_label() {
+        for (token, label) in credential_kinds() {
+            let out = credential_scrub(&format!("before {token} after"));
+            assert_eq!(out, format!("before [REDACTED:{label}] after"), "{label}");
+        }
+    }
+
+    #[test]
+    fn credential_scrub_masks_a_pem_block_and_an_unterminated_one() {
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(3);
+        let whole =
+            format!("x\n-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\ny");
+        assert_eq!(credential_scrub(&whole), "x\n[REDACTED:private-key]\ny");
+        let open = format!("x\n-----BEGIN PRIVATE KEY-----\n{body}");
+        let out = credential_scrub(&open);
+        assert!(out.starts_with("x\n[REDACTED:private-key]"), "{out}");
+        assert!(!out.contains(&body[..20]), "{out}");
+    }
+
+    #[test]
+    fn credential_scrub_leaves_the_heuristic_shapes_to_display() {
+        // These are masked by `pattern_scrub` for display; the model path keeps them.
+        let jwt = format!(
+            "eyJ{}.eyJ{}.{}",
+            "a".repeat(20),
+            "b".repeat(20),
+            "c".repeat(20)
+        );
+        for text in [
+            format!("password=hunter2hunter2 {jwt}"),
+            "https://user:passw0rd@example.com/x".to_string(),
+            "Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ1Ng==".to_string(),
+            "api_key: not-a-credential-shape".to_string(),
+        ] {
+            assert_eq!(credential_scrub(&text), text);
+        }
+    }
+
+    #[test]
+    fn credential_scrub_glued_back_to_back_and_json_escaped() {
+        let kinds = credential_kinds();
+        let (g, _) = &kinds[0];
+        let (s, _) = &kinds[7];
+        assert_eq!(
+            credential_scrub(&format!("x={g}")),
+            "x=[REDACTED:github-token]"
+        );
+        let both = credential_scrub(&format!("{g} {s}"));
+        assert_eq!(both, "[REDACTED:github-token] [REDACTED:api-key]");
+        // Two tokens with no separator are one run (`_` is a token character).
+        let glued = credential_scrub(&format!("{g}{g}"));
+        assert!(!glued.contains("J9J9J9"), "{glued}");
+        // A token inside a JSON string, newline escaped as text.
+        let json = format!("{{\"out\":\"line\\n{g}\\nnext\"}}");
+        let out = credential_scrub(&json);
+        assert!(!out.contains(g.as_str()), "{out}");
+        assert!(out.contains("[REDACTED:github-token]"), "{out}");
+    }
+
+    #[test]
+    fn credential_scrub_keeps_look_alikes_byte_exact() {
+        for text in [
+            "short sk-abc and sk-learn and task-runner-xyz-with-many-lowercase-words",
+            "ghp_short gho_ ghx_0123456789012345678901234567890123456789",
+            "git sha 0123456789abcdef0123456789abcdef01234567",
+            "uuid 123e4567-e89b-42d3-a456-426614174000",
+            "ASIAPACIFICREGIONCODES12345 is a word",
+            "base64 dGhpcyBpcyBub3QgYSBzZWNyZXQgdmFsdWUgYXQgYWxs==",
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+            "",
+        ] {
+            assert_eq!(credential_scrub(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn credential_prefix_tail_finds_a_cut_opener() {
+        let cases: [(&str, Option<usize>); 12] = [
+            ("out ghp_abcdefghij", Some(4)),
+            ("out gh", Some(4)),
+            ("out github_pat_AbC", Some(4)),
+            ("out sk-ant-abc", Some(4)),
+            ("out sk", Some(4)),
+            ("out xoxb-12", Some(4)),
+            ("out AKIAQ7Q7", Some(4)),
+            ("out glpat-abc", Some(4)),
+            ("line\n-----BEG", Some(5)),
+            ("ordinary output", None),
+            ("ends with newline ghp_abc\n", None),
+            ("a git sha 0123456789abcdef", None),
+        ];
+        for (text, want) in cases {
+            assert_eq!(credential_prefix_tail(text), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn credential_prefix_tail_ignores_a_tail_already_masked_and_long_runs() {
+        // A complete token is the scrub's job, not the tail guard's.
+        let (token, _) = credential_kinds().remove(0);
+        assert_eq!(credential_prefix_tail(&format!("x {token}")), None);
+        // A run longer than the scan window is not an opener cut.
+        let long = format!("{} {}", "q", "z".repeat(TAIL_SCAN_MAX * 2));
+        assert_eq!(credential_prefix_tail(&long), None);
+        // Multi-byte text before the tail does not panic the boundary math.
+        assert_eq!(credential_prefix_tail("\u{e9}\u{e9}\u{e9} ghp_ab"), Some(7));
+    }
+
+    #[test]
+    fn credential_scrub_one_mib_benign_stays_fast_and_exact() {
+        let line = "fn main() { let x = 0123456789abcdef; // plain source line\n";
+        let blob = line.repeat((1 << 20) / line.len());
+        let start = std::time::Instant::now();
+        let out = credential_scrub(&blob);
+        let took = start.elapsed();
+        assert_eq!(out, blob);
+        assert!(took < SMALL_BOUND, "{took:?}");
+        // With one opener present the full engine runs: still bounded, still exact elsewhere.
+        let with_token = format!("{blob}{}", credential_kinds().remove(0).0);
+        let start = std::time::Instant::now();
+        let out = credential_scrub(&with_token);
+        assert!(start.elapsed() < HANG_BOUND);
+        assert!(out.ends_with("[REDACTED:github-token]") && out.starts_with(line));
     }
 }

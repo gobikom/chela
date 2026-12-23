@@ -1804,6 +1804,11 @@ fn redact_output(
             r.redact_with_incomplete_guard(&stdout, is_incomplete),
             r.redact_with_incomplete_guard(&stderr, is_incomplete),
         ),
+        // chela#404: no secret loaded, but a cut capture may still end in a credential opener.
+        _ if is_incomplete => (
+            SecretRedactor::incomplete_credential_guard(&stdout),
+            SecretRedactor::incomplete_credential_guard(&stderr),
+        ),
         _ => (stdout, stderr),
     }
 }
@@ -6284,5 +6289,102 @@ mod tests {
         assert!(ended);
         assert_eq!(reaps, 1);
         assert_eq!(*errnos.borrow(), Vec::<i32>::new());
+    }
+
+    // ---- chela#404: shapes reach the model masked, with no secret configured -----------------
+
+    use super::redact_output;
+    use chela_context::redactor::SecretRedactor;
+    use std::collections::HashMap;
+
+    fn token404() -> String {
+        format!("ghp_{}", "J".repeat(36))
+    }
+
+    #[test]
+    fn a_bash_result_token_is_masked_before_the_model_sees_it() {
+        let _cwd_guard = crate::test_env_lock();
+        let mut request = input("printf '%s' \"$CHELA404_TOKEN\"");
+        request.extra_env = Some(HashMap::from([("CHELA404_TOKEN".to_string(), token404())]));
+        // No exact-value redactor: nothing is configured, the case of the #1567 incident.
+        request.redactor = None;
+        let output = execute_bash(request).expect("bash command should execute");
+        assert_eq!(output.stdout, token404(), "bash itself reports what ran");
+        // The session constructor is the ingest point every tool result passes through.
+        let message =
+            chela_context::ConversationMessage::tool_result("tu", "bash", output.stdout, false);
+        let text = message.plain_text();
+        assert!(!text.contains(&token404()), "{text}");
+        assert!(text.contains("[REDACTED:github-token]"), "{text}");
+    }
+
+    #[test]
+    fn redact_output_cuts_a_cut_credential_opener_with_no_secret_loaded() {
+        let (out, err) = redact_output(
+            &None,
+            "ok\nghp_abcdefghij".into(),
+            "warn sk-ant-ab".into(),
+            true,
+        );
+        let notice = chela_context::redactor::INCOMPLETE_GUARD_NOTICE;
+        assert_eq!(out, format!("ok\n\n{notice}"));
+        assert_eq!(err, format!("warn \n{notice}"));
+        // A complete capture is untouched, a plain tail is untouched.
+        let (out, _) = redact_output(&None, "ok\nghp_abcdefghij".into(), String::new(), false);
+        assert_eq!(out, "ok\nghp_abcdefghij");
+        let (out, _) = redact_output(&None, "ok\nplain tail".into(), String::new(), true);
+        assert_eq!(out, "ok\nplain tail");
+    }
+
+    #[test]
+    fn redact_output_with_an_empty_redactor_still_guards_the_tail() {
+        let empty = Some(SecretRedactor::new(&HashMap::new()));
+        let (out, _) = redact_output(&empty, "x ghp_ab".into(), String::new(), true);
+        assert!(
+            out.ends_with(chela_context::redactor::INCOMPLETE_GUARD_NOTICE),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_timed_out_bash_capture_ending_in_a_token_front_is_cut() {
+        let _cwd_guard = crate::test_env_lock();
+        let mut request = input("printf 'built\\n'; printf 'ghp_%s' abcdefghij; sleep 60");
+        request.timeout = Some(PARTIAL_OUTPUT_TIMEOUT_MS);
+        let output = execute_bash(request).expect("bash command should execute");
+        assert!(output.interrupted);
+        assert!(
+            !output.stdout.contains("ghp_abcdefghij"),
+            "{:?}",
+            output.stdout
+        );
+        assert!(output.stdout.starts_with("built"), "{:?}", output.stdout);
+        assert!(
+            output
+                .stdout
+                .contains(chela_context::redactor::INCOMPLETE_GUARD_NOTICE),
+            "{:?}",
+            output.stdout
+        );
+    }
+
+    #[test]
+    fn a_configured_secret_and_a_shape_in_one_output_both_get_their_marker() {
+        let r = SecretRedactor::new(&HashMap::from([(
+            "DEPLOY".to_string(),
+            "zz-deploy-secret-value-0123".to_string(),
+        )]));
+        let (out, _) = redact_output(
+            &Some(r),
+            format!("a zz-deploy-secret-value-0123 b {}", token404()),
+            String::new(),
+            false,
+        );
+        let message = chela_context::ConversationMessage::tool_result("tu", "bash", out, false);
+        let text = message.plain_text();
+        assert!(
+            text.ends_with("a [REDACTED:DEPLOY] b [REDACTED:github-token]"),
+            "{text}"
+        );
     }
 }

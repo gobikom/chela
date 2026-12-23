@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 const REDACTION_MARKER_PREFIX: &str = "[REDACTED:";
 const REDACTION_MARKER_SUFFIX: &str = "]";
-const INCOMPLETE_GUARD_NOTICE: &str = "[output truncated — potential secret boundary]";
+pub const INCOMPLETE_GUARD_NOTICE: &str = "[output truncated — potential secret boundary]";
 /// chela#1142: rows a tool-result preview shows.
 pub const PREVIEW_LINES: usize = 3;
 /// chela#1142: a larger source is not previewed (`Preview::Unavailable`), bounding the
@@ -744,10 +744,13 @@ impl SecretRedactor {
     /// any trailing text that could be the prefix of a known secret value.
     pub fn redact_with_incomplete_guard(&self, text: &str, is_incomplete: bool) -> String {
         let redacted = self.redact(text);
-        if !is_incomplete || self.entries.is_empty() {
+        if !is_incomplete {
             return redacted;
         }
-        match self.longest_suffix_prefix_overlap(&redacted) {
+        // chela#404: the known-value tail and the credential-opener tail; cut at the earlier.
+        let known = self.longest_suffix_prefix_overlap(&redacted);
+        let shape = chela_transport::scrub::credential_prefix_tail(&redacted);
+        match known.into_iter().chain(shape).min() {
             Some(safe_end) => {
                 let mut truncated = redacted[..safe_end].to_string();
                 truncated.push('\n');
@@ -755,6 +758,20 @@ impl SecretRedactor {
                 truncated
             }
             None => redacted,
+        }
+    }
+
+    /// chela#404: [`Self::redact_with_incomplete_guard`] for a capture with no secret loaded
+    /// (no exact-value pass; only the credential-opener tail is cut).
+    pub fn incomplete_credential_guard(text: &str) -> String {
+        match chela_transport::scrub::credential_prefix_tail(text) {
+            Some(safe_end) => {
+                let mut truncated = text[..safe_end].to_string();
+                truncated.push('\n');
+                truncated.push_str(INCOMPLETE_GUARD_NOTICE);
+                truncated
+            }
+            None => text.to_string(),
         }
     }
 
@@ -2988,5 +3005,32 @@ mod tests {
             None
         );
         assert_eq!(r.folded_overlap_start("nothing here\n"), None);
+    }
+
+    // ---- chela#404: the guard also cuts a cut credential opener -----------------------------
+
+    #[test]
+    fn guard_cuts_a_partial_credential_opener_with_a_known_secret_loaded() {
+        let r = SecretRedactor::new(&HashMap::from([(
+            "DEPLOY".to_string(),
+            "zz-deploy-secret-value-0123".to_string(),
+        )]));
+        let partial = "built ok\nusing ghp_abcdefghij";
+        let cut = r.redact_with_incomplete_guard(partial, true);
+        assert_eq!(cut, format!("built ok\nusing \n{INCOMPLETE_GUARD_NOTICE}"));
+        // Complete capture: nothing is cut.
+        assert_eq!(r.redact_with_incomplete_guard(partial, false), partial);
+        // The earlier of the two tails wins.
+        let both = "ghp_abcdefghij zz-deploy-se";
+        let cut = r.redact_with_incomplete_guard(both, true);
+        assert_eq!(cut, format!("ghp_abcdefghij \n{INCOMPLETE_GUARD_NOTICE}"));
+    }
+
+    #[test]
+    fn credential_guard_without_a_secret_cuts_only_an_opener_tail() {
+        let cut = SecretRedactor::incomplete_credential_guard("ok\nkey sk-ant-ab");
+        assert_eq!(cut, format!("ok\nkey \n{INCOMPLETE_GUARD_NOTICE}"));
+        let plain = "no credential here, ends mid word wor";
+        assert_eq!(SecretRedactor::incomplete_credential_guard(plain), plain);
     }
 }
