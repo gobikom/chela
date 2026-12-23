@@ -131,7 +131,7 @@ EXTERNAL_TOOLS="jq yq"
 #                                and hard-fails without it, so it is not listed.)
 #   test-ci-provision.sh         its self-test: bash + coreutils (sed, grep) over stubs in
 #                                scratch dirs; no python, no network, no sudo.
-#   test-ci-test-parts.sh        self-test of the linux-repeat package partition (chela#43):
+#   test-ci-test-parts.sh        self-test of the linux-repeat target-kind split (chela#43):
 #                                bash + cargo + python3 STANDARD LIBRARY only (json over
 #                                `cargo metadata --no-deps` output). No third-party module, no
 #                                jq/yq, no network; a missing cargo or python3 exits 2 (harness),

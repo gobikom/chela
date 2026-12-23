@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
-# Self-test of scripts/ci-test-parts.sh, the package partition behind ci.yml's
-# `linux-repeat-shard` parts (chela#43, Invariant I3: the partition is checked, not assumed).
+# Self-test of scripts/ci-test-parts.sh, the target-kind split behind ci.yml's
+# `linux-repeat-shard` parts (chela#43, Invariant I3: the split is checked, not assumed).
 #
-#   C1  the real workspace (cargo metadata, no fixture) is a complete partition, and the
-#       parts printed by `packages` are disjoint and add up to every workspace member
-#   C2  a new workspace member in no part fails (exit 1, names the member)
-#   C3  a workspace member that was removed while the table still names it fails (exit 1)
-#   C4  a package dropped from the table fails against the REAL workspace (the simulation of
-#       "a target is dropped": the table is edited, the metadata is real)
-#   C5  a package in two parts, a package twice in one part, an empty part, a missing or extra
-#       part number, a malformed row each fail (exit 1)
-#   C6  `packages` refuses every part that is not K/PARTS with 1 <= K <= PARTS (exit 2, prints
-#       nothing on stdout), and refuses to print for a table that is not a partition
-#   C7  unreadable, missing or empty metadata fails (never an "ok" over zero members)
-#   C9  a feature edge crossing parts (a member's features under `-p` differ from `--workspace`)
-#       fails; fixtures; the check's own mutation proof
-#   C8  mutation proof: the script itself is weakened one check at a time; each weakened copy
-#       must FAIL the negative case that the check exists for (a check no row notices is dead)
+#   C1  the real workspace (cargo metadata, no fixture) is covered by the table, and `invocations`
+#       prints, over both parts, exactly --lib --bins / --test * --examples / --doc, each once
+#   C2  a new target of a kind no part selects (a bench with test=true, a made-up kind) fails and
+#       is named; a bench with test=false and a build script do not
+#   C3  a table that drops a flag the workspace needs fails against the REAL metadata:
+#       `--bins` dropped (the simulation of "a target kind is dropped"), `--lib`, `--test *`
+#   C4  a table that runs something twice or less than the workspace fails: --doc doubled, a flag in
+#       two parts, a flag twice in one part, no --doc, --doc combined with another flag, --skip or
+#       --package or `--test foo` in the table, an empty part, a part-number gap, a malformed row
+#   C5  `invocations` refuses every part that is not K/PARTS with 1 <= K <= PARTS (exit 2, nothing
+#       on stdout), and prints nothing for a table that is not a cover
+#   C6  unreadable, missing or empty metadata fails (never an "ok" over zero members)
+#   C7  mutation proof: the script itself is weakened one check at a time; each weakened copy must
+#       PASS the negative case that the check exists for (a check no row notices is dead)
+#   C8  the union of the parts' selections is the whole of `cargo test --workspace`: the test
+#       lists (`-- --list`) of plain --workspace and of the three invocations are the same multiset
+#       (count and names), with no overlap. Slow (it builds the test binaries): runs only with
+#       CI_TEST_PARTS_LISTS=1, which is how the numbers in the PR were measured.
 #
 # Needs bash, python3 (standard library) and cargo. No network, no third-party module.
 # Exit codes: 0 = all rows pass, 1 = a row failed, 2 = this test could not run.
@@ -81,193 +84,156 @@ PY
 
 # --- C1: the real workspace ---------------------------------------------------------------
 if run "$SCRIPT" 0 check; then
-  if grep -q '^CI-TEST-PARTS ok: ' <<<"$OUT"; then pass "C1 check: the real workspace is a complete partition ($OUT)"
+  if grep -q '^CI-TEST-PARTS ok: ' <<<"$OUT"; then pass "C1 check: the real workspace is covered ($OUT)"
   else fail "C1 check: exit 0 without the ok line: $OUT"; fi
-else fail "C1 check: the real workspace is not a partition (exit $RUN_GOT): $OUT"; fi
-ALLP=""
+else fail "C1 check: the real workspace is not covered (exit $RUN_GOT): $OUT"; fi
+ALL=""
 for k in 1 2; do
-  if run "$SCRIPT" 0 packages "$k/2"; then
-    names=$(awk 'NR % 2 == 0' <<<"$OUT"); flags=$(awk 'NR % 2 == 1' <<<"$OUT" | sort -u)
-    if [ "$flags" != "-p" ]; then fail "C1 packages $k/2: not -p/<name> pairs: $OUT"; continue; fi
-    ALLP="$ALLP$names"$'\n'
-  else fail "C1 packages $k/2: exit $RUN_GOT: $OUT"; fi
+  if run "$SCRIPT" 0 invocations "$k/2"; then ALL="$ALL$OUT"$'\n'
+  else fail "C1 invocations $k/2: exit $RUN_GOT: $OUT"; fi
 done
-if [ "$(printf '%s' "$ALLP" | grep -c .)" -eq "$(printf '%s\n' "$ALLP" | grep . | sort -u | wc -l | tr -d ' ')" ] \
-  && [ "$(printf '%s\n' "$ALLP" | grep . | sort)" = "$MEMBERS" ]; then
-  pass "C1 packages: parts 1/2 and 2/2 are disjoint and together are exactly the $(wc -l <<<"$MEMBERS" | tr -d ' ') workspace members"
-else fail "C1 packages: the parts do not add up to the workspace members: got [$(echo $ALLP)] want [$(echo $MEMBERS)]"; fi
+if [ "$ALL" = "$(printf '%s\n' '--lib --bins' '--test * --examples' '--doc')"$'\n' ]; then
+  pass "C1 invocations: the parts print --lib --bins, --test * --examples and --doc, each once, in order"
+else fail "C1 invocations: unexpected selections: [$ALL]"; fi
 
-# --- C2/C3/C7: metadata gaps ---------------------------------------------------------------
-meta_edit "$SCRATCH/new.json" 'd["packages"].append(dict(d["packages"][0], name="chela-newcrate"))'
-if run "$SCRIPT" 1 check --metadata "$SCRATCH/new.json"; then
-  if grep -q 'chela-newcrate is in no part' <<<"$OUT"; then pass "C2 a new workspace member in no part fails and is named"
+# --- C2: a target kind no part selects ----------------------------------------------------
+meta_edit "$SCRATCH/bench.json" 'd["packages"][0]["targets"].append({"name": "newbench", "kind": ["bench"], "test": True})'
+if run "$SCRIPT" 1 check --metadata "$SCRATCH/bench.json"; then
+  if grep -q "target newbench of .* has kind 'bench', which no part selects" <<<"$OUT"; then pass "C2 a bench with test=true (run by cargo test, selected by no part) fails and is named"
   else fail "C2 wrong message: $OUT"; fi
-else fail "C2 a new member did not fail (exit $RUN_GOT): $OUT"; fi
-meta_edit "$SCRATCH/gone.json" 'd["packages"] = [p for p in d["packages"] if p["name"] != "chela-kernel"]'
-if run "$SCRIPT" 1 check --metadata "$SCRATCH/gone.json"; then
-  if grep -q 'names chela-kernel, which is not a workspace member' <<<"$OUT"; then pass "C3 a table package that left the workspace fails and is named"
-  else fail "C3 wrong message: $OUT"; fi
-else fail "C3 a removed member did not fail (exit $RUN_GOT): $OUT"; fi
-echo '{"packages": []}' > "$SCRATCH/empty.json"
-if run "$SCRIPT" 1 check --metadata "$SCRATCH/empty.json"; then pass "C7 zero workspace members fails (never an ok over nothing)"
-else fail "C7 empty metadata: exit $RUN_GOT, expected 1: $OUT"; fi
-echo 'not json' > "$SCRATCH/bad.json"
-if run "$SCRIPT" 2 check --metadata "$SCRATCH/bad.json"; then pass "C7 unreadable metadata fails closed (exit 2)"
-else fail "C7 unreadable metadata: exit $RUN_GOT, expected 2"; fi
-if run "$SCRIPT" 2 check --metadata "$SCRATCH/does-not-exist.json"; then pass "C7 a missing metadata file fails closed (exit 2)"
-else fail "C7 a missing metadata file: exit $RUN_GOT, expected 2"; fi
+else fail "C2 an unselected bench did not fail (exit $RUN_GOT): $OUT"; fi
+meta_edit "$SCRATCH/kind.json" 'd["packages"][0]["targets"].append({"name": "odd", "kind": ["frobnicate"], "test": True})'
+if run "$SCRIPT" 1 check --metadata "$SCRATCH/kind.json"; then
+  if grep -q "has kind 'frobnicate'" <<<"$OUT"; then pass "C2 a made-up target kind fails and is named (a new kind cannot silently fall out)"
+  else fail "C2 wrong message: $OUT"; fi
+else fail "C2 an unknown kind did not fail (exit $RUN_GOT): $OUT"; fi
+meta_edit "$SCRATCH/ok-extra.json" 'd["packages"][0]["targets"] += [{"name": "b", "kind": ["bench"], "test": False}, {"name": "build-script-build", "kind": ["custom-build"], "test": False}, {"name": "ex", "kind": ["example"], "test": False}, {"name": "pm", "kind": ["proc-macro"], "test": True}]'
+if run "$SCRIPT" 0 check --metadata "$SCRATCH/ok-extra.json"; then pass "C2 a bench with test=false, a build script, an example and a proc-macro need no flag beyond the table"
+else fail "C2 extra benign targets: exit $RUN_GOT: $OUT"; fi
 
-# --- C4: a package dropped from the table, real workspace -----------------------------------
-mutant drop 's.replace("chela-context chela-kernel chela-hooks", "chela-context chela-hooks", 1)'
+# --- C3: a flag dropped from the table, real metadata -------------------------------------
+mutant drop 's.replace("1 --lib --bins\n", "1 --lib\n", 1)'
 if run "$MUT" 1 check; then
-  if grep -q 'workspace member chela-kernel is in no part' <<<"$OUT"; then pass "C4 a package dropped from the table fails against the real workspace"
-  else fail "C4 wrong message: $OUT"; fi
-else fail "C4 dropping chela-kernel from the table did not fail (exit $RUN_GOT): $OUT"; fi
+  if grep -q "has kind 'bin', which no part selects" <<<"$OUT"; then pass "C3 --bins dropped from the table fails against the real workspace and names the bin targets"
+  else fail "C3 wrong message: $OUT"; fi
+else fail "C3 dropping --bins did not fail (exit $RUN_GOT): $OUT"; fi
 DROP_MUT=$MUT
+mutant drop-lib 's.replace("1 --lib --bins\n", "1 --bins\n", 1)'
+if run "$MUT" 1 check && grep -q "has kind 'lib', which no part selects" <<<"$OUT"; then pass "C3 --lib dropped fails (lib unit tests would never run)"
+else fail "C3 dropping --lib: exit $RUN_GOT: $OUT"; fi
+mutant drop-test 's.replace("2 --test * --examples\n", "2 --examples\n", 1)'
+if run "$MUT" 1 check && grep -q "has kind 'test', which no part selects" <<<"$OUT"; then pass "C3 --test '*' dropped fails (integration tests would never run)"
+else fail "C3 dropping --test: exit $RUN_GOT: $OUT"; fi
 
-# Every package moved into part 1, so the only thing wrong with the table is the empty part 2.
-EMPTY_PART_EDIT='s.replace("2 chela chela-context chela-kernel chela-hooks chela-orchestrate chela-store", "2", 1).replace("1 chela-tools", "1 chela chela-context chela-kernel chela-hooks chela-orchestrate chela-store chela-tools", 1)'
-
-# --- C5: table shapes -----------------------------------------------------------------------
+# --- C4: a table that runs something twice or less ------------------------------------------
 case_table() { # case_table <name> <python expr> <expected text>
   mutant "$1" "$2"
   if run "$MUT" 1 check --metadata "$REAL_META"; then
-    if grep -qF -- "$3" <<<"$OUT"; then pass "C5 $1 fails: $3"
-    else fail "C5 $1: wrong message (wanted '$3'): $OUT"; fi
-  else fail "C5 $1 did not fail (exit $RUN_GOT): $OUT"; fi
+    if grep -qF -- "$3" <<<"$OUT"; then pass "C4 $1 fails: $3"
+    else fail "C4 $1: wrong message (wanted '$3'): $OUT"; fi
+  else fail "C4 $1 did not fail (exit $RUN_GOT): $OUT"; fi
 }
-case_table two-parts 's.replace("2 chela chela-context", "2 chela chela-tools chela-context", 1)' 'chela-tools is in part 1 and part 2'
-case_table twice-in-part 's.replace("1 chela-tools ", "1 chela-tools chela-tools ", 1)' 'package chela-tools is listed twice in part 1'
-case_table empty-part "$EMPTY_PART_EDIT" 'part 2 has no package'
-case_table part-number-gap 's.replace("\n2 chela ", "\n3 chela ", 1)' 'the parts are [1, 3], must be exactly 1..2'
-case_table extra-part 's.replace("\n2 chela ", "\n3 chela-newx\n2 chela ", 1)' 'the parts are [1, 2, 3], must be exactly 1..2'
-case_table malformed-row 's.replace("\n2 chela ", "\nx chela ", 1)' "is not '<part number> <package>...'"
-case_table unknown-package 's.replace("1 chela-tools ", "1 chela-tools chela-ghost ", 1)' 'names chela-ghost, which is not a workspace member'
+case_table doc-doubled 's.replace("2 --doc\n", "2 --doc\n1 --doc\n", 1)' 'flag --doc is in part 2 and part 1: it would run twice'
+case_table doc-twice-in-part 's.replace("2 --doc\n", "2 --doc\n2 --doc\n", 1)' 'flag --doc is listed twice in part 2'
+case_table bins-twice 's.replace("2 --doc\n", "2 --doc\n2 --bins\n", 1)' 'flag --bins is in part 1 and part 2: it would run twice'
+case_table no-doc 's.replace("2 --doc\n", "", 1)' 'no part runs the doctests (--doc)'
+case_table doc-combined 's.replace("2 --doc\n", "2 --doc --examples\n", 1).replace("2 --test * --examples", "2 --test *", 1)' '--doc cannot be combined with another target flag'
+case_table skip-in-table 's.replace("1 --lib --bins\n", "1 --lib --bins --skip\n", 1)' "'--skip' is not one of"
+case_table package-in-table 's.replace("1 --lib --bins\n", "1 --lib --bins --package\n", 1)' "'--package' is not one of"
+case_table test-named 's.replace("2 --test * --examples", "2 --test foo --examples", 1)' "--test must be followed by '*'"
+case_table empty-part 's.replace("2 --test * --examples\n2 --doc\n", "", 1)' 'the parts are [1], must be exactly 1..2'
+case_table part-number-gap 's.replace("\n2 --test", "\n3 --test", 1).replace("\n2 --doc", "\n3 --doc", 1)' 'the parts are [1, 3], must be exactly 1..2'
+case_table malformed-row 's.replace("\n2 --test", "\nx --test", 1)' "is not '<part number> <flag>...'"
+case_table all-in-one-part 's.replace("\n2 --test * --examples\n2 --doc\n", "\n1 --test * --examples\n1 --doc\n", 1)' 'the parts are [1], must be exactly 1..2'
 
-# --- C6: `packages` refuses a bad part and a bad table ------------------------------------
+# --- C5: `invocations` refuses a bad part and a bad table ------------------------------------
 for bad in 0/2 3/2 1/3 1/1 2/3 "" 1 /2 1/ a/b 01/2 1/02 -1/2 "1/2 " "1/2/2" 1.0/2 "1 /2" '$(id)/2'; do
   CASES=$((CASES + 1))
   got=0
-  OUT=$(bash "$SCRIPT" packages "$bad" 2>/dev/null) || got=$?
-  if [ "$got" -ne 2 ] || [ -n "$OUT" ]; then fail "C6 part '$bad': exit $got with stdout [$OUT], expected exit 2 and no stdout"; fi
+  OUT=$(bash "$SCRIPT" invocations "$bad" 2>/dev/null) || got=$?
+  if [ "$got" -ne 2 ] || [ -n "$OUT" ]; then fail "C5 part '$bad': exit $got with stdout [$OUT], expected exit 2 and no stdout"; fi
 done
-pass "C6 packages refuses 0/2 3/2 1/3 1/1 2/3 '' 1 /2 1/ a/b 01/2 1/02 -1/2 '1/2 ' 1/2/2 1.0/2 and a command substitution: exit 2, nothing on stdout"
+pass "C5 invocations refuses 0/2 3/2 1/3 1/1 2/3 '' 1 /2 1/ a/b 01/2 1/02 -1/2 '1/2 ' 1/2/2 1.0/2 and a command substitution: exit 2, nothing on stdout"
 CASES=$((CASES + 1))
 got=0
-OUT=$(bash "$DROP_MUT" packages 1/2 2>/dev/null) || got=$?
-if [ "$got" -eq 1 ] && [ -z "$OUT" ]; then pass "C6 packages prints nothing for a table that is not a partition (exit 1)"
-else fail "C6 packages over a broken table: exit $got, stdout [$OUT]"; fi
-CASES=$((CASES + 1))
+OUT=$(bash "$DROP_MUT" invocations 1/2 2>/dev/null) || got=$?
+if [ "$got" -eq 1 ] && [ -z "$OUT" ]; then pass "C5 invocations prints nothing for a table that does not cover the workspace (exit 1)"
+else fail "C5 invocations over a broken table: exit $got, stdout [$OUT]"; fi
 got=0
 OUT=$(bash "$SCRIPT" 2>/dev/null) || got=$?
-[ "$got" -eq 2 ] && pass "C6 no argument is a usage error (exit 2)" || fail "C6 no argument: exit $got"
+[ "$got" -eq 2 ] && pass "C5 no argument is a usage error (exit 2)" || fail "C5 no argument: exit $got"
 got=0
 OUT=$(bash "$SCRIPT" bogus 2>/dev/null) || got=$?
-[ "$got" -eq 2 ] && pass "C6 an unknown command is a usage error (exit 2)" || fail "C6 unknown command: exit $got"
-
-# --- C8: mutation proof of the script's own checks -----------------------------------------
-# Each weakened copy removes one check; the negative case that check exists for must then
-# PASS (exit 0) where the real script fails it. A mutant that still fails means no row notices.
-weak() { # weak <name> <python expr> <negative: table|new|gone> <what the check does>
-  mutant "weak-$1" "$2"
-  local meta=$REAL_META
-  case "$3" in
-    new) meta="$SCRATCH/new.json" ;;
-    gone) meta="$SCRATCH/gone.json" ;;
-    empty) meta="$SCRATCH/empty.json" ;;
-  esac
-  CASES=$((CASES + 1))
-  got=0
-  OUT=$(bash "$MUT" check --metadata "$meta" 2>/dev/null) || got=$?
-  if [ "$got" -eq 0 ]; then pass "C8 mutation '$1' (removes: $4) is caught: the negative case now passes where the real script fails"
-  else fail "C8 mutation '$1' is NOT caught: the weakened script still fails the negative case (exit $got): $OUT"; fi
-}
-weak no-unassigned-check 's.replace("if name not in placed:", "if False:", 1)' new "member in no part"
-weak no-unknown-check 's.replace("if name not in members:", "if False:", 1)' gone "table package that is not a member"
-# The drop case on the real workspace, with the unassigned check removed from the dropped copy.
-mutant weak-drop 's.replace("chela-context chela-kernel chela-hooks", "chela-context chela-hooks", 1).replace("if name not in placed:", "if False:", 1)'
-CASES=$((CASES + 1))
+[ "$got" -eq 2 ] && pass "C5 an unknown command is a usage error (exit 2)" || fail "C5 unknown command: exit $got"
 got=0
-OUT=$(bash "$MUT" check 2>/dev/null) || got=$?
-if [ "$got" -eq 0 ]; then pass "C8 mutation 'no-unassigned-check' is caught by the real-workspace drop case (C4)"
-else fail "C8 the real-workspace drop case (C4) does not notice a removed unassigned check (exit $got)"; fi
-# The table-shape checks: each weakened copy gets the table edit its C5 case uses, so the one
-# check removed is the only thing that could still fail it.
-weak_table() { # weak_table <name> <table-edit python> <weakening python> <what is removed>
+OUT=$(bash "$SCRIPT" packages 1/2 2>/dev/null) || got=$?
+[ "$got" -eq 2 ] && pass "C5 the old package command is gone (exit 2)" || fail "C5 packages still accepted: exit $got"
+
+# --- C6: metadata gaps ----------------------------------------------------------------------
+echo '{"packages": []}' > "$SCRATCH/empty.json"
+if run "$SCRIPT" 1 check --metadata "$SCRATCH/empty.json"; then pass "C6 zero workspace members fails (never an ok over nothing)"
+else fail "C6 empty metadata: exit $RUN_GOT, expected 1: $OUT"; fi
+echo 'not json' > "$SCRATCH/bad.json"
+if run "$SCRIPT" 2 check --metadata "$SCRATCH/bad.json"; then pass "C6 unreadable metadata fails closed (exit 2)"
+else fail "C6 unreadable metadata: exit $RUN_GOT, expected 2"; fi
+if run "$SCRIPT" 2 check --metadata "$SCRATCH/does-not-exist.json"; then pass "C6 a missing metadata file fails closed (exit 2)"
+else fail "C6 a missing metadata file: exit $RUN_GOT, expected 2"; fi
+
+# --- C7: mutation proof of the script's own checks -----------------------------------------
+# Each weakened copy removes one check; the negative case that check exists for must then PASS
+# (exit 0) where the real script fails it. A mutant that still fails means no row notices.
+weak() { # weak <name> <negative-table python expr> <weakening python: old, new> <what the check does>
   mutant "weak-$1" "($2).replace($3)"
   CASES=$((CASES + 1))
   got=0
   OUT=$(bash "$MUT" check --metadata "$REAL_META" 2>/dev/null) || got=$?
-  if [ "$got" -eq 0 ]; then pass "C8 mutation '$1' (removes: $4) is caught by its C5 case"
-  else fail "C8 mutation '$1' is NOT caught (exit $got): $OUT"; fi
+  if [ "$got" -eq 0 ]; then pass "C7 mutation '$1' (removes: $4) is caught by its C4 case"
+  else fail "C7 mutation '$1' is NOT caught (exit $got): $OUT"; fi
 }
-weak_table dup-check 's.replace("2 chela chela-context", "2 chela chela-tools chela-context", 1).replace("elif name in placed:", "elif False:", 1)' \
-  '"if name in placed and placed[name] != number:", "if False:", 1' "a package in two parts"
-weak_table twice-in-part 's.replace("1 chela-tools ", "1 chela-tools chela-tools ", 1).replace("if name in placed and placed[name] != number:", "if False:", 1)' \
-  '"elif name in placed:", "elif False:", 1' "a package twice in one part"
-weak_table part-numbers 's.replace("\n2 chela ", "\n3 chela ", 1)' \
-  '"if sorted(table) != list(range(1, parts_n + 1)):", "if False:", 1' "part numbers other than 1..PARTS"
-weak_table empty-part "$EMPTY_PART_EDIT" '"if not names:", "if False:", 1' "a part with no package"
-weak_table unknown-package 's.replace("1 chela-tools ", "1 chela-tools chela-ghost ", 1)' \
-  '"if name not in members:", "if False:", 1' "a table package that is not a member"
-# The -p refusal: weakening the K/PARTS validation must change `packages 3/2` from exit 2.
+weak no-kind-coverage 's.replace("1 --lib --bins\n", "1 --lib\n", 1)' '"if k not in covered:", "if False:", 1' "the check that every target kind is selected"
+weak no-doc-required 's.replace("2 --doc\n", "", 1)' '"if \"--doc\" not in used:", "if False:", 1' "the doctests-run check"
+weak no-twice-check 's.replace("2 --doc\n", "2 --doc\n1 --doc\n", 1)' '"if flag in used:", "if False:", 1' "the run-once check (flag in two parts)"
+weak no-doc-alone 's.replace("2 --doc\n", "2 --doc --examples\n", 1).replace("2 --test * --examples", "2 --test *", 1)' '"if \"--doc\" in flags and len(flags) != 1:", "if False:", 1' "--doc alone"
+weak no-flag-allowlist 's.replace("1 --lib --bins\n", "1 --lib --bins --skip\n", 1)' '"elif tok in FLAG_KINDS:", "elif True:", 1).replace("covered |= FLAG_KINDS[flag]", "covered |= FLAG_KINDS.get(flag, set())", 1' "the allowed-flag list (a --skip in the table)"
+weak no-part-numbers 's.replace("\n2 --test", "\n3 --test", 1).replace("\n2 --doc", "\n3 --doc", 1)' '"if sorted(table) != list(range(1, parts_n + 1)):", "if False:", 1' "part numbers other than 1..PARTS"
+# The real-workspace drop case (C3): with the kind-coverage check removed it must pass.
+mutant weak-drop 's.replace("1 --lib --bins\n", "1 --lib\n", 1).replace("if k not in covered:", "if False:", 1)'
+CASES=$((CASES + 1))
+got=0
+OUT=$(bash "$MUT" check 2>/dev/null) || got=$?
+if [ "$got" -eq 0 ]; then pass "C7 mutation 'no-kind-coverage' is caught by the real-workspace drop case (C3)"
+else fail "C7 the real-workspace drop case (C3) does not notice a removed coverage check (exit $got)"; fi
+# The -p refusal: weakening the K/PARTS validation must change `invocations 3/2` from exit 2.
 mutant weak-part-range 's.replace("int(m.group(2)) != parts_n or not 1 <= int(m.group(1)) <= parts_n", "False", 1)'
 CASES=$((CASES + 1))
 got=0
-OUT=$(bash "$MUT" packages 3/2 2>/dev/null) || got=$?
-if [ "$got" -ne 2 ]; then pass "C8 mutation 'part-range' (removes: the K/PARTS range check) is caught: 3/2 no longer exits 2 (exit $got)"
-else fail "C8 mutation 'part-range' is NOT caught: 3/2 still exits 2"; fi
+OUT=$(bash "$MUT" invocations 3/2 2>/dev/null) || got=$?
+if [ "$got" -ne 2 ]; then pass "C7 mutation 'part-range' (removes: the K/PARTS range check) is caught: 3/2 no longer exits 2 (exit $got)"
+else fail "C7 mutation 'part-range' is NOT caught: 3/2 still exits 2"; fi
 
-# --- C9: features (chela#43 review): a part must resolve each member's features as --workspace does ---
-# `CARGO_RESOLVER_FEATURE_UNIFICATION=workspace` is nightly-only (a no-op on the pinned stable
-# cargo), so a `-p` part unifies features over its own selection. A feature edge that crosses parts
-# would build a crate without the feature and drop the tests gated on it, silently. `check` compares
-# `cargo tree -e features` per member under `--workspace` and under each part's `-p` selection.
-if run "$SCRIPT" 0 check; then
-  if grep -q "every member's features match --workspace in its part" <<<"$OUT"; then pass "C9 the real workspace: every member's features under its part's -p equal --workspace"
-  else fail "C9 the real check did not report the feature comparison: $OUT"; fi
-else fail "C9 real check: exit $RUN_GOT: $OUT"; fi
-# A real feature edge crossing parts: chela-rpc needs a feature (test-support) that chela-policy
-# or chela-tools in part 1 enables for it; moved to part 2 alone it loses the feature.
-CROSS_EDIT='s.replace("chela-policy chela-rpc chela-tui", "chela-policy chela-tui", 1).replace("2 chela chela-context", "2 chela-rpc chela chela-context", 1)'
-mutant cross "$CROSS_EDIT"
-CROSS_MUT=$MUT
-if run "$CROSS_MUT" 1 check; then
-  if grep -q "chela-rpc resolves different features under -p than under --workspace (missing \['test-support'\]" <<<"$OUT"; then pass "C9 a feature edge crossing parts (chela-rpc moved away from its enabler) fails and names the member and feature"
-  else fail "C9 wrong message: $OUT"; fi
-else fail "C9 a crossing feature edge did not fail (exit $RUN_GOT): $OUT"; fi
-# Fixtures (no cargo): equal passes; a feature missing in a part fails; a vacuous tree fails closed.
-mkdir -p "$SCRATCH/trees"
-printf '%s\n' 'chela-policy v1.0.0 (/x)' 'chela-policy feature "test-support"' 'chela-rpc v1.0.0 (/x)' 'chela-rpc feature "default" (command-line)' > "$SCRATCH/trees/ws.txt"
-cp "$SCRATCH/trees/ws.txt" "$SCRATCH/trees/part1.txt"
-cp "$SCRATCH/trees/ws.txt" "$SCRATCH/trees/part2.txt"
-if run "$SCRIPT" 0 check --metadata "$REAL_META" --tree-dir "$SCRATCH/trees"; then pass "C9 fixture: identical feature sets pass"
-else fail "C9 fixture: identical feature sets: exit $RUN_GOT: $OUT"; fi
-grep -v 'feature "test-support"' "$SCRATCH/trees/ws.txt" > "$SCRATCH/trees/part1.txt"
-if run "$SCRIPT" 1 check --metadata "$REAL_META" --tree-dir "$SCRATCH/trees"; then
-  if grep -q "part 1/2: chela-policy resolves different features" <<<"$OUT"; then pass "C9 fixture: a feature a part loses is named (exit 1)"
-  else fail "C9 fixture: wrong message: $OUT"; fi
-else fail "C9 fixture: a lost feature did not fail (exit $RUN_GOT): $OUT"; fi
-printf '%s\n' 'chela-policy v1.0.0 (/x)' > "$SCRATCH/trees/ws.txt"
-if run "$SCRIPT" 2 check --metadata "$REAL_META" --tree-dir "$SCRATCH/trees"; then pass "C9 fixture: a tree that lists no member feature fails closed (exit 2), never empty = empty"
-else fail "C9 fixture: vacuous tree: exit $RUN_GOT: $OUT"; fi
-# Mutation proof of this check: with the comparison removed, the crossing case goes green.
-mutant weak-features "($CROSS_EDIT).replace('if got[name] != whole[name]:', 'if False:', 1)"
-CASES=$((CASES + 1))
-got=0
-OUT=$(bash "$MUT" check 2>/dev/null) || got=$?
-if [ "$got" -eq 0 ]; then pass "C9 mutation 'no-feature-compare' is caught: the crossing case passes where the real script fails"
-else fail "C9 mutation 'no-feature-compare' is NOT caught (exit $got): $OUT"; fi
-# And with the whole stage switched off.
-mutant weak-feature-stage "($CROSS_EDIT).replace('if cmd == \"check\" and os.environ[\"FEAT_ENV\"]:', 'if False:', 1)"
-CASES=$((CASES + 1))
-got=0
-OUT=$(bash "$MUT" check 2>/dev/null) || got=$?
-if [ "$got" -eq 0 ]; then pass "C9 mutation 'no-feature-stage' is caught: the crossing case passes where the real script fails"
-else fail "C9 mutation 'no-feature-stage' is NOT caught (exit $got): $OUT"; fi
+# --- C8: the union of the parts is `cargo test --workspace` (slow; opt-in) -------------------
+if [ "${CI_TEST_PARTS_LISTS:-}" = 1 ]; then
+  lists() { # lists <out> <cargo test args...>: "<binary>: <test>" lines of `-- --list`
+    local out=$1
+    shift
+    cargo test --workspace --locked --no-fail-fast "$@" -- --list 2>&1 |
+      awk '/^ +(Running|Doc-tests) /{b=$0; next} /: (test|benchmark)$/{print b "|" $0}' | sort > "$out"
+  }
+  lists "$SCRATCH/l-ws.txt"
+  lists "$SCRATCH/l-1.txt" --lib --bins
+  lists "$SCRATCH/l-2.txt" --test '*' --examples
+  lists "$SCRATCH/l-3.txt" --doc
+  sort "$SCRATCH/l-1.txt" "$SCRATCH/l-2.txt" "$SCRATCH/l-3.txt" > "$SCRATCH/l-union.txt"
+  CASES=$((CASES + 1))
+  n_ws=$(wc -l < "$SCRATCH/l-ws.txt" | tr -d ' ')
+  n_u=$(wc -l < "$SCRATCH/l-union.txt" | tr -d ' ')
+  if [ "$n_ws" -gt 0 ] && cmp -s "$SCRATCH/l-ws.txt" "$SCRATCH/l-union.txt"; then
+    pass "C8 the union of the three invocations lists exactly the $n_ws tests of cargo test --workspace (same names, none doubled)"
+  else fail "C8 the union lists $n_u tests, cargo test --workspace lists $n_ws"; fi
+fi
 
 if [ "$FAILS" -ne 0 ]; then
   echo "CI-TEST-PARTS-TEST FAILED: $FAILS of $CASES case(s)"
   exit 1
 fi
-echo "CI-TEST-PARTS-TEST ok: $CASES case(s) — real workspace, metadata gaps, table shapes, part refusals, features, mutation proof"
+echo "CI-TEST-PARTS-TEST ok: $CASES case(s) — real workspace, target kinds, table shapes, part refusals, mutation proof"

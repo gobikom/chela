@@ -67,7 +67,7 @@ GUARDED_FILES=(
   tools/release-publish.sh
   scripts/ci-provision.sh
   scripts/ci-test.sh
-  # chela#43: the package partition of the threaded test parts, and its self-test.
+  # chela#43: the target-kind split of the threaded test parts, and its self-test.
   scripts/ci-test-parts.sh
   ci/test-ci-test-parts.sh
   ci/provision-toolchain.sh

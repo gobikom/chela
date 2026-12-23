@@ -260,7 +260,7 @@ jobs:
         run: ci/test-release-publish.sh
       - name: ci-provision self-test (CI-HOSTED)
         run: ci/test-ci-provision.sh
-      # chela#43: the package partition of the linux-repeat parts (its table, completeness check
+      # chela#43: the target-kind split of the linux-repeat parts (its table, completeness check
       # and refusals, with a mutation proof). Unscoped like the runs-on split above.
       - name: ci-test-parts self-test (chela#43)
         run: ci/test-ci-test-parts.sh
@@ -575,8 +575,11 @@ jobs:
   # the workspace test suite once with plain `cargo test` (the threaded, one-process-per-binary
   # runner: complementary to nextest in `check-test`, see the runner note there). A pull_request
   # fans out to 3 passes (matrix `shard`) and every pass to 2 parts (matrix `part`): 6 jobs on 6
-  # fresh runners, each running half the packages (scripts/ci-test-parts.sh holds the table and
-  # proves it is a partition of the workspace). Over the 2 parts of one shard every test of the
+  # fresh runners. The parts split by TARGET KIND, every invocation with `--workspace` (so the
+  # build and every crate's features are exactly plain `cargo test --workspace`'s): part 1 runs
+  # the unit tests (`--lib --bins`), part 2 the integration tests (`--test '*' --examples`) and
+  # the doctests (`--doc`, once). scripts/ci-test-parts.sh holds the table and proves it covers
+  # every target kind of the workspace. Over the 2 parts of one shard every test of the
   # workspace runs once, and over the 3 shards 3 times: the same coverage as the former 3
   # sequential passes in one job, and as the 3 whole-suite shards that followed. A push to main
   # runs 1 pass (2 jobs: the merge result still gets one threaded run). `fail-fast: false` so
@@ -598,7 +601,7 @@ jobs:
     # Measured on a cold hosted VM, PR event, same image, before the split into parts: one whole
     # test pass is 10m33s to 12m03s (runs 50974842293 and 50984036650) plus about 4m of setup and
     # build, so a whole-pass shard was about 15 to 16 min, with 10% run-to-run variance. A part
-    # runs about half of that pass, so 30m is now about 3x; it is kept, not lowered, until a run
+    # runs about half of that pass (52% / 48% by measured test time), so 30m is now about 3x; it is kept, not lowered, until a run
     # measures the parts (a timeout is a hang backstop, not a performance target). workflow_dispatch
     # does not run this job (the `if:` above names pull_request and push only).
     timeout-minutes: 30
@@ -643,25 +646,32 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends tmux
           fi
-      # chela#43 I3: the partition is checked, not assumed. Every workspace member must be in
-      # exactly one part of scripts/ci-test-parts.sh, so a new crate cannot fall out of every part.
-      # (It runs before the build so a gap fails in seconds; `packages` below runs it again.)
+      # chela#43 I3: the split is checked, not assumed. Every target kind of the workspace must be
+      # selected by some part of scripts/ci-test-parts.sh, each flag once and the doctests once, so
+      # a new kind of target cannot fall out of every part. (It runs before the build so a gap
+      # fails in seconds, from `cargo metadata --no-deps`: no build, no resolution.)
       - name: partition completeness (chela#43)
         run: bash scripts/ci-test-parts.sh check
       # The part reaches the script through `env:`, never through `${{ }}` inside `run:`. The
-      # script prints `-p <name>` pairs; a bad part prints nothing and fails the step (the
-      # assignment, not a pipe, so its status is the step's).
+      # script prints one target selection per line (`--lib --bins`); a bad part prints nothing
+      # and fails the step (the assignment, not a pipe, so its status is the step's). Every
+      # invocation is `cargo test --workspace`: only the selection of test binaries differs. A
+      # doctest invocation has no binary to build, so the build skips it.
       - name: build test binaries once
         env:
           TEST_PART: ${{ matrix.part }}
         run: |
-          pkgs=$(bash scripts/ci-test-parts.sh packages "$TEST_PART")
-          read -r -d '' -a pkg_args <<< "$pkgs" || true
-          if [ "${#pkg_args[@]}" -lt 2 ]; then
-            echo "::error::no -p package selection for part $TEST_PART"
+          invs=$(bash scripts/ci-test-parts.sh invocations "$TEST_PART")
+          mapfile -t inv_lines <<< "$invs"
+          if [ -z "${inv_lines[0]}" ]; then
+            echo "::error::no target selection for part $TEST_PART"
             exit 1
           fi
-          cargo test --locked --no-fail-fast --no-run "${pkg_args[@]}"
+          for inv in "${inv_lines[@]}"; do
+            read -r -a sel <<< "$inv"
+            case " $inv " in *" --doc "*) continue ;; esac
+            cargo test --workspace --locked --no-fail-fast --no-run "${sel[@]}"
+          done
       # REPEAT_COUNT (1 per shard) consecutive runs of the same binaries; all always run so the
       # log shows which failed, and the step fails if any did.
       # Nothing is skipped (chela#366): the threaded runner runs the same tests as `check-test`.
@@ -672,23 +682,26 @@ jobs:
         env:
           TEST_PART: ${{ matrix.part }}
         run: |
-          pkgs=$(bash scripts/ci-test-parts.sh packages "$TEST_PART")
-          read -r -d '' -a pkg_args <<< "$pkgs" || true
-          if [ "${#pkg_args[@]}" -lt 2 ]; then
-            echo "::error::no -p package selection for part $TEST_PART"
+          invs=$(bash scripts/ci-test-parts.sh invocations "$TEST_PART")
+          mapfile -t inv_lines <<< "$invs"
+          if [ -z "${inv_lines[0]}" ]; then
+            echo "::error::no target selection for part $TEST_PART"
             exit 1
           fi
           failed=0
           for i in $(seq 1 "$REPEAT_COUNT"); do
             echo "::group::cargo test run $i of $REPEAT_COUNT"
-            if ! cargo test --locked --no-fail-fast "${pkg_args[@]}" -- --exact; then
-              echo "::error::cargo test run $i of $REPEAT_COUNT failed"
-              failed=$((failed + 1))
-            fi
+            for inv in "${inv_lines[@]}"; do
+              read -r -a sel <<< "$inv"
+              if ! cargo test --workspace --locked --no-fail-fast "${sel[@]}" -- --exact; then
+                echo "::error::cargo test run $i of $REPEAT_COUNT failed ($inv)"
+                failed=$((failed + 1))
+              fi
+            done
             echo "::endgroup::"
           done
           if [ "$failed" -ne 0 ]; then
-            echo "::error::$failed of $REPEAT_COUNT runs failed"
+            echo "::error::$failed cargo test invocation(s) failed"
             exit 1
           fi
 

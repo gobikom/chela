@@ -118,8 +118,8 @@ self-hosted goko run on push (benchmarks need stable hardware). The `check` job 
 `check-gates` (every gate and self-test) and `check-test` (nextest in 3 parallel parts, on every event); it is
 green only if both succeeded. The threaded branch of `scripts/ci-test.sh` runs only locally, and the
 `linux-repeat-shard` job runs the threaded `cargo test` (`--exact`): a pull request runs 3 passes
-(matrix `shard`), each split into 2 parts by package (matrix `part`; `scripts/ci-test-parts.sh` holds the
-table and proves it covers every workspace member), 6 jobs on 6 fresh runners; a push to main runs 1
+(matrix `shard`), each split into 2 parts by target kind (matrix `part`: unit tests, then integration tests and doctests, every
+invocation `--workspace`; `scripts/ci-test-parts.sh` holds the table and proves it covers every target kind), 6 jobs on 6 fresh runners; a push to main runs 1
 pass in 2 jobs. Nothing is skipped (chela#366). The `linux-repeat` job aggregates them and is green
 only if every job succeeded. A shared-process run is the only
 run that catches a test that leaks process state into another, so a test that passes under nextest

@@ -49,7 +49,7 @@
 # a parsed coverage property (shards x REPEAT_COUNT = 3 full passes on a pull_request, 1 on a
 # push), the part matrix (exactly 1/N..N/N, each once: every pass runs every part, so one pass is the
 # whole workspace), the `partition completeness` step (I3: scripts/ci-test-parts.sh check, before the
-# build; it also compares every member's resolved features under `-p` with `--workspace`), and
+# build: every target kind of the workspace is selected by a part), and
 # the whole text of the repeat step: loop count, exit-status propagation (any failing iteration fails the job), `--exact`
 # and no `--skip` at all (chela#366: the threaded runner runs the same tests as `check`).
 # G13 pins the aggregate jobs `linux-repeat` and `check` (the required check contexts, so branch
@@ -117,7 +117,7 @@ LR_IF = ("(github.event_name == 'pull_request' && github.event.pull_request.draf
          " || github.event_name == 'push'")
 LR_REPEAT = "1"
 LR_MATRIX = "${{ fromJSON(github.event_name == 'pull_request' && '[1,2,3]' || '[1]') }}"
-LR_PARTS = ["1/2", "2/2"]  # packages of the workspace, in 2 halves (scripts/ci-test-parts.sh)
+LR_PARTS = ["1/2", "2/2"]  # unit tests / integration tests + doctests (scripts/ci-test-parts.sh)
 LR_STRATEGY = {"fail-fast": False, "matrix": {"shard": LR_MATRIX, "part": LR_PARTS}}
 TEST_PARTS = ["1/3", "2/3", "3/3"]  # nextest `--partition hash:K/3`
 TEST_STRATEGY = {"fail-fast": False, "matrix": {"part": TEST_PARTS}}
@@ -158,31 +158,39 @@ AGG_JOB = {
                "env": {"SHARD_RESULT": "${{ needs.linux-repeat-shard.result }}"},
                "run": AGG_RUN}],
 }
-# The package selection of a part comes from scripts/ci-test-parts.sh (which proves the table is a
-# partition of the workspace); a selection of fewer than one `-p <name>` pair fails the step
-# rather than falling through to cargo's default (the whole workspace).
-LR_PKGS = """pkgs=$(bash scripts/ci-test-parts.sh packages "$TEST_PART")
-read -r -d '' -a pkg_args <<< "$pkgs" || true
-if [ "${#pkg_args[@]}" -lt 2 ]; then
-  echo "::error::no -p package selection for part $TEST_PART"
+# The target selection of a part comes from scripts/ci-test-parts.sh (which proves the table covers
+# every target kind of the workspace); an empty selection fails the step rather than falling
+# through to cargo's default (everything). Every invocation is `cargo test --workspace`.
+LR_INVS = """invs=$(bash scripts/ci-test-parts.sh invocations "$TEST_PART")
+mapfile -t inv_lines <<< "$invs"
+if [ -z "${inv_lines[0]}" ]; then
+  echo "::error::no target selection for part $TEST_PART"
   exit 1
 fi
 """
 LR_PART_ENV = {"TEST_PART": "${{ matrix.part }}"}
 LR_COMPLETE_STEP = "partition completeness (chela#43)"
 LR_COMPLETE_RUN = "bash scripts/ci-test-parts.sh check"
-LR_BUILD_RUN = LR_PKGS + 'cargo test --locked --no-fail-fast --no-run "${pkg_args[@]}"\n'
-LR_RUN = LR_PKGS + """failed=0
+LR_BUILD_RUN = LR_INVS + """for inv in "${inv_lines[@]}"; do
+  read -r -a sel <<< "$inv"
+  case " $inv " in *" --doc "*) continue ;; esac
+  cargo test --workspace --locked --no-fail-fast --no-run "${sel[@]}"
+done
+"""
+LR_RUN = LR_INVS + """failed=0
 for i in $(seq 1 "$REPEAT_COUNT"); do
   echo "::group::cargo test run $i of $REPEAT_COUNT"
-  if ! cargo test --locked --no-fail-fast "${pkg_args[@]}" -- --exact; then
-    echo "::error::cargo test run $i of $REPEAT_COUNT failed"
-    failed=$((failed + 1))
-  fi
+  for inv in "${inv_lines[@]}"; do
+    read -r -a sel <<< "$inv"
+    if ! cargo test --workspace --locked --no-fail-fast "${sel[@]}" -- --exact; then
+      echo "::error::cargo test run $i of $REPEAT_COUNT failed ($inv)"
+      failed=$((failed + 1))
+    fi
+  done
   echo "::endgroup::"
 done
 if [ "$failed" -ne 0 ]; then
-  echo "::error::$failed of $REPEAT_COUNT runs failed"
+  echo "::error::$failed cargo test invocation(s) failed"
   exit 1
 fi
 """
@@ -335,8 +343,8 @@ STEP_PINS_LR = {
     'cargo cache': 'a772869d3a901600f7d4ae9451bbe53ccb4445df83ff328df96cb68a301038ee',
     'install tmux for the confined-tmux test': '3e8b248066a9818e39ca420017616de4b18f47b3b03a1f8fa6f5662f5ab8cd6c',
     'partition completeness (chela#43)': '69236a6dc1d0ab13d21ebc203c69c04fd1bfe7011b69e51d3e122154d9078b98',
-    'build test binaries once': 'b494c3e336e9bcccd0eb7a310acc319a2fe880ca7ffdfe71bda85c7185d15ff2',
-    'cargo test repeat': '094b1d1387308af08ec9a79abeef5cb1805b39d43e27343d49d26065a0a7c40d',
+    'build test binaries once': '21f46949b972978ec835498ad4425d8d6145440a6e7c3e1c41087c88d86d9949',
+    'cargo test repeat': 'ce2d61949f37116fea10c758f738ebdc12d64ced34e0a059c63c16bf891a4c79',
 }
 STEP_PINS_BENCH = {
     'actions/checkout@11d5960a326750d5838078e36cf38b85af677262': '22103c7b71f6c198d2e5da423880c9e19fe5f4e0322294375aba82cba775082d',
@@ -628,7 +636,7 @@ def check(docs):
         if len(build) != 1 or build[0].get("run") != LR_BUILD_RUN or build[0].get("env") != LR_PART_ENV \
                 or set(build[0]) != {"name", "env", "run"}:
             found.append(f"G8 ci.yml {LR_ID}: the `build test binaries once` step must select its part with the pinned "
-                         "script call and env, and build exactly the selected packages")
+                         "script call and env, and build exactly the selected targets")
         for step in lr.get("steps") or []:
             use = step.get("uses") if isinstance(step, dict) else None
             if use is not None and not LR_ACTION.match(str(use)):
@@ -1434,18 +1442,30 @@ mutate("M208 repeat step runs a fixed part (every job runs part 1)", CI,
        lambda d: step_named(d, LR_ID, "cargo test repeat")["env"].__setitem__("TEST_PART", "1/2"), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
 mutate("M209 repeat step env removed (empty part)", CI,
        lambda d: step_named(d, LR_ID, "cargo test repeat").pop("env"), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
-mutate("M210 repeat step selects no packages (-p arguments dropped)", CI,
-       lr_run_edit('"${pkg_args[@]}" -- --exact', "-- --exact"), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
-mutate("M211 repeat step no longer fails on an empty package selection", CI,
-       lr_run_edit('if [ "${#pkg_args[@]}" -lt 2 ]; then', "if false; then"), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
+mutate("M210 repeat step selects no target kind (the selection dropped: everything in every part)", CI,
+       lr_run_edit('"${sel[@]}" -- --exact', "-- --exact"), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
+mutate("M211 repeat step no longer fails on an empty target selection", CI,
+       lr_run_edit('if [ -z "${inv_lines[0]}" ]; then', "if false; then"), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
 mutate("M212 repeat step selects from the wrong part", CI,
-       lr_run_edit('packages "$TEST_PART"', 'packages 1/2'), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
+       lr_run_edit('invocations "$TEST_PART"', 'invocations 1/2'), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
 mutate("M213 build step builds the whole workspace in every part (not the part)", CI,
        lr_step_edit("build test binaries once", "run", "cargo test --workspace --locked --no-fail-fast --no-run"), "G8 ci.yml linux-repeat-shard: the `build test binaries once` step")
 mutate("M214 build step env removed", CI,
        lambda d: step_named(d, LR_ID, "build test binaries once").pop("env"), "G8 ci.yml linux-repeat-shard: the `build test binaries once` step")
+# Why a kind split (chela#43 round 4): a `-p` part unifies features over the selected packages only,
+# so external crates resolved differently from `--workspace`. Every invocation must say `--workspace`.
+mutate("M237 repeat step goes back to a -p package selection (no --workspace)", CI,
+       lr_run_edit('cargo test --workspace --locked', 'cargo test --locked'), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
+mutate("M238 build step drops --workspace", CI,
+       lambda d: step_named(d, LR_ID, "build test binaries once").__setitem__("run", step_named(d, LR_ID, "build test binaries once")["run"].replace("--workspace ", "", 1)), "G8 ci.yml linux-repeat-shard: the `build test binaries once` step")
+mutate("M239 repeat step runs the doctests in every invocation (--doc appended)", CI,
+       lr_run_edit('"${sel[@]}" -- --exact', '"${sel[@]}" --doc -- --exact'), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
+mutate("M240 repeat step gains --skip", CI,
+       lr_run_edit('"${sel[@]}" -- --exact', '"${sel[@]}" -- --exact --skip slow'), "G8 ci.yml linux-repeat-shard: the `cargo test repeat` step")
+mutate("M241 build step builds the doctest invocation too (skip removed)", CI,
+       lambda d: step_named(d, LR_ID, "build test binaries once").__setitem__("run", step_named(d, LR_ID, "build test binaries once")["run"].replace('  case " $inv " in *" --doc "*) continue ;; esac\n', "", 1)), "G8 ci.yml linux-repeat-shard: the `build test binaries once` step")
 # The feature-unification env var is nightly-only (a silent no-op on stable): the guard is the
-# feature comparison in scripts/ci-test-parts.sh (ci/test-ci-test-parts.sh C9), and the knob must not creep back.
+# split by kind (M237-M241) and the knob must not creep back.
 mutate("M218 another env knob in the shard job (RUSTFLAGS)", CI, job_env_add(LR_ID, "RUSTFLAGS", "--cap-lints allow"), "G11")
 mutate("M219 the no-op feature-unification knob added to the shard job", CI,
        job_env_add(LR_ID, "CARGO_RESOLVER_FEATURE_UNIFICATION", "workspace"), "G11")
