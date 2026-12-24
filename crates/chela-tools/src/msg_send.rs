@@ -178,8 +178,8 @@ impl MailboxSender {
     }
 
     /// A store fault: logged with the route's ids; the model gets a retry hint when it may pass
-    /// (busy, clock, an interrupted or exhausted descriptor), else the generic text. The hint
-    /// names the same key only when the call gave one.
+    /// (busy, clock, an interrupted or exhausted descriptor), else the per-kind text of
+    /// [`permanent_fault_text`]. The hint names the same key only when the call gave one.
     fn fault(&self, e: &MailError, keyed: bool) -> ToolError {
         self.log(&format!("msg_send failed: {e}"));
         ToolError::new(match (e.is_transient(), keyed) {
@@ -394,6 +394,144 @@ mod tests {
         for t in &texts {
             assert!(!t.contains("/very/secret"), "{t}");
             assert!(!t.contains("No such file"), "{t}");
+        }
+    }
+
+    /// chela#162 item 144.5c: every kind reads its own fixed text, and an error whose own
+    /// Display quotes a secret path never reaches the model.
+    #[test]
+    fn every_store_kind_reads_fixed_text_and_never_leaks() {
+        use chela_context::store::{StoreError as SE, StoreErrorKind as K};
+        use rusqlite::ffi;
+        const SECRET: &str = "/very/secret/sessions.db";
+        let sql = |extended: i32| {
+            SE::Sql(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(extended),
+                Some(SECRET.into()),
+            ))
+        };
+        let io = |k| SE::Io(std::io::Error::new(k, SECRET));
+        let cases = || -> Vec<(K, SE, &str)> {
+            vec![
+                (K::MissingDb, io(std::io::ErrorKind::NotFound), UNREACHABLE),
+                (
+                    K::Permission,
+                    io(std::io::ErrorKind::PermissionDenied),
+                    "msg_send: the mailbox store refused access",
+                ),
+                (
+                    K::Locked,
+                    sql(ffi::SQLITE_BUSY),
+                    "msg_send: the mailbox store is locked",
+                ),
+                (
+                    K::ReadonlyWal,
+                    sql(ffi::SQLITE_READONLY_RECOVERY),
+                    "msg_send: the mailbox store is read-only",
+                ),
+                (
+                    K::Corrupt,
+                    sql(ffi::SQLITE_CORRUPT),
+                    "msg_send: the mailbox store is damaged",
+                ),
+                (
+                    K::CannotOpen,
+                    sql(ffi::SQLITE_CANTOPEN),
+                    "msg_send: the mailbox store could not be opened",
+                ),
+                (
+                    K::DiskFull,
+                    sql(ffi::SQLITE_FULL),
+                    "msg_send: the mailbox store has no free space",
+                ),
+                (
+                    K::IoFailure,
+                    sql(ffi::SQLITE_IOERR),
+                    "msg_send: the mailbox store failed",
+                ),
+                (
+                    K::Io,
+                    io(std::io::ErrorKind::Other),
+                    "msg_send: the mailbox store failed",
+                ),
+                (
+                    K::Other(ffi::SQLITE_CONSTRAINT),
+                    sql(ffi::SQLITE_CONSTRAINT),
+                    "msg_send: the mailbox store failed",
+                ),
+                (
+                    K::Sql,
+                    SE::Sql(rusqlite::Error::InvalidParameterName(SECRET.into())),
+                    "msg_send: the mailbox store failed",
+                ),
+                (
+                    K::Clock,
+                    SE::Clock(SECRET.into()),
+                    "msg_send: the mailbox clock could not be read",
+                ),
+                (
+                    K::Store,
+                    SE::OwnershipLost,
+                    "msg_send: the mailbox could not be written",
+                ),
+            ]
+        };
+        assert_eq!(cases().len(), 13, "one case per StoreErrorKind");
+        for ((kind, a, want), (_, b, _)) in cases().into_iter().zip(cases()) {
+            assert_eq!(a.kind(), kind, "{a}");
+            // OwnershipLost carries no text; every other kind's Display quotes the path.
+            assert!(
+                kind == K::Store || a.to_string().contains("secret"),
+                "the error quotes a path: {a}"
+            );
+            for e in [
+                MailError::Store(a),
+                MailError::Open {
+                    path: SECRET.into(),
+                    source: b,
+                },
+            ] {
+                let text = permanent_fault_text(&e);
+                assert_eq!(text, want, "{kind:?}");
+                assert!(!text.contains("secret"), "{text}");
+            }
+        }
+    }
+
+    /// chela#162 item 144.5e: `MailError` is `#[non_exhaustive]` in another crate, so both
+    /// matches keep a required wildcard; a rule that is not a store fault (or a variant added
+    /// later) reads as the generic write failure if it reaches `fault`, and only the four model
+    /// rules reach the model.
+    #[test]
+    fn non_store_errors_take_the_generic_text_and_only_model_rules_reach_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _p) = sender(dir.path(), "toolu_9");
+        let generic = "msg_send: the mailbox could not be written";
+        for e in [
+            MailError::UnknownRecipient,
+            MailError::InvalidMessage("body"),
+            MailError::DedupeConflict { id: 1 },
+            MailError::RateLimited { retry_after_ms: 1 },
+            MailError::MailboxFull,
+            MailError::NotFound,
+            MailError::AlreadyTerminal {
+                state: mailbox::MailState::Pending,
+            },
+            MailError::NotOwner,
+        ] {
+            assert_eq!(s.fault(&e, true).to_string(), generic, "{e}");
+        }
+        assert!(model_error(&MailError::InvalidMessage("body")).is_some());
+        assert!(model_error(&MailError::RateLimited { retry_after_ms: 1 }).is_some());
+        assert!(model_error(&MailError::MailboxFull).is_some());
+        assert!(model_error(&MailError::DedupeConflict { id: 1 }).is_some());
+        for e in [
+            MailError::UnknownRecipient,
+            MailError::NotFound,
+            MailError::NotOwner,
+            MailError::Clock("x"),
+        ] {
+            assert!(model_error(&e).is_none(), "{e}");
         }
     }
 
