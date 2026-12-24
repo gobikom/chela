@@ -25,6 +25,9 @@
 # portability.yml (GitHub-hosted Linux/macOS/Windows) and release.yml.
 # Self-test: ci/test-ci-provision.sh.
 set -euo pipefail
+# CDPATH would resolve the relative `cd` below against a caller-chosen directory (a job env:
+# CDPATH sends `cd scripts/..` elsewhere); unset it first (chela#164).
+unset CDPATH
 cd "$(dirname "$0")/.."
 
 if [ "${GITHUB_ACTIONS:-}" != "true" ]; then
