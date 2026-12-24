@@ -1995,11 +1995,10 @@ impl ChelaToolExecutor {
     }
 
     /// chela#157 item 136.3: record why the `agent` tool is unavailable. The reason is
-    /// shown to the model, so the caller passes only redacted, single-line text.
+    /// shown to the model, so the caller passes only a fixed phrase, never error text.
     #[must_use]
     pub fn with_subagents_unavailable(mut self, reason: impl Into<String>) -> Self {
-        let reason: String = reason.into().chars().take(200).collect();
-        self.subagents_unavailable = Some(reason);
+        self.subagents_unavailable = Some(reason.into());
         self
     }
 
