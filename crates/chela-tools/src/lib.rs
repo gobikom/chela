@@ -1929,6 +1929,9 @@ pub struct ChelaToolExecutor {
     monitor_supervisor: monitor::MonitorSupervisor,
     /// chela#750: the `agent` tool's runner; `None` leaves the tool unrouted.
     subagents: Option<Arc<subagent::SubagentContext>>,
+    /// chela#157 item 136.3: why the startup probe left `subagents` unset; already
+    /// redacted by the caller, shown to the model in the `agent` refusal.
+    subagents_unavailable: Option<String>,
     /// chela#999 PR-1: the `--proactive` wake hub; `None` leaves `wake_after`
     /// unavailable.
     wake: Option<Arc<chela_kernel::wake::WakeHub>>,
@@ -1989,6 +1992,23 @@ impl ChelaToolExecutor {
     pub fn with_subagents(mut self, ctx: subagent::SubagentContext) -> Self {
         self.subagents = Some(Arc::new(ctx));
         self
+    }
+
+    /// chela#157 item 136.3: record why the `agent` tool is unavailable. The reason is
+    /// shown to the model, so the caller passes only a fixed phrase, never error text.
+    #[must_use]
+    pub fn with_subagents_unavailable(mut self, reason: impl Into<String>) -> Self {
+        self.subagents_unavailable = Some(reason.into());
+        self
+    }
+
+    fn agent_unavailable_error(&self) -> ToolError {
+        match &self.subagents_unavailable {
+            Some(reason) => ToolError::new(format!(
+                "tool `agent` is not available in this session: {reason}"
+            )),
+            None => ToolError::new("tool `agent` is not available in this session"),
+        }
     }
 
     /// S9 (chela#1360): a tool-path diagnostic through the display note queue when a
@@ -2610,9 +2630,7 @@ impl ToolExecutor for ChelaToolExecutor {
             return Err(ToolError::new(format!("tool `{tool_name}` is not enabled")));
         }
         let Some(ctx) = self.subagents.clone() else {
-            return Err(ToolError::new(
-                "tool `agent` is not available in this session",
-            ));
+            return Err(self.agent_unavailable_error());
         };
         let result = ctx.dispatch(call_id, input);
         self.after_agent(input);
@@ -2630,11 +2648,7 @@ impl ToolExecutor for ChelaToolExecutor {
         let Some(ctx) = self.subagents.clone() else {
             return calls
                 .iter()
-                .map(|_| {
-                    Err(ToolError::new(
-                        "tool `agent` is not available in this session",
-                    ))
-                })
+                .map(|_| Err(self.agent_unavailable_error()))
                 .collect();
         };
         let results = ctx.dispatch_all(calls);
@@ -14669,6 +14683,31 @@ mod msg_send_gate_tests {
             .execute("msg_send", r#"{"body":"hi"}"#)
             .expect("allowed + mailbox");
         assert!(out.contains("sent as mail"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#157 item 136.3: the `agent` refusal names why the startup probe failed, on both
+    /// the single and the batch path; with no recorded reason it stays the bare message.
+    #[test]
+    fn agent_refusal_carries_the_probe_reason() {
+        let (ex, dir) = executor("agent", false);
+        let mut bare = ex;
+        let err = bare.execute_call("c1", "agent", "{}").expect_err("no ctx");
+        assert_eq!(
+            err.to_string(),
+            "tool `agent` is not available in this session"
+        );
+        let mut ex = bare.with_subagents_unavailable("ceiling refused: widened tools");
+        let err = ex.execute_call("c1", "agent", "{}").expect_err("no ctx");
+        assert!(
+            err.to_string()
+                .ends_with(": ceiling refused: widened tools"),
+            "{err}"
+        );
+        let calls = [("c2".to_owned(), "agent".to_owned(), "{}".to_owned())];
+        let batch = ex.execute_batch(&calls);
+        let msg = batch[0].as_ref().expect_err("no ctx").to_string();
+        assert!(msg.ends_with(": ceiling refused: widened tools"), "{msg}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

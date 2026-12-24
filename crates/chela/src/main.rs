@@ -4633,7 +4633,7 @@ fn subagent_ceiling(
         None => ceiling,
     };
     if !ceiling.dropped_tools().is_empty() {
-        eprintln!("[agents] WARNING: discarded tool names that are not single CLI tokens; no subagent gets them");
+        elog!("[agents] WARNING: discarded tool names that are not single CLI tokens; no subagent gets them");
     }
     Ok(ceiling)
 }
@@ -4652,6 +4652,36 @@ impl std::fmt::Display for SubagentContextError {
             Self::Refused(error) => error.fmt(f),
             Self::OwnPath(error) => write!(f, "cannot resolve own path: {error}"),
         }
+    }
+}
+
+/// chela#157 item 136.3: the probe failure as the model may see it: a closed mapping from the
+/// error KIND to a fixed phrase. No error text (paths, usernames, errno) ever reaches the
+/// model; the operator's stderr line keeps the detailed, redacted text.
+const PROBE_PHRASES: [&str; 8] = [
+    "startup check found an internal confinement mismatch",
+    "cannot resolve the chela executable path",
+    "the requested sub-agent grant exceeds the parent's authority",
+    "a trusted path was refused",
+    "a trusted root is missing, moved or invalid",
+    "the task budget refused a sub-agent share",
+    "the sandbox cannot enforce the requested grant",
+    "the sub-agent grant is malformed",
+];
+
+fn model_facing_probe_reason(why: &SubagentContextError) -> &'static str {
+    use chela_kernel::capability::CeilingViolation as V;
+    match why {
+        SubagentContextError::Confinement(_) => PROBE_PHRASES[0],
+        SubagentContextError::OwnPath(_) => PROBE_PHRASES[1],
+        SubagentContextError::Refused(v) => match v {
+            V::Tools { .. } | V::NestedAgent | V::Policy | V::Profile => PROBE_PHRASES[2],
+            V::Path { .. } => PROBE_PHRASES[3],
+            V::HeldRoot { .. } | V::RootUnresolved { .. } | V::RootMoved { .. } => PROBE_PHRASES[4],
+            V::BudgetExhausted | V::Budget(_) => PROBE_PHRASES[5],
+            V::Sandbox | V::Unenforceable { .. } => PROBE_PHRASES[6],
+            V::Unmodeled(_) | V::Malformed(_) => PROBE_PHRASES[7],
+        },
     }
 }
 
@@ -7371,7 +7401,7 @@ fn build_runtime_with_emitter(
                         };
                         eprintln!("[agents] WARNING: agent tool unavailable, every spawn would be refused: {} {hint}", secret_redactor.one_line_safe(&why.to_string()));
                     }
-                    executor
+                    executor.with_subagents_unavailable(model_facing_probe_reason(&why))
                 }
             }
         }
@@ -21406,6 +21436,30 @@ truncated-stream gap"
                 .is_none()
         );
     }
+    /// chela#157 item 118.4: `--no-persist` opens no store and creates no database.
+    #[test]
+    fn select_no_persist_opens_nothing() {
+        let p = db("np", false);
+        let _ = std::fs::remove_file(&p);
+        for resume in [false, true] {
+            let got = select_session_store(false, resume, false, &p, "m", SC, false, &quiet());
+            assert!(matches!(got, Ok((None, false))));
+        }
+        assert!(!p.exists(), "--no-persist created a session database");
+    }
+    /// chela#157 item 118.4: the resume path hands back the resumed session's own id (the id a
+    /// subagent's mailbox must name), not a fresh one.
+    #[test]
+    fn select_resume_returns_the_resumed_session_id() {
+        let p = db("rid", false);
+        let first = SessionStore::open_or_create(&p, "m", SC).unwrap();
+        let id = first.session_id().to_owned();
+        drop(first);
+        let (store, resumed) =
+            select_session_store(true, true, false, &p, "m", SC, false, &quiet()).unwrap();
+        assert!(resumed, "expected the prior session to be resumed");
+        assert_eq!(store.unwrap().session_id(), id);
+    }
     #[test]
     fn select_resume_without_session_is_fresh() {
         assert_eq!(sel(&db("r0", false), true), Ok((true, false)));
@@ -26019,11 +26073,84 @@ mod p3b1b_ceiling_tests {
         assert!(!all.contains("F227LEAK"), "{all}");
     }
 
+    /// chela#157 item 136.3: the probe reason the model sees is a fixed phrase per error
+    /// kind: path-bearing refusals leak no `/` path and no username, and the phrase set is closed.
+    #[test]
+    fn model_facing_probe_reason_is_a_closed_phrase_set() {
+        use chela_kernel::capability::CeilingViolation as V;
+        let user_path = "/Users/alice/.chela/task-state".to_owned();
+        let err = |v| crate::SubagentContextError::Refused(v);
+        let all = [
+            err(V::RootMoved {
+                path: user_path.clone(),
+            }),
+            err(V::RootUnresolved {
+                path: user_path.clone(),
+                kind: std::io::ErrorKind::NotFound,
+            }),
+            err(V::Path {
+                path: user_path.clone(),
+                why: chela_kernel::capability::PathWhy::Outside,
+            }),
+            err(V::Tools {
+                extra: vec![user_path.clone()],
+            }),
+            err(V::Unmodeled(user_path.clone())),
+            err(V::Malformed(user_path.clone())),
+            err(V::Sandbox),
+            err(V::BudgetExhausted),
+            err(V::HeldRoot {
+                why: chela_kernel::capability::HeldRootWhy::Relative,
+            }),
+            crate::SubagentContextError::Confinement(user_path.clone()),
+            crate::SubagentContextError::OwnPath(std::io::Error::other(user_path.clone())),
+        ];
+        for e in &all {
+            let got = crate::model_facing_probe_reason(e);
+            assert!(!got.contains('/') && !got.contains("alice"), "{got}");
+            assert!(crate::PROBE_PHRASES.contains(&got), "{got}");
+        }
+    }
+
+    /// chela#157 item 136.9: the dropped-tool warning is best-effort; a closed stderr must not
+    /// panic the child (`eprintln!` would).
+    #[test]
+    fn f227_dropped_tool_warning_survives_closed_stderr() {
+        use std::io::Write as _;
+        if std::env::var_os("CHELA_TEST_F227_CHILD").is_some() {
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "p3b1b_ceiling_tests::f227_dropped_tool_warning_child",
+                "--nocapture",
+            ])
+            .env("CHELA_TEST_F227_CHILD", "1")
+            .env("CHELA_TEST_F227_WAIT", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take()); // read end closed: every child write to stderr now fails
+        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        let status = child.wait().unwrap();
+        assert!(
+            status.success(),
+            "child died on a closed stderr: {status:?}"
+        );
+    }
+
     /// Child half: a no-op unless the parent set the env gate.
     #[test]
     fn f227_dropped_tool_warning_child() {
         if std::env::var_os("CHELA_TEST_F227_CHILD").is_none() {
             return;
+        }
+        if std::env::var_os("CHELA_TEST_F227_WAIT").is_some() {
+            // chela#157 item 136.9: the parent closes our stderr, then releases us.
+            let _ = std::io::stdin().read_line(&mut String::new());
         }
         let cred = format!("sk-ant-api03-F227LEAK{} x", "Q".repeat(24));
         let ceiling = plain(&set(&["bash", &cred]));
@@ -26522,12 +26649,128 @@ mod p3b1b_ceiling_tests {
         assert!(refused.iter().all(Option::is_none));
     }
 
+    /// `src` with comments, string and char literals blanked (newlines kept), so a scan sees
+    /// code only. Handles nested block comments, escapes, raw strings and lifetimes.
+    fn code_only(src: &str) -> String {
+        let c: Vec<char> = src.chars().collect();
+        let (mut out, mut i) = (String::new(), 0);
+        let blank = |ch: char| if ch == '\n' { '\n' } else { ' ' };
+        while i < c.len() {
+            let rest = |n: usize| c.get(i + n).copied().unwrap_or('\0');
+            let end = if c[i] == '/' && rest(1) == '/' {
+                c[i..]
+                    .iter()
+                    .position(|&x| x == '\n')
+                    .map_or(c.len(), |p| i + p)
+            } else if c[i] == '/' && rest(1) == '*' {
+                let (mut depth, mut j) = (0, i);
+                while j < c.len() {
+                    match (c[j], c.get(j + 1)) {
+                        ('/', Some('*')) => (depth, j) = (depth + 1, j + 2),
+                        ('*', Some('/')) => {
+                            (depth, j) = (depth - 1, j + 2);
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => j += 1,
+                    }
+                }
+                j
+            } else if c[i] == 'r'
+                && matches!(rest(1), '"' | '#')
+                && (i == 0 || !c[i - 1].is_alphanumeric() && c[i - 1] != '_')
+            {
+                let hashes = c[i + 1..].iter().take_while(|&&x| x == '#').count();
+                if rest(1 + hashes) != '"' {
+                    out.push(c[i]);
+                    i += 1;
+                    continue;
+                }
+                let close: Vec<char> = std::iter::once('"')
+                    .chain(std::iter::repeat_n('#', hashes))
+                    .collect();
+                let from = i + 2 + hashes;
+                (from..c.len())
+                    .find(|&j| c[j..].starts_with(&close))
+                    .map_or(c.len(), |j| j + close.len())
+            } else if c[i] == '"' {
+                let mut j = i + 1;
+                while j < c.len() && c[j] != '"' {
+                    j += if c[j] == '\\' { 2 } else { 1 };
+                }
+                j + 1
+            } else if c[i] == '\'' && (rest(1) == '\\' || rest(2) == '\'') {
+                let mut j = i + 1;
+                while j < c.len() && c[j] != '\'' {
+                    j += if c[j] == '\\' { 2 } else { 1 };
+                }
+                j + 1
+            } else {
+                out.push(c[i]);
+                i += 1;
+                continue;
+            };
+            let end = end.min(c.len());
+            out.extend(c[i..end].iter().map(|&x| blank(x)));
+            i = end;
+        }
+        out
+    }
+
+    /// The first way `code` swaps or takes `session_store`, other than the single hand-over
+    /// `take()`; `None` when it only reads it.
+    fn store_swap(code: &str) -> Option<&'static str> {
+        let flat: String = code.split_whitespace().collect::<Vec<_>>().join("");
+        if flat.matches("session_store.take(").count() > 1 {
+            return Some("session_store.take(");
+        }
+        [
+            "session_store=",
+            "session_store.replace(",
+            "session_store.insert(",
+            "session_store.get_or_insert",
+            "session_store.as_mut(",
+            "session_store.as_deref_mut(",
+            "&mutsession_store",
+            "mem::swap",
+            "mem::replace",
+            "mem::take",
+        ]
+        .into_iter()
+        .find(|p| flat.contains(p))
+    }
+
+    /// chela#157 round 2 (118.2): the structural scan sees through the shapes a text match
+    /// missed: `//` inside a string, a comment naming the handover, and the extra swap forms.
+    #[test]
+    fn store_swap_scan_catches_the_reviewer_mutations() {
+        let scan = |s: &str| store_swap(&code_only(s));
+        assert_eq!(scan("let s = session_store.as_ref();"), None);
+        assert_eq!(scan("if let Some(x) = session_store.take() {}"), None);
+        assert_eq!(scan("let u = \"https://x\"; session_store.take();"), None);
+        assert!(scan("session_store.take(); session_store.take();").is_some());
+        assert!(scan("let u = \"https://x\"; session_store.replace(y);").is_some());
+        assert!(scan("// ConversationRuntime::new(\nsession_store = None;").is_some());
+        assert!(scan("session_store.as_mut();").is_some());
+        assert!(scan("session_store.as_deref_mut();").is_some());
+        assert!(scan("session_store\n    = None;").is_some());
+        assert_eq!(
+            scan("let s = r#\"session_store = None\"#; // session_store.take()"),
+            None
+        );
+        assert_eq!(
+            scan("/* /* session_store = 1 */ */ let c = '\"'; let l: &'a str = x;"),
+            None
+        );
+    }
+
     /// P3-b1b-2 (I2-live, mutation f): the ceiling is built from the parent's FINAL session
     /// store: after every select / re-open, and the store is never replaced afterwards.
     #[test]
     fn ceiling_built_after_final_session_store() {
-        const SRC: &str = include_str!("main.rs");
-        let body = SRC.split("fn build_runtime_with_emitter(").nth(1).unwrap();
+        let src = code_only(include_str!("main.rs"));
+        let body = src.split("fn build_runtime_with_emitter(").nth(1).unwrap();
         let body = body.split("\n}\n").next().unwrap();
         let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s}"));
         // chela#43 P4-w: the ceiling is built in `build_subagent_context`; its call site in
@@ -26538,11 +26781,14 @@ mod p3b1b_ceiling_tests {
         assert!(ceiling < at("ConversationRuntime::new("));
         let call = body[ceiling..].split(");").next().unwrap();
         assert!(call.contains("session_store.as_ref()"), "{call}");
-        assert!(
-            !body[ceiling..].contains("session_store ="),
-            "re-opened after"
-        );
-        let helper = SRC
+        // chela#157 item 118.2: comments and strings are blanked first; the store may not be
+        // swapped between the ceiling and the one `with_session_store(` that hands it over.
+        let handover = ceiling
+            + body[ceiling..]
+                .find("with_session_store(")
+                .expect("handover");
+        assert_eq!(store_swap(&body[ceiling..handover]), None);
+        let helper = src
             .split("fn build_subagent_context(")
             .nth(1)
             .unwrap()

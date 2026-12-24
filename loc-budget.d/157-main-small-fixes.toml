@@ -1,0 +1,4 @@
+# chela#157 P6 (main small fixes): the `agent` refusal names the startup-probe reason (executor field, builder and shared error helper in chela-tools; a redacted-reason helper and one call in main); dropped-tool warning uses elog!. Measured with scripts/loc-gate.sh on origin/main acbf2e63 plus this change: chela-tools 27583 to 27595, chela 27427 to 27455 (closed probe-phrase mapping).
+[budgets]
+chela-tools = 12
+chela = 28
