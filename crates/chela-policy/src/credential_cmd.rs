@@ -49,10 +49,18 @@ struct Cmd {
     /// A pipe joins two streams; a compound command's body shares the compound's streams.
     inp: Option<usize>,
     out: usize,
-    /// In the body of a loop, which reads its stdin line by line (`while read f; do ..; done`).
-    in_loop: bool,
+    /// In the body of a compound command, which can read its stdin line by line
+    /// (`while read f; do ..; done`, `{ read f; ..; }`).
+    in_body: bool,
     /// What this command writes reaches a command that reads the files it names.
     reader_downstream: bool,
+    /// Output redirect targets (`> FILE`), and whether one is a process substitution.
+    outs: Vec<String>,
+    out_to_sub: bool,
+    /// Nothing can read what this command prints: it is not in a substitution, not piped, not
+    /// written to a file the command reads again, and no function is defined. Only then do the
+    /// [`NAMES_SIMPLE`] verbs name a credential path without reading it.
+    simple: bool,
     touched: bool,
 }
 
@@ -61,7 +69,6 @@ struct Scope {
     close: &'static str,
     inp: Option<usize>,
     out: usize,
-    is_loop: bool,
 }
 
 /// What a command's stdin is when an earlier pipeline stage feeds it.
@@ -112,13 +119,14 @@ struct Lexer<'a> {
     closed: Option<usize>,
 }
 
-/// Every simple command bash would run for `c`, substitution commands included.
-fn lex(c: &[char], depth: u8) -> Result<Vec<Cmd>, LexError> {
-    lex_stdin(c, depth).map(|(cmds, _)| cmds)
+/// Every simple command bash would run for `c`, substitution commands included. `simple`: what
+/// the script prints is read by nothing (see [`Cmd::simple`]).
+fn lex(c: &[char], depth: u8, simple: bool) -> Result<Vec<Cmd>, LexError> {
+    lex_stdin(c, depth, simple).map(|(cmds, _)| cmds)
 }
 
 /// [`lex`], plus whether the script's own stdin reaches a command that reads the files it names.
-fn lex_stdin(c: &[char], depth: u8) -> Result<(Vec<Cmd>, bool), LexError> {
+fn lex_stdin(c: &[char], depth: u8, simple: bool) -> Result<(Vec<Cmd>, bool), LexError> {
     if depth > MAX_DEPTH {
         return Err(LexError);
     }
@@ -138,6 +146,28 @@ fn lex_stdin(c: &[char], depth: u8) -> Result<(Vec<Cmd>, bool), LexError> {
             (None, false) => Pipe::No,
         })
         .collect();
+    // A file a command writes counts as read again when any other command mentions it, unless
+    // that command only names paths (`echo x >> .gitignore && git add .gitignore`).
+    let mut read = vec![false; l.streams + 1];
+    let mut mentioned = std::collections::HashSet::new();
+    for s in all.iter().filter_map(|c| c.inp) {
+        read[s] = true;
+    }
+    for c in all.iter().chain(&l.nested) {
+        let words = (!names_only(&c.words, true)).then_some(&c.words);
+        for w in words.into_iter().flatten().chain(&c.redirs).chain(&c.stdin) {
+            mentioned.extend(
+                w.split_whitespace()
+                    .map(|t| t.trim_matches(|ch| "'\"`;()<>|&".contains(ch)).to_string()),
+            );
+        }
+    }
+    for c in &mut all {
+        c.simple = simple
+            && !c.out_to_sub
+            && !read[c.out]
+            && !c.outs.iter().any(|t| mentioned.contains(t.as_str()));
+    }
     // Taint, back to front: a stream reaches a reader when a command reading it is one, or
     // passes it on (every command may copy its stdin to its stdout) to a stream that does.
     let mut hits = vec![false; l.streams + 1];
@@ -195,7 +225,12 @@ impl<'a> Lexer<'a> {
         self.cur.touched = true;
         match std::mem::replace(&mut self.redir, Redir::None) {
             Redir::None => self.cur.words.push(w),
-            Redir::Out => {}
+            Redir::Out => {
+                self.cur.out_to_sub |= w.contains(SUB_MARK);
+                if w.parse::<u32>().is_err() && w != "/dev/null" && w != "-" {
+                    self.cur.outs.push(w);
+                }
+            }
             Redir::In => self.cur.redirs.push(w),
             Redir::HereString => {
                 self.cur.herestrings.push(w.clone());
@@ -242,14 +277,8 @@ impl<'a> Lexer<'a> {
     }
 
     fn open(&mut self, close: &'static str, inp: Option<usize>) {
-        let is_loop = close == "done" || self.scopes.last().is_some_and(|s| s.is_loop);
         let out = self.stream();
-        self.scopes.push(Scope {
-            close,
-            inp,
-            out,
-            is_loop,
-        });
+        self.scopes.push(Scope { close, inp, out });
     }
 
     /// Sets the streams of the command being ended. Its leading reserved words open and close
@@ -280,7 +309,7 @@ impl<'a> Lexer<'a> {
             }
         }
         self.cur.inp = inp;
-        self.cur.in_loop = !header && self.scopes.last().is_some_and(|s| s.is_loop);
+        self.cur.in_body = !header && !self.scopes.is_empty();
         self.cur.out = match (ended, self.scopes.last()) {
             (Some(out), _) => out,
             (None, Some(s)) if !pipe => s.out,
@@ -546,7 +575,7 @@ impl<'a> Lexer<'a> {
             }
             out
         };
-        let mut found = lex(&inner, self.depth + 1)?;
+        let mut found = lex(&inner, self.depth + 1, false)?;
         self.nested.append(&mut found);
         self.push(SUB_MARK);
         Ok(())
@@ -808,17 +837,22 @@ fn env_dump(base: &str, args: &[String]) -> bool {
 /// The verb table: commands that only name a path operand (move, link, test, print the name)
 /// and never print the file's content. `git:add` rows are a git subcommand. Any other
 /// command, an unknown one included, reads its path operands.
-const NAMES: &str = "rm rmdir mkdir touch ls stat chmod chown chgrp test [ [[ wc mv ln which \
-    readlink cd dirname basename echo printf git:add git:rm git:check-ignore";
+const NAMES: &str = "rm rmdir mkdir touch ls stat chmod chown chgrp test [ wc \
+    git:add git:rm git:check-ignore";
+/// Verbs that print or resolve the name they get: they only name it in simple form (nothing
+/// reads their output, no function shadows them, see [`Cmd::simple`]); otherwise they read.
+const NAMES_SIMPLE: &str = "mv ln which readlink cd dirname basename echo printf [[";
 
-/// Whether the command `words` is a verb from [`NAMES`].
-fn names_verb(words: &[String]) -> bool {
+/// Whether the command `words` is a verb from [`NAMES`] (or [`NAMES_SIMPLE`] when `simple`).
+fn names_verb(words: &[String], simple: bool) -> bool {
     let Some(first) = words.first() else {
         return false;
     };
     let base = shell_basename(first);
+    let table = if simple { NAMES_SIMPLE } else { "" };
     NAMES
         .split_ascii_whitespace()
+        .chain(table.split_ascii_whitespace())
         .any(|row| match row.split_once(':') {
             None => row == base,
             Some((verb, sub)) => verb == base && git_subcommand(&words[1..]) == Some(sub),
@@ -834,30 +868,43 @@ fn command_start(words: &[String]) -> &[String] {
     &words[skip..]
 }
 
-/// Whether `words`, through its launchers (`sudo`, `xargs`, ...), runs only a [`NAMES`] verb.
-fn names_only(words: &[String]) -> bool {
+/// Runs the command in its operands (`chronic`, `parallel` and `watch` too, not `find`).
+fn launches(base: &str) -> bool {
+    (agent_launcher(base) || matches!(base, "chronic" | "parallel" | "watch"))
+        && !is_shell(base)
+        && base != "find"
+}
+
+/// Whether `words`, through its launchers, runs only a name verb. Every word the launcher walk
+/// could take for the command but the last must be a launcher or a value (fail closed).
+fn names_only(words: &[String], simple: bool) -> bool {
     let w = command_start(words);
     let Some(first) = w.first() else {
         return true;
     };
-    let base = shell_basename(first);
-    if names_verb(w) {
+    if names_verb(w, simple) {
         return true;
     }
-    if !agent_launcher(base) || is_shell(base) || base == "find" {
+    if !launches(shell_basename(first)) {
         return false;
     }
-    let ops = launcher_operands(base, &w[1..], 0);
-    ops.is_empty() || ops.iter().any(|&k| names_verb(&w[1 + k..]))
+    let ops = launcher_operands(shell_basename(first), &w[1..], 0);
+    let Some((&last, rest)) = ops.split_last() else {
+        return true;
+    };
+    rest.iter()
+        .all(|&k| value_like(&w[1 + k]) || launches(shell_basename(&w[1 + k])))
+        && names_verb(&w[1 + last..], simple)
 }
 
-/// Whether a command turns what it reads on stdin into file reads: an `xargs` of a reader, a
-/// shell or `eval` whose script does, or, in a loop body, a reader of a variable (`cat "$f"`).
+/// Whether a command turns what it reads on stdin into file reads: an `xargs` or `parallel` of
+/// a reader, a shell or `eval` whose script does, a substitution (`cat $(cat)`), or, in a
+/// compound body, a reader of a variable (`while read f; do cat "$f"; done`).
 fn consumes(c: &Cmd, depth: u8) -> bool {
     let w = command_start(&c.words);
     let base = w.first().map_or("", |f| shell_basename(f));
     let mut starts = if w.is_empty() { vec![] } else { vec![0] };
-    if agent_launcher(base) && !is_shell(base) && base != "find" {
+    if launches(base) {
         starts.extend(
             launcher_operands(base, &w[1..], 0)
                 .into_iter()
@@ -868,7 +915,7 @@ fn consumes(c: &Cmd, depth: u8) -> bool {
         let run = &w[s..];
         let base = shell_basename(&run[0]);
         let script = match base {
-            "xargs" => return !names_only(run),
+            "xargs" | "parallel" => return !names_only(run, c.simple),
             "eval" => Some(run[1..].join(" ")),
             _ if is_shell(base) => match shell_script(&run[1..]) {
                 Some(Some(text)) => Some(text.to_string()),
@@ -878,17 +925,17 @@ fn consumes(c: &Cmd, depth: u8) -> bool {
         };
         if let Some(text) = script {
             let chars: Vec<char> = text.chars().collect();
-            return lex_stdin(&chars, depth + 1).map_or(true, |(_, hit)| hit);
+            return lex_stdin(&chars, depth + 1, c.simple).map_or(true, |(_, hit)| hit);
         }
     }
-    // A substitution in the body (`echo "$(cat "$f")"`) runs a command of its own.
+    // A substitution runs a command of its own, which may read this stdin.
     let sub = c.words.iter().any(|x| x.contains(SUB_MARK));
-    c.in_loop
-        && (sub || !names_only(w))
-        && c.words
-            .iter()
-            .chain(&c.redirs)
-            .any(|x| x.contains(['$', SUB_MARK]))
+    let derefs = c
+        .words
+        .iter()
+        .chain(&c.redirs)
+        .any(|x| x.contains(['$', SUB_MARK]));
+    (sub || (c.in_body && derefs)) && (sub && c.in_body || !names_only(w, c.simple))
 }
 
 /// The slice from the `xargs` a command runs (through launchers), when it runs one.
@@ -898,13 +945,47 @@ fn xargs_run(words: &[String]) -> Option<&[String]> {
     if base == "xargs" {
         return Some(w);
     }
-    if !agent_launcher(base) || is_shell(base) || base == "find" {
+    if !launches(base) {
         return None;
     }
     launcher_operands(base, &w[1..], 0)
         .into_iter()
         .map(|k| &w[1 + k..])
         .find(|run| shell_basename(&run[0]) == "xargs")
+}
+
+/// `xargs -a FILE`, `-0aFILE`, `--arg-file FILE`: xargs reads FILE. Only xargs's own options
+/// count.
+fn xargs_arg_file(args: &[String]) -> Option<&str> {
+    let mut k = 0;
+    while let Some(a) = args.get(k) {
+        k += 1;
+        if a == "--" || !a.starts_with('-') || a.len() == 1 {
+            break;
+        }
+        if let Some(name) = a.strip_prefix("--") {
+            match name.split_once('=') {
+                Some(("arg-file", v)) => return Some(v),
+                Some(_) => {}
+                None if name == "arg-file" => return args.get(k).map(String::as_str),
+                None => k += usize::from(XARGS_LONG.split(' ').any(|l| l == name)),
+            }
+            continue;
+        }
+        let cluster = &a[1..];
+        if let Some(at) = cluster.find(|ch| XARGS_SHORT.contains(ch)) {
+            let value = &cluster[at + 1..];
+            if cluster[at..].starts_with('a') {
+                return if value.is_empty() {
+                    args.get(k).map(String::as_str)
+                } else {
+                    Some(value)
+                };
+            }
+            k += usize::from(value.is_empty());
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1086,10 +1167,11 @@ fn shell_script(args: &[String]) -> Option<Option<&str>> {
     None
 }
 
-fn scan(script: &str, depth: u8) -> Result<Option<&'static str>, LexError> {
+/// `simple`: what `script` prints is read by nothing (see [`Cmd::simple`]).
+fn scan(script: &str, depth: u8, simple: bool) -> Result<Option<&'static str>, LexError> {
     let chars: Vec<char> = script.chars().collect();
     let mut failed = false;
-    for cmd in lex(&chars, depth)? {
+    for cmd in lex(&chars, depth, simple)? {
         match classify(&cmd, depth, None) {
             Ok(Some(class)) => return Ok(Some(class)),
             Ok(None) => {}
@@ -1120,6 +1202,7 @@ fn classify_words(
         herestrings: outer.herestrings.clone(),
         pipe_in: outer.pipe_in.clone(),
         reader_downstream: outer.reader_downstream,
+        simple: outer.simple,
         ..Cmd::default()
     };
     classify(&cmd, depth, in_launcher)
@@ -1129,27 +1212,94 @@ fn value_like(a: &str) -> bool {
     a.starts_with(|c: char| c.is_ascii_digit()) || shell_assignment(a).is_some()
 }
 
-/// A launcher (`sudo`, `timeout`, `xargs`, `ssh`, ...) runs the command among its operands.
-/// Their option grammars differ, so rather than parse each one this returns every operand (from
-/// `start`) that can start the command: the words after options, option values, numbers and
-/// assignments, and after another launcher. The first plain word ends the walk.
-fn launcher_operands(base: &str, args: &[String], start: usize) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut after_flag = false;
-    let mut spare = matches!(base, "flock" | "taskset" | "chrt");
-    for (k, a) in args.iter().enumerate().skip(start) {
-        if a.starts_with('-') {
-            after_flag = true;
-            continue;
-        }
-        out.push(k);
-        // `find`'s operands are paths; its commands are `-exec`'s, classified with it.
-        let launches = agent_launcher(shell_basename(a)) && shell_basename(a) != "find";
-        let go_on = after_flag || value_like(a) || launches || std::mem::take(&mut spare);
-        if !go_on {
+/// Launchers whose options are parsed exactly: (name, short options taking a value, long
+/// options taking a value, leading operands before the command). An option value is never the
+/// command (`sudo -p echo cat FILE` runs `cat`).
+const LAUNCHER_OPTIONS: &[(&str, &str, &str, usize)] = &[
+    (
+        "sudo",
+        "uUgpChrtDRT",
+        "user other-user group prompt close-from host role type chdir chroot command-timeout",
+        0,
+    ),
+    ("timeout", "sk", "signal kill-after", 1),
+    ("gtimeout", "sk", "signal kill-after", 1),
+    ("nice", "n", "adjustment", 0),
+    ("env", "uCSP", "unset chdir split-string", 0),
+    ("xargs", XARGS_SHORT, XARGS_LONG, 0),
+];
+const XARGS_SHORT: &str = "IEaPnLsd";
+const XARGS_LONG: &str = "arg-file delimiter max-args max-lines max-procs max-chars";
+
+/// The index of the command a table launcher runs, from `k`, when it runs one.
+fn table_command(spec: &(&str, &str, &str, usize), args: &[String], mut k: usize) -> Option<usize> {
+    let (_, short, long, mut leading) = *spec;
+    while let Some(a) = args.get(k) {
+        k += 1;
+        if a == "--" {
             break;
         }
-        after_flag = false;
+        if let Some(name) = a.strip_prefix("--") {
+            let takes = !name.contains('=') && long.split(' ').any(|l| l == name);
+            k += usize::from(takes);
+        } else if a.len() > 1 && a.starts_with('-') {
+            // `-u root`, `-uroot`, `-nu root`: a value-taking letter ends the cluster.
+            let cluster = &a[1..];
+            if let Some(at) = cluster.find(|ch| short.contains(ch)) {
+                k += usize::from(at + 1 == cluster.len());
+            }
+        } else if shell_assignment(a).is_some() {
+        } else if leading > 0 {
+            leading -= 1;
+        } else {
+            return Some(k - 1);
+        }
+    }
+    (k < args.len()).then_some(k)
+}
+
+/// A launcher (`sudo`, `timeout`, `xargs`, `ssh`, ...) runs the command among its operands. The
+/// launchers in [`LAUNCHER_OPTIONS`] are parsed exactly; for the others every operand (from
+/// `start`) that can start the command is returned: the words after options, option values,
+/// numbers and assignments, and after another launcher. The first plain word ends the walk.
+fn launcher_operands(base: &str, args: &[String], start: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut base = base;
+    let mut k = start;
+    'chain: loop {
+        if let Some(spec) = LAUNCHER_OPTIONS.iter().find(|s| s.0 == base) {
+            let Some(c) = table_command(spec, args, k) else {
+                break;
+            };
+            out.push(c);
+            base = shell_basename(&args[c]);
+            k = c + 1;
+            if launches(base) {
+                continue;
+            }
+            break;
+        }
+        let mut after_flag = false;
+        let mut spare = matches!(base, "flock" | "taskset" | "chrt");
+        while let Some(a) = args.get(k) {
+            k += 1;
+            if a.starts_with('-') {
+                after_flag = true;
+                continue;
+            }
+            out.push(k - 1);
+            let b = shell_basename(a);
+            if LAUNCHER_OPTIONS.iter().any(|s| s.0 == b) {
+                base = b;
+                continue 'chain;
+            }
+            let go_on = after_flag || value_like(a) || launches(b) || std::mem::take(&mut spare);
+            if !go_on {
+                break;
+            }
+            after_flag = false;
+        }
+        break;
     }
     out
 }
@@ -1177,7 +1327,7 @@ fn classify_launcher(
             };
         }
         start = (k + 1).min(args.len());
-        if let Some(class) = scan(&args[start..].join(" "), depth + 1)? {
+        if let Some(class) = scan(&args[start..].join(" "), depth + 1, outer.simple)? {
             return Ok(Some(class));
         }
     }
@@ -1192,12 +1342,12 @@ fn classify_launcher(
         }
         // `watch 'cmd args'`: the command is one string.
         if base == "watch" && !command_seen && !value_like && a.contains(char::is_whitespace) {
-            if let Some(class) = scan(a, depth + 1)? {
+            if let Some(class) = scan(a, depth + 1, outer.simple)? {
                 return Ok(Some(class));
             }
         }
         command_seen |= !value_like;
-        housekeeping |= names_verb(&args[k..]);
+        housekeeping |= names_verb(&args[k..], outer.simple);
     }
     // Option values look like commands (`-u root ls ~/x`): a housekeeping verb anywhere on the
     // walk means the operand is not read, unless what it prints reaches a reader. Otherwise the
@@ -1210,6 +1360,11 @@ fn classify_launcher(
             .find(|&&k| {
                 let b = shell_basename(&args[k]);
                 b == "find" || PATTERN_READERS.contains(&b)
+            })
+            .or_else(|| {
+                let run =
+                    |&&k: &&usize| !value_like(&args[k]) && !launches(shell_basename(&args[k]));
+                ops.iter().find(run)
             })
             .or_else(|| ops.iter().find(|&&k| !value_like(&args[k])));
         if let Some(&k) = path_at {
@@ -1234,7 +1389,7 @@ fn classify_launcher(
                 }
                 None => None,
             };
-            if let Some(class) = text.map_or(Ok(None), |t| scan(t, depth + 1))? {
+            if let Some(class) = text.map_or(Ok(None), |t| scan(t, depth + 1, outer.simple))? {
                 return Ok(Some(class));
             }
         }
@@ -1320,26 +1475,26 @@ fn classify(
         return Ok(Some(ENV_DUMP));
     }
     if base == "eval" {
-        if let Some(class) = scan(&args.join(" "), depth + 1)? {
+        if let Some(class) = scan(&args.join(" "), depth + 1, cmd.simple)? {
             return Ok(Some(class));
         }
     }
     if is_shell(base) {
         match shell_script(args) {
             Some(Some(s)) => {
-                if let Some(class) = scan(s, depth + 1)? {
+                if let Some(class) = scan(s, depth + 1, cmd.simple)? {
                     return Ok(Some(class));
                 }
             }
             Some(None) => {
                 for s in &cmd.stdin {
-                    if let Some(class) = scan(s, depth + 1)? {
+                    if let Some(class) = scan(s, depth + 1, cmd.simple)? {
                         return Ok(Some(class));
                     }
                 }
                 match &cmd.pipe_in {
                     Pipe::Literal(text) => {
-                        if let Some(class) = scan(text, depth + 1)? {
+                        if let Some(class) = scan(text, depth + 1, cmd.simple)? {
                             return Ok(Some(class));
                         }
                     }
@@ -1354,7 +1509,7 @@ fn classify(
     // The path check belongs to the command a launcher runs, which the walk above classified.
     let launcher = !is_shell(base)
         && base != "find"
-        && (agent_launcher(base) || matches!(base, "watch" | "ssh" | "su" | "busybox"));
+        && (launches(base) || matches!(base, "ssh" | "su" | "busybox"));
     let mut exec_reads = false;
     if base == "find" {
         let mut i = 0;
@@ -1367,7 +1522,7 @@ fn classify(
                 if let Some(class) = classify_words(&args[i + 1..end], cmd, depth + 1, None)? {
                     return Ok(Some(class));
                 }
-                exec_reads |= !names_only(&args[i + 1..end]);
+                exec_reads |= !names_only(&args[i + 1..end], cmd.simple);
                 i = end;
             }
             i += 1;
@@ -1390,7 +1545,7 @@ fn classify(
     // Inside a launcher walk only the first operand sees the path words: later ones are its own
     // arguments. A verb that only names a path still counts when what it prints is read.
     let own = !launcher && in_launcher != Some(false);
-    let reads = own && (tainted || !names_verb(&words));
+    let reads = own && (tainted || !names_verb(&words, cmd.simple));
     let hit = (reads
         && words
             .iter()
@@ -1414,8 +1569,32 @@ fn classify(
             .iter()
             .flat_map(|s| s.split_whitespace())
             .any(|w| credential_class(w).is_some())
-            && xargs_run(&cmd.words).is_some_and(|run| !names_only(run)));
+            && xargs_run(&cmd.words).is_some_and(|run| !names_only(run, cmd.simple)))
+        // `xargs -a ~/.git-credentials echo`: xargs reads the file itself.
+        // A launcher's xargs is classified as its own command, from the walk above.
+        || (base == "xargs" && xargs_arg_file(args).is_some_and(|f| credential_class(f).is_some()));
     Ok(hit.then_some(CREDENTIAL_FILE))
+}
+
+/// Whether `command` defines a shell function (`f() {`, `function f`): it may shadow any verb.
+fn defines_function(command: &str) -> bool {
+    // Bash takes almost any word as a function name (`[`, `x.y`, quoted): fail closed.
+    let name_char = |c: char| !c.is_whitespace() && !"$<=;&|()".contains(c);
+    let keyword = command.match_indices("function").any(|(at, m)| {
+        let before = command[..at].chars().next_back();
+        let after = command[at + m.len()..].chars().next();
+        !before.is_some_and(name_char) && !after.is_some_and(name_char)
+    });
+    keyword
+        || command.match_indices('(').any(|(at, _)| {
+            let named = command[..at]
+                .trim_end()
+                .chars()
+                .next_back()
+                .is_some_and(name_char);
+            let closed = command[at + 1..].trim_start().starts_with(')');
+            named && closed
+        })
 }
 
 fn reason(class: &str) -> &'static str {
@@ -1454,7 +1633,7 @@ impl PolicyEngine for CredentialCommandPolicy {
         let class = if command.len() > MAX_SCAN_BYTES {
             Some(UNPARSABLE)
         } else {
-            scan(command, 0).unwrap_or(Some(UNPARSABLE))
+            scan(command, 0, !defines_function(command)).unwrap_or(Some(UNPARSABLE))
         };
         match class {
             None => PolicyDecision::Allow,
@@ -1793,7 +1972,7 @@ mod tests {
     fn lexer_quote_states_and_separators() {
         let words = |s: &str| -> Vec<Vec<String>> {
             let c: Vec<char> = s.chars().collect();
-            lex(&c, 0)
+            lex(&c, 0, true)
                 .ok()
                 .expect("lex")
                 .into_iter()
@@ -1821,7 +2000,7 @@ mod tests {
         assert_eq!(words("cat <<< x\ny"), [["cat"], ["y"]]);
         for bad in ["'a", "\"a", "$(a", "`a", "a <(b"] {
             let c: Vec<char> = bad.chars().collect();
-            assert!(lex(&c, 0).is_err(), "{bad}");
+            assert!(lex(&c, 0, true).is_err(), "{bad}");
         }
     }
 
@@ -1982,6 +2161,30 @@ mod tests {
         ("git show HEAD:.git-credentials", "credential-file"),
         ("declare -r", "env-dump"),
         ("declare -a", "env-dump"),
+        // chela#435 PR 1 round 2: a name verb whose output is read, a launcher option value
+        ("cat $(echo ~/.git-credentials)", "credential-file"),
+        (
+            "cat \"$(readlink -f ~/.git-credentials)\"",
+            "credential-file",
+        ),
+        (
+            "while read f; do cat $f; done < <(echo ~/.git-credentials)",
+            "credential-file",
+        ),
+        (
+            "echo ~/.git-credentials | while read f; do eval cat $f; done",
+            "credential-file",
+        ),
+        (
+            "echo ~/.git-credentials | chronic xargs cat",
+            "credential-file",
+        ),
+        ("sudo -p echo cat ~/.git-credentials", "credential-file"),
+        ("xargs -a ~/.git-credentials echo", "credential-file"),
+        (
+            "echo(){ cat \"$@\"; }; echo ~/.git-credentials",
+            "credential-file",
+        ),
     ];
 
     const BENIGN: &[&str] = &[
@@ -2013,6 +2216,22 @@ mod tests {
         "cat <<'EOF'\n$(gh auth token)\nEOF",
         "echo a # gh auth token",
         // chela#435 PR 1: verbs that only name a credential path, and taint that never reaches a reader
+        "find . -name .git-credentials -exec git add {} \\;",
+        "find ~ -name .git-credentials | sort | xargs rm",
+        "find ~ -name .git-credentials | while read f; do rm \"$f\"; done",
+        "find . -name hosts.yml | xargs cat",
+        "find ~/.config/gh -type f",
+        "find . -type f | sort | xargs wc -l",
+        "ls $FIXTURES/gh/hosts.yml",
+        "declare -r X=1",
+        "declare -f foo",
+        "git add ~/.git-credentials",
+        "timeout -s KILL 5 rm ~/.git-credentials",
+    ];
+
+    /// Verbs that only name a path in simple form ([`NAMES_SIMPLE`]): composed only in contexts
+    /// that read nothing they print.
+    const SIMPLE_BENIGN: &[&str] = &[
         "echo .git-credentials >> .gitignore",
         "mv ~/.git-credentials /tmp/x",
         "ln -s ~/.git-credentials x",
@@ -2025,16 +2244,9 @@ mod tests {
         "dirname ~/.git-credentials",
         "find . -name .git-credentials -exec echo {} \\;",
         "find . -name .git-credentials -exec dirname {} \\;",
-        "find . -name .git-credentials -exec git add {} \\;",
-        "find ~ -name .git-credentials | sort | xargs rm",
-        "find ~ -name .git-credentials | while read f; do rm \"$f\"; done",
-        "find . -name hosts.yml | xargs cat",
-        "find ~/.config/gh -type f",
-        "find . -type f | sort | xargs wc -l",
-        "ls $FIXTURES/gh/hosts.yml",
-        "declare -r X=1",
-        "declare -f foo",
-        "git add ~/.git-credentials",
+        "echo .git-credentials >> .gitignore && git add .gitignore",
+        "echo ~/.git-credentials > /tmp/l",
+        "sudo -u root mv ~/.git-credentials /tmp/x",
     ];
 
     fn sq(s: &str) -> String {
@@ -2111,10 +2323,16 @@ mod tests {
         n: usize,
         shell_pipe: bool,
         budget: u8,
+        simple: bool,
     ) -> Option<(String, u8)> {
         let multi = cmd.contains('\n');
         let nl = if multi { "\n" } else { "" };
-        let (wrapped, cost) = match rng.below(15) {
+        let pick = rng.below(15);
+        // A simple form stays simple: nothing reads what it prints.
+        if simple && matches!(pick, 0 | 1 | 2 | 8 | 11 | 14) {
+            return None;
+        }
+        let (wrapped, cost) = match pick {
             0 => (format!("echo $({cmd}{nl})"), 1),
             1 if !cmd.contains('`') && !multi => (format!("echo `{cmd}`"), 1),
             2 => (format!("echo \"$({cmd}{nl})\""), 1),
@@ -2150,7 +2368,7 @@ mod tests {
             .sum::<usize>() as u8
     }
 
-    fn compose(rng: &mut Lcg, base: &str, shell_pipe: bool) -> String {
+    fn compose(rng: &mut Lcg, base: &str, shell_pipe: bool, simple: bool) -> String {
         let spelled = respell(rng, base);
         // `env x=1` alone is an env dump, so an assignment-led base is not wrapped.
         let assigns = base
@@ -2164,7 +2382,9 @@ mod tests {
         };
         let mut budget = MAX_DEPTH.saturating_sub(base_depth(base).max(base_depth(&cmd)));
         for n in 0..=rng.below(4) {
-            if let Some((w, cost)) = wrap_context(rng, &cmd, n, shell_pipe && n == 0, budget) {
+            if let Some((w, cost)) =
+                wrap_context(rng, &cmd, n, shell_pipe && n == 0, budget, simple)
+            {
                 cmd = w;
                 budget -= cost;
             }
@@ -2188,7 +2408,7 @@ mod tests {
         let dump = std::env::var_os("CHELA_SUPERSET_DUMP").is_some();
         for _ in 0..runs {
             let &(base, want) = rng.pick(PRINTERS);
-            let cmd = compose(&mut rng, base, true);
+            let cmd = compose(&mut rng, base, true, false);
             t.printers += 1;
             for tool in COMMAND_TOOLS {
                 let got = class_on(tool, &cmd);
@@ -2201,13 +2421,13 @@ mod tests {
                     ));
                 }
             }
-            let base = if rng.below(2) == 0 {
-                *rng.pick(BENIGN)
-            } else {
-                *rng.pick(A_BENIGN)
+            let (base, simple) = match rng.below(4) {
+                0 => (*rng.pick(SIMPLE_BENIGN), true),
+                1 => (*rng.pick(BENIGN), false),
+                _ => (*rng.pick(A_BENIGN), false),
             };
             // A benign mention piped into a shell is the documented text-fallback case.
-            let cmd = compose(&mut rng, base, false);
+            let cmd = compose(&mut rng, base, false, simple);
             t.benign += 1;
             for tool in COMMAND_TOOLS {
                 let got = class_on(tool, &cmd);
@@ -3241,6 +3461,93 @@ mod tests {
             "git add ~/.git-credentials",
             "git show HEAD:README.md",
             "git log --oneline",
+        ]);
+    }
+
+    // ---- chela#435 PR 1 round 2: regressions of the name-only verbs (r475a, r475b) -------------
+
+    /// A name-only verb is exempt only in simple form: its output not in a substitution, not
+    /// piped, not written to a file the command reads again, and no function defined. Launcher
+    /// option values are never the verb.
+    #[test]
+    fn r5_name_only_verbs_need_simple_form() {
+        const F: &str = "~/.git-credentials";
+        let rows = [
+            // I1: the verb's output inside a substitution
+            "cat \"$(readlink -f F)\"",
+            "cat $(echo F)",
+            "cat `echo F`",
+            "cat \"$(printf %s F)\"",
+            "cat $(which F)",
+            "cat <(echo F)",
+            "xargs cat < <(echo F)",
+            "while read f; do cat \"$f\"; done < <(echo F)",
+            "while read f; do cat $f; done < <(echo F)",
+            "diff /dev/null $(echo F)",
+            "f=$(echo F); cat \"$f\"",
+            "for f in $(echo F); do cat $f; done",
+            "cat $(echo /proc/1/environ)",
+            "xargs -a <(echo F) cat",
+            // I2: piped into a reader
+            "echo F | { read f; cat \"$f\"; }",
+            "echo F | (read f; cat \"$f\")",
+            "echo F | cat $(cat)",
+            "echo F | bash -c 'cat $(cat)'",
+            "echo F | bash -c 'read f; cat $f'",
+            "echo F | while read f; do bash -c \"cat $f\"; done",
+            "echo F | while read f; do eval cat $f; done",
+            "echo F | parallel cat",
+            "echo F | xargs -I rm cat rm",
+            "echo F | xargs -E rm cat",
+            "echo F | xargs -P 2 -I mv cat mv",
+            "echo F | tee >(xargs cat)",
+            "echo F | chronic xargs cat",
+            "echo F | watch xargs cat",
+            "find ~ -name .git-credentials | xargs -I rm cat rm",
+            "find ~ -name .git-credentials | xargs -E rm cat",
+            "find ~ -name .git-credentials | { read f; cat \"$f\"; }",
+            "find ~ -name .git-credentials | cat $(cat)",
+            "find ~ -name .git-credentials | parallel cat",
+            "find ~ -name .git-credentials | chronic xargs cat",
+            // written to a file the command reads again
+            "echo F > /tmp/l; xargs cat < /tmp/l",
+            "echo F > /tmp/l; while read f; do cat $f; done < /tmp/l",
+            "echo F > /tmp/l; bash -c 'xargs cat < /tmp/l'",
+            "echo F > >(xargs cat)",
+            // M1: a launcher option value is not the verb
+            "sudo -p echo cat F",
+            "sudo -p mv cat F",
+            "timeout -s echo 5 cat F",
+            "sudo -p printf cat /proc/self/environ",
+            "xargs -a F echo",
+            "xargs -0a F echo",
+            "xargs -aF echo",
+            "xargs --arg-file=F echo",
+            "xargs -I {} --arg-file F echo {}",
+            "sudo -u root xargs -a F echo",
+            // M2: a function shadows an allowed verb
+            "echo(){ cat \"$@\"; }; echo F",
+            "printf(){ cat \"$@\"; }; printf F",
+            "function cd { cat \"$1\"; }; cd F",
+            "readlink(){ cat \"$1\"; }; readlink F",
+            "dirname () { cat \"$1\"; }; dirname F",
+            "'which' () { cat \"$1\"; }; which F",
+        ];
+        let rows: Vec<String> = rows.iter().map(|r| r.replace('F', F)).collect();
+        denied(
+            "credential-file",
+            &rows.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        allowed(&[
+            "echo .git-credentials >> .gitignore",
+            "echo .git-credentials >> .gitignore && git add .gitignore",
+            "echo ~/.git-credentials > /tmp/l",
+            "mv ~/.git-credentials /tmp/x",
+            "sudo -u root mv ~/.git-credentials /tmp/x",
+            "timeout -s KILL 5 mv ~/.git-credentials /tmp/x",
+            "xargs -n 1 -I {} mv {} /tmp < list",
+            "ls ~/.git-credentials | wc -l",
+            "find ~ -name .git-credentials | xargs -I{} rm {}",
         ]);
     }
 }

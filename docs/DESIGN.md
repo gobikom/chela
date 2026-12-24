@@ -156,8 +156,13 @@ heredoc) or a script piped into a shell that cannot be read ahead of time (`curl
 refused as `unparsable` whatever it holds; a literal piped or here-doc'd into a shell
 (`echo env | sh`) is lexed with every class. Launchers (`sudo`, `timeout`, `xargs`, `ssh`,
 `find -exec`, `watch`, ...) are walked for the command they run. `credential-file` fires for
-readers and unknown commands, not for the verbs in one table that only name a path (`rm`, `mv`,
-`ln`, `ls`, `cd`, `echo`, `[[`, `git add`, ...) unless what they print reaches a reader. Paths
+readers and unknown commands, not for the verbs in one table that only name a path (`rm`,
+`mkdir`, `ls`, `test`, `git add`, ...) unless what they print reaches a reader. Verbs that print
+or resolve the name (`echo`, `printf`, `mv`, `ln`, `cd`, `which`, `readlink`, `[[`, ...) count
+only in simple form: their output is not substituted (`$(…)`, `<(…)`), piped or read again
+(`echo F > l; xargs cat < l`), and the command defines no function. Option values of `sudo`,
+`timeout`, `nice`, `env` and `xargs` are parsed and never taken for the command; `xargs -a
+FILE` reads FILE. Paths
 come from one table: `gh/hosts.yml` and `/proc/*/environ` count only when anchored (`~`,
 `$HOME`, `$VAR/hosts.yml`, absolute), `REV:path` counts (`git show HEAD:.git-credentials`), and
 the directories `.config/gh`, `.secrets` and `/proc/<pid>` count under a recursive reader
