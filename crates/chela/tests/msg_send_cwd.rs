@@ -1,21 +1,31 @@
-//! chela#166 99.3: `chela msg send` refuses an unreadable cwd like list/show/cancel and
+//! chela#166 99.3: `chela msg send` refuses an unresolvable cwd like list/show/cancel and
 //! stores nothing (no raw-path fallback).
 #![cfg(unix)]
 
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// `how`: a cwd that was deleted, or one whose parent is not searchable (so the path no
-/// longer canonicalizes, though a cwd can still be read on some platforms).
-fn run_from_bad_cwd(home: &std::path::Path, how: &str, args: &str) -> std::process::Output {
-    let setup = match how {
-        "deleted" => "mkdir gone && cd gone && rmdir ../gone",
-        _ => "mkdir -p p/c && cd p/c && chmod 000 ..",
+/// Restores the mode of a directory on drop so the tempdir can be removed even on panic.
+struct Restore(PathBuf);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Run `chela msg <args>` from a cwd that is deleted (`unsearchable == false`; it fails at
+/// `current_dir`) or whose parent is chmod 000 (it reaches `canonical_cwd`: on Linux getcwd
+/// still works, on macOS it may fail earlier).
+fn run_from_bad_cwd(home: &Path, unsearchable: bool, args: &str) -> std::process::Output {
+    let setup = if unsearchable {
+        "chmod 755 p 2>/dev/null; rm -rf p; mkdir -p p/c && cd p/c && chmod 000 .."
+    } else {
+        "rm -rf gone; mkdir gone && cd gone && rmdir ../gone"
     };
-    let script = format!(
-        "chmod 755 p 2>/dev/null; rm -rf p gone; {setup} && exec \"$CHELA_BIN\" msg {args}"
-    );
     Command::new("sh")
-        .args(["-c", &script])
+        .args(["-c", &format!("{setup} && exec \"$CHELA_BIN\" msg {args}")])
         .current_dir(home)
         .env("CHELA_BIN", env!("CARGO_BIN_EXE_chela"))
         .env("CHELA_HOME", home)
@@ -25,31 +35,45 @@ fn run_from_bad_cwd(home: &std::path::Path, how: &str, args: &str) -> std::proce
         .unwrap()
 }
 
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
 #[test]
-fn send_from_a_deleted_cwd_fails_and_stores_nothing() {
+fn send_from_a_bad_cwd_fails_and_stores_nothing() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path().canonicalize().unwrap();
+    let _restore = Restore(home.join("p"));
     let db = home.join("sessions.db");
     let conn = rusqlite::Connection::open(&db).unwrap();
     chela_context::store::ensure_schema(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO sessions (id, created_at, updated_at, model, cwd, status, parent, \
+         migrated_at) VALUES ('sa', 't', 't', 'm', '/cwd-a', 'active', NULL, NULL)",
+        [],
+    )
+    .unwrap();
     drop(conn);
-    for how in ["deleted"] {
+    for unsearchable in [false, true] {
+        if unsearchable && is_root() {
+            continue; // root ignores the mode bits
+        }
         for args in ["send --to sa hello", "send --to sa --all-cwd hello"] {
-            let out = run_from_bad_cwd(&home, how, args);
+            let out = run_from_bad_cwd(&home, unsearchable, args);
             let err = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(out.status.code(), Some(1), "{how} {args}: {err}");
-            let want = [
-                "cannot read the current directory",
-                "cannot resolve the current directory",
-            ];
-            assert!(want.iter().any(|w| err.contains(*w)), "{how} {args}: {err}");
-            assert!(!err.contains("raw path"), "{how} {args}: {err}");
+            let what = format!("unsearchable={unsearchable} {args}: {err}");
+            assert_eq!(out.status.code(), Some(1), "{what}");
+            let resolve = err.contains("chela msg: cannot resolve the current directory");
+            let read = err.contains("chela msg: cannot read the current directory");
+            if cfg!(target_os = "linux") && unsearchable {
+                assert!(resolve, "{what}");
+            } else {
+                assert!(resolve || read, "{what}");
+            }
+            assert!(!err.contains("raw path"), "{what}");
         }
     }
-    let _ = std::fs::set_permissions(
-        home.join("p"),
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    );
     let conn = rusqlite::Connection::open(&db).unwrap();
     let rows: i64 = conn
         .query_row("SELECT COUNT(*) FROM mail_messages", [], |r| r.get(0))
