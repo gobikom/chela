@@ -330,13 +330,15 @@ impl WakeHub {
 
     /// Add a wake reason. A second `BackgroundDone`, `Mail` or `Ledger` is not added twice;
     /// past `MAX_PENDING` the new source is dropped and counted. An accepted offer bumps each
-    /// live subscriber.
-    pub fn offer(&self, source: WakeSource) {
-        let subs = {
+    /// live subscriber. False when the hub dropped the source (pending full), so a caller that
+    /// tracks "I offered" does not believe a wake is queued that is not.
+    pub fn offer(&self, source: WakeSource) -> bool {
+        let (accepted, subs) = {
             let mut state = self.lock();
             offer_locked(&mut state, source)
         };
         bump_subscribers(subs);
+        accepted
     }
 
     /// Due timers move to pending; true when a wake may be taken now.
@@ -407,22 +409,22 @@ impl WakeHub {
     }
 }
 
-/// Adds `source` when accepted (also a coalesced duplicate); returns the live subscribers to
-/// bump after the hub's lock is released.
-fn offer_locked(state: &mut HubState, source: WakeSource) -> Vec<Arc<SubState>> {
+/// Adds `source` when accepted (also a coalesced duplicate); returns whether it was accepted
+/// and the live subscribers to bump after the hub's lock is released.
+fn offer_locked(state: &mut HubState, source: WakeSource) -> (bool, Vec<Arc<SubState>>) {
     let once = matches!(
         source,
         WakeSource::BackgroundDone | WakeSource::Mail | WakeSource::Ledger
     );
     if once && state.pending.contains(&source) {
-        return live_subscribers(state);
+        return (true, live_subscribers(state));
     }
     if state.pending.len() >= MAX_PENDING {
         state.dropped += 1;
-        return Vec::new();
+        return (false, Vec::new());
     }
     state.pending.push(source);
-    live_subscribers(state)
+    (true, live_subscribers(state))
 }
 
 /// Drops dead subscriber entries and clones the live ones.
@@ -442,7 +444,7 @@ fn ready_locked(
     state.timers = later;
     let mut subs = Vec::new();
     for (_, label) in due {
-        subs.extend(offer_locked(state, WakeSource::Timer { label }));
+        subs.extend(offer_locked(state, WakeSource::Timer { label }).1);
     }
     let paused = state.paused_until.is_some_and(|until| now < until);
     let gap_ok = state
@@ -591,6 +593,11 @@ impl MailTrigger {
         let faulted = status.fault.any() || self.probe_failing;
         if faulted {
             self.backoff = MAIL_BACKOFF_MAX;
+            if !self.was_faulted {
+                // #97 L2: a new fault also pushes an already-armed offer out to 300 s.
+                let floor = now + MAIL_BACKOFF_MAX;
+                self.next_offer = self.next_offer.map(|at| at.max(floor));
+            }
         } else if std::mem::take(&mut self.was_faulted) {
             self.backoff = MAIL_CHECK;
             self.next_offer = self.next_offer.map(|at| at.min(now + MAIL_CHECK));
@@ -618,7 +625,11 @@ impl MailTrigger {
                 }
             }
         }
-        hub.offer(WakeSource::Mail);
+        if !hub.offer(WakeSource::Mail) {
+            // #97 L3: the hub dropped it (pending full): nothing is queued, so retry soon.
+            self.next_offer = Some(now + MAIL_CHECK);
+            return false;
+        }
         self.offered = true;
         self.next_offer = Some(now + self.backoff);
         true
@@ -1186,6 +1197,39 @@ mod tests {
             |s| if s < 900 { Err("x".into()) } else { Ok(true) },
         );
         assert_eq!(at[..3], [900, 905, 910]);
+    }
+
+    /// #97 L2: a fault that begins while an offer is armed (5 s out) pushes it to 300 s.
+    #[test]
+    fn new_fault_pushes_armed_offer_to_300() {
+        let faulted = |s| MailStatus {
+            fault: crate::conversation::MailFaults {
+                pull: s >= 2,
+                clock: false,
+            },
+            ..idle()
+        };
+        let (_, at) = offers(700, faulted, |_| Ok(true));
+        assert_eq!(at, [0, 302, 602]);
+    }
+
+    /// #97 L3: when the hub drops the offer (pending full) the trigger does not mark it
+    /// offered, and retries within 5 s once the hub has room.
+    #[test]
+    fn dropped_offer_is_not_marked_offered() {
+        let (hub, t0) = armed();
+        for k in 0..MAX_PENDING {
+            hub.offer(WakeSource::Timer {
+                label: k.to_string(),
+            });
+        }
+        let mut trig = MailTrigger::default();
+        assert!(!trig.poll(t0, &idle(), &hub, yes));
+        assert!(!trig.offered, "the hub dropped it");
+        assert_eq!(hub.take(t0, &Stop::None).map(|e| e.dropped), Some(1));
+        assert!(!trig.poll(t0 + Duration::from_secs(4), &idle(), &hub, yes));
+        assert!(trig.poll(t0 + Duration::from_secs(5), &idle(), &hub, yes));
+        assert!(trig.offered);
     }
 
     /// `Mail` coalesces like `BackgroundDone` and has its own render and tag.

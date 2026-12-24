@@ -604,6 +604,52 @@ fn wake_tick(
     Ok(())
 }
 
+/// The text of a panic payload (`&str` or `String`), else a fixed fallback.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic")
+}
+
+/// One wake-thread tick under `catch_unwind` (A1): a panic is logged with its payload, every
+/// time (#97 L1), and the loop goes on without mail (the newest code here); STOP enforcement
+/// runs first on every tick, so it continues. `before` runs inside the guard (a test seam).
+/// False when the REPL is gone and the thread should end.
+#[allow(clippy::too_many_arguments)]
+fn guarded_tick(
+    proactive: &mut Proactive,
+    turn_running: &AtomicBool,
+    sender: &Sender<PlainInput>,
+    token: &CancellationToken,
+    seen: &mut StopSeen,
+    now: Instant,
+    before: impl FnOnce(),
+    log: &mut dyn FnMut(String),
+) -> bool {
+    let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        before();
+        wake_tick(proactive, turn_running, sender, token, seen, now)
+    }));
+    match tick {
+        Ok(Ok(())) => true,
+        Ok(Err(())) => false,
+        Err(payload) => {
+            let off = if proactive.mail.take().is_some() {
+                "; mail wake off"
+            } else {
+                ""
+            };
+            let msg = panic_text(&*payload);
+            log(format!(
+                "chela: [proactive] wake thread panicked: {msg}{off}"
+            ));
+            true
+        }
+    }
+}
+
 /// The `chela-wake` thread; it never reads stdin (#836 AC-8).
 pub(crate) fn spawn_wake_thread(
     proactive: &Proactive,
@@ -631,20 +677,19 @@ pub(crate) fn spawn_wake_thread(
                 cancelled: false,
             };
             loop {
-                // A1: a panic is logged and the loop goes on without mail (the newest
-                // code here); STOP enforcement runs first on every tick, so it continues.
-                let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let now = Instant::now();
-                    wake_tick(&proactive, &turn_running, &sender, &token, &mut seen, now)
-                }));
-                match tick {
-                    Ok(Ok(())) => {}
-                    Ok(Err(())) => return,
-                    Err(_) => {
-                        if proactive.mail.take().is_some() {
-                            elog!("chela: [proactive] wake thread panicked; mail wake off");
-                        }
-                    }
+                let now = Instant::now();
+                let go_on = guarded_tick(
+                    &mut proactive,
+                    &turn_running,
+                    &sender,
+                    &token,
+                    &mut seen,
+                    now,
+                    || {},
+                    &mut |line| elog!("{line}"),
+                );
+                if !go_on {
+                    return;
                 }
                 std::thread::sleep(POLL);
             }
@@ -770,11 +815,7 @@ impl Drop for LedgerWatch {
         self.closer.close();
         if let Some(handle) = self.handle.take() {
             if let Err(payload) = handle.join() {
-                let msg = payload
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("unknown panic");
+                let msg = panic_text(&*payload);
                 elog!("chela: [proactive] ledger watch thread panicked: {msg}");
             }
         }
@@ -2150,6 +2191,61 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(PlainInput::Wake)));
         let event = p.hub.take(now, &Stop::None).expect("wake");
         assert_eq!(event.sources, [WakeSource::Mail]);
+    }
+
+    /// #97 L1 + M1: a panic in the wake tick is caught, its payload is logged every time (also
+    /// once mail is already off), mail goes off, and the loop goes on (STOP still enforced).
+    #[test]
+    fn wake_tick_panic_is_caught_and_payload_logged_each_time() {
+        let home = tempfile::tempdir().expect("tmp");
+        let path = home.path().join("s.db");
+        let store = SessionStore::open_or_create(&path, "m", "/w").expect("store");
+        let status = Arc::new(Mutex::new(MailStatus::default()));
+        let poll = MailPoll::new(status, store.mail_probe().expect("probe"));
+        let mut p = proactive(home.path(), None);
+        p.mail = Some(Arc::new(Mutex::new(poll)));
+        let (tx, _rx) = mpsc::channel();
+        let (running, token, now) = (
+            AtomicBool::new(false),
+            CancellationToken::new(),
+            Instant::now(),
+        );
+        let mut seen = idle_seen();
+        let mut lines = Vec::new();
+        for _ in 0..2 {
+            let go_on = guarded_tick(
+                &mut p,
+                &running,
+                &tx,
+                &token,
+                &mut seen,
+                now,
+                || panic!("boom {}", 7),
+                &mut |l| lines.push(l),
+            );
+            assert!(go_on, "a panic does not end the thread");
+        }
+        assert!(p.mail.is_none(), "mail wake is off");
+        assert_eq!(
+            lines,
+            [
+                "chela: [proactive] wake thread panicked: boom 7; mail wake off",
+                "chela: [proactive] wake thread panicked: boom 7",
+            ]
+        );
+        // No panic: the tick runs normally.
+        let quiet = |_: String| panic!("no log without a panic");
+        let mut quiet = quiet;
+        assert!(guarded_tick(
+            &mut p,
+            &running,
+            &tx,
+            &token,
+            &mut seen,
+            now,
+            || {},
+            &mut quiet
+        ));
     }
 
     /// T8 (B8) thread part: with a STOP file one nudge per STOP period.
