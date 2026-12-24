@@ -83,8 +83,11 @@ p_day_number() { # $1 year, $2 month, $3 day
 # chela#164 430.4: a fragment may not be dated after today. Today is the runner clock in UTC,
 # read once. One day of skew is allowed, so a writer east of UTC (chela is written from UTC+7)
 # may date a row by the local calendar before UTC has reached that day. There is deliberately no
-# override variable: ci/test-vendor-audit.sh fakes the clock with a `date` stub on PATH, which
-# only a caller that already controls this script's PATH can do.
+# override variable; ci/test-vendor-audit.sh fakes the clock with a `date` stub on PATH. That is
+# not a trust boundary: this audit trusts its runner environment (PATH, `date`, `head`, `base64`,
+# bash itself and the checkout). In CI a PR's build.rs or proc-macro runs earlier in the same job
+# (cargo clippy/test) and can plant a stub in a PATH directory the runner user can write, or
+# rewrite the checkout, before this step runs. Tracked on chela#164.
 P_TODAY=$(date -u +%Y-%m-%d 2>/dev/null || true)
 P_LATEST_DAY=""
 if [[ "$P_TODAY" =~ ^20[${P_DIG}]{2}-(0[1-9]|1[012])-(0[1-9]|[12][${P_DIG}]|3[01])$ ]]; then
@@ -164,9 +167,18 @@ patches_load_fragments() { # appends every valid fragment row to PATCHES_LOG; fa
   if [ -L "$PATCHES_DIR" ] || [ ! -d "$PATCHES_DIR" ]; then
     fail "$PATCHES_DIR exists but is not a plain directory"; return 0
   fi
-  local path name nnn why n=0 line cell chg toks tok b64 entries=()
+  local path name nnn why n=0 line cell chg toks tok b64 entries=() sorted lrc=0
   local seen_nnn=" "  # ' <number>:<name> ...', an associative array would need bash 4
-  while IFS= read -r -d '' path; do entries+=("$path"); done < <(LC_ALL=C find "$PATCHES_DIR" -mindepth 1 -maxdepth 1 -print0 | LC_ALL=C sort -z)
+  # chela#164 r503a M1: an unlistable directory must not read as "0 fragments". The listing is
+  # taken into a variable so find's status is checked (a process substitution would lose it).
+  # A valid name never holds a newline; a name that does splits into pieces that each fail below.
+  if [ ! -r "$PATCHES_DIR" ] || [ ! -x "$PATCHES_DIR" ]; then
+    fail "$PATCHES_DIR exists but cannot be listed or read (permissions); no fragment was read"; return 0
+  fi
+  # pipefail is on, so a failing find fails the whole capture.
+  sorted=$(LC_ALL=C find "$PATCHES_DIR" -mindepth 1 -maxdepth 1 | LC_ALL=C sort) || lrc=$?
+  if [ "$lrc" -ne 0 ]; then fail "$PATCHES_DIR could not be listed (find | sort exited $lrc); no fragment was read"; return 0; fi
+  if [ -n "$sorted" ]; then while IFS= read -r path; do entries+=("$path"); done <<<"$sorted"; fi
   # Fail closed on the count before any fragment is read: none is merged.
   if [ "${#entries[@]}" -gt "$P_MAX_FRAGS" ]; then
     fail "$PATCHES_DIR holds ${#entries[@]} entries, more than the cap of $P_MAX_FRAGS; no fragment was read"; return 0
@@ -541,23 +553,51 @@ p_is_verdict_token() { # $1 = cell (trimmed), $2 = 'legacy' to also accept **bol
   fi
   return 1
 }
-# One pass over PATCHES.md: "<module cell><TAB><verdict cell>" for every row of a verdict table
-# whose cell count matches its header (a row with a stray '|' is not read).
+# One pass over PATCHES.md: "<module cell><TAB><verdict cell>" for every row of a verdict table.
+# A table starts at a '|' line after a non-'|' line and ends at the next non-'|' line. Trailing
+# spaces or tabs after a line's closing '|' sit outside every cell and are dropped first (r503b
+# L4). A verdict table is malformed, fails the audit naming the line, and is not read, when:
+#   - its header is not followed by a separator row (every cell `---`, optionally with ':'
+#     alignment) with the header's cell count;
+#   - a row has a cell count other than the header's (a stray '|'), or holds a control character
+#     (a tab, CR, ...) anywhere, so no cell can differ from what is compared by an invisible byte
+#     (r503a M2). Only that row is skipped.
+P_CTRL=$(printf '\001\002\003\004\005\006\007\010\011\013\014\015\016\017\020\021\022\023\024\025\026\027\030\031\032\033\034\035\036\037\177')
+P_WS=$' \t'
 LEGACY_VERDICT_ROWS=""
-p_in_table=0; p_vcol=-1; p_ncells=0
+p_in_table=0; p_vcol=-1; p_ncells=0; p_want_sep=0; p_ln=0
+p_sep_missing() { fail "PATCHES.md line $1: the verdict table headed there has no separator row (|---|, $p_ncells cells) right below its header; the table is not read"; }
 while IFS= read -r p_l; do
-  if [[ "$p_l" != '|'*'|' ]]; then p_in_table=0; p_vcol=-1; continue; fi
+  p_ln=$((p_ln + 1))
+  p_l=${p_l%"${p_l##*[!"$P_WS"]}"}
+  if [[ "$p_l" != '|'*'|' ]]; then
+    [ "$p_want_sep" -eq 1 ] && p_sep_missing $((p_ln - 1))
+    p_in_table=0; p_vcol=-1; p_want_sep=0; continue
+  fi
   IFS='|' read -ra p_c <<<"${p_l:1:${#p_l}-2}"
   if [ "$p_in_table" -eq 0 ]; then  # header row of a new table
     p_in_table=1; p_vcol=-1; p_ncells=${#p_c[@]}
     if [ "$(p_trim "${p_c[0]}")" = "Module (upstream)" ]; then
       for p_i in "${!p_c[@]}"; do [ "$(p_trim "${p_c[$p_i]}")" = Verdict ] && p_vcol=$p_i; done
+      [ "$p_vcol" -ge 0 ] && p_want_sep=1
     fi
     continue
   fi
-  [ "$p_vcol" -ge 0 ] && [ "${#p_c[@]}" -eq "$p_ncells" ] || continue
+  if [ "$p_want_sep" -eq 1 ]; then
+    p_want_sep=0; p_sep_ok=1
+    [ "${#p_c[@]}" -eq "$p_ncells" ] || p_sep_ok=0
+    for p_x in ${p_c[@]+"${p_c[@]}"}; do [[ "$(p_trim "$p_x")" =~ ^:?-+:?$ ]] || p_sep_ok=0; done
+    if [ "$p_sep_ok" -ne 1 ]; then p_sep_missing $((p_ln - 1)); p_vcol=-1; fi
+    continue
+  fi
+  [ "$p_vcol" -ge 0 ] || continue
+  if [[ "$p_l" == *["$P_CTRL"]* ]] || [ "${#p_c[@]}" -ne "$p_ncells" ]; then
+    fail "PATCHES.md line $p_ln: a verdict-table row holding a control character (a tab counts) or a cell count other than the header's $p_ncells is not read"
+    continue
+  fi
   LEGACY_VERDICT_ROWS+="$(p_trim "${p_c[0]}")"$'\t'"$(p_trim "${p_c[$p_vcol]}")"$'\n'
 done <<<"$PATCHES_LOG"
+[ "$p_want_sep" -eq 1 ] && p_sep_missing "$p_ln"
 verdict_count=0
 for module in $SUPPORT_MODULES; do
   frag_verdict=0

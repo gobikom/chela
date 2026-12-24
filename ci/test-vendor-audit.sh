@@ -919,15 +919,25 @@ p13_sized() { # $1 = total bytes of the fragment (newline included)
 p13_sized 4097; pt_expect_fail "a 4097-byte fragment" "is larger than 4096 bytes"
 p13_sized 4096
 if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: 7k (D): a 4096-byte fragment must pass"; pt_run; exit 1; fi
-pt_reset; mkdir -p "$PT_TREE/patches.d"
-for i in $(seq 1 1001); do printf '%s\n' "$GOOD_ROW" > "$PT_TREE/patches.d/$((20000 + i))-n.md"; done
-pt_expect_fail "1001 fragments" "more than the cap of 1000"
+# r503b L6: the count cap at its exact boundary, without the real fragments (they would add to
+# the count). 1000 pass; 1001 fail, and nothing is read once the cap has failed: the 1001st
+# fragment is malformed, so a read would name it, and no "validated" line may appear.
+pt_reset; rm -rf "$PT_TREE/patches.d"; mkdir "$PT_TREE/patches.d"
+for i in $(seq 1 1000); do printf '%s\n' "$GOOD_ROW" > "$PT_TREE/patches.d/$((20000 + i))-n.md"; done
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: 7k (D): exactly 1000 fragments must pass"; pt_run | tail -5; exit 1; fi
+printf '%s\n' '| 2026-13-02 | vendor/MANIFEST.md | c | w |' > "$PT_TREE/patches.d/21001-bad.md"
+pt_expect_fail "1001 fragments" "holds 1001 entries, more than the cap of 1000"
+p13_out=$(pt_run)
+if grep -qF 'patches.d/' <<<"$p13_out" || grep -qF 'fragment(s) validated' <<<"$p13_out"; then
+  echo "SELF-TEST FAIL: 7k (D): over the count cap, no fragment may be read"; grep -F 'patches.d' <<<"$p13_out" | head -3; exit 1
+fi
 pt_reset
 # (E) Future dates. Real clock first: 2099-12-31 is after today until 2099.
 pt_frag 9400-future.md '| 2099-12-31 | vendor/MANIFEST.md | c | w |\n'; pt_expect_fail "a fragment dated 2099-12-31" "is in the future"
 mk_tmp_dir P13_BIN
 # shellcheck disable=SC2016  # the stub expands $P13_FAKE_TODAY when it runs, not here
-printf '#!/bin/sh\nprintf "%%s\\n" "$P13_FAKE_TODAY"\n' > "$P13_BIN/date"; chmod +x "$P13_BIN/date"
+# r503b L6: the stub answers only `date -u ...`, so a clock read without -u (local time) fails.
+printf '#!/bin/sh\n[ "$1" = -u ] || exit 3\nprintf "%%s\\n" "$P13_FAKE_TODAY"\n' > "$P13_BIN/date"; chmod +x "$P13_BIN/date"
 p13_clock() { # $1 = fake today, $2 = fragment date, $3 = pass|fail
   local rc=0 out
   # Without the real fragments: their dates are real-clock dates, unrelated to the fake today.
@@ -981,6 +991,77 @@ if [ "$p13_rc" -eq 0 ] || ! grep -qF "no dated PATCHES entry: $UF" <<<"$p13_out"
   echo "SELF-TEST FAIL: 7k (F): a fragment swapped after validation must not supply a dated entry (rc=$p13_rc)"; printf '%s\n' "$p13_out" | tail -5; exit 1
 fi
 rm -rf "$PT_TREE/.git" "$PT_TREE/p13-seed.txt"
+pt_reset
+
+# 7l. chela#503 round 2. Each case is red against the round-1 head or against its rule removed.
+# (M1) An unlistable patches.d/ fails closed instead of reading as "0 fragments".
+if [ "$(id -u)" = 0 ]; then
+  echo "SELF-TEST note: 7l (M1) chmod case skipped: running as root, permissions do not bind"
+else
+  pt_reset; chmod 000 "$PT_TREE/patches.d"
+  pt_expect_fail "an unreadable patches.d/" "patches.d exists but cannot be listed or read"
+  chmod 755 "$PT_TREE/patches.d"
+fi
+# ... and a failing find is not lost in a process substitution (a stub that lists, then exits 1).
+P13_REAL_FIND=$(command -v find)
+mk_tmp_dir P13_FIND_BIN
+printf '#!/bin/sh\n"%s" "$@"\nexit 1\n' "$P13_REAL_FIND" > "$P13_FIND_BIN/find"; chmod +x "$P13_FIND_BIN/find"
+pt_reset
+p13_rc=0; p13_out=$(cd "$PT_TREE" && PATH="$P13_FIND_BIN:$PATH" scripts/vendor-audit.sh 2>&1) || p13_rc=$?
+if [ "$p13_rc" -eq 0 ] || ! grep -qF "patches.d could not be listed" <<<"$p13_out"; then
+  echo "SELF-TEST FAIL: 7l (M1): a failing find must fail the fragment listing (rc=$p13_rc)"; printf '%s\n' "$p13_out" | tail -5; exit 1
+fi
+# (M2) No control character in a verdict-table row: a tab around the verdict or the module.
+p13_hooks $'| runtime/hooks.rs | 349 | conversation | **DELETE**\t| — (call sites stripped) |'
+pt_expect_fail "a tab after the legacy verdict" "a verdict-table row holding a control character"
+p13_hooks $'| \truntime/hooks.rs | 349 | conversation | **DELETE** | — (call sites stripped) |'
+pt_expect_fail "a tab before the module" "a verdict-table row holding a control character"
+p13_hooks $'| runtime/hooks.rs\t| 349 | conversation | **DELETE** | — (call sites stripped) |'
+pt_expect_fail "a tab after the module" "support module absent from PATCHES.md: runtime/hooks.rs"
+# (M3) The two structural rules. A table must be headed `Module (upstream)` to be a verdict table,
+#      and a table ends at the first non-table line, so a later table is never read under an
+#      earlier table's header.
+p13_hooks '' $'\n| Module | LOC | Needed by | Verdict | Where it landed |\n|---|---|---|---|---|\n| runtime/hooks.rs | 349 | conversation | DELETE | — |'
+pt_expect_fail "a verdict row under a header that is not Module (upstream)" "support module absent from PATCHES.md: runtime/hooks.rs"
+p13_hooks ''
+python3 - "$PT_TREE/PATCHES.md" <<'PY'
+import sys
+p = sys.argv[1]
+lines = open(p, encoding="utf-8").read().split("\n")
+h = next(i for i, l in enumerate(lines) if l.startswith("| Module (upstream) | LOC |"))
+end = next(i for i in range(h, len(lines)) if not lines[i].startswith("|"))
+lines[end:end] = ["", "Prose between two tables.", "| runtime/hooks.rs | 349 | conversation | DELETE | — |", "|---|---|---|---|---|"]
+open(p, "w", encoding="utf-8").write("\n".join(lines))
+PY
+pt_expect_fail "a 5-cell table after prose, read under the earlier verdict table's header" "support module absent from PATCHES.md: runtime/hooks.rs"
+# (L4) Trailing whitespace after a table line's closing '|' is outside every cell; a missing or
+#      malformed separator row under a verdict header fails the audit naming the line.
+p13_sep() { # $1 = replacement for the first verdict table's separator line ('' deletes it)
+  pt_reset
+  python3 - "$PT_TREE/PATCHES.md" "$1" <<'PY'
+import sys
+p, new = sys.argv[1:3]
+lines = open(p, encoding="utf-8").read().split("\n")
+h = next(i for i, l in enumerate(lines) if l.startswith("| Module (upstream) | LOC |"))
+if not lines[h + 1].startswith("|---"): sys.exit("7l (L4): no separator under the verdict header")
+if new: lines[h + 1] = new
+else: del lines[h + 1]
+open(p, "w", encoding="utf-8").write("\n".join(lines))
+PY
+}
+p13_sep '|---|---|---|---|---|  '
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: 7l (L4): trailing spaces on the separator must be tolerated"; pt_run | tail -5; exit 1; fi
+p13_sep $'| --- | :--- | ---: | :-: | --- |\t'
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: 7l (L4): an aligned separator with a trailing tab must be tolerated"; pt_run | tail -5; exit 1; fi
+p13_sep ''
+pt_expect_fail "a verdict table with no separator row" "has no separator row"
+p13_sep '|---|---|---|---|'
+pt_expect_fail "a separator row with too few cells" "has no separator row"
+p13_sep '|---|---|-x-|---|---|'
+pt_expect_fail "a separator cell that is not dashes" "has no separator row"
+# (L6) The legacy dated parse needs a cell after the file cell: an unterminated row is not read.
+pt_usage_reset; p13_append "| 2026-01-02 | $UF"
+pt_expect_fail "an unterminated legacy dated row" "no dated PATCHES entry: $UF"
 pt_reset
 
 # 8. Clean tree must pass both the audit and the digest binding.
