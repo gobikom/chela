@@ -5982,13 +5982,13 @@ mod unfinished_warning_tests {
     }
 }
 
-/// Serialises tests that mutate process-wide environment variables — the `bash`
-/// hardening tests set credential vars to sentinels. Copied from claw-code
-/// `runtime/lib.rs`.
 /// The process-global seam hook is installed and cleared by several tests: one at a time.
 #[cfg(test)]
 pub(crate) static SEAM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Serialises tests that mutate process-wide environment variables — the `bash`
+/// hardening tests set credential vars to sentinels. Copied from claw-code
+/// `runtime/lib.rs`.
 #[cfg(test)]
 pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -12315,6 +12315,17 @@ mod tests {
             dir.canonicalize().expect("canonical scratch")
         }
 
+        /// A content store bound to its own scratch dir. `ContentStore::open` honours
+        /// `CHELA_STORE_DIR` and `CHELA_HOME`, which other tests set under the env lock;
+        /// pinning `CHELA_STORE_DIR` here, under that same lock, keeps every test on its
+        /// own store (chela#157 136.10).
+        fn open_store(label: &str) -> chela_store::ContentStore {
+            let dir = scratch(label);
+            let _env = crate::test_env_lock();
+            let _pin = crate::TestEnvVar::set("CHELA_STORE_DIR", dir.join("store"));
+            chela_store::ContentStore::open(&dir)
+        }
+
         /// A trusted root holding `note.txt`, plus an untrusted sibling dir
         /// holding `secret.txt` — the same shape for every tool.
         struct Fixture {
@@ -12596,7 +12607,7 @@ mod tests {
             let fx = Fixture::new("swapped");
             std::fs::write(fx.outside.join("note.txt"), "outside note\n").expect("seed");
             let ctx = ConfinementContext::from_verified(vec![fx.root.clone()]).expect("ctx");
-            let store = chela_store::ContentStore::open(&scratch("swapped-db"));
+            let store = open_store("swapped-db");
             let mut ex = ChelaToolExecutor::new()
                 .with_confinement(ctx)
                 .with_content_store(std::sync::Arc::new(std::sync::Mutex::new(store)));
@@ -12635,26 +12646,166 @@ mod tests {
         #[test]
         fn content_store_stores_the_checked_handle_not_a_reopened_path() {
             let fx = Fixture::new("cstore");
-            let store = chela_store::ContentStore::open(&scratch("cstore-db"));
+            let store = open_store("cstore-db");
             let store = std::sync::Arc::new(std::sync::Mutex::new(store));
             let mut ex = fx.executor().with_content_store(store);
             let (note, secret) = (fx.root.join("note.txt"), fx.outside.join("secret.txt"));
             let me = std::thread::current().id();
             let _seam = crate::SEAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            chela_policy::process_registry::set_seam_for_tests(Some(Box::new(move |point| {
+            // Cleared on drop, so a failing assert cannot leave the hook installed for
+            // the next seam test.
+            let _hook = SeamHookGuard::install(Box::new(move |point| {
                 if point == "content-store-read" && std::thread::current().id() == me {
                     std::fs::remove_file(&note).expect("unlink");
                     std::os::unix::fs::symlink(&secret, &note).expect("swap");
                 }
-            })));
+            }));
             let out = run(&mut ex, "content_store", &json!({"file": fx.note()}));
-            chela_policy::process_registry::set_seam_for_tests(None);
             let out = out.expect("stored");
             assert!(out.contains("trusted needle"), "{out}");
             assert!(!out.contains("outside needle"), "{out}");
             assert!(std::fs::symlink_metadata(fx.root.join("note.txt"))
                 .expect("swapped")
                 .is_symlink());
+        }
+
+        /// Installs the process-global seam hook and clears it on drop, panic included.
+        /// The caller holds [`crate::SEAM_LOCK`] for as long as the guard lives.
+        struct SeamHookGuard;
+        impl SeamHookGuard {
+            fn install(hook: Box<dyn Fn(&'static str) + Send>) -> Self {
+                chela_policy::process_registry::set_seam_for_tests(Some(hook));
+                Self
+            }
+        }
+        impl Drop for SeamHookGuard {
+            fn drop(&mut self) {
+                chela_policy::process_registry::set_seam_for_tests(None);
+            }
+        }
+
+        /// The guard clears the hook when the test body panics (chela#157 136.10), so a
+        /// failed assert in one seam test cannot leak a hook into the next.
+        #[test]
+        fn seam_hook_guard_clears_the_hook_on_panic() {
+            let _seam = crate::SEAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let hits = std::sync::Arc::new(AtomicUsize::new(0));
+            let counter = hits.clone();
+            // Count only this test's own probe: other tests hit seam points without
+            // SEAM_LOCK, from other threads, while the hook is installed.
+            let me = std::thread::current().id();
+            let unwound = std::panic::catch_unwind(|| {
+                let _hook = SeamHookGuard::install(Box::new(move |point| {
+                    if point == "guard-probe" && std::thread::current().id() == me {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                }));
+                chela_policy::process_registry::seam("guard-probe");
+                panic!("body failed");
+            });
+            assert!(unwound.is_err());
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "hook ran while installed");
+            chela_policy::process_registry::seam("guard-probe");
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "hook cleared after the panic"
+            );
+        }
+
+        /// chela#157 140.2: a non-empty redactor lets a clean UTF-8 file through to the
+        /// store; the strict scan refuses only content that holds a configured secret.
+        #[test]
+        fn redactor_stores_clean_utf8() {
+            let fx = Fixture::new("cstore-clean");
+            std::fs::write(fx.root.join("clean.txt"), "caf\u{e9} nothing secret here\n")
+                .expect("seed clean");
+            let secrets: std::collections::HashMap<String, String> =
+                [("CSTORE_SECRET".to_string(), "sekritvalue123456".to_string())].into();
+            let store = std::sync::Arc::new(std::sync::Mutex::new(open_store("cstore-clean-db")));
+            let mut ex = fx
+                .executor()
+                .with_content_store(store.clone())
+                .with_redactor(chela_context::redactor::SecretRedactor::new(&secrets));
+            let path = fx.root.join("clean.txt").to_string_lossy().into_owned();
+            run(&mut ex, "content_store", &json!({"file": path})).expect("stored");
+            let kept = store
+                .lock()
+                .expect("lock")
+                .list(&chela_store::ListFilter::default())
+                .expect("list");
+            assert_eq!(kept.len(), 1, "{kept:?}");
+        }
+
+        /// chela#157 138.8: an EMPTY redactor (no secrets configured) scans nothing, so
+        /// non-UTF-8 bytes are stored as before; only a non-empty redactor refuses them.
+        #[test]
+        fn empty_redactor_stores_non_utf8() {
+            let fx = Fixture::new("cstore-empty-redactor");
+            let raw: &[u8] = b"caf\xe9 latin1\n";
+            std::fs::write(fx.root.join("latin1.txt"), raw).expect("seed latin1");
+            let store = std::sync::Arc::new(std::sync::Mutex::new(open_store(
+                "cstore-empty-redactor-db",
+            )));
+            let mut ex = fx
+                .executor()
+                .with_content_store(store.clone())
+                .with_redactor(chela_context::redactor::SecretRedactor::new(
+                    &std::collections::HashMap::new(),
+                ));
+            let path = fx.root.join("latin1.txt").to_string_lossy().into_owned();
+            run(&mut ex, "content_store", &json!({"file": path})).expect("stored");
+            let kept = store
+                .lock()
+                .expect("lock")
+                .list(&chela_store::ListFilter::default())
+                .expect("list");
+            assert_eq!(kept.len(), 1, "{kept:?}");
+            let loaded = store
+                .lock()
+                .expect("lock")
+                .load(&kept[0].ref_id, None)
+                .expect("load");
+            assert_eq!(loaded, raw);
+        }
+
+        /// chela#157 138.8: a secret that itself holds a non-ASCII char, written as Latin-1
+        /// (lone 0xE9) or as BOM-less UTF-16LE (E9 00), is invalid UTF-8 and refused, with
+        /// nothing stored. An ASCII-only secret in BOM-less UTF-16 is valid UTF-8 (NULs
+        /// between the letters) and is NOT covered here: the strict scan does not catch it.
+        #[test]
+        fn redactor_refuses_non_ascii_secret_in_non_utf8_encodings() {
+            let fx = Fixture::new("cstore-nonascii");
+            let secret = "sekrit\u{e9}value123456";
+            let latin1: Vec<u8> = secret.chars().map(|c| c as u32 as u8).collect();
+            let utf16_no_bom: Vec<u8> = secret
+                .encode_utf16()
+                .flat_map(|unit| unit.to_le_bytes())
+                .collect();
+            std::fs::write(fx.root.join("latin1.txt"), &latin1).expect("seed latin1");
+            std::fs::write(fx.root.join("utf16.txt"), &utf16_no_bom).expect("seed utf16");
+            let secrets: std::collections::HashMap<String, String> =
+                [("CSTORE_SECRET".to_string(), secret.to_string())].into();
+            let store =
+                std::sync::Arc::new(std::sync::Mutex::new(open_store("cstore-nonascii-db")));
+            let mut ex = fx
+                .executor()
+                .with_content_store(store.clone())
+                .with_redactor(chela_context::redactor::SecretRedactor::new(&secrets));
+            for name in ["latin1.txt", "utf16.txt"] {
+                let path = fx.root.join(name).to_string_lossy().into_owned();
+                let error = run(&mut ex, "content_store", &json!({"file": path})).expect_err(name);
+                assert!(
+                    error.contains("stream did not contain valid UTF-8"),
+                    "{name}: {error}"
+                );
+            }
+            let kept = store
+                .lock()
+                .expect("lock")
+                .list(&chela_store::ListFilter::default())
+                .expect("list");
+            assert!(kept.is_empty(), "nothing stored: {kept:?}");
         }
 
         /// chela#132 (mutation: switch back to the lossy decode): with a redactor set the
@@ -12675,9 +12826,7 @@ mod tests {
                 .expect("seed latin1");
             let secrets: std::collections::HashMap<String, String> =
                 [("CSTORE_SECRET".to_string(), secret.to_string())].into();
-            let store = std::sync::Arc::new(std::sync::Mutex::new(
-                chela_store::ContentStore::open(&scratch("cstore-nonutf8-db")),
-            ));
+            let store = std::sync::Arc::new(std::sync::Mutex::new(open_store("cstore-nonutf8-db")));
             let mut ex = fx
                 .executor()
                 .with_content_store(store.clone())
@@ -12709,9 +12858,7 @@ mod tests {
                 .expect("seed leak");
             let secrets: std::collections::HashMap<String, String> =
                 [("CSTORE_SECRET".to_string(), secret.to_string())].into();
-            let store = std::sync::Arc::new(std::sync::Mutex::new(
-                chela_store::ContentStore::open(&scratch("cstore-strict-db")),
-            ));
+            let store = std::sync::Arc::new(std::sync::Mutex::new(open_store("cstore-strict-db")));
             let mut ex = fx
                 .executor()
                 .with_content_store(store.clone())
@@ -12737,9 +12884,8 @@ mod tests {
             let fx = Fixture::new("cstore-noredact");
             let raw: &[u8] = &[0x73, 0x00, 0x65, 0x00, 0xff, 0xfe];
             std::fs::write(fx.root.join("utf16.txt"), raw).expect("seed utf16");
-            let store = std::sync::Arc::new(std::sync::Mutex::new(
-                chela_store::ContentStore::open(&scratch("cstore-noredact-db")),
-            ));
+            let store =
+                std::sync::Arc::new(std::sync::Mutex::new(open_store("cstore-noredact-db")));
             let mut ex = fx.executor().with_content_store(store.clone());
             let path = fx.root.join("utf16.txt").to_string_lossy().into_owned();
             run(&mut ex, "content_store", &json!({"file": path})).expect("stored");
