@@ -10,11 +10,12 @@ use ratatui::Frame;
 
 use crate::events::{self, AgentRun, Listed, Live};
 use crate::thai_words::field_display as shown;
-use crate::{cells, fit_spans, slash};
+use crate::{cells, fit_spans, ledger, slash};
 
 pub const TABS: [&str; 4] = ["Agents", "Skills", "Tasks", "MCP"];
 /// The index of the Skills tab in `TABS`.
 pub const SKILLS: usize = 1;
+pub const TASKS: usize = 2; // #469: `ledger` reads this tab and the next, MCP, on a key
 /// The widest padded column, in cells; a longer cell pushes the rest of its own row right.
 const COL_CELLS: usize = 24;
 
@@ -80,6 +81,33 @@ fn run_row(run: &AgentRun) -> Row {
     row([kind, model, at, run.work.clone(), secs], styles)
 }
 
+/// #469: the rows of a Tasks or MCP answer, the id or the name first.
+fn work_rows(read: &ledger::Tab) -> Vec<Row> {
+    let cell =
+        |(at, text): (usize, &String)| (shown(text), [Style::new(), events::dim()][at.min(1)]);
+    let row = |cells: &Vec<String>| cells.iter().enumerate().map(cell).collect();
+    let items = read.got.iter().flat_map(|got| got.1.iter().flatten());
+    table(items.map(row).collect())
+}
+
+/// #469: the row over a Tasks or MCP list: what was read and how long ago, since the list
+/// is a snapshot that only `r` or choosing the tab reads again.
+fn heading(tab: usize, read: &ledger::Tab) -> String {
+    let what = ["tasks in the work folder", "configured MCP servers"][tab - TASKS];
+    let again = ["r reads", "reading"][usize::from(read.reading.is_some())];
+    let Some((at, got)) = &read.got else {
+        return format!("{again} the {what}");
+    };
+    let n = match got.as_ref().map(Vec::len) {
+        Err(why) => format!("not read, {why}"),
+        Ok(0) => "none".to_string(),
+        Ok(ledger::MAX_ROWS) => format!("the first {} only", ledger::MAX_ROWS),
+        Ok(n) => n.to_string(),
+    };
+    let (dot, age) = (events::glyph("·", "-"), at.elapsed().as_secs());
+    format!("{what}: {n} {dot} {again} again {dot} as of {age}s ago")
+}
+
 impl Panel {
     /// The rows of the open tab; the selection never passes the last one. Agents: the
     /// running sub-agents, newest first, then the ended ones, then the definitions.
@@ -94,7 +122,7 @@ impl Panel {
                 rows
             }
             SKILLS => listed(skills(live).into_iter(), ""),
-            _ => Vec::new(),
+            tab => work_rows(&live.work.tabs[(tab - TASKS).min(1)]),
         };
         self.selected = self.selected.min(rows.len().saturating_sub(1));
         rows
@@ -143,13 +171,13 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
     }
     let rows = panel.rows(live);
     let count = format!("{} of {}", rows.len().min(panel.selected + 1), rows.len());
-    if rows.is_empty() {
-        let none = match panel.tab {
-            0 => "no sub-agents and no agent definitions in this session",
-            SKILLS => "no skills in this session",
-            _ => "opens in a later version",
-        };
-        out.push(fit_spans(vec![(none.to_string(), dim)], width).into());
+    if let Some(read) = live.work.tabs.get(panel.tab.wrapping_sub(TASKS)) {
+        let failed = matches!(read.got, Some((_, Err(_))));
+        let style = [dim, events::fg(Color::Red)][usize::from(failed)];
+        out.push(fit_spans(vec![(heading(panel.tab, read), style)], width).into());
+    } else if rows.is_empty() {
+        let none = ["no sub-agents and no agent definitions", "no skills"][panel.tab];
+        out.push(fit_spans(vec![(format!("{none} in this session"), dim)], width).into());
     }
     let room = usize::from(block.inner(area).height).saturating_sub(out.len());
     out.extend(lines(rows, panel.selected, width, room));
@@ -373,9 +401,16 @@ mod tests {
             .extend(listed3(&[(hard, hard, hard), (&long, hard, "user")]));
         live.agent_runs
             .push(run("c9", hard, hard, hard, Some(999_999.0)));
+        let hards = |n: usize| vec![hard.to_string(); n];
+        answer(
+            &mut live,
+            0,
+            Ok(vec![hards(6), hards(6), vec![long.clone(); 6]]),
+        );
+        answer(&mut live, 1, Ok(vec![hards(4), vec![long.clone(); 4]]));
         for ascii in [false, true] {
             events::set_ascii(ascii);
-            for tab in [0, SKILLS] {
+            for tab in [0, SKILLS, TASKS, TASKS + 1] {
                 for width in 0..140 {
                     for selected in [0, 3, 99] {
                         let mut panel = Panel {
@@ -415,6 +450,185 @@ mod tests {
         assert!(
             rows[0].starts_with("  hello                     project_commands          say hello"),
             "{rows:?}"
+        );
+    }
+
+    fn answer(live: &mut Live, at: usize, got: ledger::Answer) {
+        live.work.tabs[at].got = Some((std::time::Instant::now(), got));
+    }
+
+    fn work_live() -> Live {
+        let mut live = Live::default();
+        answer(&mut live, 0, ledger::parse(0, ledger::tests::TASKS));
+        answer(&mut live, 1, ledger::parse(1, ledger::tests::SERVERS));
+        live
+    }
+
+    /// V15 on the panel: the Tasks tab lists id, state, attempt, batch, key and reason, the
+    /// tasks of a batch together; the MCP tab lists name, transport, enabled and valid. The
+    /// id or name is plain and the rest dim; the columns line up; the selection is clamped.
+    #[test]
+    fn tasks_and_mcp_tabs_list_what_was_read() {
+        let _g = events::display_test_lock();
+        let live = work_live();
+        let mut panel = Panel {
+            tab: TASKS,
+            selected: 9,
+            ..Default::default()
+        };
+        let rows = shown_rows(&mut panel, &live, 100, 10);
+        let rows: Vec<&str> = rows.iter().map(|row| row.trim_end()).collect();
+        assert_eq!(
+            rows,
+            [
+                "  #6  failed   try 3/3  docs-pass  api-notes  startup: no credential for the model",
+                "  #4  blocked  try 1/3  docs-pass  readme     gate: needs approval",
+                "▸ #5  queued   try 0/3  no batch",
+            ]
+        );
+        assert_eq!(panel.selected, 2);
+        panel.tab = TASKS + 1;
+        let rows = shown_rows(&mut panel, &live, 100, 10);
+        assert_eq!(
+            rows,
+            [
+                "  (invalid name)  stdio  enabled   invalid",
+                "  docs            http   disabled  valid",
+                "▸ files           stdio  enabled   valid",
+            ]
+        );
+        for tab in [TASKS, TASKS + 1] {
+            panel.tab = tab;
+            for row in panel.rows(&live) {
+                assert_eq!(row[0].1, Style::new(), "{row:?}");
+                assert!(
+                    row[1..].iter().all(|cell| cell.1 == events::dim()),
+                    "{row:?}"
+                );
+            }
+        }
+        // An answer that is an error has no rows, and neither has a tab not read yet.
+        let mut live = work_live();
+        answer(&mut live, 0, Err("timed out".into()));
+        live.work.tabs[1].got = None;
+        for tab in [TASKS, TASKS + 1] {
+            panel.tab = tab;
+            assert!(panel.rows(&live).is_empty());
+        }
+    }
+
+    /// V17 on the panel: a text of the list cannot pass for the panel's own glyphs or
+    /// break a row: it is shown in the escaped form, in every cell of both tabs.
+    #[test]
+    fn text_of_a_list_is_shown_in_the_escaped_form() {
+        let _g = events::display_test_lock();
+        let fake = "▸ a ⟨U+0041⟩\\u000bb \\u202e\\ud83d\\ude00";
+        let tasks = format!(
+            r#"[{{"id":"{fake}","status":"{fake}","attempt":"{fake}","max_attempts":"{fake}",
+                "batch_id":"{fake}","dedupe_key":"{fake}","reason":"{fake}"}}]"#
+        );
+        let servers = format!(
+            r#"{{"servers":[{{"name":"{fake}","transport":"{fake}","enabled":true,"valid":false}}]}}"#
+        );
+        let mut live = Live::default();
+        answer(&mut live, 0, ledger::parse(0, &tasks));
+        answer(&mut live, 1, ledger::parse(1, &servers));
+        let e = "⟨U+25B8⟩ a ⟨U+27E8⟩U+0041⟨U+27E9⟩";
+        let mut panel = Panel {
+            tab: TASKS,
+            ..Default::default()
+        };
+        let rows = shown_rows(&mut panel, &live, 400, 6);
+        assert_eq!(
+            rows,
+            [format!("▸ #{e}  {e}  try {e}/{e}  {e}  {e}  {e}")],
+            "a line break ends the text; nothing after it is shown"
+        );
+        panel.tab = TASKS + 1;
+        let rows = shown_rows(&mut panel, &live, 400, 6);
+        assert_eq!(rows, [format!("▸ {e}  {e}  enabled  invalid")]);
+        // Without the break the rest is there, every character named.
+        let fake = fake.replace("\\u000b", "");
+        let tasks = tasks.replace("\\u000b", "");
+        assert!(fake.len() < 64 && tasks.contains(&fake));
+        answer(&mut live, 0, ledger::parse(0, &tasks));
+        panel.tab = TASKS;
+        let rows = shown_rows(&mut panel, &live, 400, 6);
+        assert!(rows[0].ends_with("⟨U+27E9⟩b ⟨U+202E⟩⟨U+1F600⟩"), "{rows:?}");
+    }
+
+    /// The row over the list tells what the list is: of this folder or of the chela config,
+    /// how many, how old, that `r` reads it again; or that it was not read, and why.
+    #[test]
+    fn heading_says_what_was_read_how_long_ago_and_how_to_read_again() {
+        let _g = events::display_test_lock();
+        let mut live = Live::default();
+        let head = |live: &Live, tab: usize| heading(tab, &live.work.tabs[tab - TASKS]);
+        assert_eq!(head(&live, TASKS), "r reads the tasks in the work folder");
+        assert_eq!(head(&live, 3), "r reads the configured MCP servers");
+        let reading = || std::thread::Builder::new().spawn(|| Ok(Vec::new())).ok();
+        live.work.tabs[0].reading = reading();
+        assert_eq!(head(&live, TASKS), "reading the tasks in the work folder");
+        live.work.tabs[0].reading = None;
+        answer(&mut live, 0, Ok(Vec::new()));
+        answer(&mut live, 1, ledger::parse(1, ledger::tests::SERVERS));
+        assert_eq!(
+            head(&live, TASKS),
+            "tasks in the work folder: none · r reads again · as of 0s ago"
+        );
+        assert_eq!(
+            head(&live, 3),
+            "configured MCP servers: 3 · r reads again · as of 0s ago"
+        );
+        live.work.tabs[1].reading = reading();
+        assert_eq!(
+            head(&live, 3),
+            "configured MCP servers: 3 · reading again · as of 0s ago"
+        );
+        answer(&mut live, 0, Err("timed out".into()));
+        assert_eq!(
+            head(&live, TASKS),
+            "tasks in the work folder: not read, timed out · r reads again · as of 0s ago"
+        );
+        answer(&mut live, 0, Ok(vec![Vec::new(); ledger::MAX_ROWS - 1]));
+        assert!(head(&live, TASKS).starts_with("tasks in the work folder: 499 · "));
+        answer(&mut live, 0, Ok(vec![Vec::new(); ledger::MAX_ROWS]));
+        assert!(head(&live, TASKS).starts_with("tasks in the work folder: the first 500 only · "));
+        // At 80 columns every error still leaves the way to read again on the row.
+        let errors = [
+            "timed out",
+            "too much output",
+            "could not start chela",
+            "chela printed no list",
+            "the read broke off",
+            "chela exit status: 101",
+            "chela signal: 9 (SIGKILL)",
+        ];
+        live.work.tabs[1].reading = None;
+        for (at, why) in [0, 1]
+            .into_iter()
+            .flat_map(|at| errors.map(|why| (at, why)))
+        {
+            answer(&mut live, at, Err(why.into()));
+            let row = head(&live, TASKS + at);
+            let hint = row.find(" · as of").expect("the age is last");
+            assert!(row[..hint].ends_with("r reads again") && cells(&row[..hint]) <= 78);
+        }
+        answer(&mut live, 0, Ok(Vec::new()));
+        // The age is the time since the answer came, not since the tab was opened.
+        let then = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(75));
+        live.work.tabs[0].got = Some((then.expect("the clock allows it"), Ok(Vec::new())));
+        assert!(
+            head(&live, TASKS).ends_with("· as of 75s ago"),
+            "{}",
+            head(&live, TASKS)
+        );
+        events::set_ascii(true);
+        let ascii = head(&live, TASKS);
+        events::set_ascii(false);
+        assert_eq!(
+            ascii,
+            "tasks in the work folder: none - r reads again - as of 75s ago"
         );
     }
 }
