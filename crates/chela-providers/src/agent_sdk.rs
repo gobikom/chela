@@ -34,6 +34,9 @@ fn sanitize_diag(s: &str) -> String {
     out
 }
 
+/// Startup bound: one stdout read, or one reply write, before initialize succeeds.
+const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Registers the child's own process group (session mode only). A registration refused
 /// because shutdown has begun (chela#1010) killed the group: the leader is reaped here
 /// and the spawn is reported as refused.
@@ -1373,11 +1376,14 @@ impl AgentSession {
     }
 
     /// chela#1478: the one `control_request` handler, for the turn loop and the startup loop.
+    /// `startup`: before initialize succeeds only discovery is answered; a `tools/call` is refused
+    /// (not executed, no policy event), so nothing can act before the turn is sent.
     async fn answer_control_request(
         &mut self,
         v: &Value,
         bridge: &mut dyn chela_kernel::BridgeToolHandler,
         events: &mut Vec<AssistantEvent>,
+        startup: bool,
     ) -> Result<(), RuntimeError> {
         let request_id = v
             .get("request_id")
@@ -1429,6 +1435,11 @@ impl AgentSession {
                         }
                     })
                 }
+                "tools/call" if startup => json!({
+                    "jsonrpc": "2.0",
+                    "id": mcp_id,
+                    "error": { "code": -32002, "message": "chela is not ready; retry after startup" },
+                }),
                 "tools/call" => {
                     let params = mcp_msg.get("params").cloned().unwrap_or(Value::Null);
                     let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -1597,15 +1608,12 @@ impl AgentSession {
 
             loop {
                 line_buf.clear();
-                let n = tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    self.reader.read_line(&mut line_buf),
-                )
-                .await
-                .map_err(|_| {
-                    RuntimeError::new("agent_sdk: timed out waiting for initialize response")
-                })?
-                .map_err(|e| RuntimeError::new(format!("agent_sdk: read initialize: {e}")))?;
+                let n = tokio::time::timeout(STARTUP_TIMEOUT, self.reader.read_line(&mut line_buf))
+                    .await
+                    .map_err(|_| {
+                        RuntimeError::new("agent_sdk: timed out waiting for initialize response")
+                    })?
+                    .map_err(|e| RuntimeError::new(format!("agent_sdk: read initialize: {e}")))?;
 
                 if n == 0 {
                     let _ = self.child.wait().await;
@@ -1642,7 +1650,18 @@ impl AgentSession {
                 };
                 // chela#1478: claude asks about the MCP bridge before it answers ours.
                 if v.get("type").and_then(Value::as_str) == Some("control_request") {
-                    self.answer_control_request(&v, bridge, &mut events).await?;
+                    let answered = tokio::time::timeout(
+                        STARTUP_TIMEOUT,
+                        self.answer_control_request(&v, bridge, &mut events, true),
+                    )
+                    .await
+                    .map_err(|_| {
+                        RuntimeError::new("agent_sdk: timed out answering a startup request")
+                    })?;
+                    // A failed write (child gone): read on, so EOF classifies auth from stderr.
+                    if let Err(e) = answered {
+                        eprintln!("[agent_sdk] warning: startup reply not delivered: {e}");
+                    }
                     continue;
                 }
                 if v.get("type").and_then(Value::as_str) == Some("control_response") {
@@ -1964,7 +1983,8 @@ impl AgentSession {
                     }
                 }
                 "control_request" => {
-                    self.answer_control_request(&v, bridge, &mut events).await?;
+                    self.answer_control_request(&v, bridge, &mut events, false)
+                        .await?;
                 }
                 "result" => {
                     if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
