@@ -229,7 +229,7 @@ impl Live {
     /// #469: a state whose work panel never runs a real chela in a unit test.
     pub fn test() -> Self {
         let mut live = Live::default();
-        live.work.bin = Some("/nonexistent/chela-469".into());
+        live.work.bin = "/nonexistent/chela-469".into();
         live
     }
 }

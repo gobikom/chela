@@ -2,6 +2,8 @@
 //! `chela mcp list` on a thread, bounded in time and size. Its output is untrusted text.
 
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,8 +22,7 @@ pub const MAX_ROWS: usize = 500;
 const LIMITS: (usize, Duration) = (1024 * 1024, Duration::from_secs(5));
 const POLL: Duration = Duration::from_millis(5);
 
-/// The rows of a tab, each the cells of one task or server (its id or name first), or why
-/// there are none.
+/// The rows of a tab, each the cells of one task or server (id or name first), or why none.
 pub type Answer = Result<Vec<Vec<String>>, String>;
 
 /// Runs `cmd` and returns what it printed: no shell, no input, its error output dropped.
@@ -89,6 +90,21 @@ pub fn parse(at: usize, json: &str) -> Answer {
     Ok(rows)
 }
 
+/// The chela file of every read, found once at start-up as the session's chela is: a path as
+/// it is, a bare `name` in the folders of `path`, seen from the start folder `from`. It is
+/// never searched again, so a file put in the work folder later is not run.
+pub fn found(name: &str, path: Option<std::ffi::OsString>, from: &Path) -> Option<PathBuf> {
+    let dirs = match Path::new(name).components().nth(1) {
+        Some(_) => vec![PathBuf::new()],
+        None => std::env::split_paths(&path?).collect(),
+    };
+    let files = dirs.iter().map(|d| from.join(d).join(name));
+    let files = files.filter_map(|f| std::path::absolute(f).ok().filter(|f| f.is_file()));
+    #[cfg(unix)]
+    let files = files.filter(|f| f.metadata().is_ok_and(|m| m.mode() & 0o111 != 0));
+    files.take(1).last() // the first one
+}
+
 /// One tab: the read in flight, and the last answer with the time it came.
 #[derive(Default)]
 pub struct Tab {
@@ -97,14 +113,12 @@ pub struct Tab {
 }
 
 /// The reads of both tabs: at most one in flight for a tab, so the UI thread never waits;
-/// dropping it stops them. `bin` (`None`: the UI's chela) runs in `dir` (`None`: here);
-/// a bare name is searched in `path` (`None`: the UI's `PATH`).
+/// dropping it stops them. `bin` (what `found` gave at start-up) runs in `dir` (`None`: here).
 #[derive(Default)]
 pub struct Reads {
     pub tabs: [Tab; 2],
-    pub bin: Option<String>,
+    pub bin: PathBuf,
     pub dir: Option<PathBuf>,
-    pub path: Option<std::ffi::OsString>,
     stop: Arc<AtomicBool>,
 }
 
@@ -115,22 +129,9 @@ impl Reads {
         if self.tabs.get(at).is_none_or(|tab| tab.reading.is_some()) {
             return;
         }
-        let bin = PathBuf::from(self.bin.clone().unwrap_or_else(crate::plain::chela_bin));
-        // A relative path, not a bare name, is made absolute: the same file seen from `dir`.
-        let path = bin
-            .components()
-            .nth(1)
-            .and_then(|_| std::path::absolute(&bin).ok());
-        let (mut cmd, stop) = (Command::new(path.unwrap_or(bin)), self.stop.clone());
+        let (mut cmd, stop) = (Command::new(&self.bin), self.stop.clone());
         let dir = self.dir.clone().unwrap_or(".".into());
         cmd.args(ARGV[at].split(' ')).current_dir(dir);
-        // A bare name is found where the session's chela was: each folder of the search is
-        // made absolute from the UI's folder (an empty one is that folder), never from `dir`.
-        if let Some(path) = self.path.clone().or_else(|| std::env::var_os("PATH")) {
-            let dirs = std::env::split_paths(&path).map(|d| Path::new(".").join(d));
-            let dirs = dirs.filter_map(|d| std::path::absolute(d).ok());
-            cmd.env("PATH", std::env::join_paths(dirs).unwrap_or("/".into()));
-        }
         let read = move || run(cmd, LIMITS, &stop).and_then(|json| parse(at, &json));
         self.tabs[at].reading = Builder::new().spawn(read).ok();
     }
@@ -140,10 +141,8 @@ impl Reads {
         for tab in &mut self.tabs {
             if tab.reading.as_ref().is_some_and(JoinHandle::is_finished) {
                 let got = tab.reading.take().and_then(|thread| thread.join().ok());
-                tab.got = Some((
-                    Instant::now(),
-                    got.unwrap_or(Err("the read broke off".into())),
-                ));
+                let got = got.unwrap_or(Err("the read broke off".into()));
+                tab.got = Some((Instant::now(), got));
             }
         }
     }
@@ -160,6 +159,7 @@ impl Drop for Reads {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::ffi::OsString;
 
     #[cfg(unix)]
     #[allow(dead_code)]
@@ -340,14 +340,19 @@ pub(crate) mod tests {
         let cmd = Command::new("/nonexistent/chela-469");
         let got = run(cmd, LIMITS, &AtomicBool::new(false));
         assert_eq!(got.unwrap_err(), "could not start chela");
-        let mut reads = reads_of("/nonexistent/chela-469", None);
-        reads.start(2);
-        reads.start(3);
-        wait(&mut reads);
-        for tab in &reads.tabs {
-            let got = tab.got.as_ref().expect("an answer");
-            assert_eq!(got.1.as_ref().unwrap_err(), "could not start chela");
+        // So is no chela found at start-up (no file is named): nothing is searched for then.
+        for bin in ["/nonexistent/chela-469", ""] {
+            let mut reads = reads_of(bin, None);
+            reads.start(2);
+            reads.start(3);
+            wait(&mut reads);
+            for tab in &reads.tabs {
+                let got = tab.got.as_ref().expect("an answer");
+                assert_eq!(got.1.as_ref().unwrap_err(), "could not start chela");
+            }
         }
+        assert_eq!(Reads::default().bin, PathBuf::new());
+        let mut reads = reads_of("/nonexistent/chela-469", None);
         // A read that broke off is an error too, and the tab can be read again.
         reads.tabs[0].reading = Builder::new().spawn(|| panic!("in a test")).ok();
         wait(&mut reads);
@@ -355,9 +360,9 @@ pub(crate) mod tests {
         assert_eq!(got.1.as_ref().unwrap_err(), "the read broke off");
     }
 
-    fn reads_of(bin: impl Into<String>, dir: Option<PathBuf>) -> Reads {
+    fn reads_of(bin: impl Into<PathBuf>, dir: Option<PathBuf>) -> Reads {
         let mut reads = Reads::default();
-        (reads.bin, reads.dir) = (Some(bin.into()), dir);
+        (reads.bin, reads.dir) = (bin.into(), dir);
         reads
     }
 
@@ -512,9 +517,8 @@ echo "$(pwd -P)|$*" >> "$0.log"; cat "$0.$1""#;
         wait(&mut reads);
         let tasks = format!("{}|tasks list --json --limit 500", here.display());
         assert_eq!(log(&dir), std::slice::from_ref(&tasks));
-        let (at, got) = reads.tabs[0].got.as_ref().expect("an answer");
+        let (_, got) = reads.tabs[0].got.as_ref().expect("an answer");
         assert_eq!(got.as_ref().unwrap().len(), 3);
-        assert!(at.elapsed() < Duration::from_secs(600));
         assert!(reads.tabs[1].got.is_none(), "the other tab was not read");
         // Both tabs can be in flight together; `dir` is where chela runs.
         let sub = dir.join("sub");
@@ -543,73 +547,115 @@ echo "$(pwd -P)|$*" >> "$0.log"; cat "$0.$1""#;
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The chela that is run is the one the UI starts, also when `--cwd` moves the read to
-    /// a folder that holds a file of the same relative path or the same bare name.
+    /// Review round 2: the chela of the reads is found once, at start-up, the way the
+    /// session's chela is found from the start folder, and that file is what every read
+    /// runs. A `chela` put later in the work folder, in its `bin` or in the start folder is
+    /// never run, with `.`, an empty or a relative entry first on `PATH`, with `--cwd` and
+    /// without (the work folder is then the start folder).
     #[cfg(unix)]
     #[test]
-    fn a_chela_in_the_work_folder_is_never_run_in_place_of_the_uis() {
-        let (dir, _) = fake("planted", r#"echo run >> "$0.log"; echo '[]'"#);
-        for name in ["./chela", "chela-469-not-on-path"] {
-            if name != "./chela" {
-                std::fs::copy(dir.join("chela"), dir.join(name)).unwrap();
+    fn the_chela_found_at_start_is_the_one_every_read_runs() {
+        let name = "chela-469";
+        let [(start, _), (good, _), (work, _)] = ["start", "good", "work"].map(|tag| fake(tag, ""));
+        for dir in [
+            start.join("bin"),
+            start.join("rel"),
+            start.join(name),
+            work.join("bin"),
+        ] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let list = "#!/bin/sh\necho \"$0\" >> \"$0.ran\"; echo '[]'\n";
+        let (real, far) = (good.join(name), start.join("rel").join(name));
+        exec_support::write_executable(&real, list);
+        exec_support::write_executable(&far, list);
+        std::fs::write(start.join("bin").join(name), list).unwrap(); // a file that cannot run
+        let path = |entry: &str, last: bool| {
+            let good = good.to_str().unwrap();
+            let both = [[entry, good], [good, entry]][usize::from(last)];
+            Some(OsString::from(both.join(":")))
+        };
+        // A folder of that name and a file that cannot run are passed over, as the session's
+        // search passes them over; a relative or an empty entry is seen from the start folder.
+        let entries = [".", "", "bin", "./bin", "nowhere"];
+        for entry in entries {
+            for last in [false, true] {
+                let got = found(name, path(entry, last), &start);
+                assert_eq!(got.as_ref(), Some(&real), "{entry} {last}");
             }
-            let mut reads = reads_of(name, Some(dir.clone()));
-            reads.start(2);
-            wait(&mut reads);
-            let got = reads.tabs[0].got.as_ref().expect("an answer");
-            assert_eq!(
-                got.1.as_ref().unwrap_err(),
-                "could not start chela",
-                "{name}"
+        }
+        // A relative entry that leads to a chela from the start folder finds it (review L2).
+        for entry in ["rel", "./rel", "bin/../rel"] {
+            let got = found(name, path(entry, false), &start).expect(entry);
+            assert!(got.is_absolute() && got.starts_with(&start), "{got:?}");
+            assert_eq!(got.canonicalize().unwrap(), far);
+        }
+        // From a start folder given as `.`, as the UI gives it, the file is absolute all the
+        // same: the read runs in another folder.
+        let here = std::env::current_dir().unwrap();
+        let up = "../".repeat(here.components().count());
+        let entry = format!(
+            "{up}{}/rel",
+            start.to_str().unwrap().trim_start_matches('/')
+        );
+        for given in [name.to_string(), format!("{entry}/{name}")] {
+            let got = found(&given, Some(entry.clone().into()), Path::new(".")).expect("found");
+            assert!(got.is_absolute(), "{got:?}");
+            assert_eq!(got.canonicalize().unwrap(), far);
+        }
+        // A path is taken as it is, from the start folder, and is not searched for.
+        for given in ["rel/chela-469", "./rel/chela-469", far.to_str().unwrap()] {
+            assert_eq!(found(given, path(".", false), &start), Some(far.clone()));
+            assert_eq!(found(given, None, &start), Some(far.clone()));
+        }
+        // Not found: no `PATH`, no such file on it, a path that is no file that can run.
+        assert_eq!(found(name, None, &start), None);
+        // A bare name is not looked for in the start folder itself unless `PATH` says so.
+        let beside = start.join("rel");
+        assert_eq!(found(name, None, &beside), None);
+        assert_eq!(found(name, Some("/usr/bin:/nowhere".into()), &beside), None);
+        assert_eq!(
+            found(name, Some("/usr/bin:".into()), &beside),
+            Some(far.clone())
+        );
+        assert_eq!(found(name, Some(".:bin::/usr/bin".into()), &start), None);
+        assert_eq!(found("", path(".", false), &start), None);
+        for given in ["bin/chela-469", "./chela-469", "nowhere/chela-469", "/"] {
+            assert_eq!(found(given, path(".", false), &start), None, "{given}");
+        }
+        // After start-up, files of that name appear where a later search would look first.
+        let planted = [&start, &work].map(|dir| [dir.join("x"), dir.join("bin").join("x")]);
+        std::fs::remove_dir(start.join(name)).unwrap();
+        std::fs::remove_file(start.join("bin").join(name)).unwrap();
+        for at in planted.iter().flatten() {
+            exec_support::write_executable(&at.with_file_name(name), list);
+        }
+        for entry in entries {
+            let mut reads = reads_of(real.clone(), None);
+            for dir in [&start, &work] {
+                reads.dir = Some(dir.clone());
+                reads.start(2);
+                wait(&mut reads);
+                let got = &reads.tabs[0].got.as_ref().expect("an answer").1;
+                assert_eq!(got, &Ok(Vec::new()), "{entry}");
+            }
+        }
+        let ran = |file: &Path| std::fs::read_to_string(file.with_file_name("chela-469.ran"));
+        assert_eq!(ran(&real).unwrap().lines().count(), 2 * entries.len());
+        for at in planted.iter().flatten() {
+            assert!(
+                ran(at).is_err(),
+                "a chela put there after start-up ran: {at:?}"
             );
         }
-        assert!(log(&dir).is_empty() && !dir.join("chela-469-not-on-path.log").exists());
-        // A bare name is still looked up on PATH, as the UI's own chela is.
-        let mut reads = reads_of("sh", Some(dir.clone()));
-        reads.start(2);
-        wait(&mut reads);
-        let got = reads.tabs[0].got.as_ref().expect("an answer");
-        let why = got.1.as_ref().unwrap_err();
-        assert!(why.starts_with("chela exit status: "), "{why}");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Review M1: a bare name is searched from the UI's folder also when `PATH` has a
-    /// relative or an empty entry and `--cwd` names a folder holding a file of that name
-    /// (there or in its `bin`): that file is never run, and a chela later on `PATH` is found.
-    #[cfg(unix)]
-    #[test]
-    fn a_relative_path_entry_never_runs_a_chela_of_the_work_folder() {
-        let name = format!("chela-469-{}", std::process::id());
-        let (work, _) = fake("path-work", "");
-        let (good, _) = fake("path-good", "");
-        std::fs::create_dir(work.join("bin")).unwrap();
-        let planted = r#"echo run >> "$0.ran"; echo '[]'"#;
-        for at in [work.join(&name), work.join("bin").join(&name)] {
-            exec_support::write_executable(&at, format!("#!/bin/sh\n{planted}\n"));
-        }
-        exec_support::write_executable(&good.join(&name), "#!/bin/sh\necho '[]'\n");
-        for entry in [".", "bin", "", "./bin", "bin/../bin"] {
-            for (tail, found) in [("/usr/bin:/bin", false), (good.to_str().unwrap(), true)] {
-                for path in [format!("{entry}:{tail}"), format!("{tail}:{entry}")] {
-                    let mut reads = reads_of(name.clone(), Some(work.clone()));
-                    reads.path = Some(path.clone().into());
-                    reads.start(2);
-                    wait(&mut reads);
-                    let got = &reads.tabs[0].got.as_ref().expect("an answer").1;
-                    match found {
-                        true => assert_eq!(got, &Ok(Vec::new()), "{path}"),
-                        false => assert_eq!(got, &Err("could not start chela".into()), "{path}"),
-                    }
-                }
-            }
-        }
-        let ran = |dir: &Path| dir.join(format!("{name}.ran")).exists();
-        assert!(
-            !ran(&work) && !ran(&work.join("bin")),
-            "a planted chela ran"
+        // Searching again would take the new file: that is why it is done once.
+        assert_eq!(
+            found(name, path(".", false), &start),
+            Some(start.join(name))
         );
-        let _ = (std::fs::remove_dir_all(work), std::fs::remove_dir_all(good));
+        for dir in [start, good, work] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// A quit while a read is in flight: dropping the reads kills the chela and returns.

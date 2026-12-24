@@ -470,6 +470,8 @@ fn main() {
 
 fn run(mode: Mode) -> std::io::Result<()> {
     let (tx, rx) = mpsc::channel();
+    // #469: the work panel reads with the chela found now, before the session can write.
+    let bin = ledger::found(&plain::chela_bin(), std::env::var_os("PATH"), ".".as_ref());
     let mut child = spawn_source(&mode, tx)?;
     let mut terminal = ratatui::init_with_options(TerminalOptions {
         viewport: Viewport::Inline(VIEWPORT_ROWS),
@@ -513,8 +515,8 @@ fn run(mode: Mode) -> std::io::Result<()> {
         panel_closed: None,
         short_told: false,
     };
+    app.live.work.bin = bin.unwrap_or_default();
     if let Mode::Live(extra) = &mode {
-        // #469: the work panel reads the tasks of chela's work folder.
         app.live.work.dir = last_value(extra, "--cwd").map(PathBuf::from);
     }
     let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
@@ -7188,7 +7190,7 @@ mod panel_tests {
         let (dir, bin) = ledger::tests::fake(tag, script);
         std::fs::write(dir.join("chela.tasks"), ledger::tests::TASKS).unwrap();
         std::fs::write(dir.join("chela.mcp"), ledger::tests::SERVERS).unwrap();
-        app.live.work.bin = Some(bin);
+        app.live.work.bin = bin.into();
         dir
     }
 
@@ -7307,7 +7309,7 @@ mod panel_tests {
         let (mut app, mut w) = (app_with(START), Vec::new());
         let script = r#"echo "$*" >> "$0.log"; sleep 0.4; echo '[]'"#;
         let (dir, bin) = ledger::tests::fake("card", script);
-        app.live.work.bin = Some(bin);
+        app.live.work.bin = bin.into();
         ctrl(&mut app, 't', &mut w);
         key(&mut app, KeyCode::Char('3'), &mut w);
         on_line(&mut app, APPROVAL, 200);
