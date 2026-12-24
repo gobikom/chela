@@ -127,7 +127,14 @@ fn run_await_reply_in(
         })?;
     if consumed {
         return match read_in_reply_dir(&dir_path, "reply.md", &ctx)? {
-            Some(content) => render_envelope("consumed", &content, max_chars, None),
+            Some(content) if !content.is_empty() => {
+                render_envelope("consumed", &content, max_chars, None)
+            }
+            // chela#166 155.2: a zero-length reply.md is not a reply (as in the poll loop).
+            Some(_) => Err(format!(
+                "reply dir `{}` was already consumed and reply.md is empty — re-send the ping",
+                shown(&ctx, &dir_path)
+            )),
             None => Err(format!(
                 "reply dir `{}` was already consumed and reply.md is gone — re-send the ping; \
                  the earlier reply was already read",
@@ -142,15 +149,8 @@ fn run_await_reply_in(
         // directory swapped to a symlink out of the root is refused on this access.
         // chela#131 A2: a failure here while the mailbox root itself has gone (deleted
         // mid-wait) names the root, not the reply dir.
-        let dir_now = confined_dir(dir, &ctx).map_err(|e| root_gone_or(mailbox_root, e))?;
-        let reply = read_in_reply_dir(&dir_now, "reply.md", &ctx)
-            .map_err(|e| root_gone_or(mailbox_root, e))?;
-        // chela#131 R1: this poll found a zero-length `reply.md`; a timeout below names it
-        // instead of "has not replied yet".
-        let empty_now = reply.as_deref() == Some("");
-        // chela#131 A2: a zero-length `reply.md` is not a reply yet (a non-atomic writer has
-        // made it and not written it): keep polling until the timeout.
-        if let Some(content) = reply.filter(|content| !content.is_empty()) {
+        let (reply, empty_now, dir_now) = poll_reply(dir, &ctx, mailbox_root)?;
+        if let Some(content) = reply {
             // Marker AFTER the read. A failed marker write never discards the reply: the
             // reply is returned with a warning naming the error kind (no path), and one
             // `[await_reply] warning` line is logged (chela#131 A1/A2).
@@ -202,6 +202,27 @@ fn run_await_reply_in(
             );
         }
     }
+}
+
+/// One poll step: re-resolve `dir`, read `reply.md`. Returns `(reply, empty_now)`: `reply` is
+/// `Some` only for non-empty content; the third item is the re-resolved dir (chela#131 A2: a zero-length `reply.md` is not a reply
+/// yet — a non-atomic writer has made it and not written it); `empty_now` records a
+/// zero-length file so a timeout names it (chela#131 R1). Split out so the mid-wait root
+/// deletion is testable without threads or sleeps (chela#166 155.161.5).
+fn poll_reply(
+    dir: &str,
+    ctx: &ConfinementContext,
+    mailbox_root: &Path,
+) -> Result<(Option<String>, bool, PathBuf), String> {
+    let dir_now = confined_dir(dir, ctx).map_err(|e| root_gone_or(mailbox_root, e))?;
+    let reply =
+        read_in_reply_dir(&dir_now, "reply.md", ctx).map_err(|e| root_gone_or(mailbox_root, e))?;
+    let empty_now = reply.as_deref() == Some("");
+    Ok((
+        reply.filter(|content| !content.is_empty()),
+        empty_now,
+        dir_now,
+    ))
 }
 
 /// chela#131 A2: an error met while polling — replaced by the M7 "mailbox root is missing"
@@ -433,9 +454,12 @@ mod tests {
         let _ = fs::remove_dir_all(&scratch);
     }
 
-    /// chela#131 A2: the mailbox root deleted WHILE `await_reply` waits is named (the M7
-    /// "mailbox root is missing" text), not reported as a missing reply dir, and nothing is
-    /// re-created.
+    /// chela#131 A2 (chela#166 155.161.5): the mailbox root deleted AFTER the wait began is
+    /// named (the M7 "mailbox root is missing" text), not reported as a missing reply dir,
+    /// and nothing is re-created. Deterministic: one poll step is driven directly with the
+    /// context built while the root still existed, then the root is removed — no thread, no
+    /// sleep. Mutation: make `root_gone_or` return the raw error and the "reply dir" text
+    /// appears instead of the root name.
     #[test]
     fn a2_mailbox_root_deleted_mid_wait_names_the_root() {
         let scratch = scratch("root-gone-mid-wait");
@@ -443,23 +467,35 @@ mod tests {
         let dir = root.join("waiting");
         fs::create_dir_all(&dir).unwrap();
         let mailbox = mb(&ts);
-        let deleter = {
-            let mailbox = mailbox.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(500));
-                fs::remove_dir_all(&mailbox).unwrap();
-            })
-        };
-        let start = std::time::Instant::now();
-        let err = run(&input(&dir, Some(30)), &ts).unwrap_err();
-        deleter.join().unwrap();
+        let ctx = crate::file_ops::single_root_context(&mailbox, AGENT).unwrap();
+        let dir_str = dir.to_string_lossy().to_string();
+        // Before the deletion the poll step is fine and finds no reply.
+        assert!(matches!(
+            poll_reply(&dir_str, &ctx, &mailbox),
+            Ok((None, false, _))
+        ));
+        fs::remove_dir_all(&mailbox).unwrap();
+        let err = poll_reply(&dir_str, &ctx, &mailbox).unwrap_err();
         assert!(
             err.contains("the ping-reply mailbox root is missing"),
             "names the root: {err}"
         );
         assert!(!err.contains("reply dir"), "not the reply dir: {err}");
-        assert!(start.elapsed().as_secs() < 15, "no wait to the timeout");
         assert!(!mailbox.exists(), "never re-created");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    /// chela#166 155.2: a `.consumed` marker beside a zero-length `reply.md` must not be
+    /// returned as a consumed (empty) reply — the poll loop already refuses empty content,
+    /// so the short-circuit does too, with a recovery hint.
+    #[test]
+    fn consumed_with_empty_reply_md_is_not_a_reply() {
+        let scratch = scratch("consumed-empty");
+        let (ts, dir) = reply_in(&scratch, "u3", "");
+        fs::write(dir.join(".consumed"), b"x").unwrap();
+        let err = run(&input(&dir, Some(0)), &ts).expect_err("empty is not a reply");
+        assert!(err.contains("reply.md is empty"), "{err}");
+        assert!(err.contains("re-send the ping"), "{err}");
         let _ = fs::remove_dir_all(&scratch);
     }
 

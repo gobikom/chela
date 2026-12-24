@@ -1,0 +1,3 @@
+# chela#166 (await_reply 155.2 and 155.161.5): the `.consumed` short-circuit now refuses a zero-length reply.md like the poll loop does (one guard arm plus an error arm), and the per-poll re-resolve and read moved into `poll_reply`, a helper that also lets the mid-wait root-deletion test run without a thread or a sleep. Measured with scripts/loc-gate.sh on base f5137bc1 plus this change: chela-tools 27549 to 27569.
+[budgets]
+chela-tools = 20
