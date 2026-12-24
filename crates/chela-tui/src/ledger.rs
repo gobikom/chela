@@ -29,8 +29,9 @@ pub type Answer = Result<Vec<Vec<String>>, String>;
 /// It is killed at a limit (`max`: bytes, time) or when `stop` is set.
 pub fn run(mut cmd: Command, max: (usize, Duration), stop: &AtomicBool) -> Result<String, String> {
     cmd.stdin(Stdio::null()).stderr(Stdio::null());
-    let spawned = cmd.stdout(Stdio::piped()).spawn();
-    let mut child = spawned.map_err(|_| "could not start chela".to_string())?;
+    let whole = Path::new(cmd.get_program()).is_absolute(); // else nothing is searched for
+    let spawned = whole.then(|| cmd.stdout(Stdio::piped()).spawn().ok());
+    let mut child = spawned.flatten().ok_or("could not start chela")?;
     let pipe = child.stdout.take().expect("piped");
     let mut out = pipe.take(max.0 as u64 + 1);
     let (tx, rx) = mpsc::channel();
@@ -90,19 +91,20 @@ pub fn parse(at: usize, json: &str) -> Answer {
     Ok(rows)
 }
 
-/// The chela file of every read, found once at start-up as the session's chela is: a path as
-/// it is, a bare `name` in the folders of `path`, seen from the start folder `from`. It is
-/// never searched again, so a file put in the work folder later is not run.
-pub fn found(name: &str, path: Option<std::ffi::OsString>, from: &Path) -> Option<PathBuf> {
+/// The chela of every read, resolved once at start-up as the session's chela is found: a
+/// path as it is, a bare `name` in the folders of `path`, seen from the start folder `at[0]`.
+/// Canonical, and never under the work folder `at[1]`, where the session can write: `None`.
+pub fn found(name: &str, path: Option<std::ffi::OsString>, at: [&Path; 2]) -> Option<PathBuf> {
     let dirs = match Path::new(name).components().nth(1) {
         Some(_) => vec![PathBuf::new()],
         None => std::env::split_paths(&path?).collect(),
     };
-    let files = dirs.iter().map(|d| from.join(d).join(name));
-    let files = files.filter_map(|f| std::path::absolute(f).ok().filter(|f| f.is_file()));
+    let files = dirs.iter().map(|d| at[0].join(d).join(name));
+    let files = files.filter_map(|f| f.canonicalize().ok().filter(|f| f.is_file()));
     #[cfg(unix)]
     let files = files.filter(|f| f.metadata().is_ok_and(|m| m.mode() & 0o111 != 0));
-    files.take(1).last() // the first one
+    let work = at[0].join(at[1]).canonicalize();
+    (files.take(1).last()).filter(|f| work.is_ok_and(|work| !f.starts_with(work)))
 }
 
 /// One tab: the read in flight, and the last answer with the time it came.
@@ -113,7 +115,7 @@ pub struct Tab {
 }
 
 /// The reads of both tabs: at most one in flight for a tab, so the UI thread never waits;
-/// dropping it stops them. `bin` (what `found` gave at start-up) runs in `dir` (`None`: here).
+/// dropping it stops them. `bin` (from `found`; run only if absolute) runs in `dir` (`None`: here).
 #[derive(Default)]
 pub struct Reads {
     pub tabs: [Tab; 2],
@@ -337,11 +339,18 @@ pub(crate) mod tests {
     /// A missing chela is one error; on every system.
     #[test]
     fn missing_chela_is_an_error_not_a_panic() {
-        let cmd = Command::new("/nonexistent/chela-469");
-        let got = run(cmd, LIMITS, &AtomicBool::new(false));
-        assert_eq!(got.unwrap_err(), "could not start chela");
+        let up = "../".repeat(std::env::current_dir().unwrap().components().count());
+        let sh = format!("{up}bin/sh");
+        // So is a program that is not absolute, also one that exists: `run` starts nothing
+        // then, so a read never searches for a chela (review round 3, rule C).
+        for bin in ["/nonexistent/chela-469", "", "sh", "./sh", "bin/sh", &sh] {
+            let mut cmd = Command::new(bin);
+            cmd.args(["-c", "echo '[]'"]);
+            let got = run(cmd, LIMITS, &AtomicBool::new(false));
+            assert_eq!(got.unwrap_err(), "could not start chela", "{bin}");
+        }
         // So is no chela found at start-up (no file is named): nothing is searched for then.
-        for bin in ["/nonexistent/chela-469", ""] {
+        for bin in ["/nonexistent/chela-469", "", "sh", "./sh", "bin/sh", &sh] {
             let mut reads = reads_of(bin, None);
             reads.start(2);
             reads.start(3);
@@ -376,7 +385,21 @@ pub(crate) mod tests {
         }
     }
 
-    /// A new folder holding a fake `chela` that runs `script` with sh: (folder, chela).
+    /// Removes a fixture folder when the test's thread ends, also after a failed assertion.
+    struct Temp(PathBuf);
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    thread_local! {
+        static TEMPS: std::cell::RefCell<Vec<Temp>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A new folder holding a fake `chela` that runs `script` with sh: (folder, chela). The
+    /// folder is removed when the test ends.
     #[cfg(unix)]
     pub(crate) fn fake(tag: &str, script: &str) -> (PathBuf, String) {
         let name = format!("chela-tui-469-{tag}-{}", std::process::id());
@@ -384,6 +407,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
+        TEMPS.with(|temps| temps.borrow_mut().push(Temp(dir.clone())));
         let bin = dir.join("chela");
         exec_support::write_executable(&bin, format!("#!/bin/sh\n{script}\n"));
         (dir, bin.to_string_lossy().into_owned())
@@ -547,29 +571,35 @@ echo "$(pwd -P)|$*" >> "$0.log"; cat "$0.$1""#;
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Review round 2: the chela of the reads is found once, at start-up, the way the
-    /// session's chela is found from the start folder, and that file is what every read
-    /// runs. A `chela` put later in the work folder, in its `bin` or in the start folder is
-    /// never run, with `.`, an empty or a relative entry first on `PATH`, with `--cwd` and
-    /// without (the work folder is then the start folder).
+    #[cfg(unix)]
+    const LIST: &str = "#!/bin/sh\necho \"$0\" >> \"$0.ran\"; echo '[]'\n";
+
+    #[cfg(unix)]
+    fn ran(file: &Path) -> usize {
+        let log = std::fs::read_to_string(file.with_file_name("chela-469.ran"));
+        log.map_or(0, |text| text.lines().count())
+    }
+
+    /// Review rounds 2 and 3: the chela of the reads is resolved once, at start-up, the way
+    /// the session's chela is found from the start folder, to a canonical absolute path, and
+    /// that path is what every read runs. A `chela` put later where a new search would look,
+    /// or where the path as first written would lead after a folder is swapped for a
+    /// symlink, is never run. The start folder is below the work folder here (`--cwd ..`).
     #[cfg(unix)]
     #[test]
-    fn the_chela_found_at_start_is_the_one_every_read_runs() {
+    fn the_chela_resolved_at_start_is_the_one_every_read_runs() {
         let name = "chela-469";
-        let [(start, _), (good, _), (work, _)] = ["start", "good", "work"].map(|tag| fake(tag, ""));
-        for dir in [
-            start.join("bin"),
-            start.join("rel"),
-            start.join(name),
-            work.join("bin"),
-        ] {
-            std::fs::create_dir(dir).unwrap();
+        let [(work, _), (good, _)] = ["work", "good"].map(|tag| fake(tag, ""));
+        let start = work.join("sub");
+        for dir in [start.join("bin"), start.join(name), work.join("bin")] {
+            std::fs::create_dir_all(dir).unwrap();
         }
-        let list = "#!/bin/sh\necho \"$0\" >> \"$0.ran\"; echo '[]'\n";
-        let (real, far) = (good.join(name), start.join("rel").join(name));
-        exec_support::write_executable(&real, list);
-        exec_support::write_executable(&far, list);
-        std::fs::write(start.join("bin").join(name), list).unwrap(); // a file that cannot run
+        let real = good.join(name);
+        // Run by its owner only: any of the three mode bits makes a file one that may run.
+        exec_support::write_executable_mode(&real, LIST, 0o700);
+        std::fs::write(start.join("bin").join(name), LIST).unwrap(); // a file that cannot run
+        std::os::unix::fs::symlink(&real, good.join("link")).unwrap();
+        let at = [start.as_path(), Path::new("..")];
         let path = |entry: &str, last: bool| {
             let good = good.to_str().unwrap();
             let both = [[entry, good], [good, entry]][usize::from(last)];
@@ -577,85 +607,186 @@ echo "$(pwd -P)|$*" >> "$0.log"; cat "$0.$1""#;
         };
         // A folder of that name and a file that cannot run are passed over, as the session's
         // search passes them over; a relative or an empty entry is seen from the start folder.
-        let entries = [".", "", "bin", "./bin", "nowhere"];
-        for entry in entries {
+        for entry in [".", "", "bin", "./bin", "nowhere"] {
             for last in [false, true] {
-                let got = found(name, path(entry, last), &start);
+                let got = found(name, path(entry, last), at);
                 assert_eq!(got.as_ref(), Some(&real), "{entry} {last}");
             }
         }
-        // A relative entry that leads to a chela from the start folder finds it (review L2).
-        for entry in ["rel", "./rel", "bin/../rel"] {
-            let got = found(name, path(entry, false), &start).expect(entry);
-            assert!(got.is_absolute() && got.starts_with(&start), "{got:?}");
-            assert_eq!(got.canonicalize().unwrap(), far);
-        }
-        // From a start folder given as `.`, as the UI gives it, the file is absolute all the
-        // same: the read runs in another folder.
-        let here = std::env::current_dir().unwrap();
-        let up = "../".repeat(here.components().count());
-        let entry = format!(
-            "{up}{}/rel",
-            start.to_str().unwrap().trim_start_matches('/')
-        );
-        for given in [name.to_string(), format!("{entry}/{name}")] {
-            let got = found(&given, Some(entry.clone().into()), Path::new(".")).expect("found");
-            assert!(got.is_absolute(), "{got:?}");
-            assert_eq!(got.canonicalize().unwrap(), far);
-        }
-        // A path is taken as it is, from the start folder, and is not searched for.
-        for given in ["rel/chela-469", "./rel/chela-469", far.to_str().unwrap()] {
-            assert_eq!(found(given, path(".", false), &start), Some(far.clone()));
-            assert_eq!(found(given, None, &start), Some(far.clone()));
-        }
-        // Not found: no `PATH`, no such file on it, a path that is no file that can run.
-        assert_eq!(found(name, None, &start), None);
-        // A bare name is not looked for in the start folder itself unless `PATH` says so.
-        let beside = start.join("rel");
-        assert_eq!(found(name, None, &beside), None);
-        assert_eq!(found(name, Some("/usr/bin:/nowhere".into()), &beside), None);
-        assert_eq!(
-            found(name, Some("/usr/bin:".into()), &beside),
-            Some(far.clone())
-        );
-        assert_eq!(found(name, Some(".:bin::/usr/bin".into()), &start), None);
-        assert_eq!(found("", path(".", false), &start), None);
-        for given in ["bin/chela-469", "./chela-469", "nowhere/chela-469", "/"] {
-            assert_eq!(found(given, path(".", false), &start), None, "{given}");
-        }
-        // After start-up, files of that name appear where a later search would look first.
-        let planted = [&start, &work].map(|dir| [dir.join("x"), dir.join("bin").join("x")]);
-        std::fs::remove_dir(start.join(name)).unwrap();
-        std::fs::remove_file(start.join("bin").join(name)).unwrap();
-        for at in planted.iter().flatten() {
-            exec_support::write_executable(&at.with_file_name(name), list);
-        }
-        for entry in entries {
-            let mut reads = reads_of(real.clone(), None);
-            for dir in [&start, &work] {
-                reads.dir = Some(dir.clone());
-                reads.start(2);
-                wait(&mut reads);
-                let got = &reads.tabs[0].got.as_ref().expect("an answer").1;
-                assert_eq!(got, &Ok(Vec::new()), "{entry}");
-            }
-        }
-        let ran = |file: &Path| std::fs::read_to_string(file.with_file_name("chela-469.ran"));
-        assert_eq!(ran(&real).unwrap().lines().count(), 2 * entries.len());
-        for at in planted.iter().flatten() {
-            assert!(
-                ran(at).is_err(),
-                "a chela put there after start-up ran: {at:?}"
+        // A relative entry that leads to a chela from the start folder finds it, and what is
+        // kept is the canonical path: no `..` and no symlink is left in it to be re-read.
+        let rel = format!("../../{}", good.file_name().unwrap().to_str().unwrap());
+        for entry in [rel.clone(), format!("./{rel}"), format!("bin/../{rel}")] {
+            let got = found(name, Some(format!("{entry}:/usr/bin").into()), at);
+            assert_eq!(got.as_ref(), Some(&real), "{entry}");
+            let given = format!("{entry}/{name}");
+            assert_eq!(found(&given, None, at).as_ref(), Some(&real), "{given}");
+            assert_eq!(
+                found(&format!("{entry}/link"), None, at).as_ref(),
+                Some(&real)
             );
         }
-        // Searching again would take the new file: that is why it is done once.
-        assert_eq!(
-            found(name, path(".", false), &start),
-            Some(start.join(name))
-        );
-        for dir in [start, good, work] {
-            let _ = std::fs::remove_dir_all(dir);
+        // From a start folder given as `.`, as the UI gives it, the path is absolute too.
+        let up = "../".repeat(std::env::current_dir().unwrap().components().count());
+        let entry = format!("{up}{}", good.to_str().unwrap().trim_start_matches('/'));
+        for given in [name.to_string(), format!("{entry}/{name}")] {
+            let got = found(&given, Some(entry.clone().into()), [Path::new("."), &work]);
+            assert_eq!(got.as_ref(), Some(&real), "{given}");
         }
+        // A path is taken as it is and is not searched for.
+        assert_eq!(
+            found(real.to_str().unwrap(), path(".", false), at),
+            Some(real.clone())
+        );
+        // Not found: no `PATH`, no such file on it, a path that is no file that can run. A
+        // bare name is not looked for in the start folder itself unless `PATH` says so.
+        let beside = [good.as_path(), &work];
+        assert_eq!(found(name, None, at), None);
+        assert_eq!(found(name, None, beside), None);
+        assert_eq!(found(name, Some("/usr/bin:/nowhere".into()), beside), None);
+        assert_eq!(
+            found(name, Some("/usr/bin:".into()), beside),
+            Some(real.clone())
+        );
+        assert_eq!(found(name, Some(".:bin::/usr/bin".into()), at), None);
+        assert_eq!(found("", path(".", false), at), None);
+        for given in ["bin/chela-469", "./chela-469", "nowhere/chela-469", "/"] {
+            assert_eq!(found(given, path(".", false), at), None, "{given}");
+        }
+        // A work folder that cannot be resolved: nothing can be said about it, so no chela.
+        assert_eq!(
+            found(name, path(".", false), [&start, Path::new("nowhere")]),
+            None
+        );
+        // The session starts with a chela reached through `..` from the start folder.
+        let bin = found(name, Some(format!("{rel}:/usr/bin").into()), at).expect("found");
+        // Then the agent moves the start folder away, puts a symlink to a deeper folder in its
+        // place, so that the path as it was written leads into the work folder, and writes
+        // a `chela` there and wherever a new search from either folder would look first.
+        let moved = work.join("moved");
+        std::fs::rename(&start, &moved).unwrap();
+        std::fs::create_dir_all(work.join("a/b")).unwrap();
+        std::os::unix::fs::symlink("a/b", &start).unwrap();
+        std::fs::create_dir(work.join(good.file_name().unwrap())).unwrap();
+        std::fs::remove_dir(moved.join(name)).unwrap();
+        std::fs::remove_file(moved.join("bin").join(name)).unwrap();
+        let planted = [
+            work.join(good.file_name().unwrap()).join(name),
+            work.join(name),
+            work.join("bin").join(name),
+            moved.join(name),
+            moved.join("bin").join(name),
+            work.join("a/b").join(name),
+        ];
+        for at in &planted {
+            exec_support::write_executable(at, LIST);
+        }
+        let folders = [&work, &moved, &start];
+        for dir in folders {
+            let mut reads = reads_of(bin.clone(), Some(dir.clone()));
+            reads.start(2);
+            wait(&mut reads);
+            let got = &reads.tabs[0].got.as_ref().expect("an answer").1;
+            assert_eq!(got, &Ok(Vec::new()), "{dir:?}");
+        }
+        assert_eq!(
+            ran(&real),
+            folders.len(),
+            "the chela of the start ran each time"
+        );
+        for at in &planted {
+            assert_eq!(ran(at), 0, "a chela put there after start-up ran: {at:?}");
+        }
+        // Resolving again would take a new file: that is why it is done once.
+        let again = found(
+            name,
+            Some(format!("{rel}:/usr/bin").into()),
+            [&start, &good],
+        );
+        assert_eq!(again.as_ref(), Some(&planted[0].canonicalize().unwrap()));
+        assert_eq!(
+            found(name, path(".", false), [&moved, &good]).as_ref(),
+            Some(&planted[3])
+        );
+    }
+
+    /// Review round 3, rule B: a chela under the session's work folder is refused, since the
+    /// session can write there: with and without `--cwd`, by a relative path, through a
+    /// symlink to the folder or to the file. A later chela on `PATH` is not taken in its
+    /// place. The same file is taken when the work folder is another one.
+    #[cfg(unix)]
+    #[test]
+    fn a_chela_under_the_work_folder_is_refused() {
+        let name = "chela-469";
+        let [(work, _), (out, _)] = ["inside", "outside"].map(|tag| fake(tag, ""));
+        for dir in [work.join("bin"), work.join("sub"), out.join("inside")] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let (inner, outer) = (work.join("bin").join(name), out.join(name));
+        for at in [&inner, &outer, &out.join("inside").join(name)] {
+            exec_support::write_executable(at, LIST);
+        }
+        std::os::unix::fs::symlink(&work, out.join("link")).unwrap();
+        std::os::unix::fs::symlink(&inner, out.join("chela-link")).unwrap();
+        let path = |text: String| Some(OsString::from(text));
+        let (here, up) = (Path::new(""), Path::new(".."));
+        let (work_s, out_s) = (work.to_str().unwrap(), out.to_str().unwrap());
+        let back = format!("../{}", work.file_name().unwrap().to_str().unwrap());
+        let refused: [(&str, Option<OsString>, [&Path; 2]); 10] = [
+            // No `--cwd`: the start folder is the work folder.
+            (name, path(format!("bin:{out_s}")), [&work, here]),
+            ("bin/chela-469", None, [&work, here]),
+            (inner.to_str().unwrap(), None, [&work, here]),
+            // The start folder is below the work folder (`--cwd ..`).
+            (
+                name,
+                path(format!("../bin:{out_s}")),
+                [&work.join("sub"), up],
+            ),
+            // `--cwd` from another start folder, absolute and relative.
+            (name, path(format!("{work_s}/bin:{out_s}")), [&out, &work]),
+            (inner.to_str().unwrap(), None, [&out, Path::new(&back)]),
+            // Through a symlink: to the folder on `PATH`, to the work folder, to the file.
+            (name, path(format!("link/bin:{out_s}")), [&out, &work]),
+            (inner.to_str().unwrap(), None, [&out, Path::new("link")]),
+            ("./chela-link", None, [&out, &work]),
+            // The work folder holds the start folder and the chela beside it.
+            (outer.to_str().unwrap(), None, [&out.join("inside"), up]),
+        ];
+        for (given, path, at) in refused {
+            assert_eq!(
+                found(given, path.clone(), at),
+                None,
+                "{given} {path:?} {at:?}"
+            );
+        }
+        // The same files, when the work folder is not above them.
+        assert_eq!(
+            found(inner.to_str().unwrap(), None, [&out, here]),
+            Some(inner.clone())
+        );
+        assert_eq!(
+            found("./chela-link", None, [&out, Path::new("inside")]),
+            Some(inner.clone())
+        );
+        let got = found(name, path("link/bin".into()), [&out, Path::new("inside")]);
+        assert_eq!(got, Some(inner.clone()));
+        // A chela outside the work folder is taken, also from a start folder below it, and a
+        // folder whose name only begins like the work folder's is not under it.
+        assert_eq!(
+            found(name, path(out_s.into()), [&work, here]),
+            Some(outer.clone())
+        );
+        assert_eq!(
+            found(name, path(out_s.into()), [&work.join("sub"), up]),
+            Some(outer.clone())
+        );
+        let beside = out.join("inside").join(name);
+        let got = found(beside.to_str().unwrap(), None, [&out, Path::new("insid")]);
+        assert_eq!(got, None, "a work folder that is not there");
+        std::fs::create_dir(out.join("insid")).unwrap();
+        let got = found(beside.to_str().unwrap(), None, [&out, Path::new("insid")]);
+        assert_eq!(got, Some(beside));
     }
 
     /// A quit while a read is in flight: dropping the reads kills the chela and returns.

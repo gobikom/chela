@@ -468,10 +468,20 @@ fn main() {
     }
 }
 
+/// #469: the work panel's reads: chela's work folder, and the chela resolved for it at start-up.
+fn work_reads(mode: &Mode, name: &str, path: Option<std::ffi::OsString>) -> ledger::Reads {
+    let mut work = ledger::Reads::default();
+    if let Mode::Live(extra) = mode {
+        work.dir = last_value(extra, "--cwd").map(PathBuf::from);
+    }
+    let at = [".".as_ref(), work.dir.as_deref().unwrap_or("".as_ref())];
+    work.bin = ledger::found(name, path, at).unwrap_or_default();
+    work
+}
+
 fn run(mode: Mode) -> std::io::Result<()> {
     let (tx, rx) = mpsc::channel();
-    // #469: the work panel reads with the chela found now, before the session can write.
-    let bin = ledger::found(&plain::chela_bin(), std::env::var_os("PATH"), ".".as_ref());
+    let work = work_reads(&mode, &plain::chela_bin(), std::env::var_os("PATH"));
     let mut child = spawn_source(&mode, tx)?;
     let mut terminal = ratatui::init_with_options(TerminalOptions {
         viewport: Viewport::Inline(VIEWPORT_ROWS),
@@ -515,10 +525,7 @@ fn run(mode: Mode) -> std::io::Result<()> {
         panel_closed: None,
         short_told: false,
     };
-    app.live.work.bin = bin.unwrap_or_default();
-    if let Mode::Live(extra) = &mode {
-        app.live.work.dir = last_value(extra, "--cwd").map(PathBuf::from);
-    }
+    app.live.work = work;
     let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
     let result = guarded(|| event_loop(&mut terminal, &mut app, &rx, stdin));
     drop(guard); // terminal restored before anything is printed below
@@ -7335,6 +7342,45 @@ mod panel_tests {
     }
 
     /// The work folder of the reads is the last `--cwd` of the start arguments, as chela
+    /// The start-up wiring: the reads get the work folder of the last `--cwd` and the chela
+    /// resolved for it, canonical and absolute; a bare name is never what is stored, and a
+    /// chela under that work folder leaves the tabs with no chela at all.
+    #[cfg(unix)]
+    #[test]
+    fn work_reads_hold_the_chela_resolved_at_start_for_the_work_folder() {
+        let (good, bin) = ledger::tests::fake("wiring-good", "echo '[]'");
+        let (work, _) = ledger::tests::fake("wiring-work", "");
+        let up = "../".repeat(std::env::current_dir().unwrap().components().count());
+        let entry = format!("{up}{}", good.to_str().unwrap().trim_start_matches('/'));
+        let path = || Some(std::ffi::OsString::from(format!("nowhere:{entry}")));
+        let live = |dirs: &[&std::path::Path]| {
+            let args = dirs.iter().flat_map(|dir| ["--cwd", dir.to_str().unwrap()]);
+            Mode::Live(args.map(str::to_string).collect())
+        };
+        let reads = work_reads(&live(&[&good, &work]), "chela", path());
+        assert_eq!(
+            (&reads.bin, &reads.dir),
+            (&PathBuf::from(&bin), &Some(work.clone()))
+        );
+        // No `--cwd`, and a replay: the work folder is the start folder.
+        for mode in [live(&[]), Mode::Replay("file".into(), 0)] {
+            let reads = work_reads(&mode, "chela", path());
+            assert_eq!((&reads.bin, &reads.dir), (&PathBuf::from(&bin), &None));
+        }
+        // Under the work folder, or not found: no chela, and so nothing a read could run.
+        for (mode, name) in [
+            (live(&[&work, &good]), "chela"),
+            (live(&[]), "chela-469-none"),
+        ] {
+            let mut reads = work_reads(&mode, name, path());
+            assert_eq!(reads.bin, PathBuf::new(), "{name}");
+            reads.start(2);
+            ledger::tests::wait(&mut reads);
+            let got = reads.tabs[0].got.as_ref().expect("an answer");
+            assert_eq!(got.1.as_ref().unwrap_err(), "could not start chela");
+        }
+    }
+
     /// reads them; a flag with no value after it is none.
     #[test]
     fn last_value_is_the_last_pair_of_the_flag() {
