@@ -297,6 +297,10 @@ pub struct TextRenderer {
     tty: Option<Arc<Mutex<Vec<u8>>>>,
     #[cfg(test)]
     block_writes: Option<Duration>,
+    /// Test seam (chela#391): run the spinner thread against the fake terminal, so its bytes
+    /// can be captured. Off by default: see `start_spinner_at`.
+    #[cfg(test)]
+    spinner_on_tty: bool,
     // chela#517 B7: double-prompt guard. `render_prompt_block` does raw
     // cursor positioning; a second render without an intervening turn would
     // corrupt the cursor position.
@@ -571,6 +575,8 @@ impl TextRenderer {
             tty: None,
             #[cfg(test)]
             block_writes: None,
+            #[cfg(test)]
+            spinner_on_tty: false,
             prompt_rendered: false,
             turn_running: false,
             prompt_left: Arc::new(AtomicBool::new(false)),
@@ -651,6 +657,8 @@ impl TextRenderer {
             tty: None,
             #[cfg(test)]
             block_writes: None,
+            #[cfg(test)]
+            spinner_on_tty: false,
             prompt_rendered: false,
             turn_running: false,
             prompt_left: Arc::new(AtomicBool::new(false)),
@@ -2432,9 +2440,11 @@ impl TextRenderer {
         // terminal or test capture covers. Tests with a fake terminal get no thread, so
         // they do not flood the shared stdout or wait on a 100 ms tick at every call.
         #[cfg(test)]
-        if self.tty.is_some() {
+        if self.tty.is_some() && !self.spinner_on_tty {
             return;
         }
+        #[cfg(test)]
+        let tty = self.tty.clone().filter(|_| self.spinner_on_tty);
         let stop = Arc::new(AtomicBool::new(false));
         self.spinner_stop = stop.clone();
         let label = label.to_string();
@@ -2454,7 +2464,11 @@ impl TextRenderer {
             let mut tick: u32 = 0;
             // chela#1011 UX2: columns the last plain frame used, so stop can erase them.
             let mut drawn = 0;
-            let mut out = io::stdout();
+            let mut out: Box<dyn Write> = Box::new(io::stdout());
+            #[cfg(test)]
+            if let Some(tty) = tty {
+                out = Box::new(TtyTap(tty, None));
+            }
             while !stop.load(Ordering::Relaxed) {
                 let frame = FRAMES[(tick as usize) % FRAMES.len()];
                 let secs = started.elapsed().as_secs();
@@ -3259,6 +3273,82 @@ fn spinner_label_text(
         "Still working"
     };
     format!("{phrase}... ({time_str})")
+}
+
+#[cfg(test)]
+mod spinner_capture_tests {
+    use super::*;
+
+    /// A renderer whose spinner thread writes to the fake terminal, returned with its bytes.
+    fn spinning(use_color: bool) -> (TextRenderer, Arc<Mutex<Vec<u8>>>) {
+        let tty = Arc::new(Mutex::new(Vec::new()));
+        let mut r = TextRenderer::with_settings(use_color, 80);
+        r.tty = Some(Arc::clone(&tty));
+        r.spinner_on_tty = true;
+        (r, tty)
+    }
+
+    /// Waits (no fixed sleep length asserted) until the spinner has drawn `frames` frames.
+    fn drawn(tty: &Arc<Mutex<Vec<u8>>>, frames: usize) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let text = String::from_utf8_lossy(&tty.lock().unwrap()).into_owned();
+            if text.chars().filter(|c| FRAMES.contains(c)).count() >= frames {
+                return;
+            }
+            assert!(Instant::now() < deadline, "spinner drew nothing: {text:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// chela#391: a plain spinner's captured bytes carry its frames and label, in order, and
+    /// stopping it overwrites exactly the columns of the last frame, then returns the cursor.
+    #[test]
+    fn plain_spinner_draws_frames_and_stop_clears_the_line() {
+        let (mut r, tty) = spinning(false);
+        r.start_spinner("Thinking");
+        drawn(&tty, 2);
+        r.stop_spinner();
+        let text = String::from_utf8(tty.lock().unwrap().clone()).expect("utf8");
+        assert!(
+            !text.contains('\x1b'),
+            "plain mode wrote an escape: {text:?}"
+        );
+        let parts: Vec<&str> = text.split('\r').collect();
+        let frames: Vec<char> = parts.iter().filter_map(|p| p.chars().next()).collect();
+        assert!(
+            frames.starts_with(&FRAMES[..2]),
+            "frames out of order: {frames:?}"
+        );
+        let last = parts
+            .iter()
+            .rev()
+            .find(|p| p.starts_with(FRAMES))
+            .expect("a frame");
+        assert!(last.contains("Waiting on model"), "label missing: {last:?}");
+        let clear = format!("\r{}\r", " ".repeat(last.width()));
+        assert!(
+            text.ends_with(&clear),
+            "line not cleared after the last frame: {text:?}"
+        );
+    }
+
+    /// chela#391: a coloured spinner draws its frames, then ends by erasing the line.
+    #[test]
+    fn colour_spinner_draws_frames_and_stop_erases_the_line() {
+        let (mut r, tty) = spinning(true);
+        r.start_spinner("Thinking");
+        drawn(&tty, 1);
+        r.stop_spinner();
+        let text = String::from_utf8(tty.lock().unwrap().clone()).expect("utf8");
+        let drawing = text
+            .strip_suffix("\r\x1b[2K")
+            .unwrap_or_else(|| panic!("line not erased at stop: {text:?}"));
+        assert!(
+            drawing.contains("\x1b[2K") && drawing.chars().any(|c| FRAMES.contains(&c)),
+            "no frame with a line erase before the stop: {drawing:?}"
+        );
+    }
 }
 
 #[cfg(test)]
