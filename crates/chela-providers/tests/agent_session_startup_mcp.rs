@@ -124,12 +124,33 @@ async fn turn_loop_answers_mcp_messages_byte_for_byte() {
     assert_eq!(answers, expected_answers());
 }
 
-/// chela#438: the same four requests sent BEFORE the init response get the same answers, and
-/// the turn still completes.
+/// chela#438: `initialize`, `tools/list` and an unknown method sent BEFORE the init response
+/// get the same answers as in the turn loop, and the turn still completes. (`tools/call` is
+/// not here: chela#446 refuses it before init, see the next test.)
 #[tokio::test]
 async fn startup_loop_answers_mcp_messages_like_the_turn_loop() {
-    let answers = run("startup", &[INIT, LIST, CALL, OTHER], &[]).await;
-    assert_eq!(answers, expected_answers());
+    let answers = run("startup", &[INIT, LIST, OTHER], &[]).await;
+    let all = expected_answers();
+    assert_eq!(
+        answers,
+        vec![all[0].clone(), all[1].clone(), all[3].clone()]
+    );
+}
+
+/// chela#446: a `tools/call` before the init response is refused (-32002, never run); the same
+/// call after the user frame is served as before.
+#[tokio::test]
+async fn startup_refuses_tools_call_but_turn_loop_still_serves_it() {
+    let answers = run("refuse", &[CALL], &[CALL]).await;
+    let all = expected_answers();
+    assert_eq!(
+        answers,
+        vec![
+            json!({"type":"control_response","response":{"request_id":null,"subtype":"success","response":{"mcp_response":{
+                "jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"tools/call refused: server not initialized"}}}}}),
+            all[2].clone(),
+        ]
+    );
 }
 
 fn expected_answers() -> Vec<Value> {

@@ -1,0 +1,4 @@
+# chela#446 (agent/ startup handshake): one startup deadline for the init reads, writes and EOF drain (the `within` helper, the deadline threaded into `answer_control_request`, the single `fail_startup` that replaces the duplicated EOF block and also serves the write-failure and timeout paths), the pre-init tools/call refusal arm, and the `with_startup_deadline` builder. chela-tools gains one transient wire pattern. Measured with scripts/loc-gate.sh on base f48b238d plus this change: chela-providers 13006 to 13088, chela-tools 27539 to 27540.
+[budgets]
+chela-providers = 82
+chela-tools = 1

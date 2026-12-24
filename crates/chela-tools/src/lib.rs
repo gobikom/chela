@@ -4260,6 +4260,7 @@ fn classify_subprocess_error(error: RuntimeError) -> RuntimeError {
         "no stdout handle",
         "wait after EOF",
         "write control_response",
+        "startup deadline exceeded",
     ];
     let msg = error.to_string();
     if SUBPROCESS_WIRE_PATTERNS.iter().any(|p| msg.contains(p)) {
@@ -12214,6 +12215,9 @@ mod tests {
             "agent_sdk: wait after EOF: io error",
             "agent_sdk: write initialize: broken pipe",
             "agent_sdk: failed to write control_response: broken pipe",
+            "agent_sdk: failed to write control_response: Broken pipe (os error 32)",
+            "agent_sdk: startup deadline exceeded (write control_response)",
+            "agent_sdk: startup deadline exceeded (read initialize)",
         ];
         for msg in &wire_messages {
             let err = RuntimeError::new(msg.to_string());
