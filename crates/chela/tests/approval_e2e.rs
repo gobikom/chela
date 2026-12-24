@@ -2350,17 +2350,19 @@ fn startup_notice(tag: &str, channel: bool, env: &[(&str, &str)], args: &[&str],
 }
 
 /// chela#462 (P1, P6; was K3 AC3 "no notice without the channel"): a startup statement. With an
-/// override for the rule the notice says so: the call runs where the override applies (`k3ovr`),
-/// and is blocked on the approval path of a parent's tools.
+/// override it says where calls run: `k3ovr` runs its call, a parent's approval path blocks it.
 #[test]
 fn bash_unavailable_notice_without_the_channel_is_a_startup_statement() {
     let on = "Start with --sandbox workspace-write to turn them on";
     startup_notice("k3nochan", false, &[], &[], &format!("{OFF} {on}."));
-    let set = "A policy override for this rule is set, so commands run where that override";
-    let text = format!("{OFF} {set} applies. {on} everywhere.");
-    startup_notice("k3ovr", false, &TOKEN, &[], &text);
+    let text = "a policy override is set for the rule that turns commands (bash) off when \
+                credentials are available and no sandbox is active: commands run unconfined, \
+                except calls that need approval, calls made while the session is unattended, and \
+                calls after the override expires. Start with --sandbox workspace-write to run \
+                them confined.";
+    startup_notice("k3ovr", false, &TOKEN, &[], text);
     let parent = ["--approval-parent-tools", "bash"];
-    startup_notice("k3ovrparent", false, &TOKEN, &parent, &text);
+    startup_notice("k3ovrparent", false, &TOKEN, &parent, text);
 }
 
 /// chela#462: under `--approval-channel` no override applies: text unchanged, call blocked.

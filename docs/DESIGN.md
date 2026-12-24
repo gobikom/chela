@@ -875,16 +875,15 @@ resume(session_id) -> session                           # reattach from SQLite s
     `error {code: "bash_unavailable", fatal: false}` (held after `process_start` like
     `policy_waived`); start with `--sandbox <preset>` to make bash approvable. **Every
     interactive session (chela#462):** the same event, once, also opens an interactive session
-    without `--approval-channel`, with a message for a person: commands (bash) are off, and
-    `--sandbox workspace-write` turns them on (or why a sandbox that was asked for is not
-    active, in fixed words that never hold a path). A text session prints it as one `chela: …`
-    line on stderr (its events go to the event log only); a plain (not framed) stream-json
-    session emits it before `process_start`, as `policy_waived`. A one-shot run gets none. It is
-    a startup statement, not a decision: given when the engine the run selected gives `bash` the
-    terminal `headless.bash-capability` deny. If a policy override names that rule the notice
-    is still given and says so: commands then run only where the override applies (not on the
-    approval path). Other layers (tiers, hooks, profiles) can refuse `bash` without it; no
-    decision or exit code changes, and the deny still ends the session. A prompt re-sent
+    without `--approval-channel`: commands (bash) are off, and `--sandbox workspace-write` turns
+    them on (or why a sandbox that was asked for is not active, in fixed words that never hold a
+    path). A text session prints it as one `chela: …` line on stderr; a plain stream-json
+    session emits it before `process_start`, as `policy_waived` already is. A one-shot run gets
+    none. It is a startup statement, not a decision: given when the engine the run selected gives
+    `bash` the terminal `headless.bash-capability` deny. If a policy override names that rule it
+    says instead that commands run unconfined, except calls that need approval, calls made while
+    unattended, and calls after the override expires. Other layers (tiers, hooks, profiles) can
+    still refuse `bash` without it; no decision or exit code changes. A prompt re-sent
     inside the 300 s dedup window makes no provider call: its `input_ack` (accepted) is
     followed directly by `turn_end {stop_reason: "duplicate_skipped"}`, with no `turn_start`
     and no `message`; `policy_evaluated {tool_name, verdict, policy_id, reason?, input_summary?}` is emitted for every tool-call policy outcome (allows and denials);

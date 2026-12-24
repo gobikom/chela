@@ -549,6 +549,15 @@ mod bash_notice {
         assert_eq!(stderr.matches("commands (bash)").count(), 1, "{stderr}");
         assert!(!String::from_utf8_lossy(&out.stdout).contains("bash_unavailable"));
         s.assert_no_secret(&out);
+        let (key, id) = ("CHELA_POLICY_OVERRIDE", "headless.bash-capability");
+        let out = s.command(&CHAT_TEXT, true).env(key, id).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let lead = "chela: a policy override is set for the rule that turns commands (bash) off ";
+        let tail = " Start with --sandbox workspace-write to run them confined.";
+        let lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with(lead)).collect();
+        assert!(lines.len() == 1 && lines[0].ends_with(tail), "{stderr}");
+        assert_eq!(stderr.matches("commands (bash)").count(), 1, "{stderr}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("override"));
         #[cfg(unix)]
         {
             let (code, stderr, stdout) = super::with_pty(s.command(&CHAT_TEXT, true), true);

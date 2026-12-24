@@ -1344,13 +1344,7 @@ fn orchestrate_report_hides_a_detail_the_reason_was_not_written_with() {
     let queue = "orchestrate:rel";
     let earlier = r#"{"status":"completed","exit_reason":"","summary":"EARLIER-RESULT"}"#;
     let gate = "awaiting_approval:gate:accept:d1";
-    for key in [
-        "cancel",
-        "block",
-        "sweep",
-        "failed",
-        "worker-said-exhausted",
-    ] {
+    for key in ["cancel", "block", "sweep", "failed", "exhausted"] {
         let mut db = sb.db();
         let mut ledger = Ledger::new(&mut db, &SystemClock);
         let task = NewTask {
@@ -1378,7 +1372,7 @@ fn orchestrate_report_hides_a_detail_the_reason_was_not_written_with() {
         };
         match key {
             "failed" => ledger.complete(&first, failed("startup")).unwrap(),
-            "worker-said-exhausted" => ledger.complete(&first, failed("lease_exhausted")).unwrap(),
+            "exhausted" => ledger.complete(&first, failed("lease_exhausted")).unwrap(),
             _ => ledger.block_with_result(&first, gate, earlier).unwrap(),
         }
         match key {
