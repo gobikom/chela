@@ -2454,21 +2454,30 @@ impl SubagentContext {
                 );
             }
             if exited {
-                let diagnostic = exit_detail(
-                    &tail_of(&stderr_path),
-                    events.map_or(Ok(None), |event| event.map(|(_, message)| message)),
-                );
+                let fatal = events.map_or(Ok(None), |event| event.map(|(_, message)| message));
+                // chela#461: the typed result keeps the cause: the summary the child wrote
+                // (only when it exited by itself, chela#1059), else its fatal event.
+                let summary = (result.as_ref())
+                    .filter(|_| exited_itself)
+                    .map(|r| r.summary.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| fatal.clone().ok().flatten())
+                    .unwrap_or_default();
+                let diagnostic = exit_detail(&tail_of(&stderr_path), fatal);
                 let typed_reason = result_reason
                     .filter(|r| !r.is_empty())
                     .map(str::to_owned)
                     .or_else(|| event_reason.map(str::to_owned))
                     .unwrap_or_else(|| detail.clone());
-                return fail(
-                    status,
-                    format!("child {detail}: {diagnostic}"),
+                finish(status);
+                return ran_out(
+                    Err(ToolError::new(format!("child {detail}: {diagnostic}"))),
                     WorkerStatus::Error,
                     typed_reason,
                     exit_code,
+                    summary,
+                    None,
+                    false,
                 );
             }
             return fail(
