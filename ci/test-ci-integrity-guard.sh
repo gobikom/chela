@@ -31,18 +31,32 @@ commit_on() { # $1 = branch, $2... = files to touch
 fail() { echo "SELF-TEST FAIL: $*"; exit 1; }
 
 REJECT_OUT=""
-expect_reject() { # $1 = why, $2 = substring that must appear
+expect_reject() { # $1 = why, $2 = substring that must appear, $3 = head ref (default HEAD)
   local ec=0
-  REJECT_OUT=$(env -u HAS_LABEL "$GATE" "$BASE" HEAD 2>&1) || ec=$?
+  REJECT_OUT=$(env -u HAS_LABEL "$GATE" "$BASE" "${3:-HEAD}" 2>&1) || ec=$?
   [ "$ec" -ne 0 ] || fail "guard allowed: $1"
   [ "$ec" -eq 1 ] || fail "guard rejected ($1) with exit $ec, expected 1 (policy-fail): $REJECT_OUT"
   grep -q 'CI-INTEGRITY-GUARD FAIL' <<<"$REJECT_OUT" || fail "guard rejected ($1) but not for its own reason: $REJECT_OUT"
   grep -qF -- "$2" <<<"$REJECT_OUT" || fail "guard rejected ($1) without naming '$2': $REJECT_OUT"
 }
-expect_ok() { # $1 = why, $2 = base ref (optional)
+expect_ok() { # $1 = why, $2 = base ref (optional), $3 = head ref (default HEAD)
   local out
-  out=$(env -u HAS_LABEL "$GATE" "${2:-$BASE}" HEAD 2>&1) || fail "guard rejected: $1: $out"
+  out=$(env -u HAS_LABEL "$GATE" "${2:-$BASE}" "${3:-HEAD}" 2>&1) || fail "guard rejected: $1: $out"
   grep -q '^CI-INTEGRITY-GUARD ok:' <<<"$out" || fail "guard passed ($1) without its ok line: $out"
+}
+# raw_commit <path>...: a commit on top of BASE that adds each path, built in a private index
+# and never checked out. A case-variant name (`Tools/local-gates.sh`) cannot be made through
+# the work tree of a case-insensitive checkout — it lands on the existing file — so this is
+# how the self-test gets the exact bytes a Linux-made PR would carry. Prints the commit id.
+raw_commit() {
+  local idx="$SCRATCH/raw-index" blob p
+  rm -f "$idx"
+  GIT_INDEX_FILE=$idx git read-tree "$BASE"
+  blob=$(echo "# self-test" | git hash-object -w --stdin)
+  for p in "$@"; do
+    GIT_INDEX_FILE=$idx git -c core.ignorecase=false update-index --add --cacheinfo "100644,$blob,$p"
+  done
+  git commit-tree "$(GIT_INDEX_FILE=$idx git write-tree)" -p "$BASE" -m "self-test raw"
 }
 
 # 1. No CI change: allowed.
@@ -130,6 +144,55 @@ done
 commit_on feat/own-lookalike scripts/ci-integrity-guard.sh.bak docs/scripts/ci-integrity-guard.sh
 expect_ok "look-alikes of the guard's own files"
 
+# 8a. #164 c3.3/c4.1: the LOC and vendor-audit gates, their self-tests and the log the audit
+# reads are guarded. Unlabelled edit rejected; labelled edit passes and names the file.
+for own in scripts/loc-gate.sh scripts/loc-count.py ci/test-loc-gate.sh ci/update-loc-baselines.sh \
+           .githooks/update-loc-baselines.sh scripts/vendor-audit.sh ci/test-vendor-audit.sh \
+           PATCHES.md patches.d/419-patches-fragments.md patches.d/999-cig-new.md patches.d/sub/__cig_g.md; do
+  commit_on "feat/gate-$(tr -c 'A-Za-z0-9\n' '-' <<<"$own")" "$own"
+  expect_reject "an unlabelled edit to $own" "$own"
+  out=$(HAS_LABEL=true "$GATE" "$BASE" HEAD 2>&1) || fail "guard rejected a labelled edit to $own: $out"
+  grep -qF "$own" <<<"$out" || fail "guard passed a labelled edit without naming $own: $out"
+done
+# A deleted fragment and patches.d/ swapped for a symlink are gate changes too.
+git checkout --quiet -b feat/frag-delete "$BASE"
+git rm --quiet -- patches.d/419-patches-fragments.md
+git commit --quiet --no-verify -m "self-test"
+expect_reject "a deleted patches.d fragment" "patches.d/419-patches-fragments.md"
+git checkout --quiet -b feat/frag-symlink "$BASE"
+git rm -r --quiet -- patches.d
+ln -s /nonexistent patches.d
+git add -f -- patches.d
+git commit --quiet --no-verify -m "self-test"
+expect_reject "patches.d replaced by a symlink" "patches.d"
+# Look-alikes stay ordinary: a source PR is not a gate PR because of a similar name.
+commit_on feat/gate-lookalike docs/patches.d/__cig_h.md crates/chela-tools/PATCHES.md PATCHES.md.bak \
+  patches.d.bak/__cig_h.md scripts/loc-gate.sh.orig docs/scripts/vendor-audit.sh
+expect_ok "look-alikes of the newly guarded gate files"
+
+# 8b. #164 c3.1: a case-insensitive checkout (default macOS and Windows) writes a case variant
+# onto the guarded file, so every guarded name and prefix matches case-folded. Built with
+# raw_commit so the exact bytes reach the guard on any host filesystem.
+for v in Tools/local-gates.sh .githooks/Pre-commit .GitHub/workflows/ci.yml .github/Workflows/__cig_i.yml \
+         SCRIPTS/CI-INTEGRITY-GUARD.SH Patches.D/__cig_i.md patches.md Scripts/Vendor-Audit.sh; do
+  head=$(raw_commit "$v")
+  expect_reject "a case variant $v" "$v" "$head"
+done
+# The non-ASCII letters that fold onto an ASCII one: U+017F (APFS s, NTFS S), U+212A Kelvin
+# (APFS k), U+0131 dotless i (NTFS I). printf %q escapes them, so assert on the ASCII tail.
+for v in $'\xc5\xbfcripts/vendor-audit.sh' $'.githoo\xe2\x84\xaas/pre-commit' $'c\xc4\xb1/test-ci-provision.sh'; do
+  head=$(raw_commit "$v")
+  expect_reject "a Unicode-fold variant of ${v#*/}" "${v#*/}" "$head"
+done
+head=$(raw_commit Docs/Patches.d/__cig_j.md Crates/X/PATCHES.MD)
+expect_ok "case-variant look-alikes outside the guarded paths" "$BASE" "$head"
+
+# 8c. One case-fold rule for both guards: the fold helper is byte-identical in the two scripts.
+fold_src() { sed -n '/^fold_path() {$/,/^}$/p' "$1"; }
+a=$(fold_src "$GATE"); b=$(fold_src "$REPO/scripts/gate-rules-guard.sh")
+[ -n "$a" ] || fail "fold_path() not found in scripts/ci-integrity-guard.sh"
+[ "$a" = "$b" ] || fail "fold_path() differs between ci-integrity-guard.sh and gate-rules-guard.sh"
+
 # 9. A workflow file renamed out of .github/workflows/ is still a CI change (proves --no-renames).
 git checkout --quiet -b feat/rename-out "$BASE"
 git mv "$CI_DIR/ci.yml" ci-relocated.yml
@@ -174,4 +237,4 @@ ec=0; out=$("$GATE" "\$(touch $SCRATCH/pwned)" HEAD 2>&1) || ec=$?
 grep -q 'CI-INTEGRITY-GUARD FAIL: git diff' <<<"$out" || fail "an unresolvable ref was not reported as a diff failure: $out"
 [ -e "$SCRATCH/pwned" ] && fail "a ref argument was evaluated as code"
 
-echo "SELF-TEST ok: ci-integrity guard passes clean PRs and labelled CI changes; rejects silent changes to .github/workflows/, meta-tests, renames out of the guard tree, deletions, C-quotable filenames and edits to its own files (matched whole); matches only the exact label flag and the exact path prefix; diffs from the merge-base; fails closed on usage (2) and diff (1) errors; treats refs as data"
+echo "SELF-TEST ok: ci-integrity guard passes clean PRs and labelled CI changes; rejects silent changes to .github/workflows/, meta-tests, the LOC and vendor-audit gates and the patch log (PATCHES.md, patches.d/), renames out of the guard tree, deletions, C-quotable filenames and edits to its own files (matched whole, case-folded as a case-insensitive checkout sees them); matches only the exact label flag and the exact path prefix; diffs from the merge-base; fails closed on usage (2) and diff (1) errors; treats refs as data"

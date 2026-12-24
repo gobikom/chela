@@ -57,17 +57,30 @@ fail() { echo "SELF-TEST FAIL: $*"; exit 1; }
 # Leaves the output in REJECT_OUT for any further assertion, so a case never re-runs the
 # guard just to look at the text again.
 REJECT_OUT=""
-expect_reject() { # $1 = why (for the message), $2 = substring that must appear in the output
-  if REJECT_OUT=$(env -u HAS_LABEL "$GATE" "$BASE" HEAD 2>&1); then fail "guard allowed: $1"; fi
+expect_reject() { # $1 = why (for the message), $2 = substring that must appear in the output, $3 = head (default HEAD)
+  if REJECT_OUT=$(env -u HAS_LABEL "$GATE" "$BASE" "${3:-HEAD}" 2>&1); then fail "guard allowed: $1"; fi
   grep -q 'GATE-RULES-GUARD FAIL' <<<"$REJECT_OUT" || fail "guard rejected ($1) but not for its own reason: $REJECT_OUT"
   grep -qF -- "$2" <<<"$REJECT_OUT" || fail "guard rejected ($1) without naming '$2': $REJECT_OUT"
 }
 # Runs the guard unlabelled against $2 (default: BASE) and asserts it PASSED for the guard's
 # own reason — the `ok:` line — not merely that it exited 0.
-expect_ok() { # $1 = why (for the message), $2 = base ref (optional)
+expect_ok() { # $1 = why (for the message), $2 = base ref (optional), $3 = head (default HEAD)
   local out
-  out=$(env -u HAS_LABEL "$GATE" "${2:-$BASE}" HEAD 2>&1) || fail "guard rejected: $1: $out"
+  out=$(env -u HAS_LABEL "$GATE" "${2:-$BASE}" "${3:-HEAD}" 2>&1) || fail "guard rejected: $1: $out"
   grep -q '^GATE-RULES-GUARD ok:' <<<"$out" || fail "guard passed ($1) without its ok line: $out"
+}
+# raw_commit <path>...: a commit on top of BASE adding each path, built in a private index and
+# never checked out — a case variant cannot be made through a case-insensitive work tree (it
+# lands on the existing file). Prints the commit id.
+raw_commit() {
+  local idx="$SCRATCH/raw-index" blob p
+  rm -f "$idx"
+  GIT_INDEX_FILE=$idx git read-tree "$BASE"
+  blob=$(echo "# self-test" | git hash-object -w --stdin)
+  for p in "$@"; do
+    GIT_INDEX_FILE=$idx git -c core.ignorecase=false update-index --add --cacheinfo "100644,$blob,$p"
+  done
+  git commit-tree "$(GIT_INDEX_FILE=$idx git write-tree)" -p "$BASE" -m "self-test raw"
 }
 
 # 1. No rules change: allowed, with or without the label, and the ok line says how many files
@@ -277,6 +290,18 @@ done
 commit_on feat/own-lookalike scripts/gate-rules-guard.sh.bak docs/scripts/gate-rules-guard.sh
 expect_ok "look-alikes of the guard's own files"
 
+# 10b. #164 c3.1: own files match case-folded (a case-insensitive checkout writes the variant
+#      onto the guarded file), and the layout match folds the non-ASCII letters that land on
+#      an ASCII one (U+017F -> s, U+0131 -> i). printf %q escapes those, so assert on the tail.
+for v in Scripts/Gate-Rules-Guard.sh CI/test-gate-rules-guard.sh .GitHub/workflows/gate-rules-guard.yml; do
+  head=$(raw_commit "$v")
+  expect_reject "a case variant $v" "$v" "$head"
+done
+for v in $'.claude/\xc5\xbfkills/gate/rules/x.yaml' $'.codex/sk\xc4\xb1lls/gate/SKILL.md'; do
+  head=$(raw_commit "$v")
+  expect_reject "a Unicode-fold variant of gate/${v##*/gate/}" "gate/${v##*/gate/}" "$head"
+done
+
 # 10c. The gate directory turned into a symlink shows up as the bare path `.claude/skills/gate`
 #      (no trailing slash) plus a deletion per file. The deletions already trip the guard, so
 #      the rejection alone proves nothing about the bare-path arm: the assertion is that the
@@ -311,4 +336,4 @@ ec=0; out=$("$GATE" "\$(touch $SCRATCH/pwned)" HEAD 2>&1) || ec=$?
 grep -q 'GATE-RULES-GUARD FAIL: git diff' <<<"$out" || fail "an unresolvable ref was not reported as a diff failure: $out"
 [ -e "$SCRATCH/pwned" ] && fail "a ref argument was evaluated as code"
 
-echo "SELF-TEST ok: gate-rules guard passes clean PRs and labelled gate changes; rejects silent changes to rules/, the loader scripts and SKILL.md, renames out of the gate tree, deletions, C-quotable filenames and edits to its own files (matched whole); matches only the exact label flag and the gate skill/pointer layout (case-insensitive, any agent root); diffs from the merge-base; fails closed on usage (2) and diff (1) errors; treats refs as data"
+echo "SELF-TEST ok: gate-rules guard passes clean PRs and labelled gate changes; rejects silent changes to rules/, the loader scripts and SKILL.md, renames out of the gate tree, deletions, C-quotable filenames and edits to its own files (matched whole, case-folded); matches only the exact label flag and the gate skill/pointer layout (case-insensitive, any agent root); diffs from the merge-base; fails closed on usage (2) and diff (1) errors; treats refs as data"

@@ -81,9 +81,25 @@ LABEL='gate-rules-change'
 # The guard's own files. A change to any of them is a change to what gets gated. Matched
 # whole — `scripts/gate-rules-guard.sh.bak` or `docs/scripts/gate-rules-guard.sh` is not one.
 GUARDED_FILES=(scripts/gate-rules-guard.sh ci/test-gate-rules-guard.sh .github/workflows/gate-rules-guard.yml)
+# fold_path <path>: sets FOLDED to the name as a case-insensitive filesystem sees it (#164
+# c3.1). On a default macOS or Windows checkout `Tools/local-gates.sh` IS tools/local-gates.sh,
+# so an exact compare lets the variant through. ASCII case is folded, and so are the three
+# non-ASCII letters that land on an ASCII one there: U+017F long s (APFS s, NTFS S), U+212A
+# Kelvin sign (APFS k) and U+0131 dotless i (NTFS I). Folding more than a filesystem does only
+# adds paths to the guarded set: fail closed. Kept byte-identical in ci-integrity-guard.sh
+# (ci/test-ci-integrity-guard.sh asserts it).
+fold_path() {
+  FOLDED=${1//$'\xc5\xbf'/s}
+  FOLDED=${FOLDED//$'\xe2\x84\xaa'/k}
+  FOLDED=${FOLDED//$'\xc4\xb1'/i}
+  FOLDED=${FOLDED,,}
+}
+# Own files compared case-folded too: `Scripts/Gate-Rules-Guard.sh` is the guard on a
+# case-insensitive checkout.
 is_guarded_file() {
-  local g
-  for g in "${GUARDED_FILES[@]}"; do [ "$1" = "$g" ] && return 0; done
+  local g f
+  fold_path "$1"; f=$FOLDED
+  for g in "${GUARDED_FILES[@]}"; do fold_path "$g"; [ "$f" = "$FOLDED" ] && return 0; done
   return 1
 }
 # LIMIT 4: no hooks, no fsmonitor, on every git call this script makes.
@@ -100,7 +116,7 @@ fi
 # the repo root and any nesting) — no root stripping. Why any depth: a repo-local Claude
 # plugin source (`plugins/<n>/skills/gate/`, activated by `.claude-plugin/marketplace.json`
 # `source:`) and the tree behind a symlinked agent root both sit deeper than one component
-# (#470 round 4). Arms, all case-insensitive:
+# (#470 round 4). Arms, all case-insensitive (fold_path):
 #   …/skills/<gate-skill>/…  and the bare …/skills/<gate-skill>   (directory → symlink swap)
 #   …/skills | commands | command | prompts | prompt   bare containers (container → symlink)
 #   …/{commands,command,prompts,prompt}/**/<basename gate*>   any depth, any extension
@@ -110,7 +126,7 @@ fi
 # prompts/gates/. A second copy of the gate layout ANYWHERE in the repo is a gate change.
 is_gate_path() {
   local p s d base
-  p=/${1,,}
+  fold_path "$1"; p=/$FOLDED
   for s in "${GATE_SKILLS[@]}"; do
     case "$p" in */skills/"$s"/?* | */skills/"$s") return 0 ;; esac
   done
