@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::time::Instant;
 
 use crate::process_group::TrackedGroup;
 
@@ -53,6 +54,23 @@ async fn register_group(
         }
     }
 }
+
+/// chela#446: run `fut` under the startup `deadline` (`None` = unbounded, the turn loop).
+async fn within<T>(
+    deadline: Option<Instant>,
+    what: &str,
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, RuntimeError> {
+    let Some(deadline) = deadline else {
+        return Ok(fut.await);
+    };
+    tokio::time::timeout_at(deadline, fut)
+        .await
+        .map_err(|_| RuntimeError::new(format!("agent_sdk: startup deadline exceeded ({what})")))
+}
+
+/// chela#446: the whole `agent/` init handshake (reads, writes, EOF drain) gets this long.
+const STARTUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// chela#1014 addendum E: drain the subprocess's stderr line by line — each line decoded
 /// lossily, so one invalid UTF-8 line neither ends the drain nor drops the next line —
@@ -953,6 +971,8 @@ pub struct AgentSession {
     stderr_had_auth: Arc<AtomicBool>,
     session_id: String,
     initialized: bool,
+    /// chela#446: one budget for the whole init handshake (reads, writes, EOF drain).
+    startup_deadline: std::time::Duration,
     /// chela#869 R6: the current turn's user message reached the subprocess; it has since
     /// sent model output (`assistant` / `stream_event`); it sent a rejecting frame (an
     /// `error` frame, an `is_error` result or a `<synthetic>` CLI frame) — a rejection only
@@ -1300,12 +1320,21 @@ impl AgentSession {
             stderr_had_auth,
             session_id: String::new(),
             initialized: false,
+            startup_deadline: STARTUP_DEADLINE,
             turn_sent: false,
             turn_model_output: false,
             turn_rejected: false,
             turn_calls: Vec::new(),
             seen_result: false,
         })
+    }
+
+    /// chela#446: override the startup deadline (tests; the default is 30 s).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_startup_deadline(mut self, deadline: std::time::Duration) -> Self {
+        self.startup_deadline = deadline;
+        self
     }
 
     /// Send a user turn and stream the response, handling MCP bridge calls.
@@ -1377,11 +1406,15 @@ impl AgentSession {
     /// error response for any other subtype. Shared by the init handshake and the turn loop:
     /// `claude` asks about the tool server at ~0.4 s, before the init `control_response`, and
     /// an unanswered request is retried at ~30 s or marks the server failed.
+    /// chela#446: `startup` is `Some(deadline)` during the init handshake, `None` in the turn
+    /// loop. At startup `tools/call` is refused (the server is not initialized: no tool runs,
+    /// no event is raised) and every write is bounded by the deadline.
     async fn answer_control_request(
         &mut self,
         v: &Value,
         bridge: &mut dyn chela_kernel::BridgeToolHandler,
         events: &mut Vec<AssistantEvent>,
+        startup: Option<Instant>,
     ) -> Result<(), RuntimeError> {
         let request_id = v
             .get("request_id")
@@ -1433,6 +1466,14 @@ impl AgentSession {
                         }
                     })
                 }
+                "tools/call" if startup.is_some() => json!({
+                    "jsonrpc": "2.0",
+                    "id": mcp_id,
+                    "error": {
+                        "code": -32002,
+                        "message": "tools/call refused: server not initialized",
+                    }
+                }),
                 "tools/call" => {
                     let params = mcp_msg.get("params").cloned().unwrap_or(Value::Null);
                     let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -1539,16 +1580,19 @@ impl AgentSession {
                     "response": { "mcp_response": mcp_response }
                 }
             });
-            if let Err(e) = self.stdin.write_all(response.to_string().as_bytes()).await {
-                return Err(RuntimeError::new(format!(
-                    "agent_sdk: failed to write control_response: {e}"
-                )));
-            }
-            if let Err(e) = self.stdin.write_all(b"\n").await {
-                return Err(RuntimeError::new(format!(
-                    "agent_sdk: failed to write control_response newline: {e}"
-                )));
-            }
+            let bytes = response.to_string();
+            let stdin = &mut self.stdin;
+            within(startup, "write control_response", async {
+                stdin.write_all(bytes.as_bytes()).await.map_err(|e| {
+                    RuntimeError::new(format!("agent_sdk: failed to write control_response: {e}"))
+                })?;
+                stdin.write_all(b"\n").await.map_err(|e| {
+                    RuntimeError::new(format!(
+                        "agent_sdk: failed to write control_response newline: {e}"
+                    ))
+                })
+            })
+            .await??;
         } else {
             eprintln!("{}", unsupported_subtype_line(subtype));
             let error_response = json!({
@@ -1564,13 +1608,52 @@ impl AgentSession {
                     }
                 }
             });
-            let _ = self
-                .stdin
-                .write_all(error_response.to_string().as_bytes())
-                .await;
-            let _ = self.stdin.write_all(b"\n").await;
+            let bytes = error_response.to_string();
+            let stdin = &mut self.stdin;
+            within(startup, "write control_response", async {
+                let _ = stdin.write_all(bytes.as_bytes()).await;
+                let _ = stdin.write_all(b"\n").await;
+            })
+            .await?;
         }
         Ok(())
+    }
+
+    /// chela#446: the one place a failed startup ends. Drains what the child still says
+    /// (stdout to EOF, the exit, the stderr that may carry an auth message), each bounded by
+    /// the startup deadline, kills a child that outlives it, and returns `err` — an auth
+    /// failure when stderr said so. Used by the EOF, the write-failure and the timeout paths.
+    async fn fail_startup(&mut self, deadline: Instant, err: RuntimeError) -> RuntimeError {
+        let mut sink = String::new();
+        while let Ok(Ok(n)) =
+            tokio::time::timeout_at(deadline, self.reader.read_line(&mut sink)).await
+        {
+            sink.clear();
+            if n == 0 {
+                break;
+            }
+        }
+        if tokio::time::timeout_at(deadline, self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.start_kill();
+            let _ = tokio::time::timeout(crate::process_group::REAP_GRACE, self.child.wait()).await;
+        }
+        if let Some(task) = self.stderr_task.take() {
+            match tokio::time::timeout(std::time::Duration::from_millis(500), task).await {
+                Ok(Err(e)) => eprintln!("[agent_sdk] warning: stderr drain task panicked: {e}"),
+                Err(_) => {
+                    eprintln!("[agent_sdk] warning: stderr drain did not finish within 500ms")
+                }
+                Ok(Ok(())) => {}
+            }
+        }
+        if err.is_auth_failure() || !self.stderr_had_auth.load(Ordering::Acquire) {
+            err
+        } else {
+            RuntimeError::auth(err.to_string())
+        }
     }
 
     /// Core turn handler: init handshake (if needed), send user text, stream response.
@@ -1593,47 +1676,44 @@ impl AgentSession {
                 "request_id": "req_init",
                 "request": { "subtype": "initialize", "hooks": null }
             });
-            self.stdin
-                .write_all(init_req.to_string().as_bytes())
-                .await
-                .map_err(|e| RuntimeError::new(format!("agent_sdk: write initialize: {e}")))?;
-            self.stdin.write_all(b"\n").await.map_err(|e| {
-                RuntimeError::new(format!("agent_sdk: write initialize newline: {e}"))
-            })?;
+            // chela#446: one deadline for the whole handshake, not a timer per read.
+            let deadline = Instant::now() + self.startup_deadline;
+            let init_line = init_req.to_string();
+            let stdin = &mut self.stdin;
+            let wrote = within(Some(deadline), "write initialize", async {
+                stdin
+                    .write_all(init_line.as_bytes())
+                    .await
+                    .map_err(|e| RuntimeError::new(format!("agent_sdk: write initialize: {e}")))?;
+                stdin.write_all(b"\n").await.map_err(|e| {
+                    RuntimeError::new(format!("agent_sdk: write initialize newline: {e}"))
+                })
+            })
+            .await
+            .and_then(|r| r);
+            if let Err(e) = wrote {
+                return Err(self.fail_startup(deadline, e).await);
+            }
 
             loop {
                 line_buf.clear();
-                let n = tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
+                let read = within(
+                    Some(deadline),
+                    "read initialize",
                     self.reader.read_line(&mut line_buf),
                 )
-                .await
-                .map_err(|_| {
-                    RuntimeError::new("agent_sdk: timed out waiting for initialize response")
-                })?
-                .map_err(|e| RuntimeError::new(format!("agent_sdk: read initialize: {e}")))?;
+                .await;
+                let n = match read {
+                    Ok(r) => r.map_err(|e| {
+                        RuntimeError::new(format!("agent_sdk: read initialize: {e}"))
+                    })?,
+                    Err(e) => return Err(self.fail_startup(deadline, e).await),
+                };
 
                 if n == 0 {
-                    let _ = self.child.wait().await;
-                    if let Some(task) = self.stderr_task.take() {
-                        match tokio::time::timeout(std::time::Duration::from_millis(500), task)
-                            .await
-                        {
-                            Ok(Err(e)) => {
-                                eprintln!("[agent_sdk] warning: stderr drain task panicked: {e}")
-                            }
-                            Err(_) => eprintln!(
-                                "[agent_sdk] warning: stderr drain did not finish within 500ms"
-                            ),
-                            Ok(Ok(())) => {}
-                        }
-                    }
-                    let msg = "agent_sdk: claude exited before initialize response";
-                    return Err(if self.stderr_had_auth.load(Ordering::Acquire) {
-                        RuntimeError::auth(msg.to_string())
-                    } else {
-                        RuntimeError::new(msg)
-                    });
+                    let err =
+                        RuntimeError::new("agent_sdk: claude exited before initialize response");
+                    return Err(self.fail_startup(deadline, err).await);
                 }
                 let trimmed = line_buf.trim();
                 if trimmed.is_empty() {
@@ -1648,7 +1728,12 @@ impl AgentSession {
                 };
                 if v.get("type").and_then(Value::as_str) == Some("control_request") {
                     // chela#438: answer now, then keep waiting for the init response.
-                    self.answer_control_request(&v, bridge, &mut events).await?;
+                    if let Err(e) = self
+                        .answer_control_request(&v, bridge, &mut events, Some(deadline))
+                        .await
+                    {
+                        return Err(self.fail_startup(deadline, e).await);
+                    }
                     continue;
                 }
                 if v.get("type").and_then(Value::as_str) == Some("control_response") {
@@ -1970,7 +2055,8 @@ impl AgentSession {
                     }
                 }
                 "control_request" => {
-                    self.answer_control_request(&v, bridge, &mut events).await?;
+                    self.answer_control_request(&v, bridge, &mut events, None)
+                        .await?;
                 }
                 "result" => {
                     if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
