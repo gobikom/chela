@@ -508,6 +508,16 @@ A startup failure (for example a missing `--cwd`, exit 10) in text mode prints
 `❌ startup failed (exit code N): [code] message` on stderr. In stream-json the same cause is
 an `error` event (followed by `turn_end`) on stdout, and no `❌` line is printed (chela#626).
 
+A trusted-root problem at startup uses the code `trusted_path` and exits 10: a `--trusted-path`
+that does not resolve, or, for a subagent, one that is no longer in canonical form or a default
+root that differs from the parent's. `CHELA_SUBAGENT`, `CHELA_SUBAGENT_TASK_STATE_ROOT`,
+`CHELA_SUBAGENT_ROOT_IDS` and `CHELA_SUBAGENT_PING_REPLY_ROOT` are render-owned: the kernel sets
+them when it launches a subagent, and a caller does not. Setting `CHELA_SUBAGENT` by hand makes chela
+start as a subagent, which needs the other rendered keys; without them it refuses to start, before
+any tool or model call, with `[trusted_path] subagent started without
+CHELA_SUBAGENT_TASK_STATE_ROOT: launch it through the agent tool` and exit 10. Unset it to run
+chela normally.
+
 ## Read-only review pass (chela#747)
 
 A one-shot run that can read the workspace (plus the trusted roots below) through its tools, with no write tools, no shell and no MCP. The model's prompt also carries project context chela loads itself (see the last bullet):
@@ -1526,12 +1536,27 @@ chela msg cancel <id> [--all-cwd]
 else `operator`; a repeated `--key` returns the same id). `list`/`show` read `sessions.db`
 read-only and see only mail sent from this directory or to one of its sessions unless
 `--all-cwd`. Only `show` prints the (redacted) body; `list` marks `stranded` a pending row no
-active successor can pull. `cancel` follows the same visibility and stops future pulls only. Failures exit non-zero naming the step.
+active successor can pull. `cancel` follows the same visibility and stops future pulls only. `send` accepts a recipient only
+in this directory: a session that does not exist and one in another directory fail the same way
+(`no such recipient session`, exit 1, so a send cannot probe for ids); `send --all-cwd` lifts that
+rule and marks the mail cross-directory, so the recipient pulls it whatever its directory.
+Failures exit non-zero naming the step, never as "no mail": exit 1 for a store or mailbox
+problem, 10 when the output cannot be written. A missing `sessions.db` (`send` does not create
+it) exits 1 with `no session store at <path>`; a `sessions.db` that has no mailbox schema exits 1
+with `could not read the mailbox` from `list` and `show`, which open the store read-only and
+never create one.
 
 A subagent whose parent has a session store gets a `msg_send` tool (`body`, optional `key`; no recipient): its mail goes only to that parent and arrives at the parent's next turn boundary as `[chela mail #<id> from <sender> nonce=<N>]` … `[/chela mail <N>]`. The nonce is the boundary. Each drained mail message starts with a framing line that says so, whatever the system prompt. Header-like text and the harness's own markers in a body, or `[`, `]` and `=` in a sender, are escaped with `⟦`. Sends are rate limited (30 a minute per sender); a busy store says to retry (with the same `key` if one was given). A parent that offers `agent` warns at startup when `tool_tiers` would refuse its children's `msg_send`.
 
 ภาษาไทย — `chela msg` ส่ง/ดู/ยกเลิกข้อความถึงเซสชัน `list`/`show` อ่านอย่างเดียวและเห็นเฉพาะข้อความของไดเรกทอรีนี้
 เว้นแต่ใส่ `--all-cwd` เนื้อหาแสดงเฉพาะใน `show` ผ่านตัวกรอง `cancel` ใช้กฎการมองเห็นเดียวกันและหยุดเฉพาะการดึงครั้งต่อไป
+`send` ใส่ข้อความถึง id เซสชัน (`-` อ่านเนื้อหาจาก stdin; `--from` ค่าเริ่มต้นคือ `$CHELA_AGENT_ID` ถ้าไม่มีใช้ `operator`;
+`--key` ซ้ำจะได้ id เดิมกลับมา) ผู้รับต้องเป็นเซสชันในไดเรกทอรีนี้ เซสชันที่ไม่มีอยู่และเซสชันในไดเรกทอรีอื่นให้ผลเหมือนกัน
+(`no such recipient session` จบด้วยรหัส 1 เพื่อไม่ให้เดา id ได้) `--all-cwd` ปลดข้อจำกัดนี้และทำเครื่องหมายว่าเป็นข้อความข้ามไดเรกทอรี
+ผู้รับจึงดึงได้ไม่ว่าอยู่ไดเรกทอรีใด `list` ขึ้น `stranded` กับแถว pending ที่ไม่มีเซสชันที่ยัง active
+ในสายผู้สืบทอดดึงได้ ความล้มเหลวจบด้วยรหัสที่ไม่ใช่ 0 พร้อมบอกขั้นตอน ไม่เคยแสดงเหมือน "ไม่มีข้อความ": รหัส 1 เมื่อ store หรือ mailbox มีปัญหา
+รหัส 10 เมื่อเขียนผลลัพธ์ไม่ได้ ไม่มี `sessions.db` (`send` ไม่สร้างให้) จบด้วยรหัส 1 พร้อม `no session store at <path>`
+ถ้า `sessions.db` ไม่มีสคีมา mailbox `list` และ `show` (เปิดแบบอ่านอย่างเดียว ไม่สร้างสคีมา) จบด้วยรหัส 1 พร้อม `could not read the mailbox`
 ซับเอเจนต์ที่พาเรนต์มีที่เก็บเซสชันได้เครื่องมือ `msg_send` ส่งข้อความถึงพาเรนต์เท่านั้น และถึงพาเรนต์ที่ขอบเทิร์นถัดไปในบล็อกที่มีรั้ว nonce
 
 ## Ping-reply mailbox
