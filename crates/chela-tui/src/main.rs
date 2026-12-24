@@ -24,6 +24,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
+use ratatui::backend::{Backend, ClearType};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -34,7 +35,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
-use ratatui::{DefaultTerminal, Frame, TerminalOptions, Viewport};
+use ratatui::{DefaultTerminal, Frame, Terminal, TerminalOptions, Viewport};
 use unicode_segmentation::UnicodeSegmentation;
 
 const HELP: &str = "\
@@ -602,8 +603,7 @@ fn event_loop(
         }
         terminal.draw(|f| draw(f, app))?;
         if overlay_changed(app) {
-            terminal.clear()?; // every cell again, as a resize does: no stale cell stays
-            terminal.draw(|f| draw(f, app))?;
+            repaint(terminal, app)?;
         }
         if event::poll(Duration::from_millis(15))? {
             match event::read()? {
@@ -620,9 +620,20 @@ fn event_loop(
     flush(terminal, app)?;
     if app.slash.shown | app.panel.take().is_some() {
         app.slash.close(); // #467, #468: the last frame keeps no list or panel rows on screen
-        terminal.draw(|f| draw(f, app))?;
+        repaint(terminal, app)?;
     }
     Ok(())
+}
+
+/// #468 r2: clears the viewport and draws every cell again, as a resize does, and asks the
+/// terminal nothing: `Terminal::clear` waits for the cursor position, and fails without it.
+fn repaint<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
+    let top = terminal.get_frame().area().as_position();
+    let screen = terminal.backend_mut();
+    screen.set_cursor_position(top)?;
+    screen.clear_region(ClearType::AfterCursor)?;
+    terminal.swap_buffers();
+    terminal.draw(|f| draw(f, app)).map(|_| ())
 }
 
 /// #468 r1: true when the last frame's overlay (card, panel, slash list) was a new one.
@@ -4118,7 +4129,7 @@ mod queue_tests {
         }
         let mut app = new_app(true);
         let footer = |app: &mut App, w| approval_card_tests::row_containing(app, w, "chela-tui");
-        // #468: the work panel's hint is the first to go, then `/help`.
+        // #468 r1: idle, `ctrl+j newline` is the first hint to go, then `/help`, then the panel's.
         assert!(footer(&mut app, 100).ends_with("· /help · ctrl+t work · ctrl+c quit"));
         // Review r1 L6: 80 columns, the default, still name the way to the panel.
         assert!(footer(&mut app, 80).ends_with("· enter send · /help · ctrl+t work · ctrl+c quit"));
@@ -6615,7 +6626,7 @@ mod panel_tests {
 
     /// Review r1, tester: the frame after the overlay changed (none, slash list, panel,
     /// approval card: any two) asks for a full repaint, and no other frame does. The
-    /// repaint itself (`terminal.clear()` in the event loop) is seen in a terminal only.
+    /// repaint itself is `repaint`, tested below; that the event loop calls it is not tested.
     #[test]
     fn a_changed_overlay_asks_for_a_full_repaint() {
         let _g = events::display_test_lock();
@@ -6649,6 +6660,51 @@ mod panel_tests {
         assert!(frame(&mut app), "card over the input box");
         key(&mut app, KeyCode::Char('n'), &mut w);
         assert!(frame(&mut app), "card closed");
+    }
+
+    /// Review r2 M1, M2: `repaint` leaves on screen exactly the frame a fresh terminal would
+    /// show, whatever cells the terminal held (a glyph where the frame has text, one where
+    /// it is blank), and it never asks the terminal for the cursor position.
+    #[test]
+    fn repaint_writes_every_cell_and_asks_the_terminal_nothing() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        app.input.set("x ⚠️ y");
+        ctrl(&mut app, 't', &mut w);
+        let mut terminal = Terminal::new(TestBackend::new(80, VIEWPORT_ROWS)).unwrap();
+        drawn(&mut terminal, &mut app);
+        key(&mut app, KeyCode::Esc, &mut w);
+        let want = drawn(
+            &mut Terminal::new(TestBackend::new(80, VIEWPORT_ROWS)).unwrap(),
+            &mut app,
+        );
+        // The terminal and ratatui disagree: cells ratatui believes are right hold `#`.
+        let stale = ratatui::buffer::Cell::new("#");
+        let cells = [
+            (70, 0, &stale),
+            (4, 2, &stale),
+            (40, 3, &stale),
+            (79, 9, &stale),
+        ];
+        terminal.backend_mut().draw(cells.into_iter()).unwrap();
+        let rows = |t: &Terminal<TestBackend>| -> Vec<String> {
+            let row = |r: &[ratatui::buffer::Cell]| r.iter().map(|c| c.symbol()).collect();
+            t.backend().buffer().content.chunks(80).map(row).collect()
+        };
+        assert_ne!(
+            drawn(&mut terminal, &mut app),
+            want,
+            "a plain draw leaves them"
+        );
+        terminal.backend_mut().set_cursor_position((7, 7)).unwrap();
+        repaint(&mut terminal, &mut app).unwrap();
+        assert_eq!(rows(&terminal), want);
+        // Again from a clean screen: the same frame, no blank left where it has text.
+        repaint(&mut terminal, &mut app).unwrap();
+        assert_eq!(rows(&terminal), want);
+        // No `Terminal::clear` in the program: it is the call that waits for an answer.
+        let (main, call) = (include_str!("main.rs"), ["terminal", "clear()"].join("."));
+        assert!(!main.contains(&call));
     }
 
     /// Review r1 M1: an Esc typed for the panel, read just after an approval card closed

@@ -3189,6 +3189,20 @@ mod tests {
         line(&end.to_string(), &mut live);
         let run = &live.agent_runs[0];
         assert_eq!((run.running, &run.state), (false, &cut));
+        // The cut is by chars: Thai and emoji text keeps 64 of them, whole (review r2 L1).
+        for wide in ["น้ำ", "⚠️", "日本"] {
+            let (long, mut live) = (wide.repeat(100), Live::default());
+            let start = serde_json::json!({
+                "type": "subagent_start", "call_id": long, "subagent_type": long, "model": long,
+            });
+            line(&start.to_string(), &mut live);
+            let end = serde_json::json!({"type": "subagent_end", "call_id": long, "status": long});
+            line(&end.to_string(), &mut live);
+            let run = &live.agent_runs[0];
+            let cut: String = long.chars().take(64).collect();
+            assert_eq!((&run.call_id, &run.kind, &run.model), (&cut, &cut, &cut));
+            assert_eq!((run.running, &run.state), (false, &cut), "{wide}");
+        }
         // Ended, so the same id may start again, once.
         line(&start.to_string(), &mut live);
         line(&start.to_string(), &mut live);
