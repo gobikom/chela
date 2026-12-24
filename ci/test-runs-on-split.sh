@@ -28,7 +28,10 @@
 #       with any other PR-derived trigger the job must use S1 or S3.
 #   S3  ${{ matrix.<key> }}: the matrix value is a literal list (judged as S1) or an
 #       expression that reads only github.event_name and the PR's label names, calls only
-#       fromJSON/contains, and whose JSON-list literals are all hosted labels.
+#       fromJSON/contains, and whose every literal is classified (#164): a literal the matrix can
+#       resolve to (a JSON list or a bare string) must be hosted labels, a context or literal may
+#       only be compared (== / != / contains()), and a token or position the classifier does
+#       not know fails closed.
 # A job-level `uses:` (reusable workflow) fails: its runner is not visible here.
 # On top: the gate jobs keep their ids (= check names), events and guards (G1-G4), bench.yml's
 # events (G6) and its pull_request-hosted / push-goko runs-on (G5) are pinned, as G2 pins ci.yml's.
@@ -71,16 +74,21 @@
 # `secrets`, GITHUB_TOKEN, `github.token` or `token:` input exists anywhere (push to main runs
 # the same jobs).
 # G12 (chela#371) pins every step of every job, each job minus its steps, and the workflow-level
-# on/env/permissions/concurrency, by hash of the full parsed mapping (run, env, with, uses, ...);
-# the workflow files are also loaded
-# with a loader that rejects duplicate YAML keys (M112-M114 prove it).
-# Mutations M1-M232 below prove each rule rejects what it should.
+# name/on/env/permissions/concurrency, by hash of the full parsed mapping (run, env, with, uses, ...).
+# That is the parsed workflow text, not every byte of ci.yml (comments are not pinned) and not the
+# scripts a step runs: G16 requires each repository file a run: names to be in the GUARDED_FILES of
+# scripts/ci-integrity-guard.sh (the `ci-change` label), one level deep.
+# The workflow files are loaded with a loader that rejects duplicate YAML keys (M112-M114) and,
+# since PyYAML reads YAML 1.1 and GitHub YAML 1.2, everything the two could read differently: a
+# plain `on:` is the key "on" (so `on:` plus `"on":` is a duplicate), and `074`, `off`, `1e3`, `On`,
+# an explicit tag, a timestamp or a non-string key is refused with a named error (M250-M260).
+# Mutations M1-M273 below prove each rule rejects what it should.
 # Plain `python3` (not -I), as in ci/test-guard-workflow.sh; missing PyYAML fails closed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 python3 - <<'PY'
-import copy, glob, hashlib, json, re, sys
+import copy, glob, hashlib, json, os, re, sys
 
 try:
     import yaml
@@ -238,7 +246,9 @@ TOKEN_RE = re.compile(r"\bsecrets\b|GITHUB_TOKEN|github\.token|github\[|toJSON\(
 # G11: ci.yml-wide structural contract (chela#362 fix r2). Not a text pin of any one step: for
 # EVERY job and step, only the keys, conditions, env keys and env-file writes listed here exist.
 # A new shape therefore fails closed until it is added here, in review.
-WF_KEYS = {"name", "on", True, "permissions", "concurrency", "env", "jobs"}
+# No boolean `True` key: the loader reads a plain `on:` as "on" (#164 chela#387), so a True key here
+# can only come from an in-memory edit, and fails.
+WF_KEYS = {"name", "on", "permissions", "concurrency", "env", "jobs"}
 WF_ENV = {"PATH"}
 JOB_CONTRACT = {  # job id -> (allowed job keys, allowed job env keys, exact timeout or None)
     GATES_ID: ({"if", "permissions", "runs-on", "steps", "timeout-minutes"}, set(), 60),
@@ -271,26 +281,37 @@ ENV_WRITE = re.compile(r"GITHUB_(ENV|PATH|OUTPUT|STATE)\b|::(set-env|add-path|se
 LR_ACTION = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 CARGO_CMD = re.compile(r"\bcargo\s+(fmt|clippy|check|test)\b|\bscripts/ci-test\.sh\b")
 
-# G12 (chela#371, widened in fix round 1): the WHOLE of ci.yml is pinned, not individual fields.
+# G12 (chela#371, widened in fix round 1): the workflow TEXT of ci.yml is pinned, field by field
+# of the parsed mapping (#164 chela#387: not "the whole of ci.yml": YAML comments are not pinned,
+# and neither is what a script a step calls contains; G16 below covers those scripts).
 # For every step of every job, the SHA-256 of its full mapping as PyYAML parsed it
 # (canon(): json.dumps(x, sort_keys=True, separators=(",", ":"))), keyed by step name (a step
 # with no name: by its `uses:` string), in step order. So run, env, with, uses, shell, if, id,
 # timeout-minutes and any field added later are all covered: a literal EXPECTED_BLOBS_SHA256 in
 # place of the repository variable, CHELA_REQUIRE_CONFINEMENT "0", another rust-cache SHA or an
 # edited bench-separation step each change a hash. Also pinned the same way: each job's mapping
-# minus `steps` (JOB_PINS) and the workflow-level on / env / permissions / concurrency (WF_PINS).
-# A changed, added, removed or reordered step fails until its entry is updated here, in review.
-# LIMIT: only the workflow text is pinned. A step that runs `bash scripts/x.sh` still runs
-# whatever that script contains; scripts are not hashed here (as for G11).
+# minus `steps` (JOB_PINS) and the workflow-level name / on / env / permissions / concurrency
+# (WF_PINS). A changed, added, removed or reordered step fails until its entry is updated here,
+# in review. The values hashed are what the strict loader (UniqueKeyLoader) returns, which refuses
+# any scalar YAML 1.1 and 1.2 read differently, so the hash is of what GitHub reads too.
 # Regenerate: python3 - <<'X'
-#   import yaml,hashlib,json; d=yaml.safe_load(open('.github/workflows/ci.yml'))
+#   import yaml,hashlib,json; d=yaml.safe_load(open('.github/workflows/ci.yml')); d['on']=d.pop(True)
 #   h=lambda x: hashlib.sha256(json.dumps(x,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 #   print({j:{(s.get('name') or s.get('uses')):h(s) for s in v['steps']} for j,v in d['jobs'].items()})
 #   print({j:h({k:x for k,x in v.items() if k!='steps'}) for j,v in d['jobs'].items()})
-#   print({k:h(d.get(k,d.get(True)) if k=='on' else d.get(k)) for k in ('on','env','permissions','concurrency')})
+#   print({k:h(d.get(k)) for k in ('name','on','env','permissions','concurrency')})
 # X
+class CanonError(Exception):
+    """A value G12 cannot hash (not JSON: a date, a set, mixed-type keys). Named, never a traceback
+    (#164 chela#387); the strict loader already refuses such values, so this is defence in depth."""
+
+
 def canon(x):
-    return hashlib.sha256(json.dumps(x, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    try:
+        return hashlib.sha256(json.dumps(x, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    except (TypeError, ValueError) as err:
+        raise CanonError(f"value cannot be hashed for G12: {err}") from None
+
 
 STEP_PINS_CHECK = {
     'actions/checkout@11d5960a326750d5838078e36cf38b85af677262': 'e2832866ea44f894dfacfeaba3d6ca66585772cf73fe123d5b5ca6d661db3bf0',
@@ -379,6 +400,7 @@ JOB_PINS = {
     'bench-separation': '8a5fca6f90cc528403dbc61113d6bca4f7fe011c7d1b672b0dd1af1eea3da189',
 }
 WF_PINS = {
+    'name': 'ef173e6ef1eadabebf697a84c0c819b54cd6176f87a2d15098eb6316e5d84b12',
     'on': '4d66111a10ea8102c8da15e3969ea8d447af7dfb9148a0cd3083b17fe4bcc2ba',
     'env': 'cc39a45d97e39f4baa470365c41ed7045cdcb0a5d69d2aab6aabdeb1fb07fc7b',
     'permissions': 'd8d6aceb1abc41990618a503082c3badcca8897feee0976f222af5b74e30bec2',
@@ -386,10 +408,64 @@ WF_PINS = {
 }
 USES_SHA = re.compile(r"^(actions/checkout|Swatinem/rust-cache)@[0-9a-f]{40}$")
 TAG_USES_ALLOW = frozenset()
+# G16 (#164 chela#391): G12 pins the run: TEXT, not the scripts that text runs. Those are pinned by
+# the existing acknowledgement gate: every repository file a ci.yml run: names must be one of
+# GUARDED_FILES in scripts/ci-integrity-guard.sh, so a PR that edits one needs the `ci-change`
+# label (that guard runs from the BASE branch under pull_request_target, so a PR cannot also drop
+# the entry unlabelled). Every path-like token of every run: is classified, closed: a guarded repo
+# file, a RUN_DATA file (with why it is not guarded) or a RUN_NOT_PATHS word. Anything else fails,
+# including a script named without a directory and a non-canonical path (`./ci/x`, `a/../b`).
+# LIMIT: one level. What a guarded script itself calls is not followed here (the scripts it calls
+# are mostly guarded too), nor the crates a step builds and tests.
+GUARD_SCRIPT = "scripts/ci-integrity-guard.sh"
+RUN_DATA = {  # repo files a run: READS as data, and why they are not GUARDED_FILES
+    "ci/rust-toolchain.version": "the toolchain pin; its readers are guarded, the pin itself is open (164-c3.2)",
+    "ci/gate-requirements.txt": "the gate Python deps, pinned by version and hash; a label for it is open like 164-c3.2",
+    "vendor/claw-code-f77886a/BLOBS.sha": "bound by vars.EXPECTED_BLOBS_SHA256, outside any PR checkout",
+}
+RUN_NOT_PATHS = {  # path-like words of the run: texts that are not repository files
+    "/dev/null", "/bin/tmux", "/usr/bin/tmux",  # system paths
+    "origin/$BASE_REF",  # a git ref (bench-separation gate)
+    "setuptools/wheel/Cython/packaging",  # a shell comment in the gate-dependency install step
+}
+RUN_TOKEN = re.compile(r"[^\s'\"`;|&()<>=]*/[^\s'\"`;|&()<>=]*|[^\s'\"`;|&()<>=/]+\.(?:sh|bash|py|pl|rb)\b")
+
+
+class GuardListError(Exception):
+    """GUARDED_FILES could not be read from the guard script: G16 cannot run, so it fails closed."""
+
+
+def parse_guarded(text):
+    """The GUARDED_FILES bash array of scripts/ci-integrity-guard.sh: one bare path per line,
+    `#` comments allowed. Any other shape is refused (GuardListError), never read loosely."""
+    m = re.search(r"^GUARDED_FILES=\(\n(.*?)^\)$", text, re.S | re.M)
+    if not m:
+        raise GuardListError(f"{GUARD_SCRIPT}: no GUARDED_FILES=( ... ) array")
+    files = set()
+    for line in m.group(1).splitlines():
+        entry = line.split("#", 1)[0].strip()
+        if entry and not re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_./-]*", entry):
+            raise GuardListError(f"{GUARD_SCRIPT}: GUARDED_FILES entry {entry!r} is not one bare path")
+        if entry:
+            files.add(entry)
+    if not files:
+        raise GuardListError(f"{GUARD_SCRIPT}: GUARDED_FILES is empty")
+    return frozenset(files)
+
+
+def run_path_problem(tok):
+    if tok in RUN_NOT_PATHS or tok in RUN_DATA:
+        return None
+    parts = tok.split("/")
+    if len(parts) > 1 and all(p not in ("", ".", "..") for p in parts) and os.path.isfile(tok):
+        if tok in GUARDED:
+            return None
+        return f"{tok} is a repository file a run: names, but not in {GUARD_SCRIPT} GUARDED_FILES"
+    return f"cannot classify {tok!r} (not a canonical guarded repo path, RUN_DATA or RUN_NOT_PATHS)"
 
 
 def triggers(doc):
-    on = doc.get("on", doc.get(True))
+    on = doc.get("on")
     if isinstance(on, str):
         return {on}
     if isinstance(on, list):
@@ -405,7 +481,18 @@ def hosted_labels(value, where):
             if not isinstance(l, str) or not HOSTED.match(l)]
 
 
+# The tokens a matrix expression may hold (#164 70.1). Anything else (a number, `[`, `.`, another
+# context or function) is a token the classifier cannot place, and fails closed.
+MATRIX_TOKEN = re.compile(r"\s+|'(?:[^']|'')*'|&&|\|\||==|!=|!|\(|\)|,|fromJSON\b|contains\b"
+                          r"|github\.event\.pull_request\.labels\.\*\.name\b|github\.event_name\b")
+
+
 def matrix_expr(expr, where):
+    """S3 matrix value: every literal is classified by its position, so a bare string label is
+    judged like a JSON list (#164 70.1). A literal in a VALUE position (start, after `(`, `&&` or
+    `||`) is what the matrix resolves to: a JSON list of hosted labels, or one hosted label. A
+    literal next to == / != or inside contains() is only compared. Contexts are read only as
+    comparands: github.event_name next to == / !=, the label names as contains()'s first argument."""
     body = EXPR.match(expr)
     if not body:
         return [f"{where}: matrix value {expr!r} is neither a list nor an expression"]
@@ -417,16 +504,53 @@ def matrix_expr(expr, where):
     for fn in sorted(set(CALL.findall(LITERAL.sub("''", body)))):
         if fn not in MATRIX_CALLS:
             found.append(f"{where}: matrix expression calls {fn}()")
-    lists = 0
-    for lit in LITERAL.findall(body):
-        if lit.startswith("["):
-            lists += 1
-            try:
-                found += hosted_labels(json.loads(lit), where)
-            except ValueError:
-                found.append(f"{where}: matrix literal {lit!r} is not JSON")
-    if not lists:
-        found.append(f"{where}: matrix expression has no JSON list of labels")
+    toks, pos = [], 0
+    while pos < len(body):
+        m = MATRIX_TOKEN.match(body, pos)
+        if not m:
+            return found + [f"{where}: matrix expression: cannot classify {body[pos:pos + 20]!r} (fail closed)"]
+        if m.group(0).strip():
+            toks.append(m.group(0))
+        pos = m.end()
+    values, opens = 0, []  # opens: one entry per open `(`, True when it is contains()'s
+    for i, tok in enumerate(toks):
+        prev = toks[i - 1] if i else None
+        nxt = toks[i + 1] if i + 1 < len(toks) else None
+        if tok in ("fromJSON", "contains"):
+            if nxt != "(":
+                found.append(f"{where}: matrix expression: cannot classify {tok!r} not called")
+        elif tok == "(":
+            opens.append(prev == "contains")
+        elif tok == ")":
+            if not opens:
+                found.append(f"{where}: matrix expression: cannot classify an unbalanced ')'")
+            else:
+                opens.pop()
+        elif tok == "github.event_name":
+            if "==" not in (prev, nxt) and "!=" not in (prev, nxt):
+                found.append(f"{where}: matrix expression reads github.event_name outside a comparison")
+        elif tok.startswith("github."):
+            if not (prev == "(" and opens and opens[-1] and nxt == ","):
+                found.append(f"{where}: matrix expression reads {tok} outside contains() (as its first argument)")
+        elif tok.startswith("'"):
+            lit = tok[1:-1].replace("''", "'")
+            if prev in ("==", "!=") or nxt in ("==", "!=") or (opens and opens[-1] and prev in ("(", ",")):
+                continue  # a comparand: compared, never a runner label
+            if prev not in (None, "(", "&&", "||"):
+                found.append(f"{where}: matrix expression: cannot classify the literal {lit!r} after {prev!r}")
+                continue
+            values += 1
+            if lit.startswith("["):
+                try:
+                    found += hosted_labels(json.loads(lit), where)
+                except ValueError:
+                    found.append(f"{where}: matrix literal {lit!r} is not JSON")
+            elif not HOSTED.match(lit):
+                found.append(f"{where}: matrix value {lit!r} is not GitHub-hosted")
+    if opens:
+        found.append(f"{where}: matrix expression: cannot classify an unclosed '('")
+    if not values:
+        found.append(f"{where}: matrix expression has no label value (a JSON list or a hosted label)")
     return found
 
 
@@ -490,7 +614,7 @@ def check(docs):
         elif "name" in job:
             found.append(f"G1 {path}: gate job {jid} has a name: override ({job['name']!r})")
     # G2: ci.yml's events.
-    on = ci.get("on", ci.get(True))
+    on = ci.get("on")
     if on != CI_ON:
         found.append(f"G2 ci.yml events changed: {on!r}")
     # G3: the draft guard and the bench-separation guard.
@@ -507,7 +631,7 @@ def check(docs):
         found.append(f"G4 gate-rules-guard.yml events changed: {sorted(map(str, triggers(grg)))}")
     # G6: bench.yml's events, pinned like G2 pins ci.yml's.
     bench = docs.get(".github/workflows/bench.yml") or {}
-    bon = bench.get("on", bench.get(True))
+    bon = bench.get("on")
     if bon != BENCH_ON:
         found.append(f"G6 bench.yml events changed: {bon!r}")
     # G5: bench's trusted events stay on goko (ci.yml no longer has any goko run: G9).
@@ -800,8 +924,18 @@ def check(docs):
         elif canon({k: v for k, v in job.items() if k != "steps"}) != JOB_PINS[jid]:
             found.append(f"G12 ci.yml job {jid}: the job mapping (minus steps) differs from the pinned one")
     for key, want in WF_PINS.items():
-        if canon(ci.get("on", ci.get(True)) if key == "on" else ci.get(key)) != want:
+        if canon(ci.get(key)) != want:
             found.append(f"G12 ci.yml workflow `{key}` differs from the pinned one")
+    # G16: every repo file a run: names is guarded by the ci-change label (see GUARD_SCRIPT above).
+    for jid, job in jobs.items():
+        for st in (job.get("steps") if isinstance(job, dict) else None) or []:
+            run = st.get("run") if isinstance(st, dict) else None
+            for tok in RUN_TOKEN.findall(run) if isinstance(run, str) else []:
+                problem = run_path_problem(tok)
+                if problem and problem.startswith("cannot"):
+                    found.append(f"G16 ci.yml: {problem} in job {jid} step {str(st.get('name') or st.get('uses'))!r}")
+                elif problem:
+                    found.append(f"G16 ci.yml: {problem} (job {jid}): an unlabelled PR could change what CI runs")
     # G9: ci.yml has no self-hosted runner at all, on any event, and is read-only with no secrets.
     for jid, job in jobs.items():
         if not isinstance(job, dict):
@@ -821,15 +955,69 @@ def check(docs):
     return found
 
 
+YAML_TAG = "tag:yaml.org,2002:"
+CORE_TAGS = {YAML_TAG + t for t in ("str", "int", "float", "bool", "null", "seq", "map")}
+
+
+def yaml12(value):
+    """What the YAML 1.2 core schema reads a plain scalar as (GitHub's parser is YAML 1.2)."""
+    for pattern, read in ((r"~|null|Null|NULL|", lambda v: None),
+                          (r"true|True|TRUE", lambda v: True),
+                          (r"false|False|FALSE", lambda v: False),
+                          (r"[-+]?[0-9]+", lambda v: int(v, 10)),
+                          (r"0o[0-7]+", lambda v: int(v[2:], 8)),
+                          (r"0x[0-9a-fA-F]+", lambda v: int(v[2:], 16)),
+                          (r"[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?", float),
+                          (r"[-+]?\.(inf|Inf|INF)", lambda v: float(v.replace(".", "", 1))),
+                          (r"\.(nan|NaN|NAN)", lambda v: float("nan"))):
+        if re.fullmatch(pattern, value):
+            return read(value)
+    return value
+
+
 class UniqueKeyLoader(yaml.SafeLoader):
     """SafeLoader that raises on a duplicate mapping key (chela#371 a). PyYAML otherwise keeps
     the LAST value silently, so `timeout-minutes: 5` ... `timeout-minutes: 60` would be read as
-    60 here while a reader of the file sees 5 first."""
+    60 here while a reader of the file sees 5 first.
+    #164 (chela#387): PyYAML reads YAML 1.1, GitHub YAML 1.2, so this loader refuses every input the
+    two could read differently instead of guessing GitHub's reading: a plain scalar whose 1.1 and 1.2
+    values differ (`074`, `off`, `1e3`, `On`), an explicit tag, a type outside the 1.2 core schema (a
+    timestamp) and a mapping key that is not a string (also the unhashable ones). The one exception is
+    the plain key `on`, read as the string "on" as GitHub does, so `on:` and `"on":` are ONE key and
+    both together are a duplicate."""
+
+    def construct_object(self, node, deep=False):
+        if node not in self.constructed_objects:
+            plain = isinstance(node, yaml.ScalarNode) and node.style is None
+            implicit = self.resolve(type(node), node.value, (plain, not plain)) \
+                if isinstance(node, yaml.ScalarNode) else self.resolve(type(node), None, (True, False))
+            if node.tag != implicit and id(node) not in self.on_keys:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"explicit YAML tag {node.tag!r} (refused: GitHub may read it otherwise)",
+                    node.start_mark)
+            if node.tag not in CORE_TAGS:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"{node.value!r} is not a plain YAML 1.2 type (PyYAML reads it as {node.tag})",
+                    node.start_mark)
+            if plain and id(node) not in self.on_keys:
+                v11, v12 = super().construct_object(node, deep=deep), yaml12(node.value)
+                if type(v11) is not type(v12) or repr(v11) != repr(v12):
+                    raise yaml.constructor.ConstructorError(
+                        None, None, f"YAML 1.1 and 1.2 read {node.value!r} differently ({v11!r} vs {v12!r}): quote it",
+                        node.start_mark)
+        return super().construct_object(node, deep=deep)
 
     def construct_mapping(self, node, deep=False):
+        for key_node, _ in node.value:
+            if isinstance(key_node, yaml.ScalarNode) and key_node.style is None and key_node.value == "on":
+                key_node.tag = YAML_TAG + "str"
+                self.on_keys.add(id(key_node))
         seen = set()
         for key_node, _ in node.value:
             key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, str):
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"mapping key of type {type(key).__name__} is not a string", key_node.start_mark)
             if key in seen:
                 raise yaml.constructor.ConstructorError(
                     None, None, f"duplicate mapping key {key!r}", key_node.start_mark)
@@ -838,7 +1026,12 @@ class UniqueKeyLoader(yaml.SafeLoader):
 
 
 def strict_load(text):
-    return yaml.load(text, Loader=UniqueKeyLoader)
+    loader = UniqueKeyLoader(text)
+    loader.on_keys = set()
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
 
 
 def load(path):
@@ -846,7 +1039,8 @@ def load(path):
         with open(path) as handle:
             return strict_load(handle.read())
     except yaml.YAMLError as err:
-        print(f"RUNS-ON-SPLIT FAIL: {path}: not loadable (duplicate key, merge key or bad YAML): "
+        print(f"RUNS-ON-SPLIT FAIL: {path}: not loadable (duplicate key, merge key, a value YAML 1.1 and 1.2 "
+              f"read differently, or bad YAML): "
               f"{str(err).splitlines()[0]}")
         sys.exit(2)
 
@@ -857,8 +1051,17 @@ for p in (".github/workflows/ci.yml", ".github/workflows/bench.yml", ".github/wo
         print(f"RUNS-ON-SPLIT FAIL: {p} is missing")
         sys.exit(2)
 
+try:
+    GUARDED = parse_guarded(open(GUARD_SCRIPT).read())
+except (OSError, GuardListError) as err:
+    print(f"RUNS-ON-SPLIT FAIL: G16 cannot read the guard list: {err} (fail closed)")
+    sys.exit(2)
 fails = 0
-real = check(docs)
+try:
+    real = check(docs)
+except CanonError as err:
+    print(f"RUNS-ON-SPLIT FAIL: .github/workflows/ci.yml: {err} (fail closed)")
+    sys.exit(2)
 if real:
     fails += 1
     print("RUNS-ON-SPLIT FAIL: the real workflows break the Invariant:")
@@ -933,8 +1136,7 @@ mutate("M14 reusable workflow job", CI, reusable, "reusable workflow")
 
 def add_trigger(event):
     def edit(doc):
-        key = "on" if "on" in doc else True
-        doc[key] = {**doc[key], event: None}
+        doc["on"] = {**doc["on"], event: None}
     return edit
 
 
@@ -1541,6 +1743,168 @@ for name, edit in (
     else:
         fails += 1
         print(f"RUNS-ON-SPLIT FAIL: {name} was not rejected")
+
+
+# #164 P15 (70.1): every string literal of a matrix expression is classified, not only the JSON
+# lists. A literal in a VALUE position (after &&, ||, `(` or at the start) is a runner label and must
+# be hosted; a literal compared with == / != or searched by contains() is a comparand; anything the
+# classifier cannot place fails closed.
+TUI = ".github/workflows/tui-matrix.yml"
+
+
+def tui_os(expr):
+    def edit(doc):
+        doc["jobs"]["tui-matrix"]["strategy"]["matrix"]["os"] = expr
+    return edit
+
+
+mutate("M242 bare 'self-hosted' literal as a matrix value next to a hosted list", TUI,
+       tui_os("${{ github.event_name == 'push' && 'self-hosted' || fromJSON('[\"ubuntu-latest\"]') }}"),
+       "matrix value 'self-hosted' is not GitHub-hosted")
+mutate("M243 cond && 'self-hosted' || fromJSON('[\"ubuntu-24.04\"]') (mixed shape)", TUI,
+       tui_os("${{ contains(github.event.pull_request.labels.*.name, 'x') && 'self-hosted' || fromJSON('[\"ubuntu-24.04\"]') }}"),
+       "matrix value 'self-hosted' is not GitHub-hosted")
+mutate("M244 a custom runner label as a bare value", TUI,
+       tui_os("${{ github.event_name == 'push' && 'goko' || fromJSON('[\"ubuntu-latest\"]') }}"),
+       "matrix value 'goko' is not GitHub-hosted")
+mutate("M245 the PR's label names read as the matrix VALUE", TUI,
+       tui_os("${{ github.event_name == 'push' && github.event.pull_request.labels.*.name || fromJSON('[\"ubuntu-latest\"]') }}"),
+       "reads github.event.pull_request.labels.*.name outside contains()")
+mutate("M246 github.event_name read as the matrix VALUE", TUI,
+       tui_os("${{ github.event_name == 'push' && github.event_name || fromJSON('[\"ubuntu-latest\"]') }}"),
+       "reads github.event_name outside a comparison")
+mutate("M247 a token the classifier does not know (a number)", TUI,
+       tui_os("${{ 1 && fromJSON('[\"ubuntu-latest\"]') }}"), "cannot classify")
+mutate("M248 a literal in a position the classifier does not know (after !)", TUI,
+       tui_os("${{ !'self-hosted' || fromJSON('[\"ubuntu-latest\"]') }}"), "cannot classify")
+mutate("M249 a known function name not called", TUI,
+       tui_os("${{ contains || fromJSON('[\"ubuntu-latest\"]') }}"), "cannot classify")
+mutate("M269 an unbalanced ')'", TUI,
+       tui_os("${{ fromJSON('[\"ubuntu-latest\"]')) }}"), "cannot classify an unbalanced ')'")
+mutate("M270 an unclosed '('", TUI,
+       tui_os("${{ fromJSON('[\"ubuntu-latest\"]' }}"), "cannot classify an unclosed '('")
+mutate("M271 an expression with no label value at all", TUI,
+       tui_os("${{ github.event_name == 'push' }}"), "has no label value")
+
+
+# #164 P15 (387.1, 387.2, 387.5): the loader refuses what PyYAML (YAML 1.1) and GitHub (YAML 1.2)
+# could read differently, and every refusal is a clean YAMLError, never a raw traceback.
+def mutate_load(name, text, expect):
+    global fails
+    try:
+        strict_load(text)
+    except yaml.YAMLError as err:
+        if expect in str(err):
+            print(f"RUNS-ON-SPLIT ok:   {name} rejected ({str(err).splitlines()[0]})")
+            return
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: {name} rejected for another reason (wanted {expect!r}): {str(err).splitlines()[0]}")
+        return
+    except Exception as err:  # noqa: BLE001 — the point of the row: no raw exception escapes
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: {name} raised a raw {type(err).__name__}, not a named YAML error: {err}")
+        return
+    fails += 1
+    print(f"RUNS-ON-SPLIT FAIL: {name} was not rejected by the loader")
+
+
+ON_PR_TARGET = "\n\"on\":\n  pull_request_target:\n"
+mutate_load("M250 a quoted \"on\": next to the unquoted on: (two trigger maps)",
+            open(CI).read() + ON_PR_TARGET, "duplicate mapping key 'on'")
+mutate_load("M251 the real triggers under \"on\": and pull_request_target under on:",
+            dup_text("\non:\n", "\n\"on\":\n").replace("\njobs:\n", "\non:\n  pull_request_target:\n\njobs:\n", 1),
+            "duplicate mapping key 'on'")
+mutate_load("M252 timeout-minutes: 074 (YAML 1.1 octal 60, YAML 1.2 decimal 74)",
+            dup_text("    timeout-minutes: 5\n", "    timeout-minutes: 074\n"), "YAML 1.1 and 1.2 read")
+mutate_load("M253 persist-credentials: off (YAML 1.1 false, YAML 1.2 the string 'off')",
+            dup_text("persist-credentials: false", "persist-credentials: off"), "YAML 1.1 and 1.2 read")
+mutate_load("M254 timeout-minutes: 1e3 (YAML 1.1 a string, YAML 1.2 a float)",
+            dup_text("    timeout-minutes: 5\n", "    timeout-minutes: 1e3\n"), "YAML 1.1 and 1.2 read")
+mutate_load("M255 On: as a top-level key (YAML 1.1 true, YAML 1.2 the string 'On')",
+            dup_text("\non:\n", "\nOn:\n"), "YAML 1.1 and 1.2 read")
+mutate_load("M256 a timestamp value (YAML 1.1 date, YAML 1.2 string)",
+            dup_text("    timeout-minutes: 5\n", "    timeout-minutes: 5\n    env: {X: 2026-01-01}\n"), "not a plain YAML 1.2 type")
+mutate_load("M257 an explicit tag (!!str 074)",
+            dup_text("    timeout-minutes: 5\n", "    timeout-minutes: !!str 074\n"), "explicit YAML tag")
+mutate_load("M258 an integer mapping key",
+            dup_text("    timeout-minutes: 5\n", "    timeout-minutes: 5\n    env: {1: x}\n"), "is not a string")
+mutate_load("M259 an unhashable (sequence) mapping key: a clean error, not a traceback",
+            dup_text("    timeout-minutes: 5\n", "    timeout-minutes: 5\n    env:\n      ? [a, b]\n      : x\n"), "is not a string")
+
+
+def canon_named():
+    import datetime
+    try:
+        canon({"d": datetime.date(2026, 1, 1)})
+    except Exception as err:  # noqa: BLE001
+        return type(err).__name__ == "CanonError", type(err).__name__
+    return False, "no error"
+
+
+cn_ok, cn_what = canon_named()
+if cn_ok:
+    print("RUNS-ON-SPLIT ok:   M260 a value G12 cannot hash raises the named CanonError")
+else:
+    fails += 1
+    print(f"RUNS-ON-SPLIT FAIL: M260 a value G12 cannot hash gave {cn_what}, not the named CanonError")
+
+# #164 P15 (387.1, 387.3): `on` is one key; the workflow name is pinned.
+mutate("M261 triggers moved to 'on' and pull_request_target put under the boolean key", CI,
+       lambda d: (d.__setitem__("on", d.pop(True, d.get("on"))), d.__setitem__(True, {"pull_request_target": None})),
+       "G11 ci.yml: workflow keys")
+mutate("M262 workflow name changed", CI, lambda d: d.__setitem__("name", "ci-renamed"), "G12 ci.yml workflow `name`")
+
+
+# #164 P15 (391.5): G16, the scripts ci.yml runs are guarded by scripts/ci-integrity-guard.sh.
+def mutate_guard(name, edit_guard, edit_doc, expect):
+    global fails, GUARDED
+    saved = globals().get("GUARDED", frozenset())
+    GUARDED = edit_guard(saved)
+    try:
+        d = copy.deepcopy(docs)
+        edit_doc(d[CI])
+        got = check(d)
+    finally:
+        GUARDED = saved
+    if any(expect in line for line in got):
+        print(f"RUNS-ON-SPLIT ok:   {name} rejected")
+    else:
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: {name} was not rejected (wanted {expect!r})")
+
+
+def add_run(text):
+    return lambda d: d["jobs"][GATES_ID]["steps"].append({"name": "extra", "run": text})
+
+
+mutate_guard("M263 a script ci.yml runs is not in GUARDED_FILES", lambda g: g - {"scripts/claim-drift-gate.sh"},
+             lambda d: None, "G16 ci.yml: scripts/claim-drift-gate.sh")
+mutate_guard("M264 a run: calls an unguarded repo script", lambda g: g,
+             add_run("bash ci/stub-chela-orchestrate.sh\n"), "G16 ci.yml: ci/stub-chela-orchestrate.sh")
+mutate_guard("M265 a run: names a path that is neither a repo file nor allowlisted", lambda g: g,
+             add_run("bash scripts/not-there.sh\n"), "G16 ci.yml: cannot classify")
+mutate_guard("M266 a run: calls a script by bare name", lambda g: g,
+             add_run("bash gate.sh\n"), "G16 ci.yml: cannot classify")
+mutate_guard("M267 an allowlisted data file read through a different path", lambda g: g,
+             add_run("cat ./ci/rust-toolchain.version\n"), "G16 ci.yml: cannot classify")
+try:
+    parse_guarded("GUARDED_DIRS=()\n")
+    fails += 1
+    print("RUNS-ON-SPLIT FAIL: M268 a guard script with no GUARDED_FILES array was read as a guard list")
+except Exception as err:  # noqa: BLE001
+    if type(err).__name__ == "GuardListError":
+        print("RUNS-ON-SPLIT ok:   M268 a guard script with no GUARDED_FILES array is refused (GuardListError)")
+    else:
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: M268 gave {type(err).__name__}, not GuardListError")
+for gname, gtext in (("M272 a GUARDED_FILES entry that is not one bare path", "GUARDED_FILES=(\n  ci/x.sh\n  a b\n)\n"),
+                     ("M273 an empty GUARDED_FILES array", "GUARDED_FILES=(\n  # nothing\n)\n")):
+    try:
+        parse_guarded(gtext)
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: {gname} was read as a guard list")
+    except GuardListError:
+        print(f"RUNS-ON-SPLIT ok:   {gname} is refused (GuardListError)")
 
 
 if fails:

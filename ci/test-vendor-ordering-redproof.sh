@@ -35,6 +35,7 @@ BLOBS_BACKUP=$(mktemp)
 PRISTINE_SHA=$(mktemp)
 LAUNDERED_SHA=$(mktemp)
 STEP_SCRIPT=$(mktemp)
+NO_UPSTREAM=$(mktemp -d)  # an empty directory: no claw-code repo for the RED reproduction below
 cp "$PRISTINE" "$FILE_BACKUP"
 cp "$BLOBS" "$BLOBS_BACKUP"
 cp "$BLOBS" "$PRISTINE_SHA"
@@ -51,10 +52,12 @@ restore() {
     status=1
   }
   rm -f "$FILE_BACKUP" "$BLOBS_BACKUP" "$PRISTINE_SHA" "$LAUNDERED_SHA" "$STEP_SCRIPT"
+  rm -rf "$NO_UPSTREAM"
   return $status
 }
-# Under `set -e` (line 27), a plain `trap restore EXIT` already propagates a non-zero
-# `return` from `restore` to the script's own exit status — verified empirically, and this is
+# Under `set -e` (from the `set -euo pipefail` at the top of this file), a plain
+# `trap restore EXIT` already propagates a non-zero `return` from `restore` to the script's
+# own exit status — verified empirically, and this is
 # NOT the general case: without `-e`, the same `return` is silently discarded, taking effect
 # only if the trap explicitly calls `exit`. The explicit `|| exit 1` below is kept anyway: it
 # makes the enforcement local to the trap itself rather than dependent on `-e` staying set (a
@@ -133,14 +136,15 @@ scripts/vendor-blobs-digest.sh "$ANCHOR" > /dev/null 2>&1 && old_digest_ok=1
 cp "$LAUNDERED_SHA" "$BLOBS"                         # attacker's second extra `run:` step
 old_audit_ok=0
 # The pre-fix attack ran where the audit's UPSTREAM cross-check (BLOBS.sha vs the pinned
-# claw-code commit) had nothing to compare against: the old pin was unreachable. Once the pin
-# is reachable (the CI fetch-upstreams step puts it under $HOME/repos/agents),
-# that cross-check independently rejects a laundered BLOBS.sha, so the audit-alone half of the
-# RED reproduction fails for a reason that has nothing to do with the step-ordering seam under
-# test (chela#375). Point CLAW_CODE_REPO at a path with no repo and clear the require-upstream
-# list so this reproduction isolates exactly the BLOBS.sha-only shape chela#84 describes. The
-# GREEN cases below run with the environment as-is (upstream present), unchanged.
-CLAW_CODE_REPO=/nonexistent-chela375-no-upstream VENDOR_AUDIT_REQUIRE_UPSTREAM= \
+# claw-code commit) had nothing to compare against: the old pin was unreachable. Now the pin is
+# reachable (ci.yml's `fetch vendored upstreams at their pins` step clones it under
+# $HOME/repos/agents), and that cross-check rejects a laundered BLOBS.sha on its own, so the
+# audit-alone half of the RED reproduction would fail for a reason unrelated to the step-ordering
+# seam under test (chela#375). CLAW_CODE_REPO therefore points at an empty directory (no .git,
+# so the audit sees no upstream) and the require-upstream list is cleared: this reproduction
+# isolates exactly the BLOBS.sha-only shape chela#84 describes. The GREEN cases below run with
+# the environment as-is (upstream present), unchanged.
+CLAW_CODE_REPO=$NO_UPSTREAM VENDOR_AUDIT_REQUIRE_UPSTREAM= \
   scripts/vendor-audit.sh > /dev/null 2>&1 && old_audit_ok=1
 
 if [ "$old_digest_ok" != 1 ] || [ "$old_audit_ok" != 1 ]; then
@@ -169,6 +173,8 @@ except ImportError:
           file=sys.stderr)
     sys.exit(2)
 
+import copy
+
 out_path = sys.argv[1]
 try:
     with open(".github/workflows/ci.yml") as handle:
@@ -179,66 +185,119 @@ except (OSError, yaml.YAMLError) as error:
     sys.exit(2)
 
 # chela#43 split the old `check` job: the gates live in `check-gates`, `check` is only an aggregate.
-# The step is searched in EVERY job (a copy left behind in another job, or a rename, is not
-# silently ignored) and must be exactly one, and it must live in the gates job: the job whose
-# result the required `check` context aggregates.
+# The step is found by its EXACT name (#164 chela#429), and every step whose name starts with
+# "vendor verify" is counted in EVERY job (a copy left behind in another job, or a near-rename, is
+# not silently ignored): there must be exactly one, the exact one, in the gates job (the job whose
+# result the required `check` context aggregates).
 GATES_JOB = "check-gates"
-matches = []
-for job_id, job in (doc.get("jobs") or {}).items():
-    for s in (job.get("steps") or []) if isinstance(job, dict) else []:
-        if isinstance(s, dict) and str(s.get("name", "")).startswith("vendor verify"):
-            matches.append((job_id, s))
-if len(matches) != 1:
-    print(f"RED-PROOF SETUP FAIL: expected exactly one 'vendor verify' step in ci.yml, "
-          f"found {len(matches)}", file=sys.stderr)
-    sys.exit(1)
-job_id, step = matches[0]
-if job_id != GATES_JOB:
-    print(f"RED-PROOF SETUP FAIL: the 'vendor verify' step is in job {job_id!r}, expected "
-          f"{GATES_JOB!r} (the gates job the required `check` aggregate needs)", file=sys.stderr)
-    sys.exit(1)
-if doc["jobs"][job_id].get("continue-on-error"):
-    print(f"RED-PROOF SETUP FAIL: job {job_id!r} carries `continue-on-error`, so a failing "
-          f"'vendor verify' would not fail it", file=sys.stderr)
+STEP_NAME = "vendor verify (digest + audit share one BLOBS.sha read \u2014 chela#84)"
+# The gates job's keys that decide WHETHER and HOW OFTEN the step runs (#164 chela#429): pinned to
+# today's values, None meaning the key must be absent.
+JOB_PIN = {"if": "github.event_name != 'pull_request' || github.event.pull_request.draft == false",
+           "needs": None, "strategy": None, "env": None}
+
+
+def problems(doc):
+    """(step, []) when the 'vendor verify' step is extractable as what CI runs, else (None, [why])."""
+    matches = []
+    for job_id, job in ((doc.get("jobs") or {}) if isinstance(doc, dict) else {}).items():
+        for s in (job.get("steps") or []) if isinstance(job, dict) else []:
+            if isinstance(s, dict) and str(s.get("name", "")).lower().startswith("vendor verify"):
+                matches.append((job_id, s))
+    if len(matches) != 1:
+        return None, [f"expected exactly one 'vendor verify' step in ci.yml, found {len(matches)}"]
+    job_id, step = matches[0]
+    if step.get("name") != STEP_NAME:
+        return None, [f"the 'vendor verify' step is named {step.get('name')!r}, not exactly {STEP_NAME!r}"]
+    if job_id != GATES_JOB:
+        return None, [f"the 'vendor verify' step is in job {job_id!r}, expected {GATES_JOB!r} (the gates "
+                      "job the required `check` aggregate needs)"]
+    job = doc["jobs"][job_id]
+    found = []
+    if job.get("continue-on-error"):
+        found.append(f"job {job_id!r} carries `continue-on-error`, so a failing 'vendor verify' would not fail it")
+    for key, want in JOB_PIN.items():
+        drifted = key in job if want is None else job.get(key) != want
+        if drifted:
+            found.append(f"job {job_id!r} `{key}` is {job.get(key)!r}, pinned to "
+                         f"{'absent' if want is None else repr(want)}: it decides whether, how often or how the step runs")
+    # A step-level `if:` can disable this gate on PRs entirely (e.g. `if:
+    # github.event_name == 'push'`) while every case below, which only ever executes the
+    # extracted `run:` TEXT, stays green: extraction never sees the condition that decides
+    # whether that text runs at all. The job-level `if`, `needs` and `strategy` are pinned above
+    # for the same reason; a step-level `if:` on THIS step is refused rather than ignored.
+    if "if" in step:
+        found.append(f"the 'vendor verify' step carries a step-level `if:` ({step['if']!r}) that could "
+                     "skip it on some runs: this script only proves the step's run: text is sound, not "
+                     "that the step always executes. Refusing rather than proving something narrower than it claims.")
+    if step.get("shell") != "bash":
+        found.append(f"the 'vendor verify' step's shell is {step.get('shell')!r}, not the pinned 'bash' this "
+                     "script's --noprofile --norc -eo pipefail invocation below assumes: extraction would "
+                     "silently test the wrong shell semantics.")
+    if step.get("continue-on-error"):
+        # `continue-on-error: true` lets the step FAIL and the job still go green: disarming the
+        # gate as completely as an `if:` that skips it, and just as invisible to run: text.
+        found.append("the 'vendor verify' step carries `continue-on-error: true`: a real failure here would "
+                     "not fail the job. Refusing rather than proving something narrower than it claims.")
+    run_text = step.get("run")
+    if not run_text or not isinstance(run_text, str):
+        found.append("the 'vendor verify' step has no run: text to extract")
+    return (None, found) if found else (step, [])
+
+
+step, why = problems(doc)
+if why:
+    for line in why:
+        print(f"RED-PROOF SETUP FAIL: {line}", file=sys.stderr)
     sys.exit(1)
 
-# A step-level `if:` can disable this gate on PRs entirely (e.g. `if:
-# github.event_name == 'push'`) while every case below, which only ever executes the
-# extracted `run:` TEXT, stays green — extraction never sees the condition that decides
-# whether that text runs at all. Not fixable by extraction (this is the same "a PR author
-# controls the entire workflow file" residual chela#84 already documents — a `needs:` chain
-# or a job-level `if:` has the identical effect), but an step-level `if:` on THIS step
-# specifically is at least detectable here, so it is refused rather than silently ignored.
-if "if" in step:
-    print(f"RED-PROOF SETUP FAIL: the 'vendor verify' step carries a step-level `if:` "
-          f"({step['if']!r}) that could skip it on some runs — this script only proves "
-          f"the step's run: text is sound, not that the step always executes. Refusing "
-          f"rather than proving something narrower than it claims.", file=sys.stderr)
-    sys.exit(1)
-if step.get("shell") != "bash":
-    print(f"RED-PROOF SETUP FAIL: the 'vendor verify' step's shell is {step.get('shell')!r}, "
-          f"not the pinned 'bash' this script's --noprofile --norc -eo pipefail invocation "
-          f"below assumes — extraction would silently test the wrong shell semantics.",
-          file=sys.stderr)
-    sys.exit(1)
-if step.get("continue-on-error"):
-    # `continue-on-error: true` lets the step FAIL and the job still go green — disarming the
-    # gate as completely as an `if:` that skips it, and just as invisible to anything that
-    # only examines run: text.
-    print("RED-PROOF SETUP FAIL: the 'vendor verify' step carries `continue-on-error: true` "
-          "— a real failure here would not fail the job, which this script cannot detect by "
-          "examining run: text alone. Refusing rather than proving something narrower than "
-          "it claims.", file=sys.stderr)
-    sys.exit(1)
 
-run_text = step.get("run")
-if not run_text or not isinstance(run_text, str):
-    print("RED-PROOF SETUP FAIL: the 'vendor verify' step has no run: text to extract",
-          file=sys.stderr)
-    sys.exit(1)
+# Each refusal above is proved live: a copy of the real ci.yml with one edit must be refused, for
+# the reason named. A refusal no edit reaches is dead code (#164 chela#429).
+def edit_step(key, value):
+    def edit(d):
+        for s in d["jobs"][GATES_JOB]["steps"]:
+            if s.get("name") == STEP_NAME:
+                s[key] = value
+    return edit
+
+
+def edit_job(key, value):
+    return lambda d: d["jobs"][GATES_JOB].__setitem__(key, value)
+
+
+MUTATIONS = (
+    ("step renamed, still starting 'vendor verify'", edit_step("name", "vendor verify (renamed)"), "not exactly"),
+    ("a second 'Vendor Verify' step in another job", lambda d: d["jobs"]["check"]["steps"].append(
+        {"name": "Vendor verify", "run": "true"}), "found 2"),
+    ("step moved to another job", lambda d: (d["jobs"]["check"]["steps"].append(
+        [s for s in d["jobs"][GATES_JOB]["steps"] if s.get("name") == STEP_NAME][0]),
+        d["jobs"][GATES_JOB].__setitem__("steps", [s for s in d["jobs"][GATES_JOB]["steps"]
+                                                   if s.get("name") != STEP_NAME])), "expected 'check-gates'"),
+    ("job if: push only", edit_job("if", "github.event_name == 'push'"), "`if`"),
+    ("job if: removed", lambda d: d["jobs"][GATES_JOB].pop("if"), "`if`"),
+    ("job needs: another job", edit_job("needs", ["check-test"]), "`needs`"),
+    ("job strategy: a matrix", edit_job("strategy", {"matrix": {"x": [1]}}), "`strategy`"),
+    ("job env: a variable", edit_job("env", {"VENDOR_AUDIT_REQUIRE_UPSTREAM": ""}), "`env`"),
+    ("job continue-on-error", edit_job("continue-on-error", True), "continue-on-error"),
+    ("step if:", edit_step("if", "github.event_name == 'push'"), "step-level `if:`"),
+    ("step shell: sh", edit_step("shell", "sh"), "shell"),
+    ("step continue-on-error", edit_step("continue-on-error", True), "continue-on-error: true"),
+    ("step run: removed", edit_step("run", None), "no run: text"),
+)
+for label, edit, expect in MUTATIONS:
+    mutated = copy.deepcopy(doc)
+    edit(mutated)
+    _, got = problems(mutated)
+    if not any(expect in line for line in got):
+        print(f"RED-PROOF SETUP FAIL: the mutation '{label}' was not refused for {expect!r}: {got}",
+              file=sys.stderr)
+        sys.exit(1)
+print(f"RED-PROOF ok: the 'vendor verify' step is extracted by its exact name from {GATES_JOB}, whose "
+      f"if/needs/strategy/env are pinned; {len(MUTATIONS)} mutations of ci.yml are each refused")
 
 with open(out_path, "w") as handle:
-    handle.write(run_text)
+    handle.write(step["run"])
 PY
 
 # --- MECHANISM (wiring): the two GREEN cases below only need the two CI steps to be MERGED —
