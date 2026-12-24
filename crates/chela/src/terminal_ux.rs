@@ -171,6 +171,13 @@ fn distance(a: &str, b: &str) -> usize {
     rows[a.len()][b.len()]
 }
 
+/// True when the last `--output-format` in the arguments is `stream-json`, as for the parser.
+/// The parser stops at the first bad argument, so after a usage error it may not have got there.
+pub fn asks_stream_json(args: &[String]) -> bool {
+    let last = args.windows(2).rfind(|pair| pair[0] == "--output-format");
+    last.is_some_and(|pair| pair[1] == "stream-json")
+}
+
 /// What `chela` starts: the sibling terminal UI (with the chat options to hand it), or the
 /// arguments `run_cli` parses.
 #[derive(Debug, PartialEq)]

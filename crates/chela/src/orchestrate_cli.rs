@@ -925,10 +925,15 @@ impl BatchReport {
                 .result_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            // chela#478: only a holder's failed completion writes the reason and the result in
+            // one step. `cancel`, `block` and the lease sweep set a reason and leave an earlier
+            // result in place, and the sweep is the other writer of `failed`.
+            let together = task.status == TaskStatus::Failed
+                && task.reason.as_deref() != Some("lease_exhausted");
             let detail = stored
                 .as_ref()
                 .and_then(|v| v["summary"].as_str())
-                .filter(|s| *status != "done" && !s.trim().is_empty());
+                .filter(|s| together && !s.trim().is_empty());
             let cost = stored.as_ref().and_then(|v| {
                 CostSummary::deserialize(v.get("cost").filter(|c| c.is_object())?).ok()
             });
