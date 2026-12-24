@@ -1,10 +1,10 @@
 //! chela#44 rule A through every display sink of [`SecretRedactor`]: over generated inputs,
-//! (S) no sink shows a byte main's rules hide, and (A) a value a key in the shared credential
+//! (S) no sink shows a byte origin/main's full sink hides, and (A) a value a key in the shared credential
 //! set owns is hidden whatever its length. Seeds and runs from `CHELA_SUPERSET_SEEDS` /
 //! `CHELA_SUPERSET_RUNS` (default one seed, 400 runs).
 
 use chela_context::redactor::SecretRedactor;
-use chela_transport::scrub::{only_rules, Only};
+use chela_transport::scrub::without_rule_a;
 use std::collections::HashMap;
 
 /// Visible text of a sink result: its markers dropped.
@@ -140,7 +140,9 @@ fn a44_every_sink_is_a_superset_of_main_and_hides_short_values() {
             total += 1;
             planted += usize::from(value.is_some());
             for (name, sink) in sinks {
-                let main = only_rules(Only::Main, || sink(&redactor, &text));
+                // The reference is origin/main's FULL sink (every rule but rule A), not Main's rules
+                // alone (review A round 3b I2).
+                let main = without_rule_a(|| sink(&redactor, &text));
                 let head = sink(&redactor, &text);
                 if !hides_what_main_hides(&main, &head) {
                     superset_fail += 1;
@@ -232,7 +234,9 @@ fn a44_r3_multibyte_values_never_panic_or_leak_in_any_sink() {
             let (text, value) = generate_multibyte(&mut next);
             total += 1;
             for (name, sink) in sinks {
-                let main = only_rules(Only::Main, || sink(&redactor, &text));
+                // The reference is origin/main's FULL sink (every rule but rule A), not Main's rules
+                // alone (review A round 3b I2).
+                let main = without_rule_a(|| sink(&redactor, &text));
                 let head = sink(&redactor, &text);
                 if !hides_what_main_hides(&main, &head) {
                     superset_fail += 1;
@@ -251,4 +255,59 @@ fn a44_r3_multibyte_values_never_panic_or_leak_in_any_sink() {
          failures, {leaks} leaks (5 pattern sinks)"
     );
     assert_eq!((superset_fail, leaks), (0, 0));
+}
+
+/// Review A round 3b I2: a `password` key whose quoted value runs into an auth header. On
+/// origin/main the later rules masked the header's tail; rule A must not take that away.
+/// Every variant, every sink, against origin/main's full sink output.
+#[test]
+fn a44_r3b_password_then_header_family_keeps_main_s_masks() {
+    let redactor = SecretRedactor::new(&HashMap::new());
+    type SinkFn = fn(&SecretRedactor, &str) -> String;
+    let sinks: [(&str, SinkFn); 5] = [
+        ("display", |r, t| r.redact_for_display(t)),
+        ("display_json", |r, t| r.redact_for_display_json(t)),
+        ("display_safe", |r, t| r.display_safe(t)),
+        ("one_line_safe", |r, t| r.one_line_safe(t)),
+        ("separated", |r, t| r.redact_separated(t)),
+    ];
+    let keys = [
+        "password\":\"",
+        "\"password\":\"abc ",
+        "password=\"",
+        "password: \"",
+        "pwd\":\"",
+    ];
+    let mids = [" \"", "\"", " ", "\" "];
+    let headers = [
+        "Authorization=",
+        "Proxy-Authorization=",
+        "Authorization: ",
+        "x-api-key=",
+    ];
+    let openers = ["\"{\"", "\"Bearer {\"", "{", "\"", "\"Basic "];
+    let tails = ["hunter2SECRET", "TAILSECRET tail"];
+    let (mut total, mut fail) = (0, 0);
+    for k in keys {
+        for m in mids {
+            for h in headers {
+                for o in openers {
+                    for t in tails {
+                        let text = format!("{k}{m}{h}{o}{t}");
+                        for (name, sink) in sinks {
+                            total += 1;
+                            let main = without_rule_a(|| sink(&redactor, &text));
+                            let head = sink(&redactor, &text);
+                            if !hides_what_main_hides(&main, &head) {
+                                fail += 1;
+                                eprintln!("REGRESS {name} {text:?}: main {main:?} / head {head:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("a44 r3b family: {total} sink runs, {fail} regressions vs full main");
+    assert_eq!(fail, 0);
 }

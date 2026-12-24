@@ -12,6 +12,53 @@ use regex::Regex;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+thread_local! {
+    static RULE_A: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// chela#44 round 3b: the rule-A mode on this thread: `None` both, `Some(false)` every rule
+/// but rule A (shipped main's full rule set), `Some(true)` rule A alone.
+fn rule_a_mode() -> Option<bool> {
+    RULE_A.with(std::cell::Cell::get)
+}
+
+fn with_rule_a<R>(mode: Option<bool>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RULE_A.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(RULE_A.with(|c| c.replace(mode)));
+    f()
+}
+
+/// Run `f` with every rule but chela#44 rule A: the full origin/main rule set, the reference
+/// the superset tests hold each sink to.
+#[doc(hidden)]
+pub fn without_rule_a<R>(f: impl FnOnce() -> R) -> R {
+    with_rule_a(Some(false), f)
+}
+
+/// chela#44 rule A's spans on `text` and on its [`escape_view`] (none under
+/// [`without_rule_a`]).
+fn rule_a_spans(text: &str) -> Vec<Span> {
+    if rule_a_mode() == Some(false) || current_only() == Some(Only::Main) {
+        return Vec::new();
+    }
+    with_rule_a(Some(true), || {
+        let mut spans = base_spans(text, &mut Vec::new(), Rules::New);
+        if let Some(view) = escape_view(text) {
+            spans.extend(snap(
+                base_spans(&view, &mut Vec::new(), Rules::New),
+                text,
+                &view,
+            ));
+        }
+        spans
+    })
+}
+
 /// Which rules a pass reads. `Main` is the rule set of origin/main before chela#66, #67 and #54,
 /// unchanged: every public entry point runs it, and then `New` on top, so no byte it hides can
 /// show (each result is main's masks plus more, never a different set). `New` adds the
@@ -995,7 +1042,8 @@ fn rule_a_value(text: &str, i: usize, key: &str, colon: bool) -> (usize, Option<
         || plain
             && (only_placeholders(v)
                 || v.len() >= 3 && v.iter().all(|c| b"*.xX".contains(c))
-                || is_reference(v)
+                // Round 3b: under a password-type key only `$NAME`/`${NAME}`, not `$(..)`.
+                || is_reference(v) && (!password || v[0] == b'$' && v.get(1) != Some(&b'('))
                 || !password
                     && (is_call(v, 0) == Some(v.len())
                         || [&b"true"[..], b"false", b"null"]
@@ -1039,9 +1087,16 @@ fn only_placeholders(v: &[u8]) -> bool {
     !v.is_empty()
 }
 
+/// chela#44 round 3b: the longest `(..)`, `{..}` or backtick group read as one (see
+/// [`group_close`]).
+const GROUP_MAX: usize = 256;
+
 /// chela#44 round 3: the end of the group that opens at `p` (`(`, `{` or a backtick),
 /// nesting counted, within its line; `None` when it does not close there.
 fn group_close(b: &[u8], p: usize) -> Option<usize> {
+    // Round 3b: a group must close within `GROUP_MAX` bytes, so each key costs a bounded scan
+    // (an unclosed `$(a ` repeated on one line stays linear); a longer one is not a group.
+    let b = &b[..b.len().min(p + GROUP_MAX)];
     let close = match b[p] {
         b'(' => b')',
         b'{' => b'}',
@@ -1192,6 +1247,13 @@ pub fn pattern_spans(text: &str) -> Vec<Span> {
 
 /// [`pattern_spans`] under one rule set.
 fn pattern_spans_with(text: &str, rules: Rules) -> Vec<Span> {
+    // chela#44 round 3b: rule A's spans join at the end, so the text every other rule reads
+    // (main's output, then the W3-B rules over it) is exactly what it was before rule A.
+    if rules == Rules::New && rule_a_mode().is_none() {
+        let mut spans = with_rule_a(Some(false), || pattern_spans_with(text, rules));
+        spans.extend(rule_a_spans(text));
+        return spans;
+    }
     let mut tokens = Vec::new();
     let mut spans = scan_base(text, &mut tokens, rules);
     let (out, map) = replace_mapped(text, spans.clone());
@@ -1228,8 +1290,11 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>, rules: Rules) -> Vec
     for (i, (re, label)) in patterns().iter().enumerate() {
         // Every auth-param match needs an `=`: skip the scan on text with none. Rule A is not
         // main's: [`Rules::Main`] never reads it.
+        let mode = rule_a_mode();
         if i == AUTH_PARAM && !text.contains('=')
-            || i == AUTH_PARAM_A && (rules == Rules::Main || !text.contains(['=', ':']))
+            || i == AUTH_PARAM_A
+                && (rules == Rules::Main || mode == Some(false) || !text.contains(['=', ':']))
+            || i != AUTH_PARAM_A && mode == Some(true)
         {
             continue;
         }
@@ -1310,8 +1375,15 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>, rules: Rules) -> Vec
                     continue;
                 }
                 let key = caps.name("k2").map_or("", |m| m.as_str());
-                // `PWD`/`OLDPWD` (exact case) are the shell's working directory.
-                if key == "PWD" || key == "OLDPWD" {
+                // `PWD`/`OLDPWD` (exact case) are the shell's working directory when the value is a
+                // path; otherwise (`Uid=sa;PWD=x`, ODBC) a password (round 3b).
+                let v = &text[range.start..];
+                let v = v.strip_prefix(['"', '\'']).unwrap_or(v);
+                if (key == "PWD" || key == "OLDPWD")
+                    && (v.starts_with(['/', '~'])
+                        || v.starts_with("$HOME")
+                        || v.starts_with("${HOME}"))
+                {
                     continue;
                 }
                 let (end, value) = rule_a_value(text, range.start, key, caps.name("c").is_some());
@@ -2732,7 +2804,27 @@ pub fn spans_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Sp
     let mut ends: Vec<u32> = extra.iter().map(|s| s.range.end as u32).collect();
     ends.sort_unstable();
     let (org, markers) = align_origin(original, out, &ends);
-    spans_from_origin(out, &org, &markers, extra)
+    // chela#44 round 3b: a rule-A span's end steers the placement (a literal is put where a
+    // span ends), so the spans are placed once more by the ends of the others alone, as main
+    // placed them; the union keeps every mask main's placement makes.
+    let mut own = std::collections::HashMap::new();
+    for s in rule_a_spans(original) {
+        *own.entry((s.range, s.label)).or_insert(0usize) += 1;
+    }
+    let mut main_ends = Vec::new();
+    for s in &extra {
+        match own.get_mut(&(s.range.clone(), s.label.clone())) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => main_ends.push(s.range.end as u32),
+        }
+    }
+    main_ends.sort_unstable();
+    let mut spans = spans_from_origin(out, &org, &markers, extra.clone());
+    if main_ends != ends {
+        let (org, markers) = align_origin(original, out, &main_ends);
+        spans.extend(spans_from_origin(out, &org, &markers, extra));
+    }
+    spans
 }
 
 /// The spans over `main` (main's output, `markers` its emitted markers, `org` its origins)
@@ -2981,7 +3073,13 @@ pub fn scrub_one_line(text: &str) -> String {
     // the original text.
     let mut tokens = Vec::new();
     let _ = scan_base(text, &mut tokens, Rules::New);
-    one_line(&added, Rules::New, &mut markers, &mut tokens, None)
+    let out = with_rule_a(Some(false), || {
+        one_line(&added, Rules::New, &mut markers, &mut tokens, None)
+    });
+    // chela#44 round 3b: rule A last, on the finished line, so it never changes what the
+    // other rules read.
+    let spans = rule_a_spans(&out);
+    replace_spans(&out, spans)
 }
 
 /// Main's [`scrub_one_line`], alone: the reference the new one must stay a superset of.
@@ -6656,7 +6754,6 @@ mod tests {
             "token=$TOKEN",
             "token=${TOKEN}",
             "password=$HOME",
-            "pwd=$(pwd)",
             // E4: a printf placeholder.
             "token=%s",
             "secret=%G?",
@@ -6883,6 +6980,45 @@ mod tests {
         }
     }
 
+    /// Round 3b (review B M): upper-case `PWD`/`OLDPWD` is the shell's directory only when its
+    /// value is a path; otherwise it is the ODBC / SQL Server password key. Review A M1: a
+    /// password-type key keeps only the `$NAME`/`${NAME}` reference exemption.
+    #[test]
+    fn a44_r3b_pwd_is_a_directory_only_with_a_path() {
+        for (input, secret) in [
+            ("Server=db;Uid=sa;PWD=Secret123;", "Secret123"),
+            ("docker run -e PWD=Secret123 img", "Secret123"),
+            ("x PWD=hunter2 y", "hunter2"),
+            ("PWD=\"hunter2\"", "hunter2"),
+            // Review A round 3b M1: no `$(..)`/backtick exemption under a password-type key.
+            ("password=$(echo hunter2)", "hunter2"),
+            ("password=`echo hunter2`", "hunter2"),
+            ("PASSWORD=$(echo -n 'hunter2' | base64)", "hunter2"),
+            ("pwd=$(pwd)", "$(pwd)"),
+        ] {
+            hidden(input, secret);
+        }
+        for kept in [
+            "password=$PW",
+            "password=${PW}",
+            "token=$(cat x)",
+            "token=`cat x`",
+        ] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+        }
+        for kept in [
+            "PWD=/Users/x/proj",
+            "PWD=~/proj",
+            "PWD=$HOME/proj",
+            "PWD=${HOME}/proj",
+            "declare -x PWD=\"/home/u\"",
+            "OLDPWD=/tmp",
+            "HOME=/Users/x\nPWD=/Users/x/proj\nSHLVL=1",
+        ] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+        }
+    }
+
     /// Round 3: values with é / 語 / 🔑 / a combining mark next to every quote and escape form
     /// never panic a sink, never leak, and stay a superset of main. Seeds and runs from
     /// `CHELA_SUPERSET_SEEDS`/`CHELA_SUPERSET_RUNS` (default one seed, 2000 runs).
@@ -6913,7 +7049,10 @@ mod tests {
                     pattern_scrub(&text),
                 );
                 let one = (main_one_line(&text), scrub_one_line(&text));
-                for (main, head) in [&pat, &one] {
+                // Round 3b: also against origin/main's full output (every rule but rule A).
+                let full = (without_rule_a(|| pattern_scrub(&text)), pat.1.clone());
+                let full_one = (without_rule_a(|| scrub_one_line(&text)), one.1.clone());
+                for (main, head) in [&pat, &one, &full, &full_one] {
                     if !hides_what_main_hides(main, head) {
                         superset_fail += 1;
                         eprintln!("SUPERSET {text:?}: main {main:?} / head {head:?}");
@@ -7262,7 +7401,10 @@ mod tests {
                     pattern_scrub(&text),
                 );
                 let one = (main_one_line(&text), scrub_one_line(&text));
-                for (main, head) in [&pat, &one] {
+                // Round 3b: also against origin/main's full output (every rule but rule A).
+                let full = (without_rule_a(|| pattern_scrub(&text)), pat.1.clone());
+                let full_one = (without_rule_a(|| scrub_one_line(&text)), one.1.clone());
+                for (main, head) in [&pat, &one, &full, &full_one] {
                     if !hides_what_main_hides(main, head) {
                         superset_fail += 1;
                         eprintln!("SUPERSET {text:?}: main {main:?} / head {head:?}");
@@ -7299,6 +7441,19 @@ mod tests {
         // Round 2 (review A I1): units whose value is exempt or ends in no terminator, so a
         // scan that does not advance past an exempt value would re-read the run per match.
         for unit in [
+            // Round 3b (review B I1): an unclosed group holding a blank, repeated on one line.
+            "token=$(a ",
+            "token=f(a ",
+            "token=${a ",
+            "token=(a ",
+            "token=$( ",
+            "password=$(é ",
+            "token=$(é\n",
+            "token=`a ",
+            "x token=f(a ",
+            "token=f(\"a\" ",
+            "token=$(\"x\" ",
+            "x token=f(a token=f(b ",
             "token=Z ",
             "x_secret=\"Q\" ",
             "pwd=a$b&",
@@ -7327,14 +7482,28 @@ mod tests {
                 let _ = scrub_one_line(&text);
                 t0.elapsed()
             };
-            if let Err(f) = scales_linearly(run, 16 * 1024, 128 * 1024, 16) {
+            // 8x the size under 16x (a quadratic is 64x): 2 KiB vs 16 KiB in debug keeps the run
+            // short (review A round 3b M3), 16 KiB vs 128 KiB in release.
+            let small = if cfg!(debug_assertions) {
+                2 << 10
+            } else {
+                16 << 10
+            };
+            if let Err(f) = scales_linearly(run, small, small * 8, 16) {
                 panic!("{unit:?}: {f:?}");
             }
-            let text = unit.repeat((1 << 20) / unit.len());
-            let t0 = Instant::now();
-            let _ = scrub_one_line(&text);
-            let limit = Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 3 });
-            assert!(t0.elapsed() < limit, "{unit:?} 1 MiB: {:?}", t0.elapsed());
+            // The 1 MiB ceiling is a release-gate check (debug is 10-100x slower).
+            if !cfg!(debug_assertions) {
+                let text = unit.repeat((1 << 20) / unit.len());
+                let t0 = Instant::now();
+                let _ = pattern_scrub(&text);
+                let _ = scrub_one_line(&text);
+                assert!(
+                    t0.elapsed() < Duration::from_secs(3),
+                    "{unit:?} 1 MiB: {:?}",
+                    t0.elapsed()
+                );
+            }
         }
     }
 }
