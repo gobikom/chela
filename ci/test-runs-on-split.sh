@@ -2357,6 +2357,9 @@ g17("M334 combined flags -Ic are isolating", "python3 -Ic 'import yaml'\n", Fals
 
 # Regression (B-I1): the dependency probes of the real workflows, run in a directory holding a planted
 # root yaml.py, must not import it. (Red on the unisolated `python3 -c 'import yaml'` probe.)
+# No PYTHON* variable may reach the probe: this script exports PYTHONSAFEPATH=1 itself, and on python
+# 3.11+ (CI) that alone keeps the cwd off sys.path, which made an UNISOLATED probe look safe (M336 blind,
+# M335 vacuous). The probe runs from the planted dir (cwd=tmp) with the interpreter's own defaults.
 def probe_imports_planted(run_text):
     import subprocess, tempfile
     ran = []
@@ -2370,7 +2373,7 @@ def probe_imports_planted(run_text):
             with open(os.path.join(tmp, "yaml.py"), "w") as plant:
                 plant.write("open('planted-ran', 'w').close()\n")
             subprocess.run(["bash", "-c", body], cwd=tmp, capture_output=True,
-                           env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"})
+                           env={k: v for k, v in os.environ.items() if not k.startswith("PYTHON")})
             if os.path.exists(os.path.join(tmp, "planted-ran")):
                 ran.append(line.strip())
     return ran
