@@ -442,6 +442,21 @@ impl ProviderError {
 
 #[cfg(test)]
 mod tests {
+    /// chela#389 drift lock: every provider's key and token env is in the shared child-env scrub
+    /// list (or under its `ANTHROPIC_` prefix), so a new `ProviderKind` cannot leak to a child.
+    #[test]
+    fn provider_credential_envs_are_all_scrubbed() {
+        use chela_policy::child_env::{CREDENTIAL_ENV_KEYS, CREDENTIAL_ENV_PREFIXES};
+        for provider in super::ProviderKind::ALL {
+            let names = [Some(provider.api_key_env()), provider.auth_token_env()];
+            for name in names.into_iter().flatten() {
+                let listed = CREDENTIAL_ENV_KEYS.contains(&name)
+                    || CREDENTIAL_ENV_PREFIXES.iter().any(|p| name.starts_with(p));
+                assert!(listed, "{provider:?}: {name} is not scrubbed from children");
+            }
+        }
+    }
+
     #[test]
     fn provider_inventory_is_exhaustive_and_ordered() {
         use super::ProviderKind;

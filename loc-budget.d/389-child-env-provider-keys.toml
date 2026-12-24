@@ -1,0 +1,4 @@
+# chela#389: provider keys out of git, tmux and foreign `claude -p` children. chela-policy 5830 -> 5855 for the scrub_inert_child_std and foreign_claude_scrub_keys helpers, the two subscription placeholders in CREDENTIAL_ENV_KEYS and the git twin call-site; chela-kernel 21582 -> 21587 for the foreign scrub loop in spawn_with. Measured via scripts/loc-gate.sh.
+[budgets]
+chela-policy = 25
+chela-kernel = 5

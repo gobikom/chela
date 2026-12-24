@@ -20,7 +20,7 @@ pub const STARTUP_INJECTION_KEYS: [&str; 5] = ["BASH_ENV", "ENV", "SHELLOPTS", "
 /// [`CREDENTIAL_ENV_PREFIXES`]; `CHELA_` stays with the callers that strip it (bash, agent-sdk).
 /// The [`CREDENTIAL_ENV_SUFFIXES`] families apply to MCP stdio children only: hooks, verify
 /// and bash keep them, since a user command may legitimately need its own `*_TOKEN`.
-pub const CREDENTIAL_ENV_KEYS: [&str; 9] = [
+pub const CREDENTIAL_ENV_KEYS: [&str; 11] = [
     "CLAUDE_CONFIG_HOME",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "TAVILY_API_KEY",
@@ -30,6 +30,8 @@ pub const CREDENTIAL_ENV_KEYS: [&str; 9] = [
     "OPENCODE_API_KEY",
     "OPENAI_API_KEY",
     "GLM_API_KEY",
+    "CHATGPT_CODEX_TOKEN",
+    "GROK_SUB_TOKEN",
 ];
 
 /// Credential variable families removed by prefix: a future `ANTHROPIC_*` secret must not
@@ -74,6 +76,32 @@ pub fn scrub_credentials_std(command: &mut std::process::Command) {
             command.env_remove(&key);
         }
     }
+}
+
+/// chela#389: git and tmux run no user command, so they lose every credential family on top of
+/// the exact keys, the `ANTHROPIC_` prefix and the grant (bash, hooks and verify keep the
+/// narrower list: a user command may need its own `*_TOKEN`).
+pub fn scrub_inert_child_std(command: &mut std::process::Command) {
+    scrub_grant_std(command);
+    scrub_credentials_std(command);
+    scrub_credential_families_std(command);
+}
+
+/// The two names the foreign `claude -p` child consumes itself.
+const FOREIGN_CLAUDE_OWN_KEYS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+
+/// chela#389: what a foreign `claude -p` child loses from `keys`: every non-Anthropic provider
+/// key (exact names and credential families), never the `CLAUDE_*` or the two `ANTHROPIC_` names
+/// claude reads itself.
+pub fn foreign_claude_scrub_keys(keys: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let exact = CREDENTIAL_ENV_KEYS
+        .iter()
+        .filter(|key| !key.starts_with("CLAUDE_"))
+        .map(OsString::from);
+    let families = credential_family_keys(keys)
+        .into_iter()
+        .filter(|key| !FOREIGN_CLAUDE_OWN_KEYS.contains(&key.to_string_lossy().as_ref()));
+    exact.chain(families).collect()
 }
 
 /// Exported bash functions arrive as `BASH_FUNC_<name>%%`.
@@ -231,6 +259,74 @@ mod tests {
                 "AWS_SECRET_KEY"
             ]
         );
+    }
+
+    fn removed_by(command: &std::process::Command) -> Vec<String> {
+        command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// chela#389: the inert-child helper drops the grant, every exact key, the prefix family
+    /// and the suffix families of a planted ambient variable, and spares a control.
+    #[test]
+    fn scrub_inert_child_std_removes_grant_keys_and_families() {
+        std::env::set_var("ZAI_B389_API_KEY", "sk-test-dummy");
+        std::env::set_var("ANTHROPIC_B389_PROBE", "sk-test-dummy");
+        std::env::set_var("B389_CONTROL", "kept");
+        let mut command = std::process::Command::new("true");
+        super::scrub_inert_child_std(&mut command);
+        let removed = removed_by(&command);
+        for var in ["ZAI_B389_API_KEY", "ANTHROPIC_B389_PROBE", "B389_CONTROL"] {
+            std::env::remove_var(var);
+        }
+        let want = [
+            super::IRREVERSIBLE_GRANT_ENV,
+            "ZAI_B389_API_KEY",
+            "ANTHROPIC_B389_PROBE",
+        ];
+        for key in want.into_iter().chain(super::CREDENTIAL_ENV_KEYS) {
+            assert!(removed.iter().any(|r| r == key), "{key} not removed");
+        }
+        assert!(!removed.iter().any(|r| r == "B389_CONTROL"));
+    }
+
+    /// chela#389: a foreign `claude -p` child loses non-Anthropic provider keys and families but
+    /// keeps the Anthropic credentials and `CLAUDE_*` it consumes itself.
+    #[test]
+    fn foreign_claude_scrub_keys_keep_claudes_own_credentials() {
+        let ambient = [
+            "OPENAI_API_KEY",
+            "ZAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "PATH",
+        ]
+        .map(std::ffi::OsString::from);
+        let found: Vec<String> = super::foreign_claude_scrub_keys(ambient)
+            .into_iter()
+            .map(|k| k.to_string_lossy().into_owned())
+            .collect();
+        for key in [
+            "OPENAI_API_KEY",
+            "ZAI_API_KEY",
+            "CHATGPT_CODEX_TOKEN",
+            "GROK_SUB_TOKEN",
+        ] {
+            assert!(found.iter().any(|f| f == key), "{key} kept");
+        }
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CONFIG_HOME",
+            "PATH",
+        ] {
+            assert!(!found.iter().any(|f| f == key), "{key} wrongly scrubbed");
+        }
     }
 
     /// chela#279: the planted variables live on a child `Command` only, so no other test in

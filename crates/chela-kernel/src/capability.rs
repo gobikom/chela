@@ -1835,6 +1835,13 @@ impl PreparedSpawn {
             cmd.env(key, value);
         }
         if foreign {
+            // chela#389: no non-Anthropic provider key reaches `claude -p`; it keeps the
+            // Anthropic credentials and `CLAUDE_*` it reads itself.
+            for key in chela_policy::child_env::foreign_claude_scrub_keys(
+                std::env::vars_os().map(|(k, _)| k),
+            ) {
+                cmd.env_remove(key);
+            }
             // Never pin or set a chela capability env for a foreign child: the scrub above
             // already removes the rendered ones, and the render-owned keys are removed too
             // so an inherited parent value cannot reach it. No `ROOT_IDS_ENV` is taken.
@@ -5440,6 +5447,83 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, ForeignRefusal::NoProgram);
         assert_eq!(err.to_string(), "foreign:no-program");
+    }
+
+    /// chela#389: the env a `spawn_with` child is built with (`None` = removed), and a nested
+    /// chela's, for the same planted provider keys.
+    #[cfg(unix)]
+    fn b389_child_envs(foreign: bool) -> BTreeMap<String, Option<String>> {
+        let tmp = tempfile::tempdir().unwrap();
+        let program = tmp.path().canonicalize().unwrap().join("claude");
+        drop(script(&program, "exit 0"));
+        let ceiling = foreign_ceiling(parent(), &program);
+        let granted = ceiling.admit(&Request::default()).unwrap();
+        let mut got = None;
+        let result = if foreign {
+            let p = granted
+                .render_foreign(ForeignKind::ClaudePrint, None)
+                .unwrap();
+            p.spawn_with(SpawnRequest::new(&program), |s| {
+                got = Some(seen(&s.cmd).1);
+                Err(std::io::Error::other("captured"))
+            })
+        } else {
+            let p = launch_running(None, vec![], &program);
+            p.spawn_with(SpawnRequest::new(&program), |s| {
+                got = Some(seen(&s.cmd).1);
+                Err(std::io::Error::other("captured"))
+            })
+        };
+        assert!(matches!(result, Err(SpawnError::Io(_))));
+        got.expect("captured")
+    }
+
+    /// chela#389: a foreign `claude -p` child loses every non-Anthropic provider key and the
+    /// supervisor grant but keeps ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN (claude consumes
+    /// them); a nested chela child keeps all provider keys (it calls the API itself).
+    #[cfg(unix)]
+    #[test]
+    fn foreign_child_gets_no_non_anthropic_provider_keys() {
+        let _lock = crate::test_env_lock();
+        let planted = [
+            "OPENAI_API_KEY",
+            "GLM_API_KEY",
+            "CHATGPT_CODEX_TOKEN",
+            "ZAI_B389_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "B389_CONTROL",
+        ];
+        let saved: Vec<_> = planted.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        for key in planted {
+            std::env::set_var(key, "sk-test-dummy");
+        }
+        let foreign = b389_child_envs(true);
+        let nested = b389_child_envs(false);
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let removed =
+            |env: &BTreeMap<String, Option<String>>, k: &str| matches!(env.get(k), Some(None));
+        for key in [
+            "OPENAI_API_KEY",
+            "GLM_API_KEY",
+            "CHATGPT_CODEX_TOKEN",
+            "ZAI_B389_API_KEY",
+        ] {
+            assert!(removed(&foreign, key), "{key} reached the foreign child");
+            assert!(!removed(&nested, key), "{key} stripped from a nested chela");
+        }
+        assert!(removed(&foreign, crate::worker::IRREVERSIBLE_GRANT_ENV));
+        for key in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "B389_CONTROL"] {
+            assert!(
+                !removed(&foreign, key),
+                "{key} wrongly stripped from claude"
+            );
+        }
     }
 
     /// Foreign admissibility checks the unresolved chela binary (`exe`) last, after every
