@@ -571,6 +571,19 @@ Off by default — zero file I/O when the env var is unset. A log-write failure 
 permissions) degrades to a stderr warning and never affects the run or its exit code; only
 a failure to reach stdout is treated as a delivery failure.
 
+The first event of a run, `process_start`, describes the session: model, provider, version,
+the skills and agent definitions it found (`skills[].description`, and `agents: [{name,
+description, source}]` with `source` one of `project`, `user`, `built-in`), the policy the
+run resolved (`policy`: `headless` or `allow-all`, which is not always the `--policy` you
+typed: with none typed, a run that finds no credential resolves to `allow-all`) and whether
+commands are confined to the workspace (`confinement_active`). A key is left out when there
+is nothing to report or the value is not known; names and one-line descriptions only, never
+a file path. Example (shortened):
+
+```json
+{"type":"process_start","model":"claude-sonnet-5","provider":"anthropic","interactive":true,"skill_count":1,"skills":[{"name":"recap","source":"project_commands","description":"Summarise the session"}],"mcp_server_count":0,"agents":[{"name":"Explore","description":"Search agent, intended read-only","source":"built-in"}],"policy":"headless","confinement_active":true}
+```
+
 Tail a log human-readably with `jq`:
 
 ```bash

@@ -5311,6 +5311,39 @@ fn policy_flag(p: PolicyChoice) -> &'static str {
     ["allow-all", "headless"][usize::from(p == PolicyChoice::Headless)]
 }
 
+/// chela#466: one line of a description for `process_start`: the first line, redacted as
+/// other one-line event text is, and only then cut at 200 characters.
+fn start_line(redactor: &chela_context::redactor::SecretRedactor, text: &str) -> String {
+    let line = redactor.one_line_safe(text.lines().next().unwrap_or(""));
+    line.chars().take(200).collect()
+}
+
+/// chela#466: the agent definitions `process_start` lists (`None` when the `agent` tool is
+/// not offered): at most 200, sorted by name, each a name of a plain shape, one description
+/// line and a fixed source word. Never a file path or a body.
+fn start_agents(
+    registry: Option<&chela_tools::agent_defs::AgentRegistry>,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> Vec<chela_transport::AgentEntry> {
+    let plain = |name: &str| {
+        let mut bytes = name.bytes();
+        name.len() <= 64
+            && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+            && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
+    };
+    let defs = registry
+        .into_iter()
+        .flat_map(|reg| reg.defs().map(move |def| (reg, def)));
+    defs.filter(|(_, def)| plain(&def.name))
+        .take(200)
+        .map(|(reg, def)| chela_transport::AgentEntry {
+            name: def.name.clone(),
+            description: start_line(redactor, &def.description),
+            source: reg.source_of(def),
+        })
+        .collect()
+}
+
 /// The base policy chain shared by the direct path and the agent/ bridge:
 /// GitSafety → Budget → [`--profile` tiers] → [config tiers] → `selected`.
 /// One builder so the two paths cannot drift (PR #990 review: the bridge chain
@@ -5803,6 +5836,8 @@ struct RuntimeBundle {
     skill_summaries: Vec<(String, String)>,
     skill_count: usize,
     skills: Vec<chela_transport::SkillEntry>,
+    /// chela#466, chela#480: agent definitions, resolved policy and confinement for `process_start`.
+    start_facts: chela_transport::StartFacts,
     instructions: Vec<chela_transport::InstructionLayer>,
     skill_files: std::collections::HashMap<String, std::path::PathBuf>,
     is_agent_model: bool,
@@ -6855,10 +6890,23 @@ fn build_runtime_with_emitter(
     let skills = entries
         .into_iter()
         .map(|(name, source)| chela_transport::SkillEntry {
+            description: start_line(
+                &secret_redactor,
+                skill_registry.get(&name).map_or("", |s| &s.description),
+            ),
             name,
             source: source.as_str().into(),
         })
         .collect();
+    // chela#466, chela#480: taken from the state the run uses (never measured again here).
+    let start_facts = chela_transport::StartFacts {
+        agents: start_agents(
+            agent_tool_offered.then_some(&agent_registry),
+            &secret_redactor,
+        ),
+        policy: Some(policy_flag(policy_choice)),
+        confinement_active: Some(policy_context.confinement_active),
+    };
     // A duplicate can be present without contributing any text of its own.
     let instructions = if layers
         .iter()
@@ -7600,6 +7648,7 @@ fn build_runtime_with_emitter(
         skill_summaries,
         skill_count,
         skills,
+        start_facts,
         instructions,
         skill_files,
         is_agent_model,
@@ -8204,6 +8253,7 @@ fn run_one_shot_with_lifetime(
         skill_summaries: _,
         skill_count,
         skills,
+        start_facts,
         instructions,
         skill_files: _,
         is_agent_model: _,
@@ -8399,6 +8449,7 @@ fn run_one_shot_with_lifetime(
         mcp_servers_unlisted,
         parent_call_id: parent_call_id(),
         input_events: false,
+        facts: start_facts,
     });
     // Task-level lifecycle: once per user prompt. In one-shot mode the task
     // and the process overlap — both pairs are emitted (chela#280).
@@ -9084,6 +9135,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         skill_summaries,
         skill_count,
         skills,
+        start_facts,
         instructions,
         skill_files,
         is_agent_model,
@@ -9415,6 +9467,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         mcp_servers_unlisted,
         parent_call_id: None,
         input_events: input_events.is_some(),
+        facts: start_facts,
     });
     if let Some(events) = &input_events {
         events.start();
@@ -25351,6 +25404,92 @@ truncated-stream gap"
 /// chela#1202: a spawned child of an attended parent is never looser than the parent.
 /// Invariant: every tool in the parent's approval set is decided in the child on the approval path
 /// (`ApprovalChannel::decide` with a refusing gate), where no override and no tier source applies.
+// chela#466 (V3): what `process_start` says about agent definitions and descriptions.
+#[cfg(test)]
+mod start_facts_tests {
+    use super::{start_agents, start_line};
+    use chela_context::redactor::SecretRedactor;
+    use chela_tools::agent_defs::AgentRegistry;
+
+    fn redactor(secret: &str) -> SecretRedactor {
+        SecretRedactor::new(&[("START_FACTS_SECRET".to_string(), secret.to_string())].into())
+    }
+
+    #[test]
+    fn a_description_is_its_first_line_redacted_and_then_cut() {
+        let secret = "start-facts-known-value-0123456789";
+        let r = redactor(secret);
+        assert_eq!(start_line(&r, "first line\nsecond line"), "first line");
+        assert_eq!(start_line(&r, ""), "");
+        let long = start_line(&r, &"é".repeat(300));
+        assert_eq!(long.chars().count(), 200);
+        // The value crosses the cut: redaction comes first, so no part of it is left.
+        let crossing = start_line(&r, &format!("{}{secret} tail", "x".repeat(190)));
+        assert!(crossing.chars().count() <= 200, "{crossing}");
+        assert!(!crossing.contains("start-fact"), "{crossing}");
+        let escape = start_line(&r, "a\u{1b}[31mb\u{202e}c");
+        assert!(!escape.contains(['\u{1b}', '\u{202e}']), "{escape:?}");
+    }
+
+    #[test]
+    fn agents_are_listed_by_name_without_paths_or_bodies() {
+        let root = tempfile::tempdir().expect("scratch");
+        let root = root.path().canonicalize().expect("resolve");
+        let (home, cwd) = (root.join("home-canary"), root.join("cwd-canary"));
+        let secret = "start-facts-known-value-0123456789";
+        let write = |dir: &std::path::Path, file: &str, name: &str, description: &str| {
+            let dir = dir.join(".claude/agents");
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let text = format!("---\nname: {name}\ndescription: {description}\n---\nBODY-CANARY\n");
+            std::fs::write(dir.join(file), text).expect("write");
+        };
+        write(
+            &cwd,
+            "a.md",
+            "reviewer",
+            &format!("reads {secret} {}", "d".repeat(300)),
+        );
+        write(&cwd, "b.md", "bad name", "not listed");
+        write(&cwd, "c.md", &"n".repeat(65), "not listed");
+        write(&home, "d.md", "helper.v2", "from the user folder");
+        let reg = AgentRegistry::discover(&cwd, Some(&home));
+        let agents = start_agents(Some(&reg), &redactor(secret));
+        let rows: Vec<_> = agents.iter().map(|a| (a.name.as_str(), a.source)).collect();
+        assert_eq!(
+            rows,
+            [
+                ("Explore", "built-in"),
+                ("general-purpose", "built-in"),
+                ("helper.v2", "user"),
+                ("reviewer", "project"),
+            ]
+        );
+        assert_eq!(agents[2].description, "from the user folder");
+        assert_eq!(agents[3].description.chars().count(), 200);
+        let wire = serde_json::to_string(&agents).expect("serialize");
+        for private in ["canary", "CANARY", ".claude", ".md", secret, "not listed"] {
+            assert!(!wire.contains(private), "leaked {private:?}: {wire}");
+        }
+        // The `agent` tool is not offered: nothing is listed.
+        assert!(start_agents(None, &redactor(secret)).is_empty());
+    }
+
+    #[test]
+    fn at_most_200_agents_are_listed() {
+        let root = tempfile::tempdir().expect("scratch");
+        let dir = root.path().join(".claude/agents");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for i in 0..210 {
+            let text = format!("---\nname: many-{i:03}\n---\nbody\n");
+            std::fs::write(dir.join(format!("{i}.md")), text).expect("write");
+        }
+        let reg = AgentRegistry::discover(root.path(), None);
+        let agents = start_agents(Some(&reg), &redactor("unused-secret-value-0123456789"));
+        assert_eq!(agents.len(), 200);
+        assert!(agents.windows(2).all(|pair| pair[0].name < pair[1].name));
+    }
+}
+
 #[cfg(test)]
 mod t1202_tests {
     use super::*;

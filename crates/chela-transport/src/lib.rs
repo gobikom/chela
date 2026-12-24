@@ -160,6 +160,38 @@ fn no_unlisted(n: &usize) -> bool {
 pub struct SkillEntry {
     pub name: String,
     pub source: String,
+    /// chela#466: the first line of the description, as `/skills` shows it (redacted and cut
+    /// by the caller). Omitted when empty.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+/// chela#466: an agent definition the `agent` tool can start. `source` is one of the fixed
+/// words `project`, `user` and `built-in`; no file path and no body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentEntry {
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub source: &'static str,
+}
+
+/// chela#466, chela#480: facts about the session that `process_start` reports next to its
+/// counts. Every key is omitted when unset, so a `process_start` written before the runtime
+/// came up (and one from an older chela) carries none of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct StartFacts {
+    /// Agent definitions, sorted by name. Empty when the `agent` tool is not offered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<AgentEntry>,
+    /// The policy engine this run resolved: `headless` or `allow-all`. The value the run
+    /// uses, after the default was resolved; not the `--policy` argument.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<&'static str>,
+    /// Whether filesystem confinement of commands is active: the same value the policy
+    /// engine is given. `false` is written; only "not known" is omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confinement_active: Option<bool>,
 }
 
 /// An instruction layer's load summary, without file paths or contents.
@@ -650,6 +682,9 @@ pub enum Event {
         /// chela#1013: `input_received` / `input_taken` follow (absent when off).
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         input_events: bool,
+        /// chela#466, chela#480: `agents`, `policy` and `confinement_active`, as top-level keys.
+        #[serde(flatten)]
+        facts: StartFacts,
     },
     /// chela#750: the `agent` tool started a subagent process.
     SpawnDecision {
@@ -2241,6 +2276,7 @@ mod tests {
                 mcp_servers_unlisted: 0,
                 parent_call_id: None,
                 input_events: false,
+                facts: Default::default(),
             })
             .expect("emit");
         emitter
@@ -2433,6 +2469,7 @@ mod tests {
             mcp_servers_unlisted: 0,
             parent_call_id: None,
             input_events: false,
+            facts: Default::default(),
         }
     }
 
@@ -3852,6 +3889,7 @@ mod tests {
                 mcp_servers_unlisted: 0,
                 parent_call_id: None,
                 input_events: false,
+                facts: Default::default(),
             })
             .expect("emit");
 
@@ -4827,6 +4865,7 @@ mod subagent_event_tests {
             mcp_servers_unlisted: 0,
             parent_call_id: None,
             input_events,
+            facts: Default::default(),
         }
     }
 
@@ -4867,10 +4906,12 @@ mod subagent_event_tests {
             SkillEntry {
                 name: "review:quick".into(),
                 source: "project_commands".into(),
+                description: String::new(),
             },
             SkillEntry {
                 name: "format".into(),
                 source: "project_skills".into(),
+                description: String::new(),
             },
         ];
         let value = json_of(&start);
@@ -4882,6 +4923,60 @@ mod subagent_event_tests {
                 {"name": "format", "source": "project_skills"}
             ])
         );
+    }
+
+    // chela#466, chela#480 (V1): the new keys are additive. With nothing set the line is what
+    // it was; set, they are top-level keys beside the old ones, and `false` is written.
+    #[test]
+    fn process_start_facts_are_additive_top_level_keys() {
+        let mut start = process_start(false);
+        let before = json_of(&start);
+        for key in ["agents", "policy", "confinement_active", "facts"] {
+            assert!(before.get(key).is_none(), "{key} in {before}");
+        }
+        let Event::ProcessStart { skills, facts, .. } = &mut start else {
+            unreachable!("process_start() returns process_start")
+        };
+        *skills = vec![SkillEntry {
+            name: "format".into(),
+            source: "project_skills".into(),
+            description: "format the tree".into(),
+        }];
+        *facts = StartFacts {
+            agents: vec![
+                AgentEntry {
+                    name: "Explore".into(),
+                    description: "search agent".into(),
+                    source: "built-in",
+                },
+                AgentEntry {
+                    name: "quiet".into(),
+                    description: String::new(),
+                    source: "project",
+                },
+            ],
+            policy: Some("headless"),
+            confinement_active: Some(false),
+        };
+        let after = json_of(&start);
+        assert_eq!(
+            after["skills"],
+            serde_json::json!([{"name": "format", "source": "project_skills", "description": "format the tree"}])
+        );
+        assert_eq!(
+            after["agents"],
+            serde_json::json!([
+                {"name": "Explore", "description": "search agent", "source": "built-in"},
+                {"name": "quiet", "source": "project"}
+            ])
+        );
+        assert_eq!(after["policy"], "headless");
+        assert_eq!(after["confinement_active"], false);
+        assert!(after.get("facts").is_none(), "{after}");
+        // Every key an older reader knows is still there with the same value.
+        for (key, value) in before.as_object().expect("object") {
+            assert_eq!(&after[key], value, "{key}");
+        }
     }
 
     // chela#65: connector names only; both keys are omitted when there is nothing to say.
@@ -5018,11 +5113,13 @@ mod subagent_event_tests {
             mcp_servers_unlisted: 0,
             parent_call_id: Some("toolu_1".to_string()),
             input_events: false,
+            facts: Default::default(),
         };
         assert_eq!(json_of(&start)["parent_call_id"], "toolu_1");
         let plain = Event::ProcessStart {
             parent_call_id: None,
             input_events: false,
+            facts: Default::default(),
             model: "m".to_string(),
             provider: None,
             cwd: "/".to_string(),

@@ -560,7 +560,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     (one session; the test `fixture_matches_the_emitter` pins it byte for byte).
   - **`process_start` discovery metadata (chela#1392, chela#1322).** `skill_count` still
     counts all discovered filesystem skills, including names omitted from `skills`.
-    `skills` is an array of `{name, source}` in `/skills` order, restricted to names matching
+    `skills` is an array of `{name, source, description}` in `/skills` order, restricted to names matching
     `^[a-z0-9][a-z0-9:_-]{0,63}$`. Sources are `project_commands` for flat or namespaced
     `.claude/commands` and `project_skills` for `.claude/skills/*/SKILL.md`. Built-ins are
     neither listed nor counted; `/skills` itself is unchanged and may show rejected names.
@@ -571,8 +571,28 @@ resume(session_id) -> session                           # reattach from SQLite s
     wholly budget-omitted file does not count. When any file contributes text, is deduplicated,
     or could not be read in the Codex or chela global layer, the array reports all four kinds
     (`claude`, `codex`, `chela`, `folder`) in prompt order.
-    Each array is omitted when empty. Neither array includes file paths, skill descriptions,
-    or file contents. The pre-existing `cwd` field is unchanged.
+    Each array is omitted when empty. Neither array includes file paths or file contents.
+    The pre-existing `cwd` field is unchanged.
+  - **`process_start` session facts (chela#466, chela#480).** All additive; a reader that does
+    not know a key ignores it. Each `skills` entry gains `description`: the first line of the
+    skill's description, as `/skills` shows it (this replaces the earlier rule that the event
+    carries no skill description). `agents` is an array of `{name, description, source}` for
+    the definitions the `agent` tool can start, sorted by name: `source` is `built-in`, `user`
+    (a file in the user's `.claude/agents`) or `project` (any other file); a name outside
+    `^[A-Za-z0-9][A-Za-z0-9:._-]{0,63}$` is not listed, and the array is absent when the
+    `agent` tool is not offered (an `agent/` model, `--tools`, `--self-test`). A description is
+    one line, redacted like other one-line event text and then cut at 200 characters; it is
+    omitted when empty. At most 200 agents are listed. No file path and no body is sent.
+    `policy` is the base policy engine the run resolved, `headless` or `allow-all`: with no
+    `--policy` that is `headless` when a credential was found and `allow-all` when none was,
+    so it can differ from the arguments. `confinement_active` is the boolean the policy
+    engine is given: true only when a `read-only` or `workspace-write` preset is in force, the
+    host can confine the filesystem, and no credential or secret path lies inside the
+    workspace; `false` is written. Both are taken from the state the run uses, never measured
+    again for the event, and both are the same at the three places the event is written. A
+    framed session whose runtime never came up writes `process_start` without `agents`,
+    `policy` and `confinement_active`: absent means "not known", and a reader falls back to
+    what it knows itself.
   - **(chela#1013) Plain-REPL input queue, opt-in.** With `CHELA_INPUT_EVENTS=1` and
     `--output-format stream-json`, plain `--interactive` adds `process_start.input_events:
     true` and two events that carry no text: `input_received {input_seq, disposition, waiting}`,

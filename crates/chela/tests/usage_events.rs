@@ -1961,6 +1961,7 @@ fn version_names_the_commit_and_process_start_agrees() {
 fn one_shot_process_start_lists_public_skills_and_instruction_layers() {
     const DESCRIPTION: &str = "w3f-skill-description-canary";
     const INSTRUCTIONS: &str = "w3f-instruction-text-canary";
+    const AGENT_BODY: &str = "t466-agent-body-canary";
     let sandbox = tempfile::tempdir().expect("create sandbox");
     let root = sandbox.path().canonicalize().expect("resolve sandbox");
     let cwd = root.join("cwd");
@@ -1986,6 +1987,16 @@ fn one_shot_process_start_lists_public_skills_and_instruction_layers() {
         .expect("write skill fixture");
     }
     std::fs::write(cwd.join("AGENTS.md"), INSTRUCTIONS).expect("write folder instructions");
+    // chela#466: one project and one user agent definition, each with a body canary.
+    for (dir, name) in [("cwd", "reviewer"), ("home", "helper")] {
+        let dir = root.join(dir).join(".claude/agents");
+        std::fs::create_dir_all(&dir).expect("create agents directory");
+        std::fs::write(
+            dir.join(format!("{name}.md")),
+            format!("---\nname: {name}\ndescription: the {name} agent\n---\n{AGENT_BODY}\n"),
+        )
+        .expect("write agent fixture");
+    }
 
     let (stdout, stderr, code) = run_prepared(
         &root,
@@ -2034,12 +2045,38 @@ fn one_shot_process_start_lists_public_skills_and_instruction_layers() {
     assert_eq!(
         start["skills"],
         serde_json::json!([
-            {"name": names[1], "source": "project_commands"},
-            {"name": names[2], "source": "project_commands"},
-            {"name": names[3], "source": "project_skills"},
+            {"name": names[1], "source": "project_commands", "description": DESCRIPTION},
+            {"name": names[2], "source": "project_commands", "description": DESCRIPTION},
+            {"name": names[3], "source": "project_skills", "description": DESCRIPTION},
         ]),
         "expected the allowlisted /skills entries in order: {start}"
     );
+    // chela#466: the definitions the `agent` tool can start, by name, with a fixed source word.
+    let agents: Vec<_> = start["agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no agents: {start}"))
+        .iter()
+        .map(|a| (a["name"].as_str().unwrap(), a["source"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        agents,
+        [
+            ("Explore", "built-in"),
+            ("general-purpose", "built-in"),
+            ("helper", "user"),
+            ("reviewer", "project"),
+        ],
+        "{start}"
+    );
+    assert_eq!(start["agents"][3]["description"], "the reviewer agent");
+    assert_eq!(
+        start["agents"][3].as_object().map(serde_json::Map::len),
+        Some(3),
+        "name, description and source only: {start}"
+    );
+    // chela#480: the harness types `--policy allow-all` and no `--sandbox`.
+    assert_eq!(start["policy"], "allow-all", "{start}");
+    assert_eq!(start["confinement_active"], false, "{start}");
     assert_eq!(
         start["instructions"],
         serde_json::json!([
@@ -2050,15 +2087,146 @@ fn one_shot_process_start_lists_public_skills_and_instruction_layers() {
         ])
     );
     let wire = start.to_string();
-    for private in [
-        "Bad Name",
-        DESCRIPTION,
-        INSTRUCTIONS,
-        ".claude",
-        "AGENTS.md",
-    ] {
+    for private in ["Bad Name", AGENT_BODY, INSTRUCTIONS, ".claude", "AGENTS.md"] {
         assert!(!wire.contains(private), "leaked {private:?}: {wire}");
     }
+}
+
+/// 32 zero bytes, base64: a fixed session key; no frame is signed with it here.
+const AUTH_INIT: &str =
+    r#"{"type":"auth_init","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
+
+/// chela#480: every event of a session that is given no input, so no provider is called:
+/// plain `--interactive`, or the framed session when `framed`. Unlike [`run_raw`] it types no
+/// `--policy` (only `args` can) and sets one credential variable, `credential`, or none.
+fn idle_session(model: &str, credential: Option<&str>, framed: bool, args: &[&str]) -> Vec<Value> {
+    let sandbox = tempfile::tempdir().expect("create sandbox");
+    let root = sandbox.path().canonicalize().expect("resolve sandbox");
+    for sub in ["home", "chela-home", "tmp", "cwd"] {
+        std::fs::create_dir_all(root.join(sub)).expect("create sandbox dir");
+    }
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+    cmd.env_clear()
+        .args(["--interactive", "--output-format", "stream-json"])
+        .args(if framed {
+            &["--input-format", "stream-json"][..]
+        } else {
+            &[]
+        })
+        .args(args)
+        .current_dir(root.join("cwd"))
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root.join("home"))
+        .env("CHELA_HOME", root.join("chela-home"))
+        .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
+        .env("TMPDIR", root.join("tmp"))
+        .env("CHELA_MODEL", model)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(name) = credential {
+        cmd.env(name, "sk-mock-not-a-credential");
+    }
+    let mut child = cmd.spawn().expect("spawn chela");
+    let mut pipe = child.stdin.take().expect("stdin");
+    if framed {
+        writeln!(pipe, "{AUTH_INIT}").expect("write auth_init");
+    }
+    drop(pipe);
+    let out = child.wait_with_output().expect("wait chela");
+    let events: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert!(
+        events.iter().any(|e| e["type"] == "process_start"),
+        "no process_start ({model}, {credential:?}, framed {framed}, {args:?}): {events:?}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    events
+}
+
+fn start_of(events: &[Value]) -> &Value {
+    events
+        .iter()
+        .find(|e| e["type"] == "process_start")
+        .expect("idle_session checked it")
+}
+
+/// A model whose credential is not one the policy default looks at (it is neither a stored
+/// login nor an Anthropic variable), so the run starts with "no credentials".
+const OTHER_MODEL: (&str, &str) = ("deepseek-chat", "DEEPSEEK_API_KEY");
+
+/// chela#480: `policy` is the engine the run resolved, on both interactive emit sites: with no
+/// `--policy` it is `headless` when a credential is present and `allow-all` when none is; a
+/// typed `--policy` wins either way.
+#[test]
+fn process_start_reports_the_policy_the_run_resolved() {
+    let anthropic = (MODEL, "ANTHROPIC_API_KEY");
+    for framed in [false, true] {
+        for ((model, credential), args, want) in [
+            (anthropic, &[][..], "headless"),
+            (OTHER_MODEL, &[][..], "allow-all"),
+            (anthropic, &["--policy", "allow-all"][..], "allow-all"),
+            (OTHER_MODEL, &["--policy", "headless"][..], "headless"),
+        ] {
+            let events = idle_session(model, Some(credential), framed, args);
+            assert_eq!(
+                start_of(&events)["policy"],
+                want,
+                "{model} {args:?} framed {framed}: {events:?}"
+            );
+        }
+    }
+}
+
+/// chela#480: `confinement_active` is the value the policy engine is given, not "a `--sandbox`
+/// was typed". Host-independent: under `workspace-write` it is true exactly when the run did
+/// not report that confinement is unavailable or was downgraded.
+#[test]
+fn process_start_reports_confinement_as_the_run_has_it() {
+    let (model, credential) = OTHER_MODEL;
+    for framed in [false, true] {
+        for args in [&[][..], &["--sandbox", "danger-full-access"][..]] {
+            let events = idle_session(model, Some(credential), framed, args);
+            assert_eq!(
+                start_of(&events)["confinement_active"],
+                false,
+                "{args:?} framed {framed}: {events:?}"
+            );
+        }
+        let events = idle_session(
+            model,
+            Some(credential),
+            framed,
+            &["--sandbox", "workspace-write"],
+        );
+        let not_confined = events.iter().any(|e| {
+            e["type"] == "error"
+                && ["sandbox_unavailable", "sandbox_confinement_downgraded"]
+                    .contains(&e["code"].as_str().unwrap_or(""))
+        });
+        assert_eq!(
+            start_of(&events)["confinement_active"],
+            !not_confined,
+            "framed {framed}: {events:?}"
+        );
+        assert!(
+            !not_confined || std::env::var_os("CHELA_REQUIRE_CONFINEMENT").is_none(),
+            "CI requires confinement: {events:?}"
+        );
+    }
+}
+
+/// chela#480: a framed session whose runtime never came up knows neither value, and says
+/// neither (a reader falls back to what it knows, as for an older chela).
+#[test]
+fn a_failed_startup_reports_no_policy_and_no_confinement() {
+    let events = idle_session(MODEL, None, true, &[]);
+    let start = start_of(&events);
+    assert!(start.get("policy").is_none(), "{start}");
+    assert!(start.get("confinement_active").is_none(), "{start}");
+    assert!(start.get("agents").is_none(), "{start}");
 }
 
 /// chela#65: `process_start` names the connectors this session is configured to use, and nothing else.

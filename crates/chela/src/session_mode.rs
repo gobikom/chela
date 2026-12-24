@@ -853,6 +853,7 @@ fn run_framed_loop(
         mcp_server_count: bundle.mcp_server_count,
         mcp_servers: std::mem::take(&mut bundle.mcp_servers),
         mcp_servers_unlisted: bundle.mcp_servers_unlisted,
+        facts: std::mem::take(&mut bundle.start_facts),
     }));
     // chela#758: the observer fills it per response; each turn_end and process_end drains it.
     let usage_ledger = bundle.usage_ledger.clone();
@@ -1349,6 +1350,7 @@ struct ProcessStartInfo {
     mcp_servers_unlisted: usize,
     skills: Vec<chela_transport::SkillEntry>,
     instructions: Vec<chela_transport::InstructionLayer>,
+    facts: chela_transport::StartFacts,
 }
 
 fn process_start(info: ProcessStartInfo) -> Event {
@@ -1368,6 +1370,7 @@ fn process_start(info: ProcessStartInfo) -> Event {
         instructions: info.instructions,
         parent_call_id: None,
         input_events: false,
+        facts: info.facts,
     }
 }
 
