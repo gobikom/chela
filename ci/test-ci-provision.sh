@@ -37,16 +37,38 @@
 #   P13    hosted, full, no GITHUB_ENV: refused before anything is removed.
 #   P10 also checks that --system removes nothing and exports nothing.
 #   P14    every workflow job that runs cargo has a provision step (scripts/ci-provision.sh or
-#          ci/provision-toolchain.sh) before its first cargo step. Textual check over
-#          .github/workflows/*.yml ($P14_WORKFLOWS overrides the glob for fixtures): run: keys
-#          and list-item `- run:` steps, the rest of a run: line and multi-line `|`/`>` blocks
-#          (indentation measured from the column of `run:`). It is not a YAML parser and
-#          assumes two-space job keys and steps indented under them, the shape this repo's
-#          workflows use.
-#   F3-F5  P14 fixtures in a temp dir selected via P14_WORKFLOWS: (F3) a list-item
-#          `- run: cargo build` before `- run: bash ci/provision-toolchain.sh` reports the
-#          job; (F4) provision first then `- run: cargo build` is ok; (F5) a list-item
-#          `- run: |` block with cargo before provision reports the job.
+#          ci/provision-toolchain.sh) before its first cargo step, over
+#          .github/workflows/*.yml and *.yaml ($P14_WORKFLOWS overrides the globs for
+#          fixtures). A structural reader in awk, not a YAML parser (this self-test runs
+#          without PyYAML; ci/test-gate-dependencies.sh lists it as dependency-free), and it
+#          fails closed: a shape it cannot classify is an ERR, and so is finding no cargo job.
+#          Columns are measured (job keys, job-key, step-item and step-key columns), never
+#          assumed. Refused: document markers, tabs, quoted or flow `jobs:`/steps/keys,
+#          anchors, aliases, tags, job-level `uses:` and `defaults:`, unknown job or step keys,
+#          multi-line plain or quoted run:/uses:/shell: values, an indentless steps: list.
+#          A provision step is a run: alone (no uses:, if:, continue-on-error:, env:,
+#          working-directory:; shell: absent or bash) whose ONE command line executes
+#          `[bash ][./]scripts/ci-provision.sh` or `[bash ][./]ci/provision-toolchain.sh`
+#          (comment lines skipped in a `|` block, not in a folded `>` one); an echo, a
+#          comment, `|| true` or `--system` is not one (`--system` is neutral). A cargo step
+#          names cargo in run:/shell:, has `${{` in run:, runs a repo file (a path token from
+#          the repo root) whose non-comment lines name cargo, or uses an action other than
+#          sha-pinned actions/checkout, upload-artifact, download-artifact or
+#          attest-build-provenance. Script references are followed ONE level: this repo's
+#          gate scripts list other scripts as data, so a transitive closure over path
+#          tokens reaches cargo from jobs that never build (gate-rules-guard.yml); a nested
+#          script that runs cargo is the residual gap.
+#   F3-F27 P14 fixtures in a temp dir selected via P14_WORKFLOWS: F3/F5 cargo before provision
+#          (list item, `|` block); F4/F26/F27 accepted shapes; bypasses that main's textual
+#          check missed: F7 echo, F8 comment, F9 four-space job keys, F10 cargo through
+#          scripts/ci-test.sh, F11 uses: (rust-cache, local action, tag ref), F12 no cargo
+#          job, F13 --system, F14 if:/continue-on-error/|| true/env:/shell:/working-directory
+#          on the provision step, F15 folded comment, F16 ${{ }} run:; unclassifiable
+#          shapes F17-F25 (flow step, alias, quoted key, folded plain scalar, job uses:,
+#          defaults:, quoted jobs:, indentless steps, second document).
+#   P19/20 a failed `rustup toolchain install` (self-hosted and hosted) or a failed
+#          `rustc --version` fails with an ::error:: line; nothing exported, no rustc after a
+#          failed install, no cleanup (chela#164 b.2).
 #   F6     .githooks/pre-commit reads ci/rust-toolchain.version as one exact-version line
 #          (^[0-9]+\.[0-9]+\.[0-9]+$, trailing CR allowed): 1.98.1.4, 1.98.1., a second junk
 #          line and an empty file are refused before cargo; 1.98.1 and a CRLF pin are
@@ -74,9 +96,9 @@ for tool in sudo apt-get sysctl rustup unzip install df docker; do
   printf '#!/bin/sh\necho "%s $*" >> "%s"\n' "$tool" "$LOG" > "$STUBS/$tool"
 done
 # rustc logs the call with the RUSTUP_TOOLCHAIN it saw and reports that version, unless
-# STUB_RUSTC (a broken rustc that ignores the env) overrides it. curl and wget are logged
-# stubs, so any download is seen.
-printf '#!/bin/sh\necho "rustc $* RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-}" >> "%s"\nif [ -n "$STUB_RUSTC" ]; then echo "$STUB_RUSTC"; else echo "rustc ${RUSTUP_TOOLCHAIN:-unset} (stub)"; fi\n' "$LOG" > "$STUBS/rustc"
+# STUB_RUSTC (a broken rustc that ignores the env) overrides it; it exits with STUB_RUSTC_EXIT
+# (default 0). curl and wget are logged stubs, so any download is seen.
+printf '#!/bin/sh\necho "rustc $* RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-}" >> "%s"\nif [ -n "$STUB_RUSTC" ]; then echo "$STUB_RUSTC"; else echo "rustc ${RUSTUP_TOOLCHAIN:-unset} (stub)"; fi\nexit "${STUB_RUSTC_EXIT:-0}"\n' "$LOG" > "$STUBS/rustc"
 for tool in curl wget; do
   printf '#!/bin/sh\necho "%s $*" >> "%s"\n' "$tool" "$LOG" > "$STUBS/$tool"
 done
@@ -154,6 +176,32 @@ if run P8-hosted-wrong-rustc 1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hos
   if [ -s "$ENVF8" ]; then fail "P8: GITHUB_ENV was written after a wrong rustc: $(cat "$ENVF8")"
   elif grep -qF "::error::rustc reports 'rustc 1.100.1 (stub)', expected $CHANNEL" <<<"$OUT"; then pass "P8-hosted-wrong-rustc: refused"
   else fail "P8: wrong message: $OUT"; fi
+fi
+
+# P19/P20 (chela#164 b.2): a failed `rustup toolchain install` or a failed `rustc --version`
+# fails the script with a message, and RUSTUP_TOOLCHAIN is not exported. The rustc stub
+# still prints the pinned version in P20, so only the exit status can catch it.
+cp "$STUBS/rustup" "$SCRATCH/rustup.ok"
+printf '#!/bin/sh\necho "rustup $*" >> "%s"\nexit 1\n' "$LOG" > "$STUBS/rustup"
+for arm in self-hosted github-hosted; do
+  ENVF19="$SCRATCH/github-env-p19-$arm"
+  : > "$ENVF19"
+  if run "P19-install-fails-$arm" 1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=$arm GITHUB_ENV="$ENVF19"; then
+    if [ -s "$ENVF19" ]; then fail "P19 $arm: GITHUB_ENV was written after a failed install: $(cat "$ENVF19")"
+    elif grep -q '^rustc ' "$LOG"; then fail "P19 $arm: rustc ran after a failed install: $(cat "$LOG")"
+    elif grep -q '^sudo rm \|^docker ' "$LOG"; then fail "P19 $arm: cleanup ran after a failed install: $(cat "$LOG")"
+    elif grep -qxF "::error::rustup toolchain install $CHAN failed" <<<"$OUT"; then pass "P19-install-fails-$arm: a failed install fails the script, nothing exported"
+    else fail "P19 $arm: wrong message: $OUT"; fi
+  fi
+done
+cp "$SCRATCH/rustup.ok" "$STUBS/rustup"
+chmod +x "$STUBS/rustup"
+ENVF20="$SCRATCH/github-env-p20"
+: > "$ENVF20"
+if run P20-rustc-fails 1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=self-hosted GITHUB_ENV="$ENVF20" STUB_RUSTC_EXIT=1; then
+  if [ -s "$ENVF20" ]; then fail "P20: GITHUB_ENV was written after a failed rustc --version: $(cat "$ENVF20")"
+  elif grep -qxF "::error::rustc --version failed under RUSTUP_TOOLCHAIN=$CHAN" <<<"$OUT"; then pass "P20-rustc-fails: a failing rustc --version fails the script even when it prints the pin"
+  else fail "P20: wrong message: $OUT"; fi
 fi
 
 # P10: hosted --system.
@@ -378,53 +426,218 @@ else
   fi
 fi
 
-# P14: every workflow job that runs cargo has a provision step before its first cargo step.
-# Textual over the workflow glob ($P14_WORKFLOWS, default .github/workflows/*.yml; see the
-# header for the documented limitation). Both `run:` keys and list-item `- run:` steps are
-# read, and a multi-line block's indentation is measured from the column of its `run:`.
-p14_bad_jobs() { # [workflow glob]; default $P14_WORKFLOWS, then .github/workflows/*.yml
-  local glob=${1:-${P14_WORKFLOWS:-.github/workflows/*.yml}}
-  # shellcheck disable=SC2086 # the glob is split and expanded on purpose
-  awk '
+# P14: every workflow job that runs cargo has a provision step before its first cargo step. A
+# structural reader over the workflow glob, fail closed (chela#164 b.1; see the header for
+# the rules). p14_scan prints one record per finding:
+#   ERR <file>:<line>: <reason>   a shape it cannot classify (the whole check fails)
+#   CARGO <file>:<job>            a job with at least one cargo-capable step
+#   BAD <file>:<job>              a cargo-capable step comes before the job's provision step
+read -r -d '' P14_AWK <<'AWK' || true
   function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
-  /^jobs:/ { injobs = 1; next }
-  injobs && /^[^ \t]/ { injobs = 0 }
-  !injobs { next }
-  /^  [A-Za-z0-9_-]+:/ {
-    if (job != "" && bad) print FILENAME ":" job
-    job = substr($0, 3); sub(/:.*/, "", job); prov = 0; bad = 0; inrun = 0; runindent = -1
-    next
+  function err(msg) { print "ERR " FILENAME ":" FNR ": " msg }
+  function uncomment(v) { sub(/[ \t]+#.*$/, "", v); return trim(v) }
+  # Names cargo, including .cargo/, cargo-nextest and $(cargo ...).
+  function says_cargo(t) { return t ~ /(^|[^A-Za-z0-9_])cargo([^A-Za-z0-9_]|$)/ }
+  function is_file(p) {
+    if (!(p in isf)) isf[p] = (system("test -f '" p "'") == 0)
+    return isf[p]
+  }
+  # A path token in a run: text that is a repository file whose own non-comment lines name
+  # cargo: `bash scripts/x.sh` is judged by x.sh. One level, see the header.
+  function names_cargo_file(t,    tok) {
+    while (match(t, /[A-Za-z0-9_.\/-]*[A-Za-z0-9_]/)) {
+      tok = substr(t, RSTART, RLENGTH); t = substr(t, RSTART + RLENGTH)
+      if (tok !~ /\// && tok !~ /\.(sh|bash|py|pl|rb)$/) continue
+      sub(/^\/+/, "", tok); sub(/^(\.\/)+/, "", tok)
+      if (tok != "" && is_file(ROOT "/" tok) && file_cargo(ROOT "/" tok)) return 1
+    }
+    return 0
+  }
+  function file_cargo(p,    line) {
+    if (p in fc) return fc[p]
+    fc[p] = 0
+    while ((getline line < p) > 0) if (line !~ /^[ \t]*#/ && says_cargo(line)) { fc[p] = 1; break }
+    close(p)
+    return fc[p]
+  }
+  # The only actions that may come before provisioning: none of them runs cargo.
+  function allowed_uses(u) {
+    return u ~ /^actions\/(checkout|upload-artifact|download-artifact|attest-build-provenance)@[0-9a-f]+$/
+  }
+  function finish_step(    n, i, cmd, cnt, lines, l) {
+    if (!instep) return
+    instep = 0
+    if (!s_has_run && !s_has_uses) { err("step at line " s_line " has neither run: nor uses:"); return }
+    # A provision step: run: alone (no uses:, if:, continue-on-error:, env:,
+    # working-directory:; shell: absent or bash) whose one command line executes the script.
+    if (s_has_run && !s_has_uses && !s_if && !s_coe && !s_env && !s_wd && (s_shell == "" || s_shell == "bash")) {
+      n = split(s_run, lines, "\n"); cnt = 0; cmd = ""
+      for (i = 1; i <= n; i++) {
+        l = trim(lines[i])
+        if (l == "" || (s_kind == "literal" && l ~ /^#/)) continue
+        cnt++; cmd = l
+      }
+      if (cnt == 1 && cmd ~ /^(bash[ \t]+)?(\.\/)?(scripts\/ci-provision\.sh|ci\/provision-toolchain\.sh)$/) { prov = 1; return }
+      # `scripts/ci-provision.sh --system` (bench.yml) installs apt packages only: it neither
+      # provisions the toolchain nor runs cargo.
+      if (cnt == 1 && cmd ~ /^(bash[ \t]+)?(\.\/)?scripts\/ci-provision\.sh[ \t]+--system$/) return
+    }
+    if ((s_has_uses && !allowed_uses(s_uses)) ||
+        (s_has_run && (says_cargo(s_run) || says_cargo(s_shell) || index(s_run, "${{") || names_cargo_file(s_run)))) {
+      cargojob = 1
+      if (!prov) bad = 1
+    }
+  }
+  function finish_job() {
+    finish_step()
+    if (job != "") { if (cargojob) print "CARGO " wf ":" job; if (bad) print "BAD " wf ":" job }
+    job = ""; insteps = 0
+  }
+  function step_key(k, v,    vv) {
+    if (k in skeys) { err("duplicate step key " k); return }
+    skeys[k] = 1; curkey = k
+    if (k !~ /^(id|if|name|uses|run|working-directory|shell|with|env|continue-on-error|timeout-minutes)$/) { err("unknown step key " k); return }
+    vv = trim(v)
+    if (vv ~ /^[&*!{\[]/) { err("anchor, alias, tag or flow value for " k); return }
+    if (k == "run") {
+      s_has_run = 1
+      if (vv ~ /^[|>][-+0-9]*[ \t]*(#.*)?$/) { s_kind = (vv ~ /^\|/) ? "literal" : "folded"; return }
+      vv = uncomment(vv)
+      if (vv ~ /^"[^"\\]*"$/ || vv ~ /^'[^']*'$/) vv = substr(vv, 2, length(vv) - 2)
+      else if (vv ~ /^["']/) { err("quoted run: value this reader cannot unquote"); return }
+      if (vv == "") { err("run: with no value on its line"); return }
+      s_kind = "inline"; s_run = vv
+    } else if (k == "uses") { s_has_uses = 1; vv = uncomment(vv); gsub(/^["']|["']$/, "", vv); s_uses = vv
+    } else if (k == "shell") { vv = uncomment(vv); gsub(/^["']|["']$/, "", vv); s_shell = vv
+    } else if (k == "if") s_if = 1
+    else if (k == "continue-on-error") s_coe = 1
+    else if (k == "env") s_env = 1
+    else if (k == "working-directory") s_wd = 1
+  }
+  function new_step() {
+    finish_step()
+    instep = 1; s_line = FNR; s_has_run = 0; s_has_uses = 0; s_run = ""; s_kind = ""; s_uses = ""
+    s_shell = ""; s_if = 0; s_coe = 0; s_env = 0; s_wd = 0; curkey = ""
+    split("", skeys)
+  }
+  FNR == 1 {
+    if (NR > 1) { finish_job(); if (!seenjobs) print "ERR " wf ": no top-level jobs: key" }
+    wf = FILENAME; injobs = 0; seenjobs = 0; J = -1; job = ""
   }
   {
-    match($0, /^[ \t]*/); indent = RLENGTH
-    isrun = 0; txt = ""
-    if (inrun) {
-      if (trim($0) == "" || indent > runindent) { isrun = 1; txt = $0 }
-      else inrun = 0
+    line = $0; sub(/\r$/, "", line)
+    if (line ~ /^(---|\.\.\.)([ \t]|$)/) { err("YAML document marker"); next }
+    if (line ~ /^ *\t/) { if (injobs) err("tab in indentation"); next }
+    match(line, /^ */); ind = RLENGTH
+    # The content of a run: block scalar is every blank line and every line deeper than the
+    # step keys.
+    if (injobs && instep && curkey == "run" && s_kind != "inline") {
+      if (trim(line) == "" || ind > C) { s_run = s_run "\n" line; next }
     }
-    if (!isrun && $0 ~ /^[ \t]*(-[ \t]+)?run:/) {
-      rest = $0; sub(/^[ \t]*(-[ \t]+)?run:[ \t]*/, "", rest)
-      prefix = $0; sub(/run:.*/, "", prefix); runcol = length(prefix)
-      if (rest ~ /^[|>]/) { inrun = 1; runindent = runcol; next }
-      txt = rest
+    if (trim(line) == "" || line ~ /^[ \t]*#/) next
+    if (ind == 0) {
+      if (injobs) { finish_job(); injobs = 0 }
+      if (line ~ /^["']?jobs["']?[ \t]*:/) {
+        if (seenjobs) { err("duplicate jobs: key"); next }
+        if (line !~ /^jobs:[ \t]*(#.*)?$/) { err("jobs: is not a plain key with a block value"); next }
+        seenjobs = 1; injobs = 1; J = -1
+      }
+      next
     }
-    if (txt == "") next
-    if (txt ~ /(^|[^A-Za-z0-9_.-])(scripts\/ci-provision\.sh|ci\/provision-toolchain\.sh)([^A-Za-z0-9_.-]|$)/) prov = 1
-    if (!prov && txt ~ /(^|[^A-Za-z0-9_-])cargo([^A-Za-z0-9_-]|$)/) bad = 1
+    if (!injobs) next
+    # Indentation is measured, not assumed: the first line under jobs: sets the job-key
+    # column, the first line under a job its key column, the first line under steps: the
+    # item column, and the first key after `- ` the step-key column.
+    if (J == -1) J = ind
+    if (ind < J) { err("line indented less than the job keys"); next }
+    if (ind == J) {
+      finish_job()
+      if (line !~ /^ *[A-Za-z0-9_-]+:[ \t]*(#.*)?$/) { err("job key is not a plain key with a block value"); next }
+      job = trim(line); sub(/:.*/, "", job); K = -1; prov = 0; bad = 0; cargojob = 0; insteps = 0
+      next
+    }
+    if (K == -1) K = ind
+    if (ind < K) { err("line between the job and job-key columns"); next }
+    if (ind == K) {
+      finish_step(); insteps = 0
+      if (line !~ /^ *[A-Za-z][A-Za-z0-9_-]*:/) { err("job key is not a plain key"); next }
+      k = trim(line); v = k; sub(/:.*/, "", k); sub(/^[^:]*:/, "", v)
+      if (k !~ /^(name|permissions|needs|if|runs-on|environment|concurrency|outputs|env|steps|timeout-minutes|strategy|continue-on-error|container|services)$/) { err("job key " k " is unknown or unclassifiable"); next }
+      if (k == "steps") {
+        if (uncomment(v) != "") { err("steps: is not a block sequence"); next }
+        insteps = 1; S = -1; C = -1
+      }
+      next
+    }
+    if (!insteps) next
+    if (S == -1) S = ind
+    if (ind < S) { err("line between the job-key and step-item columns"); next }
+    if (ind == S) {
+      if (line !~ /^ *-[ ]+[A-Za-z][A-Za-z0-9_-]*:([ \t]|$)/) { err("step is not a block mapping opened by `- key:`"); next }
+      new_step()
+      rest = line; sub(/^ *-[ ]+/, "", rest); C = length(line) - length(rest)
+      k = rest; sub(/:.*/, "", k); v = rest; sub(/^[^:]*:/, "", v)
+      step_key(k, v)
+      next
+    }
+    if (ind < C) { err("line between the step-item and step-key columns"); next }
+    if (ind == C) {
+      if (line !~ /^ *[A-Za-z][A-Za-z0-9_-]*:([ \t]|$)/) { err("step key is not a plain key"); next }
+      rest = trim(line); k = rest; sub(/:.*/, "", k); v = rest; sub(/^[^:]*:/, "", v)
+      step_key(k, v)
+      next
+    }
+    # Deeper than the step keys: the value of the current key goes on.
+    if (curkey == "run" || curkey == "uses" || curkey == "shell") err("multi-line plain or quoted " curkey ": value")
   }
-  END { if (job != "" && bad) print FILENAME ":" job }
-  ' $glob
+  END { finish_job(); if (NR > 0 && !seenjobs) print "ERR " wf ": no top-level jobs: key" }
+AWK
+p14_scan() { awk -v ROOT="$PWD" "$P14_AWK" "$@"; }
+# p14_check [globs]: prints the findings; 0 only when every file is classified, no job is BAD
+# and at least one job runs cargo. Default $P14_WORKFLOWS, then the workflow dir's .yml/.yaml.
+p14_check() {
+  local globs=${1:-${P14_WORKFLOWS:-.github/workflows/*.yml .github/workflows/*.yaml}} files=() f out
+  case "$PWD" in *"'"*) echo "ERR the repository path holds a single quote"; return 1 ;; esac
+  # shellcheck disable=SC2086 # the globs are split and expanded on purpose
+  for f in $globs; do [ -f "$f" ] && files+=("$f"); done
+  if [ "${#files[@]}" -eq 0 ]; then echo "ERR no workflow file matches $globs"; return 1; fi
+  if ! out=$(p14_scan "${files[@]}"); then printf '%s\n' "$out"; echo "ERR awk failed"; return 1; fi
+  [ -z "$out" ] || printf '%s\n' "$out"
+  if grep -q '^ERR \|^BAD ' <<<"$out"; then return 1; fi
+  if ! grep -q '^CARGO ' <<<"$out"; then echo "ERR no job that runs cargo was found"; return 1; fi
 }
 CASES=$((CASES + 1))
-bad_jobs=$(p14_bad_jobs)
-if [ -n "$bad_jobs" ]; then
-  fail "P14-workflow-provision: cargo step in a job with no provision step before it: $bad_jobs"
-else pass "P14-workflow-provision: every workflow job that runs cargo provisions the toolchain first"; fi
+if ! p14_out=$(p14_check); then
+  fail "P14-workflow-provision: $(tr '\n' ' ' <<<"$p14_out")"
+elif ! grep -qxF 'CARGO .github/workflows/ci.yml:check-gates' <<<"$p14_out" ||
+  ! grep -qxF 'CARGO .github/workflows/ci.yml:check-test' <<<"$p14_out"; then
+  fail "P14-workflow-provision: ci.yml check-gates/check-test not seen as cargo jobs: $(tr '\n' ' ' <<<"$p14_out")"
+else pass "P14-workflow-provision: every workflow job that runs cargo provisions the toolchain first ($(grep -c '^CARGO ' <<<"$p14_out") cargo jobs)"; fi
 
-# P14 fixtures (F3-F5): P14_WORKFLOWS points the same check at synthetic workflows.
+# P14 fixtures (F3-F5, F7-F27): P14_WORKFLOWS points the same check at a synthetic workflow.
+# p14_fx <id> <want> <description> < workflow; want = ok, err, nocargo, or the space-separated
+# jobs that must be reported BAD (and nothing else may fail the check).
 P14TREE="$SCRATCH/p14"
-for p14dir in f3 f4 f5; do mkdir -p "$P14TREE/$p14dir"; done
-cat > "$P14TREE/f3/workflow.yml" <<'YAML'
+p14_fx() {
+  local id=$1 want=$2 desc=$3 out rc=0 j miss=""
+  mkdir -p "$P14TREE/$id"
+  cat > "$P14TREE/$id/workflow.yml"
+  CASES=$((CASES + 1))
+  out=$(P14_WORKFLOWS="$P14TREE/$id/*.yml" p14_check) || rc=$?
+  case "$want" in
+    ok) if [ "$rc" -eq 0 ]; then pass "P14-$id: $desc"; else fail "P14-$id: expected ok: $(tr '\n' ' ' <<<"$out")"; fi ;;
+    err) if [ "$rc" -ne 0 ] && grep -q '^ERR ' <<<"$out" && ! grep -q '^ERR no job that runs cargo' <<<"$out"; then pass "P14-$id: $desc"
+         else fail "P14-$id: expected an unclassifiable-shape ERR: $(tr '\n' ' ' <<<"$out")"; fi ;;
+    nocargo) if [ "$rc" -ne 0 ] && grep -qx 'ERR no job that runs cargo was found' <<<"$out"; then pass "P14-$id: $desc"
+             else fail "P14-$id: expected 'no job that runs cargo': $(tr '\n' ' ' <<<"$out")"; fi ;;
+    *) for j in $want; do grep -qxF "BAD $P14TREE/$id/workflow.yml:$j" <<<"$out" || miss="$miss $j"; done
+       if [ "$rc" -eq 0 ] || [ -n "$miss" ]; then fail "P14-$id: job(s)${miss:- ?} not reported BAD: $(tr '\n' ' ' <<<"$out")"
+       elif grep -q '^ERR ' <<<"$out"; then fail "P14-$id: an ERR instead of a clean BAD: $(tr '\n' ' ' <<<"$out")"
+       elif [ "$(grep -c '^BAD ' <<<"$out")" -ne "$(wc -w <<<"$want")" ]; then fail "P14-$id: other jobs reported BAD: $(tr '\n' ' ' <<<"$out")"
+       else pass "P14-$id: $desc"; fi ;;
+  esac
+}
+p14_fx F3 f3build 'a list-item cargo step before provision reports the job' <<'YAML'
 name: p14-f3
 on: [push]
 jobs:
@@ -435,45 +648,297 @@ jobs:
       - run: cargo build
       - run: bash ci/provision-toolchain.sh
 YAML
-cat > "$P14TREE/f4/workflow.yml" <<'YAML'
+p14_fx F4 ok 'provision first then list-item cargo is ok' <<'YAML'
 name: p14-f4
 on: [push]
 jobs:
   f4build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: bash ci/provision-toolchain.sh
       - run: cargo build
 YAML
-cat > "$P14TREE/f5/workflow.yml" <<'YAML'
+p14_fx F5 f5block 'cargo inside a list-item run: | block before provision reports the job' <<'YAML'
 name: p14-f5
 on: [push]
 jobs:
   f5block:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: |
           cargo build
           echo later
       - run: bash ci/provision-toolchain.sh
 YAML
-CASES=$((CASES + 1))
-bad=$(P14_WORKFLOWS="$P14TREE/f3/*.yml" p14_bad_jobs)
-if grep -q 'f3build' <<<"$bad"; then
-  pass "P14-F3-list-run: list-item cargo step before provision reports the job"
-else fail "P14-F3: a list-item cargo step before provision was not reported: $bad"; fi
-CASES=$((CASES + 1))
-bad=$(P14_WORKFLOWS="$P14TREE/f4/*.yml" p14_bad_jobs)
-if [ -z "$bad" ]; then
-  pass "P14-F4-list-run-provisioned: provision first then list-item cargo is ok"
-else fail "P14-F4: a provisioned list-item cargo job was reported: $bad"; fi
-CASES=$((CASES + 1))
-bad=$(P14_WORKFLOWS="$P14TREE/f5/*.yml" p14_bad_jobs)
-if grep -q 'f5block' <<<"$bad"; then
-  pass "P14-F5-list-run-block: cargo inside a list-item run: | block before provision reports the job"
-else fail "P14-F5: a list-item run: | block with cargo before provision was not reported: $bad"; fi
+p14_fx F7 f7echo 'an echo naming ci/provision-toolchain.sh is not a provision step' <<'YAML'
+on: [push]
+jobs:
+  f7echo:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo bash ci/provision-toolchain.sh
+      - run: cargo build
+YAML
+p14_fx F8 f8comment 'a shell comment naming the provision script is not a provision step' <<'YAML'
+on: [push]
+jobs:
+  f8comment:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          # bash ci/provision-toolchain.sh
+          true
+      - run: cargo build
+YAML
+p14_fx F9 f9wide 'four-space job keys are measured, not skipped: cargo before provision is reported' <<'YAML'
+on: [push]
+jobs:
+    f9wide:
+        runs-on: ubuntu-latest
+        steps:
+            -   run: cargo build
+            -   run: bash ci/provision-toolchain.sh
+YAML
+p14_fx F10 f10script 'cargo run through a repository script (scripts/ci-test.sh) before provision is reported' <<'YAML'
+on: [push]
+jobs:
+  f10script:
+    runs-on: ubuntu-latest
+    steps:
+      - name: tests
+        run: bash scripts/ci-test.sh
+      - run: bash scripts/ci-provision.sh
+YAML
+p14_fx F11 'f11cache f11local f11tag' 'a uses: other than checkout/artifact/attest before provision is reported (rust-cache, a local action, a tag ref)' <<'YAML'
+on: [push]
+jobs:
+  f11cache:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: bash ci/provision-toolchain.sh
+  f11local:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/build
+      - run: bash ci/provision-toolchain.sh
+  f11tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash ci/provision-toolchain.sh
+YAML
+p14_fx F12 nocargo 'workflows with no cargo job at all fail the check (it must have seen one)' <<'YAML'
+on: [push]
+jobs:
+  f12lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: echo nothing to build
+YAML
+p14_fx F13 f13system '`scripts/ci-provision.sh --system` does not provision the toolchain' <<'YAML'
+on: [push]
+jobs:
+  f13system:
+    runs-on: ubuntu-latest
+    steps:
+      - run: bash scripts/ci-provision.sh --system
+      - run: cargo build
+YAML
+p14_fx F14 'f14if f14coe f14true f14env f14shell f14wd' 'a provision step that is conditional, tolerated, env-changed, not run by bash or moved does not count' <<'YAML'
+on: [push]
+jobs:
+  f14if:
+    runs-on: ubuntu-latest
+    steps:
+      - if: false
+        run: bash ci/provision-toolchain.sh
+      - run: cargo build
+  f14coe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: bash ci/provision-toolchain.sh
+        continue-on-error: true
+      - run: cargo build
+  f14true:
+    runs-on: ubuntu-latest
+    steps:
+      - run: bash ci/provision-toolchain.sh || true
+      - run: cargo build
+  f14env:
+    runs-on: ubuntu-latest
+    steps:
+      - run: bash ci/provision-toolchain.sh
+        env:
+          GITHUB_ACTIONS: "false"
+      - run: cargo build
+  f14shell:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: cat {0}
+        run: bash ci/provision-toolchain.sh
+      - run: cargo build
+  f14wd:
+    runs-on: ubuntu-latest
+    steps:
+      - working-directory: /tmp
+        run: bash ci/provision-toolchain.sh
+      - run: cargo build
+YAML
+p14_fx F15 f15folded 'a folded run: > block folds a comment line into the command: not a provision step' <<'YAML'
+on: [push]
+jobs:
+  f15folded:
+    runs-on: ubuntu-latest
+    steps:
+      - run: >
+          # skip
+          bash ci/provision-toolchain.sh
+      - run: cargo build
+YAML
+p14_fx F16 f16expr 'a run: built from a ${{ }} expression before provision is reported (it can expand to cargo)' <<'YAML'
+on: [push]
+jobs:
+  f16expr:
+    runs-on: ubuntu-latest
+    steps:
+      - run: ${{ matrix.cmd }}
+      - run: bash ci/provision-toolchain.sh
+YAML
+p14_fx F17 err 'a flow-mapping step is refused as unclassifiable' <<'YAML'
+on: [push]
+jobs:
+  f17:
+    runs-on: ubuntu-latest
+    steps:
+      - {run: cargo build}
+      - run: bash ci/provision-toolchain.sh
+      - run: cargo build
+YAML
+p14_fx F18 err 'an alias step is refused as unclassifiable' <<'YAML'
+on: [push]
+jobs:
+  f18:
+    runs-on: ubuntu-latest
+    steps:
+      - *build
+      - run: bash ci/provision-toolchain.sh
+      - run: cargo build
+YAML
+p14_fx F19 err 'a quoted step key is refused as unclassifiable' <<'YAML'
+on: [push]
+jobs:
+  f19:
+    runs-on: ubuntu-latest
+    steps:
+      - "run": cargo build
+      - run: bash ci/provision-toolchain.sh
+      - run: cargo build
+YAML
+p14_fx F20 err 'a run: plain scalar continued on the next line is refused (it folds)' <<'YAML'
+on: [push]
+jobs:
+  f20:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo
+          bash ci/provision-toolchain.sh
+      - run: cargo build
+YAML
+p14_fx F21 err 'a reusable-workflow job (job-level uses:) is refused as unclassifiable' <<'YAML'
+on: [push]
+jobs:
+  f21:
+    uses: ./.github/workflows/build.yml
+  f21b:
+    runs-on: ubuntu-latest
+    steps:
+      - run: bash ci/provision-toolchain.sh
+      - run: cargo build
+YAML
+p14_fx F22 err 'job-level defaults: (it can change every run: shell) is refused' <<'YAML'
+on: [push]
+jobs:
+  f22:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: cat {0}
+    steps:
+      - run: bash ci/provision-toolchain.sh
+      - run: cargo build
+YAML
+p14_fx F23 err 'a quoted jobs: key is refused (it would hide every job)' <<'YAML'
+on: [push]
+"jobs":
+  f23:
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo build
+YAML
+p14_fx F24 err 'a steps: sequence at the job-key column (indentless) is refused' <<'YAML'
+on: [push]
+jobs:
+  f24:
+    runs-on: ubuntu-latest
+    steps:
+    - run: cargo build
+    - run: bash ci/provision-toolchain.sh
+YAML
+p14_fx F25 err 'a second YAML document is refused' <<'YAML'
+on: [push]
+jobs:
+  f25:
+    runs-on: ubuntu-latest
+    steps:
+      - run: bash ci/provision-toolchain.sh
+      - run: cargo build
+---
+jobs:
+  f25b:
+    steps:
+      - run: cargo build
+YAML
+p14_fx F26 ok 'the shapes this repo uses are classified: name/shell: bash/run, a literal block whose one command is the provision, --system' <<'YAML'
+name: p14-f26
+on: [push]
+jobs:
+  f26a:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # A comment at the step column.
+      - name: Provision toolchain
+        shell: bash
+        run: |
+          # The pin: ci/rust-toolchain.version.
+          bash ci/provision-toolchain.sh
+      - name: build
+        shell: bash
+        run: |
+          cargo build
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+  f26b:
+    runs-on: ubuntu-latest
+    steps:
+      - name: system only
+        run: bash scripts/ci-provision.sh --system
+      - run: python3 -m pytest bench
+YAML
+p14_fx F27 ok 'four-space job keys with provision first are ok' <<'YAML'
+on: [push]
+jobs:
+    f27:
+        runs-on: ubuntu-latest
+        steps:
+          - run: scripts/ci-provision.sh
+          - run: bash scripts/ci-test.sh
+YAML
 
 # F6: .githooks/pre-commit validates the pin as one full line matching
 # ^[0-9]+\.[0-9]+\.[0-9]+$ (a trailing CR from CRLF allowed) before exporting RUSTUP_TOOLCHAIN.

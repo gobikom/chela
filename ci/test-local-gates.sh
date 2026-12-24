@@ -1524,6 +1524,51 @@ if run_tool "prereq-pyyaml" 2 --list; then
   else fail "prereq-pyyaml: refused for another reason"; fi
 fi
 
+# --- chela#164 b.3: the toolchain pin reaches the steps ------------------------------------
+# With RUSTUP_TOOLCHAIN unset the tool exports it from ci/rust-toolchain.version, and
+# PASSTHROUGH carries it into every step; a caller's value is kept and reaches the step the
+# same way; a malformed pin is refused (exit 2) before any step. Each case gets its own clean
+# scratch repository whose committed tree holds the pin. `env -u` matters: CI exports
+# RUSTUP_TOOLCHAIN to the step that runs this test.
+wf pinenv <<'YML'
+jobs:
+  check:
+    steps:
+      - name: pin
+        run: echo "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN-<unset>}" > "@SCRATCH@/m-pin"
+YML
+pin_case() {  # <case> <printf format of the pin bytes> <expected exit> <expected step line> [NAME=value...]
+  local name=$1 fmt=$2 want=$3 line=$4 repo got=0
+  shift 4
+  CASES=$((CASES + 1))
+  repo="$SCRATCH/pinrepo-$CASES"
+  mkdir -p "$repo/tools" "$repo/ci"
+  cp "$REAL_TOOL" "$repo/tools/"
+  # shellcheck disable=SC2059 # the format is the case's literal pin bytes
+  printf "$fmt" > "$repo/ci/rust-toolchain.version"
+  git -C "$repo" -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c init.defaultBranch=main \
+    init -q >/dev/null 2>&1 &&
+    git -C "$repo" add -A >/dev/null 2>&1 &&
+    git -C "$repo" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m pin >/dev/null 2>&1 &&
+    git -C "$repo" update-ref refs/remotes/origin/main HEAD >/dev/null 2>&1 ||
+    cant_run "could not build the pin fixture repo for $name"
+  reset_markers
+  OUT=$(env -u RUSTUP_TOOLCHAIN "$@" PATH="$STUBS:$PATH" "$MIN/bash" "$repo/tools/local-gates.sh" \
+        --workflow "$SCRATCH/pinenv.yml" 2>&1) || got=$?
+  if [ "$got" -ne "$want" ]; then fail "$name: exit $got, expected $want"; printf '%s\n' "$OUT" | tail -15 | sed 's/^/    | /'
+  elif [ "$want" -ne 0 ]; then
+    if marker pin; then fail "$name: the step ran on a refused pin"
+    elif ! has 'LOCAL-GATES FAILED: ci/rust-toolchain.version does not pin an exact version'; then fail "$name: refused for another reason: $OUT"
+    else pass "$name: refused before any step, exit $want"; fi
+  elif [ "$(cat "$SCRATCH/m-pin" 2>/dev/null)" != "$line" ]; then fail "$name: the step saw '$(cat "$SCRATCH/m-pin" 2>/dev/null)', expected '$line'"
+  else pass "$name: the step saw $line"; fi
+}
+pin_case "pin-exported" '1.98.1\n' 0 'RUSTUP_TOOLCHAIN=1.98.1'
+pin_case "pin-crlf" '1.98.1\r\n' 0 'RUSTUP_TOOLCHAIN=1.98.1'
+pin_case "pin-caller-kept" '1.98.1\n' 0 'RUSTUP_TOOLCHAIN=1.97.0' RUSTUP_TOOLCHAIN=1.97.0
+pin_case "pin-malformed" '1.98\n' 2 ''
+pin_case "pin-two-lines" '1.98.1\njunk\n' 2 ''
+
 # chela#736: has() finds an early match in a large OUT on every run. It used to read
 # printf through a pipe, and pipefail turned grep -q's early exit into a false miss.
 SAVED_OUT=$OUT

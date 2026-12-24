@@ -2,7 +2,9 @@
 # Self-test for tools/prepush-fast.sh in a scratch git repo (never the tree): which test step
 # it selects for a branch diff (via --dry-run), that it widens, never narrows, when the diff
 # cannot be computed, and (with a stub cargo and stub gates) that it stops at the first
-# failing step with that step's exit status. Pure bash + git; no third-party module.
+# failing step with that step's exit status, and that every cargo step runs under the
+# ci/rust-toolchain.version pin unless the caller set RUSTUP_TOOLCHAIN (a malformed pin stops
+# it first). Pure bash + git; no third-party module.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SRC=$(pwd)
@@ -118,6 +120,38 @@ real_case() {  # $1 = id, $2 = expected exit, $3 = must-match, $4 = must-not-mat
 real_case "(vi) fmt fails" 7 'FAIL: fmt .*exit 7' 'loc-gate' STUB_FMT=7
 real_case "(vi-b) loc-gate fails" 3 'FAIL: loc-gate .*exit 3' 'clippy' STUB_LOC=3
 real_case "(vi-c) all pass" 0 'ok: test ' 'FAIL' STUB_FMT=0
+
+# (vii) the toolchain pin (chela#164 b.3): with RUSTUP_TOOLCHAIN unset, every cargo step runs
+# under the version in ci/rust-toolchain.version; a caller's RUSTUP_TOOLCHAIN is kept; a
+# malformed pin stops the script (exit 2) before any step. A logging cargo stub records the
+# RUSTUP_TOOLCHAIN each call saw. `env -u` matters: CI exports RUSTUP_TOOLCHAIN to this step.
+mkdir -p "$WORK/pinbin"
+printf '#!/usr/bin/env bash\necho "cargo $1 RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN-<unset>}" >> "%s"\n' "$WORK/pin.log" > "$WORK/pinbin/cargo"
+chmod +x "$WORK/pinbin/cargo"
+PIN_N=0
+pin_case() {  # $1 = id, $2 = printf format of the pin bytes, $3 = expected exit, $4 = expected log, rest = env
+  local id=$1 fmt=$2 want=$3 log=$4 out rc=0
+  shift 4
+  g checkout -q one
+  PIN_N=$((PIN_N + 1))
+  g checkout -q -B "pin-$PIN_N"
+  mkdir -p "$WORK/r/ci"
+  # shellcheck disable=SC2059 # the format is the case's literal pin bytes
+  printf "$fmt" > "$WORK/r/ci/rust-toolchain.version"
+  g add ci/rust-toolchain.version && g commit -q -m "pin $id"
+  : > "$WORK/pin.log"
+  out=$(cd "$WORK/r" && env -u RUSTUP_TOOLCHAIN PATH="$WORK/pinbin:$PATH" "$@" bash tools/prepush-fast.sh --base main 2>&1) || rc=$?
+  if [ "$rc" -ne "$want" ]; then fail "$id: exit $rc, expected $want" "$out"; return; fi
+  if [ "$(cat "$WORK/pin.log")" != "$log" ]; then fail "$id: cargo calls were not as expected" "$(cat "$WORK/pin.log")"; return; fi
+  if [ "$want" -eq 2 ] && ! grep -q 'does not pin an exact version' <<<"$out"; then fail "$id: refused without the pin message" "$out"; return; fi
+  echo "PREPUSH-FAST-TEST ok: $id"
+}
+pin_log() { printf 'cargo fmt RUSTUP_TOOLCHAIN=%s\ncargo clippy RUSTUP_TOOLCHAIN=%s\ncargo test RUSTUP_TOOLCHAIN=%s' "$1" "$1" "$1"; }
+pin_case "(vii) pin exported when unset" '1.98.1\n' 0 "$(pin_log 1.98.1)"
+pin_case "(vii-b) CRLF pin exported" '1.98.1\r\n' 0 "$(pin_log 1.98.1)"
+pin_case "(vii-c) caller's RUSTUP_TOOLCHAIN kept" '1.98.1\n' 0 "$(pin_log 1.97.0)" RUSTUP_TOOLCHAIN=1.97.0
+pin_case "(vii-d) malformed pin refused before any step" '1.98\n' 2 ''
+pin_case "(vii-e) two-line pin refused before any step" '1.98.1\njunk\n' 2 ''
 
 if [ "$fails" -gt 0 ]; then
   echo "PREPUSH-FAST-TEST FAILED: $fails case(s)"
