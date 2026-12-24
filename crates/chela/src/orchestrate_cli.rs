@@ -928,7 +928,7 @@ impl BatchReport {
             let detail = stored
                 .as_ref()
                 .and_then(|v| v["summary"].as_str())
-                .filter(|s| !s.trim().is_empty());
+                .filter(|s| *status != "done" && !s.trim().is_empty());
             let cost = stored.as_ref().and_then(|v| {
                 CostSummary::deserialize(v.get("cost").filter(|c| c.is_object())?).ok()
             });

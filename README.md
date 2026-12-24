@@ -995,7 +995,7 @@ JSON fields (optional values are `null`):
   `totals` (`done`, `failed`, `cancelled`, `waiting`, `stuck`, `active`, `queued`,
   `reported_usd`, `cost_partial`).
 - `tasks`: `id`, `key`, `status`, `attempt`, `max_attempts`, `dispatches`, `approval`,
-  `latest_reason`, `latest_detail` (the stored one-line summary of the latest result, redacted),
+  `latest_reason`, `latest_detail` (the stored one-line summary of the latest result, redacted; `null` for a finished task),
   `latest_reported_cost`, `cost_partial`. Cost contains `usd`,
   `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`,
   `unpriced_calls`, and `usage_missing_calls`. Zero-valued cache and call counters

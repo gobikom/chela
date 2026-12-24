@@ -636,6 +636,48 @@ JSON
         assert_eq!(r.cost.usd, None, "{r:?}");
     }
 
+    /// chela#461: a child that fails with its own result keeps that result's summary (the
+    /// cause); with no result the cause is its fatal event; a blank summary is not a cause.
+    #[test]
+    fn t9b_failed_child_keeps_its_cause_in_the_summary() {
+        let result = |summary: &str| {
+            format!(
+                r#"while [ $# -gt 0 ]; do [ "$1" = --result ] && R="$2"; shift; done
+                   echo '{{"status":"error","exit_reason":"startup","exit_code":3,"summary":"{summary}"}}' > "$R"
+                   exit 3"#
+            )
+        };
+        let fatal =
+            r#"echo '{"type":"error","fatal":true,"code":"x","message":"from the log"}' > "$L""#;
+        for (tag, script, reason, summary) in [
+            (
+                "a",
+                result("[provider_auth] no credential"),
+                "startup",
+                "[provider_auth] no credential",
+            ),
+            (
+                "b",
+                logging(&format!("{fatal}\n{}", result(" "))),
+                "startup",
+                "from the log",
+            ),
+            (
+                "c",
+                logging(&format!("{fatal}\nexit 3")),
+                "exit_code",
+                "exited 3 from the log",
+            ),
+        ] {
+            let f = Fixture::new(&format!("k6-t9b{tag}"), &script);
+            let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(9, &spec_for(CALL)));
+            let r = wait_result(&mut worker, &handle);
+            assert_eq!(r.status, WorkerStatus::Error, "{r:?}");
+            assert_eq!((r.exit_reason.as_str(), r.exit_code), (reason, 3), "{r:?}");
+            assert_eq!(r.summary, summary, "{r:?}");
+        }
+    }
+
     /// T10: a child killed by a signal -> `"signal"`, the free text moves to `summary`.
     #[test]
     fn t10_signal_death_maps_to_signal_token() {

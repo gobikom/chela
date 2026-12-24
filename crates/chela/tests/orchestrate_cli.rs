@@ -1247,7 +1247,8 @@ fn orchestrate_failed_dispatch_progress_says_finished() {
 }
 
 /// chela#461 V18, V19: the report shows the stored one-line cause next to the reason, in text
-/// and as `latest_detail`; a credential in it is redacted, and no stored result is `null`.
+/// and as `latest_detail`; a credential in it is redacted; no stored result, or a finished
+/// task, is `null`.
 #[test]
 fn orchestrate_report_shows_the_stored_cause() {
     let sb = Sandbox::new();
@@ -1257,7 +1258,11 @@ fn orchestrate_report_shows_the_stored_cause() {
     let cause = "[provider_auth] no credential available";
     let stored = serde_json::json!({"status": "error", "exit_reason": "startup",
         "summary": format!("{cause}\nkey {secret}")});
-    for (key, result_json) in [("a", Some(stored.to_string())), ("b", None)] {
+    for (key, result_json) in [
+        ("a", Some(stored.to_string())),
+        ("b", None),
+        ("c", Some(r#"{"summary":"all good"}"#.to_string())),
+    ] {
         let mut db = sb.db();
         let mut ledger = Ledger::new(&mut db, &SystemClock);
         ledger
@@ -1278,16 +1283,14 @@ fn orchestrate_report_shows_the_stored_cause() {
             .unwrap()
             .unwrap();
         ledger.start(&leased.lease).unwrap();
-        let reason = "startup".to_string();
-        ledger
-            .complete(
-                &leased.lease,
-                ledger::Outcome::Failed {
-                    reason,
-                    result_json,
-                },
-            )
-            .unwrap();
+        let outcome = match (key, result_json) {
+            ("c", Some(result_json)) => ledger::Outcome::Done { result_json },
+            (_, result_json) => ledger::Outcome::Failed {
+                reason: "startup".to_string(),
+                result_json,
+            },
+        };
+        ledger.complete(&leased.lease, outcome).unwrap();
     }
     let (code, out, err) = sb.run(&["orchestrate", "--report", "rel"]);
     assert_eq!(code, 0, "{err}");
@@ -1306,7 +1309,48 @@ fn orchestrate_report_shows_the_stored_cause() {
     );
     assert!(report["tasks"][1]["latest_detail"].is_null(), "{raw}");
     assert_eq!(report["tasks"][1]["latest_reason"], "startup");
+    // A finished task has a summary too, but it is not a cause: `null`.
+    assert_eq!(report["tasks"][2]["status"], "done", "{raw}");
+    assert!(report["tasks"][2]["latest_detail"].is_null(), "{raw}");
     assert!(!out.contains(&secret) && !raw.contains(&secret), "{out}");
+}
+
+/// chela#461: the real case. A one-task batch on the default in-process worker, in a home whose
+/// configured model has no sign-in: the child stops at startup, and the report names the cause.
+#[test]
+fn orchestrate_report_names_the_cause_of_a_signed_out_start() {
+    let sb = Sandbox::new();
+    let defs = sb.cwd.join(".claude/agents");
+    fs::create_dir_all(&defs).unwrap();
+    fs::write(defs.join("writer.md"), "---\nname: writer\ndescription: Writer fixture\ntools: done\nmodel: sonnet\n---\nUse the fixture tool only.\n").unwrap();
+    fs::write(
+        sb.path("chela-home/config.json"),
+        r#"{"model":"claude-opus-5"}"#,
+    )
+    .unwrap();
+    sb.file(r#"{"key":"a","max_attempts":1,"spec":{"agent":{"subagent_type":"writer","description":"fixture","prompt":"one"}}}"#);
+    let batch = sb.batch.to_str().unwrap();
+    let (code, out, err) = sb.run(&["orchestrate", "--batch", batch]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    let cause = "[provider_auth] no credential available";
+    assert!(
+        out.contains(&format!("  latest reason: startup — {cause}")),
+        "{out}\n{err}"
+    );
+    let (code, fresh, err) = sb.run(&["orchestrate", "--report", "rel"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        fresh.contains(&format!("  latest reason: startup — {cause}")),
+        "{fresh}"
+    );
+    let (code, raw, err) = sb.run(&["orchestrate", "--report", "rel", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let task = &report["tasks"][0];
+    assert_eq!(task["status"], "failed", "{raw}");
+    assert_eq!(task["latest_reason"], "startup", "{raw}");
+    let detail = task["latest_detail"].as_str().expect(&raw);
+    assert!(detail.starts_with(cause), "{detail}");
 }
 
 #[test]
