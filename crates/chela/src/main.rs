@@ -25524,20 +25524,9 @@ mod start_facts_tests {
         assert!(ok("pr-test-analyzer") && ok(&format!("{0}-{0}", "a".repeat(16))));
         assert!(!ok(&"a".repeat(17)) && !ok(&format!("x-{}", "a1".repeat(9))));
         // One made-up name per token format: each has a long run of letters and digits.
-        for (prefix, fill, count) in [
-            ("AIza", "a", 35),
-            ("hf_", "b", 34),
-            ("npm_", "c", 36),
-            ("sk_live_", "d", 24),
-            ("rk_live_", "e", 24),
-            ("gsk_", "f", 48),
-            ("xai-", "g", 40),
-            ("dop_v1_", "h", 50),
-            ("SK", "0", 32),
-            ("pypi-", "i", 50),
-            ("SG.jjjj.", "k", 30),
-        ] {
-            let name = format!("{prefix}{}", fill.repeat(count));
+        let formats = "AIza hf_ npm_ sk_live_ rk_live_ gsk_ xai- dop_v1_ SK pypi- SG.jjjj.";
+        for prefix in formats.split(' ') {
+            let name = format!("{prefix}{}", "a0".repeat(22));
             assert!(!ok(&name), "{name}");
         }
         // The `agent` tool is not offered: nothing is listed.
