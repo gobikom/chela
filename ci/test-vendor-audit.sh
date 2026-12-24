@@ -722,8 +722,18 @@ rm -f "$PT_TREE/runtime/hooks.rs"
 pt_vfrag '| 2026-01-02 | removed:runtime/hooks.rs | DELETE | probe |'
 pt_expect_fail "removed:<module> carrying a verdict word" "support module absent from PATCHES.md: runtime/hooks.rs"
 : > "$PT_TREE/runtime/hooks.rs"
+# chela#164 430.1: the change cell must be EXACTLY one bare verdict token; extra words, a
+# negation or bold around it grant nothing.
 pt_vfrag '| 2026-01-02 | runtime/hooks.rs | verdict: DELETE (call sites stripped) | probe |'
-if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d (b): an exact module token with a whole-word verdict must satisfy the verdict check"; pt_run; exit 1; fi
+pt_expect_fail "a verdict word with extra words around it in the change cell" "support module absent from PATCHES.md: runtime/hooks.rs"
+pt_vfrag '| 2026-01-02 | runtime/hooks.rs | not a DELETE | probe |'
+pt_expect_fail "a negated verdict (not a DELETE)" "support module absent from PATCHES.md: runtime/hooks.rs"
+pt_vfrag '| 2026-01-02 | runtime/hooks.rs | DELETE? | probe |'
+pt_expect_fail "a verdict word with punctuation (DELETE?)" "support module absent from PATCHES.md: runtime/hooks.rs"
+pt_vfrag '| 2026-01-02 | runtime/hooks.rs | **DELETE** | probe |'
+pt_expect_fail "a bold verdict in a fragment (fragments take the bare token only)" "support module absent from PATCHES.md: runtime/hooks.rs"
+pt_vfrag '| 2026-01-02 | runtime/hooks.rs | DELETE | probe |'
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d (b): an exact module token with an exact verdict change cell must satisfy the verdict check"; pt_run; exit 1; fi
 # Dates follow the legacy reader's 20xx rule.
 pt_vfrag '| 1999-01-02 | vendor/MANIFEST.md | runtime/hooks.rs DELETE | probe |'
 pt_expect_fail "a 1999 date" "not a '| YYYY-MM-DD"
@@ -800,8 +810,8 @@ rm -rf "$PT_TREE/.git" "$PT_TREE/probe"
 pt_reset
 
 # Round 3 (r427a M1): a fragment grants a dated entry only to a file named by EXACT path in a
-# plain (non-removed:) token; legacy PATCHES.md rows keep substring matching. Drop every dated row
-# for usage.rs from PATCHES.md, then try to satisfy the check from a fragment.
+# plain (non-removed:) token (and, since chela#164 c4.2, so does a legacy PATCHES.md row). Drop
+# every dated row for usage.rs from PATCHES.md, then try to satisfy the check from a fragment.
 UF=crates/chela-context/src/usage.rs
 pt_usage_reset() {
   pt_reset
@@ -838,6 +848,141 @@ pt_reset; rm -rf "$PT_TREE/patches.d"; printf 'x\n' > "$PT_TREE/patches.d"; pt_e
 pt_reset; rm -rf "$PT_TREE/patches.d"; mkdir "$PT_TREE/real-dir"; ln -s real-dir "$PT_TREE/patches.d"; pt_expect_fail "patches.d as a symlink" "is not a plain directory"
 rm -f "$PT_TREE/patches.d"
 
+# 7k. chela#164 P13. Every case below failed on main before this change (red runs logged with the
+#     PR). (A) legacy dated rows count by exact file-cell token; (B) legacy verdicts are read from
+#     verdict tables only, exact module cell, Verdict cell exactly one allowed token; (D) caps on
+#     number digits, fragment bytes and fragment count; (E) no fragment dated after today (UTC,
+#     runner clock, one day of skew), the clock faked with a `date` stub on PATH so the case does
+#     not depend on the real date and the audit needs no override knob; (F) a fragment is read
+#     once, so content swapped after validation is never what gets merged.
+p13_append() { printf '%s\n' "$1" >> "$PT_TREE/PATCHES.md"; }
+# (A) Legacy dated rows: exact token, not substring.
+pt_usage_reset; p13_append "| 2026-01-02 | $UF.old | c | w |"
+pt_expect_fail "a legacy row naming usage.rs.old (prefix of the token)" "no dated PATCHES entry: $UF"
+pt_usage_reset; p13_append "| 2026-01-02 | vendor/MANIFEST.md | touches $UF | w |"
+pt_expect_fail "a legacy row naming usage.rs only in its change cell" "no dated PATCHES entry: $UF"
+pt_usage_reset; p13_append "| 2026-01-02 | x/$UF | c | w |"
+pt_expect_fail "a legacy row naming x/usage.rs (suffix match)" "no dated PATCHES entry: $UF"
+pt_usage_reset; p13_append "| 2026-01-02 | NOTICE, $UF | c | w |"
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: 7k (A): a legacy row whose file cell lists usage.rs exactly must satisfy the dated check"; pt_run; exit 1; fi
+# (B) Legacy verdicts: the runtime/hooks.rs row of the verdict table, mutated one cell at a time.
+P13_HOOKS='| runtime/hooks.rs | 349 | conversation | **DELETE** | — (call sites stripped) |'
+p13_hooks() { # $1 = replacement line ('' deletes the row); $2 = optional line appended at the end
+  pt_reset
+  python3 - "$PT_TREE/PATCHES.md" "$P13_HOOKS" "$1" "${2:-}" <<'PY'
+import sys
+p, old, new, extra = sys.argv[1:5]
+lines = open(p, encoding="utf-8").read().split("\n")
+if lines.count(old) != 1: sys.exit("7k (B): the runtime/hooks.rs verdict row is not in PATCHES.md exactly once")
+i = lines.index(old)
+if new: lines[i] = new
+else: del lines[i]
+if extra: lines.append(extra)
+open(p, "w", encoding="utf-8").write("\n".join(lines))
+PY
+}
+p13_hooks '| runtime/hooks.rs | 349 | conversation | not a **DELETE** | — (call sites stripped) |'
+pt_expect_fail "a negated legacy verdict (not a **DELETE**)" "no verdict on that line: runtime/hooks.rs"
+p13_hooks '| runtime/hooks.rs | 349 | conversation | **DELETE** (maybe) | — (call sites stripped) |'
+pt_expect_fail "extra words after a legacy verdict" "no verdict on that line: runtime/hooks.rs"
+p13_hooks '| runtime/hooks.rs | 349 | conversation | **DELETED** | — (call sites stripped) |'
+pt_expect_fail "DELETED in the legacy Verdict cell" "no verdict on that line: runtime/hooks.rs"
+p13_hooks '| runtime/hooks.rs | 349 | DELETE | **TBD** | — (call sites stripped) |'
+pt_expect_fail "a verdict word in a non-Verdict column" "no verdict on that line: runtime/hooks.rs"
+p13_hooks '| runtime/hooks.rs | 349 | conversation | **COPY (renamed)** | — (call sites stripped) |'
+pt_expect_fail "a qualifier outside the closed list" "no verdict on that line: runtime/hooks.rs"
+p13_hooks '| runtime/hooks.rs (old) | 349 | conversation | **DELETE** | — |'
+pt_expect_fail "the module only as a prefix of the first cell" "support module absent from PATCHES.md: runtime/hooks.rs"
+p13_hooks '| xruntime/hooks.rs | 349 | conversation | **DELETE** | — |'
+pt_expect_fail "the module only as a suffix of the first cell" "support module absent from PATCHES.md: runtime/hooks.rs"
+p13_hooks '| runtime/hooks.rs | 349 | conversation | **DELETE** | — | extra |'
+pt_expect_fail "a verdict row with a stray extra cell" "support module absent from PATCHES.md: runtime/hooks.rs"
+p13_hooks '' 'Prose: runtime/hooks.rs is a DELETE.'
+pt_expect_fail "module and verdict only in prose" "support module absent from PATCHES.md: runtime/hooks.rs"
+p13_hooks '' '| 2026-01-02 | runtime/hooks.rs | DELETE | w |'
+pt_expect_fail "module and verdict in a dated row, not a verdict table" "support module absent from PATCHES.md: runtime/hooks.rs"
+p13_hooks '| runtime/hooks.rs | 349 | conversation | DELETE | — (call sites stripped) |'
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: 7k (B): a bare DELETE in the Verdict cell must count"; pt_run; exit 1; fi
+p13_hooks '| runtime/hooks.rs | 349 | conversation | **COPY (partial)** | — (call sites stripped) |'
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: 7k (B): **COPY (partial)** in the Verdict cell must count"; pt_run; exit 1; fi
+# (D) Caps.
+pt_frag 1234567-seven.md "$GOOD_ROW\n"; pt_expect_fail "a 7-digit number" "the number has more than 6 digits"
+pt_frag 99999999999999999999-huge.md "$GOOD_ROW\n"; pt_expect_fail "a number that overflows bash arithmetic" "the number has more than 6 digits"
+pt_frag 123456-six.md "$GOOD_ROW\n"
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: 7k (D): a 6-digit number must pass"; pt_run; exit 1; fi
+p13_sized() { # $1 = total bytes of the fragment (newline included)
+  local pre='| 2026-01-02 | vendor/MANIFEST.md | ' post=' | w |' fill
+  fill=$(head -c $(($1 - ${#pre} - ${#post} - 1)) < /dev/zero | tr '\0' 'a')
+  pt_reset; mkdir -p "$PT_TREE/patches.d"; printf '%s%s%s\n' "$pre" "$fill" "$post" > "$PT_TREE/patches.d/9300-sized.md"
+  [ "$(wc -c < "$PT_TREE/patches.d/9300-sized.md")" -eq "$1" ] || { echo "SELF-TEST FAIL: 7k (D): could not build a $1-byte fragment"; exit 1; }
+}
+p13_sized 4097; pt_expect_fail "a 4097-byte fragment" "is larger than 4096 bytes"
+p13_sized 4096
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: 7k (D): a 4096-byte fragment must pass"; pt_run; exit 1; fi
+pt_reset; mkdir -p "$PT_TREE/patches.d"
+for i in $(seq 1 1001); do printf '%s\n' "$GOOD_ROW" > "$PT_TREE/patches.d/$((20000 + i))-n.md"; done
+pt_expect_fail "1001 fragments" "more than the cap of 1000"
+pt_reset
+# (E) Future dates. Real clock first: 2099-12-31 is after today until 2099.
+pt_frag 9400-future.md '| 2099-12-31 | vendor/MANIFEST.md | c | w |\n'; pt_expect_fail "a fragment dated 2099-12-31" "is in the future"
+mk_tmp_dir P13_BIN
+# shellcheck disable=SC2016  # the stub expands $P13_FAKE_TODAY when it runs, not here
+printf '#!/bin/sh\nprintf "%%s\\n" "$P13_FAKE_TODAY"\n' > "$P13_BIN/date"; chmod +x "$P13_BIN/date"
+p13_clock() { # $1 = fake today, $2 = fragment date, $3 = pass|fail
+  local rc=0 out
+  # Without the real fragments: their dates are real-clock dates, unrelated to the fake today.
+  pt_reset; rm -rf "$PT_TREE/patches.d"; mkdir "$PT_TREE/patches.d"
+  printf '| %s | vendor/MANIFEST.md | c | w |\n' "$2" > "$PT_TREE/patches.d/9400-clock.md"
+  out=$(cd "$PT_TREE" && P13_FAKE_TODAY=$1 PATH="$P13_BIN:$PATH" scripts/vendor-audit.sh 2>&1) || rc=$?
+  if [ "$3" = pass ] && [ "$rc" -ne 0 ]; then echo "SELF-TEST FAIL: 7k (E): today $1, a row dated $2 must pass"; printf '%s\n' "$out" | tail -5; exit 1; fi
+  if [ "$3" = fail ] && { [ "$rc" -eq 0 ] || ! grep -qF "$2 is in the future" <<<"$out"; }; then
+    echo "SELF-TEST FAIL: 7k (E): today $1, a row dated $2 must fail as future, got rc=$rc"; printf '%s\n' "$out" | tail -5; exit 1
+  fi
+}
+p13_clock 2026-06-15 2026-06-15 pass; p13_clock 2026-06-15 2026-06-16 pass; p13_clock 2026-06-15 2026-06-17 fail
+p13_clock 2026-12-31 2027-01-01 pass; p13_clock 2026-12-31 2027-01-02 fail
+p13_clock 2028-02-28 2028-02-29 pass; p13_clock 2028-02-28 2028-03-01 fail
+p13_clock 2028-02-28 2029-02-28 fail
+pt_frag 9400-clock.md "$GOOD_ROW\n"
+for p13_bad in garbage 2026-13-01 ''; do
+  p13_out=$(cd "$PT_TREE" && P13_FAKE_TODAY=$p13_bad PATH="$P13_BIN:$PATH" scripts/vendor-audit.sh 2>&1) && p13_rc=0 || p13_rc=$?
+  if [ "$p13_rc" -eq 0 ] || ! grep -qF "cannot read today's UTC date" <<<"$p13_out"; then
+    echo "SELF-TEST FAIL: 7k (E): a clock reading '$p13_bad' must fail closed"; printf '%s\n' "$p13_out" | tail -5; exit 1
+  fi
+done
+pt_reset
+# (F) Read once. A `git` stub swaps the fragment's bytes on the audit's first git call after it
+#     read the fragment (the history probe in the fragment check), to a row naming usage.rs. The
+#     validated row names vendor/MANIFEST.md, so a dated entry for usage.rs may only come from a
+#     second read of the file.
+P13_REAL_GIT=$(command -v git)
+mk_tmp_dir P13_GIT_BIN
+cat > "$P13_GIT_BIN/git" <<'SH'
+#!/bin/sh
+if [ "$1" = rev-parse ] && [ "$2" = --is-shallow-repository ] && [ ! -e "$P13_SWAP_DONE" ]; then
+  : > "$P13_SWAP_DONE"; printf '%s\n' "$P13_SWAP_ROW" > "$P13_SWAP_FILE"
+fi
+exec "$P13_REAL_GIT" "$@"
+SH
+chmod +x "$P13_GIT_BIN/git"
+pt_usage_reset
+: > "$PT_TREE/p13-seed.txt"
+if ! { "${PT_GIT[@]}" init -q . && "${PT_GIT[@]}" add p13-seed.txt && "${PT_GIT[@]}" commit -q -m seed; }; then
+  echo "SELF-TEST FAIL: 7k (F): could not build the probe repository"; exit 1
+fi
+# Only the probe fragment, so the stub's first `git rev-parse` call is the one after ITS read.
+rm -rf "$PT_TREE/patches.d"; mkdir "$PT_TREE/patches.d"
+printf '%s\n' '| 2026-01-02 | vendor/MANIFEST.md | c | w |' > "$PT_TREE/patches.d/9500-swap.md"
+p13_rc=0
+p13_out=$(cd "$PT_TREE" && P13_REAL_GIT=$P13_REAL_GIT P13_SWAP_DONE="$P13_GIT_BIN/done" P13_SWAP_FILE="$PT_TREE/patches.d/9500-swap.md" \
+  P13_SWAP_ROW="| 2026-01-02 | $UF | c | w |" PATH="$P13_GIT_BIN:$PATH" scripts/vendor-audit.sh 2>&1) || p13_rc=$?
+[ -e "$P13_GIT_BIN/done" ] || { echo "SELF-TEST FAIL: 7k (F): the swap never ran, so this case tested nothing"; exit 1; }
+if [ "$p13_rc" -eq 0 ] || ! grep -qF "no dated PATCHES entry: $UF" <<<"$p13_out"; then
+  echo "SELF-TEST FAIL: 7k (F): a fragment swapped after validation must not supply a dated entry (rc=$p13_rc)"; printf '%s\n' "$p13_out" | tail -5; exit 1
+fi
+rm -rf "$PT_TREE/.git" "$PT_TREE/p13-seed.txt"
+pt_reset
+
 # 8. Clean tree must pass both the audit and the digest binding.
 rm -f "$BACKUP" "$BLOBS_BACKUP"; trap 'cleanup_tmp_dirs' EXIT
 rm -f "$STRAY"
@@ -871,4 +1016,4 @@ if [ "$DIGEST_ANCHOR_AVAILABLE" = 1 ]; then
 else
   DIGEST_VERDICT="digest binding NOT EXERCISED on this run (no anchor available locally — cases 3 and 8 skipped, see the note above)"
 fi
-echo "SELF-TEST ok: vendor audit catches tampered copies, unmapped files, an empty recorded list, an empty crates tree, a perturbed COPY destination (PRISTINE stays green), a missing COPY destination, a patches.d fragment that is malformed (two rows, header, bad date, extra cell, tab, CR, NUL, missing file, bad or duplicate number, symlink, subdirectory) while rows split into fragments audit identically to the same rows in PATCHES.md, a COPY row citing a missing upstream source, a COPY row with a blank source column, a COPY row re-pointed outside the vendor snapshot (prefix rejection), a COPY row source containing a traversal segment (dedicated *..* rejection), a COPY row with BOTH columns blank, and a tree with zero COPY rows; ${DIGEST_VERDICT}; clean tree passes"
+echo "SELF-TEST ok: vendor audit catches tampered copies, unmapped files, an empty recorded list, an empty crates tree, a perturbed COPY destination (PRISTINE stays green), a missing COPY destination, a patches.d fragment that is malformed (two rows, header, bad date, extra cell, tab, CR, NUL, missing file, bad or duplicate number, symlink, subdirectory, over-long number, over-size, too many, future-dated, swapped after validation), legacy verdict and dated rows read by exact cell (no negation, no extra words) while rows split into fragments audit identically to the same rows in PATCHES.md, a COPY row citing a missing upstream source, a COPY row with a blank source column, a COPY row re-pointed outside the vendor snapshot (prefix rejection), a COPY row source containing a traversal segment (dedicated *..* rejection), a COPY row with BOTH columns blank, and a tree with zero COPY rows; ${DIGEST_VERDICT}; clean tree passes"
