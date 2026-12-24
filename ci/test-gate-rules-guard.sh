@@ -297,9 +297,15 @@ for v in Scripts/Gate-Rules-Guard.sh CI/test-gate-rules-guard.sh .GitHub/workflo
   head=$(raw_commit "$v")
   expect_reject "a case variant $v" "$v" "$head"
 done
-for v in $'.claude/\xc5\xbfkills/gate/rules/x.yaml' $'.codex/sk\xc4\xb1lls/gate/SKILL.md'; do
-  head=$(raw_commit "$v")
-  expect_reject "a Unicode-fold variant of gate/${v##*/gate/}" "gate/${v##*/gate/}" "$head"
+# Round 2: any non-ASCII name counts (APFS also folds U+00DF, U+1E9E and the U+FB00-FB06
+# ligatures; zero-width code points are invisible), as does a component ending in `.` or a
+# space (Win32 drops them). Each needle is an ASCII part of the %q-escaped name.
+for v in $'.claude/\xc5\xbfkills/gate/rules/x.yaml|gate/rules/x.yaml' $'.codex/sk\xc4\xb1lls/gate/SKILL.md|gate/SKILL.md' \
+         $'ci/te\xef\xac\x86-gate-rules-guard.sh|-gate-rules-guard.sh' $'.github/work\xef\xac\x82ows/gate-rules-guard.yml|ows/gate-rules-guard.yml' \
+         $'scripts/gate-rules-guard.sh\xe2\x80\x8b|scripts/gate-rules-guard.sh' 'scripts/gate-rules-guard.sh.|scripts/gate-rules-guard.sh' \
+         '.claude/skills/gate /SKILL.md|SKILL.md'; do
+  head=$(raw_commit "${v%|*}")
+  expect_reject "an alias name (${v#*|})" "${v#*|}" "$head"
 done
 
 # 10c. The gate directory turned into a symlink shows up as the bare path `.claude/skills/gate`

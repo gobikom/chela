@@ -55,6 +55,10 @@
 # string comparison, so there is no "no match" exit status to confuse with "grep failed".
 # Operates on the git repository in the CURRENT directory.
 set -euo pipefail
+# Byte semantics for every match and fold below (#164 c3.1 round 2): `${x,,}` and glob classes
+# follow LC_CTYPE, so without this the verdict would depend on the runner's locale (a Turkic
+# locale lowercases `I` to U+0131; a UTF-8 one folds U+212A to `k`, C does not).
+export LC_ALL=C
 
 usage() { echo "usage: gate-rules-guard.sh <base-ref> <head-ref>   (env HAS_LABEL=true|false)" >&2; exit 2; }
 [ $# -eq 2 ] || usage
@@ -81,25 +85,39 @@ LABEL='gate-rules-change'
 # The guard's own files. A change to any of them is a change to what gets gated. Matched
 # whole — `scripts/gate-rules-guard.sh.bak` or `docs/scripts/gate-rules-guard.sh` is not one.
 GUARDED_FILES=(scripts/gate-rules-guard.sh ci/test-gate-rules-guard.sh .github/workflows/gate-rules-guard.yml)
-# fold_path <path>: sets FOLDED to the name as a case-insensitive filesystem sees it (#164
-# c3.1). On a default macOS or Windows checkout `Tools/local-gates.sh` IS tools/local-gates.sh,
-# so an exact compare lets the variant through. ASCII case is folded, and so are the three
-# non-ASCII letters that land on an ASCII one there: U+017F long s (APFS s, NTFS S), U+212A
-# Kelvin sign (APFS k) and U+0131 dotless i (NTFS I). Folding more than a filesystem does only
-# adds paths to the guarded set: fail closed. Kept byte-identical in ci-integrity-guard.sh
+# fold_path <path>: sets FOLDED to the path with ASCII A-Z folded to a-z (LC_ALL=C above makes
+# `,,` ASCII-only). A default macOS or Windows checkout is case-insensitive, so `Tools/local-gates.sh`
+# IS tools/local-gates.sh there and an exact compare would let the variant through (#164 c3.1).
+# Non-ASCII aliases are not folded here, see is_alias_name. Kept byte-identical in both guards
 # (ci/test-ci-integrity-guard.sh asserts it).
 fold_path() {
-  FOLDED=${1//$'\xc5\xbf'/s}
-  FOLDED=${FOLDED//$'\xe2\x84\xaa'/k}
-  FOLDED=${FOLDED//$'\xc4\xb1'/i}
-  FOLDED=${FOLDED,,}
+  FOLDED=${1,,}
+}
+# is_alias_name <path>: true when a checkout may map the name onto a different, possibly
+# guarded, file, so the path counts as guarded whatever it is called. Fail closed by structure,
+# not by a per-character list (round 1 listed three letters; APFS also folds U+00DF, U+1E9E and the
+# U+FB00-FB06 ligatures, so `ci/te<U+FB06>-loc-gate.sh` is ci/test-loc-gate.sh on a Mac):
+#   - any non-ASCII byte (Unicode case folding and normalisation, HFS+ ignorable and other
+#     zero-width code points). main tracks no non-ASCII path, so ordinary PRs never hit it.
+#   - a component ending in `.` or a space (Win32 drops those: `PATCHES.md.` is PATCHES.md).
+# Not covered: Windows 8.3 short names (`TOOLS~1`). Kept byte-identical in both guards.
+is_alias_name() {
+  case "$1" in *[![:ascii:]]*) return 0 ;; esac
+  case "$1/" in *[.\ ]/*) return 0 ;; esac
+  return 1
 }
 # Own files compared case-folded too: `Scripts/Gate-Rules-Guard.sh` is the guard on a
 # case-insensitive checkout.
+FOLDED_FILES=()
+fold_guarded_files() {
+  local g
+  for g in "${GUARDED_FILES[@]}"; do fold_path "$g"; FOLDED_FILES+=("$FOLDED"); done
+}
+fold_guarded_files
 is_guarded_file() {
-  local g f
-  fold_path "$1"; f=$FOLDED
-  for g in "${GUARDED_FILES[@]}"; do fold_path "$g"; [ "$f" = "$FOLDED" ] && return 0; done
+  local g
+  fold_path "$1"
+  for g in "${FOLDED_FILES[@]}"; do [ "$FOLDED" = "$g" ] && return 0; done
   return 1
 }
 # LIMIT 4: no hooks, no fsmonitor, on every git call this script makes.
@@ -116,7 +134,7 @@ fi
 # the repo root and any nesting) — no root stripping. Why any depth: a repo-local Claude
 # plugin source (`plugins/<n>/skills/gate/`, activated by `.claude-plugin/marketplace.json`
 # `source:`) and the tree behind a symlinked agent root both sit deeper than one component
-# (#470 round 4). Arms, all case-insensitive (fold_path):
+# (#470 round 4). Arms, all case-insensitive (fold_path; alias names are caught before this):
 #   …/skills/<gate-skill>/…  and the bare …/skills/<gate-skill>   (directory → symlink swap)
 #   …/skills | commands | command | prompts | prompt   bare containers (container → symlink)
 #   …/{commands,command,prompts,prompt}/**/<basename gate*>   any depth, any extension
@@ -171,7 +189,7 @@ MATCHED=()
 TOTAL=0
 while IFS= read -r -d '' path; do
   TOTAL=$((TOTAL + 1))
-  if is_gate_path "$path" || is_guarded_file "$path" || is_shallow_symlink "$path"; then MATCHED+=("$path"); fi
+  if is_alias_name "$path" || is_gate_path "$path" || is_guarded_file "$path" || is_shallow_symlink "$path"; then MATCHED+=("$path"); fi
 done < "$LIST"
 
 if [ "${#MATCHED[@]}" -eq 0 ]; then
@@ -187,6 +205,8 @@ fi
 
 echo "GATE-RULES-GUARD FAIL: this PR changes the gate that constrains this repo ($GATE_PREFIX_LIST or the guard itself) without the '$LABEL' label:"
 printf '    %q\n' "${MATCHED[@]}"
+echo "  (A non-ASCII name, or a path component ending in '.' or a space, always counts: a checkout"
+echo "  can map it onto a gated file.)"
 echo "  Gate rules and the code that enforces them are config that constrains the executor. A"
 echo "  change to them must be visible as such on the PR, not ride along in an unrelated diff."
 echo "  Either:"
