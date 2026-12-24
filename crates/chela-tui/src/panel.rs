@@ -236,6 +236,29 @@ mod tests {
         );
     }
 
+    /// A text from chela cannot pass for the panel's own glyphs: a selection mark, an
+    /// escape bracket or a line break in it is shown as a code point, in every cell.
+    #[test]
+    fn text_from_chela_is_shown_in_the_escaped_form() {
+        let _g = events::display_test_lock();
+        let fake = "▸ a ⟨U+0041⟩\nb";
+        let mut live = Live::default();
+        live.agent_runs = vec![run("c1", fake, fake, "", None)];
+        live.agent_runs[0].model = fake.into();
+        live.agent_defs = listed3(&[("plain", fake, fake)]);
+        live.skills = listed3(&[("plain", fake, fake)]);
+        let e = "⟨U+25B8⟩ a ⟨U+27E8⟩U+0041⟨U+27E9⟩⟨U+000A⟩b";
+        let rows = shown_rows(&mut Panel::default(), &live, 400, 6);
+        assert_eq!(rows[0].trim_end(), format!("▸ {e}  {e}  {e}"));
+        assert_eq!(rows[1], format!("  plain  definition · {e}  {e}"));
+        let mut panel = Panel {
+            tab: SKILLS,
+            selected: 0,
+        };
+        let rows = shown_rows(&mut panel, &live, 400, 6);
+        assert_eq!(rows, [format!("▸ plain  {e}  {e}")]);
+    }
+
     /// The Skills tab lists what the slash list offers, with its source: a skill named
     /// like a command, or like an earlier skill, is not there.
     #[test]
