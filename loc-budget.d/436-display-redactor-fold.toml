@@ -1,3 +1,3 @@
-# chela#436 and chela#52 ANSI/TAB splits (loc_bump): the display redactor finds credential shapes and known values on a terminal-folded form (ESC/CSI/OSC/DCS/APC/C1 sequences and invisible chars deleted, a line break joined only after an incomplete credential) in all five display sinks, and StreamingRedactor holds a last line that ends in a credential opener. Measured with scripts/loc-gate.sh on base 179c2f58 plus this change: chela-context 12513 to 12777; chela unchanged (test-only edit).
+# chela#436 and chela#52 ANSI/TAB splits (loc_bump): the display redactor finds credential shapes and known values on a terminal-folded form (ESC/CSI/OSC/DCS/APC/C1 sequences and invisible chars deleted, a line break joined only after an incomplete credential) in all five display sinks, and StreamingRedactor holds a last line that ends in a credential opener or inside an open terminal sequence, folding each delta once. Measured with scripts/loc-gate.sh on base 179c2f58 plus this change: chela-context 12513 to 12892; chela unchanged (test-only edit).
 [budgets]
-chela-context = 264
+chela-context = 379

@@ -1,8 +1,8 @@
 use chela_transport::main_compat;
 pub use chela_transport::scrub::pattern_scrub;
 use chela_transport::scrub::{
-    current_only, flat_block_spans, is_marker_label, is_pattern_label, only_rules, pattern_spans,
-    replace_spans, spans_by_alignment, Only, Span,
+    credential_prefix_tail, credential_spans, current_only, flat_block_spans, is_marker_label,
+    is_pattern_label, only_rules, pattern_spans, replace_spans, spans_by_alignment, Only, Span,
 };
 use chela_transport::text::{joined_keeps, sanitize_one_line, separator_forms, Preview};
 use std::cell::Cell;
@@ -202,8 +202,42 @@ fn is_break(c: char) -> bool {
 fn open_credential_start(text: &str) -> Option<usize> {
     let token = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
     let run = text.bytes().rev().take(32).take_while(token).count();
-    (text.len() - run..text.len().saturating_sub(1))
-        .find(|&k| chela_transport::scrub::credential_prefix_tail(&text[k..]) == Some(0))
+    let b = text.as_bytes();
+    // Only a suffix whose first two bytes can begin a credential can be one (the pairs
+    // `credential_prefix_tail` itself reports, plus `-` for a cut `-----BEGIN`); text
+    // without one costs no matcher pass.
+    let mut starts = (text.len() - run..text.len().saturating_sub(1))
+        .filter(|&k| b[k] == b'-' || opener_pairs()[usize::from(b[k]) << 8 | usize::from(b[k + 1])])
+        .peekable();
+    let first = *starts.peek()?;
+    // A suffix that holds a whole match is not incomplete: start one past the last match.
+    let past = credential_spans(&text[first..])
+        .iter()
+        .map(|s| first + s.range.start + 1)
+        .max()
+        .unwrap_or(first);
+    starts.find(|&k| k >= past && credential_prefix_tail(&text[k..]) == Some(0))
+}
+
+/// The byte pairs (`b0 << 8 | b1`) a credential opener can start with, read once from
+/// [`credential_prefix_tail`] over every pair of token bytes.
+fn opener_pairs() -> &'static [bool] {
+    static PAIRS: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
+    PAIRS.get_or_init(|| {
+        let token: Vec<u8> = (0..=255u8)
+            .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            .collect();
+        let mut pairs = vec![false; 1 << 16];
+        for &x in &token {
+            for &y in &token {
+                let pair = [x, y];
+                let text = std::str::from_utf8(&pair).expect("ascii");
+                pairs[usize::from(x) << 8 | usize::from(y)] =
+                    credential_prefix_tail(text) == Some(0);
+            }
+        }
+        pairs
+    })
 }
 
 /// chela#436: the end of the terminal string sequence (OSC to BEL or ST, DCS/SOS/PM/APC to
@@ -228,10 +262,12 @@ fn string_end(b: &[u8], from: usize, bel: bool, memo: &mut Memo) -> Option<usize
 type Memo = Option<(usize, Option<(usize, usize)>)>;
 
 /// chela#436: the byte length of the terminal control sequence at `i` (ESC or a C1
-/// introducer, ECMA-48 shapes), `None` when none starts there. An unterminated sequence is
-/// its introducer alone, so the text after it stays in the folded form.
-fn sequence_len(b: &[u8], i: usize, memo: &mut [Memo; 2]) -> Option<usize> {
+/// introducer, ECMA-48 shapes) and whether it runs to the end of `b` unfinished (more text
+/// could still finish it); `None` when none starts there. An unfinished sequence is its
+/// introducer alone, so the text after it stays in the folded form.
+fn sequence_len(b: &[u8], i: usize, memo: &mut [Memo; 2]) -> Option<(usize, bool)> {
     let (kind, body) = match (b[i], b.get(i + 1).copied()) {
+        (0x1b, None) => return Some((1, true)),
         (0x1b, Some(b'[')) | (0xc2, Some(0x9b)) => (b'[', i + 2),
         (0x1b, Some(b']')) | (0xc2, Some(0x9d)) => (b']', i + 2),
         (0x1b, Some(b'P' | b'X' | b'^' | b'_')) | (0xc2, Some(0x90 | 0x98 | 0x9e | 0x9f)) => {
@@ -241,7 +277,7 @@ fn sequence_len(b: &[u8], i: usize, memo: &mut [Memo; 2]) -> Option<usize> {
         _ => return None,
     };
     let at = |j: usize, lo: u8, hi: u8| b.get(j).is_some_and(|c| (lo..=hi).contains(c));
-    let end = match kind {
+    let (end, open) = match kind {
         b'[' | b' ' => {
             let mut j = body;
             while kind == b'[' && at(j, 0x30, 0x3f) {
@@ -251,15 +287,22 @@ fn sequence_len(b: &[u8], i: usize, memo: &mut [Memo; 2]) -> Option<usize> {
                 j += 1;
             }
             let lo = if kind == b'[' { 0x40 } else { 0x30 };
-            at(j, lo, 0x7e).then_some(j + 1)
+            (at(j, lo, 0x7e).then_some(j + 1), j >= b.len())
         }
-        b']' => string_end(b, body, true, &mut memo[0]),
-        _ => string_end(b, body, false, &mut memo[1]),
+        b']' => {
+            let end = string_end(b, body, true, &mut memo[0]);
+            (end, end.is_none())
+        }
+        _ => {
+            let end = string_end(b, body, false, &mut memo[1]);
+            (end, end.is_none())
+        }
     };
-    Some(end.unwrap_or(body) - i)
+    Some((end.unwrap_or(body) - i, open))
 }
 
 /// chela#436: the terminal-folded form of a text and where each of its bytes came from.
+#[derive(Debug, Clone, Default)]
 struct Folded {
     text: String,
     /// `at[i]`: the source byte of folded byte `i`.
@@ -269,44 +312,96 @@ struct Folded {
     joints: Vec<usize>,
 }
 
+/// chela#436: a [`folded_form`] scan that can resume (a [`StreamingRedactor`] folds each
+/// delta once): the form so far, the source bytes read, and the last line-break decision.
+#[derive(Debug, Clone, Default)]
+struct FoldScan {
+    f: Folded,
+    pos: usize,
+    /// `(folded length, open credential start)` at the last line break read.
+    open: Option<(usize, Option<usize>)>,
+}
+
+/// An unfinished sequence with more than this many bytes after it is read as finished.
+const OPEN_SEQUENCE_MAX: usize = 4096;
+
+impl FoldScan {
+    /// Read `text` from where the last call stopped up to `upto` (a sequence may run past
+    /// it). With `hold`, stop before a sequence that `text` ends inside of, unless more than
+    /// [`OPEN_SEQUENCE_MAX`] bytes follow it, and return where it starts.
+    fn run(&mut self, text: &str, upto: usize, all_breaks: bool, hold: bool) -> Option<usize> {
+        let b = text.as_bytes();
+        let mut memo = [None; 2];
+        let (f, mut open) = (&mut self.f, self.open);
+        let mut i = self.pos;
+        let mut stop = None;
+        while i < upto {
+            let Some(c) = text[i..].chars().next() else {
+                break;
+            };
+            let (len, kept, joint) = match sequence_len(b, i, &mut memo) {
+                Some((_, true)) if hold && text.len() - i <= OPEN_SEQUENCE_MAX => {
+                    stop = Some(i);
+                    break;
+                }
+                Some((len, _)) => (len, false, false),
+                None if is_break(c) => {
+                    let joins = all_breaks || {
+                        let n = f.text.len();
+                        let start = match open {
+                            Some((at, start)) if at == n => start,
+                            _ => open_credential_start(&f.text),
+                        };
+                        open = Some((n, start));
+                        start.is_some()
+                    };
+                    (c.len_utf8(), !joins, false)
+                }
+                None => (c.len_utf8(), joined_keeps(c), true),
+            };
+            if kept {
+                f.text.push_str(&text[i..i + len]);
+                f.at.extend(i..i + len);
+            } else if joint && f.joints.last() != Some(&f.text.len()) {
+                f.joints.push(f.text.len());
+            }
+            i += len;
+        }
+        (self.pos, self.open) = (i, open);
+        stop
+    }
+
+    /// Keep only the last `keep` bytes or so of the form (whole chars).
+    fn trim(&mut self, keep: usize) {
+        if self.f.text.len() > 2 * keep {
+            let mut cut = self.f.text.len() - keep;
+            while !self.f.text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.f.text.drain(..cut);
+            self.f.at.drain(..cut);
+            self.f.joints.clear();
+            self.open = None;
+        }
+    }
+
+    /// The form of the source before `end`, and where each byte came from.
+    fn before(&self, end: usize) -> (&str, &[usize]) {
+        let n = self.f.at.partition_point(|at| *at < end);
+        (&self.f.text[..n], &self.f.at[..n])
+    }
+}
+
 /// chela#436 (#52 ANSI/TAB splits): `text` as a terminal shows it joined: every terminal
 /// control sequence (CSI, OSC, DCS/SOS/PM/APC, two-byte ESC, their C1 forms) and every char
 /// [`joined_keeps`] drops are deleted; a line break ([`is_break`]) is deleted when
 /// `all_breaks`, else only while the text before it ends in an incomplete credential.
 fn folded_form(text: &str, all_breaks: bool) -> Folded {
-    let b = text.as_bytes();
-    let mut f = Folded {
-        text: String::with_capacity(text.len()),
-        at: Vec::with_capacity(text.len()),
-        joints: Vec::new(),
-    };
-    let (mut memo, mut open) = ([None; 2], None::<(usize, bool)>);
-    let mut i = 0;
-    while let Some(c) = text[i..].chars().next() {
-        let (len, kept, joint) = match sequence_len(b, i, &mut memo) {
-            Some(len) => (len, false, false),
-            None if is_break(c) => {
-                let joins = all_breaks || {
-                    let len = f.text.len();
-                    let joins = open
-                        .filter(|o| o.0 == len)
-                        .map_or_else(|| open_credential_start(&f.text).is_some(), |o| o.1);
-                    open = Some((len, joins));
-                    joins
-                };
-                (c.len_utf8(), !joins, false)
-            }
-            None => (c.len_utf8(), joined_keeps(c), true),
-        };
-        if kept {
-            f.text.push_str(&text[i..i + len]);
-            f.at.extend(i..i + len);
-        } else if joint && f.joints.last() != Some(&f.text.len()) {
-            f.joints.push(f.text.len());
-        }
-        i += len;
-    }
-    f
+    let mut scan = FoldScan::default();
+    scan.f.text.reserve(text.len());
+    scan.f.at.reserve(text.len());
+    scan.run(text, text.len(), all_breaks, false);
+    scan.f
 }
 
 /// Every display sink of [`SecretRedactor`]; see [`SecretRedactor::run`].
@@ -468,7 +563,7 @@ impl SecretRedactor {
         spans = spans_by_alignment(text, &main, spans);
         spans.extend(on_main);
         let folded = if fold {
-            only_rules(Only::New, || self.fold_spans(text, true))
+            only_rules(Only::New, || self.fold_spans(text, true, None))
         } else {
             Vec::new()
         };
@@ -514,12 +609,12 @@ impl SecretRedactor {
         match sink {
             Sink::Display => {
                 let mut spans = self.display_spans(text);
-                spans.extend(self.fold_spans(text, false));
+                spans.extend(self.fold_spans(text, false, Some(&spans)));
                 replace_spans(text, spans)
             }
             Sink::DisplayJson => {
                 let mut spans = self.display_json_spans(text);
-                spans.extend(self.fold_spans(text, true));
+                spans.extend(self.fold_spans(text, true, Some(&spans)));
                 replace_spans(text, spans)
             }
             Sink::DisplaySafe => self.display_safe_stages(text),
@@ -532,7 +627,7 @@ impl SecretRedactor {
     fn new_spans(&self, sink: Sink, out: &str, on_original: bool) -> Vec<Span> {
         let mut spans = self.new_sink_spans(sink, out, on_original);
         if on_original {
-            spans.extend(self.fold_spans(out, sink != Sink::Display));
+            spans.extend(self.fold_spans(out, sink != Sink::Display, None));
         }
         spans
     }
@@ -574,14 +669,14 @@ impl SecretRedactor {
     /// left part already matches whole up to (main shows the word after `ghp_<36>\0`); a
     /// terminal sequence never stops it, as the terminal shows both sides joined. New rules
     /// only: empty inside an [`Only::Main`] scope.
-    fn fold_spans(&self, text: &str, json: bool) -> Vec<Span> {
+    fn fold_spans(&self, text: &str, json: bool, found: Option<&[Span]>) -> Vec<Span> {
         if current_only() == Some(Only::Main) {
             return Vec::new();
         }
-        let mut spans = self.fold_spans_on(text);
+        let mut spans = self.fold_spans_on(text, found);
         if let Some((view, at)) = json.then(|| json_unescaped(text)).flatten() {
             spans.extend(
-                self.fold_spans_on(&view)
+                self.fold_spans_on(&view, None)
                     .into_iter()
                     .map(|span| Span {
                         range: at[span.range.start]..at[span.range.end],
@@ -593,7 +688,8 @@ impl SecretRedactor {
         spans
     }
 
-    fn fold_spans_on(&self, text: &str) -> Vec<Span> {
+    /// `found`: spans already found on `text` (else they are found here when needed).
+    fn fold_spans_on(&self, text: &str, found: Option<&[Span]>) -> Vec<Span> {
         let back = |at: &[usize], span: Span| Span {
             range: at[span.range.start]..at[span.range.end - 1] + 1,
             ..span
@@ -601,29 +697,34 @@ impl SecretRedactor {
         let mut spans = Vec::new();
         let f = folded_form(text, false);
         if f.text.len() != text.len() {
+            // A span stops at a deleted control, format or zero-width char where the same
+            // rule already matches whole on the text as written (main shows the word after
+            // `ghp_<36>\0`): `token: ghp_<16>` + ZWSP cuts the `token:` match there, never the
+            // token's own shape. Found once on `text`, so the cut is one lookup a joint.
+            let mut whole: Option<Vec<(usize, String)>> = None;
             for mut span in pattern_spans(&f.text) {
-                let (start, from) = (
-                    span.range.start,
-                    f.joints.partition_point(|j| *j <= span.range.start),
-                );
-                // At most 64 checks a span, each on at most 4096 bytes; a joint past them
-                // keeps the span whole (masks more).
-                for &joint in f.joints[from..].iter().take(64) {
-                    if joint >= span.range.end {
-                        break;
-                    }
-                    let mut w = start.saturating_sub(256);
-                    while !f.text.is_char_boundary(w) {
-                        w -= 1;
-                    }
-                    if joint - w > 4096 {
-                        continue;
-                    }
-                    let left = pattern_spans(&f.text[w..joint]);
-                    if left.iter().any(|s| s.range.end == joint - w) {
-                        span.range.end = joint;
-                        break;
-                    }
+                let lo = f.joints.partition_point(|j| *j <= span.range.start);
+                let hi = f.joints.partition_point(|j| *j < span.range.end);
+                if lo < hi {
+                    let whole = whole.get_or_insert_with(|| {
+                        let found = match found {
+                            Some(found) => found.to_vec(),
+                            None => pattern_spans(text),
+                        };
+                        let mut ends: Vec<_> =
+                            found.into_iter().map(|s| (s.range.end, s.label)).collect();
+                        ends.sort_unstable();
+                        ends
+                    });
+                    let cut = f.joints[lo..hi].iter().copied().find(|&joint| {
+                        let at = f.at[joint - 1] + 1;
+                        let from = whole.partition_point(|(end, _)| *end < at);
+                        whole[from..]
+                            .iter()
+                            .take_while(|(end, _)| *end == at)
+                            .any(|(_, label)| *label == span.label)
+                    });
+                    span.range.end = cut.unwrap_or(span.range.end);
                 }
                 if !span.range.is_empty() {
                     spans.push(back(&f.at, span));
@@ -1081,11 +1182,17 @@ impl SecretRedactor {
     /// releases text before it must keep everything from here on back.
     #[must_use]
     pub fn folded_overlap_start(&self, text: &str) -> Option<usize> {
-        let keeps = |c: char| !is_break(c) && joined_keeps(c);
+        if self.entries.is_empty() {
+            return None;
+        }
         // chela#436: terminal sequences are deleted too ([`folded_form`]).
-        let Folded {
-            text: folded, at, ..
-        } = folded_form(text, true);
+        let f = folded_form(text, true);
+        self.overlap_on_fold(&f.text, &f.at)
+    }
+
+    /// [`Self::folded_overlap_start`] on a form already folded with every break deleted.
+    fn overlap_on_fold(&self, folded: &str, at: &[usize]) -> Option<usize> {
+        let keeps = |c: char| !is_break(c) && joined_keeps(c);
         let mut start: Option<usize> = None;
         for (_, value) in self.entries.iter() {
             let form: String = value.chars().filter(|c| keeps(*c)).collect();
@@ -1179,6 +1286,10 @@ pub struct StreamingRedactor {
     emitted: String,
     safe_seen: usize,
     latched: bool,
+    /// chela#436: the folded forms of the whole lines read so far, line breaks joined after
+    /// an incomplete credential only (`opener`) and all of them (`known`).
+    opener: FoldScan,
+    known: FoldScan,
 }
 
 impl StreamingRedactor {
@@ -1190,6 +1301,8 @@ impl StreamingRedactor {
             emitted: String::new(),
             safe_seen: 0,
             latched: false,
+            opener: FoldScan::default(),
+            known: FoldScan::default(),
         }
     }
 
@@ -1210,6 +1323,8 @@ impl StreamingRedactor {
         self.emitted.clear();
         self.safe_seen = 0;
         self.latched = false;
+        self.opener = FoldScan::default();
+        self.known = FoldScan::default();
     }
 
     /// Add a raw delta; returns the newly safe redacted text, if any.
@@ -1250,8 +1365,9 @@ impl StreamingRedactor {
         (!tail.is_empty()).then_some(tail)
     }
 
-    fn safe_end(&self) -> usize {
-        let mut end = self.raw.rfind('\n').map_or(0, |at| at + 1);
+    fn safe_end(&mut self) -> usize {
+        let lines = self.raw.rfind('\n').map_or(0, |at| at + 1);
+        let mut end = lines;
         // An unclosed `-----BEGIN` (case-insensitive, like the scrub pattern) holds the rest back.
         let lower = self.raw.to_ascii_lowercase();
         let mut from = 0;
@@ -1270,25 +1386,33 @@ impl StreamingRedactor {
         {
             end = keep;
         }
-        // chela#436: a known value's start that a break or a sequence splits from its rest.
-        if let Some(keep) = self.redactor.folded_overlap_start(&self.raw[..end]) {
-            end = end.min(keep);
+        // chela#436: each delta is folded once. A terminal sequence the text ends inside of
+        // (an OSC with no BEL yet) can still hide what follows it: it is held back too.
+        let keep = 4096.max(2 * self.redactor.max_value_len() + 64);
+        for (scan, all) in [(&mut self.opener, false), (&mut self.known, true)] {
+            if let Some(open) = scan.run(&self.raw, lines, all, true) {
+                end = end.min(open);
+            }
+            scan.trim(keep);
         }
         // Release whole lines only: a credential pattern can match once the rest of its line
-        // arrives, starting inside text a mid-line cut already sent.
-        end = self.raw[..end].rfind('\n').map_or(0, |at| at + 1);
-        while !self.raw.is_char_boundary(end) {
-            end -= 1;
-        }
-        // chela#436: a last line that still ends in a credential opener joins the next one
-        // (`folded_form`), so it is held back from that opener's line on, and again while
-        // the text before that line ends in one (a token joined across several lines).
-        // Past 16 steps everything is held until `finish`.
-        for _ in 0..16 {
-            let f = folded_form(&self.raw[..end], false);
-            match open_credential_start(&f.text) {
-                Some(open) => end = self.raw[..f.at[open]].rfind('\n').map_or(0, |at| at + 1),
-                None => return end,
+        // arrives, starting inside text a mid-line cut already sent. chela#436: and not from a
+        // credential opener on (a break after it joins the next line), nor from a known
+        // value's start a break or a sequence split from its rest; each cut is checked again
+        // after the others until none moves it. Past 64 rounds everything is held.
+        for _ in 0..64 {
+            end = self.raw[..end].rfind('\n').map_or(0, |at| at + 1);
+            let line = end;
+            let (fold, at) = self.opener.before(end);
+            if let Some(open) = open_credential_start(fold) {
+                end = end.min(at[open]);
+            }
+            let (fold, at) = self.known.before(end);
+            if let Some(start) = self.redactor.overlap_on_fold(fold, at) {
+                end = end.min(start);
+            }
+            if end == line {
+                return end;
             }
         }
         0
@@ -3803,6 +3927,212 @@ mod tests {
                         _ => r.redact_separated(&benign),
                     });
                     assert_eq!(out, main, "seed {seed} {name} {benign:?}");
+                }
+            }
+        }
+    }
+
+    // ---- chela#436 round 2: bounded work, hold-back order, open sequences, keyword cut ----
+
+    /// Whether `test` stays under `bound` times `reference`, both timed here; minimums over
+    /// up to 5 rounds (more samples can only lower them), so a load spike must hit every
+    /// round to fail it. A test run over `ceiling` fails at once.
+    fn within_ratio(
+        mut test: impl FnMut(),
+        mut reference: impl FnMut(),
+        bound: f64,
+        ceiling: std::time::Duration,
+    ) -> Result<(), String> {
+        let time = |f: &mut dyn FnMut()| {
+            let started = std::time::Instant::now();
+            f();
+            started.elapsed()
+        };
+        let (mut t, mut r) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..5 {
+            r = r.min(time(&mut reference));
+            t = t.min(time(&mut test));
+            if t > ceiling {
+                break;
+            }
+            if t.as_secs_f64() < bound * r.as_secs_f64() {
+                return Ok(());
+            }
+        }
+        Err(format!("test {t:?} vs reference {r:?} (bound {bound}x)"))
+    }
+
+    /// Stream `text` in `delta`-byte pieces; the emitted text.
+    fn stream(r: &SecretRedactor, text: &str, delta: usize) -> String {
+        let mut sr = StreamingRedactor::new(r.clone());
+        let mut out = String::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut cut = delta.min(rest.len());
+            while !rest.is_char_boundary(cut) {
+                cut += 1;
+            }
+            out.extend(sr.push(&rest[..cut]));
+            rest = &rest[cut..];
+        }
+        out.extend(sr.finish());
+        out
+    }
+
+    /// What main's `StreamingRedactor` does a delta, on this build: read the whole buffer
+    /// once (the `-----begin` scan) and redact it up to its last line break when that moved.
+    fn stream_reference(r: &SecretRedactor, text: &str, delta: usize) {
+        let (mut raw, mut seen) = (String::new(), 0);
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut cut = delta.min(rest.len());
+            while !rest.is_char_boundary(cut) {
+                cut += 1;
+            }
+            raw.push_str(&rest[..cut]);
+            rest = &rest[cut..];
+            std::hint::black_box(raw.to_ascii_lowercase());
+            let end = raw.rfind('\n').map_or(0, |at| at + 1);
+            if end > seen {
+                seen = end;
+                std::hint::black_box(r.redact_for_display(&raw[..end]));
+            }
+        }
+        std::hint::black_box(r.redact_for_display(&raw));
+    }
+
+    /// Markdown prose as a model streams it: long paragraph lines, inline code and links.
+    fn markdown(n: usize) -> String {
+        let sentence =
+            "The **build** finished with `cargo test`; see [the docs](https://docs.test/a) \
+                        for how the runner caches its targets, and why a cold cache is slow. ";
+        let para = sentence.repeat(8) + "\n\n";
+        para.repeat(n / para.len() + 1)
+    }
+
+    /// I1 (round 2): a stream reads each delta's folded form once: a stream of credential
+    /// openers, in 32-byte and 4 KiB deltas, and markdown in 24-byte deltas, cost about what
+    /// main's per-delta work costs (821b1cd0 refolded the whole buffer up to 16 times a delta:
+    /// 600x on the openers).
+    #[test]
+    fn streaming_work_is_bounded_by_the_new_text() {
+        let r = SecretRedactor::new(&secrets(&[("DB", "Zq9vLm3Xr7Wp2Ks8")]));
+        let openers = "ghp_\n".repeat(1200);
+        let big = "ghp_\n".repeat(8000);
+        let md = markdown(24 * 1024);
+        let mut failed = Vec::new();
+        for (name, text, delta) in [
+            ("openers/32", &openers, 32),
+            ("openers/4096", &big, 4096),
+            ("markdown/24", &md, 24),
+        ] {
+            let verdict = within_ratio(
+                || {
+                    std::hint::black_box(stream(&r, text, delta));
+                },
+                || stream_reference(&r, text, delta),
+                3.0,
+                std::time::Duration::from_secs(30),
+            );
+            if let Err(why) = verdict {
+                failed.push(format!("{name}: {why}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// I2 (round 2): the cut at an invisible char bisects and is budgeted, so text of short
+    /// tokens split by NULs costs about what main's rules cost (821b1cd0 re-ran the matcher
+    /// up to 64 times a span: ~360x).
+    #[test]
+    fn fold_cut_work_is_bounded() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let unit = format!("ghp_{} ", "A\0".repeat(24));
+        let text = unit.repeat(64 * 1024 / unit.len());
+        for (name, sink) in [
+            (
+                "redact_for_display",
+                &(|t: &str| r.redact_for_display(t)) as &dyn Fn(&str) -> String,
+            ),
+            ("display_safe", &|t: &str| r.display_safe(t)),
+        ] {
+            let verdict = within_ratio(
+                || {
+                    std::hint::black_box(sink(&text));
+                },
+                || {
+                    std::hint::black_box(only_rules(Only::Main, || sink(&text)));
+                },
+                8.0,
+                std::time::Duration::from_secs(30),
+            );
+            assert!(verdict.is_ok(), "{name}: {verdict:?}");
+        }
+    }
+
+    /// M1 (round 2): the known-value hold is checked again after the opener hold moved the
+    /// cut back, so the start of a value is never sent ahead of its rest.
+    #[test]
+    fn streaming_rechecks_a_known_value_after_the_opener_hold() {
+        let r = SecretRedactor::new(&secrets(&[("K", "Zq9vLm3Xr7Wp2Ks8")]));
+        let text = "Zq9vLm3X\nr7Wp2Ks8 ghp_\n";
+        let want = r.redact_for_display(text);
+        assert!(!want.contains("Zq9vLm3X"), "{want:?}");
+        for delta in [text.len(), 9, 4, 1] {
+            let mut sr = StreamingRedactor::new(r.clone());
+            let mut rest = text;
+            let mut out = String::new();
+            while !rest.is_empty() {
+                let cut = delta.min(rest.len());
+                out.extend(sr.push(&rest[..cut]));
+                assert!(want.starts_with(&out), "{delta}: {out:?} vs {want:?}");
+                rest = &rest[cut..];
+            }
+            assert!(!sr.latched());
+        }
+    }
+
+    /// M2 (round 2): a line that ends inside an unterminated OSC or DCS is held back until
+    /// the sequence ends, as its end can still join the token around it.
+    #[test]
+    fn streaming_holds_a_line_inside_an_open_sequence() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for (open, close) in [
+            ("\u{1b}]0;t", "\u{7}"),
+            ("\u{1b}Pq;1", "\u{1b}\\"),
+            ("\u{9d}0;t", "\u{9c}"),
+        ] {
+            let mut sr = StreamingRedactor::new(r.clone());
+            let mut out = String::new();
+            out.extend(sr.push(&format!("ok\nghp_{J18}{open}\n")));
+            out.extend(sr.push(&format!("{close}{J18}\n")));
+            out.extend(sr.finish());
+            assert!(!out.contains("JJJJJJ"), "{open:?}: {out:?}");
+            assert!(
+                out.starts_with("ok\n[REDACTED:github-token]"),
+                "{open:?}: {out:?}"
+            );
+        }
+        // Bounded: past 4 KiB after an unterminated introducer the line is released.
+        let mut sr = StreamingRedactor::new(r.clone());
+        let long = format!("x \u{1b}]0;t\n{}\n", "y".repeat(5000));
+        assert!(sr.push(&long).is_some());
+    }
+
+    /// Review B M1 (round 2): a keyword rule (`token:`, `Bearer`) matching the first part of
+    /// a token that is not complete by shape does not cut the token at an invisible char.
+    #[test]
+    fn keyword_match_does_not_cut_an_incomplete_token() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for sep in ["\u{200b}", "\0", "\u{7}", "\u{ad}", "\u{feff}", "\u{202e}"] {
+            for head in ["token: ", "TOKEN=", "Authorization: Bearer "] {
+                let text = format!("{head}ghp_AbCdEfGhIjKlMnOp{sep}QrStUvWxYz0123456789 end");
+                for (name, out) in all_sinks(&r, &text) {
+                    assert!(
+                        !out.contains("QrStUv") && !out.contains("AbCdEf"),
+                        "{name} {text:?}: {out:?}"
+                    );
+                    assert!(out.ends_with(" end"), "{name} {out:?}");
                 }
             }
         }
