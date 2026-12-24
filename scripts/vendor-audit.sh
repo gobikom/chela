@@ -61,32 +61,71 @@ done
 P_DIG=0123456789
 P_LOW=abcdefghijklmnopqrstuvwxyz
 P_CELL="[^| ]([^|]*[^| ])?"  # one cell: never empty, never whitespace-only, no inner '|'
-P_NAME_RE="^[${P_DIG}]+-[${P_LOW}${P_DIG}][${P_LOW}${P_DIG}-]*\\.md\$"
+# chela#164 c4.3 / 430.6: bounded input. The number is at most P_MAX_DIGITS digits, so
+# `$((10#...))` can never overflow; a fragment is at most P_MAX_BYTES bytes (the longest real row,
+# legacy rows included, is under 2 KiB) and patches.d/ holds at most P_MAX_FRAGS entries. Anything
+# over a cap fails the audit with the cap named; nothing past the count cap is read at all.
+P_MAX_DIGITS=6
+P_MAX_BYTES=4096
+P_MAX_FRAGS=1000
+P_NAME_RE="^[${P_DIG}]{1,${P_MAX_DIGITS}}-[${P_LOW}${P_DIG}][${P_LOW}${P_DIG}-]*\\.md\$"
 P_ROW_RE="^\\| 20[${P_DIG}]{2}-(0[1-9]|1[012])-(0[1-9]|[12][${P_DIG}]|3[01]) \\| ${P_CELL} \\| ${P_CELL} \\| ${P_CELL} \\|\$"
 PATCHES_DIR=patches.d
-PATCHES_LOG=""  # PATCHES.md only (legacy rows, legacy substring matching, history semantics unchanged: #164)
+PATCHES_LOG=""  # PATCHES.md only (legacy rows; read by exact cells since chela#164 c4.2)
 PATCHES_FRAG_PATHS=""  # newline list: the plain (non-removed:) file-cell tokens of every valid fragment
 PATCHES_FRAG_CHANGES=""  # newline list of "<plain token><TAB><change cell>", one per plain token of a fragment
 [ -f "$PATCHES" ] && PATCHES_LOG=$(cat "$PATCHES")
-patches_frag_check() { # $1 = regular file; prints the reason and returns 1 when it is not a valid fragment
-  local f=$1 line n tok y m d dim
-  # NUL bytes are dropped by `read`, so the text checked would differ from the bytes on disk.
-  if [ "$(LC_ALL=C tr -d '\0' < "$f" | wc -c)" -ne "$(wc -c < "$f")" ]; then echo "contains a NUL byte"; return 1; fi
-  if [ "$(LC_ALL=C tr -d '\000-\011\013-\037\177' < "$f" | wc -c)" -ne "$(wc -c < "$f")" ]; then
-    echo "contains a control character (a tab or carriage return counts)"; return 1
+# Day number of a proleptic Gregorian date (plain bash arithmetic: no GNU/BSD `date` arithmetic).
+p_day_number() { # $1 year, $2 month, $3 day
+  local a=$(((14 - $2) / 12)); local y=$(($1 + 4800 - a)) m=$(($2 + 12 * a - 3))
+  echo $(($3 + (153 * m + 2) / 5 + 365 * y + y / 4 - y / 100 + y / 400 - 32045))
+}
+# chela#164 430.4: a fragment may not be dated after today. Today is the runner clock in UTC,
+# read once. One day of skew is allowed, so a writer east of UTC (chela is written from UTC+7)
+# may date a row by the local calendar before UTC has reached that day. There is deliberately no
+# override variable; ci/test-vendor-audit.sh fakes the clock with a `date` stub on PATH. That is
+# not a trust boundary: this audit trusts its runner environment (PATH, `date`, `head`, `base64`,
+# bash itself and the checkout). In CI a PR's build.rs or proc-macro runs earlier in the same job
+# (cargo clippy/test) and can plant a stub in a PATH directory the runner user can write, or
+# rewrite the checkout, before this step runs. Tracked on chela#164.
+P_TODAY=$(date -u +%Y-%m-%d 2>/dev/null || true)
+P_LATEST_DAY=""
+if [[ "$P_TODAY" =~ ^20[${P_DIG}]{2}-(0[1-9]|1[012])-(0[1-9]|[12][${P_DIG}]|3[01])$ ]]; then
+  P_LATEST_DAY=$(( $(p_day_number $((10#${P_TODAY:0:4})) $((10#${P_TODAY:5:2})) $((10#${P_TODAY:8:2}))) + 1 ))
+fi
+P_WHY=""   # reason set by patches_frag_check when it returns 1
+P_LINE=""  # the one row of the fragment, set by patches_frag_check when it returns 0
+# chela#164 430.7: each fragment is read from disk ONCE, by the loader (bounded `head -c`,
+# base64 so a NUL byte survives into memory); this check and the merge below both work on that
+# same in-memory copy, so the bytes validated are the bytes merged.
+patches_frag_check() { # $1 = base64 of the fragment's bytes (at most P_MAX_BYTES + 1 of them)
+  local b64=$1 text n tok y m d dim size pad
+  # Size from the base64 text itself (pure arithmetic, no decode): 4 chars per 3 bytes, less padding.
+  b64=${b64//$'\n'/}; pad=${b64##*[!=]}; size=$(( ${#b64} * 3 / 4 - ${#pad} ))
+  if [ "$size" -gt "$P_MAX_BYTES" ]; then P_WHY="is larger than $P_MAX_BYTES bytes"; return 1; fi
+  # NUL bytes are dropped by command substitution, so the text checked would differ from the bytes.
+  # One pass strips NUL and every other control byte except the newline; a shortfall is a refusal.
+  if [ "$(printf '%s' "$b64" | base64 -d | LC_ALL=C tr -d '\000-\011\013-\037\177' | wc -c)" -ne "$size" ]; then
+    if [ "$(printf '%s' "$b64" | base64 -d | LC_ALL=C tr -d '\0' | wc -c)" -ne "$size" ]; then P_WHY="contains a NUL byte"; return 1; fi
+    P_WHY="contains a control character (a tab or carriage return counts)"; return 1
   fi
-  n=$(wc -l < "$f"); n=$((n + 0))
-  [ -n "$(LC_ALL=C tail -c1 "$f")" ] && n=$((n + 1))
-  if [ "$n" -ne 1 ]; then echo "must hold exactly one row, found $n line(s)"; return 1; fi
-  IFS= read -r line < "$f" || true
+  text=$(printf '%s' "$b64" | base64 -d; printf x); text=${text%x}
+  n=${text//[!$'\n']/}; n=${#n}
+  [ -n "$text" ] && [ "${text: -1}" != $'\n' ] && n=$((n + 1))
+  if [ "$n" -ne 1 ]; then P_WHY="must hold exactly one row, found $n line(s)"; return 1; fi
+  P_LINE=${text%$'\n'}
+  local line=$P_LINE
   if [[ ! "$line" =~ $P_ROW_RE ]]; then
-    echo "not a '| YYYY-MM-DD | file | change | why |' row (exactly four non-blank cells, no '|' inside a cell)"; return 1
+    P_WHY="not a '| YYYY-MM-DD | file | change | why |' row (exactly four non-blank cells, no '|' inside a cell)"; return 1
   fi
   # A real calendar date (the row regex only bounds the month and day separately). Plain bash
   # arithmetic, so there is no dependency on GNU or BSD `date`.
   y=$((10#${line:2:4})); m=$((10#${line:7:2})); d=$((10#${line:10:2}))
   case $m in 4|6|9|11) dim=30 ;; 2) dim=28; if [ $((y % 4)) -eq 0 ] && { [ $((y % 100)) -ne 0 ] || [ $((y % 400)) -eq 0 ]; }; then dim=29; fi ;; *) dim=31 ;; esac
-  if [ "$d" -gt "$dim" ]; then echo "${line:2:10} is not a real calendar date"; return 1; fi
+  if [ "$d" -gt "$dim" ]; then P_WHY="${line:2:10} is not a real calendar date"; return 1; fi
+  if [ "$(p_day_number "$y" "$m" "$d")" -gt "$P_LATEST_DAY" ]; then
+    P_WHY="${line:2:10} is in the future (today is $P_TODAY UTC on the runner clock; one day of skew is allowed)"; return 1
+  fi
   # File cell: comma-separated tokens, each a plain repo-relative path that exists, or
   # `removed:<repo-relative path>` that no longer exists. No spaces, no leading '/', no '..'
   # or empty segment, no other ':'. Paths use [A-Za-z0-9_./-] only.
@@ -110,14 +149,14 @@ patches_frag_check() { # $1 = regular file; prints the reason and returns 1 when
     removed=0; path=$tok
     case $tok in removed:*) removed=1; path=${tok#removed:} ;; esac
     if [[ ! "$path" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]] || [[ "$path" == */ || "$path" == *//* || "/$path/" == */../* || "/$path/" == */./* ]]; then
-      echo "file cell token '$tok' is not a repo-relative path or removed:<path> (no spaces, leading '/', '..', empty token or other ':')"; return 1
+      P_WHY="file cell token '$tok' is not a repo-relative path or removed:<path> (no spaces, leading '/', '..', empty token or other ':')"; return 1
     fi
     if [ "$removed" -eq 0 ]; then
-      [ -e "$path" ] || { echo "file cell names '$path', which does not exist (write removed:$path for a deleted file)"; return 1; }
+      [ -e "$path" ] || { P_WHY="file cell names '$path', which does not exist (write removed:$path for a deleted file)"; return 1; }
     else
-      [ ! -e "$path" ] && [ ! -L "$path" ] || { echo "file cell says removed:$path but it still exists"; return 1; }
+      [ ! -e "$path" ] && [ ! -L "$path" ] || { P_WHY="file cell says removed:$path but it still exists"; return 1; }
       if [ "$have_hist" -eq 1 ] && [ -z "$(git log HEAD -1 --format=%H -- "$path" 2>/dev/null)" ]; then
-        echo "file cell says removed:$path but that path never existed in git history"; return 1
+        P_WHY="file cell says removed:$path but that path never existed in git history"; return 1
       fi
     fi
   done
@@ -128,25 +167,50 @@ patches_load_fragments() { # appends every valid fragment row to PATCHES_LOG; fa
   if [ -L "$PATCHES_DIR" ] || [ ! -d "$PATCHES_DIR" ]; then
     fail "$PATCHES_DIR exists but is not a plain directory"; return 0
   fi
-  local path name nnn why n=0 line cell chg toks tok
+  local path name nnn why n=0 line cell chg toks tok b64 entries=() sorted lrc=0
   local seen_nnn=" "  # ' <number>:<name> ...', an associative array would need bash 4
-  while IFS= read -r -d '' path; do
+  # chela#164 r503a M1: an unlistable directory must not read as "0 fragments". The listing is
+  # taken into a variable so find's status is checked (a process substitution would lose it).
+  # A valid name never holds a newline; a name that does splits into pieces that each fail below.
+  if [ ! -r "$PATCHES_DIR" ] || [ ! -x "$PATCHES_DIR" ]; then
+    fail "$PATCHES_DIR exists but cannot be listed or read (permissions); no fragment was read"; return 0
+  fi
+  # pipefail is on, so a failing find fails the whole capture.
+  sorted=$(LC_ALL=C find "$PATCHES_DIR" -mindepth 1 -maxdepth 1 | LC_ALL=C sort) || lrc=$?
+  if [ "$lrc" -ne 0 ]; then fail "$PATCHES_DIR could not be listed (find | sort exited $lrc); no fragment was read"; return 0; fi
+  if [ -n "$sorted" ]; then while IFS= read -r path; do entries+=("$path"); done <<<"$sorted"; fi
+  # Fail closed on the count before any fragment is read: none is merged.
+  if [ "${#entries[@]}" -gt "$P_MAX_FRAGS" ]; then
+    fail "$PATCHES_DIR holds ${#entries[@]} entries, more than the cap of $P_MAX_FRAGS; no fragment was read"; return 0
+  fi
+  if [ -z "$P_LATEST_DAY" ] && [ "${#entries[@]}" -gt 0 ]; then
+    fail "cannot read today's UTC date from the runner clock ('date -u' gave '$P_TODAY'), so no fragment date can be checked; no fragment was read"; return 0
+  fi
+  for path in ${entries[@]+"${entries[@]}"}; do
     name=${path#"$PATCHES_DIR"/}
     if [ -L "$path" ]; then fail "$PATCHES_DIR/$name is a symlink"; continue; fi
     if [ -d "$path" ]; then fail "$PATCHES_DIR/$name is a subdirectory"; continue; fi
     if [ ! -f "$path" ]; then fail "$PATCHES_DIR/$name is not a regular file"; continue; fi
+    if [[ "$name" =~ ^[${P_DIG}]{$((P_MAX_DIGITS + 1)),}- ]]; then
+      fail "$PATCHES_DIR/$name: the number has more than $P_MAX_DIGITS digits"; continue
+    fi
     if [[ ! "$name" =~ $P_NAME_RE ]]; then fail "$PATCHES_DIR/$name does not match <NNN>-<slug>.md"; continue; fi
     nnn=$((10#${name%%-*}))
     case $seen_nnn in
       *" $nnn:"*) why=${seen_nnn#* $nnn:}; fail "$PATCHES_DIR/$name: number $nnn is already used by ${why%% *}"; continue ;;
     esac
     seen_nnn+="$nnn:$name "
-    if ! why=$(patches_frag_check "$path"); then fail "$PATCHES_DIR/$name: $why"; continue; fi
+    # The one disk read of this fragment: at most one byte past the cap, so a huge file costs
+    # nothing and is still seen as over the cap.
+    if ! b64=$(LC_ALL=C head -c $((P_MAX_BYTES + 1)) "$path" | base64); then
+      fail "$PATCHES_DIR/$name could not be read"; continue
+    fi
+    if ! patches_frag_check "$b64"; then fail "$PATCHES_DIR/$name: $P_WHY"; continue; fi
     # Fragment rows are NOT appended to PATCHES_LOG: every read of a fragment is by exact token
     # (PATCHES_FRAG_PATHS for the dated check, PATCHES_FRAG_CHANGES for the verdict check), never
     # by substring over the merged text. `removed:` tokens are skipped everywhere: they grant nothing.
     # The file cell was validated above, so each token is a strict path or removed:<path>.
-    IFS= read -r line < "$path" || true
+    line=$P_LINE
     cell=${line:15}; chg=${cell#* | }; chg=${chg%% | *}; cell=${cell%% | *}
     IFS=',' read -ra toks <<<"$cell"
     for tok in ${toks[@]+"${toks[@]}"}; do
@@ -154,7 +218,7 @@ patches_load_fragments() { # appends every valid fragment row to PATCHES_LOG; fa
       case $tok in removed:*) ;; *) PATCHES_FRAG_PATHS+=$tok$'\n'; PATCHES_FRAG_CHANGES+=$tok$'\t'$chg$'\n' ;; esac
     done
     n=$((n + 1))
-  done < <(LC_ALL=C find "$PATCHES_DIR" -mindepth 1 -maxdepth 1 -print0 | LC_ALL=C sort -z)
+  done
   ok "patches.d: $n fragment(s) validated and merged into the PATCHES log"
 }
 patches_load_fragments
@@ -469,28 +533,90 @@ runtime/usage.rs runtime/session.rs runtime/sandbox.rs runtime/json.rs"
 # four, so every verdict could be deleted and the audit stayed green. Verified by stripping
 # every verdict row and watching it pass. Requiring name AND verdict on the same line is
 # what the check always claimed to be doing.
-VERDICT_RE='(REWRITE|DELETE|STUB|COPY|RE-POINTED)'
-# Legacy PATCHES.md lines: unchanged matching. A fragment row counts only when the module is an
-# EXACT plain file-cell token of that fragment and a verdict word stands alone (whole word) in its
-# change cell (chela#419 r4; verdict vocabulary as VERDICT_RE). Verdict words in the why cell, the
-# module only as a substring of another token, and removed:<module> grant nothing.
-VERDICT_WORD_RE="(^|[^A-Za-z0-9_-])${VERDICT_RE}(\$|[^A-Za-z0-9_-])"
+# chela#164 c4.2 / 430.1: a closed grammar, exact cells only. A legacy verdict is read only from a
+# PATCHES.md verdict table: a table whose header row's first cell is `Module (upstream)` and which
+# has a `Verdict` column. The row's first cell must BE the module, and its Verdict cell must be
+# exactly one allowed token, optionally in bold: no negation ("not a DELETE"), no extra words.
+# A fragment supplies a verdict only when the module is an EXACT plain file-cell token of that
+# fragment AND its whole change cell is exactly one bare verdict token. The why cell, the module
+# as a substring of another token, removed:<module> and a mention in prose grant nothing.
+VERDICT_TOKENS='REWRITE DELETE STUB COPY RE-POINTED'
+LEGACY_VERDICT_TOKENS="${VERDICT_TOKENS// /|}|COPY (slimmed)|COPY (partial)"  # '|'-separated, closed list
+p_trim() { local v=$1; v=${v#"${v%%[! ]*}"}; v=${v%"${v##*[! ]}"}; printf '%s' "$v"; }
+p_is_verdict_token() { # $1 = cell (trimmed), $2 = 'legacy' to also accept **bold** and the qualified forms
+  local cell=$1 tok IFS='|'
+  if [ "${2:-}" = legacy ] && [[ "$cell" == '**'*'**' ]] && [ "${#cell}" -gt 4 ]; then cell=${cell:2:${#cell}-4}; fi
+  if [ "${2:-}" = legacy ]; then
+    for tok in $LEGACY_VERDICT_TOKENS; do [ "$cell" = "$tok" ] && return 0; done
+  else
+    IFS=' '; for tok in $VERDICT_TOKENS; do [ "$cell" = "$tok" ] && return 0; done
+  fi
+  return 1
+}
+# One pass over PATCHES.md: "<module cell><TAB><verdict cell>" for every row of a verdict table.
+# A table starts at a '|' line after a non-'|' line and ends at the next non-'|' line. Trailing
+# spaces or tabs after a line's closing '|' sit outside every cell and are dropped first (r503b
+# L4). A verdict table is malformed, fails the audit naming the line, and is not read, when:
+#   - its header is not followed by a separator row (every cell `---`, optionally with ':'
+#     alignment) with the header's cell count;
+#   - a row has a cell count other than the header's (a stray '|'), or holds a control character
+#     (a tab, CR, ...) anywhere, so no cell can differ from what is compared by an invisible byte
+#     (r503a M2). Only that row is skipped.
+P_CTRL=$(printf '\001\002\003\004\005\006\007\010\011\013\014\015\016\017\020\021\022\023\024\025\026\027\030\031\032\033\034\035\036\037\177')
+P_WS=$' \t'
+LEGACY_VERDICT_ROWS=""
+p_in_table=0; p_vcol=-1; p_ncells=0; p_want_sep=0; p_ln=0
+p_sep_missing() { fail "PATCHES.md line $1: the verdict table headed there has no separator row (|---|, $p_ncells cells) right below its header; the table is not read"; }
+while IFS= read -r p_l; do
+  p_ln=$((p_ln + 1))
+  p_l=${p_l%"${p_l##*[!"$P_WS"]}"}
+  if [[ "$p_l" != '|'*'|' ]]; then
+    [ "$p_want_sep" -eq 1 ] && p_sep_missing $((p_ln - 1))
+    p_in_table=0; p_vcol=-1; p_want_sep=0; continue
+  fi
+  IFS='|' read -ra p_c <<<"${p_l:1:${#p_l}-2}"
+  if [ "$p_in_table" -eq 0 ]; then  # header row of a new table
+    p_in_table=1; p_vcol=-1; p_ncells=${#p_c[@]}
+    if [ "$(p_trim "${p_c[0]}")" = "Module (upstream)" ]; then
+      for p_i in "${!p_c[@]}"; do [ "$(p_trim "${p_c[$p_i]}")" = Verdict ] && p_vcol=$p_i; done
+      [ "$p_vcol" -ge 0 ] && p_want_sep=1
+    fi
+    continue
+  fi
+  if [ "$p_want_sep" -eq 1 ]; then
+    p_want_sep=0; p_sep_ok=1
+    [ "${#p_c[@]}" -eq "$p_ncells" ] || p_sep_ok=0
+    for p_x in ${p_c[@]+"${p_c[@]}"}; do [[ "$(p_trim "$p_x")" =~ ^:?-+:?$ ]] || p_sep_ok=0; done
+    if [ "$p_sep_ok" -ne 1 ]; then p_sep_missing $((p_ln - 1)); p_vcol=-1; fi
+    continue
+  fi
+  [ "$p_vcol" -ge 0 ] || continue
+  if [[ "$p_l" == *["$P_CTRL"]* ]] || [ "${#p_c[@]}" -ne "$p_ncells" ]; then
+    fail "PATCHES.md line $p_ln: a verdict-table row holding a control character (a tab counts) or a cell count other than the header's $p_ncells is not read"
+    continue
+  fi
+  LEGACY_VERDICT_ROWS+="$(p_trim "${p_c[0]}")"$'\t'"$(p_trim "${p_c[$p_vcol]}")"$'\n'
+done <<<"$PATCHES_LOG"
+[ "$p_want_sep" -eq 1 ] && p_sep_missing "$p_ln"
 verdict_count=0
 for module in $SUPPORT_MODULES; do
-  module_lines=$(grep -F "$module" <<<"$PATCHES_LOG" || true)
   frag_verdict=0
   while IFS=$'\t' read -r ftok fchg; do
     [ "$ftok" = "$module" ] || continue
-    if [[ "$fchg" =~ $VERDICT_WORD_RE ]]; then frag_verdict=1; break; fi
+    if p_is_verdict_token "$fchg"; then frag_verdict=1; break; fi
   done <<<"$PATCHES_FRAG_CHANGES"
-  if [ "$frag_verdict" -eq 1 ]; then
+  named=0; legacy_verdict=0
+  while IFS=$'\t' read -r lmod lverdict; do
+    [ "$lmod" = "$module" ] || continue
+    named=1
+    if p_is_verdict_token "$lverdict" legacy; then legacy_verdict=1; break; fi
+  done <<<"$LEGACY_VERDICT_ROWS"
+  if [ "$frag_verdict" -eq 1 ] || [ "$legacy_verdict" -eq 1 ]; then
     verdict_count=$((verdict_count + 1))
-  elif [ -z "$module_lines" ]; then
-    fail "support module absent from PATCHES.md: $module"
-  elif ! grep -qE "$VERDICT_RE" <<<"$module_lines"; then
-    fail "support module named in PATCHES.md but with no verdict on that line: $module"
+  elif [ "$named" -eq 0 ]; then
+    fail "support module absent from PATCHES.md: $module (no verdict-table row names it exactly)"
   else
-    verdict_count=$((verdict_count + 1))
+    fail "support module named in PATCHES.md but with no verdict on that line: $module (the Verdict cell must be exactly one of: ${LEGACY_VERDICT_TOKENS//|/, })"
   fi
 done
 ok "verdicts: $verdict_count support modules each carry a verdict on their own line"
@@ -499,16 +625,34 @@ ok "verdicts: $verdict_count support modules each carry a verdict on their own l
 modified_dests=$(printf '%s\n' "$mapping_rows" \
                  | awk -F'|' '$5 ~ /(MODIFIED|SLIM|PARTIAL)/ {gsub(/ /,"",$4); print $4}' \
                  | grep -E '^crates/.*\.rs$' | sort -u)
-# Legacy PATCHES.md rows keep their substring matching (history semantics unchanged). A fragment
-# row counts only through an EXACT, plain (non-removed:) file-cell token, so neither a prefix
-# (`usage.rs.old`), a mention in prose, nor a `removed:` token can stand in for the file.
-dated_rows=$(grep -E '^\| 20[0-9]{2}-[0-9]{2}-[0-9]{2} \|' "$PATCHES" || true)
+# chela#164 c4.2: legacy PATCHES.md rows count the same way fragment rows do, through an EXACT
+# file-cell token: the file cell (second cell) of a dated row, split on ',', each token trimmed.
+# Neither a prefix (`usage.rs.old`), a mention in another cell, nor a `removed:` token stands in.
+LEGACY_DATED_PATHS=""
+while IFS= read -r p_l; do
+  [[ "$p_l" =~ ^\|\ 20[0-9]{2}-[0-9]{2}-[0-9]{2}\ \|\ (.*)$ ]] || continue
+  p_cell=${BASH_REMATCH[1]}
+  [[ "$p_cell" == *' | '* ]] || continue
+  p_cell=${p_cell%% | *}
+  IFS=',' read -ra p_toks <<<"$p_cell"
+  for p_t in ${p_toks[@]+"${p_toks[@]}"}; do
+    p_t=$(p_trim "$p_t")
+    case $p_t in ''|removed:*) ;; *) LEGACY_DATED_PATHS+=$p_t$'\n' ;; esac
+  done
+done <<<"$PATCHES_LOG"
 for d in $modified_dests; do
-  if ! grep -qF "$d" <<<"$dated_rows" && ! grep -qxF "$d" <<<"$PATCHES_FRAG_PATHS"; then
+  if ! grep -qxF "$d" <<<"$LEGACY_DATED_PATHS" && ! grep -qxF "$d" <<<"$PATCHES_FRAG_PATHS"; then
     fail "modified vendored file has no dated PATCHES entry: $d"
   fi
 done
 ok "patches: $(printf '%s\n' "$modified_dests" | grep -c .) modified files each have a dated entry"
+
+# chela#164 c4.2, rows a PR deletes: NOT detected, by design of what this script can see. The
+# audit reads only the checked-out tree; CI's vendor verify step is a depth-1 checkout of the
+# merge commit and passes no base, so there is nothing to diff a deleted row against. Deleting a
+# row (or a fragment) still needs the ci-change label (#501 guards PATCHES.md and patches.d/), and
+# deleting the only dated row of a MODIFIED file fails the check above. See chela#164 for the
+# proposed base comparison.
 
 # NOTICE must name both upstreams with their verified licences.
 grep -q '6b5331576e8f2d2246205cc6587e22e3ea2fbd8e' NOTICE || fail "NOTICE missing claw-code pin"
