@@ -20,9 +20,17 @@
 # PYTHONPATH shim, which -I would ignore. Missing PyYAML fails closed (exit 2).
 # Plan: ~/.task-state/psak/plans/chela-actions-cost-guards.plan.md (Amendment v4, PR-A).
 set -euo pipefail
+# #164 round 2 (A-I1): python 3.11+ (CI) keeps the cwd and a script's own directory off
+# sys.path, so a PR-planted json.py / yaml.py / re.py cannot replace a module the python in
+# this file imports. Not -I: -I also drops PYTHONPATH, which the gate-dependency self-test uses to
+# simulate a missing PyYAML, and the user site, where a local PyYAML may live.
+export PYTHONSAFEPATH=1
 cd "$(dirname "$0")/.."
 
 python3 - <<'PY'
+import sys
+if sys.path and sys.path[0] in ("", "."):  # #164 r2 (A-I1): never import from the cwd, the repo root
+    del sys.path[0]
 import copy, difflib, json, os, re, subprocess, sys
 
 try:

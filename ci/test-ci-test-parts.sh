@@ -16,6 +16,8 @@
 #   C6  unreadable, missing or empty metadata fails (never an "ok" over zero members)
 #   C7  mutation proof: the script itself is weakened one check at a time; each weakened copy must
 #       PASS the negative case that the check exists for (a check no row notices is dead)
+#   C9  a target with required-features (a real fixture crate's [[test]], and a bin) is refused and
+#       named; a malformed required-features fails closed (#164 chela#429)
 #   C8  the union of the parts' selections is the whole of `cargo test --workspace`: the test
 #       lists (`-- --list`) of plain --workspace and of the three invocations are the same multiset
 #       (count and names), with no overlap. Slow (it builds the test binaries): runs only with
@@ -111,6 +113,45 @@ meta_edit "$SCRATCH/ok-extra.json" 'd["packages"][0]["targets"] += [{"name": "b"
 if run "$SCRIPT" 0 check --metadata "$SCRATCH/ok-extra.json"; then pass "C2 a bench with test=false, a build script, an example and a proc-macro need no flag beyond the table"
 else fail "C2 extra benign targets: exit $RUN_GOT: $OUT"; fi
 
+# --- C9: a target with required-features (#164 chela#429) ---------------------------------
+# Plain `cargo test --workspace` skips a target whose required features are off; `--test '*'`
+# names it by kind and cargo stops ("requires the features"), so part 2 would go red (or, for a
+# default-on feature, the parts and plain --workspace would differ in what they build). The split
+# refuses any required-features target explicitly. A real fixture crate, read by cargo metadata.
+RF="$SCRATCH/rf-crate"
+mkdir -p "$RF/src" "$RF/tests"
+printf '%s\n' '[package]' 'name = "rf-fixture"' 'version = "0.1.0"' 'edition = "2021"' 'publish = false' '' \
+  '[workspace]' '' '[features]' 'extra = []' > "$RF/Cargo.toml"
+echo 'pub fn f() {}' > "$RF/src/lib.rs"
+echo '#[test] fn t() {}' > "$RF/tests/plain.rs"
+echo '#[test] fn t() {}' > "$RF/tests/needs_extra.rs"
+cargo metadata --no-deps --offline --format-version 1 --manifest-path "$RF/Cargo.toml" > "$SCRATCH/rf-plain.json" 2>/dev/null ||
+  cant_run "cargo metadata failed on the required-features fixture crate"
+if run "$SCRIPT" 0 check --metadata "$SCRATCH/rf-plain.json"; then pass "C9 the fixture crate without required-features is covered (the fixture itself is sound)"
+else fail "C9 the plain fixture crate: exit $RUN_GOT: $OUT"; fi
+printf '%s\n' '' '[[test]]' 'name = "needs_extra"' 'required-features = ["extra"]' >> "$RF/Cargo.toml"
+cargo metadata --no-deps --offline --format-version 1 --manifest-path "$RF/Cargo.toml" > "$SCRATCH/rf.json" 2>/dev/null ||
+  cant_run "cargo metadata failed on the required-features fixture crate"
+if run "$SCRIPT" 1 check --metadata "$SCRATCH/rf.json"; then
+  if grep -qF "target needs_extra of rf-fixture has required-features ['extra']" <<<"$OUT"; then pass "C9 a [[test]] with required-features (fixture crate) is refused and named"
+  else fail "C9 required-features [[test]]: wrong message: $OUT"; fi
+else fail "C9 a [[test]] with required-features was not refused (exit $RUN_GOT): $OUT"; fi
+meta_edit "$SCRATCH/rf-bin.json" 'd["packages"][0]["targets"].append({"name": "rfbin", "kind": ["bin"], "test": True, "required-features": ["x"]})'
+if run "$SCRIPT" 1 check --metadata "$SCRATCH/rf-bin.json" && grep -qF "target rfbin of" <<<"$OUT"; then
+  pass "C9 a bin with required-features is refused too (any selected kind)"
+else fail "C9 a bin with required-features: exit ${RUN_GOT:-0}: $OUT"; fi
+# Truthy and falsy malformed values alike (#164 round 2, A-L6/B-L6): only a list of names is read.
+rf_bad=0
+for bad in '"x"' '{}' '0' 'False' '""' 'None' '[1]'; do
+  meta_edit "$SCRATCH/rf-bad.json" 'd["packages"][0]["targets"].append({"name": "rfbad", "kind": ["test"], "test": True, "required-features": '"$bad"'})'
+  if run "$SCRIPT" 2 check --metadata "$SCRATCH/rf-bad.json"; then :
+  else fail "C9 malformed required-features $bad: exit $RUN_GOT, expected 2: $OUT"; rf_bad=1; fi
+done
+[ "$rf_bad" -ne 0 ] || pass "C9 required-features that is not a list of names (\"x\", {}, 0, false, \"\", null, [1]) fails closed (exit 2)"
+meta_edit "$SCRATCH/rf-empty.json" 'd["packages"][0]["targets"].append({"name": "rfempty", "kind": ["test"], "test": True, "required-features": []})'
+if run "$SCRIPT" 0 check --metadata "$SCRATCH/rf-empty.json"; then pass "C9 an empty required-features list is no requirement (ok)"
+else fail "C9 required-features []: exit $RUN_GOT, expected 0: $OUT"; fi
+
 # --- C3: a flag dropped from the table, real metadata -------------------------------------
 mutant drop 's.replace("1 --lib --bins\n", "1 --lib\n", 1)'
 if run "$MUT" 1 check; then
@@ -196,6 +237,12 @@ weak no-twice-check 's.replace("2 --doc\n", "2 --doc\n1 --doc\n", 1)' '"if flag 
 weak no-doc-alone 's.replace("2 --doc\n", "2 --doc --examples\n", 1).replace("2 --test * --examples", "2 --test *", 1)' '"if \"--doc\" in flags and len(flags) != 1:", "if False:", 1' "--doc alone"
 weak no-flag-allowlist 's.replace("1 --lib --bins\n", "1 --lib --bins --skip\n", 1)' '"elif tok in FLAG_KINDS:", "elif True:", 1).replace("covered |= FLAG_KINDS[flag]", "covered |= FLAG_KINDS.get(flag, set())", 1' "the allowed-flag list (a --skip in the table)"
 weak no-part-numbers 's.replace("\n2 --test", "\n3 --test", 1).replace("\n2 --doc", "\n3 --doc", 1)' '"if sorted(table) != list(range(1, parts_n + 1)):", "if False:", 1' "part numbers other than 1..PARTS"
+mutant weak-rf 's.replace("    if rf:\n", "    if False:\n", 1)'
+CASES=$((CASES + 1))
+got=0
+OUT=$(bash "$MUT" check --metadata "$SCRATCH/rf.json" 2>/dev/null) || got=$?
+if [ "$got" -eq 0 ]; then pass "C7 mutation 'no-required-features-refusal' is caught by its C9 case"
+else fail "C7 mutation 'no-required-features-refusal' is NOT caught (exit $got): $OUT"; fi
 # The real-workspace drop case (C3): with the kind-coverage check removed it must pass.
 mutant weak-drop 's.replace("1 --lib --bins\n", "1 --lib\n", 1).replace("if k not in covered:", "if False:", 1)'
 CASES=$((CASES + 1))

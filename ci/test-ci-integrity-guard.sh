@@ -179,6 +179,20 @@ commit_on feat/gate-lookalike docs/patches.d/__cig_h.md crates/chela-tools/PATCH
   patches.d.bak/__cig_h.md scripts/loc-gate.sh.orig docs/scripts/vendor-audit.sh
 expect_ok "look-alikes of the newly guarded gate files"
 
+# 8a2. #164 (chela#391): every other script a ci.yml run: names is guarded (G16 in
+# ci/test-runs-on-split.sh keeps this list complete). Unlabelled edit rejected; labelled edit passes.
+for own in ci/test-auth-negative.sh ci/test-bench-branch-check.sh ci/test-bench-separation.sh \
+           ci/test-ci-target-dir.sh ci/test-claim-drift.sh ci/test-orchestrate.sh ci/test-plan-mode.sh \
+           ci/test-policy-headless-enforcement.sh ci/test-session-dir.sh ci/test-worker-result.sh \
+           ci/test-workflow-injection.sh scripts/bench-separation-gate.sh scripts/ci-fetch-upstreams.sh \
+           scripts/ci-target-dir.sh scripts/claim-drift-gate.sh scripts/repro-busy-paste.sh \
+           ci/stub-chela-orchestrate.sh scripts/bench-branch-check.sh; do
+  commit_on "feat/run-$(tr -c 'A-Za-z0-9\n' '-' <<<"$own")" "$own"
+  expect_reject "an unlabelled edit to $own" "$own"
+  out=$(HAS_LABEL=true "$GATE" "$BASE" HEAD 2>&1) || fail "guard rejected a labelled edit to $own: $out"
+  grep -qF "$own" <<<"$out" || fail "guard passed a labelled edit without naming $own: $out"
+done
+
 # 8b. #164 c3.1: a case-insensitive checkout (default macOS and Windows) writes a case variant
 # onto the guarded file, so every guarded name and prefix matches case-folded. Built with
 # raw_commit so the exact bytes reach the guard on any host filesystem.

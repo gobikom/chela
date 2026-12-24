@@ -22,6 +22,9 @@
 #           test by --test '*', example by --examples, a bench with test=true by none (so it
 #           FAILS: add it to the table), doctests by --doc. A new target kind therefore fails
 #           CI until it is placed in a part: it cannot silently fall out of every part.
+#         - no target has `required-features` (#164 chela#429): plain `cargo test --workspace`
+#           skips such a target when its features are off, while a kind flag names it and cargo
+#           stops. Refused rather than modelled (exit 1, the target named).
 #       Exit 1 on any gap, listing each.
 #   ci-test-parts.sh invocations K/N
 #       Runs `check`, then prints the cargo target-selection arguments of part K, one
@@ -104,9 +107,16 @@ def fail(lines):
     sys.exit(1)
 
 
+def required_features(target):
+    rf = target.get("required-features", [])  # absent = none; any other non-list (null, {}, 0) is refused
+    if not isinstance(rf, list) or not all(isinstance(f, str) for f in rf):
+        raise TypeError(f"required-features of {target.get('name')!r} is not a list of feature names")
+    return tuple(rf)
+
+
 try:
     packages = json.loads(os.environ["META_ENV"])["packages"]
-    targets = [(p["name"], t["name"], tuple(t["kind"]), bool(t.get("test", False)))
+    targets = [(p["name"], t["name"], tuple(t["kind"]), bool(t.get("test", False)), required_features(t))
                for p in packages for t in p["targets"]]
 except (ValueError, KeyError, TypeError) as err:
     print(f"CI-TEST-PARTS FAIL: cannot read the workspace targets from cargo metadata: {err}")
@@ -173,7 +183,15 @@ if "--doc" not in used:
 covered = set()
 for flag in used:
     covered |= FLAG_KINDS[flag]
-for pkg, name, kind, tests in sorted(targets):
+for pkg, name, kind, tests, rf in sorted(targets):
+    if rf:
+        # #164 (chela#429): plain `cargo test --workspace` silently skips a target whose required
+        # features are off, but `--test '*'` (and the other kind flags) name it and cargo stops
+        # ("requires the features"), so a part would go red; with the features on by default the
+        # two would agree today and drift with the next feature edit. Refused, not modelled.
+        errors.append(f"target {name} of {pkg} has required-features {list(rf)}: the kind split cannot "
+                      "reproduce how `cargo test --workspace` skips it (remove required-features, or "
+                      "extend this script to handle it, in review)")
     for k in kind:
         if k == "custom-build":
             continue  # a build script is built, never run as a test
@@ -186,7 +204,7 @@ if errors:
     fail(errors)
 
 if cmd == "check":
-    kinds = sorted({k for _, _, kind, _ in targets for k in kind if k != "custom-build"})
+    kinds = sorted({k for _, _, kind, _, _ in targets for k in kind if k != "custom-build"})
     summary = "; ".join(f"part {n}/{parts_n} = " + " + ".join(" ".join(f) for f in v) for n, v in sorted(table.items()))
     print(f"CI-TEST-PARTS ok: {len(targets)} targets of {len(packages)} members, kinds {', '.join(kinds)} all selected, "
           f"each flag once, doctests once ({summary})")

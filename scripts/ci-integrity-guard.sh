@@ -11,9 +11,10 @@
 # `tools/prepush-fast.sh`) and their self-tests (`ci/test-prepush-fast.sh`,
 # `ci/test-local-gates.sh`, `ci/test-ci-provision.sh`) are guarded too (#164), as are the LOC
 # and vendor-audit gates CI runs from the PR checkout, their self-tests and baseline updaters,
-# and the patch log the audit reads (`PATCHES.md`, `patches.d/`) (#164 c3.3, c4.1). An
-# unlabelled PR can edit any of these in the same diff they gate, silently weakening CI
-# without visible acknowledgement. This guard
+# and the patch log the audit reads (`PATCHES.md`, `patches.d/`) (#164 c3.3, c4.1), and every
+# other script a ci.yml `run:` names (#164 chela#391: G16 in ci/test-runs-on-split.sh keeps the
+# list complete). An unlabelled PR can edit any of these in the same diff they
+# gate, silently weakening CI without visible acknowledgement. This guard
 # fails any PR that touches those paths — or the guard itself (see GUARDED_FILES) — unless the
 # PR carries the `ci-change` label.
 #
@@ -104,6 +105,27 @@ GUARDED_FILES=(
   # vendor-ordering red-proof it runs through ci-selftest-scope.sh.
   scripts/vendor-blobs-digest.sh
   ci/test-vendor-ordering-redproof.sh
+  # #164 (chela#391, G16 in ci/test-runs-on-split.sh): every other script a ci.yml run: names. G12
+  # pins the step text; this pins what the text runs. ci/test-runs-on-split.sh fails while one is missing.
+  ci/test-auth-negative.sh
+  ci/test-bench-branch-check.sh
+  ci/test-bench-separation.sh
+  ci/test-ci-target-dir.sh
+  ci/test-claim-drift.sh
+  ci/test-orchestrate.sh
+  ci/test-plan-mode.sh
+  ci/test-policy-headless-enforcement.sh
+  ci/test-session-dir.sh
+  ci/test-worker-result.sh
+  ci/test-workflow-injection.sh
+  scripts/bench-separation-gate.sh
+  scripts/ci-fetch-upstreams.sh
+  scripts/ci-target-dir.sh
+  scripts/claim-drift-gate.sh
+  scripts/repro-busy-paste.sh
+  # #164 round 2 (A-M3, B-L4): one level down, what two of those guarded tests run or test.
+  ci/stub-chela-orchestrate.sh
+  scripts/bench-branch-check.sh
 )
 # fold_path <path>: sets FOLDED to the path with ASCII A-Z folded to a-z (LC_ALL=C above makes
 # `,,` ASCII-only). A default macOS or Windows checkout is case-insensitive, so `Tools/local-gates.sh`
