@@ -12,6 +12,56 @@ use regex::Regex;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+thread_local! {
+    static RULE_A: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The last staged New pass under main's rule set, for [`spans_by_alignment`].
+    static MAIN_FLOOR: std::cell::RefCell<Option<(Vec<Span>, Vec<Span>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// chela#44 round 3b: the rule-A mode on this thread: `None` both, `Some(false)` every rule
+/// but rule A (shipped main's full rule set), `Some(true)` rule A alone.
+fn rule_a_mode() -> Option<bool> {
+    RULE_A.with(std::cell::Cell::get)
+}
+
+fn with_rule_a<R>(mode: Option<bool>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RULE_A.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(RULE_A.with(|c| c.replace(mode)));
+    f()
+}
+
+/// Run `f` with every rule but chela#44 rule A: the full origin/main rule set, the reference
+/// the superset tests hold each sink to.
+#[doc(hidden)]
+pub fn without_rule_a<R>(f: impl FnOnce() -> R) -> R {
+    with_rule_a(Some(false), f)
+}
+
+/// chela#44 rule A's spans on `text` and on its [`escape_view`] (none under
+/// [`without_rule_a`]).
+fn rule_a_spans(text: &str) -> Vec<Span> {
+    if rule_a_mode() == Some(false) || current_only() == Some(Only::Main) {
+        return Vec::new();
+    }
+    with_rule_a(Some(true), || {
+        let mut spans = base_spans(text, &mut Vec::new(), Rules::New);
+        if let Some(view) = escape_view(text) {
+            spans.extend(snap(
+                base_spans(&view, &mut Vec::new(), Rules::New),
+                text,
+                &view,
+            ));
+        }
+        spans
+    })
+}
+
 /// Which rules a pass reads. `Main` is the rule set of origin/main before chela#66, #67 and #54,
 /// unchanged: every public entry point runs it, and then `New` on top, so no byte it hides can
 /// show (each result is main's masks plus more, never a different set). `New` adds the
@@ -42,7 +92,24 @@ thread_local! {
 /// (one that masks, rewrites the text, and masks again) runs main's whole pipeline this way
 /// to get main's output, then adds the new masks over that output, so a new mask never
 /// changes the text main's rules read (chela#66 fix round 1).
-pub fn only_rules<R>(only: Only, f: impl FnOnce() -> R) -> R {
+///
+/// chela#44 round 3c: a staged sink's New pass (its spans on the original and on main's
+/// output) also runs under main's exact rule set ([`without_rule_a`]); that result is kept
+/// for the sink's [`spans_by_alignment`], which joins it, so no sink can show a byte main's
+/// rule set masks.
+pub fn only_rules<R: 'static>(only: Only, f: impl Fn() -> R) -> R {
+    MAIN_FLOOR.with(|c| c.take());
+    let head = in_scope(only, &f);
+    if only == Only::New && rule_a_mode().is_none() {
+        let floor: Box<dyn std::any::Any> = Box::new(without_rule_a(|| in_scope(only, &f)));
+        if let Ok(pair) = floor.downcast::<(Vec<Span>, Vec<Span>)>() {
+            MAIN_FLOOR.with(|c| c.replace(Some(*pair)));
+        }
+    }
+    head
+}
+
+fn in_scope<R>(only: Only, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<Only>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -84,7 +151,7 @@ macro_rules! auth_header_head {
 /// heuristic is deliberately absent: it matches source code and fixtures far more than
 /// secrets. The GitHub/GitLab/Slack/AWS prefixes are distinctive enough to match mid-word,
 /// so a token glued to the surrounding text does not escape.
-const PATTERNS: [(&str, &str); 20] = [
+const PATTERNS: [(&str, &str); 21] = [
     // `_` in the run (B11 r2, N3): back-to-back tokens become one span.
     (r"gh[pousr]_[A-Za-z0-9_]{20,}", "github-token"),
     (r"github_pat_[A-Za-z0-9_]{20,}", "github-token"),
@@ -171,6 +238,12 @@ const PATTERNS: [(&str, &str); 20] = [
         r"(?i)(?:(?:^|[^A-Za-z0-9_.+\-]|\\[nrt])(?P<k1>oauth_signature|oauth_token|client_secret|access_token|refresh_token)|(?:^|[^A-Za-z0-9+]|\\[nrt])(?P<k2>(?:(?:[A-Za-z0-9]*[_.\-]+)?(?:password|passwd)|[A-Za-z0-9]*[_.\-]+(?:signature|credential))))=(?P<s>)",
         "auth-param",
     ),
+    // chela#44 rule A ([`Rules::New`] only): a key whose name ENDS in a credential word owns
+    // its value at any length, `name=value` or a quoted value after `name:` (JSON, YAML).
+    (
+        r#"(?i)(?:^|[^A-Za-z0-9+]|\\[nrt])(?P<k2>(?:[A-Za-z0-9]*[_.\-]+)?(?:password|passwd|pwd|secret|token|api[_-]?key|signature|credential|passphrase))(?:=|(?P<c>\\?["']?[ \t]*:)[ \t]*)(?P<s>)"#,
+        "auth-param",
+    ),
 ];
 
 /// chela#1075: whether `label` is one of the labels [`pattern_spans`] emits.
@@ -204,6 +277,8 @@ const AUTH_WORD: usize = 9;
 const AUTH_TUPLE: usize = 17;
 /// Index of the auth-parameter pattern in [`PATTERNS`].
 const AUTH_PARAM: usize = 19;
+/// Index of the chela#44 rule-A pattern in [`PATTERNS`] (read by [`Rules::New`] only).
+const AUTH_PARAM_A: usize = 20;
 
 fn patterns() -> &'static [(Regex, &'static str)] {
     static COMPILED: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
@@ -908,6 +983,248 @@ fn bare_param_end(b: &[u8], i: usize) -> usize {
     j
 }
 
+/// chela#44 rule A: the value a credential key `key` owns at `i` (after `=`, or after `:`
+/// when `colon`), at any length: the end of the scan and the range to mask, `None` for an
+/// exception. A quoted value masks its content, quotes excluded, so an existing quoted-value
+/// mask keeps its label. A bare value (`=` only: an unquoted `name: v` is YAML prose, a
+/// documented exception) is [`bare_param_end`]'s run, extended over a `$` and the group it
+/// opens (`$(..)`, `${..}`), a backtick or a `(..)` group, and a quoted string after an inner
+/// `=` (`token=password='x'`) or glued between value bytes (`ab"cd"ef`, `""x`; a quote
+/// before `,` `:` `}` `]` or a blank closes a JSON string the value sits in).
+///
+/// Round 3: every exception is exact, the WHOLE value one non-secret form, else it is masked:
+/// empty or `==`; whole markers; printf placeholders only; a mask shape (`*****`); one shell
+/// reference ([`is_reference`]); for a key that is not password-type (`pass`, `pwd`,
+/// `secret`), a call or subscript ([`is_call`]), `true`/`false`/`null` or digits only.
+fn rule_a_value(text: &str, i: usize, key: &str, colon: bool) -> (usize, Option<Range<usize>>) {
+    let b = text.as_bytes();
+    if !colon && b.get(i) == Some(&b'$') && matches!(b.get(i + 1), Some(b'\'' | b'"')) {
+        return rule_a_value(text, i + 1, key, colon);
+    }
+    // Whether a value byte follows at `p` (not a blank or JSON structure).
+    let glued = |p: usize| match b.get(p) {
+        Some(b',' | b':' | b'}' | b']') | None => false,
+        Some(b'"' | b'\'' | b'$') => true,
+        Some(_) => bare_param_end(b, p) > p,
+    };
+    let mut j = i;
+    if let Some(end) = quoted_end(b, i) {
+        let depth = b[i..].iter().take_while(|c| **c == b'\\').count();
+        let open = i + depth + 1;
+        // Closed only when `quoted_end` stopped at a closing quote of the same depth (the
+        // backslash run before it encodes a plain quote), not at a line or text end whose last
+        // byte happens to be a quote (`token=\"é"`: round 3).
+        let run = b[open..end.saturating_sub(1).max(open)]
+            .iter()
+            .rev()
+            .take_while(|c| **c == b'\\')
+            .count();
+        let closed = end > open
+            && b[end - 1] == b[open - 1]
+            && run >= depth
+            && (run - depth) % (2 * depth + 2) == 0;
+        if colon || !closed || !glued(end) {
+            let close = if closed { end - 1 - depth } else { end };
+            let mask = close > open && marker_run(text, open) != close - open;
+            return (end, mask.then_some(open..close));
+        }
+        j = end;
+    } else if colon || b.get(i) == Some(&b'=') {
+        return (i, None);
+    }
+    loop {
+        j = bare_param_end(b, j);
+        match b.get(j) {
+            Some(b'$') if matches!(b.get(j + 1), Some(b'(' | b'{')) => j = group_end(b, j + 1),
+            Some(b'$') => j += 1,
+            Some(b'(' | b'`') => j = group_end(b, j),
+            Some(b'"' | b'\'' | b'\\') if j > i => {
+                let quote = j + b[j..].iter().take_while(|c| **c == b'\\').count();
+                if b[j - 1] != b'=' && !glued(quote + 1) {
+                    break;
+                }
+                match quoted_end(b, j) {
+                    Some(end) => j = end,
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    let v = &b[i..j];
+    let k = key.to_ascii_lowercase();
+    let password = ["pass", "pwd", "secret"].iter().any(|w| k.contains(w));
+    // A rule-A match inside an exempt value would need a `=` or `:` in it: none, so the caller
+    // may skip the value whole (linear) without hiding a later key from this rule.
+    let plain = !v.contains(&b'=') && !v.contains(&b':');
+    let exempt = j == i
+        || marker_run(text, i) == j - i
+        || plain
+            && (only_placeholders(v)
+                || v.len() >= 3 && v.iter().all(|c| b"*.xX".contains(c))
+                // Round 3b: under a password-type key only `$NAME`/`${NAME}`, not `$(..)`.
+                || is_reference(v) && (!password || v[0] == b'$' && v.get(1) != Some(&b'('))
+                || !password
+                    && (is_call(v, 0) == Some(v.len())
+                        || [&b"true"[..], b"false", b"null"]
+                            .iter()
+                            .any(|w| v.eq_ignore_ascii_case(w))
+                        || v.iter().all(u8::is_ascii_digit)));
+    (j, (!exempt).then_some(i..j))
+}
+
+/// chela#44: a value made only of printf placeholders (`%s`, `%-10.3f`, git's `%G?`).
+fn only_placeholders(v: &[u8]) -> bool {
+    let mut k = 0;
+    while k < v.len() {
+        // `%2F` reads as a percent-escape, a value byte (fail-closed over `%2d`).
+        if v[k] != b'%'
+            || v.get(k + 1..k + 3)
+                .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+        {
+            return false;
+        }
+        k += 1 + v[k + 1..]
+            .iter()
+            .take_while(|c| b"-+ #0".contains(c))
+            .count();
+        k += v[k..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if v.get(k) == Some(&b'.') {
+            let d = v[k + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+            if d == 0 {
+                return false;
+            }
+            k += 1 + d;
+        }
+        if !v
+            .get(k)
+            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'?')
+        {
+            return false;
+        }
+        k += 1 + usize::from(v.get(k + 1) == Some(&b'?'));
+    }
+    !v.is_empty()
+}
+
+/// chela#44 round 3b: the longest `(..)`, `{..}` or backtick group read as one (see
+/// [`group_close`]).
+const GROUP_MAX: usize = 256;
+
+/// chela#44 round 3: the end of the group that opens at `p` (`(`, `{` or a backtick),
+/// nesting counted, within its line; `None` when it does not close there.
+fn group_close(b: &[u8], p: usize) -> Option<usize> {
+    // Round 3b: a group must close within `GROUP_MAX` bytes, so each key costs a bounded scan
+    // (an unclosed `$(a ` repeated on one line stays linear); a longer one is not a group.
+    let b = &b[..b.len().min(p + GROUP_MAX)];
+    let close = match b[p] {
+        b'(' => b')',
+        b'{' => b'}',
+        c => {
+            return b[p + 1..]
+                .iter()
+                .position(|x| *x == c || matches!(x, b'\r' | b'\n'))
+                .filter(|k| b[p + 1 + k] == c)
+                .map(|k| p + k + 2)
+        }
+    };
+    let mut depth = 0usize;
+    for (k, &c) in b[p..].iter().enumerate() {
+        match c {
+            b'\r' | b'\n' => return None,
+            _ if c == b[p] => depth += 1,
+            _ if c == close && depth == 1 => return Some(p + k + 1),
+            _ if c == close => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// [`group_close`], or for a group left open the run to the next blank or shell
+/// metacharacter (the value is then masked, so this only bounds it).
+fn group_end(b: &[u8], p: usize) -> usize {
+    group_close(b, p).unwrap_or_else(|| {
+        p + 1
+            + b[p + 1..]
+                .iter()
+                .take_while(|c| !c.is_ascii_whitespace() && !b";&|<>`".contains(c))
+                .count()
+    })
+}
+
+/// chela#44 round 3: the whole value is ONE shell reference: `$NAME`, `${NAME}` (an upper-case
+/// name: `$ecret123` is a value), one `$(..)` or one backtick substitution.
+fn is_reference(v: &[u8]) -> bool {
+    let name = |n: &[u8]| {
+        n.first().is_some_and(|c| !c.is_ascii_digit())
+            && n.iter()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+    };
+    match v {
+        [b'$', b'{', inner @ .., b'}'] => name(inner),
+        [b'$', b'(', ..] => group_close(v, 1) == Some(v.len()),
+        [b'`', ..] => group_close(v, 0) == Some(v.len()),
+        [b'$', rest @ ..] => name(rest),
+        _ => false,
+    }
+}
+
+/// chela#44: a dotted identifier with no digit at `k` (letters, `_`, `.`): its end.
+fn ident_end(v: &[u8], k: usize) -> usize {
+    if !v
+        .get(k)
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+    {
+        return k;
+    }
+    k + v[k..]
+        .iter()
+        .take_while(|c| c.is_ascii_alphabetic() || b"_.".contains(c))
+        .count()
+}
+
+/// chela#44 round 3: a call `callee(ARGS)` or subscript `callee[ARGS]` at `k`: its end. The
+/// callee is a dotted identifier with no digit; ARGS is empty or a comma list of quoted
+/// literals, such identifiers and nested calls (8 deep at most). `None` when not one.
+fn is_call(v: &[u8], k: usize) -> Option<usize> {
+    fn args(v: &[u8], mut k: usize, close: u8, depth: usize) -> Option<usize> {
+        let blanks = |v: &[u8], k: usize| k + v[k..].iter().take_while(|c| **c == b' ').count();
+        k = blanks(v, k);
+        if v.get(k) == Some(&close) {
+            return Some(k + 1);
+        }
+        loop {
+            k = match v.get(k)? {
+                q @ (b'"' | b'\'') => k + 2 + v[k + 1..].iter().position(|c| c == q)?,
+                _ => {
+                    let e = ident_end(v, k);
+                    match v.get(e) {
+                        _ if e == k => return None,
+                        Some(b'(' | b'[') if depth < 8 => call_at(v, k, depth + 1)?,
+                        _ => e,
+                    }
+                }
+            };
+            k = blanks(v, k);
+            match v.get(k)? {
+                b',' => k = blanks(v, k + 1),
+                c if *c == close => return Some(k + 1),
+                _ => return None,
+            }
+        }
+    }
+    fn call_at(v: &[u8], k: usize, depth: usize) -> Option<usize> {
+        let e = ident_end(v, k);
+        match v.get(e) {
+            Some(b'(') if e > k => args(v, e + 1, b')', depth),
+            Some(b'[') if e > k => args(v, e + 1, b']', depth),
+            _ => None,
+        }
+    }
+    call_at(v, k, 0)
+}
+
 /// chela#1075: a bare status word after an auth-header name (`Authorization: required`,
 /// `x-api-key: missing`) is a diagnostic, not a credential. Only an unquoted value that is
 /// exactly one of these words is kept; any scheme or longer value is still masked.
@@ -950,6 +1267,13 @@ pub fn pattern_spans(text: &str) -> Vec<Span> {
 
 /// [`pattern_spans`] under one rule set.
 fn pattern_spans_with(text: &str, rules: Rules) -> Vec<Span> {
+    // chela#44 round 3b: rule A's spans join at the end, so the text every other rule reads
+    // (main's output, then the W3-B rules over it) is exactly what it was before rule A.
+    if rules == Rules::New && rule_a_mode().is_none() {
+        let mut spans = with_rule_a(Some(false), || pattern_spans_with(text, rules));
+        spans.extend(rule_a_spans(text));
+        return spans;
+    }
     let mut tokens = Vec::new();
     let mut spans = scan_base(text, &mut tokens, rules);
     let (out, map) = replace_mapped(text, spans.clone());
@@ -984,8 +1308,14 @@ fn pattern_spans_with(text: &str, rules: Rules) -> Vec<Span> {
 fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>, rules: Rules) -> Vec<Span> {
     let mut spans = Vec::new();
     for (i, (re, label)) in patterns().iter().enumerate() {
-        // Every auth-param match needs an `=`: skip the scan on text with none.
-        if i == AUTH_PARAM && !text.contains('=') {
+        // Every auth-param match needs an `=`: skip the scan on text with none. Rule A is not
+        // main's: [`Rules::Main`] never reads it.
+        let mode = rule_a_mode();
+        if i == AUTH_PARAM && !text.contains('=')
+            || i == AUTH_PARAM_A
+                && (rules == Rules::Main || mode == Some(false) || !text.contains(['=', ':']))
+            || i != AUTH_PARAM_A && mode == Some(true)
+        {
             continue;
         }
         let mut auth_end = 0;
@@ -1058,6 +1388,37 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>, rules: Rules) -> Vec
                     }
                 }
                 auth_end = range.end.max(skip_to);
+            }
+            if i == AUTH_PARAM_A {
+                // A match inside an earlier value is part of it.
+                if range.start < auth_end {
+                    continue;
+                }
+                let key = caps.name("k2").map_or("", |m| m.as_str());
+                // `PWD`/`OLDPWD` (exact case) are the shell's working directory when the value is a
+                // path; otherwise (`Uid=sa;PWD=x`, ODBC) a password (round 3b).
+                let v = &text[range.start..];
+                let v = v.strip_prefix(['"', '\'']).unwrap_or(v);
+                if (key == "PWD" || key == "OLDPWD")
+                    && (v.starts_with(['/', '~'])
+                        || v.starts_with("$HOME")
+                        || v.starts_with("${HOME}"))
+                {
+                    continue;
+                }
+                let (end, value) = rule_a_value(text, range.start, key, caps.name("c").is_some());
+                // An exempt value holding `=`/`:` (whole markers) is not skipped: a key in it
+                // still reads its own value.
+                let v = &text.as_bytes()[range.start..end];
+                auth_end = if value.is_none() && (v.contains(&b'=') || v.contains(&b':')) {
+                    range.start
+                } else {
+                    end
+                };
+                match value {
+                    Some(value) => range = value,
+                    None => continue,
+                }
             }
             if i == AUTH_PARAM {
                 // `auth_end` is this pattern's own: a match inside an earlier value is skipped.
@@ -1464,6 +1825,23 @@ fn replace_mapped(text: &str, mut spans: Vec<Span>) -> (String, MarkerMap) {
     let mut map = Vec::new();
     if spans.is_empty() {
         return (text.to_string(), map);
+    }
+    // chela#44 round 3: a span off a char boundary is a bug; fail closed (widen it to the
+    // enclosing boundaries) instead of panicking or leaving part of a char visible.
+    for s in &mut spans {
+        debug_assert!(
+            text.is_char_boundary(s.range.start) && text.is_char_boundary(s.range.end),
+            "span {:?} off a char boundary",
+            s.range
+        );
+        let (mut a, mut z) = (s.range.start.min(text.len()), s.range.end.min(text.len()));
+        while !text.is_char_boundary(a) {
+            a -= 1;
+        }
+        while !text.is_char_boundary(z) {
+            z += 1;
+        }
+        s.range = a..z;
     }
     spans.sort_by(|a, b| {
         (a.range.start, std::cmp::Reverse(a.range.end))
@@ -2440,6 +2818,26 @@ fn org_marker_fill(org: &mut Org, markers: &[Range<usize>], pos: usize, cover: (
 /// sink's output for it: plain text only, never a marker. See [`align_origin`].
 #[must_use]
 pub fn spans_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Span> {
+    // chela#44 round 3c: the same New pass under main's rule set ([`only_rules`]) is placed
+    // as main placed it and joins, so the result masks every byte main's masks.
+    let mut spans = place_by_alignment(original, out, extra);
+    if let Some((on_original, on_out)) = MAIN_FLOOR.with(std::cell::RefCell::take) {
+        spans.extend(place_by_alignment(original, out, on_original));
+        spans.extend(on_out);
+    }
+    spans.retain(|s| s.range.end <= out.len());
+    spans
+}
+
+/// [`spans_by_alignment`] of one span set.
+fn place_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Span> {
+    if extra.iter().any(|s| s.range.end > original.len()) {
+        return vec![Span {
+            range: 0..out.len(),
+            label: "unaligned".to_string(),
+            known: false,
+        }];
+    }
     if extra.is_empty() {
         return Vec::new();
     }
@@ -2667,6 +3065,13 @@ pub fn scrub_one_line(text: &str) -> String {
     // reference every sink is held to.
     if current_only() == Some(Only::Main) {
         return main_one_line(text);
+    }
+    // chela#44 round 3c: main's exact rule set first, then rule A's masks on its finished
+    // line, so every byte main masks stays masked.
+    if rule_a_mode().is_none() {
+        let floor = without_rule_a(|| scrub_one_line(text));
+        let spans = rule_a_spans(&floor);
+        return replace_spans(&floor, spans);
     }
     // Main's whole pipeline runs first on the original text, as on main, and tracks where each
     // byte of its output came from. The new rules then find their spans on the same original
@@ -3446,7 +3851,8 @@ mod tests {
         assert!(out.starts_with("token="), "name stays: {out}");
         stays("token authentication-flow");
         stays("invalid token");
-        stays("token=short");
+        // chela#44 rule A: a short value under `token=` is masked too.
+        goes("token=short", "short");
         stays("tokenizer=some-long-lowercase-identifier-name");
         stays("max_token: reached-the-limit-of-the-model");
         stays("token_limit=1000000000000000");
@@ -3470,7 +3876,8 @@ mod tests {
         goes("Authorization: Bearer required", "required");
         // `token` with a separator: short or status values stay, a long lower-case one goes.
         stays("token: required");
-        stays("token=none");
+        // chela#44 rule A: `token=` owns its value whatever it reads like.
+        goes("token=none", "none");
         goes(
             "token=abcdefghijklmnopqrstuvwxyz",
             "abcdefghijklmnopqrstuvwxyz",
@@ -3603,7 +4010,9 @@ mod tests {
     }
 
     /// B71 (chela#1317) item 5: a bare auth-param value under 8 characters is masked when
-    /// the key is password-type; the F3 over-masking guard still holds for every other key.
+    /// the key is password-type. chela#44 (rule A): so is one under any key in the shared
+    /// credential set (`pwd`, `secret`, `api_key`, `apikey`, `*_token`, `*-signature`); the
+    /// F3 guard still holds for keys outside it and for a call.
     #[test]
     fn b71_short_password_type_values_are_masked() {
         let cases = [
@@ -3613,23 +4022,28 @@ mod tests {
                 "x db_password=hunter2",
                 "x db_password=[REDACTED:auth-param]",
             ),
+            ("x pwd=hunter2", "x pwd=[REDACTED:auth-param]"),
+            ("x secret=hunter2", "x secret=[REDACTED:auth-param]"),
+            ("x api_key=hunter2", "x api_key=[REDACTED:auth-param]"),
+            ("x apikey=hunter2", "x apikey=[REDACTED:auth-param]"),
+            (
+                "x access_token=abc123",
+                "x access_token=[REDACTED:auth-param]",
+            ),
+            (
+                "x X-Amz-Signature=abc",
+                "x X-Amz-Signature=[REDACTED:auth-param]",
+            ),
+            // Round 2: a digit-bearing callee is not a call (was a kept F3 row).
+            (
+                "x password=Passw0rd(1) y",
+                "x password=[REDACTED:auth-param] y",
+            ),
         ];
         for (input, want) in cases {
             assert_eq!(pattern_scrub(input), want, "{input}");
         }
-        // F3: a short bare value under any other key stays visible. Fix round 12: so does one
-        // under `pwd`/`secret`/`api_key`/`apikey`/`*_token`, as on main (#1391).
-        for kept in [
-            "x pwd=hunter2",
-            "x secret=hunter2",
-            "x api_key=hunter2",
-            "x apikey=hunter2",
-            "x access_token=abc123",
-            "x response=client.send(x)",
-            "x X-Amz-Signature=abc",
-            "x password=Passw0rd(1) y",
-            "x retry=1",
-        ] {
+        for kept in ["x response=client.send(x)", "x retry=1"] {
             assert_eq!(pattern_scrub(kept), kept, "{kept}");
         }
     }
@@ -3689,22 +4103,36 @@ mod tests {
         );
     }
 
-    /// B71 fix round 12 (operator decision, review 15/17): fix round 1's short values under
-    /// `token`/`secret`/`pwd`/`api_key`/`apikey` keys are unmasked again, as on main. The
-    /// keys moved to #1391; short `password`/`passwd` values are still masked.
+    /// B71 fix round 12 unmasked short values under `token`/`secret`/`pwd`/`api_key`/`apikey`
+    /// (#1391). chela#44 (rule A) masks them again, and only the value: a comment, a query
+    /// tail and the command after it stay. Keys that do not END in a credential word stay.
     #[test]
-    fn b71_fix12_short_token_keys_behave_as_main() {
+    fn b71_fix12_short_token_keys_are_masked_since_44() {
+        for (input, want) in [
+            (
+                "https://example.invalid/p?left=ok&token=Z&right=ok",
+                "https://example.invalid/p?left=ok&token=[REDACTED:auth-param]&right=ok",
+            ),
+            ("token=Z  # keep", "token=[REDACTED:auth-param]  # keep"),
+            (
+                "build_token=Z  # keep",
+                "build_token=[REDACTED:auth-param]  # keep",
+            ),
+            ("export token=Z", "export token=[REDACTED:auth-param]"),
+            (
+                "export build_token=Z",
+                "export build_token=[REDACTED:auth-param]",
+            ),
+            ("x build_secret=Z", "x build_secret=[REDACTED:auth-param]"),
+            ("x pwd=Z", "x pwd=[REDACTED:auth-param]"),
+            ("x secret=Z", "x secret=[REDACTED:auth-param]"),
+            ("x api_key=Z", "x api_key=[REDACTED:auth-param]"),
+            ("x apikey=Z", "x apikey=[REDACTED:auth-param]"),
+            ("x db_passwd=Z", "x db_passwd=[REDACTED:auth-param]"),
+        ] {
+            assert_eq!(pattern_scrub(input), want, "{input}");
+        }
         for kept in [
-            "https://example.invalid/p?left=ok&token=Z&right=ok",
-            "token=Z  # keep",
-            "build_token=Z  # keep",
-            "export token=Z",
-            "export build_token=Z",
-            "x build_secret=Z",
-            "x pwd=Z",
-            "x secret=Z",
-            "x api_key=Z",
-            "x apikey=Z",
             "x response=Z",
             "x retry=Z",
             "x tokens=Z",
@@ -3713,10 +4141,6 @@ mod tests {
         ] {
             assert_eq!(pattern_scrub(kept), kept, "{kept}");
         }
-        assert_eq!(
-            pattern_scrub("x db_passwd=Z"),
-            "x db_passwd=[REDACTED:auth-param]"
-        );
     }
 
     /// B71 (chela#1317): the new scheme paths scrub in linear time. B71 fix round 4 (R1):
@@ -4417,93 +4841,87 @@ mod tests {
         assert!(!ends_in_partial_name(b"a=1 ;x", 3));
     }
 
-    /// B71 fix round 12: the review 15 C1 and review 17 C1/C2/C3 rows scrub exactly as on
-    /// main 2800104b (each `want` is main's output). Outside a header, `token`/`secret`/`pwd`/
-    /// `api_key`/`apikey` are not auth-param keys, so the inner `password` key keeps its own
-    /// boundary and masks its quoted value.
+    /// B71 fix round 12: the review 15 C1 and review 17 C1/C2/C3 rows. chela#44 rule A: the
+    /// outer key in the credential set owns the chain (a quoted string after an inner `=` is
+    /// part of it), so no inner value shows and the tail stays. Round 2: an outer quoted
+    /// value that an inner quote closes early joins what is glued after it, so one marker.
     #[test]
-    fn b71_fix12_chained_key_rows_match_main() {
+    fn b71_fix12_chained_key_rows_mask_the_chain() {
         for (input, want) in [
             // Review 15 C1.
             (
                 "x token=password='hunter2;x' tail",
-                "x token=password=[REDACTED:auth-param] tail",
+                "x token=[REDACTED:auth-param] tail",
             ),
             (
                 r#"api_token=password="SECRETVALUE12""#,
-                "api_token=password=[REDACTED:auth-param]",
+                "api_token=[REDACTED:auth-param]",
             ),
             (
                 r#"x token=password=\"SECRETVALUE12\" tail"#,
-                "x token=password=[REDACTED:auth-param] tail",
+                "x token=[REDACTED:auth-param] tail",
             ),
             // Review 17 C1.
             (
                 "x token=apikey='abc password='SECRETVALUE12' tail",
-                "x token=apikey='abc password=[REDACTED:auth-param] tail",
+                "x token=[REDACTED:auth-param] tail",
             ),
             (
                 r#"x api_token=secret="unterminated client_secret="SECRETVALUE12" tail"#,
-                r#"x api_token=secret="unterminated client_secret=[REDACTED:auth-param] tail"#,
+                "x api_token=[REDACTED:auth-param] tail",
             ),
             // Review 17 C2.
             (
                 r#"x token=a=pwd=password="SECRETVALUE12" tail"#,
-                "x token=a=pwd=password=[REDACTED:auth-param] tail",
+                "x token=[REDACTED:auth-param] tail",
             ),
             (
                 "x secret=token=secret=password='SECRETVALUE12' tail",
-                "x secret=token=[REDACTED:auth][REDACTED:auth-param] tail",
+                "x secret=[REDACTED:auth-param] tail",
             ),
             (
                 r#"api_key=x=secret=passwd=\"SECRETVALUE12\" tail"#,
-                "api_key=x=secret=passwd=[REDACTED:auth-param] tail",
+                "api_key=[REDACTED:auth-param] tail",
             ),
             // Review 17 C3.
             (
                 r#"token="abc password="SECRETVALUE12" tail"#,
-                r#"token="abc password=[REDACTED:auth-param] tail"#,
+                "token=[REDACTED:auth-param] tail",
             ),
             (
                 r#"x_pwd="abc' password="SECRETVALUE12" tail"#,
-                r#"x_pwd="abc' password=[REDACTED:auth-param] tail"#,
+                "x_pwd=[REDACTED:auth-param] tail",
             ),
             (
                 r#"x token=\"abc password=\"SECRETVALUE12\" tail"#,
-                r#"x token=\"abc password=[REDACTED:auth-param] tail"#,
+                "x token=[REDACTED:auth-param] tail",
             ),
         ] {
             assert_eq!(pattern_scrub(input), want, "{input}");
+            let one = scrub_one_line(input);
+            assert!(!one.contains("SECRET") && !one.contains("hunter2"), "{one}");
         }
-        // The header rows: main masks only the unknown scheme word and the inner `password`
-        // value; the kept B71 unknown-scheme rule masks the list too, so it covers main's mask
-        // and the credential is masked on both.
-        for (input, want) in [
-            (
-                r#"Authorization: Weird token=password="SECRETVALUE12" tail"#,
-                "Authorization: [REDACTED:auth-header][REDACTED:auth-param] tail",
-            ),
-            (
-                "Authorization: Weird token=apikey='abc password='SECRETVALUE12' tail",
-                "Authorization: [REDACTED:auth-header]'abc password=[REDACTED:auth-param] tail",
-            ),
-            (
-                r#"Authorization: Weird token=a=pwd=password="SECRETVALUE12" tail"#,
-                "Authorization: [REDACTED:auth-header][REDACTED:auth-param] tail",
-            ),
-            (
-                r#"Authorization: Weird secret="a password="SECRETVALUE12" tail"#,
-                "Authorization: [REDACTED:auth-header] tail",
-            ),
+        // The header rows: the B71 unknown-scheme rule masks the whole list.
+        for input in [
+            r#"Authorization: Weird token=password="SECRETVALUE12" tail"#,
+            "Authorization: Weird token=apikey='abc password='SECRETVALUE12' tail",
+            r#"Authorization: Weird token=a=pwd=password="SECRETVALUE12" tail"#,
+            r#"Authorization: Weird secret="a password="SECRETVALUE12" tail"#,
         ] {
-            assert_eq!(pattern_scrub(input), want, "{input}");
+            assert_eq!(
+                pattern_scrub(input),
+                "Authorization: [REDACTED:auth-header] tail",
+                "{input}"
+            );
+            assert!(!scrub_one_line(input).contains("SECRET"), "{input}");
         }
     }
 
-    /// B71 fix round 12: every outer key × inner key × quote style × tail scrubs as on main.
-    /// An inner key main knows masks its own quoted value; `pwd`/`token` are not keys there.
+    /// B71 fix round 12: every outer key × inner key × quote style × tail. chela#44 rule A:
+    /// the outer key owns the whole chain, the inner quoted string included (main left an
+    /// inner `pwd`/`token` value visible), and the tail stays.
     #[test]
-    fn b71_fix12_chained_key_sweep_matches_main() {
+    fn b71_fix12_chained_key_sweep_masks_the_chain() {
         let outers = [
             "token",
             "api_token",
@@ -4528,11 +4946,7 @@ mod tests {
                 for (open, close) in [("'", "'"), ("\"", "\""), (r#"\""#, r#"\""#)] {
                     for tail in ["", " tail", "; echo ok"] {
                         let input = format!("x {outer}={inner}={open}SECRET;VALUE12{close}{tail}");
-                        let want = if ["pwd", "token"].contains(&inner) {
-                            input.clone()
-                        } else {
-                            format!("x {outer}={inner}=[REDACTED:auth-param]{tail}")
-                        };
+                        let want = format!("x {outer}=[REDACTED:auth-param]{tail}");
                         assert_eq!(pattern_scrub(&input), want, "{input}");
                     }
                 }
@@ -6272,5 +6686,845 @@ mod tests {
             inline_string_close("'-----BEGIN PRIVATE KEY-----'", 1, 28),
             None
         );
+    }
+
+    // ---- chela#44: a credential key owns its value at any length (rule A, Rules::New) --------
+
+    /// Every row's `secret` is hidden on both producer paths, and the one-line result is a
+    /// fixed point ([`hidden`]).
+    #[test]
+    fn a44_short_values_under_credential_keys_are_masked() {
+        for (input, secret) in [
+            ("token=Z", "Z"),
+            ("x token=Z", "Z"),
+            ("secret=hunter2", "hunter2"),
+            ("pwd=abc", "abc"),
+            ("api_key=abc123", "abc123"),
+            ("apikey=abc", "abc"),
+            ("api-key=Q1", "Q1"),
+            ("x X-Amz-Signature=abc", "abc"),
+            ("signature=Q2", "Q2"),
+            ("x_credential=Q3", "Q3"),
+            ("passphrase=Q4", "Q4"),
+            ("db_secret=x9", "x9"),
+            ("build_token=Z", "Z"),
+            ("MY_TOKEN=Z", "Z"),
+            ("Api_Key=Q5", "Q5"),
+            ("access_token=abc123", "abc123"),
+            ("export TOKEN=abc", "abc"),
+            ("TOKEN=Qx9 cmd", "Qx9"),
+            (
+                "curl \"https://h.invalid/p?a=1&token=abc123&b=2\"",
+                "abc123",
+            ),
+            ("token=\"ab\"", "ab"),
+            ("TOKEN=\"ab cd\" tail", "ab cd"),
+            ("token='Q6'", "Q6"),
+            ("A=1\nTOKEN=Z\nB=2", "Z"),
+            ("A=1\r\nTOKEN=Z\r\nB=2", "Z"),
+            ("{\"cmd\":\"a\\nTOKEN=Q7 b\"}", "Q7"),
+            ("{\"secret\":\"s3\"}", "s3"),
+            ("{\"secret\" : \"s3\"}", "s3"),
+            ("{'token': 'Q8'}", "Q8"),
+            ("secret: \"s3\"", "s3"),
+            ("api_key: 'Q9'", "Q9"),
+            ("{\"o\":\"{\\\"secret\\\":\\\"Qz\\\"}\"}", "Qz"),
+            ("x pwd=hunter2", "hunter2"),
+            ("x access_token=abc123", "abc123"),
+        ] {
+            hidden(input, secret);
+        }
+    }
+
+    /// The name must END in the credential word, and the decoys stay what they are.
+    #[test]
+    fn a44_key_must_end_the_name_stays_visible() {
+        for kept in [
+            "token_count=5",
+            "api_key_env=OPENAI_KEY",
+            "x tokens=Z",
+            "x token_limit=Z",
+            "tokenizer=x",
+            "secret_name=db",
+            "x response=Z",
+            "x retry=1",
+            "x max_response=Z",
+            "xtoken=Z",
+            "token = abc",
+            "token: reached",
+            "secret: s3",
+            "max_token: reached",
+        ] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+            assert_eq!(scrub_one_line(kept), kept, "{kept}");
+        }
+    }
+
+    /// The named exceptions (E1-E5 of the plan); everything else under a key in N is masked.
+    #[test]
+    fn a44_exceptions_are_explicit() {
+        for kept in [
+            // E1: an empty value, a comparison.
+            "token=",
+            "x token= y",
+            "password==x",
+            "token==",
+            // E2: a value that is only markers.
+            "token=[REDACTED:github-token]",
+            // E3: a shell/env reference.
+            "token=$TOKEN",
+            "token=${TOKEN}",
+            "password=$HOME",
+            // E4: a printf placeholder.
+            "token=%s",
+            "secret=%G?",
+            // E5: a call.
+            "x token=client.send(x)",
+        ] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+            assert_eq!(scrub_one_line(kept), kept, "{kept}");
+        }
+        // A percent-escape is a value, not a placeholder.
+        hidden("token=%2F", "%2F");
+        for kept in ["token=%s%d", "x secret=%-10.3f y", "pwd=%G?"] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+        }
+    }
+
+    /// Round 2 (review A I2 + two Mediums): only a value made entirely of printf placeholders is
+    /// exempt; a `$'..'`/`$"..."` string is a literal, not a reference; a quote glued inside
+    /// a value is part of it up to the next blank.
+    #[test]
+    fn a44_r2_percent_ansi_c_and_glued_quotes_are_masked() {
+        for (input, secret) in [
+            ("password=Tr0ub%dor", "ub%dor"),
+            (
+                "x password=Xk9%mP2qLr7vT1wZ8nB4yH6 psql",
+                "mP2qLr7vT1wZ8nB4yH6",
+            ),
+            ("api_key=Ab%Zx9", "Ab%Zx9"),
+            ("token=SECRETQQ%s", "SECRETQQ"),
+            ("token=%/", "%/"),
+            ("token=$'hunter2'", "hunter2"),
+            ("token=$\"hunter2\" x", "hunter2"),
+            ("TOKEN=ab\"cd\"ZQZQ", "ZQZQ"),
+            ("TOKEN=ab\"cd\"ZQZQ", "cd"),
+            ("token=\"\"hunter2", "hunter2"),
+            ("token=''hunter2 tail", "hunter2"),
+            // Addendum (reviews A+B): a call is exempt only when the whole value is one.
+            ("x API_KEY=QV(JZ", "QV(JZ"),
+            (
+                "password=Xk9mP2qLr7vT1wZ8nB4yH6(1)",
+                "Xk9mP2qLr7vT1wZ8nB4yH6",
+            ),
+            ("token=f(x)SECRETQQ", "SECRETQQ"),
+            ("x password=Passw0rd(1) y", "Passw0rd"),
+        ] {
+            hidden(input, secret);
+        }
+        for kept in [
+            "token=get_token()",
+            "x token=client.send(x) y",
+            "{\"cmd\":\"TOKEN=$X\"}",
+        ] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+        }
+        // A quote that closes a JSON string ends the value; the JSON around it stays.
+        assert_eq!(
+            pattern_scrub("{\"cmd\":\"export TOKEN=abc\",\"n\":1}"),
+            "{\"cmd\":\"export TOKEN=[REDACTED:auth-param]\",\"n\":1}"
+        );
+        assert_eq!(
+            pattern_scrub("x password=Xk9%mP2qLr7vT1wZ8nB4yH6 psql"),
+            "x password=[REDACTED:auth-param] psql"
+        );
+        assert_eq!(
+            pattern_scrub("x TOKEN=ab\"cd\"ZQZQ tail"),
+            "x TOKEN=[REDACTED:auth-param] tail"
+        );
+        assert_eq!(
+            pattern_scrub("token=$'a b' tail"),
+            "token=$'[REDACTED:auth-param]' tail"
+        );
+    }
+
+    /// The mask ends where the value ends: comment, query tail, command and next line stay.
+    #[test]
+    fn a44_tail_survives() {
+        for (input, want) in [
+            ("x token=Z  # keep", "x token=[REDACTED:auth-param]  # keep"),
+            (
+                "https://h.invalid/p?left=ok&token=Z&right=ok",
+                "https://h.invalid/p?left=ok&token=[REDACTED:auth-param]&right=ok",
+            ),
+            ("TOKEN=abc cmd", "TOKEN=[REDACTED:auth-param] cmd"),
+            ("export token=Z", "export token=[REDACTED:auth-param]"),
+            (
+                "curl \"https://h.invalid/p?a=1&token=abc123&b=2\"",
+                "curl \"https://h.invalid/p?a=1&token=[REDACTED:auth-param]&b=2\"",
+            ),
+            ("A=1\nTOKEN=Z\nB=2", "A=1\nTOKEN=[REDACTED:auth-param]\nB=2"),
+            ("token=abc\ndef", "token=[REDACTED:auth-param]\ndef"),
+            (
+                "x secret=Z; echo ok",
+                "x secret=[REDACTED:auth-param]; echo ok",
+            ),
+            (
+                "{\"secret\":\"s3\",\"n\":1}",
+                "{\"secret\":\"[REDACTED:auth-param]\",\"n\":1}",
+            ),
+            (
+                "secret: \"s3\" # c",
+                "secret: \"[REDACTED:auth-param]\" # c",
+            ),
+            ("token='ab' x", "token='[REDACTED:auth-param]' x"),
+        ] {
+            assert_eq!(pattern_scrub(input), want, "{input:?}");
+        }
+        for (input, tail) in [
+            ("x token=Z  # keep", "  # keep"),
+            ("?left=ok&token=Z&right=ok", "&right=ok"),
+            ("TOKEN=abc cmd", " cmd"),
+        ] {
+            let out = scrub_one_line(input);
+            assert!(
+                out.ends_with(tail) && !out.contains("=Z"),
+                "{input:?} -> {out:?}"
+            );
+        }
+    }
+
+    /// A `$` inside a value does not end it (only a `$` that opens it is a reference).
+    #[test]
+    fn a44_dollar_inside_value() {
+        for input in ["token=ab$cd", "password=ab$cd", "x secret=Q$Q y"] {
+            let out = pattern_scrub(input);
+            assert!(
+                !out.contains("$") && out.contains("=[REDACTED:auth-param]"),
+                "{input} -> {out}"
+            );
+            hidden(input, if input.contains("Q$Q") { "Q$Q" } else { "cd" });
+        }
+    }
+
+    /// Round 3 (review B I1 + M1): an escaped-quote opener with an unescaped closing quote is
+    /// not a closed string: the value is masked to the line end, a multibyte character next
+    /// to the quote never splits (no panic), and no byte of the value shows.
+    #[test]
+    fn a44_r3_escaped_opener_with_plain_close_is_masked_whole() {
+        for (input, secret) in [
+            ("token=\\\"é\"", "é"),
+            ("token=\\\"aé\"", "aé"),
+            ("passphrase=\\\"語\"", "語"),
+            ("pwd=\\'🔑'", "🔑"),
+            ("token=\\\"üü\"\n", "üü"),
+            ("token=\\\"Z\"", "Z"),
+            ("token=\\\"Zq9\"", "Zq9"),
+            ("token=\\\\\"abcd\"", "abcd"),
+            ("token=\\\\\"abcd\"", "cd"),
+        ] {
+            hidden(input, secret);
+        }
+        // Low (review B): a mask-shaped value or a subscript is not a secret.
+        for kept in [
+            "token=*****",
+            "secret=...",
+            "x pwd=xxxx y",
+            "api_key=os.environ[\"X\"]",
+            "token=cfg[\"t\"] tail",
+        ] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+        }
+        for (input, secret) in [("token=**", "**"), ("api_key=Ab9[\"X\"]", "Ab9")] {
+            hidden(input, secret);
+        }
+    }
+
+    /// Round 3 addendum (review A): every exemption is exact. A call is exempt only as a
+    /// whole `callee(ARGS)` of literals, digit-free identifiers and nested calls, and never
+    /// under a password-type key; a `$` value only as one whole reference; `PWD`/`OLDPWD` are
+    /// the shell's directory; `true`/`false`/`null`/digits only off password-type keys.
+    #[test]
+    fn a44_r3_exemptions_are_exact() {
+        for (input, secret) in [
+            ("token=f(x)SECRETQQ(y)", "SECRETQQ"),
+            ("password=Summer(2024)", "2024"),
+            ("password=Password(1)", "Password("),
+            ("password=Welcome(123)", "Welcome"),
+            ("password=Hunter(two)", "Hunter"),
+            ("password=a(Tr0ub4dor)", "Tr0ub4dor"),
+            ("x API_KEY=QV(JZ9xk2)", "JZ9xk2"),
+            ("token=f(Xk9mP2qLr7vT1wZ8nB4yH6) tail", "Xk9mP2"),
+            ("token=Abc.Def(Xk9mP2qLr7vT1wZ8nB4yH6)", "Xk9mP2"),
+            ("password=Hunter(two)three)", "three"),
+            ("token=f(a)b(c)", "b(c)"),
+            ("token=f(x)(y)", "(y)"),
+            ("password=os.getenv(\"X\")", "getenv"),
+            ("password=getpass.getpass()", "getpass"),
+            ("token=${KEY:-default}", "default"),
+            ("token=${P}s3cr3t", "s3cr3t"),
+            ("token=$P-s3cr3t", "s3cr3t"),
+            ("token=$X\"hunter2\"", "hunter2"),
+            ("token=$(cat x)hunter2", "hunter2"),
+            ("token=$HOME/hunter2", "hunter2"),
+            ("token=$ecret123", "ecret123"),
+            ("password=12345", "12345"),
+            ("secret=true", "true"),
+            ("x pwd=abc", "abc"),
+        ] {
+            hidden(input, secret);
+        }
+        for kept in [
+            "token=get_token()",
+            "x token=client.send(x) y",
+            "api_key=os.getenv(\"X\")",
+            "token=os.environ[\"X\"]",
+            "token=f(g(a), \"b\") tail",
+            "token=$HOME",
+            "token=${TOKEN}",
+            "token=$(cat ~/.t) tail",
+            "token=`cat f`",
+            "PWD=/Users/x/proj",
+            "declare -x PWD=\"/home/u\"",
+            "OLDPWD=/tmp",
+            "HOME=/Users/x\nPWD=/Users/x/proj\nSHLVL=1",
+            "token=true",
+            "token=null",
+            "api_key=12345",
+        ] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+            assert_eq!(
+                scrub_one_line(kept),
+                main_one_line(kept),
+                "one-line keeps what main keeps: {kept:?}"
+            );
+        }
+    }
+
+    /// Round 3b (review B M): upper-case `PWD`/`OLDPWD` is the shell's directory only when its
+    /// value is a path; otherwise it is the ODBC / SQL Server password key. Review A M1: a
+    /// password-type key keeps only the `$NAME`/`${NAME}` reference exemption.
+    #[test]
+    fn a44_r3b_pwd_is_a_directory_only_with_a_path() {
+        for (input, secret) in [
+            ("Server=db;Uid=sa;PWD=Secret123;", "Secret123"),
+            ("docker run -e PWD=Secret123 img", "Secret123"),
+            ("x PWD=hunter2 y", "hunter2"),
+            ("PWD=\"hunter2\"", "hunter2"),
+            // Review A round 3b M1: no `$(..)`/backtick exemption under a password-type key.
+            ("password=$(echo hunter2)", "hunter2"),
+            ("password=`echo hunter2`", "hunter2"),
+            ("PASSWORD=$(echo -n 'hunter2' | base64)", "hunter2"),
+            ("pwd=$(pwd)", "$(pwd)"),
+        ] {
+            hidden(input, secret);
+        }
+        for kept in [
+            "password=$PW",
+            "password=${PW}",
+            "token=$(cat x)",
+            "token=`cat x`",
+        ] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+        }
+        for kept in [
+            "PWD=/Users/x/proj",
+            "PWD=~/proj",
+            "PWD=$HOME/proj",
+            "PWD=${HOME}/proj",
+            "declare -x PWD=\"/home/u\"",
+            "OLDPWD=/tmp",
+            "HOME=/Users/x\nPWD=/Users/x/proj\nSHLVL=1",
+        ] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+        }
+    }
+
+    /// Round 3: values with é / 語 / 🔑 / a combining mark next to every quote and escape form
+    /// never panic a sink, never leak, and stay a superset of main. Seeds and runs from
+    /// `CHELA_SUPERSET_SEEDS`/`CHELA_SUPERSET_RUNS` (default one seed, 2000 runs).
+    #[test]
+    fn a44_r3_multibyte_values_never_panic_or_leak() {
+        let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![3]);
+        let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2000);
+        let (mut total, mut leaks, mut superset_fail) = (0, 0, 0);
+        for seed in seeds {
+            let mut state = seed;
+            let mut next = move |n: usize| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((state >> 33) % n as u64) as usize
+            };
+            for _ in 0..runs {
+                let (text, value) = a44_multibyte_gen(&mut next);
+                total += 1;
+                let pat = (
+                    only_rules(Only::Main, || pattern_scrub(&text)),
+                    pattern_scrub(&text),
+                );
+                let one = (main_one_line(&text), scrub_one_line(&text));
+                // Round 3b: also against origin/main's full output (every rule but rule A).
+                let full = (without_rule_a(|| pattern_scrub(&text)), pat.1.clone());
+                let full_one = (without_rule_a(|| scrub_one_line(&text)), one.1.clone());
+                for (main, head) in [&pat, &one, &full, &full_one] {
+                    if !hides_what_main_hides(main, head) {
+                        superset_fail += 1;
+                        eprintln!("SUPERSET {text:?}: main {main:?} / head {head:?}");
+                    }
+                    if value
+                        .as_ref()
+                        .is_some_and(|v| bare(head).contains(v.as_str()))
+                    {
+                        leaks += 1;
+                        eprintln!("LEAK {text:?} -> {head:?}");
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "a44 multibyte: {total} inputs, {superset_fail} superset failures, {leaks} leaks"
+        );
+        assert_eq!((superset_fail, leaks), (0, 0));
+    }
+
+    /// One multibyte input for [`a44_r3_multibyte_values_never_panic_or_leak`] and the value
+    /// that must be hidden (when the form is one rule A owns).
+    fn a44_multibyte_gen(next: &mut impl FnMut(usize) -> usize) -> (String, Option<String>) {
+        const KEYS: [&str; 6] = ["token", "passphrase", "pwd", "api_key", "x_secret", "TOKEN"];
+        const MB: [&str; 6] = ["é", "語", "🔑", "e\u{301}", "ü", "Q"];
+        // (opener, closer, owned): every quote and escape form around the value.
+        const FORMS: [(&str, &str, bool); 12] = [
+            ("\"", "\"", true),
+            ("'", "'", true),
+            ("\\\"", "\"", true),
+            ("\\'", "'", true),
+            ("\\\"", "\\\"", true),
+            ("\\\\\"", "\"", true),
+            ("\\\\\\\"", "\\\\\\\"", true),
+            ("", "", true),
+            ("$'", "'", true),
+            ("\"\"", "", true),
+            ("", "\"", true),
+            ("x\"", "\"", true),
+        ];
+        const AFTER: [&str; 6] = ["", "\n", " tail", "\"}", "\r\n", "Ω"];
+        let value: String = (0..1 + next(5)).map(|_| MB[next(MB.len())]).collect();
+        let key = KEYS[next(KEYS.len())];
+        let (open, close, owned) = FORMS[next(FORMS.len())];
+        // `name: v` is rule A's only when the value opens with a quote.
+        let colon = next(4) == 0 && open.starts_with(['"', '\'', '\\']) && open != "\"\"";
+        let sep = if colon { "\": " } else { "=" };
+        let lead = if colon {
+            "{\""
+        } else {
+            ["", "x ", "\\n"][next(3)]
+        };
+        let text = format!(
+            "{lead}{key}{sep}{open}{value}{close}{}",
+            AFTER[next(AFTER.len())]
+        );
+        (text, owned.then_some(value))
+    }
+
+    /// Escape for the golden table: one line per row, TAB-separated.
+    fn a44_esc(s: &str) -> String {
+        let mut o = String::new();
+        for c in s.chars() {
+            match c {
+                '\\' => o.push_str("\\\\"),
+                '\t' => o.push_str("\\t"),
+                '\n' => o.push_str("\\n"),
+                '\r' => o.push_str("\\r"),
+                c if c.is_ascii_graphic() || c == ' ' => o.push(c),
+                c => o.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            }
+        }
+        o
+    }
+
+    /// The golden table's inputs: the plan's boundary rows and 300 generated ones. Self-
+    /// contained (not the corpus), so a corpus row added later does not move the table.
+    fn a44_golden_inputs() -> Vec<String> {
+        let mut v = Vec::new();
+        for s in [
+            "token=Z",
+            "secret=hunter2",
+            "pwd=abc",
+            "api_key=abc123",
+            "apikey=abc",
+            "password=a",
+            "x token=Z  # keep",
+            "curl \"https://h/p?a=1&token=abc123&b=2\"",
+            "?left=ok&token=Z&right=ok",
+            "export TOKEN=abc",
+            "TOKEN=abc cmd",
+            "token=\"ab\"",
+            "TOKEN=\"ab cd\"",
+            "{\"secret\":\"s3\"}",
+            "secret: s3",
+            "token: reached",
+            "secret: \"s3\"",
+            "token = abc",
+            "A=1\nTOKEN=Z\nB=2",
+            "token=abc\ndef",
+            "password=\"abc\n  def\" tail",
+            "token_count=5",
+            "api_key_env=OPENAI_KEY",
+            "tokens=Z",
+            "token_limit=Z",
+            "tokenizer=x",
+            "max_token=Z",
+            "response=client.send(x)",
+            "retry=1",
+            "password=$HOME",
+            "password=${X}",
+            "token=ab$cd",
+            "password==",
+            "password=",
+            "password=%s",
+            "token=[REDACTED:github-token]",
+            "x token=password='hunter2;x' tail",
+            "x secret=token=secret=password='SECRETVALUE12' tail",
+            "password:\n  correct: horse\nafter: 1",
+            "password: |\n  a\n  b\nnext: 1",
+        ] {
+            v.push(s.to_string());
+        }
+        let parts = [
+            "token=",
+            "TOKEN=",
+            "secret=",
+            "pwd=",
+            "api_key=",
+            "apikey=",
+            "api-key=",
+            "db_password=",
+            "x_signature=",
+            "passphrase=",
+            "client_secret=",
+            "build_token=",
+            "token_count=",
+            "tokens=",
+            "retry=",
+            "password=",
+            "\"token\":",
+            "secret: ",
+            "\"secret\": ",
+            "token: ",
+            "Z",
+            "abc",
+            "hunter2",
+            "Zq8Zq8Zq8Zq8Zq8Zq8Zq8",
+            "$X",
+            "%s",
+            "%2F",
+            "a(b)",
+            "\"",
+            "'",
+            " ",
+            "&",
+            "?",
+            ";",
+            "\n",
+            "\r\n",
+            "\\n",
+            "\t",
+            "# keep",
+            "[REDACTED:x]",
+            "Authorization: ",
+            "Bearer ",
+            "=",
+            ",",
+            "{",
+            "}",
+            "\u{b}",
+            "export ",
+            "ghp_J9kQJ9kQJ9kQJ9kQJ9kQJ9kQ",
+            "x-api-key: ",
+            "Basic ",
+            "Authorization: Digest username=\"u\", response=\"",
+            "postgres://u:p@h/db",
+            "sk-ant-FAKEFAKEFAKEFAKEFAKEFAKE",
+            "password: |\n  ",
+            "token: >-\n  ",
+            "\"}",
+        ];
+        let mut state = 44_u64;
+        let mut next = move |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % n as u64) as usize
+        };
+        for _ in 0..300 {
+            v.push((0..1 + next(8)).map(|_| parts[next(parts.len())]).collect());
+        }
+        v
+    }
+
+    /// The whole golden table under `Only::Main` (pattern sink, one-line sink).
+    fn a44_golden_table() -> String {
+        let mut out = String::new();
+        for input in a44_golden_inputs() {
+            let pat = only_rules(Only::Main, || pattern_scrub(&input));
+            let one = main_one_line(&input);
+            out.push_str(&format!(
+                "{}\t{}\t{}\n",
+                a44_esc(&input),
+                a44_esc(&pat),
+                a44_esc(&one)
+            ));
+        }
+        out
+    }
+
+    /// `Rules::Main` is byte-for-byte what it was: the golden table was written from origin/main
+    /// 8a03dde7 (`CHELA_UPDATE_GOLDEN=1` rewrites it; never on a branch that changes Main).
+    #[test]
+    fn a44_main_rules_unchanged() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/scrub_main.tsv");
+        let table = a44_golden_table();
+        if std::env::var_os("CHELA_UPDATE_GOLDEN").is_some_and(|v| v == "1") {
+            std::fs::write(path, &table).expect("write golden");
+        }
+        let golden = std::fs::read_to_string(path).expect("golden table");
+        assert!(golden.lines().count() >= 300, "golden too small");
+        for (n, (want, got)) in golden.lines().zip(table.lines()).enumerate() {
+            assert_eq!(got, want, "golden row {n}");
+        }
+        assert_eq!(table.lines().count(), golden.lines().count());
+    }
+
+    /// One generated input: the text, and the planted value when a key in N owns it outside
+    /// the exception set (it must then be hidden).
+    fn a44_gen(next: &mut impl FnMut(usize) -> usize) -> (String, Option<String>) {
+        const KEYS: [&str; 22] = [
+            "token",
+            "TOKEN",
+            "secret",
+            "pwd",
+            "api_key",
+            "apikey",
+            "api-key",
+            "Api_Key",
+            "password",
+            "passwd",
+            "passphrase",
+            "signature",
+            "credential",
+            "x_signature",
+            "db_password",
+            "build_token",
+            "MY_TOKEN",
+            "client_secret",
+            "access_token",
+            "oauth_token",
+            "refresh_token",
+            "db.secret",
+        ];
+        const DECOYS: [&str; 8] = [
+            "token_count",
+            "tokens",
+            "api_key_env",
+            "retry",
+            "response",
+            "tokenizer",
+            "secret_name",
+            "max_response",
+        ];
+        const BEFORE: [&str; 12] = [
+            "",
+            "x ",
+            "export ",
+            "?a=1&",
+            "{\"cmd\":\"",
+            "\n",
+            "\r\n",
+            "\\n",
+            "[REDACTED:x] ",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123 ",
+            "A=1\n",
+            "- ",
+        ];
+        const AFTER: [&str; 10] = [
+            "", " ", "  # keep", "&b=2", ";echo ok", "\n", "\r\nB=2", "\"}", " cmd", "\\nnext",
+        ];
+        // Letters no key, context or marker label holds, so the value is found only as itself.
+        // `%` (review A round 2): a value holding one is still a value.
+        const ALPHA: &[u8] = b"QVXJZ%";
+        let len = 1 + next(40);
+        // The first character is never `%`, so no value is only printf placeholders (exempt).
+        let value: String = (0..len)
+            .map(|k| ALPHA[next(ALPHA.len() - usize::from(k == 0))] as char)
+            .collect();
+        let decoy = next(5) == 0;
+        let key = if decoy {
+            DECOYS[next(DECOYS.len())]
+        } else {
+            KEYS[next(KEYS.len())]
+        };
+        let (form, planted) = match next(10) {
+            0 => (format!("\"{key}\":\"{value}\""), true),
+            1 => (format!("{key}: \"{value}\""), true),
+            2 => (format!("{key}='{value}'"), true),
+            3 => (format!("{key}=\"{value}\""), true),
+            // Outside N's shapes: blanks around `=`, a bare YAML scalar, a reference.
+            4 => (format!("{key} = {value}"), false),
+            5 => (format!("{key}: {value}"), false),
+            6 => (format!("{key}=${value}"), false),
+            _ => (format!("{key}={value}"), true),
+        };
+        let mut text = String::from(BEFORE[next(BEFORE.len())]);
+        text.push_str(&form);
+        text.push_str(AFTER[next(AFTER.len())]);
+        if next(4) == 0 {
+            text.push_str(" password=QQQ tail");
+        }
+        // A mask shape (`XXX`, round 3) is an exemption, not a planted value.
+        let shape = value.len() >= 3 && value.bytes().all(|c| c == b'X');
+        (text, (planted && !decoy && !shape).then_some(value))
+    }
+
+    /// chela#44 superset gate: over generated inputs, (S) the head sinks show no byte main's
+    /// rules hide, and (A) a value a key in N owns is hidden whatever its length. Seeds and
+    /// runs from `CHELA_SUPERSET_SEEDS`/`CHELA_SUPERSET_RUNS` (default one seed, 2000 runs).
+    #[test]
+    fn a44_superset_and_fail_closed_over_generated_inputs() {
+        let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![44]);
+        let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2000);
+        let (mut total, mut planted, mut superset_fail, mut leaks) = (0, 0, 0, 0);
+        for seed in seeds {
+            let mut state = seed;
+            let mut next = move |n: usize| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((state >> 33) % n as u64) as usize
+            };
+            for _ in 0..runs {
+                let (text, value) = a44_gen(&mut next);
+                total += 1;
+                let pat = (
+                    only_rules(Only::Main, || pattern_scrub(&text)),
+                    pattern_scrub(&text),
+                );
+                let one = (main_one_line(&text), scrub_one_line(&text));
+                // Round 3b: also against origin/main's full output (every rule but rule A).
+                let full = (without_rule_a(|| pattern_scrub(&text)), pat.1.clone());
+                let full_one = (without_rule_a(|| scrub_one_line(&text)), one.1.clone());
+                for (main, head) in [&pat, &one, &full, &full_one] {
+                    if !hides_what_main_hides(main, head) {
+                        superset_fail += 1;
+                        eprintln!("SUPERSET {text:?}: main {main:?} / head {head:?}");
+                    }
+                }
+                if let Some(v) = value {
+                    planted += 1;
+                    for head in [&pat.1, &one.1] {
+                        if bare(head).contains(&v) {
+                            leaks += 1;
+                            eprintln!("LEAK {text:?} -> {head:?}");
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "a44 superset: {total} inputs, {planted} planted, {superset_fail} superset failures, \
+             {leaks} leaks"
+        );
+        assert_eq!(superset_fail, 0);
+        assert_eq!(leaks, 0);
+        assert!(
+            planted * 2 > total,
+            "too few planted rows: {planted}/{total}"
+        );
+    }
+
+    /// Rule A scrubs in linear time: many short `token=` values on one line, 16 KiB vs 128 KiB
+    /// under 16x, and a 1 MiB ceiling in the debug build (as B71's paths).
+    #[test]
+    fn a44_rule_a_scrubs_in_linear_time() {
+        use std::time::Instant;
+        // Round 2 (review A I1): units whose value is exempt or ends in no terminator, so a
+        // scan that does not advance past an exempt value would re-read the run per match.
+        for unit in [
+            // Round 3b (review B I1): an unclosed group holding a blank, repeated on one line.
+            "token=$(a ",
+            "token=f(a ",
+            "token=${a ",
+            "token=(a ",
+            "token=$( ",
+            "password=$(é ",
+            "token=$(é\n",
+            "token=`a ",
+            "x token=f(a ",
+            "token=f(\"a\" ",
+            "token=$(\"x\" ",
+            "x token=f(a token=f(b ",
+            "token=Z ",
+            "x_secret=\"Q\" ",
+            "pwd=a$b&",
+            "\"token\":\"Z\",",
+            "token=%/",
+            "token=%-",
+            "x_token=%.",
+            "pwd=%!",
+            "token=$X",
+            "token=%s ",
+            "token=client.send(",
+            "token=ab\"c\"",
+            // Round 3: groups left open, nested calls, `$` forms, an escaped opener.
+            "token=$(",
+            "token=(a",
+            "token=`",
+            "token=${",
+            "token=f(g(",
+            "token=$(a) ",
+            "token=\\\"é\"",
+        ] {
+            let run = |n: usize| {
+                let text = unit.repeat(n / unit.len());
+                let t0 = Instant::now();
+                let _ = pattern_scrub(&text);
+                let _ = scrub_one_line(&text);
+                t0.elapsed()
+            };
+            // 8x the size under 16x (a quadratic is 64x): 2 KiB vs 16 KiB in debug keeps the run
+            // short (review A round 3b M3), 16 KiB vs 128 KiB in release.
+            let small = if cfg!(debug_assertions) {
+                2 << 10
+            } else {
+                16 << 10
+            };
+            if let Err(f) = scales_linearly(run, small, small * 8, 16) {
+                panic!("{unit:?}: {f:?}");
+            }
+            // The 1 MiB ceiling is a release-gate check (debug is 10-100x slower).
+            if !cfg!(debug_assertions) {
+                let text = unit.repeat((1 << 20) / unit.len());
+                let t0 = Instant::now();
+                let _ = pattern_scrub(&text);
+                let _ = scrub_one_line(&text);
+                assert!(
+                    t0.elapsed() < Duration::from_secs(3),
+                    "{unit:?} 1 MiB: {:?}",
+                    t0.elapsed()
+                );
+            }
+        }
     }
 }

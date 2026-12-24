@@ -67,3 +67,15 @@ full	Authorization: Foo Zq8Zq8Zq8Zq8Zq8Zq8==	Zq8Zq8Zq8Zq8Zq8Zq8==
 stays	{"o":"password:\nnext: ok"}	
 stays	{"o":"secrets:\n  db: x"}	
 stays	password=[REDACTED:auth-param] tail	
+# chela#44 rule A: a key in the shared credential set owns its value at any length (producer scrub only).
+full	token=Z	Z
+full	secret=Z	Z
+full	pwd=Z	Z
+full	api_key=Z	Z
+full	apikey=Z	Z
+full	x token=Z  # keep	Z
+full	?a=1&token=Z&b=2	Z
+full	{"secret":"Qs3"}	Qs3
+stays	token_count=5	
+stays	api_key_env=NAME	
+stays	password=$HOME	
