@@ -34,7 +34,7 @@
 │                                                                                                                      │
 │                                                                                                                      │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-chela-tui · live · — · enter send · esc cancel · alt+enter steer · ctrl+c×2 quit
+chela-tui · live · — · enter send · esc cancel · alt+enter steer · /help · ctrl+c×2 quit
 
 
 
