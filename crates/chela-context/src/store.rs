@@ -1523,8 +1523,7 @@ pub enum SearchError {
 /// only ever receive this resolved value: they never read the process cwd themselves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalCwd {
-    /// The directory as given (lossy UTF-8), for an exact match against a stored string.
-    raw: String,
+    /// The only form a stored cwd is compared with (chela#162 154.4a: no raw-string shortcut).
     canonical: PathBuf,
 }
 
@@ -1546,6 +1545,25 @@ impl OwnCwdError {
     }
 }
 
+/// The side and the kind, never a path (chela#162 154.4c).
+impl Display for OwnCwdError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let verb = match self {
+            Self::Read(_) => "read",
+            Self::Resolve(_) => "resolve",
+        };
+        write!(f, "cannot {verb} the current directory: {:?}", self.kind())
+    }
+}
+
+impl std::error::Error for OwnCwdError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read(error) | Self::Resolve(error) => Some(error),
+        }
+    }
+}
+
 impl CanonicalCwd {
     /// The process cwd: a `getcwd` failure is [`OwnCwdError::Read`], never an empty string.
     pub fn current() -> std::result::Result<Self, OwnCwdError> {
@@ -1562,8 +1580,7 @@ impl CanonicalCwd {
             let not_dir = std::io::Error::from(std::io::ErrorKind::NotADirectory);
             return Err(OwnCwdError::Resolve(not_dir));
         }
-        let raw = dir.to_string_lossy().into_owned();
-        Ok(Self { raw, canonical })
+        Ok(Self { canonical })
     }
 
     #[must_use]
@@ -1632,17 +1649,31 @@ pub enum SessionMessagesError {
     Store(StoreError),
 }
 
-/// A row error: SQLite's generic `SQLITE_ERROR` is how FTS5 reports a bad `MATCH`; any other
-/// failure (I/O, corruption, busy, a value of the wrong type) is a store error (A2-B5).
-fn row_error(error: rusqlite::Error) -> SearchError {
+/// A row error: SQLite's generic `SQLITE_ERROR` is how FTS5 reports a bad `MATCH`, but a
+/// missing FTS5 shadow table fails with the same code (chela#162 154.1). It is a query error
+/// only when every shadow table still reads; any other failure (I/O, corruption, busy, a value
+/// of the wrong type) is a store error (A2-B5).
+fn row_error(db: &Connection, error: rusqlite::Error) -> SearchError {
     match &error {
         rusqlite::Error::SqliteFailure(failure, _)
-            if failure.code == rusqlite::ErrorCode::Unknown =>
+            if failure.code == rusqlite::ErrorCode::Unknown && fts_tables_read(db) =>
         {
             SearchError::InvalidQuery(error.to_string())
         }
         _ => SearchError::Store(error.into()),
     }
+}
+
+/// Every FTS5 shadow table of `messages_fts` answers a one-row read.
+fn fts_tables_read(db: &Connection) -> bool {
+    ["data", "idx", "docsize", "config"].iter().all(|table| {
+        db.query_row(
+            &format!("SELECT count(*) FROM (SELECT 1 FROM messages_fts_{table} LIMIT 1)"),
+            [],
+            |_| Ok(()),
+        )
+        .is_ok()
+    })
 }
 
 /// Ranked FTS5 hits and what was skipped because a hit's stored cwd could not be read.
@@ -1690,7 +1721,7 @@ pub fn search(
     let mut hits = Vec::new();
     let mut skipped = SkippedHits::default();
     while let Some(row) = rows.next() {
-        let hit = row.map_err(row_error)?;
+        let hit = row.map_err(|error| row_error(db, error))?;
         if let Some(own) = cwd {
             match cwd_matches(&hit.cwd, own) {
                 Ok(true) => {}
@@ -1703,7 +1734,8 @@ pub fn search(
         }
         hits.push(hit);
         if hits.len() >= limit as usize {
-            skipped.limit_reached = rows.next().transpose().map_err(row_error)?.is_some();
+            let next = rows.next().transpose();
+            skipped.limit_reached = next.map_err(|error| row_error(db, error))?.is_some();
             break;
         }
     }
@@ -1727,10 +1759,8 @@ pub(crate) fn cwd_same(stored: &str, want: &str) -> std::io::Result<bool> {
 
 /// A stored cwd against the caller's own, already resolved cwd: the own side is never re-read.
 /// Only the stored side is canonicalised, and its error is the one the caller skips and counts.
+/// No string shortcut: a stored string can name another directory now (chela#162 154.4a).
 fn cwd_matches(stored: &str, own: &CanonicalCwd) -> std::io::Result<bool> {
-    if stored == own.raw || Path::new(stored) == own.canonical {
-        return Ok(true);
-    }
     Ok(canonical_cwd(stored)?.is_some_and(|stored| stored == own.canonical))
 }
 
@@ -4789,7 +4819,9 @@ mod tests {
     fn open_read_only_reads_uncheckpointed_wal_without_new_files() {
         let path = temp_db("wal-visible");
         let dir = path.parent().unwrap().to_path_buf();
-        let mut store = SessionStore::open_or_create(&path, "m", "/cwd-wal").unwrap();
+        let cwd = dir.join("cwd-wal");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut store = SessionStore::open_or_create(&path, "m", &cwd.to_string_lossy()).unwrap();
         let mut session = Session::new();
         session.push(ConversationMessage::user_text("wal-marker-unique"));
         store.save_turn(&session, 1, &Spend::default()).unwrap();
@@ -4797,11 +4829,8 @@ mod tests {
         let before = dir_names(&dir);
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let db = super::open_read_only(&path).unwrap();
-        // The stored "/cwd-wal" matches the own cwd by its raw string (it need not exist).
-        let own = super::CanonicalCwd {
-            raw: "/cwd-wal".into(),
-            canonical: "/cwd-wal".into(),
-        };
+        // chela#162 154.4b: the own cwd is built only through `resolve`, never a literal.
+        let own = super::CanonicalCwd::resolve(&cwd).unwrap();
         let (hits, skipped) =
             super::search(&db, "wal-marker-unique", Some(&own), false, 20).unwrap();
         assert_eq!(skipped.count(), 0);
@@ -5268,40 +5297,49 @@ mod tests {
     }
 
     /// chela#129 A1-B3: two unreadable stored cwds are two skips, with both distinct causes
-    /// kept, while an in-scope hit still returns.
+    /// kept, while an in-scope hit still returns. As root (mode 000 blocks nothing) the
+    /// second cause is an over-long name instead, so the test still asserts (chela#162 154.4e).
     #[cfg(unix)]
     #[test]
     fn search_counts_two_skips_and_keeps_both_kinds() {
         use std::os::unix::fs::PermissionsExt;
-        if unsafe { libc::geteuid() } == 0 {
-            eprintln!("skipping search_counts_two_skips_and_keeps_both_kinds: running as root ignores mode 000");
-            return;
-        }
+        let as_root = unsafe { libc::geteuid() } == 0;
         let path = temp_db("search-two-skips");
         let dir = path.parent().unwrap().to_path_buf();
         let real = dir.join("real");
         let locked = dir.join("locked");
-        let denied = locked.join("denied");
         std::fs::create_dir_all(&real).unwrap();
-        std::fs::create_dir_all(&denied).unwrap();
+        let (blocked, blocked_kind) = if as_root {
+            let long = dir.join("n".repeat(300));
+            (long, std::io::ErrorKind::InvalidFilename)
+        } else {
+            let denied = locked.join("denied");
+            std::fs::create_dir_all(&denied).unwrap();
+            (denied, std::io::ErrorKind::PermissionDenied)
+        };
         let looped = looped_cwd(&dir, "loop");
         let loop_kind = std::fs::canonicalize(&looped).unwrap_err().kind();
         let real_s = real.to_string_lossy().into_owned();
-        let denied_s = denied.to_string_lossy().into_owned();
+        let blocked_s = blocked.to_string_lossy().into_owned();
         seed_hit(&path, &real_s, "alpha keep");
         seed_hit(&path, &looped, "alpha loop");
-        seed_hit(&path, &denied_s, "alpha denied");
+        seed_hit(&path, &blocked_s, "alpha denied");
         let own = own_cwd(&real);
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mode = |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m));
+        if !as_root {
+            mode(0o000).unwrap();
+        }
         let db = super::open_read_only(&path).unwrap();
         let got = super::search(&db, "alpha", Some(&own), false, 20);
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !as_root {
+            mode(0o755).unwrap();
+        }
         let (hits, skipped) = got.unwrap();
         assert_eq!((skipped.count(), hits.len()), (2, 1), "{hits:?}");
         assert!(!skipped.limit_reached());
         let mut kinds = skipped.distinct_kinds();
         kinds.sort_by_key(|kind| format!("{kind:?}"));
-        let mut want = vec![loop_kind, std::io::ErrorKind::PermissionDenied];
+        let mut want = vec![loop_kind, blocked_kind];
         want.sort_by_key(|kind| format!("{kind:?}"));
         assert_eq!(kinds, want, "both causes kept, distinct");
         assert_eq!(skipped.kinds().len(), 2);
@@ -5453,5 +5491,160 @@ mod tests {
         let loaded = store.load_session().unwrap();
         let json = format!("{:?}", loaded.messages);
         assert!(!json.contains(&token));
+    }
+
+    /// chela#162 (154.1): a missing FTS5 shadow table fails the `MATCH` with SQLite's generic
+    /// code, the same code as a syntax error. It is a store error in both modes, never
+    /// `InvalidQuery`; a real syntax error on a healthy store still is.
+    #[test]
+    fn search_missing_fts_shadow_table_is_a_store_error() {
+        for table in ["messages_fts_idx", "messages_fts_docsize"] {
+            let path = temp_db("search-shadow-table");
+            seed_one(&path, "/cwd-x", "alpha one");
+            let db = super::open_read_only(&path).unwrap();
+            let got = super::search(&db, "alpha AND", None, true, 20);
+            assert!(matches!(got, Err(SearchError::InvalidQuery(_))), "{got:?}");
+            drop(db);
+            let rw = Connection::open(&path).unwrap();
+            rw.execute_batch(&format!("DROP TABLE {table};")).unwrap();
+            drop(rw);
+            let db = super::open_read_only(&path).unwrap();
+            for raw in [false, true] {
+                let got = super::search(&db, "alpha", None, raw, 20);
+                assert!(
+                    matches!(got, Err(SearchError::Store(_))),
+                    "{table} raw={raw}: {got:?}"
+                );
+            }
+        }
+    }
+
+    /// Seed one session at `cwd` with one message `text`.
+    fn seed_one(path: &std::path::Path, cwd: &str, text: &str) -> String {
+        let mut store = SessionStore::open_or_create(path, "m", cwd).unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text(text));
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
+        store.session_id().to_string()
+    }
+
+    /// chela#162 (154.4a): a stored cwd is compared with the own cwd's canonical path only.
+    /// The own cwd was resolved through a link that now points elsewhere: the same string
+    /// stored no longer names this directory, so it does not match. Mutation: the
+    /// `stored == own.raw` shortcut matches it (red).
+    #[cfg(unix)]
+    #[test]
+    fn cwd_matches_compares_canonical_paths_only() {
+        let path = temp_db("cwd-raw-shortcut");
+        let dir = path.parent().unwrap().to_path_buf();
+        let (here, there, link) = (dir.join("here"), dir.join("there"), dir.join("link"));
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        std::os::unix::fs::symlink(&here, &link).unwrap();
+        let own = own_cwd(&link);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&there, &link).unwrap();
+        let id = seed_one(&path, &link.to_string_lossy(), "alpha moved");
+        let db = super::open_read_only(&path).unwrap();
+        let (hits, skipped) = super::search(&db, "alpha", Some(&own), false, 20).unwrap();
+        assert_eq!((hits.len(), skipped.count()), (0, 0), "{hits:?}");
+        let got = super::session_messages(&db, &id, Some(&own));
+        assert!(
+            matches!(got, Err(SessionMessagesError::OtherCwd)),
+            "{got:?}"
+        );
+        let own_here = own_cwd(&here);
+        let (hits, _) = super::search(&db, "alpha", Some(&own_here), false, 20).unwrap();
+        assert!(hits.is_empty(), "the link names `there` now: {hits:?}");
+        // The own cwd's canonical string, stored, after that path became a link elsewhere.
+        drop(db);
+        let canonical = own_here.as_path().to_string_lossy().into_owned();
+        seed_one(&path, &canonical, "alpha canonical");
+        std::fs::rename(&here, dir.join("here-moved")).unwrap();
+        std::os::unix::fs::symlink(&there, &here).unwrap();
+        let db = super::open_read_only(&path).unwrap();
+        let (hits, _) = super::search(&db, "alpha", Some(&own_here), false, 20).unwrap();
+        assert!(
+            hits.is_empty(),
+            "the canonical string names `there` now: {hits:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#162 (154.4c): `OwnCwdError` displays the side (read / resolve) and the kind,
+    /// never a path, and keeps the io error as its source.
+    #[test]
+    fn own_cwd_error_displays_side_and_kind() {
+        use std::error::Error as _;
+        use std::io::{Error, ErrorKind};
+        let read = super::OwnCwdError::Read(Error::from(ErrorKind::NotFound));
+        assert_eq!(
+            read.to_string(),
+            "cannot read the current directory: NotFound"
+        );
+        let resolve = super::OwnCwdError::Resolve(Error::from(ErrorKind::NotADirectory));
+        assert_eq!(
+            resolve.to_string(),
+            "cannot resolve the current directory: NotADirectory"
+        );
+        assert!(resolve.source().is_some());
+        let dir = std::env::temp_dir().join(format!("chela-own-cwd-display-{}", make_token()));
+        let err = super::CanonicalCwd::resolve(&dir.join("missing")).unwrap_err();
+        assert!(!err.to_string().contains("chela-own-cwd-display"), "{err}");
+    }
+
+    /// chela#162 (144.5b): negative symlinks. A stored cwd that is a dangling link or a link
+    /// to a file is another directory (no hit, no skip, `show` says OtherCwd: the #92
+    /// NotFound / NotADirectory rule, still open as a #162 Medium); a link to the own cwd is
+    /// the same directory. As the own cwd, a dangling link is NotFound and a link to a file is
+    /// NotADirectory.
+    #[cfg(unix)]
+    #[test]
+    fn negative_symlinks_are_other_directories() {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::symlink;
+        let path = temp_db("negative-symlinks");
+        let dir = path.parent().unwrap().to_path_buf();
+        let (real, file) = (dir.join("real"), dir.join("file"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        let (dangling, to_file, to_real) = (
+            dir.join("dangling"),
+            dir.join("to-file"),
+            dir.join("to-real"),
+        );
+        symlink(dir.join("gone"), &dangling).unwrap();
+        symlink(&file, &to_file).unwrap();
+        symlink(&real, &to_real).unwrap();
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let dangling_id = seed_one(&path, &s(&dangling), "alpha dangling");
+        let file_id = seed_one(&path, &s(&to_file), "alpha file");
+        let alias_id = seed_one(&path, &s(&to_real), "alpha alias");
+        let own = own_cwd(&real);
+        let db = super::open_read_only(&path).unwrap();
+        let (hits, skipped) = super::search(&db, "alpha", Some(&own), false, 20).unwrap();
+        assert_eq!(
+            (hits.len(), skipped.count()),
+            (1, 0),
+            "{hits:?} {skipped:?}"
+        );
+        assert!(hits[0].snippet.contains("alpha alias"), "{hits:?}");
+        for id in [&dangling_id, &file_id] {
+            let got = super::session_messages(&db, id, Some(&own));
+            assert!(
+                matches!(got, Err(SessionMessagesError::OtherCwd)),
+                "{got:?}"
+            );
+        }
+        assert_eq!(
+            super::session_messages(&db, &alias_id, Some(&own))
+                .unwrap()
+                .len(),
+            1
+        );
+        let kind = |p: &std::path::Path| super::CanonicalCwd::resolve(p).unwrap_err().kind();
+        assert_eq!(kind(&dangling), ErrorKind::NotFound);
+        assert_eq!(kind(&to_file), ErrorKind::NotADirectory);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
