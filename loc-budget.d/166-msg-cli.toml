@@ -1,0 +1,3 @@
+# chela#166 (msg CLI 99.1, 99.2, 99.TY1, 99.TY2) and chela#162 (151.2): SendArgs replaces three interchangeable Option<String>, the cwd scope is computed once, resolve_cwd refuses a scoped read whose cwd does not canonicalize (as chela tasks does), a failed clock is an error instead of 0, and an absent id under --all-cwd no longer blames the cwd. Measured with scripts/loc-gate.sh: chela 27427 at origin/main ac69aefa to 27476 at this head.
+[budgets]
+chela = 49

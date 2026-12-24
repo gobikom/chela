@@ -9,9 +9,9 @@
 //! redacted cause; none reads as "no mail".
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use chela_context::ledger::{LedgerClock, SystemClock};
+use chela_context::ledger::{self, LedgerClock, SystemClock};
 use chela_context::mailbox::{self, Listed, MailState, MailStore, NewMail};
 use chela_context::redactor::SecretRedactor;
 use chela_context::{open_read_only, SessionStore};
@@ -23,6 +23,8 @@ const CANCELLED: &str =
 const ID: &str = "message id must be an integer";
 const STATES: &str = "unknown state (pending|delivered|cancelled|poisoned)";
 const HIDDEN: &str = "chela msg: no such message in this cwd (use --all-cwd)";
+/// With `--all-cwd` nothing is hidden by the cwd rule, so the id is simply absent.
+const ABSENT: &str = "chela msg: no such message";
 
 #[derive(Debug, PartialEq)]
 pub struct MsgOptions {
@@ -33,12 +35,20 @@ pub struct MsgOptions {
 
 #[derive(Debug, PartialEq)]
 enum Command {
-    /// `to`, `--from`, `--key`, body (`None` reads stdin: `-`).
-    Send(String, Option<String>, Option<String>, Option<String>),
+    Send(SendArgs),
     /// `--state` (`--pending`), `--limit`.
     List(Option<MailState>, u32),
     Show(i64),
     Cancel(i64),
+}
+
+/// `send`'s four strings, by name: `to`, `--from`, `--key`, body (`None` reads stdin: `-`).
+#[derive(Debug, PartialEq)]
+struct SendArgs {
+    to: String,
+    from: Option<String>,
+    key: Option<String>,
+    body: Option<String>,
 }
 
 impl MsgOptions {
@@ -87,7 +97,13 @@ impl MsgOptions {
             ("send", [body]) => {
                 let to = value("--to").ok_or("send requires --to <session-id>")?;
                 let body = (body != "-").then(|| body.clone());
-                Command::Send(to, value("--from"), value("--key"), body)
+                let (from, key) = (value("--from"), value("--key"));
+                Command::Send(SendArgs {
+                    to,
+                    from,
+                    key,
+                    body,
+                })
             }
             ("send", []) => return Err("send requires a body (or `-` for stdin)".into()),
             ("send" | "list", _) if !pos.is_empty() => return Err("unexpected argument".into()),
@@ -118,29 +134,65 @@ impl MsgOptions {
 pub fn run(options: MsgOptions) -> ExitCode {
     let (path, mut err) = (SessionStore::default_path(), std::io::stderr());
     let r = crate::sessions::load_session_redactor(&mut err);
-    let needs_cwd = match options.command {
-        Command::Send(..) => true,
-        _ => !options.all_cwd,
-    };
-    let cwd = match std::env::current_dir() {
-        _ if !needs_cwd => std::path::PathBuf::new(),
-        Ok(dir) => std::fs::canonicalize(&dir).unwrap_or_else(|e| {
-            let note = format!("chela msg: cannot canonicalize {} ({e})", dir.display());
-            say(&r, &mut err, &format!("{note}; scoping to the raw path"));
-            dir.clone()
-        }),
-        Err(e) => {
-            let note = format!("chela msg: cannot read the current directory: {e}");
-            say(&r, &mut err, &note);
+    let dir = std::env::current_dir();
+    let cwd = match resolve_cwd(dir, &options) {
+        Ok((cwd, note)) => {
+            if let Some(note) = note {
+                say(&r, &mut err, &note);
+            }
+            cwd
+        }
+        Err(msg) => {
+            say(&r, &mut err, &msg);
             return ExitCode::TaskFailed;
         }
     };
-    let cwd = cwd.to_string_lossy();
     let from = std::env::var("CHELA_AGENT_ID").unwrap_or_default();
-    let from = if from.is_empty() { "operator" } else { &from };
+    let from = default_sender(&from);
     let (mut stdin, mut stdout) = (std::io::stdin(), std::io::stdout());
     let io = (&mut stdin as &mut dyn Read, &mut stdout as &mut dyn Write);
     run_with(&options, &path, &cwd, from, &r, io, &mut err)
+}
+
+fn default_sender(env: &str) -> &str {
+    if env.is_empty() {
+        "operator"
+    } else {
+        env
+    }
+}
+
+/// The cwd for this command, plus a note to print. `--all-cwd` reads need none. An unreadable
+/// cwd is an error (never an empty scope). A scoped read whose cwd does not canonicalize is an
+/// error too, as in `chela tasks` (never a raw-path scope that can list 0 rows with exit 0).
+/// `send` still records the raw path with a note: refusing it is chela#166 99.3, undecided.
+fn resolve_cwd(
+    dir: std::io::Result<PathBuf>,
+    o: &MsgOptions,
+) -> Result<(String, Option<String>), String> {
+    let is_send = matches!(o.command, Command::Send(..));
+    if !is_send && o.all_cwd {
+        return Ok((String::new(), None));
+    }
+    let dir = dir.map_err(|e| format!("chela msg: cannot read the current directory: {e}"))?;
+    match ledger::canonical_cwd(&dir) {
+        Ok(canonical) => Ok((canonical.as_str().to_owned(), None)),
+        Err(e) if is_send => {
+            let note = format!("chela msg: cannot canonicalize {} ({e})", dir.display());
+            let note = format!("{note}; scoping to the raw path");
+            Ok((dir.to_string_lossy().into_owned(), Some(note)))
+        }
+        Err(e) => Err(format!(
+            "chela msg: cannot resolve the current directory: {e}"
+        )),
+    }
+}
+
+/// The clock, or an error naming it: a failed clock is never "0 ms ago".
+fn now_ms(clock: &dyn LedgerClock) -> Result<i64, String> {
+    clock
+        .now_ms()
+        .map_err(|e| format!("chela msg: could not read the clock: {e}"))
 }
 
 fn say(r: &SecretRedactor, err: &mut dyn Write, msg: &str) {
@@ -158,7 +210,7 @@ pub fn run_with(
 ) -> ExitCode {
     let (path, internal) = (db_path.display(), ExitCode::Internal);
     let text = match db_path.is_file() {
-        true => command_text(o, db_path, cwd, from, r, stdin),
+        true => command_text(o, db_path, (cwd, from), r, (stdin, &SystemClock)),
         false => Err(format!("chela msg: no session store at {path}")),
     };
     let (msg, code) = match text.map(|text| writeln!(out, "{text}")) {
@@ -173,23 +225,24 @@ pub fn run_with(
 fn command_text(
     o: &MsgOptions,
     db_path: &Path,
-    cwd: &str,
-    from: &str,
+    (cwd, from): (&str, &str),
     r: &SecretRedactor,
-    stdin: &mut dyn Read,
+    (stdin, clock): (&mut dyn Read, &dyn LedgerClock),
 ) -> Result<String, String> {
     let open =
         |e: &dyn std::fmt::Display| format!("chela msg: could not open the session store: {e}");
+    // The one scope: rows sent from, or addressed to a session of, this cwd; `None` = all.
+    let scope = (!o.all_cwd).then_some(cwd);
     let writer = || MailStore::open_writer(db_path).map_err(|e| open(&e));
     let (id, state, limit) = match &o.command {
-        Command::Send(to, sender, key, body) => {
+        Command::Send(a) => {
             let mail = NewMail {
-                addressed_session_id: to.clone(),
-                sender: sender.as_deref().unwrap_or(from).to_string(),
+                addressed_session_id: a.to.clone(),
+                sender: a.from.as_deref().unwrap_or(from).to_string(),
                 cwd: cwd.to_string(),
                 cross_cwd: o.all_cwd,
-                dedupe_key: key.clone(),
-                body: body.clone().map_or_else(|| read_body(stdin), Ok)?,
+                dedupe_key: a.key.clone(),
+                body: a.body.clone().map_or_else(|| read_body(stdin), Ok)?,
                 dispatch: None,
             };
             let sent = mailbox::send(writer()?.conn(), &SystemClock, &mail);
@@ -198,7 +251,7 @@ fn command_text(
         }
         Command::Cancel(id) => {
             // The `show` visibility rule: a hidden id is the absent id's NotFound, nothing changed.
-            let (mut w, scope) = (writer()?, (!o.all_cwd).then_some(cwd));
+            let mut w = writer()?;
             let seen = mailbox::list(w.conn(), scope, None, Some(*id), 1);
             let hidden = seen
                 .map_err(|e| format!("chela msg: cancel: {e}"))?
@@ -215,23 +268,23 @@ fn command_text(
     };
     let read = |e: &dyn std::fmt::Display| format!("chela msg: could not read the mailbox: {e}");
     let db = open_read_only(db_path).map_err(|e| open(&e))?;
-    let cwd = (!o.all_cwd).then_some(cwd);
-    let rows = mailbox::list(&db, cwd, state, id, limit).map_err(|e| read(&e))?;
-    let now = SystemClock.now_ms().unwrap_or(0);
+    let rows = mailbox::list(&db, scope, state, id, limit).map_err(|e| read(&e))?;
     if id.is_none() {
         if o.json {
             let all = rows.iter().map(|l| mail_json(l, r, None)).collect();
             return Ok(Value::Array(all).to_string());
         }
+        let now = now_ms(clock)?;
         let mut lines: Vec<String> = rows.iter().map(|l| list_line(l, r, now)).collect();
         lines.push(format!("{} messages", rows.len()));
         return Ok(lines.join("\n"));
     }
-    let l = rows.first().ok_or_else(|| HIDDEN.to_string())?;
+    let miss = [ABSENT, HIDDEN][usize::from(scope.is_some())];
+    let l = rows.first().ok_or_else(|| miss.to_string())?;
     let present = mailbox::delivered_message_present(&db, &l.0).map_err(|e| read(&e))?;
     Ok(match o.json {
         true => mail_json(l, r, Some(present)).to_string(),
-        false => show_text(l, present, r, now),
+        false => show_text(l, present, r, now_ms(clock)?),
     })
 }
 
@@ -419,9 +472,21 @@ mod tests {
         };
         let (s, some) = (String::from, |v: &str| Some(v.to_string()));
         let o = p("send --to s --from f --key k --all-cwd hi").unwrap();
-        let send = Command::Send(s("s"), some("f"), some("k"), some("hi"));
+        let (to, from, key, body) = (s("s"), some("f"), some("k"), some("hi"));
+        let send = Command::Send(SendArgs {
+            to,
+            from,
+            key,
+            body,
+        });
         assert!(o.all_cwd && o.command == send);
-        let send = Command::Send(s("s"), None, None, None);
+        let (to, from, key, body) = (s("s"), None, None, None);
+        let send = Command::Send(SendArgs {
+            to,
+            from,
+            key,
+            body,
+        });
         assert_eq!(p("send - --to s").unwrap().command, send);
         let o = p("list --pending --limit 1000 --json --all-cwd").unwrap();
         let list = |state| Command::List(Some(state), 1000);
@@ -704,6 +769,147 @@ mod tests {
         assert_eq!(
             t.run(A, "send --to sa -", &big[1..]).1,
             "id 2 created true\n"
+        );
+    }
+
+    /// 166-99.1: with `--all-cwd` the cwd rule hides nothing, so an absent id must not blame it.
+    #[test]
+    fn show_absent_all_cwd_does_not_blame_the_cwd() {
+        let t = T::new("absent-all", &[SA]);
+        for suffix in ["", " --json"] {
+            let (code, out, err) = t.run(A, &format!("show 999 --all-cwd{suffix}"), b"");
+            assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""));
+            assert_eq!(err, format!("{ABSENT}\n"));
+            has(&t.failed(A, &format!("show 999{suffix}")), "in this cwd");
+        }
+    }
+
+    struct BadClock;
+
+    impl LedgerClock for BadClock {
+        fn now_ms(&self) -> Result<i64, ledger::LedgerError> {
+            Err(ledger::LedgerError::Clock("test clock"))
+        }
+    }
+
+    /// 166-99.2: a failed clock fails the text outputs (never "0 ms ago"); JSON needs no clock.
+    #[test]
+    fn failed_clock_is_an_error_not_zero() {
+        let t = T::new("clock", &[SA]);
+        let id = t.send(A, "--to sa hi");
+        let text = |line: &str, clock: &dyn LedgerClock| {
+            let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+            let r = SecretRedactor::new(&Default::default());
+            let o = MsgOptions::parse(&args).unwrap();
+            command_text(&o, &t.1, (A, "operator"), &r, (&mut &b""[..], clock))
+        };
+        for line in ["list", &format!("show {id}")] {
+            let e = text(line, &BadClock).unwrap_err();
+            has(&e, "chela msg: could not read the clock: ");
+            assert!(text(line, &SystemClock).is_ok(), "{line}");
+        }
+        assert!(text("list --json", &BadClock).is_ok());
+        assert!(text(&format!("show {id} --json"), &BadClock).is_ok());
+    }
+
+    fn opts(line: &str) -> MsgOptions {
+        let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+        MsgOptions::parse(&args).unwrap()
+    }
+
+    /// 162-151.2: a scoped read refuses an unresolvable cwd like `chela tasks`; `--all-cwd`
+    /// reads need no cwd; `send` keeps the noted raw-path fallback (99.3 is undecided).
+    #[test]
+    fn resolve_cwd_rules() {
+        let gone = || Ok(PathBuf::from("/chela-no-such-dir-p9a/x"));
+        let denied = || Err(std::io::Error::other("denied"));
+        for line in ["list", "show 1", "cancel 1"] {
+            let e = resolve_cwd(gone(), &opts(line)).unwrap_err();
+            has(&e, "chela msg: cannot resolve the current directory: ");
+            let e = resolve_cwd(denied(), &opts(line)).unwrap_err();
+            has(&e, "chela msg: cannot read the current directory: denied");
+            let all = format!("{line} --all-cwd");
+            assert_eq!(
+                resolve_cwd(denied(), &opts(&all)),
+                Ok((String::new(), None))
+            );
+            assert_eq!(resolve_cwd(gone(), &opts(&all)), Ok((String::new(), None)));
+        }
+        let (cwd, note) = resolve_cwd(gone(), &opts("send --to s x")).unwrap();
+        assert_eq!(cwd, "/chela-no-such-dir-p9a/x");
+        has(&note.unwrap(), "; scoping to the raw path");
+        has(
+            &resolve_cwd(denied(), &opts("send --to s --all-cwd x")).unwrap_err(),
+            "cannot read the current directory",
+        );
+        let here = std::env::current_dir().unwrap();
+        let (cwd, note) = resolve_cwd(Ok(here.clone()), &opts("list")).unwrap();
+        let want = ledger::canonical_cwd(&here).unwrap();
+        assert_eq!((cwd.as_str(), note), (want.as_str(), None));
+    }
+
+    #[test]
+    fn default_sender_rule() {
+        assert_eq!(default_sender(""), "operator");
+        assert_eq!(default_sender("agent-7"), "agent-7");
+    }
+
+    /// 166-99.T1: `to`, `cwd`, `dedupe_key` and `terminal_reason` are redacted in text and
+    /// JSON output, not only the sender and the body.
+    #[test]
+    fn every_displayed_field_is_redacted() {
+        let cwd = format!("/cwd-{SECRET}");
+        let to = format!("s-{SECRET}");
+        let t = T::new(
+            "redact",
+            &[(to.as_str(), cwd.as_str(), "active", None, false)],
+        );
+        let key = format!("k-{SECRET}");
+        let id = t.send(&cwd, &format!("--to {to} --key {key} hi"));
+        // The transition trigger forbids planting a reason; drop it for the fixture only.
+        t.sql("DROP TRIGGER mail_transition");
+        t.sql(&format!(
+            "UPDATE mail_messages SET terminal_reason='why-{SECRET}' WHERE id={id}"
+        ));
+        let out = [
+            t.ok(&cwd, "list"),
+            t.ok(&cwd, "list --json"),
+            t.ok(&cwd, &format!("show {id}")),
+            t.ok(&cwd, &format!("show {id} --json")),
+        ];
+        for o in &out {
+            assert!(!o.contains(SECRET), "{o}");
+        }
+        has(&out[1], "\"to\":\"s-[REDACTED:MSG_SECRET]\"");
+        has(&out[3], "\"cwd\":\"/cwd-[REDACTED:MSG_SECRET]\"");
+        has(&out[3], "\"dedupe_key\":\"k-[REDACTED:MSG_SECRET]\"");
+        has(&out[3], "\"terminal_reason\":\"why-[REDACTED:MSG_SECRET]\"");
+        has(&out[2], "cwd: /cwd-[REDACTED:MSG_SECRET]");
+        has(&out[2], "dedupe_key: k-[REDACTED:MSG_SECRET]");
+        has(&out[2], "reason: why-[REDACTED:MSG_SECRET]");
+    }
+
+    /// A stdout that cannot be written is exit 10 (Internal), named; not the task-failed code.
+    #[test]
+    fn unwritable_output_exits_internal() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("closed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let t = T::new("exit10", &[SA]);
+        let (mut err, mut out) = (Vec::new(), Broken);
+        let r = SecretRedactor::new(&Default::default());
+        let io = (&mut &b""[..] as &mut dyn Read, &mut out as &mut dyn Write);
+        let code = run_with(&opts("list"), &t.1, A, "operator", &r, io, &mut err);
+        assert_eq!(code, ExitCode::Internal);
+        has(
+            &String::from_utf8(err).unwrap(),
+            "chela msg: cannot write output: closed",
         );
     }
 }
