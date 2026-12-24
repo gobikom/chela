@@ -1743,9 +1743,10 @@ mod tests {
             fs::remove_file(&report).unwrap();
         }
         // chela#162 154.4d: `--all-cwd` does not need the own cwd, so a deleted one is no error.
-        for args in [
-            vec!["search", "alpha", "--all-cwd"],
-            vec!["show", id_a.as_str(), "--all-cwd"],
+        // Search highlights the match (`[alpha] one`); show prints the text as stored.
+        for (args, needle) in [
+            (vec!["search", "alpha", "--all-cwd"], "[alpha] one"),
+            (vec!["show", id_a.as_str(), "--all-cwd"], "alpha one"),
         ] {
             let gone = seeded.home.join("gone");
             fs::create_dir(&gone).unwrap();
@@ -1763,7 +1764,7 @@ mod tests {
             assert!(child.status.success(), "{args:?}: {child:?}");
             let got = fs::read_to_string(&report).unwrap();
             assert!(got.starts_with("Clean\n"), "{args:?}: {got}");
-            assert!(got.contains("alpha one"), "{args:?}: {got}");
+            assert!(got.contains(needle), "{args:?}: {got}");
             assert!(got.ends_with('\u{1f}'), "no stderr: {args:?}: {got}");
             fs::remove_file(&report).unwrap();
         }
