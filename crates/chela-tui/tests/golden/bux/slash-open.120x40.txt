@@ -1,0 +1,40 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Ready.
+
+○ idle   turn 0 · $0.00 · events 3
+  /help   keys and commands
+▸ /hello  skill · say hello in a fixed format
+
+  2 of 2 · ↑↓ select · tab complete · esc close
+┌ ❯ ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│/h                                                                                                                    │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+chela-tui · live · some/model · enter send · ctrl+j newline · /help · ctrl+c quit
+

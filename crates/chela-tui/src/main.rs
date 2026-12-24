@@ -11,6 +11,7 @@ mod input;
 mod plain;
 mod queue;
 mod scrub;
+mod slash;
 mod thai;
 mod thai_words;
 mod wrap;
@@ -53,6 +54,7 @@ keys:
   esc                  cancel the running turn (sends STOP; the queue is kept)
   ctrl+c               cancel while chela works; again within 2 s, or when idle, quit
   ctrl+o               open the last tool output or collapsed diff
+  /                    list commands and skills (up/down select, tab completes, esc closes)
   /help                list keys and commands on screen (answered here, not sent to chela)";
 /// #455: what `/help` prints: the keys, the commands chela understands, and how to get past
 /// an approval this screen cannot answer (#472).
@@ -63,6 +65,7 @@ const HELP_ROWS: &[&str] = &[
     "  esc                  cancel the running turn (sends STOP; the queue is kept)",
     "  ctrl+c               cancel while chela works; again within 2 s, or when idle, quit",
     "  ctrl+o               open the last tool output or collapsed diff",
+    "  /                    list commands and skills (up/down select, tab completes, esc closes)",
     "commands:",
     "  /model [--list|<name>]   /retry   /compact [text]   /goal [text]   /skills [prefix]",
     "  /status   /bg   /tasks   /steer <text>   /stop   /exit",
@@ -419,6 +422,8 @@ struct App {
     /// #472: `start_flags` at start: the status strip mark, and `--sandbox` was passed.
     allow_all: bool,
     sandboxed: bool,
+    /// #467: the slash list's selection, and an Esc that closed it for this draft.
+    slash: slash::Slash,
 }
 
 fn main() {
@@ -494,6 +499,7 @@ fn run(mode: Mode) -> std::io::Result<()> {
         deferred: Vec::new(),
         allow_all,
         sandboxed,
+        slash: slash::Slash::default(),
     };
     let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
     let result = guarded(|| event_loop(&mut terminal, &mut app, &rx, stdin));
@@ -838,6 +844,9 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
     if app.live.pending_approval.is_some() {
         return on_approval_key(k, app);
     }
+    if on_slash_key(k, app) {
+        return Ok(());
+    }
     match k.code {
         KeyCode::Char('d') if ctrl && app.input.is_empty() => quit(app),
         KeyCode::Char('j') if ctrl => app.input.insert("\n"),
@@ -866,6 +875,28 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
         _ => {}
     }
     Ok(())
+}
+
+/// #467: the keys the slash list takes while it is open; `true` when it took this one.
+/// Up and Down select, Esc closes it for this draft, Tab puts the selected name in the
+/// draft, and so does a plain Enter unless the selected name is already the draft (that
+/// Enter sends the line). It only edits the draft: nothing is written to chela here.
+fn on_slash_key(k: KeyEvent, app: &mut App) -> bool {
+    let found = app.slash.open(app.input.text(), &app.live.skills);
+    let at = app.slash.selected;
+    let Some(item) = found.get(at) else {
+        return false;
+    };
+    let exact = slash::typed(app.input.text()) == Some(item.name.as_str());
+    match k.code {
+        KeyCode::Up => app.slash.selected = at.saturating_sub(1),
+        KeyCode::Down => app.slash.selected = (at + 1).min(found.len() - 1),
+        KeyCode::Esc => app.slash.close(),
+        KeyCode::Enter if !k.modifiers.is_empty() || exact => return false,
+        KeyCode::Tab | KeyCode::Enter => app.input.set(&format!("/{} ", item.name)),
+        _ => return false,
+    }
+    true
 }
 
 /// AC-649-K: y/a/e/n/d act on the pending `approval_request`. The wire protocol has
@@ -1263,14 +1294,21 @@ fn draw(f: &mut Frame, app: &mut App) {
     // non-approval layout stays pinned to the top (strip/input/status unchanged) with
     // any leftover rows absorbed by a trailing, unrendered spacer area instead of being
     // redistributed by the layout solver across strip/input/status.
-    let input_height = if app.live.pending_approval.is_some() {
-        APPROVAL_CARD_HEIGHT
-    } else {
-        5
+    // #467: the slash list takes `slash::HEIGHT` rows above an input box of one text row.
+    // It is never open over an approval card.
+    let found = match app.live.pending_approval {
+        Some(_) => Vec::new(),
+        None => app.slash.open(app.input.text(), &app.live.skills),
     };
-    let spacer_height = VIEWPORT_ROWS - 1 - input_height - 1;
-    let [strip, input_area, status, _spacer] = Layout::vertical([
+    let (list_height, input_height) = match (&app.live.pending_approval, found.is_empty()) {
+        (Some(_), _) => (0, APPROVAL_CARD_HEIGHT),
+        (None, true) => (0, 5),
+        (None, false) => (slash::HEIGHT, 3),
+    };
+    let spacer_height = VIEWPORT_ROWS - 1 - list_height - input_height - 1;
+    let [strip, list_area, input_area, status, _spacer] = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(list_height),
         Constraint::Length(input_height),
         Constraint::Length(1),
         Constraint::Length(spacer_height),
@@ -1397,6 +1435,10 @@ fn draw(f: &mut Frame, app: &mut App) {
     app.refusal = None;
     app.last_notice = None;
 
+    if !found.is_empty() {
+        let rows = slash::rows(&found, app.slash.selected, usize::from(list_area.width));
+        f.render_widget(Paragraph::new(rows), list_area);
+    }
     let (lines, row, col) = app.input.view();
     let first = row.saturating_sub(2);
     // Display form only; the prompt sent to chela keeps U+0E33. Cell count is identical,
@@ -2049,6 +2091,7 @@ mod approval_card_tests {
             deferred: Vec::new(),
             allow_all: false,
             sandboxed: false,
+            slash: slash::Slash::default(),
             card_shown: Some((
                 key,
                 Instant::now()
@@ -5131,7 +5174,7 @@ mod bux_goldens {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
-    fn assert_golden(name: &str, actual: &str) {
+    pub(super) fn assert_golden(name: &str, actual: &str) {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/golden/bux")
             .join(name);
@@ -5193,14 +5236,14 @@ mod bux_goldens {
         );
     }
 
-    const SIZES: [(u16, u16); 2] = [(80, 24), (120, 40)];
+    pub(super) const SIZES: [(u16, u16); 2] = [(80, 24), (120, 40)];
 
     fn row_text(line: &Line<'_>) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
     /// The transcript part and the viewport part of one screen.
-    fn screen_parts(app: &mut App, w: u16, h: u16) -> (Vec<String>, Vec<String>) {
+    pub(super) fn screen_parts(app: &mut App, w: u16, h: u16) -> (Vec<String>, Vec<String>) {
         let rows: Vec<String> = transcript_rows(app.pending.iter().cloned(), w)
             .iter()
             .map(row_text)
@@ -5218,7 +5261,7 @@ mod bux_goldens {
         (top, viewport)
     }
 
-    fn screen(app: &mut App, w: u16, h: u16) -> String {
+    pub(super) fn screen(app: &mut App, w: u16, h: u16) -> String {
         let (mut rows, viewport) = screen_parts(app, w, h);
         rows.extend(viewport);
         rows.join("\n")
@@ -5512,6 +5555,361 @@ mod bux_goldens {
             assert!(text.contains("line 600"), "{text}");
             assert!(text.contains("output closed"), "{text}");
             assert_golden(&format!("exit-drain.{w}x{h}.txt"), &text);
+        }
+    }
+}
+
+/// #467: the slash list, on the real key handler and the real draw.
+#[cfg(test)]
+mod slash_tests {
+    use super::bux_goldens::{assert_golden, screen, screen_parts, SIZES};
+    use super::*;
+
+    const START: &str = r#"{"type":"process_start","model":"some/model","input_events":true,"skills":[
+        {"name":"hello","source":"project","description":"say hello in a fixed format"},
+        {"name":"code-review","source":"user","description":"review the current change"},
+        {"name":"help","source":"project","description":"never listed: the command wins"},
+        {"name":"old-style","source":"user"}]}"#;
+
+    fn app_with(start: &str) -> App {
+        let mut app = queue_tests::new_app(true);
+        on_line(&mut app, &start.replace('\n', " "), 200);
+        app.pending.clear();
+        app
+    }
+
+    fn key(app: &mut App, code: KeyCode, w: &mut Vec<u8>) {
+        on_key(KeyEvent::new(code, KeyModifiers::NONE), app, Some(w)).unwrap();
+    }
+
+    fn type_text(app: &mut App, text: &str, w: &mut Vec<u8>) {
+        for c in text.chars() {
+            key(app, KeyCode::Char(c), w);
+        }
+    }
+
+    fn viewport(app: &mut App, w: u16) -> Vec<String> {
+        let rows = screen_parts(app, w, 24).1;
+        rows.iter().map(|r| r.trim_end().to_string()).collect()
+    }
+
+    fn list_open(app: &mut App) -> bool {
+        viewport(app, 80).iter().any(|r| r.contains("tab complete"))
+    }
+
+    /// V6: the list opens on `/`, follows the typed prefix, and closes on a space, a
+    /// newline, an empty draft, a prefix nothing matches, and Esc (until the draft changes).
+    #[test]
+    fn list_opens_on_a_slash_and_closes_with_the_draft() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        assert!(!list_open(&mut app));
+        type_text(&mut app, "/", &mut w);
+        let rows = viewport(&mut app, 80);
+        assert_eq!(rows[1], "▸ /model        switch or list models", "{rows:?}");
+        assert!(rows[4].contains("1 of 15 · ↑↓ select"), "{rows:?}");
+        assert!(
+            rows[5].starts_with('┌') && rows[7].starts_with('└'),
+            "{rows:?}"
+        );
+        assert_eq!(rows[6].trim_end_matches('│').trim_end(), "│/");
+        type_text(&mut app, "h", &mut w);
+        let rows = viewport(&mut app, 80);
+        assert_eq!(rows[1], "▸ /help   keys and commands");
+        assert_eq!(rows[2], "  /hello  skill · say hello in a fixed format");
+        assert!(rows[4].contains("1 of 2"), "{rows:?}");
+        // An older chela's entry has no description: the name alone is listed.
+        key(&mut app, KeyCode::Backspace, &mut w);
+        type_text(&mut app, "old", &mut w);
+        assert_eq!(viewport(&mut app, 80)[1], "▸ /old-style  skill");
+        key(&mut app, KeyCode::Esc, &mut w);
+        assert!(!list_open(&mut app), "esc closes it");
+        let rows = viewport(&mut app, 80);
+        assert!(
+            rows[1].starts_with('┌') && rows[5].starts_with('└'),
+            "{rows:?}"
+        );
+        key(&mut app, KeyCode::Char('-'), &mut w);
+        assert!(list_open(&mut app), "a changed draft opens it again");
+        type_text(&mut app, "x", &mut w);
+        assert!(!list_open(&mut app), "nothing matches /old-x");
+        for (draft, open) in [
+            ("/", true),
+            ("/he llo", false),
+            ("/he\nx", false),
+            ("", false),
+        ] {
+            app.input.set(draft);
+            assert_eq!(list_open(&mut app), open, "{draft:?}");
+        }
+        app.input.set("/he");
+        key(&mut app, KeyCode::Char(' '), &mut w);
+        assert!(!list_open(&mut app), "a space closes it");
+        assert!(w.is_empty(), "nothing was written to chela");
+        assert!(!app.live.busy && app.pending.is_empty());
+    }
+
+    /// V7: Up and Down move, Tab and Enter put the selected name in the draft, Enter on a
+    /// name typed in full sends the line with one press, and nothing is written before it.
+    #[test]
+    fn tab_and_enter_complete_and_an_exact_name_sends() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        type_text(&mut app, "/h", &mut w);
+        key(&mut app, KeyCode::Down, &mut w);
+        key(&mut app, KeyCode::Down, &mut w); // stays on the last row
+        assert_eq!(
+            viewport(&mut app, 80)[2],
+            "▸ /hello  skill · say hello in a fixed format"
+        );
+        key(&mut app, KeyCode::Tab, &mut w);
+        assert_eq!(app.input.text(), "/hello ");
+        assert!(!list_open(&mut app) && w.is_empty());
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert_eq!(
+            String::from_utf8_lossy(&w),
+            "/hello \n",
+            "the completed line is sent"
+        );
+        w.clear();
+
+        type_text(&mut app, "/co", &mut w);
+        key(&mut app, KeyCode::Down, &mut w);
+        key(&mut app, KeyCode::Up, &mut w);
+        key(&mut app, KeyCode::Up, &mut w); // stays on the first row
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert_eq!(
+            app.input.text(),
+            "/compact ",
+            "enter completes; it does not send"
+        );
+        assert!(w.is_empty());
+        app.input.set("/co");
+        key(&mut app, KeyCode::Down, &mut w);
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert_eq!(app.input.text(), "/code-review ");
+        assert!(w.is_empty());
+
+        app.input.set("");
+        type_text(&mut app, "/retry", &mut w);
+        assert!(list_open(&mut app));
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert_eq!(
+            String::from_utf8_lossy(&w),
+            "/retry\n",
+            "one press sends an exact name"
+        );
+        assert!(app.input.is_empty());
+        w.clear();
+
+        // A name typed in full is the first row even when a longer command comes earlier;
+        // moving off it makes Enter complete the other name.
+        let go = r#"{"type":"process_start","input_events":true,"skills":[{"name":"go"}]}"#;
+        let mut app = app_with(go);
+        type_text(&mut app, "/go", &mut w);
+        assert_eq!(viewport(&mut app, 80)[1], "▸ /go    skill");
+        key(&mut app, KeyCode::Down, &mut w);
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert_eq!(app.input.text(), "/goal ");
+        assert!(w.is_empty());
+        for _ in 0..3 {
+            key(&mut app, KeyCode::Backspace, &mut w);
+        }
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert_eq!(String::from_utf8_lossy(&w), "/go\n");
+        w.clear();
+
+        // Esc closes the list first; the keys it took go back to their own meaning.
+        app.live.busy = true;
+        type_text(&mut app, "/st", &mut w);
+        key(&mut app, KeyCode::Esc, &mut w);
+        assert!(
+            w.is_empty(),
+            "the first esc closes the list, it does not cancel"
+        );
+        key(&mut app, KeyCode::Up, &mut w);
+        key(&mut app, KeyCode::Tab, &mut w);
+        assert_eq!(app.input.text(), "/st");
+        key(&mut app, KeyCode::Esc, &mut w);
+        assert_eq!(
+            String::from_utf8_lossy(&w),
+            "STOP\n",
+            "the second esc cancels"
+        );
+        w.clear();
+        // shift+enter is still a newline, never a completion.
+        app.live.busy = false;
+        app.input.set("/st");
+        on_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            &mut app,
+            Some(&mut w),
+        )
+        .unwrap();
+        assert_eq!(app.input.text(), "/st\n");
+        assert!(w.is_empty());
+        // A paste lands in the draft like typed text and completes or sends nothing.
+        app.input.set("");
+        on_paste(&mut app, "/he\t\r");
+        assert!(w.is_empty() && app.input.text().starts_with("/he"));
+    }
+
+    /// V8: an approval request closes the list, and every key goes to the card.
+    #[test]
+    fn an_approval_closes_the_list_and_takes_the_keys() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        type_text(&mut app, "/h", &mut w);
+        key(&mut app, KeyCode::Down, &mut w);
+        assert!(list_open(&mut app));
+        let request = serde_json::json!({
+            "type": "approval_request", "id": "r1", "tool": "bash", "action": "ls",
+            "action_hash": "h", "tier": "require_approval", "rule": "r", "reason": "why",
+        });
+        on_line(&mut app, &request.to_string(), 200);
+        assert!(!list_open(&mut app));
+        let rows = viewport(&mut app, 80);
+        assert!(
+            rows.iter().any(|r| r.contains("bash")),
+            "the card shows: {rows:?}"
+        );
+        assert!(!rows.iter().any(|r| r.contains("/hello")), "{rows:?}");
+        for code in [KeyCode::Tab, KeyCode::Down, KeyCode::Up, KeyCode::Enter] {
+            key(&mut app, code, &mut w);
+        }
+        assert_eq!(app.input.text(), "/h", "the list completed nothing");
+        assert_eq!(app.slash.selected, 1, "the list did not move");
+        assert!(w.is_empty());
+        assert!(app.live.pending_approval.is_some(), "the card is still up");
+        // Esc goes to the card (it dismisses it), not to the list (which it would close).
+        key(&mut app, KeyCode::Esc, &mut w);
+        assert!(app.live.pending_approval.is_none(), "esc reached the card");
+        assert!(list_open(&mut app), "the draft is still a slash word");
+        assert!(w.is_empty());
+    }
+
+    /// V5: a hostile `process_start`: escape bytes and a credential shape in a description
+    /// are gone from the row, a long one is cut, and a name that is not plain is not listed.
+    #[test]
+    fn hostile_skill_text_is_cleaned_and_unsafe_names_are_dropped() {
+        let _g = events::display_test_lock();
+        let token = format!("sk-ant-api03-{}", "aB3dE6gH".repeat(6));
+        let start = serde_json::json!({
+            "type": "process_start", "input_events": true,
+            "skills": [
+                {"name": "evil", "description": format!("a\u{1b}[31mred\u{7} key {token}\nsecond line")},
+                {"name": "long", "description": "d".repeat(5000)},
+                {"name": "x\u{1b}[2J", "description": "escape in the name"},
+                {"name": "two words", "description": "space in the name"},
+                {"name": "../../etc", "description": "path"},
+                {"name": token, "description": "token as a name"},
+                {"name": 7, "description": "not a string"},
+                {"description": "no name"},
+                "not an object",
+                {"name": "bidi", "description": "a\u{202e}txt.exe"},
+                {"name": "number", "description": 12},
+            ],
+        });
+        let mut app = app_with(&start.to_string());
+        let names: Vec<&str> = app.live.skills.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["evil", "long", "bidi", "number"]);
+        assert_eq!(app.live.skills[0].1, "a[31mred key [REDACTED:api-key]");
+        assert_eq!(app.live.skills[1].1.chars().count(), 200);
+        assert_eq!(app.live.skills[3].1, "12");
+        for width in [40, 80, 120] {
+            for draft in ["/e", "/l", "/b"] {
+                app.input.set(draft);
+                for row in viewport(&mut app, width) {
+                    assert!(
+                        !row.contains('\u{1b}') && !row.contains('\u{202e}'),
+                        "{row:?}"
+                    );
+                    assert!(
+                        !row.contains("aB3dE6gH") && !row.contains("second line"),
+                        "{row:?}"
+                    );
+                    assert!(cells(&row) <= usize::from(width), "{row:?}");
+                }
+            }
+        }
+        app.input.set("/bi");
+        assert!(viewport(&mut app, 80)[1].contains("a⟨U+202E⟩txt.exe"));
+        // More than 200 entries: the rest are not read.
+        let many: Vec<_> = (0..300)
+            .map(|i| serde_json::json!({"name": format!("s{i}")}))
+            .collect();
+        let start = serde_json::json!({"type": "process_start", "skills": many});
+        assert_eq!(app_with(&start.to_string()).live.skills.len(), 200);
+    }
+
+    /// An older chela: no `skills` key, or one that is not a list. The commands are still
+    /// listed, and a second `process_start` replaces the skills of the first.
+    #[test]
+    fn list_works_without_skills_from_an_older_chela() {
+        let _g = events::display_test_lock();
+        let mut w = Vec::new();
+        for start in [
+            r#"{"type":"process_start","input_events":true}"#,
+            r#"{"type":"process_start","input_events":true,"skills":"none"}"#,
+            r#"{"type":"process_start","input_events":true,"skills":[]}"#,
+        ] {
+            let mut app = app_with(START);
+            on_line(&mut app, start, 200);
+            assert!(app.live.skills.is_empty(), "{start}");
+            type_text(&mut app, "/", &mut w);
+            assert!(viewport(&mut app, 80)[4].contains("1 of 12"), "{start}");
+            app.input.set("/hel");
+            assert_eq!(viewport(&mut app, 80)[1], "▸ /help  keys and commands");
+        }
+        // Before any `process_start` the commands are listed too.
+        let mut app = queue_tests::unstarted_app();
+        type_text(&mut app, "/mo", &mut w);
+        assert_eq!(viewport(&mut app, 80)[1], "▸ /model  switch or list models");
+        assert!(w.is_empty());
+    }
+
+    /// Every command the list offers is one `/help` names, so the two cannot drift.
+    #[test]
+    fn listed_commands_are_the_ones_help_names() {
+        let help = format!("{HELP}\n{}", HELP_ROWS.join("\n"));
+        for (name, note) in slash::COMMANDS {
+            assert!(help.contains(&format!("/{name}")), "{name}");
+            assert!((1..=5).contains(&note.split(' ').count()), "{note}");
+        }
+    }
+
+    /// The list never pushes a row out of the viewport: strip, list, input box and footer
+    /// are all on screen at every width, in both glyph modes.
+    #[test]
+    fn open_list_keeps_the_input_box_and_footer_on_screen() {
+        let _g = events::display_test_lock();
+        for ascii in [false, true] {
+            events::set_ascii(ascii);
+            for width in [20, 40, 59, 80, 200] {
+                let mut app = app_with(START);
+                app.input.set("/");
+                let rows = viewport(&mut app, width);
+                assert_eq!(rows.len(), usize::from(VIEWPORT_ROWS));
+                assert!(rows[0].contains("idle"), "{rows:?}");
+                assert!(rows[6].contains('/'), "{rows:?}");
+                assert!(rows[8].starts_with("chela-tui"), "{rows:?}");
+                assert_eq!(rows[9], "");
+            }
+        }
+        events::set_ascii(false);
+    }
+
+    #[test]
+    fn g_slash_open() {
+        let _g = events::display_test_lock();
+        for (w, h) in SIZES {
+            let (mut app, mut out) = (app_with(START), Vec::new());
+            on_line(&mut app, r#"{"type":"message","text":"Ready."}"#, 200);
+            type_text(&mut app, "/h", &mut out);
+            key(&mut app, KeyCode::Down, &mut out);
+            let (_, viewport) = screen_parts(&mut app, w, h);
+            assert!(viewport[2].starts_with("▸ /hello"), "{viewport:?}");
+            assert_golden(&format!("slash-open.{w}x{h}.txt"), &screen(&mut app, w, h));
         }
     }
 }
