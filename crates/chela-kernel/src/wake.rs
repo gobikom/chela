@@ -332,6 +332,7 @@ impl WakeHub {
     /// past `MAX_PENDING` the new source is dropped and counted. An accepted offer bumps each
     /// live subscriber. False when the hub dropped the source (pending full), so a caller that
     /// tracks "I offered" does not believe a wake is queued that is not.
+    #[must_use]
     pub fn offer(&self, source: WakeSource) -> bool {
         let (accepted, subs) = {
             let mut state = self.lock();
@@ -891,7 +892,7 @@ mod tests {
     fn two_events_coalesce_into_one_wake() {
         let (hub, t0) = armed();
         hub.set_timer(t0, 10, "check build").expect("timer");
-        hub.offer(WakeSource::BackgroundDone);
+        let _ = hub.offer(WakeSource::BackgroundDone);
         let at = t0 + Duration::from_secs(10);
         let event = hub.take(at, &Stop::None).expect("one wake");
         assert_eq!(event.sources.len(), 2);
@@ -909,9 +910,9 @@ mod tests {
         let (hub, t0) = armed();
         for i in 0..100 {
             if i % 2 == 0 {
-                hub.offer(WakeSource::BackgroundDone);
+                let _ = hub.offer(WakeSource::BackgroundDone);
             } else {
-                hub.offer(WakeSource::Timer {
+                let _ = hub.offer(WakeSource::Timer {
                     label: format!("t{i}"),
                 });
             }
@@ -939,9 +940,9 @@ mod tests {
     #[test]
     fn min_gap_holds_back_a_second_wake() {
         let (hub, t0) = armed();
-        hub.offer(WakeSource::BackgroundDone);
+        let _ = hub.offer(WakeSource::BackgroundDone);
         assert!(hub.take(t0, &Stop::None).is_some());
-        hub.offer(WakeSource::BackgroundDone);
+        let _ = hub.offer(WakeSource::BackgroundDone);
         assert!(!hub.ready(t0 + Duration::from_secs(29)));
         assert!(hub
             .take(t0 + Duration::from_secs(30), &Stop::None)
@@ -969,7 +970,7 @@ mod tests {
             .set_timer(t0, 60, "x")
             .unwrap_err()
             .contains("not armed"));
-        hub.offer(WakeSource::BackgroundDone);
+        let _ = hub.offer(WakeSource::BackgroundDone);
         assert!(hub.take(t0, &Stop::None).is_none());
     }
 
@@ -1003,12 +1004,12 @@ mod tests {
     fn clear_and_disarm_and_pause() {
         let (hub, t0) = armed();
         hub.set_timer(t0, 10, "x").expect("timer");
-        hub.offer(WakeSource::BackgroundDone);
+        let _ = hub.offer(WakeSource::BackgroundDone);
         assert_eq!(hub.clear(), 2);
         assert!(hub
             .take(t0 + Duration::from_secs(60), &Stop::None)
             .is_none());
-        hub.offer(WakeSource::BackgroundDone);
+        let _ = hub.offer(WakeSource::BackgroundDone);
         hub.pause(t0, Duration::from_secs(600));
         assert!(!hub.ready(t0 + Duration::from_secs(599)));
         assert!(hub.status(t0).contains("paused 600s"));
@@ -1219,7 +1220,7 @@ mod tests {
     fn dropped_offer_is_not_marked_offered() {
         let (hub, t0) = armed();
         for k in 0..MAX_PENDING {
-            hub.offer(WakeSource::Timer {
+            let _ = hub.offer(WakeSource::Timer {
                 label: k.to_string(),
             });
         }
@@ -1236,9 +1237,9 @@ mod tests {
     #[test]
     fn mail_source_coalesces_renders_and_tags() {
         let (hub, t0) = armed();
-        hub.offer(WakeSource::Mail);
-        hub.offer(WakeSource::Mail);
-        hub.offer(WakeSource::BackgroundDone);
+        let _ = hub.offer(WakeSource::Mail);
+        let _ = hub.offer(WakeSource::Mail);
+        let _ = hub.offer(WakeSource::BackgroundDone);
         let event = hub.take(t0, &Stop::None).expect("wake");
         assert_eq!(event.sources.len(), 2);
         assert_eq!(source_tag(&event), "background_done+mail");
@@ -1257,10 +1258,10 @@ mod tests {
         let (hub, t0) = armed();
         let mut sub = hub.subscribe();
         assert!(!sub.wait(Duration::ZERO), "nothing offered yet");
-        hub.offer(WakeSource::Mail);
+        let _ = hub.offer(WakeSource::Mail);
         assert!(sub.wait(Duration::ZERO), "an offer wakes the subscriber");
         assert!(!sub.wait(Duration::ZERO), "an activity is reported once");
-        hub.offer(WakeSource::Mail);
+        let _ = hub.offer(WakeSource::Mail);
         assert!(sub.wait(Duration::ZERO), "a coalesced offer still bumps");
         assert_eq!(
             hub.take(t0, &Stop::None).expect("pending").sources,
@@ -1285,7 +1286,7 @@ mod tests {
         let producer = Arc::clone(&hub);
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(30));
-            producer.offer(WakeSource::Mail);
+            let _ = producer.offer(WakeSource::Mail);
         });
         assert!(sub.wait(Duration::from_secs(5)), "waits for the offer");
         handle.join().unwrap();
@@ -1302,9 +1303,9 @@ mod tests {
             let mut readies = Vec::new();
             let mut statuses = Vec::new();
             let mut bumps = Vec::new();
-            hub.offer(WakeSource::BackgroundDone);
-            hub.offer(WakeSource::BackgroundDone);
-            hub.offer(WakeSource::Mail);
+            let _ = hub.offer(WakeSource::BackgroundDone);
+            let _ = hub.offer(WakeSource::BackgroundDone);
+            let _ = hub.offer(WakeSource::Mail);
             hub.set_timer(t0, 10, "a").unwrap();
             hub.set_timer(t0, 20, "b").unwrap();
             for secs in [0u64, 5, 10, 29, 30, 44, 45, 60] {
@@ -1317,10 +1318,10 @@ mod tests {
                 }
             }
             for i in 0..40 {
-                hub.offer(WakeSource::Timer {
+                let _ = hub.offer(WakeSource::Timer {
                     label: format!("t{i}"),
                 });
-                hub.offer(WakeSource::Mail);
+                let _ = hub.offer(WakeSource::Mail);
             }
             statuses.push(hub.status(t0 + Duration::from_secs(61)));
             (events, readies, statuses, bumps)
@@ -1355,7 +1356,7 @@ mod tests {
         let other = hub.subscribe();
         assert_eq!(hub.lock().subscribers.len(), 1, "dead subscriber pruned");
         drop(other);
-        hub.offer(WakeSource::Mail);
+        let _ = hub.offer(WakeSource::Mail);
         assert!(
             hub.lock().subscribers.is_empty(),
             "no dead entry survives an offer"
@@ -1366,10 +1367,10 @@ mod tests {
     #[test]
     fn t11_ledger_source_coalesces_renders_and_tags() {
         let (hub, t0) = armed();
-        hub.offer(WakeSource::Ledger);
-        hub.offer(WakeSource::Ledger);
-        hub.offer(WakeSource::Mail);
-        hub.offer(WakeSource::BackgroundDone);
+        let _ = hub.offer(WakeSource::Ledger);
+        let _ = hub.offer(WakeSource::Ledger);
+        let _ = hub.offer(WakeSource::Mail);
+        let _ = hub.offer(WakeSource::BackgroundDone);
         let event = hub.take(t0, &Stop::None).expect("wake");
         assert_eq!(
             event.sources,
@@ -1610,7 +1611,7 @@ mod tests {
             let _ = tx2.send(got);
         });
         std::thread::sleep(Duration::from_millis(20));
-        hub2.offer(WakeSource::Mail);
+        let _ = hub2.offer(WakeSource::Mail);
         assert!(
             rx2.recv_timeout(Duration::from_secs(2))
                 .expect("an offer wakes a huge wait"),

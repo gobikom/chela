@@ -1,4 +1,4 @@
-# chela#166 (from #97/#100): a reset charges the unacked mail entries, the ledger clock recovery is logged, MailTrigger pushes an armed offer out on a new fault and does not mark a hub-dropped offer as offered, and the wake-thread tick is split into a guarded, testable `guarded_tick` that logs the panic payload every time. Measured with scripts/loc-gate.sh on origin/main ac69aefa plus this change: chela-kernel 21587 to 21605, chela 27427 to 27466.
+# chela#166 (from #97/#100): a reset charges the unacked mail entries, the ledger clock recovery is logged, MailTrigger pushes an armed offer out on a new fault and does not mark a hub-dropped offer as offered, and the wake-thread tick is split into a guarded, testable `guarded_tick` that logs the panic payload every time. Measured with scripts/loc-gate.sh on origin/main ac69aefa plus this change: chela-kernel 21587 to 21606, chela 27427 to 27504.
 [budgets]
-chela-kernel = 18
-chela = 39
+chela-kernel = 19
+chela = 77
