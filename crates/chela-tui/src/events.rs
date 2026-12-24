@@ -191,7 +191,7 @@ pub struct Live {
     /// chela that lists none; the description is empty with one that sends names only.
     pub skills: Vec<Listed>,
     /// #468, for the work panel: `process_start.agents`; the sub-agents of the session, in
-    /// start order; and what `process_start` says about commands that run unchecked.
+    /// start order; and the warning row for `process_start`'s allow-all or unconfined override.
     pub agent_defs: Vec<Listed>,
     pub agent_runs: Vec<AgentRun>,
     pub unconfined: &'static str,
@@ -315,10 +315,15 @@ fn sane(v: &Value, key: &str) -> Option<f64> {
     v[key].as_f64().filter(|n| (0.0..=999_999.0).contains(n))
 }
 
+/// #468 r1: the first 64 chars: a field kept for the work panel is bounded on arrival.
+fn cut(text: String) -> String {
+    text.chars().take(64).collect()
+}
+
 /// #468: a `subagent_progress` or a `subagent_end` (`ended`) for a run that is still
 /// running; any other is ignored. Of the ended runs the last 20 are kept.
 fn agent_run_update(live: &mut Live, v: &Value, ended: bool) {
-    let id = str_of(v, "call_id");
+    let id = cut(str_of(v, "call_id"));
     let running = |r: &&mut AgentRun| r.running && r.call_id == id;
     let Some(run) = live.agent_runs.iter_mut().find(running) else {
         return;
@@ -327,11 +332,11 @@ fn agent_run_update(live: &mut Live, v: &Value, ended: bool) {
     run.secs = sane(v, secs).or(run.secs);
     if let Some(n) = sane(v, "tools") {
         let (s, dot) = (if n == 1.0 { "" } else { "s" }, glyph("·", "-"));
-        let kind = crate::thai_words::field_display(&row_of(v, "last_tool_kind"));
+        let kind = crate::thai_words::field_display(&cut(row_of(v, "last_tool_kind")));
         run.work = format!("{n:.0} tool{s} {dot} {kind}");
     }
     if ended {
-        (run.running, run.state) = (false, row_of(v, "status"));
+        (run.running, run.state) = (false, cut(row_of(v, "status")));
         let ended = live.agent_runs.iter().filter(|r| !r.running).count();
         let oldest = live.agent_runs.iter().position(|r| !r.running);
         if let Some(at) = oldest.filter(|_| ended > 20) {
@@ -622,11 +627,10 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.agent_defs = start_list(&v, "agents");
             live.agent_runs.clear();
             // #468: what the resolved policy does with commands (README, `process_start`).
-            let confined = v["confinement_active"] == true;
-            live.unconfined = match (v["policy"] == "allow-all", v["bash_override"] == true) {
-                (true, _) => "policy allow-all: commands run without approval",
-                (_, true) if confined => "policy override: commands are on, confined",
-                (_, true) => "policy override: commands run unconfined",
+            let open = v["bash_override"] == true && v["confinement_active"] != true;
+            live.unconfined = match (v["policy"] == "allow-all", open) {
+                (true, _) => "no approval: policy allow-all runs commands unasked",
+                (_, true) => "unconfined: commands may run, by a policy override",
                 _ => "",
             };
             vec![vec![
@@ -1048,14 +1052,16 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         "subagent_start" => {
             let kind = row_of(&v, "subagent_type");
             live.agents.insert(str_of(&v, "call_id"), kind.clone());
-            live.agent_runs.push(AgentRun {
-                call_id: str_of(&v, "call_id"),
-                kind: kind.clone(),
-                model: row_of(&v, "model"),
+            let id = cut(str_of(&v, "call_id"));
+            let repeat = live.agent_runs.iter().any(|r| r.running && r.call_id == id);
+            live.agent_runs.extend((!repeat).then(|| AgentRun {
+                call_id: id,
+                kind: cut(kind.clone()),
+                model: cut(row_of(&v, "model")),
                 state: "running".into(),
                 running: true,
                 ..Default::default()
-            });
+            }));
             let over = live.agent_runs.len().saturating_sub(200);
             live.agent_runs.drain(..over); // bounded, whatever the stream sends
             vec![vec![s(
@@ -3158,11 +3164,41 @@ mod tests {
 
     /// #468: what the panel says about unchecked commands follows `policy`, `bash_override`
     /// and `confinement_active` as the README defines them; anything else says nothing.
+    /// Review r1 M2: what is kept of a run is cut on arrival, whatever the stream sends, and
+    /// the cut id still finds its run. L1: a start whose id is running adds no second run.
+    #[test]
+    fn agent_run_fields_are_cut_and_a_repeated_start_is_ignored() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        let long = "x".repeat(5000);
+        let start = serde_json::json!({
+            "type": "subagent_start", "call_id": long, "subagent_type": long, "model": long,
+        });
+        line(&start.to_string(), &mut live);
+        line(&start.to_string(), &mut live);
+        assert_eq!(live.agent_runs.len(), 1, "the repeat is not a second run");
+        let progress = serde_json::json!({
+            "type": "subagent_progress", "call_id": long, "tools": 2, "last_tool_kind": long,
+        });
+        line(&progress.to_string(), &mut live);
+        let run = &live.agent_runs[0];
+        let cut = "x".repeat(64);
+        assert_eq!((&run.call_id, &run.kind, &run.model), (&cut, &cut, &cut));
+        assert_eq!(run.work, format!("2 tools · {cut}"));
+        let end = serde_json::json!({"type": "subagent_end", "call_id": long, "status": long});
+        line(&end.to_string(), &mut live);
+        let run = &live.agent_runs[0];
+        assert_eq!((run.running, &run.state), (false, &cut));
+        // Ended, so the same id may start again, once.
+        line(&start.to_string(), &mut live);
+        line(&start.to_string(), &mut live);
+        assert_eq!(live.agent_runs.len(), 2);
+    }
+
     #[test]
     fn process_start_says_when_commands_run_unchecked() {
-        let all = "policy allow-all: commands run without approval";
-        let over = "policy override: commands run unconfined";
-        let confined = "policy override: commands are on, confined";
+        let all = "no approval: policy allow-all runs commands unasked";
+        let over = "unconfined: commands may run, by a policy override";
         for (fields, want) in [
             (r#""policy":"headless","confinement_active":true"#, ""),
             (r#""policy":"headless","confinement_active":false"#, ""),
@@ -3178,7 +3214,7 @@ mod tests {
             (r#""policy":"headless","bash_override":true"#, over),
             (
                 r#""policy":"headless","confinement_active":true,"bash_override":true"#,
-                confined,
+                "",
             ),
             (r#""policy":"headless","bash_override":false"#, ""),
             (r#""policy":"headless","bash_override":"true""#, ""),

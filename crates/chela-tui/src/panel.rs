@@ -26,6 +26,7 @@ type Row = Vec<(String, Style)>;
 pub struct Panel {
     pub tab: usize,
     pub selected: usize,
+    pub told: bool, // the kept-draft notice was written for the last key
 }
 
 /// The skills Enter can use: the ones the slash list offers (`slash::items`), so a skill
@@ -115,7 +116,7 @@ fn lines(rows: Vec<Row>, selected: usize, width: usize, height: usize) -> Vec<Li
 }
 
 /// Draws the panel over `area`: the tabs on the top border, a non-empty draft named on the
-/// bottom one, a red row when commands run unchecked, then the rows. Returns the footer's
+/// bottom one, a red row for allow-all or an unconfined override, then the rows. Returns the footer's
 /// count (`3 of 14`).
 pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Rect) -> String {
     let dim = events::dim();
@@ -236,6 +237,25 @@ mod tests {
         );
     }
 
+    /// Review r1 M4: a running state is cyan, `ok` is dim, any other end is red; the
+    /// selection mark is cyan and bold.
+    #[test]
+    fn run_states_and_the_selection_mark_have_their_styles() {
+        let _g = events::display_test_lock();
+        let state = |s: &str| run_row(&run("c", "k", s, "", None))[2].1;
+        assert_eq!(state("running"), events::fg(Color::Cyan));
+        assert_eq!(state("ok"), events::dim());
+        for bad in ["error", "timeout", "cancelled", ""] {
+            assert_eq!(state(bad), events::fg(Color::Red), "{bad:?}");
+        }
+        let mut panel = Panel::default();
+        let rows = panel.rows(&live());
+        let on = events::fg(Color::Cyan).add_modifier(Modifier::BOLD);
+        for line in lines(rows, 1, 80, 3) {
+            assert_eq!(line.spans[0].style, on, "{line:?}");
+        }
+    }
+
     /// A text from chela cannot pass for the panel's own glyphs: a selection mark, an
     /// escape bracket or a line break in it is shown as a code point, in every cell.
     #[test]
@@ -254,6 +274,7 @@ mod tests {
         let mut panel = Panel {
             tab: SKILLS,
             selected: 0,
+            ..Default::default()
         };
         let rows = shown_rows(&mut panel, &live, 400, 6);
         assert_eq!(rows, [format!("▸ plain  {e}  {e}")]);
@@ -271,6 +292,7 @@ mod tests {
         let mut panel = Panel {
             tab: SKILLS,
             selected: 1,
+            ..Default::default()
         };
         let rows = shown_rows(&mut panel, &live, 100, 10);
         assert_eq!(
@@ -297,6 +319,7 @@ mod tests {
         let mut panel = Panel {
             tab: SKILLS,
             selected: 999,
+            ..Default::default()
         };
         let rows = shown_rows(&mut panel, &live, 80, 6);
         assert_eq!(panel.selected, 199);
@@ -318,7 +341,11 @@ mod tests {
             "{rows:?}"
         );
         for tab in [2, 3] {
-            let mut panel = Panel { tab, selected: 5 };
+            let mut panel = Panel {
+                tab,
+                selected: 5,
+                told: false,
+            };
             assert!(panel.rows(&live).is_empty());
             assert_eq!(panel.selected, 0);
         }
@@ -351,7 +378,11 @@ mod tests {
             for tab in [0, SKILLS] {
                 for width in 0..140 {
                     for selected in [0, 3, 99] {
-                        let mut panel = Panel { tab, selected };
+                        let mut panel = Panel {
+                            tab,
+                            selected,
+                            told: false,
+                        };
                         let rows = panel.rows(&live);
                         for row in lines(rows, panel.selected, width, 6) {
                             let row = text(&row);
@@ -366,6 +397,7 @@ mod tests {
         let mut panel = Panel {
             tab: SKILLS,
             selected: 3,
+            ..Default::default()
         };
         let rows = shown_rows(&mut panel, &live, 60, 6);
         assert!(rows[3].starts_with("▸ th"), "{rows:?}");
