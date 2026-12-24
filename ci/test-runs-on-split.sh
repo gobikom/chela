@@ -94,6 +94,14 @@ set -euo pipefail
 export PYTHONSAFEPATH=1
 cd "$(dirname "$0")/.."
 
+# #164 chela#519 (A-M1, B-L1): RUNS_ON_SPLIT_TRACKED_LIST replaces what G16 treats as tracked. Only
+# the M274 scratch run (which has no .git and sets RUNS_ON_SPLIT_SHADOW_CHILD) may use it; set
+# anywhere else it is refused with a named exit 2, never silently ignored or honoured.
+if [ -n "${RUNS_ON_SPLIT_TRACKED_LIST+x}" ] && [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ]; then
+  echo "RUNS-ON-SPLIT FAIL: RUNS_ON_SPLIT_TRACKED_LIST is set outside the M274 scratch run (refused, exit 2)"
+  exit 2
+fi
+
 # M274 (#164 round 2, A-I1): a module shadow a PR plants (json.py, yaml.py, re.py, ... in the repo
 # root, ci/ or scripts/) must not change this gate's result. A stdin script gets the cwd as
 # sys.path[0], so without the guard below `import json` would run the PR's file. The real run is
@@ -118,6 +126,20 @@ if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ]; then
   fi
   echo "RUNS-ON-SPLIT ok:   M274 planted json/yaml/re/... .py in the root, ci/ and scripts/ change nothing"
 
+  # M317 (#164 chela#519 A-M1): the override without the scratch-run marker is a named exit 2.
+  # RUNS_ON_SPLIT_M317 stops the inner run from repeating this row if the refusal ever stopped working.
+  rc=0
+  if [ -n "${RUNS_ON_SPLIT_M317:-}" ]; then
+    echo "RUNS-ON-SPLIT FAIL: M317 the inner run was not refused at the top of the script"; exit 1
+  fi
+  out=$(RUNS_ON_SPLIT_M317=1 RUNS_ON_SPLIT_TRACKED_LIST=/dev/null bash ci/test-runs-on-split.sh 2>&1) || rc=$?
+  if [ "$rc" -ne 2 ] || ! grep -q 'RUNS_ON_SPLIT_TRACKED_LIST is set outside the M274 scratch run' <<<"$out"; then
+    echo "RUNS-ON-SPLIT FAIL: M317 RUNS_ON_SPLIT_TRACKED_LIST set without the scratch-run marker was not a named exit 2 (exit $rc):"
+    printf '%s\n' "$out" | tail -3
+    exit 1
+  fi
+  echo "RUNS-ON-SPLIT ok:   M317 RUNS_ON_SPLIT_TRACKED_LIST outside the scratch run is refused (exit 2)"
+
   # M306 (#164 chela#516 A2-M1): G16 classifies against the TRACKED tree. A scratch git repo holds the
   # tracked files; an untracked `target/` directory and untracked files named like words of a ci.yml
   # run: (build, check, test, part) sit beside them. They are not in the checkout CI sees, so the run
@@ -126,7 +148,7 @@ if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ]; then
   trap 'rm -rf "$shadow" "$untracked"' EXIT
   cp -R .github ci scripts Cargo.toml "$untracked/"
   git -C "$untracked" init -q
-  git -C "$untracked" add -A
+  git -C "$untracked" -c core.excludesFile=/dev/null add -f -A
   mkdir "$untracked/target" "$untracked/vendor"
   : > "$untracked/target/debug.log"
   for w in build check test part parts step run; do : > "$untracked/$w"; done
@@ -386,7 +408,7 @@ STEP_PINS_CHECK = {
     'toolchain': '7e801e9d9bba9f40f8a2200c8f2b38fad1298a287c751a3a0d34c82c8670ccc7',
     'ensure cargo target cache dir': '404d61e9e5bbc3a06d94051ba9662a3a692294785127669d6e7357f96943237f',
     'cargo cache': '7ae6fe3f63d3318ed39713b84aaf264fe666a0cb47b2c4513d852f29705f70f3',
-    'install gate dependencies': 'b4a4672a5b25c89226892e6fb27fb97646c8c3c11ee272d446961dfc5d6fbb0b',
+    'install gate dependencies': 'e276b24a90f0893e2925e2f766b5aa5ac7c820c258793007fd2af9f035fd2bd6',
     'install tmux for the confined-tmux test': '3e8b248066a9818e39ca420017616de4b18f47b3b03a1f8fa6f5662f5ab8cd6c',
     'workflow injection gate': 'd6ec2abf35e9a5cbf742e6bb29fbff1e44f715457f143f6c21701806495bd17d',
     'workflow injection self-test': '89996ec346b0a1588e2266d06539a18c23dad02ef0fbccaa54ca453485ef3340',
@@ -508,7 +530,7 @@ INDIRECTION_OK = {
     "pin=$(tr -d '\\r' < ci/rust-toolchain.version)", "got=$(rustc --version)",
     "BLOBS_CONTENT_B64=$(base64 -w0 vendor/claw-code-f77886a/BLOBS.sha) || {",
     'invs=$(bash scripts/ci-test-parts.sh invocations "$TEST_PART")', 'for i in $(seq 1 "$REPEAT_COUNT"); do',
-    "if python3 -c 'import yaml' 2>/dev/null; then exit 0; fi", "python3 -c 'import yaml'",
+    "if python3 -I -c 'import yaml' 2>/dev/null; then exit 0; fi", "python3 -I -c 'import yaml'",
 }
 RUN_TOKEN = re.compile(r"[^\s'\"`;|&()<>=]*/[^\s'\"`;|&()<>=]*|[^\s'\"`;|&()<>=/]+\.(?:sh|bash|py|pl|rb)\b")
 
@@ -547,6 +569,10 @@ def read_tracked():
     with the same `git ls-files -z` bytes: the scratch copies of the M274 and M306 runs have no .git."""
     import subprocess
     listing = os.environ.get("RUNS_ON_SPLIT_TRACKED_LIST")
+    if listing is not None and not os.environ.get("RUNS_ON_SPLIT_SHADOW_CHILD"):
+        # Only the M274 child (which has no .git) may replace the tracked list. Anywhere else the
+        # variable could hide a tracked path from G16, so it is refused, not ignored (A-M1, B-L1).
+        raise TrackedListError("RUNS_ON_SPLIT_TRACKED_LIST is set outside the M274 scratch run (refused, exit 2)")
     try:
         if listing:
             raw = open(listing, "rb").read()
@@ -573,6 +599,48 @@ def read_tracked():
 def is_tracked(word):
     """True when the word names a tracked file, or a directory holding one (a trailing slash is the same dir)."""
     return word in TRACKED or (word.endswith("/") and word.rstrip("/") in TRACKED)
+
+
+# G17 (#164 chela#519 B-I1): a python in a workflow run: puts the cwd (the checkout root) first on
+# sys.path unless it is isolated, so a PR-added root yaml.py / json.py / pytest.py would run before
+# any gate. Every python / python3 / pythonX.Y command word in a run: line of every workflow (and
+# every tracked composite action) must carry -I or -P among its options before the script
+# (-c, -m, `-` or a file), or be prefixed with PYTHONSAFEPATH=1 on the same command.
+PYTHON_WORD = re.compile(r"^(?:\S*/)?python(?:3(?:\.[0-9]+)?)?$")
+ISOLATING = re.compile(r"^-[A-Za-z]*[IP][A-Za-z]*$")
+
+
+def python_problems(run):
+    """The unisolated python command words of a run: text, as (line, why) pairs."""
+    bad = []
+    for line in run.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        toks = line.split()
+        for i, tok in enumerate(toks):
+            if not PYTHON_WORD.match(tok):
+                continue
+            if i and toks[i - 1] == "PYTHONSAFEPATH=1":
+                continue
+            isolated = False
+            for opt in toks[i + 1:]:
+                if ISOLATING.match(opt):
+                    isolated = True
+                    break
+                if not opt.startswith("-") or opt == "-":
+                    break  # the -c / -m argument or the script starts here: later flags are not python's
+            if not isolated:
+                bad.append(line.strip())
+    return bad
+
+
+def composite_actions():
+    """Every tracked composite action (action.yml / action.yaml at any depth), read like a workflow."""
+    found = {}
+    for path in sorted(TRACKED):
+        if os.path.basename(path) in ("action.yml", "action.yaml") and os.path.isfile(path):
+            found[path] = yaml.safe_load(open(path))
+    return found
 
 
 def run_path_problem(tok):
@@ -1069,6 +1137,17 @@ def check(docs):
                     found.append(f"G16 ci.yml: {problem} in job {jid} step {str(st.get('name') or st.get('uses'))!r}")
                 elif problem:
                     found.append(f"G16 ci.yml: {problem} (job {jid}): an unlabelled PR could change what CI runs")
+    # G17: every python in every workflow run: (and composite action) is isolated.
+    scopes = [(path, (doc.get("jobs") or {}).values()) for path, doc in sorted(docs.items()) if isinstance(doc, dict)]
+    for path, action in sorted(composite_actions().items()):
+        scopes.append((path, [action.get("runs") or {}] if isinstance(action, dict) else []))
+    for path, jobs_of in scopes:
+        for job in jobs_of:
+            for st in (job.get("steps") if isinstance(job, dict) else None) or []:
+                run = st.get("run") if isinstance(st, dict) else None
+                for line in python_problems(run if isinstance(run, str) else ""):
+                    found.append(f"G17 {path}: python not isolated (needs -I, -P or PYTHONSAFEPATH=1): {line!r} "
+                                 f"in step {str(st.get('name') or st.get('uses'))!r}")
     # G9: ci.yml has no self-hosted runner at all, on any event, and is read-only with no secrets.
     for jid, job in jobs.items():
         if not isinstance(job, dict):
@@ -2191,6 +2270,8 @@ else:
     print("RUNS-ON-SPLIT FAIL: M310 G16 does not follow the tracked tree")
 for tname, tdata in (("M311 an unreadable git index", None), ("M312 an empty tracked list", b"")):
     os.environ["RUNS_ON_SPLIT_TRACKED_LIST"] = "/nonexistent/tracked-list" if tdata is None else "/dev/null"
+    was_child = os.environ.get("RUNS_ON_SPLIT_SHADOW_CHILD")
+    os.environ["RUNS_ON_SPLIT_SHADOW_CHILD"] = "1"
     try:
         read_tracked()
         fails += 1
@@ -2199,6 +2280,10 @@ for tname, tdata in (("M311 an unreadable git index", None), ("M312 an empty tra
         print(f"RUNS-ON-SPLIT ok:   {tname} is refused (TrackedListError)")
     finally:
         os.environ.pop("RUNS_ON_SPLIT_TRACKED_LIST", None)
+        if was_child is None:
+            os.environ.pop("RUNS_ON_SPLIT_SHADOW_CHILD", None)
+        else:
+            os.environ["RUNS_ON_SPLIT_SHADOW_CHILD"] = was_child
 
 
 def gate_step_edit(name, key, value):
@@ -2214,6 +2299,103 @@ mutate("M315 the portability summary self-test is masked with || true", CI,
        gate_step_edit(PORT_STEP, "run", "ci/test-portability-summary.sh || true"), f"G12 ci.yml {GATES_ID} step {PORT_STEP!r}")
 mutate("M316 the portability summary self-test runs something else", CI,
        gate_step_edit(PORT_STEP, "run", "true"), f"G12 ci.yml {GATES_ID} step {PORT_STEP!r}")
+
+# #164 chela#519 (A-M1, B-L1): the tracked-list override without the scratch-run marker is refused.
+was_child = os.environ.pop("RUNS_ON_SPLIT_SHADOW_CHILD", None)
+os.environ["RUNS_ON_SPLIT_TRACKED_LIST"] = "/dev/null"
+try:
+    read_tracked()
+    fails += 1
+    print("RUNS-ON-SPLIT FAIL: M318 RUNS_ON_SPLIT_TRACKED_LIST without the scratch-run marker was honoured")
+except TrackedListError as err:
+    if "outside the M274 scratch run" in str(err):
+        print("RUNS-ON-SPLIT ok:   M318 RUNS_ON_SPLIT_TRACKED_LIST without the scratch-run marker is refused (TrackedListError)")
+    else:
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: M318 refused for another reason: {err}")
+finally:
+    os.environ.pop("RUNS_ON_SPLIT_TRACKED_LIST", None)
+    if was_child is not None:
+        os.environ["RUNS_ON_SPLIT_SHADOW_CHILD"] = was_child
+
+
+# #164 chela#519 (B-I1): G17, every python in a workflow run: is isolated.
+def g17(name, run, expect_bad, path=CI, job=None):
+    global fails
+    d = copy.deepcopy(docs)
+    if path == CI:
+        d[CI]["jobs"][GATES_ID]["steps"].append({"name": "extra", "run": run})
+    else:
+        jid = job or next(iter(d[path]["jobs"]))
+        d[path]["jobs"][jid]["steps"].append({"name": "extra", "run": run})
+    got = [l for l in check(d) if l.startswith("G17")]
+    if bool(got) == expect_bad:
+        print(f"RUNS-ON-SPLIT ok:   {name} {'rejected' if expect_bad else 'accepted'}")
+    else:
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: {name} was {'accepted' if expect_bad else 'rejected'}: {got}")
+
+
+BENCH = ".github/workflows/bench.yml"
+REL = ".github/workflows/release.yml"
+g17("M319 python3 -c with no isolation", "python3 -c 'import yaml'\n", True)
+g17("M320 the probe in an if", "if python3 -c 'import yaml' 2>/dev/null; then exit 0; fi\n", True)
+g17("M321 python3 -m pytest with no isolation (bench.yml)", "python3 -m pytest bench -q\n", True, BENCH)
+g17("M322 a heredoc python3 - with no isolation (release.yml)", "python3 - <<'PY'\nprint(1)\nPY\n", True, REL)
+g17("M323 a versioned interpreter path", "/usr/bin/python3.12 -c 'x'\n", True)
+g17("M324 plain python", "python script.py\n", True)
+g17("M325 -I after the -c argument is the script's flag, not python's", "python3 -c 'x' -I\n", True)
+g17("M326 -I after -m is the module's flag", "python3 -m pytest -I\n", True)
+g17("M327 PYTHONSAFEPATH=0 is no isolation", "PYTHONSAFEPATH=0 python3 -c 'x'\n", True)
+g17("M328 a second python on a line whose first is isolated", "python3 -I -c 'a' && python3 -c 'b'\n", True)
+g17("M329 python3 -I -c is accepted", "python3 -I -c 'import yaml'\n", False)
+g17("M330 python3 -P -c is accepted", "python3 -P -c 'import yaml'\n", False)
+g17("M331 PYTHONSAFEPATH=1 python3 -m is accepted", "PYTHONSAFEPATH=1 python3 -m pytest bench\n", False)
+g17("M332 python3 -I - heredoc is accepted", "python3 -I - <<'PY'\nprint(1)\nPY\n", False)
+g17("M333 a comment line naming python3 -c is not a command", "# python3 -c 'x'\napt-get install python3-yaml\n", False)
+g17("M334 combined flags -Ic are isolating", "python3 -Ic 'import yaml'\n", False)
+
+# Regression (B-I1): the dependency probes of the real workflows, run in a directory holding a planted
+# root yaml.py, must not import it. (Red on the unisolated `python3 -c 'import yaml'` probe.)
+def probe_imports_planted(run_text):
+    import subprocess, tempfile
+    ran = []
+    for line in run_text.splitlines():
+        if "import yaml" not in line or "python" not in line:
+            continue
+        body = line.strip()
+        if body.startswith("if ") and body.endswith(" fi"):
+            body = body.replace("then exit 0; fi", "then :; fi")
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "yaml.py"), "w") as plant:
+                plant.write("open('planted-ran', 'w').close()\n")
+            subprocess.run(["bash", "-c", body], cwd=tmp, capture_output=True,
+                           env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"})
+            if os.path.exists(os.path.join(tmp, "planted-ran")):
+                ran.append(line.strip())
+    return ran
+
+
+for wf_path in (CI, BENCH):
+    hits = 0
+    for job in docs[wf_path]["jobs"].values():
+        for st in job.get("steps") or []:
+            if st.get("name") == "install gate dependencies":
+                hits += 1
+                ran = probe_imports_planted(st.get("run", ""))
+                if ran:
+                    fails += 1
+                    print(f"RUNS-ON-SPLIT FAIL: M335 a root yaml.py was imported by {wf_path} probe(s): {ran}")
+                else:
+                    print(f"RUNS-ON-SPLIT ok:   M335 a planted root yaml.py is not imported by the {wf_path} dependency probes")
+    if hits != 1:
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: M335 {wf_path} has {hits} 'install gate dependencies' steps, want 1")
+if not probe_imports_planted("python3 -c 'import yaml'\n"):
+    fails += 1
+    print("RUNS-ON-SPLIT FAIL: M336 the planted-module harness did not see an unisolated probe import it (the row is blind)")
+else:
+    print("RUNS-ON-SPLIT ok:   M336 the planted-module harness catches an unisolated probe")
 
 mutate("M291 a strategy that is not a mapping (named, no traceback)", TUI,
        lambda d: d["jobs"]["tui-matrix"].__setitem__("strategy", "${{ fromJSON(vars.S) }}"), "is not a mapping")

@@ -185,29 +185,39 @@ $mutations
 EOF
 [ "$unset_fail" -eq 0 ] || { echo "RELEASE-PUBLISH FAIL: $unset_fail mutation(s) not caught"; exit 1; }
 
-# Part 3 (c1fu1): the README's `gh attestation verify` command carries the same flags, in the same
-# order, as the one in the release notes (the line of the script tagged chk:notes-verify).
-# Placeholders differ on purpose (<tarball> vs <file>, v<version> vs the tag, <tag-commit-sha> vs
-# the tag's commit) and are not compared; the flag sequence is. A copy of the README missing one
-# flag, or with two reordered, must be seen as different (so the comparison itself is tested).
-verify_flags() { grep -o -- ' -R \| --[a-z-]*' | tr -d ' ' | tr '\n' ' '; }
-notes_flags=$(grep '# chk:notes-verify$' "$SCRIPT" | verify_flags)
-readme_line() { grep -F 'gh attestation verify <tarball>' "$1" | head -1; }
-readme_flags=$(readme_line README.md | verify_flags)
-want_flags="-R --signer-workflow --source-ref --source-digest --deny-self-hosted-runners "
+# Part 3 (c1fu1, round 2): the README's `gh attestation verify` command, cut at its closing backtick,
+# equals the release notes' command (the line of the script tagged chk:notes-verify) once the
+# placeholders are normalised: $REPO -> the script's default repo, $TAG -> v<version>, $tag_sha ->
+# <tag-commit-sha>, <file> -> <tarball>. So the flags, their order AND the -R, --signer-workflow,
+# --source-ref values all match. Each README mutation below (a dropped flag, a changed repo or signer
+# workflow, a reordered pair) must be seen as different, so the comparison itself is tested.
+repo_default=$(sed -n 's/^REPO=\${CHELA_REPO:-\([A-Za-z0-9_.\/-]*\)}$/\1/p' "$SCRIPT")
+[ -n "$repo_default" ] || { echo "RELEASE-PUBLISH FAIL: cannot read the default REPO of $SCRIPT"; exit 1; }
+notes_cmd=$(sed -n 's/^notes_verify="\(.*\)" # chk:notes-verify$/\1/p' "$SCRIPT" \
+  | sed -e "s|\$REPO|$repo_default|g" -e 's|\$TAG|v<version>|g' -e 's|\$tag_sha|<tag-commit-sha>|g' -e 's|<file>|<tarball>|g')
+readme_cmd() { grep -F 'gh attestation verify <tarball>' "$1" | head -1 | grep -o 'gh attestation verify <tarball>[^`]*'; }
 p3=0
-[ "$notes_flags" = "$want_flags" ] || { echo "FAIL README parity: the notes command has flags '$notes_flags', want '$want_flags'"; p3=1; }
-[ "$readme_flags" = "$notes_flags" ] || { echo "FAIL README parity: the README verify command has flags '$readme_flags', the release notes '$notes_flags'"; p3=1; }
-readme_line README.md | grep -q -- '--source-ref refs/tags/v<version> --source-digest <tag-commit-sha> --deny-self-hosted-runners`' \
-  || { echo "FAIL README parity: the README command does not end with the source-ref, source-digest and deny-self-hosted-runners placeholders"; p3=1; }
-for drop in '--source-digest <tag-commit-sha> ' ' --deny-self-hosted-runners'; do
-  sed "/gh attestation verify <tarball>/ s|$drop||" README.md > "$work/README.mut"
-  if [ "$(readme_line "$work/README.mut" | verify_flags)" = "$notes_flags" ]; then
-    echo "FAIL README parity mutation: removing '$drop' from the README command is not seen"; p3=1
+[ -n "$notes_cmd" ] || { echo "FAIL README parity: no notes command found in $SCRIPT"; p3=1; }
+[ "$(readme_cmd README.md)" = "$notes_cmd" ] \
+  || { echo "FAIL README parity: the README command differs from the release notes':"; echo "  README: $(readme_cmd README.md)"; echo "  notes:  $notes_cmd"; p3=1; }
+while IFS='|' read -r label from to; do
+  [ -n "$label" ] || continue
+  sed "/gh attestation verify <tarball>/ s|$from|$to|" README.md > "$work/README.mut"
+  if [ "$(readme_cmd "$work/README.mut")" = "$notes_cmd" ]; then
+    echo "FAIL README parity mutation: $label is not seen"; p3=1
   else
-    echo "ok   README parity mutation: removing '$drop' is seen"
+    echo "ok   README parity mutation: $label is seen"
   fi
-done
+done <<MUTS
+drop --source-digest|--source-digest <tag-commit-sha> |
+drop --deny-self-hosted-runners| --deny-self-hosted-runners|
+change the -R repo|-R $repo_default |-R other/repo |
+change the signer workflow repo|--signer-workflow $repo_default/|--signer-workflow other/repo/
+change the signer workflow file|workflows/release.yml|workflows/other.yml
+change the source ref|refs/tags/v<version>|refs/heads/main
+change the digest placeholder|<tag-commit-sha>|<sha>
+reorder source-ref and source-digest|--source-ref refs/tags/v<version> --source-digest <tag-commit-sha>|--source-digest <tag-commit-sha> --source-ref refs/tags/v<version>
+MUTS
 [ "$p3" -eq 0 ] || { echo "RELEASE-PUBLISH FAIL: the README attestation command differs from the release notes"; exit 1; }
-echo "ok   README attestation command matches the release notes' flags"
+echo "ok   README attestation command equals the release notes' command"
 echo "release-publish self-test: ok"

@@ -197,9 +197,13 @@ jobs:
           cache-bin: "false"
       # The YAML-parsing gates hard-fail without PyYAML rather than skipping, so make the
       # dependency explicit instead of trusting the runner image to keep shipping it.
+      # Both probes run `python3 -I` (isolated: no cwd, user site or PYTHON* on sys.path): plain
+      # `python3 -c` puts the checkout root first, so a PR-added root yaml.py would run here,
+      # before every gate (#164 chela#519 B-I1). ci/test-runs-on-split.sh G17 refuses any
+      # python in a run: that is not isolated, and plants a root yaml.py to prove this line.
       - name: install gate dependencies
         run: |
-          if python3 -c 'import yaml' 2>/dev/null; then exit 0; fi
+          if python3 -I -c 'import yaml' 2>/dev/null; then exit 0; fi
           # Pinned by version AND hash, wheels only. This step runs upstream of every
           # security gate. --only-binary is not optional: an sdist would trigger a PEP 517
           # build whose isolation fetches setuptools/wheel/Cython/packaging unpinned and
@@ -209,7 +213,7 @@ jobs:
           # exactly why it has to be safe on the day it fires.
           pip install --quiet --require-hashes --only-binary :all: --no-deps \
             -r ci/gate-requirements.txt
-          python3 -c 'import yaml'
+          python3 -I -c 'import yaml'
       # chela#899 3b.3b: the confined tmux integration test needs `tmux` in /usr/bin or /bin,
       # which is the only place the test looks. Under CHELA_REQUIRE_CONFINEMENT that test
       # FAILS (does not skip) when tmux is missing, so install it here.

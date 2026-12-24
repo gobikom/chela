@@ -66,8 +66,42 @@ MUT = {
                                "cat | sed 's/^/    /'; fi\n  fi\n} >>",
                                "16.2 failing tests are listed once each, sorted"),
 }
+# Wiring mutations (#164 chela#519 A-M2/B-M1): an edit to the YAML AROUND the run: blocks. Each is
+# (step, key, subkey, new value); a value of None deletes the key. The wiring case must reject each.
+BUILD, TEST, SUMM, PROV = "Build workspace", "Test workspace", "Summarize portability", "Provision toolchain"
+DEL = None
+WMUT = {
+    "W1-conclusion-for-outcome": (SUMM, "env", "BUILD", "${{ steps.build.conclusion }}"),
+    "W2-build-completed-from-test": (SUMM, "env", "BUILD_COMPLETED", "${{ steps.test.outputs.completed }}"),
+    "W3-test-completed-removed": (SUMM, "env", "TEST_COMPLETED", DEL),
+    "W3b-test-completed-from-build": (SUMM, "env", "TEST_COMPLETED", "${{ steps.build.outputs.completed }}"),
+    "W3c-test-outcome-from-build": (SUMM, "env", "TEST", "${{ steps.build.outcome }}"),
+    "W3d-extra-env-key": (SUMM, "env", "BASH_ENV", "/dev/null"),
+    "W4-build-id-renamed": (BUILD, "id", None, "build2"),
+    "W4b-test-id-renamed": (TEST, "id", None, "test2"),
+    "W4c-provision-id-renamed": (PROV, "id", None, "prov"),
+    "W5-summary-shell-dropped": (SUMM, "shell", None, DEL),
+    "W6-build-shell-dropped": (BUILD, "shell", None, DEL),
+    "W6b-test-shell-dropped": (TEST, "shell", None, DEL),
+    "W7-summary-if-removed": (SUMM, "if", None, DEL),
+    "W7b-test-if-removed": (TEST, "if", None, DEL),
+    "W7c-build-if-added": (BUILD, "if", None, "success()"),
+    "W8-build-continue-on-error-removed": (BUILD, "continue-on-error", None, DEL),
+    "W8b-test-continue-on-error-removed": (TEST, "continue-on-error", None, DEL),
+    "W8c-summary-continue-on-error-added": (SUMM, "continue-on-error", None, True),
+}
+ALWAYS_IF = "always() && steps.provision.outcome == 'success'"
+WIRING = {  # every key of the step except name, run and timeout-minutes
+    PROV: {"id": "provision", "shell": "bash"},
+    BUILD: {"id": "build", "continue-on-error": True, "shell": "bash"},
+    TEST: {"id": "test", "if": ALWAYS_IF, "continue-on-error": True, "shell": "bash"},
+    SUMM: {"if": ALWAYS_IF, "shell": "bash", "env": {
+        "BUILD": "${{ steps.build.outcome }}", "BUILD_COMPLETED": "${{ steps.build.outputs.completed }}",
+        "TEST": "${{ steps.test.outcome }}", "TEST_COMPLETED": "${{ steps.test.outputs.completed }}",
+        "OS": "${{ runner.os }}"}},
+}
 if mut == "--list":
-    print("\n".join(MUT))
+    print("\n".join(list(MUT) + list(WMUT)))
     sys.exit(0)
 
 doc = yaml.safe_load(open(wf))
@@ -80,7 +114,29 @@ for key, name in want.items():
         print(f"PORTABILITY-SUMMARY FAIL: the step {name!r} must exist exactly once with a run: block (found {len(hits)})")
         sys.exit(2)
     run[key] = hits[0]
-if mut:
+import copy
+wsteps = copy.deepcopy(steps)
+if mut in WMUT:
+    wname, wkey, wsub, wval = WMUT[mut]
+    target = next(st for st in wsteps if st.get("name") == wname)
+    holder = target if wsub is None else target.setdefault(wkey, {})
+    field = wkey if wsub is None else wsub
+    if wval is None:
+        holder.pop(field, None)
+    else:
+        holder[field] = wval
+wiring = []
+for wname, want in WIRING.items():
+    hits = [st for st in wsteps if isinstance(st, dict) and st.get("name") == wname]
+    if len(hits) != 1:
+        wiring.append(f"{wname}: {len(hits)} steps with this name")
+        continue
+    got = {k: v for k, v in hits[0].items() if k not in ("name", "run", "timeout-minutes", "uses", "with")}
+    if got != want:
+        wiring.append(f"{wname}: the step's wiring is {got!r}, want {want!r}")
+with open(os.path.join(outdir, "wiring.txt"), "w") as handle:
+    handle.write("\n".join(wiring))
+if mut in MUT:
     which, a, b, _ = MUT[mut]
     if run[which].count(a) != 1:
         print(f"PORTABILITY-SUMMARY FAIL: mutation {mut}: the text it edits occurs {run[which].count(a)} times in {which} (want 1)")
@@ -127,6 +183,13 @@ run_cases() {
       fi
     done
   done
+  # The wiring around the run: blocks (ids, shell, if, continue-on-error, the summary's env sources).
+  if [ -f "$sd/wiring.txt" ] && [ ! -s "$sd/wiring.txt" ]; then
+    check "W0 the step ids, shell, if, continue-on-error and the summary env sources are exactly as pinned" 1
+  else
+    check "W0 the step ids, shell, if, continue-on-error and the summary env sources are exactly as pinned ($(head -c 160 "$sd/wiring.txt" 2>/dev/null | tr '\n' ' '))" 0
+  fi
+
   # 16.2: the summary.
   local LOGS_OK_B="warning: x" LOGS_OK_T="test a ... ok"
   mkcase() { # mkcase -> $d with default logs and an empty summary file; $sm
