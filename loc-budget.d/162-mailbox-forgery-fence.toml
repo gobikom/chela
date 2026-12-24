@@ -1,3 +1,3 @@
-# chela#162 (144.L1, 144.L1b, 154.4f, 154.L1) and chela#166 (97.L5): mailbox forgery fence. Five more FORGED_WORDS, the window derived from them, the sender escape by NFKD, the anchored ack coverage check. Measured with scripts/loc-gate.sh on base 26d4d27b plus this change: chela-context 13037 to 13079.
+# chela#162 (144.L1, 144.L1b, 154.4f, 154.L1) and chela#166 (97.L5): mailbox forgery fence. Five more FORGED_WORDS, the window derived from them, the sender escape by NFKD, ack coverage (c) as whole-message equality with render_mail of the rows its headers name. Measured with scripts/loc-gate.sh on base 26d4d27b plus this change: chela-context 13037 to 13097.
 [budgets]
-chela-context = 42
+chela-context = 60
