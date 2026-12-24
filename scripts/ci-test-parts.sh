@@ -108,7 +108,7 @@ def fail(lines):
 
 
 def required_features(target):
-    rf = target.get("required-features") or []
+    rf = target.get("required-features", [])  # absent = none; any other non-list (null, {}, 0) is refused
     if not isinstance(rf, list) or not all(isinstance(f, str) for f in rf):
         raise TypeError(f"required-features of {target.get('name')!r} is not a list of feature names")
     return tuple(rf)

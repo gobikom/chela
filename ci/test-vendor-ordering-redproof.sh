@@ -25,6 +25,11 @@
 # here leaves a tampered vendor/ file in the tracked tree for every gate that runs after this
 # one.
 set -euo pipefail
+# #164 round 2 (A-I1): python 3.11+ (CI) keeps the cwd and a script's own directory off
+# sys.path, so a PR-planted json.py / yaml.py / re.py cannot replace a module the python in
+# this file imports. Not -I: -I also drops PYTHONPATH, which the gate-dependency self-test uses to
+# simulate a missing PyYAML, and the user site, where a local PyYAML may live.
+export PYTHONSAFEPATH=1
 cd "$(dirname "$0")/.."
 
 PRISTINE=vendor/claw-code-f77886a/rust/crates/api/src/error.rs
@@ -160,6 +165,8 @@ echo "              attack, reproduced end-to-end"
 # --- GREEN: extract and execute the ACTUAL merged step from ci.yml -------------------------
 python3 - "$STEP_SCRIPT" <<'PY'
 import sys
+if sys.path and sys.path[0] in ("", "."):  # #164 r2 (A-I1): never import from the cwd, the repo root
+    del sys.path[0]
 
 try:
     import yaml

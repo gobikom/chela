@@ -4,6 +4,11 @@
 #
 # Usage: .githooks/update-loc-baselines.sh
 set -euo pipefail
+# #164 round 2 (A-I1): python 3.11+ (CI) keeps the cwd and a script's own directory off
+# sys.path, so a PR-planted json.py / yaml.py / re.py cannot replace a module the python in
+# this file imports. Not -I: -I also drops PYTHONPATH, which the gate-dependency self-test uses to
+# simulate a missing PyYAML, and the user site, where a local PyYAML may live.
+export PYTHONSAFEPATH=1
 cd "$(dirname "$0")/.."
 
 echo "Collecting current LOC counts..."

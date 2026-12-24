@@ -185,7 +185,8 @@ for own in ci/test-auth-negative.sh ci/test-bench-branch-check.sh ci/test-bench-
            ci/test-ci-target-dir.sh ci/test-claim-drift.sh ci/test-orchestrate.sh ci/test-plan-mode.sh \
            ci/test-policy-headless-enforcement.sh ci/test-session-dir.sh ci/test-worker-result.sh \
            ci/test-workflow-injection.sh scripts/bench-separation-gate.sh scripts/ci-fetch-upstreams.sh \
-           scripts/ci-target-dir.sh scripts/claim-drift-gate.sh scripts/repro-busy-paste.sh; do
+           scripts/ci-target-dir.sh scripts/claim-drift-gate.sh scripts/repro-busy-paste.sh \
+           ci/stub-chela-orchestrate.sh scripts/bench-branch-check.sh; do
   commit_on "feat/run-$(tr -c 'A-Za-z0-9\n' '-' <<<"$own")" "$own"
   expect_reject "an unlabelled edit to $own" "$own"
   out=$(HAS_LABEL=true "$GATE" "$BASE" HEAD 2>&1) || fail "guard rejected a labelled edit to $own: $out"

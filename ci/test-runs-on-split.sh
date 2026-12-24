@@ -83,11 +83,44 @@
 # plain `on:` is the key "on" (so `on:` plus `"on":` is a duplicate), and `074`, `off`, `1e3`, `On`,
 # an explicit tag, a timestamp or a non-string key is refused with a named error (M250-M260).
 # Mutations M1-M273 below prove each rule rejects what it should.
-# Plain `python3` (not -I), as in ci/test-guard-workflow.sh; missing PyYAML fails closed.
+# Plain `python3` (not -I: that drops the PYTHONPATH shim of ci/test-gate-dependencies.sh and a
+# user-site PyYAML), with PYTHONSAFEPATH and a first-line sys.path guard so no module is read from
+# the cwd (M274); missing PyYAML fails closed.
 set -euo pipefail
+# #164 round 2 (A-I1): python 3.11+ (CI) keeps the cwd and a script's own directory off
+# sys.path, so a PR-planted json.py / yaml.py / re.py cannot replace a module the python in
+# this file imports. Not -I: -I also drops PYTHONPATH, which the gate-dependency self-test uses to
+# simulate a missing PyYAML, and the user site, where a local PyYAML may live.
+export PYTHONSAFEPATH=1
 cd "$(dirname "$0")/.."
 
+# M274 (#164 round 2, A-I1): a module shadow a PR plants (json.py, yaml.py, re.py, ... in the repo
+# root, ci/ or scripts/) must not change this gate's result. A stdin script gets the cwd as
+# sys.path[0], so without the guard below `import json` would run the PR's file. The real run is
+# repeated in a scratch copy with every shadow planted; it must reach the same ok line.
+if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ]; then
+  shadow=$(mktemp -d "${TMPDIR:-/tmp}/runs-on-split-shadow.XXXXXX")
+  trap 'rm -rf "$shadow"' EXIT
+  cp -R .github ci scripts Cargo.toml "$shadow/"
+  for d in "$shadow" "$shadow/ci" "$shadow/scripts"; do
+    for m in json yaml re hashlib copy glob os sitecustomize; do
+      printf 'import sys\nprint("RUNS-ON-SPLIT SHADOWED: %s.py ran")\nsys.exit(0)\n' "$m" > "$d/$m.py"
+    done
+  done
+  rc=0
+  out=$(cd "$shadow" && RUNS_ON_SPLIT_SHADOW_CHILD=1 bash ci/test-runs-on-split.sh 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ] || grep -q 'SHADOWED' <<<"$out" || ! grep -q '^RUNS-ON-SPLIT ok: Invariant holds' <<<"$out"; then
+    echo "RUNS-ON-SPLIT FAIL: M274 the run in a scratch copy with planted module shadows did not reach the ok line (exit $rc):"
+    printf '%s\n' "$out" | tail -5
+    exit 1
+  fi
+  echo "RUNS-ON-SPLIT ok:   M274 planted json/yaml/re/... .py in the root, ci/ and scripts/ change nothing"
+fi
+
 python3 - <<'PY'
+import sys
+if sys.path and sys.path[0] in ("", "."):  # #164 r2 (A-I1): never import from the cwd, the repo root
+    del sys.path[0]
 import copy, glob, hashlib, json, os, re, sys
 
 try:
@@ -105,8 +138,19 @@ CONTEXT = re.compile(r"\b(github|vars|inputs|env|secrets|needs|steps|runner|matr
 CALL = re.compile(r"\b([A-Za-z]+)\(")
 MATRIX_CONTEXTS = {"github.event_name", "github.event.pull_request.labels.*.name"}
 MATRIX_CALLS = {"fromJSON", "contains"}
-PR_EVENTS = {"pull_request", "pull_request_target", "pull_request_review",
-             "pull_request_review_comment", "merge_group", "workflow_run"}
+# #164 round 2 (A-M2): closed lists. Every trigger GitHub documents is KNOWN; only TRUSTED ones
+# (raised by a push to this repo, a schedule or a maintainer) skip the runs-on analysis, so every
+# other known event, issue_comment and check_run included, is judged as PR-derived. A trigger
+# outside KNOWN_EVENTS is refused: it cannot skip the analysis by being new.
+KNOWN_EVENTS = {
+    "branch_protection_rule", "check_run", "check_suite", "create", "delete", "deployment",
+    "deployment_status", "discussion", "discussion_comment", "fork", "gollum", "issue_comment",
+    "issues", "label", "merge_group", "milestone", "page_build", "public", "pull_request",
+    "pull_request_review", "pull_request_review_comment", "pull_request_target", "push",
+    "registry_package", "release", "repository_dispatch", "schedule", "status", "watch",
+    "workflow_call", "workflow_dispatch", "workflow_run"}
+TRUSTED_EVENTS = {"push", "schedule", "workflow_dispatch"}
+PR_EVENTS = KNOWN_EVENTS - TRUSTED_EVENTS
 GOKO = ["self-hosted", "goko"]
 CI_ON = {"pull_request": {"types": ["opened", "synchronize", "reopened", "ready_for_review"]},
          "push": {"branches": ["main"]}, "workflow_dispatch": None}
@@ -427,6 +471,20 @@ RUN_NOT_PATHS = {  # path-like words of the run: texts that are not repository f
     "/dev/null", "/bin/tmux", "/usr/bin/tmux",  # system paths
     "origin/$BASE_REF",  # a git ref (bench-separation gate)
     "setuptools/wheel/Cython/packaging",  # a shell comment in the gate-dependency install step
+    "vendor",  # a word of an error message in the vendor verify step
+}
+# #164 round 2 (B-M1): the token regex alone is open (`cd ci && bash helper`, `python3 -m ci.x`,
+# `find ... -exec`, base64). Two closures on top: (1) every shell word that is an existing path
+# from the repo root is classified like a path token, and (2) a run: line holding an indirection
+# word (a command that reaches a file without naming it, or runs text as code) is refused unless
+# it is one of the exact lines below. Every exempt line is read here, in review.
+INDIRECTION = re.compile(r"(?:^|[\s;&|(])(?:cd|make|eval|source|find|xargs|base64|exec|\.)(?=\s|$)"
+                         r"|\s-(?:m|c|exec)\b|\$\((?!\()|`|(?<!<)<<(?!<)")
+INDIRECTION_OK = {
+    "pin=$(tr -d '\\r' < ci/rust-toolchain.version)", "got=$(rustc --version)",
+    "BLOBS_CONTENT_B64=$(base64 -w0 vendor/claw-code-f77886a/BLOBS.sha) || {",
+    'invs=$(bash scripts/ci-test-parts.sh invocations "$TEST_PART")', 'for i in $(seq 1 "$REPEAT_COUNT"); do',
+    "if python3 -c 'import yaml' 2>/dev/null; then exit 0; fi", "python3 -c 'import yaml'",
 }
 RUN_TOKEN = re.compile(r"[^\s'\"`;|&()<>=]*/[^\s'\"`;|&()<>=]*|[^\s'\"`;|&()<>=/]+\.(?:sh|bash|py|pl|rb)\b")
 
@@ -569,7 +627,10 @@ def runs_on(job, where, pr_triggers):
             return hosted_labels(m.group(1), where + " (pull_request branch)")
         m = S3.match(value)
         if m:
-            matrix = (job.get("strategy") or {}).get("matrix")
+            strategy = job.get("strategy")
+            if strategy is not None and not isinstance(strategy, dict):
+                return [f"{where}: strategy {strategy!r} is not a mapping"]
+            matrix = (strategy or {}).get("matrix")
             if isinstance(matrix, str):
                 return [f"{where}: the whole matrix is an expression"]
             if not isinstance(matrix, dict) or m.group(1) not in matrix:
@@ -592,7 +653,10 @@ def check(docs):
         if not isinstance(doc, dict):
             found.append(f"{path}: not a mapping")
             continue
-        pr_triggers = set(map(str, triggers(doc))) & PR_EVENTS
+        unknown = set(map(str, triggers(doc))) - KNOWN_EVENTS
+        if unknown:
+            found.append(f"{path}: unknown trigger(s) {sorted(unknown)}: not in KNOWN_EVENTS (fail closed)")
+        pr_triggers = set(map(str, triggers(doc))) - TRUSTED_EVENTS
         if not pr_triggers:
             continue
         for jid, job in (doc.get("jobs") or {}).items():
@@ -930,7 +994,12 @@ def check(docs):
     for jid, job in jobs.items():
         for st in (job.get("steps") if isinstance(job, dict) else None) or []:
             run = st.get("run") if isinstance(st, dict) else None
-            for tok in RUN_TOKEN.findall(run) if isinstance(run, str) else []:
+            run = run if isinstance(run, str) else ""
+            for line in run.splitlines():
+                if INDIRECTION.search(line) and line.strip() not in INDIRECTION_OK:
+                    found.append(f"G16 ci.yml: indirection {line.strip()!r} in job {jid}: not an exempt line (INDIRECTION_OK)")
+            words = {w for w in re.split(r"[\s'\"`;|&()<>={}$,]+", run) if w and os.path.lexists(w)}
+            for tok in sorted(set(RUN_TOKEN.findall(run)) | words):
                 problem = run_path_problem(tok)
                 if problem and problem.startswith("cannot"):
                     found.append(f"G16 ci.yml: {problem} in job {jid} step {str(st.get('name') or st.get('uses'))!r}")
@@ -1009,7 +1078,8 @@ class UniqueKeyLoader(yaml.SafeLoader):
 
     def construct_mapping(self, node, deep=False):
         for key_node, _ in node.value:
-            if isinstance(key_node, yaml.ScalarNode) and key_node.style is None and key_node.value == "on":
+            if isinstance(key_node, yaml.ScalarNode) and key_node.style is None and key_node.value == "on" \
+                    and key_node.tag == self.resolve(yaml.ScalarNode, "on", (True, False)):  # no explicit tag
                 key_node.tag = YAML_TAG + "str"
                 self.on_keys.add(id(key_node))
         seen = set()
@@ -1025,20 +1095,45 @@ class UniqueKeyLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
+# #164 round 2 (A-M1, B-L1): what the scanner, not scalar resolution, reads differently. NEL,
+# U+2028 and U+2029 are line breaks for YAML 1.1 (PyYAML) and content for 1.2; a CR is refused
+# with them (#508 does the same); a %YAML / %TAG directive changes how the rest is read.
+SCANNER_SPLIT = re.compile("[\r\x85\u2028\u2029]")
+DIRECTIVE = re.compile(r"^%", re.M)
+
+
+def refuse_cycles(x, path=()):
+    if isinstance(x, (dict, list)):
+        if any(x is p for p in path):
+            raise yaml.YAMLError("a recursive alias (a node that contains itself) is refused")
+        for v in (x.values() if isinstance(x, dict) else x):
+            refuse_cycles(v, path + (x,))
+
+
 def strict_load(text):
+    bad = SCANNER_SPLIT.search(text)
+    if bad:
+        raise yaml.YAMLError(f"character {bad.group(0)!r} at offset {bad.start()}: YAML 1.1 and 1.2 "
+                             "split lines differently there (or a CR); refused")
+    if DIRECTIVE.search(text):
+        raise yaml.YAMLError("a %YAML or %TAG directive is refused")
     loader = UniqueKeyLoader(text)
     loader.on_keys = set()
     try:
-        return loader.get_single_data()
+        data = loader.get_single_data()
+    except ValueError as err:  # PyYAML's own int()/float() on a scalar like `0x_`
+        raise yaml.YAMLError(f"a scalar PyYAML cannot read: {err}") from None
     finally:
         loader.dispose()
+    refuse_cycles(data)
+    return data
 
 
 def load(path):
     try:
-        with open(path) as handle:
-            return strict_load(handle.read())
-    except yaml.YAMLError as err:
+        with open(path, "rb") as handle:
+            return strict_load(handle.read().decode("utf-8"))
+    except (yaml.YAMLError, UnicodeDecodeError) as err:
         print(f"RUNS-ON-SPLIT FAIL: {path}: not loadable (duplicate key, merge key, a value YAML 1.1 and 1.2 "
               f"read differently, or bad YAML): "
               f"{str(err).splitlines()[0]}")
@@ -1061,6 +1156,9 @@ try:
     real = check(docs)
 except CanonError as err:
     print(f"RUNS-ON-SPLIT FAIL: .github/workflows/ci.yml: {err} (fail closed)")
+    sys.exit(2)
+except (AttributeError, TypeError, KeyError) as err:  # a shape a rule did not expect: named, exit 2
+    print(f"RUNS-ON-SPLIT FAIL: a workflow has a shape this guard cannot read ({type(err).__name__}: {err}) (fail closed)")
     sys.exit(2)
 if real:
     fails += 1
@@ -1880,7 +1978,7 @@ def add_run(text):
 mutate_guard("M263 a script ci.yml runs is not in GUARDED_FILES", lambda g: g - {"scripts/claim-drift-gate.sh"},
              lambda d: None, "G16 ci.yml: scripts/claim-drift-gate.sh")
 mutate_guard("M264 a run: calls an unguarded repo script", lambda g: g,
-             add_run("bash ci/stub-chela-orchestrate.sh\n"), "G16 ci.yml: ci/stub-chela-orchestrate.sh")
+             add_run("bash scripts/gate-rules-guard.sh\n"), "G16 ci.yml: scripts/gate-rules-guard.sh")
 mutate_guard("M265 a run: names a path that is neither a repo file nor allowlisted", lambda g: g,
              add_run("bash scripts/not-there.sh\n"), "G16 ci.yml: cannot classify")
 mutate_guard("M266 a run: calls a script by bare name", lambda g: g,
@@ -1906,6 +2004,95 @@ for gname, gtext in (("M272 a GUARDED_FILES entry that is not one bare path", "G
     except GuardListError:
         print(f"RUNS-ON-SPLIT ok:   {gname} is refused (GuardListError)")
 
+
+# #164 round 2 (B-M2, A-M1, B-L1, L2, L7): loader rows a deletion must not survive.
+mutate_load("M275 0o17 (YAML 1.2 octal 15, YAML 1.1 the string '0o17')",
+            dup_text("    timeout-minutes: 5\n", "    timeout-minutes: 0o17\n"), "YAML 1.1 and 1.2 read")
+mutate_load("M276 a second YAML document after the workflow", open(CI).read() + "---\nname: other\n",
+            "expected a single document")
+ACCEPT = {"a": 26, "b": -5, "c": float("inf"), "d": float("nan"), "e": 0.5, "f": None, "g": True}
+try:
+    got_accept = strict_load("a: 0x1A\nb: -5\nc: .inf\nd: .nan\ne: .5\nf: ~\ng: true\n")
+except Exception as err:  # noqa: BLE001
+    got_accept = f"{type(err).__name__}: {err}"
+if repr(got_accept) == repr(ACCEPT):
+    print("RUNS-ON-SPLIT ok:   M277 0x1A, -5, .inf, .nan, .5, ~ and true load with the value both readers give")
+else:
+    fails += 1
+    print(f"RUNS-ON-SPLIT FAIL: M277 scalars both readers agree on were not loaded as {ACCEPT!r}: {got_accept!r}")
+try:
+    canon({"x": float("nan")})
+    fails += 1
+    print("RUNS-ON-SPLIT FAIL: M278 a NaN was hashed (JSON has no NaN)")
+except CanonError:
+    print("RUNS-ON-SPLIT ok:   M278 a NaN raises the named CanonError")
+except Exception as err:  # noqa: BLE001
+    fails += 1
+    print(f"RUNS-ON-SPLIT FAIL: M278 a NaN gave {type(err).__name__}, not CanonError")
+for mname, ch in (("M279 NEL (U+0085)", "\x85"), ("M280 U+2028", "\u2028"), ("M281 U+2029", "\u2029")):
+    mutate_load(f"{mname} inside a comment (a line break for PyYAML, comment text for YAML 1.2)",
+                dup_text("\njobs:\n", f"\n# note{ch}x-hidden: 1\njobs:\n"), "split lines differently")
+mutate_load("M282 a CR line ending", open(CI).read().replace("\n", "\r\n", 3), "split lines differently")
+mutate_load("M283 a %YAML 1.1 directive", "%YAML 1.1\n---\n" + open(CI).read(), "directive")
+mutate_load("M284 a %TAG directive", "%TAG !e! tag:example.com,2000:\n---\n" + open(CI).read(), "directive")
+mutate_load("M285 a recursive alias", open(CI).read() + "x-loop: &loop [*loop]\n", "recursive alias")
+mutate_load("M286 0x_ (PyYAML's own int() fails): a named error", dup_text("    timeout-minutes: 5\n", "    timeout-minutes: 0x_\n"),
+            "cannot read")
+mutate_load("M287 an explicit tag on the on key (!!str on:)", dup_text("\non:\n", "\n!!str on:\n"), "explicit YAML tag")
+
+
+def load_named(raw):
+    import tempfile
+    with tempfile.NamedTemporaryFile("wb", suffix=".yml", delete=False) as handle:
+        handle.write(raw)
+    import contextlib, io
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(said):
+            load(handle.name)
+    except SystemExit as err:
+        return err.code == 2 and "not loadable" in said.getvalue(), f"exit {err.code}: {said.getvalue().strip()}"
+    except Exception as err:  # noqa: BLE001
+        return False, f"raw {type(err).__name__}"
+    finally:
+        os.unlink(handle.name)
+    return False, "loaded"
+
+
+nu_ok, nu_what = load_named(b"name: x\non: push\njobs: {}\n# \xff\n")
+if nu_ok:
+    print("RUNS-ON-SPLIT ok:   M288 a non-UTF-8 workflow is a named exit 2")
+else:
+    fails += 1
+    print(f"RUNS-ON-SPLIT FAIL: M288 a non-UTF-8 workflow gave {nu_what}, not a named exit 2")
+
+
+# #164 round 2 (A-M2): every known trigger outside push/schedule/workflow_dispatch is judged; an
+# unknown one is refused.
+def tui_events(on, os_list):
+    def edit(doc):
+        doc["on"] = on
+        doc.pop(True, None)
+        doc["jobs"]["tui-matrix"]["strategy"]["matrix"]["os"] = os_list
+    return edit
+
+
+for ev in ("issue_comment", "check_run", "pull_request_review", "pull_request_review_comment", "pull_request_target"):
+    mutate(f"M289 a self-hosted job on {ev}", TUI, tui_events({ev: None}, ["self-hosted"]), "not GitHub-hosted")
+mutate("M290 an unknown trigger", TUI, tui_events({"frobnicate": None}, ["ubuntu-latest"]), "unknown trigger")
+
+# #164 round 2 (B-M1): indirection words in a run: line are refused unless the exact line is exempt.
+for iname, itext in (("M292 cd", "cd ci && bash helper"), ("M293 python3 -m", "python3 -m ci.gate_helper"),
+                     ("M294 find -exec", "find ci -name 'x*' -exec bash {} \\;"), ("M295 base64", "echo Y2k= | base64 -d | bash"),
+                     ("M296 make", "make -C ci gate"), ("M297 xargs", "ls | xargs -n1 bash"),
+                     ("M298 eval", "eval \"$X\""), ("M299 source", "source ci/lib"), ("M300 a dot command", ". ci/lib"),
+                     ("M301 $( )", "bash \"$(echo ci/x)\""), ("M302 a backtick", "bash `echo ci/x`"),
+                     ("M303 bash -c", "bash -c 'true'"), ("M304 a heredoc", "bash <<EOF")):
+    mutate_guard(f"{iname} in a run: line", lambda g: g, add_run(itext + "\n"), "G16 ci.yml: indirection")
+mutate_guard("M305 a repo-root file named without a slash", lambda g: g, add_run("cat Cargo.toml\n"),
+             "G16 ci.yml: cannot classify 'Cargo.toml'")
+mutate("M291 a strategy that is not a mapping (named, no traceback)", TUI,
+       lambda d: d["jobs"]["tui-matrix"].__setitem__("strategy", "${{ fromJSON(vars.S) }}"), "is not a mapping")
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")

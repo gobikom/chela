@@ -123,6 +123,9 @@ GUARDED_FILES=(
   scripts/ci-target-dir.sh
   scripts/claim-drift-gate.sh
   scripts/repro-busy-paste.sh
+  # #164 round 2 (A-M3, B-L4): one level down, what two of those guarded tests run or test.
+  ci/stub-chela-orchestrate.sh
+  scripts/bench-branch-check.sh
 )
 # fold_path <path>: sets FOLDED to the path with ASCII A-Z folded to a-z (LC_ALL=C above makes
 # `,,` ASCII-only). A default macOS or Windows checkout is case-insensitive, so `Tools/local-gates.sh`

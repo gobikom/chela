@@ -140,9 +140,17 @@ meta_edit "$SCRATCH/rf-bin.json" 'd["packages"][0]["targets"].append({"name": "r
 if run "$SCRIPT" 1 check --metadata "$SCRATCH/rf-bin.json" && grep -qF "target rfbin of" <<<"$OUT"; then
   pass "C9 a bin with required-features is refused too (any selected kind)"
 else fail "C9 a bin with required-features: exit ${RUN_GOT:-0}: $OUT"; fi
-meta_edit "$SCRATCH/rf-bad.json" 'd["packages"][0]["targets"].append({"name": "rfbad", "kind": ["test"], "test": True, "required-features": "x"})'
-if run "$SCRIPT" 2 check --metadata "$SCRATCH/rf-bad.json"; then pass "C9 required-features that is not a list of names fails closed (exit 2)"
-else fail "C9 malformed required-features: exit $RUN_GOT, expected 2: $OUT"; fi
+# Truthy and falsy malformed values alike (#164 round 2, A-L6/B-L6): only a list of names is read.
+rf_bad=0
+for bad in '"x"' '{}' '0' 'False' '""' 'None' '[1]'; do
+  meta_edit "$SCRATCH/rf-bad.json" 'd["packages"][0]["targets"].append({"name": "rfbad", "kind": ["test"], "test": True, "required-features": '"$bad"'})'
+  if run "$SCRIPT" 2 check --metadata "$SCRATCH/rf-bad.json"; then :
+  else fail "C9 malformed required-features $bad: exit $RUN_GOT, expected 2: $OUT"; rf_bad=1; fi
+done
+[ "$rf_bad" -ne 0 ] || pass "C9 required-features that is not a list of names (\"x\", {}, 0, false, \"\", null, [1]) fails closed (exit 2)"
+meta_edit "$SCRATCH/rf-empty.json" 'd["packages"][0]["targets"].append({"name": "rfempty", "kind": ["test"], "test": True, "required-features": []})'
+if run "$SCRIPT" 0 check --metadata "$SCRATCH/rf-empty.json"; then pass "C9 an empty required-features list is no requirement (ok)"
+else fail "C9 required-features []: exit $RUN_GOT, expected 0: $OUT"; fi
 
 # --- C3: a flag dropped from the table, real metadata -------------------------------------
 mutant drop 's.replace("1 --lib --bins\n", "1 --lib\n", 1)'

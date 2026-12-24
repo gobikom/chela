@@ -21,6 +21,11 @@
 #
 # Exit codes: 0 = all cases pass, 1 = a case failed, 2 = this test could not run.
 set -euo pipefail
+# #164 round 2 (A-I1): python 3.11+ (CI) keeps the cwd and a script's own directory off
+# sys.path, so a PR-planted json.py / yaml.py / re.py cannot replace a module the python in
+# this file imports. Not -I: -I also drops PYTHONPATH, which the gate-dependency self-test uses to
+# simulate a missing PyYAML, and the user site, where a local PyYAML may live.
+export PYTHONSAFEPATH=1
 # A GIT_DIR/GIT_INDEX_FILE exported by a hook or `git rebase --exec` would point the fixture's
 # git calls (commit, reset --hard, update-ref) at the developer's real repository.
 while IFS= read -r var; do unset "$var"; done < <(compgen -e | grep '^GIT_' || true)
