@@ -156,8 +156,13 @@ heredoc) or a script piped into a shell that cannot be read ahead of time (`curl
 refused as `unparsable` whatever it holds; a literal piped or here-doc'd into a shell
 (`echo env | sh`) is lexed with every class. Launchers (`sudo`, `timeout`, `xargs`, `ssh`,
 `find -exec`, `watch`, ...) are walked for the command they run. `credential-file` fires for
-readers and unknown commands, not for housekeeping verbs (`rm`, `mkdir`, `ls`, `git add`),
-and `gh/hosts.yml` and `/proc/*/environ` count only when anchored (`~`, `$HOME`, absolute).
+readers and unknown commands, not for the verbs in one table that only name a path (`rm`, `mv`,
+`ln`, `ls`, `cd`, `echo`, `[[`, `git add`, ...) unless what they print reaches a reader. Paths
+come from one table: `gh/hosts.yml` and `/proc/*/environ` count only when anchored (`~`,
+`$HOME`, `$VAR/hosts.yml`, absolute), `REV:path` counts (`git show HEAD:.git-credentials`), and
+the directories `.config/gh`, `.secrets` and `/proc/<pid>` count under a recursive reader
+(`grep -r`, `find` with a reader). A name reaches a reader through any chain of pipes, groups
+and `while read` loop bodies (`find ~ -name .git-credentials | sort | xargs cat`).
 A human lifts one class with `CHELA_POLICY_OVERRIDE=credential-command.<class>`; the
 model cannot. The `policy_evaluated` event for such a refusal carries the class and the summary
 `[omitted: credential-command]`, never the command. This is a speed bump for accidents like
