@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 # chela#402: `tls::client_builder_trusting`, for another crate's TLS regression tests.
-test-support = []
+test-support = ["dep:rcgen"]
 
 [dependencies]
 chela-policy = { workspace = true }
@@ -19,6 +19,8 @@ reqwest = { workspace = true, features = ["stream"] }
 # chela#402: shared TLS builder (OS trust store). rustls is already in the tree via reqwest.
 rustls = { workspace = true }
 rustls-platform-verifier = { workspace = true }
+# chela#402: only for the test-support TLS server (self-signed leaf minted at run time).
+rcgen = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

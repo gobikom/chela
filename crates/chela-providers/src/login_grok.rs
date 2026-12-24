@@ -216,7 +216,7 @@ async fn poll_device_token_at(
             Ok(response) => response,
             Err(error) if crate::login_codex::poll_error_is_transient(&error) => {
                 consecutive_5xx = 0;
-                last_transient = Some(error.without_url().to_string());
+                last_transient = Some(chela_rpc::tls::render_send_error(&error.without_url()));
                 continue;
             }
             Err(error) => return Err(ApiError::Http(error.without_url())),
