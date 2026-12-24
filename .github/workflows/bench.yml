@@ -8,8 +8,9 @@ name: bench
 #     need a changed-files job plus `if:` plumbing, and would queue behind `check` on the shared
 #     self-hosted runners for every non-bench PR. This file does not start at all unless bench/**
 #     (or this file) changed. tui-matrix.yml is the precedent for a path-filtered workflow.
-#   - ci.yml's `check` job is the step list that tools/local-gates.sh and ci/test-local-gates.sh
-#     pin exactly; a new job there would also have to be reflected in those.
+#   - ci.yml's `check-gates` job (`check` is only the aggregate) is the step list that
+#     tools/local-gates.sh and ci/test-local-gates.sh pin exactly; a new job there would also
+#     have to be reflected in those.
 #   - ci/test-gates-wired.sh, ci/test-workflow-injection.sh and scripts/workflow-ref-write-gate.sh
 #     already glob every .github/workflows/*.yml, so this file is covered without editing them.
 # Editing a workflow file is a `ci-change` change for scripts/ci-integrity-guard.sh (prefix rule);

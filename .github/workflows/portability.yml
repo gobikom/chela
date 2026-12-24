@@ -47,6 +47,8 @@ jobs:
             *) echo "::error::rustc reports '$got', expected $pin"; exit 1 ;;
           esac
           cargo --version
+      # `completed=true` is written only once cargo has returned, pass or fail, so the summary
+      # can tell a build that did not complete (timeout, runner killed) from compile errors.
       - name: Build workspace
         id: build
         continue-on-error: true
@@ -54,7 +56,10 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo build --workspace --locked --keep-going --color never 2>&1 | tee build.log
+          status=0
+          cargo build --workspace --locked --keep-going --color never 2>&1 | tee build.log || status=$?
+          echo 'completed=true' >> "$GITHUB_OUTPUT"
+          exit "$status"
       - name: Test workspace
         id: test
         if: always() && steps.provision.outcome == 'success'
@@ -72,14 +77,30 @@ jobs:
         shell: bash
         env:
           BUILD: ${{ steps.build.outcome }}
+          BUILD_COMPLETED: ${{ steps.build.outputs.completed }}
           TEST: ${{ steps.test.outcome }}
           TEST_COMPLETED: ${{ steps.test.outputs.completed }}
           OS: ${{ runner.os }}
         run: |
+          # grep exits 1 when nothing matches, which is a normal answer here, and 2 on an error
+          # (an unreadable log, a bad pattern): that one fails the step instead of reading as
+          # "nothing failed". The matches land in $found.
+          found=
+          grep_strict() {
+            local rc=0
+            found=$(grep "$@") || rc=$?
+            if (( rc > 1 )); then
+              echo "::error::grep $* failed with status $rc" >&2
+              exit "$rc"
+            fi
+          }
           {
             printf '## %s: build=%s test=%s\n\n' "$OS" "$BUILD" "$TEST"
             if [[ "$BUILD" == success && "$TEST" == success ]]; then
               echo 'build OK, tests OK'
+            fi
+            if [[ "$BUILD" == failure || "$BUILD" == cancelled ]] && [[ "$BUILD_COMPLETED" != true ]]; then
+              echo 'Build step did not complete; it may have timed out or been killed.'
             fi
             if [[ "$TEST" == failure || "$TEST" == cancelled ]] && [[ "$TEST_COMPLETED" != true ]]; then
               echo 'Test step did not complete; it may have timed out or been killed.'
@@ -96,13 +117,16 @@ jobs:
               printf '\n**Crates that failed to compile:**\n\n'
               # Cargo prints literal backticks around the crate name.
               # shellcheck disable=SC2016
-              grep -h -oE 'could not compile `[^`]+`' "${logs[@]}" | sort -u | sed 's/^/    /' || true
+              grep_strict -h -oE 'could not compile `[^`]+`' "${logs[@]}"
+              if [[ -n "$found" ]]; then printf '%s\n' "$found" | sort -u | sed 's/^/    /'; fi
               printf '\n**First compile errors (up to 30 per log):**\n\n'
-              grep -h -m 30 -A 1 -E '^error(\[E[0-9]+\])?:' "${logs[@]}" | sed 's/^/    /' || true
+              grep_strict -h -m 30 -A 1 -E '^error(\[E[0-9]+\])?:' "${logs[@]}"
+              if [[ -n "$found" ]]; then printf '%s\n' "$found" | sed 's/^/    /'; fi
             fi
             if [[ -f test.log ]]; then
               printf '\n**Failing tests:**\n\n'
-              grep -E '^test .+ \.\.\. FAILED[[:space:]]*$|^error: test failed, to rerun pass' test.log | sort -u | sed 's/^/    /' || true
+              grep_strict -E '^test .+ \.\.\. FAILED[[:space:]]*$|^error: test failed, to rerun pass' test.log
+              if [[ -n "$found" ]]; then printf '%s\n' "$found" | sort -u | sed 's/^/    /'; fi
             fi
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload full logs

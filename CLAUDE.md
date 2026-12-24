@@ -56,7 +56,7 @@ or the merger instead of by the executor, during chela#545 and after it:
     yourself (named in a `note:`; PARTIAL), or `--skip` both steps that read it — the
     `vendor verify …` and `vendor audit self-test` steps, names exactly as `--list`
     prints them — and report them unverified.
-  - It covers the `check` job only. `bench-separation` runs on every non-draft PR in CI (skipped while the PR is a draft, like the other gates).
+  - It covers the `check-gates` job and one unpartitioned run of `check-test`'s workspace tests only. `bench-separation` runs on every non-draft PR in CI (skipped while the PR is a draft, like the other gates).
   - A step that exits 0 but printed workflow-command annotations (`::notice::`,
     `::warning::`, `::error::`) reads `ADVISORY`, with each annotation listed under it.
     It still counts as a pass; act on what the annotation says. `DRIFT (advisory): … run:

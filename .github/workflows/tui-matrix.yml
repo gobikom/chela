@@ -1,7 +1,7 @@
 name: tui-matrix
 # chela#651 R1 (AC-651-A, AC-649-F): the Rich TUI client must build and pass its own tests on
 # the three desktop platforms it ships to. `chela-tui` only: the rest of the workspace is
-# Linux-hosted and stays on the self-hosted `check` job in ci.yml.
+# Linux-only and stays in ci.yml (`check-gates` and `check-test`; `check` is their aggregate).
 #
 # A separate workflow file, not a job in ci.yml, on purpose: ci.yml sets a workflow-level
 # `env: PATH` that is a self-hosted-runner path (/home/goko/.cargo/bin:...). It applies to

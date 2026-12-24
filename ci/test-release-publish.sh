@@ -2,7 +2,9 @@
 # Self-test for tools/release-publish.sh (chela#272): a fake `gh` on PATH, no network.
 # Part 1, the suite: the good path calls `gh release create --verify-tag` with the exact 10
 # files and runs exactly 5 `gh attestation verify` calls (4 tarballs + SHA256SUMS), each with
-# -R, --bundle, --signer-workflow, --source-ref, --source-digest and --deny-self-hosted-runners;
+# -R, --bundle, --signer-workflow, --source-ref, --source-digest and --deny-self-hosted-runners,
+# and writes release notes whose verify command names the same repo, signer workflow, source
+# ref, the tag's commit and --deny-self-hosted-runners (compared exactly, chela#336 L1);
 # every refusal (bad run, lightweight tag, tag not at the run's commit, tag not on main,
 # existing release, extra/missing/symlinked file, checksum mismatch, SHA256SUMS naming
 # something else, a failed attestation on ANY one of the 5 files, a bad tag or run id) must
@@ -63,7 +65,9 @@ case "$1 $2" in
     case "$a" in *"--signer-workflow gobikom/chela/.github/workflows/release.yml"*) ;; *) exit 1 ;; esac
     case "$a" in *"--source-digest ${FAKE_TAGCOMMIT:-$C}"*) ;; *) exit 1 ;; esac
     case "$a" in *"--deny-self-hosted-runners"*) ;; *) exit 1 ;; esac ;;
-  "release create") : ;;
+  "release create")
+    # Keep the notes: the script's temp dir is gone once it exits.
+    while [ $# -gt 0 ]; do [ "$1" = --notes-file ] && cp "$2" "$FAKE_LOG.notes"; shift; done ;;
   *) exit 1 ;;
 esac
 FAKE
@@ -76,7 +80,7 @@ suite() {
   # case <name> <ok|refuse> <env...> -- <args...>
   run_case() {
     local name=$1 expect=$2; shift 2
-    : > "$LOG"
+    : > "$LOG"; rm -f "$LOG.notes"
     local envs=() rc=0
     while [ "$1" != -- ]; do envs+=("$1"); shift; done; shift
     PATH="$work/bin:$PATH" FAKE_LOG="$LOG" env ${envs[@]+"${envs[@]}"} "$script" "$@" >"$work/out" 2>&1 || rc=$?
@@ -99,6 +103,14 @@ suite() {
     grep -q "^gh attestation verify .*chela-1.2.3-$f.tar.gz " "$LOG" || { say "FAIL no verify call for $f"; fails=$((fails+1)); }
   done
   grep -q '^gh attestation verify .*/SHA256SUMS ' "$LOG" || { say "FAIL no verify call for SHA256SUMS"; fails=$((fails+1)); }
+  # The release notes, exactly: the verify command carries every pin of the README's plus the
+  # tag's commit (chela#336 L1).
+  notes_want="chela 1.2.3 prebuilt binaries for macOS and Linux (arm64 and x86_64).
+
+Verify a download: \`shasum -a 256 -c --ignore-missing SHA256SUMS\`, then
+\`gh attestation verify <file> -R gobikom/chela --signer-workflow gobikom/chela/.github/workflows/release.yml --source-ref refs/tags/v1.2.3 --source-digest $C --deny-self-hosted-runners\`. Install steps and the macOS quarantine note are in the README."
+  notes_got=$(cat "$LOG.notes" 2>/dev/null || echo "<no notes file>")
+  [ "$notes_got" = "$notes_want" ] || { say "FAIL release notes differ:"; say "$notes_got"; fails=$((fails+1)); [ "${FAILFAST:-0}" = 1 ] && exit 1; }
   run_case "--draft passes through" ok -- --draft v1.2.3 42
   grep -q -- '--draft' "$LOG" || { say "FAIL --draft not passed"; fails=$((fails+1)); }
 
@@ -148,7 +160,12 @@ verify-bundle|:
 verify-signer|:
 verify-source-ref|:
 verify-digest|:
-verify-hosted|:'
+verify-hosted|:
+notes-verify|notes_verify="gh attestation verify <file> -R $REPO"
+notes-verify|notes_verify="gh attestation verify <file> -R $REPO --signer-workflow $REPO/.github/workflows/release.yml --source-ref refs/tags/$TAG"
+notes-verify|notes_verify="gh attestation verify <file> -R $REPO --source-ref refs/tags/$TAG --source-digest $tag_sha"
+notes-verify|notes_verify="gh attestation verify <file> -R $REPO --signer-workflow $REPO/.github/workflows/release.yml --source-digest $tag_sha"
+notes-verify|notes_verify="gh attestation verify <file> -R $REPO --signer-workflow $REPO/.github/workflows/release.yml --source-ref refs/tags/$TAG --source-digest $tag_sha"'
 unset_fail=0
 while IFS='|' read -r name repl; do
   [ -n "$name" ] || continue
