@@ -94,7 +94,7 @@ fn register(hook: impl FnOnce() + Send + 'static) -> u64 {
     let mut t = TEARDOWNS.lock().unwrap();
     if t.abandoned.contains(&owner) {
         drop(t);
-        hook();
+        run_hook(hook);
     } else {
         t.hooks.push((id, owner, Box::new(hook)));
     }
@@ -115,8 +115,14 @@ fn tear_down(owner: ThreadId) {
     t.hooks = rest;
     drop(t);
     for (_, _, hook) in mine {
-        hook();
+        run_hook(hook);
     }
+}
+
+/// Runs one teardown hook; a panic in it must not skip the other hooks or replace the
+/// timeout message `within` is about to raise.
+fn run_hook(hook: impl FnOnce()) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook));
 }
 
 /// A mock whose FIRST request is answered only after [`Mock::release`] (or
@@ -132,10 +138,13 @@ struct Mock {
 }
 
 /// Opens the gate, stops the accept loop and wakes it so the listener closes.
+/// Idempotent: only the first call (the hook or the drop) does the work.
 fn stop_mock(gate: &(Mutex<bool>, Condvar), stop: &AtomicBool, addr: std::net::SocketAddr) {
+    if stop.swap(true, Ordering::SeqCst) {
+        return;
+    }
     *gate.0.lock().unwrap() = true;
     gate.1.notify_all();
-    stop.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect_timeout(&addr, Duration::from_secs(2));
 }
 
@@ -211,7 +220,9 @@ impl Drop for Mock {
 
 /// A live plain `--interactive` chela with its raw stdout/stderr and parsed events.
 struct Session {
-    child: Child,
+    /// Shared with the teardown hook: whoever `take`s the child kills and reaps it, once.
+    child: Arc<Mutex<Option<Child>>>,
+    pid: u32,
     stdin: Option<ChildStdin>,
     events: Receiver<Value>,
     stdout: Arc<Mutex<Vec<u8>>>,
@@ -297,12 +308,15 @@ impl Session {
                 }
             }
         });
+        let pid = child.id();
+        let child = Arc::new(Mutex::new(Some(child)));
         let hook = {
-            let (pid, root) = (child.id(), root.clone());
-            register(move || kill_and_reap(pid, &root))
+            let (child, root) = (Arc::clone(&child), root.clone());
+            register(move || kill_and_reap(&child, &root))
         };
         Self {
             child,
+            pid,
             stdin,
             events,
             stdout,
@@ -351,9 +365,12 @@ impl Session {
         self.stdin = None;
         let deadline = Instant::now() + BOUND;
         let status = loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
+            let mut guard = self.child.lock().unwrap();
+            let child = guard.as_mut().expect("child torn down by a timeout");
+            if let Some(status) = child.try_wait().expect("try_wait") {
                 break status;
             }
+            drop(guard);
             assert!(Instant::now() < deadline, "chela did not exit after EOF");
             std::thread::sleep(Duration::from_millis(20));
         };
@@ -370,13 +387,13 @@ impl Session {
     }
 }
 
-/// SIGKILLs `pid`, reaps it (so it is not left a zombie) and removes its sandbox.
-fn kill_and_reap(pid: u32, root: &std::path::Path) {
-    let pid = pid as libc::pid_t;
-    // SAFETY: plain signal and wait on a child this test spawned and has not yet reaped.
-    unsafe {
-        libc::kill(pid, libc::SIGKILL);
-        libc::waitpid(pid, std::ptr::null_mut(), 0);
+/// Kills and reaps the child, if nobody has yet (the `take` makes exactly one caller the
+/// owner, so a reaped pid is never signalled again), and removes its sandbox.
+fn kill_and_reap(child: &Mutex<Option<Child>>, root: &std::path::Path) {
+    let owned = child.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(mut child) = owned {
+        let _ = child.kill();
+        let _ = child.wait();
     }
     let _ = std::fs::remove_dir_all(root);
 }
@@ -384,9 +401,7 @@ fn kill_and_reap(pid: u32, root: &std::path::Path) {
 impl Drop for Session {
     fn drop(&mut self) {
         unregister(self.hook);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.root);
+        kill_and_reap(&self.child, &self.root);
     }
 }
 
@@ -713,7 +728,7 @@ fn a_timeout_leaves_no_child_or_mock_running() {
         within(Duration::from_millis(100), "stuck session", move || {
             let mock = Mock::new(true);
             let mut s = Session::start("t391", &mock.url, Format::StreamJson, Some("1"));
-            info.send((s.child.id(), mock.url.clone(), s.root.clone()))
+            info.send((s.pid, mock.url.clone(), s.root.clone()))
                 .unwrap();
             s.send("hello");
             std::thread::sleep(Duration::from_secs(120));
@@ -739,6 +754,62 @@ fn a_timeout_leaves_no_child_or_mock_running() {
         assert!(Instant::now() < deadline, "sandbox {root:?} left behind");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// chela#391 (review M2, L2): a hook registered by a thread whose `within` already timed
+/// out runs at once, and a panicking hook skips neither the others nor the caller. Ordered
+/// by channels, no sleeps: the thread registers only after `tear_down` has returned.
+#[test]
+fn a_hook_registered_after_the_timeout_runs_at_once() {
+    let (go, wait) = mpsc::channel::<()>();
+    let late = std::thread::spawn(move || {
+        wait.recv().unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        register(|| panic!("a panicking hook"));
+        register(move || flag.store(true, Ordering::SeqCst));
+        ran.load(Ordering::SeqCst)
+    });
+    let early = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&early);
+    // Registered by the main test thread, so use a helper thread as the owner instead.
+    let owner = std::thread::spawn(move || {
+        register(|| panic!("a panicking hook"));
+        register(move || flag.store(true, Ordering::SeqCst));
+    });
+    let owner_id = owner.thread().id();
+    owner.join().unwrap();
+    tear_down(owner_id);
+    assert!(
+        early.load(Ordering::SeqCst),
+        "a hook after a panicking one did not run"
+    );
+    tear_down(late.thread().id());
+    go.send(()).unwrap();
+    assert!(late.join().unwrap(), "the late hook did not run at once");
+}
+
+/// chela#391 (review M1): exactly one owner kills and reaps a child. The first
+/// `kill_and_reap` takes it; a second (the teardown hook and `Session::drop` both run it) finds
+/// nothing, so it can never signal a pid that was already reaped and may have been reused.
+#[test]
+fn kill_and_reap_hands_the_child_to_exactly_one_owner() {
+    let child = Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn sleep");
+    let pid = child.id() as libc::pid_t;
+    let slot = Mutex::new(Some(child));
+    let root = std::env::temp_dir().join(format!("chela-391-m1-{}", std::process::id()));
+    kill_and_reap(&slot, &root);
+    assert!(
+        slot.lock().unwrap().is_none(),
+        "the first call kept the child"
+    );
+    // SAFETY: signal 0 only probes; the child was reaped by the call above.
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "child {pid} not reaped");
+    kill_and_reap(&slot, &root);
+    assert!(slot.lock().unwrap().is_none());
 }
 
 /// chela#366: a panic in the body reaches the test unchanged.

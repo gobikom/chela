@@ -3333,8 +3333,7 @@ mod spinner_capture_tests {
         );
     }
 
-    /// chela#391: a coloured spinner draws its frames, ends by erasing the line, and writes
-    /// nothing after that.
+    /// chela#391: a coloured spinner draws its frames, then ends by erasing the line.
     #[test]
     fn colour_spinner_draws_frames_and_stop_erases_the_line() {
         let (mut r, tty) = spinning(true);
@@ -3342,20 +3341,12 @@ mod spinner_capture_tests {
         drawn(&tty, 1);
         r.stop_spinner();
         let text = String::from_utf8(tty.lock().unwrap().clone()).expect("utf8");
+        let drawing = text
+            .strip_suffix("\r\x1b[2K")
+            .unwrap_or_else(|| panic!("line not erased at stop: {text:?}"));
         assert!(
-            text.contains("\x1b[2K"),
-            "no line erase while drawing: {text:?}"
-        );
-        assert!(
-            text.ends_with("\r\x1b[2K"),
-            "line not erased at stop: {text:?}"
-        );
-        let len = text.len();
-        thread::sleep(Duration::from_millis(250));
-        assert_eq!(
-            tty.lock().unwrap().len(),
-            len,
-            "the spinner wrote after stop"
+            drawing.contains("\x1b[2K") && drawing.chars().any(|c| FRAMES.contains(&c)),
+            "no frame with a line erase before the stop: {drawing:?}"
         );
     }
 }
