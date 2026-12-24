@@ -300,8 +300,8 @@ impl CadenceClock for InstantClock {
     }
 }
 
-/// Milliseconds from `start` to `now`, saturating: an earlier `now` reads 0 and an
-/// out-of-range span reads `u64::MAX`, so the result never wraps backwards.
+/// Milliseconds from `start` to `now`, saturating: an earlier `now` reads 0, so the result
+/// never wraps backwards.
 fn elapsed_ms(start: Instant, now: Instant) -> u64 {
     u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX)
 }
@@ -915,6 +915,9 @@ mod tests {
             prev = now;
         }
         let _ = InstantClock::default().now_ms();
+        // The real clock advances: swapped `elapsed_ms` arguments would read 0 forever.
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(clock.now_ms() >= 1, "the real clock did not advance");
     }
 
     #[test]
