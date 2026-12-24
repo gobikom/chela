@@ -576,23 +576,35 @@ resume(session_id) -> session                           # reattach from SQLite s
   - **`process_start` session facts (chela#466, chela#480).** All additive; a reader that does
     not know a key ignores it. Each `skills` entry gains `description`: the first line of the
     skill's description, as `/skills` shows it (this replaces the earlier rule that the event
-    carries no skill description). `agents` is an array of `{name, description, source}` for
+    carries no skill description).
+    `agents` is an array of `{name, description, source}` for
     the definitions the `agent` tool can start, sorted by name: `source` is `built-in`, `user`
-    (a file in the user's `.claude/agents`) or `project` (any other file); a name outside
-    `^[A-Za-z0-9][A-Za-z0-9:._-]{0,63}$` is not listed, and the array is absent when the
-    `agent` tool is not offered (an `agent/` model, `--tools`, `--self-test`). A description is
-    one line, redacted like other one-line event text and then cut at 200 characters; it is
-    omitted when empty. At most 200 agents are listed. No file path and no body is sent.
+    (a file in the user's `.claude/agents`) or `project` (any other file). The array is absent
+    when the `agent` tool is not offered (an `agent/` model, `--tools`, `--self-test`), and at
+    most 200 agents are listed. A name, of an agent or a skill, is listed only when it matches
+    `^[A-Za-z0-9][A-Za-z0-9:._-]{0,63}$` (skills keep their narrower rule above) and redaction
+    leaves it unchanged; a name redaction would change is left out whole, never shown in part.
+    A description is the author's own first line, redacted by pattern like other one-line
+    event text and then cut at 200 characters (a marker the cut left open is dropped); it is
+    omitted when empty. So text the author wrote, a path they typed included, can appear. What
+    is never sent is the definition file's path and its body.
     `policy` is the base policy engine the run resolved, `headless` or `allow-all`: with no
     `--policy` that is `headless` when a credential was found and `allow-all` when none was,
     so it can differ from the arguments. `confinement_active` is the boolean the policy
     engine is given: true only when a `read-only` or `workspace-write` preset is in force, the
     host can confine the filesystem, and no credential or secret path lies inside the
-    workspace; `false` is written. Both are taken from the state the run uses, never measured
-    again for the event, and both are the same at the three places the event is written. A
-    framed session whose runtime never came up writes `process_start` without `agents`,
-    `policy` and `confinement_active`: absent means "not known", and a reader falls back to
-    what it knows itself.
+    workspace; `false` is written. `false` means the policy engine treats the run as
+    unconfined; it is not a statement that a write outside the work folder will succeed.
+    `bash_override: true` (omitted when false) says a policy override, the committed file or
+    `CHELA_POLICY_OVERRIDE`, names the rule that turns commands off when credentials are
+    available and no sandbox is active. With it set, commands run unconfined except on the
+    approval path, while the session is unattended, or after the override expires, whatever
+    `policy` and `confinement_active` say; the reason and the source of the override are not
+    sent. All three are taken from the state the run uses, never measured again for the
+    event, and are the same at the three places the event is written. A framed session whose
+    runtime never came up writes `process_start` without `agents`, `policy`,
+    `confinement_active` and `bash_override`: for the first three absent means "not known",
+    and a reader falls back to what it knows itself.
   - **(chela#1013) Plain-REPL input queue, opt-in.** With `CHELA_INPUT_EVENTS=1` and
     `--output-format stream-json`, plain `--interactive` adds `process_start.input_events:
     true` and two events that carry no text: `input_received {input_seq, disposition, waiting}`,

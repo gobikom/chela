@@ -2100,6 +2100,19 @@ const AUTH_INIT: &str =
 /// plain `--interactive`, or the framed session when `framed`. Unlike [`run_raw`] it types no
 /// `--policy` (only `args` can) and sets one credential variable, `credential`, or none.
 fn idle_session(model: &str, credential: Option<&str>, framed: bool, args: &[&str]) -> Vec<Value> {
+    idle_session_in(model, credential, framed, args, None, "cwd")
+}
+
+/// [`idle_session`] with one more variable, started in `folder` of the sandbox (`""` is its
+/// root, which holds the home folders).
+fn idle_session_in(
+    model: &str,
+    credential: Option<&str>,
+    framed: bool,
+    args: &[&str],
+    variable: Option<(&str, &str)>,
+    folder: &str,
+) -> Vec<Value> {
     let sandbox = tempfile::tempdir().expect("create sandbox");
     let root = sandbox.path().canonicalize().expect("resolve sandbox");
     for sub in ["home", "chela-home", "tmp", "cwd"] {
@@ -2114,7 +2127,8 @@ fn idle_session(model: &str, credential: Option<&str>, framed: bool, args: &[&st
             &[]
         })
         .args(args)
-        .current_dir(root.join("cwd"))
+        .current_dir(root.join(folder))
+        .envs(variable)
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", root.join("home"))
         .env("CHELA_HOME", root.join("chela-home"))
@@ -2202,17 +2216,9 @@ fn process_start_reports_confinement_as_the_run_has_it() {
                 "{args:?} framed {framed}: {events:?}"
             );
         }
-        let events = idle_session(
-            model,
-            Some(credential),
-            framed,
-            &["--sandbox", "workspace-write"],
-        );
-        let not_confined = events.iter().any(|e| {
-            e["type"] == "error"
-                && ["sandbox_unavailable", "sandbox_confinement_downgraded"]
-                    .contains(&e["code"].as_str().unwrap_or(""))
-        });
+        let sandboxed = &["--sandbox", "workspace-write"];
+        let events = idle_session(model, Some(credential), framed, sandboxed);
+        let not_confined = events.iter().any(reports_no_confinement);
         assert_eq!(
             start_of(&events)["confinement_active"],
             !not_confined,
@@ -2222,6 +2228,131 @@ fn process_start_reports_confinement_as_the_run_has_it() {
             !not_confined || std::env::var_os("CHELA_REQUIRE_CONFINEMENT").is_none(),
             "CI requires confinement: {events:?}"
         );
+        // The work folder holds the home folders: a confining host downgrades, another one
+        // cannot confine. Either way the run is not confined and says so.
+        let events = idle_session_in(model, Some(credential), framed, sandboxed, None, "");
+        assert_eq!(
+            start_of(&events)["confinement_active"],
+            false,
+            "framed {framed}: {events:?}"
+        );
+        assert!(events.iter().any(reports_no_confinement), "{events:?}");
+    }
+}
+
+fn reports_no_confinement(event: &Value) -> bool {
+    let codes = ["sandbox_unavailable", "sandbox_confinement_downgraded"];
+    event["type"] == "error" && codes.contains(&event["code"].as_str().unwrap_or(""))
+}
+
+/// chela#480: `bash_override` is set exactly when a policy override names the rule that turns
+/// commands off, the value the startup notice already uses; no other id sets it.
+#[test]
+fn process_start_reports_a_bash_override() {
+    const ID: &str = "headless.bash-capability";
+    let anthropic = Some("ANTHROPIC_API_KEY");
+    for framed in [false, true] {
+        for (value, want) in [
+            (Some(ID), true),
+            (Some("headless.other-rule"), false),
+            (None, false),
+        ] {
+            let variable = value.map(|v| ("CHELA_POLICY_OVERRIDE", v));
+            let events = idle_session_in(MODEL, anthropic, framed, &[], variable, "cwd");
+            let start = start_of(&events);
+            assert_eq!(
+                start.get("bash_override").is_some(),
+                want,
+                "{value:?}: {start}"
+            );
+            assert_eq!(start["policy"], "headless", "{start}");
+            assert!(!start.to_string().contains(ID), "{start}");
+        }
+    }
+    // An `agent/` model is not offered the `agent` tool: no `agents`, the other keys stay.
+    let events = idle_session("agent/claude-sonnet-5", anthropic, false, &[]);
+    let start = start_of(&events);
+    assert!(start.get("agents").is_none(), "{start}");
+    assert_eq!(start["policy"], "headless", "{start}");
+}
+
+/// chela#466: text from definition files, on the wire of a one-shot run. A name with a key shape
+/// (the same patterns as for a description) is not listed; a description is one clean line, redacted
+/// and at most 200 characters; no definition file path or body.
+#[test]
+fn process_start_names_and_descriptions_are_redacted_on_the_wire() {
+    const KEY_SHAPED: &str = "sk-ant-api03-Q7wZk2LmN8pRt4VxY6bC1dF3gH5jK9sA0eU2iO4";
+    let sandbox = tempfile::tempdir().expect("create sandbox");
+    let root = sandbox.path().canonicalize().expect("resolve sandbox");
+    let cwd = root.join("cwd");
+    for dir in [
+        "home",
+        "chela-home",
+        "tmp",
+        "cwd/.claude/agents",
+        "cwd/.claude/commands",
+    ] {
+        std::fs::create_dir_all(root.join(dir)).expect("create fixture directory");
+    }
+    let hostile = format!("reads \u{1b}[31m{KEY_SHAPED} then {}", "w".repeat(400));
+    for (file, name) in [("a", KEY_SHAPED), ("c", "-x"), ("d", "a/b"), ("e", "fine")] {
+        std::fs::write(
+            cwd.join(format!(".claude/agents/{file}.md")),
+            format!("---\nname: {name}\ndescription: {hostile}\n---\nt466-body\n"),
+        )
+        .expect("write agent fixture");
+    }
+    for name in [KEY_SHAPED, "fine"] {
+        std::fs::write(
+            cwd.join(format!(".claude/commands/{}.md", name.to_lowercase())),
+            format!("---\ndescription: {hostile}\n---\nt466-body\n"),
+        )
+        .expect("write skill fixture");
+    }
+    let (stdout, stderr, code) = run_prepared(
+        &root,
+        MODEL,
+        "t466-wire",
+        vec![text(CACHED)],
+        &["-p", "hi"],
+        "",
+    );
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    let wire = stdout
+        .lines()
+        .find(|line| line.contains("\"type\":\"process_start\""))
+        .unwrap_or_else(|| panic!("missing process_start: {stdout}\n{stderr}"));
+    let start: Value = serde_json::from_str(wire).expect("process_start");
+    let names = |key: &str| -> Vec<String> {
+        let rows = start[key]
+            .as_array()
+            .unwrap_or_else(|| panic!("no {key}: {wire}"));
+        rows.iter()
+            .map(|row| row["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        names("agents"),
+        ["Explore", "fine", "general-purpose"],
+        "{wire}"
+    );
+    assert_eq!(names("skills"), ["fine"], "{wire}");
+    assert_eq!(
+        start["skill_count"], 2,
+        "the count is of every skill found: {wire}"
+    );
+    for row in [&start["agents"][1], &start["skills"][0]] {
+        let description = row["description"].as_str().expect("description");
+        assert!(
+            description.starts_with("reads [31m[REDACTED:"),
+            "{description}"
+        );
+        assert!(description.chars().count() <= 200, "{description}");
+        assert!(description.ends_with('w'), "{description}");
+    }
+    let lower = KEY_SHAPED.to_lowercase();
+    for private in [&lower, KEY_SHAPED, "\\u001b", "t466-body", ".claude", ".md"] {
+        assert!(!wire.contains(private), "leaked {private:?}: {wire}");
     }
 }
 

@@ -5312,10 +5312,38 @@ fn policy_flag(p: PolicyChoice) -> &'static str {
 }
 
 /// chela#466: one line of a description for `process_start`: the first line, redacted as
-/// other one-line event text is, and only then cut at 200 characters.
+/// other one-line event text is, and only then cut at 200 characters. A long line is redacted
+/// on its first 2000 characters; when that changes anything the whole line is redacted
+/// instead, so a value that crosses the 2000 mark is not shown in part. A marker the final
+/// cut left open is dropped.
 fn start_line(redactor: &chela_context::redactor::SecretRedactor, text: &str) -> String {
-    let line = redactor.one_line_safe(text.lines().next().unwrap_or(""));
-    line.chars().take(200).collect()
+    let first = text.lines().next().unwrap_or("");
+    let head = first
+        .char_indices()
+        .nth(2000)
+        .map_or(first, |(at, _)| &first[..at]);
+    let mut safe = redactor.one_line_safe(head);
+    if head.len() < first.len() && safe != head {
+        safe = redactor.one_line_safe(first);
+    }
+    let mut line: String = safe.chars().take(200).collect();
+    if let Some(open) = line
+        .rfind("[REDACTED:")
+        .filter(|open| !line[*open..].contains(']'))
+    {
+        line.truncate(open);
+    }
+    line
+}
+
+/// chela#466: a name `process_start` may carry: a plain shape that redaction leaves as it is.
+/// A name redaction would change is not listed at all, never shown in part.
+fn start_name(redactor: &chela_context::redactor::SecretRedactor, name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= 64
+        && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
+        && redactor.one_line_safe(name) == name
 }
 
 /// chela#466: the agent definitions `process_start` lists (`None` when the `agent` tool is
@@ -5325,16 +5353,10 @@ fn start_agents(
     registry: Option<&chela_tools::agent_defs::AgentRegistry>,
     redactor: &chela_context::redactor::SecretRedactor,
 ) -> Vec<chela_transport::AgentEntry> {
-    let plain = |name: &str| {
-        let mut bytes = name.bytes();
-        name.len() <= 64
-            && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
-            && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
-    };
     let defs = registry
         .into_iter()
         .flat_map(|reg| reg.defs().map(move |def| (reg, def)));
-    defs.filter(|(_, def)| plain(&def.name))
+    defs.filter(|(_, def)| start_name(redactor, &def.name))
         .take(200)
         .map(|(reg, def)| chela_transport::AgentEntry {
             name: def.name.clone(),
@@ -6889,6 +6911,7 @@ fn build_runtime_with_emitter(
     let (skill_count, entries) = skill_registry.listing();
     let skills = entries
         .into_iter()
+        .filter(|(name, _)| start_name(&secret_redactor, name))
         .map(|(name, source)| chela_transport::SkillEntry {
             description: start_line(
                 &secret_redactor,
@@ -6906,6 +6929,7 @@ fn build_runtime_with_emitter(
         ),
         policy: Some(policy_flag(policy_choice)),
         confinement_active: Some(policy_context.confinement_active),
+        bash_override: override_named,
     };
     // A duplicate can be present without contributing any text of its own.
     let instructions = if layers
@@ -25407,7 +25431,7 @@ truncated-stream gap"
 // chela#466 (V3): what `process_start` says about agent definitions and descriptions.
 #[cfg(test)]
 mod start_facts_tests {
-    use super::{start_agents, start_line};
+    use super::{start_agents, start_line, start_name};
     use chela_context::redactor::SecretRedactor;
     use chela_tools::agent_defs::AgentRegistry;
 
@@ -25425,8 +25449,20 @@ mod start_facts_tests {
         assert_eq!(long.chars().count(), 200);
         // The value crosses the cut: redaction comes first, so no part of it is left.
         let crossing = start_line(&r, &format!("{}{secret} tail", "x".repeat(190)));
-        assert!(crossing.chars().count() <= 200, "{crossing}");
-        assert!(!crossing.contains("start-fact"), "{crossing}");
+        assert_eq!(
+            crossing,
+            "x".repeat(190),
+            "a marker the cut left open is dropped"
+        );
+        // A long line is redacted on its first 2000 characters only when that changes nothing.
+        // Here the fifth value crosses the 2000 mark, so the whole line is redacted instead.
+        let long_secret = "k9".repeat(199);
+        let line = format!("ab {}", format!("{long_secret} ").repeat(6));
+        let shown = start_line(&redactor(&long_secret), &line);
+        assert!(shown.starts_with("ab [REDACTED:"), "{shown}");
+        assert!(!shown.contains("k9k9"), "{shown}");
+        let plain = start_line(&r, &format!("{}{secret}", "y".repeat(1990)));
+        assert_eq!(plain, "y".repeat(200));
         let escape = start_line(&r, "a\u{1b}[31mb\u{202e}c");
         assert!(!escape.contains(['\u{1b}', '\u{202e}']), "{escape:?}");
     }
@@ -25451,6 +25487,14 @@ mod start_facts_tests {
         );
         write(&cwd, "b.md", "bad name", "not listed");
         write(&cwd, "c.md", &"n".repeat(65), "not listed");
+        for (file, name) in [
+            ("e.md", "-x"),
+            ("f.md", ".x"),
+            ("g.md", "a/b"),
+            ("h.md", secret),
+        ] {
+            write(&cwd, file, name, "not listed");
+        }
         write(&home, "d.md", "helper.v2", "from the user folder");
         let reg = AgentRegistry::discover(&cwd, Some(&home));
         let agents = start_agents(Some(&reg), &redactor(secret));
@@ -25470,6 +25514,7 @@ mod start_facts_tests {
         for private in ["canary", "CANARY", ".claude", ".md", secret, "not listed"] {
             assert!(!wire.contains(private), "leaked {private:?}: {wire}");
         }
+        assert!(start_name(&redactor(secret), "team:check_1.v2-x"));
         // The `agent` tool is not offered: nothing is listed.
         assert!(start_agents(None, &redactor(secret)).is_empty());
     }

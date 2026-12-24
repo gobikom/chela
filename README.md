@@ -573,12 +573,22 @@ a failure to reach stdout is treated as a delivery failure.
 
 The first event of a run, `process_start`, describes the session: model, provider, version,
 the skills and agent definitions it found (`skills[].description`, and `agents: [{name,
-description, source}]` with `source` one of `project`, `user`, `built-in`), the policy the
-run resolved (`policy`: `headless` or `allow-all`, which is not always the `--policy` you
-typed: with none typed, a run that finds no credential resolves to `allow-all`) and whether
-commands are confined to the workspace (`confinement_active`). A key is left out when there
-is nothing to report or the value is not known; names and one-line descriptions only, never
-a file path. Example (shortened):
+description, source}]` with `source` one of `project`, `user`, `built-in`), and three facts
+about how commands are treated:
+
+- `policy`: the policy the run resolved, `headless` or `allow-all`. It is not always the
+  `--policy` you typed: with none typed, a run that finds no credential resolves to `allow-all`.
+- `confinement_active`: whether the policy engine treats the run as confined to the work
+  folder. `false` is not a statement that a write outside the work folder will succeed.
+- `bash_override: true` (left out otherwise): a policy override names the rule that turns
+  commands off. Commands then run unconfined, except calls that need approval, calls made
+  while the session is unattended, and calls after the override expires.
+
+A key is left out when there is nothing to report or the value is not known. The path and
+the body of a definition file are never sent. Names are shape-checked and redacted (a name
+redaction would change is not listed). A description is the author's own first line,
+redacted by pattern and cut at 200 characters, so text the author wrote, including a path
+they typed, can appear. Example (shortened):
 
 ```json
 {"type":"process_start","model":"claude-sonnet-5","provider":"anthropic","interactive":true,"skill_count":1,"skills":[{"name":"recap","source":"project_commands","description":"Summarise the session"}],"mcp_server_count":0,"agents":[{"name":"Explore","description":"Search agent, intended read-only","source":"built-in"}],"policy":"headless","confinement_active":true}
