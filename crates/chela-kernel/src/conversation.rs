@@ -5605,7 +5605,7 @@ where
         self.api_client.reset_conversation()?;
         let context_window = self.usage_tracker.context_window_size();
         self.session = Session::new();
-        self.mail.reset();
+        self.mail.reset(self.session_store.as_mut());
         self.turn_number = 0;
         self.task_state = None;
         // chela#554 review I1 (dev-glm): step tracking is task-scoped — a

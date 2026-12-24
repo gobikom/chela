@@ -517,6 +517,20 @@ struct StopSeen {
     /// Mid-turn, `hard` already cancelled the token in this Hard period
     /// (limits that `token.cancel()` to once per period; written nowhere else).
     cancelled: bool,
+    /// What the guarded tick last logged about a panic (#166 round 2).
+    panics: PanicLog,
+}
+
+/// A repeat of the same panic payload is summarised at most this often.
+const PANIC_REPEAT_EVERY: Duration = Duration::from_secs(60);
+
+/// The last panic payload logged, how many identical repeats were held back since, and when
+/// a line was last written: a loop that panics every tick must not log every tick.
+#[derive(Default)]
+struct PanicLog {
+    last: Option<String>,
+    held: u64,
+    logged_at: Option<Instant>,
 }
 
 /// chela#1048: the halt step shared by the wake thread and the halt-only
@@ -585,7 +599,7 @@ fn wake_tick(
         .as_ref()
         .is_some_and(|bg| bg.has_done())
     {
-        proactive.hub.offer(WakeSource::BackgroundDone);
+        let _ = proactive.hub.offer(WakeSource::BackgroundDone);
     }
     if let Some(mail) = &proactive.mail {
         let mut mail = mail.lock().unwrap_or_else(PoisonError::into_inner);
@@ -602,6 +616,75 @@ fn wake_tick(
         sender.send(PlainInput::Wake).map_err(|_| ())?;
     }
     Ok(())
+}
+
+/// The text of a panic payload (`&str` or `String`), else a fixed fallback.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic")
+}
+
+/// One wake-thread tick under `catch_unwind` (A1): a panic is logged with its payload, every
+/// time (#97 L1), and the loop goes on without mail (the newest code here); STOP enforcement
+/// runs first on every tick, so it continues. `before` runs inside the guard (a test seam).
+/// False when the REPL is gone and the thread should end.
+#[allow(clippy::too_many_arguments)]
+fn guarded_tick(
+    proactive: &mut Proactive,
+    turn_running: &AtomicBool,
+    sender: &Sender<PlainInput>,
+    token: &CancellationToken,
+    seen: &mut StopSeen,
+    now: Instant,
+    before: impl FnOnce(),
+    log: &mut dyn FnMut(String),
+) -> bool {
+    let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        before();
+        wake_tick(proactive, turn_running, sender, token, seen, now)
+    }));
+    match tick {
+        Ok(Ok(())) => true,
+        Ok(Err(())) => false,
+        Err(payload) => {
+            let off = if proactive.mail.take().is_some() {
+                "; mail wake off"
+            } else {
+                ""
+            };
+            // One line: a payload with newlines would otherwise span several.
+            let msg = panic_text(&*payload).replace(['\n', '\r'], " ");
+            let panics = &mut seen.panics;
+            let repeat = panics.last.as_deref() == Some(msg.as_str());
+            if !repeat {
+                log(format!(
+                    "chela: [proactive] wake thread panicked: {msg}{off}"
+                ));
+                *panics = PanicLog {
+                    last: Some(msg),
+                    held: 0,
+                    logged_at: Some(now),
+                };
+            } else {
+                panics.held += 1;
+                let due = panics
+                    .logged_at
+                    .is_none_or(|at| now.saturating_duration_since(at) >= PANIC_REPEAT_EVERY);
+                if due {
+                    log(format!(
+                        "chela: [proactive] wake thread panicked again x{}: {msg}",
+                        panics.held
+                    ));
+                    panics.held = 0;
+                    panics.logged_at = Some(now);
+                }
+            }
+            true
+        }
+    }
 }
 
 /// The `chela-wake` thread; it never reads stdin (#836 AC-8).
@@ -629,22 +712,22 @@ pub(crate) fn spawn_wake_thread(
             let mut seen = StopSeen {
                 level: Stop::None,
                 cancelled: false,
+                panics: PanicLog::default(),
             };
             loop {
-                // A1: a panic is logged and the loop goes on without mail (the newest
-                // code here); STOP enforcement runs first on every tick, so it continues.
-                let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let now = Instant::now();
-                    wake_tick(&proactive, &turn_running, &sender, &token, &mut seen, now)
-                }));
-                match tick {
-                    Ok(Ok(())) => {}
-                    Ok(Err(())) => return,
-                    Err(_) => {
-                        if proactive.mail.take().is_some() {
-                            elog!("chela: [proactive] wake thread panicked; mail wake off");
-                        }
-                    }
+                let now = Instant::now();
+                let go_on = guarded_tick(
+                    &mut proactive,
+                    &turn_running,
+                    &sender,
+                    &token,
+                    &mut seen,
+                    now,
+                    || {},
+                    &mut |line| elog!("{line}"),
+                );
+                if !go_on {
+                    return;
                 }
                 std::thread::sleep(POLL);
             }
@@ -770,11 +853,7 @@ impl Drop for LedgerWatch {
         self.closer.close();
         if let Some(handle) = self.handle.take() {
             if let Err(payload) = handle.join() {
-                let msg = payload
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("unknown panic");
+                let msg = panic_text(&*payload);
                 elog!("chela: [proactive] ledger watch thread panicked: {msg}");
             }
         }
@@ -835,7 +914,7 @@ pub(crate) fn spawn_ledger_watch(
                             return;
                         }
                         if std::mem::replace(&mut pending_offer, false) {
-                            thread_hub.offer(WakeSource::Ledger);
+                            let _ = thread_hub.offer(WakeSource::Ledger); // #166: result ignored on purpose, behaviour unchanged
                         }
                         let action = match thread_hooks.clock(clock.now_ms()) {
                             Ok(now_ms) => trigger.poll_with_activity(now, now_ms, activity, || {
@@ -921,7 +1000,8 @@ pub(crate) fn spawn_ledger_watch(
                                             );
                                             }
                                             if moved > 0 {
-                                                thread_hub.offer(WakeSource::Ledger);
+                                                let _ = thread_hub.offer(WakeSource::Ledger);
+                                                // #166: result ignored on purpose, behaviour unchanged
                                             }
                                         }
                                     }
@@ -984,6 +1064,7 @@ pub(crate) fn spawn_halt_thread(
             let mut seen = StopSeen {
                 level: Stop::None,
                 cancelled: false,
+                panics: PanicLog::default(),
             };
             loop {
                 halt_tick(&unarmed, &turn_running, &token, &mut seen);
@@ -1582,6 +1663,7 @@ mod tests {
         StopSeen {
             level: Stop::None,
             cancelled: false,
+            panics: PanicLog::default(),
         }
     }
 
@@ -2090,7 +2172,7 @@ mod tests {
     fn no_nudge_mid_turn_and_one_outstanding() {
         let home = tempfile::tempdir().expect("tmp");
         let p = proactive(home.path(), None);
-        p.hub.offer(WakeSource::BackgroundDone);
+        let _ = p.hub.offer(WakeSource::BackgroundDone);
         let (tx, rx) = mpsc::channel();
         let running = AtomicBool::new(true);
         let mut seen = idle_seen();
@@ -2152,12 +2234,108 @@ mod tests {
         assert_eq!(event.sources, [WakeSource::Mail]);
     }
 
+    /// #97 L1 + M1: a panic in the wake tick is caught and its payload logged (also when mail
+    /// is already off: see the repeated test), mail goes off, and the loop goes on (STOP still enforced).
+    #[test]
+    fn wake_tick_panic_is_caught_and_payload_logged_each_time() {
+        let home = tempfile::tempdir().expect("tmp");
+        let path = home.path().join("s.db");
+        let store = SessionStore::open_or_create(&path, "m", "/w").expect("store");
+        let status = Arc::new(Mutex::new(MailStatus::default()));
+        let poll = MailPoll::new(status, store.mail_probe().expect("probe"));
+        let mut p = proactive(home.path(), None);
+        p.mail = Some(Arc::new(Mutex::new(poll)));
+        let (tx, _rx) = mpsc::channel();
+        let (running, token, now) = (
+            AtomicBool::new(false),
+            CancellationToken::new(),
+            Instant::now(),
+        );
+        let mut seen = idle_seen();
+        let mut lines = Vec::new();
+        for _ in 0..2 {
+            let go_on = guarded_tick(
+                &mut p,
+                &running,
+                &tx,
+                &token,
+                &mut seen,
+                now,
+                || panic!("boom {}", 7),
+                &mut |l| lines.push(l),
+            );
+            assert!(go_on, "a panic does not end the thread");
+        }
+        assert!(p.mail.is_none(), "mail wake is off");
+        assert_eq!(
+            lines,
+            ["chela: [proactive] wake thread panicked: boom 7; mail wake off"],
+            "the identical repeat is held back (round 2)"
+        );
+        // No panic: the tick runs normally.
+        let quiet = |_: String| panic!("no log without a panic");
+        let mut quiet = quiet;
+        assert!(guarded_tick(
+            &mut p,
+            &running,
+            &tx,
+            &token,
+            &mut seen,
+            now,
+            || {},
+            &mut quiet
+        ));
+    }
+
+    /// #166 round 2 (M-1): a panic that repeats every tick logs once; identical repeats are
+    /// summarised at most once per `PANIC_REPEAT_EVERY`; a new payload logs at once; a
+    /// payload is one line.
+    #[test]
+    fn repeated_wake_tick_panic_logs_once_then_bounded_summaries() {
+        let home = tempfile::tempdir().expect("tmp");
+        let mut p = proactive(home.path(), None);
+        let (tx, _rx) = mpsc::channel();
+        let (running, token, t0) = (
+            AtomicBool::new(false),
+            CancellationToken::new(),
+            Instant::now(),
+        );
+        let mut seen = idle_seen();
+        let mut lines = Vec::new();
+        let mut tick = |at: Duration, msg: &'static str, lines: &mut Vec<String>| {
+            let go_on = guarded_tick(
+                &mut p,
+                &running,
+                &tx,
+                &token,
+                &mut seen,
+                t0 + at,
+                || panic!("{msg}"),
+                &mut |l| lines.push(l),
+            );
+            assert!(go_on);
+        };
+        // 600 ticks of 250 ms = 150 s of the same panic.
+        for k in 0..600 {
+            tick(Duration::from_millis(250 * k), "boom", &mut lines);
+        }
+        assert_eq!(lines.len(), 3, "first + one summary per 60 s: {lines:?}");
+        assert!(lines[0].ends_with("panicked: boom"), "{lines:?}");
+        assert!(lines[1].contains("again x"), "{lines:?}");
+        tick(Duration::from_secs(151), "other", &mut lines);
+        assert_eq!(lines.len(), 4);
+        assert!(lines[3].ends_with("panicked: other"), "{lines:?}");
+        tick(Duration::from_secs(152), "two\nlines", &mut lines);
+        assert!(lines[4].ends_with("panicked: two lines"), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains('\n')));
+    }
+
     /// T8 (B8) thread part: with a STOP file one nudge per STOP period.
     #[test]
     fn stop_period_nudges_once() {
         let home = tempfile::tempdir().expect("tmp");
         let p = proactive(home.path(), None);
-        p.hub.offer(WakeSource::BackgroundDone);
+        let _ = p.hub.offer(WakeSource::BackgroundDone);
         let stop = write_stop(home.path(), "STOP", "");
         let (tx, rx) = mpsc::channel();
         let idle = AtomicBool::new(false);
@@ -2475,7 +2653,7 @@ mod tests {
     fn latched_hard_holds_wakes() {
         let home = tempfile::tempdir().expect("tmp");
         let (p, _bg) = halting(home.path());
-        p.hub.offer(WakeSource::BackgroundDone);
+        let _ = p.hub.offer(WakeSource::BackgroundDone);
         let (tx, rx) = mpsc::channel();
         let (idle, token, now) = (
             AtomicBool::new(false),
@@ -2579,7 +2757,7 @@ mod tests {
     fn waiting_line_runs_before_the_wake() {
         let hub = WakeHub::new(MIN_WAKE_GAP);
         hub.arm();
-        hub.offer(WakeSource::BackgroundDone);
+        let _ = hub.offer(WakeSource::BackgroundDone);
         let (tx, rx) = mpsc::channel();
         let paste = "line one\nline two\n/steer not a command".to_string();
         tx.send(PlainInput::Line(paste.clone())).expect("send");
@@ -2871,7 +3049,7 @@ mod tests {
     fn pending_hub() -> (WakeHub, Instant) {
         let hub = WakeHub::new(MIN_WAKE_GAP);
         hub.arm();
-        hub.offer(WakeSource::BackgroundDone);
+        let _ = hub.offer(WakeSource::BackgroundDone);
         (hub, Instant::now())
     }
 
@@ -3006,7 +3184,7 @@ mod tests {
     fn wake_tick_no_nudge_while_held_and_stop_change_still_nudges() {
         let home = tempfile::tempdir().expect("tmp");
         let p = proactive(home.path(), None);
-        p.hub.offer(WakeSource::BackgroundDone);
+        let _ = p.hub.offer(WakeSource::BackgroundDone);
         p.goal_held.store(true, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         let idle = AtomicBool::new(false);
@@ -3659,7 +3837,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(task_status(&store, id), "leased");
         let started = Instant::now();
-        hub.offer(WakeSource::Mail);
+        let _ = hub.offer(WakeSource::Mail);
         let limit = chela_kernel::wake::WATCH_MIN + Duration::from_secs(3);
         while task_status(&store, id) != "queued" {
             assert!(

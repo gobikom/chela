@@ -63,7 +63,15 @@ struct MailEntry {
 
 /// A turn-path line on stderr; a closed stderr is ignored, never a panic (#97).
 fn warn(line: std::fmt::Arguments<'_>) {
+    #[cfg(test)]
+    WARNED.with(|w| w.borrow_mut().push(line.to_string()));
     let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: the lines `warn` wrote on this thread.
+    static WARNED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(crate) struct Inbound {
@@ -162,10 +170,15 @@ impl Inbound {
         self.publish(true);
     }
 
-    /// Message ids restart after a reset, so no entry may outlive it (B26).
-    pub(crate) fn reset(&mut self) {
-        self.unacked.clear();
+    /// Message ids restart after a reset, so no entry may outlive it (B26). #97 L4: an entry
+    /// that loses its claim this way is charged one attempt, like an audit loss (R4.1), so a
+    /// row that keeps being dropped by resets still reaches `poisoned`.
+    pub(crate) fn reset(&mut self, mut store: Option<&mut SessionStore>) {
+        let lost = std::mem::take(&mut self.unacked);
         self.reoffer.clear();
+        for entry in lost {
+            self.charge(entry.mail_id, store.as_deref_mut());
+        }
         self.publish(true);
     }
 
@@ -296,6 +309,7 @@ impl Inbound {
             saved = save(store, session, &[], &*self.clock);
         } else if self.fault.clock && self.clock.now_ms().is_ok() {
             self.fault.clock = false;
+            warn(format_args!("[chela] ledger clock recovered"));
         }
         let acked = match saved {
             Ok(acked) => acked,
@@ -801,6 +815,36 @@ mod tests {
         h.turn(vec![Step::Text]).unwrap();
         assert_eq!(h.shown(m), 1);
         assert_eq!(h.delivered(m), h.carrying(m).first().copied());
+    }
+
+    /// #97 L4: a reset drops the unacked mail message, so the row loses its claim and is
+    /// charged one attempt (R4.1), once; a reset with nothing unacked charges nothing.
+    #[test]
+    fn reset_charges_unacked_entry_once() {
+        let mut h = h();
+        h.sql(FAIL_SAVES);
+        let m = h.put("hello");
+        h.turn(vec![Step::Text]).unwrap();
+        assert_eq!(h.row(m).attempts, 0);
+        h.rt.reset().unwrap();
+        assert_eq!((h.row(m).attempts, h.row(m).state), (1, MailState::Pending));
+        h.rt.reset().unwrap();
+        assert_eq!(h.row(m).attempts, 1, "nothing left to charge");
+    }
+
+    /// #97 L1: the clock fault's clearing is logged like the pull fault's.
+    #[test]
+    fn clock_fault_clear_is_logged() {
+        let mut h = h();
+        h.rt.mail.clock = Box::new(Clock(false));
+        h.put("hello");
+        h.turn(vec![Step::Text]).unwrap();
+        assert!(h.status().fault.clock);
+        h.rt.mail.clock = Box::new(Clock(true));
+        WARNED.with(|w| w.borrow_mut().clear());
+        h.rt.archive_completed_task(TaskOutcome::Done);
+        let seen = WARNED.with(|w| w.borrow().join("\n"));
+        assert!(seen.contains("ledger clock recovered"), "{seen:?}");
     }
 
     /// B31/B32: compaction (summarised, or the summariser failed) drops the unacked mail
