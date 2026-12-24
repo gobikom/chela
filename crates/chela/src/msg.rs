@@ -136,12 +136,7 @@ pub fn run(options: MsgOptions) -> ExitCode {
     let r = crate::sessions::load_session_redactor(&mut err);
     let dir = std::env::current_dir();
     let cwd = match resolve_cwd(dir, &options) {
-        Ok((cwd, note)) => {
-            if let Some(note) = note {
-                say(&r, &mut err, &note);
-            }
-            cwd
-        }
+        Ok(cwd) => cwd,
         Err(msg) => {
             say(&r, &mut err, &msg);
             return ExitCode::TaskFailed;
@@ -162,26 +157,16 @@ fn default_sender(env: &str) -> &str {
     }
 }
 
-/// The cwd for this command, plus a note to print. `--all-cwd` reads need none. An unreadable
-/// cwd is an error (never an empty scope). A scoped read whose cwd does not canonicalize is an
-/// error too, as in `chela tasks` (never a raw-path scope that can list 0 rows with exit 0).
-/// `send` still records the raw path with a note: refusing it is chela#166 99.3, undecided.
-fn resolve_cwd(
-    dir: std::io::Result<PathBuf>,
-    o: &MsgOptions,
-) -> Result<(String, Option<String>), String> {
-    let is_send = matches!(o.command, Command::Send(..));
-    if !is_send && o.all_cwd {
-        return Ok((String::new(), None));
+/// The cwd for this command. `--all-cwd` reads need none (`send` always records one). An
+/// unreadable cwd is an error (never an empty scope), and so is one that does not canonicalize,
+/// as in `chela tasks`: no command records or scopes to a raw path (chela#166 99.3).
+fn resolve_cwd(dir: std::io::Result<PathBuf>, o: &MsgOptions) -> Result<String, String> {
+    if o.all_cwd && !matches!(o.command, Command::Send(..)) {
+        return Ok(String::new());
     }
     let dir = dir.map_err(|e| format!("chela msg: cannot read the current directory: {e}"))?;
     match ledger::canonical_cwd(&dir) {
-        Ok(canonical) => Ok((canonical.as_str().to_owned(), None)),
-        Err(e) if is_send => {
-            let note = format!("chela msg: cannot canonicalize {} ({e})", dir.display());
-            let note = format!("{note}; scoping to the raw path");
-            Ok((dir.to_string_lossy().into_owned(), Some(note)))
-        }
+        Ok(canonical) => Ok(canonical.as_str().to_owned()),
         Err(e) => Err(format!(
             "chela msg: cannot resolve the current directory: {e}"
         )),
@@ -818,7 +803,8 @@ mod tests {
     }
 
     /// 162-151.2: a scoped read refuses an unresolvable cwd like `chela tasks`; `--all-cwd`
-    /// reads need no cwd; `send` keeps the noted raw-path fallback (99.3 is undecided).
+    /// reads need no cwd. 166-99.3: `send` refuses it too (no raw-path fallback); `send` needs
+    /// a cwd even with `--all-cwd`, as it records one.
     #[test]
     fn resolve_cwd_rules() {
         let gone = || Ok(PathBuf::from("/chela-no-such-dir-p9a/x"));
@@ -829,23 +815,19 @@ mod tests {
             let e = resolve_cwd(denied(), &opts(line)).unwrap_err();
             has(&e, "chela msg: cannot read the current directory: denied");
             let all = format!("{line} --all-cwd");
-            assert_eq!(
-                resolve_cwd(denied(), &opts(&all)),
-                Ok((String::new(), None))
-            );
-            assert_eq!(resolve_cwd(gone(), &opts(&all)), Ok((String::new(), None)));
+            assert_eq!(resolve_cwd(denied(), &opts(&all)), Ok(String::new()));
+            assert_eq!(resolve_cwd(gone(), &opts(&all)), Ok(String::new()));
         }
-        let (cwd, note) = resolve_cwd(gone(), &opts("send --to s x")).unwrap();
-        assert_eq!(cwd, "/chela-no-such-dir-p9a/x");
-        has(&note.unwrap(), "; scoping to the raw path");
-        has(
-            &resolve_cwd(denied(), &opts("send --to s --all-cwd x")).unwrap_err(),
-            "cannot read the current directory",
-        );
+        for line in ["send --to s x", "send --to s --all-cwd x"] {
+            let e = resolve_cwd(gone(), &opts(line)).unwrap_err();
+            has(&e, "chela msg: cannot resolve the current directory: ");
+            let e = resolve_cwd(denied(), &opts(line)).unwrap_err();
+            has(&e, "chela msg: cannot read the current directory: denied");
+        }
         let here = std::env::current_dir().unwrap();
-        let (cwd, note) = resolve_cwd(Ok(here.clone()), &opts("list")).unwrap();
+        let cwd = resolve_cwd(Ok(here.clone()), &opts("list")).unwrap();
         let want = ledger::canonical_cwd(&here).unwrap();
-        assert_eq!((cwd.as_str(), note), (want.as_str(), None));
+        assert_eq!(cwd.as_str(), want.as_str());
     }
 
     #[test]
