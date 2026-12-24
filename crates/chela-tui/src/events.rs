@@ -83,7 +83,7 @@ const OUTPUT_ROWS: usize = 200;
 /// #457: what a closed session's exit code (or last error) means, and the next command.
 pub fn closing_hint(exit: Option<i64>, error_code: &str) -> Option<&'static str> {
     match exit {
-        Some(2) => Some("denied by policy — the session is saved; see chela help options (--sandbox, --policy), then chela --continue"),
+        Some(2) => Some("denied by policy — the session is saved. Start again with: chela-tui --continue --sandbox workspace-write"),
         Some(3) => Some(NO_SIGN_IN),
         Some(4) => Some("context is full — start again with chela --continue and /compact"),
         _ if error_code == "provider_auth" => Some(NO_SIGN_IN),
@@ -311,13 +311,19 @@ pub fn glyph(unicode: &'static str, fallback: &'static str) -> &'static str {
     }
 }
 
-/// One-line summary of a tool's input (chela sends it as a JSON *string*, spike F7).
-fn tool_summary(input: Option<&Value>) -> String {
-    let parsed = match input {
+/// A tool's input or output as a JSON document: chela sends it as a JSON *string*; text
+/// that is not JSON is `Null`.
+fn json_doc(field: Option<&Value>) -> Value {
+    match field {
         Some(Value::String(raw)) => serde_json::from_str(raw).unwrap_or(Value::Null),
         Some(v) => v.clone(),
         None => Value::Null,
-    };
+    }
+}
+
+/// One-line summary of a tool's input (chela sends it as a JSON *string*, spike F7).
+fn tool_summary(input: Option<&Value>) -> String {
+    let parsed = json_doc(input);
     // #454: a skill call is named by its skill, a sub-agent call by its type and task.
     let one = |key: &str| {
         let text = crate::scrub::scrub(&sanitize(parsed.get(key)?.as_str()?.to_string()));
@@ -557,8 +563,33 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         }
         "tool_result" => {
             live.tool = None;
-            let out = str_of(&v, "output");
             let is_error = v.get("is_error").and_then(Value::as_bool) == Some(true);
+            let doc = json_doc(v.get("output"));
+            // The `agent` tool answers with a JSON round report: say what it started.
+            if let Some(spawned) = doc["spawned"].as_array() {
+                let plural = if spawned.len() == 1 { "" } else { "s" };
+                let refused = match doc["refused"].as_array().map_or(0, Vec::len) {
+                    0 => String::new(),
+                    n => format!(", {n} refused"),
+                };
+                let text = format!(
+                    "  {}  {} helper{plural} started{refused}",
+                    glyph("⎿", "L"),
+                    spawned.len()
+                );
+                return vec![vec![s(text, if is_error { fg(Color::Red) } else { dim() })]];
+            }
+            // `bash` answers with a JSON envelope: the command's own text is what is shown
+            // (stdout, else stderr), through `str_of` like every other output.
+            let out = if doc["stdout"].is_string() {
+                let text = Some(str_of(&doc, "stdout")).filter(|t| !t.trim().is_empty());
+                let text = text.unwrap_or_else(|| str_of(&doc, "stderr"));
+                Some(text)
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "(no output)".to_string())
+            } else {
+                str_of(&v, "output")
+            };
             if !is_error && (width as usize) < 100 && looks_like_diff(&out) {
                 let n = out.lines().count();
                 live.last_collapsed_diff = Some(diff_lines(&out));
@@ -2060,6 +2091,12 @@ mod tests {
             &mut live,
         );
         assert_eq!(plain(&agent), "● agent Explore · count lines");
+        // Every field of the tool's schema present: only the type and the task are shown.
+        let full = serde_json::json!({"subagent_type":"Explore","description":"Count lines in notes",
+            "prompt":"notice: count them","run_in_background":true,"model":"m","timeout_secs":5,"items":["a"]});
+        let full = serde_json::json!({"type":"tool_call","id":"4","name":"agent","input":full.to_string()});
+        let full = line(&full.to_string(), &mut live);
+        assert_eq!(plain(&full), "● agent Explore · Count lines in notes");
         let bare = line(
             r#"{"type":"tool_call","id":"3","name":"agent","input":{"subagent_type":"Explore","description":""}}"#,
             &mut live,
@@ -2121,6 +2158,88 @@ mod tests {
         assert!(live.last_output.is_some() && live.last_collapsed_diff.is_none());
     }
 
+    /// A `bash` result is a JSON envelope: the row and ctrl+o show the command's own text.
+    #[test]
+    fn tool_result_bash_envelope_shows_stdout_then_stderr() {
+        let _guard = display_test_lock();
+        let ghp = format!("ghp_{}", "A".repeat(36));
+        let mut live = Live::default();
+        let result = |doc: Value, live: &mut Live| {
+            let event = serde_json::json!({"type":"tool_result","id":"1","output":doc.to_string()});
+            plain(&apply(&event.to_string(), live, 200))
+        };
+        let both = serde_json::json!({"stdout":format!("3 notes.txt\n{ghp}\n\u{1b}[31mred\n"),
+            "stderr":"warn\n","interrupted":false,"sandboxStatus":{"enabled":true}});
+        assert_eq!(
+            result(both, &mut live),
+            "  ⎿  3 notes.txt  (+2 lines · ctrl+o)"
+        );
+        let kept = plain(live.last_output.as_deref().expect("kept"));
+        assert_eq!(
+            kept,
+            "    3 notes.txt    [REDACTED:github-token]    [31mred"
+        );
+        let one = serde_json::json!({"stdout":"only\n","stderr":"ignored\n"});
+        assert_eq!(result(one, &mut live), "  ⎿  only");
+        let err_only = serde_json::json!({"stdout":"","stderr":"boom\nmore\n"});
+        assert_eq!(
+            result(err_only, &mut live),
+            "  ⎿  boom  (+1 lines · ctrl+o)"
+        );
+        assert_eq!(
+            plain(live.last_output.as_deref().expect("kept")),
+            "    boom    more"
+        );
+        live.last_output = None;
+        for empty in [
+            serde_json::json!({"stdout":"","stderr":""}),
+            serde_json::json!({"stdout":"\n"}),
+        ] {
+            assert_eq!(result(empty, &mut live), "  ⎿  (no output)");
+            assert!(live.last_output.is_none());
+        }
+        // A diff printed by a command collapses like any other diff.
+        let diff = serde_json::json!({"stdout":"--- a\n+++ b\n+x\n-y\n","stderr":""});
+        let event = serde_json::json!({"type":"tool_result","id":"1","output":diff.to_string()});
+        assert!(plain(&apply(&event.to_string(), &mut live, 80)).contains("collapsed (4 lines)"));
+        // Not an envelope: other JSON and plain text are shown as sent.
+        let other = serde_json::json!({"stdout":7,"k":"v"});
+        assert_eq!(result(other.clone(), &mut live), format!("  ⎿  {other}"));
+        let event = r#"{"type":"tool_result","id":"1","output":"plain {text\nsecond"}"#;
+        let row = plain(&apply(event, &mut live, 200));
+        assert_eq!(row, "  ⎿  plain {text  (+1 lines · ctrl+o)");
+    }
+
+    /// The `agent` tool's round report is a count, not raw JSON, and keeps nothing to open.
+    #[test]
+    fn tool_result_agent_round_report_is_a_count() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        let mut result = |doc: Value, err: bool| {
+            let event = serde_json::json!({"type":"tool_result","id":"1","output":doc.to_string(),"is_error":err});
+            apply(&event.to_string(), &mut live, 200)
+        };
+        let one = serde_json::json!({"proposed":[],"refused":[],"round_id":"call_1",
+            "spawned":[{"agent_id":"call_1#0","status":"running"}]});
+        assert_eq!(plain(&result(one, false)), "  ⎿  1 helper started");
+        let mixed = serde_json::json!({"round_id":"r","spawned":[{},{}],"refused":[{"why":"x"}]});
+        let row = result(mixed, true);
+        assert_eq!(plain(&row), "  ⎿  2 helpers started, 1 refused");
+        assert_eq!(row[0][0].style.fg, Some(Color::Red));
+        let none = serde_json::json!({"spawned":[],"refused":[{},{}],"proposed":[]});
+        assert_eq!(
+            plain(&result(none, false)),
+            "  ⎿  0 helpers started, 2 refused"
+        );
+        // `spawned` that is not a list is not a round report.
+        let other = serde_json::json!({"spawned":"yes"});
+        assert_eq!(
+            plain(&result(other.clone(), false)),
+            format!("  ⎿  {other}")
+        );
+        assert!(live.last_output.is_none());
+    }
+
     /// #456 V14: the kept output is capped, and says how much it left out.
     #[test]
     fn tool_result_kept_output_is_capped_and_scrubbed() {
@@ -2146,7 +2265,7 @@ mod tests {
     fn closing_hint_names_the_next_step_for_known_exits() {
         assert!(closing_hint(Some(2), "")
             .unwrap()
-            .contains("denied by policy"));
+            .ends_with("chela-tui --continue --sandbox workspace-write"));
         assert!(closing_hint(Some(2), "provider_auth")
             .unwrap()
             .contains("policy"));
