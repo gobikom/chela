@@ -357,6 +357,29 @@ fn signed_out_chat_on_a_terminal_names_the_next_step() {
     assert_eq!(stdout, "");
 }
 
+/// chela#459: the next step is for a sign-in failure only. A text chat on a terminal that
+/// stops for another reason (a missing `--cwd`, exit 10) prints its cause and nothing more.
+#[test]
+fn another_startup_failure_on_a_terminal_names_no_next_step() {
+    let args = [
+        "--interactive",
+        "--output-format",
+        "text",
+        "--cwd",
+        "does-not-exist",
+    ];
+    let (root, mut cmd) = signed_out("cwd", &args);
+    cmd.env("CHELA_MODEL", "claude-opus-5")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock");
+    let (code, stderr, _) = with_pty(cmd, true);
+    let _ = std::fs::remove_dir_all(root);
+    assert_eq!(code, Some(10), "{stderr}");
+    assert!(
+        stderr.contains("❌ startup failed (exit code 10): [bad_cwd]") && !stderr.contains(NEXT),
+        "{stderr}"
+    );
+}
+
 /// chela#459 V10: the same start with stderr piped is unchanged, and so are a one-shot run and
 /// a stream-json chat with stderr a terminal.
 #[test]

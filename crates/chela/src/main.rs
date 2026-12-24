@@ -586,7 +586,8 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             {
                 if options.approval_channel {
                     if let Err(message) = session_mode::harden_for_approval_channel() {
-                        return usage_failure(&message);
+                        let json = options.output_format == OutputFormat::StreamJson;
+                        return usage_failure(&message, json.then_some("stream-json"));
                     }
                 }
                 exit(run_interactive(options))
@@ -646,7 +647,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         }
         Err(message) => {
             let bin_refusal = |tail: &str| {
-                // Only this flag's trust refusals: the operator path in them is sanitised here.
+                // Text that carries an operator-given path or argument is sanitised here.
                 let mut note = Vec::new();
                 sessions::load_session_redactor(&mut note).one_line_safe(tail)
             };
@@ -662,7 +663,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 || (args.first().is_some_and(|arg| arg == "supervisor")
                     && message.starts_with("chela supervisor: queue prefix "))
             {
-                eprintln!("{message}");
+                eprintln!("{}", bin_refusal(&message));
                 return exit(ExitCode::PolicyBlock);
             }
             if args.first().is_some_and(|arg| arg == "supervisor")
@@ -745,7 +746,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 stderr_line(kind, &message);
                 exit(fail(&build_emitter(format).emitter, code, kind, &message))
             } else {
-                usage_failure(&message)
+                usage_failure(&message, requested_format.as_deref())
             }
         }
     }
@@ -766,20 +767,24 @@ fn refuse_unsupported_mode(mode: &str) -> ProcessExitCode {
     exit(ExitCode::PolicyBlock)
 }
 
-fn usage_failure(message: &str) -> ProcessExitCode {
+fn usage_failure(message: &str, requested_format: Option<&str>) -> ProcessExitCode {
     // A terminal gets the reason, a suggestion and a pointer; a pipe gets the full help.
     eprint!(
         "{}",
         terminal_ux::usage_report(message, USAGE, std::io::stderr().is_terminal())
     );
-    // chela#460: nobody parses a terminal; the two JSON lines below are for a consumer.
-    if std::io::stdout().is_terminal() {
-        return exit(ExitCode::Internal);
-    }
     // Emit a terminal error event so a stream-parsing consumer gets a
     // structured signal rather than an empty stdout + exit code (chela#116 item 2).
     // Parse errors happen before format is resolved — use stream-json (safe default).
-    let EmitterConfig { emitter, .. } = build_emitter(OutputFormat::StreamJson);
+    // chela#460: nobody parses a terminal, so there the event goes to the event log alone,
+    // unless stream-json was asked for by name.
+    let quiet = std::io::stdout().is_terminal() && requested_format != Some("stream-json");
+    let format = if quiet {
+        OutputFormat::Text
+    } else {
+        OutputFormat::StreamJson
+    };
+    let EmitterConfig { emitter, .. } = build_emitter(format);
     exit(fail(&emitter, ExitCode::Internal, "usage", message))
 }
 

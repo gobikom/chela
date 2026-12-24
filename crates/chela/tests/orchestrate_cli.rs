@@ -1246,6 +1246,24 @@ fn orchestrate_failed_dispatch_progress_says_finished() {
     );
 }
 
+/// chela#461: the unknown argument is echoed on one line: a newline or an escape sequence in
+/// it does not start a second line or reach the terminal raw.
+#[test]
+fn orchestrate_unknown_argument_is_one_safe_line() {
+    let sb = Sandbox::new();
+    let (code, out, err) = sb.run(&["orchestrate", "--batch", "x.json", "bad\narg\x1b[31m"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.starts_with("chela orchestrate: unknown argument: bad"),
+        "{err}"
+    );
+    assert_eq!(err.lines().count(), 1, "{err:?}");
+    assert!(!err.contains('\x1b') && err.contains("arg"), "{err:?}");
+    let (_, _, plain) = sb.run(&["orchestrate", "--batch", "x.json", "--model", "y"]);
+    assert_eq!(plain, "chela orchestrate: unknown argument: --model\n");
+}
+
 /// chela#461 V18, V19: the report shows the stored one-line cause next to the reason, in text
 /// and as `latest_detail`; a credential in it is redacted; no stored result, or a finished
 /// task, is `null`.

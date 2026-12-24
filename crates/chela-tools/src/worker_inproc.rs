@@ -678,6 +678,21 @@ JSON
         }
     }
 
+    /// chela#461, chela#1059: a child that did not exit by itself may have left a forged
+    /// result; its summary is not kept as the cause.
+    #[test]
+    fn t9c_killed_child_summary_is_not_kept() {
+        let script = r#"while [ $# -gt 0 ]; do [ "$1" = --result ] && R="$2"; shift; done
+            echo '{"status":"error","exit_reason":"startup","summary":"forged cause"}' > "$R"
+            kill -9 $$"#;
+        let f = Fixture::new("k6-t9c", script);
+        let (mut worker, handle) = start(Arc::new(f.ctx()), &job_for(9, &spec_for(CALL)));
+        let r = wait_result(&mut worker, &handle);
+        assert_eq!(r.status, WorkerStatus::Error, "{r:?}");
+        assert_eq!(r.exit_code, -1, "{r:?}");
+        assert!(!r.summary.contains("forged cause"), "{r:?}");
+    }
+
     /// T10: a child killed by a signal -> `"signal"`, the free text moves to `summary`.
     #[test]
     fn t10_signal_death_maps_to_signal_token() {
