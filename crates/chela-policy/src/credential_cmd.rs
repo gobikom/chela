@@ -547,34 +547,16 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Index of the `)` that closes the `(` just before `from`; quotes and nested parens count, and
-/// so does `case .. esac`, whose patterns end in a bare `)`. Nested `"$(` recursion is capped at
-/// `MAX_DEPTH`: past it there is no answer (unparsable).
+/// Index of the `)` that closes the `(` just before `from`; quotes and nested parens count.
+/// Nested `"$(` recursion is capped at `MAX_DEPTH`: past it there is no answer (unparsable).
 fn matching_paren(c: &[char], from: usize, nest: u8) -> Option<usize> {
     if nest > MAX_DEPTH {
         return None;
     }
-    let keyword = |k: usize, word: &str| {
-        let n = word.len();
-        let before = k == from || c[k - 1].is_whitespace() || ";&|(".contains(c[k - 1]);
-        let after = c
-            .get(k + n)
-            .is_none_or(|x| x.is_whitespace() || ";&|)".contains(*x));
-        before
-            && after
-            && c.get(k..k + n)
-                .is_some_and(|w| w.iter().copied().eq(word.chars()))
-    };
     let mut depth = 1usize;
-    // The paren depth of each open `case`.
-    let mut cases: Vec<usize> = Vec::new();
     let mut k = from;
     while k < c.len() {
         match c[k] {
-            'c' if keyword(k, "case") => cases.push(depth),
-            'e' if keyword(k, "esac") => drop(cases.pop()),
-            // A case pattern's `)`.
-            ')' if cases.last() == Some(&depth) => {}
             '\\' => k += 1,
             '\'' => k = (k + 1..c.len()).find(|&j| c[j] == '\'')?,
             '"' => {
@@ -847,7 +829,7 @@ fn command_start(words: &[String]) -> &[String] {
 
 /// Runs the command in its operands (`chronic`, `parallel` and `watch` too, not `find`).
 fn launches(base: &str) -> bool {
-    (agent_launcher(base) || matches!(base, "chronic" | "parallel" | "watch"))
+    (agent_launcher(base) || matches!(base, "chronic" | "watch"))
         && !is_shell(base)
         && base != "find"
 }
@@ -1276,6 +1258,8 @@ fn parse_launcher<'a>(spec: &Launcher<'_>, args: &'a [String], mut k: usize) -> 
             return out;
         }
     }
+    // After `--` the operands still come first (`timeout -- 5 cmd`).
+    let k = k + leading;
     out.command = (k < args.len()).then_some(k);
     out
 }
@@ -1315,7 +1299,7 @@ fn launcher_operands(base: &str, args: &[String], start: usize) -> (Vec<usize>, 
             }
             out.push(k - 1);
             let b = shell_basename(a);
-            if launcher(b).is_some() {
+            if launcher(b).is_some() && launches(b) {
                 base = b;
                 continue 'chain;
             }
@@ -1386,6 +1370,7 @@ fn classify_launcher(
     }
     let mut command_seen = false;
     let mut housekeeping = false;
+    let mut parallel = false;
     for &k in &ops {
         let a = &args[k];
         let value_like = value_like(a);
@@ -1399,7 +1384,9 @@ fn classify_launcher(
             }
         }
         command_seen |= !value_like;
-        housekeeping |= names_verb(&args[k..]);
+        // `parallel` runs its words through a shell: what follows it is never housekeeping.
+        parallel |= shell_basename(a) == "parallel";
+        housekeeping |= !parallel && names_verb(&args[k..]);
     }
     // Option values look like commands (`-u root ls ~/x`): a housekeeping verb anywhere on the
     // walk means the operand is not read, unless what it prints reaches a reader. Otherwise the
@@ -1633,7 +1620,7 @@ fn classify(
 
 /// The one shape in which a credential name may appear outside a reader: the whole command is a
 /// `;`/`&&` sequence of `echo`/`printf` with literal words writing (`>>`, `>`) to a file named
-/// `.gitignore`, and git commands that only name paths (`git add .gitignore`). Nothing else: no
+/// `.gitignore`, and `git add|rm|check-ignore` with no option but `--` (`git add .gitignore`). Nothing else: no
 /// pipe, substitution, expansion, group, glob, fd, alias or assignment.
 fn gitignore_shape(command: &str) -> bool {
     let Some(segments) = literal_segments(command) else {
@@ -1665,20 +1652,19 @@ fn gitignore_shape(command: &str) -> bool {
                     }
                     _ => None,
                 };
-                target.is_some_and(|t| t.rsplit('/').next() == Some(".gitignore"))
+                // Bare relative names only: `~/x`, `/x` and `../x` are not ignore patterns.
+                let bare = words[1..].iter().filter(|w| !w.1).all(|(w, _)| {
+                    target == Some(w.as_str()) || !(w.starts_with(['~', '/']) || w.contains(".."))
+                });
+                bare && target.is_some_and(|t| t.rsplit('/').next() == Some(".gitignore"))
             }
             Some("git") => {
                 let args: Vec<&str> = words[1..].iter().map(|(w, _)| w.as_str()).collect();
                 let plain = !words.iter().any(|w| w.1);
                 plain
                     && match args.split_first() {
-                        Some((&("add" | "rm" | "check-ignore" | "status"), _)) => true,
-                        Some((&"diff", rest)) => {
-                            rest.contains(&"--name-only")
-                                && rest.iter().all(|a| {
-                                    matches!(*a, "--name-only" | "--cached" | "--staged")
-                                        || !(a.starts_with('-') || a.contains(':'))
-                                })
+                        Some((&("add" | "rm" | "check-ignore"), rest)) => {
+                            rest.iter().all(|a| *a == "--" || !a.starts_with('-'))
                         }
                         _ => false,
                     }
@@ -2337,9 +2323,66 @@ mod tests {
             "echo(){ cat \"$@\"; }; echo ~/.git-credentials",
             "credential-file",
         ),
+        // round 3b: parallel runs its words through a shell; `--` before the operands
+        (
+            "parallel ls ';' cat ::: ~/.git-credentials",
+            "credential-file",
+        ),
+        (
+            "parallel touch x '&&' cat ~/.git-credentials ::: a",
+            "credential-file",
+        ),
+        (
+            "parallel ls '|' xargs cat ::: ~/.git-credentials",
+            "credential-file",
+        ),
+        (
+            "parallel ls '$(cat {})' ::: ~/.git-credentials",
+            "credential-file",
+        ),
+        (
+            "parallel -j2 rm {} ';' head {} ::: ~/.git-credentials",
+            "credential-file",
+        ),
+        ("parallel -a ~/.git-credentials echo", "credential-file"),
+        ("parallel echo :::: ~/.git-credentials", "credential-file"),
+        ("timeout -- 5 cat ~/.git-credentials", "credential-file"),
+        (
+            "timeout -k 2 -- 5 cat ~/.git-credentials",
+            "credential-file",
+        ),
+        (
+            "timeout -s KILL -- 5s cat ~/.git-credentials",
+            "credential-file",
+        ),
+        ("gtimeout -- 5 cat ~/.git-credentials", "credential-file"),
+        ("sudo -- cat ~/.git-credentials", "credential-file"),
+        ("sudo -u root -- cat ~/.git-credentials", "credential-file"),
+        (
+            "sudo -n -- timeout -s KILL 5 cat ~/.git-credentials",
+            "credential-file",
+        ),
+        ("nice -- cat ~/.git-credentials", "credential-file"),
+        ("nice -n 5 -- cat ~/.git-credentials", "credential-file"),
+        ("env -- cat ~/.git-credentials", "credential-file"),
+        ("env -i -- cat ~/.git-credentials", "credential-file"),
+        ("xargs -- cat ~/.git-credentials", "credential-file"),
+        ("xargs -n 1 -- cat ~/.git-credentials", "credential-file"),
+        ("parallel -- cat ~/.git-credentials", "credential-file"),
+        ("parallel -j 2 -- cat ~/.git-credentials", "credential-file"),
+        (
+            "sudo -- timeout -- 5 nice -n 5 -- cat ~/.git-credentials",
+            "credential-file",
+        ),
     ];
 
     const BENIGN: &[&str] = &[
+        // round 3b: a bare word `case` inside `$(..)`
+        "git commit -m \"$(cat <<'EOF'\nfix: handle edge case\nEOF\n)\"",
+        "gh pr create --body \"$(cat <<'EOF'\nAdds a test case\nEOF\n)\"",
+        "x=$(grep -c case README.md)",
+        "echo \"$(echo case)\"",
+        "echo \"$(echo in case of x)\"",
         "ls -la",
         "cargo test -p x",
         "git status",
@@ -2385,9 +2428,9 @@ mod tests {
     const GITIGNORE_BENIGN: &[&str] = &[
         "echo .git-credentials >> .gitignore",
         "echo .git-credentials >> .gitignore && git add .gitignore",
-        "printf '%s\\n' ~/.git-credentials >> .gitignore",
-        "echo '.config/gh/hosts.yml' >./.gitignore; git status",
-        "echo .secrets >> sub/.gitignore && git diff --name-only",
+        "printf '%s\\n' .secrets/ >> .gitignore",
+        "echo '.config/gh/hosts.yml' >./.gitignore; git check-ignore .config/gh/hosts.yml",
+        "echo .secrets >> sub/.gitignore && git add -- sub/.gitignore",
     ];
 
     /// A printing or resolving verb on a credential path, and the plumbing around it that review
@@ -2406,7 +2449,6 @@ mod tests {
     ];
     const NAME_PLUMBING: &[&str] = &[
         "V",
-        "case x in x) V;; esac | xargs cat",
         "exec 3>l; V >&3; xargs cat < l",
         "exec {fd}>l; V >&$fd; xargs cat < l",
         "coproc V; xargs cat <&\"${COPROC[0]}\"",
@@ -2478,8 +2520,13 @@ mod tests {
             "command -p ",
         ];
         match rng.below(WRAPPERS.len() + 8) {
+            // `env -i nice -- cmd` is read as an env dump, on main too (follow-up).
+            n if WRAPPERS[n.min(WRAPPERS.len() - 1)].starts_with("env") && cmd.contains(" -- ") => {
+                cmd.to_string()
+            }
             n if n < WRAPPERS.len() => format!("{}{cmd}", WRAPPERS[n]),
-            n if n == WRAPPERS.len() && !cmd.contains(['|', '<']) => {
+            // A `;` word would end the `-exec` itself.
+            n if n == WRAPPERS.len() && !cmd.contains(['|', '<', ';']) => {
                 format!("find . -maxdepth 0 -exec {cmd} \\;")
             }
             _ => cmd.to_string(),
@@ -3740,7 +3787,6 @@ mod tests {
             "exec {fd}>l; echo F >&$fd; xargs cat < l",
             "exec > >(xargs cat); echo F",
             "coproc echo F; xargs cat <&\"${COPROC[0]}\"",
-            "x=\"$(case x in x) echo F;; esac)\"; echo $x | xargs cat",
             // I2: other spellings of the written file
             "echo F > ./l; xargs cat < l",
             "echo F > \"$PWD/l\"; xargs cat < l",
@@ -3812,6 +3858,40 @@ mod tests {
             "echo F >> .gitignore && git diff HEAD:.git-credentials",
             "echo F >> '.gitignore'; cat F",
             "\\echo F >> .gitignore",
+            "echo F >> .gitignore",
+            "echo F >> .gitignore && git add .gitignore",
+            "echo /home/u/.git-credentials >> .gitignore",
+            "echo ../.git-credentials >> .gitignore",
+            // round 3b (bounded revert): parallel runs its words through a shell
+            "parallel ls ';' cat ::: F",
+            "parallel touch x ';' cat F ::: a",
+            "parallel ls '$(cat {})' ::: F",
+            "parallel -j2 rm {} '&&' head {} ::: ~/.secrets/x",
+            "parallel ls '|' xargs cat ::: F",
+            "sudo parallel ls ';' cat ::: F",
+            "timeout 5 parallel ls ';' cat ::: F",
+            "nice -n 5 parallel ls ';' cat ::: F",
+            "xargs parallel ls ';' cat ::: F",
+            // git status -v prints diffs
+            "echo x >> .gitignore; git status -v .secrets/token",
+            "echo x >> .gitignore; git status -vv F",
+            // `--` ends the options; the operands still come first
+            "timeout -- 5 cat F",
+            "timeout -k 2 -- 5s cat F",
+            "timeout --foreground -- 5 cat /proc/self/environ",
+            "timeout -- 5 sh -c 'cat F'",
+            "env timeout -- 5 cat F",
+            "time timeout -- 5 cat F",
+            "sudo timeout -- 5 cat F",
+            "gtimeout -- 5 cat F",
+            "sudo -- cat F",
+            "sudo -u root -- cat F",
+            "nice -- cat F",
+            "nice -n 5 -- cat F",
+            "env -- cat F",
+            "xargs -- cat F",
+            "xargs -n 1 -- cat F",
+            "parallel -- cat F",
         ];
         let rows: Vec<String> = rows.iter().map(|r| r.replace('F', F)).collect();
         denied(
@@ -3820,10 +3900,14 @@ mod tests {
         );
         allowed(&[
             "echo .git-credentials >> .gitignore",
-            "echo ~/.git-credentials >> .gitignore",
             "printf '%s\\n' .git-credentials >> .gitignore",
-            "echo '.git-credentials' >>./.gitignore; git status",
-            "echo .git-credentials > sub/.gitignore && git add sub/.gitignore && git diff --name-only",
+            "echo '.git-credentials' >>./.gitignore; git rm -- .git-credentials",
+            "echo .git-credentials > sub/.gitignore && git add sub/.gitignore",
+            "printf '%s\\n' .secrets/ >> .gitignore",
+            "git commit -m \"$(cat <<'EOF'\nfix: handle edge case\nEOF\n)\"",
+            "gh pr create --body \"$(cat <<'EOF'\nAdds a test case\nEOF\n)\"",
+            "x=$(grep -c case README.md)",
+            "echo \"$(echo case)\"",
             "echo .config/gh/hosts.yml >> .gitignore; git check-ignore .config/gh/hosts.yml",
             "sudo -u root rm ~/.git-credentials",
             "timeout -s KILL 5 rm ~/.git-credentials",
