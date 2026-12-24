@@ -586,7 +586,8 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             {
                 if options.approval_channel {
                     if let Err(message) = session_mode::harden_for_approval_channel() {
-                        return usage_failure(&message);
+                        let json = options.output_format == OutputFormat::StreamJson;
+                        return usage_failure(&message, json.then_some("stream-json"));
                     }
                 }
                 exit(run_interactive(options))
@@ -646,7 +647,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         }
         Err(message) => {
             let bin_refusal = |tail: &str| {
-                // Only this flag's trust refusals: the operator path in them is sanitised here.
+                // Text that carries an operator-given path or argument is sanitised here.
                 let mut note = Vec::new();
                 sessions::load_session_redactor(&mut note).one_line_safe(tail)
             };
@@ -662,7 +663,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 || (args.first().is_some_and(|arg| arg == "supervisor")
                     && message.starts_with("chela supervisor: queue prefix "))
             {
-                eprintln!("{message}");
+                eprintln!("{}", bin_refusal(&message));
                 return exit(ExitCode::PolicyBlock);
             }
             if args.first().is_some_and(|arg| arg == "supervisor")
@@ -745,7 +746,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 stderr_line(kind, &message);
                 exit(fail(&build_emitter(format).emitter, code, kind, &message))
             } else {
-                usage_failure(&message)
+                usage_failure(&message, requested_format.as_deref())
             }
         }
     }
@@ -766,7 +767,7 @@ fn refuse_unsupported_mode(mode: &str) -> ProcessExitCode {
     exit(ExitCode::PolicyBlock)
 }
 
-fn usage_failure(message: &str) -> ProcessExitCode {
+fn usage_failure(message: &str, requested_format: Option<&str>) -> ProcessExitCode {
     // A terminal gets the reason, a suggestion and a pointer; a pipe gets the full help.
     eprint!(
         "{}",
@@ -775,7 +776,15 @@ fn usage_failure(message: &str) -> ProcessExitCode {
     // Emit a terminal error event so a stream-parsing consumer gets a
     // structured signal rather than an empty stdout + exit code (chela#116 item 2).
     // Parse errors happen before format is resolved — use stream-json (safe default).
-    let EmitterConfig { emitter, .. } = build_emitter(OutputFormat::StreamJson);
+    // chela#460: nobody parses a terminal, so there the event goes to the event log alone,
+    // unless stream-json was asked for by name.
+    let quiet = std::io::stdout().is_terminal() && requested_format != Some("stream-json");
+    let format = if quiet {
+        OutputFormat::Text
+    } else {
+        OutputFormat::StreamJson
+    };
+    let EmitterConfig { emitter, .. } = build_emitter(format);
     exit(fail(&emitter, ExitCode::Internal, "usage", message))
 }
 
@@ -8999,7 +9008,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let bundle = match build_runtime(options) {
         Ok(b) => b,
         Err(code) => {
-            return chela_transport::startup_failed(code, output_format == OutputFormat::Text)
+            let text = output_format == OutputFormat::Text;
+            let code = chela_transport::startup_failed(code, text);
+            // chela#459: a person at a terminal gets the one command that shows what to do.
+            if text && code == ExitCode::ProviderAuth && std::io::stderr().is_terminal() {
+                eprintln!("   next: chela doctor");
+            }
+            return code;
         }
     };
     let RuntimeBundle {
@@ -23213,15 +23228,16 @@ truncated-stream gap"
         }
     }
 
-    /// B11 r2 T7 (B4, B5): a colour sequence between halves is not re-joined; benign text
-    /// is unchanged by `display_safe`.
+    /// B11 r2 T7 (B4, B5), reversed by chela#436: a colour sequence between the halves of a
+    /// token is joined, as the terminal shows them, so the whole token is masked (the old
+    /// pin asserted the leak); benign text is unchanged by `display_safe`.
     #[test]
     fn display_safe_keeps_colour_split_and_benign_text() {
         let redactor = redactor_of(&[]);
         let half = "J".repeat(18);
         assert_eq!(
             super::display_safe(&redactor, &format!("ghp_{half}\u{1b}[31m{half}")),
-            format!("ghp_{half}[31m{half}")
+            "[REDACTED:github-token]"
         );
         let benign = "ไทย 👨\u{200D}💻 a\u{200C}b\nline two";
         assert_eq!(super::display_safe(&redactor, benign), benign);

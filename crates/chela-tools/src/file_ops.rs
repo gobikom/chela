@@ -528,6 +528,14 @@ pub fn grep_search_with_ctx(
 /// file reachable by two in-root paths is listed once per path and each listing counts
 /// toward the 100 cap; the walk stops after [`GLOB_VISIT_BUDGET`] visits and then
 /// reports `truncated`.
+///
+/// Known leak (chela#157, 138.3; Low, security): a directory is listed BY PATH after it
+/// is resolved. If an in-root directory is swapped for a link to an outside directory in
+/// that window, the outside entries are listed; none of them is read or returned, but
+/// each one the pattern matches is counted in `skipped`. Over patterns the model
+/// chooses, that count can enumerate the names (and the number of entries) in an
+/// outside directory, not their contents. The fd-anchored walk that closes this is
+/// tracked under #115 / #136.
 #[cfg(test)]
 pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOutput> {
     glob_search_with_ctx(pattern, path, &ConfinementContext::workspace_only()?, None)
@@ -1221,43 +1229,46 @@ pub fn establish_mailbox_root(lexical: &Path) -> Result<PathBuf, String> {
 /// chela#131 A3: the ONE derivation of the default task-state root a session stores at
 /// startup (main.rs) — the chela home's parent (`CHELA_HOME`, else `$HOME/.chela`) plus
 /// `.task-state`, or `<scratch>/task-state` in hermetic mode. When the chela home does not
-/// resolve, the fallback parent (`$HOME`, else `/`) is used and the warning text comes back
-/// for the caller to print. Reply paths never call this: they take the stored mailbox root
-/// (chela#131 v3, [`ConfinementContext::mailbox_root`]).
+/// resolve to an absolute path, the fallback parent (`$HOME` if absolute, else `/`) is used
+/// AS the parent (chela#157: no `.parent()` over it, and never a relative root inside the
+/// cwd) and the warning text comes back for the caller to print. Reply paths never call
+/// this: they take the stored mailbox root (chela#131 v3, [`ConfinementContext::mailbox_root`]).
 pub fn default_task_state_root(hermetic: Option<&Path>) -> (PathBuf, Option<String>) {
-    let (home, warning) = match chela_kernel::default_home() {
-        Ok(home) => (home, None),
-        Err(error) => {
-            let (fallback, warning) =
-                task_state_fallback(&error, std::env::var_os("HOME").as_deref());
-            (fallback, Some(warning))
-        }
+    let resolved = chela_kernel::default_home().map_err(|error| error.to_string());
+    let (parent, warning) = match resolved {
+        Ok(home) if home.is_absolute() => (
+            home.parent()
+                .map_or_else(|| home.clone(), Path::to_path_buf),
+            None,
+        ),
+        Ok(_) => fallback_parent(&"CHELA_HOME is not an absolute path"),
+        Err(error) => fallback_parent(&error),
     };
-    let root = home
-        .parent()
-        .map_or_else(|| home.clone(), Path::to_path_buf)
-        .join(".task-state");
+    let root = parent.join(".task-state");
     let root = hermetic.map_or(root, |scratch| scratch.join("task-state"));
     (root, warning)
 }
 
+fn fallback_parent(error: &dyn std::fmt::Display) -> (PathBuf, Option<String>) {
+    let (parent, warning) = task_state_fallback(error, std::env::var_os("HOME").as_deref());
+    (parent, Some(warning))
+}
+
 /// chela#307 (Low): the fallback parent (`$HOME`, else `/`) and the warning for it. The line
-/// names `$HOME` or `/`, never HOME's own spelling.
+/// names `$HOME` or `/`, never HOME's own spelling. chela#157: a HOME that is not absolute
+/// (empty, relative) is not used: the parent is then `/`, fail closed.
 fn task_state_fallback(
     error: &dyn std::fmt::Display,
     home: Option<&std::ffi::OsStr>,
 ) -> (PathBuf, String) {
-    let shown = if home.is_some_and(|h| !h.is_empty()) {
-        "$HOME"
-    } else {
-        "/"
-    };
+    let home = home.map(Path::new).filter(|home| home.is_absolute());
+    let shown = if home.is_some() { "$HOME" } else { "/" };
     let warning = format!(
         "[trusted_path] WARNING: cannot resolve the chela home ({error}); \
          using {shown} as the parent of the default task-state root"
     );
     (
-        home.map_or_else(|| PathBuf::from("/"), PathBuf::from),
+        home.map_or_else(|| PathBuf::from("/"), Path::to_path_buf),
         warning,
     )
 }
@@ -2213,6 +2224,30 @@ fn mkdir_in(dir: &File, name: &std::ffi::OsStr) -> io::Result<()> {
     }
 }
 
+/// chela#157 (136.5a): a test-only hook run after the parent handle is verified and
+/// before the `mkdirat`, with the path about to be made. Thread-local, so a test on
+/// another thread cannot race it.
+#[cfg(test)]
+mod before_mkdir_seam {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn FnMut(&Path)>;
+    thread_local!(static HOOK: RefCell<Option<Hook>> = RefCell::new(None));
+
+    pub(super) fn set(hook: Option<Hook>) {
+        HOOK.with(|slot| *slot.borrow_mut() = hook);
+    }
+
+    pub(super) fn fire(path: &Path) {
+        HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(path);
+            }
+        });
+    }
+}
+
 /// chela#290 cycle 2: create `parent`'s missing directories ONE COMPONENT at a
 /// time, canonicalizing and confining after every `mkdir`, and return it resolved.
 ///
@@ -2260,6 +2295,8 @@ fn create_dirs_confined(
         let name = component.clone();
         current.push(component);
         refuse_git_internals(&current)?;
+        #[cfg(test)]
+        before_mkdir_seam::fire(&current);
         // chela#114 A1: made in the verified parent's fd, never by path again.
         #[cfg(unix)]
         let made = mkdir_in(&parent_handle, &name);
@@ -3912,10 +3949,16 @@ mod tests {
         std::fs::create_dir_all(&victim_dir).expect("seed victim");
 
         in_workspace("trusted-symlink", |_workspace| {
-            std::os::unix::fs::symlink(&victim_dir, trusted.join("reply.md"))
-                .expect("plant leaf symlink");
             let ctx =
                 ConfinementContext::with_trusted(vec![trusted.clone()]).expect("ctx with trusted");
+            // chela#157 (136.5b): the passing run before the swap — the trusted root takes a
+            // plain write, so the refusal below is the symlink's, not the root's.
+            let plain = trusted.join("reply.md");
+            write_file_with_ctx(&plain.to_string_lossy(), "ok", &ctx).expect("plain write");
+            assert_eq!(std::fs::read_to_string(&plain).expect("read back"), "ok");
+            std::fs::remove_file(&plain).expect("unlink before the swap");
+            std::os::unix::fs::symlink(&victim_dir, trusted.join("reply.md"))
+                .expect("plant leaf symlink");
             let target = trusted.join("reply.md");
             let result = write_file_with_ctx(&target.to_string_lossy(), "payload", &ctx);
             assert!(
@@ -4078,6 +4121,9 @@ mod tests {
 
             let bait = root.join("bait.txt");
             std::fs::write(&bait, "benign workspace content").expect("seed bait");
+            // chela#157 (136.5b): the passing run before the swap.
+            let before = read_file("bait.txt", None, None).expect("clean read before the swap");
+            assert_eq!(before.file.content, "benign workspace content");
 
             let stop = Arc::new(AtomicBool::new(false));
             let swapper_stop = stop.clone();
@@ -4092,13 +4138,14 @@ mod tests {
                 }
             });
 
-            let mut leaked = 0_u32;
+            let (mut leaked, mut benign) = (0_u32, 0_u32);
             for _ in 0..20_000 {
                 if let Ok(output) = read_file("bait.txt", None, None) {
                     if output.file.content.contains("SECRET-TOKEN") {
                         leaked += 1;
                         break;
                     }
+                    benign += 1;
                 }
             }
 
@@ -4110,6 +4157,8 @@ mod tests {
                 leaked, 0,
                 "read_file returned out-of-workspace content: the check-then-use window is open again"
             );
+            // A read that always fails would pass the line above vacuously.
+            assert!(benign > 0, "no read succeeded during the race");
         });
     }
 
@@ -5093,6 +5142,46 @@ mod tests {
         });
     }
 
+    /// chela#157 (136.5a): the verified parent of a NESTED create is swapped for a link to
+    /// outside between its check and the mkdir. The mkdir is made in the verified handle,
+    /// so nothing appears outside and the create fails. The same create passes first.
+    #[cfg(unix)]
+    #[test]
+    fn t157_nested_mkdir_swap_after_check_makes_nothing_outside() {
+        with_outside("t157-mkdirat", |root, outside| {
+            let ctx = ConfinementContext::workspace_only().expect("ctx");
+            seed(root, "a/keep", "");
+            let create = |dir: &Path| {
+                super::create_dirs_confined(dir, &dir.join("f").to_string_lossy(), &ctx).map(
+                    |(made, mut guard)| {
+                        guard.disarm();
+                        made
+                    },
+                )
+            };
+            let made = create(&root.join("a/ok/c")).expect("passing run before the swap");
+            assert_eq!(made, root.join("a/ok/c"));
+            let target = root.join("a/b/c");
+            let (b, moved, out) = (root.join("a/b"), root.join("a/b-moved"), outside.to_owned());
+            let hook_target = target.clone();
+            super::before_mkdir_seam::set(Some(Box::new(move |path: &Path| {
+                if path == hook_target {
+                    std::fs::rename(&b, &moved).expect("move the verified parent");
+                    link(&out, b.clone());
+                }
+            })));
+            let result = create(&target);
+            super::before_mkdir_seam::set(None);
+            let error = result.expect_err("the swapped create must fail");
+            assert_ne!(error.kind(), std::io::ErrorKind::AlreadyExists, "{error}");
+            assert!(
+                !outside.join("c").exists(),
+                "mkdir followed the swapped path outside: {error}"
+            );
+            assert_eq!(outside.read_dir().expect("outside").count(), 0);
+        });
+    }
+
     /// T-W2a (BC6): an outside directory link met by the walk is counted, the same
     /// whether its target is a directory, a file or missing.
     #[cfg(unix)]
@@ -5164,5 +5253,48 @@ mod tests {
             line.contains("using / as the parent"),
             "an empty HOME is not $HOME: {line}"
         );
+    }
+
+    /// chela#157 (138.1): an unusable home never moves the task-state root up a level or
+    /// into the cwd: a relative or empty HOME, or a relative CHELA_HOME, gives `/` as the
+    /// parent, and the warning names what was used.
+    #[test]
+    fn t157_task_state_root_fallback_is_absolute_and_matches_the_warning() {
+        let _lock = crate::test_env_lock();
+        for (chela_home, home) in [("", "rel-home/sub"), ("", ""), ("rel-chela", "rel-home")] {
+            let _ch = crate::TestEnvVar::set("CHELA_HOME", chela_home);
+            let _home = crate::TestEnvVar::set("HOME", home);
+            let (root, warning) = super::default_task_state_root(None);
+            let case = format!("CHELA_HOME={chela_home:?} HOME={home:?}");
+            assert_eq!(root, PathBuf::from("/.task-state"), "{case}");
+            let warning = warning.unwrap_or_else(|| panic!("{case}: no warning"));
+            assert!(
+                warning.contains("using / as the parent"),
+                "{case}: {warning}"
+            );
+        }
+        let (parent, _) = super::task_state_fallback(&"no home", Some("rel".as_ref()));
+        assert_eq!(
+            parent,
+            PathBuf::from("/"),
+            "a relative HOME is not a parent"
+        );
+    }
+
+    /// chela#157 (138.1): a relative CHELA_HOME with an absolute HOME falls back to
+    /// `$HOME/.task-state` itself, not its parent's.
+    #[test]
+    fn t157_relative_chela_home_falls_back_under_home_itself() {
+        let _lock = crate::test_env_lock();
+        let home = temp_dir("t157-home");
+        let _ch = crate::TestEnvVar::set("CHELA_HOME", "rel-chela");
+        let _home = crate::TestEnvVar::set("HOME", &home);
+        let (root, warning) = super::default_task_state_root(None);
+        assert_eq!(root, home.join(".task-state"));
+        let warning = warning.expect("a relative chela home warns");
+        assert!(warning.contains("using $HOME as the parent"), "{warning}");
+        assert!(!warning.contains("t157-home"), "{warning}");
+        let (root, _) = super::default_task_state_root(Some(&home));
+        assert_eq!(root, home.join("task-state"), "hermetic wins");
     }
 }

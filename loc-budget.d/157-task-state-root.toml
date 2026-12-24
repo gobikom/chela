@@ -1,0 +1,3 @@
+# chela#157 P2 (task-state root + confinement fixes): default_task_state_root no longer takes the parent of the HOME fallback, and a chela home or HOME that is not absolute falls back to `/` (never a cwd-relative trusted root); the glob_search doc states the skipped-count leak under a swap race (tracked under #115 / #136); one cfg(test) seam call in create_dirs_confined (the call line sits in production code, the seam module is cfg(test)). Measured with scripts/loc-gate.sh on origin/main f5137bc1 plus this change: chela-tools 27549 to 27563.
+[budgets]
+chela-tools = 14

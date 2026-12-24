@@ -156,8 +156,22 @@ heredoc) or a script piped into a shell that cannot be read ahead of time (`curl
 refused as `unparsable` whatever it holds; a literal piped or here-doc'd into a shell
 (`echo env | sh`) is lexed with every class. Launchers (`sudo`, `timeout`, `xargs`, `ssh`,
 `find -exec`, `watch`, ...) are walked for the command they run. `credential-file` fires for
-readers and unknown commands, not for housekeeping verbs (`rm`, `mkdir`, `ls`, `git add`),
-and `gh/hosts.yml` and `/proc/*/environ` count only when anchored (`~`, `$HOME`, absolute).
+readers and unknown commands, not for the verbs in one table that only name a path (`rm`,
+`mkdir`, `ls`, `test`, `git add`, ...) unless what they print reaches a reader. Verbs that print
+or resolve a name (`echo`, `printf`, `mv`, `ln`, `cd`, `which`, `readlink`) read it. One shape is
+allowed as a whole command: a `;`/`&&` sequence of `echo`/`printf` of bare relative names into
+a file named `.gitignore` and `git add`/`rm`/`check-ignore` (`echo .git-credentials >> .gitignore
+&& git add .gitignore`). Options of `sudo`, `timeout`, `nice`, `env`, `xargs` and `parallel`
+are parsed from a table: a value is never the command, an option outside the table refuses any
+credential path after it, `--` ends the options before the operands (`timeout -- 5 cmd`), and
+`xargs -a FILE` / `parallel :::: FILE` read FILE; `parallel`'s words are never housekeeping.
+The floor is main's policy as of chela#435, kept as a frozen copy (`credential_cmd_legacy.rs`):
+what it refuses stays refused, except the `.gitignore` shape, so this policy is only stricter. Paths
+come from one table: `gh/hosts.yml` and `/proc/*/environ` count only when anchored (`~`,
+`$HOME`, `$VAR/hosts.yml`, absolute), `REV:path` counts (`git show HEAD:.git-credentials`), and
+the directories `.config/gh`, `.secrets` and `/proc/<pid>` count under a recursive reader
+(`grep -r`, `find` with a reader). A name reaches a reader through any chain of pipes, groups
+and `while read` loop bodies (`find ~ -name .git-credentials | sort | xargs cat`).
 A human lifts one class with `CHELA_POLICY_OVERRIDE=credential-command.<class>`; the
 model cannot. The `policy_evaluated` event for such a refusal carries the class and the summary
 `[omitted: credential-command]`, never the command. This is a speed bump for accidents like

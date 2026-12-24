@@ -171,28 +171,50 @@ fn distance(a: &str, b: &str) -> usize {
     rows[a.len()][b.len()]
 }
 
-/// What a bare `chela` starts: the sibling terminal UI, or the arguments `run_cli` parses.
+/// What `chela` starts: the sibling terminal UI (with the chat options to hand it), or the
+/// arguments `run_cli` parses.
 #[derive(Debug, PartialEq)]
 pub enum Launch {
-    Tui(std::path::PathBuf),
+    Tui(std::path::PathBuf, Vec<String>),
     Args(Vec<String>),
 }
 
-/// The arguments to run, or the terminal UI to start. Only a bare `chela` with stdin and
-/// stdout both terminals changes: any argument, or a pipe on either side, is left alone.
+/// True when the arguments are only chat options, each with a value: `--model`, `--cwd`,
+/// `--sandbox` or `--policy`, the value non-empty and not starting with `-`. Lexical only;
+/// the parser still decides whether a value is valid.
+pub fn chat_options(args: &[String]) -> bool {
+    !args.is_empty()
+        && args.chunks(2).all(|pair| {
+            matches!(
+                pair[0].as_str(),
+                "--model" | "--cwd" | "--sandbox" | "--policy"
+            ) && pair
+                .get(1)
+                .is_some_and(|v| !v.is_empty() && !v.starts_with('-'))
+        })
+}
+
+/// The arguments to run, or the terminal UI to start. Only a bare `chela`, or one with
+/// nothing but chat options (`chat_options`), with stdin and stdout both terminals changes:
+/// any other argument, or a pipe on either side, is left alone.
 pub fn startup_args(
     args: Vec<String>,
     stdin_tty: bool,
     stdout_tty: bool,
     sibling: Option<std::path::PathBuf>,
 ) -> Launch {
-    if !args.is_empty() || !(stdin_tty && stdout_tty) {
+    if !(stdin_tty && stdout_tty) || !(args.is_empty() || chat_options(&args)) {
         return Launch::Args(args);
     }
     match sibling {
-        Some(path) => Launch::Tui(path),
-        None => Launch::Args(vec!["--interactive".to_string()]),
+        Some(path) => Launch::Tui(path, args),
+        None => Launch::Args(interactive(args)),
     }
+}
+
+fn interactive(mut args: Vec<String>) -> Vec<String> {
+    args.insert(0, "--interactive".to_string());
+    args
 }
 
 const TUI_NAME: &str = if cfg!(windows) {
@@ -214,9 +236,10 @@ pub fn sibling_tui() -> Option<std::path::PathBuf> {
     sibling_in(&std::env::current_exe().ok()?)
 }
 
-/// The arguments `chela` runs with. A bare `chela` in a terminal starts `chela-tui` when it
-/// is installed next to this executable (this call then does not return), else becomes
-/// `--interactive`. If starting `chela-tui` fails, one stderr line says so.
+/// The arguments `chela` runs with. A bare `chela` in a terminal, or one with only chat
+/// options, starts `chela-tui` when it is installed next to this executable (this call then
+/// does not return), else gains `--interactive`. If starting `chela-tui` fails, one stderr
+/// line says so.
 pub fn launch_args() -> Vec<String> {
     use std::io::IsTerminal;
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -224,30 +247,34 @@ pub fn launch_args() -> Vec<String> {
         std::io::stdin().is_terminal(),
         std::io::stdout().is_terminal(),
     );
-    let sibling = if args.is_empty() && stdin_tty && stdout_tty {
+    let sibling = if stdin_tty && stdout_tty && (args.is_empty() || chat_options(&args)) {
         sibling_tui()
     } else {
         None
     };
     match startup_args(args, stdin_tty, stdout_tty, sibling) {
         Launch::Args(args) => args,
-        Launch::Tui(path) => {
-            let error = start_tui(&path);
+        Launch::Tui(path, args) => {
+            let error = start_tui(&path, &args);
             eprintln!(
                 "chela: could not start chela-tui ({}); using the plain prompt",
                 error.kind()
             );
-            vec!["--interactive".to_string()]
+            interactive(args)
         }
     }
 }
 
-/// Replace this process with the terminal UI, telling it which `chela` to call back.
-/// Returns only on failure. Off unix the child runs to completion instead.
-fn start_tui(path: &std::path::Path) -> std::io::Error {
+/// Replace this process with the terminal UI, telling it which `chela` to call back and
+/// passing the chat options after `--`. Returns only on failure. Off unix the child runs to
+/// completion instead.
+fn start_tui(path: &std::path::Path, args: &[String]) -> std::io::Error {
     let mut command = std::process::Command::new(path);
     if let Ok(exe) = std::env::current_exe() {
         command.env("CHELA_BIN", exe);
+    }
+    if !args.is_empty() {
+        command.arg("--").args(args);
     }
     #[cfg(unix)]
     {
@@ -644,7 +671,7 @@ mod tests {
         let tui = std::path::PathBuf::from("/x/chela-tui");
         assert_eq!(
             startup_args(vec![], true, true, Some(tui.clone())),
-            Launch::Tui(tui.clone())
+            Launch::Tui(tui.clone(), vec![])
         );
         for (stdin_tty, stdout_tty, sibling) in [
             (true, true, Some(tui.clone())),
@@ -678,6 +705,81 @@ mod tests {
                 startup_args(vec![], stdin_tty, stdout_tty, tui.clone()),
                 Launch::Args(vec![])
             );
+        }
+    }
+
+    /// chela#458 V1, V2, V7: only chat options, both streams terminals: the sibling UI gets
+    /// them in order; with no sibling they follow `--interactive`.
+    #[test]
+    fn option_only_in_a_terminal_starts_the_chat() {
+        let tui = std::path::PathBuf::from("/x/chela-tui");
+        let four = [
+            "--cwd",
+            "my dir",
+            "--sandbox",
+            "workspace-write",
+            "--policy",
+            "headless",
+            "--model",
+            "X",
+        ];
+        for list in [
+            &["--model", "X"][..],
+            &four,
+            &["--model", "A", "--model", "B"],
+        ] {
+            assert!(chat_options(&args(list)));
+            assert_eq!(
+                startup_args(args(list), true, true, Some(tui.clone())),
+                Launch::Tui(tui.clone(), args(list))
+            );
+            let mut plain = args(&["--interactive"]);
+            plain.extend(args(list));
+            assert_eq!(
+                startup_args(args(list), true, true, None),
+                Launch::Args(plain)
+            );
+        }
+    }
+
+    /// chela#458 V3: a pipe on either side leaves option-only arguments for the parser.
+    #[test]
+    fn option_only_with_a_pipe_is_unchanged() {
+        let tui = Some(std::path::PathBuf::from("/x/chela-tui"));
+        for (stdin_tty, stdout_tty) in [(false, true), (true, false), (false, false)] {
+            assert_eq!(
+                startup_args(args(&["--model", "X"]), stdin_tty, stdout_tty, tui.clone()),
+                Launch::Args(args(&["--model", "X"]))
+            );
+        }
+    }
+
+    /// chela#458 V4, V5, V6, V8: a task, a missing, dash-led or empty value, an option outside
+    /// the table and a subcommand are not chat options and reach the parser unchanged.
+    #[test]
+    fn anything_else_is_left_for_the_parser() {
+        let tui = Some(std::path::PathBuf::from("/x/chela-tui"));
+        assert!(!chat_options(&[]));
+        for list in [
+            &["--model", "X", "-p", "t"][..],
+            &["--model"],
+            &["--model", "--cwd"],
+            &["--model", ""],
+            &["--model", "X", "--cwd"],
+            &["--verbose"],
+            &["--verbose", "X"],
+            &["--interactive", "--model", "X"],
+            &["models"],
+            &["X", "--model"],
+        ] {
+            assert!(!chat_options(&args(list)), "{list:?}");
+            for sibling in [tui.clone(), None] {
+                assert_eq!(
+                    startup_args(args(list), true, true, sibling),
+                    Launch::Args(args(list)),
+                    "{list:?}"
+                );
+            }
         }
     }
 
