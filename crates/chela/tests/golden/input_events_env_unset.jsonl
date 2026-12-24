@@ -1,5 +1,5 @@
 {"seq":0,"ts":"*","agent":"chela","type":"error","code":"policy_waived","fatal":false,"message":"credentials are present on disk and --policy allow-all waives headless enforcement for this run; the bash capability is not gated"}
-{"seq":1,"ts":"*","agent":"chela","type":"process_start","model":"claude-opus-5","provider":"anthropic","cwd":"*","version":"*","interactive":true,"skill_count":0,"mcp_server_count":0}
+{"seq":1,"ts":"*","agent":"chela","type":"process_start","model":"claude-opus-5","provider":"anthropic","cwd":"*","version":"*","interactive":true,"skill_count":0,"mcp_server_count":0,"agents":[{"name":"Explore","description":"Search agent, intended read-only (bash follows the parent's policy; not enforced by the type).","source":"built-in"},{"name":"general-purpose","description":"General-purpose agent for multi-step tasks and searches; inherits the parent's tools.","source":"built-in"}],"policy":"allow-all","confinement_active":false}
 {"seq":2,"ts":"*","agent":"chela","type":"task_start","task_number":1,"model":"claude-opus-5"}
 {"seq":3,"ts":"*","agent":"chela","type":"turn_start","turn":1}
 {"seq":4,"ts":"*","agent":"chela","type":"provider_usage","iteration":1,"model":"mock","input_tokens":5,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}

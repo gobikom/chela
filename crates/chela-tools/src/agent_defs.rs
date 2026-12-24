@@ -64,6 +64,8 @@ pub struct AgentRegistry {
     defs: BTreeMap<String, AgentDef>,
     /// Files that did not parse. They do not resolve; the error names the file.
     errors: Vec<(PathBuf, String)>,
+    /// chela#466: the user folder `discover` read, kept to name a definition's source.
+    user_dir: Option<PathBuf>,
 }
 
 impl AgentRegistry {
@@ -82,7 +84,9 @@ impl AgentRegistry {
             dir = current.parent();
         }
         if let Some(home) = home {
-            reg.load_dir(&home.join(".claude/agents"), None);
+            let dir = home.join(".claude/agents");
+            reg.load_dir(&dir, None);
+            reg.user_dir = Some(dir);
         }
         reg.add_builtins();
         reg
@@ -160,6 +164,20 @@ impl AgentRegistry {
     #[must_use]
     pub fn errors(&self) -> &[(PathBuf, String)] {
         &self.errors
+    }
+
+    /// chela#466: where `def` came from, as a fixed word: `built-in`, `user` (a file in the
+    /// user folder `discover` read) or `project` (any other file).
+    #[must_use]
+    pub fn source_of(&self, def: &AgentDef) -> &'static str {
+        if def.file_path == Path::new(BUILTIN_PATH) {
+            "built-in"
+        } else if (self.user_dir.as_deref()).is_some_and(|dir| def.file_path.parent() == Some(dir))
+        {
+            "user"
+        } else {
+            "project"
+        }
     }
 
     /// An exact name always wins. Failing that, a name that matches exactly one definition
@@ -516,6 +534,41 @@ mod tests {
         let reg = AgentRegistry::discover(&proj, Some(&home));
         assert_eq!(reg.resolve("general-purpose").expect("p").body, "project");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // chela#466 (V2): the three sources, a project file above the work folder included.
+    #[test]
+    fn source_of_names_built_in_project_and_user() {
+        let root = scratch("source-of");
+        let home = root.join("home");
+        write(
+            &home.join(".claude/agents"),
+            "u.md",
+            "---\nname: mine\n---\nb",
+        );
+        let repo = root.join("repo");
+        mark_repo(&repo);
+        write(
+            &repo.join(".claude/agents"),
+            "p.md",
+            "---\nname: ours\n---\nb",
+        );
+        let nested = repo.join("a/b");
+        write(
+            &nested.join(".claude/agents"),
+            "n.md",
+            "---\nname: near\n---\nb",
+        );
+        let reg = AgentRegistry::discover(&nested, Some(&home));
+        let source = |name: &str| reg.source_of(reg.resolve(name).expect(name));
+        assert_eq!(source("Explore"), "built-in");
+        assert_eq!(source("mine"), "user");
+        assert_eq!(source("ours"), "project", "a file above the work folder");
+        assert_eq!(source("near"), "project");
+        // Without a user folder nothing is `user`, and a bare path is not one either.
+        let reg = AgentRegistry::discover(&nested, None);
+        assert_eq!(reg.source_of(reg.resolve("ours").expect("ours")), "project");
+        assert_eq!(reg.source_of(&def("loose", None)), "project");
     }
 
     #[test]
