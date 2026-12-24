@@ -12691,9 +12691,14 @@ mod tests {
             let _seam = crate::SEAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let hits = std::sync::Arc::new(AtomicUsize::new(0));
             let counter = hits.clone();
+            // Count only this test's own probe: other tests hit seam points without
+            // SEAM_LOCK, from other threads, while the hook is installed.
+            let me = std::thread::current().id();
             let unwound = std::panic::catch_unwind(|| {
-                let _hook = SeamHookGuard::install(Box::new(move |_| {
-                    counter.fetch_add(1, Ordering::SeqCst);
+                let _hook = SeamHookGuard::install(Box::new(move |point| {
+                    if point == "guard-probe" && std::thread::current().id() == me {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
                 }));
                 chela_policy::process_registry::seam("guard-probe");
                 panic!("body failed");
@@ -12766,9 +12771,10 @@ mod tests {
 
         /// chela#157 138.8: a secret that itself holds a non-ASCII char, written as Latin-1
         /// (lone 0xE9) or as BOM-less UTF-16LE (E9 00), is invalid UTF-8 and refused, with
-        /// nothing stored.
+        /// nothing stored. An ASCII-only secret in BOM-less UTF-16 is valid UTF-8 (NULs
+        /// between the letters) and is NOT covered here: the strict scan does not catch it.
         #[test]
-        fn redactor_refuses_non_ascii_secret_as_latin1_and_bomless_utf16() {
+        fn redactor_refuses_non_ascii_secret_in_non_utf8_encodings() {
             let fx = Fixture::new("cstore-nonascii");
             let secret = "sekrit\u{e9}value123456";
             let latin1: Vec<u8> = secret.chars().map(|c| c as u32 as u8).collect();
