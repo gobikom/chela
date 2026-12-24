@@ -1335,8 +1335,7 @@ fn orchestrate_report_shows_the_stored_cause() {
 
 /// chela#478: the detail is shown only when the reason was written together with the stored
 /// result (a holder's failed completion). `cancel`, a plain `block` and the lease sweep set a
-/// new reason and leave an earlier result in place: its summary is not the cause of that
-/// reason, and is not shown next to it.
+/// new reason over an earlier result: its summary is not the cause, and is not shown.
 #[test]
 fn orchestrate_report_hides_a_detail_the_reason_was_not_written_with() {
     let sb = Sandbox::new();

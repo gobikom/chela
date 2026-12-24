@@ -337,14 +337,15 @@ fn usage_error_with_explicit_stream_json_keeps_the_json_on_a_terminal() {
         assert_usage_events(&stdout, "unrecognised argument: --bogus");
     }
     // Only that pair asks for it, and the last format wins, as for the parser.
+    let later = [
+        "--output-format",
+        "stream-json",
+        "--output-format",
+        "text",
+        "--bogus",
+    ];
     for args in [
-        &[
-            "--output-format",
-            "stream-json",
-            "--output-format",
-            "text",
-            "--bogus",
-        ][..],
+        &later[..],
         &["--bogus", "--output-format", "text"],
         &["--bogus", "stream-json"],
         &["--bogus", "--output-format"],
@@ -422,8 +423,7 @@ mod bash_notice {
             self.root.path().canonicalize().unwrap().join(name)
         }
 
-        /// `chela` in the workspace. Nothing is called: no prompt is sent, and the provider
-        /// address refuses connections. `signed_in` puts a provider key in the environment.
+        /// `chela` in the workspace, its provider refusing connections; `signed_in` sets a key.
         fn command(&self, args: &[&str], signed_in: bool) -> Command {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
             cmd.args(args)
@@ -450,10 +450,8 @@ mod bash_notice {
             for stream in [&out.stdout, &out.stderr] {
                 let text = String::from_utf8_lossy(stream);
                 assert!(!text.contains(&self.key), "the key was printed: {text}");
-                for line in text
-                    .lines()
-                    .filter(|l| l.contains("commands (bash) are off"))
-                {
+                let off = |line: &&str| line.contains("commands (bash) are off");
+                for line in text.lines().filter(off) {
                     let line = line.replace("--sandbox", "");
                     assert!(!line.contains(self.root.path().to_str().unwrap()), "{line}");
                     assert!(!line.contains('/') && !line.contains(".chela"), "{line}");
@@ -463,10 +461,11 @@ mod bash_notice {
     }
 
     fn events(out: &Output) -> Vec<serde_json::Value> {
-        String::from_utf8_lossy(&out.stdout)
+        let lines = String::from_utf8_lossy(&out.stdout);
+        let parsed = lines
             .lines()
-            .map(|line| serde_json::from_str(line).expect(line))
-            .collect()
+            .map(|line| serde_json::from_str(line).expect(line));
+        parsed.collect()
     }
 
     fn notices(events: &[serde_json::Value]) -> Vec<&serde_json::Value> {
@@ -493,13 +492,8 @@ mod bash_notice {
     const CHAT_JSON: [&str; 3] = ["--interactive", "--output-format", "stream-json"];
     const CHAT_TEXT: [&str; 3] = ["--interactive", "--output-format", "text"];
 
-    fn with<'a>(base: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
-        [base, extra].concat()
-    }
-
-    /// V16 (P1, P6): a stream-json chat with a credential present and no sandbox says once,
-    /// before any turn, that commands are off, as the existing non-fatal event; the session
-    /// itself is untouched (it ends at end-of-input, exit 0).
+    /// V16 (P1, P6): a stream-json chat with a credential and no sandbox says once, before any
+    /// turn, that commands are off, as the existing non-fatal event; it still ends with exit 0.
     #[test]
     fn stream_json_chat_says_once_that_commands_are_off() {
         let s = Sandbox::new();
@@ -533,7 +527,7 @@ mod bash_notice {
             let mode = if path.is_dir() { 0o700 } else { 0o600 };
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         }
-        let on_disk = with(&CHAT_JSON, &["--model", "chatgpt-codex/gpt-x"]);
+        let on_disk = [&CHAT_JSON[..], &["--model", "chatgpt-codex/gpt-x"]].concat();
         let out = s.run(&on_disk, false);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         let disk_events = self::events(&out);
@@ -543,8 +537,7 @@ mod bash_notice {
         s.assert_no_secret(&out);
     }
 
-    /// P1: a text chat prints the same sentence as one stderr line, once, whether stderr is
-    /// a pipe or a terminal; stdout carries no event.
+    /// P1: a text chat prints the sentence as one stderr line (pipe or terminal), no event.
     #[test]
     fn text_chat_prints_the_notice_once_on_stderr() {
         let s = Sandbox::new();
@@ -565,8 +558,7 @@ mod bash_notice {
         }
     }
 
-    /// P3, P4: no notice for a one-shot run, for `--policy allow-all`, or with no credential
-    /// (that chat stops at the sign-in, exit 3, as before).
+    /// P3, P4: no notice for a one-shot run, `--policy allow-all`, or no credential (exit 3).
     #[test]
     fn no_notice_for_one_shot_allow_all_or_no_credential() {
         let s = Sandbox::new();
@@ -585,7 +577,7 @@ mod bash_notice {
             assert_eq!(shot.status.code(), Some(1), "{shot:?}");
             quiet(&shot);
             let chat = ["--interactive", "--output-format", format];
-            let waived = s.run(&with(&chat, &["--policy", "allow-all"]), true);
+            let waived = s.run(&[&chat[..], &["--policy", "allow-all"]].concat(), true);
             assert_eq!(waived.status.code(), Some(0), "{waived:?}");
             quiet(&waived);
             let signed_out = s.run(&chat, false);
@@ -594,15 +586,14 @@ mod bash_notice {
         }
     }
 
-    /// P4, P5: with `--sandbox workspace-write` the chat never says "start with --sandbox".
-    /// Where the sandbox became active there is no notice at all; where it did not, the
-    /// notice says so. With the credential home inside the workspace it cannot become
-    /// active on any host, and the reason is given in fixed words, without the path.
+    /// P4, P5: with `--sandbox workspace-write` there is no notice where the sandbox is active;
+    /// where it is not, the notice says so. With the credential home inside the workspace it
+    /// is active on no host, and the reason is given in fixed words, without the path.
     #[test]
     fn a_requested_sandbox_is_never_asked_for_again() {
         let s = Sandbox::new();
         let sandbox = ["--sandbox", "workspace-write"];
-        let out = s.run(&with(&CHAT_JSON, &sandbox), true);
+        let out = s.run(&[&CHAT_JSON[..], &sandbox].concat(), true);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         let events = events(&out);
         let found = notices(&events);
@@ -617,12 +608,11 @@ mod bash_notice {
         }
         s.assert_no_secret(&out);
 
-        let inside = |args: &[&str]| -> Output {
-            let mut cmd = s.command(args, true);
-            cmd.env("CHELA_HOME", s.path("ws/.chela"));
-            cmd.output().expect("run chela")
-        };
-        let out = inside(&with(&CHAT_TEXT, &sandbox));
+        let mut inside = s.command(&[&CHAT_TEXT[..], &sandbox].concat(), true);
+        let out = inside
+            .env("CHELA_HOME", s.path("ws/.chela"))
+            .output()
+            .unwrap();
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         let off = |line: &&str| line.contains("commands (bash)");

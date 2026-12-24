@@ -2315,12 +2315,14 @@ fn unconfined_bash_with_credentials_is_denied_and_the_run_says_why_once() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// chela#462 (P1, P6; was K3 AC3 "no notice without the channel"): a framed session without
-/// `--approval-channel` gets the notice too, once, after `process_start`, as the plain
-/// sentence for a person: nothing here can be approved, so it does not say "approvable".
-#[test]
-fn bash_unavailable_notice_without_the_channel_is_the_plain_sentence() {
-    let mut session = Session::start_full("k3nochan", |_| text_sse(), false, &[], &[], "{}");
+const OFF: &str = "commands (bash) are off in this session: credentials are available (on disk \
+                   or in the environment) and no sandbox is active.";
+const TOKEN: [(&str, &str); 1] = [("CHELA_POLICY_OVERRIDE", "headless.bash-capability")];
+/// chela#462: a framed session, credential present, no sandbox, one bash call. The notice is given
+/// once, after `process_start`, before the first turn, as `text`. Only `k3ovr` runs the call.
+fn startup_notice(tag: &str, channel: bool, env: &[(&str, &str)], args: &[&str], text: &str) {
+    let first = |_: &Path| bash_call_sse("true");
+    let mut session = Session::start_full(tag, first, channel, env, args, "{}");
     session.send(json!({"type": "prompt", "id": "p1", "text": "hi"}));
     session.wait_for("turn_end", |e| e["type"] == "turn_end");
     let (events, _, root) = session.finish();
@@ -2330,44 +2332,45 @@ fn bash_unavailable_notice_without_the_channel_is_the_plain_sentence() {
     };
     let notices = at(&|e| e["type"] == "error" && e["code"] == "bash_unavailable");
     assert_eq!(notices.len(), 1, "{events:#?}");
-    let notice = &events[notices[0]];
-    assert_eq!(notice["fatal"], false);
-    assert_eq!(
-        notice["message"],
-        "commands (bash) are off in this session: credentials are available (on disk or in the \
-         environment) and no sandbox is active. Start with --sandbox workspace-write to turn \
-         them on."
-    );
+    assert_eq!(events[notices[0]]["fatal"], false);
+    assert_eq!(events[notices[0]]["message"], text, "{events:#?}");
     assert_eq!(events[0]["type"], "process_start", "{events:#?}");
     let first_turn = at(&|e| e["type"] == "turn_start");
     assert!(notices[0] < first_turn[0], "{events:#?}");
+    let id = "headless.bash-capability";
+    let has = |kind: &str, key: &str| events.iter().any(|e| e["type"] == kind && e[key] == id);
+    let runs = tag == "k3ovr";
+    assert_eq!(
+        has("policy_override", "original_policy_id"),
+        runs,
+        "{events:#?}"
+    );
+    assert_eq!(has("policy_block", "policy_id"), !runs, "{events:#?}");
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// chela#462: an override that lifts the bash deny (here the human token) means commands are
-/// on, so there is no notice, and the call is allowed.
+/// chela#462 (P1, P6; was K3 AC3 "no notice without the channel"): a startup statement. With an
+/// override for the rule the notice says so: the call runs where the override applies (`k3ovr`),
+/// and is blocked on the approval path of a parent's tools.
 #[test]
-fn no_bash_unavailable_notice_when_an_override_lifts_the_deny() {
-    let token = [("CHELA_POLICY_OVERRIDE", "headless.bash-capability")];
-    let first = |_: &Path| bash_call_sse("true");
-    let mut session = Session::start_full("k3override", first, false, &token, &[], "{}");
-    session.send(json!({"type": "prompt", "id": "p1", "text": "run it"}));
-    session.wait_for("turn_end", |e| e["type"] == "turn_end");
-    let (events, _, root) = session.finish();
-    let id = "headless.bash-capability";
-    let has = |kind: &str, key: &str, value: &str| {
-        events.iter().any(|e| e["type"] == kind && e[key] == value)
-    };
-    let lifted = has("policy_override", "original_policy_id", id);
-    assert!(lifted, "{events:#?}");
-    assert!(!has("policy_block", "policy_id", id), "{events:#?}");
-    assert!(
-        !events
-            .iter()
-            .any(|e| e["type"] == "error" && e["code"] == "bash_unavailable"),
-        "{events:#?}"
-    );
-    let _ = std::fs::remove_dir_all(root);
+fn bash_unavailable_notice_without_the_channel_is_a_startup_statement() {
+    let on = "Start with --sandbox workspace-write to turn them on";
+    startup_notice("k3nochan", false, &[], &[], &format!("{OFF} {on}."));
+    let set = "A policy override for this rule is set, so commands run where that override";
+    let text = format!("{OFF} {set} applies. {on} everywhere.");
+    startup_notice("k3ovr", false, &TOKEN, &[], &text);
+    let parent = ["--approval-parent-tools", "bash"];
+    startup_notice("k3ovrparent", false, &TOKEN, &parent, &text);
+}
+
+/// chela#462: under `--approval-channel` no override applies: text unchanged, call blocked.
+#[cfg(target_os = "linux")]
+#[test]
+fn approval_channel_notice_is_unchanged_by_an_override() {
+    let text = "credentials are available (on disk or in the environment) and confinement is \
+                off: bash is denied for this run (chela#24) and cannot be approved. Start with \
+                --sandbox <preset> to make bash approvable.";
+    startup_notice("k3ovrchan", true, &TOKEN, &[], text);
 }
 
 /// K2 (B16): a prompt re-sent inside the dedup window makes no provider call and is
