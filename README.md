@@ -509,9 +509,9 @@ A startup failure (for example a missing `--cwd`, exit 10) in text mode prints
 an `error` event (followed by `turn_end`) on stdout, and no `❌` line is printed (chela#626).
 
 A trusted-root problem at startup uses the code `trusted_path` and exits 10, for example a
-`--trusted-path` that does not resolve, or, for a subagent, one that is no longer in canonical
-form, a default root that differs from the parent's, a missing or mismatched
-`CHELA_SUBAGENT_ROOT_IDS`, or a default root that cannot be created. `CHELA_SUBAGENT`,
+`--trusted-path` that does not resolve or a default root that cannot be created, or, for a
+subagent, one that is no longer in canonical form, a default root that differs from the parent's,
+or a missing or mismatched `CHELA_SUBAGENT_ROOT_IDS`. `CHELA_SUBAGENT`,
 `CHELA_SUBAGENT_TASK_STATE_ROOT`, `CHELA_SUBAGENT_ROOT_IDS`, `CHELA_SUBAGENT_PING_REPLY_ROOT` and
 `CHELA_PARENT_SESSION_ID` are render-owned: the kernel sets them when it launches a subagent, and a
 caller does not. Setting `CHELA_SUBAGENT` by hand makes chela start as a subagent, which needs the
