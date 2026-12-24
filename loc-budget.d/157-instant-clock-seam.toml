@@ -1,0 +1,3 @@
+# chela#157 item 160.3d: InstantClock::now_ms delegates to a pure `elapsed_ms(start, now)` helper so the monotonic test can drive the arithmetic with synthetic instants (the old test looped over real Instant time and could not fail). Measured with scripts/loc-gate.sh on origin/main bcc94fc9 plus this change: chela-kernel 21606 to 21611.
+[budgets]
+chela-kernel = 5

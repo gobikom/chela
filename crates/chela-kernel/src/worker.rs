@@ -296,8 +296,14 @@ impl Default for InstantClock {
 
 impl CadenceClock for InstantClock {
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+        elapsed_ms(self.start, Instant::now())
     }
+}
+
+/// Milliseconds from `start` to `now`, saturating: an earlier `now` reads 0, so the result
+/// never wraps backwards.
+fn elapsed_ms(start: Instant, now: Instant) -> u64 {
+    u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX)
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -616,6 +622,7 @@ mod tests {
     use chela_context::worker_result::{CostSummary, WORKER_RESULT_SCHEMA};
     use chela_context::WorkerStatus;
     use std::collections::{BTreeSet, HashSet};
+    use std::time::Duration;
 
     /// chela#240: the policy scrub removes exactly the variable the supervisor sets.
     #[test]
@@ -874,6 +881,32 @@ mod tests {
 
     #[test]
     fn instant_clock_is_monotonic() {
+        // Drive the clock arithmetic with synthetic instants, spanning sub-ms, past the
+        // u32-ms wrap (~49.7 days) and far beyond, so a narrowing/wrapping bug is caught.
+        let start = Instant::now();
+        let offsets_ms: [u64; 9] = [
+            0,
+            1,
+            999,
+            1_000,
+            86_400_000,
+            u64::from(u32::MAX) - 1,
+            u64::from(u32::MAX),
+            u64::from(u32::MAX) + 1,
+            10 * u64::from(u32::MAX),
+        ];
+        let mut prev = 0;
+        for off in offsets_ms {
+            let now = start + Duration::from_millis(off);
+            let got = elapsed_ms(start, now);
+            assert_eq!(got, off, "elapsed must equal the offset");
+            assert!(got >= prev, "{got} < {prev}");
+            prev = got;
+        }
+        // A reading before `start` must clamp to 0, never wrap or panic.
+        let later = start + Duration::from_millis(50);
+        assert_eq!(elapsed_ms(later, start), 0);
+        // The real clock stays monotonic and Default constructs.
         let clock = InstantClock::new();
         let mut prev = 0;
         for _ in 0..1000 {
@@ -882,6 +915,9 @@ mod tests {
             prev = now;
         }
         let _ = InstantClock::default().now_ms();
+        // The real clock advances: swapped `elapsed_ms` arguments would read 0 forever.
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(clock.now_ms() >= 1, "the real clock did not advance");
     }
 
     #[test]
