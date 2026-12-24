@@ -2278,6 +2278,25 @@ fn process_start_names_loaded_mcp_servers_without_paths_or_secrets() {
     }
 }
 
+/// chela#466: `agents` lists what the `agent` tool can start, so it is absent when that tool
+/// is not offered (`--tools` narrows the set, one-shot only), and present on the two
+/// interactive emit sites as on the one-shot one.
+#[test]
+fn process_start_lists_agents_only_when_the_agent_tool_is_offered() {
+    let (model, credential) = OTHER_MODEL;
+    for framed in [false, true] {
+        let events = idle_session(model, Some(credential), framed, &[]);
+        let start = start_of(&events);
+        assert_eq!(start["agents"][0]["name"], "Explore", "{start}");
+        assert_eq!(start["agents"][0]["source"], "built-in", "{start}");
+    }
+    let (start, wire) = process_start_of("{}", "agents-offered", &[]);
+    assert_eq!(start["agents"][0]["name"], "Explore", "{wire}");
+    let (start, wire) = process_start_of("{}", "agents-tools", &["--tools", "read_file"]);
+    assert!(start.get("agents").is_none(), "{wire}");
+    assert_eq!(start["policy"], "allow-all", "{wire}");
+}
+
 #[test]
 fn process_start_omits_mcp_servers_when_none_are_loaded() {
     let (start, wire) = process_start_of("{}", "mcp-none", &[]);
