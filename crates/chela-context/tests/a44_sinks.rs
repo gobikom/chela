@@ -102,7 +102,9 @@ fn generate(next: &mut impl FnMut(usize) -> usize) -> (String, Option<String>) {
         BEFORE[next(BEFORE.len())],
         AFTER[next(AFTER.len())]
     );
-    (text, (planted && !decoy).then_some(value))
+    // A mask shape (`XXX`, round 3) is an exemption, not a planted value.
+    let shape = value.len() >= 3 && value.bytes().all(|c| c == b'X');
+    (text, (planted && !decoy && !shape).then_some(value))
 }
 
 #[test]
@@ -164,4 +166,89 @@ fn a44_every_sink_is_a_superset_of_main_and_hides_short_values() {
         planted * 2 > total,
         "too few planted rows: {planted}/{total}"
     );
+}
+
+/// Round 3 (review B I1): one multibyte input (é / 語 / 🔑 / a combining mark next to every
+/// quote and escape form) and the value rule A must hide.
+fn generate_multibyte(next: &mut impl FnMut(usize) -> usize) -> (String, String) {
+    const KEYS: [&str; 5] = ["token", "passphrase", "pwd", "api_key", "x_secret"];
+    const MB: [&str; 6] = ["é", "語", "🔑", "e\u{301}", "ü", "Q"];
+    const FORMS: [(&str, &str); 10] = [
+        ("\"", "\""),
+        ("'", "'"),
+        ("\\\"", "\""),
+        ("\\'", "'"),
+        ("\\\"", "\\\""),
+        ("\\\\\"", "\""),
+        ("", ""),
+        ("$'", "'"),
+        ("\"\"", ""),
+        ("x\"", "\""),
+    ];
+    const AFTER: [&str; 6] = ["", "\n", " tail", "\"}", "\r\n", "Ω"];
+    let value: String = (0..1 + next(5)).map(|_| MB[next(MB.len())]).collect();
+    let (open, close) = FORMS[next(FORMS.len())];
+    let text = format!(
+        "{}{}={open}{value}{close}{}",
+        ["", "x ", "\\n"][next(3)],
+        KEYS[next(KEYS.len())],
+        AFTER[next(AFTER.len())]
+    );
+    (text, value)
+}
+
+#[test]
+fn a44_r3_multibyte_values_never_panic_or_leak_in_any_sink() {
+    let redactor = SecretRedactor::new(&HashMap::new());
+    type SinkFn = fn(&SecretRedactor, &str) -> String;
+    let sinks: [(&str, SinkFn); 6] = [
+        ("display", |r, t| r.redact_for_display(t)),
+        ("display_json", |r, t| r.redact_for_display_json(t)),
+        ("display_safe", |r, t| r.display_safe(t)),
+        ("one_line_safe", |r, t| r.one_line_safe(t)),
+        ("separated", |r, t| r.redact_separated(t)),
+        ("incomplete_guard", |r, t| {
+            r.redact_with_incomplete_guard(t, true)
+        }),
+    ];
+    let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![3]);
+    let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(400);
+    let (mut total, mut superset_fail, mut leaks) = (0, 0, 0);
+    for seed in seeds {
+        let mut state = seed;
+        let mut next = move |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % n as u64) as usize
+        };
+        for _ in 0..runs {
+            let (text, value) = generate_multibyte(&mut next);
+            total += 1;
+            for (name, sink) in sinks {
+                let main = only_rules(Only::Main, || sink(&redactor, &text));
+                let head = sink(&redactor, &text);
+                if !hides_what_main_hides(&main, &head) {
+                    superset_fail += 1;
+                    eprintln!("SUPERSET {name} {text:?}: main {main:?} / head {head:?}");
+                }
+                // The incomplete guard is a known-value and cut guard, not a pattern sink.
+                if name != "incomplete_guard" && bare(&head).contains(value.as_str()) {
+                    leaks += 1;
+                    eprintln!("LEAK {name} {text:?} -> {head:?}");
+                }
+            }
+        }
+    }
+    eprintln!(
+        "a44 multibyte sinks: {total} inputs x 6 sinks (no panic), {superset_fail} superset \
+         failures, {leaks} leaks (5 pattern sinks)"
+    );
+    assert_eq!((superset_fail, leaks), (0, 0));
 }

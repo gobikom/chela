@@ -916,21 +916,23 @@ fn bare_param_end(b: &[u8], i: usize) -> usize {
     j
 }
 
-/// chela#44 rule A: the value a credential key owns at `i` (after `=`, or after `:` when
-/// `colon`), at any length: the end of the scan and the range to mask, `None` for the named
-/// exceptions (the caller skips to the scan end either way, so the work stays linear). A
-/// quoted value masks its content, quotes excluded, so an existing quoted-value mask keeps its
-/// label. A bare value (`=` only: an unquoted `name: v` is YAML prose, a documented exception)
-/// is [`bare_param_end`]'s run, which a `$` inside it does not end, and which a quoted string
-/// joins when it follows an inner `=` (`token=password='x'`) or is glued between value bytes
-/// (`ab"cd"ef`, `""x`; a quote before `,` `:` `}` `]` or a blank closes a JSON string the value
-/// sits in). Exceptions: an empty value, `==`, a `$NAME` reference (`$'..'` and `$".."` are
-/// literals), a value of printf placeholders only, a call (see [`is_call`]), and a value
-/// that is only whole markers.
-fn rule_a_value(text: &str, i: usize, colon: bool) -> (usize, Option<Range<usize>>) {
+/// chela#44 rule A: the value a credential key `key` owns at `i` (after `=`, or after `:`
+/// when `colon`), at any length: the end of the scan and the range to mask, `None` for an
+/// exception. A quoted value masks its content, quotes excluded, so an existing quoted-value
+/// mask keeps its label. A bare value (`=` only: an unquoted `name: v` is YAML prose, a
+/// documented exception) is [`bare_param_end`]'s run, extended over a `$` and the group it
+/// opens (`$(..)`, `${..}`), a backtick or a `(..)` group, and a quoted string after an inner
+/// `=` (`token=password='x'`) or glued between value bytes (`ab"cd"ef`, `""x`; a quote
+/// before `,` `:` `}` `]` or a blank closes a JSON string the value sits in).
+///
+/// Round 3: every exception is exact, the WHOLE value one non-secret form, else it is masked:
+/// empty or `==`; whole markers; printf placeholders only; a mask shape (`*****`); one shell
+/// reference ([`is_reference`]); for a key that is not password-type (`pass`, `pwd`,
+/// `secret`), a call or subscript ([`is_call`]), `true`/`false`/`null` or digits only.
+fn rule_a_value(text: &str, i: usize, key: &str, colon: bool) -> (usize, Option<Range<usize>>) {
     let b = text.as_bytes();
     if !colon && b.get(i) == Some(&b'$') && matches!(b.get(i + 1), Some(b'\'' | b'"')) {
-        return rule_a_value(text, i + 1, colon);
+        return rule_a_value(text, i + 1, key, colon);
     }
     // Whether a value byte follows at `p` (not a blank or JSON structure).
     let glued = |p: usize| match b.get(p) {
@@ -942,7 +944,18 @@ fn rule_a_value(text: &str, i: usize, colon: bool) -> (usize, Option<Range<usize
     if let Some(end) = quoted_end(b, i) {
         let depth = b[i..].iter().take_while(|c| **c == b'\\').count();
         let open = i + depth + 1;
-        let closed = end > open && b[end - 1] == b[open - 1];
+        // Closed only when `quoted_end` stopped at a closing quote of the same depth (the
+        // backslash run before it encodes a plain quote), not at a line or text end whose last
+        // byte happens to be a quote (`token=\"é"`: round 3).
+        let run = b[open..end.saturating_sub(1).max(open)]
+            .iter()
+            .rev()
+            .take_while(|c| **c == b'\\')
+            .count();
+        let closed = end > open
+            && b[end - 1] == b[open - 1]
+            && run >= depth
+            && (run - depth) % (2 * depth + 2) == 0;
         if colon || !closed || !glued(end) {
             let close = if closed { end - 1 - depth } else { end };
             let mask = close > open && marker_run(text, open) != close - open;
@@ -955,18 +968,9 @@ fn rule_a_value(text: &str, i: usize, colon: bool) -> (usize, Option<Range<usize
     loop {
         j = bare_param_end(b, j);
         match b.get(j) {
-            Some(b'$') if j > i => j += 1,
-            Some(b'(') if j > i => {
-                let run = j + b[j..]
-                    .iter()
-                    .take_while(|c| !c.is_ascii_whitespace() && !b";&|<>`".contains(c))
-                    .count();
-                if is_call(&b[i..run]) {
-                    return (run, None);
-                }
-                j = run;
-                break;
-            }
+            Some(b'$') if matches!(b.get(j + 1), Some(b'(' | b'{')) => j = group_end(b, j + 1),
+            Some(b'$') => j += 1,
+            Some(b'(' | b'`') => j = group_end(b, j),
             Some(b'"' | b'\'' | b'\\') if j > i => {
                 let quote = j + b[j..].iter().take_while(|c| **c == b'\\').count();
                 if b[j - 1] != b'=' && !glued(quote + 1) {
@@ -980,7 +984,24 @@ fn rule_a_value(text: &str, i: usize, colon: bool) -> (usize, Option<Range<usize
             _ => break,
         }
     }
-    let exempt = j == i || only_placeholders(&b[i..j]) || marker_run(text, i) == j - i;
+    let v = &b[i..j];
+    let k = key.to_ascii_lowercase();
+    let password = ["pass", "pwd", "secret"].iter().any(|w| k.contains(w));
+    // A rule-A match inside an exempt value would need a `=` or `:` in it: none, so the caller
+    // may skip the value whole (linear) without hiding a later key from this rule.
+    let plain = !v.contains(&b'=') && !v.contains(&b':');
+    let exempt = j == i
+        || marker_run(text, i) == j - i
+        || plain
+            && (only_placeholders(v)
+                || v.len() >= 3 && v.iter().all(|c| b"*.xX".contains(c))
+                || is_reference(v)
+                || !password
+                    && (is_call(v, 0) == Some(v.len())
+                        || [&b"true"[..], b"false", b"null"]
+                            .iter()
+                            .any(|w| v.eq_ignore_ascii_case(w))
+                        || v.iter().all(u8::is_ascii_digit)));
     (j, (!exempt).then_some(i..j))
 }
 
@@ -1018,18 +1039,115 @@ fn only_placeholders(v: &[u8]) -> bool {
     !v.is_empty()
 }
 
-/// chela#44: a whole value shaped like a call: a callee of letters, `_`, `.`, `:` (no digit:
-/// a digit-bearing run is read as a secret, `Passw0rd(1)`), `(`, and nothing after the last
-/// `)` (`client.send(x)`, `os.getenv("X")`; not `f(x)SECRET`).
-fn is_call(v: &[u8]) -> bool {
-    let callee = v
+/// chela#44 round 3: the end of the group that opens at `p` (`(`, `{` or a backtick),
+/// nesting counted, within its line; `None` when it does not close there.
+fn group_close(b: &[u8], p: usize) -> Option<usize> {
+    let close = match b[p] {
+        b'(' => b')',
+        b'{' => b'}',
+        c => {
+            return b[p + 1..]
+                .iter()
+                .position(|x| *x == c || matches!(x, b'\r' | b'\n'))
+                .filter(|k| b[p + 1 + k] == c)
+                .map(|k| p + k + 2)
+        }
+    };
+    let mut depth = 0usize;
+    for (k, &c) in b[p..].iter().enumerate() {
+        match c {
+            b'\r' | b'\n' => return None,
+            _ if c == b[p] => depth += 1,
+            _ if c == close && depth == 1 => return Some(p + k + 1),
+            _ if c == close => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// [`group_close`], or for a group left open the run to the next blank or shell
+/// metacharacter (the value is then masked, so this only bounds it).
+fn group_end(b: &[u8], p: usize) -> usize {
+    group_close(b, p).unwrap_or_else(|| {
+        p + 1
+            + b[p + 1..]
+                .iter()
+                .take_while(|c| !c.is_ascii_whitespace() && !b";&|<>`".contains(c))
+                .count()
+    })
+}
+
+/// chela#44 round 3: the whole value is ONE shell reference: `$NAME`, `${NAME}` (an upper-case
+/// name: `$ecret123` is a value), one `$(..)` or one backtick substitution.
+fn is_reference(v: &[u8]) -> bool {
+    let name = |n: &[u8]| {
+        n.first().is_some_and(|c| !c.is_ascii_digit())
+            && n.iter()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+    };
+    match v {
+        [b'$', b'{', inner @ .., b'}'] => name(inner),
+        [b'$', b'(', ..] => group_close(v, 1) == Some(v.len()),
+        [b'`', ..] => group_close(v, 0) == Some(v.len()),
+        [b'$', rest @ ..] => name(rest),
+        _ => false,
+    }
+}
+
+/// chela#44: a dotted identifier with no digit at `k` (letters, `_`, `.`): its end.
+fn ident_end(v: &[u8], k: usize) -> usize {
+    if !v
+        .get(k)
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+    {
+        return k;
+    }
+    k + v[k..]
         .iter()
-        .take_while(|c| c.is_ascii_alphabetic() || b"_.:".contains(c))
-        .count();
-    callee > 0
-        && (v[0].is_ascii_alphabetic() || v[0] == b'_')
-        && v.get(callee) == Some(&b'(')
-        && v.last() == Some(&b')')
+        .take_while(|c| c.is_ascii_alphabetic() || b"_.".contains(c))
+        .count()
+}
+
+/// chela#44 round 3: a call `callee(ARGS)` or subscript `callee[ARGS]` at `k`: its end. The
+/// callee is a dotted identifier with no digit; ARGS is empty or a comma list of quoted
+/// literals, such identifiers and nested calls (8 deep at most). `None` when not one.
+fn is_call(v: &[u8], k: usize) -> Option<usize> {
+    fn args(v: &[u8], mut k: usize, close: u8, depth: usize) -> Option<usize> {
+        let blanks = |v: &[u8], k: usize| k + v[k..].iter().take_while(|c| **c == b' ').count();
+        k = blanks(v, k);
+        if v.get(k) == Some(&close) {
+            return Some(k + 1);
+        }
+        loop {
+            k = match v.get(k)? {
+                q @ (b'"' | b'\'') => k + 2 + v[k + 1..].iter().position(|c| c == q)?,
+                _ => {
+                    let e = ident_end(v, k);
+                    match v.get(e) {
+                        _ if e == k => return None,
+                        Some(b'(' | b'[') if depth < 8 => call_at(v, k, depth + 1)?,
+                        _ => e,
+                    }
+                }
+            };
+            k = blanks(v, k);
+            match v.get(k)? {
+                b',' => k = blanks(v, k + 1),
+                c if *c == close => return Some(k + 1),
+                _ => return None,
+            }
+        }
+    }
+    fn call_at(v: &[u8], k: usize, depth: usize) -> Option<usize> {
+        let e = ident_end(v, k);
+        match v.get(e) {
+            Some(b'(') if e > k => args(v, e + 1, b')', depth),
+            Some(b'[') if e > k => args(v, e + 1, b']', depth),
+            _ => None,
+        }
+    }
+    call_at(v, k, 0)
 }
 
 /// chela#1075: a bare status word after an auth-header name (`Authorization: required`,
@@ -1191,8 +1309,20 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>, rules: Rules) -> Vec
                 if range.start < auth_end {
                     continue;
                 }
-                let (end, value) = rule_a_value(text, range.start, caps.name("c").is_some());
-                auth_end = end;
+                let key = caps.name("k2").map_or("", |m| m.as_str());
+                // `PWD`/`OLDPWD` (exact case) are the shell's working directory.
+                if key == "PWD" || key == "OLDPWD" {
+                    continue;
+                }
+                let (end, value) = rule_a_value(text, range.start, key, caps.name("c").is_some());
+                // An exempt value holding `=`/`:` (whole markers) is not skipped: a key in it
+                // still reads its own value.
+                let v = &text.as_bytes()[range.start..end];
+                auth_end = if value.is_none() && (v.contains(&b'=') || v.contains(&b':')) {
+                    range.start
+                } else {
+                    end
+                };
                 match value {
                     Some(value) => range = value,
                     None => continue,
@@ -1603,6 +1733,23 @@ fn replace_mapped(text: &str, mut spans: Vec<Span>) -> (String, MarkerMap) {
     let mut map = Vec::new();
     if spans.is_empty() {
         return (text.to_string(), map);
+    }
+    // chela#44 round 3: a span off a char boundary is a bug; fail closed (widen it to the
+    // enclosing boundaries) instead of panicking or leaving part of a char visible.
+    for s in &mut spans {
+        debug_assert!(
+            text.is_char_boundary(s.range.start) && text.is_char_boundary(s.range.end),
+            "span {:?} off a char boundary",
+            s.range
+        );
+        let (mut a, mut z) = (s.range.start.min(text.len()), s.range.end.min(text.len()));
+        while !text.is_char_boundary(a) {
+            a -= 1;
+        }
+        while !text.is_char_boundary(z) {
+            z += 1;
+        }
+        s.range = a..z;
     }
     spans.sort_by(|a, b| {
         (a.range.start, std::cmp::Reverse(a.range.end))
@@ -6559,7 +6706,6 @@ mod tests {
         }
         for kept in [
             "token=get_token()",
-            "password=os.getenv(\"X\")",
             "x token=client.send(x) y",
             "{\"cmd\":\"TOKEN=$X\"}",
         ] {
@@ -6641,6 +6787,190 @@ mod tests {
             );
             hidden(input, if input.contains("Q$Q") { "Q$Q" } else { "cd" });
         }
+    }
+
+    /// Round 3 (review B I1 + M1): an escaped-quote opener with an unescaped closing quote is
+    /// not a closed string: the value is masked to the line end, a multibyte character next
+    /// to the quote never splits (no panic), and no byte of the value shows.
+    #[test]
+    fn a44_r3_escaped_opener_with_plain_close_is_masked_whole() {
+        for (input, secret) in [
+            ("token=\\\"é\"", "é"),
+            ("token=\\\"aé\"", "aé"),
+            ("passphrase=\\\"語\"", "語"),
+            ("pwd=\\'🔑'", "🔑"),
+            ("token=\\\"üü\"\n", "üü"),
+            ("token=\\\"Z\"", "Z"),
+            ("token=\\\"Zq9\"", "Zq9"),
+            ("token=\\\\\"abcd\"", "abcd"),
+            ("token=\\\\\"abcd\"", "cd"),
+        ] {
+            hidden(input, secret);
+        }
+        // Low (review B): a mask-shaped value or a subscript is not a secret.
+        for kept in [
+            "token=*****",
+            "secret=...",
+            "x pwd=xxxx y",
+            "api_key=os.environ[\"X\"]",
+            "token=cfg[\"t\"] tail",
+        ] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+        }
+        for (input, secret) in [("token=**", "**"), ("api_key=Ab9[\"X\"]", "Ab9")] {
+            hidden(input, secret);
+        }
+    }
+
+    /// Round 3 addendum (review A): every exemption is exact. A call is exempt only as a
+    /// whole `callee(ARGS)` of literals, digit-free identifiers and nested calls, and never
+    /// under a password-type key; a `$` value only as one whole reference; `PWD`/`OLDPWD` are
+    /// the shell's directory; `true`/`false`/`null`/digits only off password-type keys.
+    #[test]
+    fn a44_r3_exemptions_are_exact() {
+        for (input, secret) in [
+            ("token=f(x)SECRETQQ(y)", "SECRETQQ"),
+            ("password=Summer(2024)", "2024"),
+            ("password=Password(1)", "Password("),
+            ("password=Welcome(123)", "Welcome"),
+            ("password=Hunter(two)", "Hunter"),
+            ("password=a(Tr0ub4dor)", "Tr0ub4dor"),
+            ("x API_KEY=QV(JZ9xk2)", "JZ9xk2"),
+            ("token=f(Xk9mP2qLr7vT1wZ8nB4yH6) tail", "Xk9mP2"),
+            ("token=Abc.Def(Xk9mP2qLr7vT1wZ8nB4yH6)", "Xk9mP2"),
+            ("password=Hunter(two)three)", "three"),
+            ("token=f(a)b(c)", "b(c)"),
+            ("token=f(x)(y)", "(y)"),
+            ("password=os.getenv(\"X\")", "getenv"),
+            ("password=getpass.getpass()", "getpass"),
+            ("token=${KEY:-default}", "default"),
+            ("token=${P}s3cr3t", "s3cr3t"),
+            ("token=$P-s3cr3t", "s3cr3t"),
+            ("token=$X\"hunter2\"", "hunter2"),
+            ("token=$(cat x)hunter2", "hunter2"),
+            ("token=$HOME/hunter2", "hunter2"),
+            ("token=$ecret123", "ecret123"),
+            ("password=12345", "12345"),
+            ("secret=true", "true"),
+            ("x pwd=abc", "abc"),
+        ] {
+            hidden(input, secret);
+        }
+        for kept in [
+            "token=get_token()",
+            "x token=client.send(x) y",
+            "api_key=os.getenv(\"X\")",
+            "token=os.environ[\"X\"]",
+            "token=f(g(a), \"b\") tail",
+            "token=$HOME",
+            "token=${TOKEN}",
+            "token=$(cat ~/.t) tail",
+            "token=`cat f`",
+            "PWD=/Users/x/proj",
+            "declare -x PWD=\"/home/u\"",
+            "OLDPWD=/tmp",
+            "HOME=/Users/x\nPWD=/Users/x/proj\nSHLVL=1",
+            "token=true",
+            "token=null",
+            "api_key=12345",
+        ] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+            assert_eq!(
+                scrub_one_line(kept),
+                main_one_line(kept),
+                "one-line keeps what main keeps: {kept:?}"
+            );
+        }
+    }
+
+    /// Round 3: values with é / 語 / 🔑 / a combining mark next to every quote and escape form
+    /// never panic a sink, never leak, and stay a superset of main. Seeds and runs from
+    /// `CHELA_SUPERSET_SEEDS`/`CHELA_SUPERSET_RUNS` (default one seed, 2000 runs).
+    #[test]
+    fn a44_r3_multibyte_values_never_panic_or_leak() {
+        let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![3]);
+        let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2000);
+        let (mut total, mut leaks, mut superset_fail) = (0, 0, 0);
+        for seed in seeds {
+            let mut state = seed;
+            let mut next = move |n: usize| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((state >> 33) % n as u64) as usize
+            };
+            for _ in 0..runs {
+                let (text, value) = a44_multibyte_gen(&mut next);
+                total += 1;
+                let pat = (
+                    only_rules(Only::Main, || pattern_scrub(&text)),
+                    pattern_scrub(&text),
+                );
+                let one = (main_one_line(&text), scrub_one_line(&text));
+                for (main, head) in [&pat, &one] {
+                    if !hides_what_main_hides(main, head) {
+                        superset_fail += 1;
+                        eprintln!("SUPERSET {text:?}: main {main:?} / head {head:?}");
+                    }
+                    if value
+                        .as_ref()
+                        .is_some_and(|v| bare(head).contains(v.as_str()))
+                    {
+                        leaks += 1;
+                        eprintln!("LEAK {text:?} -> {head:?}");
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "a44 multibyte: {total} inputs, {superset_fail} superset failures, {leaks} leaks"
+        );
+        assert_eq!((superset_fail, leaks), (0, 0));
+    }
+
+    /// One multibyte input for [`a44_r3_multibyte_values_never_panic_or_leak`] and the value
+    /// that must be hidden (when the form is one rule A owns).
+    fn a44_multibyte_gen(next: &mut impl FnMut(usize) -> usize) -> (String, Option<String>) {
+        const KEYS: [&str; 6] = ["token", "passphrase", "pwd", "api_key", "x_secret", "TOKEN"];
+        const MB: [&str; 6] = ["é", "語", "🔑", "e\u{301}", "ü", "Q"];
+        // (opener, closer, owned): every quote and escape form around the value.
+        const FORMS: [(&str, &str, bool); 12] = [
+            ("\"", "\"", true),
+            ("'", "'", true),
+            ("\\\"", "\"", true),
+            ("\\'", "'", true),
+            ("\\\"", "\\\"", true),
+            ("\\\\\"", "\"", true),
+            ("\\\\\\\"", "\\\\\\\"", true),
+            ("", "", true),
+            ("$'", "'", true),
+            ("\"\"", "", true),
+            ("", "\"", true),
+            ("x\"", "\"", true),
+        ];
+        const AFTER: [&str; 6] = ["", "\n", " tail", "\"}", "\r\n", "Ω"];
+        let value: String = (0..1 + next(5)).map(|_| MB[next(MB.len())]).collect();
+        let key = KEYS[next(KEYS.len())];
+        let (open, close, owned) = FORMS[next(FORMS.len())];
+        // `name: v` is rule A's only when the value opens with a quote.
+        let colon = next(4) == 0 && open.starts_with(['"', '\'', '\\']) && open != "\"\"";
+        let sep = if colon { "\": " } else { "=" };
+        let lead = if colon {
+            "{\""
+        } else {
+            ["", "x ", "\\n"][next(3)]
+        };
+        let text = format!(
+            "{lead}{key}{sep}{open}{value}{close}{}",
+            AFTER[next(AFTER.len())]
+        );
+        (text, owned.then_some(value))
     }
 
     /// Escape for the golden table: one line per row, TAB-separated.
@@ -6897,7 +7227,9 @@ mod tests {
         if next(4) == 0 {
             text.push_str(" password=QQQ tail");
         }
-        (text, (planted && !decoy).then_some(value))
+        // A mask shape (`XXX`, round 3) is an exemption, not a planted value.
+        let shape = value.len() >= 3 && value.bytes().all(|c| c == b'X');
+        (text, (planted && !decoy && !shape).then_some(value))
     }
 
     /// chela#44 superset gate: over generated inputs, (S) the head sinks show no byte main's
@@ -6979,6 +7311,14 @@ mod tests {
             "token=%s ",
             "token=client.send(",
             "token=ab\"c\"",
+            // Round 3: groups left open, nested calls, `$` forms, an escaped opener.
+            "token=$(",
+            "token=(a",
+            "token=`",
+            "token=${",
+            "token=f(g(",
+            "token=$(a) ",
+            "token=\\\"é\"",
         ] {
             let run = |n: usize| {
                 let text = unit.repeat(n / unit.len());
