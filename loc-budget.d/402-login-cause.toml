@@ -1,0 +1,3 @@
+# chela#402: login polling treats an untrusted certificate as permanent and keeps the cause. chela-rpc 1463 -> 1503 (tls::is_untrusted_cert 12, test-support serve_untrusted_tls 28), chela-providers 13006 -> 13006 (three one-line swaps in login_codex.rs and login_grok.rs), other crates unchanged. Measured via scripts/loc-gate.sh on base f48b238d plus this change.
+[budgets]
+chela-rpc = 40

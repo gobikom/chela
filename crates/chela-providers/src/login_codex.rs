@@ -111,7 +111,7 @@ const MAX_CONSECUTIVE_5XX: u32 = 5;
 
 /// A poll failure that only means "try again": a timeout or a connect error.
 pub(crate) fn poll_error_is_transient(error: &reqwest::Error) -> bool {
-    error.is_timeout() || error.is_connect()
+    (error.is_timeout() || error.is_connect()) && !chela_rpc::tls::is_untrusted_cert(error)
 }
 
 /// Steps 2-3: poll the token endpoint until the user completes the browser
@@ -187,7 +187,7 @@ async fn poll_for_auth_at(
             Ok(response) => response,
             Err(error) if poll_error_is_transient(&error) => {
                 consecutive_5xx = 0;
-                last_transient = Some(error.without_url().to_string());
+                last_transient = Some(chela_rpc::tls::render_send_error(&error.without_url()));
                 continue;
             }
             Err(error) => return Err(ApiError::Http(error)),
@@ -790,6 +790,75 @@ mod tests {
         assert!(
             matches!(&garbled, ApiError::Http(e) if e.is_decode()),
             "{garbled:?}"
+        );
+    }
+
+    /// chela#402: a certificate failure is permanent, so polling must not retry it.
+    fn untrusted_issuer_error() -> reqwest::Error {
+        let port = chela_rpc::tls::serve_untrusted_tls();
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime
+            .block_on(async {
+                chela_rpc::tls::client_builder()
+                    .no_proxy()
+                    .build()
+                    .expect("client")
+                    .get(format!("https://127.0.0.1:{port}/"))
+                    .send()
+                    .await
+            })
+            .expect_err("self-signed leaf must be rejected")
+    }
+
+    #[test]
+    fn poll_error_is_not_transient_for_an_untrusted_certificate() {
+        assert!(!poll_error_is_transient(&untrusted_issuer_error()));
+    }
+
+    #[test]
+    fn poll_fails_fast_on_an_untrusted_certificate_with_its_cause() {
+        let port = chela_rpc::tls::serve_untrusted_tls();
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let started = std::time::Instant::now();
+        let error = runtime
+            .block_on(poll_for_auth_at(
+                &format!("https://127.0.0.1:{port}"),
+                chela_rpc::tls::client_builder()
+                    .no_proxy()
+                    .build()
+                    .expect("client"),
+                "dev-id".to_string(),
+                "USER-CODE".to_string(),
+                1,
+                std::time::Duration::from_secs(30),
+            ))
+            .expect_err("untrusted certificate");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let text = error.to_string();
+        assert!(matches!(error, ApiError::Http(_)), "{text}");
+        assert!(text.contains("untrusted TLS certificate"), "{text}");
+    }
+
+    #[test]
+    fn poll_timeout_keeps_the_cause_of_a_transient_failure() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let error = runtime
+            .block_on(poll_for_auth_at(
+                "http://127.0.0.1:1",
+                chela_rpc::tls::client_builder()
+                    .no_proxy()
+                    .build()
+                    .expect("client"),
+                "dev-id".to_string(),
+                "USER-CODE".to_string(),
+                1,
+                std::time::Duration::from_secs(2),
+            ))
+            .expect_err("refused until the deadline");
+        let text = error.to_string();
+        assert!(
+            text.contains("(last error: error sending request: "),
+            "{text}"
         );
     }
 }

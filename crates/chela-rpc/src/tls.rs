@@ -232,6 +232,19 @@ pub fn render_send_error(error: &reqwest::Error) -> String {
     render_with(error, SETUP.get().and_then(|s| s.bundle_problem.as_deref()))
 }
 
+/// Whether the failure behind `error` is a rejected peer certificate (unknown issuer, name
+/// mismatch, expiry, ...). Permanent, so a retry loop must not treat it as transient (chela#402).
+pub fn is_untrusted_cert(error: &reqwest::Error) -> bool {
+    let mut node = std::error::Error::source(error);
+    while let Some(n) = node {
+        if matches!(rustls_cause(n), Some(rustls::Error::InvalidCertificate(_))) {
+            return true;
+        }
+        node = n.source();
+    }
+    false
+}
+
 fn render_with(error: &reqwest::Error, bundle_problem: Option<&str>) -> String {
     let head = error.to_string();
     if !error.is_request() {
@@ -288,6 +301,35 @@ fn cert_class(kind: &rustls::CertificateError) -> &'static str {
         C::BadEncoding => "BadEncoding",
         _ => "Other",
     }
+}
+
+/// Loopback HTTPS server with a self-signed leaf minted now, so any verifier rejects it as
+/// `UnknownIssuer`. Serves connections until the process exits; returns the port (chela#402).
+#[cfg(feature = "test-support")]
+pub fn serve_untrusted_tls() -> u16 {
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).expect("cert");
+    let key =
+        rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).expect("key");
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .and_then(|b| {
+        b.with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key)
+    })
+    .expect("server config");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let config = Arc::new(config);
+    std::thread::spawn(move || {
+        for tcp in listener.incoming().flatten() {
+            let conn = rustls::ServerConnection::new(config.clone()).expect("conn");
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let _ = std::io::Read::read(&mut tls, &mut [0u8; 1]); // client aborts the handshake
+        }
+    });
+    port
 }
 
 /// A client that trusts `ca_der` through the real platform verifier (chela#402 regression tests
@@ -446,6 +488,22 @@ mod tests {
         let (cert, key) = leaf(&test_ca(), "localhost");
         let error = https(&real(None), serve_tls(cert, key)).unwrap_err();
         assert_cert_failure(&error, None);
+    }
+
+    #[test]
+    fn is_untrusted_cert_matches_certificate_failures_only() {
+        let (cert, key) = leaf(&test_ca(), "localhost");
+        let untrusted = https(&real(None), serve_tls(cert, key)).unwrap_err();
+        assert!(is_untrusted_cert(&untrusted));
+        // A name mismatch is also a certificate failure.
+        let ca = test_ca();
+        let file = ca_file(&ca.pem());
+        let (cert, key) = leaf(&ca, "other.test");
+        let mismatch = https(&real(Some(file.path().into())), serve_tls(cert, key)).unwrap_err();
+        assert!(is_untrusted_cert(&mismatch));
+        let port = serve_plain(b"");
+        let dropped = get(&real(None), &format!("http://127.0.0.1:{port}/"), port).unwrap_err();
+        assert!(!is_untrusted_cert(&dropped));
     }
 
     #[test]

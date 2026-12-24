@@ -22,4 +22,5 @@ tokio = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+chela-rpc = { workspace = true, features = ["test-support"] }
 chela-policy = { workspace = true, features = ["test-support"] }
