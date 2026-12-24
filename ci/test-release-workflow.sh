@@ -31,7 +31,23 @@
 #       attest job's expected set, and SHA256SUMS must list exactly 4 files.
 #   W14 the smoke test checks `chela --version` against the tag's version and sha and runs
 #       chela-tui with CHELA_BIN set to the built chela (chela-tui execs chela without a tty).
-# Mutations R1-R37 below prove each rule rejects what it should. `contents: write` and
+#   Closed pins (chela#336): the parts below must equal the literal copy in PINS, so any edit
+#   to them, a weakening or not, has to be made here as well, in review.
+#   W15 the `verify` job is exactly PINS.verify: its keys, both steps' scripts (the vX.Y.Z and
+#       ref checks; the annotated-tag check, the tag-commit == $GITHUB_SHA comparison, the
+#       main-ancestry check and the Cargo.toml version check), env, ids and outputs.
+#   W16 the attest step "Check the artifacts and write SHA256SUMS" is exactly PINS.attest_check
+#       (its `sha256sum -c` of each build digest and of SHA256SUMS, the $SHA == $GITHUB_SHA
+#       check and the file count), it is attest's second step, and no other step has its name.
+#   W17 the build job's first step is the checkout of PINS.build_checkout: the commit `verify`
+#       resolved (`ref: ${{ needs.verify.outputs.sha }}`), never a branch or the moving ref.
+#   W18 the build job uploads once, with PINS.build_upload (one artifact per target,
+#       `chela-dist-${{ matrix.target }}`), and attest's first step downloads exactly
+#       PINS.attest_download (pattern chela-dist-*, merged).
+#   W19 the job graph is closed: the jobs are exactly verify, build and attest; `needs` is
+#       exactly none / verify / [verify, build]; each job's keys are exactly its JOB_KEYS set
+#       (no `if:`, no `continue-on-error`, no job-level `env` on verify).
+# Mutations R1-R72 below prove each rule rejects what it should. `contents: write` and
 # `${{ }}` inside `run:` are refused by scripts/workflow-ref-write-gate.sh and
 # scripts/workflow-injection-gate.sh; W2/W4 repeat the first so this file fails on its own.
 # Plain `python3` (not -I), as in ci/test-runs-on-split.sh; missing PyYAML fails closed (2).
@@ -60,6 +76,131 @@ ATTEST_USES = re.compile(r"^actions/attest-build-provenance@[0-9a-f]{40}$")
 OS_FOR = {"x86_64-unknown-linux-gnu": "ubuntu-22.04", "aarch64-unknown-linux-gnu": "ubuntu-22.04-arm",
           "aarch64-apple-darwin": "macos-15", "x86_64-apple-darwin": "macos-15-intel"}
 BUILD_CMD = ('cargo build --locked --profile dist --target "$TARGET" -p chela -p chela-tui')
+# W15-W18: literal copies of the release.yml parts that carry a security check (chela#336).
+# Compared as parsed YAML, so comments and quoting style may differ, nothing else.
+PINS = yaml.safe_load(r"""
+verify:
+  name: verify tag
+  runs-on: ubuntu-24.04
+  timeout-minutes: 15
+  permissions:
+    contents: read
+  outputs:
+    tag: ${{ steps.meta.outputs.tag }}
+    version: ${{ steps.meta.outputs.version }}
+    sha: ${{ steps.meta.outputs.sha }}
+  steps:
+    - name: Validate the requested tag
+      env:
+        TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        REF: ${{ github.ref }}
+      run: |
+        if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::'$TAG' is not a vX.Y.Z tag"
+          exit 1
+        fi
+        if [[ "$REF" != "refs/tags/$TAG" ]]; then
+          echo "::error::the run's ref is '$REF'; select the tag itself (--ref $TAG)"
+          exit 1
+        fi
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        ref: ${{ github.ref }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Verify tag, branch and version
+      id: meta
+      env:
+        TAG: ${{ github.ref_name }}
+      run: |
+        kind=$(git cat-file -t "refs/tags/$TAG")
+        if [[ "$kind" != tag ]]; then
+          echo "::error::$TAG is a $kind, not an annotated tag"
+          exit 1
+        fi
+        sha=$(git rev-parse "$TAG^{commit}")
+        # The attestation names GITHUB_SHA as the source digest; a tag moved since the
+        # trigger would build a commit the provenance does not name.
+        if [[ "$sha" != "$GITHUB_SHA" ]]; then
+          echo "::error::$TAG now resolves to $sha but this run was triggered for $GITHUB_SHA"
+          exit 1
+        fi
+        # Consistency check, not a boundary: this runs inside the tag's own workflow. The
+        # boundary is who may create v* tags (repository tag ruleset) and the attestation.
+        git fetch --no-tags origin main
+        if ! git merge-base --is-ancestor "$sha" FETCH_HEAD; then
+          echo "::error::$TAG ($sha) is not on main"
+          exit 1
+        fi
+        version=$(awk '/^\[workspace\.package\]/ {f=1; next} /^\[/ {f=0} f && /^version[[:space:]]*=/ {gsub(/[" ]/, ""); sub(/^version=/, ""); print; exit}' Cargo.toml)
+        if [[ "$version" != "${TAG#v}" ]]; then
+          echo "::error::Cargo.toml version '$version' does not match $TAG"
+          exit 1
+        fi
+        {
+          echo "tag=$TAG"
+          echo "version=$version"
+          echo "sha=$sha"
+        } >> "$GITHUB_OUTPUT"
+attest_check:
+  name: Check the artifacts and write SHA256SUMS
+  run: |
+    if [[ "$SHA" != "$GITHUB_SHA" ]]; then
+      echo "::error::verified sha $SHA differs from the triggering sha $GITHUB_SHA"
+      exit 1
+    fi
+    cd release
+    want=(
+      "chela-$VERSION-aarch64-apple-darwin.tar.gz"
+      "chela-$VERSION-aarch64-unknown-linux-gnu.tar.gz"
+      "chela-$VERSION-x86_64-apple-darwin.tar.gz"
+      "chela-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+    )
+    for f in "${want[@]}"; do
+      if [[ ! -f "$f" || ! -f "$f.sha256" ]]; then
+        echo "::error::missing $f or its digest"
+        exit 1
+      fi
+      sha256sum -c "$f.sha256"
+    done
+    if [[ $(find . -type f | wc -l) -ne $(( ${#want[@]} * 2 )) ]]; then
+      echo "::error::unexpected files in the release set"
+      find . -type f
+      exit 1
+    fi
+    sha256sum "${want[@]}" > SHA256SUMS
+    if [[ $(wc -l < SHA256SUMS) -ne 4 ]]; then
+      echo "::error::SHA256SUMS must list exactly 4 tarballs"
+      exit 1
+    fi
+    sha256sum -c SHA256SUMS
+    rm -- *.sha256
+build_checkout:
+  uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+  with:
+    ref: ${{ needs.verify.outputs.sha }}
+    persist-credentials: false
+build_upload:
+  uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+  with:
+    name: chela-dist-${{ matrix.target }}
+    path: dist-out/*
+    if-no-files-found: error
+    retention-days: 30
+attest_download:
+  uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+  with:
+    pattern: chela-dist-*
+    path: release
+    merge-multiple: true
+""")
+# W19: the closed job graph.
+JOB_NEEDS = {"verify": None, "build": "verify", "attest": ["verify", "build"]}
+JOB_KEYS = {
+    "verify": {"name", "runs-on", "timeout-minutes", "permissions", "outputs", "steps"},
+    "build": {"name", "needs", "runs-on", "timeout-minutes", "permissions", "strategy", "env", "steps"},
+    "attest": {"name", "needs", "runs-on", "timeout-minutes", "permissions", "env", "steps"},
+}
 
 
 def step_runs(job):
@@ -195,6 +336,35 @@ def check(doc, text):
     if '"$bin/chela" --version' not in smoke or 'want="chela $VERSION+${SHA:0:7}"' not in smoke \
             or 'CHELA_BIN="$bin/chela" "$bin/chela-tui"' not in smoke:
         f.append("W14: the smoke test must check chela --version and run chela-tui with CHELA_BIN set to the built chela")
+    # W15
+    if jobs.get("verify") != PINS["verify"]:
+        f.append("W15: job verify differs from the pinned copy (PINS.verify): its tag, ancestry and $GITHUB_SHA checks must stay exactly as reviewed")
+    # W16
+    araw = att.get("steps") if isinstance(att.get("steps"), list) else []
+    braw = build.get("steps") if isinstance(build.get("steps"), list) else []
+    named = [x for x in araw if isinstance(x, dict) and x.get("name") == PINS["attest_check"]["name"]]
+    if len(araw) < 2 or araw[1] != PINS["attest_check"] or len(named) != 1:
+        f.append("W16: attest's second step must be exactly PINS.attest_check (sha256sum -c of each digest and of SHA256SUMS), once")
+    # W17
+    if not braw or braw[0] != PINS["build_checkout"]:
+        f.append("W17: build's first step must be exactly PINS.build_checkout (ref: the sha verify resolved)")
+    # W18
+    ups = [x for x in braw if not isinstance(x, dict) or str(x.get("uses", "")).startswith("actions/upload-artifact@")]
+    if ups != [PINS["build_upload"]]:
+        f.append("W18: build must upload once, exactly PINS.build_upload (one chela-dist-<target> artifact per target)")
+    if not araw or araw[0] != PINS["attest_download"]:
+        f.append("W18: attest's first step must be exactly PINS.attest_download (pattern chela-dist-*, merged)")
+    # W19
+    if set(jobs) != set(JOB_NEEDS):
+        f.append(f"W19: the jobs are {sorted(map(str, jobs))}, want exactly {sorted(JOB_NEEDS)}")
+    for jid, want in JOB_NEEDS.items():
+        job = jobs.get(jid)
+        if not isinstance(job, dict):
+            continue
+        if job.get("needs") != want:
+            f.append(f"W19: job {jid} needs {job.get('needs')!r}, want {want!r}")
+        if set(job) != JOB_KEYS[jid]:
+            f.append(f"W19: job {jid} keys are {sorted(map(str, job))}, want exactly {sorted(JOB_KEYS[jid])}")
     # W10
     for word in ("self-hosted", "goko"):
         if word in text:
@@ -308,5 +478,72 @@ mutate("R35 attest job checks out", "W9",
        lambda d: d["jobs"]["attest"]["steps"].insert(0, {"uses": "actions/checkout@" + "a" * 40, "with": {"persist-credentials": False}}))
 mutate("R36 attest lacks write perms", "W4", lambda d: d["jobs"]["attest"]["permissions"].pop("attestations"))
 mutate("R37 verify job missing", "W9", lambda d: d["jobs"].pop("verify"))
-print("release workflow shape: ok (14 rules, 37 mutations red)")
+
+
+# chela#336: each security check of verify, the build-to-attest handoff and the job graph.
+def step_named(d, job, name):
+    for x in d["jobs"][job]["steps"]:
+        if x.get("name") == name:
+            return x
+    raise SystemExit(f"RELEASE-WORKFLOW FAIL: fixture step {name!r} not found in {job}")
+
+
+def must_replace(old, new):
+    def fn(r):
+        if old not in r:
+            raise SystemExit(f"RELEASE-WORKFLOW FAIL: fixture text {old!r} not found")
+        return r.replace(old, new)
+    return fn
+
+
+META, VALIDATE, CHECK = "Verify tag, branch and version", "Validate the requested tag", "Check the artifacts and write SHA256SUMS"
+ANNOTATED = 'if [[ "$kind" != tag ]]; then\n  echo "::error::$TAG is a $kind, not an annotated tag"\n  exit 1\nfi\n'
+SHA_EQ = 'if [[ "$sha" != "$GITHUB_SHA" ]]; then\n  echo "::error::$TAG now resolves to $sha but this run was triggered for $GITHUB_SHA"\n  exit 1\nfi\n'
+mutate("R38 annotated-tag check removed", "W15", edit_step("verify", META, must_replace(ANNOTATED, "")))
+mutate("R39 annotated-tag check weakened", "W15", edit_step("verify", META, must_replace('"$kind" != tag', '"$kind" == blob')))
+mutate("R40 $GITHUB_SHA comparison removed", "W15", edit_step("verify", META, must_replace(SHA_EQ, "")))
+mutate("R41 $GITHUB_SHA comparison only warns", "W15",
+       edit_step("verify", META, must_replace('triggered for $GITHUB_SHA"\n  exit 1', 'triggered for $GITHUB_SHA"\n  true')))
+mutate("R42 main-ancestry check removed", "W15",
+       edit_step("verify", META, must_replace('if ! git merge-base --is-ancestor "$sha" FETCH_HEAD; then', "if false; then")))
+mutate("R43 ancestry of the commit against itself", "W15",
+       edit_step("verify", META, must_replace('--is-ancestor "$sha" FETCH_HEAD', '--is-ancestor "$sha" "$sha"')))
+mutate("R44 ancestry against the tag, not main", "W15",
+       edit_step("verify", META, must_replace("git fetch --no-tags origin main", 'git fetch --no-tags origin "refs/tags/$TAG"')))
+mutate("R45 run ref check removed", "W15", edit_step("verify", VALIDATE, must_replace('"$REF" != "refs/tags/$TAG"', "false")))
+mutate("R46 verify step continues on error", "W15", lambda d: step_named(d, "verify", META).update({"continue-on-error": True}))
+mutate("R47 verify step reads the dispatch input", "W15", lambda d: step_named(d, "verify", META)["env"].update(TAG="${{ inputs.tag }}"))
+mutate("R48 verify output sha overwritten by a later step", "W15",
+       lambda d: d["jobs"]["verify"]["steps"].append({"run": 'echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"'}))
+mutate("R49 verify output sha from github.sha", "W15", lambda d: d["jobs"]["verify"]["outputs"].update(sha="${{ github.sha }}"))
+mutate("R50 verify checkout of the default branch", "W15", lambda d: first_step(d, "verify", "actions/checkout@")["with"].pop("ref"))
+mutate("R51 per-tarball sha256sum -c removed", "W16", edit_step("attest", CHECK, must_replace('  sha256sum -c "$f.sha256"\n', "")))
+mutate("R52 per-tarball sha256sum -c ignored", "W16",
+       edit_step("attest", CHECK, must_replace('sha256sum -c "$f.sha256"', 'sha256sum -c "$f.sha256" || true')))
+mutate("R53 SHA256SUMS self-check removed", "W16", edit_step("attest", CHECK, must_replace("sha256sum -c SHA256SUMS\n", "")))
+mutate("R54 attest $SHA == $GITHUB_SHA removed", "W16", edit_step("attest", CHECK, must_replace('"$SHA" != "$GITHUB_SHA"', "false")))
+mutate("R55 attest check continues on error", "W16", lambda d: step_named(d, "attest", CHECK).update({"continue-on-error": True}))
+mutate("R56 attest check after the attestations", "W16",
+       lambda d: d["jobs"]["attest"]["steps"].append(d["jobs"]["attest"]["steps"].pop(1)))
+mutate("R57 a second step of the same name", "W16",
+       lambda d: d["jobs"]["attest"]["steps"].insert(2, {"name": CHECK, "run": "true"}))
+mutate("R58 build checks out main", "W17", lambda d: first_step(d, "build", "actions/checkout@")["with"].update(ref="main"))
+mutate("R59 build checks out the moving ref", "W17", lambda d: first_step(d, "build", "actions/checkout@")["with"].update(ref="${{ github.ref }}"))
+mutate("R60 build checkout without ref", "W17", lambda d: first_step(d, "build", "actions/checkout@")["with"].pop("ref"))
+mutate("R61 build checks out another repository", "W17",
+       lambda d: first_step(d, "build", "actions/checkout@")["with"].update(repository="someone/chela"))
+mutate("R62 upload names collapsed", "W18", lambda d: first_step(d, "build", "actions/upload-artifact@")["with"].update(name="chela-dist"))
+mutate("R63 upload overwrites", "W18", lambda d: first_step(d, "build", "actions/upload-artifact@")["with"].update(overwrite=True))
+mutate("R64 a second upload in build", "W18",
+       lambda d: d["jobs"]["build"]["steps"].append(copy.deepcopy(first_step(d, "build", "actions/upload-artifact@"))))
+mutate("R65 attest downloads every artifact", "W18", lambda d: first_step(d, "attest", "actions/download-artifact@")["with"].update(pattern="*"))
+mutate("R66 attest needs verify only", "W19", lambda d: d["jobs"]["attest"].update(needs="verify"))
+mutate("R67 attest needs nothing", "W19", lambda d: d["jobs"]["attest"].pop("needs"))
+mutate("R68 build needs nothing", "W19", lambda d: d["jobs"]["build"].pop("needs"))
+mutate("R69 build runs always", "W19", lambda d: d["jobs"]["build"].update({"if": "always()"}))
+mutate("R70 attest continues on error", "W19", lambda d: d["jobs"]["attest"].update({"continue-on-error": True}))
+mutate("R71 extra job", "W19",
+       lambda d: d["jobs"].update(extra={"runs-on": "ubuntu-24.04", "steps": [{"run": "true"}]}))
+mutate("R72 verify job continues on error", "W19", lambda d: d["jobs"]["verify"].update({"continue-on-error": True}))
+print("release workflow shape: ok (19 rules, 72 mutations red)")
 PY
