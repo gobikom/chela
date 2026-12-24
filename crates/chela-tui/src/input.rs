@@ -50,6 +50,16 @@ impl Input {
             .unwrap_or(self.text.len() - self.cursor);
     }
 
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Replaces the draft; the cursor goes to its end.
+    pub fn set(&mut self, text: &str) {
+        self.text = text.to_string();
+        self.cursor = self.text.len();
+    }
+
     pub fn take(&mut self) -> String {
         self.cursor = 0;
         std::mem::take(&mut self.text)

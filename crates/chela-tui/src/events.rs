@@ -187,6 +187,10 @@ pub struct Live {
     pub started: bool,
     /// `input_received` / `input_taken` facts for the event loop, which owns the queue.
     pub input_facts: Vec<InputFact>,
+    /// #467: `process_start.skills` as (name, one description line), for the slash list.
+    /// Empty with a chela that lists none; the description is empty with one that sends
+    /// names only.
+    pub skills: Vec<(String, String)>,
 }
 
 #[cfg(test)]
@@ -268,6 +272,19 @@ fn first_line(text: &str) -> String {
 /// [`str_of`] for a field drawn on one row: a line break in it never splits the row.
 fn row_of(v: &Value, key: &str) -> String {
     first_line(&str_of(v, key))
+}
+
+/// #467: the skills a `process_start` lists, at most 200 entries read. A name that is not
+/// a string of the plain shape (`slash::plain_name`) is not listed; the description is one
+/// sanitized and scrubbed line of at most 200 characters, empty when absent.
+fn start_skills(v: &Value) -> Vec<(String, String)> {
+    let entries = v.get("skills").and_then(Value::as_array);
+    let named = entries.into_iter().flatten().take(200).filter_map(|e| {
+        let name = e.get("name")?.as_str()?;
+        let line: String = row_of(e, "description").chars().take(200).collect();
+        crate::slash::plain_name(name).then(|| (name.to_string(), line))
+    });
+    named.collect()
 }
 
 /// A string field as sent, not through `sanitize`: for every `approval_request`
@@ -548,6 +565,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.tool_names.clear();
             live.input_events = v.get("input_events").and_then(Value::as_bool) == Some(true);
             live.started = true;
+            live.skills = start_skills(&v);
             vec![vec![
                 s(
                     format!("{} chela ", glyph("❯", ">")),
