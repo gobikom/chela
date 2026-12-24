@@ -195,6 +195,7 @@ pub struct Live {
     pub agent_defs: Vec<Listed>,
     pub agent_runs: Vec<AgentRun>,
     pub unconfined: &'static str,
+    pub work: crate::ledger::Reads, // #469: the work panel's Tasks and MCP tabs
 }
 
 /// A skill or an agent definition of `process_start`: name, one description line, source.
@@ -220,10 +221,16 @@ impl Live {
     /// stream it tracks — this is the test-only door for building a `Live` with
     /// a pending approval without exposing that field more broadly.
     pub fn test_with_pending(pending_approval: PendingApproval) -> Self {
-        Live {
-            pending_approval: Some(pending_approval),
-            ..Default::default()
-        }
+        let mut live = Live::test();
+        live.pending_approval = Some(pending_approval);
+        live
+    }
+
+    /// #469: a state whose work panel never runs a real chela in a unit test.
+    pub fn test() -> Self {
+        let mut live = Live::default();
+        live.work.bin = "/nonexistent/chela-469".into();
+        live
     }
 }
 
@@ -291,7 +298,7 @@ fn first_line(text: &str) -> String {
 }
 
 /// [`str_of`] for a field drawn on one row: a line break in it never splits the row.
-fn row_of(v: &Value, key: &str) -> String {
+pub fn row_of(v: &Value, key: &str) -> String {
     first_line(&str_of(v, key))
 }
 
@@ -316,7 +323,7 @@ fn sane(v: &Value, key: &str) -> Option<f64> {
 }
 
 /// #468 r1: the first 64 chars: a field kept for the work panel is bounded on arrival.
-fn cut(text: String) -> String {
+pub fn cut(text: String) -> String {
     text.chars().take(64).collect()
 }
 

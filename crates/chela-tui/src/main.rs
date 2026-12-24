@@ -8,6 +8,7 @@
 mod approval;
 mod events;
 mod input;
+mod ledger;
 mod panel;
 mod plain;
 mod queue;
@@ -56,7 +57,7 @@ keys:
   esc                  cancel the running turn (sends STOP; the queue is kept)
   ctrl+c               cancel while chela works; again within 2 s, or when idle, quit
   ctrl+o               open the last tool output or collapsed diff
-  ctrl+t               work panel: sub-agents and skills (1-4 tab, enter uses a skill, esc closes)
+  ctrl+t               work panel: sub-agents, skills, tasks, MCP servers (1-4 tab, enter uses a skill, r reads again, esc closes)
   /                    list commands and skills (tab completes, up/down then enter chooses)
   /help                list keys and commands on screen (answered here, not sent to chela)";
 /// #455: what `/help` prints: the keys, the commands chela understands, and how to get past
@@ -68,7 +69,7 @@ const HELP_ROWS: &[&str] = &[
     "  esc                  cancel the running turn (sends STOP; the queue is kept)",
     "  ctrl+c               cancel while chela works; again within 2 s, or when idle, quit",
     "  ctrl+o               open the last tool output or collapsed diff",
-    "  ctrl+t               work panel: sub-agents and skills (1-4 tab, enter uses a skill, esc closes)",
+    "  ctrl+t               work panel: sub-agents, skills, tasks, MCP servers (1-4 tab, enter uses a skill, r reads again, esc closes)",
     "  /                    list commands and skills (tab completes, up/down then enter chooses)",
     "commands:",
     "  /model [--list|<name>]   /retry   /compact [text]   /goal [text]   /skills [prefix]",
@@ -467,8 +468,20 @@ fn main() {
     }
 }
 
+/// #469: the work panel's reads: chela's work folder, and the chela resolved for it at start-up.
+fn work_reads(mode: &Mode, name: &str, path: Option<std::ffi::OsString>) -> ledger::Reads {
+    let mut work = ledger::Reads::default();
+    if let Mode::Live(extra) = mode {
+        work.dir = last_value(extra, "--cwd").map(PathBuf::from);
+    }
+    let at = [".".as_ref(), work.dir.as_deref().unwrap_or("".as_ref())];
+    work.bin = ledger::found(name, path, at).unwrap_or_default();
+    work
+}
+
 fn run(mode: Mode) -> std::io::Result<()> {
     let (tx, rx) = mpsc::channel();
+    let work = work_reads(&mode, &plain::chela_bin(), std::env::var_os("PATH"));
     let mut child = spawn_source(&mode, tx)?;
     let mut terminal = ratatui::init_with_options(TerminalOptions {
         viewport: Viewport::Inline(VIEWPORT_ROWS),
@@ -512,6 +525,7 @@ fn run(mode: Mode) -> std::io::Result<()> {
         panel_closed: None,
         short_told: false,
     };
+    app.live.work = work;
     let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
     let result = guarded(|| event_loop(&mut terminal, &mut app, &rx, stdin));
     drop(guard); // terminal restored before anything is printed below
@@ -592,6 +606,7 @@ fn event_loop(
     while !app.quit {
         let width = terminal.size()?.width;
         drain(app, rx, width, Some(500));
+        app.live.work.poll();
         flush(terminal, app)?;
         if last_tick.elapsed() >= Duration::from_millis(100) {
             app.tick += 1;
@@ -936,7 +951,8 @@ fn on_slash_key(k: KeyEvent, app: &mut App) -> bool {
 }
 
 /// #468: ctrl+t opens and closes the work panel, and the open panel takes every key
-/// (`true`: this one is taken). 1-4 choose a tab, Up and Down a row, Esc closes; Enter on a
+/// (`true`: this one is taken). 1-4 choose a tab, Up and Down a row, Esc closes; choosing
+/// the Tasks or MCP tab reads it, and so does `r` in it (#469); Enter on a
 /// skill closes it with `/name ` as the draft, unless that would replace a draft that is
 /// not a slash word. Any other key does nothing; nothing is written to chela here.
 fn on_panel_key(k: KeyEvent, app: &mut App) -> bool {
@@ -968,6 +984,10 @@ fn on_panel_key(k: KeyEvent, app: &mut App) -> bool {
             }
         }
         _ => {}
+    }
+    let reads = k.code != KeyCode::Char('r') || k.modifiers.is_empty(); // not ctrl+r, alt+r
+    if let (Some(open), KeyCode::Char('1'..='4' | 'r'), true) = (&app.panel, k.code, reads) {
+        app.live.work.start(open.tab);
     }
     if !told && app.panel.as_ref().is_some_and(|open| open.told) {
         notice(app, "draft kept: send or clear it, then choose the skill");
@@ -1225,8 +1245,13 @@ fn is_local_help(text: &str) -> bool {
 /// #472: the person started chela with `--policy allow-all` (only what was passed to
 /// chela-tui is seen). The last `--policy` pair decides, as it does in chela.
 fn passes_allow_all(extra: &[String]) -> bool {
-    let last = extra.windows(2).rev().find(|w| w[0] == "--policy");
-    last.is_some_and(|w| w[1] == "allow-all")
+    last_value(extra, "--policy").is_some_and(|value| value == "allow-all")
+}
+
+/// The value of the last `flag` in the start arguments, the one chela uses.
+fn last_value<'a>(extra: &'a [String], flag: &str) -> Option<&'a String> {
+    let last = extra.windows(2).rev().find(|w| w[0] == flag);
+    last.map(|w| &w[1])
 }
 
 /// What the start arguments say about the session, `(allow_all, sandboxed)`: the red
@@ -4040,7 +4065,7 @@ mod queue_tests {
 
     pub(super) fn new_app(input_events: bool) -> App {
         let mut app = approval_card_tests::app_with_pending("ls");
-        app.live = events::Live::default();
+        app.live = events::Live::test();
         let start = format!(r#"{{"type":"process_start","input_events":{input_events}}}"#);
         on_line(&mut app, &start, 200);
         app.pending.clear();
@@ -4570,7 +4595,7 @@ mod queue_tests {
     /// BUX-2 r1: a live session before `process_start` — nothing said yet about input.
     pub(super) fn unstarted_app() -> App {
         let mut app = approval_card_tests::app_with_pending("ls");
-        app.live = events::Live::default();
+        app.live = events::Live::test();
         app.pending.clear();
         app.awaiting_start = Some(Instant::now());
         app
@@ -4956,7 +4981,7 @@ mod queue_tests {
         let _g = events::display_test_lock();
         let token = format!("ghp_{}", "Q".repeat(36));
         let mut app = approval_card_tests::app_with_pending("ls");
-        app.live = events::Live::default();
+        app.live = events::Live::test();
         app.pending.clear();
         let fixture = [
             r#"{"type":"process_start","model":"m","cwd":"/","version":"0","interactive":true,"input_events":true}"#.to_string(),
@@ -6412,7 +6437,7 @@ mod panel_tests {
             key(&mut app, KeyCode::Char(tab), &mut w);
             let rows = viewport(&mut app, 80);
             assert!(rows[1].contains(name), "{rows:?}");
-            assert!(rows[2].starts_with("│opens in a later version"), "{rows:?}");
+            assert!(rows[2].starts_with("│reading the "), "{rows:?}");
             assert!(rows[9].contains("0 of 0"), "{rows:?}");
         }
         key(&mut app, KeyCode::Char('1'), &mut w);
@@ -7087,6 +7112,318 @@ mod panel_tests {
                 &format!("panel-skills.{w}x{h}.txt"),
                 &screen(&mut app, w, h),
             );
+        }
+    }
+
+    fn answer(app: &mut App, at: usize, json: &str) {
+        // An hour ahead: the age on the row is `0s` however slowly the test runs.
+        let now = Instant::now() + Duration::from_secs(3600);
+        app.live.work.tabs[at].got = Some((now, ledger::parse(at, json)));
+    }
+
+    /// V12 for #469: the Tasks and MCP tabs as a whole screen, at both sizes.
+    #[test]
+    fn g_panel_tasks_and_mcp() {
+        let _g = events::display_test_lock();
+        for (w, h) in SIZES {
+            let (mut app, mut out) = (app_with(START), Vec::new());
+            on_line(&mut app, r#"{"type":"message","text":"Ready."}"#, 200);
+            ctrl(&mut app, 't', &mut out);
+            key(&mut app, KeyCode::Char('3'), &mut out);
+            ledger::tests::wait(&mut app.live.work);
+            answer(&mut app, 0, ledger::tests::TASKS);
+            key(&mut app, KeyCode::Down, &mut out);
+            ledger::tests::wait(&mut app.live.work);
+            answer(&mut app, 0, ledger::tests::TASKS);
+            let (_, viewport) = screen_parts(&mut app, w, h);
+            assert!(viewport[2].starts_with("│tasks in the work folder: 3 · r reads again"));
+            assert!(viewport[4].starts_with("│▸ #4  blocked"), "{viewport:?}");
+            assert_golden(&format!("panel-tasks.{w}x{h}.txt"), &screen(&mut app, w, h));
+            key(&mut app, KeyCode::Char('4'), &mut out);
+            ledger::tests::wait(&mut app.live.work);
+            answer(&mut app, 1, ledger::tests::SERVERS);
+            let (_, viewport) = screen_parts(&mut app, w, h);
+            assert!(viewport[3].starts_with("│▸ (invalid name)"), "{viewport:?}");
+            answer(&mut app, 1, ledger::tests::SERVERS);
+            assert_golden(&format!("panel-mcp.{w}x{h}.txt"), &screen(&mut app, w, h));
+        }
+    }
+
+    /// An answer that is an error is one red row and no list; a missing chela, as in
+    /// every unit test here, is such an answer and never ends the UI.
+    #[test]
+    fn a_read_that_failed_is_one_red_row() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        ctrl(&mut app, 't', &mut w);
+        for (tab, what) in [
+            ('3', "tasks in the work folder"),
+            ('4', "configured MCP servers"),
+        ] {
+            key(&mut app, KeyCode::Char(tab), &mut w);
+            let row = viewport(&mut app, 80)[2].clone();
+            assert_eq!(
+                row.trim_end_matches('│').trim_end(),
+                format!("│reading the {what}")
+            );
+            ledger::tests::wait(&mut app.live.work);
+            let mut terminal = Terminal::new(TestBackend::new(100, VIEWPORT_ROWS)).unwrap();
+            let rows = drawn(&mut terminal, &mut app);
+            let want = format!("│{what}: not read, could not start chela · r reads again · as of ");
+            assert!(rows[2].starts_with(&want), "{rows:?}");
+            assert!(rows[3].trim_end_matches('│').trim() == "│", "{rows:?}");
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(1, 2)].fg, Color::Red);
+            assert!(rows[9].contains("0 of 0") && app.panel.is_some() && !app.quit);
+        }
+        // A list that was read is not red.
+        answer(&mut app, 1, ledger::tests::SERVERS);
+        let mut terminal = Terminal::new(TestBackend::new(100, VIEWPORT_ROWS)).unwrap();
+        drawn(&mut terminal, &mut app);
+        assert_ne!(terminal.backend().buffer()[(1, 2)].fg, Color::Red);
+        assert!(w.is_empty() && notices(&app).is_empty());
+    }
+
+    #[cfg(unix)]
+    fn runs(dir: &std::path::Path) -> Vec<String> {
+        let text = std::fs::read_to_string(dir.join("chela.log")).unwrap_or_default();
+        text.lines().map(str::to_string).collect()
+    }
+
+    /// A fake chela that notes each run and prints the list of the tab asked for.
+    #[cfg(unix)]
+    fn fake_chela(tag: &str, app: &mut App) -> PathBuf {
+        let script = r#"echo "$*" >> "$0.log"; cat "$0.$1""#;
+        let (dir, bin) = ledger::tests::fake(tag, script);
+        std::fs::write(dir.join("chela.tasks"), ledger::tests::TASKS).unwrap();
+        std::fs::write(dir.join("chela.mcp"), ledger::tests::SERVERS).unwrap();
+        app.live.work.bin = bin.into();
+        dir
+    }
+
+    /// The issue: a tab is read when it is chosen and on `r`, and by nothing else. With the
+    /// panel closed `r` and the digits are typed into the draft; in the Agents and Skills
+    /// tabs `r` does nothing; a frame, a tick or an event starts no read. V16: all of it
+    /// works after chela exited.
+    #[cfg(unix)]
+    #[test]
+    fn tasks_and_mcp_are_read_on_choosing_the_tab_and_on_r_only() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        let dir = fake_chela("keys", &mut app);
+        for c in ['r', '3', '4'] {
+            key(&mut app, KeyCode::Char(c), &mut w);
+        }
+        assert_eq!(app.input.text(), "r34", "closed, the keys are the draft's");
+        app.input.set("");
+        ctrl(&mut app, 't', &mut w);
+        key(&mut app, KeyCode::Char('r'), &mut w);
+        key(&mut app, KeyCode::Char('2'), &mut w);
+        key(&mut app, KeyCode::Char('r'), &mut w);
+        key(&mut app, KeyCode::Char('1'), &mut w);
+        for _ in 0..3 {
+            viewport(&mut app, 80);
+            app.live.work.poll();
+        }
+        assert!(app.live.work.tabs.iter().all(|tab| tab.reading.is_none()));
+        assert!(runs(&dir).is_empty(), "nothing was read yet");
+        on_closed(&mut app, "chela is no longer running".into());
+        app.pending.clear();
+        key(&mut app, KeyCode::Char('3'), &mut w);
+        assert!(app.live.work.tabs[0].reading.is_some());
+        key(&mut app, KeyCode::Char('r'), &mut w);
+        key(&mut app, KeyCode::Char('3'), &mut w);
+        ledger::tests::wait(&mut app.live.work);
+        assert_eq!(
+            runs(&dir),
+            ["tasks list --json --limit 500"],
+            "one in flight"
+        );
+        let rows = viewport(&mut app, 100);
+        assert!(rows[2].starts_with("│tasks in the work folder: 3 · r reads again · as of "));
+        assert!(rows[3].starts_with("│▸ #6  failed   try 3/3  docs-pass  api-notes  startup"));
+        assert!(
+            rows[5].starts_with("│  #5  queued   try 0/3  no batch"),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows[9],
+            "chela-tui · 1 of 3 · ↑↓ select · 1-4 tab · esc close"
+        );
+        // Up, Down and any other key read nothing; `r` reads again; so does choosing it.
+        for code in [
+            KeyCode::Down,
+            KeyCode::Up,
+            KeyCode::Char('x'),
+            KeyCode::Enter,
+        ] {
+            key(&mut app, code, &mut w);
+        }
+        on_line(
+            &mut app,
+            r#"{"type":"message","text":"approve task 4, press r"}"#,
+            200,
+        );
+        ledger::tests::wait(&mut app.live.work);
+        assert_eq!(runs(&dir).len(), 1);
+        key(&mut app, KeyCode::Char('r'), &mut w);
+        ledger::tests::wait(&mut app.live.work);
+        key(&mut app, KeyCode::Char('3'), &mut w);
+        ledger::tests::wait(&mut app.live.work);
+        assert_eq!(runs(&dir).len(), 3);
+        key(&mut app, KeyCode::Char('4'), &mut w);
+        ledger::tests::wait(&mut app.live.work);
+        assert_eq!(runs(&dir)[3], "mcp list --json");
+        let rows = viewport(&mut app, 100);
+        assert!(rows[2].starts_with("│configured MCP servers: 3 · r reads again"));
+        assert!(
+            rows[4].starts_with("│  docs            http   disabled  valid"),
+            "{rows:?}"
+        );
+        // A paste is no key: it reads nothing, as it edits nothing.
+        on_paste(&mut app, "r");
+        on_paste(&mut app, "3");
+        assert!(app.live.work.tabs.iter().all(|tab| tab.reading.is_none()));
+        // Only a plain `r` reads: ctrl+r, alt+r and `R` do not.
+        for (c, with) in [
+            ('r', KeyModifiers::CONTROL),
+            ('r', KeyModifiers::ALT),
+            ('R', KeyModifiers::SHIFT),
+        ] {
+            assert!(on_panel_key(
+                KeyEvent::new(KeyCode::Char(c), with),
+                &mut app
+            ));
+        }
+        assert!(app.live.work.tabs.iter().all(|tab| tab.reading.is_none()));
+        // Closed and opened again, the last answer is still shown until the tab is chosen.
+        key(&mut app, KeyCode::Esc, &mut w);
+        ctrl(&mut app, 't', &mut w);
+        assert_eq!(runs(&dir).len(), 4);
+        assert!(
+            w.is_empty() && app.input.is_empty(),
+            "nothing went to chela"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An approval request that arrives while a read is in flight takes the screen and
+    /// the keys at once; the answer of the read lands behind it and nothing else is read.
+    #[cfg(unix)]
+    #[test]
+    fn approval_request_wins_over_a_read_in_flight() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        let script = r#"echo "$*" >> "$0.log"; sleep 0.4; echo '[]'"#;
+        let (dir, bin) = ledger::tests::fake("card", script);
+        app.live.work.bin = bin.into();
+        ctrl(&mut app, 't', &mut w);
+        key(&mut app, KeyCode::Char('3'), &mut w);
+        on_line(&mut app, APPROVAL, 200);
+        let rows = viewport(&mut app, 80);
+        assert!(app.panel.is_none() && app.live.work.tabs[0].reading.is_some());
+        assert!(rows.iter().any(|r| r.contains("approval")), "{rows:?}");
+        assert!(!rows.iter().any(|r| r.contains("tasks in the work folder")));
+        for c in ['r', '3', '4'] {
+            key(&mut app, KeyCode::Char(c), &mut w);
+        }
+        ledger::tests::wait(&mut app.live.work);
+        assert!(app.live.pending_approval.is_some() && app.panel.is_none());
+        assert_eq!(runs(&dir).len(), 1, "the card's keys read nothing");
+        let got = app.live.work.tabs[0]
+            .got
+            .as_ref()
+            .expect("the answer landed");
+        assert!(got.1.as_ref().is_ok_and(Vec::is_empty));
+        assert!(app.live.work.tabs[1].got.is_none());
+        let rows = viewport(&mut app, 80);
+        assert!(!rows.iter().any(|r| r.contains("tasks in the work folder")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The work folder of the reads is the last `--cwd` of the start arguments, as chela
+    /// The start-up wiring: the reads get the work folder of the last `--cwd` and the chela
+    /// resolved for it, canonical and absolute; a bare name is never what is stored, and a
+    /// chela under that work folder leaves the tabs with no chela at all.
+    #[cfg(unix)]
+    #[test]
+    fn work_reads_hold_the_chela_resolved_at_start_for_the_work_folder() {
+        let (good, bin) = ledger::tests::fake("wiring-good", "echo '[]'");
+        let (work, _) = ledger::tests::fake("wiring-work", "");
+        let up = "../".repeat(std::env::current_dir().unwrap().components().count());
+        let entry = format!("{up}{}", good.to_str().unwrap().trim_start_matches('/'));
+        let path = || Some(std::ffi::OsString::from(format!("nowhere:{entry}")));
+        let live = |dirs: &[&std::path::Path]| {
+            let args = dirs.iter().flat_map(|dir| ["--cwd", dir.to_str().unwrap()]);
+            Mode::Live(args.map(str::to_string).collect())
+        };
+        let reads = work_reads(&live(&[&good, &work]), "chela", path());
+        assert_eq!(
+            (&reads.bin, &reads.dir),
+            (&PathBuf::from(&bin), &Some(work.clone()))
+        );
+        // No `--cwd`, and a replay: the work folder is the start folder.
+        for mode in [live(&[]), Mode::Replay("file".into(), 0)] {
+            let reads = work_reads(&mode, "chela", path());
+            assert_eq!((&reads.bin, &reads.dir), (&PathBuf::from(&bin), &None));
+        }
+        // Under the work folder, or not found: no chela, and so nothing a read could run.
+        for (mode, name) in [
+            (live(&[&work, &good]), "chela"),
+            (live(&[]), "chela-469-none"),
+        ] {
+            let mut reads = work_reads(&mode, name, path());
+            assert_eq!(reads.bin, PathBuf::new(), "{name}");
+            reads.start(2);
+            ledger::tests::wait(&mut reads);
+            let got = reads.tabs[0].got.as_ref().expect("an answer");
+            assert_eq!(got.1.as_ref().unwrap_err(), "could not start chela");
+        }
+    }
+
+    /// reads them; a flag with no value after it is none.
+    #[test]
+    fn last_value_is_the_last_pair_of_the_flag() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let cwd = |list: &[&str]| last_value(&args(list), "--cwd").cloned();
+        assert_eq!(
+            cwd(&["--cwd", "a", "--model", "m", "--cwd", "b"]).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            cwd(&["--model", "m", "--cwd", "work dir"]).as_deref(),
+            Some("work dir")
+        );
+        assert_eq!(cwd(&["--model", "m"]), None);
+        assert_eq!(cwd(&["--cwd"]), None);
+        assert_eq!(cwd(&[]), None);
+        assert_eq!(cwd(&["--cwdx", "a"]), None);
+    }
+
+    /// The Tasks and MCP tabs never push a row out of the viewport or past its width.
+    #[test]
+    fn work_tabs_fit_every_width() {
+        let _g = events::display_test_lock();
+        let hard = "ทำความสะอาด น้ำ ⚠️ production ❤️ 1️⃣ 日本語";
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        ctrl(&mut app, 't', &mut w);
+        for (at, n) in [(0, 6), (1, 4)] {
+            key(&mut app, KeyCode::Char(['3', '4'][at]), &mut w);
+            ledger::tests::wait(&mut app.live.work);
+            let rows = vec![vec![hard.to_string(); n]; 9];
+            for got in [Ok(rows), Err(hard.to_string())] {
+                app.live.work.tabs[at].got = Some((Instant::now(), got));
+                for width in [1, 2, 10, 39, 40, 60, 79, 80, 81, 120, 200] {
+                    let mut terminal =
+                        Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+                    let rows = drawn(&mut terminal, &mut app);
+                    assert_eq!(rows.len(), usize::from(VIEWPORT_ROWS));
+                    for row in &rows {
+                        assert!(cells(row) <= usize::from(width), "{width}: {row:?}");
+                    }
+                    assert!(app.panel.is_some());
+                }
+            }
         }
     }
 }
