@@ -881,8 +881,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     one `chela: …` line on stderr, because its events go to the event log only; in a plain
     (not framed) stream-json session the event comes before `process_start`, where
     `policy_waived` already does. A one-shot run gets no notice. The notice is the answer of
-    the policy engine the run uses, on the context the run measured, so it appears exactly when
-    `bash` will get the terminal `headless.bash-capability` deny; it changes no decision and
+    the policy engine the run selected, on the context the run measured: it appears when that
+    engine gives `bash` the terminal `headless.bash-capability` deny and (without
+    `--approval-channel`) no policy override lifts it. Other layers (tiers, hooks, profiles)
+    can still refuse `bash` without this notice. It changes no decision and
     no exit code, and the deny still ends the session. A prompt re-sent
     inside the 300 s dedup window makes no provider call: its `input_ack` (accepted) is
     followed directly by `turn_end {stop_reason: "duplicate_skipped"}`, with no `turn_start`

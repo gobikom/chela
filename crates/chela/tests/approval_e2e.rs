@@ -2344,6 +2344,32 @@ fn bash_unavailable_notice_without_the_channel_is_the_plain_sentence() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// chela#462: an override that lifts the bash deny (here the human token) means commands are
+/// on, so there is no notice, and the call is allowed.
+#[test]
+fn no_bash_unavailable_notice_when_an_override_lifts_the_deny() {
+    let token = [("CHELA_POLICY_OVERRIDE", "headless.bash-capability")];
+    let first = |_: &Path| bash_call_sse("true");
+    let mut session = Session::start_full("k3override", first, false, &token, &[], "{}");
+    session.send(json!({"type": "prompt", "id": "p1", "text": "run it"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let (events, _, root) = session.finish();
+    let id = "headless.bash-capability";
+    let has = |kind: &str, key: &str, value: &str| {
+        events.iter().any(|e| e["type"] == kind && e[key] == value)
+    };
+    let lifted = has("policy_override", "original_policy_id", id);
+    assert!(lifted, "{events:#?}");
+    assert!(!has("policy_block", "policy_id", id), "{events:#?}");
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["type"] == "error" && e["code"] == "bash_unavailable"),
+        "{events:#?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// K2 (B16): a prompt re-sent inside the dedup window makes no provider call and is
 /// answered on the wire with `input_ack` (accepted) → `turn_end{duplicate_skipped}`,
 /// with no `turn_start` and no message in between. Pinned because UI clients key on

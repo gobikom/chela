@@ -336,9 +336,16 @@ fn usage_error_with_explicit_stream_json_keeps_the_json_on_a_terminal() {
         assert_eq!(code, Some(10), "{args:?}: {stderr}");
         assert_usage_events(&stdout, "unrecognised argument: --bogus");
     }
-    // Only that pair asks for it: another format, or the value alone, stays quiet.
+    // Only that pair asks for it, and the last format wins, as for the parser.
     for args in [
-        &["--bogus", "--output-format", "text"][..],
+        &[
+            "--output-format",
+            "stream-json",
+            "--output-format",
+            "text",
+            "--bogus",
+        ][..],
+        &["--bogus", "--output-format", "text"],
         &["--bogus", "stream-json"],
         &["--bogus", "--output-format"],
     ] {
@@ -406,10 +413,7 @@ mod bash_notice {
             for dir in ["home", "ws", "tmp"] {
                 std::fs::create_dir(root.path().join(dir)).unwrap();
             }
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
             let key = format!("sk-ant-canary-{nanos:x}-{}", std::process::id());
             Self { root, key }
         }
@@ -470,36 +474,17 @@ mod bash_notice {
         events.iter().filter(is_notice).collect()
     }
 
-    /// A provider that answers every request with HTTP 400 at once, so a one-shot run ends
-    /// after one call instead of retrying a refused connection.
+    /// A provider that answers each request with HTTP 400 once it has stopped arriving.
     fn refusing_provider() -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                // Read the whole request (headers, then `content-length` bytes) first.
-                let (mut seen, mut chunk) = (Vec::new(), [0u8; 8192]);
-                let wanted = |seen: &[u8]| -> Option<usize> {
-                    let text = String::from_utf8_lossy(seen).to_ascii_lowercase();
-                    let head = text.find("\r\n\r\n")? + 4;
-                    let length = text[..head].split("content-length:").nth(1)?;
-                    Some(head + length.lines().next()?.trim().parse::<usize>().ok()?)
-                };
-                while wanted(&seen).is_none_or(|total| seen.len() < total) {
-                    match stream.read(&mut chunk) {
-                        Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
-                        _ => break,
-                    }
-                }
-                let body =
-                    r#"{"type":"error","error":{"type":"invalid_request_error","message":"mock"}}"#;
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
-                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+                while matches!(stream.read(&mut [0u8; 8192]), Ok(n) if n > 0) {}
+                let reply = "HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\n\r\n{}";
+                let _ = stream.write_all(reply.as_bytes());
             }
         });
         url
@@ -526,12 +511,12 @@ mod bash_notice {
         assert_eq!(found[0]["type"], "error");
         assert_eq!(found[0]["fatal"], false);
         assert_eq!(found[0]["message"], format!("{OFF} {TURN_ON}"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("commands (bash)"), "{stderr}");
         let types: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
         assert!(types.contains(&"process_start") && types.contains(&"process_end"));
-        assert!(
-            !types.contains(&"turn_start") && !types.contains(&"turn_end"),
-            "{types:?}"
-        );
+        assert!(!types.contains(&"turn_start"), "{types:?}");
+        assert!(!types.contains(&"turn_end"), "{types:?}");
         s.assert_no_secret(&out);
 
         // The same with the credential on disk and none in the environment.
@@ -586,15 +571,10 @@ mod bash_notice {
     fn no_notice_for_one_shot_allow_all_or_no_credential() {
         let s = Sandbox::new();
         let quiet = |out: &Output| {
-            let all = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert!(
-                !all.contains("bash_unavailable") && !all.contains("commands (bash)"),
-                "{all}"
-            );
+            let all = [&out.stdout[..], &out.stderr[..]].concat();
+            let all = String::from_utf8_lossy(&all);
+            assert!(!all.contains("bash_unavailable"), "{all}");
+            assert!(!all.contains("commands (bash)"), "{all}");
             s.assert_no_secret(out);
         };
         let provider = refusing_provider();
@@ -627,19 +607,13 @@ mod bash_notice {
         let events = events(&out);
         let found = notices(&events);
         assert!(found.len() <= 1, "{events:#?}");
-        let downgraded = events.iter().any(|e| {
-            matches!(
-                e["code"].as_str(),
-                Some("sandbox_unavailable" | "sandbox_confinement_downgraded")
-            )
-        });
+        let codes = ["sandbox_unavailable", "sandbox_confinement_downgraded"];
+        let downgraded = events.iter().any(|e| codes.iter().any(|c| e["code"] == *c));
         assert_eq!(found.len() == 1, downgraded, "{events:#?}");
         for notice in found {
             let message = notice["message"].as_str().unwrap();
-            assert!(
-                message.starts_with(&format!("{OFF} {NOT_ACTIVE}")),
-                "{message}"
-            );
+            let start = format!("{OFF} {NOT_ACTIVE}");
+            assert!(message.starts_with(&start), "{message}");
         }
         s.assert_no_secret(&out);
 
@@ -651,10 +625,8 @@ mod bash_notice {
         let out = inside(&with(&CHAT_TEXT, &sandbox));
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let lines: Vec<&str> = stderr
-            .lines()
-            .filter(|l| l.contains("commands (bash)"))
-            .collect();
+        let off = |line: &&str| line.contains("commands (bash)");
+        let lines: Vec<&str> = stderr.lines().filter(off).collect();
         assert_eq!(lines.len(), 1, "{stderr}");
         let reasons = [
             "a credential or secret path is inside the workspace",
