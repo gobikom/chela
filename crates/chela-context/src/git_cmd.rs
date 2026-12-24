@@ -95,7 +95,7 @@ fn error_suffix(stderr: &[u8]) -> String {
 /// A plain `git` child (no hardening flags) that never inherits the supervisor's grant (chela#294).
 fn plain_git() -> Command {
     let mut cmd = Command::new("git");
-    chela_policy::child_env::scrub_grant_std(&mut cmd);
+    chela_policy::child_env::scrub_inert_child_std(&mut cmd);
     cmd
 }
 
@@ -209,7 +209,7 @@ pub fn hardened_git_unprobed(program: impl AsRef<std::ffi::OsStr>, top_level: &P
     cmd.env_remove("GIT_ATTR_SOURCE");
     cmd.env("GIT_ALLOW_PROTOCOL", "");
     cmd.env("GIT_NO_LAZY_FETCH", "1");
-    chela_policy::child_env::scrub_grant_std(&mut cmd);
+    chela_policy::child_env::scrub_inert_child_std(&mut cmd);
     cmd
 }
 
@@ -305,6 +305,37 @@ mod tests {
         };
         assert!(dropped(&super::plain_git()));
         assert!(dropped(&hardened_git_unprobed("git", Path::new("/"))));
+    }
+
+    /// chela#389: every harness git child drops provider keys, the `ANTHROPIC_` family and
+    /// `*_API_KEY` names chela does not know, and keeps an ordinary variable.
+    #[test]
+    fn harness_git_children_drop_provider_keys() {
+        std::env::set_var("ZAI_B389_API_KEY", "sk-test-dummy");
+        std::env::set_var("ANTHROPIC_B389_PROBE", "sk-test-dummy");
+        std::env::set_var("B389_CONTROL", "kept");
+        let children = [
+            super::plain_git(),
+            hardened_git_unprobed("git", Path::new("/")),
+        ];
+        for var in ["ZAI_B389_API_KEY", "ANTHROPIC_B389_PROBE", "B389_CONTROL"] {
+            std::env::remove_var(var);
+        }
+        for cmd in &children {
+            let removed: Vec<String> = cmd
+                .get_envs()
+                .filter(|(_, v)| v.is_none())
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .collect();
+            let planted = ["ZAI_B389_API_KEY", "ANTHROPIC_B389_PROBE"];
+            for key in planted
+                .into_iter()
+                .chain(chela_policy::child_env::CREDENTIAL_ENV_KEYS)
+            {
+                assert!(removed.iter().any(|r| r == key), "{key} reached git");
+            }
+            assert!(!removed.iter().any(|r| r == "B389_CONTROL"));
+        }
     }
 
     /// chela#294: the production part of this file builds a git child in exactly two

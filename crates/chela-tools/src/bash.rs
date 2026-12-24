@@ -83,7 +83,7 @@ const GH_ENV_KEYS: &[&str] = &[
 const TMUX_ENV_KEYS: &[&str] = &["TMUX", "TMUX_PANE"];
 
 /// Env vars scrubbed from every `bash` child, by exact name (shared list, chela#1288 F6).
-const SCRUBBED_ENV_KEYS: [&str; 9] = chela_policy::child_env::CREDENTIAL_ENV_KEYS;
+const SCRUBBED_ENV_KEYS: [&str; 11] = chela_policy::child_env::CREDENTIAL_ENV_KEYS;
 
 /// Env var prefixes scrubbed from every `bash` child.
 ///
@@ -4770,6 +4770,31 @@ mod tests {
     }
 
     // ---------------------------------------------------------- env hardening (F5)
+
+    /// chela#389 pin: the subscription-provider placeholders are scrubbed from a bash child, and
+    /// the exact-name list stays exact (an unknown `*_API_KEY` is the user's own and still reaches
+    /// bash, unlike git/tmux).
+    #[test]
+    fn bash_scrubs_subscription_tokens_but_not_unknown_api_key_names() {
+        let _guard = crate::test_env_lock();
+        let planted = ["CHATGPT_CODEX_TOKEN", "GROK_SUB_TOKEN", "ZAI_B389_API_KEY"];
+        let saved: Vec<_> = planted.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        for key in planted {
+            std::env::set_var(key, "sk-test-dummy");
+        }
+        let output = execute_bash(input(
+            "printf '%s|%s|%s' \"${CHATGPT_CODEX_TOKEN-unset}\" \"${GROK_SUB_TOKEN-unset}\" \
+                \"${ZAI_B389_API_KEY-unset}\"",
+        ))
+        .expect("bash command should execute");
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        assert_eq!(output.stdout, "unset|unset|sk-test-dummy");
+    }
 
     /// Regression for PR #20 review F5. These vars must never reach a tool child, and
     /// `HOME` must point into the workspace rather than at the real home directory —

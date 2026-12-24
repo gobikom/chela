@@ -61,7 +61,7 @@ pub(crate) fn tmux_command() -> std::io::Result<std::process::Command> {
     #[cfg(test)]
     TMUX_LAUNCHES.with(|c| c.set(c.get() + 1));
     let mut cmd = std::process::Command::new("tmux");
-    chela_policy::child_env::scrub_grant_std(&mut cmd);
+    chela_policy::child_env::scrub_inert_child_std(&mut cmd);
     Ok(cmd)
 }
 
@@ -971,6 +971,30 @@ mod tests {
         assert!(cmd
             .get_envs()
             .any(|(key, value)| key == "CHELA_IRREVERSIBLE_GRANT" && value.is_none()));
+    }
+
+    /// chela#389: the agents/ping tmux child drops provider keys.
+    #[test]
+    #[cfg(unix)]
+    fn agent_tmux_children_drop_provider_keys() {
+        let _guard = crate::test_env_lock();
+        FORCE_UNSUPPORTED.with(|f| f.set(false));
+        std::env::set_var("ZAI_B389_API_KEY", "sk-test-dummy");
+        std::env::set_var("ANTHROPIC_B389_PROBE", "sk-test-dummy");
+        std::env::set_var("B389_CONTROL", "kept");
+        let cmd = tmux_command().expect("supported path hands out a command");
+        std::env::remove_var("ZAI_B389_API_KEY");
+        std::env::remove_var("ANTHROPIC_B389_PROBE");
+        std::env::remove_var("B389_CONTROL");
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for key in ["ZAI_B389_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_B389_PROBE"] {
+            assert!(removed.iter().any(|r| r == key), "{key} reached tmux");
+        }
+        assert!(!removed.iter().any(|r| r == "B389_CONTROL"));
     }
 
     // Every tmux-touching test holds `crate::test_env_lock()`: they share one

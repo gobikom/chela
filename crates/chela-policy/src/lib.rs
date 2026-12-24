@@ -4530,7 +4530,7 @@ fn hardened_git(top_level: &Path) -> std::process::Command {
     cmd.arg("--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904");
     cmd.arg("--no-optional-locks");
     cmd.env_remove("GIT_EXTERNAL_DIFF");
-    crate::child_env::scrub_grant_std(&mut cmd);
+    crate::child_env::scrub_inert_child_std(&mut cmd);
     cmd
 }
 
@@ -5174,6 +5174,29 @@ mod tests {
         assert!(cmd
             .get_envs()
             .any(|(key, value)| key == "CHELA_IRREVERSIBLE_GRANT" && value.is_none()));
+    }
+
+    /// chela#389: the git twin drops provider keys like `chela_context::hardened_git`.
+    #[test]
+    fn twin_hardened_git_drops_provider_keys() {
+        std::env::set_var("ZAI_B389_TWIN_API_KEY", "sk-test-dummy");
+        std::env::set_var("B389_TWIN_CONTROL", "kept");
+        let cmd = super::hardened_git(std::path::Path::new("/"));
+        std::env::remove_var("ZAI_B389_TWIN_API_KEY");
+        std::env::remove_var("B389_TWIN_CONTROL");
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for key in [
+            "ZAI_B389_TWIN_API_KEY",
+            "OPENAI_API_KEY",
+            "CHATGPT_CODEX_TOKEN",
+        ] {
+            assert!(removed.iter().any(|r| r == key), "{key} reached git");
+        }
+        assert!(!removed.iter().any(|r| r == "B389_TWIN_CONTROL"));
     }
 
     fn p5d_labels(cases: &[(&str, Option<&str>)]) {

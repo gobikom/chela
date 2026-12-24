@@ -773,7 +773,7 @@ fn tmux_command() -> std::process::Command {
     #[cfg(not(test))]
     let fake: Option<std::path::PathBuf> = None;
     let mut cmd = std::process::Command::new(fake.as_deref().unwrap_or("tmux".as_ref()));
-    chela_policy::child_env::scrub_grant_std(&mut cmd);
+    chela_policy::child_env::scrub_inert_child_std(&mut cmd);
     cmd
 }
 
@@ -866,6 +866,33 @@ mod tests {
         let fake_dropped = dropped(&tmux_command());
         FAKE_TMUX.with(|f| *f.borrow_mut() = None);
         assert!(fake_dropped);
+    }
+
+    /// chela#389: the tmux inject child (real and fake path) drops provider keys.
+    #[test]
+    fn tmux_inject_children_drop_provider_keys() {
+        let _guard = crate::test_env_lock();
+        std::env::set_var("ZAI_B389_API_KEY", "sk-test-dummy");
+        std::env::set_var("ANTHROPIC_B389_PROBE", "sk-test-dummy");
+        std::env::set_var("B389_CONTROL", "kept");
+        let real = tmux_command();
+        FAKE_TMUX.with(|f| *f.borrow_mut() = Some(std::path::PathBuf::from("/nonexistent-fake")));
+        let fake = tmux_command();
+        FAKE_TMUX.with(|f| *f.borrow_mut() = None);
+        std::env::remove_var("ZAI_B389_API_KEY");
+        std::env::remove_var("ANTHROPIC_B389_PROBE");
+        std::env::remove_var("B389_CONTROL");
+        for cmd in [real, fake] {
+            let removed: Vec<String> = cmd
+                .get_envs()
+                .filter(|(_, v)| v.is_none())
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .collect();
+            for key in ["ZAI_B389_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_B389_PROBE"] {
+                assert!(removed.iter().any(|r| r == key), "{key} reached tmux");
+            }
+            assert!(!removed.iter().any(|r| r == "B389_CONTROL"));
+        }
     }
 
     /// HOME-hermetic temp home; restores HOME on drop. Serialised by the
