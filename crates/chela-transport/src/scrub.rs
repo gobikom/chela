@@ -14,6 +14,9 @@ use std::sync::OnceLock;
 
 thread_local! {
     static RULE_A: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The last staged New pass under main's rule set, for [`spans_by_alignment`].
+    static MAIN_FLOOR: std::cell::RefCell<Option<(Vec<Span>, Vec<Span>)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// chela#44 round 3b: the rule-A mode on this thread: `None` both, `Some(false)` every rule
@@ -89,7 +92,24 @@ thread_local! {
 /// (one that masks, rewrites the text, and masks again) runs main's whole pipeline this way
 /// to get main's output, then adds the new masks over that output, so a new mask never
 /// changes the text main's rules read (chela#66 fix round 1).
-pub fn only_rules<R>(only: Only, f: impl FnOnce() -> R) -> R {
+///
+/// chela#44 round 3c: a staged sink's New pass (its spans on the original and on main's
+/// output) also runs under main's exact rule set ([`without_rule_a`]); that result is kept
+/// for the sink's [`spans_by_alignment`], which joins it, so no sink can show a byte main's
+/// rule set masks.
+pub fn only_rules<R: 'static>(only: Only, f: impl Fn() -> R) -> R {
+    MAIN_FLOOR.with(|c| c.take());
+    let head = in_scope(only, &f);
+    if only == Only::New && rule_a_mode().is_none() {
+        let floor: Box<dyn std::any::Any> = Box::new(without_rule_a(|| in_scope(only, &f)));
+        if let Ok(pair) = floor.downcast::<(Vec<Span>, Vec<Span>)>() {
+            MAIN_FLOOR.with(|c| c.replace(Some(*pair)));
+        }
+    }
+    head
+}
+
+fn in_scope<R>(only: Only, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<Only>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -2798,33 +2818,33 @@ fn org_marker_fill(org: &mut Org, markers: &[Range<usize>], pos: usize, cover: (
 /// sink's output for it: plain text only, never a marker. See [`align_origin`].
 #[must_use]
 pub fn spans_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Span> {
+    // chela#44 round 3c: the same New pass under main's rule set ([`only_rules`]) is placed
+    // as main placed it and joins, so the result masks every byte main's masks.
+    let mut spans = place_by_alignment(original, out, extra);
+    if let Some((on_original, on_out)) = MAIN_FLOOR.with(std::cell::RefCell::take) {
+        spans.extend(place_by_alignment(original, out, on_original));
+        spans.extend(on_out);
+    }
+    spans.retain(|s| s.range.end <= out.len());
+    spans
+}
+
+/// [`spans_by_alignment`] of one span set.
+fn place_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Span> {
+    if extra.iter().any(|s| s.range.end > original.len()) {
+        return vec![Span {
+            range: 0..out.len(),
+            label: "unaligned".to_string(),
+            known: false,
+        }];
+    }
     if extra.is_empty() {
         return Vec::new();
     }
     let mut ends: Vec<u32> = extra.iter().map(|s| s.range.end as u32).collect();
     ends.sort_unstable();
     let (org, markers) = align_origin(original, out, &ends);
-    // chela#44 round 3b: a rule-A span's end steers the placement (a literal is put where a
-    // span ends), so the spans are placed once more by the ends of the others alone, as main
-    // placed them; the union keeps every mask main's placement makes.
-    let mut own = std::collections::HashMap::new();
-    for s in rule_a_spans(original) {
-        *own.entry((s.range, s.label)).or_insert(0usize) += 1;
-    }
-    let mut main_ends = Vec::new();
-    for s in &extra {
-        match own.get_mut(&(s.range.clone(), s.label.clone())) {
-            Some(n) if *n > 0 => *n -= 1,
-            _ => main_ends.push(s.range.end as u32),
-        }
-    }
-    main_ends.sort_unstable();
-    let mut spans = spans_from_origin(out, &org, &markers, extra.clone());
-    if main_ends != ends {
-        let (org, markers) = align_origin(original, out, &main_ends);
-        spans.extend(spans_from_origin(out, &org, &markers, extra));
-    }
-    spans
+    spans_from_origin(out, &org, &markers, extra)
 }
 
 /// The spans over `main` (main's output, `markers` its emitted markers, `org` its origins)
@@ -3046,6 +3066,13 @@ pub fn scrub_one_line(text: &str) -> String {
     if current_only() == Some(Only::Main) {
         return main_one_line(text);
     }
+    // chela#44 round 3c: main's exact rule set first, then rule A's masks on its finished
+    // line, so every byte main masks stays masked.
+    if rule_a_mode().is_none() {
+        let floor = without_rule_a(|| scrub_one_line(text));
+        let spans = rule_a_spans(&floor);
+        return replace_spans(&floor, spans);
+    }
     // Main's whole pipeline runs first on the original text, as on main, and tracks where each
     // byte of its output came from. The new rules then find their spans on the same original
     // (a YAML block, a value on the next line, the escaped line breaks), and those spans are
@@ -3073,13 +3100,7 @@ pub fn scrub_one_line(text: &str) -> String {
     // the original text.
     let mut tokens = Vec::new();
     let _ = scan_base(text, &mut tokens, Rules::New);
-    let out = with_rule_a(Some(false), || {
-        one_line(&added, Rules::New, &mut markers, &mut tokens, None)
-    });
-    // chela#44 round 3b: rule A last, on the finished line, so it never changes what the
-    // other rules read.
-    let spans = rule_a_spans(&out);
-    replace_spans(&out, spans)
+    one_line(&added, Rules::New, &mut markers, &mut tokens, None)
 }
 
 /// Main's [`scrub_one_line`], alone: the reference the new one must stay a superset of.

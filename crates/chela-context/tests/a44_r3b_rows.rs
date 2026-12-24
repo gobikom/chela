@@ -22,6 +22,25 @@ fn a44_r3b_password_then_header_tail_stays_masked() {
             "password\":\" \"Proxy-Authorization=\"{\"hunter2SECRET",
             "hunter2SECRET",
         ),
+        // Round 3c (review B delta I): a backslash anywhere before.
+        ("\\passwd\":\" \"Authorization=\"{\"SECRETVAL", "SECRETVAL"),
+        (
+            "{\"a\":\"\\n\",\"password\":\" \"Authorization=\"{\"SECRETVAL",
+            "SECRETVAL",
+        ),
+        (
+            "x\\y password\":\" \"Proxy-Authorization=\"{\"SECRETVAL",
+            "SECRETVAL",
+        ),
+        // Review A delta I: a Windows path before, a trailing ` \`.
+        (
+            "C:\\dir password\":\" \"Authorization=\"{\"hunter2SECRET",
+            "hunter2SECRET",
+        ),
+        (
+            "password\":\" \"Authorization=\"{\"hunter2SECRET \\",
+            "hunter2SECRET",
+        ),
     ] {
         for (name, out) in [
             ("display_safe", r.display_safe(text)),

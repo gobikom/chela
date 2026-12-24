@@ -286,13 +286,19 @@ fn a44_r3b_password_then_header_family_keeps_main_s_masks() {
         "x-api-key=",
     ];
     let openers = ["\"{\"", "\"Bearer {\"", "{", "\"", "\"Basic "];
-    let tails = ["hunter2SECRET", "TAILSECRET tail"];
+    let tails = ["hunter2SECRET", "TAILSECRET tail", "hunter2SECRET \\"];
+    // Round 3c (review B delta I): a backslash anywhere before (a JSON escape, a lone `\`).
+    let prefixes = ["", "\\", "{\"a\":\"\\n\",\"", "C:\\dir "];
     let (mut total, mut fail) = (0, 0);
-    for k in keys {
+    for k in keys
+        .iter()
+        .flat_map(|k| prefixes.map(|p| format!("{p}{k}")))
+    {
         for m in mids {
             for h in headers {
                 for o in openers {
-                    for t in tails {
+                    // Debug keeps one tail (the run stays short); release reads both.
+                    for t in &tails[..if cfg!(debug_assertions) { 1 } else { 3 }] {
                         let text = format!("{k}{m}{h}{o}{t}");
                         for (name, sink) in sinks {
                             total += 1;
@@ -309,5 +315,89 @@ fn a44_r3b_password_then_header_family_keeps_main_s_masks() {
         }
     }
     eprintln!("a44 r3b family: {total} sink runs, {fail} regressions vs full main");
+    assert_eq!(fail, 0);
+}
+
+/// Round 3c: the main floor as a property. Over random inputs (the generated rows and the
+/// password/header family, each after a random prefix that holds a backslash or not), every
+/// sink's visible bytes are a part of the visible bytes of origin/main's full rule set.
+#[test]
+fn a44_r3c_every_sink_keeps_main_s_masks_over_random_inputs() {
+    let redactor = SecretRedactor::new(&HashMap::new());
+    type SinkFn = fn(&SecretRedactor, &str) -> String;
+    let sinks: [(&str, SinkFn); 5] = [
+        ("display", |r, t| r.redact_for_display(t)),
+        ("display_json", |r, t| r.redact_for_display_json(t)),
+        ("display_safe", |r, t| r.display_safe(t)),
+        ("one_line_safe", |r, t| r.one_line_safe(t)),
+        ("separated", |r, t| r.redact_separated(t)),
+    ];
+    const PREFIX: [&str; 9] = [
+        "C:\\dir ",
+        "\\x ",
+        "",
+        "\\",
+        "\\\\",
+        "{\"a\":\"\\n\",\"",
+        "x\\y ",
+        "\\\"",
+        "a\\tb ",
+    ];
+    const KEYS: [&str; 6] = ["password", "passwd", "pwd", "token", "x_secret", "api_key"];
+    const SEP: [&str; 4] = ["\":\"", "=\"", ": \"", "\":\"abc "];
+    const MIDS: [&str; 5] = [" \"", "\"", " ", "\" ", ""];
+    const HEADERS: [&str; 4] = [
+        "Authorization=",
+        "Proxy-Authorization=",
+        "Authorization: ",
+        "x-api-key=",
+    ];
+    const OPENERS: [&str; 5] = ["\"{\"", "\"Bearer {\"", "{", "\"", "\"Basic "];
+    let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![44]);
+    let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(400);
+    let (mut total, mut fail) = (0, 0);
+    for seed in seeds {
+        let mut state = seed;
+        let mut next = move |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % n as u64) as usize
+        };
+        for _ in 0..runs {
+            let prefix = PREFIX[next(PREFIX.len())];
+            let body = if next(2) == 0 {
+                generate(&mut next).0
+            } else {
+                format!(
+                    "{}{}{}{}{}SECRETVAL{}",
+                    KEYS[next(KEYS.len())],
+                    SEP[next(SEP.len())],
+                    MIDS[next(MIDS.len())],
+                    HEADERS[next(HEADERS.len())],
+                    OPENERS[next(OPENERS.len())],
+                    ["", " tail", "\"}", "\n", " \\", "\\x"][next(6)]
+                )
+            };
+            let suffix = ["", "", " \\", "\\x"][next(4)];
+            let text = format!("{prefix}{body}{suffix}");
+            total += 1;
+            for (name, sink) in sinks {
+                let main = without_rule_a(|| sink(&redactor, &text));
+                let head = sink(&redactor, &text);
+                if !hides_what_main_hides(&main, &head) {
+                    fail += 1;
+                    eprintln!("REGRESS {name} {text:?}: main {main:?} / head {head:?}");
+                }
+            }
+        }
+    }
+    eprintln!("a44 r3c floor: {total} inputs x 5 sinks, {fail} regressions vs full main");
     assert_eq!(fail, 0);
 }
