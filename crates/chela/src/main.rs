@@ -587,7 +587,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 if options.approval_channel {
                     if let Err(message) = session_mode::harden_for_approval_channel() {
                         let json = options.output_format == OutputFormat::StreamJson;
-                        return usage_failure(&message, json.then_some("stream-json"));
+                        return usage_failure(&message, json);
                     }
                 }
                 exit(run_interactive(options))
@@ -746,7 +746,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 stderr_line(kind, &message);
                 exit(fail(&build_emitter(format).emitter, code, kind, &message))
             } else {
-                usage_failure(&message, requested_format.as_deref())
+                usage_failure(&message, terminal_ux::asks_stream_json(args))
             }
         }
     }
@@ -767,7 +767,7 @@ fn refuse_unsupported_mode(mode: &str) -> ProcessExitCode {
     exit(ExitCode::PolicyBlock)
 }
 
-fn usage_failure(message: &str, requested_format: Option<&str>) -> ProcessExitCode {
+fn usage_failure(message: &str, stream_json: bool) -> ProcessExitCode {
     // A terminal gets the reason, a suggestion and a pointer; a pipe gets the full help.
     eprint!(
         "{}",
@@ -777,8 +777,8 @@ fn usage_failure(message: &str, requested_format: Option<&str>) -> ProcessExitCo
     // structured signal rather than an empty stdout + exit code (chela#116 item 2).
     // Parse errors happen before format is resolved — use stream-json (safe default).
     // chela#460: nobody parses a terminal, so there the event goes to the event log alone,
-    // unless stream-json was asked for by name.
-    let quiet = std::io::stdout().is_terminal() && requested_format != Some("stream-json");
+    // unless stream-json was asked for by name (anywhere in the arguments, chela#478).
+    let quiet = std::io::stdout().is_terminal() && !stream_json;
     let format = if quiet {
         OutputFormat::Text
     } else {
@@ -5383,39 +5383,70 @@ fn sandbox_requested(cli: Option<SandboxPreset>, config_preset: Option<SandboxPr
     cli.or(config_preset).is_some()
 }
 
-/// chela#1192 K3: the one-time startup notice for the case a human CANNOT approve bash —
-/// headless policy with credentials (on disk or in the environment) and no active
-/// confinement denies bash terminally (chela#24), so the default `require_approval` tier
-/// never gets to ask. Says how to make bash approvable instead of leaving a UI to wonder
-/// where its card went. When `--sandbox` was already passed, names that instead of telling
-/// the operator to pass it again. `sandbox_note` is the confinement warning, when one exists.
+/// chela#462: why a requested sandbox is not active, in fixed words. The confinement warning
+/// can end with a credential path, so it is never copied to the terminal: one this table does
+/// not know gives no reason. Sandbox-unavailable is first: that one ends with free probe text.
+fn sandbox_reason_words(note: &str) -> Option<&'static str> {
+    #[rustfmt::skip] // one pair a line: chela crate LOC budget
+    const WORDS: [(&str, &str); 6] = [
+        ("requires filesystem confinement", "filesystem confinement is not available here"),
+        ("secrets config failed to load", "the secrets config failed to load"),
+        ("HOME unset or not absolute", "HOME is unset or not absolute"),
+        ("workspace could not be resolved", "the workspace could not be resolved"),
+        ("secret path inside workspace", "a credential or secret path is inside the workspace"),
+        ("secret path could not be resolved", "a credential or secret path could not be resolved"),
+    ];
+    let known = WORDS.iter().find(|(marker, _)| note.contains(marker));
+    known.map(|(_, words)| *words)
+}
+
+/// chela#1192 K3, chela#462: the one-time startup notice that the policy will refuse `bash`
+/// for the whole run (chela#24). It asks the engine this run was given, on the context this
+/// run measured, so the notice and the later denial cannot disagree; nothing is measured
+/// again here and no decision changes. Under `--approval-channel` the text is the one a UI
+/// already reads (bash cannot be approved; `sandbox_note`, the confinement warning, is
+/// quoted as before). Any other interactive session gets a plain sentence made of fixed
+/// words only: the option that turns commands on, or why the sandbox it asked for is not
+/// active. A one-shot run gets none.
 fn bash_unavailable_notice(
     approval_channel: bool,
+    interactive: bool,
     policy_choice: PolicyChoice,
     ctx: &PolicyContext,
     sandbox_requested: bool,
     sandbox_note: Option<&str>,
 ) -> Option<String> {
-    (approval_channel
-        && policy_choice == PolicyChoice::Headless
-        && ctx.has_credentials
-        && !ctx.confinement_active)
-        .then(|| {
-            let remedy = if sandbox_requested {
-                match sandbox_note.filter(|note| !note.is_empty()) {
-                    Some(note) => {
-                        format!("--sandbox was requested but confinement is not active: {note}")
-                    }
-                    None => "--sandbox was requested but confinement is not active".to_string(),
-                }
-            } else {
-                "Start with --sandbox <preset> to make bash approvable".to_string()
+    if !(approval_channel || interactive) {
+        return None;
+    }
+    let probe = serde_json::json!({"command": "true"});
+    let decision = selected_policy(policy_choice).check("bash", &probe, Some(ctx));
+    let refused = matches!(decision, chela_policy::PolicyDecision::DenyTerminal { policy_id, .. }
+        if policy_id == "headless.bash-capability");
+    let not_active = "--sandbox was requested but confinement is not active";
+    let note = sandbox_note.filter(|note| !note.is_empty());
+    refused.then(|| {
+        if approval_channel {
+            let remedy = match (sandbox_requested, note) {
+                (true, Some(note)) => format!("{not_active}: {note}"),
+                (true, None) => not_active.to_string(),
+                (false, _) => "Start with --sandbox <preset> to make bash approvable".to_string(),
             };
-            format!(
+            return format!(
                 "credentials are available (on disk or in the environment) and confinement is \
                  off: bash is denied for this run (chela#24) and cannot be approved. {remedy}."
-            )
-        })
+            );
+        }
+        let remedy = match (sandbox_requested, note.and_then(sandbox_reason_words)) {
+            (true, Some(words)) => format!("{not_active}: {words}"),
+            (true, None) => not_active.to_string(),
+            (false, _) => "Start with --sandbox workspace-write to turn them on".to_string(),
+        };
+        format!(
+            "commands (bash) are off in this session: credentials are available (on disk or \
+             in the environment) and no sandbox is active. {remedy}."
+        )
+    })
 }
 
 /// chela#1197: default `require_approval` for command tools under `--approval-channel`,
@@ -6048,8 +6079,8 @@ fn session_model_guidance(
     )
 }
 
-fn build_runtime(options: CommonOptions) -> Result<RuntimeBundle, ExitCode> {
-    build_runtime_with_emitter(options, None, None)
+fn build_runtime(options: CommonOptions, interactive: bool) -> Result<RuntimeBundle, ExitCode> {
+    build_runtime_with_emitter(options, None, None, interactive)
 }
 
 /// chela#814 (review R1 on PR #857, Important finding): extracted from the Anthropic
@@ -6190,6 +6221,7 @@ fn build_runtime_with_emitter(
     options: CommonOptions,
     emitter: Option<StreamEmitter>,
     lifetime: Option<&lifetime::Lifetime>,
+    interactive: bool,
 ) -> Result<RuntimeBundle, ExitCode> {
     let EmitterConfig {
         emitter,
@@ -6700,11 +6732,16 @@ fn build_runtime_with_emitter(
     }
     if let Some(message) = bash_unavailable_notice(
         options.approval_channel,
+        interactive,
         policy_choice,
         &policy_context,
         sandbox_requested(options.sandbox_preset, config.sandbox_preset()),
         sandbox_note.as_deref(),
     ) {
+        // chela#462: a text session's emitter writes to the event log only.
+        if options.output_format == OutputFormat::Text && !options.approval_channel {
+            elog!("chela: {message}");
+        }
         emitter.emit_lossy(&Event::Error {
             code: "bash_unavailable".to_string(),
             fatal: false,
@@ -8096,7 +8133,8 @@ fn run_one_shot_with_lifetime(
         validated_result_path.is_some(),
         lifetime.is_some(),
     );
-    let bundle = match build_runtime_with_emitter(common, lifetime_emitter.clone(), lifetime) {
+    let bundle = match build_runtime_with_emitter(common, lifetime_emitter.clone(), lifetime, false)
+    {
         Ok(b) => b,
         Err(code) => {
             if let (Some(life), Some(emitter)) = (lifetime, &lifetime_emitter) {
@@ -9005,7 +9043,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         }
     }
     let orchestrate_restricted = orchestrate_restricted(&options);
-    let bundle = match build_runtime(options) {
+    let bundle = match build_runtime(options, true) {
         Ok(b) => b,
         Err(code) => {
             let text = output_format == OutputFormat::Text;
@@ -13629,6 +13667,7 @@ mod tests {
         fn startup_warns_bash_unavailable_under_approval_channel() {
             let msg = bash_unavailable_notice(
                 true,
+                false,
                 PolicyChoice::Headless,
                 &ctx(true, false),
                 false,
@@ -13644,6 +13683,7 @@ mod tests {
         fn notice_omits_start_with_sandbox_when_sandbox_was_requested() {
             let msg = bash_unavailable_notice(
                 true,
+                false,
                 PolicyChoice::Headless,
                 &ctx(true, false),
                 true,
@@ -13655,6 +13695,7 @@ mod tests {
             assert!(msg.contains("namespace probe failed"), "{msg}");
             let plain = bash_unavailable_notice(
                 true,
+                false,
                 PolicyChoice::Headless,
                 &ctx(true, false),
                 false,
@@ -13672,6 +13713,7 @@ mod tests {
             assert!(!sandbox_requested(None, None));
             let msg = bash_unavailable_notice(
                 true,
+                false,
                 PolicyChoice::Headless,
                 &ctx(true, false),
                 requested,
@@ -13687,10 +13729,12 @@ mod tests {
         fn no_notice_without_channel_or_when_bash_is_askable() {
             let c = ctx(true, false);
             assert!(
-                bash_unavailable_notice(false, PolicyChoice::Headless, &c, false, None).is_none()
+                bash_unavailable_notice(false, false, PolicyChoice::Headless, &c, false, None)
+                    .is_none()
             );
             assert!(bash_unavailable_notice(
                 true,
+                false,
                 PolicyChoice::Headless,
                 &ctx(true, true),
                 false,
@@ -13699,6 +13743,7 @@ mod tests {
             .is_none());
             assert!(bash_unavailable_notice(
                 true,
+                false,
                 PolicyChoice::Headless,
                 &ctx(false, false),
                 false,
@@ -13706,8 +13751,184 @@ mod tests {
             )
             .is_none());
             assert!(
-                bash_unavailable_notice(true, PolicyChoice::AllowAll, &c, false, None).is_none()
+                bash_unavailable_notice(true, false, PolicyChoice::AllowAll, &c, false, None)
+                    .is_none()
             );
+        }
+
+        /// chela#462 P2: the text a UI reads under `--approval-channel` is the one it read
+        /// before, to the byte, with or without the interactive flag.
+        #[test]
+        fn approval_channel_notice_text_is_unchanged() {
+            let old = "credentials are available (on disk or in the environment) and confinement \
+                       is off: bash is denied for this run (chela#24) and cannot be approved. \
+                       Start with --sandbox <preset> to make bash approvable.";
+            for interactive in [false, true] {
+                let c = ctx(true, false);
+                let msg = bash_unavailable_notice(
+                    true,
+                    interactive,
+                    PolicyChoice::Headless,
+                    &c,
+                    false,
+                    None,
+                );
+                assert_eq!(msg.as_deref(), Some(old));
+            }
+        }
+
+        /// chela#462 V14 (P1): an interactive session with no approval channel is told that
+        /// commands are off and which option turns them on.
+        #[test]
+        fn interactive_session_is_told_commands_are_off_and_how_to_turn_them_on() {
+            let c = ctx(true, false);
+            let msg = bash_unavailable_notice(false, true, PolicyChoice::Headless, &c, false, None)
+                .expect("notice");
+            assert_eq!(
+                msg,
+                "commands (bash) are off in this session: credentials are available (on disk or \
+                 in the environment) and no sandbox is active. Start with --sandbox \
+                 workspace-write to turn them on."
+            );
+        }
+
+        /// chela#462 P5: a sandbox that was asked for but is not active is named, with the
+        /// reason in fixed words. The confinement warning itself can end with the path of a
+        /// credential file (here the real warning, from a workspace that holds one), and that
+        /// path never reaches the notice; a warning of an unknown shape gives no reason.
+        #[test]
+        fn interactive_notice_names_a_requested_sandbox_that_is_not_active() {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = root.path().canonicalize().unwrap();
+            let secret = workspace.join(format!("canary-{}.json", std::process::id()));
+            let mut c = ctx(true, false);
+            c.cwd = workspace.clone();
+            c.credential_paths = [secret.clone()].into_iter().collect();
+            let status = chela_tools::sandbox::SandboxStatus {
+                filesystem_active: true,
+                ..Default::default()
+            };
+            let (active, warning) = super::super::preset_confinement_active(
+                &c,
+                std::path::Path::new("/nonexistent-chela-home"),
+                None,
+                Some(std::path::Path::new("/nonexistent-user-home")),
+                super::super::SecretsState::Known,
+                Some(SandboxPreset::WorkspaceWrite),
+                &status,
+            );
+            let Some(chela_transport::Event::Error { message: note, .. }) = warning else {
+                panic!("no confinement warning");
+            };
+            let secret = secret.to_str().unwrap();
+            assert!(!active && note.ends_with(secret), "{note}");
+            let notice = |channel, note| {
+                bash_unavailable_notice(channel, true, PolicyChoice::Headless, &c, true, note)
+                    .expect("notice")
+            };
+            let start = "commands (bash) are off in this session: ";
+            let end = "--sandbox was requested but confinement is not active";
+            let msg = notice(false, Some(note.as_str()));
+            assert!(
+                msg.starts_with(start) && !msg.contains("Start with"),
+                "{msg}"
+            );
+            let words = "a credential or secret path is inside the workspace";
+            assert!(msg.ends_with(&format!("{end}: {words}.")), "{msg}");
+            assert!(
+                !msg.contains(workspace.to_str().unwrap()) && !msg.contains('/'),
+                "{msg}"
+            );
+            // The approval-channel text quotes the warning, as it did before this change.
+            assert!(notice(true, Some(note.as_str())).ends_with(&format!("{end}: {note}.")));
+            for unknown in [
+                None,
+                Some(""),
+                Some("probe failed at /home/u/.chela/x.json"),
+            ] {
+                let msg = notice(false, unknown);
+                assert!(
+                    msg.ends_with(&format!("no sandbox is active. {end}.")),
+                    "{msg}"
+                );
+            }
+            let status = chela_tools::sandbox::SandboxStatus::default();
+            let unavailable =
+                super::super::sandbox_startup_warning(Some(SandboxPreset::ReadOnly), &status);
+            let Some(chela_transport::Event::Error { message: note, .. }) = unavailable else {
+                panic!("no sandbox warning");
+            };
+            let msg = notice(false, Some(note.as_str()));
+            assert!(msg.ends_with(&format!(
+                "{end}: filesystem confinement is not available here."
+            )));
+        }
+
+        /// chela#462 (P1, P3, P4; V15): the notice is the policy's own answer. For every policy,
+        /// credential and confinement state it appears exactly when the engine this run uses
+        /// refuses `bash` for the whole run, and in no other state; a one-shot run never gets it.
+        #[test]
+        fn notice_appears_exactly_when_the_selected_policy_refuses_bash() {
+            for choice in [PolicyChoice::Headless, PolicyChoice::AllowAll] {
+                for (creds, confined) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let c = ctx(creds, confined);
+                    let engine: Box<dyn PolicyEngine> = match choice {
+                        PolicyChoice::Headless => Box::new(HeadlessPolicy),
+                        PolicyChoice::AllowAll => Box::new(AllowAllPolicy),
+                    };
+                    let decision = engine.check("bash", &json!({"command": "ls"}), Some(&c));
+                    let refused = matches!(decision, PolicyDecision::DenyTerminal { .. });
+                    assert_eq!(
+                        refused,
+                        choice == PolicyChoice::Headless && creds && !confined,
+                        "{choice:?} {creds} {confined}"
+                    );
+                    for (channel, interactive) in [(false, true), (true, false), (true, true)] {
+                        let msg =
+                            bash_unavailable_notice(channel, interactive, choice, &c, false, None);
+                        assert_eq!(
+                            msg.is_some(),
+                            refused,
+                            "{choice:?} {creds} {confined} {channel}"
+                        );
+                    }
+                    let msg = bash_unavailable_notice(false, false, choice, &c, false, None);
+                    assert!(msg.is_none(), "one-shot: {choice:?} {creds} {confined}");
+                }
+            }
+        }
+
+        /// chela#462: the notice is fixed words plus the confinement warning: no credential
+        /// path, no workspace path and no number of tracked paths, in either wording.
+        #[test]
+        fn notice_never_names_a_credential_path_or_a_count() {
+            let mut c = ctx(true, false);
+            let marker = format!("canary-{}", std::process::id());
+            for i in 0..7 {
+                c.credential_paths.insert(std::path::PathBuf::from(format!(
+                    "/home/u/{marker}/{i}.json"
+                )));
+            }
+            c.secret_dirs
+                .push(std::path::PathBuf::from(format!("/home/u/{marker}-dir")));
+            for (channel, requested) in [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let msg = bash_unavailable_notice(
+                    channel,
+                    true,
+                    PolicyChoice::Headless,
+                    &c,
+                    requested,
+                    None,
+                )
+                .expect("notice");
+                assert!(!msg.contains(&marker) && !msg.contains(CRED), "{msg}");
+                assert!(!msg.contains("/home") && !msg.contains("/work"), "{msg}");
+                let digits = msg.replace("chela#24", "");
+                assert!(!digits.contains(|ch: char| ch.is_ascii_digit()), "{msg}");
+            }
         }
     }
 

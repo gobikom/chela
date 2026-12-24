@@ -2315,19 +2315,32 @@ fn unconfined_bash_with_credentials_is_denied_and_the_run_says_why_once() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// K3 (AC3): without `--approval-channel` no `bash_unavailable` notice appears.
+/// chela#462 (P1, P6; was K3 AC3 "no notice without the channel"): a framed session without
+/// `--approval-channel` gets the notice too, once, after `process_start`, as the plain
+/// sentence for a person: nothing here can be approved, so it does not say "approvable".
 #[test]
-fn no_bash_unavailable_notice_without_the_channel() {
+fn bash_unavailable_notice_without_the_channel_is_the_plain_sentence() {
     let mut session = Session::start_full("k3nochan", |_| text_sse(), false, &[], &[], "{}");
     session.send(json!({"type": "prompt", "id": "p1", "text": "hi"}));
     session.wait_for("turn_end", |e| e["type"] == "turn_end");
     let (events, _, root) = session.finish();
-    assert!(
-        !events
-            .iter()
-            .any(|e| e["type"] == "error" && e["code"] == "bash_unavailable"),
-        "{events:#?}"
+    let at = |wanted: &dyn Fn(&Value) -> bool| -> Vec<usize> {
+        let hits = events.iter().enumerate().filter(|(_, e)| wanted(e));
+        hits.map(|(i, _)| i).collect()
+    };
+    let notices = at(&|e| e["type"] == "error" && e["code"] == "bash_unavailable");
+    assert_eq!(notices.len(), 1, "{events:#?}");
+    let notice = &events[notices[0]];
+    assert_eq!(notice["fatal"], false);
+    assert_eq!(
+        notice["message"],
+        "commands (bash) are off in this session: credentials are available (on disk or in the \
+         environment) and no sandbox is active. Start with --sandbox workspace-write to turn \
+         them on."
     );
+    assert_eq!(events[0]["type"], "process_start", "{events:#?}");
+    let first_turn = at(&|e| e["type"] == "turn_start");
+    assert!(notices[0] < first_turn[0], "{events:#?}");
     let _ = std::fs::remove_dir_all(root);
 }
 

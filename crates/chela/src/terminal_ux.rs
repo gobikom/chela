@@ -171,6 +171,13 @@ fn distance(a: &str, b: &str) -> usize {
     rows[a.len()][b.len()]
 }
 
+/// True when the arguments name `--output-format stream-json`, wherever the pair stands. The
+/// parser stops at the first bad argument, so after a usage error it may not have reached it.
+pub fn asks_stream_json(args: &[String]) -> bool {
+    args.windows(2)
+        .any(|pair| pair[0] == "--output-format" && pair[1] == "stream-json")
+}
+
 /// What `chela` starts: the sibling terminal UI (with the chat options to hand it), or the
 /// arguments `run_cli` parses.
 #[derive(Debug, PartialEq)]

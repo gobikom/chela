@@ -326,10 +326,26 @@ fn usage_error_on_a_terminal_stdout_prints_no_json() {
 #[test]
 fn usage_error_with_explicit_stream_json_keeps_the_json_on_a_terminal() {
     let root = tempfile::tempdir().unwrap();
-    let args = ["--output-format", "stream-json", "--bogus"];
-    let (code, stdout, stderr) = with_pty(command(root.path(), &args), false);
-    assert_eq!(code, Some(10), "{stderr}");
-    assert_usage_events(&stdout, "unrecognised argument: --bogus");
+    // chela#478: wherever the pair stands. The parser stops at `--bogus`, so in the second
+    // order it never reads the format.
+    for args in [
+        ["--output-format", "stream-json", "--bogus"],
+        ["--bogus", "--output-format", "stream-json"],
+    ] {
+        let (code, stdout, stderr) = with_pty(command(root.path(), &args), false);
+        assert_eq!(code, Some(10), "{args:?}: {stderr}");
+        assert_usage_events(&stdout, "unrecognised argument: --bogus");
+    }
+    // Only that pair asks for it: another format, or the value alone, stays quiet.
+    for args in [
+        &["--bogus", "--output-format", "text"][..],
+        &["--bogus", "stream-json"],
+        &["--bogus", "--output-format"],
+    ] {
+        let (code, stdout, stderr) = with_pty(command(root.path(), args), false);
+        assert_eq!(code, Some(10), "{args:?}: {stderr}");
+        assert_eq!(stdout, "", "{args:?}");
+    }
 }
 
 /// chela#460: the usage event a terminal does not see still reaches the event log.
@@ -365,6 +381,289 @@ fn usage_error_with_only_stderr_a_terminal_keeps_the_json() {
         "{stderr}"
     );
     assert_usage_events(&stdout, "unrecognised argument: --bogus");
+}
+
+// ---- chela#462: an interactive session says once that commands are off ----
+
+mod bash_notice {
+    use std::path::PathBuf;
+    use std::process::{Command, Output};
+
+    const OFF: &str = "commands (bash) are off in this session: credentials are available (on \
+                       disk or in the environment) and no sandbox is active.";
+    const TURN_ON: &str = "Start with --sandbox workspace-write to turn them on.";
+    const NOT_ACTIVE: &str = "--sandbox was requested but confinement is not active";
+
+    /// A home and a workspace side by side, so the home is not inside the workspace.
+    struct Sandbox {
+        root: tempfile::TempDir,
+        key: String,
+    }
+
+    impl Sandbox {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            for dir in ["home", "ws", "tmp"] {
+                std::fs::create_dir(root.path().join(dir)).unwrap();
+            }
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let key = format!("sk-ant-canary-{nanos:x}-{}", std::process::id());
+            Self { root, key }
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.root.path().canonicalize().unwrap().join(name)
+        }
+
+        /// `chela` in the workspace. Nothing is called: no prompt is sent, and the provider
+        /// address refuses connections. `signed_in` puts a provider key in the environment.
+        fn command(&self, args: &[&str], signed_in: bool) -> Command {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+            cmd.args(args)
+                .current_dir(self.path("ws"))
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", self.path("home"))
+                .env("CHELA_HOME", self.path("home/.chela"))
+                .env("TMPDIR", self.path("tmp"))
+                .env("CHELA_MODEL", "claude-opus-5")
+                .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9");
+            if signed_in {
+                cmd.env("ANTHROPIC_API_KEY", &self.key);
+            }
+            cmd
+        }
+
+        fn run(&self, args: &[&str], signed_in: bool) -> Output {
+            self.command(args, signed_in).output().expect("run chela")
+        }
+
+        /// Neither stream holds the key, and no line of the notice holds a path.
+        fn assert_no_secret(&self, out: &Output) {
+            for stream in [&out.stdout, &out.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                assert!(!text.contains(&self.key), "the key was printed: {text}");
+                for line in text
+                    .lines()
+                    .filter(|l| l.contains("commands (bash) are off"))
+                {
+                    let line = line.replace("--sandbox", "");
+                    assert!(!line.contains(self.root.path().to_str().unwrap()), "{line}");
+                    assert!(!line.contains('/') && !line.contains(".chela"), "{line}");
+                }
+            }
+        }
+    }
+
+    fn events(out: &Output) -> Vec<serde_json::Value> {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).expect(line))
+            .collect()
+    }
+
+    fn notices(events: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+        let is_notice = |e: &&serde_json::Value| e["code"] == "bash_unavailable";
+        events.iter().filter(is_notice).collect()
+    }
+
+    /// A provider that answers every request with HTTP 400 at once, so a one-shot run ends
+    /// after one call instead of retrying a refused connection.
+    fn refusing_provider() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                // Read the whole request (headers, then `content-length` bytes) first.
+                let (mut seen, mut chunk) = (Vec::new(), [0u8; 8192]);
+                let wanted = |seen: &[u8]| -> Option<usize> {
+                    let text = String::from_utf8_lossy(seen).to_ascii_lowercase();
+                    let head = text.find("\r\n\r\n")? + 4;
+                    let length = text[..head].split("content-length:").nth(1)?;
+                    Some(head + length.lines().next()?.trim().parse::<usize>().ok()?)
+                };
+                while wanted(&seen).is_none_or(|total| seen.len() < total) {
+                    match stream.read(&mut chunk) {
+                        Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+                        _ => break,
+                    }
+                }
+                let body =
+                    r#"{"type":"error","error":{"type":"invalid_request_error","message":"mock"}}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        url
+    }
+
+    const CHAT_JSON: [&str; 3] = ["--interactive", "--output-format", "stream-json"];
+    const CHAT_TEXT: [&str; 3] = ["--interactive", "--output-format", "text"];
+
+    fn with<'a>(base: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
+        [base, extra].concat()
+    }
+
+    /// V16 (P1, P6): a stream-json chat with a credential present and no sandbox says once,
+    /// before any turn, that commands are off, as the existing non-fatal event; the session
+    /// itself is untouched (it ends at end-of-input, exit 0).
+    #[test]
+    fn stream_json_chat_says_once_that_commands_are_off() {
+        let s = Sandbox::new();
+        let out = s.run(&CHAT_JSON, true);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let events = events(&out);
+        let found = notices(&events);
+        assert_eq!(found.len(), 1, "{events:#?}");
+        assert_eq!(found[0]["type"], "error");
+        assert_eq!(found[0]["fatal"], false);
+        assert_eq!(found[0]["message"], format!("{OFF} {TURN_ON}"));
+        let types: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+        assert!(types.contains(&"process_start") && types.contains(&"process_end"));
+        assert!(
+            !types.contains(&"turn_start") && !types.contains(&"turn_end"),
+            "{types:?}"
+        );
+        s.assert_no_secret(&out);
+
+        // The same with the credential on disk and none in the environment.
+        let store = s.path("home/.chela/codex-auth");
+        std::fs::create_dir_all(&store).unwrap();
+        let token = format!(
+            "{{\"access_token\":\"{0}-a\",\"refresh_token\":\"{0}-r\",\"account_id\":\"{0}-i\",\"expires_at\":4102444800}}",
+            s.key
+        );
+        std::fs::write(store.join("default.json"), token).unwrap();
+        #[cfg(unix)]
+        for path in [store.clone(), store.join("default.json")] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if path.is_dir() { 0o700 } else { 0o600 };
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let on_disk = with(&CHAT_JSON, &["--model", "chatgpt-codex/gpt-x"]);
+        let out = s.run(&on_disk, false);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let disk_events = self::events(&out);
+        let found = notices(&disk_events);
+        assert_eq!(found.len(), 1, "{disk_events:#?}");
+        assert_eq!(found[0]["message"], format!("{OFF} {TURN_ON}"));
+        s.assert_no_secret(&out);
+    }
+
+    /// P1: a text chat prints the same sentence as one stderr line, once, whether stderr is
+    /// a pipe or a terminal; stdout carries no event.
+    #[test]
+    fn text_chat_prints_the_notice_once_on_stderr() {
+        let s = Sandbox::new();
+        let line = format!("chela: {OFF} {TURN_ON}\n");
+        let out = s.run(&CHAT_TEXT, true);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr.matches(&line).count(), 1, "{stderr}");
+        assert_eq!(stderr.matches("commands (bash)").count(), 1, "{stderr}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("bash_unavailable"));
+        s.assert_no_secret(&out);
+        #[cfg(unix)]
+        {
+            let (code, stderr, stdout) = super::with_pty(s.command(&CHAT_TEXT, true), true);
+            assert_eq!(code, Some(0), "{stderr}");
+            assert_eq!(stderr.matches(&line).count(), 1, "{stderr}");
+            assert!(!stdout.contains("bash_unavailable") && !stdout.contains(&s.key));
+        }
+    }
+
+    /// P3, P4: no notice for a one-shot run, for `--policy allow-all`, or with no credential
+    /// (that chat stops at the sign-in, exit 3, as before).
+    #[test]
+    fn no_notice_for_one_shot_allow_all_or_no_credential() {
+        let s = Sandbox::new();
+        let quiet = |out: &Output| {
+            let all = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !all.contains("bash_unavailable") && !all.contains("commands (bash)"),
+                "{all}"
+            );
+            s.assert_no_secret(out);
+        };
+        let provider = refusing_provider();
+        for format in ["stream-json", "text"] {
+            let mut shot = s.command(&["-p", "hi", "--output-format", format], true);
+            let shot = shot.env("ANTHROPIC_BASE_URL", &provider).output().unwrap();
+            // The run got past startup, as far as the one call the provider refuses.
+            assert_eq!(shot.status.code(), Some(1), "{shot:?}");
+            quiet(&shot);
+            let chat = ["--interactive", "--output-format", format];
+            let waived = s.run(&with(&chat, &["--policy", "allow-all"]), true);
+            assert_eq!(waived.status.code(), Some(0), "{waived:?}");
+            quiet(&waived);
+            let signed_out = s.run(&chat, false);
+            assert_eq!(signed_out.status.code(), Some(3), "{signed_out:?}");
+            quiet(&signed_out);
+        }
+    }
+
+    /// P4, P5: with `--sandbox workspace-write` the chat never says "start with --sandbox".
+    /// Where the sandbox became active there is no notice at all; where it did not, the
+    /// notice says so. With the credential home inside the workspace it cannot become
+    /// active on any host, and the reason is given in fixed words, without the path.
+    #[test]
+    fn a_requested_sandbox_is_never_asked_for_again() {
+        let s = Sandbox::new();
+        let sandbox = ["--sandbox", "workspace-write"];
+        let out = s.run(&with(&CHAT_JSON, &sandbox), true);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let events = events(&out);
+        let found = notices(&events);
+        assert!(found.len() <= 1, "{events:#?}");
+        let downgraded = events.iter().any(|e| {
+            matches!(
+                e["code"].as_str(),
+                Some("sandbox_unavailable" | "sandbox_confinement_downgraded")
+            )
+        });
+        assert_eq!(found.len() == 1, downgraded, "{events:#?}");
+        for notice in found {
+            let message = notice["message"].as_str().unwrap();
+            assert!(
+                message.starts_with(&format!("{OFF} {NOT_ACTIVE}")),
+                "{message}"
+            );
+        }
+        s.assert_no_secret(&out);
+
+        let inside = |args: &[&str]| -> Output {
+            let mut cmd = s.command(args, true);
+            cmd.env("CHELA_HOME", s.path("ws/.chela"));
+            cmd.output().expect("run chela")
+        };
+        let out = inside(&with(&CHAT_TEXT, &sandbox));
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let lines: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.contains("commands (bash)"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        let reasons = [
+            "a credential or secret path is inside the workspace",
+            "filesystem confinement is not available here",
+        ];
+        let expected = reasons.map(|why| format!("chela: {OFF} {NOT_ACTIVE}: {why}."));
+        assert!(expected.iter().any(|line| line == lines[0]), "{stderr}");
+        s.assert_no_secret(&out);
+    }
 }
 
 // chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
@@ -566,7 +865,7 @@ mod doctor {
 
     /// chela#458: the real hand-off. Only chat options, stdin and stdout a terminal, a
     /// `chela-tui` next to the executable: it gets the options after `--`. When it cannot be
-    /// started the plain prompt starts with the same options (here: as far as the sign-in).
+    /// started the plain prompt starts with the same options.
     #[cfg(unix)]
     #[test]
     fn option_only_start_hands_the_options_to_the_sibling_ui() {
@@ -574,22 +873,33 @@ mod doctor {
         let tui = s.root.path().join("bin/chela-tui");
         let script = "#!/bin/sh\nprintf 'ui<%s>\\n' \"$*\"\n";
         super::exec_support::write_executable(&tui, script);
-        let args = ["--model", "some/model", "--cwd", "."];
+        let args = ["--model", "some/model", "--cwd", "does-not-exist"];
         let (code, stdout, stderr) = super::pty_run(&mut s.command(&args), false, true);
         assert_eq!(code, Some(0), "{stdout}\n{stderr}");
-        assert_eq!(stdout, "ui<-- --model some/model --cwd .>\n", "{stderr}");
+        assert_eq!(
+            stdout, "ui<-- --model some/model --cwd does-not-exist>\n",
+            "{stderr}"
+        );
 
         set_mode(&tui, 0o600);
         let (code, stdout, stderr) = super::pty_run(&mut s.command(&args), false, true);
-        assert_eq!(code, Some(3), "{stdout}\n{stderr}");
         let fallback =
             "chela: could not start chela-tui (permission denied); using the plain prompt\n";
         assert!(stderr.contains(fallback), "{stderr}");
-        // `--interactive --model some/model --cwd .` ran: the start got as far as the
-        // provider. Without the options kept this is `-p/--prompt is required`.
-        let cause = "startup failed (exit code 3): [provider_auth]";
+        // chela#478: `--interactive --model some/model --cwd does-not-exist` ran, so the start
+        // stops at the directory (exit 10). With the options dropped it is a plain
+        // `--interactive`, which gets as far as the sign-in in this signed-out home (exit 3).
+        assert_eq!(code, Some(10), "{stdout}\n{stderr}");
+        let cause = "startup failed (exit code 10): [bad_cwd] --cwd does-not-exist";
         assert!(stderr.contains(cause), "{stderr}");
-        assert!(!stdout.contains("ui<") && !stderr.contains("--prompt is required"));
+        assert!(!stdout.contains("ui<") && !stderr.contains("[provider_auth]"));
+        // The control: the same fallback with no options is that plain `--interactive`.
+        let (code, _, stderr) = super::pty_run(&mut s.command(&[]), false, true);
+        assert_eq!(code, Some(3), "{stderr}");
+        assert!(
+            stderr.contains(fallback) && stderr.contains("[provider_auth]"),
+            "{stderr}"
+        );
     }
 
     /// V10: a signed-in provider for the configured model is ready, exit 0.

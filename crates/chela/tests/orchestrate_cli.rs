@@ -1333,6 +1333,110 @@ fn orchestrate_report_shows_the_stored_cause() {
     assert!(!out.contains(&secret) && !raw.contains(&secret), "{out}");
 }
 
+/// chela#478: the detail is shown only when the reason was written together with the stored
+/// result (a holder's failed completion). `cancel`, a plain `block` and the lease sweep set a
+/// new reason and leave an earlier result in place: its summary is not the cause of that
+/// reason, and is not shown next to it.
+#[test]
+fn orchestrate_report_hides_a_detail_the_reason_was_not_written_with() {
+    let sb = Sandbox::new();
+    sb.file(A);
+    let cwd = sb.cwd.to_str().unwrap();
+    let queue = "orchestrate:rel";
+    let earlier = r#"{"status":"completed","exit_reason":"","summary":"EARLIER-RESULT"}"#;
+    let gate = "awaiting_approval:gate:accept:d1";
+    for key in [
+        "cancel",
+        "block",
+        "sweep",
+        "failed",
+        "worker-said-exhausted",
+    ] {
+        let mut db = sb.db();
+        let mut ledger = Ledger::new(&mut db, &SystemClock);
+        let task = NewTask {
+            cwd: cwd.into(),
+            queue: queue.into(),
+            batch_id: Some("rel".into()),
+            dedupe_key: Some(key.into()),
+            spec_json: r#"{"prompt":"one"}"#.into(),
+            max_attempts: 1,
+        };
+        let id = ledger.submit(&task, "test").unwrap().id;
+        let lease = |ledger: &mut Ledger, ttl_ms| {
+            let leased = ledger.lease_next(cwd, queue, "test", ttl_ms).unwrap();
+            let lease = leased.expect("a queued task").lease;
+            // A lease made to run out is left as leased: the sweep takes that too.
+            if ttl_ms > 1 {
+                ledger.start(&lease).unwrap();
+            }
+            lease
+        };
+        let first = lease(&mut ledger, 30_000);
+        let failed = |reason: &str| ledger::Outcome::Failed {
+            reason: reason.to_string(),
+            result_json: Some(r#"{"status":"error","summary":"THE-CAUSE"}"#.to_string()),
+        };
+        match key {
+            "failed" => ledger.complete(&first, failed("startup")).unwrap(),
+            "worker-said-exhausted" => ledger.complete(&first, failed("lease_exhausted")).unwrap(),
+            _ => ledger.block_with_result(&first, gate, earlier).unwrap(),
+        }
+        match key {
+            "cancel" => ledger.cancel(id, "test", "operator stop").unwrap(),
+            "block" => {
+                ledger.unblock(id, "test").unwrap();
+                let second = lease(&mut ledger, 30_000);
+                ledger.block(&second, "waiting for input").unwrap();
+            }
+            "sweep" => {
+                ledger.unblock(id, "test").unwrap();
+                lease(&mut ledger, 1);
+                std::thread::sleep(Duration::from_millis(20));
+                let swept = ledger.reclaim_expired(cwd, queue, "test").unwrap();
+                assert_eq!(swept.failed, vec![id]);
+            }
+            _ => {}
+        }
+    }
+    // The three rows still hold the earlier result: the report, not the ledger, leaves it out.
+    for row in sb.rows() {
+        let kept = row.result_json.as_deref() == Some(earlier);
+        let key = row.dedupe_key.as_deref().unwrap();
+        assert_eq!(kept, matches!(key, "cancel" | "block" | "sweep"), "{key}");
+    }
+    let (code, out, err) = sb.run(&["orchestrate", "--report", "rel"]);
+    assert_eq!(code, 0, "{err}");
+    for line in [
+        "  latest reason: operator stop\n",
+        "  latest reason: waiting for input\n",
+        "  latest reason: lease_exhausted\n",
+        "  latest reason: startup — THE-CAUSE\n",
+    ] {
+        assert!(out.contains(line), "{line:?} missing in\n{out}");
+    }
+    assert!(!out.contains("EARLIER-RESULT"), "{out}");
+    assert_eq!(out.matches("THE-CAUSE").count(), 1, "{out}");
+    let (code, raw, err) = sb.run(&["orchestrate", "--report", "rel", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let tasks = report["tasks"].as_array().unwrap();
+    let expected = [
+        ("cancelled", "operator stop", None),
+        ("stuck", "waiting for input", None),
+        ("failed", "lease_exhausted", None),
+        ("failed", "startup", Some("THE-CAUSE")),
+        // The sweep's own reason word: the two writers cannot be told apart, so no detail.
+        ("failed", "lease_exhausted", None),
+    ];
+    assert_eq!(tasks.len(), expected.len(), "{raw}");
+    for (task, (status, reason, detail)) in tasks.iter().zip(expected) {
+        assert_eq!(task["status"], status, "{raw}");
+        assert_eq!(task["latest_reason"], reason, "{raw}");
+        assert_eq!(task["latest_detail"].as_str(), detail, "{raw}");
+    }
+}
+
 /// chela#461: the real case. A one-task batch on the default in-process worker, in a home whose
 /// configured model has no sign-in: the child stops at startup, and the report names the cause.
 #[test]

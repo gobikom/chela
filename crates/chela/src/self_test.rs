@@ -324,7 +324,7 @@ fn real_checks(
         let (code, msg) = chela_providers::classify_auth_failure(&e);
         return startup(emit, code, format!("provider unavailable ({code}): {msg}"));
     }
-    let bundle = match build_runtime(options) {
+    let bundle = match build_runtime(options, false) {
         Ok(b) => b,
         Err(code) => {
             let cause = last_fatal_error().unwrap_or_else(|| "cause unknown".into());

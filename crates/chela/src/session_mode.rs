@@ -793,7 +793,7 @@ fn run_framed_loop(
     let requested_model = options.model.clone().unwrap_or_default();
     // One emitter for every event: kernel turn events, acks, process_end. The
     // bundle stays bound for the whole session (it owns the MCP runtime).
-    let mut bundle = match build_runtime_with_emitter(options, Some(emitter.clone()), None) {
+    let mut bundle = match build_runtime_with_emitter(options, Some(emitter.clone()), None, true) {
         Ok(bundle) => bundle,
         Err(code) => {
             // The runtime never came up, so only what was asked for is known.
