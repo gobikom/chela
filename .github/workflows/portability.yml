@@ -27,7 +27,11 @@ jobs:
       # The toolchain pin is ci/rust-toolchain.version (not rust-toolchain.toml: chela-deploy
       # rule I9 refuses that file, chela#146). Installs the pinned toolchain and exports
       # RUSTUP_TOOLCHAIN for the build and test steps below.
+      # `id: provision`: the steps below that run on `always()` also require this step's
+      # success, so a failed provisioning never lets them build on the host default toolchain
+      # (ci/test-ci-provision.sh P14).
       - name: Provision toolchain
+        id: provision
         shell: bash
         run: bash ci/provision-toolchain.sh
       # Assert the pin reached this later step (chela#146 R1); a lost GITHUB_ENV write must
@@ -53,7 +57,7 @@ jobs:
           cargo build --workspace --locked --keep-going --color never 2>&1 | tee build.log
       - name: Test workspace
         id: test
-        if: always()
+        if: always() && steps.provision.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 45
         shell: bash
@@ -64,7 +68,7 @@ jobs:
           echo 'completed=true' >> "$GITHUB_OUTPUT"
           exit "$status"
       - name: Summarize portability
-        if: always()
+        if: always() && steps.provision.outcome == 'success'
         shell: bash
         env:
           BUILD: ${{ steps.build.outcome }}
@@ -102,7 +106,7 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload full logs
-        if: always()
+        if: always() && steps.provision.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: portability-logs-${{ matrix.os }}
@@ -111,7 +115,7 @@ jobs:
             test.log
           retention-days: 30
       - name: Portability verdict
-        if: always()
+        if: always() && steps.provision.outcome == 'success'
         shell: bash
         env:
           BUILD: ${{ steps.build.outcome }}

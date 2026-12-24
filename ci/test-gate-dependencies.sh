@@ -129,7 +129,7 @@ EXTERNAL_TOOLS="jq yq"
 #   test-release-publish.sh     bash + coreutils over a fake `gh` in a scratch dir; no python, no
 #                                network (chela#272). (ci/test-release-workflow.sh needs PyYAML
 #                                and hard-fails without it, so it is not listed.)
-#   test-ci-provision.sh         its self-test: bash + coreutils (sed, grep) over stubs in
+#   test-ci-provision.sh         its self-test: bash + coreutils (sed, grep, awk) over stubs in
 #                                scratch dirs; no python, no network, no sudo.
 #   test-ci-test-parts.sh        self-test of the linux-repeat target-kind split (chela#43):
 #                                bash + cargo + python3 STANDARD LIBRARY only (json over

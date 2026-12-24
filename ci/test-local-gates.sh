@@ -1568,6 +1568,8 @@ pin_case "pin-crlf" '1.98.1\r\n' 0 'RUSTUP_TOOLCHAIN=1.98.1'
 pin_case "pin-caller-kept" '1.98.1\n' 0 'RUSTUP_TOOLCHAIN=1.97.0' RUSTUP_TOOLCHAIN=1.97.0
 pin_case "pin-malformed" '1.98\n' 2 ''
 pin_case "pin-two-lines" '1.98.1\njunk\n' 2 ''
+pin_case "pin-leading-junk" 'junk\n1.98.1\n' 2 ''
+pin_case "pin-prefixed" 'x1.98.1\n' 2 ''
 
 # chela#736: has() finds an early match in a large OUT on every run. It used to read
 # printf through a pipe, and pipefail turned grep -q's early exit into a false miss.

@@ -152,6 +152,8 @@ pin_case "(vii-b) CRLF pin exported" '1.98.1\r\n' 0 "$(pin_log 1.98.1)"
 pin_case "(vii-c) caller's RUSTUP_TOOLCHAIN kept" '1.98.1\n' 0 "$(pin_log 1.97.0)" RUSTUP_TOOLCHAIN=1.97.0
 pin_case "(vii-d) malformed pin refused before any step" '1.98\n' 2 ''
 pin_case "(vii-e) two-line pin refused before any step" '1.98.1\njunk\n' 2 ''
+pin_case "(vii-f) leading-junk pin refused before any step" 'junk\n1.98.1\n' 2 ''
+pin_case "(vii-g) prefixed pin refused before any step" 'x1.98.1\n' 2 ''
 
 if [ "$fails" -gt 0 ]; then
   echo "PREPUSH-FAST-TEST FAILED: $fails case(s)"

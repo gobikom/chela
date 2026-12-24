@@ -16,9 +16,10 @@
 # RUSTUP_TOOLCHAIN is unset: tools/local-gates.sh, tools/prepush-fast.sh and
 # .githooks/pre-commit all export it from ci/rust-toolchain.version (after the same semver
 # check). A plain shell can do the same with
-# `export RUSTUP_TOOLCHAIN=$(cat ci/rust-toolchain.version)` or `cargo +<version>`. The
-# workflows' toolchain steps after provisioning read the pin again, to assert that rustc
-# reports it.
+# `export RUSTUP_TOOLCHAIN=$(cat ci/rust-toolchain.version)` or `cargo +<version>`. In
+# ci.yml (check-gates, check-test, linux-repeat-shard), portability.yml and tui-matrix.yml a
+# toolchain step after provisioning reads the pin again, to assert that rustc reports it;
+# release.yml's build job has no such step.
 #
 # Called by scripts/ci-provision.sh (ci.yml, every runner) and directly by tui-matrix.yml,
 # portability.yml (GitHub-hosted Linux/macOS/Windows) and release.yml.

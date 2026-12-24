@@ -95,7 +95,7 @@ triggers() {
     ci/test-vendor-ordering-redproof.sh)
       printf '%s' '^scripts/vendor-audit\.sh$|^scripts/vendor-blobs-digest\.sh$|^ci/test-vendor-audit\.sh$|^ci/test-vendor-ordering-redproof\.sh$|^vendor/' ;;
     ci/test-local-gates.sh)
-      printf '%s' '^tools/local-gates\.sh$|^ci/test-local-gates\.sh$|^ci/test-gate-dependencies\.sh$|^ci/update-loc-baselines\.sh$|^scripts/loc-gate\.sh$|^scripts/loc-count\.py$|^scripts/ci-target-dir\.sh$|^scripts/ci-test\.sh$' ;;
+      printf '%s' '^tools/local-gates\.sh$|^ci/test-local-gates\.sh$|^ci/test-gate-dependencies\.sh$|^ci/update-loc-baselines\.sh$|^scripts/loc-gate\.sh$|^scripts/loc-count\.py$|^scripts/ci-target-dir\.sh$|^scripts/ci-test\.sh$|^ci/rust-toolchain\.version$' ;;
     ci/test-ci-target-dir.sh)
       printf '%s' '^scripts/ci-target-dir\.sh$|^ci/test-ci-target-dir\.sh$' ;;
     ci/test-prepush-fast.sh)
