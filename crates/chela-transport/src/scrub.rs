@@ -916,54 +916,120 @@ fn bare_param_end(b: &[u8], i: usize) -> usize {
     j
 }
 
-/// chela#44 rule A: the range of the value a credential key owns at `i` (after `=`, or after
-/// `:` when `colon`), at any length; `None` for the named exceptions. A quoted value is its
-/// content, quotes excluded, so an existing quoted-value mask keeps its label. A bare value
-/// (`=` only: an unquoted `name: v` is YAML prose, a documented exception) is
-/// [`bare_param_end`]'s run, which a `$` inside it does not end, and which a quoted string
-/// right after an inner `=` joins (`token=password='x'`). Exceptions: an empty or
-/// quotes-only value, `==`, a `$NAME` reference, a printf placeholder, a call
-/// (`client.send(`), and a value that is only whole markers.
-fn rule_a_value(text: &str, i: usize, colon: bool) -> Option<(usize, usize)> {
+/// chela#44 rule A: the value a credential key owns at `i` (after `=`, or after `:` when
+/// `colon`), at any length: the end of the scan and the range to mask, `None` for the named
+/// exceptions (the caller skips to the scan end either way, so the work stays linear). A
+/// quoted value masks its content, quotes excluded, so an existing quoted-value mask keeps its
+/// label. A bare value (`=` only: an unquoted `name: v` is YAML prose, a documented exception)
+/// is [`bare_param_end`]'s run, which a `$` inside it does not end, and which a quoted string
+/// joins when it follows an inner `=` (`token=password='x'`) or is glued between value bytes
+/// (`ab"cd"ef`, `""x`; a quote before `,` `:` `}` `]` or a blank closes a JSON string the value
+/// sits in). Exceptions: an empty value, `==`, a `$NAME` reference (`$'..'` and `$".."` are
+/// literals), a value of printf placeholders only, a call (see [`is_call`]), and a value
+/// that is only whole markers.
+fn rule_a_value(text: &str, i: usize, colon: bool) -> (usize, Option<Range<usize>>) {
     let b = text.as_bytes();
+    if !colon && b.get(i) == Some(&b'$') && matches!(b.get(i + 1), Some(b'\'' | b'"')) {
+        return rule_a_value(text, i + 1, colon);
+    }
+    // Whether a value byte follows at `p` (not a blank or JSON structure).
+    let glued = |p: usize| match b.get(p) {
+        Some(b',' | b':' | b'}' | b']') | None => false,
+        Some(b'"' | b'\'' | b'$') => true,
+        Some(_) => bare_param_end(b, p) > p,
+    };
+    let mut j = i;
     if let Some(end) = quoted_end(b, i) {
-        // The content between the quotes (an unterminated string runs to its line end).
         let depth = b[i..].iter().take_while(|c| **c == b'\\').count();
         let open = i + depth + 1;
         let closed = end > open && b[end - 1] == b[open - 1];
-        let close = if closed { end - 1 - depth } else { end };
-        return (close > open && marker_run(text, open) != close - open).then_some((open, close));
+        if colon || !closed || !glued(end) {
+            let close = if closed { end - 1 - depth } else { end };
+            let mask = close > open && marker_run(text, open) != close - open;
+            return (end, mask.then_some(open..close));
+        }
+        j = end;
+    } else if colon || b.get(i) == Some(&b'=') {
+        return (i, None);
     }
-    if colon || b.get(i) == Some(&b'=') {
-        return None;
-    }
-    let mut j = i;
     loop {
         j = bare_param_end(b, j);
         match b.get(j) {
             Some(b'$') if j > i => j += 1,
-            Some(b'"' | b'\'' | b'\\') if j > i && b[j - 1] == b'=' => match quoted_end(b, j) {
-                Some(end) => j = end,
-                None => break,
-            },
+            Some(b'(') if j > i => {
+                let run = j + b[j..]
+                    .iter()
+                    .take_while(|c| !c.is_ascii_whitespace() && !b";&|<>`".contains(c))
+                    .count();
+                if is_call(&b[i..run]) {
+                    return (run, None);
+                }
+                j = run;
+                break;
+            }
+            Some(b'"' | b'\'' | b'\\') if j > i => {
+                let quote = j + b[j..].iter().take_while(|c| **c == b'\\').count();
+                if b[j - 1] != b'=' && !glued(quote + 1) {
+                    break;
+                }
+                match quoted_end(b, j) {
+                    Some(end) => j = end,
+                    None => break,
+                }
+            }
             _ => break,
         }
     }
-    let value = &b[i..j];
-    let placeholder = value.iter().enumerate().any(|(k, c)| {
-        *c == b'%'
-            && !value
-                .get(k + 1..k + 3)
+    let exempt = j == i || only_placeholders(&b[i..j]) || marker_run(text, i) == j - i;
+    (j, (!exempt).then_some(i..j))
+}
+
+/// chela#44: a value made only of printf placeholders (`%s`, `%-10.3f`, git's `%G?`).
+fn only_placeholders(v: &[u8]) -> bool {
+    let mut k = 0;
+    while k < v.len() {
+        // `%2F` reads as a percent-escape, a value byte (fail-closed over `%2d`).
+        if v[k] != b'%'
+            || v.get(k + 1..k + 3)
                 .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
-    });
-    let call = value
-        .first()
-        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-        && value
+        {
+            return false;
+        }
+        k += 1 + v[k + 1..]
             .iter()
-            .all(|c| c.is_ascii_alphanumeric() || b"_.".contains(c))
-        && b.get(j) == Some(&b'(');
-    (j > i && !placeholder && !call && marker_run(text, i) != j - i).then_some((i, j))
+            .take_while(|c| b"-+ #0".contains(c))
+            .count();
+        k += v[k..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if v.get(k) == Some(&b'.') {
+            let d = v[k + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+            if d == 0 {
+                return false;
+            }
+            k += 1 + d;
+        }
+        if !v
+            .get(k)
+            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'?')
+        {
+            return false;
+        }
+        k += 1 + usize::from(v.get(k + 1) == Some(&b'?'));
+    }
+    !v.is_empty()
+}
+
+/// chela#44: a whole value shaped like a call: a callee of letters, `_`, `.`, `:` (no digit:
+/// a digit-bearing run is read as a secret, `Passw0rd(1)`), `(`, and nothing after the last
+/// `)` (`client.send(x)`, `os.getenv("X")`; not `f(x)SECRET`).
+fn is_call(v: &[u8]) -> bool {
+    let callee = v
+        .iter()
+        .take_while(|c| c.is_ascii_alphabetic() || b"_.:".contains(c))
+        .count();
+    callee > 0
+        && (v[0].is_ascii_alphabetic() || v[0] == b'_')
+        && v.get(callee) == Some(&b'(')
+        && v.last() == Some(&b')')
 }
 
 /// chela#1075: a bare status word after an auth-header name (`Authorization: required`,
@@ -1125,8 +1191,10 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>, rules: Rules) -> Vec
                 if range.start < auth_end {
                     continue;
                 }
-                match rule_a_value(text, range.start, caps.name("c").is_some()) {
-                    Some(value) => (range, auth_end) = (value.0..value.1, value.1),
+                let (end, value) = rule_a_value(text, range.start, caps.name("c").is_some());
+                auth_end = end;
+                match value {
+                    Some(value) => range = value,
                     None => continue,
                 }
             }
@@ -3700,15 +3768,16 @@ mod tests {
                 "x X-Amz-Signature=abc",
                 "x X-Amz-Signature=[REDACTED:auth-param]",
             ),
+            // Round 2: a digit-bearing callee is not a call (was a kept F3 row).
+            (
+                "x password=Passw0rd(1) y",
+                "x password=[REDACTED:auth-param] y",
+            ),
         ];
         for (input, want) in cases {
             assert_eq!(pattern_scrub(input), want, "{input}");
         }
-        for kept in [
-            "x response=client.send(x)",
-            "x password=Passw0rd(1) y",
-            "x retry=1",
-        ] {
+        for kept in ["x response=client.send(x)", "x retry=1"] {
             assert_eq!(pattern_scrub(kept), kept, "{kept}");
         }
     }
@@ -4508,9 +4577,8 @@ mod tests {
 
     /// B71 fix round 12: the review 15 C1 and review 17 C1/C2/C3 rows. chela#44 rule A: the
     /// outer key in the credential set owns the chain (a quoted string after an inner `=` is
-    /// part of it), so no inner value shows and the tail stays. An outer quoted value that an
-    /// inner quote closes early is masked to that quote, and the inner key masks the rest
-    /// (two adjacent markers; coalescing them is chela#377).
+    /// part of it), so no inner value shows and the tail stays. Round 2: an outer quoted
+    /// value that an inner quote closes early joins what is glued after it, so one marker.
     #[test]
     fn b71_fix12_chained_key_rows_mask_the_chain() {
         for (input, want) in [
@@ -4552,15 +4620,15 @@ mod tests {
             // Review 17 C3.
             (
                 r#"token="abc password="SECRETVALUE12" tail"#,
-                r#"token="[REDACTED:auth-param][REDACTED:auth-param] tail"#,
+                "token=[REDACTED:auth-param] tail",
             ),
             (
                 r#"x_pwd="abc' password="SECRETVALUE12" tail"#,
-                r#"x_pwd="[REDACTED:auth-param][REDACTED:auth-param] tail"#,
+                "x_pwd=[REDACTED:auth-param] tail",
             ),
             (
                 r#"x token=\"abc password=\"SECRETVALUE12\" tail"#,
-                r#"x token=\"[REDACTED:auth-param][REDACTED:auth-param] tail"#,
+                "x token=[REDACTED:auth-param] tail",
             ),
         ] {
             assert_eq!(pattern_scrub(input), want, "{input}");
@@ -6453,6 +6521,67 @@ mod tests {
         }
         // A percent-escape is a value, not a placeholder.
         hidden("token=%2F", "%2F");
+        for kept in ["token=%s%d", "x secret=%-10.3f y", "pwd=%G?"] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+        }
+    }
+
+    /// Round 2 (review A I2 + two Mediums): only a value made entirely of printf placeholders is
+    /// exempt; a `$'..'`/`$"..."` string is a literal, not a reference; a quote glued inside
+    /// a value is part of it up to the next blank.
+    #[test]
+    fn a44_r2_percent_ansi_c_and_glued_quotes_are_masked() {
+        for (input, secret) in [
+            ("password=Tr0ub%dor", "ub%dor"),
+            (
+                "x password=Xk9%mP2qLr7vT1wZ8nB4yH6 psql",
+                "mP2qLr7vT1wZ8nB4yH6",
+            ),
+            ("api_key=Ab%Zx9", "Ab%Zx9"),
+            ("token=SECRETQQ%s", "SECRETQQ"),
+            ("token=%/", "%/"),
+            ("token=$'hunter2'", "hunter2"),
+            ("token=$\"hunter2\" x", "hunter2"),
+            ("TOKEN=ab\"cd\"ZQZQ", "ZQZQ"),
+            ("TOKEN=ab\"cd\"ZQZQ", "cd"),
+            ("token=\"\"hunter2", "hunter2"),
+            ("token=''hunter2 tail", "hunter2"),
+            // Addendum (reviews A+B): a call is exempt only when the whole value is one.
+            ("x API_KEY=QV(JZ", "QV(JZ"),
+            (
+                "password=Xk9mP2qLr7vT1wZ8nB4yH6(1)",
+                "Xk9mP2qLr7vT1wZ8nB4yH6",
+            ),
+            ("token=f(x)SECRETQQ", "SECRETQQ"),
+            ("x password=Passw0rd(1) y", "Passw0rd"),
+        ] {
+            hidden(input, secret);
+        }
+        for kept in [
+            "token=get_token()",
+            "password=os.getenv(\"X\")",
+            "x token=client.send(x) y",
+            "{\"cmd\":\"TOKEN=$X\"}",
+        ] {
+            assert_eq!(pattern_scrub(kept), kept, "{kept}");
+        }
+        // A quote that closes a JSON string ends the value; the JSON around it stays.
+        assert_eq!(
+            pattern_scrub("{\"cmd\":\"export TOKEN=abc\",\"n\":1}"),
+            "{\"cmd\":\"export TOKEN=[REDACTED:auth-param]\",\"n\":1}"
+        );
+        assert_eq!(
+            pattern_scrub("x password=Xk9%mP2qLr7vT1wZ8nB4yH6 psql"),
+            "x password=[REDACTED:auth-param] psql"
+        );
+        assert_eq!(
+            pattern_scrub("x TOKEN=ab\"cd\"ZQZQ tail"),
+            "x TOKEN=[REDACTED:auth-param] tail"
+        );
+        assert_eq!(
+            pattern_scrub("token=$'a b' tail"),
+            "token=$'[REDACTED:auth-param]' tail"
+        );
     }
 
     /// The mask ends where the value ends: comment, query tail, command and next line stay.
@@ -6738,9 +6867,13 @@ mod tests {
             "", " ", "  # keep", "&b=2", ";echo ok", "\n", "\r\nB=2", "\"}", " cmd", "\\nnext",
         ];
         // Letters no key, context or marker label holds, so the value is found only as itself.
-        const ALPHA: &[u8] = b"QVXJZ";
+        // `%` (review A round 2): a value holding one is still a value.
+        const ALPHA: &[u8] = b"QVXJZ%";
         let len = 1 + next(40);
-        let value: String = (0..len).map(|_| ALPHA[next(ALPHA.len())] as char).collect();
+        // The first character is never `%`, so no value is only printf placeholders (exempt).
+        let value: String = (0..len)
+            .map(|k| ALPHA[next(ALPHA.len() - usize::from(k == 0))] as char)
+            .collect();
         let decoy = next(5) == 0;
         let key = if decoy {
             DECOYS[next(DECOYS.len())]
@@ -6831,19 +6964,28 @@ mod tests {
     #[test]
     fn a44_rule_a_scrubs_in_linear_time() {
         use std::time::Instant;
+        // Round 2 (review A I1): units whose value is exempt or ends in no terminator, so a
+        // scan that does not advance past an exempt value would re-read the run per match.
         for unit in [
             "token=Z ",
             "x_secret=\"Q\" ",
             "pwd=a$b&",
             "\"token\":\"Z\",",
+            "token=%/",
+            "token=%-",
+            "x_token=%.",
+            "pwd=%!",
+            "token=$X",
+            "token=%s ",
+            "token=client.send(",
+            "token=ab\"c\"",
         ] {
             let run = |n: usize| {
                 let text = unit.repeat(n / unit.len());
                 let t0 = Instant::now();
-                let out = pattern_scrub(&text);
-                let took = t0.elapsed();
-                assert!(out.contains("[REDACTED:"), "{unit:?}");
-                took
+                let _ = pattern_scrub(&text);
+                let _ = scrub_one_line(&text);
+                t0.elapsed()
             };
             if let Err(f) = scales_linearly(run, 16 * 1024, 128 * 1024, 16) {
                 panic!("{unit:?}: {f:?}");

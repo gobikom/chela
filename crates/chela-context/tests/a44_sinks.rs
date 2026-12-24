@@ -78,9 +78,10 @@ fn generate(next: &mut impl FnMut(usize) -> usize) -> (String, Option<String>) {
         " cmd",
         "\u{b}next",
     ];
-    const ALPHA: &[u8] = b"QVXJZ";
+    const ALPHA: &[u8] = b"QVXJZ%";
+    // The first character is never `%`: no value is only printf placeholders (exempt).
     let value: String = (0..1 + next(40))
-        .map(|_| ALPHA[next(ALPHA.len())] as char)
+        .map(|k| ALPHA[next(ALPHA.len() - usize::from(k == 0))] as char)
         .collect();
     let decoy = next(5) == 0;
     let key = if decoy {
