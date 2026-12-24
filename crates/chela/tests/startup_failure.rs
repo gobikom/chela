@@ -258,3 +258,157 @@ fn subagent_creates_no_default_root_before_the_check() {
     );
     assert!(!created, "the unverified default root was created");
 }
+
+/// Run `cmd` with a fresh PTY as its stdout (or its stderr) and a pipe as the other; stdin is
+/// empty. Returns the exit code, what reached the PTY (`\r` removed) and the piped stream.
+fn with_pty(mut cmd: Command, on_stderr: bool) -> (Option<i32>, String, String) {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::process::Stdio;
+    let (mut m, mut s) = (0, 0);
+    // SAFETY: openpty fills two fresh fds; no termios/winsize/name requested.
+    let rc = unsafe {
+        libc::openpty(
+            &mut m,
+            &mut s,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    for fd in [m, s] {
+        // SAFETY: fd is a fresh openpty fd; the child gets only the copy made for it below.
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
+    // SAFETY: both fds are owned by this function from here on.
+    let (mut master, slave) = unsafe { (std::fs::File::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
+    // The parent keeps `slave` open until the PTY is read, so nothing the child wrote is lost.
+    let child_end = Stdio::from(slave.try_clone().expect("clone the slave"));
+    cmd.stdin(Stdio::null());
+    if on_stderr {
+        cmd.stdout(Stdio::piped()).stderr(child_end);
+    } else {
+        cmd.stdout(child_end).stderr(Stdio::piped());
+    }
+    let out = cmd
+        .spawn()
+        .expect("spawn chela")
+        .wait_with_output()
+        .unwrap();
+    drop(cmd);
+    // SAFETY: the master is a live fd; after the child exited a read must not block.
+    assert_eq!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+        0
+    );
+    let (mut seen, mut chunk) = (Vec::new(), [0u8; 4096]);
+    loop {
+        match master.read(&mut chunk) {
+            Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            _ => break,
+        }
+    }
+    drop(slave);
+    let piped = if on_stderr { out.stdout } else { out.stderr };
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&seen).replace('\r', ""),
+        String::from_utf8_lossy(&piped).into_owned(),
+    )
+}
+
+/// A text-mode start with no provider signed in (nothing in the environment or the home).
+fn signed_out(tag: &str, args: &[&str]) -> (std::path::PathBuf, Command) {
+    let root = std::env::temp_dir().join(format!("chela-459-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("home")).expect("create sandbox");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+    cmd.args(args)
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root.join("home"))
+        .env("CHELA_HOME", root.join("home"))
+        .env("TMPDIR", &root);
+    (root, cmd)
+}
+
+const SIGNED_OUT: &str = "❌ startup failed (exit code 3): [provider_auth]";
+const NEXT: &str = "next: chela doctor";
+
+/// chela#459 V9: a chat that cannot start because no provider is signed in tells a person at a
+/// terminal the next command, right after the cause.
+#[test]
+fn signed_out_chat_on_a_terminal_names_the_next_step() {
+    let args = ["--interactive", "--output-format", "text"];
+    let (root, cmd) = signed_out("tty", &args);
+    let (code, stderr, stdout) = with_pty(cmd, true);
+    let _ = std::fs::remove_dir_all(root);
+    assert_eq!(code, Some(3), "{stderr}");
+    let cause = stderr.find(SIGNED_OUT).expect(&stderr);
+    let rest = &stderr[cause..];
+    let (_, after) = rest.split_once('\n').expect(rest);
+    assert_eq!(after, format!("   {NEXT}\n"), "{stderr}");
+    assert_eq!(stdout, "");
+}
+
+/// chela#459: the next step is for a sign-in failure only. A text chat on a terminal that
+/// stops for another reason (a missing `--cwd`, exit 10) prints its cause and nothing more.
+#[test]
+fn another_startup_failure_on_a_terminal_names_no_next_step() {
+    let args = [
+        "--interactive",
+        "--output-format",
+        "text",
+        "--cwd",
+        "does-not-exist",
+    ];
+    let (root, mut cmd) = signed_out("cwd", &args);
+    cmd.env("CHELA_MODEL", "claude-opus-5")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock");
+    let (code, stderr, _) = with_pty(cmd, true);
+    let _ = std::fs::remove_dir_all(root);
+    assert_eq!(code, Some(10), "{stderr}");
+    assert!(
+        stderr.contains("❌ startup failed (exit code 10): [bad_cwd]") && !stderr.contains(NEXT),
+        "{stderr}"
+    );
+}
+
+/// chela#459 V10: the same start with stderr piped is unchanged, and so are a one-shot run and
+/// a stream-json chat with stderr a terminal.
+#[test]
+fn signed_out_next_step_is_only_for_a_text_chat_on_a_terminal() {
+    let chat = ["--interactive", "--output-format", "text"];
+    let (root, mut cmd) = signed_out("pipe", &chat);
+    let out = cmd.stdin(std::process::Stdio::null()).output().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains(SIGNED_OUT) && !stderr.contains(NEXT),
+        "{stderr}"
+    );
+
+    let (root, cmd) = signed_out("shot", &["-p", "hi", "--output-format", "text"]);
+    let (code, stderr, _) = with_pty(cmd, true);
+    let _ = std::fs::remove_dir_all(root);
+    assert_eq!(code, Some(3), "{stderr}");
+    assert!(
+        stderr.contains(SIGNED_OUT) && !stderr.contains(NEXT),
+        "{stderr}"
+    );
+
+    let json = ["--interactive", "--output-format", "stream-json"];
+    let (root, cmd) = signed_out("json", &json);
+    let (code, stderr, stdout) = with_pty(cmd, true);
+    let _ = std::fs::remove_dir_all(root);
+    assert_eq!(code, Some(3), "{stderr}");
+    assert!(!stderr.contains(NEXT), "{stderr}");
+    assert!(stdout.contains("\"code\":\"provider_auth\""), "{stdout}");
+}
