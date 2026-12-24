@@ -2406,8 +2406,8 @@ pub enum SpawnError {
     /// The closure returned a child the `Spawner` did not start. It was killed and reaped;
     /// the error, if that failed.
     ForeignChild(Option<std::io::Error>),
-    /// The closure stopped before a child started by returning [`Spawner::cancelled`]: the
-    /// caller's own cancel, never an OS error (an OS `Interrupted` stays `Io`, chela#105).
+    /// The closure returned [`Spawner::cancelled`]: the caller's own cancel, never an OS error
+    /// (an OS `Interrupted` stays `Io`, chela#105). A child it had started is killed and reaped.
     Cancelled,
     /// The spawn did not start a child: the closure's final error (`AlreadyExists` is a
     /// second `Spawner::spawn`), an
@@ -2465,7 +2465,7 @@ impl std::fmt::Display for SpawnError {
                     "the spawn closure returned a foreign child (not stopped: {e})"
                 )
             }
-            Self::Cancelled => f.write_str("spawn cancelled before a child started"),
+            Self::Cancelled => f.write_str("spawn cancelled"),
             Self::Io(e) => write!(f, "spawn failed: {e}"),
         }
     }
@@ -3517,7 +3517,7 @@ mod tests {
         };
         let err = run(Spawner::cancelled());
         assert!(matches!(err, SpawnError::Cancelled), "{err}");
-        assert_eq!(err.to_string(), "spawn cancelled before a child started");
+        assert_eq!(err.to_string(), "spawn cancelled");
         let interrupted = std::io::ErrorKind::Interrupted;
         let os = [
             std::io::Error::from(interrupted),
@@ -4253,7 +4253,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn parent_gone_before_prctl_exits_child() {
+    fn parent_gone_before_prctl_fails_the_spawn() {
         let tmp = tempfile::tempdir().unwrap();
         let mark = tmp.path().join("ran");
         let run = |parent: libc::pid_t| {
@@ -4371,23 +4371,158 @@ mod tests {
     }
 
     /// Every string literal that begins with `CHELA_`: its key, or `PREFIX*` when the name
-    /// ends in `_` (a prefix scan, a `format!`/`concat!` part), and every `stringify!(CHELA_…)`
-    /// name. A name built at runtime is its prefix class when it extends a `CHELA_…_` prefix
+    /// ends in `_` (a prefix scan), and every `stringify!(CHELA_…)` name (any delimiter). A
+    /// name built at runtime is its prefix class when it extends a `CHELA_…_` prefix
     /// (`"CHELA_INNER_{k}"`: `CHELA_INNER_*`, which must be listed), and otherwise
-    /// (`"CHELA_{x}"`, `"CHELA_X{x}"`) `RUNTIME_ENV`, which no list may hold, so it never
-    /// passes as the bare `CHELA_*` class (chela#106). No code is excluded.
+    /// `RUNTIME_ENV`, which no list may hold (chela#106). Fail closed (#520 round 1), each
+    /// `RUNTIME_ENV` rather than the key: a `CHELA_` literal followed by `+` (after optional
+    /// `.method()` calls), a part of a multi-part `concat!` or a format argument after the
+    /// format string, one with an escape or line continuation after the name, a bare `"CHELA"`,
+    /// any literal whose `\x`/`\u{}` escapes decode to `CHELA`, a lowercase `chela_` name read
+    /// with `var`/`var_os` or upper-cased, and a const holding a `CHELA` name that is spliced
+    /// into a longer name (`{P}_X`, `P + …`). Not seen (documented residue): split literals
+    /// (`concat!("CHE", "LA_X")`), names passed through macro parameters, files outside
+    /// `crates/`. No code is excluded.
     fn chela_literals(src: &str) -> Vec<String> {
-        let pat = r#""(CHELA_[A-Z0-9_]*)(\{?)|stringify!\s*\(\s*(CHELA_[A-Z0-9_]*)"#;
-        let literal = regex::Regex::new(pat).unwrap();
-        let name = |c: regex::Captures| match (c.get(1).map(|k| k.as_str()), &c.get(2)) {
-            (Some(k), Some(brace)) if !brace.is_empty() && (k == "CHELA_" || !k.ends_with('_')) => {
-                RUNTIME_ENV.to_owned()
+        // Compiled once: the scan runs over every file in the workspace.
+        macro_rules! re {
+            ($p:expr) => {{
+                static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                R.get_or_init(|| regex::Regex::new($p).unwrap())
+            }};
+        }
+        let mut runtime_at = runtime_contexts(src);
+        let plus = re!(r#"^"(\s*\.\s*\w+\s*\(\s*\))*\s*\+"#);
+        const PAT: &str =
+            r#""(CHELA_[A-Z0-9_]*)|stringify!\s*[\(\[\{]\s*(CHELA_[A-Z0-9_]*)|"CHELA""#;
+        let mut out: Vec<(usize, String)> = Vec::new();
+        for c in re!(PAT).captures_iter(src) {
+            let at = c.get(0).unwrap().start();
+            let Some(k) = c.get(1) else {
+                let name = c.get(2).map_or(RUNTIME_ENV, |k| k.as_str());
+                out.push((at, name.to_owned()));
+                continue;
+            };
+            let (name, rest) = (k.as_str(), &src[k.end()..]);
+            let runtime = runtime_at.contains(&at)
+                || rest.starts_with('\\')
+                || plus.is_match(rest)
+                || (rest.starts_with('{') && (name == "CHELA_" || !name.ends_with('_')));
+            out.push((
+                at,
+                match () {
+                    () if runtime => RUNTIME_ENV.to_owned(),
+                    () if name.ends_with('_') => format!("{name}*"),
+                    () => name.to_owned(),
+                },
+            ));
+        }
+        // Escaped literals, lowercase reads and spliced consts.
+        let literal = re!(r#""((?:[^"\\\n]|\\.)*)""#);
+        let unescape = re!(r"\\x([0-9a-fA-F]{2})|\\u\{([0-9a-fA-F]{1,6})\}");
+        for m in literal.captures_iter(src) {
+            let body = &m[1];
+            if !body.contains("\\x") && !body.contains("\\u{") {
+                continue;
             }
-            (Some(k), _) if k.ends_with('_') => format!("{k}*"),
-            (Some(k), _) => k.to_owned(),
-            _ => c[3].to_owned(),
-        };
-        literal.captures_iter(src).map(name).collect()
+            let decoded = unescape.replace_all(body, |e: &regex::Captures| {
+                let hex = e.get(1).or(e.get(2)).unwrap().as_str();
+                let c = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
+                c.map_or(String::new(), String::from)
+            });
+            if decoded.matches("CHELA_").count() > body.matches("CHELA_").count() {
+                runtime_at.insert(m.get(0).unwrap().start());
+                out.push((m.get(0).unwrap().start(), RUNTIME_ENV.to_owned()));
+            }
+        }
+        let lower = re!(
+            r#"var(?:_os)?\s*\(\s*"(?i:chela_)|"(?i:chela_)[^"]*"\s*\.\s*to_(?:ascii_)?uppercase"#
+        );
+        for m in lower
+            .find_iter(src)
+            .filter(|m| !m.as_str().contains("\"CHELA_"))
+        {
+            out.push((m.start(), RUNTIME_ENV.to_owned()));
+        }
+        let held =
+            re!(r#"(?:const|static|let)\s+([A-Za-z_]\w*)\s*(?::[^=;]*)?=\s*"(CHELA[A-Z0-9_]*)""#);
+        let then_plus = re!(r"^(\s*\.\s*\w+\s*\(\s*\))*\s*\+");
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        for c in held.captures_iter(src) {
+            let name = &c[1];
+            // `{P}_X` / `X{P}` in a format string, or `P + …` (after optional method calls).
+            let spliced = src.match_indices(name).find(|&(i, _)| {
+                let (before, after) = (&src[..i], &src[i + name.len()..]);
+                let braced = before.ends_with('{') && after.starts_with('}');
+                (braced
+                    && (word(after[1..].chars().next()) || word(before[..i - 1].chars().last())))
+                    || (!word(before.chars().last())
+                        && !word(after.chars().next())
+                        && then_plus.is_match(after))
+            });
+            // A held `CHELA_…_` prefix extended is its prefix class, like `"CHELA_INNER_{k}"`.
+            let class = match &c[2] {
+                v if v.ends_with('_') && v != "CHELA_" => format!("{v}*"),
+                _ => RUNTIME_ENV.to_owned(),
+            };
+            if let Some((at, _)) = spliced {
+                out.push((at, class));
+            }
+        }
+        out.sort_by_key(|(at, _)| *at);
+        out.into_iter().map(|(_, k)| k).collect()
+    }
+
+    /// Start offsets of `"CHELA…` literals that are a part of a multi-part `concat!` or a
+    /// format argument after the format string (the first argument; the second for
+    /// `write!`/`writeln!`).
+    fn runtime_contexts(src: &str) -> BTreeSet<usize> {
+        const CALL: &str = r"\b(concat|format|format_args|print|println|eprint|eprintln|write|writeln|panic)!\s*[\(\[\{]";
+        let mut at = BTreeSet::new();
+        static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let call = RE.get_or_init(|| regex::Regex::new(CALL).unwrap());
+        for c in call.captures_iter(src) {
+            let open = c.get(0).unwrap().end();
+            let (mut depth, mut args, mut starts) = (1, 0, Vec::new());
+            let mut chars = src[open..].char_indices();
+            while let Some((i, ch)) = chars.next() {
+                match ch {
+                    '"' => {
+                        let before = src[..open + i].trim_end();
+                        let whole = depth == 1 && (before.ends_with(',') || before.len() == open);
+                        starts.push((open + i, if whole { args } else { usize::MAX }));
+                        while let Some((_, c)) = chars.next() {
+                            match c {
+                                '\\' => drop(chars.next()),
+                                '"' => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    ',' if depth == 1 => args += 1,
+                    _ => {}
+                }
+            }
+            let format_arg = match &c[1] {
+                "concat" => (args > 0).then_some(0),
+                "write" | "writeln" => Some(1),
+                _ => Some(0),
+            };
+            let chela = |s: &&(usize, usize)| src[s.0..].starts_with("\"CHELA");
+            for (pos, arg) in starts.iter().filter(chela).filter(|s| s.1 != usize::MAX) {
+                if format_arg.is_some_and(|f| c[1] == *"concat" || *arg > f) {
+                    at.insert(*pos);
+                }
+            }
+        }
+        at
     }
 
     /// A `CHELA_` name built at runtime: never classified, so any one fails the drift test.
@@ -4419,9 +4554,84 @@ mod tests {
         assert_eq!(chela_literals(src), want.split(' ').collect::<Vec<_>>());
         // chela#106: stringify! names, runtime-built names and a bare prefix part.
         let src = r#"stringify!(CHELA_S); stringify!( CHELA_S2 ); format!("CHELA_X_{y}");
-            format!("CHELA_X{y}"); concat!("CHELA_", "C"); stringify!(OTHER)"#;
-        let want = "CHELA_S CHELA_S2 CHELA_X_* CHELA_{runtime} CHELA_*";
+            format!("CHELA_X{y}"); concat!("CHELA_", "C"); stringify!(OTHER); "CHELA_""#;
+        let want = "CHELA_S CHELA_S2 CHELA_X_* CHELA_{runtime} CHELA_{runtime} CHELA_*";
         assert_eq!(chela_literals(src), want.split(' ').collect::<Vec<_>>());
+    }
+
+    /// #520 round 1: every stringify! delimiter, and a listed name extended at runtime is
+    /// `RUNTIME_ENV`, never the listed key (fail closed: a CHELA_ literal that is a part of a
+    /// concatenation or a format argument, escaped, bare, lowercase-read, or a const spliced
+    /// into a longer name).
+    #[test]
+    fn env_drift_flags_runtime_built_shapes() {
+        let r = RUNTIME_ENV;
+        for (src, want) in [
+            ("stringify!(CHELA_P)", "CHELA_P"),
+            ("stringify!{CHELA_P}", "CHELA_P"),
+            ("stringify![ CHELA_P ]", "CHELA_P"),
+            (r#"concat!("CHELA_HOME", "_X")"#, r),
+            (r#"concat!( "A", "CHELA_HOME" )"#, r),
+            (r#""CHELA_HOME".to_owned() + "_X""#, r),
+            (r#""CHELA_HOME" + x"#, r),
+            (r#"format!("{}{}", "CHELA_HOME", "_X")"#, r),
+            (r#"writeln!(f, "{}", "CHELA_HOME")"#, r),
+            ("\"CHELA_HOME\\\n_X\"", r),
+            (r#""\x43HELA_HOME""#, r),
+            (r#""CHELA\x5fHOME""#, r),
+            (r#""\u{43}HELA_HOME""#, r),
+            (r#"var("chela_home")"#, r),
+            (r#"var_os( "Chela_HOME" )"#, r),
+            (r#""chela_home".to_uppercase()"#, r),
+            (r#"["CHELA", "HOME"].join("_")"#, r),
+            (r#"const P: &str = "CHELA"; format!("{P}_X")"#, r),
+            (r#"const P: &str = "CHELA_A"; format!("{P}_X")"#, r),
+            (r#"const P: &str = "CHELA_A"; P.to_owned() + "_X""#, r),
+        ] {
+            let got = chela_literals(src);
+            assert!(got.contains(&want.to_owned()), "{src}: {got:?}");
+            if want == r && !src.starts_with("const") {
+                let listed = |k: &String| k == "CHELA_HOME" || k == "CHELA_A";
+                assert!(
+                    !got.iter().any(listed),
+                    "{src}: a part read as the key: {got:?}"
+                );
+            }
+        }
+        // Not runtime: a whole name, a format string naming one, a message, a const used whole.
+        let src = r#"var("CHELA_A"); format!("CHELA_B is {}", v); write!(f, "CHELA_C {x}");
+            ["CHELA_D", "CHELA_E"]; const Q: &str = "CHELA_F"; var(Q); format!("{Q} is set")"#;
+        let want = "CHELA_A CHELA_B CHELA_C CHELA_D CHELA_E CHELA_F";
+        assert_eq!(chela_literals(src), want.split(' ').collect::<Vec<_>>());
+    }
+
+    /// #520 round 1: the capability.rs cut is CRLF-safe, and code after the test module (which
+    /// the cut would hide) fails the scan instead.
+    #[test]
+    fn code_before_tests_is_crlf_safe_and_refuses_code_after_the_module() {
+        let lf = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
+        assert_eq!(code_before_tests(lf), "fn a() {}");
+        assert_eq!(code_before_tests(&lf.replace('\n', "\r\n")), "fn a() {}");
+        let after = format!("{lf}fn hidden() {{ var(\"CHELA_H\"); }}\n");
+        let caught = std::panic::catch_unwind(|| code_before_tests(&after));
+        assert!(caught.is_err(), "code after the test module is not scanned");
+    }
+
+    /// #520 round 1 (r520b L1): a listed key read only by capability.rs's own list entry is
+    /// "not read any more": its own entries never count as a read elsewhere.
+    #[test]
+    fn a_key_only_capability_rs_names_is_not_read_any_more() {
+        let found = chela_env_reads();
+        let key = ALLOWED_CHILD_ENV[0];
+        let own = "chela-kernel/src/capability.rs";
+        assert!(found.iter().any(|f| f.0 == own && f.1 == key), "{key}");
+        let only_own: Vec<_> = (found.iter())
+            .filter(|f| f.1 != key || f.0 == own)
+            .cloned()
+            .collect();
+        let caught = std::panic::catch_unwind(|| check_drift(&only_own)).unwrap_err();
+        let text = caught.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert_eq!(text, format!("{key} is not read any more"));
     }
 
     /// Every `CHELA_` literal ([`chela_literals`]) in every `.rs` file under `crates/`, tests,
@@ -4446,10 +4656,7 @@ mod tests {
         for file in &files {
             let mut src = std::fs::read_to_string(file).unwrap();
             if file.ends_with("chela-kernel/src/capability.rs") {
-                let end = src
-                    .find("\n#[cfg(test)]\nmod tests {")
-                    .expect("the test module");
-                src.truncate(end);
+                src = code_before_tests(&src);
             }
             let rel = file.strip_prefix(&crates).unwrap().to_string_lossy();
             let rel = rel.replace('\\', "/");
@@ -4458,9 +4665,32 @@ mod tests {
         keys
     }
 
+    /// capability.rs up to its test module (its code, not its fixtures).
+    /// CRLF is read as LF, and nothing but the module may follow it (code after it would go
+    /// unscanned): every unindented line from the cut on is the module's own.
+    fn code_before_tests(src: &str) -> String {
+        let src = src.replace("\r\n", "\n");
+        let end = src
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("the test module");
+        let top: Vec<&str> = (src[end..].lines())
+            .filter(|l| !l.is_empty() && !l.starts_with(char::is_whitespace))
+            .collect();
+        assert_eq!(
+            top,
+            ["#[cfg(test)]", "mod tests {", "}"],
+            "code after the test module"
+        );
+        src[..end].to_owned()
+    }
+
     #[test]
     fn chela_env_read_drift_test() {
-        let found = chela_env_reads();
+        check_drift(&chela_env_reads());
+    }
+
+    /// The drift rules over `(file, name)` pairs (panics naming the first broken rule).
+    fn check_drift(found: &[(String, String)]) {
         // Pinned near today's 481: a scan that silently finds little fails, not passes.
         assert!(found.len() >= 450, "{}", found.len());
         let own = |f: &&(String, String)| f.0 == "chela-kernel/src/capability.rs";
@@ -4512,9 +4742,13 @@ mod tests {
         let unlisted: Vec<&&str> = (all.iter())
             .filter(|k| !listed.contains(**k) && !carrier(k))
             .collect();
+        let runtime: Vec<&String> = (found.iter())
+            .filter(|f| f.1 == RUNTIME_ENV)
+            .map(|f| &f.0)
+            .collect();
         assert!(
             unlisted.is_empty(),
-            "classify these CHELA_* env keys: {unlisted:?}"
+            "classify these CHELA_* env keys: {unlisted:?} (runtime-built in {runtime:?})"
         );
     }
 

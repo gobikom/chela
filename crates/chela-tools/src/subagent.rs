@@ -2123,18 +2123,14 @@ impl SubagentContext {
             Ok(child) => child,
             Err(e) => {
                 end("error", None, None);
-                // A cancel that stopped the retry because shutdown or a hard STOP began says
-                // so; an OS error (`Interrupted` included, chela#105) keeps its own cause.
-                if let SpawnError::Cancelled = e {
-                    if chela_providers::process_group::shutting_down() {
-                        return RunOut::refused(format!(
-                            "{}{charged}{refunded}",
-                            self.shutdown_error()
-                        ));
-                    }
-                    if let Some((_, error)) = self.launch_refusal(per_call) {
-                        return RunOut::refused(format!("{error}{charged}{refunded}"));
-                    }
+                let stop = || match chela_providers::process_group::shutting_down() {
+                    true => Some(self.shutdown_error().to_string()),
+                    false => self
+                        .launch_refusal(per_call)
+                        .map(|(_, error)| error.to_string()),
+                };
+                if let Some(error) = cancel_stop(&e, stop) {
+                    return RunOut::refused(format!("{error}{charged}{refunded}"));
                 }
                 let e = match e {
                     SpawnError::Io(e) => e.to_string(),
@@ -2976,6 +2972,13 @@ fn child_request(
     req
 }
 
+/// The shutdown or hard-STOP text for a spawn the retry's own cancel stopped (`stop`), and
+/// `None` for every other error: an OS error, `Interrupted` included, keeps its own cause
+/// even while shutdown or a STOP is under way (chela#105).
+fn cancel_stop(e: &SpawnError, stop: impl FnOnce() -> Option<String>) -> Option<String> {
+    matches!(e, SpawnError::Cancelled).then(stop).flatten()
+}
+
 /// ETXTBSY: another thread's fork can briefly hold a just-written script open.
 pub(crate) fn spawn_with_retry(
     s: &mut Spawner,
@@ -3468,6 +3471,22 @@ pub(crate) mod tests {
                 .filter(|l| l.contains("cannot start"))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// #520 round 1 (r520a M1): an OS `Interrupted` (EINTR) spawn error during shutdown or a
+    /// hard STOP keeps its cause; only the retry's own cancel takes the stop text.
+    #[test]
+    fn an_os_interrupt_during_a_stop_keeps_its_cause() {
+        let stop = || Some("shutting down".to_owned());
+        let eintr = SpawnError::Io(std::io::Error::from_raw_os_error(libc::EINTR));
+        assert_eq!(cancel_stop(&eintr, stop), None);
+        let interrupted = SpawnError::Io(std::io::ErrorKind::Interrupted.into());
+        assert_eq!(cancel_stop(&interrupted, stop), None);
+        assert_eq!(
+            cancel_stop(&SpawnError::Cancelled, stop).as_deref(),
+            Some("shutting down")
+        );
+        assert_eq!(cancel_stop(&SpawnError::Cancelled, || None), None);
     }
 
     /// chela#155: a parent mailbox root admit cannot grant (gone) still spawns the child with
