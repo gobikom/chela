@@ -1295,11 +1295,8 @@ fn draw(f: &mut Frame, app: &mut App) {
     // any leftover rows absorbed by a trailing, unrendered spacer area instead of being
     // redistributed by the layout solver across strip/input/status.
     // #467: the slash list takes `slash::HEIGHT` rows above an input box of one text row.
-    // It is never open over an approval card.
-    let found = match app.live.pending_approval {
-        Some(_) => Vec::new(),
-        None => app.slash.open(app.input.text(), &app.live.skills),
-    };
+    // It is never drawn over an approval card: the card returns before the list rows.
+    let found = app.slash.open(app.input.text(), &app.live.skills);
     let (list_height, input_height) = match (&app.live.pending_approval, found.is_empty()) {
         (Some(_), _) => (0, APPROVAL_CARD_HEIGHT),
         (None, true) => (0, 5),
