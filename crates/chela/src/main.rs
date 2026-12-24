@@ -25456,7 +25456,7 @@ mod start_facts_tests {
         );
         // A long line is redacted on its first 2000 characters only when that changes nothing.
         // Here the fifth value crosses the 2000 mark, so the whole line is redacted instead.
-        let long_secret = "k9".repeat(199);
+        let long_secret = "k9".repeat(225);
         let line = format!("ab {}", format!("{long_secret} ").repeat(6));
         let shown = start_line(&redactor(&long_secret), &line);
         assert!(shown.starts_with("ab [REDACTED:"), "{shown}");
