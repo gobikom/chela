@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast pre-push check: the cheap, high-yield subset of CI's `check` job. Run it before every
+# Fast pre-push check: the cheap, high-yield subset of CI's `check-gates` and `check-test` jobs. Run it before every
 # push; run tools/local-gates.sh before opening the PR. It does NOT replace either.
 #
 #   1. cargo fmt --all --check

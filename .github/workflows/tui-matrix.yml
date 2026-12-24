@@ -4,11 +4,12 @@ name: tui-matrix
 # Linux-only and stays in ci.yml (`check-gates` and `check-test`; `check` is their aggregate).
 #
 # A separate workflow file, not a job in ci.yml, on purpose: ci.yml sets a workflow-level
-# `env: PATH` that is a self-hosted-runner path (/home/goko/.cargo/bin:...). It applies to
-# every job, so on a GitHub-hosted runner it hides bash, rustc and cargo (measured: all three
-# platforms failed at the first command, PR #811 run 42285841937). A job cannot extend the
-# runner's own PATH once the workflow overrides it, so the hosted jobs live where no such
-# override exists.
+# `env: PATH` that is one fixed Linux hosted-runner path (/home/runner/.cargo/bin:/usr/local/bin:...).
+# It applies to every job, so on a macOS or Windows runner it would replace that runner's own PATH
+# and hide its bash, rustc and cargo (measured while that PATH was still a self-hosted /home/goko
+# path: all three platforms failed at the first command, PR #811 run 42285841937). A job cannot
+# extend the runner's own PATH once the workflow overrides it, so the hosted jobs live where no
+# such override exists.
 #
 # GitHub-hosted runners: macOS and Windows do not exist on the self-hosted pool, and that
 # pool's job-started hook and persistent cargo target dir (chela#667, chela#708) do not apply.

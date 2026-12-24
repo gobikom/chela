@@ -113,7 +113,7 @@ for own in ci/test-gates-wired.sh ci/test-gate-dependencies.sh scripts/workflow-
            ci/test-runs-on-split.sh scripts/ci-provision.sh scripts/ci-test.sh ci/provision-toolchain.sh \
            scripts/ci-test-parts.sh ci/test-ci-test-parts.sh \
            ci/test-vendored-skills.sh ci/test-release-workflow.sh \
-           ci/test-release-publish.sh tools/release-publish.sh; do
+           ci/test-release-publish.sh tools/release-publish.sh ci/test-portability-summary.sh; do
   commit_on "feat/meta-$(basename "$own" | tr -c 'A-Za-z0-9\n' '-')" "$own"
   expect_reject "an unlabelled edit to $own" "$own"
 done

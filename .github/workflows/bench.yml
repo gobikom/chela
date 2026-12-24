@@ -114,4 +114,4 @@ jobs:
           BENCH_REQUIRE_BWRAP: "1"
           BENCH_MAX_SKIPS: "0"
           BENCH_ALLOW_PRIVATE_CORPUS_SKIP: ${{ github.repository == 'gobikom/chela' && '1' || '' }}
-        run: python3 -m pytest bench -q -rs -p no:cacheprovider --durations=25
+        run: PYTHONSAFEPATH=1 python3 -m pytest bench -q -rs -p no:cacheprovider --durations=25

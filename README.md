@@ -48,7 +48,7 @@ Each release on the [releases page](https://github.com/gobikom/chela/releases) c
 
 1. **Download** the tarball for your platform and `SHA256SUMS` into one directory.
 2. **Check the checksum:** `shasum -a 256 -c --ignore-missing SHA256SUMS`.
-3. **Optionally verify the build provenance** (needs the [GitHub CLI](https://cli.github.com)): `gh attestation verify <tarball> -R gobikom/chela --signer-workflow gobikom/chela/.github/workflows/release.yml --source-ref refs/tags/v<version>`. It proves the tarball was built by this repository's `release.yml` workflow from that tag. Without `--signer-workflow` and `--source-ref` it only proves that some attested workflow of this repository built it.
+3. **Optionally verify the build provenance** (needs the [GitHub CLI](https://cli.github.com)): `gh attestation verify <tarball> -R gobikom/chela --signer-workflow gobikom/chela/.github/workflows/release.yml --source-ref refs/tags/v<version> --source-digest <tag-commit-sha> --deny-self-hosted-runners`. It proves the tarball was built by this repository's `release.yml` workflow, on a GitHub-hosted runner, from that tag and that exact commit (`<tag-commit-sha>` is the 40-hex commit the tag points at, for example from `git rev-parse v<version>^{commit}`). Without `--signer-workflow`, `--source-ref` and `--source-digest` it only proves that some attested workflow of this repository built it.
 4. **Install:** `tar -xzf <tarball>`, then copy both `chela` and `chela-tui` from the extracted folder to a directory on your `PATH`, for example `~/.local/bin`. (`chela-tui` is the terminal UI; with both in the same directory, typing `chela` alone in a terminal opens it. If you only want the command line, copy `chela` alone.) Check with `chela --version`; it prints `chela <version>+<commit>`.
 
 Notes. The Linux binaries are built against glibc 2.35 (Ubuntu 22.04), so they need glibc 2.35 or newer. The macOS binaries are not signed or notarized. A file downloaded in a browser carries the quarantine flag, and Gatekeeper then refuses to run it; clear the flag on that one file with `xattr -d com.apple.quarantine chela` (a download with `curl` or `gh release download` does not get the flag). Do not turn Gatekeeper off. Apps that bundle chela, such as chela-app, sign the bundled binary with their own identity.
@@ -84,10 +84,10 @@ Need a reminder of a command or flag later? `chela help` prints a short page and
   `.githooks/pre-commit` export `RUSTUP_TOOLCHAIN` from the pin when it is unset; a plain
   shell can run `export RUSTUP_TOOLCHAIN=$(cat ci/rust-toolchain.version)` or
   `cargo +$(cat ci/rust-toolchain.version)`.
-- Hosted CI cache (`Swatinem/rust-cache`, `check` and `linux-repeat-shard`): caches cargo plus the
+- Hosted CI cache (`Swatinem/rust-cache`, `check-gates`, `check-test` and `linux-repeat-shard`): caches cargo plus the
   hosted `$CARGO_TARGET_DIR` through `cache-directories` (v2.9.3 joins an absolute `workspaces`
   target under the checkout, so the target cannot be a workspace target) and leaves `cache-bin`
-  off. Only `check` on main writes it (`save-if` is `github.ref == 'refs/heads/main'`, so PR
+  off. Only `check-gates` and `check-test` (part 1 only) on main write it (`save-if` is `github.ref == 'refs/heads/main'`, so PR
   runs never fill the quota); pull requests and `linux-repeat-shard` (restore only, `save-if: "false"`,
   same `shared-key`) restore it. No `if:` (guarded by `ci/test-runs-on-split.sh`, G7).
   Trade-off: the target dir is not pre-cleaned on a prefix restore or pruned at save (first
@@ -127,7 +127,7 @@ invocation `--workspace`; `scripts/ci-test-parts.sh` holds the table and proves 
 pass in 2 jobs. Nothing is skipped (chela#366). The `linux-repeat` job aggregates them and is green
 only if every job succeeded. A shared-process run is the only
 run that catches a test that leaks process state into another, so a test that passes under nextest
-in `check` can still race there. A test that changes process environment (`set_var`/`remove_var`) must hold under
+in `check-test` can still race there. A test that changes process environment (`set_var`/`remove_var`) must hold under
 both runners: take the crate's `test_env_lock` and restore the variable with a drop guard, or run
 the check in a child process with the variables set on the child `Command` only. Never a bare
 `set_var`. The rule is also stated in the header of `scripts/ci-test.sh`.

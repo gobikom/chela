@@ -95,7 +95,7 @@ jobs:
     # shim); PR #738 run 38502223310 was cancelled at 30m with every finished step green.
     # chela#951: runs 44514033338 and 44520314577 hit 40m before the runner layout changed.
     # A hang still fails the job, now at 60m.
-    # Basis for 60m (chela#909 option 2, chela#875). All `check` jobs, first attempts,
+    # Basis for 60m (chela#909 option 2, chela#875). All runs of this job (named `check` before the chela#43 split), first attempts,
     # 2026-07-23..11-23, n=2296; 1376 succeeded:
     #   - success p95 29.2m, p99 37.7m, max 44.7m (run 44977787209, after the raise).
     #     The early jobs were smaller, so the full-history p95 understates today's job.
@@ -197,9 +197,13 @@ jobs:
           cache-bin: "false"
       # The YAML-parsing gates hard-fail without PyYAML rather than skipping, so make the
       # dependency explicit instead of trusting the runner image to keep shipping it.
+      # Both probes run `python3 -I` (isolated: no cwd, user site or PYTHON* on sys.path): plain
+      # `python3 -c` puts the checkout root first, so a PR-added root yaml.py would run here,
+      # before every gate (#164 chela#519 B-I1). ci/test-runs-on-split.sh G17 refuses any
+      # python in a run: that is not isolated, and plants a root yaml.py to prove this line.
       - name: install gate dependencies
         run: |
-          if python3 -c 'import yaml' 2>/dev/null; then exit 0; fi
+          if python3 -I -c 'import yaml' 2>/dev/null; then exit 0; fi
           # Pinned by version AND hash, wheels only. This step runs upstream of every
           # security gate. --only-binary is not optional: an sdist would trigger a PEP 517
           # build whose isolation fetches setuptools/wheel/Cython/packaging unpinned and
@@ -209,7 +213,7 @@ jobs:
           # exactly why it has to be safe on the day it fires.
           pip install --quiet --require-hashes --only-binary :all: --no-deps \
             -r ci/gate-requirements.txt
-          python3 -c 'import yaml'
+          python3 -I -c 'import yaml'
       # chela#899 3b.3b: the confined tmux integration test needs `tmux` in /usr/bin or /bin,
       # which is the only place the test looks. Under CHELA_REQUIRE_CONFINEMENT that test
       # FAILS (does not skip) when tmux is missing, so install it here.
@@ -258,6 +262,11 @@ jobs:
         run: ci/test-release-workflow.sh
       - name: release-publish self-test (chela#272)
         run: ci/test-release-publish.sh
+      # portability.yml 16.1/16.2 (#164, chela#517): the build/test completion marker and the strict
+      # summary greps, run against a fake cargo and fixture logs, with a mutation per rule. Unscoped
+      # like the release checks above; it reads PyYAML like ci/test-release-workflow.sh.
+      - name: portability summary self-test (chela#164)
+        run: ci/test-portability-summary.sh
       - name: ci-provision self-test (CI-HOSTED)
         run: ci/test-ci-provision.sh
       # chela#43: the target-kind split of the linux-repeat parts (its table, completeness check

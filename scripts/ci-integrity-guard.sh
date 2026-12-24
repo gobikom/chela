@@ -74,6 +74,7 @@ GUARDED_FILES=(
   # chela#272: the shape guard for the release workflow.
   ci/test-release-workflow.sh
   ci/test-release-publish.sh
+  ci/test-portability-summary.sh
   tools/release-publish.sh
   scripts/ci-provision.sh
   scripts/ci-test.sh
