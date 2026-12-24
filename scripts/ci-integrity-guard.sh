@@ -9,7 +9,9 @@
 # `ci/test-vendored-skills.sh`, which keeps agent skill trees out of the repo (B2-P0). The local
 # readers of `ci/rust-toolchain.version` (`.githooks/pre-commit`, `tools/local-gates.sh`,
 # `tools/prepush-fast.sh`) and their self-tests (`ci/test-prepush-fast.sh`,
-# `ci/test-local-gates.sh`, `ci/test-ci-provision.sh`) are guarded too (#164). An
+# `ci/test-local-gates.sh`, `ci/test-ci-provision.sh`) are guarded too (#164), as are the LOC
+# and vendor-audit gates CI runs from the PR checkout, their self-tests and baseline updaters,
+# and the patch log the audit reads (`PATCHES.md`, `patches.d/`) (#164 c3.3, c4.1). An
 # unlabelled PR can edit any of these in the same diff they gate, silently weakening CI
 # without visible acknowledgement. This guard
 # fails any PR that touches those paths — or the guard itself (see GUARDED_FILES) — unless the
@@ -38,6 +40,10 @@
 #   HAS_LABEL  env, "true" when the PR carries the `ci-change` label. Same semantics as
 #              gate-rules-guard.sh: live lookup, exact string match, fail-closed.
 set -euo pipefail
+# Byte semantics for every match and fold below (#164 c3.1 round 2): `${x,,}` and glob classes
+# follow LC_CTYPE, so without this the verdict would depend on the runner's locale (a Turkic
+# locale lowercases `I` to U+0131; a UTF-8 one folds U+212A to `k`, C does not).
+export LC_ALL=C
 
 usage() { echo "usage: ci-integrity-guard.sh <base-ref> <head-ref>   (env HAS_LABEL=true|false)" >&2; exit 2; }
 [ $# -eq 2 ] || usage
@@ -46,6 +52,9 @@ HEAD=$2
 [ -n "$BASE" ] && [ -n "$HEAD" ] || usage
 
 CI_PREFIX='.github/workflows/'
+# Directory prefixes: anything at any depth below, and the bare directory itself (a symlink
+# swap of the whole directory shows up as the bare path).
+GUARDED_DIRS=("$CI_PREFIX" patches.d/)
 LABEL='ci-change'
 GUARDED_FILES=(
   ci/test-gates-wired.sh
@@ -80,10 +89,59 @@ GUARDED_FILES=(
   ci/test-prepush-fast.sh
   ci/test-local-gates.sh
   ci/test-ci-provision.sh
+  # #164 c3.3: the LOC gate (and the counter it runs), its self-test and baseline updaters.
+  scripts/loc-gate.sh
+  scripts/loc-count.py
+  ci/test-loc-gate.sh
+  ci/update-loc-baselines.sh
+  .githooks/update-loc-baselines.sh
+  # #164 c4.1 (chela#84 residual): the vendor audit, its self-test and the log it reads
+  # (patches.d/ is in GUARDED_DIRS).
+  scripts/vendor-audit.sh
+  ci/test-vendor-audit.sh
+  PATCHES.md
+  # #164 round 2: the BLOBS digest check ci.yml runs right before the audit, and the
+  # vendor-ordering red-proof it runs through ci-selftest-scope.sh.
+  scripts/vendor-blobs-digest.sh
+  ci/test-vendor-ordering-redproof.sh
 )
-is_guarded_file() {
+# fold_path <path>: sets FOLDED to the path with ASCII A-Z folded to a-z (LC_ALL=C above makes
+# `,,` ASCII-only). A default macOS or Windows checkout is case-insensitive, so `Tools/local-gates.sh`
+# IS tools/local-gates.sh there and an exact compare would let the variant through (#164 c3.1).
+# Non-ASCII aliases are not folded here, see is_alias_name. Kept byte-identical in both guards
+# (ci/test-ci-integrity-guard.sh asserts it).
+fold_path() {
+  FOLDED=${1,,}
+}
+# is_alias_name <path>: true when a checkout may map the name onto a different, possibly
+# guarded, file, so the path counts as guarded whatever it is called. Fail closed by structure,
+# not by a per-character list (round 1 listed three letters; APFS also folds U+00DF, U+1E9E and the
+# U+FB00-FB06 ligatures, so `ci/te<U+FB06>-loc-gate.sh` is ci/test-loc-gate.sh on a Mac):
+#   - any non-ASCII byte (Unicode case folding and normalisation, HFS+ ignorable and other
+#     zero-width code points). main tracks no non-ASCII path, so ordinary PRs never hit it.
+#   - a component ending in `.` or a space (Win32 drops those: `PATCHES.md.` is PATCHES.md).
+# Not covered: Windows 8.3 short names (`TOOLS~1`). Kept byte-identical in both guards.
+is_alias_name() {
+  case "$1" in *[![:ascii:]]*) return 0 ;; esac
+  case "$1/" in *[.\ ]/*) return 0 ;; esac
+  return 1
+}
+FOLDED_FILES=()
+fold_guarded_files() {
   local g
-  for g in "${GUARDED_FILES[@]}"; do [ "$1" = "$g" ] && return 0; done
+  for g in "${GUARDED_FILES[@]}"; do fold_path "$g"; FOLDED_FILES+=("$FOLDED"); done
+}
+fold_guarded_files
+# is_guarded <path>: an alias name (is_alias_name), under a GUARDED_DIRS prefix (or the bare
+# directory), or one of GUARDED_FILES matched whole — the last two compared case-folded.
+is_guarded() {
+  local g d
+  is_alias_name "$1" && return 0
+  fold_path "$1"
+  for d in "${GUARDED_DIRS[@]}"; do
+    case "$FOLDED" in "$d"?* | "${d%/}") return 0 ;; esac
+  done
+  for g in "${FOLDED_FILES[@]}"; do [ "$FOLDED" = "$g" ] && return 0; done
   return 1
 }
 git_ro() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
@@ -99,14 +157,11 @@ MATCHED=()
 TOTAL=0
 while IFS= read -r -d '' path; do
   TOTAL=$((TOTAL + 1))
-  case "$path" in
-    "$CI_PREFIX"?* | "${CI_PREFIX%/}") MATCHED+=("$path") ;;
-    *) if is_guarded_file "$path"; then MATCHED+=("$path"); fi ;;
-  esac
+  if is_guarded "$path"; then MATCHED+=("$path"); fi
 done < "$LIST"
 
 if [ "${#MATCHED[@]}" -eq 0 ]; then
-  echo "CI-INTEGRITY-GUARD ok: $TOTAL changed file(s) between $BASE and $HEAD, none under $CI_PREFIX or among the guard's own files"
+  echo "CI-INTEGRITY-GUARD ok: $TOTAL changed file(s) between $BASE and $HEAD, none under ${GUARDED_DIRS[*]} or among the guarded files"
   exit 0
 fi
 
@@ -116,8 +171,10 @@ if [ "${HAS_LABEL:-}" = "true" ]; then
   exit 0
 fi
 
-echo "CI-INTEGRITY-GUARD FAIL: this PR changes CI infrastructure ($CI_PREFIX or meta-tests) without the '$LABEL' label:"
+echo "CI-INTEGRITY-GUARD FAIL: this PR changes CI infrastructure (${GUARDED_DIRS[*]} or guarded gate files) without the '$LABEL' label:"
 printf '    %q\n' "${MATCHED[@]}"
+echo "  (A non-ASCII name, or a path component ending in '.' or a space, always counts: a checkout"
+echo "  can map it onto a guarded file.)"
 echo "  CI workflows and the meta-tests that verify their wiring are executable gate logic."
 echo "  A change to them must be visible as such on the PR, not ride along in an unrelated diff."
 echo "  Either:"
