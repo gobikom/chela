@@ -2159,7 +2159,7 @@ const OTHER_MODEL: (&str, &str) = ("deepseek-chat", "DEEPSEEK_API_KEY");
 
 /// chela#480: `policy` is the engine the run resolved, on both interactive emit sites: with no
 /// `--policy` it is `headless` when a credential is present and `allow-all` when none is; a
-/// typed `--policy` wins either way.
+/// typed `--policy` wins either way; a startup that failed says nothing.
 #[test]
 fn process_start_reports_the_policy_the_run_resolved() {
     let anthropic = (MODEL, "ANTHROPIC_API_KEY");
@@ -2177,6 +2177,13 @@ fn process_start_reports_the_policy_the_run_resolved() {
                 "{model} {args:?} framed {framed}: {events:?}"
             );
         }
+    }
+    // A framed session whose runtime never came up (no credential for the model) knows none
+    // of the values and says none: a reader falls back to what it knows, as for an older chela.
+    let events = idle_session(MODEL, None, true, &[]);
+    let start = start_of(&events);
+    for key in ["policy", "confinement_active", "agents"] {
+        assert!(start.get(key).is_none(), "{key}: {start}");
     }
 }
 
@@ -2216,17 +2223,6 @@ fn process_start_reports_confinement_as_the_run_has_it() {
             "CI requires confinement: {events:?}"
         );
     }
-}
-
-/// chela#480: a framed session whose runtime never came up knows neither value, and says
-/// neither (a reader falls back to what it knows, as for an older chela).
-#[test]
-fn a_failed_startup_reports_no_policy_and_no_confinement() {
-    let events = idle_session(MODEL, None, true, &[]);
-    let start = start_of(&events);
-    assert!(start.get("policy").is_none(), "{start}");
-    assert!(start.get("confinement_active").is_none(), "{start}");
-    assert!(start.get("agents").is_none(), "{start}");
 }
 
 /// chela#65: `process_start` names the connectors this session is configured to use, and nothing else.
