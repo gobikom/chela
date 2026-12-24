@@ -103,11 +103,12 @@ for f in ${verify_files[@]+"${verify_files[@]}"}; do
     || fail "attestation for $f does not verify"
 done
 
-# Publish. The notes give the full verify command (README "Prebuilt binaries", plus the tag's
-# commit): without --signer-workflow, --source-ref and --source-digest it would only prove
-# that some attested workflow of the repository built the file (chela#336 L1).
+# Publish. The notes give the same verify command as step 5 above, minus --bundle (the reader
+# fetches the attestation): the README's (`Prebuilt binaries`) plus the tag's commit and
+# --deny-self-hosted-runners. Without --signer-workflow, --source-ref and --source-digest it
+# would only prove that some attested workflow of the repository built the file (chela#336 L1).
 notes="$dir/NOTES.md"
-notes_verify="gh attestation verify <file> -R $REPO --signer-workflow $REPO/.github/workflows/release.yml --source-ref refs/tags/$TAG --source-digest $tag_sha" # chk:notes-verify
+notes_verify="gh attestation verify <file> -R $REPO --signer-workflow $REPO/.github/workflows/release.yml --source-ref refs/tags/$TAG --source-digest $tag_sha --deny-self-hosted-runners" # chk:notes-verify
 {
   echo "chela $VERSION prebuilt binaries for macOS and Linux (arm64 and x86_64)."
   echo
