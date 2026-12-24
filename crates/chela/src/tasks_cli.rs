@@ -845,6 +845,15 @@ fn run_cancel(
     }
 }
 
+/// Milliseconds since the Unix epoch; a clock before 1970 is an error, not `0` (which would
+/// print wrong ages and exit clean).
+fn now_ms(time: std::time::SystemTime) -> Result<i64, String> {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => Ok(i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+        Err(_) => Err("chela tasks: the system clock is before 1970; cannot compute ages".into()),
+    }
+}
+
 pub fn run_with(
     options: &TasksOptions,
     db_path: &Path,
@@ -854,10 +863,21 @@ pub fn run_with(
     err: &mut dyn Write,
 ) -> ExitCode {
     let say = |err: &mut dyn Write, msg: &str| say(redactor, err, msg);
-    if !db_path.is_file() {
-        let msg = format!("chela tasks: no session store at {}", db_path.display());
-        say(err, &msg);
-        return ExitCode::TaskFailed;
+    match std::fs::metadata(db_path) {
+        Ok(m) if m.is_file() => {}
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            let msg = format!(
+                "chela tasks: cannot stat the session store at {}: {e}",
+                db_path.display()
+            );
+            say(err, &msg);
+            return ExitCode::TaskFailed;
+        }
+        _ => {
+            let msg = format!("chela tasks: no session store at {}", db_path.display());
+            say(err, &msg);
+            return ExitCode::TaskFailed;
+        }
     }
     if matches!(&options.command, Command::Cancel { .. }) {
         return run_cancel(options, db_path, cwd, redactor, out, err);
@@ -879,9 +899,13 @@ pub fn run_with(
         }
     };
     let scope = (!options.all_cwd).then(|| cwd.to_string());
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let now = match now_ms(std::time::SystemTime::now()) {
+        Ok(now) => now,
+        Err(msg) => {
+            say(err, &msg);
+            return ExitCode::TaskFailed;
+        }
+    };
     let text = match ledger_tables(&db) {
         Ok([false, false]) => {
             let msg = format!("chela tasks: no task ledger in {}", db_path.display());
@@ -927,9 +951,18 @@ pub fn run_with(
                 };
                 list_text(&db, &filter, options, redactor, now)
             }
-            Command::Show(id) => match ledger::get(&db, *id) {
-                Ok(Some(row)) if scope.as_ref().is_none_or(|c| *c == row.cwd) => {
-                    show_text(&db, &row, options.json, redactor, now)
+            Command::Show(id) => match ledger::task_cwd(&db, *id) {
+                // Scope first: another cwd's row is never decoded (a corrupt column in it
+                // must read as "no such task", not leak a decode error).
+                Ok(Some(c)) if scope.as_ref().is_none_or(|s| *s == c) => {
+                    match ledger::get(&db, *id) {
+                        Ok(Some(row)) => show_text(&db, &row, options.json, redactor, now),
+                        Ok(None) => {
+                            say(err, "chela tasks: no such task in this cwd (use --all-cwd)");
+                            return ExitCode::TaskFailed;
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 Ok(_) => {
                     say(err, "chela tasks: no such task in this cwd (use --all-cwd)");
@@ -1459,6 +1492,56 @@ mod tests {
         );
         assert!(out.starts_with(&head), "{out}");
         let _ = fs::remove_dir_all(&s.0);
+    }
+
+    /// chela#158 87.L3: another cwd's row is never decoded; a corrupt column in it reads as
+    /// "no such task" without --all-cwd, and only --all-cwd reaches the decode error.
+    #[test]
+    fn show_checks_scope_before_decoding_the_row() {
+        let s = seed("showdecode");
+        let other = s.2[4];
+        let conn = rusqlite::Connection::open(&s.1).unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        conn.execute(
+            "UPDATE ledger_tasks SET status='bogus' WHERE id=?1",
+            [other],
+        )
+        .unwrap();
+        drop(conn);
+        let msg = "chela tasks: no such task in this cwd (use --all-cwd)\n".to_string();
+        let none = (ExitCode::TaskFailed, String::new(), msg);
+        assert_eq!(run_args(&s.1, &a(), &format!("show {other}")), none);
+        let (code, out, err) = run_args(&s.1, &a(), &format!("show {other} --all-cwd"));
+        assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""));
+        assert!(!err.contains("no such task"), "{err}");
+        let _ = fs::remove_dir_all(&s.0);
+    }
+
+    /// chela#158 87.1: a store path that cannot be stat'ed (not merely absent) names the cause.
+    #[test]
+    fn unstatable_store_path_reports_the_cause() {
+        let home = temp_home("statcause");
+        let parent = home.join("not-a-dir");
+        fs::write(&parent, b"x").unwrap();
+        let db = parent.join("sessions.db");
+        let (code, out, err) = run_args(&db, &a(), "list");
+        assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""));
+        assert!(err.contains("cannot stat the session store"), "{err}");
+        let missing = home.join("absent.db");
+        let (_, _, err) = run_args(&missing, &a(), "list");
+        assert!(err.contains("no session store at"), "{err}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// chela#158 87.2: a clock before 1970 is an error, never a silent `now = 0`.
+    #[test]
+    fn pre_1970_clock_is_an_error() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let before = UNIX_EPOCH - Duration::from_secs(1);
+        assert!(now_ms(before).unwrap_err().contains("before 1970"));
+        assert_eq!(now_ms(UNIX_EPOCH + Duration::from_millis(5)), Ok(5));
+        assert!(now_ms(SystemTime::now()).unwrap() > 0);
     }
 
     #[test]
