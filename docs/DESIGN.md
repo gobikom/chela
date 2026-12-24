@@ -164,7 +164,9 @@ a file named `.gitignore` and `git add`/`rm`/`check-ignore` (`echo .git-credenti
 && git add .gitignore`). Options of `sudo`, `timeout`, `nice`, `env`, `xargs` and `parallel`
 are parsed from a table: a value is never the command, an option outside the table refuses any
 credential path after it, `--` ends the options before the operands (`timeout -- 5 cmd`), and
-`xargs -a FILE` / `parallel :::: FILE` read FILE; `parallel`'s words are never housekeeping. Paths
+`xargs -a FILE` / `parallel :::: FILE` read FILE; `parallel`'s words are never housekeeping.
+The floor is main's policy as of chela#435, kept as a frozen copy (`credential_cmd_legacy.rs`):
+what it refuses stays refused, except the `.gitignore` shape, so this policy is only stricter. Paths
 come from one table: `gh/hosts.yml` and `/proc/*/environ` count only when anchored (`~`,
 `$HOME`, `$VAR/hosts.yml`, absolute), `REV:path` counts (`git show HEAD:.git-credentials`), and
 the directories `.config/gh`, `.secrets` and `/proc/<pid>` count under a recursive reader
