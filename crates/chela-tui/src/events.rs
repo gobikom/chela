@@ -77,17 +77,31 @@ impl Live {
     }
 }
 
+/// The most open tool calls remembered by id (`Live::tool_names`).
+const TOOL_NAMES: usize = 256;
+
 /// #456: the most lines of one tool output kept for ctrl+o.
 const OUTPUT_ROWS: usize = 200;
 
 /// #457: what a closed session's exit code (or last error) means, and the next command.
 /// It promises only what a new start does: no resume of the closed session. `model` is the
-/// session's model as shown (`Live::model`), named so the new start does not fall back to
-/// the configured default; empty when unknown.
-pub fn closing_hint(exit: Option<i64>, error_code: &str, model: &str) -> Option<String> {
-    let model = Some(model).filter(|m| !m.is_empty());
+/// session's model as shown (`Live::model`); it is put into the command only when it is a
+/// plain token, so the row stays one command that can be pasted. `sandboxed`: the session
+/// already had `--sandbox`, so the same command would be denied again and none is given.
+pub fn closing_hint(
+    exit: Option<i64>,
+    error_code: &str,
+    model: &str,
+    sandboxed: bool,
+) -> Option<String> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._:/@+-".contains(c);
+    let model =
+        Some(model).filter(|m| !m.is_empty() && !m.starts_with('-') && m.chars().all(plain));
     let model = model.map_or(String::new(), |m| format!(" --model {m}"));
     match exit {
+        Some(2) if sandboxed => Some(
+            "denied by policy, although this session had --sandbox — see /help for the other restart option".into(),
+        ),
         Some(2) => Some(format!(
             "denied by policy. Start again with: chela-tui{model} --sandbox workspace-write"
         )),
@@ -95,7 +109,8 @@ pub fn closing_hint(exit: Option<i64>, error_code: &str, model: &str) -> Option<
             Some("context is full. Start a new session, and use /compact earlier next time".into())
         }
         Some(3) => Some(NO_SIGN_IN.into()),
-        _ if error_code == "provider_auth" => Some(NO_SIGN_IN.into()),
+        // Only when the exit is unknown: an auth error that was recovered is not the cause.
+        None if error_code == "provider_auth" => Some(NO_SIGN_IN.into()),
         _ => None,
     }
 }
@@ -140,6 +155,9 @@ pub struct Live {
     /// #456: the last multi-line `tool_result`, scrubbed and capped, for ctrl+o. It and
     /// `last_collapsed_diff` are never both set: ctrl+o opens the most recent one.
     pub last_output: Option<Vec<Logical>>,
+    /// Open tool calls, call id to tool name, so a result is read as its own tool's shape.
+    /// Bounded: an entry leaves with its result, and the map is emptied at `TOOL_NAMES`.
+    tool_names: HashMap<String, String>,
     /// #454: running sub-agents, call id to sub-agent type (`subagent_start` to `subagent_end`).
     pub agents: HashMap<String, String>,
     /// #457: `process_end.exit_code` and the last `error.code`, for the closing hint.
@@ -242,6 +260,16 @@ fn str_of(v: &Value, key: &str) -> String {
     crate::scrub::scrub(&sanitize(raw))
 }
 
+/// The first line of a text that is drawn on one row.
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or("").to_string()
+}
+
+/// [`str_of`] for a field drawn on one row: a line break in it never splits the row.
+fn row_of(v: &Value, key: &str) -> String {
+    first_line(&str_of(v, key))
+}
+
 /// A string field as sent, not through `sanitize`: for every `approval_request`
 /// field (#984 #987, #1006 R1), which the answer echoes, approves, or decides
 /// `editable` from. Shown only through `action_display`/`field_display`, which
@@ -330,18 +358,16 @@ fn json_doc(field: Option<&Value>) -> Value {
     }
 }
 
-/// One-line summary of a tool's input (chela sends it as a JSON *string*, spike F7).
-fn tool_summary(input: Option<&Value>) -> String {
+/// One-line summary of the input of the tool `name` (chela sends it as a JSON *string*,
+/// spike F7).
+fn tool_summary(name: &str, input: Option<&Value>) -> String {
     let parsed = json_doc(input);
     // #454: a skill call is named by its skill, a sub-agent call by its type and task.
-    let one = |key: &str| {
-        let text = crate::scrub::scrub(&sanitize(parsed.get(key)?.as_str()?.to_string()));
-        Some(text.lines().next().unwrap_or("").to_string())
-    };
-    if let Some(skill) = one("skill") {
+    let one = |key: &str| parsed[key].is_string().then(|| row_of(&parsed, key));
+    if let Some(skill) = one("skill").filter(|_| name == "skill") {
         return skill;
     }
-    if let Some(kind) = one("subagent_type") {
+    if let Some(kind) = one("subagent_type").filter(|_| name == "agent") {
         return match one("description").filter(|d| !d.is_empty()) {
             Some(task) => format!("{kind} · {task}"),
             None => kind,
@@ -517,8 +543,9 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
     }
     match kind.as_str() {
         "process_start" => {
-            live.model = str_of(&v, "model");
+            live.model = row_of(&v, "model");
             live.agents.clear();
+            live.tool_names.clear();
             live.input_events = v.get("input_events").and_then(Value::as_bool) == Some(true);
             live.started = true;
             vec![vec![
@@ -564,42 +591,65 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             let name = str_of(&v, "name");
             live.tool = Some((name.clone(), Instant::now()));
             live.task_tools += 1;
+            if live.tool_names.len() >= TOOL_NAMES {
+                live.tool_names.clear();
+            }
+            live.tool_names.insert(str_of(&v, "id"), name.clone());
+            let summary = tool_summary(&name, v.get("input"));
             vec![vec![
                 s(format!("{} ", glyph("●", "*")), fg(Color::Green)),
                 s(name, bold()),
-                s(format!(" {}", tool_summary(v.get("input"))), dim()),
+                s(format!(" {summary}"), dim()),
             ]]
         }
         "tool_result" => {
             live.tool = None;
             let is_error = v.get("is_error").and_then(Value::as_bool) == Some(true);
+            // The shapes below belong to one tool each; a result with no known call, or
+            // from any other tool, is drawn as sent.
+            let tool = live.tool_names.remove(&str_of(&v, "id"));
+            let tool = tool.as_deref().unwrap_or("");
             let doc = json_doc(v.get("output"));
+            let style = if is_error { fg(Color::Red) } else { dim() };
             // The `agent` tool answers with a JSON round report: say what it started.
-            if let Some(spawned) = doc["spawned"].as_array() {
+            if let Some(spawned) = doc["spawned"].as_array().filter(|_| tool == "agent") {
                 let plural = if spawned.len() == 1 { "" } else { "s" };
-                let refused = match doc["refused"].as_array().map_or(0, Vec::len) {
-                    0 => String::new(),
-                    n => format!(", {n} refused"),
-                };
-                let text = format!(
-                    "  {}  {} helper{plural} started{refused}",
+                let mut text = format!(
+                    "  {}  {} helper{plural} started",
                     glyph("⎿", "L"),
                     spawned.len()
                 );
-                return vec![vec![s(text, if is_error { fg(Color::Red) } else { dim() })]];
+                for key in ["refused", "proposed"] {
+                    match doc[key].as_array().map_or(0, Vec::len) {
+                        0 => {}
+                        n => text.push_str(&format!(", {n} {key}")),
+                    }
+                }
+                return vec![vec![s(text, style)]];
             }
-            // `bash` answers with a JSON envelope: the command's own text is what is shown
-            // (stdout, else stderr), through `str_of` like every other output.
-            let out = if doc["stdout"].is_string() {
-                let text = Some(str_of(&doc, "stdout")).filter(|t| !t.trim().is_empty());
-                let text = text.unwrap_or_else(|| str_of(&doc, "stderr"));
-                Some(text)
-                    .filter(|t| !t.trim().is_empty())
-                    .unwrap_or_else(|| "(no output)".to_string())
-            } else {
-                str_of(&v, "output")
-            };
-            if !is_error && (width as usize) < 100 && looks_like_diff(&out) {
+            // `bash` answers with a JSON envelope: the command's own text is what is shown,
+            // stdout and then stderr, through `str_of` like every other output. It never
+            // takes the diff route: its rows stay indented kept output.
+            let envelope = (tool == "bash" && doc["stdout"].is_string()).then(|| {
+                let part = |key: &str| {
+                    let text = Some(str_of(&doc, key)).filter(|t| !t.trim().is_empty());
+                    let text = text.unwrap_or_default();
+                    text.lines().map(str::to_string).collect::<Vec<_>>()
+                };
+                let (mut rows, err) = (part("stdout"), part("stderr"));
+                if !rows.is_empty() && !err.is_empty() {
+                    rows.push("stderr:".to_string());
+                }
+                rows.extend(err);
+                if rows.is_empty() {
+                    rows.push("(no output)".to_string());
+                }
+                // How the command ended, when the envelope says (absent on a clean exit).
+                let code = Some(row_of(&doc, "returnCodeInterpretation")).filter(|c| !c.is_empty());
+                (rows, code.map_or(String::new(), |c| format!(" · {c}")))
+            });
+            let out = str_of(&v, "output");
+            if envelope.is_none() && !is_error && (width as usize) < 100 && looks_like_diff(&out) {
                 let n = out.lines().count();
                 live.last_collapsed_diff = Some(diff_lines(&out));
                 live.last_output = None;
@@ -611,12 +661,13 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     dim(),
                 )]]
             } else {
-                let first = out.lines().next().unwrap_or("").to_string();
-                let n = out.lines().count();
-                let style = if is_error { fg(Color::Red) } else { dim() };
+                let (lines, code) = envelope
+                    .unwrap_or_else(|| (out.lines().map(str::to_string).collect(), String::new()));
+                let first = lines.first().cloned().unwrap_or_default();
+                let n = lines.len();
                 let more = if n > 1 {
                     // #456: kept (already sanitized and scrubbed by `str_of`) for ctrl+o.
-                    let mut rows: Vec<Logical> = (out.lines().take(OUTPUT_ROWS))
+                    let mut rows: Vec<Logical> = (lines.iter().take(OUTPUT_ROWS))
                         .map(|l| vec![s(format!("    {l}"), style)])
                         .collect();
                     if n > OUTPUT_ROWS {
@@ -634,7 +685,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     String::new()
                 };
                 vec![vec![s(
-                    format!("  {}  {first}{more}", glyph("⎿", "L")),
+                    format!("  {}  {first}{more}{code}", glyph("⎿", "L")),
                     style,
                 )]]
             }
@@ -902,21 +953,21 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         }
         // #454: a sub-agent request that was not started as asked says why; a plain start
         // is shown by `subagent_start`.
-        "spawn_decision" => match str_of(&v, "downgraded_to").as_str() {
+        "spawn_decision" => match row_of(&v, "downgraded_to").as_str() {
             "" | "none" => vec![],
             to => vec![vec![s(
-                format!("  agent request → {to}: {}", str_of(&v, "reason")),
+                format!("  agent request → {to}: {}", row_of(&v, "reason")),
                 dim(),
             )]],
         },
         "subagent_start" => {
-            let kind = str_of(&v, "subagent_type");
+            let kind = row_of(&v, "subagent_type");
             live.agents.insert(str_of(&v, "call_id"), kind.clone());
             vec![vec![s(
                 format!(
                     "  {} agent {kind} started · {}",
                     glyph("▸", ">"),
-                    str_of(&v, "model")
+                    row_of(&v, "model")
                 ),
                 dim(),
             )]]
@@ -924,10 +975,11 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         "subagent_end" => {
             let kind = live.agents.remove(&str_of(&v, "call_id"));
             let kind = kind.unwrap_or_else(|| "agent".to_string());
-            let status = str_of(&v, "status");
-            let secs = v["duration_secs"].as_f64().unwrap_or(0.0);
-            let cost = v["cost_usd"].as_f64();
-            let cost = cost.map_or(String::new(), |c| {
+            let status = row_of(&v, "status");
+            // Drawn only when it is a sane amount: a row never grows by hundreds of digits.
+            let sane = |key: &str| v[key].as_f64().filter(|n| (0.0..=999_999.0).contains(n));
+            let secs = sane("duration_secs").map_or(String::new(), |d| format!(" · {d:.0}s"));
+            let cost = sane("cost_usd").map_or(String::new(), |c| {
                 format!(" · {}", cost_label(Some(c), false))
             });
             let style = if status == "ok" {
@@ -936,22 +988,23 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 fg(Color::Red)
             };
             vec![vec![s(
-                format!(
-                    "  {} agent {kind} {status} · {secs:.0}s{cost}",
-                    glyph("◂", "<")
-                ),
+                format!("  {} agent {kind} {status}{secs}{cost}", glyph("◂", "<")),
                 style,
             )]]
         }
         "model_switch" => {
-            live.model = str_of(&v, "to");
+            // An empty `to` names no model: the footer keeps the one it has.
+            let to = row_of(&v, "to");
+            if !to.is_empty() {
+                live.model = to.clone();
+            }
             vec![vec![s(
-                format!("  model {} → {}", str_of(&v, "from"), live.model),
+                format!("  model {} → {to}", row_of(&v, "from")),
                 dim(),
             )]]
         }
         "skill_loaded" => vec![vec![s(
-            format!("{} skill {}", glyph("●", "*"), str_of(&v, "name")),
+            format!("{} skill {}", glyph("●", "*"), row_of(&v, "name")),
             dim(),
         )]],
         "task_end" => {
@@ -1037,7 +1090,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 fg(Color::Red),
             )]]
         }
-        other => vec![vec![s(format!("[{other}]"), dim())]],
+        other => vec![vec![s(format!("[{}]", first_line(other)), dim())]],
     }
 }
 
@@ -1173,13 +1226,13 @@ mod tests {
     fn tool_summary_counts_the_lines_it_does_not_show() {
         let _guard = display_test_lock();
         let one = serde_json::json!({"command": "ls"});
-        assert_eq!(tool_summary(Some(&one)), "ls");
+        assert_eq!(tool_summary("bash", Some(&one)), "ls");
         let three = serde_json::json!({"command": "ls\nrm -rf ~\r\necho"});
-        assert_eq!(tool_summary(Some(&three)), "ls … +2 more lines");
+        assert_eq!(tool_summary("bash", Some(&three)), "ls … +2 more lines");
         let two = serde_json::json!({"command": "ls\nrm -rf ~"});
-        assert_eq!(tool_summary(Some(&two)), "ls … +1 more line");
+        assert_eq!(tool_summary("bash", Some(&two)), "ls … +1 more line");
         let trailing = serde_json::json!({"command": "ls\n"});
-        assert_eq!(tool_summary(Some(&trailing)), "ls");
+        assert_eq!(tool_summary("bash", Some(&trailing)), "ls");
     }
 
     /// #981, #984: the pending action is the raw wire action (what y/a approve); the
@@ -2167,56 +2220,124 @@ mod tests {
         assert!(live.last_output.is_some() && live.last_collapsed_diff.is_none());
     }
 
-    /// A `bash` result is a JSON envelope: the row and ctrl+o show the command's own text.
+    /// One tool call and its result: the result row(s), read as that tool's shape.
+    fn run_tool(live: &mut Live, name: &str, output: Value, err: bool, width: u16) -> Vec<Logical> {
+        let call = serde_json::json!({"type":"tool_call","id":"t1","name":name,"input":"{}"});
+        apply(&call.to_string(), live, width);
+        let output = match output {
+            Value::String(text) => text,
+            doc => doc.to_string(),
+        };
+        let event =
+            serde_json::json!({"type":"tool_result","id":"t1","output":output,"is_error":err});
+        apply(&event.to_string(), live, width)
+    }
+
+    /// A `bash` result is a JSON envelope: the row and ctrl+o show the command's own text,
+    /// stdout and then stderr, and how the command ended.
     #[test]
-    fn tool_result_bash_envelope_shows_stdout_then_stderr() {
+    fn tool_result_bash_envelope_shows_stdout_stderr_and_the_return_code() {
         let _guard = display_test_lock();
         let ghp = format!("ghp_{}", "A".repeat(36));
         let mut live = Live::default();
-        let result = |doc: Value, live: &mut Live| {
-            let event = serde_json::json!({"type":"tool_result","id":"1","output":doc.to_string()});
-            plain(&apply(&event.to_string(), live, 200))
+        let mut bash = |doc: Value, err: bool| {
+            live.last_output = None;
+            let row = run_tool(&mut live, "bash", doc, err, 80);
+            let kept = live.last_output.as_deref().map(|rows| {
+                let texts = rows.iter().map(|r| plain(std::slice::from_ref(r)));
+                texts.collect::<Vec<_>>().join("|")
+            });
+            (plain(&row), row[0][0].style.fg, kept.unwrap_or_default())
         };
-        let both = serde_json::json!({"stdout":format!("3 notes.txt\n{ghp}\n\u{1b}[31mred\n"),
-            "stderr":"warn\n","interrupted":false,"sandboxStatus":{"enabled":true}});
-        assert_eq!(
-            result(both, &mut live),
-            "  ⎿  3 notes.txt  (+2 lines · ctrl+o)"
-        );
-        let kept = plain(live.last_output.as_deref().expect("kept"));
-        assert_eq!(
-            kept,
-            "    3 notes.txt    [REDACTED:github-token]    [31mred"
-        );
-        let one = serde_json::json!({"stdout":"only\n","stderr":"ignored\n"});
-        assert_eq!(result(one, &mut live), "  ⎿  only");
+        // Both streams, a failing command: nothing of stderr or of the status is lost.
+        let both = serde_json::json!({"stdout":"out 1\nout 2\n","stderr":"boom\nmore\n",
+            "interrupted":false,"returnCodeInterpretation":"exit_code:2\nsecond",
+            "sandboxStatus":{"enabled":true}});
+        let (row, colour, kept) = bash(both, true);
+        assert_eq!(row, "  ⎿  out 1  (+4 lines · ctrl+o) · exit_code:2");
+        assert_eq!(colour, Some(Color::Red));
+        assert_eq!(kept, "    out 1|    out 2|    stderr:|    boom|    more");
+        // A control character and a credential shape through either stream never reach the row.
+        let hostile = format!("{ghp}\n\u{1b}[31mred\n");
+        let dirty = serde_json::json!({"stdout":format!("ok\n{hostile}"),"stderr":hostile});
+        let (row, colour, kept) = bash(dirty, false);
+        assert_eq!(row, "  ⎿  ok  (+5 lines · ctrl+o)");
+        assert_eq!(colour, dim().fg);
+        let masked = "    [REDACTED:github-token]|    [31mred";
+        assert_eq!(kept, format!("    ok|{masked}|    stderr:|{masked}"));
+        // One stream only: no separator row.
+        let (row, _, kept) = bash(serde_json::json!({"stdout":"only\n","stderr":""}), false);
+        assert_eq!((row.as_str(), kept.as_str()), ("  ⎿  only", ""));
         let err_only = serde_json::json!({"stdout":"","stderr":"boom\nmore\n"});
-        assert_eq!(
-            result(err_only, &mut live),
-            "  ⎿  boom  (+1 lines · ctrl+o)"
-        );
-        assert_eq!(
-            plain(live.last_output.as_deref().expect("kept")),
-            "    boom    more"
-        );
-        live.last_output = None;
+        let (row, _, kept) = bash(err_only, false);
+        assert_eq!(row, "  ⎿  boom  (+1 lines · ctrl+o)");
+        assert_eq!(kept, "    boom|    more");
         for empty in [
-            serde_json::json!({"stdout":"","stderr":""}),
+            serde_json::json!({"stdout":"","stderr":"","returnCodeInterpretation":null}),
             serde_json::json!({"stdout":"\n"}),
         ] {
-            assert_eq!(result(empty, &mut live), "  ⎿  (no output)");
-            assert!(live.last_output.is_none());
+            assert_eq!(bash(empty, false).0, "  ⎿  (no output)");
         }
-        // A diff printed by a command collapses like any other diff.
-        let diff = serde_json::json!({"stdout":"--- a\n+++ b\n+x\n-y\n","stderr":""});
-        let event = serde_json::json!({"type":"tool_result","id":"1","output":diff.to_string()});
-        assert!(plain(&apply(&event.to_string(), &mut live, 80)).contains("collapsed (4 lines)"));
-        // Not an envelope: other JSON and plain text are shown as sent.
+        let (row, _, _) = bash(
+            serde_json::json!({"stdout":"","returnCodeInterpretation":"output_limit"}),
+            false,
+        );
+        assert_eq!(row, "  ⎿  (no output) · output_limit");
+        // Diff-shaped stdout is still indented kept output, never the collapsed diff.
+        let (row, _, kept) = bash(
+            serde_json::json!({"stdout":"--- a\n+++ b\n+x\n-y\n"}),
+            false,
+        );
+        assert_eq!(row, "  ⎿  --- a  (+3 lines · ctrl+o)");
+        assert_eq!(kept, "    --- a|    +++ b|    +x|    -y");
+        assert!(live.last_collapsed_diff.is_none());
+    }
+
+    /// The shapes belong to one tool each: another tool's result, or one with no known
+    /// call, is drawn as sent.
+    #[test]
+    fn tool_result_shapes_are_read_only_for_their_own_tool() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        let envelope = serde_json::json!({"stdout":"inner","stderr":""});
+        let report = serde_json::json!({"spawned":[],"refused":[]});
+        for (tool, doc) in [
+            ("read_file", &envelope),
+            ("agent", &envelope),
+            ("bash", &report),
+            ("mcp", &report),
+        ] {
+            let row = plain(&run_tool(&mut live, tool, doc.clone(), false, 200));
+            assert_eq!(row, format!("  ⎿  {doc}"), "{tool}");
+        }
+        // No call with this id: also as sent, whatever ran before.
+        for doc in [&envelope, &report] {
+            let event =
+                serde_json::json!({"type":"tool_result","id":"zz","output":doc.to_string()});
+            let row = plain(&apply(&event.to_string(), &mut live, 200));
+            assert_eq!(row, format!("  ⎿  {doc}"));
+        }
+        // A bash result that is not an envelope, and plain text.
         let other = serde_json::json!({"stdout":7,"k":"v"});
-        assert_eq!(result(other.clone(), &mut live), format!("  ⎿  {other}"));
-        let event = r#"{"type":"tool_result","id":"1","output":"plain {text\nsecond"}"#;
-        let row = plain(&apply(event, &mut live, 200));
+        let row = plain(&run_tool(&mut live, "bash", other.clone(), false, 200));
+        assert_eq!(row, format!("  ⎿  {other}"));
+        let text = Value::String("plain {text\nsecond".into());
+        let row = plain(&run_tool(&mut live, "bash", text, false, 200));
         assert_eq!(row, "  ⎿  plain {text  (+1 lines · ctrl+o)");
+        // An entry leaves with its result, and the map never grows without bound.
+        assert!(live.tool_names.is_empty());
+        for i in 0..=TOOL_NAMES {
+            let call = serde_json::json!({"type":"tool_call","id":i.to_string(),"name":"bash","input":"{}"});
+            apply(&call.to_string(), &mut live, 200);
+        }
+        assert_eq!(live.tool_names.len(), 1);
+        // A stray `skill` or `subagent_type` field names no other tool's call.
+        let stray = serde_json::json!({"type":"tool_call","id":"s","name":"bash",
+            "input":{"command":"ls","skill":"x","subagent_type":"y"}});
+        assert_eq!(
+            plain(&apply(&stray.to_string(), &mut live, 200)),
+            "● bash ls"
+        );
     }
 
     /// The `agent` tool's round report is a count, not raw JSON, and keeps nothing to open.
@@ -2224,16 +2345,14 @@ mod tests {
     fn tool_result_agent_round_report_is_a_count() {
         let _guard = display_test_lock();
         let mut live = Live::default();
-        let mut result = |doc: Value, err: bool| {
-            let event = serde_json::json!({"type":"tool_result","id":"1","output":doc.to_string(),"is_error":err});
-            apply(&event.to_string(), &mut live, 200)
-        };
+        let mut result = |doc: Value, err: bool| run_tool(&mut live, "agent", doc, err, 200);
         let one = serde_json::json!({"proposed":[],"refused":[],"round_id":"call_1",
             "spawned":[{"agent_id":"call_1#0","status":"running"}]});
         assert_eq!(plain(&result(one, false)), "  ⎿  1 helper started");
-        let mixed = serde_json::json!({"round_id":"r","spawned":[{},{}],"refused":[{"why":"x"}]});
+        let mixed = serde_json::json!({"round_id":"r","spawned":[{},{}],"refused":[{"why":"x"}],
+            "proposed":[{},{},{}]});
         let row = result(mixed, true);
-        assert_eq!(plain(&row), "  ⎿  2 helpers started, 1 refused");
+        assert_eq!(plain(&row), "  ⎿  2 helpers started, 1 refused, 3 proposed");
         assert_eq!(row[0][0].style.fg, Some(Color::Red));
         let none = serde_json::json!({"spawned":[],"refused":[{},{}],"proposed":[]});
         assert_eq!(
@@ -2247,6 +2366,60 @@ mod tests {
             format!("  ⎿  {other}")
         );
         assert!(live.last_output.is_none());
+    }
+
+    /// One-row fields keep their first line only, and odd numbers are not drawn.
+    #[test]
+    fn one_row_fields_drop_later_lines_and_insane_numbers() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        let two = "one\ntwo";
+        let mut row = |event: Value| plain(&line(&event.to_string(), &mut live));
+        let rows = [
+            row(serde_json::json!({"type":"process_start","model":two,"version":"v","cwd":"c"})),
+            row(serde_json::json!({"type":"spawn_decision","downgraded_to":two,"reason":two})),
+            row(
+                serde_json::json!({"type":"subagent_start","call_id":"c","subagent_type":two,"model":two}),
+            ),
+            row(
+                serde_json::json!({"type":"subagent_end","call_id":"c","status":two,"duration_secs":-1.0,"cost_usd":-0.5}),
+            ),
+            row(
+                serde_json::json!({"type":"subagent_end","call_id":"c","status":"ok","duration_secs":1e300,"cost_usd":1e300}),
+            ),
+            row(
+                serde_json::json!({"type":"subagent_end","call_id":"c","status":"ok","duration_secs":999999.0,"cost_usd":0.0}),
+            ),
+            row(serde_json::json!({"type":"model_switch","from":two,"to":"next\nline"})),
+            row(serde_json::json!({"type":"skill_loaded","name":two})),
+            row(serde_json::json!({"type":two})),
+        ];
+        assert_eq!(
+            rows,
+            [
+                "❯ chela v · one · c",
+                "  agent request → one: one",
+                "  ▸ agent one started · one",
+                "  ◂ agent one one",
+                "  ◂ agent agent ok",
+                "  ◂ agent agent ok · 999999s · $0.00",
+                "  model one → next",
+                "● skill one",
+                "[one]",
+            ]
+        );
+        assert_eq!(live.model, "next");
+        // An empty `to` names no model: the one in use stays.
+        line(
+            r#"{"type":"model_switch","from":"next","to":""}"#,
+            &mut live,
+        );
+        assert_eq!(live.model, "next");
+        let hint = closing_hint(Some(2), "", &live.model, false).unwrap();
+        assert!(
+            !hint.contains('\n') && hint.contains("--model next "),
+            "{hint}"
+        );
     }
 
     /// #456 V14: the kept output is capped, and says how much it left out.
@@ -2272,20 +2445,46 @@ mod tests {
     /// #457 V17: exit codes 2, 3 and 4 and an auth error have a next step; others do not.
     #[test]
     fn closing_hint_names_the_next_step_for_known_exits() {
-        let hint = |exit, code, model| closing_hint(exit, code, model);
+        let hint = |exit, code, model| closing_hint(exit, code, model, false);
         let policy = "denied by policy. Start again with: chela-tui";
-        assert_eq!(
-            hint(Some(2), "", "prov/m-1").unwrap(),
-            format!("{policy} --model prov/m-1 --sandbox workspace-write")
+        for model in ["prov/m-1", "a.b_c:d/e@f+g-1", "X"] {
+            assert_eq!(
+                hint(Some(2), "", model).unwrap(),
+                format!("{policy} --model {model} --sandbox workspace-write")
+            );
+        }
+        // Not a plain token (empty, an option, a space, a masked or quoted value): no --model.
+        for model in [
+            "",
+            "-x",
+            "--policy",
+            "a b",
+            "[REDACTED:github-token]",
+            "m;rm",
+            "m'",
+            "ม",
+        ] {
+            assert_eq!(
+                hint(Some(2), "provider_auth", model).unwrap(),
+                format!("{policy} --sandbox workspace-write"),
+                "{model:?}"
+            );
+        }
+        // The session already had --sandbox: no command that would be denied again.
+        let boxed = closing_hint(Some(2), "", "m", true).unwrap();
+        assert!(
+            boxed.starts_with("denied by policy") && boxed.contains("/help"),
+            "{boxed}"
         );
-        assert_eq!(
-            hint(Some(2), "provider_auth", "").unwrap(),
-            format!("{policy} --sandbox workspace-write")
+        assert!(
+            !boxed.contains("chela-tui") && !boxed.contains("workspace-write"),
+            "{boxed}"
         );
         assert_eq!(
             hint(Some(4), "", "m").unwrap(),
             "context is full. Start a new session, and use /compact earlier next time"
         );
+        assert_eq!(closing_hint(Some(4), "", "m", true), hint(Some(4), "", "m"));
         // Nothing here promises a resume of the closed session.
         for exit in [2, 3, 4] {
             let text = hint(Some(exit), "", "m").unwrap();
@@ -2296,13 +2495,20 @@ mod tests {
         }
         for (exit, code) in [
             (Some(3), ""),
-            (Some(1), "provider_auth"),
+            (Some(3), "provider_auth"),
             (None, "provider_auth"),
         ] {
             assert!(hint(exit, code, "m").unwrap().contains("chela doctor"));
         }
-        for (exit, code) in [(Some(0), ""), (Some(1), "turn_failed"), (None, "")] {
-            assert_eq!(hint(exit, code, "m"), None);
+        // An auth error that was recovered is not why a session ended with another code.
+        for (exit, code) in [
+            (Some(0), ""),
+            (Some(0), "provider_auth"),
+            (Some(1), "provider_auth"),
+            (Some(1), "turn_failed"),
+            (None, ""),
+        ] {
+            assert_eq!(hint(exit, code, "m"), None, "{exit:?} {code}");
         }
         // The two inputs come from `process_end` and the last `error`.
         let mut live = Live::default();

@@ -416,8 +416,9 @@ struct App {
     /// its old-chela rows wait in `deferred`; the answer decides which one is used.
     awaiting_start: Option<Instant>,
     deferred: Vec<events::Logical>,
-    /// #472: `passes_allow_all` at start; shown on the status strip.
+    /// #472: `start_flags` at start: the status strip mark, and `--sandbox` was passed.
     allow_all: bool,
+    sandboxed: bool,
 }
 
 fn main() {
@@ -471,6 +472,7 @@ fn run(mode: Mode) -> std::io::Result<()> {
         )?;
         guard.kbd = true;
     }
+    let (allow_all, sandboxed) = start_flags(&mode);
     let mut app = App {
         live: events::Live::default(),
         input: input::Input::default(),
@@ -490,7 +492,8 @@ fn run(mode: Mode) -> std::io::Result<()> {
         last_paste: None,
         awaiting_start: matches!(mode, Mode::Live(_)).then(Instant::now),
         deferred: Vec::new(),
-        allow_all: matches!(&mode, Mode::Live(extra) if passes_allow_all(extra)),
+        allow_all,
+        sandboxed,
     };
     let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
     let result = guarded(|| event_loop(&mut terminal, &mut app, &rx, stdin));
@@ -677,12 +680,14 @@ fn on_closed(app: &mut App, why: String) {
     app.deferred.clear(); // the queue lists those lines as not run
     app.live.busy = false;
     app.live.tool = None;
+    app.live.agents.clear(); // no helper outlives chela
     let rows = app.queue.closed("chela exited", true);
     app.pending.extend(rows);
     app.pending.push(vec![Span::styled(why, events::dim())]);
     // #457: what the exit means and the next command, when it is known.
-    let live = &app.live;
-    if let Some(hint) = events::closing_hint(live.exit_code, &live.last_error_code, &live.model) {
+    let (live, boxed) = (&app.live, app.sandboxed);
+    let hint = events::closing_hint(live.exit_code, &live.last_error_code, &live.model, boxed);
+    if let Some(hint) = hint {
         app.pending.push(vec![Span::styled(hint, events::dim())]);
     }
 }
@@ -1112,11 +1117,23 @@ fn is_local_help(text: &str) -> bool {
 }
 
 /// #472: the person started chela with `--policy allow-all` (only what was passed to
-/// chela-tui is seen; a policy set in a config file is not).
+/// chela-tui is seen). The last `--policy` pair decides, as it does in chela.
 fn passes_allow_all(extra: &[String]) -> bool {
-    extra
-        .windows(2)
-        .any(|w| w[0] == "--policy" && w[1] == "allow-all")
+    let last = extra.windows(2).rev().find(|w| w[0] == "--policy");
+    last.is_some_and(|w| w[1] == "allow-all")
+}
+
+/// What the start arguments say about the session, `(allow_all, sandboxed)`: the red
+/// strip mark, and whether the closing hint may still suggest `--sandbox`. A replay
+/// starts no chela, so neither holds.
+fn start_flags(mode: &Mode) -> (bool, bool) {
+    match mode {
+        Mode::Live(extra) => (
+            passes_allow_all(extra),
+            extra.iter().any(|a| a == "--sandbox"),
+        ),
+        Mode::Replay(..) => (false, false),
+    }
 }
 
 /// Writes one line to chela; with `input_events` it joins the queue pairing only once
@@ -2031,6 +2048,7 @@ mod approval_card_tests {
             awaiting_start: None,
             deferred: Vec::new(),
             allow_all: false,
+            sandboxed: false,
             card_shown: Some((
                 key,
                 Instant::now()
@@ -3723,7 +3741,9 @@ mod approval_card_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{intercepted_by_tui, is_local_help, parse_args, passes_allow_all, Mode};
+    use super::{
+        intercepted_by_tui, is_local_help, parse_args, passes_allow_all, start_flags, Mode,
+    };
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|a| a.to_string()).collect()
@@ -3805,10 +3825,35 @@ mod tests {
             &["--policy"],
             &["allow-all"],
             &["--policy", "x", "allow-all"],
+            &["--policy", "allow-all", "--policy", "headless"],
             &[],
         ] {
             assert!(!passes_allow_all(&args(not)), "{not:?}");
         }
+        // The last pair decides.
+        let last = ["--policy", "headless", "--policy", "allow-all"];
+        assert!(passes_allow_all(&args(&last)));
+    }
+
+    /// #472: what `run` reads from the start arguments for the strip mark and the hint.
+    #[test]
+    fn start_flags_read_the_policy_and_the_sandbox_from_the_start_arguments() {
+        let live = |list: &[&str]| start_flags(&Mode::Live(args(list)));
+        assert_eq!(live(&["--policy", "allow-all"]), (true, false));
+        assert_eq!(
+            live(&["--sandbox", "workspace-write", "--model", "X"]),
+            (false, true)
+        );
+        assert_eq!(
+            live(&["--policy", "allow-all", "--sandbox", "read-only"]),
+            (true, true)
+        );
+        assert_eq!(live(&["--model", "--sandbox-ish"]), (false, false));
+        assert_eq!(live(&[]), (false, false));
+        assert_eq!(start_flags(&Mode::Replay("f".into(), 0)), (false, false));
+        // End to end from the command line, as `main` does it.
+        let (mode, _) = parse_args(args(&["--policy", "allow-all"])).unwrap();
+        assert_eq!(start_flags(&mode), (true, false));
     }
 
     /// chela#844 W3-2 (B9): `/compact …` must NOT be intercepted — it is
@@ -3970,21 +4015,47 @@ mod queue_tests {
                 assert!(rows[1].contains(hint), "{rows:?}");
             }
         }
-        // The hint names the session's current model, as drawn: sanitized and scrubbed.
+        // The hint names the session's current model when it is a plain token; a model that
+        // was masked or carries odd characters is left out, and the row stays one line.
         let ghp = format!("ghp_{}", "A".repeat(36));
-        let mut app = new_app(true);
-        for event in [
-            serde_json::json!({"type":"process_start","model":"first"}),
-            serde_json::json!({"type":"model_switch","from":"first","to":format!("p/m\u{1b}[31m {ghp}")}),
-            serde_json::json!({"type":"process_end","exit_code":2}),
+        for (to, sandboxed, want) in [
+            (
+                "p/m-2\nrm -rf".to_string(),
+                false,
+                "with: chela-tui --model p/m-2 --sandbox workspace-write",
+            ),
+            (
+                format!("p/m\u{1b}[31m {ghp}"),
+                false,
+                "with: chela-tui --sandbox workspace-write",
+            ),
+            (
+                "p/m-2".to_string(),
+                true,
+                "see /help for the other restart option",
+            ),
         ] {
-            on_line(&mut app, &event.to_string(), 80);
+            let mut app = new_app(true);
+            app.sandboxed = sandboxed;
+            for event in [
+                serde_json::json!({"type":"process_start","model":"first"}),
+                serde_json::json!({"type":"subagent_start","call_id":"c","subagent_type":"x"}),
+                serde_json::json!({"type":"model_switch","from":"first","to":to}),
+                serde_json::json!({"type":"process_end","exit_code":2}),
+            ] {
+                on_line(&mut app, &event.to_string(), 80);
+            }
+            app.pending.clear();
+            on_closed(&mut app, "gone".into());
+            let rows = pending_text(&app);
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert!(
+                rows[1].ends_with(want) && !rows[1].contains("REDACTED"),
+                "{rows:?}"
+            );
+            // No helper outlives chela: the strip stops counting them.
+            assert!(app.live.agents.is_empty());
         }
-        app.pending.clear();
-        on_closed(&mut app, "gone".into());
-        let hint = &pending_text(&app)[1];
-        let want = "chela-tui --model p/m[31m [REDACTED:github-token] --sandbox workspace-write";
-        assert!(hint.ends_with(want), "{hint}");
     }
 
     /// #454, #472 V21: the strip counts running sub-agents and marks an allow-all session.
