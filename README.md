@@ -581,12 +581,15 @@ about how commands are treated:
 - `confinement_active`: whether the policy engine treats the run as confined to the work
   folder. `false` is not a statement that a write outside the work folder will succeed.
 - `bash_override: true` (left out otherwise): a policy override names the rule that turns
-  commands off. Commands then run unconfined, except calls that need approval, calls made
-  while the session is unattended, and calls after the override expires.
+  commands off. It matters when `policy` is `headless` and `confinement_active` is `false`:
+  commands then run unconfined, except calls that need approval, calls made while the
+  session is unattended, and calls after the override expires. With `confinement_active:
+  true` commands are confined regardless; with `policy: allow-all` there is no rule to lift.
 
 A key is left out when there is nothing to report or the value is not known. The path and
-the body of a definition file are never sent. Names are shape-checked and redacted (a name
-redaction would change is not listed). A description is the author's own first line,
+the body of a definition file are never sent. A name is listed only when it has a plain
+shape, no run of more than 16 letters and digits, and redaction leaves it unchanged, so some
+harmless names are not listed while the skill or agent itself still works. A description is the author's own first line,
 redacted by pattern and cut at 200 characters, so text the author wrote, including a path
 they typed, can appear. Example (shortened):
 

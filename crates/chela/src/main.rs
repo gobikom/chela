@@ -5311,38 +5311,33 @@ fn policy_flag(p: PolicyChoice) -> &'static str {
     ["allow-all", "headless"][usize::from(p == PolicyChoice::Headless)]
 }
 
-/// chela#466: one line of a description for `process_start`: the first line, redacted as
-/// other one-line event text is, and only then cut at 200 characters. A long line is redacted
-/// on its first 2000 characters; when that changes anything the whole line is redacted
-/// instead, so a value that crosses the 2000 mark is not shown in part. A marker the final
-/// cut left open is dropped.
+/// chela#466: one line of a description for `process_start`: the first line, redacted whole
+/// as other one-line event text is, and only then cut at 200 characters. A redaction marker
+/// the cut left open, at any length, is dropped.
 fn start_line(redactor: &chela_context::redactor::SecretRedactor, text: &str) -> String {
-    let first = text.lines().next().unwrap_or("");
-    let head = first
-        .char_indices()
-        .nth(2000)
-        .map_or(first, |(at, _)| &first[..at]);
-    let mut safe = redactor.one_line_safe(head);
-    if head.len() < first.len() && safe != head {
-        safe = redactor.one_line_safe(first);
-    }
+    let safe = redactor.one_line_safe(text.lines().next().unwrap_or(""));
     let mut line: String = safe.chars().take(200).collect();
-    if let Some(open) = line
-        .rfind("[REDACTED:")
-        .filter(|open| !line[*open..].contains(']'))
-    {
-        line.truncate(open);
+    let markers = safe.match_indices("[REDACTED:");
+    if let Some((open, _)) = markers.take_while(|(at, _)| *at < line.len()).last() {
+        if !line[open..].contains(']') {
+            line.truncate(open);
+        }
     }
     line
 }
 
-/// chela#466: a name `process_start` may carry: a plain shape that redaction leaves as it is.
-/// A name redaction would change is not listed at all, never shown in part.
+/// chela#466: a name `process_start` may carry. Fail-closed: a plain shape, no run of more
+/// than 16 letters and digits (every token format has one, whether or not redaction knows
+/// it), and redaction leaves it as it is. Any other name is not listed at all.
 fn start_name(redactor: &chela_context::redactor::SecretRedactor, name: &str) -> bool {
     let mut bytes = name.bytes();
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.');
     name.len() <= 64
         && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
+        && bytes.all(plain)
+        && name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .all(|run| run.len() <= 16)
         && redactor.one_line_safe(name) == name
 }
 
@@ -25447,22 +25442,25 @@ mod start_facts_tests {
         assert_eq!(start_line(&r, ""), "");
         let long = start_line(&r, &"é".repeat(300));
         assert_eq!(long.chars().count(), 200);
-        // The value crosses the cut: redaction comes first, so no part of it is left.
-        let crossing = start_line(&r, &format!("{}{secret} tail", "x".repeat(190)));
+        // The value crosses the cut: redaction comes first, so no part of it is left, and
+        // the marker the cut left open is dropped at every length, a lone `[` included.
+        for start in 190..200 {
+            let crossing = start_line(&r, &format!("{}{secret} tail", "x".repeat(start)));
+            assert_eq!(crossing, "x".repeat(start), "value at {start}");
+        }
         assert_eq!(
-            crossing,
-            "x".repeat(190),
-            "a marker the cut left open is dropped"
+            start_line(&r, "the author's own [ and [REDACT"),
+            "the author's own [ and [REDACT"
         );
-        // A long line is redacted on its first 2000 characters only when that changes nothing.
-        // Here the fifth value crosses the 2000 mark, so the whole line is redacted instead.
-        let long_secret = "k9".repeat(225);
-        let line = format!("ab {}", format!("{long_secret} ").repeat(6));
+        // A long registered value on a long line is redacted whole (no cut before redaction).
+        let long_secret = "k9".repeat(960);
+        let line = format!("{}{long_secret}{}", "f".repeat(150), "t".repeat(3000));
         let shown = start_line(&redactor(&long_secret), &line);
-        assert!(shown.starts_with("ab [REDACTED:"), "{shown}");
-        assert!(!shown.contains("k9k9"), "{shown}");
-        let plain = start_line(&r, &format!("{}{secret}", "y".repeat(1990)));
-        assert_eq!(plain, "y".repeat(200));
+        assert!(
+            shown.starts_with(&format!("{}[REDACTED:", "f".repeat(150))),
+            "{shown}"
+        );
+        assert!(!shown.contains("k9"), "{shown}");
         let escape = start_line(&r, "a\u{1b}[31mb\u{202e}c");
         assert!(!escape.contains(['\u{1b}', '\u{202e}']), "{escape:?}");
     }
@@ -25514,7 +25512,34 @@ mod start_facts_tests {
         for private in ["canary", "CANARY", ".claude", ".md", secret, "not listed"] {
             assert!(!wire.contains(private), "leaked {private:?}: {wire}");
         }
-        assert!(start_name(&redactor(secret), "team:check_1.v2-x"));
+        let ok = |name: &str| start_name(&redactor(secret), name);
+        for name in [
+            "team:check_1.v2-x",
+            "general-purpose",
+            "code-reviewer",
+            "Explore",
+        ] {
+            assert!(ok(name), "{name}");
+        }
+        assert!(ok("pr-test-analyzer") && ok(&format!("{0}-{0}", "a".repeat(16))));
+        assert!(!ok(&"a".repeat(17)) && !ok(&format!("x-{}", "a1".repeat(9))));
+        // One made-up name per token format: each has a long run of letters and digits.
+        for (prefix, fill, count) in [
+            ("AIza", "a", 35),
+            ("hf_", "b", 34),
+            ("npm_", "c", 36),
+            ("sk_live_", "d", 24),
+            ("rk_live_", "e", 24),
+            ("gsk_", "f", 48),
+            ("xai-", "g", 40),
+            ("dop_v1_", "h", 50),
+            ("SK", "0", 32),
+            ("pypi-", "i", 50),
+            ("SG.jjjj.", "k", 30),
+        ] {
+            let name = format!("{prefix}{}", fill.repeat(count));
+            assert!(!ok(&name), "{name}");
+        }
         // The `agent` tool is not offered: nothing is listed.
         assert!(start_agents(None, &redactor(secret)).is_empty());
     }

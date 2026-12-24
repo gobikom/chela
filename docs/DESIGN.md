@@ -582,10 +582,14 @@ resume(session_id) -> session                           # reattach from SQLite s
     (a file in the user's `.claude/agents`) or `project` (any other file). The array is absent
     when the `agent` tool is not offered (an `agent/` model, `--tools`, `--self-test`), and at
     most 200 agents are listed. A name, of an agent or a skill, is listed only when it matches
-    `^[A-Za-z0-9][A-Za-z0-9:._-]{0,63}$` (skills keep their narrower rule above) and redaction
-    leaves it unchanged; a name redaction would change is left out whole, never shown in part.
+    `^[A-Za-z0-9][A-Za-z0-9:._-]{0,63}$` (skills keep their narrower rule above), has no run of
+    more than 16 letters and digits, and redaction leaves it unchanged; any other name is left
+    out whole, never shown in part. The rule fails closed, so some harmless names are not
+    listed (one with a word of 17 or more characters, or a word redaction treats as
+    sensitive); the skill or agent itself still works, and `skill_count` still counts it.
     A description is the author's own first line, redacted by pattern like other one-line
-    event text and then cut at 200 characters (a marker the cut left open is dropped); it is
+    event text (the whole line) and then cut at 200 characters (a marker the cut left open is
+    dropped); it is
     omitted when empty. So text the author wrote, a path they typed included, can appear. What
     is never sent is the definition file's path and its body.
     `policy` is the base policy engine the run resolved, `headless` or `allow-all`: with no
@@ -597,10 +601,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     unconfined; it is not a statement that a write outside the work folder will succeed.
     `bash_override: true` (omitted when false) says a policy override, the committed file or
     `CHELA_POLICY_OVERRIDE`, names the rule that turns commands off when credentials are
-    available and no sandbox is active. With it set, commands run unconfined except on the
-    approval path, while the session is unattended, or after the override expires, whatever
-    `policy` and `confinement_active` say; the reason and the source of the override are not
-    sent. All three are taken from the state the run uses, never measured again for the
+    available and no sandbox is active. It matters when `policy` is `headless` and
+    `confinement_active` is `false`: commands then run unconfined except on the approval
+    path, while the session is unattended, or after the override expires. With
+    `confinement_active: true` commands are confined regardless, and with `policy: allow-all`
+    there is no deny to lift. The reason and the source of the override are not sent. All three are taken from the state the run uses, never measured again for the
     event, and are the same at the three places the event is written. A framed session whose
     runtime never came up writes `process_start` without `agents`, `policy`,
     `confinement_active` and `bash_override`: for the first three absent means "not known",

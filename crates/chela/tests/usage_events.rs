@@ -2295,14 +2295,28 @@ fn process_start_names_and_descriptions_are_redacted_on_the_wire() {
         std::fs::create_dir_all(root.join(dir)).expect("create fixture directory");
     }
     let hostile = format!("reads \u{1b}[31m{KEY_SHAPED} then {}", "w".repeat(400));
-    for (file, name) in [("a", KEY_SHAPED), ("c", "-x"), ("d", "a/b"), ("e", "fine")] {
+    // Made-up names in two token formats pattern redaction does not know: a long run of
+    // letters and digits keeps them out.
+    let (hf, npm) = (
+        format!("hf_{}", "b".repeat(34)),
+        format!("npm_{}", "c".repeat(36)),
+    );
+    let agents = [
+        ("a", KEY_SHAPED),
+        ("c", "-x"),
+        ("d", "a/b"),
+        ("e", "fine"),
+        ("f", &hf),
+        ("g", &npm),
+    ];
+    for (file, name) in agents {
         std::fs::write(
             cwd.join(format!(".claude/agents/{file}.md")),
             format!("---\nname: {name}\ndescription: {hostile}\n---\nt466-body\n"),
         )
         .expect("write agent fixture");
     }
-    for name in [KEY_SHAPED, "fine"] {
+    for name in [KEY_SHAPED, "fine", &hf, &npm] {
         std::fs::write(
             cwd.join(format!(".claude/commands/{}.md", name.to_lowercase())),
             format!("---\ndescription: {hostile}\n---\nt466-body\n"),
@@ -2338,7 +2352,7 @@ fn process_start_names_and_descriptions_are_redacted_on_the_wire() {
     );
     assert_eq!(names("skills"), ["fine"], "{wire}");
     assert_eq!(
-        start["skill_count"], 2,
+        start["skill_count"], 4,
         "the count is of every skill found: {wire}"
     );
     for row in [&start["agents"][1], &start["skills"][0]] {
@@ -2351,6 +2365,12 @@ fn process_start_names_and_descriptions_are_redacted_on_the_wire() {
         assert!(description.ends_with('w'), "{description}");
     }
     let lower = KEY_SHAPED.to_lowercase();
+    for private in [&hf, &npm] {
+        assert!(
+            !wire.contains(private.as_str()),
+            "leaked {private:?}: {wire}"
+        );
+    }
     for private in [&lower, KEY_SHAPED, "\\u001b", "t466-body", ".claude", ".md"] {
         assert!(!wire.contains(private), "leaked {private:?}: {wire}");
     }
