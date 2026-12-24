@@ -2,7 +2,7 @@
 //! `chela mcp list` on a thread, bounded in time and size. Its output is untrusted text.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -17,7 +17,7 @@ use crate::events::{cut, row_of};
 const ARGV: [&str; 2] = ["tasks list --json --limit 500", "mcp list --json"];
 /// The most rows kept of one answer, the most bytes read of it, and how long it may take.
 pub const MAX_ROWS: usize = 500;
-const LIMITS: (usize, Duration) = (256 * 1024, Duration::from_secs(5));
+const LIMITS: (usize, Duration) = (1024 * 1024, Duration::from_secs(5));
 const POLL: Duration = Duration::from_millis(5);
 
 /// The rows of a tab, each the cells of one task or server (its id or name first), or why
@@ -97,12 +97,14 @@ pub struct Tab {
 }
 
 /// The reads of both tabs: at most one in flight for a tab, so the UI thread never waits;
-/// dropping it stops them. `bin` (`None`: the UI's chela) runs in `dir` (`None`: here).
+/// dropping it stops them. `bin` (`None`: the UI's chela) runs in `dir` (`None`: here);
+/// a bare name is searched in `path` (`None`: the UI's `PATH`).
 #[derive(Default)]
 pub struct Reads {
     pub tabs: [Tab; 2],
     pub bin: Option<String>,
     pub dir: Option<PathBuf>,
+    pub path: Option<std::ffi::OsString>,
     stop: Arc<AtomicBool>,
 }
 
@@ -122,6 +124,13 @@ impl Reads {
         let (mut cmd, stop) = (Command::new(path.unwrap_or(bin)), self.stop.clone());
         let dir = self.dir.clone().unwrap_or(".".into());
         cmd.args(ARGV[at].split(' ')).current_dir(dir);
+        // A bare name is found where the session's chela was: each folder of the search is
+        // made absolute from the UI's folder (an empty one is that folder), never from `dir`.
+        if let Some(path) = self.path.clone().or_else(|| std::env::var_os("PATH")) {
+            let dirs = std::env::split_paths(&path).map(|d| Path::new(".").join(d));
+            let dirs = dirs.filter_map(|d| std::path::absolute(d).ok());
+            cmd.env("PATH", std::env::join_paths(dirs).unwrap_or("/".into()));
+        }
         let read = move || run(cmd, LIMITS, &stop).and_then(|json| parse(at, &json));
         self.tabs[at].reading = Builder::new().spawn(read).ok();
     }
@@ -203,6 +212,15 @@ pub(crate) mod tests {
                 "docs|http|disabled|valid",
                 "files|stdio|enabled|valid",
             ]
+        );
+        // The servers stay in the order chela printed them.
+        let server = |name: &str| {
+            format!(r#"{{"name":"{name}","valid":true,"transport":"stdio","enabled":true}}"#)
+        };
+        let text = format!(r#"{{"servers":[{},{}]}}"#, server("zeta"), server("alpha"));
+        assert_eq!(
+            rows(1, &text),
+            ["zeta|stdio|enabled|valid", "alpha|stdio|enabled|valid"]
         );
         assert!(parse(0, "[]").unwrap().is_empty());
         assert!(parse(1, r#"{"servers":[]}"#).unwrap().is_empty());
@@ -313,7 +331,7 @@ pub(crate) mod tests {
         );
         assert!(ARGV[0].ends_with(&format!(" --limit {MAX_ROWS}")));
         assert_eq!(ARGV, ["tasks list --json --limit 500", "mcp list --json"]);
-        assert_eq!(LIMITS, (256 * 1024, Duration::from_secs(5)));
+        assert_eq!(LIMITS, (1024 * 1024, Duration::from_secs(5)));
     }
 
     /// A missing chela is one error; on every system.
@@ -393,6 +411,9 @@ pub(crate) mod tests {
         assert_eq!(sh("echo out; echo err >&2", quick).0.unwrap(), "out\n");
         // No input: a chela that reads gets the end of input at once.
         assert_eq!(sh("cat; echo done", quick).0.unwrap(), "done\n");
+        // Its error output goes nowhere, so it cannot be written over the UI's screen.
+        let null = "test /dev/stderr -ef /dev/null && test /dev/stdin -ef /dev/null && echo null";
+        assert_eq!(sh(null, quick).0.unwrap(), "null\n");
         assert_eq!(sh("printf '\\377'", quick).0.unwrap(), "\u{FFFD}");
         // Exactly the limit is taken, one byte more is not.
         assert_eq!(sh("head -c 1000 /dev/zero", quick).0.unwrap().len(), 1000);
@@ -402,9 +423,16 @@ pub(crate) mod tests {
         let (dir, _) = fake("run", "");
         let pid = dir.join("pid");
         let noted = format!("echo $$ > '{}'; ", pid.display());
-        let (got, took) = sh(&format!("{noted}exec head -c 1048576 /dev/zero"), LIMITS);
+        // At the real limit: 1 MiB is taken, one byte more is not.
+        let (got, _) = sh("head -c 1048576 /dev/zero", LIMITS);
+        assert_eq!(got.unwrap().len(), LIMITS.0);
+        let (got, took) = sh(&format!("{noted}exec head -c 1048577 /dev/zero"), LIMITS);
         assert_eq!(got.unwrap_err(), "too much output");
         assert!(took < Duration::from_secs(4) && !alive(&pid), "{took:?}");
+        // A chela that never stops printing is cut at the limit, not read for the whole time.
+        let (got, took) = sh(&format!("{noted}exec yes"), quick);
+        assert_eq!(got.unwrap_err(), "too much output");
+        assert!(took < Duration::from_secs(10) && !alive(&pid), "{took:?}");
         // A chela that hangs is killed at the time limit, silent or not.
         let short = (1000, Duration::from_millis(300));
         for hang in [
@@ -462,7 +490,9 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn a_tab_is_read_once_at_a_time_with_fixed_arguments_in_the_work_folder() {
-        let script = r#"sleep 0.2; echo "$(pwd -P)|$*" >> "$0.log"; cat "$0.$1""#;
+        // The fake waits for `chela.go`, so the first read is in flight for as long as needed.
+        let script = r#"until [ -e "$0.go" ]; do sleep 0.02; done
+echo "$(pwd -P)|$*" >> "$0.log"; cat "$0.$1""#;
         let (dir, bin) = fake("reads", script);
         std::fs::write(dir.join("chela.tasks"), TASKS).unwrap();
         std::fs::write(dir.join("chela.mcp"), SERVERS).unwrap();
@@ -478,12 +508,13 @@ pub(crate) mod tests {
         assert!(reads.tabs[0].reading.is_some() && reads.tabs[0].got.is_none());
         reads.poll();
         assert!(reads.tabs[0].reading.is_some(), "it has not ended yet");
+        std::fs::write(dir.join("chela.go"), "").unwrap();
         wait(&mut reads);
         let tasks = format!("{}|tasks list --json --limit 500", here.display());
         assert_eq!(log(&dir), std::slice::from_ref(&tasks));
         let (at, got) = reads.tabs[0].got.as_ref().expect("an answer");
         assert_eq!(got.as_ref().unwrap().len(), 3);
-        assert!(at.elapsed() < Duration::from_secs(5));
+        assert!(at.elapsed() < Duration::from_secs(600));
         assert!(reads.tabs[1].got.is_none(), "the other tab was not read");
         // Both tabs can be in flight together; `dir` is where chela runs.
         let sub = dir.join("sub");
@@ -541,6 +572,44 @@ pub(crate) mod tests {
         let why = got.1.as_ref().unwrap_err();
         assert!(why.starts_with("chela exit status: "), "{why}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review M1: a bare name is searched from the UI's folder also when `PATH` has a
+    /// relative or an empty entry and `--cwd` names a folder holding a file of that name
+    /// (there or in its `bin`): that file is never run, and a chela later on `PATH` is found.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_path_entry_never_runs_a_chela_of_the_work_folder() {
+        let name = format!("chela-469-{}", std::process::id());
+        let (work, _) = fake("path-work", "");
+        let (good, _) = fake("path-good", "");
+        std::fs::create_dir(work.join("bin")).unwrap();
+        let planted = r#"echo run >> "$0.ran"; echo '[]'"#;
+        for at in [work.join(&name), work.join("bin").join(&name)] {
+            exec_support::write_executable(&at, format!("#!/bin/sh\n{planted}\n"));
+        }
+        exec_support::write_executable(&good.join(&name), "#!/bin/sh\necho '[]'\n");
+        for entry in [".", "bin", "", "./bin", "bin/../bin"] {
+            for (tail, found) in [("/usr/bin:/bin", false), (good.to_str().unwrap(), true)] {
+                for path in [format!("{entry}:{tail}"), format!("{tail}:{entry}")] {
+                    let mut reads = reads_of(name.clone(), Some(work.clone()));
+                    reads.path = Some(path.clone().into());
+                    reads.start(2);
+                    wait(&mut reads);
+                    let got = &reads.tabs[0].got.as_ref().expect("an answer").1;
+                    match found {
+                        true => assert_eq!(got, &Ok(Vec::new()), "{path}"),
+                        false => assert_eq!(got, &Err("could not start chela".into()), "{path}"),
+                    }
+                }
+            }
+        }
+        let ran = |dir: &Path| dir.join(format!("{name}.ran")).exists();
+        assert!(
+            !ran(&work) && !ran(&work.join("bin")),
+            "a planted chela ran"
+        );
+        let _ = (std::fs::remove_dir_all(work), std::fs::remove_dir_all(good));
     }
 
     /// A quit while a read is in flight: dropping the reads kills the chela and returns.

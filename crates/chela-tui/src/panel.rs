@@ -157,6 +157,8 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
             false => (format!(" {} {name} ", at + 1), dim),
         });
     }
+    // The last tab, chosen, does not touch the border.
+    title.push((" ".repeat(panel.tab / (TABS.len() - 1)), dim));
     let mut block = Block::bordered()
         .border_style(events::fg(Color::Cyan))
         .title(Line::from(fit_spans(title, width)));
@@ -453,8 +455,10 @@ mod tests {
         );
     }
 
-    fn answer(live: &mut Live, at: usize, got: ledger::Answer) {
-        live.work.tabs[at].got = Some((std::time::Instant::now(), got));
+    fn answer(live: &mut Live, at_tab: usize, got: ledger::Answer) {
+        // An hour ahead: the age on the row is `0s` however slowly the test runs.
+        let at = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        live.work.tabs[at_tab].got = Some((at, got));
     }
 
     fn work_live() -> Live {

@@ -57,7 +57,7 @@ keys:
   esc                  cancel the running turn (sends STOP; the queue is kept)
   ctrl+c               cancel while chela works; again within 2 s, or when idle, quit
   ctrl+o               open the last tool output or collapsed diff
-  ctrl+t               work panel: sub-agents, skills, tasks, MCP servers (1-4 tab, r reads again, esc closes)
+  ctrl+t               work panel: sub-agents, skills, tasks, MCP servers (1-4 tab, enter uses a skill, r reads again, esc closes)
   /                    list commands and skills (tab completes, up/down then enter chooses)
   /help                list keys and commands on screen (answered here, not sent to chela)";
 /// #455: what `/help` prints: the keys, the commands chela understands, and how to get past
@@ -69,7 +69,7 @@ const HELP_ROWS: &[&str] = &[
     "  esc                  cancel the running turn (sends STOP; the queue is kept)",
     "  ctrl+c               cancel while chela works; again within 2 s, or when idle, quit",
     "  ctrl+o               open the last tool output or collapsed diff",
-    "  ctrl+t               work panel: sub-agents, skills, tasks, MCP servers (1-4 tab, r reads again, esc closes)",
+    "  ctrl+t               work panel: sub-agents, skills, tasks, MCP servers (1-4 tab, enter uses a skill, r reads again, esc closes)",
     "  /                    list commands and skills (tab completes, up/down then enter chooses)",
     "commands:",
     "  /model [--list|<name>]   /retry   /compact [text]   /goal [text]   /skills [prefix]",
@@ -976,7 +976,8 @@ fn on_panel_key(k: KeyEvent, app: &mut App) -> bool {
         }
         _ => {}
     }
-    if let (Some(open), KeyCode::Char('1'..='4' | 'r')) = (&app.panel, k.code) {
+    let reads = k.code != KeyCode::Char('r') || k.modifiers.is_empty(); // not ctrl+r, alt+r
+    if let (Some(open), KeyCode::Char('1'..='4' | 'r'), true) = (&app.panel, k.code, reads) {
         app.live.work.start(open.tab);
     }
     if !told && app.panel.as_ref().is_some_and(|open| open.told) {
@@ -7106,7 +7107,9 @@ mod panel_tests {
     }
 
     fn answer(app: &mut App, at: usize, json: &str) {
-        app.live.work.tabs[at].got = Some((Instant::now(), ledger::parse(at, json)));
+        // An hour ahead: the age on the row is `0s` however slowly the test runs.
+        let now = Instant::now() + Duration::from_secs(3600);
+        app.live.work.tabs[at].got = Some((now, ledger::parse(at, json)));
     }
 
     /// V12 for #469: the Tasks and MCP tabs as a whole screen, at both sizes.
@@ -7271,6 +7274,18 @@ mod panel_tests {
         // A paste is no key: it reads nothing, as it edits nothing.
         on_paste(&mut app, "r");
         on_paste(&mut app, "3");
+        assert!(app.live.work.tabs.iter().all(|tab| tab.reading.is_none()));
+        // Only a plain `r` reads: ctrl+r, alt+r and `R` do not.
+        for (c, with) in [
+            ('r', KeyModifiers::CONTROL),
+            ('r', KeyModifiers::ALT),
+            ('R', KeyModifiers::SHIFT),
+        ] {
+            assert!(on_panel_key(
+                KeyEvent::new(KeyCode::Char(c), with),
+                &mut app
+            ));
+        }
         assert!(app.live.work.tabs.iter().all(|tab| tab.reading.is_none()));
         // Closed and opened again, the last answer is still shown until the tab is chosen.
         key(&mut app, KeyCode::Esc, &mut w);
