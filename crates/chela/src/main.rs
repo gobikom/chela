@@ -23213,15 +23213,16 @@ truncated-stream gap"
         }
     }
 
-    /// B11 r2 T7 (B4, B5): a colour sequence between halves is not re-joined; benign text
-    /// is unchanged by `display_safe`.
+    /// B11 r2 T7 (B4, B5), reversed by chela#436: a colour sequence between the halves of a
+    /// token is joined, as the terminal shows them, so the whole token is masked (the old
+    /// pin asserted the leak); benign text is unchanged by `display_safe`.
     #[test]
     fn display_safe_keeps_colour_split_and_benign_text() {
         let redactor = redactor_of(&[]);
         let half = "J".repeat(18);
         assert_eq!(
             super::display_safe(&redactor, &format!("ghp_{half}\u{1b}[31m{half}")),
-            format!("ghp_{half}[31m{half}")
+            "[REDACTED:github-token]"
         );
         let benign = "ไทย 👨\u{200D}💻 a\u{200C}b\nline two";
         assert_eq!(super::display_safe(&redactor, benign), benign);

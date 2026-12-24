@@ -186,6 +186,129 @@ fn replaced_at(text: &str, mut spans: Vec<Span>) -> (String, Vec<usize>) {
     (out, at)
 }
 
+/// chela#436: a line break, CR, TAB, VT, FF, NEL or U+2028/9: deleted from the folded form
+/// only while the text before it ends in an incomplete credential ([`open_credential_start`]).
+fn is_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\t' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// chela#436: where an incomplete credential (an opener that does not match yet, as
+/// [`chela_transport::scrub::credential_prefix_tail`] reads it) starts at the end of `text`.
+/// An incomplete token is at most 30 bytes (`github_pat_` plus 19), so only the last 32
+/// bytes of the trailing token run are tried, glued to a word or not.
+fn open_credential_start(text: &str) -> Option<usize> {
+    let token = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    let run = text.bytes().rev().take(32).take_while(token).count();
+    (text.len() - run..text.len().saturating_sub(1))
+        .find(|&k| chela_transport::scrub::credential_prefix_tail(&text[k..]) == Some(0))
+}
+
+/// chela#436: the end of the terminal string sequence (OSC to BEL or ST, DCS/SOS/PM/APC to
+/// ST) whose body starts at `from`, or `None` when it is unterminated. `memo` keeps the last
+/// search, so a run of unterminated introducers stays linear without a length cap.
+fn string_end(b: &[u8], from: usize, bel: bool, memo: &mut Memo) -> Option<usize> {
+    if let Some((searched, found)) = *memo {
+        if searched <= from && found.is_none_or(|(start, _)| from <= start) {
+            return found.map(|(_, end)| end);
+        }
+    }
+    let found = (from..b.len()).find_map(|j| match (b[j], b.get(j + 1)) {
+        (0x07, _) if bel => Some((j, j + 1)),
+        (0x1b, Some(b'\\')) | (0xc2, Some(0x9c)) => Some((j, j + 2)),
+        _ => None,
+    });
+    *memo = Some((from, found));
+    found.map(|(_, end)| end)
+}
+
+/// [`string_end`]'s last search: where it started, and the terminator it found.
+type Memo = Option<(usize, Option<(usize, usize)>)>;
+
+/// chela#436: the byte length of the terminal control sequence at `i` (ESC or a C1
+/// introducer, ECMA-48 shapes), `None` when none starts there. An unterminated sequence is
+/// its introducer alone, so the text after it stays in the folded form.
+fn sequence_len(b: &[u8], i: usize, memo: &mut [Memo; 2]) -> Option<usize> {
+    let (kind, body) = match (b[i], b.get(i + 1).copied()) {
+        (0x1b, Some(b'[')) | (0xc2, Some(0x9b)) => (b'[', i + 2),
+        (0x1b, Some(b']')) | (0xc2, Some(0x9d)) => (b']', i + 2),
+        (0x1b, Some(b'P' | b'X' | b'^' | b'_')) | (0xc2, Some(0x90 | 0x98 | 0x9e | 0x9f)) => {
+            (b'P', i + 2)
+        }
+        (0x1b, Some(0x20..=0x7e)) => (b' ', i + 1),
+        _ => return None,
+    };
+    let at = |j: usize, lo: u8, hi: u8| b.get(j).is_some_and(|c| (lo..=hi).contains(c));
+    let end = match kind {
+        b'[' | b' ' => {
+            let mut j = body;
+            while kind == b'[' && at(j, 0x30, 0x3f) {
+                j += 1;
+            }
+            while at(j, 0x20, 0x2f) {
+                j += 1;
+            }
+            let lo = if kind == b'[' { 0x40 } else { 0x30 };
+            at(j, lo, 0x7e).then_some(j + 1)
+        }
+        b']' => string_end(b, body, true, &mut memo[0]),
+        _ => string_end(b, body, false, &mut memo[1]),
+    };
+    Some(end.unwrap_or(body) - i)
+}
+
+/// chela#436: the terminal-folded form of a text and where each of its bytes came from.
+struct Folded {
+    text: String,
+    /// `at[i]`: the source byte of folded byte `i`.
+    at: Vec<usize>,
+    /// Folded offsets where a control, format or zero-width char (not a line break, not a
+    /// terminal sequence) was deleted.
+    joints: Vec<usize>,
+}
+
+/// chela#436 (#52 ANSI/TAB splits): `text` as a terminal shows it joined: every terminal
+/// control sequence (CSI, OSC, DCS/SOS/PM/APC, two-byte ESC, their C1 forms) and every char
+/// [`joined_keeps`] drops are deleted; a line break ([`is_break`]) is deleted when
+/// `all_breaks`, else only while the text before it ends in an incomplete credential.
+fn folded_form(text: &str, all_breaks: bool) -> Folded {
+    let b = text.as_bytes();
+    let mut f = Folded {
+        text: String::with_capacity(text.len()),
+        at: Vec::with_capacity(text.len()),
+        joints: Vec::new(),
+    };
+    let (mut memo, mut open) = ([None; 2], None::<(usize, bool)>);
+    let mut i = 0;
+    while let Some(c) = text[i..].chars().next() {
+        let (len, kept, joint) = match sequence_len(b, i, &mut memo) {
+            Some(len) => (len, false, false),
+            None if is_break(c) => {
+                let joins = all_breaks || {
+                    let len = f.text.len();
+                    let joins = open
+                        .filter(|o| o.0 == len)
+                        .map_or_else(|| open_credential_start(&f.text).is_some(), |o| o.1);
+                    open = Some((len, joins));
+                    joins
+                };
+                (c.len_utf8(), !joins, false)
+            }
+            None => (c.len_utf8(), joined_keeps(c), true),
+        };
+        if kept {
+            f.text.push_str(&text[i..i + len]);
+            f.at.extend(i..i + len);
+        } else if joint && f.joints.last() != Some(&f.text.len()) {
+            f.joints.push(f.text.len());
+        }
+        i += len;
+    }
+    f
+}
+
 /// Every display sink of [`SecretRedactor`]; see [`SecretRedactor::run`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sink {
@@ -317,6 +440,11 @@ impl SecretRedactor {
     ///
     /// Inside an [`only_rules`] scope the sink is just what step 1 or 2 asks for.
     fn run(&self, sink: Sink, text: &str) -> String {
+        self.run_with(sink, text, true)
+    }
+
+    /// [`Self::run`]; `fold` off is the sink as it was before chela#436 (no [`folded_form`]).
+    fn run_with(&self, sink: Sink, text: &str, fold: bool) -> String {
         match current_only() {
             Some(Only::Main) => return self.main_sink(sink, text),
             Some(Only::New) => return replace_spans(text, self.new_spans(sink, text, true)),
@@ -333,19 +461,67 @@ impl SecretRedactor {
         // what only it shows (a json view, a joined form).
         let (mut spans, on_main) = only_rules(Only::New, || {
             (
-                self.new_spans(sink, text, true),
-                self.new_spans(sink, &main, false),
+                self.new_sink_spans(sink, text, true),
+                self.new_sink_spans(sink, &main, false),
             )
         });
         spans = spans_by_alignment(text, &main, spans);
         spans.extend(on_main);
+        let folded = if fold {
+            only_rules(Only::New, || self.fold_spans(text, true))
+        } else {
+            Vec::new()
+        };
+        if folded.is_empty() {
+            return replace_spans(&main, spans);
+        }
+        // chela#436: the folded spans mask the original, and the sink runs on that. Kept only
+        // when it shows nothing the sink without them shows not (`shows_no_more`); else they
+        // are placed on main's output by alignment, which masks more where it cannot place.
+        let before = replace_spans(&main, spans.clone());
+        let masked = self.run_with(sink, &replace_spans(text, folded.clone()), false);
+        if self.shows_no_more(&masked, &before) {
+            return masked;
+        }
+        spans.extend(spans_by_alignment(text, &main, folded));
         replace_spans(&main, spans)
+    }
+
+    /// chela#436: whether every char `new` shows outside a marker this redactor writes is,
+    /// in order, a char `old` shows outside one.
+    fn shows_no_more(&self, new: &str, old: &str) -> bool {
+        let bare = |text: &str| {
+            let markers = marker_ranges(text, self.marker_label_window(), |label| {
+                is_pattern_label(label)
+                    || label == "unaligned"
+                    || self.entries.iter().any(|(k, _)| k == label)
+            });
+            let mut out = String::with_capacity(text.len());
+            let mut from = 0;
+            for m in markers {
+                out.push_str(&text[from..m.start]);
+                from = m.end;
+            }
+            out.push_str(&text[from..]);
+            out
+        };
+        let old = bare(old);
+        let mut rest = old.chars();
+        bare(new).chars().all(|c| rest.any(|d| d == c))
     }
 
     fn main_sink(&self, sink: Sink, text: &str) -> String {
         match sink {
-            Sink::Display => replace_spans(text, self.display_spans(text)),
-            Sink::DisplayJson => replace_spans(text, self.display_json_spans(text)),
+            Sink::Display => {
+                let mut spans = self.display_spans(text);
+                spans.extend(self.fold_spans(text, false));
+                replace_spans(text, spans)
+            }
+            Sink::DisplayJson => {
+                let mut spans = self.display_json_spans(text);
+                spans.extend(self.fold_spans(text, true));
+                replace_spans(text, spans)
+            }
             Sink::DisplaySafe => self.display_safe_stages(text),
             Sink::OneLineSafe => self.one_line_safe_stages(text),
             Sink::Separated => self.separated_stages(text),
@@ -354,6 +530,14 @@ impl SecretRedactor {
 
     /// The new rules' spans over `out`, a sink's output (main's markers in it are text).
     fn new_spans(&self, sink: Sink, out: &str, on_original: bool) -> Vec<Span> {
+        let mut spans = self.new_sink_spans(sink, out, on_original);
+        if on_original {
+            spans.extend(self.fold_spans(out, sink != Sink::Display));
+        }
+        spans
+    }
+
+    fn new_sink_spans(&self, sink: Sink, out: &str, on_original: bool) -> Vec<Span> {
         match sink {
             Sink::Display => self.display_spans(out),
             Sink::DisplayJson => self.display_json_spans(out),
@@ -380,6 +564,79 @@ impl SecretRedactor {
     pub fn display_spans(&self, text: &str) -> Vec<Span> {
         let mut spans = pattern_spans(text);
         spans.extend(self.known_spans(text));
+        spans
+    }
+
+    /// chela#436 (#52 ANSI/TAB splits): spans of credential shapes and known values found on
+    /// the [`folded_form`] of `text` (and, with `json`, of its JSON-unescaped view), as ranges
+    /// of `text` from the first to the last matched byte, the deleted sequences between them
+    /// included. A shape's span stops at a deleted control, format or zero-width char its
+    /// left part already matches whole up to (main shows the word after `ghp_<36>\0`); a
+    /// terminal sequence never stops it, as the terminal shows both sides joined. New rules
+    /// only: empty inside an [`Only::Main`] scope.
+    fn fold_spans(&self, text: &str, json: bool) -> Vec<Span> {
+        if current_only() == Some(Only::Main) {
+            return Vec::new();
+        }
+        let mut spans = self.fold_spans_on(text);
+        if let Some((view, at)) = json.then(|| json_unescaped(text)).flatten() {
+            spans.extend(
+                self.fold_spans_on(&view)
+                    .into_iter()
+                    .map(|span| Span {
+                        range: at[span.range.start]..at[span.range.end],
+                        ..span
+                    })
+                    .filter(|span| !span.range.is_empty()),
+            );
+        }
+        spans
+    }
+
+    fn fold_spans_on(&self, text: &str) -> Vec<Span> {
+        let back = |at: &[usize], span: Span| Span {
+            range: at[span.range.start]..at[span.range.end - 1] + 1,
+            ..span
+        };
+        let mut spans = Vec::new();
+        let f = folded_form(text, false);
+        if f.text.len() != text.len() {
+            for mut span in pattern_spans(&f.text) {
+                let (start, from) = (
+                    span.range.start,
+                    f.joints.partition_point(|j| *j <= span.range.start),
+                );
+                // At most 64 checks a span, each on at most 4096 bytes; a joint past them
+                // keeps the span whole (masks more).
+                for &joint in f.joints[from..].iter().take(64) {
+                    if joint >= span.range.end {
+                        break;
+                    }
+                    let mut w = start.saturating_sub(256);
+                    while !f.text.is_char_boundary(w) {
+                        w -= 1;
+                    }
+                    if joint - w > 4096 {
+                        continue;
+                    }
+                    let left = pattern_spans(&f.text[w..joint]);
+                    if left.iter().any(|s| s.range.end == joint - w) {
+                        span.range.end = joint;
+                        break;
+                    }
+                }
+                if !span.range.is_empty() {
+                    spans.push(back(&f.at, span));
+                }
+            }
+        }
+        if !self.entries.is_empty() {
+            let f = folded_form(text, true);
+            if f.text.len() != text.len() {
+                let keeps = |c: char| !is_break(c) && joined_keeps(c);
+                spans.extend(self.known_on_fold(&f.text, &f.at, keeps));
+            }
+        }
         spans
     }
 
@@ -468,10 +725,16 @@ impl SecretRedactor {
             folded.push(c);
             at.extend(i..i + c.len_utf8());
         }
+        self.known_on_fold(&folded, &at, keeps)
+    }
+
+    /// [`Self::known_spans_folded`] on a form already folded (`at[i]`: the source byte of
+    /// folded byte `i`); each value is folded by `keeps`.
+    fn known_on_fold(&self, folded: &str, at: &[usize], keeps: impl Fn(char) -> bool) -> Vec<Span> {
         if folded.is_empty() {
             return Vec::new();
         }
-        let markers = marker_ranges(&folded, self.marker_label_window(), |label| {
+        let markers = marker_ranges(folded, self.marker_label_window(), |label| {
             is_marker_label(label)
                 && (is_pattern_label(label) || self.entries.iter().any(|(k, _)| k == label))
         });
@@ -818,12 +1081,11 @@ impl SecretRedactor {
     /// releases text before it must keep everything from here on back.
     #[must_use]
     pub fn folded_overlap_start(&self, text: &str) -> Option<usize> {
-        let keeps = |c: char| c != '\n' && joined_keeps(c);
-        let (mut folded, mut at) = (String::new(), Vec::new());
-        for (i, c) in text.char_indices().filter(|(_, c)| keeps(*c)) {
-            folded.push(c);
-            at.extend(i..i + c.len_utf8());
-        }
+        let keeps = |c: char| !is_break(c) && joined_keeps(c);
+        // chela#436: terminal sequences are deleted too ([`folded_form`]).
+        let Folded {
+            text: folded, at, ..
+        } = folded_form(text, true);
         let mut start: Option<usize> = None;
         for (_, value) in self.entries.iter() {
             let form: String = value.chars().filter(|c| keeps(*c)).collect();
@@ -1008,13 +1270,28 @@ impl StreamingRedactor {
         {
             end = keep;
         }
+        // chela#436: a known value's start that a break or a sequence splits from its rest.
+        if let Some(keep) = self.redactor.folded_overlap_start(&self.raw[..end]) {
+            end = end.min(keep);
+        }
         // Release whole lines only: a credential pattern can match once the rest of its line
         // arrives, starting inside text a mid-line cut already sent.
         end = self.raw[..end].rfind('\n').map_or(0, |at| at + 1);
         while !self.raw.is_char_boundary(end) {
             end -= 1;
         }
-        end
+        // chela#436: a last line that still ends in a credential opener joins the next one
+        // (`folded_form`), so it is held back from that opener's line on, and again while
+        // the text before that line ends in one (a token joined across several lines).
+        // Past 16 steps everything is held until `finish`.
+        for _ in 0..16 {
+            let f = folded_form(&self.raw[..end], false);
+            match open_credential_start(&f.text) {
+                Some(open) => end = self.raw[..f.at[open]].rfind('\n').map_or(0, |at| at + 1),
+                None => return end,
+            }
+        }
+        0
     }
 }
 
@@ -1251,8 +1528,20 @@ mod tests {
             format!("x\\npassword:\nx-api-key:'abc\\n{v}\"}}"),
             format!("\\nsecret:\nAuthorization:'r\\n{v}"),
             format!("password:\\n\nx-api-key:'abc\\n{v}"),
+            // chela#436: B1, B3, B9 split tokens.
+            format!("ghp_{J18}\u{1b}[31m{K20}"),
+            format!("ghp_{J18}\u{1b}]8;;h\u{7}{K20}"),
+            format!("ghp_{J18}\n{K20}"),
         ] {
             check(&text);
+            // chela#436: a token split by a colour, a hyperlink or a line break is hidden by
+            // every redactor sink (the scrub.rs helpers are not display sinks of this type).
+            if text.contains(J18) {
+                for name in &names[2..] {
+                    let out = call(name, &text);
+                    assert!(!out.contains("JJJJJJ") && !out.contains("KKKKKK"), "{name} {out:?}");
+                }
+            }
             // Main hides the secret in each of these, so the sink must too.
             for name in names {
                 let reference = if name == "preview" { "display_safe" } else { name };
@@ -3032,5 +3321,490 @@ mod tests {
         assert_eq!(cut, format!("ok\nkey \n{INCOMPLETE_GUARD_NOTICE}"));
         let plain = "no credential here, ends mid word wor";
         assert_eq!(SecretRedactor::incomplete_credential_guard(plain), plain);
+    }
+
+    // ---- chela#436 (#52 ANSI/TAB splits): the terminal-folded form ---------------------------
+
+    const J18: &str = "JJJJJJJJJJJJJJJJJJ";
+    const K20: &str = "KKKKKKKKKKKKKKKKKKKK";
+
+    /// Every display sink's output for `text`.
+    fn all_sinks(r: &SecretRedactor, text: &str) -> [(&'static str, String); 5] {
+        [
+            ("redact_for_display", r.redact_for_display(text)),
+            ("redact_for_display_json", r.redact_for_display_json(text)),
+            ("display_safe", r.display_safe(text)),
+            ("one_line_safe", r.one_line_safe(text)),
+            ("redact_separated", r.redact_separated(text)),
+        ]
+    }
+
+    /// `out` with every `[REDACTED:…]` marker and every terminal sequence or invisible char
+    /// removed: what a reader can still piece together.
+    fn shown_bare(out: &str) -> String {
+        let mut bare = String::new();
+        let mut rest = out;
+        while let Some(i) = rest.find("[REDACTED:") {
+            bare.push_str(&rest[..i]);
+            rest = rest[i..].find(']').map_or("", |j| &rest[i + j + 1..]);
+        }
+        bare.push_str(rest);
+        let f = folded_form(&bare, true);
+        f.text
+    }
+
+    /// No run of 6 consecutive chars of `body` is shown by any sink for `text`.
+    fn assert_hidden_everywhere(r: &SecretRedactor, text: &str, body: &str) {
+        let chars: Vec<char> = body.chars().collect();
+        for (name, out) in all_sinks(r, text) {
+            let seen = shown_bare(&out);
+            for w in chars.windows(6) {
+                let frag: String = w.iter().collect();
+                assert!(
+                    !seen.contains(&frag),
+                    "{name} {text:?}: {frag:?} in {out:?}"
+                );
+            }
+        }
+    }
+
+    fn split_token(sep: &str) -> String {
+        format!("ghp_{J18}{sep}{K20}")
+    }
+
+    /// B1, B2: a CSI sequence (colour, cursor, erase) inside a token is masked in every sink,
+    /// and the mask covers the sequence.
+    #[test]
+    fn esc_csi_split_masked_in_every_sink() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for sep in [
+            "\u{1b}[0m",
+            "\u{1b}[31m",
+            "\u{1b}[1;31m",
+            "\u{1b}[38;5;196m",
+            "\u{1b}[38;2;1;2;3m",
+            "\u{1b}[K",
+            "\u{1b}[2C",
+            "\u{1b}[2J",
+        ] {
+            let text = format!("see {} ok", split_token(sep));
+            assert_hidden_everywhere(&r, &text, &format!("{J18}{K20}"));
+            assert_eq!(
+                r.redact_for_display(&text),
+                "see [REDACTED:github-token] ok"
+            );
+        }
+    }
+
+    /// B3, B4: OSC-8 (BEL or ST end) and DCS / APC / PM / SOS strings inside a token.
+    #[test]
+    fn esc_osc_dcs_apc_split_masked() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for sep in [
+            "\u{1b}]8;;https://x.test/a\u{7}",
+            "\u{1b}]8;;https://x.test/a\u{1b}\\",
+            "\u{1b}]0;title\u{9c}",
+            "\u{1b}Pq#0;2;0;0;0\u{1b}\\",
+            "\u{1b}_apc body\u{1b}\\",
+            "\u{1b}^pm body\u{1b}\\",
+            "\u{1b}Xsos body\u{1b}\\",
+        ] {
+            let text = split_token(sep);
+            assert_hidden_everywhere(&r, &text, &format!("{J18}{K20}"));
+            assert_eq!(r.redact_for_display(&text), "[REDACTED:github-token]");
+        }
+    }
+
+    /// B5: C1 introducers whose parameters hold `;`.
+    #[test]
+    fn esc_c1_params_split_masked() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for sep in [
+            "\u{9b}38;5;196m",
+            "\u{9b}1;31m",
+            "\u{9d}8;;https://x.test\u{7}",
+            "\u{90}q;1\u{9c}",
+        ] {
+            assert_hidden_everywhere(&r, &split_token(sep), &format!("{J18}{K20}"));
+        }
+    }
+
+    /// B6: the JSON-escaped spellings of ESC and a line break, on the JSON sinks.
+    #[test]
+    fn json_escaped_esc_and_lf_split_masked() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for sep in [
+            "\\u001b[0m",
+            "\\u001B[38;5;196m",
+            "\\n",
+            "\\r\\n",
+            "\\u001b]8;;h\\u0007",
+        ] {
+            let text = format!("{{\"out\":\"{}\"}}", split_token(sep));
+            for (name, out) in [
+                ("json", r.redact_for_display_json(&text)),
+                ("display_safe", r.display_safe(&text)),
+                ("one_line_safe", r.one_line_safe(&text)),
+                ("redact_separated", r.redact_separated(&text)),
+            ] {
+                assert!(
+                    !out.contains("JJJJJJ") && !out.contains("KKKKKK"),
+                    "{name} {out:?}"
+                );
+            }
+        }
+    }
+
+    /// B7, B10: several sequences in a row, a sequence with BEL and ZWSP, and a sequence, a
+    /// line break and a sequence.
+    #[test]
+    fn esc_mixed_sequences_and_invisibles_masked() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for sep in [
+            "\u{1b}[0m\u{1b}[31m\u{1b}[1m",
+            "\u{1b}[0m\u{7}\u{200b}",
+            "\u{200b}\u{1b}]8;;h\u{7}\u{7}",
+            "\u{1b}[0m\n\u{1b}[0m",
+            "\u{1b}[0m\r\n\u{1b}[32m",
+            "\u{7}",
+            "\u{200b}",
+        ] {
+            assert_hidden_everywhere(&r, &split_token(sep), &format!("{J18}{K20}"));
+        }
+    }
+
+    /// B8: unterminated sequences, a lone ESC and an ESC inside a marker: no panic, no
+    /// over-mask, and linear time on 1e5 introducers.
+    #[test]
+    fn esc_unterminated_and_lone_are_linear_and_safe() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for text in [
+            "plain \u{1b}[",
+            "plain \u{1b}]8;;never ends",
+            "plain \u{1b}Pq never ends",
+            "plain \u{1b}",
+            "\u{1b}",
+            "\u{9b}",
+            "[REDACTED:github-\u{1b}[0mtoken]",
+            "ok \u{1b}[31mred",
+        ] {
+            for (name, out) in all_sinks(&r, text) {
+                let main = only_rules(Only::Main, || match name {
+                    "redact_for_display" => r.redact_for_display(text),
+                    "redact_for_display_json" => r.redact_for_display_json(text),
+                    "display_safe" => r.display_safe(text),
+                    "one_line_safe" => r.one_line_safe(text),
+                    _ => r.redact_separated(text),
+                });
+                assert_eq!(out, main, "{name} {text:?}");
+            }
+        }
+        // An unterminated OSC keeps the text after its introducer: a token there is found.
+        let open = format!("\u{1b}]8;;ghp_{J18}{K20}");
+        assert!(!r.redact_for_display(&open).contains(K20));
+        let once = |n: usize, intro: &str| {
+            let text = intro.repeat(n) + "x";
+            let start = std::time::Instant::now();
+            let _ = r.redact_for_display(&text);
+            start.elapsed()
+        };
+        for intro in ["\u{1b}]a", "\u{1b}Pa", "\u{9d}a"] {
+            let small = once(10_000, intro);
+            let big = once(100_000, intro);
+            assert!(
+                big < small * 40 + std::time::Duration::from_millis(200),
+                "{intro:?}: {small:?} -> {big:?}"
+            );
+        }
+    }
+
+    /// B9: LF, CRLF, CR, TAB between two parts of an incomplete token, every sink.
+    #[test]
+    fn line_break_split_credential_masked() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for sep in ["\n", "\r\n", "\r", "\t", "\n\n", "\u{2028}"] {
+            assert_hidden_everywhere(&r, &split_token(sep), &format!("{J18}{K20}"));
+            let glued = format!("id=Xghp_{J18}{sep}{K20}");
+            assert!(
+                !r.redact_for_display(&glued).contains("KKKKKK"),
+                "{glued:?}"
+            );
+        }
+        let gl = format!("glpat-{}\n{}", "a".repeat(10), "b".repeat(12));
+        assert_eq!(r.redact_for_display(&gl), "[REDACTED:gitlab-token]");
+    }
+
+    /// B11 (S1c): a complete token, a line break and an unrelated word: the break and the
+    /// word stay. The pinned residual (D2-A): a complete left part does not join its tail.
+    #[test]
+    fn complete_credential_then_line_break_keeps_next_line() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let tok = format!("ghp_{}", "M".repeat(36));
+        for sep in ["\n", "\r\n", "\t", "\0", "\u{200b}"] {
+            let text = format!("{tok}{sep}hello");
+            let out = r.redact_for_display(&text);
+            assert_eq!(out, format!("[REDACTED:github-token]{sep}hello"), "{sep:?}");
+        }
+        let residual = format!("{tok}\nTAILPART");
+        assert!(r.display_safe(&residual).ends_with("\nTAILPART"));
+        // A colour sequence is not a gap on screen: the word glued after it goes too.
+        let glued = format!("{tok}\u{1b}[0mhello");
+        assert_eq!(r.redact_for_display(&glued), "[REDACTED:github-token]");
+    }
+
+    /// B12 (S1a): an ordinary coloured log line is byte-identical to main's in every sink.
+    #[test]
+    fn colourful_log_line_unchanged() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for text in [
+            "\u{1b}[31mERROR\u{1b}[0m build failed",
+            "\u{1b}[1;32m✓\u{1b}[0m 12 passed\n\u{1b}[33mwarn\u{1b}[0m: gh\nsk\n",
+            "\u{1b}]8;;https://docs.test\u{7}docs\u{1b}]8;;\u{7} here",
+        ] {
+            for (name, out) in all_sinks(&r, text) {
+                let main = only_rules(Only::Main, || match name {
+                    "redact_for_display" => r.redact_for_display(text),
+                    "redact_for_display_json" => r.redact_for_display_json(text),
+                    "display_safe" => r.display_safe(text),
+                    "one_line_safe" => r.one_line_safe(text),
+                    _ => r.redact_separated(text),
+                });
+                assert_eq!(out, main, "{name} {text:?}");
+            }
+        }
+        assert_eq!(
+            r.redact_for_display("\u{1b}[31mERROR\u{1b}[0m build failed"),
+            "\u{1b}[31mERROR\u{1b}[0m build failed"
+        );
+    }
+
+    /// B13: a visible separator inside a token is a visible gap and is not joined.
+    #[test]
+    fn visible_separator_is_not_joined() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for sep in [" ", "\u{a0}", "\u{3000}", "\u{2003}"] {
+            let text = split_token(sep);
+            assert_eq!(r.redact_for_display(&text), text, "{sep:?}");
+        }
+    }
+
+    /// B14, B15: wide text around a token survives byte for byte; wide chars between the
+    /// halves are visible text, so the halves are not one token.
+    #[test]
+    fn wide_text_around_credential_survives() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let text = format!("日本語👨\u{200d}💻{}ไทย", split_token("\u{1b}[0m"));
+        for (name, out) in all_sinks(&r, &text) {
+            assert!(out.starts_with("日本語👨"), "{name} {out:?}");
+            assert!(out.ends_with("ไทย"), "{name} {out:?}");
+            assert!(
+                !out.contains("JJJJJJ") && !out.contains("KKKKKK"),
+                "{name} {out:?}"
+            );
+        }
+        let apart = split_token("日本語");
+        assert_eq!(r.redact_for_display(&apart), apart);
+    }
+
+    /// B16: a registered value split by CSI, LF or TAB.
+    #[test]
+    fn known_value_split_by_csi_lf_tab_masked() {
+        let r = SecretRedactor::new(&secrets(&[("DB", "q7Zx9Wv2Lm4Pt8")]));
+        for sep in [
+            "\u{1b}[0m",
+            "\u{1b}[38;5;1m",
+            "\n",
+            "\t",
+            "\u{1b}]8;;h\u{7}",
+        ] {
+            let text = format!("pw q7Zx9W{sep}v2Lm4Pt8 end");
+            for (name, out) in all_sinks(&r, &text) {
+                assert!(out.contains("[REDACTED:"), "{name} {sep:?} {out:?}");
+                assert!(
+                    !out.contains("q7Zx9W") && !out.contains("v2Lm4P"),
+                    "{name} {out:?}"
+                );
+            }
+            assert_eq!(r.redact_for_display(&text), "pw [REDACTED:DB] end");
+        }
+    }
+
+    /// B18, B19: a streamed line that ends in a credential opener is held until the next line.
+    #[test]
+    fn streaming_holds_credential_opener_line() {
+        let mut sr = StreamingRedactor::new(SecretRedactor::new(&HashMap::new()));
+        assert_eq!(sr.push(&format!("ghp_{J18}\n")), None);
+        let out =
+            sr.push(&format!("{K20}\n")).unwrap_or_default() + &sr.finish().unwrap_or_default();
+        assert_eq!(out, "[REDACTED:github-token]\n");
+        let mut sr = StreamingRedactor::new(SecretRedactor::new(&HashMap::new()));
+        let first = sr.push(&format!("normal line\nkey ghp_{J18}\u{1b}[0m\n"));
+        assert_eq!(first.as_deref(), Some("normal line\n"));
+        let rest = sr.push(&format!("{K20} done\n")).unwrap_or_default();
+        assert_eq!(rest, "key [REDACTED:github-token] done\n");
+        assert!(!sr.latched());
+        // A token joined over three lines, the last of which ends in an opener prefix.
+        let mut sr = StreamingRedactor::new(SecretRedactor::new(&HashMap::new()));
+        let mut out = String::new();
+        for piece in [
+            "github_pat_VAF9fXT\n",
+            "H9e9KjVa2D\u{1b}[0m\n",
+            "uE84rq git\n",
+            "end\n",
+        ] {
+            out.extend(sr.push(piece));
+        }
+        assert!(!sr.latched(), "{out:?}");
+        out.extend(sr.finish());
+        assert_eq!(out, "[REDACTED:github-token] git\nend\n");
+    }
+
+    fn fold_corpus() -> Vec<String> {
+        let mut out = Vec::new();
+        for sep in [
+            "\u{1b}[0m",
+            "\u{1b}]8;;h\u{7}",
+            "\u{9b}1;31m",
+            "\n",
+            "\r\n",
+            "\t",
+            "\u{7}",
+        ] {
+            out.push(split_token(sep));
+            out.push(format!("a {} b\nnext", split_token(sep)));
+            out.push(format!(
+                "{{\"o\":\"x {}\"}}",
+                split_token(&sep.replace('\n', "\\n"))
+            ));
+        }
+        out
+    }
+
+    /// B22: every sink is a fixed point on the fold corpus.
+    #[test]
+    fn sinks_are_idempotent_on_the_new_corpus() {
+        let r = SecretRedactor::new(&secrets(&[("DB", "q7Zx9Wv2Lm4Pt8")]));
+        for text in fold_corpus() {
+            for (name, once) in all_sinks(&r, &text) {
+                let twice = all_sinks(&r, &once)
+                    .into_iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, o)| o);
+                assert_eq!(twice.as_deref(), Some(once.as_str()), "{name} {text:?}");
+                // The raw sink shows a JSON escape as the text it is (a visible `\n`).
+                if name != "redact_for_display" || !text.contains('\\') {
+                    assert!(
+                        !once.contains("JJJJJJ") && !once.contains("KKKKKK"),
+                        "{name} {once:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #436 superset check, seeded: tokens of several shapes split at a random point by
+    /// random terminal sequences, invisibles and breaks, in random coloured text. No sink
+    /// shows 6 chars of a token body, and each still hides all main's rules hide. Benign
+    /// coloured text from the same parts comes out exactly as main's rules leave it.
+    #[test]
+    fn fold_hides_split_tokens_on_seeded_random_text() {
+        let r = SecretRedactor::new(&secrets(&[("DB", "q7Zx9Wv2Lm4Pt8")]));
+        let seps = [
+            "\u{1b}[0m",
+            "\u{1b}[1;31m",
+            "\u{1b}[38;5;196m",
+            "\u{1b}[K",
+            "\u{1b}]8;;h\u{7}",
+            "\u{1b}]8;;h\u{1b}\\",
+            "\u{1b}_x\u{1b}\\",
+            "\u{9b}38;5;1m",
+            "\u{7}",
+            "\u{200b}",
+            "\u{feff}",
+            "\n",
+            "\r\n",
+            "\r",
+            "\t",
+            "\u{1b}[0m\n\u{1b}[0m",
+        ];
+        let words = [
+            "build",
+            "ok",
+            "\u{1b}[31mERROR\u{1b}[0m",
+            "\u{1b}[1m",
+            "\u{1b}[0m",
+            " ",
+            "\n",
+            "日本",
+            "x=1",
+            ":",
+            "gh",
+            "sk",
+            "\t",
+            "\u{1b}]8;;u\u{7}link\u{1b}]8;;\u{7}",
+            "ไทย",
+            "done.",
+        ];
+        let openers = ["ghp_", "github_pat_", "glpat-", "sk-", "xoxb-", "AKIA"];
+        for seed in 1..=12u64 {
+            let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            let mut next = move |n: usize| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x % n as u64) as usize
+            };
+            for _ in 0..60 {
+                let opener = openers[next(openers.len())];
+                let alphabet: Vec<char> = if opener == "AKIA" {
+                    "ABCDEFGHJKLMNPQRSTUVWXYZ2345679".chars().collect()
+                } else {
+                    "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ2345679"
+                        .chars()
+                        .collect()
+                };
+                let len = if opener == "AKIA" { 16 } else { 24 + next(12) };
+                let body: String = (0..len).map(|_| alphabet[next(alphabet.len())]).collect();
+                let cut = 1 + next(len - 1);
+                let mut text = String::new();
+                for _ in 0..next(4) {
+                    text.push_str(words[next(words.len())]);
+                }
+                if next(2) == 0 {
+                    text.push(' ');
+                }
+                let sep = seps[next(seps.len())];
+                text.push_str(&format!("{opener}{}{sep}{}", &body[..cut], &body[cut..]));
+                if next(2) == 0 {
+                    text.push(' ');
+                }
+                for _ in 0..next(4) {
+                    text.push_str(words[next(words.len())]);
+                }
+                // A left part that already matches whole keeps its tail apart across a break
+                // or an invisible char (the pinned D2-A residual): only that tail may show.
+                // AWS key ids are exactly 16 after the opener.
+                let gap = sep.contains(['\n', '\r']) || !sep.starts_with(['\u{1b}', '\u{9b}']);
+                let complete =
+                    pattern_scrub(&format!("{opener}{}", &body[..cut])).contains("[REDACTED");
+                let hidden = match () {
+                    _ if opener == "AKIA" => "",
+                    _ if gap && complete => &body[..cut],
+                    _ => body.as_str(),
+                };
+                assert_hidden_everywhere(&r, &text, hidden);
+                let benign: String = (0..1 + next(8)).map(|_| words[next(words.len())]).collect();
+                for (name, out) in all_sinks(&r, &benign) {
+                    let main = only_rules(Only::Main, || match name {
+                        "redact_for_display" => r.redact_for_display(&benign),
+                        "redact_for_display_json" => r.redact_for_display_json(&benign),
+                        "display_safe" => r.display_safe(&benign),
+                        "one_line_safe" => r.one_line_safe(&benign),
+                        _ => r.redact_separated(&benign),
+                    });
+                    assert_eq!(out, main, "seed {seed} {name} {benign:?}");
+                }
+            }
+        }
     }
 }
