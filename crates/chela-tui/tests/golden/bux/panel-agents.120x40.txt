@@ -1,0 +1,40 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Ready.
+
+  ▸ agent Explore started · some/model
+  ▸ agent code-reviewer started · some/model
+  ▸ agent Explore started · other/model
+  ◂ agent Explore ok · 4s
+○ idle · 2 agents   turn 0 · $0.00 · events 8
+┌ work [1 Agents] 2 Skills  3 Tasks  4 MCP ────────────────────────────────────────────────────────────────────────────┐
+│  Explore        other/model  running                                                                                 │
+│▸ code-reviewer  some/model   running  7 tools · command  12s                                                         │
+│  Explore        some/model   ok                          4s                                                          │
+│  Explore        definition · built-in  Search agent, intended read-only                                              │
+│  code-reviewer  definition · project   Reviews a change                                                              │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+chela-tui · 2 of 5 · ↑↓ select · 1-4 tab · esc close

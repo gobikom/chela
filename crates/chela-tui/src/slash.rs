@@ -49,7 +49,7 @@ pub fn plain_name(name: &str) -> bool {
 
 /// Commands first, then skills as `skill · {description}` (in the approval card's escaped
 /// form). A skill named like a command or an earlier skill is dropped: the command wins.
-pub fn items(skills: &[(String, String)]) -> Vec<Item> {
+pub fn items(skills: &[events::Listed]) -> Vec<Item> {
     let mut out: Vec<Item> = COMMANDS
         .iter()
         .map(|(name, note)| Item {
@@ -57,7 +57,7 @@ pub fn items(skills: &[(String, String)]) -> Vec<Item> {
             note: (*note).into(),
         })
         .collect();
-    for (name, description) in skills {
+    for (name, description, _) in skills {
         if out.iter().any(|i| i.name == *name) {
             continue;
         }
@@ -106,7 +106,7 @@ pub struct Slash {
 
 impl Slash {
     /// The items matching `draft`, none when closed; then, and on a new draft, no row is chosen.
-    pub fn open(&mut self, draft: &str, skills: &[(String, String)]) -> Vec<Item> {
+    pub fn open(&mut self, draft: &str, skills: &[events::Listed]) -> Vec<Item> {
         if draft != self.draft {
             self.draft = draft.to_string();
             self.closed = false;
@@ -175,9 +175,9 @@ mod tests {
     use super::*;
     use crate::cells;
 
-    fn skills(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    fn skills(list: &[(&str, &str)]) -> Vec<events::Listed> {
         list.iter()
-            .map(|(n, d)| (n.to_string(), d.to_string()))
+            .map(|(n, d)| (n.to_string(), d.to_string(), String::new()))
             .collect()
     }
 
@@ -322,8 +322,8 @@ mod tests {
     #[test]
     fn rows_keep_the_selection_in_view() {
         let _g = events::display_test_lock();
-        let many: Vec<(String, String)> = (0..200)
-            .map(|i| (format!("s{i:03}"), String::new()))
+        let many: Vec<events::Listed> = (0..200)
+            .map(|i| (format!("s{i:03}"), String::new(), String::new()))
             .collect();
         let found = filter(items(&many), "s0");
         assert_eq!(found.len(), 100);

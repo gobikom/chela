@@ -20,5 +20,5 @@ Ready.
 ┌ ❯ ───────────────────────────────────────────────────────────────────────────┐
 │/h                                                                            │
 └──────────────────────────────────────────────────────────────────────────────┘
-chela-tui · live · some/model · enter send · ctrl+j newline · ctrl+c quit
+chela-tui · live · some/model · enter send · /help · ctrl+t work · ctrl+c quit
 
