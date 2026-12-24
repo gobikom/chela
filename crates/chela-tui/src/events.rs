@@ -187,10 +187,31 @@ pub struct Live {
     pub started: bool,
     /// `input_received` / `input_taken` facts for the event loop, which owns the queue.
     pub input_facts: Vec<InputFact>,
-    /// #467: `process_start.skills` as (name, one description line), for the slash list.
-    /// Empty with a chela that lists none; the description is empty with one that sends
-    /// names only.
-    pub skills: Vec<(String, String)>,
+    /// #467: `process_start.skills`, for the slash list and the work panel. Empty with a
+    /// chela that lists none; the description is empty with one that sends names only.
+    pub skills: Vec<Listed>,
+    /// #468, for the work panel: `process_start.agents`; the sub-agents of the session, in
+    /// start order; and what `process_start` says about commands that run unchecked.
+    pub agent_defs: Vec<Listed>,
+    pub agent_runs: Vec<AgentRun>,
+    pub unconfined: &'static str,
+}
+
+/// A skill or an agent definition of `process_start`: name, one description line, source.
+pub type Listed = (String, String, String);
+
+/// #468: one sub-agent of the session. `state` is `running`, then the `status` of its
+/// `subagent_end`; `work` is the tool count and last tool kind of its last
+/// `subagent_progress`, in display form. Every text is sanitized and scrubbed (`str_of`).
+#[derive(Default)]
+pub struct AgentRun {
+    pub call_id: String,
+    pub kind: String,
+    pub model: String,
+    pub state: String,
+    pub running: bool,
+    pub work: String,
+    pub secs: Option<f64>,
 }
 
 #[cfg(test)]
@@ -274,17 +295,49 @@ fn row_of(v: &Value, key: &str) -> String {
     first_line(&str_of(v, key))
 }
 
-/// #467: the skills a `process_start` lists, at most 200 entries read. A name that is not
-/// a string of the plain shape (`slash::plain_name`) is not listed; the description is one
-/// sanitized and scrubbed line of at most 200 characters, empty when absent.
-fn start_skills(v: &Value) -> Vec<(String, String)> {
-    let entries = v.get("skills").and_then(Value::as_array);
+/// #467, #468: the `skills` or `agents` (`key`) a `process_start` lists, at most 200 read,
+/// as (name, description, source). A name that is not a string of the plain shape
+/// (`slash::plain_name`) is not listed; the other two are one sanitized and scrubbed line
+/// each, of at most 200 and 24 characters, empty when absent.
+fn start_list(v: &Value, key: &str) -> Vec<Listed> {
+    let entries = v.get(key).and_then(Value::as_array);
     let named = entries.into_iter().flatten().take(200).filter_map(|e| {
         let name = e.get("name")?.as_str()?;
-        let line: String = row_of(e, "description").chars().take(200).collect();
-        crate::slash::plain_name(name).then(|| (name.to_string(), line))
+        let cut = |key: &str, n: usize| row_of(e, key).chars().take(n).collect::<String>();
+        let entry = (name.to_string(), cut("description", 200), cut("source", 24));
+        crate::slash::plain_name(name).then_some(entry)
     });
     named.collect()
+}
+
+/// A number drawn only when it is a sane amount: a row never grows by hundreds of digits.
+fn sane(v: &Value, key: &str) -> Option<f64> {
+    v[key].as_f64().filter(|n| (0.0..=999_999.0).contains(n))
+}
+
+/// #468: a `subagent_progress` or a `subagent_end` (`ended`) for a run that is still
+/// running; any other is ignored. Of the ended runs the last 20 are kept.
+fn agent_run_update(live: &mut Live, v: &Value, ended: bool) {
+    let id = str_of(v, "call_id");
+    let running = |r: &&mut AgentRun| r.running && r.call_id == id;
+    let Some(run) = live.agent_runs.iter_mut().find(running) else {
+        return;
+    };
+    let secs = ["elapsed_secs", "duration_secs"][usize::from(ended)];
+    run.secs = sane(v, secs).or(run.secs);
+    if let Some(n) = sane(v, "tools") {
+        let (s, dot) = (if n == 1.0 { "" } else { "s" }, glyph("·", "-"));
+        let kind = crate::thai_words::field_display(&row_of(v, "last_tool_kind"));
+        run.work = format!("{n:.0} tool{s} {dot} {kind}");
+    }
+    if ended {
+        (run.running, run.state) = (false, row_of(v, "status"));
+        let ended = live.agent_runs.iter().filter(|r| !r.running).count();
+        let oldest = live.agent_runs.iter().position(|r| !r.running);
+        if let Some(at) = oldest.filter(|_| ended > 20) {
+            live.agent_runs.remove(at);
+        }
+    }
 }
 
 /// A string field as sent, not through `sanitize`: for every `approval_request`
@@ -565,7 +618,17 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.tool_names.clear();
             live.input_events = v.get("input_events").and_then(Value::as_bool) == Some(true);
             live.started = true;
-            live.skills = start_skills(&v);
+            live.skills = start_list(&v, "skills");
+            live.agent_defs = start_list(&v, "agents");
+            live.agent_runs.clear();
+            // #468: what the resolved policy does with commands (README, `process_start`).
+            let confined = v["confinement_active"] == true;
+            live.unconfined = match (v["policy"] == "allow-all", v["bash_override"] == true) {
+                (true, _) => "policy allow-all: commands run without approval",
+                (_, true) if confined => "policy override: commands are on, confined",
+                (_, true) => "policy override: commands run unconfined",
+                _ => "",
+            };
             vec![vec![
                 s(
                     format!("{} chela ", glyph("❯", ">")),
@@ -595,7 +658,11 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.last_stop_reason.clear();
             vec![]
         }
-        "heartbeat" | "policy_evaluated" | "subagent_progress" => vec![],
+        "heartbeat" | "policy_evaluated" => vec![],
+        "subagent_progress" => {
+            agent_run_update(live, &v, false);
+            vec![]
+        }
         "thinking" => vec![vec![s(
             format!("{} thinking …", glyph("∴", ":.")),
             fg(Color::Magenta),
@@ -981,6 +1048,16 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         "subagent_start" => {
             let kind = row_of(&v, "subagent_type");
             live.agents.insert(str_of(&v, "call_id"), kind.clone());
+            live.agent_runs.push(AgentRun {
+                call_id: str_of(&v, "call_id"),
+                kind: kind.clone(),
+                model: row_of(&v, "model"),
+                state: "running".into(),
+                running: true,
+                ..Default::default()
+            });
+            let over = live.agent_runs.len().saturating_sub(200);
+            live.agent_runs.drain(..over); // bounded, whatever the stream sends
             vec![vec![s(
                 format!(
                     "  {} agent {kind} started · {}",
@@ -991,13 +1068,12 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             )]]
         }
         "subagent_end" => {
+            agent_run_update(live, &v, true);
             let kind = live.agents.remove(&str_of(&v, "call_id"));
             let kind = kind.unwrap_or_else(|| "agent".to_string());
             let status = row_of(&v, "status");
-            // Drawn only when it is a sane amount: a row never grows by hundreds of digits.
-            let sane = |key: &str| v[key].as_f64().filter(|n| (0.0..=999_999.0).contains(n));
-            let secs = sane("duration_secs").map_or(String::new(), |d| format!(" · {d:.0}s"));
-            let cost = sane("cost_usd").map_or(String::new(), |c| {
+            let secs = sane(&v, "duration_secs").map_or(String::new(), |d| format!(" · {d:.0}s"));
+            let cost = sane(&v, "cost_usd").map_or(String::new(), |c| {
                 format!(" · {}", cost_label(Some(c), false))
             });
             let style = if status == "ok" {
@@ -2858,5 +2934,266 @@ mod tests {
             text.contains(&format!("{label} — {reason}")),
             "{code}: label or reason lost across the real wire format: {text}"
         );
+    }
+
+    fn run_states(live: &Live) -> Vec<(&str, &str, bool)> {
+        let runs = live.agent_runs.iter();
+        runs.map(|r| (r.call_id.as_str(), r.state.as_str(), r.running))
+            .collect()
+    }
+
+    /// #468 V9: the `subagent_*` events keep the panel's runs: a start adds one, a progress
+    /// sets its counts and seconds, an end its status and seconds. An event for a run that
+    /// is unknown or already ended changes nothing.
+    #[test]
+    fn agent_runs_follow_the_subagent_events() {
+        let _g = display_test_lock();
+        let mut live = Live::default();
+        let start = |id: &str, kind: &str| {
+            format!(
+                r#"{{"type":"subagent_start","call_id":"{id}","subagent_type":"{kind}","model":"some/model","child_agent_id":"x"}}"#
+            )
+        };
+        line(&start("c1", "Explore"), &mut live);
+        line(&start("c2", "code-reviewer"), &mut live);
+        assert_eq!(
+            run_states(&live),
+            [("c1", "running", true), ("c2", "running", true)]
+        );
+        let first = &live.agent_runs[0];
+        assert_eq!(
+            (first.kind.as_str(), first.model.as_str()),
+            ("Explore", "some/model")
+        );
+        assert_eq!((first.work.as_str(), first.secs), ("", None));
+        let quiet = line(
+            r#"{"type":"subagent_progress","call_id":"c1","state":"running","tools":7,"last_tool_kind":"command","elapsed_secs":12.4}"#,
+            &mut live,
+        );
+        assert!(quiet.is_empty(), "a progress adds no transcript row");
+        let first = &live.agent_runs[0];
+        assert_eq!(
+            (first.work.as_str(), first.secs),
+            ("7 tools · command", Some(12.4))
+        );
+        assert_eq!(live.agent_runs[1].work, "", "only c1 moved");
+        line(
+            r#"{"type":"subagent_progress","call_id":"c2","state":"running","tools":1,"last_tool_kind":"read","elapsed_secs":2}"#,
+            &mut live,
+        );
+        assert_eq!(live.agent_runs[1].work, "1 tool · read");
+        line(
+            r#"{"type":"subagent_end","call_id":"c2","status":"timeout","duration_secs":4.2}"#,
+            &mut live,
+        );
+        assert_eq!(
+            run_states(&live),
+            [("c1", "running", true), ("c2", "timeout", false)]
+        );
+        assert_eq!(live.agent_runs[1].secs, Some(4.2));
+        assert_eq!(
+            live.agent_runs[1].work, "1 tool · read",
+            "the last count is kept"
+        );
+        assert_eq!(
+            live.agents.len(),
+            1,
+            "the strip still counts the running one"
+        );
+        // Nothing reaches an ended or an unknown run, and absurd numbers are not taken.
+        for late in [
+            r#"{"type":"subagent_progress","call_id":"c2","tools":99,"last_tool_kind":"web","elapsed_secs":99}"#,
+            r#"{"type":"subagent_end","call_id":"c2","status":"ok","duration_secs":1}"#,
+            r#"{"type":"subagent_progress","call_id":"nobody","tools":3,"last_tool_kind":"web","elapsed_secs":1}"#,
+            r#"{"type":"subagent_end","call_id":"nobody","status":"ok","duration_secs":1}"#,
+            r#"{"type":"subagent_progress","call_id":"c1","tools":1e300,"last_tool_kind":"web","elapsed_secs":-5}"#,
+            r#"{"type":"subagent_progress","call_id":"c1"}"#,
+        ] {
+            line(late, &mut live);
+        }
+        assert_eq!(
+            run_states(&live),
+            [("c1", "running", true), ("c2", "timeout", false)]
+        );
+        assert_eq!(live.agent_runs[1].secs, Some(4.2));
+        let first = &live.agent_runs[0];
+        assert_eq!(
+            (first.work.as_str(), first.secs),
+            ("7 tools · command", Some(12.4))
+        );
+        set_ascii(true);
+        line(
+            r#"{"type":"subagent_progress","call_id":"c1","tools":8,"last_tool_kind":"edit","elapsed_secs":14}"#,
+            &mut live,
+        );
+        set_ascii(false);
+        assert_eq!(live.agent_runs[0].work, "8 tools - edit");
+        // A new process starts with no runs.
+        line(r#"{"type":"process_start","model":"m"}"#, &mut live);
+        assert!(live.agent_runs.is_empty());
+    }
+
+    /// #468 V9: every running sub-agent is kept and, of the ended ones, the last 20; the
+    /// list stays bounded when a stream never ends its runs.
+    #[test]
+    fn agent_runs_keep_the_running_and_the_last_twenty_ended() {
+        let mut live = Live::default();
+        let start = |n: usize| {
+            format!(
+                r#"{{"type":"subagent_start","call_id":"c{n}","subagent_type":"t","model":"m"}}"#
+            )
+        };
+        for n in 0..30 {
+            line(&start(n), &mut live);
+        }
+        // c0 to c24 end; c25 to c29 keep running.
+        for n in 0..25 {
+            let end = format!(
+                r#"{{"type":"subagent_end","call_id":"c{n}","status":"ok","duration_secs":1}}"#
+            );
+            line(&end, &mut live);
+        }
+        let ids = |live: &Live, running: bool| -> Vec<String> {
+            let of = live.agent_runs.iter().filter(|r| r.running == running);
+            of.map(|r| r.call_id.clone()).collect()
+        };
+        let want =
+            |range: std::ops::Range<usize>| range.map(|n| format!("c{n}")).collect::<Vec<_>>();
+        assert_eq!(ids(&live, false), want(5..25), "the 20 newest ended");
+        assert_eq!(ids(&live, true), want(25..30), "every running one");
+        for n in 100..400 {
+            line(&start(n), &mut live);
+        }
+        assert_eq!(live.agent_runs.len(), 200);
+        assert_eq!(live.agent_runs[199].call_id, "c399");
+    }
+
+    /// #468: a field of a sub-agent event is drawn as one sanitized and scrubbed line.
+    #[test]
+    fn agent_run_text_is_sanitized_and_scrubbed() {
+        let _g = display_test_lock();
+        let mut live = Live::default();
+        let token = format!("sk-ant-{}", "a1B2".repeat(8));
+        let start = serde_json::json!({
+            "type": "subagent_start", "call_id": "c1",
+            "subagent_type": "Ex\u{1b}[31mplore\nsecond", "model": format!("m {token}"),
+        });
+        line(&start.to_string(), &mut live);
+        let progress = serde_json::json!({
+            "type": "subagent_progress", "call_id": "c1", "tools": 2,
+            "last_tool_kind": "web\u{202e}\n⚠️", "elapsed_secs": 1,
+        });
+        line(&progress.to_string(), &mut live);
+        let end = serde_json::json!({
+            "type": "subagent_end", "call_id": "c1", "status": format!("bad\u{7}\n{token}"),
+        });
+        line(&end.to_string(), &mut live);
+        let run = &live.agent_runs[0];
+        assert_eq!(run.kind, "Ex[31mplore");
+        assert_eq!(run.model, "m [REDACTED:api-key]");
+        assert_eq!(run.state, "bad");
+        assert_eq!(run.work, "2 tools · web⟨U+202E⟩");
+        assert_eq!(
+            run.secs,
+            Some(1.0),
+            "an end without seconds keeps the last ones"
+        );
+    }
+
+    /// #468: `process_start.agents` is read like the skills: a plain name, one description
+    /// line, a short source; anything else is not listed.
+    #[test]
+    fn process_start_lists_the_agent_definitions() {
+        let mut live = Live::default();
+        let token = format!("sk-ant-{}", "a1B2".repeat(8));
+        let start = serde_json::json!({
+            "type": "process_start",
+            "skills": [{"name": "hello", "source": "project_commands", "description": "hi"},
+                       {"name": "not plain"}],
+            "agents": [
+                {"name": "Explore", "description": "Search agent\nsecond line", "source": "built-in"},
+                {"name": "code-reviewer", "description": format!("a\u{1b}[31m {token}"), "source": "project"},
+                {"name": "n".repeat(64), "description": "d".repeat(300), "source": "s".repeat(50)},
+                {"name": "Code Reviewer", "description": "a blank in the name"},
+                {"name": "red\u{1b}[31m"},
+                {"name": token},
+                {"name": "", "description": "no name"},
+                {"description": "no name at all"},
+                {"name": 7},
+                "not an object",
+                {"name": "bare"},
+            ],
+        });
+        line(&start.to_string(), &mut live);
+        let listed = |n: &str, d: &str, s: &str| (n.to_string(), d.to_string(), s.to_string());
+        assert_eq!(live.skills, [listed("hello", "hi", "project_commands")]);
+        assert_eq!(live.agent_defs.len(), 4, "{:?}", live.agent_defs);
+        assert_eq!(
+            live.agent_defs[0],
+            listed("Explore", "Search agent", "built-in")
+        );
+        assert_eq!(
+            live.agent_defs[1],
+            listed("code-reviewer", "a[31m [REDACTED:api-key]", "project")
+        );
+        let (name, line_, source) = &live.agent_defs[2];
+        let counts = [name, line_, source].map(|t| t.chars().count());
+        assert_eq!(counts, [64, 200, 24]);
+        assert_eq!(live.agent_defs[3], listed("bare", "", ""));
+        let many: Vec<_> = (0..300)
+            .map(|i| serde_json::json!({"name": format!("a{i}")}))
+            .collect();
+        let start = serde_json::json!({"type": "process_start", "agents": many});
+        line(&start.to_string(), &mut live);
+        assert_eq!(live.agent_defs.len(), 200);
+        assert!(live.skills.is_empty(), "a new start replaces the lists");
+        for none in [
+            r#"{"type":"process_start"}"#,
+            r#"{"type":"process_start","agents":"none"}"#,
+        ] {
+            line(none, &mut live);
+            assert!(live.agent_defs.is_empty(), "{none}");
+        }
+    }
+
+    /// #468: what the panel says about unchecked commands follows `policy`, `bash_override`
+    /// and `confinement_active` as the README defines them; anything else says nothing.
+    #[test]
+    fn process_start_says_when_commands_run_unchecked() {
+        let all = "policy allow-all: commands run without approval";
+        let over = "policy override: commands run unconfined";
+        let confined = "policy override: commands are on, confined";
+        for (fields, want) in [
+            (r#""policy":"headless","confinement_active":true"#, ""),
+            (r#""policy":"headless","confinement_active":false"#, ""),
+            (r#""policy":"allow-all","confinement_active":false"#, all),
+            (
+                r#""policy":"allow-all","confinement_active":true,"bash_override":true"#,
+                all,
+            ),
+            (
+                r#""policy":"headless","confinement_active":false,"bash_override":true"#,
+                over,
+            ),
+            (r#""policy":"headless","bash_override":true"#, over),
+            (
+                r#""policy":"headless","confinement_active":true,"bash_override":true"#,
+                confined,
+            ),
+            (r#""policy":"headless","bash_override":false"#, ""),
+            (r#""policy":"headless","bash_override":"true""#, ""),
+            (r#""policy":"ALLOW-ALL""#, ""),
+            (r#""model":"an older chela""#, ""),
+        ] {
+            let mut live = Live {
+                unconfined: "left from the last start",
+                ..Default::default()
+            };
+            line(
+                &format!(r#"{{"type":"process_start",{fields}}}"#),
+                &mut live,
+            );
+            assert_eq!(live.unconfined, want, "{fields}");
+        }
     }
 }

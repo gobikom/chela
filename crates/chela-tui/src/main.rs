@@ -8,6 +8,7 @@
 mod approval;
 mod events;
 mod input;
+mod panel;
 mod plain;
 mod queue;
 mod scrub;
@@ -54,6 +55,7 @@ keys:
   esc                  cancel the running turn (sends STOP; the queue is kept)
   ctrl+c               cancel while chela works; again within 2 s, or when idle, quit
   ctrl+o               open the last tool output or collapsed diff
+  ctrl+t               work panel: sub-agents and skills (1-4 tab, enter uses a skill, esc closes)
   /                    list commands and skills (tab completes, up/down then enter chooses)
   /help                list keys and commands on screen (answered here, not sent to chela)";
 /// #455: what `/help` prints: the keys, the commands chela understands, and how to get past
@@ -65,6 +67,7 @@ const HELP_ROWS: &[&str] = &[
     "  esc                  cancel the running turn (sends STOP; the queue is kept)",
     "  ctrl+c               cancel while chela works; again within 2 s, or when idle, quit",
     "  ctrl+o               open the last tool output or collapsed diff",
+    "  ctrl+t               work panel: sub-agents and skills (1-4 tab, enter uses a skill, esc closes)",
     "  /                    list commands and skills (tab completes, up/down then enter chooses)",
     "commands:",
     "  /model [--list|<name>]   /retry   /compact [text]   /goal [text]   /skills [prefix]",
@@ -134,15 +137,13 @@ fn paste_settling(app: &App) -> bool {
 fn on_paste(app: &mut App, text: &str) {
     // Every paste, ignored or not, starts the settle window (#1307 review round 3).
     app.last_paste = Some(Instant::now());
-    if app
-        .live
-        .pending_approval
-        .as_ref()
-        .is_some_and(|a| !a.editing)
-    {
+    let card = app.live.pending_approval.as_ref();
+    let card = card.is_some_and(|a| !a.editing);
+    if card || app.panel.is_some() {
         // Each paste is a new act, so it always gets its notice (#968 R5).
         app.last_notice = None;
-        notice(app, "paste ignored while an approval is pending");
+        let hides = ["the work panel is open", "an approval is pending"][usize::from(card)];
+        notice(app, &format!("paste ignored while {hides}"));
         return;
     }
     // The edit changed, so a refusal for it is news again (#979, #983 R1).
@@ -424,6 +425,8 @@ struct App {
     sandboxed: bool,
     /// #467: the slash list's selection, and an Esc that closed it for this draft.
     slash: slash::Slash,
+    /// #468: the work panel, when it is open (ctrl+t). It takes the place of the input box.
+    panel: Option<panel::Panel>,
 }
 
 fn main() {
@@ -500,6 +503,7 @@ fn run(mode: Mode) -> std::io::Result<()> {
         allow_all,
         sandboxed,
         slash: slash::Slash::default(),
+        panel: None,
     };
     let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
     let result = guarded(|| event_loop(&mut terminal, &mut app, &rx, stdin));
@@ -604,8 +608,8 @@ fn event_loop(
     let width = terminal.size()?.width;
     exit_drain(app, rx, width);
     flush(terminal, app)?;
-    if app.slash.shown {
-        app.slash.close(); // #467: the last frame keeps no list rows on screen
+    if app.slash.shown | app.panel.take().is_some() {
+        app.slash.close(); // #467, #468: the last frame keeps no list or panel rows on screen
         terminal.draw(|f| draw(f, app))?;
     }
     Ok(())
@@ -849,7 +853,7 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
     if app.live.pending_approval.is_some() {
         return on_approval_key(k, app);
     }
-    if on_slash_key(k, app) {
+    if on_panel_key(k, app) || on_slash_key(k, app) {
         return Ok(());
     }
     match k.code {
@@ -898,6 +902,40 @@ fn on_slash_key(k: KeyEvent, app: &mut App) -> bool {
         KeyCode::Enter if !k.modifiers.is_empty() || !app.slash.moved => return false,
         KeyCode::Tab | KeyCode::Enter => app.input.set(&format!("/{} ", item.name)),
         _ => return false,
+    }
+    true
+}
+
+/// #468: ctrl+t opens and closes the work panel, and the open panel takes every key
+/// (`true`: this one is taken). 1-4 choose a tab, Up and Down a row, Esc closes; Enter on a
+/// skill closes it with `/name ` as the draft, unless that would replace a draft that is
+/// not a slash word. Any other key does nothing; nothing is written to chela here.
+fn on_panel_key(k: KeyEvent, app: &mut App) -> bool {
+    if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('t') {
+        app.panel = app.panel.is_none().then(panel::Panel::default);
+        return true;
+    }
+    let Some(open) = app.panel.as_mut() else {
+        return false;
+    };
+    let last = open.rows(&app.live).len().saturating_sub(1);
+    let kept = !app.input.is_empty() && slash::typed(app.input.text()).is_none();
+    match k.code {
+        KeyCode::Esc => app.panel = None,
+        KeyCode::Char(c @ '1'..='4') => (open.tab, open.selected) = (c as usize - '1' as usize, 0),
+        KeyCode::Up => open.selected = open.selected.saturating_sub(1),
+        KeyCode::Down => open.selected = (open.selected + 1).min(last),
+        KeyCode::Enter if open.tab == panel::SKILLS && kept => notice(
+            app,
+            "the draft is not empty: send or clear it, then choose the skill",
+        ),
+        KeyCode::Enter if open.tab == panel::SKILLS => {
+            if let Some((name, ..)) = panel::skills(&app.live).get(open.selected) {
+                app.input.set(&format!("/{name} "));
+                app.panel = None;
+            }
+        }
+        _ => {}
     }
     true
 }
@@ -1299,14 +1337,22 @@ fn draw(f: &mut Frame, app: &mut App) {
     // redistributed by the layout solver across strip/input/status.
     // #467: the slash list takes `slash::HEIGHT` rows above an input box of one text row.
     // It has no room over an approval card, or in a viewport shorter than `VIEWPORT_ROWS`.
+    // #468: the work panel takes every row between the strip and the footer. An approval
+    // card closes it, and so does a shorter viewport, where it would hide the draft.
     let card = app.live.pending_approval.is_some();
-    app.slash.hidden = card || f.area().height < VIEWPORT_ROWS;
+    let short = f.area().height < VIEWPORT_ROWS;
+    if (card || short) && app.panel.take().is_some() && !card {
+        notice(app, "the terminal is too short for the work panel");
+    }
+    let work = app.panel.is_some();
+    app.slash.hidden = card || short || work;
     let found = app.slash.open(app.input.text(), &app.live.skills);
     app.slash.shown = !found.is_empty();
-    let (list_height, input_height) = match (card, app.slash.shown) {
-        (true, _) => (0, APPROVAL_CARD_HEIGHT),
-        (false, false) => (0, 5),
-        (false, true) => (slash::HEIGHT, 3),
+    let (list_height, input_height) = match (card, work, app.slash.shown) {
+        (true, ..) => (0, APPROVAL_CARD_HEIGHT),
+        (false, true, _) => (0, VIEWPORT_ROWS - 2),
+        (false, false, false) => (0, 5),
+        (false, false, true) => (slash::HEIGHT, 3),
     };
     let spacer_height = VIEWPORT_ROWS - 1 - list_height - input_height - 1;
     let [strip, list_area, input_area, status, _spacer] = Layout::vertical([
@@ -1438,6 +1484,16 @@ fn draw(f: &mut Frame, app: &mut App) {
     app.refusal = None;
     app.last_notice = None;
 
+    if let Some(open) = app.panel.as_mut() {
+        let count = panel::draw(f, open, &app.live, app.input.text(), input_area);
+        let select = format!("{} select", events::glyph("↑↓", "up/down"));
+        let mut hints = vec![(count.as_str(), 3), (select.as_str(), 4), ("1-4 tab", 5)];
+        if open.tab == panel::SKILLS {
+            hints.push(("enter use skill", 2));
+        }
+        hints.push(("esc close", 0));
+        return draw_footer(f, status, hints);
+    }
     if !found.is_empty() {
         let rows = slash::rows(&found, app.slash.selected, usize::from(list_area.width));
         f.render_widget(Paragraph::new(rows), list_area);
@@ -1470,7 +1526,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     };
     let mode = if app.live_mode { "live" } else { "replay" };
     // BUX-1 P1: (hint, drop rank) in display order; 0 = always kept.
-    let hints: Vec<(&str, u8)> = if app.live.busy {
+    let mut hints: Vec<(&str, u8)> = if app.live.busy {
         let enter = if app.live.input_events {
             "enter queue"
         } else {
@@ -1493,6 +1549,13 @@ fn draw(f: &mut Frame, app: &mut App) {
             .chain(tail)
             .collect()
     };
+    hints.insert(hints.len() - 1, ("ctrl+t work", 9)); // #468: the first hint to go
+    draw_footer(f, status, hints);
+}
+
+/// The footer row: the program's name, then the hints that fit (`footer_hints`).
+fn draw_footer(f: &mut Frame, status: Rect, hints: Vec<(&str, u8)>) {
+    let dim = events::dim();
     let budget = usize::from(status.width).saturating_sub(cells("chela-tui "));
     let status_line = Line::from(vec![
         Span::styled(
@@ -2097,6 +2160,7 @@ mod approval_card_tests {
             allow_all: false,
             sandboxed: false,
             slash: slash::Slash::default(),
+            panel: None,
             card_shown: Some((
                 key,
                 Instant::now()
@@ -3957,6 +4021,7 @@ mod queue_tests {
             "alt+enter steer",
             "ctrl+j newline",
             "/help",
+            "ctrl+t work",
             "ctrl+c×2 quit",
             "ctrl+c quit",
         ];
@@ -3980,7 +4045,7 @@ mod queue_tests {
                         assert!(hints.contains(&part), "{w}: cut hint {part:?} in {row:?}");
                     }
                     if w >= 120 {
-                        let all = if busy { 7 } else { 6 };
+                        let all = if busy { 8 } else { 7 };
                         assert_eq!(rest.split(" · ").count(), all, "{w}: {row:?}");
                     }
                 }
@@ -4007,13 +4072,21 @@ mod queue_tests {
             assert!(app.input.is_empty() && !app.live.busy && !app.quit);
             let rows = pending_text(&app);
             assert_eq!(rows, HELP_ROWS);
-            for needle in ["ctrl+o", "/model", "/steer", "--sandbox workspace-write"] {
+            for needle in [
+                "ctrl+o",
+                "ctrl+t",
+                "/model",
+                "/steer",
+                "--sandbox workspace-write",
+            ] {
                 assert!(rows.iter().any(|r| r.contains(needle)), "{needle}");
             }
         }
         let mut app = new_app(true);
         let footer = |app: &mut App, w| approval_card_tests::row_containing(app, w, "chela-tui");
-        assert!(footer(&mut app, 100).ends_with("· ctrl+j newline · /help · ctrl+c quit"));
+        // #468: the work panel's hint is the first to go, then `/help`.
+        assert!(footer(&mut app, 100).ends_with("· /help · ctrl+t work · ctrl+c quit"));
+        assert!(footer(&mut app, 80).ends_with("· ctrl+j newline · /help · ctrl+c quit"));
         assert!(footer(&mut app, 66).ends_with("· ctrl+j newline · ctrl+c quit"));
     }
 
@@ -5836,7 +5909,7 @@ mod slash_tests {
             ],
         });
         let mut app = app_with(&start.to_string());
-        let names: Vec<&str> = app.live.skills.iter().map(|(n, _)| n.as_str()).collect();
+        let names: Vec<&str> = app.live.skills.iter().map(|(n, ..)| n.as_str()).collect();
         assert_eq!(names, ["evil", "long", "bidi", "number"]);
         assert_eq!(app.live.skills[0].1, "a[31mred key [REDACTED:api-key]");
         assert_eq!(app.live.skills[1].1.chars().count(), 200);
@@ -6139,6 +6212,636 @@ mod slash_tests {
             let (_, viewport) = screen_parts(&mut app, w, h);
             assert!(viewport[2].starts_with("▸ /hello"), "{viewport:?}");
             assert_golden(&format!("slash-open.{w}x{h}.txt"), &screen(&mut app, w, h));
+        }
+    }
+}
+
+/// #468: the work panel, on the real key handler and the real draw.
+#[cfg(test)]
+mod panel_tests {
+    use super::bux_goldens::{assert_golden, screen, screen_parts, SIZES};
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    const START: &str = r#"{"type":"process_start","model":"some/model","input_events":true,
+        "policy":"headless","confinement_active":true,"skills":[
+        {"name":"hello","source":"project_commands","description":"say hello in a fixed format"},
+        {"name":"code-review","source":"user_skills","description":"review the current change"},
+        {"name":"help","source":"project_commands","description":"never listed: the command wins"}],
+        "agents":[
+        {"name":"Explore","description":"Search agent, intended read-only","source":"built-in"},
+        {"name":"code-reviewer","description":"Reviews a change","source":"project"}]}"#;
+    const RUNS: &[&str] = &[
+        r#"{"type":"subagent_start","call_id":"c1","subagent_type":"Explore","model":"some/model"}"#,
+        r#"{"type":"subagent_start","call_id":"c2","subagent_type":"code-reviewer","model":"some/model"}"#,
+        r#"{"type":"subagent_start","call_id":"c3","subagent_type":"Explore","model":"other/model"}"#,
+        r#"{"type":"subagent_progress","call_id":"c2","state":"running","tools":7,"last_tool_kind":"command","elapsed_secs":12.4}"#,
+        r#"{"type":"subagent_end","call_id":"c1","status":"ok","duration_secs":4.2}"#,
+    ];
+    const APPROVAL: &str = r#"{"type":"approval_request","id":"r1","tool":"bash","action":"ls","action_hash":"h","tier":"require_approval","rule":"network","reason":"network call"}"#;
+
+    fn app_with(start: &str) -> App {
+        let mut app = queue_tests::new_app(true);
+        on_line(&mut app, &start.replace('\n', " "), 200);
+        app.pending.clear();
+        app
+    }
+
+    fn key(app: &mut App, code: KeyCode, w: &mut Vec<u8>) {
+        on_key(KeyEvent::new(code, KeyModifiers::NONE), app, Some(w)).unwrap();
+    }
+
+    fn ctrl(app: &mut App, c: char, w: &mut Vec<u8>) {
+        on_key(
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+            app,
+            Some(w),
+        )
+        .unwrap();
+    }
+
+    fn drawn(terminal: &mut Terminal<TestBackend>, app: &mut App) -> Vec<String> {
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let width = usize::from(terminal.backend().buffer().area.width);
+        let cells = &terminal.backend().buffer().content;
+        let row = |r: &[ratatui::buffer::Cell]| r.iter().map(|c| c.symbol()).collect::<String>();
+        cells.chunks(width).map(row).collect()
+    }
+
+    fn viewport(app: &mut App, w: u16) -> Vec<String> {
+        let rows = screen_parts(app, w, 24).1;
+        rows.iter().map(|r| r.trim_end().to_string()).collect()
+    }
+
+    fn notices(app: &App) -> Vec<String> {
+        let row = |l: &events::Logical| l.iter().map(|s| &*s.content).collect::<String>();
+        app.pending.iter().map(row).collect()
+    }
+
+    /// V11: ctrl+t opens the panel in place of the input box, 1-4 choose a tab, Up and
+    /// Down a row, Esc or ctrl+t closes it. The draft is kept, no other key edits it, and
+    /// nothing is written to chela.
+    #[test]
+    fn ctrl_t_opens_tabs_switch_and_esc_closes() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        for line in RUNS {
+            on_line(&mut app, line, 200);
+        }
+        app.pending.clear();
+        app.input.set("draft for later");
+        let closed = viewport(&mut app, 80);
+        assert!(closed[1].starts_with("┌ ❯ ") && closed[2].contains("draft for later"));
+        ctrl(&mut app, 't', &mut w);
+        let rows = viewport(&mut app, 80);
+        assert!(rows[0].contains("idle · 2 agents"), "{rows:?}");
+        assert!(
+            rows[1].starts_with("┌ work [1 Agents] 2 Skills  3 Tasks  4 MCP ─"),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows[2].trim_end_matches('│').trim_end(),
+            "│▸ Explore        other/model  running"
+        );
+        assert_eq!(
+            rows[3].trim_end_matches('│').trim_end(),
+            "│  code-reviewer  some/model   running  7 tools · command  12s"
+        );
+        assert_eq!(
+            rows[4].trim_end_matches('│').trim_end(),
+            "│  Explore        some/model   ok                          4s"
+        );
+        assert!(rows[5].starts_with("│  Explore        definition · built-in  Search agent"));
+        assert!(
+            rows[8].starts_with("└ draft kept: draft for later ─"),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows[9],
+            "chela-tui · 1 of 5 · ↑↓ select · 1-4 tab · esc close"
+        );
+        assert!(
+            !rows.iter().any(|r| r.contains('❯')),
+            "no input box: {rows:?}"
+        );
+        key(&mut app, KeyCode::Down, &mut w);
+        key(&mut app, KeyCode::Down, &mut w);
+        assert!(viewport(&mut app, 80)[4].starts_with("│▸ Explore        some/model   ok"));
+        assert!(viewport(&mut app, 80)[9].contains("3 of 5"));
+        for _ in 0..9 {
+            key(&mut app, KeyCode::Down, &mut w);
+        }
+        let rows = viewport(&mut app, 80);
+        assert!(
+            rows[9].contains("5 of 5"),
+            "the last row stops Down: {rows:?}"
+        );
+        assert!(
+            rows[6].starts_with("│▸ code-reviewer  definition · project"),
+            "{rows:?}"
+        );
+        key(&mut app, KeyCode::Up, &mut w);
+        assert!(viewport(&mut app, 80)[9].contains("4 of 5"));
+        key(&mut app, KeyCode::Char('2'), &mut w);
+        let rows = viewport(&mut app, 80);
+        assert!(
+            rows[1].starts_with("┌ work  1 Agents [2 Skills] 3 Tasks  4 MCP ─"),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows[2].trim_end_matches('│').trim_end(),
+            "│▸ hello        project_commands  say hello in a fixed format"
+        );
+        assert_eq!(
+            rows[3].trim_end_matches('│').trim_end(),
+            "│  code-review  user_skills       review the current change"
+        );
+        assert_eq!(rows[4].trim_end_matches('│').trim_end(), "│");
+        assert_eq!(
+            rows[9],
+            "chela-tui · 1 of 2 · ↑↓ select · 1-4 tab · enter use skill · esc close"
+        );
+        for (tab, name) in [('3', "[3 Tasks]"), ('4', "[4 MCP]")] {
+            key(&mut app, KeyCode::Char(tab), &mut w);
+            let rows = viewport(&mut app, 80);
+            assert!(rows[1].contains(name), "{rows:?}");
+            assert!(rows[2].starts_with("│opens in a later version"), "{rows:?}");
+            assert!(rows[9].contains("0 of 0"), "{rows:?}");
+        }
+        key(&mut app, KeyCode::Char('1'), &mut w);
+        assert!(viewport(&mut app, 80)[1].contains("[1 Agents]"));
+        // No key that is left edits the draft, sends it, or quits.
+        for code in [
+            KeyCode::Char('x'),
+            KeyCode::Char('5'),
+            KeyCode::Char('0'),
+            KeyCode::Enter,
+            KeyCode::Backspace,
+            KeyCode::Tab,
+            KeyCode::Left,
+            KeyCode::Home,
+        ] {
+            key(&mut app, code, &mut w);
+        }
+        ctrl(&mut app, 'd', &mut w);
+        ctrl(&mut app, 'j', &mut w);
+        assert!(app.panel.is_some() && !app.quit);
+        assert_eq!(app.input.text(), "draft for later");
+        key(&mut app, KeyCode::Esc, &mut w);
+        assert!(app.panel.is_none());
+        assert_eq!(
+            viewport(&mut app, 80),
+            closed,
+            "the input box is back as it was"
+        );
+        ctrl(&mut app, 't', &mut w);
+        assert!(app.panel.is_some());
+        ctrl(&mut app, 't', &mut w);
+        assert!(app.panel.is_none(), "ctrl+t closes it too");
+        assert_eq!(app.input.text(), "draft for later");
+        assert!(w.is_empty(), "nothing was written to chela");
+        assert!(app.pending.is_empty() && !app.live.busy);
+        // Closed, the keys are the input box's again.
+        key(&mut app, KeyCode::Char('1'), &mut w);
+        key(&mut app, KeyCode::Up, &mut w);
+        assert_eq!(app.input.text(), "draft for later1");
+    }
+
+    /// The issue: Enter on a skill closes the panel with `/name ` as the draft. It never
+    /// replaces a draft that is not a slash word, and does nothing in the other tabs.
+    #[test]
+    fn enter_on_a_skill_puts_its_name_in_the_draft() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        ctrl(&mut app, 't', &mut w);
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert!(
+            app.panel.is_some() && app.input.is_empty(),
+            "Agents: nothing"
+        );
+        key(&mut app, KeyCode::Char('2'), &mut w);
+        key(&mut app, KeyCode::Down, &mut w);
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert!(app.panel.is_none());
+        assert_eq!(app.input.text(), "/code-review ");
+        assert!(
+            w.is_empty() && app.pending.is_empty(),
+            "the draft is not sent"
+        );
+        // A slash word is replaced, as Tab in the slash list would.
+        app.input.set("/he");
+        ctrl(&mut app, 't', &mut w);
+        key(&mut app, KeyCode::Char('2'), &mut w);
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert_eq!(app.input.text(), "/hello ");
+        assert!(app.panel.is_none());
+        // Any other draft stays, with a notice, and the panel stays open.
+        for kept in ["/hello fix the bug", "a prompt\nof two lines", " "] {
+            app.input.set(kept);
+            ctrl(&mut app, 't', &mut w);
+            key(&mut app, KeyCode::Char('2'), &mut w);
+            key(&mut app, KeyCode::Enter, &mut w);
+            assert_eq!(app.input.text(), kept);
+            assert!(app.panel.is_some(), "{kept:?}");
+            assert_eq!(
+                notices(&app),
+                ["  ↳ the draft is not empty: send or clear it, then choose the skill"]
+            );
+            app.pending.clear();
+            let rows = viewport(&mut app, 80);
+            assert!(rows[8].starts_with("└ draft kept: "), "{rows:?}");
+            key(&mut app, KeyCode::Esc, &mut w);
+        }
+        // No skills: Enter has nothing to choose.
+        let mut app = app_with(r#"{"type":"process_start","input_events":true}"#);
+        ctrl(&mut app, 't', &mut w);
+        key(&mut app, KeyCode::Char('2'), &mut w);
+        let rows = viewport(&mut app, 80);
+        assert!(
+            rows[2].starts_with("│no skills in this session"),
+            "{rows:?}"
+        );
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert!(app.panel.is_some() && app.input.is_empty());
+        key(&mut app, KeyCode::Char('1'), &mut w);
+        let rows = viewport(&mut app, 80);
+        assert!(
+            rows[2].starts_with("│no sub-agents and no agent definitions in this session"),
+            "{rows:?}"
+        );
+        assert!(w.is_empty());
+    }
+
+    /// ctrl+c and ctrl+o keep their meaning while the panel is open; Esc closes the panel
+    /// and does not cancel the running turn.
+    #[test]
+    fn open_panel_leaves_ctrl_c_and_ctrl_o_alone() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        app.live.busy = true;
+        ctrl(&mut app, 't', &mut w);
+        key(&mut app, KeyCode::Esc, &mut w);
+        assert!(
+            app.panel.is_none() && w.is_empty(),
+            "esc closed the panel only"
+        );
+        ctrl(&mut app, 't', &mut w);
+        app.live.last_output = Some(vec![vec![Span::raw("kept output")]]);
+        ctrl(&mut app, 'o', &mut w);
+        assert_eq!(notices(&app), ["kept output"]);
+        assert!(app.panel.is_some());
+        ctrl(&mut app, 'c', &mut w);
+        assert_eq!(
+            String::from_utf8_lossy(&w),
+            "STOP\n",
+            "ctrl+c cancels the turn"
+        );
+        assert!(app.panel.is_some() && !app.quit);
+        ctrl(&mut app, 'c', &mut w);
+        assert!(app.quit, "again within the window quits");
+    }
+
+    /// V13: in a viewport shorter than `VIEWPORT_ROWS` the panel would hide the draft and
+    /// show no row of its own, so it does not open (or closes) with a notice.
+    #[test]
+    fn short_terminal_opens_no_panel_and_keeps_the_draft() {
+        let _g = events::display_test_lock();
+        for (w, h) in [(80, 9), (40, 8), (80, 5), (20, 3)] {
+            let (mut app, mut out) = (app_with(START), Vec::new());
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            app.input.set("my draft");
+            let before = drawn(&mut terminal, &mut app);
+            ctrl(&mut app, 't', &mut out);
+            let rows = drawn(&mut terminal, &mut app);
+            assert!(app.panel.is_none(), "{w}x{h}");
+            assert_eq!(
+                rows, before,
+                "{w}x{h}: the frame is the one without a panel"
+            );
+            assert!(h < 8 || rows[2].contains("my draft"), "{w}x{h}: {rows:?}");
+            assert_eq!(
+                notices(&app),
+                ["  ↳ the terminal is too short for the work panel"],
+                "{w}x{h}"
+            );
+            // The keys are the input box's: nothing was swallowed by a hidden panel.
+            key(&mut app, KeyCode::Char('!'), &mut out);
+            assert_eq!(app.input.text(), "my draft!");
+            // Each try says so again.
+            ctrl(&mut app, 't', &mut out);
+            drawn(&mut terminal, &mut app);
+            assert_eq!(notices(&app).len(), 2, "{w}x{h}");
+        }
+        // Open, then the terminal shrinks: it closes on the next frame, with the notice.
+        let (mut app, mut out) = (app_with(START), Vec::new());
+        app.input.set("my draft");
+        ctrl(&mut app, 't', &mut out);
+        let mut tall = Terminal::new(TestBackend::new(80, VIEWPORT_ROWS)).unwrap();
+        assert!(drawn(&mut tall, &mut app)[1].starts_with("┌ work "));
+        assert!(app.panel.is_some() && app.pending.is_empty());
+        let mut short = Terminal::new(TestBackend::new(80, VIEWPORT_ROWS - 1)).unwrap();
+        let rows = drawn(&mut short, &mut app);
+        assert!(app.panel.is_none());
+        assert!(
+            rows[1].starts_with("┌ ❯ ") && rows[2].contains("my draft"),
+            "{rows:?}"
+        );
+        assert_eq!(notices(&app).len(), 1);
+    }
+
+    /// V14, AC3: an approval request that arrives while the panel is open takes the screen
+    /// and the keys; the panel is closed and stays closed after the answer.
+    #[test]
+    fn approval_request_closes_the_panel_and_takes_the_keys() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        app.input.set("my draft");
+        ctrl(&mut app, 't', &mut w);
+        key(&mut app, KeyCode::Char('2'), &mut w);
+        assert!(viewport(&mut app, 80)[1].contains("[2 Skills]"));
+        on_line(&mut app, APPROVAL, 200);
+        app.pending.clear();
+        let rows = viewport(&mut app, 80);
+        assert!(app.panel.is_none(), "the frame with the card closed it");
+        let panel_row = |r: &String| r.contains("┌ work") || r.contains("Skills");
+        assert!(!rows.iter().any(panel_row), "{rows:?}");
+        assert!(rows[1].contains("approval needed"), "{rows:?}");
+        assert!(app.card_fits, "the whole card is on screen: {rows:?}");
+        // ctrl+t and the panel's keys do not reach a panel while the card is up.
+        ctrl(&mut app, 't', &mut w);
+        key(&mut app, KeyCode::Char('1'), &mut w);
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert!(app.panel.is_none() && app.live.pending_approval.is_some());
+        let rows = viewport(&mut app, 80);
+        assert!(!rows.iter().any(|r| r.contains("Skills")), "{rows:?}");
+        key(&mut app, KeyCode::Char('n'), &mut w);
+        assert!(app.live.pending_approval.is_none(), "n reached the card");
+        let rows = viewport(&mut app, 80);
+        assert!(app.panel.is_none());
+        assert!(
+            rows[1].starts_with("┌ ❯ ") && rows[2].contains("my draft"),
+            "{rows:?}"
+        );
+        // A key read before any frame drew the card still goes to the card, not the panel.
+        ctrl(&mut app, 't', &mut w);
+        on_line(&mut app, APPROVAL, 200);
+        key(&mut app, KeyCode::Char('2'), &mut w);
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert_eq!(app.input.text(), "my draft");
+        assert_eq!(
+            app.panel.as_ref().map(|p| p.tab),
+            Some(0),
+            "no key reached it"
+        );
+        assert!(app.live.pending_approval.is_some());
+        viewport(&mut app, 80);
+        assert!(app.panel.is_none());
+        assert!(w.is_empty());
+    }
+
+    /// V14: a paste while the panel is open is ignored with a notice, each time; the same
+    /// paste after it closes lands in the draft as before.
+    #[test]
+    fn paste_is_ignored_while_the_panel_is_open() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        app.input.set("my draft");
+        ctrl(&mut app, 't', &mut w);
+        key(&mut app, KeyCode::Char('2'), &mut w);
+        for _ in 0..2 {
+            on_paste(&mut app, "2\n/hello\n");
+        }
+        assert_eq!(app.input.text(), "my draft");
+        assert_eq!(
+            app.panel.as_ref().map(|p| (p.tab, p.selected)),
+            Some((1, 0))
+        );
+        let ignored = "  ↳ paste ignored while the work panel is open";
+        assert_eq!(notices(&app), [ignored, ignored]);
+        assert!(w.is_empty());
+        key(&mut app, KeyCode::Esc, &mut w);
+        on_paste(&mut app, " pasted");
+        assert_eq!(app.input.text(), "my draft pasted");
+        // The card's own notice is unchanged.
+        let mut app = app_with(START);
+        on_line(&mut app, APPROVAL, 200);
+        app.pending.clear();
+        on_paste(&mut app, "y");
+        assert_eq!(
+            notices(&app),
+            ["  ↳ paste ignored while an approval is pending"]
+        );
+    }
+
+    /// The slash list has no room while the panel is open, and is back when it closes.
+    #[test]
+    fn slash_list_waits_while_the_panel_is_open() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        app.input.set("/he");
+        assert!(viewport(&mut app, 80)[4].contains("tab complete"));
+        ctrl(&mut app, 't', &mut w);
+        let rows = viewport(&mut app, 80);
+        assert!(!rows.iter().any(|r| r.contains("tab complete")), "{rows:?}");
+        assert!(!app.slash.shown);
+        key(&mut app, KeyCode::Tab, &mut w);
+        assert_eq!(app.input.text(), "/he", "the hidden list takes no key");
+        key(&mut app, KeyCode::Esc, &mut w);
+        assert!(viewport(&mut app, 80)[4].contains("tab complete"));
+        assert_eq!(app.input.text(), "/he");
+    }
+
+    /// PR 1's facts: a session whose commands run unchecked says so on the panel's first
+    /// row, in both tabs; a confined headless session shows no such row.
+    #[test]
+    fn panel_marks_a_session_whose_commands_run_unchecked() {
+        let _g = events::display_test_lock();
+        let mut w = Vec::new();
+        for (fields, mark) in [
+            (
+                r#""policy":"allow-all","confinement_active":false"#,
+                "│⚠ policy allow-all: commands run without approval",
+            ),
+            (
+                r#""policy":"headless","confinement_active":false,"bash_override":true"#,
+                "│⚠ policy override: commands run unconfined",
+            ),
+            (
+                r#""policy":"headless","confinement_active":true,"bash_override":true"#,
+                "│⚠ policy override: commands are on, confined",
+            ),
+        ] {
+            let start = START.replace(r#""policy":"headless","confinement_active":true"#, fields);
+            let mut app = app_with(&start);
+            for tab in ['1', '2', '3'] {
+                ctrl(&mut app, 't', &mut w);
+                key(&mut app, KeyCode::Char(tab), &mut w);
+                let rows = viewport(&mut app, 80);
+                assert!(rows[2].starts_with(mark), "{tab}: {rows:?}");
+                assert!(rows[3].len() > 3, "the rows follow it: {rows:?}");
+                ctrl(&mut app, 't', &mut w);
+            }
+            events::set_ascii(true);
+            ctrl(&mut app, 't', &mut w);
+            let rows = viewport(&mut app, 80);
+            events::set_ascii(false);
+            assert!(rows[2].contains("! policy "), "{rows:?}");
+            // A narrow terminal cuts the mark with an ellipsis, never silently.
+            let rows = viewport(&mut app, 30);
+            assert!(
+                rows[2].starts_with("│⚠ policy ") && rows[2].contains('…'),
+                "{rows:?}"
+            );
+        }
+        let mut app = app_with(START);
+        ctrl(&mut app, 't', &mut w);
+        let rows = viewport(&mut app, 80);
+        assert!(!rows.iter().any(|r| r.contains('⚠')), "{rows:?}");
+        assert!(rows[2].starts_with("│▸ Explore"), "{rows:?}");
+    }
+
+    /// PR 2's two failed rounds, on the panel: Thai with sara am and emoji with U+FE0F in
+    /// a description, a name or a model are drawn in the approval card's form, every cell
+    /// holds what the program thinks it holds, and closing the panel leaves no cell behind.
+    #[test]
+    fn thai_and_emoji_rows_leave_no_cell_behind() {
+        let _g = events::display_test_lock();
+        let start = serde_json::json!({
+            "type": "process_start", "input_events": true,
+            "skills": [
+                {"name": "th-clean", "source": "project", "description": "ทำความสะอาด build แล้วรันคำสั่ง test"},
+                {"name": "deploy", "source": "user", "description": "⚠️ production ❤️ ask first 1️⃣"},
+            ],
+            "agents": [
+                {"name": "helper", "source": "project", "description": "คำอธิบาย ⚠️ ระวัง"},
+            ],
+        });
+        let run = serde_json::json!({
+            "type": "subagent_start", "call_id": "c1",
+            "subagent_type": "ทำงาน ❤️", "model": "น้ำ/model",
+        });
+        for width in [40, 80, 100, 120] {
+            let (mut app, mut w) = (app_with(&start.to_string()), Vec::new());
+            on_line(&mut app, &run.to_string(), 200);
+            app.pending.clear();
+            app.input.set("ทำ draft");
+            let mut terminal = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+            let closed = drawn(&mut terminal, &mut app);
+            ctrl(&mut app, 't', &mut w);
+            let agents = drawn(&mut terminal, &mut app);
+            assert!(
+                agents[2].starts_with("│▸ ทํางาน ⟨U+2764⟩⟨U+FE0F⟩  น้ํา/model  r"),
+                "{agents:?}"
+            );
+            assert!(
+                agents[3].starts_with("│  helper  definition · project  คําอธิ"),
+                "{agents:?}"
+            );
+            assert!(
+                agents[8].starts_with("└ draft kept: ทํา draft ─"),
+                "{agents:?}"
+            );
+            key(&mut app, KeyCode::Char('2'), &mut w);
+            let skills = drawn(&mut terminal, &mut app);
+            assert!(
+                skills[2].starts_with("│▸ th-clean  project  ทําความสะอาด bui"),
+                "{skills:?}"
+            );
+            assert!(
+                skills[3].starts_with("│  deploy    user     ⟨U+26A0⟩⟨U+FE0F⟩"),
+                "{skills:?}"
+            );
+            if width >= 80 {
+                assert!(agents[2].contains("  running"), "{agents:?}");
+                assert!(
+                    agents[3].contains("คําอธิบาย ⟨U+26A0⟩⟨U+FE0F⟩ ระวัง"),
+                    "{agents:?}"
+                );
+                assert!(skills[2].contains("แล้วรันคําสั่ง test"), "{skills:?}");
+                let keycap = "⟨U+2764⟩⟨U+FE0F⟩ ask first 1⟨U+FE0F⟩⟨U+20E3⟩";
+                assert!(width < 100 || skills[3].contains(keycap), "{skills:?}");
+            }
+            for row in agents.iter().chain(&skills) {
+                assert!(
+                    !row.contains('\u{E33}') && !row.contains('\u{FE0F}'),
+                    "{row:?}"
+                );
+                assert_eq!(cells(row), usize::from(width), "{row:?}");
+            }
+            key(&mut app, KeyCode::Esc, &mut w);
+            assert_eq!(
+                drawn(&mut terminal, &mut app),
+                closed,
+                "a cell was left behind"
+            );
+            let mut fresh = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+            assert_eq!(drawn(&mut fresh, &mut app), closed);
+        }
+    }
+
+    /// The panel never pushes a row out of the viewport: strip, panel and footer are on
+    /// screen at every width, in both glyph modes, and no row is wider than the terminal.
+    #[test]
+    fn open_panel_fits_every_width() {
+        let _g = events::display_test_lock();
+        for ascii in [false, true] {
+            events::set_ascii(ascii);
+            for width in [1, 2, 3, 10, 20, 40, 59, 80, 200] {
+                for tab in ['1', '2', '3', '4'] {
+                    let (mut app, mut w) = (app_with(START), Vec::new());
+                    for line in RUNS {
+                        on_line(&mut app, line, 200);
+                    }
+                    app.input.set("draft");
+                    ctrl(&mut app, 't', &mut w);
+                    key(&mut app, KeyCode::Char(tab), &mut w);
+                    let mut terminal =
+                        Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+                    let rows = drawn(&mut terminal, &mut app);
+                    assert_eq!(rows.len(), usize::from(VIEWPORT_ROWS));
+                    assert!(app.panel.is_some());
+                    for row in &rows {
+                        assert_eq!(cells(row), usize::from(width), "{width}: {row:?}");
+                    }
+                    if width >= 40 {
+                        assert!(rows[0].contains("idle"), "{rows:?}");
+                        assert!(rows[1].contains("work"), "{rows:?}");
+                        assert!(rows[9].starts_with("chela-tui"), "{rows:?}");
+                        assert!(rows[9].trim_end().ends_with("esc close"), "{rows:?}");
+                    }
+                }
+            }
+        }
+        events::set_ascii(false);
+    }
+
+    /// V12: the two tabs as a whole screen, at both sizes.
+    #[test]
+    fn g_panel_agents_and_skills() {
+        let _g = events::display_test_lock();
+        for (w, h) in SIZES {
+            let (mut app, mut out) = (app_with(START), Vec::new());
+            on_line(&mut app, r#"{"type":"message","text":"Ready."}"#, 200);
+            for line in RUNS {
+                on_line(&mut app, line, 200);
+            }
+            ctrl(&mut app, 't', &mut out);
+            key(&mut app, KeyCode::Down, &mut out);
+            let (_, viewport) = screen_parts(&mut app, w, h);
+            assert!(viewport[3].starts_with("│▸ code-reviewer"), "{viewport:?}");
+            assert_golden(
+                &format!("panel-agents.{w}x{h}.txt"),
+                &screen(&mut app, w, h),
+            );
+            key(&mut app, KeyCode::Char('2'), &mut out);
+            app.input.set("draft for later");
+            let (_, viewport) = screen_parts(&mut app, w, h);
+            assert!(viewport[2].starts_with("│▸ hello"), "{viewport:?}");
+            assert_golden(
+                &format!("panel-skills.{w}x{h}.txt"),
+                &screen(&mut app, w, h),
+            );
         }
     }
 }
