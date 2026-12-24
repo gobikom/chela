@@ -1,0 +1,3 @@
+# chela#44 PR-1: rule A (a key in the shared credential set owns its value at any length, Rules::New only). chela-transport 10983 -> 11053 for the AUTH_PARAM_A pattern + index, its base_spans branch and the rule_a_value helper. Measured via scripts/loc-gate.sh.
+[budgets]
+chela-transport = 70

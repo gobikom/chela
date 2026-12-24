@@ -1,0 +1,166 @@
+//! chela#44 rule A through every display sink of [`SecretRedactor`]: over generated inputs,
+//! (S) no sink shows a byte main's rules hide, and (A) a value a key in the shared credential
+//! set owns is hidden whatever its length. Seeds and runs from `CHELA_SUPERSET_SEEDS` /
+//! `CHELA_SUPERSET_RUNS` (default one seed, 400 runs).
+
+use chela_context::redactor::SecretRedactor;
+use chela_transport::scrub::{only_rules, Only};
+use std::collections::HashMap;
+
+/// Visible text of a sink result: its markers dropped.
+fn bare(t: &str) -> String {
+    let mut out = String::new();
+    let mut rest = t;
+    while let Some(at) = rest.find("[REDACTED:") {
+        out.push_str(&rest[..at]);
+        match rest[at..].find(']') {
+            Some(end) => rest = &rest[at + end + 1..],
+            None => {
+                rest = &rest[at..];
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `head` shows no byte `main` hides: its visible text is part of main's, in order.
+fn hides_what_main_hides(main: &str, head: &str) -> bool {
+    let mut m = bare(main).chars().collect::<Vec<_>>().into_iter();
+    bare(head).chars().all(|c| m.any(|d| d == c))
+}
+
+/// One generated input and the planted value a key in N owns (outside the exception set).
+fn generate(next: &mut impl FnMut(usize) -> usize) -> (String, Option<String>) {
+    const KEYS: [&str; 14] = [
+        "token",
+        "TOKEN",
+        "secret",
+        "pwd",
+        "api_key",
+        "apikey",
+        "api-key",
+        "password",
+        "passphrase",
+        "x_signature",
+        "db_password",
+        "build_token",
+        "client_secret",
+        "db.secret",
+    ];
+    const DECOYS: [&str; 5] = [
+        "token_count",
+        "tokens",
+        "api_key_env",
+        "retry",
+        "secret_name",
+    ];
+    const BEFORE: [&str; 9] = [
+        "",
+        "x ",
+        "export ",
+        "?a=1&",
+        "{\"cmd\":\"",
+        "\n",
+        "\\n",
+        "[REDACTED:x] ",
+        "\t",
+    ];
+    const AFTER: [&str; 9] = [
+        "",
+        " ",
+        "  # keep",
+        "&b=2",
+        ";echo ok",
+        "\n",
+        "\"}",
+        " cmd",
+        "\u{b}next",
+    ];
+    const ALPHA: &[u8] = b"QVXJZ";
+    let value: String = (0..1 + next(40))
+        .map(|_| ALPHA[next(ALPHA.len())] as char)
+        .collect();
+    let decoy = next(5) == 0;
+    let key = if decoy {
+        DECOYS[next(DECOYS.len())]
+    } else {
+        KEYS[next(KEYS.len())]
+    };
+    let (form, planted) = match next(8) {
+        0 => (format!("\"{key}\":\"{value}\""), true),
+        1 => (format!("{key}: \"{value}\""), true),
+        2 => (format!("{key}='{value}'"), true),
+        3 => (format!("{key} = {value}"), false),
+        4 => (format!("{key}: {value}"), false),
+        _ => (format!("{key}={value}"), true),
+    };
+    let text = format!(
+        "{}{form}{}",
+        BEFORE[next(BEFORE.len())],
+        AFTER[next(AFTER.len())]
+    );
+    (text, (planted && !decoy).then_some(value))
+}
+
+#[test]
+fn a44_every_sink_is_a_superset_of_main_and_hides_short_values() {
+    let redactor = SecretRedactor::new(&HashMap::new());
+    type SinkFn = fn(&SecretRedactor, &str) -> String;
+    let sinks: [(&str, SinkFn); 5] = [
+        ("display", |r, t| r.redact_for_display(t)),
+        ("display_json", |r, t| r.redact_for_display_json(t)),
+        ("display_safe", |r, t| r.display_safe(t)),
+        ("one_line_safe", |r, t| r.one_line_safe(t)),
+        ("separated", |r, t| r.redact_separated(t)),
+    ];
+    let seeds: Vec<u64> = std::env::var("CHELA_SUPERSET_SEEDS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![44]);
+    let runs: usize = std::env::var("CHELA_SUPERSET_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(400);
+    let (mut total, mut planted, mut superset_fail, mut leaks) = (0, 0, 0, 0);
+    for seed in seeds {
+        let mut state = seed;
+        let mut next = move |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % n as u64) as usize
+        };
+        for _ in 0..runs {
+            let (text, value) = generate(&mut next);
+            total += 1;
+            planted += usize::from(value.is_some());
+            for (name, sink) in sinks {
+                let main = only_rules(Only::Main, || sink(&redactor, &text));
+                let head = sink(&redactor, &text);
+                if !hides_what_main_hides(&main, &head) {
+                    superset_fail += 1;
+                    eprintln!("SUPERSET {name} {text:?}: main {main:?} / head {head:?}");
+                }
+                if value
+                    .as_ref()
+                    .is_some_and(|v| bare(&head).contains(v.as_str()))
+                {
+                    leaks += 1;
+                    eprintln!("LEAK {name} {text:?} -> {head:?}");
+                }
+            }
+        }
+    }
+    eprintln!(
+        "a44 sinks: {total} inputs x 5 sinks, {planted} planted, {superset_fail} superset \
+         failures, {leaks} leaks"
+    );
+    assert_eq!(superset_fail, 0);
+    assert_eq!(leaks, 0);
+    assert!(
+        planted * 2 > total,
+        "too few planted rows: {planted}/{total}"
+    );
+}
