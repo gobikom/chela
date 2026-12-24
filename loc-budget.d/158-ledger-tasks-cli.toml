@@ -1,0 +1,4 @@
+# chela#158 (items 81.2, 87.1, 87.2, 87.L3, c1.3): DuplicateInBatch variant, task_cwd scope read, stat-error and pre-1970 clock handling. Measured with scripts/loc-gate.sh on base 26d4d27b plus this change: chela-context 13037 to 13052, chela 27395 to 27427.
+[budgets]
+chela-context = 15
+chela = 32

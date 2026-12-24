@@ -155,6 +155,9 @@ pub enum LedgerError {
     DedupeConflict {
         id: i64,
     },
+    /// The same `(cwd, queue, dedupe_key)` identity appears twice in one batch. No row is
+    /// named: the batch is rolled back, so a row it created does not outlive the error.
+    DuplicateInBatch,
     /// Item `index` of a batch failed; the whole batch was rolled back.
     Batch {
         index: usize,
@@ -202,6 +205,10 @@ impl Display for LedgerError {
             Self::DedupeConflict { id } => write!(
                 f,
                 "ledger: key already used by row {id} with a different spec, batch, max_attempts or kind"
+            ),
+            Self::DuplicateInBatch => write!(
+                f,
+                "ledger: the same cwd, queue and key appear twice in one batch"
             ),
             Self::Batch { index, source } => {
                 write!(f, "ledger: batch item {index} failed: {source}")
@@ -272,6 +279,7 @@ impl LedgerError {
             | Self::InvalidTransition { .. }
             | Self::LiveLease { .. }
             | Self::DedupeConflict { .. }
+            | Self::DuplicateInBatch
             | Self::InvalidSpec(_)
             | Self::SpecTooLarge
             | Self::InvalidTtl
@@ -693,11 +701,7 @@ impl<'a> Ledger<'a> {
             let cwd = canon_str(&t.cwd).map_err(fail)?;
             if let Some(key) = t.dedupe_key.as_deref() {
                 if !seen.insert((cwd.0.clone(), t.queue.clone(), key.to_owned())) {
-                    // The first occurrence was inserted or reused above, so the row exists.
-                    let found = prior(&tx, &cwd, &t.queue, key)
-                        .and_then(|p| p.ok_or(LedgerError::NotFound));
-                    let id = found.map_err(fail)?.0;
-                    return Err(fail(LedgerError::DedupeConflict { id }));
+                    return Err(fail(LedgerError::DuplicateInBatch));
                 }
             }
             out.push(intake_one(&tx, &cwd, t, actor, now).map_err(fail)?);
@@ -1590,6 +1594,16 @@ pub fn get(db: &Connection, id: i64) -> Result<Option<TaskRow>, LedgerError> {
     Ok(db.query_row(&sql, [id], task_row).optional()?)
 }
 
+/// Only the `cwd` of task `id`, so a caller can check scope before any other column is
+/// decoded; `Ok(None)` for an unknown id.
+pub fn task_cwd(db: &Connection, id: i64) -> Result<Option<String>, LedgerError> {
+    Ok(db
+        .query_row("SELECT cwd FROM ledger_tasks WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+
 /// Tasks matching every `Some` filter, newest first, at most `limit` (1 to 1000; a limit outside
 /// it is `InvalidSpec`, never silently clamped).
 pub fn list(db: &Connection, f: &ListFilter) -> Result<Vec<TaskRow>, LedgerError> {
@@ -1697,7 +1711,8 @@ pub struct QueueDigest {
 }
 
 impl QueueDigest {
-    /// Sanitized, at most 64 chars; a name that sanitizing changed ends in `~`.
+    /// Sanitized, at most 64 chars of the name; a name that sanitizing changed or cut ends in
+    /// `~` plus an 8-hex fingerprint, so the text is at most 73 chars (`MAX_QUEUE_CHARS + 9`).
     pub fn queue(&self) -> &str {
         &self.queue
     }
@@ -1718,7 +1733,8 @@ impl QueueDigest {
     pub fn leased_no_expiry(&self) -> u64 {
         self.leased_no_expiry
     }
-    /// Blocked tasks in id order: `(id, sanitized reason)`.
+    /// Blocked tasks in id order: `(id, sanitized reason)`. A reason is at most 500 chars, 509
+    /// (`MAX_REASON_CAP + 9`) when sanitizing changed or cut it and a `~` fingerprint was added.
     pub fn blocked(&self) -> &[(i64, String)] {
         &self.blocked
     }
@@ -3518,7 +3534,13 @@ mod tests {
         match r {
             Err(LedgerError::Batch { index, source }) => {
                 assert_eq!(index, 1);
-                assert!(matches!(*source, LedgerError::DedupeConflict { .. }));
+                assert!(matches!(*source, LedgerError::DuplicateInBatch));
+                // An identical pair is not "a different spec"; no row id is named.
+                let said = source.to_string();
+                assert!(
+                    !said.contains("different") && !said.contains("row "),
+                    "{said}"
+                );
             }
             other => panic!("{other:?}"),
         }
@@ -6776,7 +6798,7 @@ mod tests {
         let r = batch(&mut db, &both);
         assert!(matches!(
             r,
-            Err(LedgerError::Batch { index: 1, source }) if matches!(*source, LedgerError::DedupeConflict { id } if id == first.id)
+            Err(LedgerError::Batch { index: 1, source }) if matches!(*source, LedgerError::DuplicateInBatch)
         ));
         assert_eq!(counts(&db), (1, 1));
     }
@@ -7588,7 +7610,8 @@ mod tests {
     /// I-digest-bounded (chela#165 R1): a database opened at a non-UTF-8 path is memoized like
     /// any other file path (`Connection::path()` returns Option<&str> and loses it, which made
     /// every digest rescan). In-memory and non-UTF-8 must not collapse into one case.
-    #[cfg(unix)]
+    // Linux only: macOS APFS refuses a non-UTF-8 file name (EILSEQ), so the file cannot exist.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn non_utf8_db_path_is_memoized() {
         use std::os::unix::ffi::OsStringExt;
