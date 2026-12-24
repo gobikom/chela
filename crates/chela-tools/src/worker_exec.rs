@@ -527,9 +527,8 @@ fn run_dispatch<K: ExecKind>(run: Run<K>) -> WorkerResult {
         }
         Err(error) => {
             let message = match &error {
-                SpawnError::Io(io)
-                    if io.kind() == std::io::ErrorKind::Interrupted && shutdown() =>
-                {
+                // chela#105: only the closure's own cancel, never an OS `Interrupted`.
+                SpawnError::Cancelled if shutdown() => {
                     chela_providers::process_group::shutdown_refusal().to_string()
                 }
                 other => other.to_string(),
