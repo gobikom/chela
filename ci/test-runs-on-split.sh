@@ -102,19 +102,42 @@ if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ]; then
   shadow=$(mktemp -d "${TMPDIR:-/tmp}/runs-on-split-shadow.XXXXXX")
   trap 'rm -rf "$shadow"' EXIT
   cp -R .github ci scripts Cargo.toml "$shadow/"
+  # the copy has no .git: G16 reads the tracked tree from this list (`git ls-files -z` of the real repo)
+  git ls-files -z > "$shadow/.tracked-list"
   for d in "$shadow" "$shadow/ci" "$shadow/scripts"; do
     for m in json yaml re hashlib copy glob os sitecustomize; do
       printf 'import sys\nprint("RUNS-ON-SPLIT SHADOWED: %s.py ran")\nsys.exit(0)\n' "$m" > "$d/$m.py"
     done
   done
   rc=0
-  out=$(cd "$shadow" && RUNS_ON_SPLIT_SHADOW_CHILD=1 bash ci/test-runs-on-split.sh 2>&1) || rc=$?
+  out=$(cd "$shadow" && RUNS_ON_SPLIT_SHADOW_CHILD=1 RUNS_ON_SPLIT_TRACKED_LIST="$shadow/.tracked-list" bash ci/test-runs-on-split.sh 2>&1) || rc=$?
   if [ "$rc" -ne 0 ] || grep -q 'SHADOWED' <<<"$out" || ! grep -q '^RUNS-ON-SPLIT ok: Invariant holds' <<<"$out"; then
     echo "RUNS-ON-SPLIT FAIL: M274 the run in a scratch copy with planted module shadows did not reach the ok line (exit $rc):"
     printf '%s\n' "$out" | tail -5
     exit 1
   fi
   echo "RUNS-ON-SPLIT ok:   M274 planted json/yaml/re/... .py in the root, ci/ and scripts/ change nothing"
+
+  # M306 (#164 chela#516 A2-M1): G16 classifies against the TRACKED tree. A scratch git repo holds the
+  # tracked files; an untracked `target/` directory and untracked files named like words of a ci.yml
+  # run: (build, check, test, part) sit beside them. They are not in the checkout CI sees, so the run
+  # must still reach the ok line. (Red on base: lexists matched them, "cannot classify 'target'".)
+  untracked=$(mktemp -d "${TMPDIR:-/tmp}/runs-on-split-untracked.XXXXXX")
+  trap 'rm -rf "$shadow" "$untracked"' EXIT
+  cp -R .github ci scripts Cargo.toml "$untracked/"
+  git -C "$untracked" init -q
+  git -C "$untracked" add -A
+  mkdir "$untracked/target" "$untracked/vendor"
+  : > "$untracked/target/debug.log"
+  for w in build check test part parts step run; do : > "$untracked/$w"; done
+  rc=0
+  out=$(cd "$untracked" && RUNS_ON_SPLIT_SHADOW_CHILD=1 bash ci/test-runs-on-split.sh 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ] || ! grep -q '^RUNS-ON-SPLIT ok: Invariant holds' <<<"$out"; then
+    echo "RUNS-ON-SPLIT FAIL: M306 an untracked target/ and untracked files named like ci.yml words made the run fail (exit $rc):"
+    printf '%s\n' "$out" | tail -5
+    exit 1
+  fi
+  echo "RUNS-ON-SPLIT ok:   M306 an untracked target/ directory and untracked files change nothing"
 fi
 
 python3 - <<'PY'
@@ -374,6 +397,7 @@ STEP_PINS_CHECK = {
     'runs-on split self-test (CI-HOSTED)': '0370048a282a2f781008966521e7e373a4198e45551ec98ecd5438eb9e7b822b',
     'release workflow shape self-test (chela#272)': '6d0265060a56fe0a4e1f1376afc52207ab59ae59b2b04e4638d331fe4c21d04d',
     'release-publish self-test (chela#272)': '9732061635afdfc989a717af5a27d91089c3de1ee47e375d330397d8df17dc7e',
+    'portability summary self-test (chela#164)': 'e85cd093d3e1c1f9a23f11773fe010191617fe217dc1c43c5fd673a7b8a25884',
     'ci-provision self-test (CI-HOSTED)': 'e81940dba0b1abb0ca2640ec7c1affe3d26b51e922542255830d40b2128da2cb',
     'ci-test-parts self-test (chela#43)': 'a253b545b9e639435a22996594a05bf8c3402bcfe8e5a51c84da419c56adafc7',
     'gate-dependency self-test': 'ec9ccee85e0dc0625528cfb4a08b2f413db85aabf228d1891c071b794f5ff724',
@@ -509,6 +533,46 @@ def parse_guarded(text):
     if not files:
         raise GuardListError(f"{GUARD_SCRIPT}: GUARDED_FILES is empty")
     return frozenset(files)
+
+
+class TrackedListError(Exception):
+    """The tracked tree could not be read (`git ls-files`): G16 cannot classify, so it fails closed."""
+
+
+def read_tracked():
+    """Every tracked path, read once from the git index, plus each directory above one. G16 classifies
+    words against this, not the filesystem (#164 chela#516 A2-M1): an untracked `target/` or a stray
+    local file is not part of what CI checks out, so it must not decide the verdict. A tracked path
+    is classified exactly as when the filesystem was read. RUNS_ON_SPLIT_TRACKED_LIST names a file
+    with the same `git ls-files -z` bytes: the scratch copies of the M274 and M306 runs have no .git."""
+    import subprocess
+    listing = os.environ.get("RUNS_ON_SPLIT_TRACKED_LIST")
+    try:
+        if listing:
+            raw = open(listing, "rb").read()
+        else:
+            raw = subprocess.run(["git", "ls-files", "-z"], check=True, capture_output=True).stdout
+    except (OSError, subprocess.SubprocessError) as err:
+        raise TrackedListError(f"cannot read the tracked tree: {err}") from None
+    paths = set()
+    for item in raw.split(b"\0"):
+        if not item:
+            continue
+        try:
+            path = item.decode("utf-8")
+        except UnicodeDecodeError:
+            continue  # a non-UTF-8 tracked name cannot be a word of a UTF-8 workflow text
+        paths.add(path)
+        parts = path.split("/")
+        paths.update("/".join(parts[:i]) for i in range(1, len(parts)))
+    if not paths:
+        raise TrackedListError("the tracked tree is empty")
+    return frozenset(paths)
+
+
+def is_tracked(word):
+    """True when the word names a tracked file, or a directory holding one (a trailing slash is the same dir)."""
+    return word in TRACKED or (word.endswith("/") and word.rstrip("/") in TRACKED)
 
 
 def run_path_problem(tok):
@@ -998,7 +1062,7 @@ def check(docs):
             for line in run.splitlines():
                 if INDIRECTION.search(line) and line.strip() not in INDIRECTION_OK:
                     found.append(f"G16 ci.yml: indirection {line.strip()!r} in job {jid}: not an exempt line (INDIRECTION_OK)")
-            words = {w for w in re.split(r"[\s'\"`;|&()<>={}$,]+", run) if w and os.path.lexists(w)}
+            words = {w for w in re.split(r"[\s'\"`;|&()<>={}$,]+", run) if w and is_tracked(w)}
             for tok in sorted(set(RUN_TOKEN.findall(run)) | words):
                 problem = run_path_problem(tok)
                 if problem and problem.startswith("cannot"):
@@ -1150,6 +1214,11 @@ try:
     GUARDED = parse_guarded(open(GUARD_SCRIPT).read())
 except (OSError, GuardListError) as err:
     print(f"RUNS-ON-SPLIT FAIL: G16 cannot read the guard list: {err} (fail closed)")
+    sys.exit(2)
+try:
+    TRACKED = read_tracked()
+except TrackedListError as err:
+    print(f"RUNS-ON-SPLIT FAIL: G16 {err} (fail closed)")
     sys.exit(2)
 fails = 0
 try:
@@ -1977,6 +2046,8 @@ def add_run(text):
 
 mutate_guard("M263 a script ci.yml runs is not in GUARDED_FILES", lambda g: g - {"scripts/claim-drift-gate.sh"},
              lambda d: None, "G16 ci.yml: scripts/claim-drift-gate.sh")
+mutate_guard("M313 the portability summary self-test is not in GUARDED_FILES", lambda g: g - {"ci/test-portability-summary.sh"},
+             lambda d: None, "G16 ci.yml: ci/test-portability-summary.sh")
 mutate_guard("M264 a run: calls an unguarded repo script", lambda g: g,
              add_run("bash scripts/gate-rules-guard.sh\n"), "G16 ci.yml: scripts/gate-rules-guard.sh")
 mutate_guard("M265 a run: names a path that is neither a repo file nor allowlisted", lambda g: g,
@@ -2091,6 +2162,59 @@ for iname, itext in (("M292 cd", "cd ci && bash helper"), ("M293 python3 -m", "p
     mutate_guard(f"{iname} in a run: line", lambda g: g, add_run(itext + "\n"), "G16 ci.yml: indirection")
 mutate_guard("M305 a repo-root file named without a slash", lambda g: g, add_run("cat Cargo.toml\n"),
              "G16 ci.yml: cannot classify 'Cargo.toml'")
+
+# #164 chela#516 A2-M1: G16 classifies words against the tracked tree, fail closed on a tracked path.
+mutate_guard("M307 a tracked directory named without a slash (ci)", lambda g: g,
+             add_run("ls ci\n"), "G16 ci.yml: cannot classify 'ci'")
+mutate_guard("M308 a tracked directory named without a slash (scripts)", lambda g: g,
+             add_run("ls scripts\n"), "G16 ci.yml: cannot classify 'scripts'")
+
+
+def tracked_without(drop):
+    global TRACKED
+    saved = TRACKED
+    TRACKED = frozenset(saved - drop)
+    try:
+        d = copy.deepcopy(docs)
+        add_run("cat Cargo.toml\n")(d[CI])
+        return check(d)
+    finally:
+        TRACKED = saved
+
+
+# Cargo.toml exists in this checkout; only the tracked tree decides, not the filesystem.
+if any("cannot classify 'Cargo.toml'" in l for l in tracked_without(set())) and \
+        not any("Cargo.toml" in l for l in tracked_without({"Cargo.toml"})):
+    print("RUNS-ON-SPLIT ok:   M310 a word is classified when the path is tracked and ignored when it is not, whatever is on disk")
+else:
+    fails += 1
+    print("RUNS-ON-SPLIT FAIL: M310 G16 does not follow the tracked tree")
+for tname, tdata in (("M311 an unreadable git index", None), ("M312 an empty tracked list", b"")):
+    os.environ["RUNS_ON_SPLIT_TRACKED_LIST"] = "/nonexistent/tracked-list" if tdata is None else "/dev/null"
+    try:
+        read_tracked()
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: {tname} was read as a tracked tree")
+    except TrackedListError:
+        print(f"RUNS-ON-SPLIT ok:   {tname} is refused (TrackedListError)")
+    finally:
+        os.environ.pop("RUNS_ON_SPLIT_TRACKED_LIST", None)
+
+
+def gate_step_edit(name, key, value):
+    def edit(doc):
+        step_named(doc, GATES_ID, name)[key] = value
+    return edit
+
+
+PORT_STEP = "portability summary self-test (chela#164)"
+mutate("M314 the portability summary self-test step is removed", CI,
+       lambda d: d["jobs"][GATES_ID]["steps"].remove(step_named(d, GATES_ID, PORT_STEP)), f"G12 ci.yml {GATES_ID}: step list/order changed")
+mutate("M315 the portability summary self-test is masked with || true", CI,
+       gate_step_edit(PORT_STEP, "run", "ci/test-portability-summary.sh || true"), f"G12 ci.yml {GATES_ID} step {PORT_STEP!r}")
+mutate("M316 the portability summary self-test runs something else", CI,
+       gate_step_edit(PORT_STEP, "run", "true"), f"G12 ci.yml {GATES_ID} step {PORT_STEP!r}")
+
 mutate("M291 a strategy that is not a mapping (named, no traceback)", TUI,
        lambda d: d["jobs"]["tui-matrix"].__setitem__("strategy", "${{ fromJSON(vars.S) }}"), "is not a mapping")
 

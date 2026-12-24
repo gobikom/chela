@@ -184,4 +184,30 @@ done <<EOF
 $mutations
 EOF
 [ "$unset_fail" -eq 0 ] || { echo "RELEASE-PUBLISH FAIL: $unset_fail mutation(s) not caught"; exit 1; }
+
+# Part 3 (c1fu1): the README's `gh attestation verify` command carries the same flags, in the same
+# order, as the one in the release notes (the line of the script tagged chk:notes-verify).
+# Placeholders differ on purpose (<tarball> vs <file>, v<version> vs the tag, <tag-commit-sha> vs
+# the tag's commit) and are not compared; the flag sequence is. A copy of the README missing one
+# flag, or with two reordered, must be seen as different (so the comparison itself is tested).
+verify_flags() { grep -o -- ' -R \| --[a-z-]*' | tr -d ' ' | tr '\n' ' '; }
+notes_flags=$(grep '# chk:notes-verify$' "$SCRIPT" | verify_flags)
+readme_line() { grep -F 'gh attestation verify <tarball>' "$1" | head -1; }
+readme_flags=$(readme_line README.md | verify_flags)
+want_flags="-R --signer-workflow --source-ref --source-digest --deny-self-hosted-runners "
+p3=0
+[ "$notes_flags" = "$want_flags" ] || { echo "FAIL README parity: the notes command has flags '$notes_flags', want '$want_flags'"; p3=1; }
+[ "$readme_flags" = "$notes_flags" ] || { echo "FAIL README parity: the README verify command has flags '$readme_flags', the release notes '$notes_flags'"; p3=1; }
+readme_line README.md | grep -q -- '--source-ref refs/tags/v<version> --source-digest <tag-commit-sha> --deny-self-hosted-runners`' \
+  || { echo "FAIL README parity: the README command does not end with the source-ref, source-digest and deny-self-hosted-runners placeholders"; p3=1; }
+for drop in '--source-digest <tag-commit-sha> ' ' --deny-self-hosted-runners'; do
+  sed "/gh attestation verify <tarball>/ s|$drop||" README.md > "$work/README.mut"
+  if [ "$(readme_line "$work/README.mut" | verify_flags)" = "$notes_flags" ]; then
+    echo "FAIL README parity mutation: removing '$drop' from the README command is not seen"; p3=1
+  else
+    echo "ok   README parity mutation: removing '$drop' is seen"
+  fi
+done
+[ "$p3" -eq 0 ] || { echo "RELEASE-PUBLISH FAIL: the README attestation command differs from the release notes"; exit 1; }
+echo "ok   README attestation command matches the release notes' flags"
 echo "release-publish self-test: ok"
