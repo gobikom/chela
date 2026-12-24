@@ -88,7 +88,7 @@ impl OrchestrateOptions {
                     .next()
                     .filter(|v| !v.is_empty() && (flag == "--report" || !v.starts_with("--")))
                     .ok_or_else(|| format!("chela orchestrate: {flag} requires a value"))?,
-                _ => return Err("chela orchestrate: unknown argument".into()),
+                _ => return Err(format!("chela orchestrate: unknown argument: {flag}")),
             };
             if flags.insert(flag, value).is_some() {
                 return Err(format!("chela orchestrate: duplicate flag {flag}"));
@@ -921,13 +921,17 @@ impl BatchReport {
                     "mail": mail.iter().flatten().filter(|m| m.dispatch_id == id).map(|m| json!({"id": m.mail_id, "seq": m.seq,
                         "sender": r.one_line_safe(&m.sender), "state": r.one_line_safe(&m.state)})).collect::<Vec<_>>()})
             }).collect();
-            let cost = task
+            let stored = task
                 .result_json
                 .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .and_then(|v| {
-                    CostSummary::deserialize(v.get("cost").filter(|c| c.is_object())?).ok()
-                });
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let detail = stored
+                .as_ref()
+                .and_then(|v| v["summary"].as_str())
+                .filter(|s| !s.trim().is_empty());
+            let cost = stored.as_ref().and_then(|v| {
+                CostSummary::deserialize(v.get("cost").filter(|c| c.is_object())?).ok()
+            });
             let partial = cost.as_ref().is_none_or(|c| {
                 c.usd.is_none() || c.unpriced_calls > 0 || c.usage_missing_calls > 0
             });
@@ -954,7 +958,7 @@ impl BatchReport {
             });
             report.tasks.push(json!({"id": task.id, "key": r.one_line_safe(task.dedupe_key.as_deref().unwrap_or("unknown")), "status": status,
                 "attempt": task.attempt, "max_attempts": task.max_attempts, "dispatches": dispatches, "approval": approval,
-                "latest_reason": task.reason.as_deref().map(|s| safe_reason(r, s)), "latest_reported_cost": cost, "cost_partial": partial}));
+                "latest_reason": task.reason.as_deref().map(|s| safe_reason(r, s)), "latest_detail": detail.map(|s| safe_reason(r, s)), "latest_reported_cost": cost, "cost_partial": partial}));
         }
         Ok(report)
     }
@@ -1016,7 +1020,10 @@ impl BatchReport {
                     writeln!(out, "    budget observation {}: reported actual micros {}", text(&b["phase"]), number(&b["reported_actual_micros"]))?;
                 }
             }
-            if let Some(reason) = t["latest_reason"].as_str() { writeln!(out, "  latest reason: {reason}")?; }
+            if let Some(reason) = t["latest_reason"].as_str() {
+                let detail = t["latest_detail"].as_str().map(|d| format!(" — {d}")).unwrap_or_default();
+                writeln!(out, "  latest reason: {reason}{detail}")?;
+            }
             let cost = &t["latest_reported_cost"];
             if !cost.is_null() {
                 writeln!(out, "  latest cost (reported): {} · tokens {}/{}{}", usd(cost["usd"].as_f64()), cost["input_tokens"], cost["output_tokens"], partial(t["cost_partial"] == true))?;
@@ -1399,6 +1406,17 @@ mod tests {
     fn parse(line: &str) -> Result<OrchestrateOptions, String> {
         let args: Vec<String> = line.split_whitespace().map(String::from).collect();
         OrchestrateOptions::parse(&args)
+    }
+
+    /// chela#461 V17: an argument outside the grammar is named in the error.
+    #[test]
+    fn an_unknown_argument_is_named() {
+        for (line, word) in [("--batch f.json --model y", "--model"), ("stray", "stray")] {
+            assert_eq!(
+                parse(line).unwrap_err(),
+                format!("chela orchestrate: unknown argument: {word}")
+            );
+        }
     }
 
     /// chela#282 T1: `--max-parallel` is digits only, 1..=8, once, and batch/issues only.

@@ -1246,6 +1246,69 @@ fn orchestrate_failed_dispatch_progress_says_finished() {
     );
 }
 
+/// chela#461 V18, V19: the report shows the stored one-line cause next to the reason, in text
+/// and as `latest_detail`; a credential in it is redacted, and no stored result is `null`.
+#[test]
+fn orchestrate_report_shows_the_stored_cause() {
+    let sb = Sandbox::new();
+    sb.file(A);
+    let cwd = sb.cwd.to_str().unwrap();
+    let secret = format!("sk-ant-api03-{}", "a1B2".repeat(12));
+    let cause = "[provider_auth] no credential available";
+    let stored = serde_json::json!({"status": "error", "exit_reason": "startup",
+        "summary": format!("{cause}\nkey {secret}")});
+    for (key, result_json) in [("a", Some(stored.to_string())), ("b", None)] {
+        let mut db = sb.db();
+        let mut ledger = Ledger::new(&mut db, &SystemClock);
+        ledger
+            .submit(
+                &NewTask {
+                    cwd: cwd.into(),
+                    queue: "orchestrate:rel".into(),
+                    batch_id: Some("rel".into()),
+                    dedupe_key: Some(key.into()),
+                    spec_json: r#"{"prompt":"one"}"#.into(),
+                    max_attempts: 1,
+                },
+                "test",
+            )
+            .unwrap();
+        let leased = ledger
+            .lease_next(cwd, "orchestrate:rel", "test", 30_000)
+            .unwrap()
+            .unwrap();
+        ledger.start(&leased.lease).unwrap();
+        let reason = "startup".to_string();
+        ledger
+            .complete(
+                &leased.lease,
+                ledger::Outcome::Failed {
+                    reason,
+                    result_json,
+                },
+            )
+            .unwrap();
+    }
+    let (code, out, err) = sb.run(&["orchestrate", "--report", "rel"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains(&format!("  latest reason: startup — {cause} key ")),
+        "{out}"
+    );
+    assert!(out.contains("  latest reason: startup\n"), "{out}");
+    let (code, raw, err) = sb.run(&["orchestrate", "--report", "rel", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let detail = report["tasks"][0]["latest_detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with(cause) && !detail.contains('\n'),
+        "{detail}"
+    );
+    assert!(report["tasks"][1]["latest_detail"].is_null(), "{raw}");
+    assert_eq!(report["tasks"][1]["latest_reason"], "startup");
+    assert!(!out.contains(&secret) && !raw.contains(&secret), "{out}");
+}
+
 #[test]
 fn orchestrate_report_ignores_non_object_results() {
     let mut outputs = Vec::new();

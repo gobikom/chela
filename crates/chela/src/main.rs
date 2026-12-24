@@ -772,6 +772,10 @@ fn usage_failure(message: &str) -> ProcessExitCode {
         "{}",
         terminal_ux::usage_report(message, USAGE, std::io::stderr().is_terminal())
     );
+    // chela#460: nobody parses a terminal; the two JSON lines below are for a consumer.
+    if std::io::stdout().is_terminal() {
+        return exit(ExitCode::Internal);
+    }
     // Emit a terminal error event so a stream-parsing consumer gets a
     // structured signal rather than an empty stdout + exit code (chela#116 item 2).
     // Parse errors happen before format is resolved — use stream-json (safe default).
@@ -8999,7 +9003,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let bundle = match build_runtime(options) {
         Ok(b) => b,
         Err(code) => {
-            return chela_transport::startup_failed(code, output_format == OutputFormat::Text)
+            let text = output_format == OutputFormat::Text;
+            let code = chela_transport::startup_failed(code, text);
+            // chela#459: a person at a terminal gets the one command that shows what to do.
+            if text && code == ExitCode::ProviderAuth && std::io::stderr().is_terminal() {
+                eprintln!("   next: chela doctor");
+            }
+            return code;
         }
     };
     let RuntimeBundle {

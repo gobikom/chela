@@ -5,17 +5,84 @@ use std::process::{Command, Output};
 
 fn chela(args: &[&str]) -> Output {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().canonicalize().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_chela"))
-        .args(args)
+    command(root.path(), args).output().unwrap()
+}
+
+fn command(root: &std::path::Path, args: &[&str]) -> Command {
+    let path = root.canonicalize().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+    cmd.args(args)
         .current_dir(&path)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", &path)
         .env("CHELA_HOME", &path)
-        .env("TMPDIR", &path)
-        .output()
-        .unwrap()
+        .env("TMPDIR", &path);
+    cmd
+}
+
+/// Run `cmd` with a fresh PTY as its stdout (or its stderr) and a pipe as the other; stdin is
+/// empty. Returns the exit code, what reached the PTY (`\r` removed) and the piped stream.
+#[cfg(unix)]
+fn with_pty(mut cmd: Command, on_stderr: bool) -> (Option<i32>, String, String) {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::process::Stdio;
+    let (mut m, mut s) = (0, 0);
+    // SAFETY: openpty fills two fresh fds; no termios/winsize/name requested.
+    let rc = unsafe {
+        libc::openpty(
+            &mut m,
+            &mut s,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    for fd in [m, s] {
+        // SAFETY: fd is a fresh openpty fd; the child gets only the copy made for it below.
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
+    // SAFETY: both fds are owned by this function from here on.
+    let (mut master, slave) = unsafe { (std::fs::File::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
+    // The parent keeps `slave` open until the PTY is read, so nothing the child wrote is lost.
+    let child_end = Stdio::from(slave.try_clone().expect("clone the slave"));
+    cmd.stdin(Stdio::null());
+    if on_stderr {
+        cmd.stdout(Stdio::piped()).stderr(child_end);
+    } else {
+        cmd.stdout(child_end).stderr(Stdio::piped());
+    }
+    let out = cmd
+        .spawn()
+        .expect("spawn chela")
+        .wait_with_output()
+        .unwrap();
+    drop(cmd);
+    // SAFETY: the master is a live fd; after the child exited a read must not block.
+    assert_eq!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
+        0
+    );
+    let (mut seen, mut chunk) = (Vec::new(), [0u8; 4096]);
+    loop {
+        match master.read(&mut chunk) {
+            Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            _ => break,
+        }
+    }
+    drop(slave);
+    let piped = if on_stderr { out.stdout } else { out.stderr };
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&seen).replace('\r', ""),
+        String::from_utf8_lossy(&piped).into_owned(),
+    )
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -184,6 +251,80 @@ fn near_miss_command_piped_is_unchanged() {
         "{stderr}"
     );
     assert!(!stderr.contains("did you mean"));
+}
+
+/// The two stream-json lines a usage error puts on a piped stdout.
+fn assert_usage_events(stdout: &str, message: &str) {
+    let events: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2, "{stdout}");
+    assert_eq!(events[0]["type"], "error");
+    assert_eq!(events[0]["code"], "usage");
+    assert_eq!(events[0]["fatal"], true);
+    assert_eq!(events[0]["message"], message);
+    assert_eq!(events[1]["type"], "turn_end");
+    assert_eq!(events[1]["stop_reason"], "error");
+}
+
+/// chela#460 V12: a usage error with stdout piped still gives a consumer the error event and
+/// `turn_end`, and exit 10.
+#[test]
+fn usage_error_piped_keeps_its_two_json_lines() {
+    let out = chela(&["--bogus"]);
+    assert_eq!(out.status.code(), Some(10));
+    assert_usage_events(&text(&out.stdout), "unrecognised argument: --bogus");
+}
+
+/// chela#458 V20: only chat options, with pipes: the parser's error as before; no chat starts.
+#[test]
+fn option_only_piped_is_unchanged() {
+    for args in [
+        &["--model", "some/model"][..],
+        &["--cwd", ".", "--sandbox", "workspace-write"],
+    ] {
+        let out = chela(args);
+        assert_eq!(out.status.code(), Some(10), "{args:?}");
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains("chela: -p/--prompt is required\n\nchela — the lean"),
+            "{stderr}"
+        );
+        assert!(stderr.ends_with(LAST_USAGE_LINE), "{stderr}");
+        assert_usage_events(&text(&out.stdout), "-p/--prompt is required");
+    }
+}
+
+/// chela#460 V11: with a terminal on stdout a usage error prints no JSON there; the reason
+/// stays on stderr and the exit code is the same.
+#[cfg(unix)]
+#[test]
+fn usage_error_on_a_terminal_stdout_prints_no_json() {
+    let root = tempfile::tempdir().unwrap();
+    let (code, stdout, stderr) = with_pty(command(root.path(), &["--bogus"]), false);
+    assert_eq!(code, Some(10), "{stderr}");
+    assert_eq!(stdout, "", "a terminal got JSON");
+    assert!(
+        stderr.starts_with("chela: unrecognised argument: --bogus\n"),
+        "{stderr}"
+    );
+}
+
+/// chela#460: stderr a terminal and stdout a pipe: the short report for the person, and the
+/// two JSON lines for the consumer of stdout.
+#[cfg(unix)]
+#[test]
+fn usage_error_with_only_stderr_a_terminal_keeps_the_json() {
+    let root = tempfile::tempdir().unwrap();
+    let (code, stderr, stdout) = with_pty(command(root.path(), &["--bogus"]), true);
+    assert_eq!(code, Some(10), "{stderr}");
+    assert!(
+        stderr.starts_with("chela: unrecognised argument: --bogus\n")
+            && stderr.ends_with("`chela help options` for every flag\n"),
+        "{stderr}"
+    );
+    assert_usage_events(&stdout, "unrecognised argument: --bogus");
 }
 
 // chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
