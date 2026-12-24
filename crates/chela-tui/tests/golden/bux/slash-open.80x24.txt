@@ -16,7 +16,7 @@ Ready.
   /help   keys and commands
 ▸ /hello  skill · say hello in a fixed format
 
-  2 of 2 · ↑↓ select · tab complete · esc close
+  2 of 2 · tab complete · ↑↓ choose, then enter · esc close
 ┌ ❯ ───────────────────────────────────────────────────────────────────────────┐
 │/h                                                                            │
 └──────────────────────────────────────────────────────────────────────────────┘

@@ -1,15 +1,13 @@
 //! The slash list (#467): while the draft is one word that starts with `/`, the commands
-//! and the session's skills that match it are listed above the input box. The list only
-//! edits the draft; nothing is sent to chela until the person presses Enter on the line.
+//! and skills that match it are listed above the input box. The list only edits the draft.
 
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 
-use crate::{cells, events, take_graphemes, thai, thai_words};
+use crate::{events, fit_spans, thai_words};
 
-/// Item rows the list shows; one hint row follows them.
+/// Item rows the list shows, and its height with the hint row that follows them.
 pub const ITEM_ROWS: usize = 3;
-/// Rows the list takes in the viewport.
 pub const HEIGHT: u16 = ITEM_ROWS as u16 + 1;
 /// The widest name column, in cells; a longer name pushes its own note to the right.
 const NAME_CELLS: usize = 24;
@@ -26,7 +24,12 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("tasks", "queued tasks"),
     ("steer", "guide the running turn"),
     ("stop", "cancel the running turn"),
+    ("queue", "queued lines"),
+    ("proactive", "proactive mode"),
+    ("orchestrate", "run a batch"),
+    ("proposals", "review proposals"),
     ("exit", "quit"),
+    ("quit", "quit"),
     ("help", "keys and commands"),
 ];
 
@@ -37,10 +40,8 @@ pub struct Item {
     pub note: String,
 }
 
-/// A skill name the list may show and put in the draft: the plain shape chela itself
-/// lists (ASCII letters and digits, then also `: _ - .`, at most 64 bytes) that the
-/// credential scrub leaves as it is. Any other name is not listed, so the name shown is
-/// always the name completed.
+/// A skill name the list may show and complete: the plain shape chela itself lists (ASCII
+/// letters and digits, then also `: _ - .`, at most 64 bytes), unchanged by the scrub.
 pub fn plain_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     name.len() <= 64
@@ -49,8 +50,8 @@ pub fn plain_name(name: &str) -> bool {
         && crate::scrub::scrub(name) == name
 }
 
-/// Commands first, then skills as `skill · {description}`. A skill named like a command,
-/// or like a skill before it, is dropped: the command wins in chela too.
+/// Commands first, then skills as `skill · {description}` (in the approval card's escaped
+/// form). A skill named like a command or an earlier skill is dropped: the command wins.
 pub fn items(skills: &[(String, String)]) -> Vec<Item> {
     let mut out: Vec<Item> = COMMANDS
         .iter()
@@ -65,7 +66,11 @@ pub fn items(skills: &[(String, String)]) -> Vec<Item> {
         }
         let note = match description.as_str() {
             "" => "skill".to_string(),
-            d => format!("skill {} {d}", events::glyph("·", "-")),
+            d => format!(
+                "skill {} {}",
+                events::glyph("·", "-"),
+                thai_words::field_display(d)
+            ),
         };
         out.push(Item {
             name: name.clone(),
@@ -75,17 +80,10 @@ pub fn items(skills: &[(String, String)]) -> Vec<Item> {
     out
 }
 
-/// The items whose name starts with `typed` (case-sensitive), in order, except that an
-/// exact match comes first: Enter on a name typed in full sends the line.
-pub fn filter(items: Vec<Item>, typed: &str) -> Vec<Item> {
-    let mut found: Vec<Item> = items
-        .into_iter()
-        .filter(|i| i.name.starts_with(typed))
-        .collect();
-    if let Some(at) = found.iter().position(|i| i.name == typed) {
-        found[..=at].rotate_right(1);
-    }
-    found
+/// The items whose name starts with `typed` (case-sensitive), in order.
+pub fn filter(mut items: Vec<Item>, typed: &str) -> Vec<Item> {
+    items.retain(|i| i.name.starts_with(typed));
+    items
 }
 
 /// What is typed after the `/`, when the draft is one word that starts with it.
@@ -95,63 +93,55 @@ pub fn typed(draft: &str) -> Option<&str> {
         .filter(|rest| !rest.contains(char::is_whitespace))
 }
 
-/// The list's own state. Whether it is open is worked out from the draft each time
-/// (`open`), so it cannot stay open over a draft it does not belong to.
+/// The list's own state; whether it is open is worked out from the draft (`open`).
 #[derive(Default)]
 pub struct Slash {
     pub selected: usize,
-    /// The draft `selected` and `closed` belong to.
-    draft: String,
-    /// Esc closed the list for this draft.
-    closed: bool,
+    /// Up or Down moved the selection since the list opened: only then Enter completes.
+    pub moved: bool,
+    draft: String, // the draft `selected`, `moved` and `closed` belong to
+    closed: bool,  // by Esc, for this draft
+    /// Set by `draw`: no room for the list (an approval card, a short viewport), and
+    /// whether the last frame showed it.
+    pub hidden: bool,
+    pub shown: bool,
 }
 
 impl Slash {
-    /// The matching items for `draft`, empty when the list is closed. A changed draft
-    /// starts again from the first row and forgets an Esc.
+    /// The items matching `draft`, none when closed; then, and on a new draft, no row is chosen.
     pub fn open(&mut self, draft: &str, skills: &[(String, String)]) -> Vec<Item> {
         if draft != self.draft {
             self.draft = draft.to_string();
-            self.selected = 0;
             self.closed = false;
+            self.pick(0, false);
         }
-        let Some(typed) = typed(draft).filter(|_| !self.closed) else {
-            return Vec::new();
+        let found = match typed(draft).filter(|_| !self.closed && !self.hidden) {
+            Some(typed) => filter(items(skills), typed),
+            None => Vec::new(),
         };
-        let found = filter(items(skills), typed);
+        if found.is_empty() {
+            self.pick(0, false);
+        }
         self.selected = self.selected.min(found.len().saturating_sub(1));
         found
     }
 
-    /// Esc: closed until the draft changes.
+    /// The selected row, and whether Up or Down chose it.
+    pub fn pick(&mut self, at: usize, moved: bool) {
+        (self.selected, self.moved) = (at, moved);
+    }
+
     pub fn close(&mut self) {
         self.closed = true;
     }
 }
 
-/// `text` in the transcript's display form, cut to `width` cells between clusters with an
-/// ellipsis when it does not fit.
-fn fit(text: &str, width: usize) -> String {
-    let safe = thai_words::paint_safe(text);
-    let shown = thai::display(&safe);
-    if cells(&shown) <= width {
-        return shown.into_owned();
-    }
-    let ellipsis = events::glyph("…", "...");
-    let kept = take_graphemes(&shown, width.saturating_sub(cells(ellipsis)));
-    take_graphemes(&format!("{kept}{ellipsis}"), width)
-}
-
-/// `ITEM_ROWS` item rows with the selected one in view, then the hint row. No row is
-/// wider than `width` cells.
+/// The item rows with the selected one in view, then the hint row, all through the approval
+/// card's painter (`fit_spans`): escaped display form, cut to `width` cells.
 pub fn rows(found: &[Item], selected: usize, width: usize) -> Vec<Line<'static>> {
     let dim = events::dim();
-    let name_cells = found
-        .iter()
-        .map(|i| cells(&i.name))
-        .max()
-        .unwrap_or(0)
-        .min(NAME_CELLS);
+    let name_cells = found.iter().map(|i| i.name.len().min(NAME_CELLS)).max();
+    let name_cells = name_cells.unwrap_or(0);
     let first = selected.saturating_sub(ITEM_ROWS - 1);
     let mut out: Vec<Line> = (first..first + ITEM_ROWS)
         .map(|at| {
@@ -164,25 +154,29 @@ pub fn rows(found: &[Item], selected: usize, width: usize) -> Vec<Line<'static>>
             } else {
                 ("  ", Style::new())
             };
-            let name = fit(&format!("{mark}/{:<name_cells$}", item.name), width);
-            let note = fit(&format!("  {}", item.note), width - cells(&name));
-            vec![Span::styled(name, style), Span::styled(note, dim)].into()
+            let name = format!("{mark}/{:<name_cells$}", item.name);
+            fit_spans(
+                vec![(name, style), (format!("  {}", item.note), dim)],
+                width,
+            )
+            .into()
         })
         .collect();
     let hint = format!(
-        "  {} of {} {dot} {} select {dot} tab complete {dot} esc close",
+        "  {} of {} {dot} tab complete {dot} {} choose, then enter {dot} esc close",
         selected + 1,
         found.len(),
         events::glyph("↑↓", "up/down"),
         dot = events::glyph("·", "-"),
     );
-    out.push(Span::styled(fit(&hint, width), dim).into());
+    out.push(fit_spans(vec![(hint, dim)], width).into());
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cells;
 
     fn skills(list: &[(&str, &str)]) -> Vec<(String, String)> {
         list.iter()
@@ -230,15 +224,6 @@ mod tests {
         assert_eq!(filter(items(&sk), "").len(), COMMANDS.len() + 2);
     }
 
-    /// An exact name is listed first, so Enter on a name typed in full sends it even when
-    /// a longer command comes earlier in the list.
-    #[test]
-    fn an_exact_match_is_listed_first() {
-        let sk = skills(&[("go", "run go"), ("goalie", "")]);
-        assert_eq!(names(&filter(items(&sk), "go")), ["go", "goal", "goalie"]);
-        assert_eq!(names(&filter(items(&sk), "goa")), ["goal", "goalie"]);
-    }
-
     #[test]
     fn typed_needs_one_word_after_a_leading_slash() {
         assert_eq!(typed("/"), Some(""));
@@ -273,25 +258,33 @@ mod tests {
     }
 
     /// Esc closes the list for the draft it was pressed on; a changed draft opens it
-    /// again and starts from the first row.
+    /// again. A changed draft, and a list that is closed or has no room, forget the row
+    /// that was chosen.
     #[test]
     fn open_follows_the_draft() {
         let mut s = Slash::default();
         assert_eq!(s.open("/", &[]).len(), COMMANDS.len());
-        s.selected = 4;
+        s.pick(4, true);
         assert_eq!(s.open("/", &[]).len(), COMMANDS.len());
-        assert_eq!(s.selected, 4);
+        assert_eq!((s.selected, s.moved), (4, true));
         assert_eq!(
             names(&s.open("/s", &[])),
             ["skills", "status", "steer", "stop"]
         );
-        assert_eq!(s.selected, 0);
-        s.selected = 99;
+        assert_eq!((s.selected, s.moved), (0, false));
+        s.pick(99, true);
         s.open("/s", &[]);
         assert_eq!(s.selected, 3, "the selection never passes the last row");
         s.close();
         assert!(s.open("/s", &[]).is_empty());
+        assert_eq!((s.selected, s.moved), (0, false), "esc forgets the row");
         assert_eq!(s.open("/st", &[]).len(), 3);
+        s.pick(2, true);
+        s.hidden = true;
+        assert!(s.open("/st", &[]).is_empty());
+        s.hidden = false;
+        assert_eq!(s.open("/st", &[]).len(), 3);
+        assert_eq!((s.selected, s.moved), (0, false), "no room forgets the row");
         for closed in ["", "hello", "/st op", "/st\n", "/nothing-like-this"] {
             assert!(s.open(closed, &[]).is_empty(), "{closed:?}");
         }
@@ -340,7 +333,10 @@ mod tests {
         let top: Vec<String> = rows(&found, 0, 80).iter().map(text).collect();
         assert!(top[0].starts_with("▸ /s000"), "{top:?}");
         assert!(top[1].starts_with("  /s001"), "{top:?}");
-        assert!(top[3].contains("1 of 100 · ↑↓ select · tab complete · esc close"));
+        assert_eq!(
+            top[3],
+            "  1 of 100 · tab complete · ↑↓ choose, then enter · esc close"
+        );
         let low: Vec<String> = rows(&found, 57, 80).iter().map(text).collect();
         assert!(
             low[0].starts_with("  /s055") && low[2].starts_with("▸ /s057"),
@@ -357,7 +353,7 @@ mod tests {
         assert_eq!(ascii[0], "> /help  keys and commands");
         assert_eq!(
             ascii[3],
-            "  1 of 1 - up/down select - tab complete - esc close"
+            "  1 of 1 - tab complete - up/down choose, then enter - esc close"
         );
     }
 }

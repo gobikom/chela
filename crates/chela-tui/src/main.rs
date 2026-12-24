@@ -54,7 +54,7 @@ keys:
   esc                  cancel the running turn (sends STOP; the queue is kept)
   ctrl+c               cancel while chela works; again within 2 s, or when idle, quit
   ctrl+o               open the last tool output or collapsed diff
-  /                    list commands and skills (up/down select, tab completes, esc closes)
+  /                    list commands and skills (tab completes, up/down then enter chooses)
   /help                list keys and commands on screen (answered here, not sent to chela)";
 /// #455: what `/help` prints: the keys, the commands chela understands, and how to get past
 /// an approval this screen cannot answer (#472).
@@ -65,10 +65,11 @@ const HELP_ROWS: &[&str] = &[
     "  esc                  cancel the running turn (sends STOP; the queue is kept)",
     "  ctrl+c               cancel while chela works; again within 2 s, or when idle, quit",
     "  ctrl+o               open the last tool output or collapsed diff",
-    "  /                    list commands and skills (up/down select, tab completes, esc closes)",
+    "  /                    list commands and skills (tab completes, up/down then enter chooses)",
     "commands:",
     "  /model [--list|<name>]   /retry   /compact [text]   /goal [text]   /skills [prefix]",
-    "  /status   /bg   /tasks   /steer <text>   /stop   /exit",
+    "  /status   /bg   /tasks   /steer <text>   /stop   /exit   /quit",
+    "  /queue   /proactive [text]   /orchestrate [text]   /proposals [text]",
     "approvals:",
     "  this screen cannot answer approvals yet. Restart with --sandbox workspace-write, or with --policy allow-all.",
 ];
@@ -603,7 +604,12 @@ fn event_loop(
     }
     let width = terminal.size()?.width;
     exit_drain(app, rx, width);
-    flush(terminal, app)
+    flush(terminal, app)?;
+    if app.slash.shown {
+        app.slash.close(); // #467: the last frame keeps no list rows on screen
+        terminal.draw(|f| draw(f, app))?;
+    }
+    Ok(())
 }
 
 /// The only way the TUI quits (QUEUE-EXIT E3). The queue is closed by `exit_drain`, after
@@ -877,22 +883,20 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
     Ok(())
 }
 
-/// #467: the keys the slash list takes while it is open; `true` when it took this one.
-/// Up and Down select, Esc closes it for this draft, Tab puts the selected name in the
-/// draft, and so does a plain Enter unless the selected name is already the draft (that
-/// Enter sends the line). It only edits the draft: nothing is written to chela here.
+/// #467: the keys the open slash list takes (`true`: it took this one). Tab completes the
+/// selected row; a plain Enter does only after Up or Down chose one, else it sends the
+/// draft as typed. Nothing is written to chela here.
 fn on_slash_key(k: KeyEvent, app: &mut App) -> bool {
     let found = app.slash.open(app.input.text(), &app.live.skills);
     let at = app.slash.selected;
     let Some(item) = found.get(at) else {
         return false;
     };
-    let exact = slash::typed(app.input.text()) == Some(item.name.as_str());
     match k.code {
-        KeyCode::Up => app.slash.selected = at.saturating_sub(1),
-        KeyCode::Down => app.slash.selected = (at + 1).min(found.len() - 1),
+        KeyCode::Up => app.slash.pick(at.saturating_sub(1), true),
+        KeyCode::Down => app.slash.pick((at + 1).min(found.len() - 1), true),
         KeyCode::Esc => app.slash.close(),
-        KeyCode::Enter if !k.modifiers.is_empty() || exact => return false,
+        KeyCode::Enter if !k.modifiers.is_empty() || !app.slash.moved => return false,
         KeyCode::Tab | KeyCode::Enter => app.input.set(&format!("/{} ", item.name)),
         _ => return false,
     }
@@ -1295,12 +1299,15 @@ fn draw(f: &mut Frame, app: &mut App) {
     // any leftover rows absorbed by a trailing, unrendered spacer area instead of being
     // redistributed by the layout solver across strip/input/status.
     // #467: the slash list takes `slash::HEIGHT` rows above an input box of one text row.
-    // It is never drawn over an approval card: the card returns before the list rows.
+    // It has no room over an approval card, or in a viewport shorter than `VIEWPORT_ROWS`.
+    let card = app.live.pending_approval.is_some();
+    app.slash.hidden = card || f.area().height < VIEWPORT_ROWS;
     let found = app.slash.open(app.input.text(), &app.live.skills);
-    let (list_height, input_height) = match (&app.live.pending_approval, found.is_empty()) {
-        (Some(_), _) => (0, APPROVAL_CARD_HEIGHT),
-        (None, true) => (0, 5),
-        (None, false) => (slash::HEIGHT, 3),
+    app.slash.shown = !found.is_empty();
+    let (list_height, input_height) = match (card, app.slash.shown) {
+        (true, _) => (0, APPROVAL_CARD_HEIGHT),
+        (false, false) => (0, 5),
+        (false, true) => (slash::HEIGHT, 3),
     };
     let spacer_height = VIEWPORT_ROWS - 1 - list_height - input_height - 1;
     let [strip, list_area, input_area, status, _spacer] = Layout::vertical([
@@ -5561,6 +5568,8 @@ mod bux_goldens {
 mod slash_tests {
     use super::bux_goldens::{assert_golden, screen, screen_parts, SIZES};
     use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
 
     const START: &str = r#"{"type":"process_start","model":"some/model","input_events":true,"skills":[
         {"name":"hello","source":"project","description":"say hello in a fixed format"},
@@ -5604,7 +5613,7 @@ mod slash_tests {
         type_text(&mut app, "/", &mut w);
         let rows = viewport(&mut app, 80);
         assert_eq!(rows[1], "▸ /model        switch or list models", "{rows:?}");
-        assert!(rows[4].contains("1 of 15 · ↑↓ select"), "{rows:?}");
+        assert!(rows[4].contains("1 of 20 · tab complete"), "{rows:?}");
         assert!(
             rows[5].starts_with('┌') && rows[7].starts_with('└'),
             "{rows:?}"
@@ -5646,12 +5655,54 @@ mod slash_tests {
         assert!(!app.live.busy && app.pending.is_empty());
     }
 
-    /// V7: Up and Down move, Tab and Enter put the selected name in the draft, Enter on a
-    /// name typed in full sends the line with one press, and nothing is written before it.
+    const SHADOWED: &str = r#"{"type":"process_start","input_events":true,"skills":[
+        {"name":"quitter"},{"name":"queue-up"},{"name":"proactive-x"},{"name":"orchestrate-x"},
+        {"name":"proposals-x"},{"name":"hello"},{"name":"retry-all"}]}"#;
+
+    /// V7: Enter sends the draft exactly as typed, as without the list, whatever row is
+    /// highlighted: a command with a longer skill beside it, bare `/`, and a name the list
+    /// does not hold that is a prefix of one it does (`/he`).
     #[test]
-    fn tab_and_enter_complete_and_an_exact_name_sends() {
+    fn enter_sends_the_draft_as_typed() {
+        let _g = events::display_test_lock();
+        for draft in [
+            "/queue",
+            "/proactive",
+            "/orchestrate",
+            "/proposals",
+            "/",
+            "/he",
+            "/retry",
+        ] {
+            let (mut app, mut w) = (app_with(SHADOWED), Vec::new());
+            type_text(&mut app, draft, &mut w);
+            assert!(list_open(&mut app), "{draft}");
+            key(&mut app, KeyCode::Enter, &mut w);
+            assert_eq!(String::from_utf8_lossy(&w), format!("{draft}\n"));
+            assert!(app.input.is_empty() && !app.quit, "{draft}");
+        }
+        let (mut app, mut w) = (app_with(SHADOWED), Vec::new());
+        type_text(&mut app, "/quit", &mut w);
+        assert!(list_open(&mut app));
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert!(app.quit && w.is_empty(), "/quit quits; it is not completed");
+    }
+
+    /// V7: Tab puts the highlighted row in the draft; Enter does only after Up or Down
+    /// chose a row, and the choice is forgotten when the typed text changes. Nothing is
+    /// written to chela before the Enter that sends the line.
+    #[test]
+    fn tab_completes_and_enter_completes_only_a_chosen_row() {
         let _g = events::display_test_lock();
         let (mut app, mut w) = (app_with(START), Vec::new());
+        type_text(&mut app, "/h", &mut w);
+        key(&mut app, KeyCode::Tab, &mut w);
+        assert_eq!(
+            app.input.text(),
+            "/help ",
+            "tab takes the first row unmoved"
+        );
+        app.input.set("");
         type_text(&mut app, "/h", &mut w);
         key(&mut app, KeyCode::Down, &mut w);
         key(&mut app, KeyCode::Down, &mut w); // stays on the last row
@@ -5659,66 +5710,41 @@ mod slash_tests {
             viewport(&mut app, 80)[2],
             "▸ /hello  skill · say hello in a fixed format"
         );
-        key(&mut app, KeyCode::Tab, &mut w);
-        assert_eq!(app.input.text(), "/hello ");
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert_eq!(app.input.text(), "/hello ", "enter completes a chosen row");
         assert!(!list_open(&mut app) && w.is_empty());
         key(&mut app, KeyCode::Enter, &mut w);
-        assert_eq!(
-            String::from_utf8_lossy(&w),
-            "/hello \n",
-            "the completed line is sent"
-        );
+        assert_eq!(String::from_utf8_lossy(&w), "/hello \n");
         w.clear();
 
+        // Down then Up is back on the first row, and it was chosen.
         type_text(&mut app, "/co", &mut w);
         key(&mut app, KeyCode::Down, &mut w);
         key(&mut app, KeyCode::Up, &mut w);
         key(&mut app, KeyCode::Up, &mut w); // stays on the first row
         key(&mut app, KeyCode::Enter, &mut w);
-        assert_eq!(
-            app.input.text(),
-            "/compact ",
-            "enter completes; it does not send"
-        );
-        assert!(w.is_empty());
-        app.input.set("/co");
+        assert_eq!(app.input.text(), "/compact ");
+        app.input.set("");
+        type_text(&mut app, "/co", &mut w);
         key(&mut app, KeyCode::Down, &mut w);
-        key(&mut app, KeyCode::Enter, &mut w);
+        key(&mut app, KeyCode::Tab, &mut w);
         assert_eq!(app.input.text(), "/code-review ");
         assert!(w.is_empty());
 
+        // A changed draft forgets the choice: Enter sends what is typed.
         app.input.set("");
-        type_text(&mut app, "/retry", &mut w);
+        type_text(&mut app, "/h", &mut w);
+        key(&mut app, KeyCode::Down, &mut w);
+        type_text(&mut app, "e", &mut w);
         assert!(list_open(&mut app));
         key(&mut app, KeyCode::Enter, &mut w);
-        assert_eq!(
-            String::from_utf8_lossy(&w),
-            "/retry\n",
-            "one press sends an exact name"
-        );
-        assert!(app.input.is_empty());
-        w.clear();
-
-        // A name typed in full is the first row even when a longer command comes earlier;
-        // moving off it makes Enter complete the other name.
-        let go = r#"{"type":"process_start","input_events":true,"skills":[{"name":"go"}]}"#;
-        let mut app = app_with(go);
-        type_text(&mut app, "/go", &mut w);
-        assert_eq!(viewport(&mut app, 80)[1], "▸ /go    skill");
-        key(&mut app, KeyCode::Down, &mut w);
-        key(&mut app, KeyCode::Enter, &mut w);
-        assert_eq!(app.input.text(), "/goal ");
-        assert!(w.is_empty());
-        for _ in 0..3 {
-            key(&mut app, KeyCode::Backspace, &mut w);
-        }
-        key(&mut app, KeyCode::Enter, &mut w);
-        assert_eq!(String::from_utf8_lossy(&w), "/go\n");
+        assert_eq!(String::from_utf8_lossy(&w), "/he\n");
         w.clear();
 
         // Esc closes the list first; the keys it took go back to their own meaning.
         app.live.busy = true;
         type_text(&mut app, "/st", &mut w);
+        key(&mut app, KeyCode::Down, &mut w);
         key(&mut app, KeyCode::Esc, &mut w);
         assert!(
             w.is_empty(),
@@ -5734,16 +5760,24 @@ mod slash_tests {
             "the second esc cancels"
         );
         w.clear();
-        // shift+enter is still a newline, never a completion.
+
+        // With a row chosen, alt+enter still steers and shift+enter is still a newline.
+        app.input.set("/sto");
+        assert!(list_open(&mut app));
+        key(&mut app, KeyCode::Down, &mut w);
+        assert!(app.slash.moved);
+        let alt = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+        on_key(alt, &mut app, Some(&mut w)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&w), "/steer /sto\n");
+        w.clear();
         app.live.busy = false;
-        app.input.set("/st");
-        on_key(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
-            &mut app,
-            Some(&mut w),
-        )
-        .unwrap();
-        assert_eq!(app.input.text(), "/st\n");
+        app.input.set("/ste");
+        assert!(list_open(&mut app));
+        key(&mut app, KeyCode::Down, &mut w);
+        assert!(app.slash.moved);
+        let shift = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        on_key(shift, &mut app, Some(&mut w)).unwrap();
+        assert_eq!(app.input.text(), "/ste\n");
         assert!(w.is_empty());
         // A paste lands in the draft like typed text and completes or sends nothing.
         app.input.set("");
@@ -5775,14 +5809,16 @@ mod slash_tests {
             key(&mut app, code, &mut w);
         }
         assert_eq!(app.input.text(), "/h", "the list completed nothing");
-        assert_eq!(app.slash.selected, 1, "the list did not move");
         assert!(w.is_empty());
         assert!(app.live.pending_approval.is_some(), "the card is still up");
         // Esc goes to the card (it dismisses it), not to the list (which it would close).
         key(&mut app, KeyCode::Esc, &mut w);
         assert!(app.live.pending_approval.is_none(), "esc reached the card");
         assert!(list_open(&mut app), "the draft is still a slash word");
-        assert!(w.is_empty());
+        // The list closed under the card, so the row chosen before it is forgotten.
+        assert_eq!((app.slash.selected, app.slash.moved), (0, false));
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert_eq!(String::from_utf8_lossy(&w), "/h\n");
     }
 
     /// V5: a hostile `process_start`: escape bytes and a credential shape in a description
@@ -5854,7 +5890,7 @@ mod slash_tests {
             on_line(&mut app, start, 200);
             assert!(app.live.skills.is_empty(), "{start}");
             type_text(&mut app, "/", &mut w);
-            assert!(viewport(&mut app, 80)[4].contains("1 of 12"), "{start}");
+            assert!(viewport(&mut app, 80)[4].contains("1 of 17"), "{start}");
             app.input.set("/hel");
             assert_eq!(viewport(&mut app, 80)[1], "▸ /help  keys and commands");
         }
@@ -5865,14 +5901,128 @@ mod slash_tests {
         assert!(w.is_empty());
     }
 
-    /// Every command the list offers is one `/help` names, so the two cannot drift.
+    /// The list and `/help` name the same commands, both ways, and the list holds every
+    /// line chela-tui answers itself; chela's own list is not visible from this crate.
     #[test]
     fn listed_commands_are_the_ones_help_names() {
-        let help = format!("{HELP}\n{}", HELP_ROWS.join("\n"));
-        for (name, note) in slash::COMMANDS {
-            assert!(help.contains(&format!("/{name}")), "{name}");
+        let listed: Vec<&str> = slash::COMMANDS.iter().map(|(n, _)| *n).collect();
+        let at = |head: &str| HELP_ROWS.iter().position(|r| *r == head).unwrap();
+        let rows = &HELP_ROWS[at("commands:") + 1..at("approvals:")];
+        let words = rows.iter().flat_map(|r| r.split_whitespace());
+        let mut help: Vec<&str> = words.filter_map(|w| w.strip_prefix('/')).collect();
+        assert!(HELP.contains("\n  /help "));
+        help.push("help");
+        let mut all = listed.clone();
+        all.sort_unstable();
+        help.sort_unstable();
+        assert_eq!(all, help);
+        let own =
+            |n: &&str| intercepted_by_tui(&format!("/{n}")) || is_local_help(&format!("/{n}"));
+        let handled: Vec<&str> = listed.iter().copied().filter(own).collect();
+        assert_eq!(handled, ["exit", "quit", "help"]);
+        assert!(intercepted_by_tui("/quit") && intercepted_by_tui("/exit"));
+        for (_, note) in slash::COMMANDS {
             assert!((1..=5).contains(&note.split(' ').count()), "{note}");
         }
+    }
+
+    fn drawn(terminal: &mut Terminal<TestBackend>, app: &mut App) -> Vec<String> {
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let width = usize::from(terminal.backend().buffer().area.width);
+        let cells = &terminal.backend().buffer().content;
+        let row = |r: &[ratatui::buffer::Cell]| r.iter().map(|c| c.symbol()).collect::<String>();
+        cells.chunks(width).map(row).collect()
+    }
+
+    /// Tester finding 1: emoji with U+FE0F, Tamil, Bengali, Lao and half-width kana in a
+    /// description are drawn in the approval card's escaped form, so every cell holds what
+    /// the program thinks it holds, and closing the list leaves no cell behind.
+    #[test]
+    fn clusters_a_terminal_measures_differently_are_escaped_in_the_rows() {
+        let _g = events::display_test_lock();
+        let hard = "⚠️ production ❤️ ask first 1️⃣ தமிழ் বাংলা ລາວ ｶﾞ";
+        let start = serde_json::json!({
+            "type": "process_start", "input_events": true,
+            "skills": [{"name": "deploy-prod", "description": hard}, {"name": "deploy", "description": "ไทย ok"}],
+        });
+        for width in [40, 80, 100, 120] {
+            let mut app = app_with(&start.to_string());
+            let mut terminal = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+            app.input.set("/deploy");
+            let open = drawn(&mut terminal, &mut app);
+            assert!(
+                open[1].starts_with("▸ /deploy-prod  skill · ⟨U+26A0⟩"),
+                "{open:?}"
+            );
+            assert!(
+                width < 80 || open[1].contains("⟨U+FE0F⟩ production ⟨U+2764⟩⟨U+FE0F⟩"),
+                "{open:?}"
+            );
+            assert!(
+                open[2].starts_with("  /deploy       skill · ไทย ok"),
+                "{open:?}"
+            );
+            for row in &open[1..5] {
+                let plain = |c: char| c.is_ascii() || "▸·…⟨⟩↑↓ไทย".contains(c);
+                assert!(row.chars().all(plain), "{row:?}");
+                assert_eq!(cells(row), usize::from(width), "{row:?}");
+            }
+            app.input.set("deploy to\nstaging");
+            let closed = drawn(&mut terminal, &mut app);
+            let mut fresh = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+            assert_eq!(
+                closed,
+                drawn(&mut fresh, &mut app),
+                "a cell was left behind"
+            );
+        }
+    }
+
+    /// Review L2, tester finding 2: in a viewport shorter than `VIEWPORT_ROWS` the list
+    /// would hide the draft row or its own hint row, so it does not open and takes no key.
+    #[test]
+    fn short_terminal_keeps_the_draft_row_and_opens_no_list() {
+        let _g = events::display_test_lock();
+        for (w, h) in [(20, 8), (40, 7), (40, 8), (80, 3), (20, 9)] {
+            let (mut app, mut out) = (app_with(START), Vec::new());
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            type_text(&mut app, "/co", &mut out);
+            let rows = drawn(&mut terminal, &mut app);
+            assert!(
+                !rows
+                    .iter()
+                    .any(|r| r.contains("/compact") || r.contains(" of ")),
+                "{rows:?}"
+            );
+            assert!(h < 8 || rows[2].contains("/co"), "{w}x{h}: {rows:?}");
+            assert!(!app.slash.shown);
+            for code in [KeyCode::Down, KeyCode::Tab] {
+                key(&mut app, code, &mut out);
+            }
+            assert_eq!(
+                app.input.text(),
+                "/co",
+                "{w}x{h}: the hidden list takes no key"
+            );
+            key(&mut app, KeyCode::Enter, &mut out);
+            assert_eq!(String::from_utf8_lossy(&out), "/co\n");
+        }
+        let mut app = app_with(START);
+        let mut terminal = Terminal::new(TestBackend::new(20, VIEWPORT_ROWS)).unwrap();
+        app.input.set("/co");
+        let rows = drawn(&mut terminal, &mut app);
+        assert!(
+            rows[1].starts_with("▸ /compact") && rows[4].contains("1 of 2"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[6].contains("/co") && rows[8].starts_with("chela-tui"),
+            "{rows:?}"
+        );
+        assert!(
+            app.slash.shown,
+            "the exit path redraws only after a frame with the list"
+        );
     }
 
     /// The list never pushes a row out of the viewport: strip, list, input box and footer

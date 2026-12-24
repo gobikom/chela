@@ -280,7 +280,7 @@ pub fn field_display(s: &str) -> String {
 /// Never part of an action as shown: `action_display` escapes them in the action.
 const UI_GLYPHS: &[&str] = &[
     "·", "…", "∴", "⎿", "│", "■", "▲", "◆", "○", "●", "⚠", "✓", "✗", "❯", "⟲", "⟨", "⟩", "×", "↑",
-    "↓",
+    "↓", "▸",
 ];
 
 /// Display form of a whole card row: `action_display` plus the TUI's own glyphs. The
