@@ -68,8 +68,7 @@ const HELP_ROWS: &[&str] = &[
     "  /                    list commands and skills (tab completes, up/down then enter chooses)",
     "commands:",
     "  /model [--list|<name>]   /retry   /compact [text]   /goal [text]   /skills [prefix]",
-    "  /status   /bg   /tasks   /steer <text>   /stop   /exit   /quit",
-    "  /queue   /proactive [text]   /orchestrate [text]   /proposals [text]",
+    "  /status   /bg   /tasks   /steer <text>   /stop   /orchestrate [text]   /exit   /quit",
     "approvals:",
     "  this screen cannot answer approvals yet. Restart with --sandbox workspace-write, or with --policy allow-all.",
 ];
@@ -1648,7 +1647,9 @@ fn fit_spans(pieces: Vec<(String, Style)>, width: usize) -> Vec<Span<'static>> {
     // `action_display` form; this keeps only the TUI's own glyphs on top of that.
     let pieces: Vec<(String, Style)> = pieces
         .into_iter()
+        // Then sara am as U+0E4D U+0E32, before measuring: whole, it left stray cells in tmux.
         .map(|(t, st)| (thai_words::card_display(&t).into_owned(), st))
+        .map(|(t, st)| (thai::display(&t).into_owned(), st))
         .collect();
     let total: usize = pieces.iter().map(|(t, _)| cells(t)).sum();
     if total <= width {
@@ -5613,7 +5614,7 @@ mod slash_tests {
         type_text(&mut app, "/", &mut w);
         let rows = viewport(&mut app, 80);
         assert_eq!(rows[1], "▸ /model        switch or list models", "{rows:?}");
-        assert!(rows[4].contains("1 of 20 · tab complete"), "{rows:?}");
+        assert!(rows[4].contains("1 of 17 · tab complete"), "{rows:?}");
         assert!(
             rows[5].starts_with('┌') && rows[7].starts_with('└'),
             "{rows:?}"
@@ -5656,8 +5657,7 @@ mod slash_tests {
     }
 
     const SHADOWED: &str = r#"{"type":"process_start","input_events":true,"skills":[
-        {"name":"quitter"},{"name":"queue-up"},{"name":"proactive-x"},{"name":"orchestrate-x"},
-        {"name":"proposals-x"},{"name":"hello"},{"name":"retry-all"}]}"#;
+        {"name":"quitter"},{"name":"orchestrate-x"},{"name":"hello"},{"name":"retry-all"}]}"#;
 
     /// V7: Enter sends the draft exactly as typed, as without the list, whatever row is
     /// highlighted: a command with a longer skill beside it, bare `/`, and a name the list
@@ -5665,15 +5665,7 @@ mod slash_tests {
     #[test]
     fn enter_sends_the_draft_as_typed() {
         let _g = events::display_test_lock();
-        for draft in [
-            "/queue",
-            "/proactive",
-            "/orchestrate",
-            "/proposals",
-            "/",
-            "/he",
-            "/retry",
-        ] {
+        for draft in ["/orchestrate", "/", "/he", "/retry"] {
             let (mut app, mut w) = (app_with(SHADOWED), Vec::new());
             type_text(&mut app, draft, &mut w);
             assert!(list_open(&mut app), "{draft}");
@@ -5890,7 +5882,7 @@ mod slash_tests {
             on_line(&mut app, start, 200);
             assert!(app.live.skills.is_empty(), "{start}");
             type_text(&mut app, "/", &mut w);
-            assert!(viewport(&mut app, 80)[4].contains("1 of 17"), "{start}");
+            assert!(viewport(&mut app, 80)[4].contains("1 of 14"), "{start}");
             app.input.set("/hel");
             assert_eq!(viewport(&mut app, 80)[1], "▸ /help  keys and commands");
         }
@@ -5968,6 +5960,96 @@ mod slash_tests {
                 assert_eq!(cells(row), usize::from(width), "{row:?}");
             }
             app.input.set("deploy to\nstaging");
+            let closed = drawn(&mut terminal, &mut app);
+            let mut fresh = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+            assert_eq!(
+                closed,
+                drawn(&mut fresh, &mut app),
+                "a cell was left behind"
+            );
+        }
+    }
+
+    /// Round 2: `/queue`, `/proactive` and `/proposals` are not commands when chela is
+    /// driven from here (they would reach the model as a prompt), so the list does not
+    /// offer them; typed, `/queue` still goes out as it is.
+    #[test]
+    fn lines_chela_would_send_to_the_model_are_not_listed() {
+        let _g = events::display_test_lock();
+        let listed = slash::items(&[]);
+        for name in ["queue", "proactive", "proposals"] {
+            assert!(!listed.iter().any(|i| i.name == name), "{name}");
+            assert!(!HELP_ROWS.join(" ").contains(&format!("/{name}")), "{name}");
+        }
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        type_text(&mut app, "/queue", &mut w);
+        assert!(!list_open(&mut app), "nothing is named /queue");
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert_eq!(String::from_utf8_lossy(&w), "/queue\n");
+    }
+
+    /// Round 2, the shared row painter: sara am (U+0E33) is written as U+0E4D U+0E32
+    /// before the row is measured and cut, at the same width; Thai without it, and with
+    /// it, stays Thai and is never shown as code points.
+    #[test]
+    fn fit_spans_paints_sara_am_decomposed() {
+        let _g = events::display_test_lock();
+        let text =
+            |spans: Vec<Span<'_>>| spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+        let one = |s: &str, width| text(fit_spans(vec![(s.to_string(), Style::new())], width));
+        assert_eq!(one("ทำ น้ำ คำสั่ง", 80), "ทํา น้ํา คําสั่ง");
+        let plain = "ภาษาไทย ทดสอบ ที่นี่";
+        assert_eq!(one(plain, 80), plain);
+        assert_eq!(one("ภาษาไทย น้ำใจ", 80), "ภาษาไทย น้ําใจ");
+        for width in 0..30 {
+            let shown = one("ทำความสะอาด build แล้วรันคำสั่ง test", width);
+            assert!(
+                !shown.contains('\u{E33}') && !shown.contains('⟨'),
+                "{shown}"
+            );
+            assert!(cells(&shown) <= width, "{width}: {shown}");
+        }
+        assert_eq!(one("abทำcd", 4), "abทํ…", "cut on the painted form");
+        assert_eq!(one("abทำcd", 6), "abทําcd");
+    }
+
+    /// Round 2, tester finding 1: a description with sara am after a consonant is drawn
+    /// decomposed in the list, and the frame after the list closes equals a fresh one.
+    #[test]
+    fn thai_descriptions_leave_no_cell_behind() {
+        let _g = events::display_test_lock();
+        let start = serde_json::json!({
+            "type": "process_start", "input_events": true,
+            "skills": [
+                {"name": "th-clean", "description": "ทำความสะอาด build แล้วรันคำสั่ง test"},
+                {"name": "th-water", "description": "น้ำ"},
+                {"name": "th-plain", "description": "ภาษาไทย ทดสอบ ที่นี่ น้ำใจ"},
+            ],
+        });
+        for width in [40, 80, 100] {
+            let mut app = app_with(&start.to_string());
+            let mut terminal = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+            app.input.set("/th-");
+            let open = drawn(&mut terminal, &mut app);
+            assert!(
+                open[1].starts_with("▸ /th-clean  skill · ทําความสะอาด build"),
+                "{open:?}"
+            );
+            assert!(open[2].starts_with("  /th-water  skill · น้ํา "), "{open:?}");
+            let plain = if width < 80 {
+                "ภาษาไทย ทดสอบ ที่นี่"
+            } else {
+                "ภาษาไทย ทดสอบ ที่นี่ น้ําใจ "
+            };
+            assert!(
+                open[3].starts_with(&format!("  /th-plain  skill · {plain}")),
+                "{open:?}"
+            );
+            for row in &open[1..4] {
+                assert!(!row.contains('\u{E33}') && !row.contains('⟨'), "{row:?}");
+                assert_eq!(cells(row), usize::from(width), "{row:?}");
+            }
+            app.input.set("ship it\nnow");
             let closed = drawn(&mut terminal, &mut app);
             let mut fresh = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
             assert_eq!(
