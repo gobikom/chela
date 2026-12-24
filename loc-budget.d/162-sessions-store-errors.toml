@@ -1,0 +1,3 @@
+# chela#162 P7 (loc_bump): OwnCwdError Display + Error, a missing FTS5 shadow table is a store error (shadow-table read check in row_error), CanonicalCwd compares canonical paths only. Measured with scripts/loc-gate.sh on base bcc94fc9 plus this change: chela-context 13112 to 13139.
+[budgets]
+chela-context = 27
