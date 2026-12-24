@@ -4633,7 +4633,7 @@ fn subagent_ceiling(
         None => ceiling,
     };
     if !ceiling.dropped_tools().is_empty() {
-        eprintln!("[agents] WARNING: discarded tool names that are not single CLI tokens; no subagent gets them");
+        elog!("[agents] WARNING: discarded tool names that are not single CLI tokens; no subagent gets them");
     }
     Ok(ceiling)
 }
@@ -4652,6 +4652,18 @@ impl std::fmt::Display for SubagentContextError {
             Self::Refused(error) => error.fmt(f),
             Self::OwnPath(error) => write!(f, "cannot resolve own path: {error}"),
         }
+    }
+}
+
+/// chela#157 item 136.3: the probe failure as the model may see it. Same redactor as the
+/// stderr line; an own-path error is reduced to a fixed phrase (no raw path or errno text).
+fn model_facing_probe_reason(
+    why: &SubagentContextError,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> String {
+    match why {
+        SubagentContextError::OwnPath(_) => "cannot resolve the chela executable path".to_owned(),
+        other => redactor.one_line_safe(&other.to_string()),
     }
 }
 
@@ -7323,7 +7335,10 @@ fn build_runtime_with_emitter(
                         };
                         eprintln!("[agents] WARNING: agent tool unavailable, every spawn would be refused: {} {hint}", secret_redactor.one_line_safe(&why.to_string()));
                     }
-                    executor
+                    executor.with_subagents_unavailable(model_facing_probe_reason(
+                        &why,
+                        &secret_redactor,
+                    ))
                 }
             }
         }
@@ -21184,6 +21199,30 @@ truncated-stream gap"
                 .is_none()
         );
     }
+    /// chela#157 item 118.4: `--no-persist` opens no store and creates no database.
+    #[test]
+    fn select_no_persist_opens_nothing() {
+        let p = db("np", false);
+        let _ = std::fs::remove_file(&p);
+        for resume in [false, true] {
+            let got = select_session_store(false, resume, false, &p, "m", SC, false, &quiet());
+            assert!(matches!(got, Ok((None, false))));
+        }
+        assert!(!p.exists(), "--no-persist created a session database");
+    }
+    /// chela#157 item 118.4: the resume path hands back the resumed session's own id (the id a
+    /// subagent's mailbox must name), not a fresh one.
+    #[test]
+    fn select_resume_returns_the_resumed_session_id() {
+        let p = db("rid", false);
+        let first = SessionStore::open_or_create(&p, "m", SC).unwrap();
+        let id = first.session_id().to_owned();
+        drop(first);
+        let (store, resumed) =
+            select_session_store(true, true, false, &p, "m", SC, false, &quiet()).unwrap();
+        assert!(resumed, "expected the prior session to be resumed");
+        assert_eq!(store.unwrap().session_id(), id);
+    }
     #[test]
     fn select_resume_without_session_is_fresh() {
         assert_eq!(sel(&db("r0", false), true), Ok((true, false)));
@@ -25797,11 +25836,64 @@ mod p3b1b_ceiling_tests {
         assert!(!all.contains("F227LEAK"), "{all}");
     }
 
+    /// chela#157 item 136.3: the probe reason the model sees is redacted, and an own-path
+    /// error never carries the raw path or errno text.
+    #[test]
+    fn model_facing_probe_reason_is_redacted() {
+        let redactor =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new());
+        let secret = format!("sk-ant-api03-PROBELEAK{}", "Q".repeat(24));
+        let got = crate::model_facing_probe_reason(
+            &crate::SubagentContextError::Confinement(format!("bad root {secret}\nline2")),
+            &redactor,
+        );
+        assert!(!got.contains("PROBELEAK") && !got.contains('\n'), "{got}");
+        let own = crate::model_facing_probe_reason(
+            &crate::SubagentContextError::OwnPath(std::io::Error::other("/home/u/secret/chela")),
+            &redactor,
+        );
+        assert_eq!(own, "cannot resolve the chela executable path");
+    }
+
+    /// chela#157 item 136.9: the dropped-tool warning is best-effort; a closed stderr must not
+    /// panic the child (`eprintln!` would).
+    #[test]
+    fn f227_dropped_tool_warning_survives_closed_stderr() {
+        use std::io::Write as _;
+        if std::env::var_os("CHELA_TEST_F227_CHILD").is_some() {
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "p3b1b_ceiling_tests::f227_dropped_tool_warning_child",
+                "--nocapture",
+            ])
+            .env("CHELA_TEST_F227_CHILD", "1")
+            .env("CHELA_TEST_F227_WAIT", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take()); // read end closed: every child write to stderr now fails
+        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        let status = child.wait().unwrap();
+        assert!(
+            status.success(),
+            "child died on a closed stderr: {status:?}"
+        );
+    }
+
     /// Child half: a no-op unless the parent set the env gate.
     #[test]
     fn f227_dropped_tool_warning_child() {
         if std::env::var_os("CHELA_TEST_F227_CHILD").is_none() {
             return;
+        }
+        if std::env::var_os("CHELA_TEST_F227_WAIT").is_some() {
+            // chela#157 item 136.9: the parent closes our stderr, then releases us.
+            let _ = std::io::stdin().read_line(&mut String::new());
         }
         let cred = format!("sk-ant-api03-F227LEAK{} x", "Q".repeat(24));
         let ceiling = plain(&set(&["bash", &cred]));
@@ -26316,10 +26408,35 @@ mod p3b1b_ceiling_tests {
         assert!(ceiling < at("ConversationRuntime::new("));
         let call = body[ceiling..].split(");").next().unwrap();
         assert!(call.contains("session_store.as_ref()"), "{call}");
-        assert!(
-            !body[ceiling..].contains("session_store ="),
-            "re-opened after"
+        // chela#157 item 118.2: scan comment-stripped code, and every way to swap the store
+        // (assign, `replace`, `take`, `insert`, `&mut`), up to the point the runtime takes it.
+        let code = |text: &str| {
+            text.lines()
+                .map(|l| l.split("//").next().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let after = code(
+            body[ceiling..]
+                .split("ConversationRuntime::new(")
+                .next()
+                .unwrap(),
         );
+        for swap in [
+            "session_store =",
+            "session_store.replace(",
+            "session_store.take(",
+            "session_store.insert(",
+            "session_store.get_or_insert",
+            "&mut session_store",
+            "mem::swap",
+            "mem::replace",
+        ] {
+            assert!(
+                !after.contains(swap),
+                "store swapped after the ceiling: {swap}"
+            );
+        }
         let helper = SRC
             .split("fn build_subagent_context(")
             .nth(1)
