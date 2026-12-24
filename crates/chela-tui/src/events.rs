@@ -81,12 +81,21 @@ impl Live {
 const OUTPUT_ROWS: usize = 200;
 
 /// #457: what a closed session's exit code (or last error) means, and the next command.
-pub fn closing_hint(exit: Option<i64>, error_code: &str) -> Option<&'static str> {
+/// It promises only what a new start does: no resume of the closed session. `model` is the
+/// session's model as shown (`Live::model`), named so the new start does not fall back to
+/// the configured default; empty when unknown.
+pub fn closing_hint(exit: Option<i64>, error_code: &str, model: &str) -> Option<String> {
+    let model = Some(model).filter(|m| !m.is_empty());
+    let model = model.map_or(String::new(), |m| format!(" --model {m}"));
     match exit {
-        Some(2) => Some("denied by policy — the session is saved. Start again with: chela-tui --continue --sandbox workspace-write"),
-        Some(3) => Some(NO_SIGN_IN),
-        Some(4) => Some("context is full — start again with chela --continue and /compact"),
-        _ if error_code == "provider_auth" => Some(NO_SIGN_IN),
+        Some(2) => Some(format!(
+            "denied by policy. Start again with: chela-tui{model} --sandbox workspace-write"
+        )),
+        Some(4) => {
+            Some("context is full. Start a new session, and use /compact earlier next time".into())
+        }
+        Some(3) => Some(NO_SIGN_IN.into()),
+        _ if error_code == "provider_auth" => Some(NO_SIGN_IN.into()),
         _ => None,
     }
 }
@@ -2263,22 +2272,37 @@ mod tests {
     /// #457 V17: exit codes 2, 3 and 4 and an auth error have a next step; others do not.
     #[test]
     fn closing_hint_names_the_next_step_for_known_exits() {
-        assert!(closing_hint(Some(2), "")
-            .unwrap()
-            .ends_with("chela-tui --continue --sandbox workspace-write"));
-        assert!(closing_hint(Some(2), "provider_auth")
-            .unwrap()
-            .contains("policy"));
-        assert!(closing_hint(Some(3), "").unwrap().contains("chela doctor"));
-        assert!(closing_hint(Some(1), "provider_auth")
-            .unwrap()
-            .contains("chela doctor"));
-        assert!(closing_hint(None, "provider_auth")
-            .unwrap()
-            .contains("chela doctor"));
-        assert!(closing_hint(Some(4), "").unwrap().contains("/compact"));
+        let hint = |exit, code, model| closing_hint(exit, code, model);
+        let policy = "denied by policy. Start again with: chela-tui";
+        assert_eq!(
+            hint(Some(2), "", "prov/m-1").unwrap(),
+            format!("{policy} --model prov/m-1 --sandbox workspace-write")
+        );
+        assert_eq!(
+            hint(Some(2), "provider_auth", "").unwrap(),
+            format!("{policy} --sandbox workspace-write")
+        );
+        assert_eq!(
+            hint(Some(4), "", "m").unwrap(),
+            "context is full. Start a new session, and use /compact earlier next time"
+        );
+        // Nothing here promises a resume of the closed session.
+        for exit in [2, 3, 4] {
+            let text = hint(Some(exit), "", "m").unwrap();
+            assert!(
+                !text.contains("--continue") && !text.contains("saved"),
+                "{text}"
+            );
+        }
+        for (exit, code) in [
+            (Some(3), ""),
+            (Some(1), "provider_auth"),
+            (None, "provider_auth"),
+        ] {
+            assert!(hint(exit, code, "m").unwrap().contains("chela doctor"));
+        }
         for (exit, code) in [(Some(0), ""), (Some(1), "turn_failed"), (None, "")] {
-            assert_eq!(closing_hint(exit, code), None);
+            assert_eq!(hint(exit, code, "m"), None);
         }
         // The two inputs come from `process_end` and the last `error`.
         let mut live = Live::default();

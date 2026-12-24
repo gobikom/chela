@@ -681,7 +681,8 @@ fn on_closed(app: &mut App, why: String) {
     app.pending.extend(rows);
     app.pending.push(vec![Span::styled(why, events::dim())]);
     // #457: what the exit means and the next command, when it is known.
-    if let Some(hint) = events::closing_hint(app.live.exit_code, &app.live.last_error_code) {
+    let live = &app.live;
+    if let Some(hint) = events::closing_hint(live.exit_code, &live.last_error_code, &live.model) {
         app.pending.push(vec![Span::styled(hint, events::dim())]);
     }
 }
@@ -3969,6 +3970,21 @@ mod queue_tests {
                 assert!(rows[1].contains(hint), "{rows:?}");
             }
         }
+        // The hint names the session's current model, as drawn: sanitized and scrubbed.
+        let ghp = format!("ghp_{}", "A".repeat(36));
+        let mut app = new_app(true);
+        for event in [
+            serde_json::json!({"type":"process_start","model":"first"}),
+            serde_json::json!({"type":"model_switch","from":"first","to":format!("p/m\u{1b}[31m {ghp}")}),
+            serde_json::json!({"type":"process_end","exit_code":2}),
+        ] {
+            on_line(&mut app, &event.to_string(), 80);
+        }
+        app.pending.clear();
+        on_closed(&mut app, "gone".into());
+        let hint = &pending_text(&app)[1];
+        let want = "chela-tui --model p/m[31m [REDACTED:github-token] --sandbox workspace-write";
+        assert!(hint.ends_with(want), "{hint}");
     }
 
     /// #454, #472 V21: the strip counts running sub-agents and marks an allow-all session.
