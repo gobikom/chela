@@ -1,0 +1,3 @@
+# chela#453 #454 #455 #456 #457 #472 (loc_bump): a readable chat screen in chela-tui. Options chela-tui does not own pass through to chela, named rows for sub-agents, skills and model changes, a local /help, ctrl+o opens the last tool output, a closing hint after exit, and an approval card that says it cannot answer yet. Measured by scripts/loc-gate.sh before to after, at cap on main: chela-tui 4001 to 4189. The delta below is the measured bump.
+[budgets]
+chela-tui = 188

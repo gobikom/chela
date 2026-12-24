@@ -36,12 +36,13 @@ use ratatui::{DefaultTerminal, Frame, TerminalOptions, Viewport};
 use unicode_segmentation::UnicodeSegmentation;
 
 const HELP: &str = "\
-usage: chela-tui [OPTIONS] [-- <chela args>]
+usage: chela-tui [OPTIONS] [<chela options>]
   (default)            drive `chela --interactive --output-format stream-json`
   --replay <file>      replay recorded stream-json (zero cost) [--delay-ms N]
   --plain              exec `chela --interactive` with the remaining arguments (no TUI);
                        the same happens when stdin or stdout is not a terminal
   --sara-am on|off     display-only U+0E33 -> U+0E4D U+0E32 (default on; Terminal.app fix)
+  <chela options>      anything else goes to chela unchanged (for example --model X); -- also works
 env:
   CHELA_BIN            chela binary (default: chela on PATH)
   CHELA_TUI_SARA_AM    on|off, same as --sara-am (the flag wins)
@@ -50,7 +51,24 @@ keys:
   enter                send (while chela works, the line waits in the queue strip)
   shift/alt+enter, ctrl+j  newline (alt+enter steers a one-line draft while chela works)
   esc                  cancel the running turn (sends STOP; the queue is kept)
-  ctrl+c               cancel while chela works; again within 2 s, or when idle, quit";
+  ctrl+c               cancel while chela works; again within 2 s, or when idle, quit
+  ctrl+o               open the last tool output or collapsed diff
+  /help                list keys and commands on screen (answered here, not sent to chela)";
+/// #455: what `/help` prints: the keys, the commands chela understands, and how to get past
+/// an approval this screen cannot answer (#472).
+const HELP_ROWS: &[&str] = &[
+    "keys:",
+    "  enter                send (while chela works, the line waits in the queue strip)",
+    "  shift/alt+enter, ctrl+j  newline (alt+enter steers a one-line draft while chela works)",
+    "  esc                  cancel the running turn (sends STOP; the queue is kept)",
+    "  ctrl+c               cancel while chela works; again within 2 s, or when idle, quit",
+    "  ctrl+o               open the last tool output or collapsed diff",
+    "commands:",
+    "  /model [--list|<name>]   /retry   /compact [text]   /goal [text]   /skills [prefix]",
+    "  /status   /bg   /tasks   /steer <text>   /stop   /exit",
+    "approvals:",
+    "  this screen cannot answer approvals yet. Restart with --sandbox workspace-write, or with --policy allow-all.",
+];
 /// A second ctrl+c within this window quits (chela's `DOUBLE_SIGNAL_WINDOW`).
 const CTRL_C_WINDOW: Duration = Duration::from_secs(2);
 /// BUX-2 r1 (#1013 startup race): how long a submit waits for `process_start` to say
@@ -202,7 +220,15 @@ fn parse_args(args: Vec<String>) -> Result<(Mode, Option<bool>), String> {
                 Mode::Replay(..) => return Err("`--` does not follow --replay".into()),
             },
             "-h" | "--help" => return Err(String::new()),
-            other => return Err(format!("unknown argument {other:?}")),
+            // #453: the first argument chela-tui does not own starts the pass-through;
+            // it and everything after it reach chela unchanged, in order.
+            other => match mode {
+                Mode::Live(ref mut extra) => {
+                    extra.push(other.to_string());
+                    extra.extend(it.by_ref());
+                }
+                Mode::Replay(..) => return Err("chela options do not follow --replay".into()),
+            },
         }
     }
     if let Mode::Replay(_, ref mut d) = mode {
@@ -390,6 +416,8 @@ struct App {
     /// its old-chela rows wait in `deferred`; the answer decides which one is used.
     awaiting_start: Option<Instant>,
     deferred: Vec<events::Logical>,
+    /// #472: `passes_allow_all` at start; shown on the status strip.
+    allow_all: bool,
 }
 
 fn main() {
@@ -462,6 +490,7 @@ fn run(mode: Mode) -> std::io::Result<()> {
         last_paste: None,
         awaiting_start: matches!(mode, Mode::Live(_)).then(Instant::now),
         deferred: Vec::new(),
+        allow_all: matches!(&mode, Mode::Live(extra) if passes_allow_all(extra)),
     };
     let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
     let result = guarded(|| event_loop(&mut terminal, &mut app, &rx, stdin));
@@ -651,6 +680,10 @@ fn on_closed(app: &mut App, why: String) {
     let rows = app.queue.closed("chela exited", true);
     app.pending.extend(rows);
     app.pending.push(vec![Span::styled(why, events::dim())]);
+    // #457: what the exit means and the next command, when it is known.
+    if let Some(hint) = events::closing_hint(app.live.exit_code, &app.live.last_error_code) {
+        app.pending.push(vec![Span::styled(hint, events::dim())]);
+    }
 }
 
 /// One stream-json line from chela: transcript rows, then the input queue facts it
@@ -789,7 +822,9 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
     // already-flushed row), so "expand" appends the full diff as new rows rather
     // than toggling the collapsed one back and forth.
     if ctrl && k.code == KeyCode::Char('o') {
-        if let Some(full) = app.live.last_collapsed_diff.take() {
+        // #456: the two are never both set (`events::apply`): the most recent one opens.
+        let diff = app.live.last_collapsed_diff.take();
+        if let Some(full) = diff.or_else(|| app.live.last_output.take()) {
             app.pending.extend(full);
         }
         return Ok(());
@@ -1052,7 +1087,7 @@ fn send_approval_answer(app: &mut App, decision: &str, edited_command: Option<&s
         });
         app.pending.push(vec![Span::styled(
             format!(
-                "  ↳ {} {decision} — not sent (T3 wires the approval channel)",
+                "  ↳ {} {decision} — not sent: this screen cannot answer approvals yet. Restart with --sandbox workspace-write, or with --policy allow-all.",
                 thai_words::field_display(&appr.tool)
             ),
             events::dim(),
@@ -1061,12 +1096,26 @@ fn send_approval_answer(app: &mut App, decision: &str, edited_command: Option<&s
 }
 
 /// chela#844 W3-2 (B9): the ONLY lines chela-tui intercepts for itself are
-/// /exit and /quit — every other line, `/compact …` included, is forwarded to
+/// /exit and /quit, and /help as the third local line (`is_local_help`) — every
+/// other line, `/compact …` included, is forwarded to
 /// the child `chela --interactive` verbatim, where the REPL's own classifier
 /// decides. Pure so the contract has a test that needs no live child.
 fn intercepted_by_tui(text: &str) -> bool {
     let trimmed = text.trim();
     trimmed == "/exit" || trimmed == "/quit"
+}
+
+/// #455: `/help` is answered on screen and never sent to chela.
+fn is_local_help(text: &str) -> bool {
+    text.trim() == "/help"
+}
+
+/// #472: the person started chela with `--policy allow-all` (only what was passed to
+/// chela-tui is seen; a policy set in a config file is not).
+fn passes_allow_all(extra: &[String]) -> bool {
+    extra
+        .windows(2)
+        .any(|w| w[0] == "--policy" && w[1] == "allow-all")
 }
 
 /// Writes one line to chela; with `input_events` it joins the queue pairing only once
@@ -1115,6 +1164,13 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     let text = app.input.take();
     if intercepted_by_tui(&text) {
         quit(app);
+        return Ok(());
+    }
+    if is_local_help(&text) {
+        let rows = HELP_ROWS
+            .iter()
+            .map(|r| vec![Span::styled(*r, events::dim())]);
+        app.pending.extend(rows);
         return Ok(());
     }
     // BUX-2 r1: before `process_start` nothing is echoed yet; an older chela's echo waits.
@@ -1222,6 +1278,17 @@ fn draw(f: &mut Frame, app: &mut App) {
             dim,
         )],
     };
+    // #454: running sub-agents; #472: an allow-all session says so for its whole life.
+    match app.live.agents.len() {
+        0 => {}
+        n => strip_line.push(Span::styled(
+            format!(" · {n} agent{}", if n == 1 { "" } else { "s" }),
+            dim,
+        )),
+    }
+    if app.allow_all {
+        strip_line.push(Span::styled(" · policy allow-all", events::fg(Color::Red)));
+    }
     // BUX-3 #1351: while chela has not started, lines sent so far are said to wait.
     let n = app.queue.unanswered();
     let waiting = (app.awaiting_start.is_some() && n > 0).then(|| {
@@ -1349,6 +1416,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         let tail = [
             ("esc cancel", 4),
             ("alt+enter steer", 5),
+            ("/help", 6),
             ("ctrl+c×2 quit", 0),
         ];
         [(mode, 1), (model, 2), (enter, 3)]
@@ -1356,7 +1424,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             .chain(tail)
             .collect()
     } else {
-        let tail = [("ctrl+j newline", 4), ("ctrl+c quit", 0)];
+        let tail = [("ctrl+j newline", 4), ("/help", 5), ("ctrl+c quit", 0)];
         [(mode, 1), (model, 2), ("enter send", 3)]
             .into_iter()
             .chain(tail)
@@ -1453,6 +1521,10 @@ const TOO_NARROW_REFUSAL: &str =
     "enlarge the terminal: it is too narrow to read the action (n/d still denies)";
 const TOO_SHORT_REFUSAL: &str =
     "enlarge the terminal: it is too short to show the whole approval (n/d still denies)";
+
+/// #472: on the card's title row, so the key row keeps every key at any width: the keys
+/// only dismiss the card, nothing reaches chela yet.
+const CARD_NOT_SENT: &str = "cannot answer from this screen yet: see /help";
 
 /// "↑N ↓M more · " for edit lines outside the window, or nothing (#981).
 fn window_hint((above, below): (usize, usize)) -> String {
@@ -1651,12 +1723,23 @@ fn draw_approval(
     status: Rect,
 ) -> Option<String> {
     let dim = events::dim();
-    let block = Block::bordered()
-        .border_style(events::fg(Color::Yellow))
-        .title(Span::styled(
+    let yellow = events::fg(Color::Yellow);
+    let title = vec![
+        (
             format!(" {} approval needed ", events::glyph("⚠", "!")),
-            events::fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        ));
+            yellow.add_modifier(Modifier::BOLD),
+        ),
+        (
+            format!("{} {CARD_NOT_SENT} ", events::glyph("·", "-")),
+            yellow,
+        ),
+    ];
+    let block = Block::bordered()
+        .border_style(yellow)
+        .title(Line::from(fit_spans(
+            title,
+            usize::from(input_area.width.saturating_sub(2)),
+        )));
     let inner = block.inner(input_area);
     f.render_widget(block, input_area);
 
@@ -1946,6 +2029,7 @@ mod approval_card_tests {
             last_paste: None,
             awaiting_start: None,
             deferred: Vec::new(),
+            allow_all: false,
             card_shown: Some((
                 key,
                 Instant::now()
@@ -3638,7 +3722,93 @@ mod approval_card_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::intercepted_by_tui;
+    use super::{intercepted_by_tui, is_local_help, parse_args, passes_allow_all, Mode};
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| a.to_string()).collect()
+    }
+
+    /// What `parse_args` hands the child and the UI, or its error.
+    fn parsed(list: &[&str]) -> Result<(Vec<String>, Option<bool>), String> {
+        parse_args(args(list)).map(|(mode, sara)| match mode {
+            Mode::Live(extra) => (extra, sara),
+            Mode::Replay(file, delay) => (vec![format!("replay {file} {delay}")], sara),
+        })
+    }
+
+    /// #453 V1-V6 (Invariant): the first argument chela-tui does not own, and all after
+    /// it, reach chela unchanged and in order; its own options before that stay its own.
+    #[test]
+    fn parse_args_passes_chela_options_through_in_order() {
+        let x = args(&["--model", "X"]);
+        assert_eq!(parsed(&["--model", "X"]), Ok((x.clone(), None)));
+        assert_eq!(
+            parsed(&["--sara-am", "off", "--model", "X"]),
+            Ok((x.clone(), Some(false)))
+        );
+        let all = [
+            "--model",
+            "X",
+            "--sara-am",
+            "off",
+            "--",
+            "-h",
+            "--replay",
+            "f",
+        ];
+        assert_eq!(parsed(&all), Ok((args(&all), None)));
+        assert_eq!(parsed(&["--", "--model", "X"]), Ok((x, None)));
+        assert_eq!(parsed(&[]), Ok((vec![], None)));
+        assert_eq!(parsed(&["prompt text"]), Ok((args(&["prompt text"]), None)));
+    }
+
+    #[test]
+    fn parse_args_keeps_replay_and_help_to_itself() {
+        let err = parsed(&["--replay", "f", "--model", "X"]).unwrap_err();
+        assert_eq!(err, "chela options do not follow --replay");
+        assert!(parsed(&["--replay", "f", "--", "x"]).is_err());
+        assert_eq!(
+            parsed(&["--replay", "f", "--delay-ms", "7"]),
+            Ok((args(&["replay f 7"]), None))
+        );
+        for help in ["-h", "--help"] {
+            assert_eq!(parsed(&[help]), Err(String::new()));
+        }
+    }
+
+    /// #455: only a line that is exactly `/help` is answered here.
+    #[test]
+    fn help_is_local_only_as_a_whole_line() {
+        for line in ["/help", "  /help ", "/help\n"] {
+            assert!(is_local_help(line), "{line:?}");
+            assert!(!intercepted_by_tui(line), "{line:?} must not quit");
+        }
+        for line in ["/help me", "help", "/helpx", "what does /help do"] {
+            assert!(!is_local_help(line), "{line:?}");
+        }
+    }
+
+    /// #472 V20: only `--policy` directly followed by `allow-all`.
+    #[test]
+    fn passes_allow_all_reads_the_approval_policy_pair() {
+        assert!(passes_allow_all(&args(&["--policy", "allow-all"])));
+        assert!(passes_allow_all(&args(&[
+            "--model",
+            "X",
+            "--policy",
+            "allow-all",
+            "-p"
+        ])));
+        for not in [
+            &["--policy", "headless"][..],
+            &["--policy"],
+            &["allow-all"],
+            &["--policy", "x", "allow-all"],
+            &[],
+        ] {
+            assert!(!passes_allow_all(&args(not)), "{not:?}");
+        }
+    }
 
     /// chela#844 W3-2 (B9): `/compact …` must NOT be intercepted — it is
     /// forwarded to the child chela's stdin verbatim, where the REPL's own
@@ -3692,6 +3862,7 @@ mod queue_tests {
             "esc cancel",
             "alt+enter steer",
             "ctrl+j newline",
+            "/help",
             "ctrl+c×2 quit",
             "ctrl+c quit",
         ];
@@ -3715,12 +3886,143 @@ mod queue_tests {
                         assert!(hints.contains(&part), "{w}: cut hint {part:?} in {row:?}");
                     }
                     if w >= 120 {
-                        let all = if busy { 6 } else { 5 };
+                        let all = if busy { 7 } else { 6 };
                         assert_eq!(rest.split(" · ").count(), all, "{w}: {row:?}");
                     }
                 }
             }
         }
+    }
+
+    fn pending_text(app: &App) -> Vec<String> {
+        let row = |l: &events::Logical| l.iter().map(|s| &*s.content).collect::<String>();
+        app.pending.iter().map(row).collect()
+    }
+
+    /// #455 V16: `/help` prints the keys and commands, sends nothing, and still works
+    /// after chela exited; the footer points at it until the row gets narrow.
+    #[test]
+    fn help_line_is_answered_on_screen_and_never_sent() {
+        let _g = events::display_test_lock();
+        for closed in [false, true] {
+            let mut app = new_app(true);
+            app.closed = closed;
+            let mut w = Vec::new();
+            send(&mut app, " /help ", &mut w);
+            assert!(w.is_empty(), "sent {:?}", String::from_utf8_lossy(&w));
+            assert!(app.input.is_empty() && !app.live.busy && !app.quit);
+            let rows = pending_text(&app);
+            assert_eq!(rows, HELP_ROWS);
+            for needle in ["ctrl+o", "/model", "/steer", "--sandbox workspace-write"] {
+                assert!(rows.iter().any(|r| r.contains(needle)), "{needle}");
+            }
+        }
+        let mut app = new_app(true);
+        let footer = |app: &mut App, w| approval_card_tests::row_containing(app, w, "chela-tui");
+        assert!(footer(&mut app, 100).ends_with("· ctrl+j newline · /help · ctrl+c quit"));
+        assert!(footer(&mut app, 66).ends_with("· ctrl+j newline · ctrl+c quit"));
+    }
+
+    /// #456: ctrl+o appends the kept tool output once; with nothing kept it does nothing.
+    #[test]
+    fn ctrl_o_opens_the_last_tool_result_output() {
+        let mut app = new_app(true);
+        on_line(
+            &mut app,
+            r#"{"type":"tool_result","id":"1","output":"a\nb\nc"}"#,
+            80,
+        );
+        app.pending.clear();
+        for expected in [vec!["    a", "    b", "    c"], vec![]] {
+            press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, None);
+            assert_eq!(pending_text(&app), expected);
+            app.pending.clear();
+        }
+        // The collapsed diff still opens, as before.
+        on_line(
+            &mut app,
+            r#"{"type":"tool_result","id":"2","output":"+x\n-y"}"#,
+            80,
+        );
+        app.pending.clear();
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, None);
+        assert_eq!(pending_text(&app), ["+x", "-y"]);
+    }
+
+    /// #457: after the row that says chela stopped, one more says what to run next.
+    #[test]
+    fn closing_hint_row_follows_the_closed_row() {
+        for (code, hint) in [
+            (2, Some("denied by policy")),
+            (3, Some("chela doctor")),
+            (0, None),
+        ] {
+            let mut app = new_app(true);
+            let end = format!(r#"{{"type":"process_end","exit_code":{code}}}"#);
+            on_line(&mut app, &end, 80);
+            app.pending.clear();
+            on_closed(&mut app, "gone".into());
+            let rows = pending_text(&app);
+            assert_eq!(rows[0], "gone");
+            assert_eq!(rows.len(), 1 + usize::from(hint.is_some()), "{rows:?}");
+            if let Some(hint) = hint {
+                assert!(rows[1].contains(hint), "{rows:?}");
+            }
+        }
+    }
+
+    /// #454, #472 V21: the strip counts running sub-agents and marks an allow-all session.
+    #[test]
+    fn status_strip_shows_agents_and_the_allow_all_policy() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        let strip = |app: &mut App| approval_card_tests::row_containing(app, 100, "turn 0");
+        assert!(strip(&mut app).starts_with("○ idle   turn 0"));
+        for (id, shown) in [
+            ("c1", "○ idle · 1 agent   turn"),
+            ("c2", "○ idle · 2 agents   turn"),
+        ] {
+            let start =
+                format!(r#"{{"type":"subagent_start","call_id":"{id}","subagent_type":"x"}}"#);
+            on_line(&mut app, &start, 100);
+            assert!(strip(&mut app).starts_with(shown), "{}", strip(&mut app));
+        }
+        app.allow_all = true;
+        let row = strip(&mut app);
+        assert!(
+            row.starts_with("○ idle · 2 agents · policy allow-all   turn"),
+            "{row}"
+        );
+    }
+
+    /// #472 V19: an answered card says the answer went nowhere and how to get past it.
+    #[test]
+    fn approval_answer_row_says_not_sent_and_names_the_restart_options() {
+        let _g = events::display_test_lock();
+        let mut app = approval_card_tests::app_with_pending("ls");
+        let title = approval_card_tests::row_containing(&mut app, 80, "approval needed");
+        assert!(
+            title.contains("approval needed · cannot answer from this screen yet: see /help "),
+            "{title}"
+        );
+        let keys = approval_card_tests::row_containing(&mut app, 80, "y allow");
+        assert!(
+            keys.contains("n/d deny") && keys.contains("esc cancel"),
+            "{keys}"
+        );
+        let narrow = approval_card_tests::row_containing(&mut app, 40, "approval needed");
+        assert!(narrow.ends_with("cannot answer fr…┐"), "{narrow}");
+        send_approval_answer(&mut app, "allow", None);
+        let rows = pending_text(&app);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        for needle in [
+            "bash allow — not sent",
+            "--sandbox workspace-write",
+            "--policy allow-all",
+        ] {
+            assert!(rows[0].contains(needle), "{rows:?}");
+        }
+        assert!(app.live.pending_approval.is_none());
     }
 
     fn ctrl_c(app: &mut App, w: Option<&mut dyn Write>) {

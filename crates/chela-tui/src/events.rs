@@ -3,6 +3,7 @@
 //! (its field names win over DESIGN.md prose where the two disagree, since DESIGN.md
 //! predates several of the exact shapes — see PR body for the specific gaps).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -76,6 +77,21 @@ impl Live {
     }
 }
 
+/// #456: the most lines of one tool output kept for ctrl+o.
+const OUTPUT_ROWS: usize = 200;
+
+/// #457: what a closed session's exit code (or last error) means, and the next command.
+pub fn closing_hint(exit: Option<i64>, error_code: &str) -> Option<&'static str> {
+    match exit {
+        Some(2) => Some("denied by policy — the session is saved; see chela help options (--sandbox, --policy), then chela --continue"),
+        Some(3) => Some(NO_SIGN_IN),
+        Some(4) => Some("context is full — start again with chela --continue and /compact"),
+        _ if error_code == "provider_auth" => Some(NO_SIGN_IN),
+        _ => None,
+    }
+}
+const NO_SIGN_IN: &str = "no sign-in for this model — run chela doctor";
+
 /// How long with no event but `heartbeat` before AC-649-M's stuck card shows.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -112,6 +128,14 @@ pub struct Live {
     /// `insert_before` cannot edit an already-flushed row — so "expand" means
     /// appending the full diff as new rows, not replacing the collapsed one.
     pub last_collapsed_diff: Option<Vec<Logical>>,
+    /// #456: the last multi-line `tool_result`, scrubbed and capped, for ctrl+o. It and
+    /// `last_collapsed_diff` are never both set: ctrl+o opens the most recent one.
+    pub last_output: Option<Vec<Logical>>,
+    /// #454: running sub-agents, call id to sub-agent type (`subagent_start` to `subagent_end`).
+    pub agents: HashMap<String, String>,
+    /// #457: `process_end.exit_code` and the last `error.code`, for the closing hint.
+    pub exit_code: Option<i64>,
+    pub last_error_code: String,
     /// Tool calls since the current task started (AC-649-P's `task_end` summary;
     /// `TaskEnd` itself carries no tool count, only `turns`/`cost_usd`/`duration_secs`).
     pub task_tools: u64,
@@ -294,6 +318,20 @@ fn tool_summary(input: Option<&Value>) -> String {
         Some(v) => v.clone(),
         None => Value::Null,
     };
+    // #454: a skill call is named by its skill, a sub-agent call by its type and task.
+    let one = |key: &str| {
+        let text = crate::scrub::scrub(&sanitize(parsed.get(key)?.as_str()?.to_string()));
+        Some(text.lines().next().unwrap_or("").to_string())
+    };
+    if let Some(skill) = one("skill") {
+        return skill;
+    }
+    if let Some(kind) = one("subagent_type") {
+        return match one("description").filter(|d| !d.is_empty()) {
+            Some(task) => format!("{kind} · {task}"),
+            None => kind,
+        };
+    }
     for key in ["command", "file_path", "path", "pattern", "url", "query"] {
         if let Some(Value::String(x)) = parsed.get(key) {
             // Only the first line fits a summary row; the rest is counted, not
@@ -465,6 +503,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
     match kind.as_str() {
         "process_start" => {
             live.model = str_of(&v, "model");
+            live.agents.clear();
             live.input_events = v.get("input_events").and_then(Value::as_bool) == Some(true);
             live.started = true;
             vec![vec![
@@ -496,7 +535,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.last_stop_reason.clear();
             vec![]
         }
-        "heartbeat" | "policy_evaluated" => vec![],
+        "heartbeat" | "policy_evaluated" | "subagent_progress" => vec![],
         "thinking" => vec![vec![s(
             format!("{} thinking …", glyph("∴", ":.")),
             fg(Color::Magenta),
@@ -523,6 +562,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             if !is_error && (width as usize) < 100 && looks_like_diff(&out) {
                 let n = out.lines().count();
                 live.last_collapsed_diff = Some(diff_lines(&out));
+                live.last_output = None;
                 vec![vec![s(
                     format!(
                         "  {}  diff collapsed ({n} lines) — ctrl+o to expand",
@@ -535,7 +575,21 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 let n = out.lines().count();
                 let style = if is_error { fg(Color::Red) } else { dim() };
                 let more = if n > 1 {
-                    format!("  (+{} lines)", n - 1)
+                    // #456: kept (already sanitized and scrubbed by `str_of`) for ctrl+o.
+                    let mut rows: Vec<Logical> = (out.lines().take(OUTPUT_ROWS))
+                        .map(|l| vec![s(format!("    {l}"), style)])
+                        .collect();
+                    if n > OUTPUT_ROWS {
+                        let cut = format!(
+                            "    {} {} more lines not shown",
+                            glyph("…", "..."),
+                            n - OUTPUT_ROWS
+                        );
+                        rows.push(vec![s(cut, style)]);
+                    }
+                    live.last_output = Some(rows);
+                    live.last_collapsed_diff = None;
+                    format!("  (+{} lines · ctrl+o)", n - 1)
                 } else {
                     String::new()
                 };
@@ -804,8 +858,62 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         // chela#871 R2: a usage-less call (a summariser side call too) is unknown spend.
         "provider_usage" => {
             live.cost_partial |= v["usage_missing"].as_bool().unwrap_or(false);
-            vec![vec![s("[provider_usage]".to_string(), dim())]]
+            vec![]
         }
+        // #454: a sub-agent request that was not started as asked says why; a plain start
+        // is shown by `subagent_start`.
+        "spawn_decision" => match str_of(&v, "downgraded_to").as_str() {
+            "" | "none" => vec![],
+            to => vec![vec![s(
+                format!("  agent request → {to}: {}", str_of(&v, "reason")),
+                dim(),
+            )]],
+        },
+        "subagent_start" => {
+            let kind = str_of(&v, "subagent_type");
+            live.agents.insert(str_of(&v, "call_id"), kind.clone());
+            vec![vec![s(
+                format!(
+                    "  {} agent {kind} started · {}",
+                    glyph("▸", ">"),
+                    str_of(&v, "model")
+                ),
+                dim(),
+            )]]
+        }
+        "subagent_end" => {
+            let kind = live.agents.remove(&str_of(&v, "call_id"));
+            let kind = kind.unwrap_or_else(|| "agent".to_string());
+            let status = str_of(&v, "status");
+            let secs = v["duration_secs"].as_f64().unwrap_or(0.0);
+            let cost = v["cost_usd"].as_f64();
+            let cost = cost.map_or(String::new(), |c| {
+                format!(" · {}", cost_label(Some(c), false))
+            });
+            let style = if status == "ok" {
+                dim()
+            } else {
+                fg(Color::Red)
+            };
+            vec![vec![s(
+                format!(
+                    "  {} agent {kind} {status} · {secs:.0}s{cost}",
+                    glyph("◂", "<")
+                ),
+                style,
+            )]]
+        }
+        "model_switch" => {
+            live.model = str_of(&v, "to");
+            vec![vec![s(
+                format!("  model {} → {}", str_of(&v, "from"), live.model),
+                dim(),
+            )]]
+        }
+        "skill_loaded" => vec![vec![s(
+            format!("{} skill {}", glyph("●", "*"), str_of(&v, "name")),
+            dim(),
+        )]],
         "task_end" => {
             let added = close_marks_partial(live, &v, "cost_usd", live.task_counted);
             let process = live.process_counted;
@@ -850,6 +958,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             } else {
                 (glyph("✗", "X"), Color::Red)
             };
+            live.last_error_code = str_of(&v, "code");
             vec![vec![s(
                 format!("{mark} {} · {}", str_of(&v, "code"), str_of(&v, "message")),
                 fg(colour),
@@ -858,6 +967,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         "process_end" => {
             close_marks_partial(live, &v, "total_cost_usd", live.process_counted);
             (live.task_counted, live.process_counted) = ((0.0, 0), (0.0, 0));
+            live.exit_code = v["exit_code"].as_i64();
             vec![vec![s(
                 format!("process end · exit {}", str_of(&v, "exit_code")),
                 dim(),
@@ -1841,8 +1951,227 @@ mod tests {
     #[test]
     fn unknown_event_type_falls_back_to_a_bracketed_name_not_a_panic() {
         let mut live = Live::default();
-        let out = line(r#"{"type":"subagent_start","call_id":"c1"}"#, &mut live);
-        assert!(plain(&out).contains("subagent_start"));
+        let out = line(r#"{"type":"some_future_event","call_id":"c1"}"#, &mut live);
+        assert_eq!(plain(&out), "[some_future_event]");
+    }
+
+    /// #454 V7: usage draws nothing, and a usage-less call still marks the cost partial.
+    #[test]
+    fn provider_usage_draws_no_row_and_keeps_the_partial_mark() {
+        let mut live = Live::default();
+        assert!(line(
+            r#"{"type":"provider_usage","usage_missing":false}"#,
+            &mut live
+        )
+        .is_empty());
+        assert!(!live.cost_partial);
+        assert!(line(
+            r#"{"type":"provider_usage","usage_missing":true}"#,
+            &mut live
+        )
+        .is_empty());
+        assert!(live.cost_partial);
+    }
+
+    /// #454 V8, V9: a sub-agent's start and end are named rows, and the running set follows.
+    #[test]
+    fn subagent_rows_name_the_type_and_track_the_running_set() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        let start = line(
+            r#"{"type":"subagent_start","call_id":"c1","subagent_type":"Explore","model":"m-1","child_agent_id":"x"}"#,
+            &mut live,
+        );
+        assert_eq!(plain(&start), "  ▸ agent Explore started · m-1");
+        line(
+            r#"{"type":"subagent_start","call_id":"c2","subagent_type":"Plan","model":"m-1"}"#,
+            &mut live,
+        );
+        assert_eq!(live.agents.len(), 2);
+        let end = line(
+            r#"{"type":"subagent_end","call_id":"c1","status":"ok","duration_secs":4.2,"cost_usd":0.25,"child_log":"/secret/path.log"}"#,
+            &mut live,
+        );
+        assert_eq!(plain(&end), "  ◂ agent Explore ok · 4s · $0.25");
+        assert_eq!(end[0][0].style, dim());
+        line(
+            r#"{"type":"subagent_end","call_id":"c2","status":"ok","duration_secs":1.0}"#,
+            &mut live,
+        );
+        assert!(live.agents.is_empty());
+        // An end with no start: no panic, the generic name, red because it failed.
+        let lost = line(
+            r#"{"type":"subagent_end","call_id":"zz","status":"error","duration_secs":2.0}"#,
+            &mut live,
+        );
+        assert_eq!(plain(&lost), "  ◂ agent agent error · 2s");
+        assert_eq!(lost[0][0].style.fg, Some(Color::Red));
+        // A new process starts with no helpers running.
+        line(
+            r#"{"type":"subagent_start","call_id":"c3","subagent_type":"Plan","model":"m"}"#,
+            &mut live,
+        );
+        line(r#"{"type":"process_start","model":"m"}"#, &mut live);
+        assert!(live.agents.is_empty());
+    }
+
+    /// #454 V10: progress is silent; a spawn decision speaks only when it was downgraded.
+    #[test]
+    fn subagent_progress_and_a_plain_spawn_decision_draw_nothing() {
+        let mut live = Live::default();
+        for quiet in [
+            r#"{"type":"subagent_progress","call_id":"c1","state":"running","tools":3,"last_tool_kind":"read","elapsed_secs":4.0}"#,
+            r#"{"type":"spawn_decision","attempt_id":"a","source":"model","chosen":"subagent","reason":"ok","downgraded_to":"none"}"#,
+            r#"{"type":"spawn_decision","attempt_id":"a","source":"model","chosen":"subagent","reason":"ok"}"#,
+        ] {
+            assert!(line(quiet, &mut live).is_empty(), "{quiet}");
+        }
+        let out = line(
+            r#"{"type":"spawn_decision","attempt_id":"a","source":"model","chosen":"fork","reason":"budget spent","downgraded_to":"refused"}"#,
+            &mut live,
+        );
+        assert_eq!(plain(&out), "  agent request → refused: budget spent");
+    }
+
+    /// #454 V11: the footer's model follows `/model`, also before any `process_start`.
+    #[test]
+    fn model_switch_updates_the_live_model_and_names_both() {
+        let mut live = Live::default();
+        let out = line(
+            r#"{"type":"model_switch","from":"a/one","to":"b/two"}"#,
+            &mut live,
+        );
+        assert_eq!(live.model, "b/two");
+        assert_eq!(plain(&out), "  model a/one → b/two");
+    }
+
+    /// #454 V12: a skill call and a sub-agent call are named by what they run.
+    #[test]
+    fn skill_and_agent_tool_calls_are_named() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        let skill = line(
+            r#"{"type":"tool_call","id":"1","name":"skill","input":"{\"skill\":\"hello\\nsecond\"}"}"#,
+            &mut live,
+        );
+        assert_eq!(plain(&skill), "● skill hello");
+        let agent = line(
+            r#"{"type":"tool_call","id":"2","name":"agent","input":"{\"subagent_type\":\"Explore\",\"description\":\"count lines\",\"prompt\":\"p\"}"}"#,
+            &mut live,
+        );
+        assert_eq!(plain(&agent), "● agent Explore · count lines");
+        let bare = line(
+            r#"{"type":"tool_call","id":"3","name":"agent","input":{"subagent_type":"Explore","description":""}}"#,
+            &mut live,
+        );
+        assert_eq!(plain(&bare), "● agent Explore");
+        let loaded = line(r#"{"type":"skill_loaded","name":"hello"}"#, &mut live);
+        assert_eq!(plain(&loaded), "● skill hello");
+    }
+
+    /// V15 (Invariant): text in a new row is sanitized and scrubbed like every other row.
+    #[test]
+    fn new_rows_sanitize_and_scrub_child_text() {
+        let ghp = format!("ghp_{}", "A".repeat(36));
+        let hostile = format!("\u{1b}[31mExplore {ghp}");
+        let mut live = Live::default();
+        let mut shown = String::new();
+        for event in [
+            serde_json::json!({"type":"subagent_start","call_id":"c1","subagent_type":hostile,"model":hostile}),
+            serde_json::json!({"type":"subagent_end","call_id":"c1","status":hostile,"duration_secs":1.0}),
+            serde_json::json!({"type":"model_switch","from":hostile,"to":hostile}),
+            serde_json::json!({"type":"skill_loaded","name":hostile}),
+            serde_json::json!({"type":"spawn_decision","downgraded_to":hostile,"reason":hostile}),
+            serde_json::json!({"type":"tool_call","id":"1","name":"skill","input":{"skill":hostile}}),
+            serde_json::json!({"type":"tool_call","id":"2","name":"agent","input":{"subagent_type":hostile,"description":hostile}}),
+        ] {
+            let row = plain(&line(&event.to_string(), &mut live));
+            assert!(row.contains("[REDACTED:"), "{row}");
+            shown.push_str(&row);
+        }
+        shown.push_str(&live.model);
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains(&ghp),
+            "{shown}"
+        );
+    }
+
+    /// #456 V13: a multi-line result is kept for ctrl+o, and only the latest one is.
+    #[test]
+    fn tool_result_with_more_lines_is_kept_for_ctrl_o() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        let result = |out: &str, err: bool| {
+            serde_json::json!({"type":"tool_result","id":"1","output":out,"is_error":err})
+                .to_string()
+        };
+        let one = apply(&result("only", false), &mut live, 80);
+        assert_eq!(plain(&one), "  ⎿  only");
+        assert!(live.last_output.is_none());
+        let out = apply(&result("a\nb\nc", true), &mut live, 80);
+        assert_eq!(plain(&out), "  ⎿  a  (+2 lines · ctrl+o)");
+        let kept = live.last_output.as_ref().expect("kept");
+        assert_eq!(kept.len(), 3);
+        assert_eq!(plain(&kept[1..2]), "    b");
+        assert_eq!(kept[0][0].style.fg, Some(Color::Red));
+        // A later collapsed diff replaces it, and a later output replaces the diff.
+        apply(&result("--- a\n+++ b\n+x\n-y", false), &mut live, 80);
+        assert!(live.last_output.is_none() && live.last_collapsed_diff.is_some());
+        apply(&result("a\nb", false), &mut live, 80);
+        assert!(live.last_output.is_some() && live.last_collapsed_diff.is_none());
+    }
+
+    /// #456 V14: the kept output is capped, and says how much it left out.
+    #[test]
+    fn tool_result_kept_output_is_capped_and_scrubbed() {
+        let _guard = display_test_lock();
+        let ghp = format!("ghp_{}", "A".repeat(36));
+        let mut body: Vec<String> = (0..500).map(|i| format!("line {i}")).collect();
+        body[1] = ghp.clone();
+        let mut live = Live::default();
+        apply(
+            &serde_json::json!({"type":"tool_result","id":"1","output":body.join("\n")})
+                .to_string(),
+            &mut live,
+            200,
+        );
+        let kept = live.last_output.expect("kept");
+        assert_eq!(kept.len(), 201);
+        assert_eq!(plain(&kept[200..]), "    … 300 more lines not shown");
+        assert!(plain(&kept[1..2]).contains("[REDACTED:") && !plain(&kept).contains(&ghp));
+    }
+
+    /// #457 V17: exit codes 2, 3 and 4 and an auth error have a next step; others do not.
+    #[test]
+    fn closing_hint_names_the_next_step_for_known_exits() {
+        assert!(closing_hint(Some(2), "")
+            .unwrap()
+            .contains("denied by policy"));
+        assert!(closing_hint(Some(2), "provider_auth")
+            .unwrap()
+            .contains("policy"));
+        assert!(closing_hint(Some(3), "").unwrap().contains("chela doctor"));
+        assert!(closing_hint(Some(1), "provider_auth")
+            .unwrap()
+            .contains("chela doctor"));
+        assert!(closing_hint(None, "provider_auth")
+            .unwrap()
+            .contains("chela doctor"));
+        assert!(closing_hint(Some(4), "").unwrap().contains("/compact"));
+        for (exit, code) in [(Some(0), ""), (Some(1), "turn_failed"), (None, "")] {
+            assert_eq!(closing_hint(exit, code), None);
+        }
+        // The two inputs come from `process_end` and the last `error`.
+        let mut live = Live::default();
+        line(
+            r#"{"type":"error","code":"provider_auth","message":"m"}"#,
+            &mut live,
+        );
+        line(r#"{"type":"process_end","exit_code":3}"#, &mut live);
+        assert_eq!(
+            (live.exit_code, live.last_error_code.as_str()),
+            (Some(3), "provider_auth")
+        );
     }
 
     #[test]
