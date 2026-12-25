@@ -2182,38 +2182,12 @@ mod tests {
         let r = SecretRedactor::new(&HashMap::new());
         let _ = r.display_safe("[REDACTED:");
         let n = 32 * 1024;
-        let (small_text, big_text) = (prefixes(n), prefixes(n * 8));
-        // chela#62: minimums over several rounds (more samples can only lower them), judged
-        // against the baseline measured in this run. A load spike must hit every sample of
-        // every round to fail it; the quadratic scan (~62x on main) fails all rounds.
-        // r1 S1: an 8x larger n. A linear scan grows ~8x; a quadratic one grows ~64x. A 16x
-        // bound leaves a linear implementation headroom (measured ~8.2x here).
-        let (mut t_n, mut t_8n) = (std::time::Duration::MAX, std::time::Duration::MAX);
-        let mut linear = false;
-        let started = std::time::Instant::now();
-        for round in 1..=8 {
-            t_n = t_n.min((0..5).map(|_| once(&r, &small_text)).min().unwrap());
-            // A small-size runaway fails at once, before the 8n run.
-            assert!(
-                t_n < std::time::Duration::from_secs(5),
-                "t({n})={t_n:?} is over the small-size ceiling"
-            );
-            t_8n = t_8n.min((0..3).map(|_| once(&r, &big_text)).min().unwrap());
-            if t_8n < t_n.saturating_mul(16) {
-                linear = true;
-                break;
-            }
-            // A still-failing check stops after 3 rounds once it has run 20 s.
-            if round >= 3 && started.elapsed() > std::time::Duration::from_secs(20) {
-                break;
-            }
-        }
-        assert!(
-            linear,
-            "t({n})={t_n:?} t({})={t_8n:?} ratio={:.2}",
-            n * 8,
-            t_8n.as_secs_f64() / t_n.as_secs_f64().max(1e-9)
-        );
+        // chela#164: the one shared `scales_linearly` (the same budget, floor and ratio as
+        // chela-transport). An 8x larger n: a linear scan grows ~8x (measured ~8.2x here),
+        // a quadratic one ~64x, so a 16x bound separates them.
+        let result =
+            crate::scale_budget::scales_linearly(|size| once(&r, &prefixes(size)), n, n * 8, 16);
+        assert!(result.is_ok(), "{result:?}");
         let started = std::time::Instant::now();
         std::hint::black_box(
             SecretRedactor::new(&HashMap::new())
@@ -2226,7 +2200,7 @@ mod tests {
         // while main's quadratic scan takes 36-200 s for the same input. 30 s sits far above
         // every linear run so far and still fails the quadratic code.
         assert!(
-            elapsed < std::time::Duration::from_secs(30),
+            elapsed < crate::scale_budget::HANG_BOUND,
             "1 MiB of unclosed prefixes took {elapsed:?}"
         );
     }
@@ -3774,19 +3748,17 @@ mod tests {
         // An unterminated OSC keeps the text after its introducer: a token there is found.
         let open = format!("\u{1b}]8;;ghp_{J18}{K20}");
         assert!(!r.redact_for_display(&open).contains(K20));
-        let once = |n: usize, intro: &str| {
-            let text = intro.repeat(n) + "x";
-            let start = std::time::Instant::now();
-            let _ = r.redact_for_display(&text);
-            start.elapsed()
-        };
+        // chela#164: judged by the one shared `scales_linearly`: 10x the input must cost
+        // under 40x the time (quadratic is ~100x).
         for intro in ["\u{1b}]a", "\u{1b}Pa", "\u{9d}a"] {
-            let small = once(10_000, intro);
-            let big = once(100_000, intro);
-            assert!(
-                big < small * 40 + std::time::Duration::from_millis(200),
-                "{intro:?}: {small:?} -> {big:?}"
-            );
+            let once = |n: usize| {
+                let text = intro.repeat(n) + "x";
+                let start = std::time::Instant::now();
+                let _ = r.redact_for_display(&text);
+                start.elapsed()
+            };
+            let result = crate::scale_budget::scales_linearly(once, 10_000, 100_000, 40);
+            assert!(result.is_ok(), "{intro:?}: {result:?}");
         }
     }
 
