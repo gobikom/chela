@@ -326,6 +326,44 @@ fn reply_to_another_caller_does_not_close_the_delegation() {
     );
 }
 
+/// chela#166 (155.1): the delegation's work ran clean, but its reply file was refused (the
+/// reply path is outside the mailbox) while the tmux inject went out. The process exits 11
+/// (`reply-undelivered`), not 0, and stderr says so. Control: the same run with a reply path
+/// inside the mailbox exits 0 (`unanswered_delegation_stays_open` pins that exit).
+#[test]
+fn undelivered_reply_exits_11_while_a_delivered_one_exits_0() {
+    let sandbox = Sandbox::new("undelivered");
+    let bin = sandbox.0.join("bin");
+    std::fs::create_dir_all(&bin).expect("wrapper dir");
+    // A tmux that accepts every call: the inject is delivered, so only the file is skipped.
+    exec_support::write_executable(
+        &bin.join("tmux"),
+        "#!/bin/sh\ncase \"$1\" in load-buffer) cat >/dev/null ;; esac\nexit 0\n",
+    );
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let outside = sandbox
+        .0
+        .join("cwd/not-the-mailbox/00000000-0000-4000-8000-000000000166");
+    let prompt = format!(
+        "[Ping from psak | tmux:chela-166-fake-pane | reply:{}] please check the build\n",
+        outside.display()
+    );
+    let (url, _bodies) = mock_provider(Mode::Never);
+    let out = sandbox.run_with_path(&url, &prompt, path);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        err.contains("reply file NOT written") && err.contains("reply-undelivered"),
+        "stderr must say the reply was not delivered:\n{err}"
+    );
+    assert!(
+        !outside.join("reply.md").exists(),
+        "nothing written outside the mailbox"
+    );
+    assert_eq!(out.status.code(), Some(11), "stderr:\n{err}");
+}
+
 /// T-X1 (chela#1025): every tmux call the delegation makes names the test-owned socket
 /// dir and no ambient `TMUX`. A `tmux` first on PATH records each call's environment and
 /// arguments and answers "no such session". Perturbation: drop `TMUX_TMPDIR` from

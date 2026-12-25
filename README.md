@@ -1606,7 +1606,16 @@ file that is refused or fails is never silent: the inject to the sender ends wit
 `reply-file: refused (<kind>)`, `failed (<kind>)` or `not written (<kind>)`. A written reply
 is injected unchanged (no suffix), so a chela sender's duplicate-reply check still matches it.
 `await_reply` treats a zero-length `reply.md` as not there yet; the delegation callback
-replaces a zero-length `reply.md` with its own reply.
+replaces a zero-length `reply.md` with its own reply, but only one writer can: the empty
+file is first claimed by an atomic rename, and a writer that lost the claim is refused
+(`refused (exists)`), never told it replied. Where chela cannot make that check (a non-Unix
+system) an empty `reply.md` is never replaced: it is refused as `exists`.
+
+Exit status 11 (`reply-undelivered`): the run itself ended clean, but the delegation callback
+could not write its reply file (or reach the caller at all), so the caller never got the
+reply. The acceptance check stays passed (the work is done), and stderr names the cause and
+the status. A run that failed in any other way keeps its own code (1, 2, 3, 4, 10), and a
+panic exits 101, never 11. Treat 11 as "do not redo the work, deliver the result".
 
 ภาษาไทย — `agent_send`, `await_reply`, `ping_reply` และไฟล์ตอบกลับของ delegation callback ใช้
 mailbox root เดียวกันที่กำหนดครั้งเดียวตอนเริ่ม คือ `$HOME/.task-state/ping-reply` (ไม่ใช้
@@ -1617,6 +1626,12 @@ path ตอบกลับต้องเป็น absolute และอยู�
 ไฟล์ตอบกลับเขียนแบบ temp แล้ว rename จึงไม่ค้างครึ่งไฟล์ ถ้าไฟล์ไม่ได้ถูกเขียน (ถูกปฏิเสธหรือล้มเหลว)
 ข้อความที่ inject ถึงผู้ส่งจะบอกเสมอ ส่วนคำตอบที่เขียนสำเร็จจะ inject แบบเดิมไม่มีส่วนต่อท้าย
 `await_reply` ถือว่า `reply.md` ขนาดศูนย์ยังไม่มา และ callback จะเขียนทับ `reply.md` ขนาดศูนย์ด้วยคำตอบของตัวเอง
+แต่เขียนทับได้เพียงผู้เขียนเดียว: ไฟล์ว่างถูก claim ด้วย rename แบบ atomic ก่อน ผู้เขียนที่แพ้ถูกปฏิเสธ
+(`refused (exists)`) ไม่ถูกบอกว่าตอบแล้ว บนระบบที่ไม่ใช่ Unix (ตรวจไม่ได้) จะไม่เขียนทับ `reply.md` ขนาดศูนย์เลย
+แต่ปฏิเสธเป็น `exists`
+exit status 11 (`reply-undelivered`): งานจบปกติ แต่ callback เขียนไฟล์ตอบกลับไม่ได้ (หรือติดต่อผู้เรียกไม่ได้เลย)
+ผู้เรียกจึงไม่ได้รับคำตอบ acceptance check ยังผ่านเพราะงานเสร็จแล้ว และ stderr บอกสาเหตุ
+การจบแบบล้มเหลวอื่นใช้รหัสเดิม (1, 2, 3, 4, 10) ส่วน panic จบด้วย 101 ไม่ใช่ 11
 
 ## License
 
