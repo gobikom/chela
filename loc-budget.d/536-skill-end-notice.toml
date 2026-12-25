@@ -1,0 +1,3 @@
+# chela#536 (skill end notice, loc_bump): the agent path arms a one-shot flag when a skill is delivered and sends one notice line on the first skill-less frame after it; the preamble builder gains the notice. Measured with scripts/loc-gate.sh: chela-tools 27846 at head against the 27820 cap on the base commit, so +26.
+[budgets]
+chela-tools = 26

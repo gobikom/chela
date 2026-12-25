@@ -3919,6 +3919,10 @@ pub struct AnthropicRuntimeClient {
     /// chela#536: the live agent subprocess has been handed this turn's skill. Reset on the
     /// turn's first request and whenever the subprocess is spawned.
     skill_delivered: bool,
+    /// chela#536: the live agent subprocess holds a skill frame in its history and has not
+    /// yet been told it no longer applies. Armed when a skill is delivered, cleared when the
+    /// end notice is sent and whenever the subprocess is spawned (a fresh history has none).
+    skill_in_history: bool,
     /// chela#869 R1: sent requests that failed before a response, until the runtime drains them.
     failed_calls: Vec<FailedCall>,
     /// chela#1088: `Some` when the credential came from `--auth subscription`. A reload then
@@ -4117,6 +4121,7 @@ impl AnthropicRuntimeClient {
             session: None,
             seen_through: None,
             skill_delivered: false,
+            skill_in_history: false,
             subscription_oauth: None,
         })
     }
@@ -4448,6 +4453,9 @@ impl ApiClient for AnthropicRuntimeClient {
             // chela#536: this turn's skill rides the user frame, after the replay block. The
             // subprocess keeps what it is sent, so it gets the skill once per turn: on the
             // turn's first request, and again whenever the subprocess was just (re)spawned.
+            if needs_spawn {
+                self.skill_in_history = false;
+            }
             if needs_spawn || request.turn_skill.as_ref().is_some_and(|s| s.first_request) {
                 self.skill_delivered = false;
             }
@@ -4457,7 +4465,13 @@ impl ApiClient for AnthropicRuntimeClient {
                 .filter(|_| !self.skill_delivered)
                 .map(|skill| skill.text.as_str());
             self.skill_delivered |= skill.is_some();
-            let preamble = agent_turn_preamble(replay.block.as_deref(), skill);
+            // The first frame of a skill-less turn after a delivered skill carries the end
+            // notice once: the subprocess still holds the skill frame and obeys it otherwise.
+            let end_notice = request.turn_skill.is_none() && self.skill_in_history;
+            if end_notice || skill.is_some() {
+                self.skill_in_history = skill.is_some();
+            }
+            let preamble = agent_turn_preamble(replay.block.as_deref(), skill, end_notice);
             let s = session.as_mut().unwrap();
             let turn = block_on_interruptible(
                 &self.runtime,
@@ -5004,15 +5018,28 @@ fn request_system_sections(request: &ApiRequest) -> Vec<String> {
 const AGENT_SKILL_SCOPE: &str = "[chela] The skill below applies to this message only. \
      Skill instructions from earlier messages no longer apply unless loaded again.";
 
+/// chela#536: the one-line notice a skill-less `agent/` frame carries once after a turn
+/// whose skill the same live subprocess was handed.
+const AGENT_SKILL_END_NOTICE: &str = "[chela] No skill is loaded for this message. \
+     Skill instructions from earlier messages no longer apply.";
+
 /// chela#536: what an `agent/` turn prepends to its user message: the replay block
-/// (chela#1374) then this turn's skill as a scoped, delimited block, either may be absent.
-/// With no skill the bytes are the replay block alone, as before.
-fn agent_turn_preamble(replay: Option<&str>, skill: Option<&str>) -> Option<String> {
-    let skill =
-        skill.map(|text| format!("{AGENT_SKILL_SCOPE}\n<skill_context>\n{text}\n</skill_context>"));
-    match (replay, skill) {
-        (Some(replay), Some(skill)) => Some(format!("{replay}\n\n{skill}")),
-        (replay, skill) => skill.or_else(|| replay.map(str::to_owned)),
+/// (chela#1374) then this turn's skill as a scoped, delimited block, or else the skill end
+/// notice; any may be absent. With none of the last two the bytes are the replay block alone.
+fn agent_turn_preamble(
+    replay: Option<&str>,
+    skill: Option<&str>,
+    end_notice: bool,
+) -> Option<String> {
+    let tail = match skill {
+        Some(text) => Some(format!(
+            "{AGENT_SKILL_SCOPE}\n<skill_context>\n{text}\n</skill_context>"
+        )),
+        None => end_notice.then(|| AGENT_SKILL_END_NOTICE.to_owned()),
+    };
+    match (replay, tail) {
+        (Some(replay), Some(tail)) => Some(format!("{replay}\n\n{tail}")),
+        (replay, tail) => tail.or_else(|| replay.map(str::to_owned)),
     }
 }
 
@@ -7359,18 +7386,33 @@ mod tests {
         let scope = "[chela] The skill below applies to this message only. Skill instructions \
                      from earlier messages no longer apply unless loaded again.";
         let block = format!("{scope}\n<skill_context>\nskill\n</skill_context>");
-        assert_eq!(super::agent_turn_preamble(None, None), None);
+        let notice = "[chela] No skill is loaded for this message. Skill instructions from \
+                      earlier messages no longer apply.";
+        assert_eq!(super::agent_turn_preamble(None, None, false), None);
         assert_eq!(
-            super::agent_turn_preamble(Some("replay"), None).as_deref(),
+            super::agent_turn_preamble(Some("replay"), None, false).as_deref(),
             Some("replay")
         );
         assert_eq!(
-            super::agent_turn_preamble(None, Some("skill")),
+            super::agent_turn_preamble(None, Some("skill"), false),
             Some(block.clone())
         );
         assert_eq!(
-            super::agent_turn_preamble(Some("replay"), Some("skill")),
+            super::agent_turn_preamble(Some("replay"), Some("skill"), false),
             Some(format!("replay\n\n{block}"))
+        );
+        // The end notice: alone, after the replay block, and never alongside a skill.
+        assert_eq!(
+            super::agent_turn_preamble(None, None, true).as_deref(),
+            Some(notice)
+        );
+        assert_eq!(
+            super::agent_turn_preamble(Some("replay"), None, true),
+            Some(format!("replay\n\n{notice}"))
+        );
+        assert_eq!(
+            super::agent_turn_preamble(None, Some("skill"), true),
+            Some(block)
         );
     }
 

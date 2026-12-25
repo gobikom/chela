@@ -2981,6 +2981,10 @@ fn agent_synthetic_clean_eof_reads_every_text_of_the_message() {
 /// inside the JSON user frame the fake `claude` logs (newlines are the two characters `\n`).
 const SKILL_SCOPE: &str = "[chela] The skill below applies to this message only. Skill instructions from earlier messages no longer apply unless loaded again.";
 
+/// chela#536: the end notice a skill-less frame carries once after a delivered skill (no
+/// newlines, so the JSON frame holds it verbatim).
+const SKILL_END_NOTICE: &str = "[chela] No skill is loaded for this message. Skill instructions from earlier messages no longer apply.";
+
 fn skill_block_json(skill: &str) -> String {
     format!("{SKILL_SCOPE}\\n<skill_context>\\n{skill}\\n</skill_context>")
 }
@@ -3084,6 +3088,11 @@ fn agent_skill_rides_only_its_own_turn_user_frame() {
         );
         assert!(!users[1].contains("SKILL"), "turn 2 frame: {}", users[1]);
         assert!(
+            users[1].contains(&format!("{SKILL_END_NOTICE}\\n\\nsecond-input")),
+            "turn 2 frame: {}",
+            users[1]
+        );
+        assert!(
             users[2].contains(&format!(
                 "{}\\n\\nthird-input",
                 skill_block_json("SKILLTHREE")
@@ -3157,6 +3166,8 @@ fn agent_failed_skill_turn_leaves_no_skill_for_the_respawn() {
             users[0]
         );
         assert!(!users[1].contains("SKILL"), "replayed frame: {}", users[1]);
+        // The respawn has a fresh history: no skill was ever in it, so no end notice.
+        assert!(!users[1].contains(SKILL_END_NOTICE), "{}", users[1]);
     });
 }
 
@@ -3198,6 +3209,86 @@ fn agent_skill_turn_that_respawns_sends_replay_then_skill_then_input() {
             "{frame}"
         );
         assert!(replay_end < skill_at, "{frame}");
+    });
+}
+
+fn notice_flags(users: &[String]) -> Vec<bool> {
+    users
+        .iter()
+        .map(|frame| frame.contains(SKILL_END_NOTICE))
+        .collect()
+}
+
+/// chela#536: skill turn, plain turn, plain turn on one live subprocess. The first plain
+/// frame carries the end notice (exact bytes, just before the user text); the next does not.
+#[test]
+fn agent_end_notice_rides_the_first_plain_frame_after_a_skill_turn_once() {
+    let (_lock, _token) = session_token();
+    with_fake_claude_dir("skill-notice", |dir| {
+        let log = dir.join("frames.log");
+        let fake = skill_fake_claude(dir, &log);
+        let mut runtime = skill_runtime(&fake, 0);
+        runtime
+            .run_turn_with_skill("one", "SKILLONE")
+            .expect("skill turn");
+        runtime.run_turn("two").expect("plain turn");
+        runtime.run_turn("three").expect("second plain turn");
+
+        let (users, spawns) = skill_log(&log);
+        assert_eq!(spawns.matches("SPAWN ").count(), 1, "one live subprocess");
+        assert_eq!(notice_flags(&users), [false, true, false], "{users:?}");
+        assert!(
+            users[1].contains(&format!("{SKILL_END_NOTICE}\\n\\ntwo")),
+            "{}",
+            users[1]
+        );
+    });
+}
+
+/// chela#536: plain, skill, plain: no notice before any skill; a skill turn arms it; the
+/// third frame carries it.
+#[test]
+fn agent_end_notice_is_armed_by_a_later_skill_turn() {
+    let (_lock, _token) = session_token();
+    with_fake_claude_dir("skill-notice-late", |dir| {
+        let log = dir.join("frames.log");
+        let fake = skill_fake_claude(dir, &log);
+        let mut runtime = skill_runtime(&fake, 0);
+        runtime.run_turn("one").expect("plain turn");
+        runtime
+            .run_turn_with_skill("two", "SKILLTWO")
+            .expect("skill turn");
+        runtime.run_turn("three").expect("plain turn after");
+
+        let (users, _) = skill_log(&log);
+        assert_eq!(notice_flags(&users), [false, false, true], "{users:?}");
+    });
+}
+
+/// chela#536: a skill turn then a respawn: the new subprocess has no skill in its history, so
+/// no frame to it carries the notice. The notice goes to the live frame that died (once).
+#[test]
+fn agent_end_notice_is_not_sent_to_a_respawned_subprocess() {
+    let (_lock, _token) = session_token();
+    with_fake_claude_dir("skill-notice-respawn", |dir| {
+        let log = dir.join("frames.log");
+        let fake = skill_fake_claude(dir, &log);
+        let mut runtime = skill_runtime(&fake, 1);
+        runtime
+            .run_turn_with_skill("one", "SKILLONE")
+            .expect("skill turn");
+        runtime
+            .run_turn("DIE-two")
+            .expect("the retry after the respawn succeeds");
+        runtime.run_turn("three").expect("plain turn");
+
+        let (users, spawns) = skill_log(&log);
+        assert_eq!(spawns.matches("SPAWN ").count(), 2, "{spawns}");
+        assert_eq!(
+            notice_flags(&users),
+            [false, true, false, false],
+            "{users:?}"
+        );
     });
 }
 
