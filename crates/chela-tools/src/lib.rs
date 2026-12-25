@@ -3907,6 +3907,9 @@ pub struct AnthropicRuntimeClient {
     /// every path that drops the subprocess (`reload_credentials`, `reset_conversation`,
     /// `rollback_failed_turn`) and advanced only after a turn succeeds.
     seen_through: Option<u64>,
+    /// chela#536: the live agent subprocess has been handed this turn's skill. Reset on the
+    /// turn's first request and whenever the subprocess is spawned.
+    skill_delivered: bool,
     /// chela#869 R1: sent requests that failed before a response, until the runtime drains them.
     failed_calls: Vec<FailedCall>,
     /// chela#1088: `Some` when the credential came from `--auth subscription`. A reload then
@@ -4104,6 +4107,7 @@ impl AnthropicRuntimeClient {
             bridge: None,
             session: None,
             seen_through: None,
+            skill_delivered: false,
             subscription_oauth: None,
         })
     }
@@ -4432,9 +4436,19 @@ impl ApiClient for AnthropicRuntimeClient {
                 eprintln!("{line}");
             }
 
-            // chela#536: this turn's skill rides the user frame, after the replay block.
-            let preamble =
-                agent_turn_preamble(replay.block.as_deref(), request.turn_skill.as_deref());
+            // chela#536: this turn's skill rides the user frame, after the replay block. The
+            // subprocess keeps what it is sent, so it gets the skill once per turn: on the
+            // turn's first request, and again whenever the subprocess was just (re)spawned.
+            if needs_spawn || request.turn_skill.as_ref().is_some_and(|s| s.first_request) {
+                self.skill_delivered = false;
+            }
+            let skill = request
+                .turn_skill
+                .as_ref()
+                .filter(|_| !self.skill_delivered)
+                .map(|skill| skill.text.as_str());
+            self.skill_delivered |= skill.is_some();
+            let preamble = agent_turn_preamble(replay.block.as_deref(), skill);
             let s = session.as_mut().unwrap();
             let turn = block_on_interruptible(
                 &self.runtime,
@@ -4971,17 +4985,25 @@ fn agent_system_prompt(request: &ApiRequest) -> Option<String> {
 /// turn's user frame instead (`agent_turn_preamble`).
 fn request_system_sections(request: &ApiRequest) -> Vec<String> {
     let mut sections = request.system_prompt.clone();
-    sections.extend(request.turn_skill.clone());
+    sections.extend(request.turn_skill.as_ref().map(|skill| skill.text.clone()));
     sections
 }
 
+/// chela#536: the scope line that leads a skill frame on the `agent/` path. The subprocess
+/// keeps every frame in its own history, so without it a skill would go on applying to later
+/// messages.
+const AGENT_SKILL_SCOPE: &str = "[chela] The skill below applies to this message only. \
+     Skill instructions from earlier messages no longer apply unless loaded again.";
+
 /// chela#536: what an `agent/` turn prepends to its user message: the replay block
-/// (chela#1374) then this turn's skill context, either may be absent. With no skill the
-/// bytes are the replay block alone, as before.
+/// (chela#1374) then this turn's skill as a scoped, delimited block, either may be absent.
+/// With no skill the bytes are the replay block alone, as before.
 fn agent_turn_preamble(replay: Option<&str>, skill: Option<&str>) -> Option<String> {
+    let skill =
+        skill.map(|text| format!("{AGENT_SKILL_SCOPE}\n<skill_context>\n{text}\n</skill_context>"));
     match (replay, skill) {
         (Some(replay), Some(skill)) => Some(format!("{replay}\n\n{skill}")),
-        (replay, skill) => replay.or(skill).map(str::to_owned),
+        (replay, skill) => skill.or_else(|| replay.map(str::to_owned)),
     }
 }
 
@@ -7309,7 +7331,10 @@ mod tests {
             system_prompt: vec!["base".into()],
             task_state: Some("[ ] AC1".into()),
             ledger_block: None,
-            turn_skill: Some("SKILL-TEXT".into()),
+            turn_skill: Some(chela_kernel::TurnSkill {
+                text: "SKILL-TEXT".into(),
+                first_request: true,
+            }),
             messages: vec![],
         };
         let with = super::agent_system_prompt(&request).expect("system");
@@ -7318,29 +7343,34 @@ mod tests {
         assert_eq!(super::agent_system_prompt(&request), Some(with));
     }
 
-    /// chela#536 T2/T3: the skill rides the user frame after the replay block; absent a
-    /// skill the preamble is the replay block alone, byte for byte.
+    /// chela#536 T2/T3: the skill rides the user frame after the replay block, as a scoped,
+    /// delimited block; absent a skill the preamble is the replay block alone, byte for byte.
     #[test]
-    fn agent_turn_preamble_orders_replay_then_skill() {
+    fn agent_turn_preamble_orders_replay_then_scoped_skill() {
+        let scope = "[chela] The skill below applies to this message only. Skill instructions \
+                     from earlier messages no longer apply unless loaded again.";
+        let block = format!("{scope}\n<skill_context>\nskill\n</skill_context>");
         assert_eq!(super::agent_turn_preamble(None, None), None);
         assert_eq!(
             super::agent_turn_preamble(Some("replay"), None).as_deref(),
             Some("replay")
         );
         assert_eq!(
-            super::agent_turn_preamble(None, Some("skill")).as_deref(),
-            Some("skill")
+            super::agent_turn_preamble(None, Some("skill")),
+            Some(block.clone())
         );
         assert_eq!(
-            super::agent_turn_preamble(Some("replay"), Some("skill")).as_deref(),
-            Some("replay\n\nskill")
+            super::agent_turn_preamble(Some("replay"), Some("skill")),
+            Some(format!("replay\n\n{block}"))
         );
     }
 
-    /// chela#536 T4: every per-request provider still sends the skill as the last system
-    /// section, the bytes the old `system_prompt.push(skill)` produced.
+    /// chela#536 T4: every per-request provider sends the skill as the LAST system section.
+    /// With no per-turn section after it (no recall, retry hint or attachment note) that is
+    /// the very bytes the old `system_prompt.push(skill)` produced; with one, the section
+    /// now comes first and the skill last (`skill_is_the_last_section_after_turn_sections`).
     #[test]
-    fn per_request_system_bytes_unchanged_with_turn_skill() {
+    fn per_request_providers_send_the_skill_as_the_last_system_section() {
         let old_shape = chela_kernel::conversation::ApiRequest {
             system_prompt: vec![
                 "base".into(),
@@ -7355,7 +7385,10 @@ mod tests {
         };
         let mut new_shape = old_shape.clone();
         new_shape.system_prompt.pop();
-        new_shape.turn_skill = Some("SKILL-TEXT".into());
+        new_shape.turn_skill = Some(chela_kernel::TurnSkill {
+            text: "SKILL-TEXT".into(),
+            first_request: true,
+        });
 
         assert_eq!(
             super::request_system_sections(&new_shape),
@@ -7391,6 +7424,33 @@ mod tests {
             codex.build_request(&new_shape).input,
             codex.build_request(&old_shape).input,
             "codex"
+        );
+    }
+
+    /// chela#536: with per-turn sections present (retry hint here), the order changes on
+    /// purpose: those sections first, the skill last.
+    #[test]
+    fn skill_is_the_last_section_after_turn_sections() {
+        let request = chela_kernel::conversation::ApiRequest {
+            system_prompt: vec![
+                "base".into(),
+                "[chela] This turn is being retried after a transient error.".into(),
+            ],
+            task_state: None,
+            ledger_block: None,
+            turn_skill: Some(chela_kernel::TurnSkill {
+                text: "SKILL-TEXT".into(),
+                first_request: false,
+            }),
+            messages: vec![],
+        };
+        assert_eq!(
+            super::request_system_sections(&request),
+            [
+                "base",
+                "[chela] This turn is being retried after a transient error.",
+                "SKILL-TEXT"
+            ]
         );
     }
 

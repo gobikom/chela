@@ -32,6 +32,16 @@ use crate::wake::{clean_why, parse_goal_state, GoalState};
 mod inbound;
 pub use inbound::{MailFaults, MailStatus};
 
+/// chela#536: one turn's skill context as a request carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnSkill {
+    pub text: String,
+    /// True on the first request built for the turn. The `agent/` client sends the skill to
+    /// its long-lived subprocess once per turn (and again after a respawn); per-request
+    /// providers ignore it and send the text with every request.
+    pub first_request: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiRequest {
     pub system_prompt: Vec<String>,
@@ -43,8 +53,10 @@ pub struct ApiRequest {
     pub ledger_block: Option<String>,
     /// chela#536: the skill context of this turn, carried beside `system_prompt` so the
     /// per-request providers append it as the last system section while the `agent/`
-    /// subprocess spawn-time system prompt never receives it (it rides the turn's user frame).
-    pub turn_skill: Option<String>,
+    /// subprocess spawn-time system prompt never receives it (it rides the turn's user
+    /// frame). On `agent/` that frame stays in the subprocess's own transcript, so the
+    /// scoping of the skill to its turn rests on the framing line the frame carries.
+    pub turn_skill: Option<TurnSkill>,
     pub messages: Vec<ConversationMessage>,
 }
 
@@ -3068,9 +3080,12 @@ pub struct ConversationRuntime<C, T> {
     ledger_digest_failed_kinds: Vec<&'static str>,
     /// chela#43 P6-c: the cached framed ledger digest block for the request tail (`On` only).
     ledger_block: Option<String>,
-    /// chela#536: the skill context of the turn in flight; set and cleared by
-    /// `run_turn_with_skill` around exactly that turn, never part of `system_prompt`.
+    /// chela#536: the skill context of the turn in flight; set by `run_turn_with_skill`
+    /// and cleared when `run_turn` returns, Ok or Err (a panic ends the process, see
+    /// `run_turn_catching_panic`). Never part of `system_prompt`.
     turn_skill: Option<String>,
+    /// chela#536: whether a request of the turn in flight has already carried the skill.
+    turn_skill_sent: bool,
     /// Test seam: ledger digest probes performed by this runtime (P6c-bounded).
     #[cfg(test)]
     ledger_probe_calls: usize,
@@ -3395,6 +3410,7 @@ where
             ledger_digest_failed_kinds: Vec::new(),
             ledger_block: None,
             turn_skill: None,
+            turn_skill_sent: false,
             #[cfg(test)]
             ledger_probe_calls: 0,
             #[cfg(test)]
@@ -6431,6 +6447,10 @@ where
         })
     }
 
+    /// Run one turn with `skill_context` applying to this turn only. Every request of the
+    /// turn carries it in `ApiRequest::turn_skill`; the next turn's requests do not. On the
+    /// `agent/` path the subprocess keeps the frame it was given in its own transcript, so
+    /// the scoping there rests on the framing line the client adds, not on absence.
     pub fn run_turn_with_skill(
         &mut self,
         user_input: impl Into<String>,
@@ -6440,8 +6460,10 @@ where
         // `agent/` subprocess reads the system prompt once at spawn, so a section would
         // leak into later turns there and be missed mid-session.
         self.turn_skill = Some(skill_context.to_string());
+        self.turn_skill_sent = false;
         let result = self.run_turn(user_input);
         self.turn_skill = None;
+        self.turn_skill_sent = false;
         result
     }
 
@@ -7178,11 +7200,15 @@ where
             self.observer.on_turn_start(self.turn_number);
 
             // chela#862: AC updates never invalidate the cached system+history prefix.
+            let turn_skill = self.turn_skill.clone().map(|text| TurnSkill {
+                text,
+                first_request: !std::mem::replace(&mut self.turn_skill_sent, true),
+            });
             let request = ApiRequest {
                 system_prompt: self.request_system_prompt(),
                 task_state: self.request_tail(),
                 ledger_block: self.ledger_block.clone(),
-                turn_skill: self.turn_skill.clone(),
+                turn_skill,
                 messages: self.request_messages(),
             };
             self.api_client
@@ -19468,13 +19494,80 @@ for line in sys.stdin:
         runtime.run_turn("three").expect("plain turn");
         let requests = observed.borrow();
         assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0].turn_skill.as_deref(), Some("SKILL-A"));
-        assert_eq!(requests[1].turn_skill.as_deref(), Some("SKILL-B"));
+        let text = |r: &ApiRequest| r.turn_skill.as_ref().map(|s| s.text.clone());
+        assert_eq!(text(&requests[0]).as_deref(), Some("SKILL-A"));
+        assert_eq!(text(&requests[1]).as_deref(), Some("SKILL-B"));
+        assert!(requests[0].turn_skill.as_ref().unwrap().first_request);
+        assert!(requests[1].turn_skill.as_ref().unwrap().first_request);
         assert_eq!(requests[2].turn_skill, None);
         for request in requests.iter() {
             assert_eq!(request.system_prompt, ["base"], "skill is not a section");
         }
         assert_eq!(runtime.system_prompt, ["base"]);
+    }
+
+    /// chela#536: within one turn only the first request is marked `first_request`; a retry
+    /// inside the turn still carries the skill, after the turn's own sections, which stay in
+    /// `system_prompt` (the providers append the skill last).
+    #[test]
+    fn turn_skill_first_request_and_section_order_across_a_retry() {
+        struct TransientOnce(Rc<RefCell<Vec<ApiRequest>>>);
+        impl ApiClient for TransientOnce {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                let call = {
+                    let mut seen = self.0.borrow_mut();
+                    seen.push(request);
+                    seen.len()
+                };
+                if call == 1 {
+                    return Err(RuntimeError::transient("blip"));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            TransientOnce(observed.clone()),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["base".to_string()],
+        )
+        .with_max_retries(1)
+        .with_retry_backoff_base(0.0);
+        runtime
+            .run_turn_with_skill("go", "SKILL-A")
+            .expect("the retry succeeds");
+        let requests = observed.borrow();
+        assert_eq!(requests.len(), 2);
+        let skill = |i: usize| {
+            requests[i]
+                .turn_skill
+                .clone()
+                .expect("skill on every request")
+        };
+        assert_eq!(
+            (skill(0).text.as_str(), skill(0).first_request),
+            ("SKILL-A", true)
+        );
+        assert_eq!(
+            (skill(1).text.as_str(), skill(1).first_request),
+            ("SKILL-A", false)
+        );
+        assert_eq!(requests[0].system_prompt, ["base"]);
+        let retried = &requests[1].system_prompt;
+        assert_eq!(retried.len(), 2, "{retried:?}");
+        assert!(
+            retried[1].starts_with("[chela] This turn is being retried"),
+            "{retried:?}"
+        );
+        assert!(
+            !retried.iter().any(|s| s.contains("SKILL-A")),
+            "{retried:?}"
+        );
     }
 
     #[test]
