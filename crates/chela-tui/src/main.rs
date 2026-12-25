@@ -8469,6 +8469,395 @@ else echo "did $2 $3"; fi"#;
         );
     }
 
+    /// #527: the panel on the Tasks tab with `#4` selected, approve asked for it, and `gate`
+    /// read as its request. No chela is needed: the state is what the key and the read leave.
+    fn approve_asked(app: &mut App, gate: &str) {
+        ctrl(app, 't', &mut Vec::new());
+        key(app, KeyCode::Char('3'), &mut Vec::new());
+        ledger::tests::wait(&mut app.live.work);
+        answer(app, 0, ledger::tests::TASKS);
+        key(app, KeyCode::Down, &mut Vec::new());
+        let row = panel::read(panel::TASKS, &app.live)
+            .nth(1)
+            .cloned()
+            .unwrap();
+        assert_eq!(row.last().unwrap(), "4");
+        app.panel.as_mut().unwrap().confirm = Some((0, row, None, Instant::now()));
+        let got = ledger::request("4", &ledger::tests::show("4", gate));
+        app.live.work.asked = Some(("4".into(), Instant::now(), Some(got)));
+    }
+
+    /// The text inside the panel's border on the rows `at`, without any blank.
+    fn inner(rows: &[String], at: std::ops::Range<usize>) -> String {
+        let text = |row: &String| row.trim_matches('│').replace(' ', "");
+        rows[at].iter().map(text).collect()
+    }
+
+    /// #527, section 4: `a` reads the request, the question shows it whole above the whole
+    /// command, and a late `y` runs exactly the argv that was on screen: approve, the id, and
+    /// the words that name the request that was shown. Nothing else ran but the reads.
+    #[cfg(unix)]
+    #[test]
+    fn approve_runs_with_the_request_that_was_shown() {
+        let _g = events::display_test_lock();
+        let sha = ledger::tests::SHA;
+        let cases = [
+            (
+                ledger::tests::irreversible("git push origin topic"),
+                4..8,
+                100,
+            ),
+            (
+                ledger::tests::irreversible("git push origin topic"),
+                4..8,
+                80,
+            ),
+            (
+                ledger::tests::irreversible("git push origin topic"),
+                5..8,
+                160,
+            ),
+        ];
+        for (n, (gate, at, width)) in cases.into_iter().enumerate() {
+            let mut app = app_with(START);
+            let dir = acting_chela(&format!("shown{n}"), &mut app);
+            std::fs::write(dir.join("chela.show"), ledger::tests::show("ID", &gate)).unwrap();
+            on_tasks(&mut app);
+            approve_key(&mut app);
+            let rows = viewport(&mut app, width);
+            assert_eq!(asked(&app), Some((0, "4", true)), "{rows:?}");
+            let ran = format!("[tasks][approve][4][--expect-request][{D}][--expect-sha][{sha}]");
+            let words = ran.replace("][", " ").replace(['[', ']'], "");
+            let want = format!(
+                "approve #4? irreversible request, asked by gate-1: pushes need a person  \
+                 git_push: git push origin topic run chela {words}?"
+            );
+            assert_eq!(inner(&rows, at), want.replace(' ', ""), "{rows:?}");
+            assert!(rows[9].contains("y runs it as you, outside the session's sandbox"));
+            assert!(!rows.iter().any(|row| row.contains('…')), "{rows:?}");
+            drawn_for(&mut app, Some(1));
+            key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+            let acting = app.live.work.acting.as_ref().expect("in flight");
+            assert_eq!(
+                acting.0,
+                format!("chela {words}"),
+                "what runs is what was shown"
+            );
+            settle(&mut app);
+            assert_eq!(acts(&dir), [ran], "{width}");
+            let reads = [
+                "[tasks][list][--json][--limit][500]",
+                "[tasks][show][4][--json]",
+            ];
+            assert_eq!(runs(&dir)[..2], reads);
+            assert_eq!(runs(&dir).len(), 4, "the reads, the action, the list again");
+        }
+    }
+
+    /// The Tasks tab with `#4` selected and `a` pressed, when the fake chela prints `show` for
+    /// the request (`None`: it fails): no question. The row `want` says why, the footer does not
+    /// offer `y`, and a `y`, also one that would count for a question, runs nothing: no request
+    /// that can be named is in memory. (`fits: false`: one is, and only its rows do not fit; then
+    /// the frame that does not show it whole is what makes `y` count for nothing.)
+    #[cfg(unix)]
+    fn not_asked(tag: &str, show: Option<&str>, want: &str) {
+        let fits = !want.starts_with("too long");
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela(tag, &mut app);
+        match show {
+            Some(show) => std::fs::write(dir.join("chela.show"), show).unwrap(),
+            None => std::fs::remove_file(dir.join("chela.show")).unwrap(),
+        }
+        on_tasks(&mut app);
+        for late in [false, true] {
+            approve_key(&mut app);
+            for width in [100, 160, 80] {
+                let rows = viewport(&mut app, width);
+                assert_eq!(asked(&app), Some((0, "4", false)), "{rows:?}");
+                assert_eq!(rows[6].trim_end_matches('│').trim_end(), format!("│{want}"));
+                assert!(rows[4].starts_with("│▸ #4  blocked"), "{rows:?}");
+                let asks = |row: &String| row.contains("run chela") || row.contains("y runs");
+                assert!(!rows.iter().any(asks), "{rows:?}");
+                assert!(rows[9].ends_with("a approve · d deny · c cancel · esc close"));
+            }
+            if late {
+                // As if a frame had shown a whole question a second ago: still nothing to run.
+                let asks = app.panel.as_mut().unwrap().confirm.as_mut().unwrap();
+                asks.2 = Instant::now().checked_sub(Duration::from_secs(1));
+                assert!(asks.2.is_some(), "the clock allows it");
+                assert_eq!(app.live.work.words(0, "4").is_none(), fits);
+                if !fits {
+                    viewport(&mut app, 100);
+                }
+            }
+            key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+            assert!(asked(&app).is_none() && app.live.work.acting.is_none());
+            assert_eq!(notices(&app), [NOT_RUN_ROW]);
+            app.pending.clear();
+            app.last_notice = None;
+        }
+        settle(&mut app);
+        assert!(acts(&dir).is_empty(), "{:?}", runs(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approve_is_not_asked_when_the_request_cannot_be_read() {
+        not_asked("unread0", None, "could not read the request");
+        not_asked("unread1", Some("not json"), "could not read the request");
+        let gate = ledger::tests::irreversible("git push").replace(D, &D.to_uppercase());
+        let show = ledger::tests::show("ID", &gate);
+        not_asked("unread2", Some(&show), "could not read the request");
+        // The answer is about another task.
+        let show = ledger::tests::show("5", &ledger::tests::irreversible("git push"));
+        not_asked("unread3", Some(&show), "could not read the request");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approve_is_not_asked_when_the_task_is_not_blocked_on_a_gate() {
+        let show = r#"{"task":{"id":ID,"status":"queued"},"events":[]}"#;
+        not_asked("free", Some(show), "not blocked on a gate request");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approve_is_not_asked_when_the_request_is_not_approvable() {
+        let gate = ledger::tests::irreversible("git push \u{e9}").replace("true", "false");
+        let sha = format!("\"command_sha256\":\"{}\"", ledger::tests::SHA);
+        let gate = gate.replace(
+            &sha,
+            r#""unapprovable_reason":"the command is not plain text""#,
+        );
+        let show = ledger::tests::show("ID", &gate);
+        let want = "not approvable: the command is not plain text";
+        not_asked("unapprovable", Some(&show), want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approve_is_not_asked_when_the_request_is_a_repeat() {
+        let gate = ledger::tests::irreversible("git push");
+        let gate = gate.replace("\"repeat\":false", "\"repeat\":true");
+        let show = ledger::tests::show("ID", &gate);
+        let want = "repeat request: approve it from a shell with --repeat";
+        not_asked("repeat", Some(&show), want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approve_is_not_asked_when_the_request_is_too_long_to_show() {
+        let show = ledger::tests::show("ID", &ledger::tests::irreversible(&"x".repeat(512)));
+        let want = "too long to show here: read it with chela tasks show 4";
+        not_asked("long512", Some(&show), want);
+    }
+
+    /// #527: a request is asked about only when every row of it, every row of the command and
+    /// the footer's sentence are on screen whole. At each width, with and without the red row
+    /// of an unconfined session: either the rows hold the whole text and nothing is cut, or
+    /// one row says why and nothing asks.
+    #[test]
+    fn the_request_is_drawn_whole_or_approve_is_not_asked() {
+        let _g = events::display_test_lock();
+        let sha = ledger::tests::SHA;
+        let need = u16::try_from(cells(Y_RUNS) + 10 + 2).unwrap();
+        let mut seen = [0; 3];
+        for command in [
+            "git push",
+            &"git push origin a-long-branch ".repeat(4),
+            &"x".repeat(300),
+        ] {
+            let text = format!(
+                "approve #4? irreversible request, asked by gate-1: pushes need a person  \
+                 git_push: {command}run chela tasks approve 4 --expect-request {D} --expect-sha {sha}?"
+            );
+            for unconfined in ["", "unconfined: commands may run, by a policy override"] {
+                for width in 20..=200 {
+                    let mut app = app_with(START);
+                    app.live.unconfined = unconfined;
+                    approve_asked(&mut app, &ledger::tests::irreversible(command));
+                    let mut terminal =
+                        Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+                    let rows = drawn(&mut terminal, &mut app);
+                    let rows: Vec<String> = rows.iter().map(|r| r.trim_end().to_string()).collect();
+                    let top = 3 + usize::from(!unconfined.is_empty());
+                    let whole = asked(&app).unwrap().2;
+                    let all = inner(&rows, top..8);
+                    if whole {
+                        assert!(all.ends_with(&text.replace(' ', "")), "{width}: {rows:?}");
+                        assert!(!all.contains('…') && width >= need, "{width}: {rows:?}");
+                        assert!(rows[9].contains(Y_RUNS), "{width}: {rows:?}");
+                        seen[0] += 1;
+                        continue;
+                    }
+                    assert!(
+                        !all.contains("runchela") && !rows[9].contains("y runs"),
+                        "{rows:?}"
+                    );
+                    let narrow = rows.iter().any(|row| row.contains("too narrow to ask"));
+                    let long = rows.iter().any(|row| row.contains("too long to show here"));
+                    assert!(narrow != long || width < 30, "{width}: {rows:?}");
+                    assert_eq!(narrow || width < 30, width < need, "{width}: {rows:?}");
+                    seen[1 + usize::from(long)] += 1;
+                }
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 50), "{seen:?}");
+    }
+
+    /// #527: until the answer of the request read is there the row says that it is read and
+    /// `y` runs nothing; another `a` while that read is in flight asks nothing. The thirty
+    /// seconds of approve count from the answer, not from the key that started the read.
+    #[cfg(unix)]
+    #[test]
+    fn approve_asks_only_when_the_request_was_read() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela("reading", &mut app);
+        on_tasks(&mut app);
+        std::fs::write(dir.join("chela.hold"), "").unwrap();
+        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        let rows = viewport(&mut app, 100);
+        assert_eq!(asked(&app), Some((0, "4", false)));
+        assert_eq!(
+            rows[6].trim_end_matches('│').trim_end(),
+            "│reading the request of #4"
+        );
+        assert!(rows[9].ends_with("a approve · d deny · c cancel · esc close"));
+        key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+        assert!(asked(&app).is_none() && app.live.work.acting.is_none());
+        assert_eq!(notices(&app), [NOT_RUN_ROW]);
+        app.pending.clear();
+        // The read is still in flight: one at a time.
+        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        assert!(asked(&app).is_none());
+        assert_eq!(notices(&app), [NO_ACTION_ROW]);
+        app.pending.clear();
+        std::fs::remove_file(dir.join("chela.hold")).unwrap();
+        settle(&mut app);
+        assert!(acts(&dir).is_empty());
+        // The key was 40 seconds ago, the answer came now: asked. 31 seconds after it: gone.
+        approve_key(&mut app);
+        let ago = |secs| {
+            Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap()
+        };
+        app.panel.as_mut().unwrap().confirm.as_mut().unwrap().3 = ago(40);
+        let rows = viewport(&mut app, 100);
+        assert_eq!(asked(&app), Some((0, "4", true)), "{rows:?}");
+        app.live.work.asked.as_mut().unwrap().1 = ago(31);
+        let rows = viewport(&mut app, 100);
+        assert!(asked(&app).is_none(), "{rows:?}");
+        assert!(
+            !rows.iter().any(|row| row.contains("run chela")),
+            "{rows:?}"
+        );
+        key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+        settle(&mut app);
+        assert!(acts(&dir).is_empty() && notices(&app).is_empty());
+    }
+
+    /// #527, T-4: the question ends when the block of its task is another one, also when the
+    /// two differ only in the part of the reason the row does not draw: `y` runs nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_request_ends_the_question() {
+        let _g = events::display_test_lock();
+        let block = |d: &str| {
+            let why = format!("awaiting_approval:gate:irreversible:{d}");
+            ledger::tests::TASKS.replace("gate: needs approval", &why)
+        };
+        let other = format!("{}0", &D[..31]);
+        for (new, stays) in [(block(D), true), (block(&other), false)] {
+            let mut app = app_with(START);
+            let dir = acting_chela(&format!("changed{stays}"), &mut app);
+            std::fs::write(dir.join("chela.tasks"), block(D)).unwrap();
+            let show = ledger::tests::show("ID", &ledger::tests::irreversible("git push"));
+            std::fs::write(dir.join("chela.show"), show).unwrap();
+            on_tasks(&mut app);
+            approve_key(&mut app);
+            drawn_for(&mut app, Some(1));
+            let before = viewport(&mut app, 100);
+            answer(&mut app, 0, &new);
+            let rows = viewport(&mut app, 100);
+            assert_eq!(asked(&app).is_some(), stays, "{rows:?}");
+            let of_4 = |rows: &[String]| rows.iter().find(|row| row.starts_with("│▸ #4")).cloned();
+            assert!(
+                of_4(&rows).is_some() && of_4(&rows) == of_4(&before),
+                "drawn the same"
+            );
+            assert_eq!(rows.iter().any(|row| row.contains("run chela")), stays);
+            key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+            settle(&mut app);
+            assert_eq!(acts(&dir).len(), usize::from(stays), "{:?}", runs(&dir));
+        }
+    }
+
+    /// #527: the other five actions ask as before whatever request is in memory: one row, the
+    /// fixed command, and thirty seconds from their own key.
+    #[test]
+    fn a_request_in_memory_changes_nothing_for_the_other_actions() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        approve_asked(&mut app, &ledger::tests::irreversible("git push"));
+        let ago = |secs| {
+            Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap()
+        };
+        for (at, want) in [
+            (
+                1,
+                "│run chela tasks deny 4 --reason denied from the terminal UI?",
+            ),
+            (
+                2,
+                "│run chela tasks cancel 4 --reason cancelled from the terminal UI?",
+            ),
+        ] {
+            let asks = app.panel.as_mut().unwrap().confirm.as_mut().unwrap();
+            (asks.0, asks.3) = (at, ago(29));
+            let rows = viewport(&mut app, 100);
+            assert_eq!(asked(&app), Some((at, "4", true)));
+            assert_eq!(rows[6].trim_end_matches('│').trim_end(), want, "{rows:?}");
+            assert!(rows[7].trim_matches('│').trim().is_empty(), "{rows:?}");
+            assert!(rows[5].starts_with("│  #5  queued"), "{rows:?}");
+            // The answer of a request read came just now: their time is their key's.
+            app.panel.as_mut().unwrap().confirm.as_mut().unwrap().3 = ago(31);
+            app.live.work.asked.as_mut().unwrap().1 = Instant::now();
+            viewport(&mut app, 100);
+            assert!(asked(&app).is_none(), "{at}");
+            let row = panel::read(panel::TASKS, &app.live)
+                .nth(1)
+                .cloned()
+                .unwrap();
+            app.panel.as_mut().unwrap().confirm = Some((0, row, None, Instant::now()));
+        }
+    }
+
+    /// #527: the question of approve with an irreversible request, as a whole screen.
+    #[test]
+    fn g_panel_approve() {
+        let _g = events::display_test_lock();
+        for (w, h) in SIZES {
+            let mut app = app_with(START);
+            on_line(&mut app, r#"{"type":"message","text":"Ready."}"#, 200);
+            approve_asked(
+                &mut app,
+                &ledger::tests::irreversible("git push origin topic"),
+            );
+            let (_, viewport) = screen_parts(&mut app, w, h);
+            assert!(viewport[3].starts_with("│▸ #4  blocked"), "{viewport:?}");
+            assert!(asked(&app).unwrap().2, "{viewport:?}");
+            assert_golden(
+                &format!("panel-approve.{w}x{h}.txt"),
+                &screen(&mut app, w, h),
+            );
+        }
+    }
+
     /// The keys an action has are named where they act, and in the help, with what an
     /// action is: a run of chela as the person, outside the session's sandbox.
     #[test]
