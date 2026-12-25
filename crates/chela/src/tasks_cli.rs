@@ -4166,16 +4166,19 @@ mod tests {
 
     /// The store moves the task to another request right after the human event is written
     /// (a trigger stands in for the other session): the pinned approve does not re-queue it.
-    /// Without the flags the same store re-queues, as on main.
+    /// Without the flags the same store re-queues, as on main. Every block kind, and the
+    /// names with the other flags of `approve` too (chela#535): none of them drops the pin.
     #[test]
     fn a_block_that_moves_on_is_not_requeued_by_a_pinned_approve() {
-        for (pinned, flags) in [
-            (true, format!(" --expect-request {D1}")),
-            (false, String::new()),
-        ] {
-            let (home, db, id) = asked_task(&format!("f527-move-{pinned}"), "dispatch", &json!({}));
-            ask(&db, id, "dispatch", D2, &json!({}));
-            let moved = gate_reason("dispatch", D2);
+        let cases = kinds().into_iter().flat_map(|(point, extra, named)| {
+            let also = format!(" {named} --repeat --all-cwd");
+            [format!(" {named}"), also, String::new()].map(|flags| (point, extra.clone(), flags))
+        });
+        for (n, (point, extra, flags)) in cases.enumerate() {
+            let pinned = !flags.is_empty();
+            let (home, db, id) = asked_task(&format!("f527-move-{n}"), point, &extra);
+            ask(&db, id, point, D2, &extra);
+            let moved = gate_reason(point, D2);
             let trigger = format!(
                 "CREATE TRIGGER moves_on AFTER INSERT ON ledger_events \
                  WHEN NEW.idempotency_key LIKE 'gate:human:%' \
@@ -4197,13 +4200,13 @@ mod tests {
                 // Not the refusal that wrote nothing: its own line, and the ledger holds
                 // exactly one new row, the allow for the request that was named.
                 assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""));
-                assert_eq!(err, moved_on_line(id));
-                assert_eq!(row.status, TaskStatus::Blocked);
+                assert_eq!(err, moved_on_line(id), "{point}{flags}");
+                assert_eq!(row.status, TaskStatus::Blocked, "{point}{flags}");
                 assert_eq!(transition_names(&db, id).last().unwrap(), "blocked");
                 let new = after.pop().unwrap().1;
                 assert_eq!(after, before, "one new row");
                 assert!(
-                    new.starts_with(&format!("gate:human:dispatch:{D1}|"))
+                    new.starts_with(&format!("gate:human:{point}:{D1}|"))
                         && new.ends_with("|blocked"),
                     "{new}"
                 );
@@ -4215,8 +4218,8 @@ mod tests {
                     (&json!("allow"), &json!(D1))
                 );
             } else {
-                assert_eq!(code, ExitCode::Clean, "{err}");
-                assert_eq!(row.status, TaskStatus::Queued);
+                assert_eq!(code, ExitCode::Clean, "{point}: {err}");
+                assert_eq!(row.status, TaskStatus::Queued, "{point}");
             }
             let _ = fs::remove_dir_all(&home);
         }
@@ -4319,6 +4322,15 @@ mod tests {
     /// answer and the event rows from before it; true when the approve read the old row.
     type HeldCheck<'a> = dyn Fn(&Path, i64, Answer, Vec<(i64, String)>) -> bool + 'a;
 
+    /// The cases of the lock tests (chela#535): each block kind with the flags that name its
+    /// request, alone and with the other flags of `approve` that could switch the pin off.
+    fn pinned_cases() -> Vec<(&'static str, Value, String)> {
+        let with = |also: &'static str| {
+            kinds().map(|(point, extra, named)| (point, extra, format!("{named}{also}")))
+        };
+        [with(""), with(" --repeat --all-cwd")].concat()
+    }
+
     /// One store per round: `line` runs while another connection holds the write lock with
     /// the task row changed by `moved` (the `SET` of an `UPDATE`) and not yet committed, so
     /// the approve reads the old row and then waits for the lock at its first write.
@@ -4327,6 +4339,7 @@ mod tests {
     /// a round that proves less is never taken for the proof, and a run where none did fails.
     fn approve_while_a_move_is_held(
         name: &str,
+        (point, extra): (&str, &Value),
         seed: &dyn Fn(&Path, i64),
         moved: &str,
         line: &str,
@@ -4334,7 +4347,7 @@ mod tests {
     ) {
         let cwd = a();
         for hold_ms in [0, 2, 10, 50, 250, 1000, 3000] {
-            let (home, db, id) = asked_task(&format!("{name}-{hold_ms}"), "dispatch", &json!({}));
+            let (home, db, id) = asked_task(&format!("{name}-{hold_ms}"), point, extra);
             seed(&db, id);
             let before = written(&db, id).1;
             let holder = rusqlite::Connection::open(&db).unwrap();
@@ -4368,21 +4381,34 @@ mod tests {
     /// the move answers `not blocked on a gate approval`, which tells the two orders apart.
     #[test]
     fn a_pinned_approve_that_waited_for_the_lock_writes_no_event() {
-        for (name, moved) in [
+        let moves = [
             ("f527-held-status", "status='cancelled'"),
             ("f527-held-reason", "reason='awaiting_review'"),
-        ] {
-            let line = format!("--expect-request {D1}");
-            approve_while_a_move_is_held(name, &|_, _| {}, moved, &line, &|db, id, got, before| {
-                let (code, out, err) = got;
-                assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""), "{err}");
-                let (row, after) = written(db, id);
-                assert_eq!(after, before, "{name}: an event was written: {err}");
-                assert_ne!(row.status, TaskStatus::Queued, "{name}");
-                let late = format!("chela tasks: task {id} is not blocked on a gate approval\n");
-                assert!(err == changed_line(id) || err == late, "{name}: {err}");
-                err == changed_line(id)
-            });
+        ];
+        for (n, (point, extra, line)) in pinned_cases().into_iter().enumerate() {
+            for (name, moved) in moves {
+                let name = &format!("{name}-{n}");
+                let kind = (point, &extra);
+                let seed = |_: &Path, _| {};
+                approve_while_a_move_is_held(
+                    name,
+                    kind,
+                    &seed,
+                    moved,
+                    &line,
+                    &|db, id, got, before| {
+                        let (code, out, err) = got;
+                        assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""), "{err}");
+                        let (row, after) = written(db, id);
+                        assert_eq!(after, before, "{name}: an event was written: {err}");
+                        assert_ne!(row.status, TaskStatus::Queued, "{name}");
+                        let late =
+                            format!("chela tasks: task {id} is not blocked on a gate approval\n");
+                        assert!(err == changed_line(id) || err == late, "{name}: {err}");
+                        err == changed_line(id)
+                    },
+                );
+            }
         }
     }
 
@@ -4392,30 +4418,32 @@ mod tests {
     /// answer says the allow for D1 is recorded. Read after the move, it is the plain refusal.
     #[test]
     fn a_pinned_approve_of_a_queued_task_does_not_requeue_a_later_block() {
-        let moved = format!("status='blocked', reason='{}'", gate_reason("dispatch", D2));
-        let seed = |db: &Path, id: i64| {
-            let (code, _, err) = run_args(db, &a(), &format!("approve {id}"));
-            assert_eq!(code, ExitCode::Clean, "{err}");
-            assert_eq!(written(db, id).0.status, TaskStatus::Queued);
-            ask(db, id, "dispatch", D2, &json!({}));
-        };
-        let line = format!("--expect-request {D1}");
-        approve_while_a_move_is_held(
-            "f527-held-idem",
-            &seed,
-            &moved,
-            &line,
-            &|db, id, got, before| {
-                let (code, out, err) = got;
-                assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""), "{err}");
-                let (row, after) = written(db, id);
-                assert_eq!(after, before, "nothing is written: {err}");
-                assert_eq!(row.status, TaskStatus::Blocked, "{err}");
-                assert_eq!(row.reason, Some(gate_reason("dispatch", D2)));
-                assert!(err == moved_on_line(id) || err == changed_line(id), "{err}");
-                err == moved_on_line(id)
-            },
-        );
+        for (n, (point, extra, line)) in pinned_cases().into_iter().enumerate() {
+            let moved = format!("status='blocked', reason='{}'", gate_reason(point, D2));
+            let seed = |db: &Path, id: i64| {
+                let (code, _, err) = run_args(db, &a(), &format!("approve {id}"));
+                assert_eq!(code, ExitCode::Clean, "{err}");
+                assert_eq!(written(db, id).0.status, TaskStatus::Queued);
+                ask(db, id, point, D2, &extra);
+            };
+            approve_while_a_move_is_held(
+                &format!("f527-held-idem-{n}"),
+                (point, &extra),
+                &seed,
+                &moved,
+                &line,
+                &|db, id, got, before| {
+                    let (code, out, err) = got;
+                    assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""), "{err}");
+                    let (row, after) = written(db, id);
+                    assert_eq!(after, before, "{line}: nothing is written: {err}");
+                    assert_eq!(row.status, TaskStatus::Blocked, "{line}: {err}");
+                    assert_eq!(row.reason, Some(gate_reason(point, D2)));
+                    assert!(err == moved_on_line(id) || err == changed_line(id), "{err}");
+                    err == moved_on_line(id)
+                },
+            );
+        }
     }
 
     /// `--expect-sha` against a verdict that is already recorded: the digest of that allow is

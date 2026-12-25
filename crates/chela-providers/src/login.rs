@@ -786,9 +786,8 @@ pub fn open_browser(url: &str) -> io::Result<()> {
 mod tests {
     use super::{
         announce_browser, authorize_host, constant_time_eq, gui_available, login_flow,
-        progress_text, run_login_with, sanitize_for_terminal, wait_for_verified_callback,
-        wait_for_verified_callback_until, LoginError, LoginProgress, ManualReason, Platform,
-        CALLBACK_TIMEOUT,
+        progress_text, run_login_with, sanitize_for_terminal, wait_for_verified_callback_until,
+        LoginError, LoginProgress, ManualReason, Platform, CALLBACK_TIMEOUT,
     };
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -806,41 +805,54 @@ mod tests {
         (listener, port)
     }
 
-    fn send_callback(port: u16, target: &str) {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        write!(stream, "GET {target} HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n").expect("write");
-        stream.flush().expect("flush");
-        let mut sink = Vec::new();
-        let _ = stream.read_to_end(&mut sink);
+    /// The deadline of one callback test: the sender and the wait share it, so a callback
+    /// that never arrives fails the test in seconds, not after [`CALLBACK_TIMEOUT`].
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(30)
+    }
+
+    /// Sends one callback request and waits for the first byte of the answer. A connect,
+    /// write or read that fails is tried again until `deadline`, and then panics with the
+    /// last error: one failed write must not leave the wait without its callback.
+    fn send_callback(port: u16, target: &str, deadline: Instant) {
+        let address = ([127, 0, 0, 1], port).into();
+        loop {
+            let attempt = || -> std::io::Result<()> {
+                let remaining = || {
+                    deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|left| !left.is_zero())
+                        .ok_or(std::io::ErrorKind::TimedOut)
+                };
+                let mut stream = TcpStream::connect_timeout(&address, remaining()?)?;
+                stream.set_write_timeout(Some(remaining()?))?;
+                write!(stream, "GET {target} HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n")?;
+                stream.set_read_timeout(Some(remaining()?))?;
+                let mut response = [0];
+                stream.read_exact(&mut response)
+            };
+            match attempt() {
+                Ok(()) => break,
+                Err(error) if Instant::now() >= deadline => {
+                    panic!(
+                        "callback sender: {target} was not answered before the deadline: {error}"
+                    )
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
     }
 
     #[test]
     fn accepts_a_callback_whose_state_matches() {
         let (listener, port) = listener();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = deadline();
         let sender = std::thread::spawn(move || {
-            let address = ([127, 0, 0, 1], port).into();
-            loop {
-                let attempt = || -> std::io::Result<()> {
-                    let remaining = || {
-                        deadline
-                            .checked_duration_since(Instant::now())
-                            .filter(|left| !left.is_zero())
-                            .ok_or(std::io::ErrorKind::TimedOut)
-                    };
-                    let mut stream = TcpStream::connect_timeout(&address, remaining()?)?;
-                    stream.set_write_timeout(Some(remaining()?))?;
-                    write!(stream, "GET /callback?code=abc123&state={STATE} HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n")?;
-                    stream.set_read_timeout(Some(remaining()?))?;
-                    let mut response = [0];
-                    stream.read_exact(&mut response)
-                };
-                match attempt() {
-                    Ok(()) => break,
-                    Err(error) if Instant::now() >= deadline => panic!("callback sender: {error}"),
-                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
-                }
-            }
+            send_callback(
+                port,
+                &format!("/callback?code=abc123&state={STATE}"),
+                deadline,
+            );
         });
 
         let callback =
@@ -855,6 +867,7 @@ mod tests {
     #[test]
     fn surfaces_a_denial_only_when_its_state_verifies() {
         let (listener, port) = listener();
+        let deadline = deadline();
         let sender = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(50));
             send_callback(
@@ -862,12 +875,14 @@ mod tests {
                 &format!(
                     "/callback?error=access_denied&error_description=user%20declined&state={STATE}"
                 ),
+                deadline,
             );
         });
 
         let callback =
-            wait_for_verified_callback(std::slice::from_ref(&listener), STATE).expect("callback");
+            wait_for_verified_callback_until(std::slice::from_ref(&listener), STATE, deadline);
         sender.join().expect("sender");
+        let callback = callback.expect("callback");
 
         assert_eq!(callback.error.as_deref(), Some("access_denied"));
         assert_eq!(callback.error_description.as_deref(), Some("user declined"));
@@ -881,18 +896,20 @@ mod tests {
         // a login with /callback?error=x. Now a forged error is ignored and the real redirect
         // still wins.
         let (listener, port) = listener();
+        let deadline = deadline();
         let sender = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            send_callback(port, "/callback?error=access_denied&state=attacker-state");
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            send_callback(port, "/callback?error=access_denied");
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            send_callback(port, &format!("/callback?code=real-code&state={STATE}"));
+            let forged = "/callback?error=access_denied&state=attacker-state";
+            let real = format!("/callback?code=real-code&state={STATE}");
+            for target in [forged, "/callback?error=access_denied", &real] {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                send_callback(port, target, deadline);
+            }
         });
 
         let callback =
-            wait_for_verified_callback(std::slice::from_ref(&listener), STATE).expect("callback");
+            wait_for_verified_callback_until(std::slice::from_ref(&listener), STATE, deadline);
         sender.join().expect("sender");
+        let callback = callback.expect("callback");
 
         assert_eq!(
             callback.code.as_deref(),
@@ -905,16 +922,19 @@ mod tests {
     #[test]
     fn a_forged_code_with_a_mismatched_state_is_ignored() {
         let (listener, port) = listener();
+        let deadline = deadline();
         let sender = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            send_callback(port, "/callback?code=attacker-code&state=wrong");
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            send_callback(port, &format!("/callback?code=real-code&state={STATE}"));
+            let real = format!("/callback?code=real-code&state={STATE}");
+            for target in ["/callback?code=attacker-code&state=wrong", &real] {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                send_callback(port, target, deadline);
+            }
         });
 
         let callback =
-            wait_for_verified_callback(std::slice::from_ref(&listener), STATE).expect("callback");
+            wait_for_verified_callback_until(std::slice::from_ref(&listener), STATE, deadline);
         sender.join().expect("sender");
+        let callback = callback.expect("callback");
         assert_eq!(callback.code.as_deref(), Some("real-code"));
     }
 
@@ -1589,6 +1609,7 @@ mod tests {
                 send_callback(
                     callback_port,
                     &format!("/callback?code={code}&state={state}"),
+                    deadline(),
                 );
             });
             Ok(())
@@ -1769,6 +1790,7 @@ mod tests {
                     send_callback(
                         port,
                         &format!("/callback?error=access_denied&state={state}"),
+                        deadline(),
                     );
                 });
                 Ok(())
