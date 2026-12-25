@@ -1,12 +1,13 @@
-# chela#157 item 248: an MCP-granted agent server is an agent launch. chela-policy gains the pure
-# classifier mcp_server_is_agent_launch (agent binary at any path or with a script suffix, launcher
-# and runner words, npm-exec-style subcommands, interpreter script/-m module, MCP bridge names);
-# chela-kernel gains the opt-in McpServerEntry.allow_agent_launch key (strict boolean, default
-# false); chela main.rs drops denied servers' mcp__<server>__* tools in subagent_ceiling and skips
-# those servers at sub-agent / ledger-supervised MCP startup. Measured with scripts/loc-gate.sh on
-# base 6d98d98f plus this change: chela-policy 7611 to 7706, chela-kernel 22217 to 22229,
-# chela 28105 to 28145.
+# chela#157 item 248: a supervised child (sub-agent, ledger worker, orchestrate decision process,
+# supervise worker) starts, and is offered tools from, only MCP servers with
+# `allow_in_children: true`. chela-kernel: the McpServerEntry.allow_in_children key (strict boolean,
+# default false); chela-policy: the CHELA_MCP_CHILD marker constant; chela-orchestrate: both spawners
+# set it; chela main.rs: one filtered server map for both MCP startup paths (autoload/--mcp and
+# memory_servers/--recall) and the subagent_ceiling tool filter. Measured with scripts/loc-gate.sh
+# on origin/main 685273a6 plus this change: chela-policy +5, chela-kernel +12, chela-orchestrate +4,
+# chela +37.
 [budgets]
-chela-policy = 95
+chela-policy = 5
 chela-kernel = 12
-chela = 40
+chela-orchestrate = 4
+chela = 37

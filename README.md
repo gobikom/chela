@@ -570,8 +570,8 @@ agent tool` and exit 10. With no credential at all, such a start fails earlier w
 A subagent is never launched with `--mcp` or `--recall`, and a caller cannot add them: each
 starts servers (operator-configured commands), and `--mcp NAME` would start even an
 `autoload: false` server the parent never started. The child's MCP tools are bounded by the
-`--tools` list it is given, which holds only the parent's. The child still starts every
-`autoload: true` server in the config itself (chela#157 item 248 is open). An `agent` tool `model` (per call or
+`--tools` list it is given, which holds only the parent's. The child itself starts only the
+servers marked `allow_in_children: true` (see MCP servers below). An `agent` tool `model` (per call or
 from a definition's `model:`) must run on the parent's provider and credential set: the `agent/`
 bridge, `anthropic`, `codex`, `openai`, `zai`, `grok`, `deepseek` and `opencode` are separate.
 A model registry alias is resolved first, through the registry the child would read
@@ -583,8 +583,8 @@ credential (chela#157).
 
 ภาษาไทย — ซับเอเจนต์ไม่ได้รับ `--mcp` หรือ `--recall` และผู้เรียกใส่เพิ่มเองไม่ได้ เพราะทั้งสองสั่งให้เริ่ม
 server (คำสั่งที่ operator ตั้งไว้) และ `--mcp NAME` จะเริ่มได้แม้ server ที่ตั้ง `autoload: false` ซึ่งพาเรนต์ไม่ได้เริ่ม
-เครื่องมือ MCP ของซับเอเจนต์ถูกจำกัดด้วยรายการ `--tools` ที่ได้รับ ซึ่งมีเฉพาะของพาเรนต์ แต่ซับเอเจนต์ยังเริ่ม server
-ทุกตัวที่ตั้ง `autoload: true` ใน config เอง (chela#157 ข้อ 248 ยังเปิดอยู่) ส่วน `model` ของเครื่องมือ
+เครื่องมือ MCP ของซับเอเจนต์ถูกจำกัดด้วยรายการ `--tools` ที่ได้รับ ซึ่งมีเฉพาะของพาเรนต์ และซับเอเจนต์เริ่มเองเฉพาะ server
+ที่ตั้ง `allow_in_children: true` (ดูหัวข้อ MCP servers) ส่วน `model` ของเครื่องมือ
 `agent` (ต่อการเรียก หรือจาก `model:` ใน definition) ต้องใช้ provider และชุด credential เดียวกับพาเรนต์ โดย bridge
 `agent/`, `anthropic`, `codex`, `openai`, `zai`, `grok`, `deepseek` และ `opencode` นับเป็นคนละชุด alias ใน model registry
 จะถูกแปลงก่อนด้วย registry เดียวกับที่ซับเอเจนต์จะอ่าน (`CHELA_MODEL_REGISTRY` หรือ `soul-orchestra/models.lastgood.yaml`
@@ -717,20 +717,25 @@ CLI credentials (`OPENAI_API_KEY`, `TAVILY_API_KEY`, `ANTHROPIC_*`,
 `*_AUTH_TOKEN` or `*_SECRET_KEY` variable (chela#1300). A server that needs a key must list it in
 its own `env`, which is applied after the scrub.
 
-A stdio server whose `command` launches an agent CLI (`codex`, `claude`, `chela`, `opencode`,
-`gemini`, `aider`, at any path, or through `env`, a shell, `npx`/`bunx`/`uvx`/`npm exec`, or a
-`node`/`python` script or module) counts as an agent launch. It is classified by its command,
-not by its name. A sub-agent or ledger-supervised child does not start such a server, even when
-it has `autoload` or is named by `--mcp`. The child is not granted its `mcp__<server>__*` tools
-either. Set `"allow_agent_launch": true` on the server to allow it. The key defaults to `false`.
-Your own top-level session still starts every server it selects (chela#157).
+**Children have no MCP servers unless you allowlist them (chela#157).** A supervised child
+starts, and is offered tools from, only the servers whose entry sets `"allow_in_children": true`.
+The key defaults to `false` for every server and must be a boolean. A child here means a
+sub-agent, a ledger worker, the `chela orchestrate` decision process and a `chela supervise`
+worker. The rule covers every way a server starts: `autoload`, `--mcp`, `memory_servers` and
+`--recall`. The child is not granted the `mcp__<server>__*` tools of any other server. This is a
+behaviour change: a child that used an MCP server before needs `allow_in_children: true` on it.
+Your own top-level session is unchanged and still starts every server it selects. Allowlist only
+servers you are willing to give to a process that reads untrusted text. A server that can start
+an agent (for example `codex mcp-server`) gives a child that agent.
 
-ภาษาไทย — เซิร์ฟเวอร์ stdio ที่ `command` เรียก agent CLI (`codex`, `claude`, `chela`, `opencode`,
-`gemini`, `aider` ที่ path ใดก็ได้ หรือผ่าน `env`, shell, `npx`/`bunx`/`uvx`/`npm exec` หรือสคริปต์/โมดูล
-`node`/`python`) นับเป็นการเปิดเอเจนต์ การจัดประเภทดูจาก command ไม่ดูจากชื่อเซิร์ฟเวอร์ ซับเอเจนต์และ
-ลูกที่ ledger ดูแลจะไม่เริ่มเซิร์ฟเวอร์แบบนี้ แม้มี `autoload` หรือถูกระบุใน `--mcp` และไม่ได้รับเครื่องมือ
-`mcp__<server>__*` ของมัน ตั้ง `"allow_agent_launch": true` ที่เซิร์ฟเวอร์นั้นเพื่ออนุญาต (ค่าเริ่มต้น `false`)
-เซสชันระดับบนสุดของคุณเองยังเริ่มทุกเซิร์ฟเวอร์ที่เลือกไว้เหมือนเดิม
+ภาษาไทย — **โพรเซสลูกไม่มี MCP server เลย เว้นแต่จะอนุญาตไว้ (chela#157)** โพรเซสลูกที่ถูกดูแลจะเริ่ม server
+และได้รับเครื่องมือจาก server เฉพาะตัวที่ตั้ง `"allow_in_children": true` เท่านั้น ค่าเริ่มต้นคือ `false` ทุกตัว
+และต้องเป็น boolean โพรเซสลูกในที่นี้คือซับเอเจนต์, worker ของ ledger, โพรเซสตัดสินใจของ `chela orchestrate` และ
+worker ของ `chela supervise` กฎนี้ใช้กับทุกทางที่ server เริ่มได้ ได้แก่ `autoload`, `--mcp`, `memory_servers` และ
+`--recall` และโพรเซสลูกไม่ได้รับเครื่องมือ `mcp__<server>__*` ของ server อื่น นี่คือการเปลี่ยนพฤติกรรม โพรเซสลูกที่เคย
+ใช้ MCP server ต้องตั้ง `allow_in_children: true` ที่ server นั้น เซสชันระดับบนสุดของคุณเองไม่เปลี่ยนและยังเริ่มทุก
+server ที่เลือกไว้ อนุญาตเฉพาะ server ที่ยอมให้โพรเซสที่อ่านข้อความไม่น่าเชื่อถือใช้ได้ server ที่เปิดเอเจนต์ได้
+(เช่น `codex mcp-server`) จะทำให้โพรเซสลูกได้เอเจนต์นั้นไปด้วย
 
 `chela mcp list` shows arguments, HTTP origins, token presence and environment key names.
 `chela mcp list --json --show-paths` also adds each stdio server's configured `command` path (opt-in, JSON only; it can reveal local directories, so keep it out of shared logs).

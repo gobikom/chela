@@ -4238,6 +4238,8 @@ mod tests {
         let text = json!({"command": "codex", "allow_in_children": "true"});
         let error = apply(text).expect_err("a string is not a boolean");
         assert!(error.to_string().contains("allow_in_children"), "{error}");
+        let number = json!({"command": "codex", "allow_in_children": 1});
+        assert!(apply(number).is_err(), "a number is not a boolean");
     }
 
     // ---------------------------------------------------------- verify config (#287)
