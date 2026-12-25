@@ -80,7 +80,7 @@ fn all_exit_codes() -> impl Iterator<Item = (ExitCode, u16)> {
     codes! {
         Clean => 0, TaskFailed => 1, PolicyBlock => 2, ProviderAuth => 3,
         ContextExhausted => 4, Migrated => 5, Budget => 6, Blocked => 7, Internal => 10,
-        Stopped => 8, MaxWall => 9,
+        Stopped => 8, MaxWall => 9, ReplyUndelivered => 11,
     }
 }
 

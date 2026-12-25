@@ -1036,6 +1036,9 @@ pub enum ExitCode {
     Internal = 10,
     Stopped = 8,
     MaxWall = 9,
+    /// chela#166 (155.1): the work finished and the AC passed, but the delegation callback's
+    /// reply was NOT delivered (reply file refused or not written). Replaces a clean 0 only.
+    ReplyUndelivered = 11,
 }
 
 impl ExitCode {

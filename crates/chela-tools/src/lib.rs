@@ -967,7 +967,7 @@ struct PingReplyInput {
 /// the per-component walk; `reply.md` is written through the verified parent handle
 /// (`chela_kernel::write_ping_reply`, the delegation callback's own checks and write since
 /// chela#166: a symlinked component or leaf is refused, the bytes go to a temp file
-/// published by a no-replace rename, an existing non-empty `reply.md` is never replaced). No confinement or no mailbox root: refused, nothing
+/// published by a no-replace rename, an existing `reply.md`, empty or not, is never replaced). No confinement or no mailbox root: refused, nothing
 /// written anywhere.
 ///
 /// chela#131 A1 (`surfaced`): the inject to the pinger always runs when the ping prefix
@@ -11379,8 +11379,8 @@ mod tests {
         }
 
         /// chela#166 (155.SL2, R1 A-M3): `ping_reply` never replaces a reply already there.
-        /// A non-empty `reply.md` is refused (`exists`); an EMPTY single-linked one is not a
-        /// reply and is replaced (it must not wedge replies); a symlinked or hard-linked one
+        /// A `reply.md` already there is refused (`exists`), EMPTY or not (chela#166: no
+        /// replace-if-empty rule; the refusal names the file); a symlinked or hard-linked one
         /// is refused, never followed or clobbered. No temp file is ever left (R1 L1: the
         /// macOS `linkat` publish unlinks its temp name, so `reply.md` has one link).
         #[cfg(unix)]
@@ -11419,12 +11419,19 @@ mod tests {
             assert_eq!(names_in(&full), ["reply.md"]);
             let err = reply(&fresh).expect_err("second reply");
             assert!(err.contains("refused (exists)"), "{err}");
-            // Empty, one link: replaced.
+            // Empty, one link: refused too, left empty, the file named.
             let empty = dir("empty");
             std::fs::write(empty.join("reply.md"), "").expect("empty");
-            reply(&empty).expect("an empty reply.md is replaced");
-            let text = std::fs::read_to_string(empty.join("reply.md")).expect("reply");
-            assert!(text.ends_with("a1 reply"), "{text}");
+            let err = reply(&empty).expect_err("an empty reply.md is not replaced");
+            assert!(err.contains("refused (exists)"), "{err}");
+            assert!(
+                err.contains("empty/reply.md already exists and is empty"),
+                "{err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(empty.join("reply.md")).expect("r"),
+                ""
+            );
             assert_eq!(names_in(&empty), ["reply.md"]);
             // Empty but hard-linked (nlink 2): refused, both names untouched.
             let linked = dir("linked");
