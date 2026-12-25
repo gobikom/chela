@@ -920,11 +920,17 @@ reason is refused with no write. Irreversible approval authorizes one exact comm
 
 `approve --expect-request <dispatch_id>` approves only the request that was read: the value
 is the `dispatch_id` of `gate_request` (32 lowercase hex characters), and an irreversible
-request also needs `--expect-sha <command_sha256>` (64 lowercase hex characters; refused for
-any other point, and an irreversible request is refused without it). When the task is by now
-blocked on another request, or queued after another one, the command refuses: it prints
-`the request changed; read it again with chela tasks show <id>` and exits 1, and this
-refusal writes nothing and leaves the task as it is. The values are compared with the ones the human event is written from,
+request also needs `--expect-sha <command_sha256>` (64 lowercase hex characters). When the task is by now
+blocked on another request (another dispatch id, or another digest), queued after another one, or no longer
+blocked when the event is to be written, the command refuses: it prints
+`the request changed; read it again with chela tasks show <id>` and exits 1. Three refusals
+are about the request that was named, so reading it again would not help, and each has its own
+line (exit 1): an irreversible request named without a digest prints `an irreversible request
+needs --expect-sha <digest from chela tasks show <id> --json>`; a digest given for a `dispatch`
+or `accept` request prints `--expect-sha applies to an irreversible request; this one is
+<point>`; and a request that is not approvable prints `irreversible request not approvable:
+<reason>`, as without the flags. Every one of these refusals writes nothing and leaves the
+task as it is. The values are compared with the ones the human event is written from,
 and with these flags the event and the re-queue are each written only while the task is still
 blocked with the reason that was read, checked inside the write's own transaction; without
 the flags `approve` works as before. The event and the re-queue are two transactions. If the

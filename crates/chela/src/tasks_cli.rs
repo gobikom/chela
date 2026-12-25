@@ -619,18 +619,11 @@ fn run_decision(
             return ExitCode::TaskFailed;
         }
     };
-    // chela#527: the names the caller read. They are compared with `dispatch_id` and `asked`,
-    // the values the human event below is written from; an irreversible request needs its
-    // digest named, and a digest names only an irreversible request.
-    if let Some((request, sha)) = expect {
-        let same = match sha {
-            Some(sha) => point == "irreversible" && asked["command_sha256"] == sha.as_str(),
-            None => point != "irreversible",
-        };
-        if dispatch_id != request || !same {
-            say(err, &changed);
-            return ExitCode::TaskFailed;
-        }
+    // chela#527: the names the caller read. They are compared with `dispatch_id` and (below)
+    // `asked`, the values the human event is written from.
+    if expect.is_some_and(|(request, _)| dispatch_id != request) {
+        say(err, &changed);
+        return ExitCode::TaskFailed;
     }
     let irreversible_allow = allow && point == "irreversible";
     if irreversible_allow {
@@ -647,6 +640,19 @@ fn run_decision(
             );
             return ExitCode::TaskFailed;
         }
+    }
+    // The request is the one named. An irreversible one needs its digest named, and a digest
+    // names only an irreversible one: each has its own line, since reading the request again
+    // would not change the answer. Another digest is a changed request.
+    let msg = match expect.map(|(_, sha)| (sha, point == "irreversible")) {
+        Some((None, true)) => format!("chela tasks: an irreversible request needs --expect-sha <digest from chela tasks show {id} --json>"),
+        Some((Some(_), false)) => format!("chela tasks: --expect-sha applies to an irreversible request; this one is {point}"),
+        Some((Some(sha), true)) if asked["command_sha256"] != sha.as_str() => changed.clone(),
+        _ => String::new(),
+    };
+    if !msg.is_empty() {
+        say(err, &msg);
+        return ExitCode::TaskFailed;
     }
     let mut ledger = Ledger::new(&mut db, &SystemClock);
     if let (Some(_), Some(reason)) = (expect, row.reason.as_deref()) {
@@ -3805,13 +3811,19 @@ mod tests {
     /// the task as it was. The same with each other flag of `approve` added: none of them
     /// switches the names off.
     fn refused_as_changed(db: &Path, id: i64, line: &str) {
+        refused_with(db, id, line, &changed_line(id));
+    }
+
+    /// `line` is refused with exactly the stderr line `want`: exit 1, nothing written, the
+    /// task as it was; the same with each other flag of `approve` added.
+    fn refused_with(db: &Path, id: i64, line: &str, want: &str) {
         let before = written(db, id);
         for with in ["", " --repeat", " --all-cwd", " --actor x"] {
             let line = format!("{line}{with}");
             let (code, out, err) = run_args(db, &a(), &line);
             assert_eq!(code, ExitCode::TaskFailed, "{line}: {out}");
             assert!(out.is_empty(), "{line}: {out}");
-            assert_eq!(err, changed_line(id), "{line}");
+            assert_eq!(err, want, "{line}");
             assert_eq!(written(db, id), before, "{line}: something was written");
         }
     }
@@ -3887,22 +3899,37 @@ mod tests {
             let line = format!("approve {id} --expect-request {D1} --expect-sha {other}");
             refused_as_changed(&db, id, &line);
         }
-        // An irreversible request is never approved by its dispatch id alone.
-        refused_as_changed(&db, id, &format!("approve {id} --expect-request {D1}"));
+        // An irreversible request is never approved by its dispatch id alone. The request
+        // is the one named, so the line says what is missing, not that it changed.
+        let needs = format!("chela tasks: an irreversible request needs --expect-sha <digest from chela tasks show {id} --json>\n");
+        refused_with(
+            &db,
+            id,
+            &format!("approve {id} --expect-request {D1}"),
+            &needs,
+        );
+        // Another dispatch id is a changed request, with a digest or without.
+        refused_as_changed(&db, id, &format!("approve {id} --expect-request {D2}"));
         assert_eq!(written(&db, id).0.status, TaskStatus::Blocked);
         let _ = fs::remove_dir_all(&home);
 
-        // A request with no digest (not approvable) matches no `--expect-sha`.
+        // A request that is not approvable (it has no digest) answers as without the flags,
+        // whichever of them name it; another dispatch id is still a changed request.
         let mut extra = push("git push origin topic", &sha('a'));
         extra["approvable"] = json!(false);
         extra["unapprovable_reason"] = json!("unproven");
         extra.as_object_mut().unwrap().remove("command_sha256");
         let (home, db, id) = asked_task("f527-nosha", "irreversible", &extra);
-        let line = format!(
-            "approve {id} --expect-request {D1} --expect-sha {}",
-            sha('a')
-        );
-        refused_as_changed(&db, id, &line);
+        let not = "chela tasks: irreversible request not approvable: unproven\n";
+        let named = format!("approve {id} --expect-request {D1}");
+        for line in [
+            format!("{named} --expect-sha {}", sha('a')),
+            named,
+            format!("approve {id}"),
+        ] {
+            refused_with(&db, id, &line, not);
+        }
+        refused_as_changed(&db, id, &format!("approve {id} --expect-request {D2}"));
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -3912,11 +3939,15 @@ mod tests {
             // The row even carries that digest: the point decides, not the field.
             let extra = json!({"command_sha256": sha('a')});
             let (home, db, id) = asked_task(&format!("f527-pt-{point}"), point, &extra);
-            let line = format!(
-                "approve {id} --expect-request {D1} --expect-sha {}",
-                sha('a')
+            let line = |request| {
+                let digest = sha('a');
+                format!("approve {id} --expect-request {request} --expect-sha {digest}")
+            };
+            let want = format!(
+                "chela tasks: --expect-sha applies to an irreversible request; this one is {point}\n"
             );
-            refused_as_changed(&db, id, &line);
+            refused_with(&db, id, &line(D1), &want);
+            refused_as_changed(&db, id, &line(D2));
             assert_eq!(written(&db, id).0.status, TaskStatus::Blocked);
             let _ = fs::remove_dir_all(&home);
         }
