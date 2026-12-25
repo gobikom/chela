@@ -8682,7 +8682,7 @@ else echo "did $2 $3"; fi"#;
                         Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
                     let rows = drawn(&mut terminal, &mut app);
                     let rows: Vec<String> = rows.iter().map(|r| r.trim_end().to_string()).collect();
-                    let top = 3 + usize::from(!unconfined.is_empty());
+                    let top = 3; // #547: the red row may be on the border, the question from here
                     let whole = asked(&app).unwrap().2;
                     let all = inner(&rows, top..8);
                     if whole {
@@ -8964,7 +8964,8 @@ else echo "did $2 $3"; fi"#;
 
     /// #527, review round 2: the first row of a request text has the whole width of the panel;
     /// only what goes on from it is set in by four, in rows that are four narrower. So the request
-    /// of a rule (`asked by rules:<8 hex>`) is asked about at 80 columns, also under the red row.
+    /// of a rule (`asked by rules:<8 hex>`) is asked about at 80 columns, also in a session with
+    /// the red row (#547: at 79 and 80 columns that row is then on the border).
     #[test]
     fn the_first_row_of_the_request_has_the_whole_width() {
         let _g = events::display_test_lock();
@@ -8973,7 +8974,7 @@ else echo "did $2 $3"; fi"#;
         let gate = gate.replace("gate-1", "rules:xxxxxxxx");
         let first =
             "approve #4? irreversible request, asked by rules:xxxxxxxx: pushes need a person";
-        for (unconfined, narrowest) in [("", 79), (over, 81)] {
+        for (unconfined, narrowest) in [("", 79), (over, 79)] {
             for width in 20..=200 {
                 let mut app = app_with(START);
                 app.live.unconfined = unconfined;
@@ -9021,6 +9022,140 @@ else echo "did $2 $3"; fi"#;
             format!("│{:58}│", &run[58..]),
         ];
         assert_eq!(rows[3..8], want, "{rows:?}");
+    }
+
+    /// #547: a question that needs the row of the red mark has that mark on the top border, red and
+    /// whole, in place of the tabs: an irreversible request of a rule is asked from 79 columns with
+    /// the mark as without it. The mark is on the border in those frames only: a question that fits
+    /// under it, a row that says why nothing is asked, and a panel that asks nothing keep the red
+    /// row, and a mark the border cannot hold whole stays a row, with nothing asked.
+    #[test]
+    fn the_red_row_is_on_the_border_when_the_question_needs_its_row() {
+        let _g = events::display_test_lock();
+        let over = "unconfined: commands may run, by a policy override";
+        let all = "no approval: policy allow-all runs commands unasked";
+        let gate = ledger::tests::irreversible("git push origin topic");
+        let gate = gate.replace("gate-1", "rules:xxxxxxxx");
+        let frame = |app: &mut App, width: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+            let rows = drawn(&mut terminal, app);
+            let red = |x: u16| terminal.backend().buffer()[(x, 1)].fg == Color::Red;
+            let red = (1..width - 1).filter(|x| red(*x)).count();
+            (rows, red)
+        };
+        let mut moved = 0;
+        for (ascii, unconfined) in [(false, over), (false, all), (true, over), (false, "")] {
+            events::set_ascii(ascii);
+            let mark = format!("{} {unconfined}", ["⚠", "!"][usize::from(ascii)]);
+            for width in 20..=200u16 {
+                let what = format!("{unconfined:?}, ascii {ascii}, width {width}");
+                let mut app = app_with(START);
+                app.live.unconfined = unconfined;
+                approve_asked(&mut app, &gate);
+                let (rows, red) = frame(&mut app, width);
+                let whole = asked(&app).unwrap().2;
+                assert_eq!(whole, width >= 79, "{what}: {rows:?}");
+                let at = rows.iter().position(|row| row.starts_with("│approve #4?"));
+                assert_eq!(at.is_some(), whole, "{what}: {rows:?}");
+                // The same frame with nothing asked: the tabs on the border, the mark as a row.
+                let since = app.panel.as_mut().unwrap().confirm.take().unwrap().2;
+                let (plain, no_red) = frame(&mut app, width);
+                assert_eq!(no_red, 0, "{what}: {plain:?}");
+                let on_border = !unconfined.is_empty() && (79..=80).contains(&width);
+                if !on_border {
+                    assert_eq!((&rows[1], red), (&plain[1], 0), "{what}");
+                    assert_eq!(rows[2], plain[2], "{what}");
+                    continue;
+                }
+                moved += 1;
+                let (inner, used) = (usize::from(width) - 2, cells(&mark));
+                let top: String = rows[1].chars().skip(1).take(inner).collect();
+                let line: String = plain[1].chars().rev().skip(1).take(inner - used).collect();
+                assert_eq!(top, format!("{mark}{line}"), "{what}");
+                assert_eq!((red, at), (used, Some(3)), "{what}: {rows:?}");
+                assert!(plain[1].contains("[3 Tasks]") && !rows[1].contains("Tasks"));
+                assert!(
+                    plain[2].starts_with(&format!("│{mark}")),
+                    "{what}: {plain:?}"
+                );
+                assert_eq!(rows[2], plain[3], "the row over the list: {what}");
+                assert!(!rows[2..8].iter().any(|row| row.contains(unconfined)));
+                assert!(rows[9].contains(Y_RUNS), "{what}: {rows:?}");
+                // The next frame asks the same: the time the question was first whole is kept.
+                let row = panel::read(panel::TASKS, &app.live).nth(1).cloned();
+                app.panel.as_mut().unwrap().confirm =
+                    Some((0, row.unwrap(), since, Instant::now()));
+                let again = frame(&mut app, width);
+                let kept = app.panel.as_ref().unwrap().confirm.as_ref().unwrap().2;
+                assert_eq!((again, kept), ((rows, red), since), "{what}");
+            }
+        }
+        events::set_ascii(false);
+        assert_eq!(moved, 3 * 2);
+        // A mark of 79 cells: the border of 80 columns cannot hold it whole, so it stays a row,
+        // cut there, and nothing is asked; at 81 columns it is whole, as a row over the question.
+        let long: &'static str =
+            "unconfined: commands may run, by a policy override that has a very long name ";
+        assert_eq!(cells(long), 77);
+        for (width, whole) in [(79, false), (80, false), (81, true)] {
+            let mut app = app_with(START);
+            app.live.unconfined = long;
+            approve_asked(&mut app, &gate);
+            let (rows, red) = frame(&mut app, width);
+            assert_eq!((asked(&app).unwrap().2, red), (whole, 0), "{rows:?}");
+            assert!(rows[1].contains("[3 Tasks]"), "{rows:?}");
+            assert!(rows[2].starts_with("│⚠ unconfined: ") && rows[2].contains('…') != whole);
+            let said = |row: &String| row.contains("too long to show here: ");
+            assert_eq!(rows.iter().any(said), !whole, "{rows:?}");
+            assert_eq!(rows.iter().any(|row| row.contains("run chela")), whole);
+            assert_eq!(rows[9].contains("y runs"), whole, "{rows:?}");
+        }
+    }
+
+    /// #547: at 80 columns in a session with the red mark, `a` asks about the irreversible request
+    /// of a rule, the mark on the border over it, and a late `y` runs the argv that frame showed.
+    #[cfg(unix)]
+    #[test]
+    fn approve_at_80_columns_under_the_red_mark_runs_what_was_shown() {
+        let _g = events::display_test_lock();
+        let sha = ledger::tests::SHA;
+        let mut app = app_with(START);
+        app.live.unconfined = "unconfined: commands may run, by a policy override";
+        let dir = acting_chela("border80", &mut app);
+        let gate = ledger::tests::irreversible("git push origin topic");
+        let show = ledger::tests::show("ID", &gate.replace("gate-1", "rules:xxxxxxxx"));
+        std::fs::write(dir.join("chela.show"), show).unwrap();
+        on_tasks(&mut app);
+        approve_key(&mut app);
+        let rows = viewport(&mut app, 80);
+        assert_eq!(asked(&app), Some((0, "4", true)), "{rows:?}");
+        let mark = format!("┌⚠ {}─", app.live.unconfined);
+        assert!(rows[1].starts_with(&mark), "{rows:?}");
+        let ran = format!("[tasks][approve][4][--expect-request][{D}][--expect-sha][{sha}]");
+        let words = ran.replace("][", " ").replace(['[', ']'], "");
+        let want = format!(
+            "approve #4? irreversible request, asked by rules:xxxxxxxx: pushes need a person  \
+             git_push: git push origin topic run chela {words}?"
+        );
+        assert_eq!(inner(&rows, 3..8), want.replace(' ', ""), "{rows:?}");
+        assert!(rows[9].contains("y runs it as you, outside the session's sandbox"));
+        assert!(!rows.iter().any(|row| row.contains('…')), "{rows:?}");
+        // That frame, at 80 columns, is the one `y` answers: a second after it was drawn.
+        let asks = app.panel.as_mut().unwrap().confirm.as_mut().unwrap();
+        asks.2 = Instant::now().checked_sub(Duration::from_secs(1));
+        assert!(asks.2.is_some(), "the clock allows it");
+        asks.3 = asks.2.unwrap().min(asks.3);
+        let read = app.live.work.asked.as_mut().unwrap();
+        read.1 = read.1.min(asks.3);
+        key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+        let acting = app.live.work.acting.as_ref().expect("in flight");
+        assert_eq!(
+            acting.0,
+            format!("chela {words}"),
+            "what runs is what was shown"
+        );
+        settle(&mut app);
+        assert_eq!(acts(&dir), [ran]);
     }
 
     /// #527, review round 2: what the request says does not look like what `y` runs. The first

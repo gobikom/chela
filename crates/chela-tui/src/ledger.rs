@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::events::{cut, row_of};
+use crate::events::{cut, row_of, str_of};
 use crate::thai_words::field_display;
 
 /// The whole command line of each read: no text of the person or of chela is ever in it.
@@ -25,6 +25,7 @@ const ARGV: [&str; 2] = ["tasks list --json --limit 500", "mcp list --json"];
 pub const MAX_ROWS: usize = 500;
 const LIMITS: (usize, Duration) = (1024 * 1024, Duration::from_secs(5));
 const POLL: Duration = Duration::from_millis(5);
+pub const ERR: u64 = 4096; // #527: the most bytes kept of chela's error output; the rest is dropped
 /// #470: the actions, each the whole argv with `|` between its words and `#` for the id, and
 /// their keys in that order: three of the Tasks tab, three of the MCP tab. One may take `ACT_FOR.0`;
 /// `mcp test` `ACT_FOR.1`, more than the 31 s chela gives a server, so chela ends and reaps it first.
@@ -102,10 +103,18 @@ pub fn request(id: &str, json: &str) -> Request {
     [Ok((rows, (of.to_string(), sha))), Err(repeats.into())][usize::from(repeat)].clone()
 }
 
-/// Runs `cmd` and returns what it printed: no shell, no input, its error output dropped.
-/// It is killed at a limit (`max`: bytes, time) or when `stop` is set.
+/// #527: why a chela failed: `: ` and the first line with text in `out` (what it printed, a line
+/// break, its error output), cleaned and masked, 200 characters at most, each drawn or named; or nothing.
+pub fn reason(out: &[u8]) -> String {
+    let text = str_of(&serde_json::json!({ "": String::from_utf8_lossy(out) }), "");
+    let line = text.lines().find(|l| !l.trim().is_empty());
+    field_display(&line.map_or(String::new(), |l| format!(": {:.200}", l.trim())))
+}
+
+/// Runs `cmd` and returns what it printed, or why it failed (`reason`): no shell, no input, and its
+/// error output read here. It is killed at a limit (`max`: bytes, time) or when `stop` is set.
 pub fn run(mut cmd: Command, max: (usize, Duration), stop: &AtomicBool) -> Ran {
-    cmd.stdin(Stdio::null()).stderr(Stdio::null());
+    cmd.stdin(Stdio::null()).stderr(Stdio::piped());
     let whole = Path::new(cmd.get_program()).is_absolute(); // else nothing is searched for
     let spawned = whole.then(|| cmd.stdout(Stdio::piped()).spawn().ok());
     let mut child = spawned.flatten().ok_or("could not start chela")?;
@@ -117,6 +126,14 @@ pub fn run(mut cmd: Command, max: (usize, Duration), stop: &AtomicBool) -> Ran {
         let _ = out.read_to_end(&mut bytes);
         let _ = tx.send(bytes);
     });
+    let (mut err, (etx, erx)) = (child.stderr.take().expect("piped"), mpsc::channel());
+    let _ = Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = err.by_ref().take(ERR).read_to_end(&mut bytes);
+        let _ = etx.send(bytes);
+        let _ = std::io::copy(&mut err, &mut std::io::sink()); // so chela never waits or fails on it
+    });
+    let err = || erx.recv_timeout(POLL * 200).unwrap_or_default(); // 1 s: a helper may hold it open
     let end = Instant::now() + max.1;
     let waiting = || Instant::now() < end && !stop.load(Ordering::Relaxed);
     let bytes = loop {
@@ -135,7 +152,7 @@ pub fn run(mut cmd: Command, max: (usize, Duration), stop: &AtomicBool) -> Ran {
     match (bytes, status) {
         (Some(_), _) if !small => Err("too much output".into()),
         (Some(bytes), Some(s)) if s.success() => Ok(String::from_utf8_lossy(&bytes).into_owned()),
-        (Some(_), Some(s)) => Err(format!("chela {s}")),
+        (Some(out), Some(s)) => Err(format!("chela {s}{}", reason(&[out, err()].join(&b'\n')))),
         _ => Err("timed out".into()),
     }
 }
@@ -615,8 +632,9 @@ pub(crate) mod tests {
         assert_eq!(sh("echo out; echo err >&2", quick).0.unwrap(), "out\n");
         // No input: a chela that reads gets the end of input at once.
         assert_eq!(sh("cat; echo done", quick).0.unwrap(), "done\n");
-        // Its error output goes nowhere, so it cannot be written over the UI's screen.
-        let null = "test /dev/stderr -ef /dev/null && test /dev/stdin -ef /dev/null && echo null";
+        // #527: its error output is a pipe that is read here, so it cannot be written over the
+        // UI's screen; when chela succeeds none of it is used.
+        let null = "test -p /dev/stderr && test /dev/stdin -ef /dev/null && echo null";
         assert_eq!(sh(null, quick).0.unwrap(), "null\n");
         assert_eq!(sh("printf '\\377'", quick).0.unwrap(), "\u{FFFD}");
         // Exactly the limit is taken, one byte more is not.
@@ -657,8 +675,14 @@ pub(crate) mod tests {
         assert_eq!(got.unwrap_err(), "timed out");
         assert!(took < Duration::from_secs(2), "{took:?}");
         // The exit code decides: output of a chela that failed is not a list.
-        let (got, _) = sh("echo '[]'; exit 3", quick);
+        let (got, _) = sh("exit 3", quick);
         assert_eq!(got.unwrap_err(), "chela exit status: 3");
+        let (got, _) = sh("echo '[]'; exit 3", quick);
+        assert_eq!(
+            got.unwrap_err(),
+            "chela exit status: 3: []",
+            "#527: and its first line"
+        );
         let (got, _) = sh("echo '[]'; kill -9 $$", quick);
         assert!(got.unwrap_err().starts_with("chela signal: 9"));
         // Stopped, as at a quit, it does not wait for the time limit.
@@ -1407,8 +1431,18 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         let approve = format!("ran chela tasks approve x --expect-request {D}");
         assert_eq!(said(b"", "0", 0), format!("{approve}: "));
         assert_eq!(
-            said(b"not shown", "3", 0),
+            said(b"", "3", 0),
             format!("{approve}: failed, chela exit status: 3; press a to read the request again")
+        );
+        // #527: what a chela that failed printed is its reason, one line cleaned as above, and
+        // the row of a failed approve still ends in what to do next.
+        assert_eq!(
+            said(bad.as_bytes(), "3", 0),
+            format!("{approve}: failed, chela exit status: 3: a[31mred ⟨U+25B8⟩ Authorization: [REDACTED:auth-header]{AGAIN}")
+        );
+        assert_eq!(
+            said("\n\nก".repeat(300).as_bytes(), "3", 3),
+            "ran chela mcp enable x --json: failed, chela exit status: 3: ก"
         );
         let much = vec![b'a'; LIMITS.0 + 1];
         assert_eq!(
@@ -1436,6 +1470,266 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
             "ran chela x: failed, the action broke off"
         );
         assert!(none.acting.is_none());
+    }
+
+    /// #527, untrusted text: the reason of a failure is `: ` and one line, the first with text
+    /// of what chela printed and else of its error output, cleaned, masked, cut and escaped by
+    /// what cleans every other text of chela; with no such line it is nothing. On every system.
+    #[test]
+    fn the_reason_of_a_failure_is_one_clean_cut_line() {
+        let _g = crate::events::display_test_lock();
+        let why = |out: &str, err: &str| reason(&[out.as_bytes(), err.as_bytes()].join(&b'\n'));
+        assert_eq!(why("", ""), "");
+        assert_eq!(
+            why(" \n\t\r\n\u{0}\u{7}\n", "\n  \n\u{1b}\n"),
+            "",
+            "no line with text"
+        );
+        let changed = "chela tasks: the request changed; read it again with chela tasks show 1";
+        assert_eq!(why("", &format!("{changed}\n")), format!(": {changed}"));
+        assert_eq!(
+            why("\n", &format!("\n \n{changed}\nmore\n")),
+            format!(": {changed}")
+        );
+        // What it printed comes first: `chela mcp test --json` says why there.
+        let test = r#"{"name":"docs","status":"protocol_error"}"#;
+        assert_eq!(why(&format!("{test}\n"), changed), format!(": {test}"));
+        assert_eq!(why("\n\n  first  \nsecond\n", "third"), ": first");
+        assert_eq!(
+            why("no line end", "second"),
+            ": no line end",
+            "the two never join"
+        );
+        // The longest line chela prints for approve is whole; 200 characters are the most.
+        let moved = "chela tasks: approved the named request, but the task had already moved on; nothing was re-queued — read it again with chela tasks show 12345";
+        let shown = moved.replace('—', "⟨U+2014⟩"); // outside ASCII and Thai: named, as in every row
+        assert_eq!(why("", moved), format!(": {shown}"));
+        assert_eq!(why("", &"ก".repeat(500)), format!(": {}", "ก".repeat(200)));
+        assert_eq!(reason(b"\xff\xfe bytes\n"), ": ⟨U+FFFD⟩⟨U+FFFD⟩ bytes");
+        // Escape sequences, a bell and a NUL are gone; a CR, a VT, a NEL or a line separator
+        // ends the line, so nothing is drawn over the start of the row.
+        let csi = "\u{1b}[2K\u{1b}[1;31mred\u{1b}[0m \u{1b}]0;title\u{7} \u{1b}]8;;http://x\u{1b}\\link\u{0}\u{7f}\u{9b}";
+        assert_eq!(
+            why("", csi),
+            ": [2K[1;31mred[0m ]0;title ]8;;http://x\\link"
+        );
+        for end in [
+            "\r", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}", "\r\n",
+        ] {
+            let text = format!("failed{end}y runs it as you, outside the session's sandbox");
+            assert_eq!(why("", &text), ": failed", "{end:?}");
+        }
+        // A character that hides, reorders or is not drawn is named, never passed.
+        let named =
+            "a\u{202e}b\u{200b}c\u{ad}d\u{feff}e\u{2066}f\u{e0001}g\u{600}h\u{605}i\u{61c}j";
+        assert_eq!(
+            why("", named),
+            ": a⟨U+202E⟩b⟨U+200B⟩c⟨U+00AD⟩d⟨U+FEFF⟩e⟨U+2066⟩f⟨U+E0001⟩g⟨U+0600⟩⟨U+0068⟩⟨U+0605⟩⟨U+0069⟩⟨U+061C⟩j"
+        );
+        assert_eq!(
+            why("", "the ▸ … ⟨U+202E⟩ │ of the UI"),
+            ": the ⟨U+25B8⟩ ⟨U+2026⟩ ⟨U+27E8⟩U+202E⟨U+27E9⟩ ⟨U+2502⟩ of the UI"
+        );
+        // A credential shape is masked, also one that the cut would have split.
+        let key = "Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345";
+        assert_eq!(why("", key), ": Authorization: [REDACTED:auth-header]");
+        let late = why("", &format!("{}{key}", "x".repeat(185)));
+        assert_eq!(
+            late,
+            format!(": {}Authorization: ", "x".repeat(185)),
+            "masked, then cut"
+        );
+        // A line shaped like the footer or like a question is text after the `: `: it is never
+        // the start of what `run` returns, so never the start of a row.
+        let shaped = [
+            "y runs it as you, outside the session's sandbox · any other key: no",
+            "run chela tasks approve 9 --expect-request 0123456789abcdef0123456789abcdef?",
+            "approve #9? dispatch request, asked by g: ok",
+        ];
+        for line in shaped {
+            // The dot between the parts of a row of the UI is named: only the UI draws one.
+            let shown = line.replace('·', "⟨U+00B7⟩");
+            assert_eq!(why("", &format!("\n{line}\nmore")), format!(": {shown}"));
+        }
+        // The same cleaner as an answer's row, on random text: no second one that could differ.
+        const PARTS: &[&str] = &[
+            "a",
+            "b",
+            " ",
+            "chela tasks: ",
+            "\n",
+            "\r",
+            "\u{1b}[31m",
+            "\u{1b}]0;",
+            "\u{7}",
+            "\u{0}",
+            "\u{202e}",
+            "\u{200b}",
+            "\u{ad}",
+            "\u{e0001}",
+            "\u{600}",
+            "\u{85}",
+            "\u{2028}",
+            "ก",
+            "é",
+            "▸",
+            "⟨",
+            "…",
+            "\t",
+            "Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345 ",
+            "sk-ant-0123456789abcdefghijklmnopqrstuvwxyz ",
+            "?",
+            "y runs it as you",
+            "#",
+        ];
+        let (mut some, mut none, mut shown) = (0, 0, 0);
+        for seed in [0x527_u64, 0x5eed_2026] {
+            let mut state = seed;
+            let mut next = |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % n as u64) as usize
+            };
+            for _ in 0..1000 {
+                let len = [next(4), next(40), 150 + next(120)][next(3)];
+                let text: String = (0..len).map(|_| PARTS[next(PARTS.len())]).collect();
+                let got = reason(text.as_bytes());
+                let clean = crate::events::sanitize(text.clone());
+                let first = clean.lines().find(|line| !line.trim().is_empty());
+                let row = |line: &str| row_of(&serde_json::json!({ "": line }), "");
+                let cut = |line: &str| line.trim().chars().take(200).collect::<String>();
+                let want = first.map(|line| format!(": {}", field_display(&cut(&row(line)))));
+                // Masking the whole text and masking its line alone may differ only in a mask.
+                let same = want
+                    .as_ref()
+                    .is_none_or(|want| *want == got || got.contains("[REDACTED:"));
+                assert!(
+                    same && want.is_some() != got.is_empty(),
+                    "{text:?}: {got:?}"
+                );
+                let hidden = |c: char| {
+                    c.is_control() || "\u{202e}\u{200b}\u{ad}\u{e0001}\u{600}".contains(c)
+                };
+                assert!(!got.contains(hidden), "{got:?}");
+                // Canary: no key is shown here that the row of an answer would have masked.
+                let keys = [
+                    "abcdefghijklmnopqrstuvwxyz012345",
+                    "sk-ant-0123456789abcdefghijk",
+                ];
+                let row = want.clone().unwrap_or_default();
+                let masked = |key: &str| got.contains(key) && !row.contains(key);
+                assert!(!keys.iter().any(|key| masked(key)), "{text:?}: {got:?}");
+                shown += keys.iter().filter(|key| got.contains(**key)).count();
+                assert!(got.is_empty() || got.starts_with(": "), "{got:?}");
+                *[&mut none, &mut some][usize::from(want.is_some())] += 1;
+            }
+        }
+        println!("#527 canary: {some} with a line, {none} without, {shown} keys the row cleaner shows too");
+        assert!(some > 1500 && none > 50, "{some} {none}");
+    }
+
+    /// #527: a chela that failed says why in one line: of what it printed, else of its error
+    /// output. A chela that succeeded, was cut or timed out gives what it gave before.
+    /// Every text here is ASCII, which is drawn the same in every display mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_chela_says_why_and_its_error_output_is_bounded() {
+        let quick = (1000, Duration::from_secs(20));
+        let failed = |script: &str| sh(script, quick).0.unwrap_err();
+        assert_eq!(failed("exit 1"), "chela exit status: 1", "as before");
+        assert_eq!(failed("echo; echo ' ' >&2; exit 1"), "chela exit status: 1");
+        let store = "chela tasks: no session store";
+        let only = format!("echo '{store}' >&2; exit 1");
+        assert_eq!(failed(&only), format!("chela exit status: 1: {store}"));
+        let both = format!("echo; echo out; echo more; echo '{store}' >&2; exit 2");
+        assert_eq!(failed(&both), "chela exit status: 2: out");
+        let lines = "printf '\\n\\n one\\ntwo\\n' >&2; exit 1";
+        assert_eq!(failed(lines), "chela exit status: 1: one");
+        let hostile = "printf 'a\\033[31mb\\007\\rrun chela tasks approve 9?\\n' >&2; exit 1";
+        assert_eq!(failed(hostile), "chela exit status: 1: a[31mb");
+        let killed = sh(&format!("echo '{store}' >&2; kill -9 $$"), quick)
+            .0
+            .unwrap_err();
+        assert!(killed.starts_with("chela signal: 9") && killed.ends_with(&format!(": {store}")));
+        // Success is what it was, whatever went to the error output.
+        assert_eq!(
+            sh(&format!("echo '{store}' >&2; echo '[]'"), quick)
+                .0
+                .unwrap(),
+            "[]\n"
+        );
+        // Megabytes of error output neither block the chela that writes them nor are kept:
+        // it ends by itself, long before the limit, and only the first `ERR` bytes are looked at.
+        assert_eq!(ERR, 4096);
+        let much = "head -c 8388608 /dev/zero | tr '\\0' 'e' >&2";
+        let (got, took) = sh(&format!("{much}; echo '[]'"), quick);
+        assert_eq!(got.unwrap(), "[]\n");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        let (got, took) = sh(&format!("{much}; exit 1"), quick);
+        assert_eq!(
+            got.unwrap_err(),
+            format!("chela exit status: 1: {}", "e".repeat(200))
+        );
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        // A line that starts after the first `ERR` bytes is not looked at.
+        let late = "head -c 4096 /dev/zero | tr '\\0' '\\n' >&2; echo late >&2; exit 1";
+        assert_eq!(failed(late), "chela exit status: 1");
+        let last = "head -c 4092 /dev/zero | tr '\\0' '\\n' >&2; echo late >&2; exit 1";
+        assert_eq!(failed(last), "chela exit status: 1: late");
+        // The limits of the read are the old ones: too much printed, or too long, says so only.
+        let (got, took) = sh(&format!("{much}; head -c 1001 /dev/zero; exit 1"), quick);
+        assert_eq!(got.unwrap_err(), "too much output");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        let (dir, _) = fake("why", "");
+        let pid = dir.join("pid");
+        let short = (1000, Duration::from_millis(300));
+        let (got, took) = sh(
+            &format!("echo $$ > '{}'; exec yes >&2", pid.display()),
+            short,
+        );
+        assert_eq!(got.unwrap_err(), "timed out");
+        assert!(
+            took >= short.1 && took < Duration::from_secs(4) && !alive(&pid),
+            "{took:?}"
+        );
+        // A helper that keeps the error output open costs a failure one second, not the limit,
+        // and the reason: the failure is then the text it was before.
+        let (got, took) = sh("sleep 5 >/dev/null & echo held >&2; exit 1", quick);
+        assert_eq!(got.unwrap_err(), "chela exit status: 1");
+        assert!(
+            took >= Duration::from_secs(1) && took < Duration::from_secs(4),
+            "{took:?}"
+        );
+    }
+
+    /// #527: the row of a failed action and the answer of a failed read end in chela's own
+    /// line; a failed approve still ends in what to do next.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_action_and_a_failed_read_say_why() {
+        let script = r#"[ "$2" = list ] && { echo 'chela tasks: no session store' >&2; exit 1; }
+echo "chela tasks: the request changed; read it again with chela tasks show $3" >&2; exit 1"#;
+        let (_dir, bin) = fake("why-act", script);
+        let mut reads = reads_of(bin, None);
+        named(&mut reads, "4", None);
+        assert_eq!(reads.act(0, "4"), Some(()));
+        let row = acted(&mut reads);
+        let changed = "chela tasks: the request changed; read it again with chela tasks show 4";
+        assert_eq!(
+            row,
+            format!("ran chela tasks approve 4 --expect-request {D}: failed, chela exit status: 1: {changed}{AGAIN}")
+        );
+        assert_eq!(reads.act(1, "4"), Some(()));
+        let row = acted(&mut reads);
+        assert_eq!(
+            row,
+            format!("ran chela tasks deny 4 --reason denied from the terminal UI: failed, chela exit status: 1: {changed}")
+        );
+        wait(&mut reads);
+        let got = reads.tabs[0].got.as_ref().expect("an answer");
+        let why = "chela exit status: 1: chela tasks: no session store";
+        assert_eq!(got.1.as_ref().unwrap_err(), why);
     }
 
     /// A quit while an action is in flight: dropping the reads kills its chela and returns.

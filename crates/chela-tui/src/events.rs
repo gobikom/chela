@@ -283,7 +283,7 @@ fn bold() -> Style {
 fn s(text: impl Into<String>, style: Style) -> Span<'static> {
     Span::styled(text.into(), style)
 }
-fn str_of(v: &Value, key: &str) -> String {
+pub fn str_of(v: &Value, key: &str) -> String {
     let raw = match v.get(key) {
         Some(Value::String(x)) => x.clone(),
         Some(other) if !other.is_null() => other.to_string(),

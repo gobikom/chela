@@ -9,8 +9,32 @@
 
 mod common;
 
-use common::{confined, confined_twice, lock, scratch, Cleanup, EnvGuard};
+use common::{confined, confined_twice, lock, EnvGuard};
 use std::path::PathBuf;
+
+/// A fresh canonical directory per call (chela#513). The shared `common::scratch` names it by
+/// pid and label and deletes whatever is already there, so a name that is reused or removed by
+/// anything else takes the workspace out from under a test that has `chdir`ed into it. A
+/// `TempDir` path is unique, never pre-existing and never removed by a name-based sweep.
+fn scratch(name: &str) -> PathBuf {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("chela887-{name}-"))
+        .tempdir()
+        .expect("scratch dir");
+    dir.keep().canonicalize().expect("canonical scratch")
+}
+
+/// Removes the directories on drop, after leaving them: the cwd of a test that `chdir`ed into
+/// one of them must not dangle into the removal, nor into the next test's setup (chela#513).
+struct Cleanup(Vec<PathBuf>);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(std::env::temp_dir());
+        for p in &self.0 {
+            let _ = std::fs::remove_dir_all(p).or_else(|_| std::fs::remove_file(p));
+        }
+    }
+}
 
 #[test]
 #[cfg(unix)]

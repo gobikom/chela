@@ -732,33 +732,6 @@ fn text_mode_status_bg_skills_and_model_write_no_events() {
     );
 }
 
-/// chela#541 (10): the text `/status` and the welcome line name the engine the run resolved.
-#[test]
-fn text_mode_status_policy_row_is_the_resolved_engine() {
-    for (extra, policy) in [
-        (["--policy", "allow-all"], "allow-all"),
-        (["--policy", "headless"], "headless"),
-    ] {
-        let mut repl = Repl::new(&extra);
-        repl.say("/status");
-        repl.say("/skills zz-the-last-line");
-        let text = repl.wait_for("zz-the-last-line");
-        assert!(
-            text.contains(&format!("  Policy     {policy}")),
-            "{policy}: {text}"
-        );
-        assert!(text.contains(&format!("· {policy}")), "{policy}: {text}");
-        let other = ["allow-all", "headless"]
-            .into_iter()
-            .find(|p| *p != policy)
-            .unwrap();
-        assert!(
-            !text.contains(&format!("  Policy     {other}")),
-            "{policy}: {text}"
-        );
-    }
-}
-
 /// chela#541 (14): `/status <text>` and `/bg <text>` are the command, with a note that the text
 /// is ignored, in both formats; neither reaches the model.
 #[test]
@@ -805,37 +778,6 @@ fn status_and_bg_with_text_are_the_command_not_a_turn() {
     );
 }
 
-/// chela#541 (9), (6): the text `/skills` prints no escape sequence and no key from a skill file.
-#[test]
-fn text_mode_skills_are_clean_and_redacted() {
-    const KEY: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
-    let mut repl = Repl::prepared(&[], "text", |cwd| {
-        let commands = cwd.join(".claude/commands");
-        fs::create_dir_all(&commands).unwrap();
-        let body = format!(
-            "---\ndescription: clear\u{1b}]0;title\u{7}[31m and {KEY}\u{200d} tail\n---\nDo it.\n"
-        );
-        fs::write(commands.join("plain.md"), body).unwrap();
-        let body = "---\ndescription: x\n---\nDo it.\n";
-        fs::write(commands.join("zero\u{200c}width.md"), body).unwrap();
-    });
-    repl.say("/skills");
-    repl.say("/skills zz-the-last-line");
-    let text = repl.wait_for("No skills matching");
-    assert!(text.contains("Available skills (2)"), "{text}");
-    for part in [
-        "sk-ant",
-        "api03",
-        "AbCdEf",
-        "QrStUv",
-        "\u{1b}]0;",
-        "\u{200d}",
-        "\u{200c}",
-    ] {
-        assert!(!text.contains(part), "{part:?} in:\n{text}");
-    }
-}
-
 /// chela#512: `process_start` lists at most 200 skills; `skill_count` is the whole count.
 #[test]
 fn process_start_lists_at_most_200_skills() {
@@ -858,6 +800,160 @@ fn process_start_lists_at_most_200_skills() {
     assert_eq!(start["skill_count"], 250, "{start}");
     assert_eq!(start["skills"].as_array().unwrap().len(), 200, "{start}");
     assert_eq!(start["skills"][199]["name"], "s199");
+}
+
+/// chela#541: the text `/skills` writes a skill file's name and description to the terminal
+/// as the stream-json reply shows them: an escape sequence, a carriage return, a bell, a bidi
+/// override and a zero-width character never reach it, with or without a prefix. A plain
+/// skill is the row it always was.
+#[test]
+fn text_mode_skills_rows_are_the_cleaned_rows_of_the_stream_json_reply() {
+    const RAW: [char; 5] = ['\u{1b}', '\r', '\u{7}', '\u{202e}', '\u{200b}'];
+    let prepare = |cwd: &std::path::Path| {
+        let commands = cwd.join(".claude/commands");
+        fs::create_dir_all(&commands).unwrap();
+        let skill = |name: &str, about: &str| {
+            let body = format!("---\ndescription: {about}\n---\nDo the thing.\n");
+            fs::write(commands.join(format!("{name}.md")), body).unwrap();
+        };
+        skill("plain", "an ordinary skill");
+        skill(
+            "hostile\u{1b}[2J\u{1b}]0;title\u{7}\rname\u{202e}gpj\u{200b}x",
+            "clear\u{1b}[2J\u{1b}[31m red\u{1b}]0;title\u{7} back\rover \u{202e}txt\u{200b}.",
+        );
+    };
+    let rows = |text: &str| -> Vec<String> {
+        let rows = text.lines().filter(|l| l.starts_with("    /"));
+        rows.map(str::to_string).collect()
+    };
+    let mut json = Repl::prepared(&[], "stream-json", prepare);
+    json.say("/skills");
+    json.say("/skills hostile");
+    json.say("/skills zz-the-last-line");
+    json.wait_for("zz-the-last-line");
+    let replies = replies(&fs::read_to_string(json.p("repl.out")).unwrap());
+    let (all, filtered) = (
+        rows(&replies[0].1.join("\n")),
+        rows(&replies[1].1.join("\n")),
+    );
+    assert_eq!(all.len(), 2, "{replies:?}");
+    assert_eq!(filtered.len(), 1, "{replies:?}");
+
+    let mut repl = Repl::prepared(&[], "text", prepare);
+    repl.say("/skills");
+    repl.say("/skills zz-the-first-wait");
+    repl.wait_for("zz-the-first-wait");
+    let listed = fs::read_to_string(repl.p("repl.out")).unwrap();
+    repl.say("/skills hostile");
+    repl.say("/skills zz-the-last-line");
+    repl.wait_for("zz-the-last-line");
+    let out = fs::read_to_string(repl.p("repl.out")).unwrap();
+    assert!(listed.contains("Available skills (2):"), "{listed:?}");
+    assert!(out.contains("Skills matching \"hostile\" (1):"), "{out:?}");
+    // No row holds a raw character of the skill file, and no line anywhere holds its text
+    // in a place that is not a row.
+    for line in out
+        .lines()
+        .filter(|l| l.contains("hostile") || l.contains("clear"))
+    {
+        assert!(
+            line.starts_with("    /") || line.starts_with("Skills matching"),
+            "{line:?}"
+        );
+        assert!(!line.contains(RAW), "{line:?}");
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+    }
+    assert_eq!(rows(&listed), all, "text rows against the stream-json rows");
+    assert_eq!(rows(&out)[2..], filtered[..], "the filtered listing");
+    assert!(
+        all.contains(&format!("    /{:<40} an ordinary skill", "plain")),
+        "{all:?}"
+    );
+}
+
+/// chela#541: the `[skills] discovered` line a session writes to stderr when it starts names
+/// each skill as `/skills` does: no control, bidi or zero-width character of a skill file's
+/// name reaches the terminal, a line break in a name starts no line, and a name shaped like
+/// a key is not written. Plain names are the line they always were.
+#[test]
+fn session_start_names_the_discovered_skills_as_clean_lines_on_stderr() {
+    const RAW: [char; 10] = [
+        '\u{1b}', '\u{7}', '\r', '\u{7f}', '\u{8}', '\u{9b}', '\u{85}', '\u{202e}', '\u{200b}',
+        '\u{feff}',
+    ];
+    let key = format!("sk-ant-api03-{}", "aB3dE6gH9".repeat(11));
+    let start = |names: &[&str], format: &str| -> String {
+        let mut repl = Repl::prepared(&[], format, |cwd| {
+            let commands = cwd.join(".claude/commands");
+            fs::create_dir_all(&commands).unwrap();
+            for name in names {
+                let body = "---\ndescription: a skill\n---\nDo the thing.\n";
+                fs::write(commands.join(format!("{name}.md")), body).unwrap();
+            }
+        });
+        repl.say("/skills zz-the-last-line");
+        repl.wait_for("zz-the-last-line");
+        fs::read_to_string(repl.p("repl.err")).unwrap()
+    };
+    let hostile = [
+        "plain",
+        "osc\u{1b}]0;title\u{7}esc\u{1b}[2Jx",
+        "over\rwrite\u{7f}del\u{8}back",
+        "c1\u{9b}2J\u{85}next",
+        "bidi\u{202e}gpj\u{200b}zero\u{feff}bom",
+        "forged\n[skills] discovered 99 skills: line",
+        key.as_str(),
+    ];
+    for format in ["text", "stream-json"] {
+        let err = start(&hostile, format);
+        assert!(!err.contains(RAW), "{format}: {err:?}");
+        assert!(!err.contains(&key), "{format}: {err:?}");
+        let lines: Vec<&str> = err.lines().filter(|l| l.contains("discovered")).collect();
+        assert_eq!(lines.len(), 1, "{format}: {err:?}");
+        let (head, tail) = (
+            "[skills] discovered 7 skills: bidi",
+            ", plain, [REDACTED:api-key]",
+        );
+        assert!(
+            lines[0].starts_with(head) && lines[0].ends_with(tail),
+            "{format}: {err:?}"
+        );
+        let err = start(&["plain", "name:spaced", "ไทย-skill"], format);
+        let line = "[skills] discovered 3 skills: name:spaced, plain, ไทย-skill\n";
+        assert!(err.contains(line), "{format}: {err:?}");
+    }
+}
+
+/// chela#541: the `Policy` row of the text `/status`, and the policy the banner names, are
+/// the engine the run resolved: the row the stream-json reply has for the same options.
+#[test]
+fn text_mode_status_policy_row_is_the_resolved_engine() {
+    let options: [(&[&str], &str); 3] = [
+        (&[], "headless"),
+        (&["--policy", "headless"], "headless"),
+        (&["--policy", "allow-all"], "allow-all"),
+    ];
+    for (extra, policy) in options {
+        let mut json = Repl::in_format(extra, "stream-json");
+        json.say("/status");
+        json.say("/skills zz-the-last-line");
+        json.wait_for("zz-the-last-line");
+        let out = fs::read_to_string(json.p("repl.out")).unwrap();
+        let row = replies(&out)[0].1[3].clone();
+        assert_eq!(row, format!("  Policy     {policy}"), "{extra:?}");
+
+        let mut repl = Repl::new(extra);
+        repl.say("/status");
+        repl.say("/skills zz-the-last-line");
+        repl.wait_for("zz-the-last-line");
+        let out = fs::read_to_string(repl.p("repl.out")).unwrap();
+        let rows: Vec<&str> = out.lines().filter(|l| l.contains("Policy")).collect();
+        assert_eq!(rows, [row.as_str()], "{extra:?}:\n{out}");
+        assert!(
+            out.contains(&format!(" via API · {policy}")),
+            "{extra:?}:\n{out}"
+        );
+    }
 }
 
 // chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).

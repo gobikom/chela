@@ -9491,7 +9491,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         r.render_welcome(
             &model_for_pricing,
             auth_type,
-            start_facts.policy.unwrap_or("unknown"),
+            start_facts.policy.unwrap_or("?"),
             skill_summaries.len(),
             mcp_server_count,
         );
@@ -10201,8 +10201,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         }
         if trimmed == "/skills" || trimmed == "/" {
             if let Some(ref renderer) = text_renderer {
-                let rows = clean_skill_rows(&secret_redactor, &skill_summaries);
-                lock_renderer(renderer).render_skill_list(&rows, None);
+                let shown = shown_skills(&secret_redactor, &skill_summaries);
+                lock_renderer(renderer).render_skill_list(&shown, None);
                 lock_renderer(renderer).render_prompt_block();
             } else {
                 reply(
@@ -10219,8 +10219,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             let prefix = prefix.trim();
             if !prefix.is_empty() {
                 if let Some(ref renderer) = text_renderer {
-                    let rows = clean_skill_rows(&secret_redactor, &skill_summaries);
-                    lock_renderer(renderer).render_skill_list(&rows, Some(prefix));
+                    let shown = shown_skills(&secret_redactor, &skill_summaries);
+                    lock_renderer(renderer).render_skill_list(&shown, Some(prefix));
                     lock_renderer(renderer).render_prompt_block();
                 } else {
                     let text = skills_reply(&secret_redactor, &skill_summaries, Some(prefix));
@@ -11314,17 +11314,15 @@ fn bg_reply(views: &chela_transport::text::BackgroundHandle) -> String {
     }
 }
 
-/// chela#541 (9): the skill rows the text renderer prints, each name and description made one
-/// clean, redacted line first (the renderer prints what it is given), as the stream-json reply does.
-fn clean_skill_rows(
+/// chela#541: the skills as the text `/skills` lists them. A name and a description come from
+/// a skill file, so each is made the one clean, redacted line [`skills_reply`] makes of it
+/// before the renderer writes it to the terminal.
+fn shown_skills(
     redactor: &chela_context::redactor::SecretRedactor,
     skills: &[(String, String)],
 ) -> Vec<(String, String)> {
-    let clean = |text: &str| redactor.one_line_safe(&drop_zero_width(text));
-    skills
-        .iter()
-        .map(|(name, desc)| (clean(name), clean(desc)))
-        .collect()
+    let clean = |text: &String| redactor.one_line_safe(&drop_zero_width(text));
+    skills.iter().map(|(n, d)| (clean(n), clean(d))).collect()
 }
 
 /// chela#541 (14): `/status` and `/bg` take no argument. A one-line `/status <text>` or `/bg <text>`
@@ -28984,7 +28982,7 @@ mod p42_tests {
     #[test]
     fn text_mode_skill_rows_are_clean_and_redacted() {
         const KEY: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
-        let rows = clean_skill_rows(
+        let rows = shown_skills(
             &plain(),
             &[(
                 "a\u{1b}[31mb\u{200c}".to_string(),
@@ -29011,7 +29009,7 @@ mod p42_tests {
         let secret = "p42-known-value-0123456789abcdef";
         let r = registered(secret);
         let split = format!("{}\u{200d}{}", &secret[..10], &secret[10..]);
-        let rows = clean_skill_rows(&r, &[(format!("n{split}"), format!("d {split}"))]);
+        let rows = shown_skills(&r, &[(format!("n{split}"), format!("d {split}"))]);
         let shown = format!("{rows:?}");
         assert!(
             !shown.contains("p42-known") && !shown.contains("0123456789abcdef"),

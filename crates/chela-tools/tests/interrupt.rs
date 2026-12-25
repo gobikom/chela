@@ -699,17 +699,21 @@ fn agent_client(fake: &std::path::Path) -> AnthropicRuntimeClient {
     .with_bridge(bridge)
 }
 
-/// Run `body` with a scratch directory, restoring `CLAUDE_BIN` after.
+/// Run `body` with a scratch directory, restoring `CLAUDE_BIN` after. The directory is a
+/// fresh `TempDir` per call (chela#513): a pid-named path under `/tmp` could be removed or
+/// reused by anything else using that name, and its removal could race the fake `claude`.
 fn with_fake_claude_dir(tag: &str, body: impl FnOnce(&std::path::Path)) {
-    let dir = std::env::temp_dir().join(format!("chela-r6-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("dir");
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("chela-r6-{tag}-"))
+        .tempdir()
+        .expect("dir");
     let previous_bin = std::env::var_os("CLAUDE_BIN");
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&dir)));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(dir.path())));
     match previous_bin {
         Some(value) => std::env::set_var("CLAUDE_BIN", value),
         None => std::env::remove_var("CLAUDE_BIN"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(dir);
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
