@@ -1,0 +1,3 @@
+# Sweep 2026-12-25 PR B (Refs #541 #512 #485 #440), crates/chela-transport/src/scrub.rs only: two shapes only the new rule set reads (a Google API key, a JWT glued to a word), the Google key in the model-path subset, key and sig URL query parameters and a CSI boundary in rule A, the JSON-escaped tab as a boundary (escape view, snap, header scan), the working-directory, placeholder and closing-quote exclusions (is_working_dir, is_named_placeholder, closes_enclosing_string with quoted_closed shared by rule A), and the new shapes placed by origin on the stderr line (new_shape_spans) with their own labels. Measured with scripts/loc-gate.sh on origin/main a5dba47d plus this change: chela-transport 11485 to 11587.
+[budgets]
+chela-transport = 102

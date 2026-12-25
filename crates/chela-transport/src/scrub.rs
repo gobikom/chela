@@ -151,7 +151,7 @@ macro_rules! auth_header_head {
 /// heuristic is deliberately absent: it matches source code and fixtures far more than
 /// secrets. The GitHub/GitLab/Slack/AWS prefixes are distinctive enough to match mid-word,
 /// so a token glued to the surrounding text does not escape.
-const PATTERNS: [(&str, &str); 21] = [
+const PATTERNS: [(&str, &str); 23] = [
     // `_` in the run (B11 r2, N3): back-to-back tokens become one span.
     (r"gh[pousr]_[A-Za-z0-9_]{20,}", "github-token"),
     (r"github_pat_[A-Za-z0-9_]{20,}", "github-token"),
@@ -240,9 +240,21 @@ const PATTERNS: [(&str, &str); 21] = [
     ),
     // chela#44 rule A ([`Rules::New`] only): a key whose name ENDS in a credential word owns
     // its value at any length, `name=value` or a quoted value after `name:` (JSON, YAML).
+    // chela#440: a CSI sequence (an SGR colour code, an erase) is a boundary before the key,
+    // read from its `[`, so the raw `\x1b[31mtoken=v`, the caret `^[[31m` and the `[31m` a
+    // sanitizer leaves all count. chela#485: a URL query parameter named
+    // `key` or `sig` (`?key=v`, `&sig=v`) is a credential key too (`k3`), read the same way.
     (
-        r#"(?i)(?:^|[^A-Za-z0-9+]|\\[nrt])(?P<k2>(?:[A-Za-z0-9]*[_.\-]+)?(?:password|passwd|pwd|secret|token|api[_-]?key|signature|credential|passphrase))(?:=|(?P<c>\\?["']?[ \t]*:)[ \t]*)(?P<s>)"#,
+        r#"(?i)(?:(?:^|[^A-Za-z0-9+]|\\[nrt]|(?:\^\[)?\[[0-9;?]*[A-Za-z])(?P<k2>(?:[A-Za-z0-9]*[_.\-]+)?(?:password|passwd|pwd|secret|token|api[_-]?key|signature|credential|passphrase))(?:=|(?P<c>\\?["']?[ \t]*:)[ \t]*)|(?:[?&]|&amp;)(?P<k3>key|sig)=)(?P<s>)"#,
         "auth-param",
+    ),
+    // chela#541 ([`Rules::New`] only): a Google API key, glued to a word or not.
+    (r"AIza[0-9A-Za-z_\-]{35,}", "google-api-key"),
+    // chela#512 ([`Rules::New`] only): a JWT glued to a word character (`tokeneyJ…`,
+    // `x_eyJ…`), which the `\b` of main's JWT shape above refuses.
+    (
+        r"eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]+",
+        "jwt",
     ),
 ];
 
@@ -279,6 +291,9 @@ const AUTH_TUPLE: usize = 17;
 const AUTH_PARAM: usize = 19;
 /// Index of the chela#44 rule-A pattern in [`PATTERNS`] (read by [`Rules::New`] only).
 const AUTH_PARAM_A: usize = 20;
+/// The first of the [`PATTERNS`] after rule A: shapes only [`Rules::New`] reads, so main's
+/// rule set (the reference every sink stays a superset of) is unchanged by them.
+const NEW_SHAPES: usize = 21;
 
 fn patterns() -> &'static [(Regex, &'static str)] {
     static COMPILED: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
@@ -732,6 +747,29 @@ fn quoted_end(b: &[u8], i: usize) -> Option<usize> {
     Some(b.len())
 }
 
+/// Whether the quoted string that opens at `i` and that [`quoted_end`] ends at `end` stopped at
+/// a closing quote of the same depth (the backslash run before it encodes a plain quote), not
+/// at a line or text end whose last byte happens to be a quote (`token=\"é"`: chela#44 round 3).
+fn quoted_closed(b: &[u8], i: usize, end: usize) -> bool {
+    let depth = b[i..].iter().take_while(|c| **c == b'\\').count();
+    let open = i + depth + 1;
+    let run = b[open..end.saturating_sub(1).max(open)]
+        .iter()
+        .rev()
+        .take_while(|c| **c == b'\\')
+        .count();
+    end > open && b[end - 1] == b[open - 1] && run >= depth && (run - depth) % (2 * depth + 2) == 0
+}
+
+/// chela#440: a quote at `i` (after `name:`) that closes the string the key sits in rather than
+/// opening a value: `)`, `]`, `}`, `,` or `;` follows it and nothing closes it on its line
+/// (`input('Password: ')`). There is no value, so no mask runs on over the following words.
+fn closes_enclosing_string(b: &[u8], i: usize) -> bool {
+    let depth = b[i..].iter().take_while(|c| **c == b'\\').count();
+    matches!(b.get(i + depth + 1), Some(b')' | b']' | b'}' | b',' | b';'))
+        && quoted_end(b, i).is_some_and(|end| !quoted_closed(b, i, end))
+}
+
 /// The length of the backslash run at `j` when it stays inside a bare value, or `None`
 /// when it ends the value: a run before a quote, or a JSON-escaped line break or tab. The
 /// caller steps over the whole run, so a long run costs one scan.
@@ -983,6 +1021,30 @@ fn bare_param_end(b: &[u8], i: usize) -> usize {
     j
 }
 
+/// `PWD`/`OLDPWD` are the shell's working directory when the value `v` starts as a path:
+/// absolute (`/`, `~`, `$HOME`, `${HOME}`), a Windows drive (`C:\`, `C:/`) or relative (`.`,
+/// `..`, `./`, `../`, `.\`). Otherwise (`Uid=sa;PWD=x`, ODBC) the value is a password (round
+/// 3b). chela#440: any case of the name (`pwd=/home/x`, JSON `"pwd":"/home/x"`).
+fn is_working_dir(key: &str, v: &str) -> bool {
+    let b = v.as_bytes();
+    // `.` or `..`, then the value's end or a path separator.
+    let relative = |n: usize| {
+        b.len() >= n
+            && b[..n].iter().all(|c| *c == b'.')
+            && b.get(n).is_none_or(|c| b"/\\\"' \t".contains(c))
+    };
+    (key.eq_ignore_ascii_case("pwd") || key.eq_ignore_ascii_case("oldpwd"))
+        && (v.starts_with(['/', '~'])
+            || v.starts_with("$HOME")
+            || v.starts_with("${HOME}")
+            || b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'/' | b'\\')
+            || relative(1)
+            || relative(2))
+}
+
 /// chela#44 rule A: the value a credential key `key` owns at `i` (after `=`, or after `:`
 /// when `colon`), at any length: the end of the scan and the range to mask, `None` for an
 /// exception. A quoted value masks its content, quotes excluded, so an existing quoted-value
@@ -1011,18 +1073,10 @@ fn rule_a_value(text: &str, i: usize, key: &str, colon: bool) -> (usize, Option<
     if let Some(end) = quoted_end(b, i) {
         let depth = b[i..].iter().take_while(|c| **c == b'\\').count();
         let open = i + depth + 1;
-        // Closed only when `quoted_end` stopped at a closing quote of the same depth (the
-        // backslash run before it encodes a plain quote), not at a line or text end whose last
-        // byte happens to be a quote (`token=\"é"`: round 3).
-        let run = b[open..end.saturating_sub(1).max(open)]
-            .iter()
-            .rev()
-            .take_while(|c| **c == b'\\')
-            .count();
-        let closed = end > open
-            && b[end - 1] == b[open - 1]
-            && run >= depth
-            && (run - depth) % (2 * depth + 2) == 0;
+        let closed = quoted_closed(b, i, end);
+        if colon && closes_enclosing_string(b, i) {
+            return (i, None);
+        }
         if colon || !closed || !glued(end) {
             let close = if closed { end - 1 - depth } else { end };
             let mask = close > open && marker_run(text, open) != close - open;
@@ -1061,16 +1115,28 @@ fn rule_a_value(text: &str, i: usize, key: &str, colon: bool) -> (usize, Option<
         || marker_run(text, i) == j - i
         || plain
             && (only_placeholders(v)
+                || is_named_placeholder(v)
                 || v.len() >= 3 && v.iter().all(|c| b"*.xX".contains(c))
                 // Round 3b: under a password-type key only `$NAME`/`${NAME}`, not `$(..)`.
                 || is_reference(v) && (!password || v[0] == b'$' && v.get(1) != Some(&b'('))
                 || !password
                     && (is_call(v, 0) == Some(v.len())
-                        || [&b"true"[..], b"false", b"null"]
+                        || [&b"true"[..], b"false", b"null", b"none", b"nil", b"undefined"]
                             .iter()
                             .any(|w| v.eq_ignore_ascii_case(w))
                         || v.iter().all(u8::is_ascii_digit)));
     (j, (!exempt).then_some(i..j))
+}
+
+/// chela#440: a template placeholder that names the value it stands for: `YOUR_API_KEY`,
+/// `your-token-here` (`your` then `_`/`-` and letters, `_` and `-` only; a digit means a value).
+fn is_named_placeholder(v: &[u8]) -> bool {
+    v.len() > 5
+        && v[..4].eq_ignore_ascii_case(b"your")
+        && matches!(v[4], b'_' | b'-')
+        && v[5..]
+            .iter()
+            .all(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'-'))
 }
 
 /// chela#44: a value made only of printf placeholders (`%s`, `%-10.3f`, git's `%G?`).
@@ -1314,6 +1380,7 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>, rules: Rules) -> Vec
         if i == AUTH_PARAM && !text.contains('=')
             || i == AUTH_PARAM_A
                 && (rules == Rules::Main || mode == Some(false) || !text.contains(['=', ':']))
+            || i >= NEW_SHAPES && rules == Rules::Main
             || i != AUTH_PARAM_A && mode == Some(true)
         {
             continue;
@@ -1394,16 +1461,12 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>, rules: Rules) -> Vec
                 if range.start < auth_end {
                     continue;
                 }
-                let key = caps.name("k2").map_or("", |m| m.as_str());
-                // `PWD`/`OLDPWD` (exact case) are the shell's working directory when the value is a
-                // path; otherwise (`Uid=sa;PWD=x`, ODBC) a password (round 3b).
+                let key = caps
+                    .name("k2")
+                    .or_else(|| caps.name("k3"))
+                    .map_or("", |m| m.as_str());
                 let v = &text[range.start..];
-                let v = v.strip_prefix(['"', '\'']).unwrap_or(v);
-                if (key == "PWD" || key == "OLDPWD")
-                    && (v.starts_with(['/', '~'])
-                        || v.starts_with("$HOME")
-                        || v.starts_with("${HOME}"))
-                {
+                if is_working_dir(key, v.strip_prefix(['"', '\'']).unwrap_or(v)) {
                     continue;
                 }
                 let (end, value) = rule_a_value(text, range.start, key, caps.name("c").is_some());
@@ -1499,15 +1562,22 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>, rules: Rules) -> Vec
 /// chela#67: the same-length view of `text` in which each JSON-escaped line break reads as a
 /// real one: `\` + `n` becomes a blank and LF, `\` + `r` a blank and CR (a run of backslashes
 /// keeps its earlier ones). The patterns' word boundaries and line rules then see a header
-/// after `\n` as the line start it is. `None` when there is nothing to swap.
+/// after `\n` as the line start it is. chela#440: `\` + `t` becomes a blank and TAB the same
+/// way, so a key after an escaped tab (`\tx-api-key: v`) is a whole word, as after a real one.
+/// `None` when there is nothing to swap.
 fn escape_view(text: &str) -> Option<String> {
     let b = text.as_bytes();
     let mut view: Option<Vec<u8>> = None;
     let mut i = 0;
     while i + 1 < b.len() {
-        if b[i] == b'\\' && matches!(b[i + 1], b'n' | b'r') {
+        if b[i] == b'\\' && matches!(b[i + 1], b'n' | b'r' | b't') {
             let v = view.get_or_insert_with(|| b.to_vec());
-            (v[i], v[i + 1]) = (b' ', if b[i + 1] == b'n' { b'\n' } else { b'\r' });
+            let real = match b[i + 1] {
+                b'n' => b'\n',
+                b'r' => b'\r',
+                _ => b'\t',
+            };
+            (v[i], v[i + 1]) = (b' ', real);
             i += 2;
         } else {
             i += 1;
@@ -1524,8 +1594,8 @@ fn snap(spans: Vec<Span>, text: &str, view: &str) -> Vec<Span> {
     let second = |p: usize| {
         p > 0
             && p < t.len()
-            && matches!(t[p], b'n' | b'r')
-            && matches!(v[p], b'\n' | b'\r')
+            && matches!(t[p], b'n' | b'r' | b't')
+            && matches!(v[p], b'\n' | b'\r' | b'\t')
             && t[p - 1] == b'\\'
             && v[p - 1] == b' '
     };
@@ -1899,7 +1969,7 @@ struct Shape {
     strict: bool,
 }
 
-const SHAPES: [Shape; 5] = [
+const SHAPES: [Shape; 6] = [
     Shape {
         label: "github-token",
         openers: &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"],
@@ -1932,6 +2002,13 @@ const SHAPES: [Shape; 5] = [
         openers: &["AKIA", "ASIA"],
         // A 17th upper-case/digit means a longer word, not a key id (dropped below).
         body: r"[A-Z0-9]{16}[A-Z0-9]?",
+        strict: false,
+    },
+    // chela#541: a Google API key.
+    Shape {
+        label: "google-api-key",
+        openers: &["AIza"],
+        body: r"[0-9A-Za-z_\-]{35,}",
         strict: false,
     },
 ];
@@ -2859,32 +2936,39 @@ fn spans_from_origin(
         return Vec::new();
     }
     extra.sort_by_key(|s| s.range.start);
-    let mut merged: Vec<Range<u32>> = Vec::new();
+    // Merged source ranges, each with the label of its first span (`auth-param` for the block
+    // rule, the shape's own for [`new_shape_spans`]).
+    let mut merged: Vec<(Range<u32>, &str)> = Vec::new();
     for s in &extra {
         let (a, b) = (s.range.start as u32, s.range.end as u32);
         match merged.last_mut() {
-            Some(l) if a <= l.end => l.end = l.end.max(b),
-            _ => merged.push(a..b),
+            Some((l, _)) if a <= l.end => l.end = l.end.max(b),
+            _ => merged.push((a..b, &s.label)),
         }
     }
     let hit = |&(s, e): &(u32, u32)| {
-        let i = merged.partition_point(|r| r.end <= s);
-        merged.get(i).is_some_and(|r| r.start < e)
+        let i = merged.partition_point(|(r, _)| r.end <= s);
+        merged.get(i).filter(|(r, _)| r.start < e).map(|(_, l)| *l)
     };
-    let (mut spans, mut run, mut m) = (Vec::new(), None::<usize>, 0);
+    let (mut spans, mut run, mut m) = (Vec::new(), None::<(usize, &str)>, 0);
     for i in 0..=main.len() {
         while m < markers.len() && markers[m].end <= i {
             m += 1;
         }
         let plain = i < main.len() && !markers.get(m).is_some_and(|r| r.start <= i);
-        if plain && org.get(i).is_some_and(hit) {
-            run.get_or_insert(i);
-        } else if let Some(start) = run.take() {
-            spans.push(Span {
-                range: start..i,
-                label: "auth-param".to_string(),
-                known: false,
-            });
+        match org.get(i).and_then(hit).filter(|_| plain) {
+            Some(label) => {
+                run.get_or_insert((i, label));
+            }
+            None => {
+                if let Some((start, label)) = run.take() {
+                    spans.push(Span {
+                        range: start..i,
+                        label: label.to_string(),
+                        known: false,
+                    });
+                }
+            }
         }
     }
     spans
@@ -2902,9 +2986,12 @@ fn next_header_name(b: &[u8], from: usize, rules: Rules) -> Option<(usize, usize
         "private-token",
     ];
     (from..b.len()).find_map(|i| {
-        // A JSON-escaped break (`\n`, `\r`) before the name is a boundary (chela#67).
-        let escaped =
-            rules == Rules::New && i >= 2 && b[i - 2] == b'\\' && matches!(b[i - 1], b'n' | b'r');
+        // A JSON-escaped break (`\n`, `\r`) before the name is a boundary (chela#67), and so is
+        // a JSON-escaped tab (`\t`, chela#440).
+        let escaped = rules == Rules::New
+            && i >= 2
+            && b[i - 2] == b'\\'
+            && matches!(b[i - 1], b'n' | b'r' | b't');
         let after = i > 0
             && !escaped
             && (b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'-' | b'_'));
@@ -3003,6 +3090,9 @@ fn password_spans(text: &str, opaque: impl Fn(usize) -> bool) -> (Vec<Span>, usi
         if start < field_end || opaque(start) || matches!(b.get(start), Some(b':' | b'=')) {
             continue;
         }
+        if closes_enclosing_string(b, start) {
+            continue;
+        }
         let (end, quoted) = match quoted_end(b, start) {
             Some(end) => (end, true),
             None if caps.name("cq").is_none() => {
@@ -3079,6 +3169,7 @@ pub fn scrub_one_line(text: &str) -> String {
     // mapped onto main's output by that origin: they only add masks to it and never change
     // the text main's rules read, so every byte main hides stays hidden (chela#66 round 1).
     let mut extra = block_spans(text, true);
+    extra.extend(new_shape_spans(text));
     if let Some(view) = escape_view(text) {
         extra.extend(snap(block_spans(&view, true), text, &view));
     }
@@ -3101,6 +3192,22 @@ pub fn scrub_one_line(text: &str) -> String {
     let mut tokens = Vec::new();
     let _ = scan_base(text, &mut tokens, Rules::New);
     one_line(&added, Rules::New, &mut markers, &mut tokens, None)
+}
+
+/// The spans of the [`PATTERNS`] only [`Rules::New`] reads (a Google API key, a glued JWT), on
+/// `text`. [`scrub_one_line`] places them by byte origin like the block rule: a main mask
+/// inside such a token (`AIza…sk-…`) would otherwise leave its head visible.
+fn new_shape_spans(text: &str) -> Vec<Span> {
+    patterns()[NEW_SHAPES..]
+        .iter()
+        .flat_map(|(re, label)| {
+            re.find_iter(text).map(|m| Span {
+                range: m.range(),
+                label: (*label).to_string(),
+                known: false,
+            })
+        })
+        .collect()
 }
 
 /// The most characters of a body's message that [`error_message_line`] keeps.
@@ -3803,8 +3910,10 @@ mod tests {
         goes("Authorization: Bearer required", "required");
         // `token` with a separator: short or status values stay, a long lower-case one goes.
         stays("token: required");
-        // chela#44 rule A: `token=` owns its value whatever it reads like.
-        goes("token=none", "none");
+        // chela#44 rule A: `token=` owns its value whatever it reads like, except the exact
+        // non-secret forms; chela#440: `None` is one of them.
+        stays("token=none");
+        goes("token=none1", "none1");
         goes(
             "token=abcdefghijklmnopqrstuvwxyz",
             "abcdefghijklmnopqrstuvwxyz",
@@ -5956,6 +6065,7 @@ mod tests {
         }
         v.push(("aws-key-id", format!("AKIA{}", "Q7".repeat(8))));
         v.push(("aws-key-id", format!("ASIA{}", "Q7".repeat(8))));
+        v.push(("google-api-key", format!("AIza{}", a(35))));
         v
     }
 
@@ -7617,5 +7727,203 @@ mod tests {
             message_line(&format!("{HEAD_400}{body}")).as_deref(),
             Some("codex returned 400 Bad Request: [REDACTED:api-key]")
         );
+    }
+
+    // ---- sweep 2026-12-25 PR B (chela#541, #512, #485, #440): key shapes and exclusions -----
+
+    /// Every text sink: the display/stderr pattern pass and the one-line stderr sink.
+    fn p36_sinks(text: &str) -> [String; 2] {
+        [pattern_scrub(text), scrub_one_line(text)]
+    }
+
+    fn p36_goes(text: &str, secret: &str, label: &str) {
+        for out in p36_sinks(text) {
+            assert!(!out.contains(secret), "{text:?} -> {out:?}");
+            assert!(
+                out.contains(&format!("[REDACTED:{label}]")),
+                "{text:?} -> {out:?}"
+            );
+        }
+    }
+
+    fn p36_stays(text: &str) {
+        for out in p36_sinks(text) {
+            assert_eq!(out, text);
+        }
+    }
+
+    /// chela#541-12: a Google API key, alone, glued to a word, or as a value, in every sink;
+    /// the model-path subset masks it too when it stands alone.
+    #[test]
+    fn p36_google_api_key_is_masked_in_every_sink() {
+        let key = format!("AIza{}", &"Sy0b-C_d9".repeat(4)[..35]);
+        for text in [
+            format!("key {key} end"),
+            format!("x={key}"),
+            format!("w{key}"),
+            format!(r#"{{"k":"{key}"}}"#),
+        ] {
+            p36_goes(&text, &key[4..], "google-api-key");
+        }
+        assert_eq!(
+            credential_scrub(&format!("v = {key}\n")),
+            "v = [REDACTED:google-api-key]\n"
+        );
+        // A main mask inside the key (`sk-…`) does not leave its head on the stderr line: main's
+        // marker stays and the new one covers the rest.
+        let inner = format!("AIzaNa{}", "sk-F6emXDgkXZ8Nddb6v9k6wQ9dxXsZ6N");
+        assert_eq!(
+            scrub_one_line(&inner),
+            "[REDACTED:google-api-key][REDACTED:api-key]"
+        );
+        // One character short is not the shape.
+        p36_stays(&format!("x {}", &key[..38]));
+    }
+
+    /// chela#512-6: a JWT glued to a word character (`tokeneyJ…`, `x_eyJ…`) is masked; the
+    /// word before it stays.
+    #[test]
+    fn p36_glued_jwt_is_masked() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123_-x";
+        for pre in ["token", "x_", "id9", "Bearer:"] {
+            let text = format!("{pre}{jwt} ok");
+            for out in p36_sinks(&text) {
+                assert_eq!(out, format!("{pre}[REDACTED:jwt] ok"), "{text:?}");
+            }
+        }
+        p36_stays("keyJson eyJ.eyJ.x eyJhbGci only");
+    }
+
+    /// chela#485-c1.4: a `key` or `sig` URL query parameter is masked as `api_key` is.
+    #[test]
+    fn p36_url_key_and_sig_query_params_are_masked() {
+        for (text, secret) in [
+            ("https://maps.example/api?key=Zq7abc&x=1", "Zq7abc"),
+            ("https://h/a?foo=1&key=Zq7abc", "Zq7abc"),
+            (
+                "https://h/a?se=2025&sig=abcdEFGH1234%2Bxyz%3D&sp=r",
+                "abcdEFGH1234",
+            ),
+            ("https://h/a?SIG=Zq7abc", "Zq7abc"),
+            ("<a href=\"/p?a=1&amp;key=Zq7abc\">", "Zq7abc"),
+        ] {
+            p36_goes(text, secret, "auth-param");
+        }
+        // The value ends at the next parameter.
+        assert_eq!(
+            pattern_scrub("/a?key=Zq7abc&x=1"),
+            "/a?key=[REDACTED:auth-param]&x=1"
+        );
+        // Not a query parameter, or not the name: unchanged.
+        p36_stays("key=value sig=abc /a?monkey=Zq7 /a?keys=Zq7 /a?sigma=Zq7 /a?key_id=Zq7");
+    }
+
+    /// chela#440-c2.2: a short value right after an SGR colour code (the raw escape, the
+    /// caret form, or what a sanitizer leaves of it) is masked like any other.
+    #[test]
+    fn p36_short_value_after_an_ansi_colour_code_is_masked() {
+        for text in [
+            "\x1b[31mtoken=Zq7\x1b[0m done",
+            "\x1b[1mpassword=Zq7 done",
+            "\x1b[1;32mapi_key=Zq7 done",
+            "^[[31mtoken=Zq7 done",
+            "[31msecret=Zq7 done",
+            "\x1b[2Ktoken=Zq7 done",
+            "\x1b[Kpwd=Zq7 done",
+        ] {
+            p36_goes(text, "Zq7", "auth-param");
+        }
+    }
+
+    /// chela#440-c2.3: the benign shapes rule A used to mask stay readable; the same keys with a
+    /// real value are still masked.
+    #[test]
+    fn p36_benign_shapes_are_not_masked() {
+        for text in [
+            r"PWD=C:\Users\bob ls",
+            "PWD=C:/Users/bob ls",
+            "PWD=. ls",
+            "OLDPWD=../up ls",
+            "pwd=/home/x ls",
+            r#"{"pwd":"/home/x"}"#,
+            "token=None",
+            "token=nil x=undefined",
+            "api_key=YOUR_API_KEY",
+            "token=your-token-here api_key=YOUR_KEY",
+            "password = input('Password: ') then more words",
+            "x = getpass('Enter token: '), more",
+        ] {
+            p36_stays(text);
+        }
+        for (text, secret) in [
+            ("Uid=sa;PWD=x1y2;", "x1y2"),
+            ("pwd=hunter2 ls", "hunter2"),
+            ("PWD=.secret ls", ".secret"),
+            ("PWD=C:hunter2 ls", "hunter2"),
+            ("token=None1", "None1"),
+            ("api_key=YOUR_KEY_2", "YOUR_KEY_2"),
+            ("password: 'Zq7' then", "Zq7"),
+            ("password: 'Zq7", "Zq7"),
+            // A `)` after the quote, but the quote closes on the line: a value.
+            ("password: '),x1y2' then", "x1y2"),
+        ] {
+            p36_goes(text, secret, "auth-param");
+        }
+    }
+
+    /// The JSON-escaped tab (`\t` as text) is a word boundary, as a real tab is: the header or
+    /// key after it is read, even after an earlier header on the same line.
+    #[test]
+    fn p36_escaped_tab_is_a_boundary() {
+        let k = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        p36_goes(&format!(r"a=1\taws_secret_access_key={k}"), k, "aws-secret");
+        p36_goes(r"foo\tx-api-key: dyxTEU.erbxzxW ", "dyxTEU", "auth-header");
+        p36_goes(
+            &format!(
+                r"x-api-key: nE2dAG7RqASnPuFm aws_secret_access_key={k}\tx-api-key: dyxTEU.erbxzxW "
+            ),
+            "dyxTEU",
+            "auth-header",
+        );
+        p36_goes(r"ok\ttoken 4PEVhSG4GFK6s8FDcjzKXpJS", "4PEVhSG4", "auth");
+    }
+
+    /// The new shapes and exclusions keep both text sinks linear (chela#164 shared budget).
+    #[test]
+    fn p36_new_shapes_scrub_in_linear_time() {
+        use std::time::Instant;
+        let units = [
+            "AIzaSy0b-C_d9Sy0b-C_d9Sy0b-C_d9Sy0b-C_d ",
+            "AIza",
+            "xeyJabcdefghij.eyJabcdefghij.x ",
+            "eyJabcdefghij.",
+            "/a?key=Zq7&sig=Zq7",
+            "\x1b[31mtoken=Zq7 ",
+            "[31m",
+            r"\tx-api-key: v ",
+            r"\t",
+            "input('Password: ') ",
+            "password: ')",
+            "PWD=C:\\ pwd=. ",
+        ];
+        let mut slow = Vec::new();
+        for unit in units {
+            for (name, sink) in [
+                ("pattern_scrub", pattern_scrub as fn(&str) -> String),
+                ("scrub_one_line", scrub_one_line),
+            ] {
+                let time = |bytes: usize| {
+                    let text = unit.repeat(bytes / unit.len());
+                    let start = Instant::now();
+                    let _ = sink(&text);
+                    start.elapsed()
+                };
+                if let Err(fail) = scales_linearly(time, 32 * 1024, 128 * 1024, 10) {
+                    slow.push((unit, name, fail));
+                    break;
+                }
+            }
+        }
+        assert_eq!(slow, Vec::new());
     }
 }
