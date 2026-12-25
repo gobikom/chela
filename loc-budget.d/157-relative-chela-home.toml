@@ -1,0 +1,3 @@
+# chela#157 item c483.1 (H1): default_home() refuses a set but relative CHELA_HOME (fail closed, value not echoed). Measured with scripts/loc-gate.sh on base a5dba47d plus this change: chela-kernel 22108 to 22122.
+[budgets]
+chela-kernel = 14

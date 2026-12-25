@@ -181,31 +181,67 @@ fn nothing_is_delivered_after_the_result() {
     assert_eq!(seen.lock().unwrap().len(), at_return);
 }
 
+/// chela#513 (513-2): no overlap window is assumed. Each call keeps printing `<id>-<n>` until
+/// every call has had a chunk (the sink marks a file per id; capped at about 60 s), so the
+/// three calls overlap by construction on a loaded runner too. Then per id: every chunk carries
+/// only that id's lines, in one consecutive run, never going back; and each final result holds
+/// only its own lines.
 #[test]
 fn concurrent_calls_keep_their_own_ids_and_buffers() {
+    const IDS: [&str; 3] = ["x1", "x2", "x3"];
     let (_lock, _token) = lock();
-    let (sink, seen) = collecting();
-    let handles: Vec<_> = ["x1", "x2", "x3"]
+    let (inner, seen) = collecting();
+    let marks = tempfile::tempdir().unwrap();
+    let dir = marks.path().to_path_buf();
+    let sink: ProgressSink = Arc::new(move |id, chunk| {
+        inner(id, chunk);
+        let _ = std::fs::write(dir.join(id), b"");
+    });
+    let all_marked = IDS
+        .iter()
+        .map(|id| format!("[ -e '{}' ]", marks.path().join(id).display()))
+        .collect::<Vec<_>>()
+        .join(" && ");
+    let handles: Vec<_> = IDS
         .into_iter()
         .map(|id| {
             let sink = sink.clone();
-            std::thread::spawn(move || {
-                let command = format!("for i in 1 2; do echo {id}-$i; sleep 1; done");
-                run(Some(sink), id, &command, 20_000);
-            })
+            let command = format!(
+                "i=0; until {all_marked} || [ $i -ge 200 ]; do i=$((i+1)); echo {id}-$i; \
+                 sleep 0.3; done"
+            );
+            std::thread::spawn(move || run(Some(sink), id, &command, 90_000).0)
         })
         .collect();
-    for handle in handles {
-        handle.join().unwrap();
+    let results: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for (id, result) in IDS.iter().zip(&results) {
+        assert!(result.contains(&format!("{id}-1")), "{id}: {result}");
+        for other in IDS.iter().filter(|other| *other != id) {
+            assert!(!result.contains(&format!("{other}-")), "{id}: {result}");
+        }
     }
     let seen = seen.lock().unwrap();
-    assert!(seen.len() >= 3, "{seen:?}");
-    for (id, chunk, _) in seen.iter() {
-        assert!(
-            chunk.lines().all(|l| l.starts_with(id.as_str())),
-            "{id}: {chunk}"
-        );
+    for id in IDS {
+        let mut last = 0;
+        let chunks: Vec<&String> = (seen.iter().filter(|s| s.0 == id)).map(|s| &s.1).collect();
+        assert!(!chunks.is_empty(), "{id}: no chunk in {seen:?}");
+        for chunk in chunks {
+            let numbers: Vec<u32> = chunk
+                .lines()
+                .map(|line| {
+                    let n = line.strip_prefix(id).and_then(|n| n.strip_prefix('-'));
+                    let n = n.and_then(|n| n.parse().ok());
+                    n.unwrap_or_else(|| panic!("{id}: foreign line {line:?} in {chunk:?}"))
+                })
+                .collect();
+            assert!(
+                numbers.windows(2).all(|w| w[1] == w[0] + 1) && numbers[0] >= last,
+                "{id}: chunk {chunk:?} is not one run after {last}"
+            );
+            last = numbers[numbers.len() - 1];
+        }
     }
+    assert!(seen.iter().all(|s| IDS.contains(&s.0.as_str())), "{seen:?}");
 }
 
 #[test]
