@@ -72,6 +72,31 @@ pub struct LoadedSecrets {
     pub warnings: Vec<String>,
 }
 
+/// Refs #541: the `file` secrets plus the provider credentials in `env`. A name counts when the
+/// shared child-env credential list or its prefix family names it AND it ends like a secret, so
+/// never `*_HOME` or `*_BASE_URL`; names compare upper-cased, as Windows reads them. The value
+/// is trimmed as the provider reads it and needs 8 bytes; one that is not UTF-8 is skipped.
+fn redactor_with_env(
+    file: &HashMap<String, String>,
+    env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> SecretRedactor {
+    use chela_policy::child_env::{CREDENTIAL_ENV_KEYS as KEYS, CREDENTIAL_ENV_PREFIXES as FAMILY};
+    let mut known = file.clone();
+    for (name, value) in env {
+        let name = name.to_string_lossy().to_ascii_uppercase();
+        let listed = KEYS.contains(&&*name) || FAMILY.iter().any(|p| name.starts_with(p));
+        let ends = ["_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD"].map(|e| name.ends_with(e));
+        let value = value.to_str().map_or("", str::trim);
+        if listed && ends.contains(&true) && value.len() >= 8 && !known.values().any(|v| v == value)
+        {
+            let free = |n: &usize| !known.contains_key(&("env:".repeat(*n) + &name));
+            let n = (0..).find(free).unwrap_or(0);
+            known.insert("env:".repeat(n) + &name, value.into());
+        }
+    }
+    SecretRedactor::new(&known)
+}
+
 /// Load secrets from the config file, returning env vars + redactor + metadata.
 pub fn load_secrets(config_path: Option<&Path>) -> Result<LoadedSecrets, String> {
     let config_path = match config_path {
@@ -94,7 +119,7 @@ pub fn load_secrets(config_path: Option<&Path>) -> Result<LoadedSecrets, String>
                 None => {
                     return Ok(LoadedSecrets {
                         env_vars: HashMap::new(),
-                        redactor: SecretRedactor::new(&HashMap::new()),
+                        redactor: redactor_with_env(&HashMap::new(), std::env::vars_os()),
                         source_paths: Vec::new(),
                         secret_dirs: Vec::new(),
                         warnings: Vec::new(),
@@ -199,7 +224,7 @@ pub fn load_secrets(config_path: Option<&Path>) -> Result<LoadedSecrets, String>
 
     let secret_dirs: Vec<PathBuf> = config.secret_dirs.iter().map(|d| expand_tilde(d)).collect();
 
-    let redactor = SecretRedactor::new(&env_vars);
+    let redactor = redactor_with_env(&env_vars, std::env::vars_os());
 
     Ok(LoadedSecrets {
         env_vars,
@@ -760,12 +785,721 @@ mod tests {
             std::env::set_var("XDG_CONFIG_HOME", "/tmp/nonexistent-xdg-test-dir");
             let result = load_secrets(None).unwrap();
             assert!(result.env_vars.is_empty());
-            assert!(result.redactor.is_empty());
+            // Refs #541: nothing from a file; only what this process's environment gives.
+            let env_only = redactor_with_env(&HashMap::new(), std::env::vars_os());
+            assert_eq!(result.redactor.max_value_len(), env_only.max_value_len());
+            assert!(redactor_with_env(&HashMap::new(), no_env()).is_empty());
         }
         assert_eq!(
             std::env::var_os("XDG_CONFIG_HOME"),
             before,
             "XDG_CONFIG_HOME leaked"
         );
+    }
+
+    // ---- Refs #541: provider credentials given by the environment are known secrets ----
+
+    use chela_context::redactor::StreamingRedactor;
+    use std::ffi::OsString;
+
+    /// The secret names of the shared credential list and of its prefix family.
+    const INCLUDED: [&str; 12] = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_FUTURE_SECRET",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "TAVILY_API_KEY",
+        "BRAVE_SEARCH_API_KEY",
+        "HAL_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENCODE_API_KEY",
+        "OPENAI_API_KEY",
+        "GLM_API_KEY",
+        "GROK_SUB_TOKEN",
+    ];
+
+    fn no_env() -> Vec<(OsString, OsString)> {
+        Vec::new()
+    }
+
+    fn env_of(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect()
+    }
+
+    fn file_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    /// Every sink the redactor serves, as text: the exact-value pass, the display sinks, the
+    /// preview, the incomplete-capture guard, the json walk and the stream in `chunk`-char deltas.
+    fn sinks(r: &SecretRedactor, text: &str, chunk: usize) -> Vec<(&'static str, String)> {
+        let mut json =
+            serde_json::json!({"content": text, "outer": {"text": [text, {"output": text}]}});
+        r.redact_value(&mut json, &["content", "text", "output"]);
+        let mut stream = StreamingRedactor::new(r.clone());
+        let mut streamed = String::new();
+        let chars: Vec<char> = text.chars().collect();
+        for delta in chars.chunks(chunk.max(1)) {
+            streamed.extend(stream.push(&delta.iter().collect::<String>()));
+        }
+        streamed.extend(stream.finish());
+        vec![
+            ("redact", r.redact(text)),
+            ("display", r.redact_for_display(text)),
+            ("display_json", r.redact_for_display_json(text)),
+            ("separated", r.redact_separated(text)),
+            ("display_safe", r.display_safe(text)),
+            ("one_line_safe", r.one_line_safe(text)),
+            ("preview", format!("{:?}", r.preview(text))),
+            (
+                "incomplete_guard",
+                r.redact_with_incomplete_guard(text, true),
+            ),
+            ("json_value", json.to_string()),
+            ("stream", streamed),
+        ]
+    }
+
+    /// A key no pattern scrubber knows, and one with the bytes url-encoding and json change.
+    const PLAIN_KEY: &str = "zq7lw0xn4tt9rk2vb6hy8jd3";
+    const ODD_KEY: &str = "pk+Zq7/Lw0=Xn4 \"Tt9\\Rk2&Vb6";
+
+    fn url_encoded(value: &str) -> String {
+        value
+            .bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+
+    fn shapes(key: &str) -> Vec<String> {
+        let json = serde_json::to_string(key).unwrap();
+        vec![
+            format!("401 from the provider: the key {key} was refused"),
+            format!("refused \"{key}\" and '{key}' and `{key}`"),
+            format!("{{\"error\":{{\"message\":\"no such key\",\"key\":{json}}}}}"),
+            format!(
+                "{{\"body\":{}}}",
+                serde_json::to_string(&format!("{{\"key\":{json}}}")).unwrap()
+            ),
+            format!(
+                "GET https://api.example.test/v1?k={}&x=1 refused",
+                url_encoded(key)
+            ),
+            format!("first line\nkey={key}\nlast line"),
+        ]
+    }
+
+    /// The problem itself: with no secrets file the key is on the line; given by an included
+    /// name it is masked in every sink, in every shape.
+    #[test]
+    fn env_key_of_an_included_name_is_masked_in_every_sink() {
+        let none = SecretRedactor::new(&HashMap::new());
+        assert!(none
+            .redact_for_display(&shapes(PLAIN_KEY)[0])
+            .contains(PLAIN_KEY));
+        for name in INCLUDED {
+            let head = redactor_with_env(&HashMap::new(), env_of(&[(name, PLAIN_KEY)]));
+            for text in shapes(PLAIN_KEY) {
+                assert!(head.contains_secret(&text), "{name}: {text}");
+                for (sink, out) in sinks(&head, &text, 7) {
+                    assert!(!out.contains(PLAIN_KEY), "{name} {sink}: {out}");
+                    assert!(!out.contains(&PLAIN_KEY[3..14]), "{name} {sink}: {out}");
+                }
+            }
+            let marker = format!("[REDACTED:{name}]");
+            assert_eq!(head.redact(PLAIN_KEY), marker, "the mask of a file secret");
+        }
+    }
+
+    /// Same treatment as a `secrets.yaml` value: for both keys, every shape and every sink the
+    /// output is byte for byte what a redactor built from a file secret of that name gives.
+    #[test]
+    fn env_key_is_treated_exactly_as_a_file_secret() {
+        for key in [PLAIN_KEY, ODD_KEY] {
+            let file = SecretRedactor::new(&file_of(&[("OPENAI_API_KEY", key)]));
+            let head = redactor_with_env(&HashMap::new(), env_of(&[("OPENAI_API_KEY", key)]));
+            assert_eq!(head.max_value_len(), file.max_value_len());
+            for text in shapes(key) {
+                for chunk in [1, 5, 4096] {
+                    assert_eq!(
+                        sinks(&head, &text, chunk),
+                        sinks(&file, &text, chunk),
+                        "{text}"
+                    );
+                }
+                assert_eq!(
+                    head.contains_secret_nul_aware(&text),
+                    file.contains_secret_nul_aware(&text)
+                );
+            }
+        }
+    }
+
+    /// Names that are not secrets, and names chela's list does not hold, add nothing.
+    #[test]
+    fn excluded_names_are_not_masked() {
+        let env = env_of(&[
+            ("ANTHROPIC_BASE_URL", "https://proxy.example.test/v1"),
+            ("ANTHROPIC_MODEL", "some-model-name-2026"),
+            ("ANTHROPIC_API_KEY_PATH", "/srv/keys/anthropic-key-file"),
+            ("ANTHROPIC_TOKEN_DIR", "/srv/keys/token-directory"),
+            ("CLAUDE_CONFIG_HOME", "/srv/claude-config-home"),
+            ("OPENAI_BASE_URL", "https://openai.example.test/v1"),
+            ("CHELA_HOME", "/srv/chela-home-directory"),
+            ("MY_SERVICE_API_KEY", "not-in-the-shared-list-0123"),
+            ("OPENAI_API_KEY_OLD", "a-name-that-only-starts-alike"),
+            ("XOPENAI_API_KEY", "a-name-that-only-ends-alike-99"),
+            ("HOME", "/home/someone-with-a-long-name"),
+            ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        ]);
+        let text: String = env
+            .iter()
+            .map(|(_, value)| format!("{} ", value.to_string_lossy()))
+            .collect();
+        let head = redactor_with_env(&HashMap::new(), env);
+        assert!(head.is_empty());
+        assert_eq!(head.redact(&text), text);
+    }
+
+    /// An unset, empty, blank or short value adds nothing; 8 bytes is the floor, counted on
+    /// the value trimmed as the provider reads it.
+    #[test]
+    fn unset_empty_and_short_values_add_nothing() {
+        assert!(redactor_with_env(&HashMap::new(), no_env()).is_empty());
+        for value in ["", " ", "\n\t  ", "1234567", "  1234567 \n", "é23456"] {
+            let head = redactor_with_env(&HashMap::new(), env_of(&[("OPENAI_API_KEY", value)]));
+            assert!(head.is_empty(), "{value:?}");
+        }
+        let head = redactor_with_env(&HashMap::new(), env_of(&[("OPENAI_API_KEY", "12345678")]));
+        assert_eq!(head.redact("a 12345678 b"), "a [REDACTED:OPENAI_API_KEY] b");
+        let padded = redactor_with_env(
+            &HashMap::new(),
+            env_of(&[("GLM_API_KEY", " \tabcd efgh-ijkl\r\n")]),
+        );
+        assert_eq!(padded.max_value_len(), "abcd efgh-ijkl".len());
+        assert_eq!(
+            padded.redact("x abcd efgh-ijkl y"),
+            "x [REDACTED:GLM_API_KEY] y"
+        );
+    }
+
+    /// A value or a name that is not UTF-8 does not panic and adds nothing.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_environment_does_not_panic() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = |bytes: &[u8]| OsString::from_vec(bytes.to_vec());
+        let head = redactor_with_env(
+            &HashMap::new(),
+            vec![
+                (
+                    OsString::from("OPENAI_API_KEY"),
+                    bad(b"abcdefgh\xff\xfeijklmnop"),
+                ),
+                (
+                    OsString::from("ANTHROPIC_API_KEY"),
+                    bad(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff"),
+                ),
+                (
+                    bad(b"OPENAI_API_KEY\xff"),
+                    OsString::from("a-fine-value-0123"),
+                ),
+                (
+                    bad(b"\xffOPENAI_API_KEY"),
+                    OsString::from("a-fine-value-4567"),
+                ),
+            ],
+        );
+        assert!(head.is_empty());
+        let kept = redactor_with_env(
+            &HashMap::new(),
+            vec![
+                (
+                    OsString::from("OPENAI_API_KEY"),
+                    bad(b"\xc3\x28-not-utf8-value"),
+                ),
+                (
+                    OsString::from("GLM_API_KEY"),
+                    OsString::from("a-good-value-89"),
+                ),
+            ],
+        );
+        assert_eq!(kept.redact("a-good-value-89"), "[REDACTED:GLM_API_KEY]");
+    }
+
+    /// A file secret is never lost to the environment: same name and another value keeps
+    /// both masked, the file value under its own label; the same value is one entry.
+    #[test]
+    fn file_secrets_stay_and_a_name_clash_masks_both() {
+        let file = file_of(&[
+            ("OPENAI_API_KEY", "file-value-0123456789"),
+            ("GH_TOKEN", "ghx"),
+        ]);
+        let head = redactor_with_env(
+            &file,
+            env_of(&[
+                ("OPENAI_API_KEY", "env-value-abcdefghij"),
+                ("ANTHROPIC_BASE_URL", "https://proxy.example.test"),
+            ]),
+        );
+        assert_eq!(
+            head.redact("file-value-0123456789 env-value-abcdefghij ghx https://proxy.example.test"),
+            "[REDACTED:OPENAI_API_KEY] [REDACTED:env:OPENAI_API_KEY] [REDACTED:GH_TOKEN] https://proxy.example.test"
+        );
+        let same = redactor_with_env(
+            &file,
+            env_of(&[("OPENAI_API_KEY", "file-value-0123456789")]),
+        );
+        assert_eq!(
+            same.redact("file-value-0123456789"),
+            "[REDACTED:OPENAI_API_KEY]"
+        );
+        // One value under two names is one entry.
+        let twice = redactor_with_env(
+            &HashMap::new(),
+            env_of(&[
+                ("ANTHROPIC_API_KEY", "one-value-two-names"),
+                ("ANTHROPIC_AUTH_TOKEN", "one-value-two-names"),
+            ]),
+        );
+        assert_eq!(twice.max_value_len(), 19);
+        assert!(twice
+            .redact("one-value-two-names")
+            .starts_with("[REDACTED:ANTHROPIC_A"));
+        // A label is never taken twice: names that differ in case only, each with its value.
+        let cased = redactor_with_env(
+            &file_of(&[("GLM_API_KEY", "value-of-the-file-0")]),
+            env_of(&[
+                ("GLM_API_KEY", "value-of-the-env-1"),
+                ("glm_api_key", "value-of-the-env-2"),
+                ("Glm_Api_Key", "value-of-the-env-3"),
+            ]),
+        );
+        let all = "value-of-the-file-0 value-of-the-env-1 value-of-the-env-2 value-of-the-env-3";
+        let masked = cased.redact(all);
+        assert!(!masked.contains("value-of"), "{masked}");
+        assert!(
+            masked.starts_with("[REDACTED:GLM_API_KEY] [REDACTED:env:"),
+            "{masked}"
+        );
+        // Windows reads names without case; the name is compared and shown upper-cased.
+        let lower = redactor_with_env(
+            &HashMap::new(),
+            env_of(&[("OpenAI_Api_Key", "mixed-case-name-1")]),
+        );
+        assert_eq!(
+            lower.redact("mixed-case-name-1"),
+            "[REDACTED:OPENAI_API_KEY]"
+        );
+    }
+
+    /// Puts one variable back on drop, also when the test panics.
+    struct VarGuard(&'static str, Option<OsString>);
+
+    impl Drop for VarGuard {
+        fn drop(&mut self) {
+            match self.1.take() {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    /// The wiring: `load_secrets` reads the process environment on both of its return paths
+    /// (no config at all, and a config), and the file's env vars for children are untouched.
+    #[test]
+    fn load_secrets_knows_the_environment_key_on_both_paths() {
+        const KEY: &str = "wiring-key-5f1c9a7e3b2d";
+        let _lock = crate::test_env_lock();
+        let _xdg = XdgGuard(std::env::var_os("XDG_CONFIG_HOME"));
+        let _key = VarGuard("GROK_SUB_TOKEN", std::env::var_os("GROK_SUB_TOKEN"));
+        let _url = VarGuard("ANTHROPIC_BASE_URL", std::env::var_os("ANTHROPIC_BASE_URL"));
+        let dir = temp_dir();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("no-config-here"));
+        std::env::set_var("GROK_SUB_TOKEN", KEY);
+        std::env::set_var("ANTHROPIC_BASE_URL", "https://proxy.example.test/v1");
+        let line = format!("provider: bad key <{KEY}> at https://proxy.example.test/v1");
+        let want = "provider: bad key <[REDACTED:GROK_SUB_TOKEN]> at https://proxy.example.test/v1";
+
+        let none = load_secrets(None).unwrap();
+        assert!(none.env_vars.is_empty());
+        assert_eq!(none.redactor.redact(&line), want);
+
+        let env_file = write_file(dir.path(), ".env", "GH_TOKEN=ghp_abc123\n");
+        let config = write_file(
+            dir.path(),
+            "secrets.json",
+            &serde_json::json!({"sources": [{"path": env_file}], "secret_dirs": []}).to_string(),
+        );
+        let loaded = load_secrets(Some(&config)).unwrap();
+        assert_eq!(loaded.env_vars, file_of(&[("GH_TOKEN", "ghp_abc123")]));
+        assert_eq!(loaded.redactor.redact(&line), want);
+        assert_eq!(loaded.redactor.redact("ghp_abc123"), "[REDACTED:GH_TOKEN]");
+
+        std::env::remove_var("GROK_SUB_TOKEN");
+        let unset = load_secrets(Some(&config)).unwrap();
+        assert_eq!(unset.redactor.redact(&line), line);
+    }
+
+    // ---- SUPERSET check (security-superset.md): HEAD against main on generated inputs ----
+    //
+    // Main's redactor for a session is `SecretRedactor::new(file secrets)`; HEAD's is
+    // `redactor_with_env(file secrets, env)`. The redactor itself is the same code, so both
+    // are built here and every sink is compared.
+    //
+    // What holds, and is asserted: the exact-value sinks (`STRICT`) show no byte main masks
+    // when no two known values overlap, and no sink shows the env key whole.
+    //
+    // What does not hold, and is counted and printed (it is what a second value in
+    // `secrets.yaml` does on main too, since the redactor is not monotone in its values):
+    // - `overlap`: the env key ends with the bytes a file secret starts with, and a text holds
+    //   the two run together. The longer value is replaced first and the rest of the other
+    //   one is left.
+    // - `staged`: a sink with pattern stages masks, on main, a quote run that happens to hold
+    //   another spelling of a file secret; with the env key replaced by its own marker the
+    //   pattern stage reads another text and the run is shown.
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn word(&mut self, len: usize) -> String {
+            (0..len)
+                .map(|_| b"abcdefghijklmnopqrstuvwxyz0123456789"[self.below(36)] as char)
+                .collect()
+        }
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[self.below(items.len())]
+        }
+        /// Benign text of about `len` bytes: words, key-like names, breaks.
+        fn filler(&mut self, len: usize) -> String {
+            let mut out = String::new();
+            while out.len() < len {
+                let piece = self.pick(&[
+                    "the",
+                    "request",
+                    "failed",
+                    "api_key",
+                    "token",
+                    "secret",
+                    "password:",
+                    "key=",
+                    "Authorization",
+                    "bearer",
+                    "status",
+                    "429",
+                    "\n",
+                    "\n",
+                    ". ",
+                    "tokens used",
+                    "x-api-key",
+                    "secret_santa",
+                    "token_count=",
+                    "{\"a\":1}",
+                    "\t",
+                ]);
+                out.push_str(piece);
+                out.push(' ');
+            }
+            out.truncate(len);
+            out
+        }
+    }
+
+    const ODD_CHARS: [char; 12] = [
+        '\u{200b}',
+        '\u{200c}',
+        '\u{200d}',
+        '\u{202e}',
+        '\u{2066}',
+        '\u{ad}',
+        '\0',
+        '\u{e0041}',
+        '\u{600}',
+        '\u{605}',
+        '\u{feff}',
+        '\u{a0}',
+    ];
+
+    /// One occurrence of the credential `c` (with `other`, a second one) in a random shape.
+    fn occurrence(rng: &mut Rng, c: &str, other: &str) -> String {
+        let half = c.len() / 2;
+        let (c1, c2) = c.split_at(half);
+        let key = rng.pick(&[
+            "api_key",
+            "token",
+            "x-api-key",
+            "secret",
+            "password",
+            "a.b.token",
+            "KEY",
+        ]);
+        match rng.below(40) {
+            // Known credential shapes.
+            0 => format!("Authorization: Bearer {c}"),
+            1 => format!("x-api-key: {c}\r\n"),
+            2 => format!("https://user:{c}@api.example.test/v1?{key}={c}&x=1"),
+            3 => format!("OPENAI_API_KEY={c}"),
+            4 => format!("export FOO_TOKEN=\"{c}\""),
+            5 => format!("{{\"error\":{{\"message\":\"Incorrect API key provided: {c}.\"}},\"{key}\":\"{c}\"}}"),
+            6 => format!("{{\"body\":\"{{\\\"{key}\\\":\\\"{c}\\\"}}\"}}"),
+            // Escaped whitespace.
+            7 => format!("{key}=\\ {c}\\ "),
+            8 => format!("{key}:\\t{c}\\n"),
+            9 => format!("{key}=%20{c}%20"),
+            10 => format!("{key}:\u{a0}{c}\u{2003}{other}"),
+            // Line folds and continuations.
+            11 => format!("Authorization:\r\n Bearer {c}"),
+            12 => format!("{key}={c1}\\\n{c2}"),
+            13 => format!("{key}: >\n  {c1}\n  {c2}\n"),
+            14 => format!("{c1}\n{c2}"),
+            15 => format!("{key} = \"\"\"\n{c1}\\\n{c2}\"\"\""),
+            // Chained keys.
+            16 => format!("a.b.token={c} --x-token={c} --y-secret={other}"),
+            17 => format!("{{\"a\":{{\"b\":{{\"token\":\"{c}\",\"secret\":\"{other}\"}}}}}}"),
+            18 => format!("a:\n  b:\n    token: {c}\n    secret: {other}\n"),
+            // Unterminated and mismatched quotes.
+            19 => format!("{key}=\"{c}"),
+            20 => format!("{key}='{c}"),
+            21 => format!("`{c}"),
+            22 => format!("{key}: \"{c}'"),
+            // Mixed case, repeats, empty values.
+            23 => c.to_uppercase(),
+            24 => format!("{c}{c}"),
+            25 => format!("{key}= {key}=\"\" {key}={c} {c} {c}"),
+            // Odd characters next to and inside the value; NUL-interleaved; lossy bytes.
+            26 => {
+                let odd = ODD_CHARS[rng.below(ODD_CHARS.len())];
+                format!("{odd}{c}{odd}")
+            }
+            27 => {
+                let odd = ODD_CHARS[rng.below(ODD_CHARS.len())];
+                let at = rng.below(c.len() + 1);
+                format!("{key}={}{odd}{}", &c[..at], &c[at..])
+            }
+            28 => c.chars().flat_map(|ch| [ch, '\0']).collect(),
+            29 => {
+                let mut bytes = vec![0xff, 0xfe];
+                bytes.extend(c1.bytes());
+                bytes.extend([0xc3, 0x28, 0x80]);
+                bytes.extend(c2.bytes());
+                bytes.push(0xf0);
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            // Benign text that looks like a key name around it.
+            30 => format!("token_count=4096 secret_santa {c} password_hint api_keys"),
+            // Two known values side by side, both orders.
+            31 => format!("{c}{other}"),
+            32 => format!("{other}{c}"),
+            33 => format!("{c}:{other}@host"),
+            // Separated and encoded spellings.
+            34 => c.chars().map(|ch| format!("{ch} ")).collect(),
+            35 => c.chars().map(|ch| format!("{ch}-")).collect(),
+            36 => c.bytes().map(|b| format!("%{b:02X}")).collect(),
+            37 => format!("\"{key}\" : \"{c}\" , \"{key}\" : \"{other}"),
+            38 => format!("<{c}>"),
+            _ => c.to_string(),
+        }
+    }
+
+    /// Which bytes of `canary` a text still shows: those inside a 4-byte window of it that
+    /// occurs in `out`, or in `out` reduced to its lower-cased letters and digits (a spaced,
+    /// split or upper-cased spelling).
+    fn shown(canary: &str, out: &str) -> Vec<bool> {
+        let bare: String = out
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let mut shown = vec![false; canary.len()];
+        for at in 0..canary.len().saturating_sub(3) {
+            let window = &canary[at..at + 4];
+            if out.contains(window) || bare.contains(window) {
+                shown[at..at + 4].fill(true);
+            }
+        }
+        shown
+    }
+
+    /// The sinks that only replace exact values.
+    const STRICT: [&str; 3] = ["redact", "json_value", "incomplete_guard"];
+
+    #[derive(Default, Debug)]
+    struct Counts {
+        inputs: usize,
+        overlap_inputs: usize,
+        /// Bytes HEAD shows and main masks, all inputs; `overlap` and `staged` say where.
+        leak: usize,
+        overlap: Vec<String>,
+        staged: Vec<String>,
+        newly_masked: usize,
+        env_key_shown_on_main: usize,
+        env_key_shown_on_head: usize,
+        env_key_whole_on_main: usize,
+    }
+
+    fn superset_run(seed: u64, cases: usize, counts: &mut Counts) {
+        // `big` adds the sizes a debug build is too slow for (the report run uses them).
+        let big = std::env::var_os("CHELA_SUPERSET_BIG").is_some();
+        let caps: &[usize] = if big {
+            &[64, 1024, 2000, 4096, 8192, 65536]
+        } else {
+            &[64, 1024, 2000]
+        };
+        let lens: &[usize] = if big {
+            &[8, 9, 16, 24, 40, 64, 200, 900]
+        } else {
+            &[8, 9, 16, 24, 40, 64]
+        };
+        let mut rng = Rng(seed);
+        for case in 0..cases {
+            // The env key: a shape no scrubber knows, or one it knows; short to very long.
+            let len = lens[rng.below(lens.len())];
+            let random = rng.word(len);
+            let env_key = match rng.below(4) {
+                0 => format!("sk-proj-{random}"),
+                1 => format!("{}.{}", &random[..len / 2], &random[len / 2..]),
+                _ => random.clone(),
+            };
+            // The file secret; one time in eight it starts with the tail of the env key, so
+            // the two overlap in a text.
+            let overlap = rng.below(8) == 0;
+            let tail = 1 + rng.below(6);
+            let file_len = 10 + rng.below(40);
+            let file_random = rng.word(file_len);
+            let file_secret = if overlap {
+                format!("{}{file_random}", &random[len - tail..])
+            } else {
+                file_random.clone()
+            };
+            let pattern_random = rng.word(40);
+            let pattern_key = format!(
+                "{}{pattern_random}",
+                rng.pick(&["sk-ant-api03-", "ghp_", "xoxb-", "AKIA", "glpat-"])
+            );
+            let file = if rng.below(4) == 0 {
+                HashMap::new()
+            } else {
+                file_of(&[("FILE_SECRET", &file_secret)])
+            };
+            let name = INCLUDED[rng.below(INCLUDED.len())];
+            let env = env_of(&[
+                ("ANTHROPIC_BASE_URL", "https://proxy.example.test/v1"),
+                (name, &env_key),
+                ("CLAUDE_CONFIG_HOME", "/srv/claude-config-home"),
+            ]);
+            let main = SecretRedactor::new(&file);
+            let head = redactor_with_env(&file, env);
+
+            // The text: one to three occurrences in filler, or one placed across a cap.
+            let all = [env_key.as_str(), file_secret.as_str(), pattern_key.as_str()];
+            let mut text = String::new();
+            if overlap && rng.below(2) == 0 {
+                text = format!("{} {env_key}{}", rng.filler(20), &file_secret[tail..]);
+            } else if rng.below(5) == 0 {
+                let cap = caps[rng.below(caps.len())];
+                let c = all[rng.below(2)];
+                let inside = rng.below(c.len() + 1);
+                let start = (cap + rng.below(7)).saturating_sub(3 + inside);
+                let filler = rng.filler(start);
+                text = format!("{filler}{c}{}", rng.filler(40));
+            } else {
+                for _ in 0..1 + rng.below(3) {
+                    let c = all[[0, 0, 1, 2][rng.below(4)]];
+                    let other = all[rng.below(3)];
+                    let before = rng.below(60);
+                    text.push_str(&rng.filler(before));
+                    text.push_str(&occurrence(&mut rng, c, other));
+                    text.push_str(rng.pick(&["\n", " ", "", "\t", "; ", "\r\n", "\","]));
+                }
+                let after = rng.below(60);
+                text.push_str(&rng.filler(after));
+            }
+            let mut chunk = [1, 2, 3, 7, 16, 64, 1021, 4093, 4096, 4099][rng.below(10)];
+            if text.len() > 1500 {
+                chunk = chunk.max(1021);
+            }
+
+            counts.inputs += 1;
+            counts.overlap_inputs += usize::from(overlap);
+            assert!(
+                !main.contains_secret_nul_aware(&text) || head.contains_secret_nul_aware(&text),
+                "seed {seed:#x} case {case}: head lost a secret main finds"
+            );
+            let on_main = sinks(&main, &text, chunk);
+            let on_head = sinks(&head, &text, chunk);
+            for ((sink, main_out), (_, head_out)) in on_main.iter().zip(&on_head) {
+                for canary in [&random, &file_random, &pattern_random] {
+                    let (m, h) = (shown(canary, main_out), shown(canary, head_out));
+                    let leak = m.iter().zip(&h).filter(|(m, h)| !**m && **h).count();
+                    let known = format!("seed {seed} case {case} sink {sink}: {leak} bytes");
+                    if leak > 0 && std::env::var_os("CHELA_SUPERSET_SHOW").is_some() {
+                        println!(
+                            "{known}\ntext: {text:?}\nmain: {main_out:?}\nhead: {head_out:?}\n"
+                        );
+                    }
+                    if leak > 0 && overlap {
+                        counts.overlap.push(known);
+                    } else if leak > 0 && !STRICT.contains(sink) {
+                        counts.staged.push(known);
+                    } else {
+                        assert_eq!(
+                            leak, 0,
+                            "{known} main masks are shown\ntext: {text:?}\nmain: {main_out:?}\nhead: {head_out:?}"
+                        );
+                    }
+                    counts.leak += leak;
+                    counts.newly_masked += m.iter().zip(&h).filter(|(m, h)| **m && !**h).count();
+                }
+                counts.env_key_shown_on_main +=
+                    shown(&random, main_out).iter().filter(|s| **s).count();
+                counts.env_key_shown_on_head +=
+                    shown(&random, head_out).iter().filter(|s| **s).count();
+                counts.env_key_whole_on_main += usize::from(main_out.contains(&env_key));
+                assert!(
+                    !head_out.contains(&env_key),
+                    "seed {seed:#x} case {case} sink {sink}: the env key is whole on HEAD\n\
+                     text: {text:?}\nhead: {head_out:?}"
+                );
+            }
+        }
+    }
+
+    /// Own generator and seeds; `CHELA_SUPERSET_SEEDS=a,b,c`, `CHELA_SUPERSET_CASES=n` and
+    /// `CHELA_SUPERSET_BIG=1` run others, `CHELA_SUPERSET_SHOW=1` prints each counted input.
+    /// Prints the counts the report quotes.
+    #[test]
+    fn superset_of_main_on_generated_inputs() {
+        let seeds: Vec<u64> = match std::env::var("CHELA_SUPERSET_SEEDS") {
+            Ok(list) => list.split(',').map(|s| s.trim().parse().unwrap()).collect(),
+            Err(_) => vec![541_008, 20_261_225],
+        };
+        let cases = std::env::var("CHELA_SUPERSET_CASES")
+            .ok()
+            .map_or(60, |n| n.parse().unwrap());
+        let mut counts = Counts::default();
+        for seed in &seeds {
+            superset_run(*seed, cases, &mut counts);
+        }
+        println!("SUPERSET seeds {seeds:?} cases/seed {cases}: {counts:#?}");
+        assert!(counts.newly_masked > 0 && counts.env_key_whole_on_main > 0);
     }
 }
