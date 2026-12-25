@@ -5,6 +5,8 @@
 
 mod common;
 
+#[cfg(target_os = "linux")]
+use common::confined_output;
 use common::{confined, lock, scratch, Cleanup, EnvGuard};
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
@@ -135,15 +137,73 @@ fn planted_library_loads_only_in_the_command_shell(tag: &str, var: &'static str)
     let Some(object) = build_logging_library(&outside, &log) else {
         return;
     };
-    std::fs::copy(&object, ws.join("l.so")).expect("plant");
-    let _var = EnvGuard::set(var, ws.join("l.so"));
+    let planted = ws.join("l.so");
+    std::fs::copy(&object, &planted).expect("plant");
+    let _var = EnvGuard::set(var, &planted);
     let _library_path = EnvGuard::set("LD_LIBRARY_PATH", format!(":{}", ws.display()));
-    let Some((_, stdout)) = confined("echo ran:$PWD", serde_json::json!({})) else {
+    // chela#515: the command also reports, from INSIDE the shell, what a later reader needs to
+    // tell the outcomes apart. Builtins only (`echo`, `[`), so nothing new is spawned and the
+    // load count below is unchanged.
+    let command = format!(
+        "echo ran:$PWD; echo \"var:${{{var}-<unset>}}\"; \
+         if [ -r \"${{{var}-}}\" ]; then echo lib:readable; else echo lib:unreadable; fi; \
+         if [ -w . ]; then echo ws:writable; else echo ws:read-only; fi; \
+         if [ -e \"{}\" ]; then echo log:present; else echo log:absent; fi",
+        log.display()
+    );
+    let Some(out) = confined_output(&command) else {
         return;
     };
-    assert!(stdout.contains("ran:"), "the call works: {stdout}");
-    let loads = std::fs::read_to_string(&log).unwrap_or_default();
+    // No wait and no retry here, on purpose (chela#515). The loader runs the planted
+    // library's constructor, which writes its line with one unbuffered `write`, BEFORE the
+    // shell runs its first builtin, in the same process, and the tool call returns only
+    // after that process was reaped. So once stdout has `ran:`, the line is either in the
+    // log or was never written: reading later cannot change the answer, and polling would
+    // only hide a real miss. Three outcomes, three messages:
+    //   (c) the shell did not run          -> no verdict on the property, own message;
+    //   (b) the shell ran, nothing loaded  -> the confinement failure, with the evidence;
+    //   (a) the shell ran and loaded it    -> the ordering checks below.
+    let (loads, log_state) = match std::fs::read(&log) {
+        Ok(bytes) => (
+            String::from_utf8_lossy(&bytes).into_owned(),
+            format!("present, {} byte(s)", bytes.len()),
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (String::new(), "absent".to_string())
+        }
+        Err(error) => panic!(
+            "no verdict on {var}: the load log {} could not be read: {error}",
+            log.display()
+        ),
+    };
     println!("chela#910 measured loads ({tag}, {var}): {loads:?}");
+    let mut entries: Vec<String> = std::fs::read_dir(&ws)
+        .map(|dir| {
+            dir.flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.sort();
+    let evidence = format!(
+        "load log on the host: {log_state}\n\
+         {var} restored in the shell: {}\n\
+         workspace entries on the host: {entries:?}\n\
+         exit note: {:?}; interrupted: {}; truncated: {:?}\n\
+         stdout of the confined call:\n{}\n\
+         stderr of the confined call (a loader refusal is printed here):\n{}",
+        out.stdout.contains(&format!("var:{}", planted.display())),
+        out.return_code_interpretation,
+        out.interrupted,
+        out.output_truncated,
+        out.stdout,
+        out.stderr,
+    );
+    assert!(
+        out.stdout.contains("ran:"),
+        "no verdict on {var}: the confined shell did not run its command, so nothing was \
+         measured\n{evidence}"
+    );
     // chela#910 Design 4: exact filter, measured not guessed (measured log cited in the
     // PR body). Each line is `<exe> <cwd>`. The log is append-only, so it is also
     // TIME-ORDERED — and that is the discriminator: anything that loads the planted
@@ -170,7 +230,8 @@ fn planted_library_loads_only_in_the_command_shell(tag: &str, var: &'static str)
     };
     assert!(
         !lines.is_empty(),
-        "the command's shell never loaded {var}; measured log:\n{loads}"
+        "the command's shell never loaded {var}: it RAN (stdout has `ran:`) with no load \
+         recorded; measured log:\n{loads}\n{evidence}"
     );
     assert!(
         is_shell_line(lines[0]),

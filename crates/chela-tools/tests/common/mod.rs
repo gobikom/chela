@@ -50,31 +50,53 @@ pub fn confined_with(
     executor: &mut ChelaToolExecutor,
     input_json: &str,
 ) -> Option<(SandboxStatus, String)> {
+    let out = confined_output_with(executor, input_json)?;
+    let status = out.sandbox_status.expect("checked by confined_output_with");
+    Some((status, out.stdout))
+}
+
+/// [`confined`], returning the whole tool result (chela#515): a test that has to say WHY a
+/// confined call misbehaved needs its stderr and exit note, not only its stdout. Same
+/// skip/require semantics; `sandbox_status` is always `Some` and filesystem-active.
+pub fn confined_output(command: &str) -> Option<BashCommandOutput> {
+    let value = serde_json::json!({
+        "command": command,
+        "dangerouslyDisableSandbox": false,
+        "namespaceRestrictions": true,
+    });
+    let mut executor =
+        ChelaToolExecutor::new().with_sandbox_preset(Some(SandboxPreset::WorkspaceWrite));
+    confined_output_with(&mut executor, &value.to_string())
+}
+
+fn confined_output_with(
+    executor: &mut ChelaToolExecutor,
+    input_json: &str,
+) -> Option<BashCommandOutput> {
     // Approximation: an unrecognized value is treated as requiring too, matching the
     // runtime parser's fail-closed default; see the doc comment on `confined`.
     let required = std::env::var_os("CHELA_REQUIRE_CONFINEMENT").is_some();
-    let status = match executor.execute("bash", input_json) {
-        Ok(out) => {
-            let out: BashCommandOutput = serde_json::from_str(&out).expect("bash output");
-            (out.sandbox_status, out.stdout)
-        }
+    let out: BashCommandOutput = match executor.execute("bash", input_json) {
+        Ok(out) => serde_json::from_str(&out).expect("bash output"),
         Err(error) => {
             assert!(!required, "confined bash run failed: {error}");
             println!("SKIPPED: confined run failed: {error}");
             return None;
         }
     };
-    match status {
-        (Some(s), stdout) if s.filesystem_active => Some((s, stdout)),
-        _ => {
-            assert!(
-                !required,
-                "CHELA_REQUIRE_CONFINEMENT set but the host cannot confine"
-            );
-            println!("SKIPPED: host cannot confine");
-            None
-        }
+    if out
+        .sandbox_status
+        .as_ref()
+        .is_some_and(|s| s.filesystem_active)
+    {
+        return Some(out);
     }
+    assert!(
+        !required,
+        "CHELA_REQUIRE_CONFINEMENT set but the host cannot confine"
+    );
+    println!("SKIPPED: host cannot confine");
+    None
 }
 
 /// Removes the listed paths on drop, so a failed assert or panic leaves nothing behind.
