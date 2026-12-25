@@ -291,6 +291,15 @@ impl HookEngine {
         !self.pre_compact.is_empty() || !self.post_compact.is_empty()
     }
 
+    /// chela#162 151.3: whether a compaction with `trigger` runs a PreCompact (`pre`) or a
+    /// PostCompact hook, by the matcher rule of `run_pre_compact` / `run_post_compact`.
+    #[must_use]
+    pub fn runs_compact_hook(&self, pre: bool, trigger: &str) -> bool {
+        let hooks = [&self.post_compact, &self.pre_compact][usize::from(pre)];
+        let matches = |h: &&CompactHookConfig| h.matcher.as_deref().is_none_or(|m| m == trigger);
+        hooks.iter().any(|h| matches(&h))
+    }
+
     #[must_use]
     pub fn has_hooks(&self) -> bool {
         !self.pre_hooks.is_empty() || !self.post_hooks.is_empty()
@@ -1393,6 +1402,30 @@ mod tests {
             compact_engine(hook).run_pre_compact(&payload("auto")),
             PreCompactOutcome::NoHook
         );
+    }
+
+    /// chela#162 151.3: `runs_compact_hook` answers per event and by the matcher rule the run
+    /// functions apply, so a cwd failure is charged only to a hook that would have run.
+    #[test]
+    fn runs_compact_hook_is_per_event_and_per_trigger() {
+        let mut manual = compact_hook("exit 0");
+        manual.matcher = Some("manual".into());
+        let pre = compact_engine(manual.clone());
+        let post = HookEngine::new(HooksSection {
+            post_compact: vec![manual, compact_hook("exit 0")],
+            ..Default::default()
+        });
+        let ask = |e: &HookEngine| {
+            [
+                (true, "manual"),
+                (true, "auto"),
+                (false, "manual"),
+                (false, "auto"),
+            ]
+            .map(|(p, t)| e.runs_compact_hook(p, t))
+        };
+        assert_eq!(ask(&pre), [true, false, false, false]);
+        assert_eq!(ask(&post), [false, false, true, true]);
     }
 
     #[test]

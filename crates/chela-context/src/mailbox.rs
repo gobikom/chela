@@ -50,10 +50,11 @@ use std::path::Path;
 
 use rusqlite::{named_params, params, Connection, OptionalExtension};
 
+use crate::ledger::CanonCwd;
 use crate::ledger::{LedgerClock, LedgerError};
 use crate::session::{ConversationMessage, MessageOrigin, Session};
 use crate::store::StoreError;
-use crate::store::{cwd_same, ensure_schema, write_transaction};
+use crate::store::{ensure_schema, stored_cwd_is, write_transaction};
 
 /// Largest body `send` accepts, in bytes.
 pub const MAIL_BODY_MAX: usize = 16_384;
@@ -76,8 +77,9 @@ pub struct NewMail {
     /// The session addressed: the dedupe namespace, never resolved through migration (R2 F4).
     pub addressed_session_id: String,
     pub sender: String,
-    /// The sender's cwd; it must be the recipient's (equal or canonically) unless `cross_cwd`.
-    pub cwd: String,
+    /// The sender's own cwd, resolved ONCE by the sender before the send (chela#162 151.1);
+    /// it must name the recipient's stored cwd unless `cross_cwd`. `send` never re-reads it.
+    pub cwd: CanonCwd,
     pub cross_cwd: bool,
     pub dedupe_key: Option<String>,
     pub body: String,
@@ -944,8 +946,9 @@ pub fn send(
     let q = "SELECT cwd FROM sessions WHERE id=?1";
     let cwd: Option<String> = tx.query_row(q, [to], |r| r.get(0)).optional()?;
     // Absent, and present in another cwd, are one answer, so a send cannot probe for a session.
-    // A cwd that cannot be read is a store error, never that answer (#92 item 2).
-    let same = |c: &str| cwd_same(c, &mail.cwd).map_err(StoreError::Io);
+    // A stored cwd that cannot be read is a store error, never that answer (#92 item 2); the
+    // sender's own cwd is already resolved, so no failure here is the sender's (151.1).
+    let same = |c: &str| stored_cwd_is(c, &mail.cwd).map_err(StoreError::Io);
     let Some(stored) = cwd else {
         return Err(MailError::UnknownRecipient);
     };
@@ -954,7 +957,11 @@ pub fn send(
     }
     // An equivalent cwd (a symlink, a trailing slash) is stored as the recipient's own string,
     // which is what the pull matches, so an accepted send is never stranded (False premise 5).
-    let row_cwd = if mail.cross_cwd { &mail.cwd } else { &stored };
+    let row_cwd = if mail.cross_cwd {
+        mail.cwd.as_str()
+    } else {
+        &stored
+    };
     if let Some(sent) = prior(&tx, mail, &sender)? {
         return Ok(sent);
     }
@@ -1051,9 +1058,6 @@ fn validate(mail: &NewMail) -> Result<String, MailError> {
     if !mail.dedupe_key.as_deref().is_none_or(key_ok) {
         return bad("dedupe_key must match [A-Za-z0-9._:-]{1,128}");
     }
-    if mail.cwd.is_empty() {
-        return bad("cwd must not be empty");
-    }
     if !mail
         .dispatch
         .as_ref()
@@ -1141,7 +1145,7 @@ fn list_sql(by_id: bool) -> String {
 
 /// `chela msg list|show` (P2-c1): rows newest first, at most `limit`, `id` picks one. With
 /// `cwd`, a row is visible when sent from, or addressed to a session stored under, a cwd that
-/// the send rule (`cwd_same`) equates with `cwd`, so every row a `send` from `cwd` could reach
+/// the send rule (`stored_cwd_is`) equates with `cwd`, so every row a `send` from `cwd` could reach
 /// (and confirm by dedupe key) is one `show` lists (chela#166 99.SL1). Filtered in SQL before
 /// `LIMIT` (B20). A read only.
 pub fn list(
@@ -1674,13 +1678,18 @@ NN state='bogus'";
         assert!(e.contains("locked") || e.contains("busy"), "{e}");
     }
 
-    /// A session DB holding `s1` in `/w` and `s2` in `/other`.
+    /// The senders' resolved cwd in these tests: a real directory (the temp dir), canonical.
+    fn w() -> CanonCwd {
+        crate::ledger::canonical_cwd(&std::env::temp_dir()).unwrap()
+    }
+
+    /// A session DB holding `s1` in [`w`] and `s2` in `/other`.
     fn sdb() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         ensure_schema(&db).unwrap();
         let q = "INSERT INTO sessions (id, created_at, updated_at, model, cwd) \
                  VALUES (?1, 't', 't', 'm', ?2)";
-        for s in [["s1", "/w"], ["s2", "/other"]] {
+        for s in [["s1", w().as_str()], ["s2", "/other"]] {
             db.execute(q, s).unwrap();
         }
         db
@@ -1690,7 +1699,7 @@ NN state='bogus'";
         NewMail {
             addressed_session_id: to.into(),
             sender: "kid".into(),
-            cwd: "/w".into(),
+            cwd: w(),
             cross_cwd: false,
             dedupe_key: key.map(Into::into),
             body: body.into(),
@@ -1871,7 +1880,8 @@ NN state='bogus'";
         m.cross_cwd = true;
         let s = send(&mut db, &clock, &m).unwrap();
         let r = row(&db, s.id);
-        assert_eq!((s.created, r.cross_cwd, r.cwd.as_str()), (true, true, "/w"));
+        assert_eq!((s.created, r.cross_cwd), (true, true));
+        assert_eq!(r.cwd, w().as_str());
     }
 
     /// B2: a byte-equal retry reuses the row; the cleaned sender is the namespace.
@@ -2090,13 +2100,15 @@ NN state='bogus'";
     #[test]
     fn send_dedupe_survives_migration() {
         let path = temp_db("migrate");
-        let store = SessionStore::open_or_create(&path, "m", "/w").unwrap();
+        let store = SessionStore::open_or_create(&path, "m", w().as_str()).unwrap();
         let a = store.session_id().to_string();
         let mut db = Connection::open(&path).unwrap();
         db.pragma_update(None, "busy_timeout", 5000).unwrap();
         let clock = FakeClock::new(1);
         let first = send(&mut db, &clock, &mail(&a, Some("K"), "hi")).unwrap();
-        let (b, _) = store.create_continued_session(&a, 0, "m", "/w").unwrap();
+        let (b, _) = store
+            .create_continued_session(&a, 0, "m", w().as_str())
+            .unwrap();
         store.mark_migrated(&a, "handoff", None).unwrap();
         let q = "SELECT status FROM sessions WHERE id=?1";
         let status: String = db.query_row(q, [&a], |r| r.get(0)).unwrap();
@@ -2123,23 +2135,9 @@ NN state='bogus'";
                 .created
         );
         let mut m = mail("s1", Some("k"), "hi");
-        m.cwd = "/other".into();
+        m.cwd = crate::ledger::canonical_cwd(Path::new("/")).unwrap();
         let r = send(&mut db, &clock, &m);
         assert!(matches!(r, Err(MailError::UnknownRecipient)), "{r:?}");
-    }
-
-    /// #92: an empty cwd alone (a valid sender) is refused, naming the cwd rule.
-    #[test]
-    fn empty_cwd_isolated() {
-        let (mut db, clock) = (sdb(), FakeClock::new(1));
-        let mut m = mail("s1", None, "hi");
-        m.cwd = String::new();
-        let r = send(&mut db, &clock, &m);
-        assert!(
-            matches!(r, Err(MailError::InvalidMessage(w)) if w.contains("cwd")),
-            "{r:?}"
-        );
-        assert_eq!(rows(&db), 0);
     }
 
     /// #92: two connections send one dedupe identity at once; one row, one `created`.
@@ -2149,8 +2147,8 @@ NN state='bogus'";
         let setup = Connection::open(&path).unwrap();
         ensure_schema(&setup).unwrap();
         let q = "INSERT INTO sessions (id, created_at, updated_at, model, cwd) \
-                 VALUES ('s1', 't', 't', 'm', '/w')";
-        setup.execute(q, []).unwrap();
+                 VALUES ('s1', 't', 't', 'm', ?1)";
+        setup.execute(q, [w().as_str()]).unwrap();
         let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
         let runs: Vec<_> = (0..2)
             .map(|_| {
@@ -3803,8 +3801,9 @@ NN state='bogus'";
         assert_eq!(headers.count(), 1);
     }
 
-    /// False premise 5: a send from a symlink of the recipient's cwd is accepted and stored
-    /// under the recipient's own cwd string, so the recipient's pull (string match) finds it.
+    /// False premise 5: a send to a recipient stored under a symlink of the sender's cwd is
+    /// accepted and stored under the recipient's own cwd string, so the recipient's pull
+    /// (string match) finds it.
     #[test]
     fn symlink_equivalent_cwd_send_is_pullable_or_refused() {
         let path = temp_db("symlink-cwd");
@@ -3813,10 +3812,37 @@ NN state='bogus'";
         std::fs::create_dir(&real).unwrap();
         let link = dir.join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
+        let stored = format!("{}/", link.display());
+        let a = SessionStore::open_or_create(&path, "m", &stored).unwrap();
+        let mut db = Connection::open(&path).unwrap();
+        let mut m = mail(&sid(&a), None, "hi");
+        m.cwd = crate::ledger::canonical_cwd(&real).unwrap();
+        let s = send(&mut db, &FakeClock::new(1), &m).unwrap();
+        assert_eq!(row(&db, s.id).cwd, stored);
+        assert_eq!(pulled(&a, &[]), [s.id]);
+    }
+
+    /// chela#162 151.1: the sender's cwd is resolved ONCE, before the send. A later change at
+    /// the path it was resolved from (a symlink turned into a loop) is never re-read by `send`,
+    /// so it can neither refuse the mail nor surface as a store fault.
+    #[test]
+    fn send_never_rereads_the_senders_cwd() {
+        let path = temp_db("own-cwd-once");
+        let dir = path.parent().unwrap().canonicalize().unwrap();
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
         let a = SessionStore::open_or_create(&path, "m", &real.display().to_string()).unwrap();
         let mut db = Connection::open(&path).unwrap();
         let mut m = mail(&sid(&a), None, "hi");
-        m.cwd = format!("{}/", link.display());
+        m.cwd = crate::ledger::canonical_cwd(&link).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&link, &link).unwrap();
+        assert!(
+            std::fs::canonicalize(&link).is_err(),
+            "the sender's path no longer resolves"
+        );
         let s = send(&mut db, &FakeClock::new(1), &m).unwrap();
         assert_eq!(row(&db, s.id).cwd, real.display().to_string());
         assert_eq!(pulled(&a, &[]), [s.id]);
@@ -3870,13 +3896,14 @@ NN state='bogus'";
             "{by_id:?}"
         );
         assert!(plan(false).iter().any(|l| l.contains("mail_messages")));
-        for cwd in ["/w", "/other"] {
+        let own = w();
+        for cwd in [own.as_str(), "/other"] {
             let mut db = sdb();
             let id = send(&mut db, &FakeClock::new(1), &mail("s1", None, "hi"))
                 .unwrap()
                 .id;
             let got = list(&db, Some(cwd), None, Some(id), 1).unwrap();
-            assert_eq!(got.len(), usize::from(cwd == "/w"), "{cwd}");
+            assert_eq!(got.len(), usize::from(cwd == own.as_str()), "{cwd}");
             assert!(list(&db, None, None, Some(id + 1), 1).unwrap().is_empty());
         }
     }

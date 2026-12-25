@@ -847,6 +847,7 @@ fn run_framed_loop(
     bundle.emitter.emit_lossy(&process_start(ProcessStartInfo {
         provider: Some(chela_providers::provider_name_for_model(&bundle.model_for_pricing).into()),
         model: bundle.model_for_pricing.clone(),
+        cwd: bundle.start_cwd.to_string_lossy().into_owned(),
         skill_count: bundle.skill_count,
         skills: std::mem::take(&mut bundle.skills),
         instructions: std::mem::take(&mut bundle.instructions),
@@ -1344,6 +1345,9 @@ where
 struct ProcessStartInfo {
     model: String,
     provider: Option<String>,
+    /// The cwd the runtime build read once (chela#162 151.3). Empty only when the build failed
+    /// before reading it: then only what was asked for is known, and "" says "not known".
+    cwd: String,
     skill_count: usize,
     mcp_server_count: usize,
     mcp_servers: Vec<String>,
@@ -1357,9 +1361,7 @@ fn process_start(info: ProcessStartInfo) -> Event {
     Event::ProcessStart {
         model: info.model,
         provider: info.provider,
-        cwd: std::env::current_dir()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+        cwd: info.cwd,
         version: chela_policy::BUILD_VERSION.to_string(),
         interactive: true,
         skill_count: info.skill_count,
@@ -1833,6 +1835,24 @@ mod tests {
     }
 
     use super::*;
+
+    /// chela#162 151.3: `process_start` reports the cwd the runtime build read once, not a
+    /// fresh read of the process cwd with a "" fallback; production has no other cwd read.
+    #[test]
+    fn process_start_reports_the_build_cwd() {
+        let info = ProcessStartInfo {
+            cwd: "/started/here".into(),
+            ..Default::default()
+        };
+        let Event::ProcessStart { cwd, .. } = process_start(info) else {
+            panic!("process_start");
+        };
+        assert_eq!(cwd, "/started/here");
+        const SRC: &str = include_str!("session_mode.rs");
+        let prod = &SRC[..SRC.find("\n#[cfg(test)]\nmod tests {").expect("tests")];
+        assert!(!prod.contains("current_dir()"), "a second cwd read");
+        assert!(prod.contains("cwd: bundle.start_cwd.to_string_lossy().into_owned(),"));
+    }
 
     /// chela#1120 (Q13 A): the parent drains the warning queue before `fork`, and every
     /// daemon-child exit before `ok` flushes it before `std::process::exit`.

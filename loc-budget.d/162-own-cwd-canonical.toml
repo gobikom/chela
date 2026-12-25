@@ -1,0 +1,5 @@
+# chela#162 P10 (151.1, 151.3, loc_bump): the own-cwd family. The mail sender's cwd is resolved once, as a CanonCwd, and passed on: NewMail, MailboxSender, chela msg and the supervisor nudge carry the typed cwd, and the send compares only the stored side (stored_cwd_is replaces cwd_same). The current_dir().unwrap_or_default() sites on these paths are gone: the runtime build's one cwd read feeds both process_start events, the migrate WIP commit and the compact hooks, and a compact hook without a usable session cwd fails closed (PreCompact blocked, PostCompact failure) instead of being told "". chela-hooks gains the per-event, per-trigger predicate that decides whether such a hook would have run. Measured with scripts/loc-gate.sh on base 1a7d9b78 plus this change: chela 27767 to 27791, chela-kernel 21946 to 21977, chela-hooks 768 to 776 (chela-tools 27591 to 27597 and chela-context 13180 to 13178 stay inside their caps).
+[budgets]
+chela = 24
+chela-kernel = 31
+chela-hooks = 8
