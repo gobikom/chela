@@ -965,9 +965,9 @@ struct PingReplyInput {
 /// general trusted paths and never into the workspace. The reply path must be absolute (a
 /// `~` path is not expanded), name an existing dir inside the mailbox, and is resolved by
 /// the per-component walk; `reply.md` is written through the verified parent handle
-/// (`create_in_single_root`: a symlinked or non-regular leaf is refused, the bytes go to a
-/// temp file published by a no-replace rename, so an existing `reply.md` is never replaced,
-/// chela#166). No confinement or no mailbox root: refused, nothing
+/// (`chela_kernel::write_ping_reply`, the delegation callback's own checks and write since
+/// chela#166: a symlinked component or leaf is refused, the bytes go to a temp file
+/// published by a no-replace rename, an existing non-empty `reply.md` is never replaced). No confinement or no mailbox root: refused, nothing
 /// written anywhere.
 ///
 /// chela#131 A1 (`surfaced`): the inject to the pinger always runs when the ping prefix
@@ -1082,55 +1082,24 @@ fn write_mailbox_reply(
         kind,
         message: format!("write reply file: {word} — {why}"),
     };
-    // chela#166 (155.161.1, 155.161.2): the callback's lexical contract (absolute, no `..`,
-    // inside the mailbox, `<caller>/<id>` deep), the peer path shown escaped.
-    chela_kernel::check_reply_path_shape(reply_path, mailbox_root)
-        .map_err(|(kind, why)| not("refused", kind, why))?;
-    let shown_reply = chela_kernel::shown_untrusted(reply_path);
+    // chela#41: the file tools' fail-closed gate, as the shared resolver applies it.
+    if let Err(error) = crate::user_read::session_root_check() {
+        let kind = chela_kernel::refused_io_kind(&error).unwrap_or("io");
+        return Err(not(
+            chela_kernel::refusal_word(kind),
+            kind,
+            error.to_string(),
+        ));
+    }
     // chela#131 A1 (M7): a root deleted mid-session is named, never re-created.
     if let Some(missing) = chela_kernel::mailbox_root_missing(mailbox_root) {
         return Err(not("not written", "mailbox-missing", missing));
     }
-    let ctx = crate::file_ops::mailbox_context(mailbox_root).map_err(|e| {
-        not(
-            "refused",
-            "mailbox-unusable",
-            format!("the ping-reply mailbox is unusable: {e}"),
-        )
-    })?;
-    let file = format!("{}/reply.md", reply_path.trim_end_matches('/'));
-    // chela#166 (155.SL2): never over an existing `reply.md` (another writer's, or a pending one).
-    crate::file_ops::create_in_single_root(&file, text.as_bytes(), &ctx).map_err(|error| {
-        if crate::file_ops::outside_reply_root(&error) {
-            return not(
-                "refused",
-                "outside-mailbox",
-                format!("{shown_reply} is outside the ping-reply mailbox root"),
-            );
-        }
-        match error.kind() {
-            // chela#131 A1 (M8): the pinger makes its reply dir; say so.
-            std::io::ErrorKind::NotFound => not(
-                "failed",
-                "no-reply-dir",
-                format!(
-                    "{error} — the pinger must create its reply dir before pinging (the /ping \
-                     skill runs `mkdir -p`); nothing was written"
-                ),
-            ),
-            std::io::ErrorKind::AlreadyExists => not("refused", "exists", error.to_string()),
-            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotADirectory => {
-                not("refused", "unsafe-path", error.to_string())
-            }
-            // chela#166 (155.R1.3): an OS refusal keeps its kind; only the rest is `io`.
-            _ => match chela_kernel::refused_io_kind(&error) {
-                Some(kind) => not("refused", kind, error.to_string()),
-                None => not("failed", "io", error.to_string()),
-            },
-        }
-    })?;
-    let shown = crate::file_ops::shown_path(&ctx, std::path::Path::new(&file));
-    Ok(format!("{}/{shown}", agents::PING_REPLY_DIR))
+    // chela#166 (R1 B-M1, B-M2): the callback's own path checks and write — one authority
+    // for the contract (absolute, no `..`, inside, `<caller>/<id>` deep, no symlinked
+    // component, `O_NOFOLLOW` walk, no-replace publish) and for the refusal kinds.
+    chela_kernel::write_ping_reply(reply_path, mailbox_root, text)
+        .map_err(|(kind, why)| not(chela_kernel::refusal_word(kind), kind, why))
 }
 
 /// chela#1216: a tmux command that could not run keeps its `io::ErrorKind`.
@@ -1266,12 +1235,16 @@ fn inject_into_tmux(target: &str, text: &str) -> String {
     match probe {
         Ok(status) if status.success() => {}
         // A probe that ran and found no session.
-        Ok(_) => return format!("unknown session: {target} — file reply only"),
+        Ok(_) => {
+            let target = chela_kernel::shown_untrusted(target);
+            return format!("unknown session: {target} — file reply only");
+        }
         // A probe that could not run (spawn error) is a different fact.
         Err(e) => return unavailable(&e),
     }
     // The pane is resolved ONCE: the pane checked below is the pane that gets the paste.
     let Some(pane) = agents::pane_id(&format!("={target}:")) else {
+        let target = chela_kernel::shown_untrusted(target);
         return format!("cannot resolve the pane of {target} — file reply only");
     };
     // chela#1307: never into this process's own pane (by agent id, session or pane id).
@@ -11206,21 +11179,20 @@ mod tests {
                     Some(&ping),
                 )
             };
-            for path in [
-                outside.display().to_string(),
-                format!("{}/psak/link", mailbox.display()),
-            ] {
-                let err = reply(path.clone()).expect_err(&path);
-                assert!(
-                    err.contains("outside the ping-reply mailbox root"),
-                    "{path}: {err}"
-                );
-            }
-            // chela#166 (155.161.1): `..` is refused lexically, as the callback refuses it.
+            let path = outside.display().to_string();
+            let err = reply(path.clone()).expect_err(&path);
+            assert!(
+                err.contains("outside the ping-reply mailbox root"),
+                "{path}: {err}"
+            );
+            // chela#166: the callback's checks — `..` is refused lexically, a symlinked dir
+            // component is refused whatever it points at, as is a symlinked leaf.
             let err = reply(format!("{}/psak/../../outside", mailbox.display())).expect_err("..");
             assert!(err.contains("(`reply-file: refused (dotdot)`)"), "{err}");
+            let err = reply(format!("{}/psak/link", mailbox.display())).expect_err("dir link");
+            assert!(err.contains("(`reply-file: refused (symlink)`)"), "{err}");
             let err = reply(format!("{}/psak/ok", mailbox.display())).expect_err("leaf link");
-            assert!(err.contains("is a symlink — refused"), "{err}");
+            assert!(err.contains("reply file is a symlink"), "{err}");
             assert!(
                 !outside.join("reply.md").exists(),
                 "nothing written outside"
@@ -11396,32 +11368,148 @@ mod tests {
             let _ = std::fs::remove_dir_all(&base);
         }
 
-        /// chela#166 (155.SL2): `ping_reply` never replaces a `reply.md` already there, full
-        /// or empty (another agent's pending reply, a non-atomic writer mid-write): refused
-        /// (`exists`), the file untouched, no temp file left.
+        /// The names in `dir`, sorted.
+        fn names_in(dir: &std::path::Path) -> Vec<String> {
+            let entries = std::fs::read_dir(dir).expect("dir").flatten();
+            let mut names: Vec<_> = entries
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// chela#166 (155.SL2, R1 A-M3): `ping_reply` never replaces a reply already there.
+        /// A non-empty `reply.md` is refused (`exists`); an EMPTY single-linked one is not a
+        /// reply and is replaced (it must not wedge replies); a symlinked or hard-linked one
+        /// is refused, never followed or clobbered. No temp file is ever left (R1 L1: the
+        /// macOS `linkat` publish unlinks its temp name, so `reply.md` has one link).
+        #[cfg(unix)]
         #[test]
         fn s166_sl2_ping_reply_never_replaces_an_existing_reply() {
+            use std::os::unix::fs::MetadataExt as _;
             let _lock = super::super::test_env_lock();
             let base = real_base("s166sl2");
             let mailbox = base.join("ping-reply");
             let mut ctx = super::super::ConfinementContext::workspace_only().expect("ctx");
             ctx.mailbox_root = Some(mailbox.clone());
-            for (id, theirs) in [
-                ("full", "[Reply from other | re: psak] theirs"),
-                ("empty", ""),
-            ] {
+            let dir = |id: &str| {
                 let dir = mailbox.join("psak").join(id);
                 std::fs::create_dir_all(&dir).expect("reply dir");
-                std::fs::write(dir.join("reply.md"), theirs).expect("their reply");
-                let err = a1_reply(Some(&ctx), &dir.display().to_string(), None)
-                    .expect_err("an existing reply is kept");
-                assert!(err.contains("(`reply-file: refused (exists)`)"), "{err}");
-                let kept = std::fs::read_to_string(dir.join("reply.md")).expect("kept");
-                assert_eq!(kept, theirs);
-                let names: Vec<_> = std::fs::read_dir(&dir).expect("dir").flatten().collect();
-                assert_eq!(names.len(), 1, "no temp file left: {names:?}");
-            }
+                dir
+            };
+            let reply =
+                |dir: &std::path::Path| a1_reply(Some(&ctx), &dir.display().to_string(), None);
+            // Fresh: written, one link, nothing else left.
+            let fresh = dir("fresh");
+            reply(&fresh).expect("fresh reply");
+            assert_eq!(names_in(&fresh), ["reply.md"]);
+            let meta = std::fs::metadata(fresh.join("reply.md")).expect("reply");
+            assert_eq!(meta.nlink(), 1, "the temp hard link is gone");
+            // Non-empty: refused, kept; a second reply into the same dir is refused too.
+            let theirs = "[Reply from other | re: psak] theirs";
+            let full = dir("full");
+            std::fs::write(full.join("reply.md"), theirs).expect("their reply");
+            let err = reply(&full).expect_err("an existing reply is kept");
+            assert!(err.contains("(`reply-file: refused (exists)`)"), "{err}");
+            assert_eq!(err.matches("full/reply.md").count(), 1, "path once: {err}");
+            assert_eq!(
+                std::fs::read_to_string(full.join("reply.md")).expect("kept"),
+                theirs
+            );
+            assert_eq!(names_in(&full), ["reply.md"]);
+            let err = reply(&fresh).expect_err("second reply");
+            assert!(err.contains("refused (exists)"), "{err}");
+            // Empty, one link: replaced.
+            let empty = dir("empty");
+            std::fs::write(empty.join("reply.md"), "").expect("empty");
+            reply(&empty).expect("an empty reply.md is replaced");
+            let text = std::fs::read_to_string(empty.join("reply.md")).expect("reply");
+            assert!(text.ends_with("a1 reply"), "{text}");
+            assert_eq!(names_in(&empty), ["reply.md"]);
+            // Empty but hard-linked (nlink 2): refused, both names untouched.
+            let linked = dir("linked");
+            let other = base.join("other-empty");
+            std::fs::write(&other, "").expect("other");
+            std::fs::hard_link(&other, linked.join("reply.md")).expect("hard link");
+            let err = reply(&linked).expect_err("hard-linked");
+            assert!(err.contains("(`reply-file: refused (hardlink)`)"), "{err}");
+            assert_eq!(std::fs::read_to_string(&other).expect("other"), "");
+            // A symlinked reply.md (even to an empty file): refused, never followed.
+            let link = dir("link");
+            let target = base.join("link-target");
+            std::fs::write(&target, "").expect("target");
+            std::os::unix::fs::symlink(&target, link.join("reply.md")).expect("leaf link");
+            let err = reply(&link).expect_err("symlinked leaf");
+            assert!(err.contains("(`reply-file: refused (symlink)`)"), "{err}");
+            assert_eq!(std::fs::read_to_string(&target).expect("target"), "");
             let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// chela#166 (R1 B-M1): a symlinked component inside the mailbox is refused, as the
+        /// callback refuses it, so a link back to the root (or into another agent's dir) never
+        /// lands a reply where nobody reads it. The reviewer's repro. Both writers name it the
+        /// same kind (R1 B-M2).
+        #[cfg(unix)]
+        #[test]
+        fn s166_r1_ping_reply_refuses_a_symlinked_component_like_the_callback() {
+            let _lock = super::super::test_env_lock();
+            let base = real_base("s166link");
+            let mailbox = base.join("ping-reply");
+            std::fs::create_dir_all(mailbox.join("psak")).expect("caller");
+            std::fs::create_dir_all(mailbox.join("other/pending")).expect("other");
+            std::os::unix::fs::symlink(&mailbox, mailbox.join("psak/toroot")).expect("to root");
+            let pending = mailbox.join("other/pending");
+            std::os::unix::fs::symlink(&pending, mailbox.join("psak/toother")).expect("to other");
+            let mut ctx = super::super::ConfinementContext::workspace_only().expect("ctx");
+            ctx.mailbox_root = Some(mailbox.clone());
+            for link in ["toroot", "toother"] {
+                let path = mailbox.join("psak").join(link).display().to_string();
+                let err = a1_reply(Some(&ctx), &path, None).expect_err(link);
+                assert!(err.contains("(`reply-file: refused (symlink)`)"), "{err}");
+                let deleg = chela_context::DelegationInfo {
+                    caller: "psak".into(),
+                    caller_tmux: None,
+                    reply_path: Some(path.clone()),
+                    task_id: Some("t".into()),
+                    issue: None,
+                    repo: None,
+                    ping_form: false,
+                };
+                let err = chela_kernel::send_delegation_callback(&deleg, Ok(&mailbox), "DONE", "")
+                    .expect_err("callback refuses too");
+                assert!(err.contains("refused (symlink)"), "{err}");
+            }
+            assert!(!mailbox.join("reply.md").exists(), "nothing at the root");
+            assert!(
+                !pending.join("reply.md").exists(),
+                "nothing in the other dir"
+            );
+            // A file where a dir should be: the same kind from both writers (R1 L2).
+            std::fs::write(mailbox.join("psak/file"), "x").expect("file");
+            let path = mailbox.join("psak/file/id").display().to_string();
+            let err = a1_reply(Some(&ctx), &path, None).expect_err("not a dir");
+            assert!(
+                err.contains("(`reply-file: refused (not-a-directory)`)"),
+                "{err}"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// chela#166 (R1 A-M2): the peer's tmux target is shown escaped in `ping_reply`'s
+        /// inject outcome (no session by that name).
+        #[test]
+        fn s166_r1_ping_reply_tmux_target_is_shown_escaped() {
+            let _lock = super::super::test_env_lock();
+            let Some(_tmux) = private_tmux("s166 escaped target") else {
+                return;
+            };
+            // The ping_reply inject is flattened by the kernel's one rule (R1 B-L2).
+            assert_eq!(crate::agents::one_line("a\u{2028}\u{202e}b"), "a  b");
+            let shown = super::super::inject_into_tmux("x\u{202e}evil\u{200b}", "m");
+            assert_eq!(
+                shown,
+                "unknown session: x\\u{202e}evil\\u{200b} — file reply only"
+            );
         }
 
         /// chela#166 (155.161.1, 155.161.2): `ping_reply` refuses a reply path shallower than

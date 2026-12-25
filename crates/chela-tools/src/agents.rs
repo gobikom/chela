@@ -360,17 +360,11 @@ pub(crate) fn check_target(target: &str) -> Result<(), String> {
 }
 
 /// chela#1307: every control character becomes a space, so an injected text is exactly
-/// one line and a smuggled `\r/proactive resume` can never arrive as its own line.
+/// one line and a smuggled `\r/proactive resume` can never arrive as its own line. chela#166
+/// (R1): the kernel's one rule, shared with the delegation callback (also non-space
+/// whitespace and format characters).
 pub(crate) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.chars().any(char::is_control) {
-        let flat = text
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        std::borrow::Cow::Owned(flat)
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    }
+    chela_kernel::one_line(text)
 }
 
 /// chela#1307: who "self" is for `agent_send` and the `ping_reply` inject: from the

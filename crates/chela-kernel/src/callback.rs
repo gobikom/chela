@@ -98,6 +98,47 @@ pub fn refused_io_kind(error: &std::io::Error) -> Option<&'static str> {
     }
 }
 
+/// chela#166 (155.R1.3, R1 B-M2): the one word a refusal kind is shown with, by the
+/// callback and `ping_reply` alike: `failed` (the write was tried), `not written` (no
+/// mailbox), else `refused`.
+#[must_use]
+pub fn refusal_word(kind: &str) -> &'static str {
+    match kind {
+        "io" | "no-reply-dir" => "failed",
+        "no-mailbox-root" | "mailbox-missing" => "not written",
+        _ => "refused",
+    }
+}
+
+/// chela#166 (R1 B-M1): `ping_reply`'s reply file, written by the callback's own checks and
+/// write, so both writers have one authority: the lexical contract and the symlink-component
+/// walk ([`check_reply_path`]), then the `O_NOFOLLOW` fd walk and the no-replace publish
+/// ([`write_reply_file`]). Unlike the callback no reply dir is made (the pinger makes it:
+/// `no-reply-dir`), and an existing non-empty `reply.md` is a refusal (`exists`), never
+/// replaced; an empty single-linked one is replaced, as the callback does (R1 A-M3).
+/// Returns the file as shown (`ping-reply/<caller>/<id>/reply.md`).
+///
+/// # Errors
+/// The refusal kind and reason, the peer path shown escaped.
+pub fn write_ping_reply(
+    reply_path: &str,
+    mailbox_root: &Path,
+    text: &str,
+) -> Result<String, (&'static str, String)> {
+    let safe = check_reply_path(reply_path, mailbox_root).map_err(|r| (r.kind, r.reason))?;
+    let rel = safe.strip_prefix(mailbox_root).unwrap_or(&safe);
+    let file = Path::new("ping-reply").join(rel).join("reply.md");
+    let shown = shown_untrusted(&file.to_string_lossy());
+    match write_reply_file(&safe, mailbox_root, text, false) {
+        Ok(CallbackWriteOutcome::PreservedExisting) => Err((
+            "exists",
+            format!("{shown} already exists — refused: a reply is never replaced"),
+        )),
+        Ok(_) => Ok(shown),
+        Err(r) => Err((r.kind, r.reason)),
+    }
+}
+
 /// chela#166 (155.161.2): the closed set of characters a peer-supplied text keeps as it is
 /// when shown: printable ASCII and the space, less the backslash (escaped, so `\u{a}` in
 /// the text is never mistaken for an escape).
@@ -121,13 +162,51 @@ pub fn shown_untrusted(text: &str) -> String {
     shown
 }
 
-/// chela#166 (155.SL1): the callback line as one line: every control or non-space
-/// whitespace character becomes a space, so no line break reaches the pane.
-fn one_line(text: &str) -> String {
-    let flat = |c: char| c.is_control() || (c.is_whitespace() && c != ' ');
-    text.chars()
-        .map(|c| if flat(c) { ' ' } else { c })
-        .collect()
+/// chela#166 (155.SL1, R1 A-M1): a text injected into a pane as one line, for the callback
+/// and every chela-tools inject (`agents::one_line`): every control character, non-space
+/// whitespace (U+2028/2029, NEL, ...) and format character (bidi, zero-width, tags: see
+/// [`is_format`]) becomes a space, so no line break, reordering or hidden text reaches the
+/// pane. A denylist by Unicode class: an allowlist would also flatten legitimate non-ASCII
+/// text (Thai marks, dashes, emoji) in every reply paste.
+#[must_use]
+pub fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+    let flat = |c: char| c.is_control() || (c.is_whitespace() && c != ' ') || is_format(c);
+    if text.chars().any(flat) {
+        std::borrow::Cow::Owned(
+            text.chars()
+                .map(|c| if flat(c) { ' ' } else { c })
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Unicode general category Cf (format: invisible, bidi, zero-width), as of Unicode 15, plus
+/// the whole tag block U+E0000-E007F.
+fn is_format(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0xAD | 0x600..=0x605
+            | 0x61C
+            | 0x6DD
+            | 0x70F
+            | 0x890..=0x891
+            | 0x8E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0000..=0xE007F
+    )
 }
 
 /// chela#166 (155.161.1): a reply dir sits `<caller>/<id>` below the mailbox root; the root
@@ -159,20 +238,8 @@ pub fn validate_reply_path(reply_path: &str, mailbox_root: &Path) -> Result<Path
     check_reply_path(reply_path, mailbox_root).map_err(|r| r.reason)
 }
 
-/// chela#166 (155.161.1): the lexical half of the reply-path contract (steps 1-4 and the
-/// depth), shared with `ping_reply`. `Err((kind, reason))`, the peer path shown escaped.
-///
-/// # Errors
-/// The refusal kind and reason.
-pub fn check_reply_path_shape(
-    reply_path: &str,
-    mailbox_root: &Path,
-) -> Result<(), (&'static str, String)> {
-    reply_path_shape(reply_path, mailbox_root)
-        .map(drop)
-        .map_err(|r| (r.kind, r.reason))
-}
-
+/// chela#166 (155.161.1): the lexical half of the contract (steps 1-4 and the depth), the
+/// peer path shown escaped.
 fn reply_path_shape<'a>(reply_path: &'a str, mailbox_root: &Path) -> Result<&'a Path, Refusal> {
     let path = Path::new(reply_path);
     let shown = shown_untrusted(reply_path);
@@ -320,7 +387,8 @@ fn send_delegation_callback_if(
     let msg = one_line(&format!(
         "[DELEGATE-{outcome}] task={} {detail}",
         delegation.task_id.as_deref().unwrap_or("unknown"),
-    ));
+    ))
+    .into_owned();
     if delegation.reply_path.is_none() && delegation.caller_tmux.is_none() {
         return Err("callback not delivered: no reply_path or caller_tmux configured".to_string());
     }
@@ -330,7 +398,7 @@ fn send_delegation_callback_if(
         (Some(reply_path), Ok(root)) => match mailbox_root_missing(root) {
             Some(missing) => Err(refusal("mailbox-missing", missing)),
             None => check_reply_path(reply_path, root)
-                .and_then(|safe_path| write_reply_file(&safe_path, root, &msg)),
+                .and_then(|safe_path| write_reply_file(&safe_path, root, &msg, true)),
         },
         (Some(_), Err(cause)) => Err(refusal("no-mailbox-root", no_mailbox_root(cause))),
         (None, _) => Ok(CallbackWriteOutcome::TmuxOnly),
@@ -343,11 +411,7 @@ fn send_delegation_callback_if(
     let (write_outcome, inject_text) = match written {
         Ok(done) => (done, msg),
         Err(refused) => {
-            let word = match refused.kind {
-                "io" => "failed",
-                "no-mailbox-root" | "mailbox-missing" => "not written",
-                _ => "refused",
-            };
+            let word = refusal_word(refused.kind);
             let reason = format!("{word} ({}): {}", refused.kind, refused.reason);
             eprintln!("[chela] auto-callback: reply file {reason}");
             let text = format!("{msg} reply-file: {word} ({})", refused.kind);
@@ -414,6 +478,7 @@ fn write_reply_file(
     validated_dir: &Path,
     mailbox_root: &Path,
     msg: &str,
+    create_dirs: bool,
 ) -> Result<CallbackWriteOutcome, Refusal> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
@@ -487,10 +552,13 @@ fn write_reply_file(
         shown.push(name);
         let c = c_name(name)?;
         let mut next = open_dir_at(&dir, &c);
-        if next
+        let missing = next
             .as_ref()
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if missing && !create_dirs {
+            return Err(no_reply_dir(&show(&shown)));
+        }
+        if missing {
             // SAFETY: a live directory fd and a NUL-terminated name.
             if unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o777) } != 0 {
                 let error = std::io::Error::last_os_error();
@@ -532,7 +600,12 @@ fn write_reply_file(
     // writer (`>` in a shell, a plain `write_file`) made it and wrote nothing, or has not yet.
     // It is treated as absent: the reply goes to the temp file as usual and is renamed OVER
     // the empty file, but only if that same file (dev:ino) is still regular, single-linked
-    // and empty right before the rename; otherwise the existing file is kept.
+    // and empty right before the rename; otherwise the existing file is kept. The same rule
+    // serves `ping_reply` (chela#166 R1 A-M3: an empty file must not wedge its replies). The
+    // leaf is looked at by `fstatat(AT_SYMLINK_NOFOLLOW)` through the verified dir handle, the
+    // no-open equivalent of `open(O_NOFOLLOW)` + `fstat` (a FIFO is never opened). Residual
+    // race, accepted: bytes a writer puts into that empty inode between the re-check and the
+    // rename are lost (the window is two syscalls wide).
     let leaf = c"reply.md";
     let shown_leaf = shown.join("reply.md");
     let mut empty_leaf = None;
@@ -680,7 +753,7 @@ fn replace_at(
 
 /// How [`publish_no_replace`] put the temp file in place.
 #[cfg(unix)]
-pub enum Published {
+enum Published {
     /// Renamed onto the free leaf name (the temp name is gone).
     Renamed,
     /// Hard-linked onto the free leaf name (the temp name is still to unlink).
@@ -691,16 +764,13 @@ pub enum Published {
 
 /// Put `temp` in place as `leaf` in `dir` without ever replacing an existing `leaf`:
 /// `renameat2(RENAME_NOREPLACE)` on Linux; `linkat` where that is unsupported or elsewhere.
-/// Shared with `ping_reply` (chela#166 155.SL2); on `Linked` the caller unlinks `temp`.
-///
-/// # Errors
-/// The rename or link failed for a reason other than an existing `leaf`.
 #[cfg(unix)]
-pub fn publish_no_replace(
-    dir: &impl std::os::fd::AsRawFd,
+fn publish_no_replace(
+    dir: &std::os::fd::OwnedFd,
     temp: &std::ffi::CStr,
     leaf: &std::ffi::CStr,
 ) -> std::io::Result<Published> {
+    use std::os::fd::AsRawFd as _;
     #[cfg(target_os = "linux")]
     {
         // SAFETY: both names are NUL-terminated and both are in the one verified dir fd.
@@ -744,12 +814,24 @@ pub fn publish_no_replace(
     }
 }
 
+/// `ping_reply` (no dirs made): the pinger's reply dir is missing.
+fn no_reply_dir(shown: &str) -> Refusal {
+    refusal(
+        "no-reply-dir",
+        format!(
+            "{shown}: directory does not exist — the pinger must create its reply dir before \
+             pinging (the /ping skill runs `mkdir -p`); nothing was written"
+        ),
+    )
+}
+
 /// Non-unix fallback (no `openat`): the same checks by path, component by component.
 #[cfg(not(unix))]
 fn write_reply_file(
     validated_dir: &Path,
     mailbox_root: &Path,
     msg: &str,
+    create_dirs: bool,
 ) -> Result<CallbackWriteOutcome, Refusal> {
     match std::fs::symlink_metadata(mailbox_root) {
         Ok(meta) if meta.is_dir() => {}
@@ -781,6 +863,9 @@ fn write_reply_file(
                 ))
             }
             Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create_dirs => {
+                return Err(no_reply_dir("reply dir"))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir(&current).map_err(|e| io_failure("create reply dir", &e))?;
             }
@@ -1432,7 +1517,7 @@ mod tests {
             .expect("nothing planted yet");
         std::fs::create_dir(root.join("psak")).expect("psak");
         std::os::unix::fs::symlink(&outside, root.join("psak/late")).expect("plant");
-        let refused = write_reply_file(&validated, &root, "m").expect_err("plant caught");
+        let refused = write_reply_file(&validated, &root, "m", true).expect_err("plant caught");
         assert_eq!(refused.kind, "symlink", "{refused:?}");
         assert!(
             refused.reason.contains("ping-reply/psak/late"),
@@ -1446,12 +1531,13 @@ mod tests {
             .expect("c path");
         // SAFETY: a NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
-        let refused = write_reply_file(&fifo_dir, &root, "m").expect_err("fifo");
+        let refused = write_reply_file(&fifo_dir, &root, "m", true).expect_err("fifo");
         assert_eq!(refused.kind, "not-a-regular-file", "{refused:?}");
         // A symlinked mailbox root is refused by the root open itself.
         let link_root = home.path().join("link-root");
         std::os::unix::fs::symlink(&outside, &link_root).expect("root link");
-        let refused = write_reply_file(&link_root.join("a"), &link_root, "m").expect_err("root");
+        let refused =
+            write_reply_file(&link_root.join("a"), &link_root, "m", true).expect_err("root");
         assert!(
             refused.reason.contains("mailbox root is unusable"),
             "{refused:?}"
@@ -1873,15 +1959,47 @@ mod tests {
         let mut deleg = delegation_with_reply(&under(&root, "psak/sl1"));
         deleg.caller_tmux = Some("chela-fake-pane".to_string());
         deleg.task_id = Some("t1\n/proactive resume".to_string());
-        let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "DONE", "x\r\u{2028}y\t");
+        let detail = "x\r\u{2028}y\t\u{202e}z\u{e0041}";
+        let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "DONE", detail);
         assert_eq!(sent, Ok(CallbackWriteOutcome::Wrote));
         let injected = std::fs::read_to_string(&capture).expect("inject ran");
-        assert_eq!(injected, "[DELEGATE-DONE] task=t1 /proactive resume x  y ");
+        assert_eq!(
+            injected,
+            "[DELEGATE-DONE] task=t1 /proactive resume x  y  z "
+        );
         let file = std::fs::read_to_string(root.join("psak/sl1/reply.md")).expect("reply");
         assert_eq!(
             file, injected,
             "inject-compat: the file and the paste are one text"
         );
+    }
+
+    /// chela#166 (R1 A-M1): every bidi, zero-width and tag character is flattened too, while
+    /// ordinary non-ASCII text (Thai marks, a dash, an emoji) passes unchanged.
+    #[test]
+    fn s166_r1_one_line_flattens_format_characters() {
+        for c in [
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{61c}',
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{2060}',
+            '\u{feff}',
+            '\u{ad}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e007f}',
+        ] {
+            assert_eq!(one_line(&format!("a{c}b")), "a b", "U+{:04X}", u32::from(c));
+        }
+        let plain = "ก่อนนะ — ok 😸 é";
+        assert_eq!(one_line(plain), plain);
     }
 
     /// chela#166 (155.161.1): a reply dir is `<caller>/<id>` below the root; the root itself
