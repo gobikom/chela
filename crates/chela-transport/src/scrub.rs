@@ -7540,6 +7540,10 @@ mod tests {
                 assert_eq!(message_line(&format!("{HEAD_400}{body}")), None, "{body}");
             }
         }
+        // The decoded words standing somewhere else in the body are not the message's own
+        // spelling: the whole string token must be there, quotes included.
+        let body = r#"{"detail":"\u0061b cd","note":"xab cdy"}"#;
+        assert_eq!(message_line(&format!("{HEAD_400}{body}")), None);
     }
 
     /// chela#464: a long message is cut at 300 characters (not bytes), with `…` and no space
