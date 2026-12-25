@@ -1,0 +1,3 @@
+# chela#157 (138.4/138.5/140.1): a refused_logged helper so every spawn refusal is logged to the agents log, and the accurate "a subagent started and was stopped" note on the tracking-refusal path. Measured with scripts/loc-gate.sh: chela-tools 27618 to 27629.
+[budgets]
+chela-tools = 11
