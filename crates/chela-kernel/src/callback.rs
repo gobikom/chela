@@ -131,8 +131,8 @@ impl std::fmt::Display for RefusalKind {
     }
 }
 
-/// chela#166 (155.T1): a mailbox root that passed the shape check: absolute, with no `..`
-/// or prefix component. The only way to get one is [`MailboxRoot::new`], so a function
+/// chela#166 (155.T1): a mailbox root that passed the shape check: absolute, not the
+/// filesystem root, with no `.`, `..` or prefix component. The only way to get one is [`MailboxRoot::new`], so a function
 /// that takes a `&MailboxRoot` cannot be handed a raw, unchecked path. (That the directory
 /// is its own real path is proved once at startup, `establish_mailbox_root`.)
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +154,24 @@ impl MailboxRoot {
         {
             return Err(format!(
                 "the mailbox root has a `..` or prefix component ({})",
+                path.display()
+            ));
+        }
+        // `components()` drops an inner `.`, so the spelling itself is checked.
+        if path
+            .as_os_str()
+            .as_encoded_bytes()
+            .split(|b| std::path::is_separator(char::from(*b)))
+            .any(|segment| segment == b".")
+        {
+            return Err(format!(
+                "the mailbox root has a `.` component ({})",
+                path.display()
+            ));
+        }
+        if !path.components().any(|c| matches!(c, Component::Normal(_))) {
+            return Err(format!(
+                "the mailbox root is the filesystem root ({})",
                 path.display()
             ));
         }
@@ -479,28 +497,10 @@ pub fn send_delegation_callback(
     let checked = mailbox_root
         .map_err(str::to_owned)
         .and_then(MailboxRoot::new);
-    send_delegation_callback_checked(
-        delegation,
-        checked.as_ref().map_err(String::as_str),
-        outcome,
-        detail,
-    )
-}
-
-/// [`send_delegation_callback`] for a root that already passed [`MailboxRoot::new`].
-///
-/// # Errors
-/// As [`send_delegation_callback`].
-pub fn send_delegation_callback_checked(
-    delegation: &DelegationInfo,
-    mailbox_root: Result<&MailboxRoot, &str>,
-    outcome: &str,
-    detail: &str,
-) -> Result<CallbackWriteOutcome, String> {
     send_delegation_callback_if(
         chela_policy::process_registry::process_tree_supervision_supported(),
         delegation,
-        mailbox_root,
+        checked.as_ref().map_err(String::as_str),
         outcome,
         detail,
     )
@@ -2520,6 +2520,26 @@ mod tests {
             AsRef::<Path>::as_ref(&ok),
             Path::new("/h/.task-state/ping-reply")
         );
+    }
+
+    /// chela#166 (P29 L1, L3): a `.` component (which `components()` would drop) and the
+    /// filesystem root are refused, each naming why; a dotted name is still a name.
+    #[test]
+    fn s166_p29_mailbox_root_refuses_dot_and_the_filesystem_root() {
+        for dot in ["/h/./ping-reply", "/h/ping-reply/.", "/./h", "/h//./x"] {
+            let err = MailboxRoot::new(Path::new(dot)).expect_err(dot);
+            assert!(
+                err.contains("a `.` component") && err.contains(dot),
+                "{err}"
+            );
+        }
+        for root in ["/", "//"] {
+            let err = MailboxRoot::new(Path::new(root)).expect_err(root);
+            assert!(err.contains("the filesystem root"), "{err}");
+        }
+        for ok in ["/h/.task-state/ping-reply", "/h/..x/a.", "/h/ping-reply/"] {
+            assert!(MailboxRoot::new(Path::new(ok)).is_ok(), "{ok:?}");
+        }
     }
 
     /// chela#166 (155.T1): the `Result<&Path, &str>` adapter shape-checks a raw root. An
