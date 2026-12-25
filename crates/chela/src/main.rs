@@ -113,7 +113,7 @@ USAGE:
     chela sessions show <id> [--all-cwd] [--full]
     chela tasks list [--status S] [--batch B] [--queue Q] [--limit N] [--all-cwd] [--json]
     chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
-    chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat]  # approve a gate-blocked task (re-queues it)
+    chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256]]  # approve a gate-blocked task (re-queues it); --expect-* refuse when the request is not the one named
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
     chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]  # cancel a stuck task (live lease needs --force)
     chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--quiet]

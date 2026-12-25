@@ -659,6 +659,8 @@ const MAX_SWEEP_QUEUES: usize = 64;
 pub struct Ledger<'a> {
     db: &'a mut Connection,
     clock: &'a dyn LedgerClock,
+    /// See [`Ledger::while_blocked_on`].
+    blocked_on: Option<&'a str>,
 }
 
 /// Invariant I1-intake: each created row is born `queued`, `attempt = 0`, with exactly one
@@ -666,7 +668,23 @@ pub struct Ledger<'a> {
 /// refused with `DedupeConflict`, whatever its status; a batch is all-or-nothing.
 impl<'a> Ledger<'a> {
     pub fn new(db: &'a mut Connection, clock: &'a dyn LedgerClock) -> Self {
-        Self { db, clock }
+        let blocked_on = None;
+        Self {
+            db,
+            clock,
+            blocked_on,
+        }
+    }
+
+    /// Pins this handle to one block (chela#527): [`Ledger::append_event`] inserts a new row
+    /// and [`Ledger::unblock`] moves the task only while its row is `blocked` with exactly
+    /// `reason`, checked in the write's own `BEGIN IMMEDIATE` transaction. Otherwise nothing
+    /// is written and the call returns `InvalidTransition` (`AlreadyTerminal` or `NotFound`
+    /// from `unblock`). A retry of an existing event key is still `Duplicate`.
+    #[must_use]
+    pub fn while_blocked_on(mut self, reason: &'a str) -> Self {
+        self.blocked_on = Some(reason);
+        self
     }
 
     /// One task. A failure returns its cause, not `Batch { index: 0 }`.
@@ -830,7 +848,11 @@ impl<'a> Ledger<'a> {
         let set = ", attempt=MAX(attempt-1, 0)";
         let mut s = Step::new(id, None, "'blocked'", TaskStatus::Queued, set);
         s.actor = Some(actor);
-        self.step(s, &[])
+        let Some(reason) = self.blocked_on else {
+            return self.step(s, &[]);
+        };
+        s.guard = Some(" AND reason=?3");
+        self.step(s, &[&reason])
     }
 
     /// Holder: the one terminal transition. `Done` needs `running`; `Failed` is also accepted
@@ -1158,6 +1180,14 @@ impl<'a> Ledger<'a> {
             None => {}
         }
         let cur = snapshot(&tx, task_id)?.ok_or(LedgerError::NotFound)?;
+        if let Some(reason) = self.blocked_on {
+            let sql = "SELECT 1 FROM ledger_tasks WHERE id=?1 AND status='blocked' AND reason=?2";
+            let held = tx.query_row(sql, params![task_id, reason], |_| Ok(()));
+            if held.optional()?.is_none() {
+                let (from, to) = (cur.status, TaskStatus::Queued);
+                return Err(LedgerError::InvalidTransition { from, to });
+            }
+        }
         let n = tx.execute(
             "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, at_ms, \
              kind, dispatch_id, idempotency_key, payload_json) \
@@ -5195,6 +5225,95 @@ mod tests {
         lg(&mut db, &clock).unblock(id, "op").unwrap();
         let again = take(&mut db, &clock).lease;
         assert_eq!((again.task_id, again.attempt), (id, 1));
+    }
+
+    /// chela#527: a handle pinned with `while_blocked_on` writes a new event and the
+    /// `blocked -> queued` step only while the row is blocked with exactly that reason.
+    #[test]
+    fn f527_pinned_handle_writes_only_for_its_block() {
+        let mut db = open("f527");
+        let clock = FakeClock::new(1_000);
+        let id = add(&mut db, "{}", 1);
+        let l = take(&mut db, &clock).lease;
+        lg(&mut db, &clock).block(&l, "gate:one").unwrap();
+        let kind = EventKind::GateDecision;
+        let before = state(&db, id);
+        // Another reason, a prefix of the reason and a longer one: no event, no step.
+        for other in ["gate:two", "gate:on", "gate:one ", ""] {
+            let mut pinned = lg(&mut db, &clock).while_blocked_on(other);
+            let got = pinned.append_event(id, kind, "{}", None, "k-new", "human:a");
+            assert!(
+                matches!(
+                    got,
+                    Err(LedgerError::InvalidTransition {
+                        from: TaskStatus::Blocked,
+                        to: TaskStatus::Queued
+                    })
+                ),
+                "{other:?}: {got:?}"
+            );
+            let got = pinned.unblock(id, "human:a");
+            assert!(
+                matches!(
+                    got,
+                    Err(LedgerError::InvalidTransition {
+                        from: TaskStatus::Blocked,
+                        to: TaskStatus::Queued
+                    })
+                ),
+                "{other:?}: {got:?}"
+            );
+            assert_eq!(state(&db, id), before, "{other:?}");
+        }
+        // The exact reason: the event, then the step, each once.
+        let mut pinned = lg(&mut db, &clock).while_blocked_on("gate:one");
+        let first = pinned.append_event(id, kind, "{}", None, "k-new", "human:a");
+        let Ok(Appended::Appended { id: event }) = first else {
+            panic!("{first:?}")
+        };
+        pinned.unblock(id, "human:a").unwrap();
+        let (r, ev) = state(&db, id);
+        assert_eq!((r.status, r.attempt), (TaskStatus::Queued, 0));
+        assert_eq!(ev.len(), before.1.len() + 2);
+        // No longer blocked: a new key is refused, the recorded key is still a duplicate
+        // (whatever the pin), and the step says the task is already queued.
+        let after = state(&db, id);
+        for reason in ["gate:one", "gate:two"] {
+            let mut pinned = lg(&mut db, &clock).while_blocked_on(reason);
+            is(
+                pinned.append_event(id, kind, "{}", None, "k-late", "human:a"),
+                "InvalidTransition { from: Queued, to: Queued }",
+            );
+            let again = pinned.append_event(id, kind, "{}", None, "k-new", "human:a");
+            assert!(
+                matches!(again, Ok(Appended::Duplicate { id }) if id == event),
+                "{again:?}"
+            );
+            is(
+                pinned.unblock(id, "human:a"),
+                "InvalidTransition { from: Queued, to: Queued }",
+            );
+            assert_eq!(state(&db, id), after, "{reason}");
+        }
+        // A pin on a missing or terminal task writes nothing either.
+        is(
+            lg(&mut db, &clock)
+                .while_blocked_on("gate:one")
+                .append_event(404, kind, "{}", None, "k", "human:a"),
+            "NotFound",
+        );
+        lg(&mut db, &clock).cancel(id, "op", "stop").unwrap();
+        let cancelled = state(&db, id);
+        let mut pinned = lg(&mut db, &clock).while_blocked_on("gate:one");
+        is(
+            pinned.append_event(id, kind, "{}", None, "k-term", "human:a"),
+            "InvalidTransition { from: Cancelled, to: Queued }",
+        );
+        is(pinned.unblock(id, "human:a"), "AlreadyTerminal");
+        assert_eq!(state(&db, id), cancelled);
+        // An unpinned handle keeps appending on any status, as before.
+        let free = lg(&mut db, &clock).append_event(id, kind, "{}", None, "k-term", "op");
+        assert!(matches!(free, Ok(Appended::Appended { .. })), "{free:?}");
     }
 
     #[test]

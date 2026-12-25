@@ -5,13 +5,21 @@
 //! locked, no `ensure_schema`); only tasks whose `cwd` equals the canonical current directory
 //! are visible unless `--all-cwd`; `spec_json`/`result_json` appear only in `show`, and a
 //! lease token or an event payload never; every printed string goes through the session
-//! redactor. `approve` and `deny` open the store read-write (still no `ensure_schema`) to
+//! redactor. One narrow exception (chela#527): for a blocked task `show --json` carries
+//! `gate_request`, a fixed list of fields of the one supervisor request the block waits on
+//! (`gate_request_json`), never the payload itself.
+//! `approve` and `deny` open the store read-write (still no `ensure_schema`) to
 //! record exactly one human `gate_decision` event and one `blocked -> queued` transition,
 //! with the same cwd scope unless `--all-cwd`.
 //! The blocked-state check and the `unblock` are separate statements (no wrapping
 //! transaction; P5-c1 r2): `unblock` itself is guarded on `blocked`, and the supervisor
 //! applies human verdicts only to the latest applicable block; a Dispatch block does not
 //! invalidate an approval for the latest irreversible block.
+//! `approve --expect-request <dispatch id> [--expect-sha <digest>]` (chela#527) closes that
+//! gap for the caller that names the request it read: the names are compared with the values
+//! the human event is then written from, and both writes go through
+//! `Ledger::while_blocked_on`, so each happens only while the row is still blocked with the
+//! reason that was read, checked under the write lock. A mismatch writes nothing.
 //! A first human verdict wins: a conflicting later verdict is refused with no write.
 //! A verdict is accepted only for a block a supervisor `need_human` gate decision asked for
 //! (same point and dispatch id); a worker-forged block is refused with no write.
@@ -52,6 +60,8 @@ enum Command {
         id: i64,
         actor: Option<String>,
         repeat: bool,
+        /// `--expect-request` and, with it, `--expect-sha`.
+        expect: Option<(String, Option<String>)>,
     },
     Deny {
         id: i64,
@@ -95,6 +105,7 @@ impl TasksOptions {
         let (mut id, mut all_cwd, mut json, mut actor, mut reason) =
             (None, false, false, None, None);
         let (mut repeat, mut force) = (false, false);
+        let (mut expect_request, mut expect_sha) = (None, None);
         let mut seen: Vec<&str> = Vec::new();
         let mut rest = args[1..].iter();
         while let Some(arg) = rest.next() {
@@ -112,7 +123,7 @@ impl TasksOptions {
             let takes_value = match mode {
                 Mode::List => matches!(flag, "--status" | "--batch" | "--queue" | "--limit"),
                 Mode::Show => false,
-                Mode::Approve => flag == "--actor",
+                Mode::Approve => matches!(flag, "--actor" | "--expect-request" | "--expect-sha"),
                 Mode::Deny | Mode::Cancel => matches!(flag, "--actor" | "--reason"),
             };
             let bool_ok = flag == "--all-cwd"
@@ -150,6 +161,19 @@ impl TasksOptions {
                                 .ok_or("limit must be an integer 1..=1000")?
                         }
                         "--actor" => actor = Some(value.clone()),
+                        "--expect-request" => {
+                            let hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+                            if value.len() != 32 || !value.bytes().all(hex) {
+                                return Err(format!("{flag} must be 32 lowercase hex characters"));
+                            }
+                            expect_request = Some(value.clone());
+                        }
+                        "--expect-sha" => {
+                            if !chela_kernel::worker::valid_command_digest(value) {
+                                return Err(format!("{flag} must be 64 lowercase hex characters"));
+                            }
+                            expect_sha = Some(value.clone());
+                        }
                         _ => reason = Some(value.clone()),
                     }
                 }
@@ -167,6 +191,10 @@ impl TasksOptions {
                 id: id.ok_or("approve requires a task id")?,
                 actor,
                 repeat,
+                expect: match (expect_request, expect_sha) {
+                    (None, Some(_)) => return Err("--expect-sha requires --expect-request".into()),
+                    (request, sha) => request.map(|request| (request, sha)),
+                },
             },
             Mode::Deny => Command::Deny {
                 id: id.ok_or("deny requires a task id")?,
@@ -498,13 +526,21 @@ fn run_decision(
     let Some(mut db) = open_ledger_rw(db_path, redactor, err) else {
         return ExitCode::TaskFailed;
     };
-    let (id, allow, actor_arg, reason_arg, repeat) = match &options.command {
-        Command::Approve { id, actor, repeat } => (*id, true, actor.as_deref(), None, *repeat),
+    let (id, allow, actor_arg, reason_arg, repeat, expect) = match &options.command {
+        Command::Approve {
+            id,
+            actor,
+            repeat,
+            expect,
+        } => (*id, true, actor.as_deref(), None, *repeat, expect.as_ref()),
         Command::Deny { id, actor, reason } => {
-            (*id, false, actor.as_deref(), Some(reason.as_str()), false)
+            let reason = Some(reason.as_str());
+            (*id, false, actor.as_deref(), reason, false, None)
         }
         _ => return ExitCode::Internal,
     };
+    let changed =
+        format!("chela tasks: the request changed; read it again with chela tasks show {id}");
     let row = match ledger::get(&db, id) {
         Ok(Some(row)) => row,
         Ok(None) => {
@@ -569,6 +605,19 @@ fn run_decision(
             return ExitCode::TaskFailed;
         }
     };
+    // chela#527: the names the caller read. They are compared with `dispatch_id` and `asked`,
+    // the values the human event below is written from; an irreversible request needs its
+    // digest named, and a digest names only an irreversible request.
+    if let Some((request, sha)) = expect {
+        let same = match sha {
+            Some(sha) => point == "irreversible" && asked["command_sha256"] == sha.as_str(),
+            None => point != "irreversible",
+        };
+        if dispatch_id != request || !same {
+            say(err, &changed);
+            return ExitCode::TaskFailed;
+        }
+    }
     let irreversible_allow = allow && point == "irreversible";
     if irreversible_allow {
         let visible = asked["command"]
@@ -586,6 +635,9 @@ fn run_decision(
         }
     }
     let mut ledger = Ledger::new(&mut db, &SystemClock);
+    if let (Some(_), Some(reason)) = (expect, row.reason.as_deref()) {
+        ledger = ledger.while_blocked_on(reason);
+    }
     let read_verdict = |ledger: &Ledger<'_>| {
         ledger
             .events_for(id, EventKind::GateDecision)
@@ -688,6 +740,11 @@ fn run_decision(
                     return ExitCode::TaskFailed;
                 }
             }
+            // The pinned handle refused: the block moved on.
+            Err(LedgerError::InvalidTransition { .. }) if expect.is_some() => {
+                say(err, &changed);
+                return ExitCode::TaskFailed;
+            }
             Err(e) => {
                 say(
                     err,
@@ -704,6 +761,11 @@ fn run_decision(
             from: TaskStatus::Queued,
             to: TaskStatus::Queued,
         }) => format!("{verb} task {id} ({point}) — already re-queued"),
+        // The pinned handle refused: the task is blocked on another request by now.
+        Err(LedgerError::InvalidTransition { .. }) if expect.is_some() => {
+            say(err, &changed);
+            return ExitCode::TaskFailed;
+        }
         Err(e) => {
             say(
                 err,
@@ -1051,16 +1113,18 @@ fn show_text(
         (e.kind.as_deref() == Some("dispatch_started"))
             .then(|| workers.get(&e.id).map_or("unknown", String::as_str))
     };
-    let irreversible = if t.status == TaskStatus::Blocked {
-        if let Some(p) = gate_request(db, t)?.filter(|p| p["point"] == "irreversible") {
-            let rows = ledger::events_of_kind(db, t.id, EventKind::GateDecision)?;
-            let repeat = p["approvable"] == true && irreversible_repeat(&events, &rows, &p);
-            Some((p, repeat))
-        } else {
-            None
-        }
+    let request = if t.status == TaskStatus::Blocked {
+        gate_request(db, t)?
     } else {
         None
+    };
+    let irreversible = match request.as_ref().filter(|p| p["point"] == "irreversible") {
+        Some(p) => {
+            let rows = ledger::events_of_kind(db, t.id, EventKind::GateDecision)?;
+            let repeat = p["approvable"] == true && irreversible_repeat(&events, &rows, p);
+            Some((p, repeat))
+        }
+        None => None,
     };
     if json {
         let events: Vec<Value> = events
@@ -1084,8 +1148,12 @@ fn show_text(
             })
             .collect();
         let mut view = json!({ "task": task_json(t, r, true), "events": events });
-        if irreversible.as_ref().is_some_and(|(_, repeat)| *repeat) {
+        let repeat = irreversible.as_ref().is_some_and(|(_, repeat)| *repeat);
+        if repeat {
             view["irreversible_repeat"] = Value::Bool(true);
+        }
+        if let Some(p) = &request {
+            view["gate_request"] = gate_request_json(p, repeat, r);
         }
         return Ok(view.to_string());
     }
@@ -1117,7 +1185,7 @@ fn show_text(
         };
         let action = p["action"].as_str().unwrap_or("-");
         let visible = p["command"].as_str().map(|cmd| r.one_line_safe(cmd));
-        let suffix = match irreversible_approval_check(&p, visible.as_deref()) {
+        let suffix = match irreversible_approval_check(p, visible.as_deref()) {
             Ok(()) => {
                 let digest = p["command_sha256"].as_str().expect("validated digest");
                 format!(" (sha256 {})", &digest[..12])
@@ -1148,6 +1216,33 @@ fn show_text(
         ));
     }
     Ok(lines.join("\n"))
+}
+
+/// `gate_request` of `tasks show --json` (chela#527): a fixed list of fields of the request
+/// row `p`, each string through the redactor, never the payload itself. `approvable` is what
+/// `approve` itself would decide, and the digest is given only then.
+fn gate_request_json(p: &Value, repeat: bool, r: &SecretRedactor) -> Value {
+    let text = |key: &str| p[key].as_str().map(|s| r.one_line_safe(s));
+    let mut v = json!({
+        "point": text("point"),
+        "dispatch_id": text("dispatch_id"),
+        "reason": text("reason"),
+        "by": text("by"),
+        "repeat": repeat,
+    });
+    if p["point"] == "irreversible" {
+        let command = text("command");
+        let check = irreversible_approval_check(p, command.as_deref());
+        v["tool"] = json!(text("tool"));
+        v["action"] = json!(text("action"));
+        v["command"] = json!(command);
+        v["approvable"] = json!(check.is_ok());
+        match check {
+            Ok(()) => v["command_sha256"] = p["command_sha256"].clone(),
+            Err(why) => v["unapprovable_reason"] = json!(r.one_line_safe(&sanitize_reason(why))),
+        }
+    }
+    v
 }
 
 pub(crate) fn worker_label(payload: &Value, r: &SecretRedactor) -> String {
@@ -3590,5 +3685,983 @@ mod tests {
         assert!(parse_args(&["cancel", "1", "--force"]).is_ok());
         assert!(parse_args(&["cancel", "1", "--force", "--force"]).is_err());
         assert!(parse_args(&["cancel", "1", "--reason", "a", "--reason", "b"]).is_err());
+    }
+
+    // ---- chela#527: `gate_request` in `show --json`, `approve --expect-request/--expect-sha` ----
+
+    const D1: &str = "0123456789abcdef0123456789abcdef";
+    const D2: &str = "fedcba9876543210fedcba9876543210";
+
+    fn sha(c: char) -> String {
+        c.to_string().repeat(64)
+    }
+
+    fn gate_reason(point: &str, dispatch: &str) -> String {
+        format!("awaiting_approval:gate:{point}:{dispatch}")
+    }
+
+    /// The supervisor's `need_human` row for `point` and `dispatch`, with `extra` fields.
+    fn ask(db: &Path, id: i64, point: &str, dispatch: &str, extra: &Value) {
+        let mut payload = json!({
+            "point": point, "decision": "need_human", "reason": "rule says ask", "by": "file",
+            "dispatch_id": dispatch, "task_id": id, "chain": [],
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            payload[key] = value.clone();
+        }
+        let mut conn = rusqlite::Connection::open(db).unwrap();
+        let key = format!("gate:{point}:{dispatch}");
+        let payload = payload.to_string();
+        Ledger::new(&mut conn, &SystemClock)
+            .append_event(
+                id,
+                EventKind::GateDecision,
+                &payload,
+                Some(dispatch),
+                &key,
+                "supervisor",
+            )
+            .unwrap();
+    }
+
+    /// The irreversible fields of a request row for `command`.
+    fn push(command: &str, digest: &str) -> Value {
+        json!({
+            "tool": "bash", "action": "git_push", "command": command, "approvable": true,
+            "unapprovable_reason": null, "command_sha256": digest, "gate_decision": "need_human",
+        })
+    }
+
+    /// One task blocked at `point` for dispatch `D1`, asked for by a supervisor row.
+    fn asked_task(name: &str, point: &str, extra: &Value) -> (PathBuf, PathBuf, i64) {
+        let (home, db, id) = blocked_with(name, &a(), &gate_reason(point, D1), false);
+        ask(&db, id, point, D1, extra);
+        (home, db, id)
+    }
+
+    /// The three block kinds, with the flags that name the request of `asked_task`.
+    fn kinds() -> [(&'static str, Value, String); 3] {
+        let both = format!("--expect-request {D1} --expect-sha {}", sha('a'));
+        [
+            ("dispatch", json!({}), format!("--expect-request {D1}")),
+            (
+                "accept",
+                json!({"retained_result": true}),
+                format!("--expect-request {D1}"),
+            ),
+            (
+                "irreversible",
+                push("git push origin topic", &sha('a')),
+                both,
+            ),
+        ]
+    }
+
+    /// The task row and every event row of the store: equal before and after means no write.
+    fn written(db: &Path, id: i64) -> (TaskRow, Vec<(i64, String)>) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let sql = "SELECT id, COALESCE(idempotency_key,'') || '|' || COALESCE(payload_json,'') \
+                   || '|' || to_status FROM ledger_events ORDER BY id";
+        let mut stmt = conn.prepare(sql).unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let rows = rows.map(|r| r.unwrap()).collect();
+        (ledger::get(&conn, id).unwrap().unwrap(), rows)
+    }
+
+    /// `line` is refused as a changed request: exit 1, the one fixed line, nothing written,
+    /// the task as it was.
+    fn refused_as_changed(db: &Path, id: i64, line: &str) {
+        let before = written(db, id);
+        let (code, out, err) = run_args(db, &a(), line);
+        assert_eq!(code, ExitCode::TaskFailed, "{line}: {out}");
+        assert!(out.is_empty(), "{line}: {out}");
+        let want =
+            format!("chela tasks: the request changed; read it again with chela tasks show {id}\n");
+        assert_eq!(err, want, "{line}");
+        assert_eq!(written(db, id), before, "{line}: something was written");
+    }
+
+    fn gate_request_of(db: &Path, id: i64) -> Value {
+        json_of(db, &format!("show {id} --json"))["gate_request"].clone()
+    }
+
+    #[test]
+    fn approve_with_expect_matching_request_allows() {
+        for (point, extra, flags) in kinds() {
+            let (home, db, id) = asked_task(&format!("f527-ok-{point}"), point, &extra);
+            let line = format!("approve {id} --actor alice {flags}");
+            let (code, out, err) = run_args(&db, &a(), &line);
+            assert_eq!(code, ExitCode::Clean, "{point}: {err}");
+            assert_eq!(out, format!("approved task {id} ({point}) — re-queued\n"));
+            assert!(err.is_empty(), "{err}");
+            let events = gate_events(&db, id);
+            assert_eq!(events.len(), 1, "{point}");
+            assert_eq!(events[0].0, format!("gate:human:{point}:{D1}"));
+            let p: Value = serde_json::from_str(&events[0].2).unwrap();
+            assert_eq!(
+                (&p["decision"], &p["approves_dispatch_id"]),
+                (&json!("allow"), &json!(D1))
+            );
+            let digest = if point == "irreversible" {
+                json!(sha('a'))
+            } else {
+                Value::Null
+            };
+            assert_eq!(p["command_sha256"], digest, "{point}");
+            let after = written(&db, id);
+            assert_eq!(after.0.status, TaskStatus::Queued);
+            // The same names again: the same answer as without them, and no second write.
+            let (code, out, err) = run_args(&db, &a(), &line);
+            assert_eq!(code, ExitCode::Clean, "{point}: {err}");
+            assert_eq!(
+                out,
+                format!("approved task {id} ({point}) — already re-queued\n")
+            );
+            assert_eq!(written(&db, id), after, "{point}");
+            let _ = fs::remove_dir_all(&home);
+        }
+    }
+
+    #[test]
+    fn approve_with_expect_other_dispatch_refuses() {
+        for (point, extra, flags) in kinds() {
+            let (home, db, id) = asked_task(&format!("f527-d-{point}"), point, &extra);
+            // Another id, and an id that differs in its last character only.
+            let near = format!("{}e", &D1[..31]);
+            for other in [D2, near.as_str()] {
+                refused_as_changed(
+                    &db,
+                    id,
+                    &format!("approve {id} {}", flags.replace(D1, other)),
+                );
+            }
+            assert_eq!(written(&db, id).0.status, TaskStatus::Blocked);
+            // The control: the right id is accepted on the same store.
+            let (code, _, err) = run_args(&db, &a(), &format!("approve {id} {flags}"));
+            assert_eq!(code, ExitCode::Clean, "{point}: {err}");
+            let _ = fs::remove_dir_all(&home);
+        }
+    }
+
+    #[test]
+    fn approve_with_expect_other_sha_refuses() {
+        let extra = push("git push origin topic", &sha('a'));
+        let (home, db, id) = asked_task("f527-sha", "irreversible", &extra);
+        let near = format!("{}b", &sha('a')[..63]);
+        for other in [sha('b'), near] {
+            let line = format!("approve {id} --expect-request {D1} --expect-sha {other}");
+            refused_as_changed(&db, id, &line);
+        }
+        // An irreversible request is never approved by its dispatch id alone.
+        refused_as_changed(&db, id, &format!("approve {id} --expect-request {D1}"));
+        assert_eq!(written(&db, id).0.status, TaskStatus::Blocked);
+        let _ = fs::remove_dir_all(&home);
+
+        // A request with no digest (not approvable) matches no `--expect-sha`.
+        let mut extra = push("git push origin topic", &sha('a'));
+        extra["approvable"] = json!(false);
+        extra["unapprovable_reason"] = json!("unproven");
+        extra.as_object_mut().unwrap().remove("command_sha256");
+        let (home, db, id) = asked_task("f527-nosha", "irreversible", &extra);
+        let line = format!(
+            "approve {id} --expect-request {D1} --expect-sha {}",
+            sha('a')
+        );
+        refused_as_changed(&db, id, &line);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn expect_sha_on_non_irreversible_refuses() {
+        for point in ["dispatch", "accept"] {
+            // The row even carries that digest: the point decides, not the field.
+            let extra = json!({"command_sha256": sha('a')});
+            let (home, db, id) = asked_task(&format!("f527-pt-{point}"), point, &extra);
+            let line = format!(
+                "approve {id} --expect-request {D1} --expect-sha {}",
+                sha('a')
+            );
+            refused_as_changed(&db, id, &line);
+            assert_eq!(written(&db, id).0.status, TaskStatus::Blocked);
+            let _ = fs::remove_dir_all(&home);
+        }
+    }
+
+    #[test]
+    fn expect_values_are_validated() {
+        let digest = sha('a');
+        let request = "--expect-request must be 32 lowercase hex characters";
+        let sha_msg = "--expect-sha must be 64 lowercase hex characters";
+        let cases = [
+            (format!("approve 1 --expect-request {}", &D1[..31]), request),
+            (format!("approve 1 --expect-request {D1}0"), request),
+            (
+                format!("approve 1 --expect-request {}", D1.to_uppercase()),
+                request,
+            ),
+            (
+                format!("approve 1 --expect-request {}g", &D1[..31]),
+                request,
+            ),
+            (
+                format!("approve 1 --expect-request {}é", &D1[..30]),
+                request,
+            ),
+            ("approve 1 --expect-request d-1".to_string(), request),
+            (
+                "approve 1 --expect-request".to_string(),
+                "--expect-request requires a value",
+            ),
+            (
+                format!(
+                    "approve 1 --expect-request {D1} --expect-sha {}",
+                    &digest[..63]
+                ),
+                sha_msg,
+            ),
+            (
+                format!("approve 1 --expect-request {D1} --expect-sha {digest}0"),
+                sha_msg,
+            ),
+            (
+                format!(
+                    "approve 1 --expect-request {D1} --expect-sha {}",
+                    digest.to_uppercase()
+                ),
+                sha_msg,
+            ),
+            (
+                format!(
+                    "approve 1 --expect-request {D1} --expect-sha {}z",
+                    &digest[..63]
+                ),
+                sha_msg,
+            ),
+            (
+                format!("approve 1 --expect-request {D1} --expect-sha"),
+                "--expect-sha requires a value",
+            ),
+            (
+                format!("approve 1 --expect-sha {digest}"),
+                "--expect-sha requires --expect-request",
+            ),
+            (
+                format!("approve 1 --expect-request {D1} --expect-request {D2}"),
+                "duplicate flag --expect-request",
+            ),
+            (
+                format!(
+                    "approve 1 --expect-request {D1} --expect-sha {digest} --expect-sha {digest}"
+                ),
+                "duplicate flag --expect-sha",
+            ),
+        ];
+        for (line, want) in &cases {
+            assert_eq!(parse(line).unwrap_err(), *want, "{line}");
+        }
+        // Characters that look like hex or do not show are refused like any other.
+        for odd in [
+            "\u{200b}",
+            "\u{202e}",
+            "\u{ad}",
+            "\0",
+            "\u{e0061}",
+            "\u{600}",
+            "\u{605}",
+            "\u{ff41}",
+            "\u{ff11}",
+            "\u{1b}",
+            "A",
+            " ",
+            "-",
+        ] {
+            let args = |flag: &str, value: String| {
+                let words = ["approve", "1", "--expect-request", D1, flag, &value];
+                let n = if flag.is_empty() { 4 } else { 6 };
+                TasksOptions::parse(&words[..n].iter().map(|w| w.to_string()).collect::<Vec<_>>())
+            };
+            let swap = |hex: &str| format!("{}{odd}", &hex[..hex.len() - odd.len().min(1)]);
+            let words = [
+                "approve".to_string(),
+                "1".into(),
+                "--expect-request".into(),
+                swap(D1),
+            ];
+            assert_eq!(TasksOptions::parse(&words).unwrap_err(), request, "{odd:?}");
+            let words = [words[..3].to_vec(), vec![format!("{D1}{odd}")]].concat();
+            assert_eq!(TasksOptions::parse(&words).unwrap_err(), request, "{odd:?}");
+            assert_eq!(
+                args("--expect-sha", swap(&digest)).unwrap_err(),
+                sha_msg,
+                "{odd:?}"
+            );
+            assert!(args("", String::new()).is_ok());
+        }
+        // Only `approve` takes them: the other commands refuse both as unknown flags.
+        for command in ["deny 1", "cancel 1", "show 1", "list"] {
+            for flag in [
+                format!("--expect-request {D1}"),
+                format!("--expect-sha {digest}"),
+            ] {
+                let line = format!("{command} {flag}");
+                assert_eq!(parse(&line).unwrap_err(), "unknown tasks flag", "{line}");
+            }
+        }
+        let expect = |line: &str| match parse(line).unwrap().command {
+            Command::Approve { expect, .. } => expect,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(expect("approve 1 --repeat --actor a"), None);
+        assert_eq!(
+            expect(&format!("approve 1 --expect-request {D1}")),
+            Some((D1.to_string(), None))
+        );
+        assert_eq!(
+            expect(&format!(
+                "approve --expect-sha {digest} 1 --expect-request {D1}"
+            )),
+            Some((D1.to_string(), Some(digest.clone())))
+        );
+    }
+
+    /// A deny on a real store with the new flags is a usage error and writes nothing.
+    #[test]
+    fn deny_refuses_the_expect_flags() {
+        let (home, db, id) = asked_task("f527-deny", "dispatch", &json!({}));
+        let before = written(&db, id);
+        let args =
+            |line: String| -> Vec<String> { line.split_whitespace().map(String::from).collect() };
+        for flags in [
+            format!("--expect-request {D1}"),
+            format!("--expect-sha {}", sha('a')),
+        ] {
+            let parsed = TasksOptions::parse(&args(format!("deny {id} {flags}")));
+            assert_eq!(parsed.unwrap_err(), "unknown tasks flag");
+        }
+        assert_eq!(written(&db, id), before);
+        // Deny without them works as before on the same store.
+        let (code, out, _) = run_args(&db, &a(), &format!("deny {id}"));
+        assert_eq!(
+            (code, out),
+            (
+                ExitCode::Clean,
+                format!("denied task {id} (dispatch) — re-queued\n")
+            )
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// After an approval the names of that request still answer `already re-queued`; the
+    /// names of any other request never report success, whatever the task did since.
+    #[test]
+    fn expect_after_an_approval_names_one_request_only() {
+        let (home, db, id) = asked_task("f527-idem", "dispatch", &json!({}));
+        let (code, _, err) = run_args(&db, &a(), &format!("approve {id}"));
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        // Approved for D1 and queued: D2 is refused, D1 is the idempotent answer.
+        refused_as_changed(&db, id, &format!("approve {id} --expect-request {D2}"));
+        let before = written(&db, id);
+        let (code, out, _) = run_args(&db, &a(), &format!("approve {id} --expect-request {D1}"));
+        assert_eq!(code, ExitCode::Clean);
+        assert_eq!(
+            out,
+            format!("approved task {id} (dispatch) — already re-queued\n")
+        );
+        assert_eq!(written(&db, id), before);
+        // The task runs again and blocks on a new request D2: the names of D1 are stale.
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        let mut l = Ledger::new(&mut conn, &SystemClock);
+        let lease = l
+            .lease_next(&a(), "q", "worker:b", 600_000)
+            .unwrap()
+            .unwrap()
+            .lease;
+        l.start(&lease).unwrap();
+        l.block(&lease, &gate_reason("dispatch", D2)).unwrap();
+        drop(conn);
+        ask(&db, id, "dispatch", D2, &json!({}));
+        refused_as_changed(&db, id, &format!("approve {id} --expect-request {D1}"));
+        assert_eq!(written(&db, id).0.status, TaskStatus::Blocked);
+        assert_eq!(gate_events(&db, id).len(), 1, "only the first approval");
+        // A leased or finished task is refused as before, with the flags too.
+        let (code, out, _) = run_args(&db, &a(), &format!("approve {id} --expect-request {D2}"));
+        assert_eq!((code, out.contains("re-queued")), (ExitCode::Clean, true));
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        let mut l = Ledger::new(&mut conn, &SystemClock);
+        l.lease_next(&a(), "q", "worker:b", 600_000)
+            .unwrap()
+            .unwrap();
+        drop(conn);
+        let before = written(&db, id);
+        let (code, out, err) = run_args(&db, &a(), &format!("approve {id} --expect-request {D2}"));
+        assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""));
+        assert!(err.contains("not blocked on a gate approval"), "{err}");
+        assert_eq!(written(&db, id), before);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The store moves the task to another request right after the human event is written
+    /// (a trigger stands in for the other session): the pinned approve does not re-queue it.
+    /// Without the flags the same store re-queues, as on main.
+    #[test]
+    fn a_block_that_moves_on_is_not_requeued_by_a_pinned_approve() {
+        for (pinned, flags) in [
+            (true, format!(" --expect-request {D1}")),
+            (false, String::new()),
+        ] {
+            let (home, db, id) = asked_task(&format!("f527-move-{pinned}"), "dispatch", &json!({}));
+            ask(&db, id, "dispatch", D2, &json!({}));
+            let moved = gate_reason("dispatch", D2);
+            let trigger = format!(
+                "CREATE TRIGGER moves_on AFTER INSERT ON ledger_events \
+                 WHEN NEW.idempotency_key LIKE 'gate:human:%' \
+                 BEGIN UPDATE ledger_tasks SET reason='{moved}' WHERE id=NEW.task_id; END"
+            );
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch(&trigger)
+                .unwrap();
+            let (code, out, err) = run_args(&db, &a(), &format!("approve {id}{flags}"));
+            let row = written(&db, id).0;
+            assert_eq!(
+                row.reason.as_deref(),
+                Some(moved.as_str()),
+                "the trigger ran"
+            );
+            if pinned {
+                assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""));
+                assert!(err.contains("the request changed"), "{err}");
+                assert_eq!(row.status, TaskStatus::Blocked);
+                assert_eq!(transition_names(&db, id).last().unwrap(), "blocked");
+            } else {
+                assert_eq!(code, ExitCode::Clean, "{err}");
+                assert_eq!(row.status, TaskStatus::Queued);
+            }
+            let _ = fs::remove_dir_all(&home);
+        }
+    }
+
+    /// The block moves on between approve's reads and its first write: another connection
+    /// holds the write lock with the move not yet committed, so approve reads the old block
+    /// and waits for the lock. No event is written and the task stays blocked. (A run slow
+    /// enough to read after the commit, or to give up on the lock, is refused as well.)
+    #[test]
+    fn a_block_that_moves_on_before_the_event_is_not_approved() {
+        let cwd = a();
+        let (home, db, id) = asked_task("f527-hold", "dispatch", &json!({}));
+        ask(&db, id, "dispatch", D2, &json!({}));
+        let (before, moved) = (written(&db, id), gate_reason("dispatch", D2));
+        let holder = rusqlite::Connection::open(&db).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let sql = "UPDATE ledger_tasks SET reason=?1 WHERE id=?2";
+        holder.execute(sql, rusqlite::params![moved, id]).unwrap();
+        let line = format!("approve {id} --expect-request {D1}");
+        let (code, out, err) = std::thread::scope(|s| {
+            let approve = s.spawn(|| run_args(&db, &cwd, &line));
+            std::thread::sleep(std::time::Duration::from_millis(750));
+            holder.execute_batch("COMMIT").unwrap();
+            approve.join().unwrap()
+        });
+        assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""), "{err}");
+        assert!(
+            err.contains("the request changed") || err.contains("locked"),
+            "{err}"
+        );
+        let after = written(&db, id);
+        assert_eq!(after.1, before.1, "no event was written");
+        assert_eq!(after.0.status, TaskStatus::Blocked);
+        assert_eq!(after.0.reason.as_deref(), Some(moved.as_str()));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Without the flags a task that left `blocked` right after the event keeps main's
+    /// answer (the ledger's own error), not the new line; with them it is refused too.
+    #[test]
+    fn a_task_leased_after_the_event_keeps_the_old_answer_without_the_flags() {
+        for flags in ["", " --expect-request 0123456789abcdef0123456789abcdef"] {
+            let (home, db, id) = asked_task("f527-leased", "dispatch", &json!({}));
+            let trigger = "CREATE TRIGGER leases AFTER INSERT ON ledger_events \
+                 WHEN NEW.idempotency_key LIKE 'gate:human:%' \
+                 BEGIN UPDATE ledger_tasks SET status='leased' WHERE id=NEW.task_id; END";
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch(trigger)
+                .unwrap();
+            let (code, out, err) = run_args(&db, &a(), &format!("approve {id}{flags}"));
+            assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""), "{flags}");
+            let old = "chela tasks: could not unblock the task: ledger: cannot move a task from leased to queued\n";
+            if flags.is_empty() {
+                assert_eq!(err, old);
+            } else {
+                assert!(
+                    err.starts_with("chela tasks: could not unblock the task: "),
+                    "{err}"
+                );
+            }
+            assert_eq!(written(&db, id).0.status, TaskStatus::Leased);
+            let _ = fs::remove_dir_all(&home);
+        }
+    }
+
+    /// A verdict recorded without its transition (a run that stopped in between) is finished
+    /// by the pinned approve too: no second event, the task re-queued.
+    #[test]
+    fn a_pinned_approve_finishes_a_recorded_verdict() {
+        let (home, db, id) = asked_task("f527-finish", "dispatch", &json!({}));
+        let human = json!({"point": "dispatch", "decision": "allow", "human": true,
+            "approves_dispatch_id": D1, "task_id": id});
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        let key = format!("gate:human:dispatch:{D1}");
+        Ledger::new(&mut conn, &SystemClock)
+            .append_event(
+                id,
+                EventKind::GateDecision,
+                &human.to_string(),
+                Some(D1),
+                &key,
+                "human:a",
+            )
+            .unwrap();
+        drop(conn);
+        let (code, out, err) = run_args(&db, &a(), &format!("approve {id} --expect-request {D1}"));
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(out, format!("approved task {id} (dispatch) — re-queued\n"));
+        assert_eq!(gate_events(&db, id).len(), 1);
+        assert_eq!(written(&db, id).0.status, TaskStatus::Queued);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Two approves at once, one naming the request and one naming another: whatever the
+    /// order, the stale one writes nothing and exactly one allow, for the named request, exists.
+    #[test]
+    fn concurrent_approves_record_only_the_named_request() {
+        let cwd = a();
+        for round in 0..6 {
+            let extra = push("git push origin topic", &sha('a'));
+            let (home, db, id) = asked_task(&format!("f527-race-{round}"), "irreversible", &extra);
+            let gate = std::sync::Barrier::new(3);
+            let run = |flags: String| {
+                gate.wait();
+                run_args(&db, &cwd, &format!("approve {id} {flags}"))
+            };
+            let good = format!("--expect-request {D1} --expect-sha {}", sha('a'));
+            let stale = [
+                format!("--expect-request {D2} --expect-sha {}", sha('a')),
+                format!("--expect-request {D1} --expect-sha {}", sha('b')),
+            ];
+            let (named, first, second) = std::thread::scope(|s| {
+                let named = s.spawn(|| run(good.clone()));
+                let first = s.spawn(|| run(stale[0].clone()));
+                let second = s.spawn(|| run(stale[1].clone()));
+                (
+                    named.join().unwrap(),
+                    first.join().unwrap(),
+                    second.join().unwrap(),
+                )
+            });
+            assert_eq!(named.0, ExitCode::Clean, "round {round}: {}", named.2);
+            for (code, out, err) in [first, second] {
+                assert_eq!(
+                    (code, out.as_str()),
+                    (ExitCode::TaskFailed, ""),
+                    "round {round}"
+                );
+                assert!(err.contains("the request changed"), "round {round}: {err}");
+            }
+            let events = gate_events(&db, id);
+            assert_eq!(events.len(), 1, "round {round}");
+            assert_eq!(events[0].0, format!("gate:human:irreversible:{D1}"));
+            let p: Value = serde_json::from_str(&events[0].2).unwrap();
+            assert_eq!(p["command_sha256"], json!(sha('a')), "round {round}");
+            assert_eq!(transition_names(&db, id).last().unwrap(), "queued");
+            let _ = fs::remove_dir_all(&home);
+        }
+    }
+
+    #[test]
+    fn expect_keeps_the_cwd_scope_and_the_repeat_guard() {
+        let extra = push("git push origin topic", &sha('a'));
+        let (home, db, id) = asked_task("f527-scope", "irreversible", &extra);
+        let flags = format!("--expect-request {D1} --expect-sha {}", sha('a'));
+        let before = written(&db, id);
+        let (code, _, err) = run_args(&db, &cdir("cwd-b"), &format!("approve {id} {flags}"));
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert!(err.contains("no such task in this cwd"), "{err}");
+        assert_eq!(written(&db, id), before);
+        // A repeat request: the names match, and `--repeat` is still required.
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        let mut l = Ledger::new(&mut conn, &SystemClock);
+        let mut append = |dispatch: &str, kind, key: String, payload: Value| {
+            l.append_event(
+                id,
+                kind,
+                &payload.to_string(),
+                Some(dispatch),
+                &key,
+                "supervisor",
+            )
+            .unwrap()
+        };
+        let ledger::Appended::Appended { id: event } = append(
+            "d-old",
+            EventKind::GateDecision,
+            "gate:human:irreversible:d-old".into(),
+            json!({"human": true, "point": "irreversible", "decision": "allow",
+                "approves_dispatch_id": "d-old", "tool": "bash", "action": "git_push",
+                "command_sha256": sha('a')}),
+        ) else {
+            panic!("new approval")
+        };
+        append(
+            "d-used",
+            EventKind::GateDecision,
+            "gate:irreversible_grant:d-used".into(),
+            json!({"point": "irreversible_grant", "decision": "allow",
+                "consumed_human_event": event, "approves_dispatch_id": "d-old"}),
+        );
+        append(
+            "d-used",
+            EventKind::DispatchStarted,
+            "dispatch_started:d-used".into(),
+            json!({"dispatch_id": "d-used"}),
+        );
+        drop(conn);
+        let view = json_of(&db, &format!("show {id} --json"));
+        assert_eq!(view["gate_request"]["repeat"], json!(true));
+        assert_eq!(view["irreversible_repeat"], json!(true));
+        let before = written(&db, id);
+        let (code, _, err) = run_args(&db, &a(), &format!("approve {id} {flags}"));
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert!(err.contains("pass --repeat"), "{err}");
+        assert_eq!(written(&db, id), before);
+        let line = format!("approve {id} {flags} --repeat --all-cwd");
+        let (code, out, err) = run_args(&db, &cdir("cwd-b"), &line);
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(
+            out,
+            format!("approved task {id} (irreversible) — re-queued\n")
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn show_json_gate_request_for_each_block_kind() {
+        let base = json!({"point": "", "dispatch_id": D1, "reason": "rule says ask",
+            "by": "file", "repeat": false});
+        for (point, extra, flags) in kinds() {
+            let (home, db, id) = asked_task(&format!("f527-json-{point}"), point, &extra);
+            let mut want = base.clone();
+            want["point"] = json!(point);
+            if point == "irreversible" {
+                for (key, value) in [
+                    ("tool", json!("bash")),
+                    ("action", json!("git_push")),
+                    ("command", json!("git push origin topic")),
+                    ("approvable", json!(true)),
+                    ("command_sha256", json!(sha('a'))),
+                ] {
+                    want[key] = value;
+                }
+            }
+            let before = written(&db, id);
+            assert_eq!(gate_request_of(&db, id), want, "{point}");
+            assert_eq!(written(&db, id), before, "show writes nothing");
+            // The other views do not carry it.
+            let list = json_of(&db, "list --json");
+            assert!(list[0].get("gate_request").is_none() && list[0]["id"] == id);
+            let plain = ok(&db, &format!("show {id}"));
+            assert!(!plain.contains("gate_request") && !plain.contains("rule says ask"));
+            // What the JSON names is what approve accepts; afterwards the field is gone.
+            let (code, _, err) = run_args(&db, &a(), &format!("approve {id} {flags}"));
+            assert_eq!(code, ExitCode::Clean, "{point}: {err}");
+            let view = json_of(&db, &format!("show {id} --json"));
+            assert!(view.get("gate_request").is_none(), "{point}: {view}");
+            let _ = fs::remove_dir_all(&home);
+        }
+        // A block no supervisor row asked for has no request to show.
+        let (home, db, id) = blocked_with(
+            "f527-json-forged",
+            &a(),
+            &gate_reason("dispatch", D1),
+            false,
+        );
+        let view = json_of(&db, &format!("show {id} --json"));
+        assert!(view.get("gate_request").is_none(), "{view}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The object is a fixed list of keys: nothing else of the payload gets out, whatever
+    /// the row carries.
+    #[test]
+    fn show_json_gate_request_is_a_fixed_list_of_keys() {
+        let keys = |v: &Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
+        let common = ["by", "dispatch_id", "point", "reason", "repeat"];
+        let extra_noise = json!({
+            "consumed_human_event": 7, "retained_result": true, "gate_decision": "need_human",
+            "invalid_irreversible_request": true, "retained_accept_dispatch_id": "x",
+            "approves_dispatch_id": "x", "human": false, "spec": "payload-marker",
+            "env": {"TOKEN": "payload-marker"}, "stdout": "payload-marker", "zzz": "payload-marker",
+        });
+        for (point, extra, _) in kinds() {
+            let mut extra = extra.clone();
+            for (key, value) in extra_noise.as_object().unwrap() {
+                extra[key] = value.clone();
+            }
+            if point != "irreversible" {
+                // Irreversible-only fields on another point stay in the store.
+                for (key, value) in push("payload-marker", &sha('c')).as_object().unwrap() {
+                    extra[key] = value.clone();
+                }
+            }
+            let (home, db, id) = asked_task(&format!("f527-keys-{point}"), point, &extra);
+            let out = ok(&db, &format!("show {id} --json"));
+            let got = serde_json::from_str::<Value>(&out).unwrap()["gate_request"].clone();
+            let mut want: Vec<&str> = common.to_vec();
+            if point == "irreversible" {
+                want.extend(["action", "approvable", "command", "command_sha256", "tool"]);
+                want.sort_unstable();
+            }
+            assert_eq!(keys(&got), want, "{point}");
+            assert!(!out.contains("payload-marker"), "{point}: {out}");
+            let _ = fs::remove_dir_all(&home);
+        }
+        // Not approvable: the reason replaces the digest, and no other key appears.
+        let mut extra = push("git push origin topic", &sha('a'));
+        extra["approvable"] = json!(false);
+        extra["unapprovable_reason"] = json!("unproven");
+        let (home, db, id) = asked_task("f527-keys-no", "irreversible", &extra);
+        let got = gate_request_of(&db, id);
+        let want = [
+            "action",
+            "approvable",
+            "by",
+            "command",
+            "dispatch_id",
+            "point",
+            "reason",
+            "repeat",
+            "tool",
+            "unapprovable_reason",
+        ];
+        assert_eq!(keys(&got), want);
+        assert_eq!(
+            (&got["approvable"], &got["unapprovable_reason"]),
+            (&json!(false), &json!("unproven"))
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Hostile and awkward stored text: the output is one line of valid JSON, each string is
+    /// the stored value as the redactor shows it, and a command the redactor changes is
+    /// not approvable and carries no digest.
+    #[test]
+    fn show_json_gate_request_survives_hostile_values() {
+        let mut known = std::collections::HashMap::new();
+        known.insert("TASKS_SECRET".to_string(), SECRET.to_string());
+        let r = SecretRedactor::new(&known);
+        let long = format!("git push origin \"q\" 'r' \\ {}", "ab ".repeat(200));
+        let long = long[..512].trim_end().to_string() + "z";
+        let long = format!("{:z<512}", long);
+        assert_eq!(long.len(), 512);
+        let cases = [
+            ("quotes", long.as_str(), true),
+            (
+                "plain",
+                "git push origin \"a b\" \\\\server\\share 'c'",
+                true,
+            ),
+            ("ansi", "git push \u{1b}[31morigin\u{1b}[0m topic", false),
+            ("control", "git push\torigin\r\ntopic\u{0}\u{7f}", false),
+            ("bidi", "git push origin \u{202e}cipot\u{200b}\u{ad}", false),
+            (
+                "secret",
+                "git push https://x:tasks-secret-value-p1b@host/r",
+                false,
+            ),
+        ];
+        for (name, command, verbatim) in cases {
+            let mut extra = push(command, &sha('a'));
+            extra["reason"] = json!(format!("ask \"{command}\" \\ \u{1b}[2J"));
+            extra["by"] = json!("gate\u{7}\u{202e}\"id\"");
+            extra["action"] = json!("git\u{1b}[1m_push");
+            let (home, db, id) =
+                asked_task(&format!("f527-hostile-{name}"), "irreversible", &extra);
+            let out = ok(&db, &format!("show {id} --json"));
+            assert_eq!(out.trim_end().lines().count(), 1, "{name}");
+            assert!(
+                !out.contains(SECRET) && !out.contains('\u{1b}'),
+                "{name}: {out}"
+            );
+            let got = serde_json::from_str::<Value>(&out).unwrap()["gate_request"].clone();
+            for key in ["reason", "by", "action", "command"] {
+                let stored = extra[key].as_str().unwrap();
+                assert_eq!(got[key], json!(r.one_line_safe(stored)), "{name} {key}");
+            }
+            assert_eq!(got["command"] == json!(command), verbatim, "{name}");
+            assert_eq!(got["approvable"], json!(verbatim), "{name}");
+            if verbatim {
+                assert_eq!(got["command_sha256"], json!(sha('a')), "{name}");
+            } else {
+                assert!(got.get("command_sha256").is_none(), "{name}: {got}");
+                let why = "command_not_safe_to_display_verbatim";
+                assert_eq!(got["unapprovable_reason"], json!(why), "{name}");
+                // Approve agrees with what the JSON said, with the names or without.
+                let flags = format!("--expect-request {D1} --expect-sha {}", sha('a'));
+                for flags in [flags.as_str(), ""] {
+                    let before = written(&db, id);
+                    let (code, _, err) = run_args(&db, &a(), &format!("approve {id} {flags}"));
+                    assert_eq!(code, ExitCode::TaskFailed, "{name}");
+                    assert!(err.contains("not approvable"), "{name}: {err}");
+                    assert_eq!(written(&db, id), before, "{name}");
+                }
+            }
+            let _ = fs::remove_dir_all(&home);
+        }
+        // Fields of the wrong type are shown as absent, never passed through.
+        let extra = json!({"reason": {"x": "payload-marker"}, "by": ["payload-marker"], "tool": 7,
+            "action": null, "command": {"c": "payload-marker"}, "approvable": "yes",
+            "command_sha256": 5});
+        let (home, db, id) = asked_task("f527-types", "irreversible", &extra);
+        let out = ok(&db, &format!("show {id} --json"));
+        assert!(!out.contains("payload-marker"), "{out}");
+        let got = serde_json::from_str::<Value>(&out).unwrap()["gate_request"].clone();
+        let null = Value::Null;
+        for key in ["reason", "by", "tool", "action", "command"] {
+            assert_eq!(got[key], null, "{key}");
+        }
+        assert_eq!(got["approvable"], json!(false));
+        assert!(got.get("command_sha256").is_none(), "{got}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Seeded random request rows (seed 0x527, 120 rows): whatever text a row carries, the
+    /// object holds only the fixed keys, every string is the redactor's view of the stored
+    /// one, no registered or pattern secret gets out, and a command the redactor changed is
+    /// not approvable and has no digest.
+    #[test]
+    fn show_json_gate_request_random_rows_never_leak() {
+        let mut known = std::collections::HashMap::new();
+        known.insert("TASKS_SECRET".to_string(), SECRET.to_string());
+        let r = SecretRedactor::new(&known);
+        let token = ghp();
+        let parts = [
+            SECRET,
+            token.as_str(),
+            "\u{1b}[31m",
+            "\u{202e}",
+            "\u{200b}",
+            "\u{ad}",
+            "\0",
+            "\n",
+            "\r",
+            "\t",
+            "\u{e0061}",
+            "\u{600}",
+            "\u{605}",
+            "\u{e9}",
+            "\"",
+            "\\",
+            "'",
+            " ",
+            "  ",
+            "git",
+            "push",
+            "origin",
+            "topic",
+            "--force",
+            "=",
+            ":",
+            "/",
+            "{",
+            "}",
+            "password=",
+        ];
+        let mut seed: u64 = 0x527;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let home = temp_home("f527-random");
+        let db = home.join("sessions.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        chela_context::store::ensure_schema(&conn).unwrap();
+        drop(conn);
+        let allowed = [
+            "action",
+            "approvable",
+            "by",
+            "command",
+            "command_sha256",
+            "dispatch_id",
+            "point",
+            "reason",
+            "repeat",
+            "tool",
+            "unapprovable_reason",
+        ];
+        let (mut rows, mut changed, mut masked) = (0, 0, 0);
+        for n in 0..120 {
+            let text = |next: &mut dyn FnMut(usize) -> usize| {
+                let words = 1 + next(6);
+                (0..words)
+                    .map(|_| parts[next(parts.len())])
+                    .collect::<String>()
+            };
+            let mut extra = push(&text(&mut next), &sha('a'));
+            for key in [
+                "reason",
+                "by",
+                "tool",
+                "action",
+                "unapprovable_reason",
+                "stdout",
+            ] {
+                extra[key] = json!(text(&mut next));
+            }
+            extra["approvable"] = json!(next(4) != 0);
+            let mut conn = rusqlite::Connection::open(&db).unwrap();
+            let mut l = Ledger::new(&mut conn, &SystemClock);
+            let id = sub(&mut l, &a(), &format!("key-{n}"), "{}");
+            let lease = l
+                .lease_next(&a(), "q", "worker:b", 600_000)
+                .unwrap()
+                .unwrap()
+                .lease;
+            l.block(&lease, &gate_reason("irreversible", D1)).unwrap();
+            drop(conn);
+            ask(&db, id, "irreversible", D1, &extra);
+            let out = ok(&db, &format!("show {id} --json"));
+            assert!(
+                !out.contains(SECRET) && !out.contains(&token),
+                "row {n}: {out}"
+            );
+            let got = serde_json::from_str::<Value>(&out).unwrap()["gate_request"].clone();
+            for (key, value) in got.as_object().unwrap() {
+                assert!(allowed.contains(&key.as_str()), "row {n}: {key}");
+                if let (Some(shown), Some(stored)) = (value.as_str(), extra[key].as_str()) {
+                    if key != "unapprovable_reason" && key != "command_sha256" {
+                        assert_eq!(shown, r.one_line_safe(stored), "row {n} {key}");
+                    }
+                    masked += usize::from(stored.contains(SECRET) || stored.contains(&token));
+                }
+            }
+            let verbatim = got["command"] == extra["command"];
+            changed += usize::from(!verbatim);
+            if !verbatim || extra["approvable"] != true || extra["tool"] != "bash" {
+                assert_eq!(got["approvable"], json!(false), "row {n}");
+                assert!(got.get("command_sha256").is_none(), "row {n}: {got}");
+            } else {
+                assert_eq!(got["command_sha256"], json!(sha('a')), "row {n}");
+            }
+            rows += 1;
+        }
+        // The generator did reach both sides: rows with a changed command, and masked secrets.
+        assert!(
+            rows == 120 && changed > 30 && changed < 120 && masked > 30,
+            "{changed} {masked}"
+        );
+        let _ = fs::remove_dir_all(&home);
     }
 }

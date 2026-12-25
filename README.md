@@ -883,12 +883,21 @@ chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]
 (never create, write or lock it). `list` prints `id status attempt/max batch dedupe_key age`, newest first (default 50);
 `show` adds the spec, the result and the events. Only tasks submitted from this directory
 (canonical path) are visible unless `--all-cwd`. A lease token or an event payload is never
-printed, and every printed string goes through the display redactor. A store without a
+printed, and every printed string goes through the display redactor. The one exception is
+`gate_request` in `show --json`, present only while the task is blocked on a request a
+supervisor gate asked a human about: `point` (`dispatch`, `accept` or `irreversible`),
+`dispatch_id`, `reason` and `by` (the rule's reason and the gate that asked) and `repeat`;
+an irreversible request adds `tool`, `action`, `command`, `approvable` and either
+`command_sha256` (the full digest, only when approvable) or `unapprovable_reason`. These are a
+fixed list of fields of that one ledger row, each string through the redactor, and nothing
+else of the payload; a field that is missing or not text is `null`. `approvable` is what
+`tasks approve` itself would answer, so a command the redactor would change is shown changed,
+with `approvable: false` and no digest. A store without a
 ledger prints `no task ledger in <path>`: exit 0 for `list` (`[]` with `--json`), 1 for `show`.
 Any other failure (unreadable cwd, half-present ledger, a read or write error) exits non-zero
 with the failing step and its redacted cause on stderr.
 
-`chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat]` and `chela tasks deny <id> [--reason TEXT]
+`chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256]]` and `chela tasks deny <id> [--reason TEXT]
 [--actor NAME] [--all-cwd]` open the store read-write (no schema creation) and act on a task
 blocked at a gate point (`awaiting_approval:gate:<point>:<dispatch_id>`, where `<point>`
 is `dispatch`, `accept`, or `irreversible`). They record one human `gate_decision` ledger event
@@ -908,6 +917,20 @@ Resolving a saved Accept result uses no attempt (it is given back as `unblock` d
 A denial of the latest gate block fails the task
 with `gate_denied:human:<reason>` without launching a worker. Any other status or blocked
 reason is refused with no write. Irreversible approval authorizes one exact command in a later dispatch.
+
+`approve --expect-request <dispatch_id>` approves only the request that was read: the value
+is the `dispatch_id` of `gate_request` (32 lowercase hex characters), and an irreversible
+request also needs `--expect-sha <command_sha256>` (64 lowercase hex characters; refused for
+any other point, and an irreversible request is refused without it). When the task is by now
+blocked on another request, or queued after another one, nothing is written, the task stays
+as it is, and the command prints `the request changed; read it again with chela tasks show
+<id>` and exits 1. The values are compared with the ones the human event is written from,
+and with these flags the event and the re-queue are each written only while the task is still
+blocked with the reason that was read, checked inside the write's own transaction; without
+the flags `approve` works as before. The flags do not tell a `dispatch` block from an
+`accept` block with the same dispatch id, they are refused on `deny` and `cancel`, and a value
+of another shape is a usage error. Repeating them after the same request was approved answers
+`already re-queued`.
 
 `chela tasks cancel <id>` recovers a task stuck in a non-terminal state. It records one
 `X -> cancelled` ledger transition with its event (actor `human:<actor>`, defaulting as for
