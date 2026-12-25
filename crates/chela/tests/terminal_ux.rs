@@ -79,22 +79,37 @@ fn pty_run_typed(
     } else {
         cmd.stdout(child_end).stderr(Stdio::piped());
     }
-    let child = cmd.spawn().expect("spawn chela");
-    master.write_all(typed).expect("type into the PTY");
-    let out = child.wait_with_output().unwrap();
-    // SAFETY: the master is a live fd; after the child exited a read must not block.
+    // SAFETY: the master is a live fd; reads never block, so the drain below can poll.
     assert_eq!(
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
         0
     );
-    let (mut seen, mut chunk) = (Vec::new(), [0u8; 4096]);
-    loop {
-        match master.read(&mut chunk) {
-            Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            _ => break,
-        }
-    }
+    let child = cmd.spawn().expect("spawn chela");
+    master.write_all(typed).expect("type into the PTY");
+    // Drain the PTY while the child runs: a full PTY buffer would block a chatty child.
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = {
+        let (done, mut master) = (done.clone(), master.try_clone().expect("clone the master"));
+        std::thread::spawn(move || {
+            let (mut seen, mut chunk) = (Vec::new(), [0u8; 4096]);
+            loop {
+                match master.read(&mut chunk) {
+                    Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if done.load(std::sync::atomic::Ordering::SeqCst) {
+                            break seen;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    _ => break seen,
+                }
+            }
+        })
+    };
+    let out = child.wait_with_output().unwrap();
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let seen = reader.join().expect("PTY reader");
     drop(slave);
     let piped = if on_stderr { out.stdout } else { out.stderr };
     (
@@ -896,6 +911,199 @@ mod bash_notice {
         let (_, _, stderr) =
             super::pty_run(s.command(&CHAT_TEXT, true).env_remove(MARKER), false, false);
         assert!(!stderr.contains("runs sandboxed"), "{stderr}");
+    }
+
+    // ---- chela#465 round 1 ----
+
+    /// One Anthropic SSE reply: a `bash` call of `command` (`Some`), else the text `done`.
+    fn reply(command: Option<&str>) -> String {
+        let (block, delta, stop) = match command {
+            Some(command) => {
+                let input = serde_json::json!({ "command": command }).to_string();
+                (
+                    r#"{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}"#.to_string(),
+                    serde_json::json!({"type":"input_json_delta","partial_json":input}),
+                    "tool_use",
+                )
+            }
+            None => (
+                r#"{"type":"text","text":""}"#.to_string(),
+                serde_json::json!({"type":"text_delta","text":"done"}),
+                "end_turn",
+            ),
+        };
+        let usage = r#""usage":{"input_tokens":5,"output_tokens":1}"#;
+        let start = format!(
+            r#"{{"type":"message_start","message":{{"id":"m","type":"message","role":"assistant","content":[],"model":"mock","stop_reason":null,"stop_sequence":null,{usage}}}}}"#
+        );
+        let events = [
+            ("message_start", start),
+            (
+                "content_block_start",
+                format!(r#"{{"type":"content_block_start","index":0,"content_block":{block}}}"#),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({"type":"content_block_delta","index":0,"delta":delta})
+                    .to_string(),
+            ),
+            (
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":0}"#.to_string(),
+            ),
+            (
+                "message_delta",
+                format!(
+                    r#"{{"type":"message_delta","delta":{{"stop_reason":"{stop}","stop_sequence":null}},{usage}}}"#
+                ),
+            ),
+            ("message_stop", r#"{"type":"message_stop"}"#.to_string()),
+        ];
+        let lines = events.map(|(name, data)| format!("event: {name}\ndata: {data}\n\n"));
+        lines.concat()
+    }
+
+    /// A provider whose first answer asks for one `bash` call of `command`; once a tool result
+    /// came back it answers with text.
+    fn bash_provider(command: String) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 8192]);
+                let body = loop {
+                    let Ok(n) = stream.read(&mut chunk) else {
+                        break None;
+                    };
+                    if n == 0 {
+                        break None;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let len = head.to_lowercase().lines().find_map(|l| {
+                        l.strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse().ok())
+                    });
+                    if body.len() >= len.unwrap_or(0) {
+                        break Some(body.to_string());
+                    }
+                };
+                let Some(body) = body else { continue };
+                let asked = (!body.contains(r#""type":"tool_result""#)).then_some(command.as_str());
+                let head =
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close";
+                let _ = write!(stream, "{head}\r\n\r\n{}", reply(asked));
+            }
+        });
+        url
+    }
+
+    fn private(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    /// A-M1: a chela-tui chat under the active default runs its bash calls confined: a write
+    /// inside the work folder works, a write outside it is refused and nothing is created there.
+    #[cfg(unix)]
+    #[test]
+    fn a_defaulted_chat_confines_the_bash_it_runs() {
+        use std::io::Write;
+        let s = Sandbox::new();
+        let outside = s.path("home/escape.txt");
+        let command = format!("echo in > inside.txt; echo x > '{}'", outside.display());
+        let provider = bash_provider(command);
+        let mut cmd = s.command(&CHAT_JSON, true);
+        cmd.env(MARKER, "1")
+            .env("ANTHROPIC_BASE_URL", &provider)
+            .env("CHELA_AUTH_BACKOFF_SECS", "0,0,0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"run the check\n/exit\n").unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        let events = events_of(&out);
+        let start = start(&events);
+        let text = String::from_utf8_lossy(&out.stdout);
+        if start["confinement_active"] != true {
+            // A host that cannot confine drops the default: covered by the drop tests.
+            assert!(start.get("sandbox").is_none(), "{start}");
+            return;
+        }
+        assert_eq!(start["sandbox_default"], true, "{start}");
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        // The command text is echoed in events, so the files are the evidence.
+        assert!(s.path("ws/inside.txt").exists(), "no write inside: {text}");
+        assert!(
+            !outside.exists(),
+            "bash wrote outside the work folder: {text}"
+        );
+        s.assert_no_secret(&out);
+    }
+
+    /// B-M1: stream-json with a terminal on stdin and stdout but no TUI marker is not a
+    /// terminal chat: today's run (the notice, the bash call denied, exit 2).
+    #[cfg(unix)]
+    #[test]
+    fn stream_json_on_a_terminal_without_the_marker_gets_no_default() {
+        let s = Sandbox::new();
+        let provider = bash_provider("echo hi".to_string());
+        let mut cmd = s.command(&CHAT_JSON, true);
+        cmd.env("ANTHROPIC_BASE_URL", &provider)
+            .env("CHELA_AUTH_BACKOFF_SECS", "0,0,0");
+        let typed = b"run the check\n/exit\n";
+        let (code, stdout, stderr) = super::pty_run_typed(&mut cmd, false, true, typed);
+        let events: Vec<serde_json::Value> = stdout
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert_eq!(code, Some(2), "{stdout}\n{stderr}");
+        assert!(!stdout.contains("sandbox_default"), "{stdout}");
+        let start = start(&events);
+        assert!(start.get("sandbox").is_none(), "{start}");
+        assert_eq!(start["bash"], "off", "{start}");
+        assert_eq!(notices(&events)[0]["message"], format!("{OFF} {TURN_ON}"));
+        assert!(!stdout.contains(&s.key) && !stderr.contains(&s.key));
+    }
+
+    /// A-M2: a config `sandbox.tmux` socket that the start-up check refuses (unsupported on
+    /// macOS, missing on Linux) drops the default: today's run, the reason in fixed words.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_tmux_socket_drops_the_default() {
+        let s = Sandbox::new();
+        let config = s.path("home/.chela");
+        private(&config);
+        let socket = s.path("tmp/no-such-tmux-socket");
+        let body = serde_json::json!({"sandbox": {"tmux": socket}}).to_string();
+        std::fs::write(config.join("config.json"), body).unwrap();
+        let out = s
+            .command(&CHAT_JSON, true)
+            .env(MARKER, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let events = events(&out);
+        assert!(defaults(&events).is_empty(), "{events:#?}");
+        let start = start(&events);
+        assert!(start.get("sandbox").is_none(), "{start}");
+        assert_eq!(start["confinement_active"], false, "{start}");
+        let found = notices(&events);
+        assert_eq!(found.len(), 1, "{events:#?}");
+        let why = "the sandbox.tmux socket cannot be granted here";
+        assert_eq!(found[0]["message"], format!("{OFF} {COULD_NOT}: {why}."));
+        s.assert_no_secret(&out);
     }
 }
 

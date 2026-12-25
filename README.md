@@ -174,13 +174,19 @@ and is given no `--sandbox` and no `--policy` runs under `workspace-write` (chel
 in one start-up line (`this chat runs sandboxed (workspace-write): …`), and `process_start`
 carries `"sandbox":"workspace-write","sandbox_default":true`. Commands may then write only inside
 the work folder, and on macOS they have no network and cannot read the home directory outside
-the work folder. To opt out, start with `--sandbox danger-full-access` or `--policy allow-all`.
+the work folder. To opt out, start with `--sandbox danger-full-access` or `--policy allow-all`:
+`--sandbox danger-full-access` turns the default off, but commands then stay refused as without
+it; only `--policy allow-all` gives unconfined commands. A policy override of
+`headless.bash-capability` (the committed file or `CHELA_POLICY_OVERRIDE`) does not turn the
+default off: under it commands stay confined.
 Where that sandbox cannot start (Windows, no user namespaces or no trusted `sandbox-exec`, a
-credential inside the work folder, a secrets config that failed to load), the default is
+credential inside the work folder, a secrets config that failed to load, a `sandbox.tmux` socket
+that the start-up check of `--sandbox workspace-write` refuses), the default is
 dropped: the run is the same as without it, and the startup notice says why
 (`Could not start the sandbox: <reason>`). Like a config preset, the default leaves `/orchestrate`
-on, and sub-agents of the chat get the same preset. `-p`, plain stream-json, framed sessions,
-orchestrate and the supervisor never get it.
+on, and sub-agents of the chat get the same preset. `-p`, stream-json without the `chela-tui`
+marker (also on a terminal), framed sessions, `--proactive --unattended`, orchestrate and the
+supervisor never get it.
 Operator verify commands (`verify_commands` and `test_after_edit`) run outside the sandbox,
 even with a confining preset. They receive no provider API keys; `GH_TOKEN`/`GITHUB_TOKEN` are
 passed so a verify command can run `gh`.

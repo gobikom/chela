@@ -601,10 +601,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     unconfined; it is not a statement that a write outside the work folder will succeed.
     `sandbox` (chela#465, omitted when none) is the preset the executor runs commands under:
     `--sandbox`, else `sandbox.preset`, else the terminal-chat default; `sandbox_default: true`
-    (omitted when false) marks the default, which applies only to a plain REPL on a terminal or
-    a chela-tui child (`CHELA_TERMINAL_CHAT=1`) with credentials and no `--sandbox`, `--policy`
-    or config preset, and only when confinement is active (otherwise it is dropped and neither
-    key is written). One helper resolves the preset for the executor, `resolve_sandbox` and the
+    (omitted when false) marks the default, which applies only to a plain REPL on a terminal
+    (text output) or a chela-tui child (`CHELA_TERMINAL_CHAT=1`), never `--unattended`, with
+    credentials and no `--sandbox`, `--policy` or config preset, and only when confinement is
+    active and a configured `sandbox.tmux` socket passes the start-up check (otherwise it is
+    dropped and neither key is written). One helper resolves the preset for the executor, `resolve_sandbox` and the
     sub-agent ceiling; `/orchestrate` treats the default like a config preset (not restricted).
     `bash` (chela#510: `off` | `confined` | `unconfined`, omitted when not known) is the
     policy engine's own answer to whether commands can run and whether they run confined,

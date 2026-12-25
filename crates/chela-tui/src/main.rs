@@ -4341,6 +4341,11 @@ mod queue_tests {
                 serde_json::json!({"type":"process_start","model":"m"}),
                 "denied by policy. Start again with: chela-tui --model m --sandbox workspace-write",
             ),
+            // A config `danger-full-access` confines nothing: `--sandbox workspace-write` still helps.
+            (
+                serde_json::json!({"type":"process_start","model":"m","sandbox":"danger-full-access"}),
+                "denied by policy. Start again with: chela-tui --model m --sandbox workspace-write",
+            ),
         ] {
             let mut app = new_app(true);
             assert!(!app.sandboxed);

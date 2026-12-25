@@ -196,7 +196,7 @@ pub struct Live {
     pub agent_defs: Vec<Listed>,
     pub agent_runs: Vec<AgentRun>,
     pub unconfined: &'static str,
-    /// chela#465: `process_start.sandbox` names a preset (given, configured or chela's
+    /// chela#465: `process_start.sandbox` names a confining preset (given, configured or chela's
     /// terminal-chat default), so the closing hint must not suggest `--sandbox`.
     pub sandboxed: bool,
     pub work: crate::ledger::Reads, // #469: the work panel's Tasks and MCP tabs
@@ -637,7 +637,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.skills = start_list(&v, "skills");
             live.agent_defs = start_list(&v, "agents");
             live.agent_runs.clear();
-            live.sandboxed = v["sandbox"].is_string();
+            live.sandboxed = matches!(v["sandbox"].as_str(), Some("read-only" | "workspace-write"));
             // #468: what the resolved policy does with commands (README, `process_start`).
             let open = v["bash_override"] == true && v["confinement_active"] != true;
             live.unconfined = match (v["policy"] == "allow-all", open) {
