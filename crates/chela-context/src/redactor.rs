@@ -279,10 +279,19 @@ fn opener_pairs() -> &'static [bool] {
 }
 
 /// chela#485: whether the folded text before a break ends in a token byte that, with the
-/// first byte after the break (line breaks and terminal sequences skipped), can begin a
-/// credential opener: `g` + `\n` + `hp_…`, which [`open_credential_start`] (two bytes at
-/// least) does not see.
-fn lone_opener(fold: &str, text: &str, mut j: usize, bel: bool, memo: &mut [Memo; 2]) -> bool {
+/// first byte after the break (line breaks, terminal sequences and the chars the folded form
+/// deletes skipped), can begin a credential opener: `g` + `\n` + `hp_…`, which
+/// [`open_credential_start`] (two bytes at least) does not see. `next` keeps the last skip
+/// (from, to): a break inside a run already skipped reuses it, so a run of breaks is read
+/// once, not once a break (PR #566 review I1).
+fn lone_opener(
+    fold: &str,
+    text: &str,
+    j: usize,
+    bel: bool,
+    memo: &mut [Memo; 2],
+    next: &mut Option<(usize, usize)>,
+) -> bool {
     let b = text.as_bytes();
     let Some(&x) = fold.as_bytes().last() else {
         return false;
@@ -290,17 +299,25 @@ fn lone_opener(fold: &str, text: &str, mut j: usize, bel: bool, memo: &mut [Memo
     if !(x.is_ascii_alphanumeric() || matches!(x, b'_' | b'-')) {
         return false;
     }
-    while j < b.len() {
-        if let Some((len, _)) = sequence_len(b, j, bel, memo) {
-            j += len;
-            continue;
+    let at = match *next {
+        Some((from, to)) if from <= j && j <= to => to,
+        _ => {
+            let mut k = j;
+            while k < b.len() {
+                if let Some((len, _)) = sequence_len(b, k, bel, memo) {
+                    k += len;
+                    continue;
+                }
+                match text[k..].chars().next() {
+                    Some(c) if is_break(c) || !joined_keeps(c) => k += c.len_utf8(),
+                    _ => break,
+                }
+            }
+            *next = Some((j, k));
+            k
         }
-        match text[j..].chars().next() {
-            Some(c) if is_break(c) => j += c.len_utf8(),
-            _ => return opener_pairs()[usize::from(x) << 8 | usize::from(b[j])],
-        }
-    }
-    false
+    };
+    at < b.len() && opener_pairs()[usize::from(x) << 8 | usize::from(b[at])]
 }
 
 /// chela#485: whether a BEL follows a DCS/SOS/PM/APC introducer (ESC `P` `X` `^` `_` or its
@@ -490,12 +507,20 @@ struct FoldScan {
 const OPEN_SEQUENCE_MAX: usize = 4096;
 
 impl FoldScan {
+    /// A scan that ends DCS/SOS/PM/APC at BEL too.
+    fn bel() -> Self {
+        Self {
+            bel: true,
+            ..Self::default()
+        }
+    }
+
     /// Read `text` from where the last call stopped up to `upto` (a sequence may run past
     /// it). With `hold`, stop before a sequence that `text` ends inside of, unless more than
     /// [`OPEN_SEQUENCE_MAX`] bytes follow it, and return where it starts.
     fn run(&mut self, text: &str, upto: usize, all_breaks: bool, hold: bool) -> Option<usize> {
         let b = text.as_bytes();
-        let mut memo = [None; 2];
+        let (mut memo, mut next) = ([None; 2], None);
         let (f, mut open) = (&mut self.f, self.open);
         let mut i = self.pos;
         let mut stop = None;
@@ -529,8 +554,9 @@ impl FoldScan {
                             start.is_some()
                         }
                         || {
+                            let at = i + c.len_utf8();
                             let lone =
-                                lone_opener(&f.text, text, i + c.len_utf8(), self.bel, &mut memo);
+                                lone_opener(&f.text, text, at, self.bel, &mut memo, &mut next);
                             f.lone_joins |= lone;
                             lone && self.lone
                         };
@@ -891,11 +917,16 @@ impl SecretRedactor {
     /// whose shapes are added to the others' (joining can also break a match up).
     fn fold_spans_on(&self, text: &str, found: Option<&[Span]>) -> Vec<Span> {
         let (mut spans, lone) = self.fold_spans_read(text, found, false, false);
+        let mut lone_bel = false;
         if bel_after_string_introducer(text) {
-            spans.extend(self.fold_spans_read(text, found, true, false).0);
+            let (more, seen) = self.fold_spans_read(text, found, true, false);
+            spans.extend(more);
+            lone_bel = seen;
         }
-        if lone {
-            spans.extend(self.fold_spans_read(text, found, false, true).0);
+        for (bel, seen) in [(false, lone), (true, lone_bel)] {
+            if seen {
+                spans.extend(self.fold_spans_read(text, found, bel, true).0);
+            }
         }
         spans
     }
@@ -1524,6 +1555,11 @@ pub struct StreamingRedactor {
     /// an incomplete credential only (`opener`) and all of them (`known`).
     opener: FoldScan,
     known: FoldScan,
+    /// chela#485 (PR #566 review M1): the `opener` and `known` forms with DCS/SOS/PM/APC
+    /// ended at BEL too, so what the one-shot's BEL reading joins is held as well (the known
+    /// one read only when values are registered).
+    opener_bel: FoldScan,
+    known_bel: FoldScan,
     /// Each known value as the folded form reads it, built once.
     forms: Arc<Vec<String>>,
 }
@@ -1538,6 +1574,8 @@ impl StreamingRedactor {
             latched: false,
             opener: FoldScan::default(),
             known: FoldScan::default(),
+            opener_bel: FoldScan::bel(),
+            known_bel: FoldScan::bel(),
             forms: Arc::new(
                 redactor
                     .entries
@@ -1573,6 +1611,8 @@ impl StreamingRedactor {
         self.latched = false;
         self.opener = FoldScan::default();
         self.known = FoldScan::default();
+        self.opener_bel = FoldScan::bel();
+        self.known_bel = FoldScan::bel();
     }
 
     /// Add a raw delta; returns the newly safe redacted text, if any.
@@ -1654,13 +1694,23 @@ impl StreamingRedactor {
             }
             scan.trim(keep);
         }
+        // The BEL readings' open sequences start no earlier than the strict ones': a string
+        // with no BEL or ST yet is open in both, from where the strict reading opened it.
+        let known_bel = (!self.forms.is_empty()).then_some((&mut self.known_bel, true));
+        for (scan, all) in std::iter::once((&mut self.opener_bel, false)).chain(known_bel) {
+            scan.run(&self.raw, lines, all, true);
+            scan.trim(keep);
+        }
         let forced = self.opener.forced.filter(|start| *start < end);
         end = forced.unwrap_or(end);
         // What follows the known scan's form (the last, partial line), folded on demand; a
         // form cut short (an open sequence) leaves it empty, so a value there is held.
-        let (raw, known) = (&self.raw, &self.known);
-        let tail = || {
-            let mut scan = FoldScan::default();
+        let raw = &self.raw;
+        let tail = |known: &FoldScan| {
+            let mut scan = FoldScan {
+                bel: known.bel,
+                ..FoldScan::default()
+            };
             if known.pos >= lines {
                 scan.run(&raw[known.pos..], raw.len() - known.pos, true, true);
             }
@@ -1680,14 +1730,20 @@ impl StreamingRedactor {
         for _ in 0..64 {
             end = self.raw[..end].rfind('\n').map_or(0, |at| at + 1);
             let line = end;
-            let (fold, at) = self.opener.before(end);
-            if let Some(open) = open_credential_start(fold) {
-                end = end.min(at[open]);
+            for opener in [&self.opener, &self.opener_bel] {
+                let (fold, at) = opener.before(end);
+                if let Some(open) = open_credential_start(fold) {
+                    end = end.min(at[open]);
+                }
             }
-            let (fold, at) = self.known.before(end);
-            let after = &self.known.f.text[fold.len()..];
-            if let Some(start) = held_value_start(&self.forms, fold, at, after, tail) {
-                end = end.min(start);
+            let bel = (!self.forms.is_empty()).then_some(&self.known_bel);
+            for known in std::iter::once(&self.known).chain(bel) {
+                let (fold, at) = known.before(end);
+                let after = &known.f.text[fold.len()..];
+                if let Some(start) = held_value_start(&self.forms, fold, at, after, || tail(known))
+                {
+                    end = end.min(start);
+                }
             }
             // A cut never falls inside a sequence a line break is part of.
             if let Some(start) = self.opener.sequence_around(end) {
@@ -4693,6 +4749,107 @@ mod tests {
             for (name, out) in all_sinks(&r, plain) {
                 assert!(!out.contains("[REDACTED"), "{name} {plain:?}: {out:?}");
             }
+        }
+    }
+
+    /// chela#485 (PR #566 review M): a char the fold deletes after the break (ZWSP, NUL,
+    /// DEL, BS) does not hide the next line from a one-char opener, and a BEL-ended string
+    /// before that line is read both ways.
+    #[test]
+    fn a_one_char_opener_skips_what_the_fold_deletes() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for sep in [
+            "\n\u{200b}",
+            "\n\u{0}",
+            "\n\u{7f}",
+            "\n\u{8}",
+            "\n\u{1b}_j\u{7}",
+            "\n\u{1b}Pq\u{7}",
+        ] {
+            let text = format!("x g{sep}hp_{J18}{K20} y");
+            assert_hidden_everywhere(&r, &text, &format!("{J18}{K20}"));
+        }
+    }
+
+    /// chela#485 (PR #566 review I1): a run of line breaks after a word costs one pass, not
+    /// one per break: one-shot and streamed text with 40k breaks in a row cost about what
+    /// main's sinks cost (b27ddb40: seconds against milliseconds).
+    #[test]
+    fn a_run_of_breaks_costs_one_pass() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let mut failed = Vec::new();
+        for unit in ["\n", "\r\n", "\u{1b}[0m\n"] {
+            for lead in ["g", "running"] {
+                let text = format!("{lead}{}hp_x hello world", unit.repeat(40_000));
+                for (sink, f) in [
+                    (
+                        "display",
+                        SecretRedactor::redact_for_display as fn(&_, &_) -> _,
+                    ),
+                    ("display_safe", SecretRedactor::display_safe),
+                ] {
+                    let verdict = within_ratio(
+                        || {
+                            std::hint::black_box(f(&r, &text));
+                        },
+                        // Main's sink: its rules alone.
+                        || {
+                            std::hint::black_box(only_rules(Only::Main, || f(&r, &text)));
+                        },
+                        10.0,
+                        std::time::Duration::from_secs(30),
+                    );
+                    if let Err(why) = verdict {
+                        failed.push(format!("{sink} {lead} {unit:?}: {why}"));
+                    }
+                }
+            }
+        }
+        let text = format!("running{}hello world\n", "\n".repeat(4_000));
+        let verdict = within_ratio(
+            || {
+                std::hint::black_box(stream(&r, &text, 64));
+            },
+            || only_rules(Only::Main, || stream_reference(&r, &text, 64)),
+            6.0,
+            std::time::Duration::from_secs(30),
+        );
+        if let Err(why) = verdict {
+            failed.push(format!("stream: {why}"));
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// chela#485 (PR #566 review M1): the stream holds a known value split by a BEL-ended
+    /// string after a break, as the one-shot BEL reading hides it.
+    #[test]
+    fn streaming_holds_a_value_split_by_a_bel_ended_string() {
+        let value = "Zq7XkP9mWb2LtR4sQ8";
+        let r = SecretRedactor::new(&secrets(&[("MY_KEY", value)]));
+        let text = format!(
+            "x {}\n\u{1b}_k\u{7}{}\u{1b}\\ ok\nend\n",
+            &value[..10],
+            &value[10..]
+        );
+        let one_shot = r.redact_for_display(&text);
+        assert!(!one_shot.contains(&value[..6]), "{one_shot:?}");
+        for delta in [1, 2, 3, 5, 8] {
+            let out = stream(&r, &text, delta);
+            assert!(!out.contains(&value[..6]), "{delta}: {out:?}");
+        }
+    }
+
+    /// chela#485 (PR #566 review M1): a token the one-shot's BEL reading joins across a line
+    /// break (`gl` + break + a BEL-ended APC + `pat-…`) is held by the stream as well.
+    #[test]
+    fn streaming_holds_a_token_split_by_a_bel_ended_string() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let text = "ggl\u{b}\n\u{1b}_k\u{7}pat-YWVJvYuX\u{1b}_a\u{7}b\u{1b}\\\u{1b}(umSCk8r9cd\u{85}\nHh$ ";
+        let one_shot = r.redact_for_display(text);
+        assert!(!one_shot.contains("YWVJvY"), "{one_shot:?}");
+        for delta in [1, 3, 17, 4096] {
+            let out = stream(&r, text, delta);
+            assert!(!out.contains("YWVJvY"), "{delta}: {out:?}");
         }
     }
 

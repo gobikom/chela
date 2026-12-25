@@ -6,10 +6,12 @@
 # last line cuts the text after a forced sequence. chela-transport (text.rs): the goal/AC
 # width cut keeps a marker whole. chela (main.rs, session_mode.rs): task_start.prompt is
 # redacted before the cut, /goal is shown through display_safe, the model_switch event and
-# result names are redacted and made one line (model_switch_event). Measured with
-# scripts/loc-gate.sh on origin/main 861cc414 plus this change: chela-context 13281 to
-# 13398, chela-transport 11653 to 11655, chela 28105 to 28152.
+# result names are redacted and made one line (model_switch_event). Review round 1 (PR
+# #566): lone_opener skips a break run once (cached skip), the stream holds on the BEL
+# reading too (opener_bel, known_bel), task_start.prompt uses redact_for_display_json.
+# Measured with scripts/loc-gate.sh on origin/main 861cc414 plus this change:
+# chela-context 13281 to 13453, chela-transport 11653 to 11655, chela 28105 to 28154.
 [budgets]
-chela-context = 117
+chela-context = 172
 chela-transport = 2
-chela = 47
+chela = 49

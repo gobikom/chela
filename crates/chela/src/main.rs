@@ -12716,7 +12716,9 @@ fn truncate_prompt(
     if !log_prompts {
         return (None, false);
     }
-    let prompt = redactor.redact_for_display(prompt);
+    // PR #566 review: a prompt may carry JSON (pasted tool output), so its escaped
+    // spellings of a value are masked too.
+    let prompt = redactor.redact_for_display_json(prompt);
     if prompt.chars().count() <= PROMPT_LOG_LIMIT {
         return (Some(prompt), false);
     }
@@ -18920,6 +18922,23 @@ truncated-stream gap"
             "{}",
             &out[lead.len()..]
         );
+    }
+
+    /// chela#485 (PR #566 review): a JSON-escaped spelling of a value in the logged prompt
+    /// (`\u0072` for `r`, `\n` inside it) is masked as well.
+    #[test]
+    fn truncate_prompt_masks_json_escaped_values() {
+        let value = "Zq9vLm3Xr7Wp2Ks8Tn4";
+        let redactor = chela_context::redactor::SecretRedactor::new(
+            &std::collections::HashMap::from([("DB_PASS".to_string(), value.to_string())]),
+        );
+        for spelled in ["Zq9vLm3X\\u00727Wp2Ks8Tn4", "Zq9vLm3X\\nr7Wp2Ks8Tn4"] {
+            let prompt = format!("{{\"out\":\"{spelled}\"}}");
+            let (Some(out), false) = truncate_prompt(&prompt, true, &redactor) else {
+                panic!("short prompt");
+            };
+            assert!(!out.contains("Zq9vLm"), "{out}");
+        }
     }
 
     #[test]
