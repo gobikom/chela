@@ -19,7 +19,9 @@
 //! gap for the caller that names the request it read: the names are compared with the values
 //! the human event is then written from, and both writes go through
 //! `Ledger::while_blocked_on`, so each happens only while the row is still blocked with the
-//! reason that was read, checked under the write lock. A mismatch writes nothing.
+//! reason that was read, checked under the write lock. A mismatch writes nothing (`the request
+//! changed`); a task that moves on after the allow was recorded is not re-queued and gets
+//! its own line (`approved the named request, but the task had already moved on`).
 //! A first human verdict wins: a conflicting later verdict is refused with no write.
 //! A verdict is accepted only for a block a supervisor `need_human` gate decision asked for
 //! (same point and dispatch id); a worker-forged block is refused with no write.
@@ -338,13 +340,25 @@ pub(crate) fn first_human_decision(
     point: &str,
     dispatch_id: &str,
 ) -> Option<&'static str> {
+    first_human(rows, point, dispatch_id).map(|(verdict, _)| verdict)
+}
+
+/// [`first_human_decision`] with the `command_sha256` that verdict row carries.
+fn first_human(
+    rows: &[ledger::PayloadEventRow],
+    point: &str,
+    dispatch_id: &str,
+) -> Option<(&'static str, Value)> {
     rows.iter().find_map(|row| {
-        let p: Value = serde_json::from_str(&row.payload_json).ok()?;
+        let mut p: Value = serde_json::from_str(&row.payload_json).ok()?;
         (p["human"] == true && p["point"] == point && p["approves_dispatch_id"] == dispatch_id)
-            .then(|| match p["decision"].as_str() {
-                Some("allow") => "allow",
-                Some("deny") => "deny",
-                _ => "malformed",
+            .then(|| {
+                let verdict = match p["decision"].as_str() {
+                    Some("allow") => "allow",
+                    Some("deny") => "deny",
+                    _ => "malformed",
+                };
+                (verdict, p["command_sha256"].take())
             })
     })
 }
@@ -641,7 +655,7 @@ fn run_decision(
     let read_verdict = |ledger: &Ledger<'_>| {
         ledger
             .events_for(id, EventKind::GateDecision)
-            .map(|rows| first_human_decision(&rows, point, dispatch_id))
+            .map(|rows| first_human(&rows, point, dispatch_id))
     };
     let existing = match read_verdict(&ledger) {
         Ok(existing) => existing,
@@ -653,7 +667,7 @@ fn run_decision(
             return ExitCode::TaskFailed;
         }
     };
-    if let Some(existing) = existing {
+    if let Some((existing, recorded_sha)) = existing {
         if existing != decision {
             say(
                 err,
@@ -661,6 +675,12 @@ fn run_decision(
                     "chela tasks: a human {existing} verdict for dispatch {dispatch_id} is already recorded; refusing to record {decision}"
                 ),
             );
+            return ExitCode::TaskFailed;
+        }
+        // chela#527: the verdict found here must carry the digest that was named.
+        let named = expect.and_then(|(_, sha)| sha.as_deref());
+        if named.is_some_and(|sha| recorded_sha != sha) {
+            say(err, &changed);
             return ExitCode::TaskFailed;
         }
     } else {
@@ -729,7 +749,7 @@ fn run_decision(
                         return ExitCode::TaskFailed;
                     }
                 };
-                let recorded = recorded.unwrap_or("malformed");
+                let recorded = recorded.map_or("malformed", |(verdict, _)| verdict);
                 if recorded != decision {
                     say(
                         err,
@@ -761,9 +781,12 @@ fn run_decision(
             from: TaskStatus::Queued,
             to: TaskStatus::Queued,
         }) => format!("{verb} task {id} ({point}) — already re-queued"),
-        // The pinned handle refused: the task is blocked on another request by now.
+        // The pinned handle refused: the task is no longer blocked on the named request. Its
+        // allow is in the ledger by now (this run's or an earlier one), so this is not the
+        // refusal that wrote nothing and it has its own line.
         Err(LedgerError::InvalidTransition { .. }) if expect.is_some() => {
-            say(err, &changed);
+            let msg = format!("chela tasks: approved the named request, but the task had already moved on; nothing was re-queued — read it again with chela tasks show {id}");
+            say(err, &msg);
             return ExitCode::TaskFailed;
         }
         Err(e) => {
@@ -3768,17 +3791,29 @@ mod tests {
         (ledger::get(&conn, id).unwrap().unwrap(), rows)
     }
 
+    fn changed_line(id: i64) -> String {
+        format!("chela tasks: the request changed; read it again with chela tasks show {id}\n")
+    }
+
+    /// The line of an approve whose named request has its allow recorded while the task was
+    /// not re-queued.
+    fn moved_on_line(id: i64) -> String {
+        format!("chela tasks: approved the named request, but the task had already moved on; nothing was re-queued — read it again with chela tasks show {id}\n")
+    }
+
     /// `line` is refused as a changed request: exit 1, the one fixed line, nothing written,
-    /// the task as it was.
+    /// the task as it was. The same with each other flag of `approve` added: none of them
+    /// switches the names off.
     fn refused_as_changed(db: &Path, id: i64, line: &str) {
         let before = written(db, id);
-        let (code, out, err) = run_args(db, &a(), line);
-        assert_eq!(code, ExitCode::TaskFailed, "{line}: {out}");
-        assert!(out.is_empty(), "{line}: {out}");
-        let want =
-            format!("chela tasks: the request changed; read it again with chela tasks show {id}\n");
-        assert_eq!(err, want, "{line}");
-        assert_eq!(written(db, id), before, "{line}: something was written");
+        for with in ["", " --repeat", " --all-cwd", " --actor x"] {
+            let line = format!("{line}{with}");
+            let (code, out, err) = run_args(db, &a(), &line);
+            assert_eq!(code, ExitCode::TaskFailed, "{line}: {out}");
+            assert!(out.is_empty(), "{line}: {out}");
+            assert_eq!(err, changed_line(id), "{line}");
+            assert_eq!(written(db, id), before, "{line}: something was written");
+        }
     }
 
     fn gate_request_of(db: &Path, id: i64) -> Value {
@@ -4121,18 +4156,35 @@ mod tests {
                 .unwrap()
                 .execute_batch(&trigger)
                 .unwrap();
+            let before = written(&db, id).1;
             let (code, out, err) = run_args(&db, &a(), &format!("approve {id}{flags}"));
-            let row = written(&db, id).0;
+            let (row, mut after) = written(&db, id);
             assert_eq!(
                 row.reason.as_deref(),
                 Some(moved.as_str()),
                 "the trigger ran"
             );
             if pinned {
+                // Not the refusal that wrote nothing: its own line, and the ledger holds
+                // exactly one new row, the allow for the request that was named.
                 assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""));
-                assert!(err.contains("the request changed"), "{err}");
+                assert_eq!(err, moved_on_line(id));
                 assert_eq!(row.status, TaskStatus::Blocked);
                 assert_eq!(transition_names(&db, id).last().unwrap(), "blocked");
+                let new = after.pop().unwrap().1;
+                assert_eq!(after, before, "one new row");
+                assert!(
+                    new.starts_with(&format!("gate:human:dispatch:{D1}|"))
+                        && new.ends_with("|blocked"),
+                    "{new}"
+                );
+                let events = gate_events(&db, id);
+                assert_eq!(events.len(), 1);
+                let p: Value = serde_json::from_str(&events[0].2).unwrap();
+                assert_eq!(
+                    (&p["decision"], &p["approves_dispatch_id"]),
+                    (&json!("allow"), &json!(D1))
+                );
             } else {
                 assert_eq!(code, ExitCode::Clean, "{err}");
                 assert_eq!(row.status, TaskStatus::Queued);
@@ -4232,8 +4284,159 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
+    /// One store per round: `line` runs while another connection holds the write lock with
+    /// the task row changed by `moved` (the `SET` of an `UPDATE`) and not yet committed, so
+    /// the approve reads the old row and then waits for the lock at its first write.
+    /// `check` runs on every round and answers whether the approve did read the old row,
+    /// which shows in its answer. The lock is held longer round by round until one did, so
+    /// a round that proves less is never taken for the proof, and a run where none did fails.
+    fn approve_while_a_move_is_held(
+        name: &str,
+        seed: &dyn Fn(&Path, i64),
+        moved: &str,
+        line: &str,
+        check: &dyn Fn(&Path, i64, (ExitCode, String, String), Vec<(i64, String)>) -> bool,
+    ) {
+        let cwd = a();
+        for hold_ms in [0, 2, 10, 50, 250, 1000, 3000] {
+            let (home, db, id) = asked_task(&format!("{name}-{hold_ms}"), "dispatch", &json!({}));
+            seed(&db, id);
+            let before = written(&db, id).1;
+            let holder = rusqlite::Connection::open(&db).unwrap();
+            holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let sql = format!("UPDATE ledger_tasks SET {moved} WHERE id=?1");
+            assert_eq!(holder.execute(&sql, [id]).unwrap(), 1);
+            let line = format!("approve {id} {line}");
+            let (started, has_started) = std::sync::mpsc::channel();
+            let answer = std::thread::scope(|s| {
+                let approve = s.spawn(|| {
+                    started.send(()).unwrap();
+                    run_args(&db, &cwd, &line)
+                });
+                has_started.recv().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+                holder.execute_batch("COMMIT").unwrap();
+                approve.join().unwrap()
+            });
+            let read_the_old_row = check(&db, id, answer, before);
+            let _ = fs::remove_dir_all(&home);
+            if read_the_old_row {
+                return;
+            }
+        }
+        panic!("{name}: no round where the approve read the row before the move was committed");
+    }
+
+    /// The pin on the append, against a real lock. The task leaves `blocked` with its reason
+    /// kept (a cancel), or keeps `blocked` with another reason, between the approve's reads
+    /// and its event: no event is written either way. An approve that read the row only after
+    /// the move answers `not blocked on a gate approval`, which tells the two orders apart.
+    #[test]
+    fn a_pinned_approve_that_waited_for_the_lock_writes_no_event() {
+        for (name, moved) in [
+            ("f527-held-status", "status='cancelled'"),
+            ("f527-held-reason", "reason='awaiting_review'"),
+        ] {
+            let line = format!("--expect-request {D1}");
+            approve_while_a_move_is_held(name, &|_, _| {}, moved, &line, &|db, id, got, before| {
+                let (code, out, err) = got;
+                assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""), "{err}");
+                let (row, after) = written(db, id);
+                assert_eq!(after, before, "{name}: an event was written: {err}");
+                assert_ne!(row.status, TaskStatus::Queued, "{name}");
+                let late = format!("chela tasks: task {id} is not blocked on a gate approval\n");
+                assert!(err == changed_line(id) || err == late, "{name}: {err}");
+                err == changed_line(id)
+            });
+        }
+    }
+
+    /// The pin on the idempotent path (chela#527 review): the task is approved for D1 and
+    /// queued when the approve reads it, and blocked on D2 by the time the approve takes the
+    /// lock for its re-queue. The D2 block is not re-queued and nothing is written; the
+    /// answer says the allow for D1 is recorded. Read after the move, it is the plain refusal.
+    #[test]
+    fn a_pinned_approve_of_a_queued_task_does_not_requeue_a_later_block() {
+        let moved = format!("status='blocked', reason='{}'", gate_reason("dispatch", D2));
+        let seed = |db: &Path, id: i64| {
+            let (code, _, err) = run_args(db, &a(), &format!("approve {id}"));
+            assert_eq!(code, ExitCode::Clean, "{err}");
+            assert_eq!(written(db, id).0.status, TaskStatus::Queued);
+            ask(db, id, "dispatch", D2, &json!({}));
+        };
+        let line = format!("--expect-request {D1}");
+        approve_while_a_move_is_held(
+            "f527-held-idem",
+            &seed,
+            &moved,
+            &line,
+            &|db, id, got, before| {
+                let (code, out, err) = got;
+                assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""), "{err}");
+                let (row, after) = written(db, id);
+                assert_eq!(after, before, "nothing is written: {err}");
+                assert_eq!(row.status, TaskStatus::Blocked, "{err}");
+                assert_eq!(row.reason, Some(gate_reason("dispatch", D2)));
+                assert!(err == moved_on_line(id) || err == changed_line(id), "{err}");
+                err == moved_on_line(id)
+            },
+        );
+    }
+
+    /// `--expect-sha` against a verdict that is already recorded: the digest of that allow is
+    /// compared too. Two request rows for one point and dispatch id (the supervisor cannot
+    /// write that; the second is put in under another key) where the allow carries the first
+    /// row's digest and the latest row another: neither digest reports success.
+    #[test]
+    fn expect_sha_is_compared_with_the_recorded_allow() {
+        let extra = push("git push origin topic", &sha('a'));
+        let (home, db, id) = asked_task("f527-recorded", "irreversible", &extra);
+        let named = |c| format!("approve {id} --expect-request {D1} --expect-sha {}", sha(c));
+        let (code, _, err) = run_args(&db, &a(), &named('a'));
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        let mut second = push("git push origin other", &sha('b'));
+        for (key, value) in [
+            ("point", "irreversible"),
+            ("decision", "need_human"),
+            ("dispatch_id", D1),
+        ] {
+            second[key] = json!(value);
+        }
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        let key = format!("gate:irreversible:{D1}:again");
+        Ledger::new(&mut conn, &SystemClock)
+            .append_event(
+                id,
+                EventKind::GateDecision,
+                &second.to_string(),
+                Some(D1),
+                &key,
+                "supervisor",
+            )
+            .unwrap();
+        assert_eq!(
+            gate_request_of(&db, id),
+            Value::Null,
+            "queued: no request shown"
+        );
+        // Queued with the allow for digest a: b is the latest row's digest, not the allow's.
+        refused_as_changed(&db, id, &named('b'));
+        refused_as_changed(&db, id, &named('a'));
+        // The same when the verdict is recorded and the task still blocked.
+        conn.execute("UPDATE ledger_tasks SET status='blocked' WHERE id=?1", [id])
+            .unwrap();
+        assert_eq!(gate_request_of(&db, id)["command_sha256"], json!(sha('b')));
+        refused_as_changed(&db, id, &named('b'));
+        refused_as_changed(&db, id, &named('a'));
+        assert_eq!(written(&db, id).0.status, TaskStatus::Blocked);
+        assert_eq!(gate_events(&db, id).len(), 1);
+        let _ = fs::remove_dir_all(&home);
+    }
+
     /// Two approves at once, one naming the request and one naming another: whatever the
     /// order, the stale one writes nothing and exactly one allow, for the named request, exists.
+    /// This is a test of the comparison (the task never moves under the stale ones); the pin
+    /// is tested by the lock tests above and by the trigger test.
     #[test]
     fn concurrent_approves_record_only_the_named_request() {
         let cwd = a();
@@ -4602,7 +4805,7 @@ mod tests {
             "tool",
             "unapprovable_reason",
         ];
-        let (mut rows, mut changed, mut masked) = (0, 0, 0);
+        let (mut rows, mut changed, mut masked, mut approvable) = (0, 0, 0, 0);
         for n in 0..120 {
             let text = |next: &mut dyn FnMut(usize) -> usize| {
                 let words = 1 + next(6);
@@ -4622,6 +4825,11 @@ mod tests {
                 extra[key] = json!(text(&mut next));
             }
             extra["approvable"] = json!(next(4) != 0);
+            // Every second row keeps the one tool an approval is given for, so the random
+            // rows reach the approvable arm as well.
+            if next(2) == 0 {
+                extra["tool"] = json!("bash");
+            }
             let mut conn = rusqlite::Connection::open(&db).unwrap();
             let mut l = Ledger::new(&mut conn, &SystemClock);
             let id = sub(&mut l, &a(), &format!("key-{n}"), "{}");
@@ -4654,14 +4862,18 @@ mod tests {
                 assert_eq!(got["approvable"], json!(false), "row {n}");
                 assert!(got.get("command_sha256").is_none(), "row {n}: {got}");
             } else {
+                assert_eq!(got["approvable"], json!(true), "row {n}");
                 assert_eq!(got["command_sha256"], json!(sha('a')), "row {n}");
+                assert!(got.get("unapprovable_reason").is_none(), "row {n}: {got}");
+                approvable += 1;
             }
             rows += 1;
         }
-        // The generator did reach both sides: rows with a changed command, and masked secrets.
+        // The generator did reach every side: rows with a changed command, masked secrets,
+        // and rows that came out approvable with their digest.
         assert!(
-            rows == 120 && changed > 30 && changed < 120 && masked > 30,
-            "{changed} {masked}"
+            rows == 120 && changed > 30 && changed < 120 && masked > 30 && approvable > 8,
+            "{changed} {masked} {approvable}"
         );
         let _ = fs::remove_dir_all(&home);
     }

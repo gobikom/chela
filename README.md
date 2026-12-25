@@ -922,15 +922,22 @@ reason is refused with no write. Irreversible approval authorizes one exact comm
 is the `dispatch_id` of `gate_request` (32 lowercase hex characters), and an irreversible
 request also needs `--expect-sha <command_sha256>` (64 lowercase hex characters; refused for
 any other point, and an irreversible request is refused without it). When the task is by now
-blocked on another request, or queued after another one, nothing is written, the task stays
-as it is, and the command prints `the request changed; read it again with chela tasks show
-<id>` and exits 1. The values are compared with the ones the human event is written from,
+blocked on another request, or queued after another one, the command refuses: it prints
+`the request changed; read it again with chela tasks show <id>` and exits 1, and this
+refusal writes nothing and leaves the task as it is. The values are compared with the ones the human event is written from,
 and with these flags the event and the re-queue are each written only while the task is still
 blocked with the reason that was read, checked inside the write's own transaction; without
-the flags `approve` works as before. The flags do not tell a `dispatch` block from an
+the flags `approve` works as before. The event and the re-queue are two transactions. If the
+task moves on between them, the allow for the named request is in the ledger (written by this
+command, or found already recorded) but the task is not re-queued, and the command prints
+`approved the named request, but the task had already moved on; nothing was re-queued — read
+it again with chela tasks show <id>` and exits 1: the exit code is the same as the refusal's,
+the line tells them apart. A ledger error at the re-queue (`could not unblock the task: …`, for
+example a live lease) leaves the recorded allow in place as well. The flags do not tell a `dispatch` block from an
 `accept` block with the same dispatch id, they are refused on `deny` and `cancel`, and a value
 of another shape is a usage error. Repeating them after the same request was approved answers
-`already re-queued`.
+`already re-queued`; there `--expect-sha` is also compared with the digest of the recorded
+allow, and another digest is the refusal.
 
 `chela tasks cancel <id>` recovers a task stuck in a non-terminal state. It records one
 `X -> cancelled` ledger transition with its event (actor `human:<actor>`, defaulting as for

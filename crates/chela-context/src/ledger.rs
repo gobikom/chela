@@ -1261,7 +1261,7 @@ struct Step<'s> {
     /// `None`: the row's lease owner.
     actor: Option<&'s str>,
     detail: Option<&'s str>,
-    /// An extra `AND ...` fragment for the `UPDATE`'s `WHERE`; only `cancel_checked` sets it.
+    /// An extra `AND ...` fragment for the `UPDATE`'s `WHERE` (`cancel_checked`, pinned `unblock`).
     guard: Option<&'static str>,
 }
 
