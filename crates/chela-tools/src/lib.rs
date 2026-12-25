@@ -3907,6 +3907,9 @@ pub struct AnthropicRuntimeClient {
     /// every path that drops the subprocess (`reload_credentials`, `reset_conversation`,
     /// `rollback_failed_turn`) and advanced only after a turn succeeds.
     seen_through: Option<u64>,
+    /// chela#536: the live agent subprocess has been handed this turn's skill. Reset on the
+    /// turn's first request and whenever the subprocess is spawned.
+    skill_delivered: bool,
     /// chela#869 R1: sent requests that failed before a response, until the runtime drains them.
     failed_calls: Vec<FailedCall>,
     /// chela#1088: `Some` when the credential came from `--auth subscription`. A reload then
@@ -4104,6 +4107,7 @@ impl AnthropicRuntimeClient {
             bridge: None,
             session: None,
             seen_through: None,
+            skill_delivered: false,
             subscription_oauth: None,
         })
     }
@@ -4432,10 +4436,23 @@ impl ApiClient for AnthropicRuntimeClient {
                 eprintln!("{line}");
             }
 
+            // chela#536: this turn's skill rides the user frame, after the replay block. The
+            // subprocess keeps what it is sent, so it gets the skill once per turn: on the
+            // turn's first request, and again whenever the subprocess was just (re)spawned.
+            if needs_spawn || request.turn_skill.as_ref().is_some_and(|s| s.first_request) {
+                self.skill_delivered = false;
+            }
+            let skill = request
+                .turn_skill
+                .as_ref()
+                .filter(|_| !self.skill_delivered)
+                .map(|skill| skill.text.as_str());
+            self.skill_delivered |= skill.is_some();
+            let preamble = agent_turn_preamble(replay.block.as_deref(), skill);
             let s = session.as_mut().unwrap();
             let turn = block_on_interruptible(
                 &self.runtime,
-                s.send_turn(&request, &mut bridge, replay.block.as_deref()),
+                s.send_turn(&request, &mut bridge, preamble.as_deref()),
             );
             // chela#869 R6/R7: the HTTP path's rule, on the subprocess — see
             // `AgentSession::take_turn_failed_calls` for when a failed turn's calls count.
@@ -4962,6 +4979,34 @@ fn agent_system_prompt(request: &ApiRequest) -> Option<String> {
         })
 }
 
+/// chela#536: the system sections a per-request provider sends: `system_prompt`, then the
+/// turn's skill context as the last section. The `agent/` spawn prompt never calls this:
+/// its subprocess keeps the system prompt it was spawned with, so the skill rides the
+/// turn's user frame instead (`agent_turn_preamble`).
+fn request_system_sections(request: &ApiRequest) -> Vec<String> {
+    let mut sections = request.system_prompt.clone();
+    sections.extend(request.turn_skill.as_ref().map(|skill| skill.text.clone()));
+    sections
+}
+
+/// chela#536: the scope line that leads a skill frame on the `agent/` path. The subprocess
+/// keeps every frame in its own history, so without it a skill would go on applying to later
+/// messages.
+const AGENT_SKILL_SCOPE: &str = "[chela] The skill below applies to this message only. \
+     Skill instructions from earlier messages no longer apply unless loaded again.";
+
+/// chela#536: what an `agent/` turn prepends to its user message: the replay block
+/// (chela#1374) then this turn's skill as a scoped, delimited block, either may be absent.
+/// With no skill the bytes are the replay block alone, as before.
+fn agent_turn_preamble(replay: Option<&str>, skill: Option<&str>) -> Option<String> {
+    let skill =
+        skill.map(|text| format!("{AGENT_SKILL_SCOPE}\n<skill_context>\n{text}\n</skill_context>"));
+    match (replay, skill) {
+        (Some(replay), Some(skill)) => Some(format!("{replay}\n\n{skill}")),
+        (replay, skill) => skill.or_else(|| replay.map(str::to_owned)),
+    }
+}
+
 /// chela#174: the per-request tail text every per-request provider sends:
 /// `task_state`, then the cached `ledger_block`, joined by a blank line (either
 /// may be absent). One helper so all three providers emit the same bytes the
@@ -5070,7 +5115,7 @@ fn build_anthropic_request(
     tools: Vec<ToolDefinition>,
     allowed_tools: &BTreeSet<String>,
 ) -> MessageRequest {
-    let system = build_cached_system_prompt(&request.system_prompt);
+    let system = build_cached_system_prompt(&request_system_sections(request));
     let mut msg_request = MessageRequest {
         model: model.to_string(),
         max_tokens: max_output_tokens,
@@ -5435,7 +5480,7 @@ impl ApiClient for OpenAIRuntimeClient {
         sink: &mut dyn chela_kernel::LiveSink,
     ) -> Result<StreamOutcome, RuntimeError> {
         // chela#560 (C2): strip the internal boundary marker before joining.
-        let system = join_system_sections(&request.system_prompt);
+        let system = join_system_sections(&request_system_sections(&request));
 
         let (tools, builtin_count, unprojected_bytes) =
             assemble_tool_definitions(&self.allowed_tools, &self.extra_tools);
@@ -5555,7 +5600,7 @@ impl ChatGptCodexRuntimeClient {
         request: &ApiRequest,
     ) -> chela_providers::responses_api::ResponsesApiRequest {
         // chela#560 (C2): strip the internal boundary marker before joining.
-        let system = join_system_sections(&request.system_prompt);
+        let system = join_system_sections(&request_system_sections(request));
 
         let mut tools: Vec<ToolDefinition> =
             tool_specs_for_allowed_tools(Some(&self.allowed_tools))
@@ -5890,6 +5935,7 @@ mod unfinished_warning_tests {
                     system_prompt: vec!["provider test".to_string()],
                     task_state: None,
                     ledger_block: None,
+                    turn_skill: None,
                     messages: vec![ConversationMessage::user_text("hello")],
                 },
                 &mut sink,
@@ -5930,6 +5976,7 @@ mod unfinished_warning_tests {
             system_prompt: vec!["provider test".to_string()],
             task_state: None,
             ledger_block: None,
+            turn_skill: None,
             messages: vec![ConversationMessage::user_text("hello")],
         };
         chela_providers::codex_auth::push_pending_warning_for_test("fake grok warning");
@@ -6649,6 +6696,7 @@ mod tests {
             system_prompt: vec!["sys".to_string()],
             task_state: Some("[ ] AC1".to_string()),
             ledger_block: None,
+            turn_skill: None,
             messages: vec![chela_kernel::ConversationMessage::user_text("hi")],
         };
         let primary = codex_client().build_request(&request);
@@ -6684,6 +6732,7 @@ mod tests {
             system_prompt: vec!["sys".to_string()],
             task_state: Some("[ ] AC1".to_string()),
             ledger_block: None,
+            turn_skill: None,
             messages: vec![chela_kernel::ConversationMessage::user_text("hi")],
         };
         let built = codex.build_request(&request);
@@ -7208,6 +7257,7 @@ mod tests {
             system_prompt: vec!["base".into()],
             task_state: None,
             ledger_block: None,
+            turn_skill: None,
             messages: vec![chela_kernel::ConversationMessage::user_text("run a tool")],
         };
         let error = client
@@ -7227,6 +7277,7 @@ mod tests {
             ],
             task_state: Some("[ ] AC1".into()),
             ledger_block: None,
+            turn_skill: None,
             messages: vec![],
         };
         let system =
@@ -7260,6 +7311,7 @@ mod tests {
             ],
             task_state: Some("[ ] AC1".into()),
             ledger_block: Some(block.to_string()),
+            turn_skill: None,
             messages: vec![],
         };
         let system =
@@ -7268,6 +7320,138 @@ mod tests {
         assert!(!system.contains("chela ledger digest"), "{system}");
         assert!(!system.contains("blocked=1"), "{system}");
         assert!(!system.contains(block), "{system}");
+    }
+
+    /// chela#536 T1/T6: the `agent/` spawn-time system prompt never carries a turn's skill.
+    /// `stream_live` computes it once per turn, ahead of the spawn-or-respawn branch, so a
+    /// respawn on a skill turn is covered by the same call.
+    #[test]
+    fn agent_system_prompt_excludes_turn_skill() {
+        let mut request = chela_kernel::conversation::ApiRequest {
+            system_prompt: vec!["base".into()],
+            task_state: Some("[ ] AC1".into()),
+            ledger_block: None,
+            turn_skill: Some(chela_kernel::TurnSkill {
+                text: "SKILL-TEXT".into(),
+                first_request: true,
+            }),
+            messages: vec![],
+        };
+        let with = super::agent_system_prompt(&request).expect("system");
+        assert!(!with.contains("SKILL-TEXT"), "{with}");
+        request.turn_skill = None;
+        assert_eq!(super::agent_system_prompt(&request), Some(with));
+    }
+
+    /// chela#536 T2/T3: the skill rides the user frame after the replay block, as a scoped,
+    /// delimited block; absent a skill the preamble is the replay block alone, byte for byte.
+    #[test]
+    fn agent_turn_preamble_orders_replay_then_scoped_skill() {
+        let scope = "[chela] The skill below applies to this message only. Skill instructions \
+                     from earlier messages no longer apply unless loaded again.";
+        let block = format!("{scope}\n<skill_context>\nskill\n</skill_context>");
+        assert_eq!(super::agent_turn_preamble(None, None), None);
+        assert_eq!(
+            super::agent_turn_preamble(Some("replay"), None).as_deref(),
+            Some("replay")
+        );
+        assert_eq!(
+            super::agent_turn_preamble(None, Some("skill")),
+            Some(block.clone())
+        );
+        assert_eq!(
+            super::agent_turn_preamble(Some("replay"), Some("skill")),
+            Some(format!("replay\n\n{block}"))
+        );
+    }
+
+    /// chela#536 T4: every per-request provider sends the skill as the LAST system section.
+    /// With no per-turn section after it (no recall, retry hint or attachment note) that is
+    /// the very bytes the old `system_prompt.push(skill)` produced; with one, the section
+    /// now comes first and the skill last (`skill_is_the_last_section_after_turn_sections`).
+    #[test]
+    fn per_request_providers_send_the_skill_as_the_last_system_section() {
+        let old_shape = chela_kernel::conversation::ApiRequest {
+            system_prompt: vec![
+                "base".into(),
+                chela_kernel::SYSTEM_PROMPT_DYNAMIC_BOUNDARY.into(),
+                "env".into(),
+                "SKILL-TEXT".into(),
+            ],
+            task_state: None,
+            ledger_block: None,
+            turn_skill: None,
+            messages: vec![chela_kernel::ConversationMessage::user_text("hi")],
+        };
+        let mut new_shape = old_shape.clone();
+        new_shape.system_prompt.pop();
+        new_shape.turn_skill = Some(chela_kernel::TurnSkill {
+            text: "SKILL-TEXT".into(),
+            first_request: true,
+        });
+
+        assert_eq!(
+            super::request_system_sections(&new_shape),
+            old_shape.system_prompt
+        );
+        let wire = |r: &chela_kernel::conversation::ApiRequest| {
+            serde_json::to_value(super::build_anthropic_request(
+                r,
+                "m",
+                64,
+                vec![],
+                &BTreeSet::new(),
+            ))
+            .unwrap()
+        };
+        assert_eq!(wire(&new_shape), wire(&old_shape), "anthropic");
+        assert_eq!(
+            super::join_system_sections(&super::request_system_sections(&new_shape)),
+            super::join_system_sections(&old_shape.system_prompt),
+            "openai-compatible and codex join"
+        );
+        let codex = super::ChatGptCodexRuntimeClient::new_from_client(
+            chela_providers::responses_api::ResponsesApiClient::new(
+                chela_providers::Credential::new("test-token"),
+                "acct".to_string(),
+            ),
+            "codex-5",
+            LoopConfig::default(),
+            BTreeSet::new(),
+        )
+        .expect("local client construction cannot fail");
+        assert_eq!(
+            codex.build_request(&new_shape).input,
+            codex.build_request(&old_shape).input,
+            "codex"
+        );
+    }
+
+    /// chela#536: with per-turn sections present (retry hint here), the order changes on
+    /// purpose: those sections first, the skill last.
+    #[test]
+    fn skill_is_the_last_section_after_turn_sections() {
+        let request = chela_kernel::conversation::ApiRequest {
+            system_prompt: vec![
+                "base".into(),
+                "[chela] This turn is being retried after a transient error.".into(),
+            ],
+            task_state: None,
+            ledger_block: None,
+            turn_skill: Some(chela_kernel::TurnSkill {
+                text: "SKILL-TEXT".into(),
+                first_request: false,
+            }),
+            messages: vec![],
+        };
+        assert_eq!(
+            super::request_system_sections(&request),
+            [
+                "base",
+                "[chela] This turn is being retried after a transient error.",
+                "SKILL-TEXT"
+            ]
+        );
     }
 
     /// chela#174 T2: every per-request provider (Anthropic, OpenAI-compatible,
@@ -7282,6 +7466,7 @@ mod tests {
             system_prompt: vec!["sys".to_string()],
             task_state: Some("[ ] AC1".to_string()),
             ledger_block: Some(block.to_string()),
+            turn_skill: None,
             messages: vec![chela_kernel::ConversationMessage::user_text("hi")],
         };
         let want = format!("[ ] AC1\n\n{block}");
@@ -7405,6 +7590,7 @@ mod tests {
             system_prompt: vec!["sys".to_string()],
             task_state: Some("[ ] AC1".to_string()),
             ledger_block: Some(block.to_string()),
+            turn_skill: None,
             messages: vec![chela_kernel::ConversationMessage::user_text("hi")],
         };
         let mut client = super::OpenAIRuntimeClient::new_from_client(
@@ -7460,6 +7646,7 @@ mod tests {
             system_prompt: vec!["sys".to_string()],
             task_state: None,
             ledger_block: None,
+            turn_skill: None,
             messages: vec![
                 ConversationMessage::user_text("first"),
                 ConversationMessage::user_text("second"),
@@ -7533,6 +7720,7 @@ mod tests {
             system_prompt: vec!["sys".to_string()],
             task_state: None,
             ledger_block: None,
+            turn_skill: None,
             messages: vec![ConversationMessage::user_text("hi")],
         };
         let tools = vec![chela_providers::ToolDefinition {
@@ -7559,6 +7747,7 @@ mod tests {
             system_prompt: vec!["sys".into()],
             task_state: Some("[ ] AC1".into()),
             ledger_block: None,
+            turn_skill: None,
             messages: history,
         };
         let wire = |r: &chela_kernel::conversation::ApiRequest| {
@@ -7634,6 +7823,7 @@ mod tests {
             ],
             task_state: None,
             ledger_block: None,
+            turn_skill: None,
             messages: vec![
                 ConversationMessage::user_text("hello"),
                 ConversationMessage::assistant(vec![ContentBlock::Text {
@@ -12259,6 +12449,7 @@ mod tests {
                 system_prompt: vec!["provider test".to_string()],
                 task_state: None,
                 ledger_block: None,
+                turn_skill: None,
                 messages: vec![chela_kernel::ConversationMessage::user_text("hello")],
             })
             .expect_err("a stalled error body must fail");

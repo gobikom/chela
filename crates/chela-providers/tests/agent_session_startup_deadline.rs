@@ -94,6 +94,7 @@ async fn run(label: &str, script: &str, deadline: Duration, description: String)
         system_prompt: vec![],
         task_state: None,
         ledger_block: None,
+        turn_skill: None,
         messages: vec![ConversationMessage::user_text("hi")],
     };
     let started = Instant::now();
