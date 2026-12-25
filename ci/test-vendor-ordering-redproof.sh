@@ -205,8 +205,38 @@ JOB_PIN = {"if": "github.event_name != 'pull_request' || github.event.pull_reque
            "needs": None, "strategy": None, "env": None}
 
 
-PR_CODE_NAMES = {"gate-dependency self-test"}
-PR_CODE_RUN = re.compile(r"\bcargo\s+(?!fmt\b)[A-Za-z+]")
+# #164 r550 M1: fail closed. Only these steps, known not to compile or run PR code, may come before
+# the step; any other step before it (a new one, a moved product test, a `uses:` action) is treated
+# as PR code. An allowlisted step's run: may not invoke cargo (only the exact line `cargo --version`)
+# or a $CARGO variable either: `cargo fmt` is aliasable through a `.cargo/config.toml` (r550 I1).
+PRE_VENDOR_STEPS = {
+    'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+    'provision runner',
+    'toolchain',
+    'ensure cargo target cache dir',
+    'cargo cache',
+    'install gate dependencies',
+    'install tmux for the confined-tmux test',
+    'workflow injection gate',
+    'workflow injection self-test',
+    'workflow ref-write gate (chela#713)',
+    'workflow ref-write self-test (chela#713)',
+    'gates-wired self-test',
+    'PR-guard workflow shape self-test (Actions-cost batch)',
+    'runs-on split self-test (CI-HOSTED)',
+    'release workflow shape self-test (chela#272)',
+    'release-publish self-test (chela#272)',
+    'portability summary self-test (chela#164)',
+    'ci-provision self-test (CI-HOSTED)',
+    'ci-test-parts self-test (chela#43)',
+    'claim-drift gate',
+    'claim-drift self-test',
+    'vendored-skills gate',
+    'LOC gate',
+    'LOC gate self-test',
+    'fetch vendored upstreams at their pins',
+}
+CARGO_WORD = re.compile(r"(?<![\w/.-])cargo(?![\w-])|\$\{?CARGO\b")
 
 
 def problems(doc):
@@ -251,16 +281,23 @@ def problems(doc):
         # gate as completely as an `if:` that skips it, and just as invisible to run: text.
         found.append("the 'vendor verify' step carries `continue-on-error: true`: a real failure here would "
                      "not fail the job. Refusing rather than proving something narrower than it claims.")
-    # #164 r503.1: the step must run before any step that compiles or runs PR code. A build.rs
+    # #164 r503.1: the step must run before any step that may compile or run PR code. A build.rs
     # or proc macro could otherwise rewrite vendor/ or BLOBS.sha, or shim `base64`/`sha256sum`
-    # in the runner-writable ~/.cargo/bin first on PATH, before this step reads them. PR code =
-    # any cargo subcommand but fmt, or the gate-dependency self-test (it runs the product tests,
-    # which `cargo build`). G18 of the runs-on split self-test pins the whole job's split.
+    # in the runner-writable ~/.cargo/bin first on PATH, before this step reads them. Every
+    # offending step is named (r550 L2). G18 of the runs-on split self-test pins the whole job.
     steps = [s for s in job.get("steps") or [] if isinstance(s, dict)]
+    offenders = []
     for earlier in steps[:steps.index(step)]:
-        if earlier.get("name") in PR_CODE_NAMES or PR_CODE_RUN.search(str(earlier.get("run", ""))):
-            found.append(f"the 'vendor verify' step runs after {earlier.get('name')!r}, which compiles or "
-                         "runs PR code that can rewrite what the step verifies")
+        label = str(earlier.get("name") or earlier.get("uses"))
+        cargo = [ln.strip() for ln in str(earlier.get("run", "")).splitlines()
+                 if CARGO_WORD.search(ln) and ln.strip() != "cargo --version"]
+        if label not in PRE_VENDOR_STEPS:
+            offenders.append(f"{label!r} (not a known non-build step)")
+        elif cargo:
+            offenders.append(f"{label!r} (runs {cargo[0]!r})")
+    if offenders:
+        found.append("the 'vendor verify' step runs after step(s) that may compile or run PR code, which can "
+                     "rewrite what it verifies: " + "; ".join(offenders))
     run_text = step.get("run")
     if not run_text or not isinstance(run_text, str):
         found.append("the 'vendor verify' step has no run: text to extract")
@@ -312,12 +349,24 @@ MUTATIONS = (
     ("step shell: sh", edit_step("shell", "sh"), "shell"),
     ("step continue-on-error", edit_step("continue-on-error", True), "continue-on-error: true"),
     ("step run: removed", edit_step("run", None), "no run: text"),
-    ("step after cargo clippy (main's order before #164 r503.1)", lambda d: move_after(d, "cargo clippy"),
-     "runs after 'cargo clippy'"),
+    ("step after cargo clippy (main's order before #164 r503.1): clippy named",
+     lambda d: move_after(d, "cargo clippy"), "'cargo clippy' (not a known non-build step)"),
+    ("step after cargo clippy: the gate-dependency self-test named too",
+     lambda d: move_after(d, "cargo clippy"), "'gate-dependency self-test' (not a known non-build step)"),
+    ("step after cargo clippy: cargo fmt named too", lambda d: move_after(d, "cargo clippy"), "'cargo fmt' (not"),
     ("step after the gate-dependency self-test", lambda d: move_after(d, "gate-dependency self-test"),
-     "runs after 'gate-dependency self-test'"),
-    ("a cargo build step inserted first", lambda d: d["jobs"][GATES_JOB]["steps"].insert(
-        0, {"name": "warm", "run": "cargo build -p chela"}), "runs after 'warm'"),
+     "'gate-dependency self-test' (not"),
+    ("a product test moved first", lambda d: d["jobs"][GATES_JOB]["steps"].insert(0, d["jobs"][GATES_JOB]["steps"].pop(
+        [s.get("name") for s in d["jobs"][GATES_JOB]["steps"]].index("auth negative test (AC4)"))),
+     "'auth negative test (AC4)' (not"),
+    ("`cargo --locked build` inserted first", lambda d: d["jobs"][GATES_JOB]["steps"].insert(
+        0, {"name": "warm", "run": "cargo --locked build"}), "'warm' (not"),
+    ("a `uses:` action inserted first", lambda d: d["jobs"][GATES_JOB]["steps"].insert(
+        0, {"uses": "actions-rs/cargo@" + "0" * 40}), "'actions-rs/cargo@"),
+    ("an allowlisted step that runs $CARGO", lambda d: [s.__setitem__("run", "$CARGO -q build") for s in
+     d["jobs"][GATES_JOB]["steps"] if s.get("name") == "claim-drift gate"], "'claim-drift gate' (runs '$CARGO -q build')"),
+    ("an allowlisted step that runs cargo fmt", lambda d: [s.__setitem__("run", "cargo fmt --all --check") for s in
+     d["jobs"][GATES_JOB]["steps"] if s.get("name") == "claim-drift gate"], "'claim-drift gate' (runs 'cargo fmt"),
 )
 for label, edit, expect in MUTATIONS:
     mutated = copy.deepcopy(doc)

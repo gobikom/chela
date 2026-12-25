@@ -83,7 +83,7 @@
 # plain `on:` is the key "on" (so `on:` plus `"on":` is a duplicate), and `074`, `off`, `1e3`, `On`,
 # an explicit tag, a timestamp or a non-string key is refused with a named error (M250-M260).
 # G18 (#164 r503.1) pins that every gate runs before the first step that compiles or runs PR code.
-# Mutations M1-M342 below prove each rule rejects what it should.
+# Mutations M1-M354 below prove each rule rejects what it should.
 # Plain `python3` (not -I: that drops the PYTHONPATH shim of ci/test-gate-dependencies.sh and a
 # user-site PyYAML), with PYTHONSAFEPATH and a first-line sys.path guard so no module is read from
 # the cwd (M274); missing PyYAML fails closed.
@@ -370,16 +370,33 @@ ENV_WRITE_OK = set()  # step names whose `run:` may write GITHUB_ENV / GITHUB_PA
 ENV_WRITE = re.compile(r"GITHUB_(ENV|PATH|OUTPUT|STATE)\b|::(set-env|add-path|set-output|save-state)")
 LR_ACTION = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 CARGO_CMD = re.compile(r"\bcargo\s+(fmt|clippy|check|test)\b|\bscripts/ci-test\.sh\b")
-# G18 (#164 r503.1): in check-gates, every gate and gate self-test runs BEFORE the first step that
-# compiles or runs the PR's crates. A build.rs or proc macro runs as the runner user: it can rewrite
-# the checkout (vendor/, BLOBS.sha, any guarded script), shim a tool in the runner-writable
+# G18 (#164 r503.1, r550): in check-gates, every gate and gate self-test runs BEFORE the first step
+# that may compile or run the PR's crates. A build.rs or proc macro runs as the runner user: it can
+# rewrite the checkout (vendor/, BLOBS.sha, any guarded script), shim a tool in the runner-writable
 # ~/.cargo/bin that is first on PATH, or leave a process running for the later steps of the job.
-# Closed classification: PR_CODE_STEPS are the steps that build (clippy, the product tests that
-# `cargo build`, and the gate-dependency self-test, which runs those tests); AFTER_PR_CODE_OK may sit
-# below them because they decide no verdict. Every other step must sit above the first PR_CODE step,
-# and a step whose run: calls any cargo subcommand but `fmt` must be a PR_CODE step.
+# Closed classification (fail closed, r550 M1): every step is in exactly one of PRE_BOUNDARY (an
+# explicit allowlist of steps known not to build), PR_CODE_STEPS (may build: clippy, the product
+# tests that `cargo build`, the gate-dependency self-test that runs them, and `cargo fmt`, an
+# external subcommand a `.cargo/config.toml` alias can turn into `cargo run`) or AFTER_PR_CODE_OK
+# (decide no verdict). An unclassified step fails. No PRE_BOUNDARY step may follow a step that is
+# not PRE_BOUNDARY. A PRE_BOUNDARY step's run: may not invoke cargo (only the exact line
+# `cargo --version`), use a $CARGO variable, or name a script a PR_CODE step runs.
+PRE_BOUNDARY = {
+    "actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "provision runner", "toolchain",
+    "ensure cargo target cache dir", "cargo cache", "install gate dependencies", "install tmux for the confined-tmux test",
+    "workflow injection gate", "workflow injection self-test", "workflow ref-write gate (chela#713)",
+    "workflow ref-write self-test (chela#713)", "gates-wired self-test",
+    "PR-guard workflow shape self-test (Actions-cost batch)", "runs-on split self-test (CI-HOSTED)",
+    "release workflow shape self-test (chela#272)", "release-publish self-test (chela#272)",
+    "portability summary self-test (chela#164)", "ci-provision self-test (CI-HOSTED)",
+    "ci-test-parts self-test (chela#43)", "claim-drift gate", "claim-drift self-test",
+    "vendored-skills gate", "LOC gate", "LOC gate self-test", "fetch vendored upstreams at their pins",
+    "vendor verify (digest + audit share one BLOBS.sha read \u2014 chela#84)", "vendor audit self-test",
+    "vendor step-ordering red-proof (chela#84)", "local-gates self-test (chela#631)",
+    "ci-target-dir self-test (chela#708)", "prepush-fast self-test", "ci-selftest-scope self-test (batch BCI)",
+}
 PR_CODE_STEPS = {
-    "gate-dependency self-test", "cargo clippy", "auth negative test (AC4)",
+    "cargo fmt", "gate-dependency self-test", "cargo clippy", "auth negative test (AC4)",
     "worker result contract test (chela#412 P1)", "policy headless enforcement test (chela#103 M1b)",
     "orchestrate black-box test (chela#412 Phase 3)", "session-dir CLI contract test (chela#651 P1a)",
     "plan mode end to end (chela#651 P1d)",
@@ -388,7 +405,9 @@ AFTER_PR_CODE_OK = {
     "busy-paste repro script (chela#876, self-skipping)": "self-skips in CI (no CHELA_BIN): runs nothing",
     "LOC baselines drift check (advisory, chela#574)": "advisory; ci/test-local-gates.sh reads it after the gate-dependency self-test",
 }
-CARGO_BUILDS = re.compile(r"\bcargo\s+(?!fmt\b)[A-Za-z+]")
+CARGO_WORD = re.compile(r"(?<![\w/.-])cargo(?![\w-])|\$\{?CARGO\b")
+PRE_CARGO_OK = {"cargo --version"}  # whole lines; a built-in flag no alias can replace
+SCRIPT_WORD = re.compile(r"(?:ci|scripts|tools)/[\w./-]+")
 
 # G12 (chela#371, widened in fix round 1): the workflow TEXT of ci.yml is pinned, field by field
 # of the parsed mapping (#164 chela#387: not "the whole of ci.yml": YAML comments are not pinned,
@@ -445,7 +464,6 @@ STEP_PINS_CHECK = {
     'claim-drift gate': '35a162443a28aa0fc868b610ee2d9849249e47b225c5906337288f4ebc5e1a83',
     'claim-drift self-test': 'd06687bf867a31429ce79729083fe78e340951d037733c6e9d60125f5eaeb5e6',
     'vendored-skills gate': '25e631acfa57f5348160e9a484c53319419a295d2fec035af07e069fe1424730',
-    'cargo fmt': 'ea0804a81102e28473dd49c558b22121e1e66fe053b511ed70c400943de1a0f6',
     'LOC gate': '92d22d7beb9875832cb79e10957ae4fa9034f94d24f91ee7811199a3fb543414',
     'LOC gate self-test': '9a291462c54d5b3ebec7be219e42777c8034a78f628ad423f9f7563519ab7d7c',
     'fetch vendored upstreams at their pins': '797ba628b62baba8337c78a728466e97d8b56b6c81523b0fdc11a3d4ac3ae830',
@@ -456,6 +474,7 @@ STEP_PINS_CHECK = {
     'ci-target-dir self-test (chela#708)': '461e4ba216db9bde5f17fd9b29eb726640390ecba7f81bdfb5260e162b88eae7',
     'prepush-fast self-test': '40d9cee9d367fafa1db4a41ca5ebfdb2d31ccc9856e51ce8b20314497615cbc7',
     'ci-selftest-scope self-test (batch BCI)': '8a4ccf3f8e9b269d7b306af3d5da71b06390678b96007f031d8a21ce8da5c5ff',
+    'cargo fmt': 'ea0804a81102e28473dd49c558b22121e1e66fe053b511ed70c400943de1a0f6',
     'gate-dependency self-test': 'ec9ccee85e0dc0625528cfb4a08b2f413db85aabf228d1891c071b794f5ff724',
     'cargo clippy': '7fabd9b7a4c79f505e1b10a35cbf2e02f02d5306f07115aaa844891e6e34a76c',
     'busy-paste repro script (chela#876, self-skipping)': '817f9a135c0a57aeeb34db4e41e637a3d007ad9dfa8aa84f4831f31342fa183a',
@@ -1065,17 +1084,29 @@ def check(docs):
             found.append("G10 ci.yml check-gates: the fetch-upstreams step must run bash scripts/ci-fetch-upstreams.sh")
         if (csteps[names.index(vend_n)].get("env") or {}).get("VENDOR_AUDIT_REQUIRE_UPSTREAM") != "thclaws,claw-code":
             found.append("G10 ci.yml check-gates: the vendor verify step must set VENDOR_AUDIT_REQUIRE_UPSTREAM: thclaws,claw-code")
-    # G18: gates before PR code (see PR_CODE_STEPS above).
-    first = next((i for i, n in enumerate(names) if n in PR_CODE_STEPS), None)
-    if first is None:
+    # G18: gates before PR code (see PRE_BOUNDARY above).
+    labels = [str(n or st.get("uses")) for st, n in zip(csteps, names)]
+    if not any(l in PR_CODE_STEPS for l in labels):
         found.append("G18 ci.yml check-gates: no PR_CODE_STEPS step found (the classification is stale)")
-    for i, (st, n) in enumerate(zip(csteps, names)):
-        label = str(n or st.get("uses"))
-        if CARGO_BUILDS.search(str(st.get("run", ""))) and n not in PR_CODE_STEPS:
-            found.append(f"G18 ci.yml check-gates step {label!r}: runs cargo (not fmt) but is not in PR_CODE_STEPS")
-        if first is not None and i > first and n not in PR_CODE_STEPS and n not in AFTER_PR_CODE_OK:
-            found.append(f"G18 ci.yml check-gates step {label!r}: a gate below the first PR-code step "
-                         f"{names[first]!r}, which can rewrite what it checks")
+    build_scripts = {w for st, l in zip(csteps, labels) if l in PR_CODE_STEPS
+                     for w in SCRIPT_WORD.findall(str(st.get("run", "")))} - {"scripts/ci-selftest-scope.sh"}
+    boundary = next((i for i, l in enumerate(labels) if l not in PRE_BOUNDARY), len(labels))
+    for i, (st, label) in enumerate(zip(csteps, labels)):
+        if label not in PRE_BOUNDARY and label not in PR_CODE_STEPS and label not in AFTER_PR_CODE_OK:
+            found.append(f"G18 ci.yml check-gates step {label!r}: unclassified (not in PRE_BOUNDARY, PR_CODE_STEPS "
+                         "or AFTER_PR_CODE_OK): treated as PR code, fail closed")
+        if label not in PRE_BOUNDARY:
+            continue
+        if i > boundary:
+            found.append(f"G18 ci.yml check-gates step {label!r}: a gate below {labels[boundary]!r}, which may run "
+                         "PR code that can rewrite what it checks")
+        run = str(st.get("run", ""))
+        bad = [ln.strip() for ln in run.splitlines() if CARGO_WORD.search(ln) and ln.strip() not in PRE_CARGO_OK]
+        if bad:
+            found.append(f"G18 ci.yml check-gates step {label!r}: runs cargo above the boundary: {bad[0]!r}")
+        named = sorted(set(SCRIPT_WORD.findall(run)) & build_scripts)
+        if named:
+            found.append(f"G18 ci.yml check-gates step {label!r}: names {named} that a PR_CODE step runs")
     # G11: the structural contract. Parsed YAML, every job and step; see JOB_CONTRACT above.
     # (a) continue-on-error nowhere. (b) `if:` only from the exact allowlists. (c) env only for
     # allowlisted keys. (d) no run: text that writes the runner env files, unless the step is
@@ -2450,11 +2481,34 @@ mutate("M340 an unclassified step appended after the product tests", CI,
        lambda d: d["jobs"][GATES_ID]["steps"].append({"name": "late gate", "run": "scripts/loc-gate.sh"}), f"{G18} 'late gate'")
 mutate("M341 a cargo build step above the boundary", CI,
        lambda d: d["jobs"][GATES_ID]["steps"].insert(8, {"name": "early build", "run": "cargo build --locked"}),
-       f"{G18} 'early build': runs cargo")
+       f"{G18} 'early build': unclassified")
 mutate("M342 no PR-code step left (stale classification)", CI,
        lambda d: d["jobs"][GATES_ID].__setitem__("steps", [s for s in d["jobs"][GATES_ID]["steps"]
                                                           if s.get("name") not in PR_CODE_STEPS]),
        "G18 ci.yml check-gates: no PR_CODE_STEPS step found")
+
+# r550 M1: the reviewer's shapes, each inserted as a step `early` above the claim-drift gate (unclassified),
+# and the same shapes inside a classified PRE_BOUNDARY step (the content rule).
+def early(step):
+    return lambda d: d["jobs"][GATES_ID]["steps"].insert(
+        d["jobs"][GATES_ID]["steps"].index(step_named(d, GATES_ID, "claim-drift gate")), dict(step, name="early"))
+
+
+for mid, shape in (("M343", {"run": "cargo -q build --locked"}), ("M344", {"run": "cargo --locked build"}),
+                   ("M345", {"uses": "actions-rs/cargo@" + "0" * 40, "with": {"command": "build"}}),
+                   ("M346", {"run": "CARGO=cargo; $CARGO build"}), ("M347", {"run": "ci/test-auth-negative.sh"})):
+    mutate(f"{mid} an unclassified build step above the boundary: {shape}", CI, early(shape), f"{G18} 'early': unclassified")
+CD = "claim-drift gate"
+for mid, run, why in (("M348", "cargo -q build --locked && scripts/claim-drift-gate.sh", "runs cargo above"),
+                      ("M349", "ci/test-auth-negative.sh", "names ['ci/test-auth-negative.sh']"),
+                      ("M350", "${CARGO:-cargo} build; scripts/claim-drift-gate.sh", "runs cargo above"),
+                      ("M353", "cargo fmt --all --check && scripts/claim-drift-gate.sh", "runs cargo above"),
+                      ("M354", "cargo fmt --all --check\nscripts/claim-drift-gate.sh\n", "runs cargo above")):
+    mutate(f"{mid} a PRE_BOUNDARY step that builds: {run!r}", CI, gate_step_edit(CD, "run", run), f"{G18} {CD!r}: {why}")
+mutate("M351 the LOC gate directly below the first PR-code step (off-by-one)", CI,
+       move_step("LOC gate", "cargo fmt"), f"{G18} 'LOC gate': a gate below")
+mutate("M352 cargo fmt back above the boundary (aliasable, r550 I1)", CI,
+       move_step("cargo fmt", "vendored-skills gate"), f"{G18} 'LOC gate': a gate below 'cargo fmt'")
 
 mutate("M291 a strategy that is not a mapping (named, no traceback)", TUI,
        lambda d: d["jobs"]["tui-matrix"].__setitem__("strategy", "${{ fromJSON(vars.S) }}"), "is not a mapping")

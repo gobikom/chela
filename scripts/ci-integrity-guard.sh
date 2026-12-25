@@ -56,6 +56,13 @@ CI_PREFIX='.github/workflows/'
 # Directory prefixes: anything at any depth below, and the bare directory itself (a symlink
 # swap of the whole directory shows up as the bare path).
 GUARDED_DIRS=("$CI_PREFIX" patches.d/)
+# #164 r550 I1: what cargo and rustup read as configuration, at any depth (cargo reads
+# `.cargo/config` and `.cargo/config.toml` in the cwd and every parent; rustup reads
+# rust-toolchain / rust-toolchain.toml the same way). A PR-added `[alias] fmt = ["run", ...]`
+# makes `cargo fmt` build and run PR code; a `build.rustc-wrapper` does the same for builds.
+# Any path with a `.cargo` component, or whose last component is one of GUARDED_BASENAMES.
+GUARDED_COMPONENTS=(.cargo)
+GUARDED_BASENAMES=(rust-toolchain rust-toolchain.toml)
 LABEL='ci-change'
 GUARDED_FILES=(
   ci/test-gates-wired.sh
@@ -164,13 +171,20 @@ fold_guarded_files() {
 }
 fold_guarded_files
 # is_guarded <path>: an alias name (is_alias_name), under a GUARDED_DIRS prefix (or the bare
-# directory), or one of GUARDED_FILES matched whole — the last two compared case-folded.
+# directory), a GUARDED_COMPONENTS component or GUARDED_BASENAMES name at any depth, or one of
+# GUARDED_FILES matched whole; all but the alias rule compare case-folded.
 is_guarded() {
   local g d
   is_alias_name "$1" && return 0
   fold_path "$1"
   for d in "${GUARDED_DIRS[@]}"; do
     case "$FOLDED" in "$d"?* | "${d%/}") return 0 ;; esac
+  done
+  for d in "${GUARDED_COMPONENTS[@]}"; do
+    case "/$FOLDED/" in */"$d"/*) return 0 ;; esac
+  done
+  for d in "${GUARDED_BASENAMES[@]}"; do
+    case "/$FOLDED" in */"$d") return 0 ;; esac
   done
   for g in "${FOLDED_FILES[@]}"; do [ "$FOLDED" = "$g" ] && return 0; done
   return 1
