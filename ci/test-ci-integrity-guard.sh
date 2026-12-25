@@ -39,6 +39,12 @@ expect_reject() { # $1 = why, $2 = substring that must appear, $3 = head ref (de
   grep -q 'CI-INTEGRITY-GUARD FAIL' <<<"$REJECT_OUT" || fail "guard rejected ($1) but not for its own reason: $REJECT_OUT"
   grep -qF -- "$2" <<<"$REJECT_OUT" || fail "guard rejected ($1) without naming '$2': $REJECT_OUT"
 }
+expect_reject_from() { # $1 = base ref, then expect_reject's arguments (head = HEAD)
+  local keep=$BASE
+  BASE=$1; shift
+  expect_reject "$@"
+  BASE=$keep
+}
 expect_ok() { # $1 = why, $2 = base ref (optional), $3 = head ref (default HEAD)
   local out
   out=$(env -u HAS_LABEL "$GATE" "${2:-$BASE}" "${3:-HEAD}" 2>&1) || fail "guard rejected: $1: $out"
@@ -193,6 +199,57 @@ for own in ci/test-auth-negative.sh ci/test-bench-branch-check.sh ci/test-bench-
   out=$(HAS_LABEL=true "$GATE" "$BASE" HEAD 2>&1) || fail "guard rejected a labelled edit to $own: $out"
   grep -qF "$own" <<<"$out" || fail "guard passed a labelled edit without naming $own: $out"
 done
+
+# 8a3. #164 r501.2: CODEOWNERS, in each place GitHub reads it from, is guarded. An edit, a new
+# root or docs/ copy, a deletion and a case variant are rejected unlabelled; the edit passes with
+# the label. Look-alikes stay ordinary.
+for own in .github/CODEOWNERS CODEOWNERS docs/CODEOWNERS; do
+  commit_on "feat/owners-$(tr -c 'A-Za-z0-9\n' '-' <<<"$own")" "$own"
+  expect_reject "an unlabelled edit to $own" "$own"
+  out=$(HAS_LABEL=true "$GATE" "$BASE" HEAD 2>&1) || fail "guard rejected a labelled edit to $own: $out"
+  grep -qF "$own" <<<"$out" || fail "guard passed a labelled edit without naming $own: $out"
+done
+expect_reject "a deleted .github/CODEOWNERS" ".github/CODEOWNERS" "$(raw_commit -d .github/CODEOWNERS)"
+expect_reject "a case variant .github/codeowners" ".github/codeowners" "$(raw_commit .github/codeowners)"
+git checkout --quiet -b feat/owners-rename "$BASE"
+git mv .github/CODEOWNERS .github/OWNERS
+git commit --quiet --no-verify -m "self-test"
+expect_reject "CODEOWNERS renamed away" ".github/CODEOWNERS"
+commit_on feat/owners-lookalike .github/CODEOWNERS.bak crates/chela/CODEOWNERS docs/x/CODEOWNERS
+expect_ok "look-alikes of CODEOWNERS"
+
+# 8a4. #164 r550 I1: cargo and rustup configuration at any depth (`.cargo/` and rust-toolchain*):
+# a PR-added `[alias] fmt` or `rustc-wrapper` runs PR code. Add (root, nested, case variant, the
+# bare `.cargo` as a symlink), modify and rename (within, and out of, the guarded name) are
+# rejected unlabelled; a labelled add passes and names the file. Look-alikes stay ordinary.
+CARGO_CFG=(.cargo/config.toml .cargo/config crates/chela/.cargo/config.toml rust-toolchain
+           rust-toolchain.toml crates/chela/rust-toolchain.toml vendor/x/rust-toolchain)
+for own in "${CARGO_CFG[@]}"; do
+  head=$(raw_commit "$own")
+  expect_reject "an added $own" "$own" "$head"
+  out=$(HAS_LABEL=true "$GATE" "$BASE" "$head" 2>&1) || fail "guard rejected a labelled add of $own: $out"
+  grep -qF "$own" <<<"$out" || fail "guard passed a labelled add without naming $own: $out"
+done
+for v in .Cargo/config.toml Crates/X/.CARGO/config Rust-Toolchain.TOML; do
+  expect_reject "a case variant $v" "$v" "$(raw_commit "$v")"
+done
+expect_reject "the bare .cargo as a symlink" ".cargo" "$(raw_commit -l .cargo)"
+# modify and rename need a base that already holds the files
+cfgbase=$(raw_commit "${CARGO_CFG[@]}")
+for own in "${CARGO_CFG[@]}"; do
+  git checkout --quiet -B feat/cargo-mod "$cfgbase"
+  echo "# modified" >> "$own"; git add -f -- "$own"; git commit --quiet --no-verify -m "self-test"
+  expect_reject_from "$cfgbase" "a modified $own" "$own"
+  git checkout --quiet -B feat/cargo-mv "$cfgbase"
+  git mv "$own" "$(dirname "$own")/moved-away"; git commit --quiet --no-verify -m "self-test"
+  expect_reject_from "$cfgbase" "$own renamed away" "$own"
+done
+git checkout --quiet -B feat/cargo-mv-in "$cfgbase"
+git mv crates/chela/rust-toolchain.toml crates/chela/.cargo/x.toml; git commit --quiet --no-verify -m "self-test"
+expect_reject_from "$cfgbase" "a file renamed into .cargo/" "crates/chela/.cargo/x.toml"
+expect_ok "look-alikes of the cargo configuration" "$BASE" \
+  "$(raw_commit docs/cargo/config.toml .cargo-old/config.toml x.cargo/y rust-toolchain.toml.bak \
+    docs/rust-toolchain.md crates/a/my-rust-toolchain)"
 
 # 8b. #164 c3.1: a case-insensitive checkout (default macOS and Windows) writes a case variant
 # onto the guarded file, so every guarded name and prefix matches case-folded. Built with
