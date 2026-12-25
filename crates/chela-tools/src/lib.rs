@@ -3108,7 +3108,10 @@ impl ToolExecutor for ChelaToolExecutor {
         };
         // chela#1433: the root pinned at session start, never the cwd as it is now.
         let root = user_read::installed_session_root().ok_or_else(user_read::root_unpinned)?;
-        let has_secret = |text: &str| !redactor.is_empty() && redactor.contains_secret(text);
+        // chela#157 138.6: NUL-aware, as content_store: an ASCII value in BOM-less UTF-16
+        // is valid UTF-8, so the strict text scan alone misses it.
+        let has_secret =
+            |text: &str| !redactor.is_empty() && redactor.contains_secret_nul_aware(text);
         user_read_gate::with_session_gate(|gate| {
             user_read::read_user_file(
                 root,
@@ -3154,7 +3157,10 @@ impl ToolExecutor for ChelaToolExecutor {
         // chela#1433: the root pinned at session start, never the cwd as it is now.
         let root = user_read::installed_session_root()
             .ok_or_else(|| refused("attachment.root_unpinned"))?;
-        let has_secret = |text: &str| !redactor.is_empty() && redactor.contains_secret(text);
+        // chela#157 138.6: NUL-aware, as content_store: an ASCII value in BOM-less UTF-16
+        // is valid UTF-8, so the strict text scan alone misses it.
+        let has_secret =
+            |text: &str| !redactor.is_empty() && redactor.contains_secret_nul_aware(text);
         // The same gate as `read_file` (N2 = B), built in one place.
         user_read_gate::with_session_gate(|gate| {
             attachments::build_attachment_block(
