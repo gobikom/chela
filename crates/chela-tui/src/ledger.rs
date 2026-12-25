@@ -2,6 +2,7 @@
 //! `chela mcp list` on a thread, bounded in time and size. Its output is untrusted text.
 //! #470: a confirmed key runs one of six fixed commands on the id of a row the same way. It
 //! runs as the person, outside the session's sandbox: only a checked id joins the fixed words.
+//! #527: approve also takes the checked names of the request that `chela tasks show` gave for it.
 
 use std::io::Read;
 #[cfg(unix)]
