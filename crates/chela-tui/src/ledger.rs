@@ -536,7 +536,6 @@ pub(crate) mod tests {
         reads
     }
 
-    /// Polls until no read is in flight; a read is bounded, so this is too.
     /// #527: a dispatch id and a digest as chela prints them.
     pub(crate) const D: &str = "0123456789abcdef0123456789abcdef";
     pub(crate) const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab";
@@ -551,6 +550,7 @@ pub(crate) mod tests {
         reads.asked = Some((id.into(), Instant::now(), Some(Ok((rows, pin)))));
     }
 
+    /// Polls until no read is in flight; a read is bounded, so this is too.
     pub(crate) fn wait(reads: &mut Reads) {
         let end = Instant::now() + Duration::from_secs(20);
         while reads.tabs.iter().any(|tab| tab.reading.is_some()) {
@@ -1453,5 +1453,414 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
         assert_eq!(Arc::strong_count(&stop), 1, "quit waited for the thread");
         assert!(!alive(&pid), "the chela of the action was killed");
+    }
+
+    /// #527: the `gate_request` chela prints for an irreversible request that can be approved.
+    pub(crate) fn irreversible(command: &str) -> String {
+        let command = serde_json::to_string(command).unwrap();
+        format!(
+            r#"{{"point":"irreversible","dispatch_id":"{D}","reason":"pushes need a person","by":"gate-1",
+            "repeat":false,"tool":"bash","action":"git_push","command":{command},"approvable":true,
+            "command_sha256":"{SHA}"}}"#
+        )
+    }
+
+    fn gate(point: &str) -> String {
+        format!(
+            r#"{{"point":"{point}","dispatch_id":"{D}","reason":"needs a person","by":"gate-1","repeat":false}}"#
+        )
+    }
+
+    /// #527, section 4: a request chela prints is read whole: one row with the point, who asked
+    /// and why; for an irreversible one a second row with the action and the command; and the
+    /// dispatch id, with the digest only for an irreversible one, exactly as printed.
+    #[test]
+    fn the_request_of_a_blocked_task_is_read_from_what_show_prints() {
+        let _g = crate::events::display_test_lock();
+        for point in ["dispatch", "accept"] {
+            let got = request("4", &show("4", &gate(point))).unwrap();
+            let row = format!("approve #4? {point} request, asked by gate-1: needs a person");
+            assert_eq!(got, (vec![row], (D.to_string(), None)), "{point}");
+        }
+        let got = request("12", &show("12", &irreversible("git push origin topic"))).unwrap();
+        let rows = [
+            "approve #12? irreversible request, asked by gate-1: pushes need a person",
+            "  git_push: git push origin topic",
+        ];
+        assert_eq!(got.0, rows);
+        assert_eq!(got.1, (D.to_string(), Some(SHA.to_string())));
+        // No gate named: said so, the request is still whole.
+        let none = gate("accept").replace(r#""gate-1""#, "null");
+        let got = request("4", &show("4", &none)).unwrap();
+        assert_eq!(
+            got.0,
+            ["approve #4? accept request, asked by no gate: needs a person"]
+        );
+        // Fields the panel does not know are ignored; the digest of a dispatch request is not taken.
+        let more = gate("dispatch").replace('}', &format!(r#","command_sha256":"{SHA}","x":1}}"#));
+        assert_eq!(
+            request("4", &show("4", &more)).unwrap().1,
+            (D.to_string(), None)
+        );
+    }
+
+    /// #527: a task that waits on no gate request says so; an answer about another task, and
+    /// anything that is not what chela prints, is "could not read the request": no rows, no words.
+    #[test]
+    fn anything_but_a_whole_request_is_not_read() {
+        let _g = crate::events::display_test_lock();
+        let free = r#"{"task":{"id":4,"status":"queued"},"events":[]}"#;
+        assert_eq!(
+            request("4", free),
+            Err("not blocked on a gate request".into())
+        );
+        let null = show("4", "null");
+        assert_eq!(
+            request("4", &null),
+            Err("not blocked on a gate request".into())
+        );
+        let unread = Err("could not read the request".to_string());
+        // Another task, or no task: never "not blocked", and never a request.
+        for id in ["5", "44", "", "04", "\"4\""] {
+            assert_eq!(request(id, free), unread, "{id:?}");
+            assert_eq!(request(id, &show("4", &gate("dispatch"))), unread, "{id:?}");
+        }
+        for text in [
+            "",
+            "not json",
+            "[]",
+            "4",
+            "{}",
+            r#"{"gate_request":{}}"#,
+            "{\"task\":",
+        ] {
+            assert_eq!(request("4", text), unread, "{text:?}");
+        }
+        let whole = gate("dispatch");
+        let (up, short, long) = (D.to_uppercase(), &D[1..], format!("{D}0"));
+        let hidden = format!("{}\u{200b}", &D[1..]);
+        let mut bad = vec![
+            whole.replace("\"dispatch\"", "\"other\""),
+            whole.replace("\"dispatch\"", "\"Dispatch\""),
+            whole.replace("\"dispatch\"", "\"dispatch \""),
+            whole.replace("\"dispatch\"", "7"),
+            whole.replace("\"point\"", "\"points\""),
+            whole.replace("\"needs a person\"", "null"),
+            whole.replace("\"needs a person\"", "[\"needs a person\"]"),
+            whole.replace("\"reason\"", "\"reasons\""),
+            whole.replace("\"gate-1\"", "7"),
+            whole.replace("\"gate-1\"", "[\"gate-1\"]"),
+            whole.replace("false", "\"false\""),
+            whole.replace("false", "0"),
+            whole.replace("false", "null"),
+            whole.replace("\"repeat\"", "\"repeats\""),
+            "[]".to_string(),
+            "\"dispatch\"".to_string(),
+            "7".to_string(),
+        ];
+        for id in [
+            up.as_str(),
+            short,
+            long.as_str(),
+            hidden.as_str(),
+            "",
+            &"g".repeat(32),
+        ] {
+            bad.push(whole.replace(D, id));
+        }
+        bad.push(whole.replace(&format!("\"{D}\""), "7"));
+        let whole = irreversible("git push");
+        let (up, short, long) = (SHA.to_uppercase(), &SHA[1..], format!("{SHA}0"));
+        for sha in [up.as_str(), short, long.as_str(), "", &"g".repeat(64)] {
+            bad.push(whole.replace(SHA, sha));
+        }
+        bad.extend([
+            whole.replace(&format!("\"{SHA}\""), "null"),
+            whole.replace("\"command_sha256\"", "\"sha\""),
+            whole.replace("\"git_push\"", "null"),
+            whole.replace("\"action\"", "\"actions\""),
+            whole.replace("\"git push\"", "null"),
+            whole.replace("\"git push\"", "[\"git push\"]"),
+            whole.replace("\"command\"", "\"commands\""),
+            whole.replace("true", "\"true\""),
+            whole.replace("true", "null"),
+            whole.replace("\"approvable\"", "\"approvables\""),
+            // Not approvable, with no reason given.
+            whole.replace("true", "false"),
+        ]);
+        for gate in &bad {
+            assert_eq!(request("4", &show("4", gate)), unread, "{gate}");
+        }
+    }
+
+    /// #527: a request chela itself would not approve, and one that needs `--repeat`, give the
+    /// one row that says so and nothing to approve with. Not approvable is said first.
+    #[test]
+    fn a_request_that_cannot_be_approved_from_here_says_why() {
+        let _g = crate::events::display_test_lock();
+        let repeats = Err("repeat request: approve it from a shell with --repeat".to_string());
+        for gate in [gate("dispatch"), gate("accept"), irreversible("git push")] {
+            let gate = gate.replace("\"repeat\":false", "\"repeat\":true");
+            assert_eq!(request("4", &show("4", &gate)), repeats, "{gate}");
+        }
+        let no = irreversible("git push \u{e9}").replace("true", "false");
+        let no = no.replace(
+            &format!("\"command_sha256\":\"{SHA}\""),
+            r#""unapprovable_reason":"non-ascii\u001b[2K command""#,
+        );
+        let said = Err("not approvable: non-ascii⟨U+001B⟩[2K command".to_string());
+        assert_eq!(request("4", &show("4", &no)), said);
+        let both = no.replace("\"repeat\":false", "\"repeat\":true");
+        assert_eq!(request("4", &show("4", &both)), said);
+    }
+
+    /// #527, section 23: the reason, the gate, the action and the command are text of a rule file
+    /// or of a worker. Every character of them is drawn as itself or named; none is passed on raw.
+    #[test]
+    fn hostile_request_text_is_shown_cleaned_and_whole() {
+        let _g = crate::events::display_test_lock();
+        let marks = [
+            '\u{1b}',
+            '\u{0}',
+            '\u{7}',
+            '\n',
+            '\r',
+            '\t',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{ad}',
+            '\u{e0041}',
+            '\u{600}',
+            '\u{605}',
+            '\u{a0}',
+            '\u{3000}',
+            '\u{feff}',
+            '\u{9c}',
+            '▸',
+            '⟨',
+            '│',
+        ];
+        for mark in marks {
+            let bad = format!("a{mark}b");
+            let quoted = serde_json::to_string(&bad).unwrap();
+            let gate = irreversible(&bad)
+                .replace("\"pushes need a person\"", &quoted)
+                .replace("\"gate-1\"", &quoted)
+                .replace("\"git_push\"", &quoted);
+            let (rows, pin) = request("4", &show("4", &gate)).unwrap();
+            let clean = field_display(&bad);
+            let named = clean.contains(&format!("{:04X}", mark as u32));
+            assert!(!clean.contains(&bad) && named, "{clean}");
+            let first = format!("approve #4? irreversible request, asked by {clean}: {clean}");
+            assert_eq!(rows, [first, format!("  {clean}: {clean}")], "{mark:?}");
+            assert_eq!(pin, (D.to_string(), Some(SHA.to_string())));
+        }
+        // The longest command chela keeps, 512 bytes, is all there.
+        let long = "x".repeat(512);
+        let (rows, _) = request("4", &show("4", &irreversible(&long))).unwrap();
+        assert_eq!(rows[1], format!("  git_push: {long}"));
+    }
+
+    fn asked_with(id: &str, pin: (&str, Option<&str>)) -> Reads {
+        let mut reads = Reads::default();
+        let pin = (pin.0.to_string(), pin.1.map(str::to_string));
+        reads.asked = Some((id.into(), Instant::now(), Some(Ok((vec![], pin)))));
+        reads
+    }
+
+    /// #527, section 4: the argv of approve is the fixed words, the id, and the words that name
+    /// the request that was read for that id; with no such request, one of another id, one
+    /// that was refused or a value that is not what chela prints, there is no argv at all:
+    /// never an approve that names nothing. The other five actions are as `argv` gives them.
+    #[test]
+    fn the_argv_of_approve_names_the_request_that_was_read_or_there_is_none() {
+        let reads = asked_with("4", (D, None));
+        let want = ["tasks", "approve", "4", "--expect-request", D];
+        assert_eq!(reads.words(0, "4").unwrap(), want);
+        let reads = asked_with("4", (D, Some(SHA)));
+        let want = [
+            "tasks",
+            "approve",
+            "4",
+            "--expect-request",
+            D,
+            "--expect-sha",
+            SHA,
+        ];
+        assert_eq!(reads.words(0, "4").unwrap(), want);
+        for at in 1..6 {
+            for id in ["4", "5", "docs"] {
+                assert_eq!(reads.words(at, id), argv(at, id), "{at} {id}");
+                assert_eq!(Reads::default().words(at, id), argv(at, id), "{at} {id}");
+            }
+        }
+        // Another id, an unsafe one, an action that is none.
+        for id in ["5", "44", "", "-4", "4 "] {
+            assert_eq!(reads.words(0, id), None, "{id:?}");
+        }
+        assert_eq!(reads.words(6, "4"), None);
+        // Nothing read, a read in flight, a refusal.
+        let mut none = Reads::default();
+        assert_eq!(none.words(0, "4"), None);
+        none.asked = Some(("4".into(), Instant::now(), None));
+        assert_eq!(none.words(0, "4"), None);
+        none.asked = Some(("4".into(), Instant::now(), Some(Err("no".into()))));
+        assert_eq!(none.words(0, "4"), None);
+        assert_eq!(none.act(0, "4"), None, "and nothing is started");
+        // The values are checked again where the argv is made.
+        let (up, flag) = (D.to_uppercase(), "--all-cwd");
+        let bad_ids = [up.as_str(), &D[1..], "", flag, "--repeat", &"g".repeat(32)];
+        for id in bad_ids {
+            assert_eq!(asked_with("4", (id, None)).words(0, "4"), None, "{id:?}");
+            assert_eq!(
+                asked_with("4", (id, Some(SHA))).words(0, "4"),
+                None,
+                "{id:?}"
+            );
+        }
+        let up = SHA.to_uppercase();
+        for sha in [up.as_str(), &SHA[1..], "", D, "--repeat", &"g".repeat(64)] {
+            assert_eq!(
+                asked_with("4", (D, Some(sha))).words(0, "4"),
+                None,
+                "{sha:?}"
+            );
+        }
+        // Whatever was read, the panel never passes these.
+        for reads in [asked_with("4", (D, None)), asked_with("4", (D, Some(SHA)))] {
+            let argv = reads.words(0, "4").unwrap();
+            assert!(!argv.contains(&"--repeat") && !argv.contains(&"--all-cwd"));
+        }
+    }
+
+    /// #527: the read of a request runs the chela of the start with `tasks show <id> --json` in
+    /// the work folder, one at a time, and only for an id that is a plain word; its answer
+    /// comes with `poll`, and a chela that fails or prints something else is "could not read".
+    #[cfg(unix)]
+    #[test]
+    fn the_request_is_read_with_show_one_at_a_time_in_the_work_folder() {
+        let _g = crate::events::display_test_lock();
+        let (dir, bin) = fake("ask", NOTES);
+        let go = |on: bool| match on {
+            true => std::fs::write(dir.join("chela.go.show"), "").unwrap(),
+            false => std::fs::remove_file(dir.join("chela.go.show")).unwrap(),
+        };
+        std::fs::write(dir.join("chela.out"), show("4", &gate("dispatch"))).unwrap();
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut reads = reads_of(bin, Some(sub.clone()));
+        for id in UNSAFE {
+            assert_eq!(reads.ask(id), None, "{id:?}");
+        }
+        assert!(reads.asking.is_none() && reads.asked.is_none());
+        assert_eq!(reads.ask("4"), Some(()));
+        assert_eq!(reads.ask("4"), None, "one in flight");
+        assert_eq!(reads.ask("5"), None, "one in flight");
+        assert_eq!(reads.poll(), None);
+        let asked = reads.asked.as_ref().expect("asked");
+        assert!(asked.0 == "4" && asked.2.is_none(), "no answer yet");
+        assert_eq!(reads.words(0, "4"), None, "and no argv before it");
+        let since = asked.1;
+        go(true);
+        let landed = |reads: &mut Reads| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while reads.asking.is_some() {
+                assert!(Instant::now() < end, "the read never ended");
+                std::thread::sleep(POLL);
+                assert_eq!(reads.poll(), None);
+            }
+            reads.asked.clone().expect("asked")
+        };
+        let (id, at, got) = landed(&mut reads);
+        let row = "approve #4? dispatch request, asked by gate-1: needs a person";
+        assert_eq!(
+            (id.as_str(), got),
+            (
+                "4",
+                Some(Ok((vec![row.to_string()], (D.to_string(), None))))
+            )
+        );
+        assert!(at > since, "the time is the time of the answer");
+        let want = format!("{}[tasks][show][4][--json]", sub.display());
+        assert_eq!(
+            log(&dir),
+            [want.clone()],
+            "one run, four arguments, in the work folder"
+        );
+        assert!(
+            reads.tabs.iter().all(|tab| tab.reading.is_none()),
+            "no list is read for it"
+        );
+        // Asked again: the answer before is forgotten at once, and the task is read again.
+        go(false);
+        assert_eq!(reads.ask("4"), Some(()));
+        assert!(reads.asked.as_ref().unwrap().2.is_none());
+        go(true);
+        assert!(landed(&mut reads).2.is_some_and(|got| got.is_ok()));
+        assert_eq!(log(&dir).len(), 2);
+        // A chela that fails, prints another task, or prints too much: not read.
+        let unread = Some(Err("could not read the request".to_string()));
+        let much = vec![b' '; LIMITS.0 + 1];
+        let other = show("5", &gate("dispatch"));
+        for (out, exit) in [
+            (show("4", &gate("dispatch")).as_bytes(), "1"),
+            (other.as_bytes(), "0"),
+            (&much[..], "0"),
+            (b"", "0"),
+        ] {
+            std::fs::write(dir.join("chela.out"), out).unwrap();
+            std::fs::write(dir.join("chela.exit"), exit).unwrap();
+            assert_eq!(reads.ask("4"), Some(()));
+            assert_eq!(landed(&mut reads).2, unread, "exit {exit}");
+        }
+        // No chela: not read, and nothing is searched for.
+        let mut none = reads_of("/nonexistent/chela-527", None);
+        for bin in ["/nonexistent/chela-527", "", "sh", "./sh"] {
+            none.bin = bin.into();
+            assert_eq!(none.ask("4"), Some(()));
+            assert_eq!(landed(&mut none).2, unread, "{bin:?}");
+        }
+    }
+
+    /// #527: quitting stops the read of a request that is in flight, and its chela.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_reads_stops_the_request_read_in_flight() {
+        let (dir, bin) = fake("ask-drop", r#"echo $$ > "$0.pid"; exec sleep 30"#);
+        let mut reads = reads_of(bin, None);
+        assert_eq!(reads.ask("4"), Some(()));
+        let pid = dir.join("chela.pid");
+        let end = Instant::now() + Duration::from_secs(10);
+        while !pid.exists() || std::fs::read_to_string(&pid).unwrap().is_empty() {
+            assert!(Instant::now() < end, "the fake chela never started");
+            std::thread::sleep(POLL);
+        }
+        assert!(alive(&pid));
+        let (at, stop) = (Instant::now(), reads.stop.clone());
+        drop(reads);
+        assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+        assert_eq!(Arc::strong_count(&stop), 1, "quit waited for the thread");
+        assert!(!alive(&pid), "the chela of the read was killed");
+    }
+
+    /// #527, T-4: a row carries the whole reason of its task, though the cell that is drawn is cut
+    /// at 64 characters: two blocks that differ only past the cut are two different rows.
+    #[test]
+    fn a_block_that_changed_past_the_cut_changes_the_row() {
+        let task = |d: &str| {
+            let why = format!("awaiting_approval:gate:irreversible:{d}");
+            let row = format!(
+                r#"[{{"id":4,"status":"blocked","attempt":1,"max_attempts":3,"reason":"{why}"}}]"#
+            );
+            (parse(0, &row).unwrap().remove(0), why)
+        };
+        let other = format!("{}0", &D[..31]);
+        let ((a, why), (b, _)) = (task(D), task(&other));
+        assert_eq!(a[..6], b[..6], "what is drawn is the same");
+        assert_eq!(a[5].chars().count(), 64);
+        assert_eq!((a[6].as_str(), a[7].as_str()), (why.as_str(), "4"));
+        assert_ne!(a, b);
     }
 }
