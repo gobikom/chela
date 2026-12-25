@@ -7060,6 +7060,28 @@ mod tests {
         assert!(!u("/ab", "/a") && !u("/a", "/a/b") && !u("/b", "/a"));
     }
 
+    /// R4's exact-case rule, on every platform (chela#157 PR #525 review round 1): a case-only
+    /// difference is never "under" a root, even where the filesystem folds case (macOS), so a
+    /// case-folding `under_root` cannot pass here.
+    #[test]
+    fn under_root_never_folds_case() {
+        let u = |p: &str, r: &str| under_root(Path::new(p), Path::new(r));
+        for (path, root) in [
+            ("/x/A", "/x/a"),
+            ("/x/A/b", "/x/a"),
+            ("/x/a/B", "/x/a/b"),
+            ("/x/a/B/c", "/x/a/b"),
+            ("/x/PROJ", "/x/proj"),
+            ("/x/proj", "/x/PROJ"),
+            ("/X/a", "/x"),
+            ("/x/Ab", "/x/ab"),
+        ] {
+            assert!(!u(path, root), "{path} is not under {root}");
+        }
+        assert!(u("/x/a/B", "/x/a") && u("/x/A/b", "/x/A"));
+    }
+
+    #[cfg(unix)]
     mod admission_differential {
         //! Differential randomised test of capability admission (chela#57, #157 item 157-57.1).
         //!
@@ -7084,8 +7106,10 @@ mod tests {
         //! - R6: a child's start is admitted only with a UTF-8 root-ids value, a readable non-empty
         //!   identity for every root, exactly one id per root, each equal in order.
         //!
-        //! Admission must never be more permissive than the oracle (hard failure). Every case where it
-        //! is less permissive is collected and printed, for adjudication, without failing.
+        //! Admission must never be more permissive than the oracle: a wider case fails where it is
+        //! found. Every case where it is less permissive (or differs without being wider) is
+        //! collected and fails the test at the end, listed, so a narrowing is adjudicated on
+        //! purpose and never passes unseen in CI.
         //!
         //! Seeds: `ADMIT_DIFF_SEED=<u64>` replays one master seed; each case is seeded from
         //! `(master, index)`, and every failure prints both.
@@ -7165,6 +7189,8 @@ mod tests {
 
         impl Model {
             const DIRS: [&'static str; 6] = ["a", "a/b", "a/b/c", "a/bc", "out", "ab"];
+            /// Created only where the filesystem keeps case: `A` beside `a`, `a/B` beside `a/b`.
+            const CASE_TWINS: [&'static str; 5] = ["A", "A/b", "a/B", "a/B/c", "AB"];
             const LINKS: [(&'static str, &'static str); 5] = [
                 ("a/lin", "b"),
                 ("a/b/up", ".."),
@@ -7185,12 +7211,40 @@ mod tests {
                     std::os::unix::fs::symlink(&target, base.join(at)).unwrap();
                     nodes.insert(comps(at), Node::Link(to));
                 }
+                let case_insensitive = Self::folds_case(base);
+                if !case_insensitive {
+                    // Real siblings that differ from a held root only by case, so a case-different
+                    // request reaches `under_root` as an existing path (PR #525 review round 1).
+                    for d in Self::CASE_TWINS {
+                        std::fs::create_dir_all(base.join(d)).unwrap();
+                        nodes.insert(comps(d), Node::Dir);
+                    }
+                }
                 Self {
                     base: comps(&base_str),
-                    case_insensitive: base.join("A").exists(),
+                    case_insensitive,
                     base_str,
                     nodes,
                 }
+            }
+
+            /// Whether this filesystem folds case: `x` and `X` are one inode.
+            fn folds_case(base: &Path) -> bool {
+                use std::os::unix::fs::MetadataExt;
+                let (lower, upper) = (base.join("x"), base.join("X"));
+                std::fs::create_dir(&lower).unwrap();
+                let folds = match std::fs::create_dir(&upper) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+                    Err(e) => panic!("probe {upper:?}: {e}"),
+                    Ok(()) => {
+                        let ino = |p: &Path| std::fs::symlink_metadata(p).unwrap().ino();
+                        let same = ino(&lower) == ino(&upper);
+                        std::fs::remove_dir(&upper).unwrap();
+                        same
+                    }
+                };
+                std::fs::remove_dir(&lower).unwrap();
+                folds
             }
 
             fn child(&self, at: &[String], name: &str) -> Option<(String, Node)> {
@@ -7456,6 +7510,56 @@ mod tests {
             (p, req)
         }
 
+        /// Existing paths (and spellings of them), for requests that a usable root admits.
+        const EXISTING: [&str; 18] = [
+            "",
+            "a",
+            "a/",
+            "a/b",
+            "a/b/c",
+            "a/bc",
+            "ab",
+            "out",
+            "a/lin",
+            "a/lin/c",
+            "a/b/up",
+            "a/b/up/bc",
+            "a/./b",
+            "a//b/",
+            "a/b/c/..",
+            "A",
+            "a/B",
+            "A/b",
+        ];
+
+        /// A parent with only usable roots asking for existing paths: the admit-with-a-request
+        /// path, so the granted (canonical) form is checked often (PR #525 review round 1).
+        fn gen_admissible(rng: &mut Rng, b: &str) -> (Capabilities, Request) {
+            let mut p = capabilities();
+            let usable = [
+                b.to_owned(),
+                format!("{b}/"),
+                format!("{b}/a"),
+                format!("{b}/a/b"),
+                format!("{b}/a/"),
+                format!("{b}/ab"),
+                "/".into(),
+            ];
+            p.trusted_paths = (0..1 + rng.below(2))
+                .map(|_| PathBuf::from(rng.pick(&usable)))
+                .collect();
+            p.session_id = rng.pick(&[None, Some("s1".into())]).clone();
+            let n = 1 + rng.below(3);
+            let paths = (0..n)
+                .map(|_| format!("{b}/{}", rng.pick(&EXISTING)))
+                .collect();
+            let req = Request {
+                trusted_paths: Some(paths),
+                ..Request::default()
+            };
+            (p, req)
+        }
+
         fn granted(g: &Granted) -> Outcome {
             Outcome {
                 trusted: g.trusted_paths.clone(),
@@ -7464,6 +7568,21 @@ mod tests {
                 mailbox_off: g.mailbox_off.is_some(),
                 mailbox: g.mailbox.is_some(),
             }
+        }
+
+        /// Fail on every case where production is less permissive than (or differs from) the oracle
+        /// without being wider: a narrowing is fail-closed, but it must be adjudicated and the
+        /// oracle updated on purpose, never pass unseen (PR #525 review round 1). Wider cases
+        /// panic where they are found.
+        fn unadjudicated(what: &str, narrower: &[String]) {
+            assert!(
+                narrower.is_empty(),
+                "UNADJUDICATED LESS-PERMISSIVE CASES ({what}): {} case(s) where production refuses \
+                 or narrows what the documented-rule oracle admits. Adjudicate each, then fix the \
+                 code or the oracle:\n{}",
+                narrower.len(),
+                narrower.join("\n")
+            );
         }
 
         /// `got` grants something `want` does not (as paths, component-wise).
@@ -7501,11 +7620,15 @@ mod tests {
             let norm: fn(&str) -> String = str::to_owned;
             let started = std::time::Instant::now();
             let (mut run, mut skipped, mut admitted) = (0_usize, 0_usize, 0_usize);
+            let mut admitted_narrowing = 0_usize;
             let mut narrower = Vec::new();
             for master in masters() {
                 for case in 0..2_000_u64 {
                     let mut rng = Rng::new(master, case);
-                    let (p, req) = gen_case(&mut rng, &pool, &b);
+                    let (p, req) = match rng.below(3) {
+                        0 => gen_admissible(&mut rng, &b),
+                        _ => gen_case(&mut rng, &pool, &b),
+                    };
                     let Ok(want) = oracle(&model, &p, &req) else {
                         skipped += 1;
                         continue;
@@ -7531,13 +7654,17 @@ mod tests {
                         ),
                         (Ok(g), Some(w)) => {
                             admitted += 1;
+                            if req.trusted_paths.as_ref().is_some_and(|l| !l.is_empty()) {
+                                admitted_narrowing += 1;
+                            }
                             let g = granted(&g);
                             if let Some(what) = wider(&g, &w) {
                                 panic!("WIDER: {what}; got {g:?} oracle {w:?}; {}", shown());
                             }
-                            assert_eq!(g.mailbox_off, w.mailbox_off, "mailbox_off; {}", shown());
+                            // Not wider but not equal (a narrower grant, or a `mailbox_off`
+                            // reason the oracle does not expect): listed for adjudication.
                             if g != w {
-                                narrower.push(format!("grant {g:?} < oracle {w:?}; {}", shown()));
+                                narrower.push(format!("grant {g:?} != oracle {w:?}; {}", shown()));
                             }
                         }
                         (Err(e), Some(w)) => {
@@ -7549,20 +7676,23 @@ mod tests {
             }
             let took = started.elapsed();
             eprintln!(
-                "admission differential: {run} cases ({admitted} admitted, {skipped} outside the model) \
-                 in {took:?}; {} less permissive than the oracle",
-                narrower.len()
+                "admission differential: {run} cases ({admitted} admitted, {admitted_narrowing} with \
+                 a non-empty request, {skipped} outside the model) in {took:?}; filesystem folds \
+                 case: {}",
+                model.case_insensitive
             );
-            for n in &narrower {
-                eprintln!("LESS PERMISSIVE: {n}");
-            }
             // 2,000 cases per master seed, at most 5% outside the model: >= 5,700 with the defaults.
             let floor = 1_900 * masters().len();
             assert!(run >= floor, "only {run} cases ran ({skipped} skipped)");
             assert!(
                 admitted * 10 >= run,
-                "too few admitted cases to exercise R4: {admitted}/{run}"
+                "too few admitted cases: {admitted}/{run}"
             );
+            assert!(
+                admitted_narrowing * 100 >= run * 15,
+                "too few admitted non-empty requests to exercise R4: {admitted_narrowing}/{run}"
+            );
+            unadjudicated("admission", &narrower);
         }
 
         /// R6 against `RootIds::verify_with`, with identities from the generated table (empty ones,
@@ -7647,13 +7777,7 @@ mod tests {
                     }
                 }
             }
-            eprintln!(
-                "root-ids differential: {run} cases; {} less permissive",
-                narrower.len()
-            );
-            for n in &narrower {
-                eprintln!("LESS PERMISSIVE: {n}");
-            }
+            unadjudicated("root ids", &narrower);
             assert_eq!(run, 2_000 * masters().len());
         }
     }
