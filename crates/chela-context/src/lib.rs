@@ -16,6 +16,9 @@ pub mod mailbox;
 pub mod paid_budget;
 pub mod redactor;
 pub mod render;
+#[cfg(test)]
+#[path = "../../chela-transport/src/scale_budget.rs"]
+mod scale_budget;
 pub mod session;
 pub mod store;
 pub mod tool_cache;

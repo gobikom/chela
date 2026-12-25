@@ -13,6 +13,8 @@
 
 pub mod main_compat;
 pub mod plan_snapshot;
+#[cfg(test)]
+mod scale_budget;
 pub mod scrub;
 pub mod session_spool;
 pub mod text;

@@ -12,6 +12,9 @@ mod ledger;
 mod panel;
 mod plain;
 mod queue;
+#[cfg(test)]
+#[path = "../../chela-transport/src/scale_budget.rs"]
+mod scale_budget;
 mod scrub;
 mod slash;
 mod thai;
