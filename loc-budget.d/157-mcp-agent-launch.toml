@@ -1,0 +1,12 @@
+# chela#157 item 248: an MCP-granted agent server is an agent launch. chela-policy gains the pure
+# classifier mcp_server_is_agent_launch (agent binary at any path or with a script suffix, launcher
+# and runner words, npm-exec-style subcommands, interpreter script/-m module, MCP bridge names);
+# chela-kernel gains the opt-in McpServerEntry.allow_agent_launch key (strict boolean, default
+# false); chela main.rs drops denied servers' mcp__<server>__* tools in subagent_ceiling and skips
+# those servers at sub-agent / ledger-supervised MCP startup. Measured with scripts/loc-gate.sh on
+# base 6d98d98f plus this change: chela-policy 7611 to 7706, chela-kernel 22217 to 22229,
+# chela 28105 to 28145.
+[budgets]
+chela-policy = 95
+chela-kernel = 12
+chela = 40

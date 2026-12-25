@@ -3585,6 +3585,106 @@ fn agent_evidence(command: &str) -> bool {
         })
 }
 
+/// chela#157 item 248: does a stdio MCP server's `command` + `args` (exec'd, no shell) launch
+/// an agent CLI? Classified by the command only, never by the operator-chosen server name.
+/// An agent binary (any path, `.exe`/`.js`-style suffix, `-cli`-style package name), a
+/// launcher (`env`, `npx`, `uvx`, `bunx`, shells, ...) or `npm exec`-style subcommand whose
+/// words name one, and an interpreter whose options, inline code, script or `-m` module name
+/// one all count.
+#[must_use]
+pub fn mcp_server_is_agent_launch(command: &str, args: &[String]) -> bool {
+    mcp_agent_launch(command, args, true)
+}
+
+// `tails`: also classify each later word as the command (the outer call covers them all,
+// so nested calls do not, keeping this linear in launcher chains).
+fn mcp_agent_launch(command: &str, args: &[String], tails: bool) -> bool {
+    let (program, _) = mcp_program_name(command);
+    let argv: Vec<AgentWord> = args
+        .iter()
+        .map(|text| AgentWord {
+            text: text.clone(),
+            ..AgentWord::default()
+        })
+        .collect();
+    if mcp_agent_name(program) {
+        return true;
+    }
+    // Runners whose words name what runs (`docker run img codex`, `uv run`, `cmd /c`).
+    let runner = "cmd pwsh powershell wsl docker podman uv nix"
+        .split_ascii_whitespace()
+        .any(|s| s.eq_ignore_ascii_case(program));
+    let launcher = if agent_launcher(program) {
+        Some(false)
+    } else if runner {
+        Some(true)
+    } else {
+        subcommand_launcher(program, &argv)
+    };
+    if let Some(package) = launcher {
+        // Any word may be the program the launcher runs (`env node codex.js`).
+        return launcher_agent_evidence(program, &argv, package)
+            || (tails
+                && (0..args.len()).any(|i| mcp_agent_launch(&args[i], &args[i + 1..], false)));
+    }
+    let interpreter = program
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("python"))
+        || "node nodejs deno bun ruby perl php"
+            .split_ascii_whitespace()
+            .any(|s| s.eq_ignore_ascii_case(program));
+    let mut words = args.iter().filter(|_| interpreter);
+    while let Some(word) = words.next() {
+        if word == "-m" {
+            return words.next().is_some_and(|module| mcp_agent_module(module));
+        }
+        if let Some(module) = word.strip_prefix("-m").filter(|m| !m.is_empty()) {
+            return mcp_agent_module(module);
+        }
+        let (name, script) = mcp_program_name(word);
+        if has_agent_token(word) || mcp_agent_name(name) {
+            return true;
+        }
+        // Words after the script are the script's own arguments.
+        if script {
+            return false;
+        }
+    }
+    false
+}
+
+// `python -m aider.main`: the top-level package runs.
+fn mcp_agent_module(module: &str) -> bool {
+    mcp_agent_name(module.split('.').next().unwrap_or(module))
+}
+
+// An agent package, or an MCP bridge named after one (`codex-mcp-server`, `claude_mcp`).
+fn mcp_agent_name(word: &str) -> bool {
+    let name = shell_basename(word);
+    agent_package(name)
+        || (name.to_ascii_lowercase().contains("mcp")
+            && name
+                .split(['-', '_', '@'])
+                .find(|s| !s.is_empty())
+                .is_some_and(agent_name))
+}
+
+// Basename on either separator, with an executable/script suffix dropped (`true` if one was).
+fn mcp_program_name(command: &str) -> (&str, bool) {
+    let name = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    [
+        ".exe", ".cmd", ".bat", ".ps1", ".js", ".mjs", ".cjs", ".ts", ".py", ".rb", ".sh",
+    ]
+    .iter()
+    .find_map(|ext| {
+        let split = name.len().checked_sub(ext.len())?;
+        name.get(split..)?
+            .eq_ignore_ascii_case(ext)
+            .then(|| (&name[..split], true))
+    })
+    .unwrap_or((name, false))
+}
+
 /// Classify supervised Git/gh actions and statically recognizable agent launches.
 #[must_use]
 pub fn irreversible_action(tool: &str, input: &Value) -> Option<&'static str> {
@@ -6542,6 +6642,93 @@ mod tests {
         // Stdin path: only the unspliced argv reads stdin.
         let args = fu_265_words(&["-Sbash", "bash", "-"]);
         assert!(super::stdin_exec_stage("env", &args));
+    }
+
+    // chela#157 item 248: an MCP server is an agent launch by its command, not its name.
+    #[test]
+    fn mcp_server_agent_launch_table() {
+        let agent: &[&[&str]] = &[
+            &["codex", "mcp-server"],
+            &["/opt/homebrew/bin/codex", "mcp-server"],
+            &["C:\\Tools\\Codex.EXE", "mcp-server"],
+            &["claude", "mcp", "serve"],
+            &["claude-code"],
+            &["chela"],
+            &["npx", "-y", "@openai/codex@latest", "mcp-server"],
+            &["npx", "--package=@openai/codex", "codex", "mcp-server"],
+            &["bunx", "@anthropic-ai/claude-code", "mcp", "serve"],
+            &["uvx", "aider-chat"],
+            &["pnpx", "opencode-ai"],
+            &["npm", "exec", "--", "@openai/codex", "mcp-server"],
+            &["pipx", "run", "aider-chat"],
+            &["pipx", "run", "--spec=aider-chat", "serve"],
+            &["env", "codex", "mcp-server"],
+            &["/usr/bin/env", "-i", "PATH=/bin", "/usr/local/bin/codex"],
+            &[
+                "env",
+                "node",
+                "/lib/node_modules/@openai/codex/bin/codex.js",
+            ],
+            &["nice", "-n", "5", "python3", "-m", "aider.main"],
+            &["sh", "-c", "exec codex mcp-server"],
+            &["bash", "-lc", "claude mcp serve"],
+            &[
+                "node",
+                "/x/node_modules/@openai/codex/bin/codex.js",
+                "mcp-server",
+            ],
+            &["node", "--require", "x", "codex.mjs"],
+            &["node", "-e", "require('child_process').spawn('codex')"],
+            &["python3.12", "-maider"],
+            &["deno", "run", "-A", "npm:@google/gemini-cli"],
+            &["cmd.exe", "/c", "codex", "mcp-server"],
+            &["pwsh", "-Command", "claude mcp serve"],
+            &["uv", "tool", "run", "aider-chat"],
+            &["docker", "run", "-i", "--rm", "img", "codex", "mcp-server"],
+            &["npx", "-y", "codex-mcp-server"],
+            &["/usr/local/bin/claude_mcp"],
+        ];
+        let ordinary: &[&[&str]] = &[
+            &[
+                "npx",
+                "-y",
+                "@modelcontextprotocol/server-filesystem",
+                "/tmp",
+            ],
+            &["npx", "-y", "mcp-remote", "https://example.test/oracle"],
+            &[
+                "npx",
+                "@playwright/mcp@0.0.84",
+                "--headless",
+                "--browser",
+                "chromium",
+            ],
+            &["uvx", "mcp-server-git", "--repository", "."],
+            &["node", "/srv/mcp/dist/index.js", "--name", "claude"],
+            &["python3", "-m", "mcp_server_fetch"],
+            &["/usr/local/bin/playwright-mcp"],
+            &["docker", "run", "-i", "--rm", "mcp/github"],
+            &["uv", "run", "mcp-server-time"],
+            &["npx", "-y", "@acme/docs-mcp", "--topic", "aiders"],
+            &["cargo", "build"],
+            &["test"],
+        ];
+        let words = |row: &[&str]| row[1..].iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        for row in agent {
+            assert!(
+                super::mcp_server_is_agent_launch(row[0], &words(row)),
+                "{row:?}"
+            );
+        }
+        for row in ordinary {
+            assert!(
+                !super::mcp_server_is_agent_launch(row[0], &words(row)),
+                "{row:?}"
+            );
+        }
+        // Linear in launcher chains (a nested call does not rescan every tail).
+        let chain: Vec<String> = std::iter::repeat_n("env".to_owned(), 300).collect();
+        assert!(!super::mcp_server_is_agent_launch("env", &chain));
     }
 
     // Split text that cannot be modelled must fail closed in the stdin paths too.

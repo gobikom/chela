@@ -692,6 +692,21 @@ CLI credentials (`OPENAI_API_KEY`, `TAVILY_API_KEY`, `ANTHROPIC_*`,
 `*_AUTH_TOKEN` or `*_SECRET_KEY` variable (chela#1300). A server that needs a key must list it in
 its own `env`, which is applied after the scrub.
 
+A stdio server whose `command` launches an agent CLI (`codex`, `claude`, `chela`, `opencode`,
+`gemini`, `aider`, at any path, or through `env`, a shell, `npx`/`bunx`/`uvx`/`npm exec`, or a
+`node`/`python` script or module) counts as an agent launch. It is classified by its command,
+not by its name. A sub-agent or ledger-supervised child does not start such a server, even when
+it has `autoload` or is named by `--mcp`. The child is not granted its `mcp__<server>__*` tools
+either. Set `"allow_agent_launch": true` on the server to allow it. The key defaults to `false`.
+Your own top-level session still starts every server it selects (chela#157).
+
+ภาษาไทย — เซิร์ฟเวอร์ stdio ที่ `command` เรียก agent CLI (`codex`, `claude`, `chela`, `opencode`,
+`gemini`, `aider` ที่ path ใดก็ได้ หรือผ่าน `env`, shell, `npx`/`bunx`/`uvx`/`npm exec` หรือสคริปต์/โมดูล
+`node`/`python`) นับเป็นการเปิดเอเจนต์ การจัดประเภทดูจาก command ไม่ดูจากชื่อเซิร์ฟเวอร์ ซับเอเจนต์และ
+ลูกที่ ledger ดูแลจะไม่เริ่มเซิร์ฟเวอร์แบบนี้ แม้มี `autoload` หรือถูกระบุใน `--mcp` และไม่ได้รับเครื่องมือ
+`mcp__<server>__*` ของมัน ตั้ง `"allow_agent_launch": true` ที่เซิร์ฟเวอร์นั้นเพื่ออนุญาต (ค่าเริ่มต้น `false`)
+เซสชันระดับบนสุดของคุณเองยังเริ่มทุกเซิร์ฟเวอร์ที่เลือกไว้เหมือนเดิม
+
 `chela mcp list` shows arguments, HTTP origins, token presence and environment key names.
 `chela mcp list --json --show-paths` also adds each stdio server's configured `command` path (opt-in, JSON only; it can reveal local directories, so keep it out of shared logs).
 `chela mcp add NAME` takes `--command COMMAND` (with repeatable `--arg`) or `--url URL`,

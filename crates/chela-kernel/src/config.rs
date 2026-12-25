@@ -574,6 +574,9 @@ pub struct McpServerEntry {
     pub timeout_secs: Option<u64>,
     /// chela#578: when false AND not in `--mcp` list, server is not connected.
     pub autoload: bool,
+    /// chela#157 item 248: an agent-launching server (see
+    /// `chela_policy::mcp_server_is_agent_launch`) reaches a sub-agent only when true.
+    pub allow_agent_launch: bool,
 }
 
 /// chela#288: per-server memory configuration — tool names and argument templates.
@@ -2007,6 +2010,14 @@ fn parse_mcp_servers(value: &Value) -> Result<HashMap<String, McpServerEntry>, C
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err(error(Some("autoload"), "autoload must be a boolean")),
         };
+        let allow_agent_launch = match entry_obj.get("allow_agent_launch") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                let message = "allow_agent_launch must be a boolean";
+                return Err(error(Some("allow_agent_launch"), message));
+            }
+        };
         servers.insert(
             name.clone(),
             McpServerEntry {
@@ -2018,6 +2029,7 @@ fn parse_mcp_servers(value: &Value) -> Result<HashMap<String, McpServerEntry>, C
                 cwd,
                 timeout_secs,
                 autoload,
+                allow_agent_launch,
             },
         );
     }
@@ -4204,6 +4216,28 @@ mod tests {
             )
             .expect_err("string autoload must be rejected");
         assert!(error.to_string().contains("autoload"));
+    }
+
+    // chela#157 item 248: the agent-launch allowlist key is opt-in and strictly boolean.
+    #[test]
+    fn mcp_servers_allow_agent_launch_key() {
+        let apply = |entry: serde_json::Value| {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config
+                .apply_file(
+                    &json!({"mcp_servers": {"srv": entry}}),
+                    &PathBuf::from("config.json"),
+                )
+                .map(|()| config.mcp_servers()["srv"].allow_agent_launch)
+        };
+        assert_eq!(apply(json!({"command": "codex"})).ok(), Some(false));
+        let null = json!({"command": "codex", "allow_agent_launch": null});
+        assert_eq!(apply(null).ok(), Some(false));
+        let on = json!({"command": "codex", "allow_agent_launch": true});
+        assert_eq!(apply(on).ok(), Some(true));
+        let text = json!({"command": "codex", "allow_agent_launch": "true"});
+        let error = apply(text).expect_err("a string is not a boolean");
+        assert!(error.to_string().contains("allow_agent_launch"), "{error}");
     }
 
     // ---------------------------------------------------------- verify config (#287)
