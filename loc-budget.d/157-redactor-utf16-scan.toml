@@ -1,0 +1,5 @@
+# chela#157 item 138.6 (operator decision 2026-12-25): content_store runs a second secret scan on a NUL-stripped view when the content looks like BOM-less UTF-16 (looks_nul_interleaved + SecretRedactor::contains_secret_nul_aware).
+# Measured with scripts/loc-gate.sh on base a5dba47d plus this change: chela-context 13207 to 13242, chela-tools 27620 to 27623.
+[budgets]
+chela-context = 35
+chela-tools = 3

@@ -2293,7 +2293,10 @@ impl ChelaToolExecutor {
                     );
                     format!("content_store: cannot read {file}: {e}")
                 })?;
-                if redactor.contains_secret(text) {
+                // chela#157 138.6: plus a NUL-stripped view when the text looks like
+                // BOM-less UTF-16 (an ASCII secret there is valid UTF-8). Refusing is the
+                // fail-closed outcome: nothing is stored, so no span needs mapping back.
+                if redactor.contains_secret_nul_aware(text) {
                     return Err(
                         "content_store: content contains a configured secret value — write rejected"
                             .to_string(),
@@ -13019,7 +13022,7 @@ mod tests {
         /// chela#157 138.8: a secret that itself holds a non-ASCII char, written as Latin-1
         /// (lone 0xE9) or as BOM-less UTF-16LE (E9 00), is invalid UTF-8 and refused, with
         /// nothing stored. An ASCII-only secret in BOM-less UTF-16 is valid UTF-8 (NULs
-        /// between the letters) and is NOT covered here: the strict scan does not catch it.
+        /// between the letters); `redactor_refuses_ascii_secret_in_bomless_utf16` covers it.
         #[test]
         fn redactor_refuses_non_ascii_secret_in_non_utf8_encodings() {
             let fx = Fixture::new("cstore-nonascii");
@@ -13053,6 +13056,116 @@ mod tests {
                 .list(&chela_store::ListFilter::default())
                 .expect("list");
             assert!(kept.is_empty(), "nothing stored: {kept:?}");
+        }
+
+        /// chela#157 138.6: run `content_store` on each `(name, bytes)` with a redactor for
+        /// `secret`; returns each outcome (Err text, or Ok) and how many refs were stored.
+        fn store_each(
+            tag: &str,
+            secret: &str,
+            files: &[(&str, Vec<u8>)],
+        ) -> (Vec<Result<String, String>>, usize) {
+            let fx = Fixture::new(tag);
+            let secrets: std::collections::HashMap<String, String> =
+                [("CSTORE_SECRET".to_string(), secret.to_string())].into();
+            let store =
+                std::sync::Arc::new(std::sync::Mutex::new(open_store(&format!("{tag}-db"))));
+            let mut ex = fx
+                .executor()
+                .with_content_store(store.clone())
+                .with_redactor(chela_context::redactor::SecretRedactor::new(&secrets));
+            let mut out = Vec::new();
+            for (name, bytes) in files {
+                std::fs::write(fx.root.join(name), bytes).expect("seed");
+                let path = fx.root.join(name).to_string_lossy().into_owned();
+                out.push(run(&mut ex, "content_store", &json!({"file": path})));
+            }
+            let kept = store
+                .lock()
+                .expect("lock")
+                .list(&chela_store::ListFilter::default())
+                .expect("list");
+            (out, kept.len())
+        }
+
+        fn utf16(text: &str, big_endian: bool) -> Vec<u8> {
+            text.encode_utf16()
+                .flat_map(|u| {
+                    if big_endian {
+                        u.to_be_bytes()
+                    } else {
+                        u.to_le_bytes()
+                    }
+                })
+                .collect()
+        }
+
+        /// chela#157 138.6: an ASCII secret written as BOM-less UTF-16LE or UTF-16BE is valid
+        /// UTF-8 (a NUL beside every letter). The NUL-stripped second scan catches both and
+        /// the write is refused with the secret text, nothing stored.
+        #[test]
+        fn redactor_refuses_ascii_secret_in_bomless_utf16() {
+            let secret = "sekritvalue123456";
+            let body = format!("export TOKEN={secret}\n");
+            let files = [
+                ("le.txt", utf16(&body, false)),
+                ("be.txt", utf16(&body, true)),
+            ];
+            for (_, bytes) in &files {
+                assert!(std::str::from_utf8(bytes).is_ok(), "fixture is valid UTF-8");
+            }
+            let (out, kept) = store_each("cstore-utf16-ascii", secret, &files);
+            for ((name, _), result) in files.iter().zip(&out) {
+                let error = result.as_ref().expect_err(name);
+                assert!(
+                    error.contains("configured secret value \u{2014} write rejected"),
+                    "{name}: {error}"
+                );
+            }
+            assert_eq!(kept, 0, "nothing stored");
+        }
+
+        /// chela#157 138.6: a secret split across the edge of a NUL-interleaved region (head
+        /// in UTF-8, tail in UTF-16LE; head in UTF-16BE, tail in UTF-8) is refused: the second
+        /// view drops every NUL in the file, so the two halves join up (fail-closed).
+        #[test]
+        fn redactor_refuses_secret_split_across_utf16_edge() {
+            let secret = "sekritvalue123456";
+            let (head, tail) = secret.split_at(6);
+            let mut le_tail = format!("token {head}").into_bytes();
+            le_tail.extend(utf16(&format!("{tail} and more text"), false));
+            let mut be_head = utf16(&format!("text then {head}"), true);
+            be_head.extend(format!("{tail} rest\n").into_bytes());
+            let files = [("le-tail.txt", le_tail), ("be-head.txt", be_head)];
+            let (out, kept) = store_each("cstore-utf16-edge", secret, &files);
+            for ((name, _), result) in files.iter().zip(&out) {
+                let error = result.as_ref().expect_err(name);
+                assert!(error.contains("write rejected"), "{name}: {error}");
+            }
+            assert_eq!(kept, 0, "nothing stored");
+        }
+
+        /// chela#157 138.6 (guard, mutation: drop the heuristic and always strip NULs): UTF-8
+        /// text with occasional NULs is not UTF-16. It is stored as before, even where
+        /// dropping its NULs would spell the secret (NUL-separated fields), and a clean file
+        /// with NULs is stored too. A clean UTF-16 file (no secret) is stored as well: the
+        /// heuristic only adds a scan, it does not refuse by itself.
+        #[test]
+        fn redactor_stores_utf8_with_occasional_nuls() {
+            let secret = "sekritvalue123456";
+            let files = [
+                ("fields.txt", b"sekrit\0value123456\0next\0field\n".to_vec()),
+                (
+                    "clean.txt",
+                    b"a\0b\0c plain text\0 more\0\0\0\0 end\n".to_vec(),
+                ),
+                ("clean-utf16.txt", utf16("nothing secret in here\n", false)),
+            ];
+            let (out, kept) = store_each("cstore-utf8-nuls", secret, &files);
+            for ((name, _), result) in files.iter().zip(&out) {
+                assert!(result.is_ok(), "{name}: {result:?}");
+            }
+            assert_eq!(kept, 3, "all stored");
         }
 
         /// chela#132 (mutation: switch back to the lossy decode): with a redactor set the

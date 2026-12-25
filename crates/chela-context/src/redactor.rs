@@ -581,6 +581,30 @@ fn marker_ranges(
     out
 }
 
+/// chela#157 138.6: the shortest run of alternating NUL and non-NUL bytes that counts as
+/// UTF-16 text: four code units, `A\0B\0C\0D\0` (LE) or `\0A\0B\0C\0D` (BE). Shorter runs
+/// are what plain text with an occasional NUL holds (`a\0b`, `a\0b\0c`).
+pub const UTF16_RUN_MIN: usize = 8;
+
+/// chela#157 138.6: true when `bytes` holds at least `UTF16_RUN_MIN` consecutive bytes that
+/// alternate between NUL and non-NUL, the shape of ASCII written as BOM-less UTF-16LE or
+/// UTF-16BE. A run anywhere counts, so a UTF-16 region inside a larger UTF-8 file is found
+/// (a whole-file NUL share would dilute it). One pass, O(n), stops at the first hit. NUL
+/// runs (`\0\0\0\0`) and NUL-separated fields (`key\0value`) do not alternate long enough.
+pub fn looks_nul_interleaved(bytes: &[u8]) -> bool {
+    let mut run = 0usize;
+    let mut prev_nul = None;
+    for &b in bytes {
+        let nul = b == 0;
+        run = if prev_nul == Some(!nul) { run + 1 } else { 1 };
+        if run >= UTF16_RUN_MIN {
+            return true;
+        }
+        prev_nul = Some(nul);
+    }
+    false
+}
+
 impl SecretRedactor {
     pub fn new(secrets: &HashMap<String, String>) -> Self {
         let mut entries: Vec<(String, String)> = secrets
@@ -1250,6 +1274,19 @@ impl SecretRedactor {
         self.entries
             .iter()
             .any(|(_, value)| text.contains(value.as_str()))
+    }
+
+    /// chela#157 138.6: `contains_secret` on `text`, then once more on a NUL-stripped view
+    /// when `text` looks like BOM-less UTF-16 (`looks_nul_interleaved`). ASCII written as
+    /// UTF-16LE or UTF-16BE is valid UTF-8 with a NUL beside every letter, so the plain scan
+    /// misses it. The view drops EVERY NUL in the text, not only those inside the detected
+    /// run, so a value that straddles the edge of a UTF-16 region is joined up too. A caller
+    /// that refuses on `true` therefore refuses the whole content: fail-closed. Not a
+    /// UTF-16 decode: a non-ASCII value in UTF-16 is not matched here.
+    pub fn contains_secret_nul_aware(&self, text: &str) -> bool {
+        self.contains_secret(text)
+            || (looks_nul_interleaved(text.as_bytes())
+                && self.contains_secret(&text.replace('\0', "")))
     }
 
     /// Redact designated content fields in a `serde_json::Value` tree.
@@ -4522,5 +4559,215 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// chela#157 138.6: the NUL-interleave heuristic and the NUL-stripped second scan.
+#[cfg(test)]
+mod utf16_scan_tests {
+    use super::*;
+
+    fn utf16(text: &str, big_endian: bool) -> Vec<u8> {
+        text.encode_utf16()
+            .flat_map(|u| {
+                if big_endian {
+                    u.to_be_bytes()
+                } else {
+                    u.to_le_bytes()
+                }
+            })
+            .collect()
+    }
+
+    fn one(secret: &str) -> SecretRedactor {
+        SecretRedactor::new(&[("K".to_string(), secret.to_string())].into())
+    }
+
+    /// The decision `content_store` makes on main: strict UTF-8, then the plain scan.
+    fn main_refuses(r: &SecretRedactor, bytes: &[u8]) -> bool {
+        std::str::from_utf8(bytes).map_or(true, |t| r.contains_secret(t))
+    }
+
+    /// The decision on HEAD: strict UTF-8, then the NUL-aware scan.
+    fn head_refuses(r: &SecretRedactor, bytes: &[u8]) -> bool {
+        std::str::from_utf8(bytes).map_or(true, |t| r.contains_secret_nul_aware(t))
+    }
+
+    #[test]
+    fn heuristic_threshold_and_shapes() {
+        // Exactly UTF16_RUN_MIN alternating bytes trigger, one fewer does not (both phases).
+        assert!(looks_nul_interleaved(b"A\0B\0C\0D\0"));
+        assert!(looks_nul_interleaved(b"\0A\0B\0C\0D"));
+        assert!(!looks_nul_interleaved(b"A\0B\0C\0D"));
+        assert!(!looks_nul_interleaved(b"\0A\0B\0C\0"));
+        // A run inside a larger UTF-8 file is found.
+        let mut mixed = b"plain utf-8 prefix ".to_vec();
+        mixed.extend(utf16("ABCD", false));
+        mixed.extend(b" suffix");
+        assert!(looks_nul_interleaved(&mixed));
+        // Not UTF-16: no NULs, NUL runs, NUL-separated fields, short interleaves.
+        for text in [
+            &b""[..],
+            b"plain text without any nul at all",
+            b"\0\0\0\0\0\0\0\0\0\0",
+            b"key\0value\0other\0field",
+            b"a\0b\0c then text a\0b\0c",
+            b"ab\0ab\0ab\0ab\0ab\0ab\0ab\0",
+        ] {
+            assert!(!looks_nul_interleaved(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn nul_aware_scan_catches_utf16_and_keeps_plain_behaviour() {
+        let secret = "sekritvalue123456";
+        let r = one(secret);
+        for be in [false, true] {
+            let bytes = utf16(&format!("TOKEN={secret}"), be);
+            let text = std::str::from_utf8(&bytes).expect("valid UTF-8");
+            assert!(!r.contains_secret(text), "the plain scan misses it");
+            assert!(r.contains_secret_nul_aware(text), "be={be}");
+        }
+        // The plain scan's hits stay hits; an empty redactor finds nothing.
+        assert!(r.contains_secret_nul_aware(&format!("x {secret} y")));
+        let empty = SecretRedactor::new(&HashMap::new());
+        let bytes = utf16(secret, false);
+        assert!(!empty.contains_secret_nul_aware(std::str::from_utf8(&bytes).unwrap()));
+        // NUL-separated fields that would spell the secret without the NULs: not UTF-16,
+        // so no second scan (no false refusal).
+        assert!(!r.contains_secret_nul_aware("sekrit\0value123456\0next"));
+        // UTF-16 without the secret: the second scan runs and finds nothing.
+        let clean = utf16("nothing secret in here", true);
+        assert!(!r.contains_secret_nul_aware(std::str::from_utf8(&clean).unwrap()));
+    }
+
+    /// chela#164 shared budget: the heuristic plus the second scan stays linear. Two shapes:
+    /// one that triggers at once (the strip and second scan run over all of it) and one that
+    /// never triggers (the heuristic walks every byte).
+    #[test]
+    fn nul_aware_scan_scales_linearly() {
+        let r = one("sekritvalue123456");
+        for unit in ["x\0", "ab\0"] {
+            let once = |n: usize| {
+                let text = unit.repeat(n / unit.len());
+                let started = std::time::Instant::now();
+                std::hint::black_box(r.contains_secret_nul_aware(std::hint::black_box(&text)));
+                started.elapsed()
+            };
+            let result = crate::scale_budget::scales_linearly(once, 64 * 1024, 640 * 1024, 40);
+            assert!(result.is_ok(), "{unit:?}: {result:?}");
+        }
+        let big = "x\0".repeat(1 << 20);
+        let started = std::time::Instant::now();
+        std::hint::black_box(r.contains_secret_nul_aware(&big));
+        assert!(started.elapsed() < crate::scale_budget::HANG_BOUND);
+    }
+
+    /// The generator seeds the SUPERSET check records (p32 report).
+    const SUPERSET_SEEDS: [u64; 6] = [1, 42, 157, 1386, 0xC0FFEE, 0x5EED_2026_1225];
+    const SUPERSET_CASES: usize = 400;
+
+    struct XorShift(u64);
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn pick(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn from(&mut self, alphabet: &[u8], len: usize) -> String {
+            (0..len)
+                .map(|_| alphabet[self.pick(alphabet.len())] as char)
+                .collect()
+        }
+    }
+
+    const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const UPPER: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    const HEX: &[u8] = b"0123456789abcdef";
+    const B64URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const PUNCT: &[u8] = b"ABCDEFabcdef0123456789!#$%&*+-./:;=?@^_~";
+
+    /// Credential shapes: GitHub, AWS, OpenAI/Anthropic-style, Slack, hex, JWT-ish, a
+    /// punctuated password and a short 4-char value (the heuristic's floor).
+    fn credential(g: &mut XorShift) -> String {
+        match g.pick(8) {
+            0 => format!("ghp_{}", g.from(ALNUM, 36)),
+            1 => format!("AKIA{}", g.from(UPPER, 16)),
+            2 => format!("sk-{}", g.from(ALNUM, 48)),
+            3 => format!("xoxb-{}-{}", g.from(HEX, 12), g.from(ALNUM, 24)),
+            4 => g.from(HEX, 32),
+            5 => format!("eyJ{}.{}", g.from(B64URL, 20), g.from(B64URL, 30)),
+            6 => {
+                let n = 8 + g.pick(24);
+                g.from(PUNCT, n)
+            }
+            _ => g.from(ALNUM, 4),
+        }
+    }
+
+    /// One file holding `secret`: plain UTF-8, UTF-16LE, UTF-16BE, a split across a
+    /// UTF-8 / UTF-16 edge, or UTF-8 with occasional NULs in the filler (never in the value).
+    fn encode(g: &mut XorShift, secret: &str) -> (&'static str, Vec<u8>) {
+        let (n, m) = (1 + g.pick(12), g.pick(12));
+        let pre = format!("{} = ", g.from(ALNUM, n));
+        let post = format!(" # {}\n", g.from(ALNUM, m));
+        let whole = format!("{pre}{secret}{post}");
+        match g.pick(5) {
+            0 => ("utf8", whole.into_bytes()),
+            1 => ("utf16le", utf16(&whole, false)),
+            2 => ("utf16be", utf16(&whole, true)),
+            3 => {
+                let cut = 1 + g.pick(secret.len() - 1);
+                let (a, b) = secret.split_at(cut);
+                let be = g.pick(2) == 1;
+                let mut out = format!("{pre}{a}").into_bytes();
+                out.extend(utf16(&format!("{b}{post}"), be));
+                ("split", out)
+            }
+            _ => {
+                let mut out = format!("{pre}\0{secret}\0").into_bytes();
+                out.extend(post.into_bytes());
+                ("utf8-nul", out)
+            }
+        }
+    }
+
+    /// SUPERSET vs main: over every seed, no file main refuses is stored by HEAD, and every
+    /// UTF-16 or split file is refused by HEAD (each holds at least four UTF-16 units).
+    #[test]
+    fn nul_aware_scan_is_a_superset_of_main() {
+        let (mut main_only, mut head_only, mut both, mut total) = (0, 0, 0, 0);
+        for seed in SUPERSET_SEEDS {
+            let mut g = XorShift(seed);
+            for _ in 0..SUPERSET_CASES {
+                let secret = credential(&mut g);
+                let (kind, bytes) = encode(&mut g, &secret);
+                let r = one(&secret);
+                let (m, h) = (main_refuses(&r, &bytes), head_refuses(&r, &bytes));
+                total += 1;
+                match (m, h) {
+                    (true, false) => main_only += 1,
+                    (false, true) => head_only += 1,
+                    (true, true) => both += 1,
+                    _ => {}
+                }
+                assert!(h, "seed {seed} {kind} {secret:?} not refused by HEAD");
+                assert!(
+                    !m || h,
+                    "seed {seed} {kind} {secret:?} main refuses, HEAD stores"
+                );
+            }
+        }
+        eprintln!(
+            "superset: seeds {SUPERSET_SEEDS:?} x {SUPERSET_CASES}: total {total}, \
+             main-only {main_only}, head-only {head_only}, both {both}"
+        );
+        assert_eq!(main_only, 0);
     }
 }
