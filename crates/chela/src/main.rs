@@ -5578,200 +5578,6 @@ fn sandbox_default_line(macos: bool) -> String {
     format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder{net}. To opt out, start with --sandbox danger-full-access or --policy allow-all.")
 }
 
-#[cfg(test)]
-mod sandbox_default_465 {
-    use super::{
-        bash_unavailable_notice, default_sandbox, orchestrate_restricted, sandbox_default_line,
-        sandbox_preset, Cli, CommonOptions, InputFormat, PolicyChoice, PolicyContext,
-        SandboxPreset, BASH_OFF,
-    };
-
-    fn opts(flags: &[&str]) -> CommonOptions {
-        let argv: Vec<String> = std::iter::once("--interactive")
-            .chain(flags.iter().copied())
-            .map(String::from)
-            .collect();
-        match Cli::parse_with_arm(&argv, &mut None, |_, _| Ok(())) {
-            Ok(Cli::Interactive(o)) => o,
-            other => panic!("{flags:?}: {other:?}"),
-        }
-    }
-
-    /// How the session was entered: `(interactive, stdin and stdout terminals, TUI marker,
-    /// framed input)`. `-p` and orchestrate workers never reach the REPL (`interactive` false).
-    const ENTRIES: [(&str, bool, bool, Option<&str>, bool); 7] = [
-        ("plain REPL on a terminal", true, true, None, false),
-        ("chela-tui child", true, false, Some("1"), false),
-        ("-p on a terminal", false, true, None, false),
-        ("-p with the marker", false, false, Some("1"), false),
-        ("stream-json without the marker", true, false, None, false),
-        ("marker with another value", true, false, Some("0"), false),
-        (
-            "framed session (approval channel, attach)",
-            true,
-            true,
-            Some("1"),
-            true,
-        ),
-    ];
-
-    /// The whole decision table: entry x credentials x what chose a preset.
-    #[test]
-    fn default_resolution_table() {
-        let ww = Some(SandboxPreset::WorkspaceWrite);
-        let choosers: [(&str, &[&str], Option<SandboxPreset>); 6] = [
-            ("nothing", &[], None),
-            (
-                "--sandbox workspace-write",
-                &["--sandbox", "workspace-write"],
-                None,
-            ),
-            (
-                "--sandbox danger-full-access",
-                &["--sandbox", "danger-full-access"],
-                None,
-            ),
-            ("--policy allow-all", &["--policy", "allow-all"], None),
-            ("--policy headless", &["--policy", "headless"], None),
-            (
-                "config sandbox.preset",
-                &[],
-                Some(SandboxPreset::DangerFullAccess),
-            ),
-        ];
-        for (entry, interactive, ttys, marker, framed) in ENTRIES {
-            let chat = interactive && !framed && (ttys || marker == Some("1"));
-            for creds in [true, false] {
-                for (chooser, flags, config) in choosers {
-                    let mut o = opts(flags);
-                    if framed {
-                        o.input_format = Some(InputFormat::StreamJson);
-                    }
-                    let got = default_sandbox(&o, interactive, ttys, marker, creds, config);
-                    let want = (chat && creds && chooser == "nothing")
-                        .then_some(ww)
-                        .flatten();
-                    assert_eq!(got, want, "{entry} / credentials {creds} / {chooser}");
-                }
-            }
-        }
-        // Pinned rows, so the table above cannot pass by a shared mistake.
-        let o = opts(&[]);
-        assert_eq!(default_sandbox(&o, true, true, None, true, None), ww);
-        assert_eq!(default_sandbox(&o, true, false, Some("1"), true, None), ww);
-        assert_eq!(default_sandbox(&o, true, false, None, true, None), None);
-        assert_eq!(
-            default_sandbox(&o, false, true, Some("1"), true, None),
-            None
-        );
-        assert_eq!(default_sandbox(&o, true, true, None, false, None), None);
-    }
-
-    /// The default is read like a config preset by every site: after the flag and the config.
-    #[test]
-    fn every_site_reads_the_default_last() {
-        let config = chela_kernel::ChelaConfig::defaults_in("/tmp/chela-config-test");
-        let o = opts(&[]);
-        assert_eq!(sandbox_preset(&o, &config), None);
-        o.sandbox_default.set(Some(SandboxPreset::WorkspaceWrite));
-        assert_eq!(
-            sandbox_preset(&o, &config),
-            Some(SandboxPreset::WorkspaceWrite)
-        );
-        let o = opts(&["--sandbox", "read-only"]);
-        o.sandbox_default.set(Some(SandboxPreset::WorkspaceWrite));
-        assert_eq!(sandbox_preset(&o, &config), Some(SandboxPreset::ReadOnly));
-    }
-
-    /// `/orchestrate` stays on under a defaulted preset; an explicit `--sandbox` still turns it off.
-    #[test]
-    fn orchestrate_is_not_restricted_by_the_default() {
-        let o = opts(&[]);
-        o.sandbox_default.set(Some(SandboxPreset::WorkspaceWrite));
-        assert!(!orchestrate_restricted(&o));
-        assert!(orchestrate_restricted(&opts(&[
-            "--sandbox",
-            "workspace-write"
-        ])));
-    }
-
-    #[test]
-    fn startup_line_is_exact() {
-        let tail = "To opt out, start with --sandbox danger-full-access or --policy allow-all.";
-        assert_eq!(
-            sandbox_default_line(true),
-            format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder and have no network. {tail}")
-        );
-        assert_eq!(
-            sandbox_default_line(false),
-            format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder. {tail}")
-        );
-    }
-
-    fn ctx() -> PolicyContext {
-        PolicyContext {
-            has_credentials: true,
-            cwd: std::path::PathBuf::from("/work"),
-            confinement_active: false,
-            ..PolicyContext::default()
-        }
-    }
-
-    /// A dropped default: not requested, but the note of why it could not start is given; the
-    /// notice names the reason and never advises the `--sandbox workspace-write` that failed.
-    #[test]
-    fn a_dropped_default_names_why_the_sandbox_could_not_start() {
-        let notes = [
-            (
-                "operator sandbox preset 'workspace-write' requires filesystem confinement: no userns",
-                "filesystem confinement is not available here",
-            ),
-            (
-                "operator sandbox preset 'workspace-write': secret path inside workspace: /work/.chela",
-                "a credential or secret path is inside the workspace",
-            ),
-            (
-                "operator sandbox preset 'workspace-write': secrets config failed to load",
-                "the secrets config failed to load",
-            ),
-            (
-                "operator sandbox preset 'workspace-write': HOME unset or not absolute",
-                "HOME is unset or not absolute",
-            ),
-        ];
-        for (note, words) in notes {
-            let msg = bash_unavailable_notice(
-                false,
-                Some(false),
-                PolicyChoice::Headless,
-                &ctx(),
-                false,
-                Some(note),
-            )
-            .expect("notice");
-            assert_eq!(
-                msg,
-                format!("{BASH_OFF} Could not start the sandbox: {words}.")
-            );
-            assert!(!msg.contains("/work"), "{msg}");
-        }
-        // No default, nothing dropped: today's advice, unchanged.
-        let msg = bash_unavailable_notice(
-            false,
-            Some(false),
-            PolicyChoice::Headless,
-            &ctx(),
-            false,
-            None,
-        )
-        .expect("notice");
-        assert_eq!(
-            msg,
-            format!("{BASH_OFF} Start with --sandbox workspace-write to turn them on.")
-        );
-    }
-}
-
 /// True when a sandbox preset was set on the CLI or in config. The notice uses this.
 fn sandbox_requested(cli: Option<SandboxPreset>, config_preset: Option<SandboxPreset>) -> bool {
     cli.or(config_preset).is_some()
@@ -27331,6 +27137,200 @@ mod t1202_tests {
 
 /// chela#43 P3-b1b (I2): the subagent ceiling built from the parent's effective state renders
 /// what the legacy argv builders did, and only main.rs mints one.
+#[cfg(test)]
+mod sandbox_default_465 {
+    use super::{
+        bash_unavailable_notice, default_sandbox, orchestrate_restricted, sandbox_default_line,
+        sandbox_preset, Cli, CommonOptions, InputFormat, PolicyChoice, PolicyContext,
+        SandboxPreset, BASH_OFF,
+    };
+
+    fn opts(flags: &[&str]) -> CommonOptions {
+        let argv: Vec<String> = std::iter::once("--interactive")
+            .chain(flags.iter().copied())
+            .map(String::from)
+            .collect();
+        match Cli::parse_with_arm(&argv, &mut None, |_, _| Ok(())) {
+            Ok(Cli::Interactive(o)) => o,
+            other => panic!("{flags:?}: {other:?}"),
+        }
+    }
+
+    /// How the session was entered: `(interactive, stdin and stdout terminals, TUI marker,
+    /// framed input)`. `-p` and orchestrate workers never reach the REPL (`interactive` false).
+    const ENTRIES: [(&str, bool, bool, Option<&str>, bool); 7] = [
+        ("plain REPL on a terminal", true, true, None, false),
+        ("chela-tui child", true, false, Some("1"), false),
+        ("-p on a terminal", false, true, None, false),
+        ("-p with the marker", false, false, Some("1"), false),
+        ("stream-json without the marker", true, false, None, false),
+        ("marker with another value", true, false, Some("0"), false),
+        (
+            "framed session (approval channel, attach)",
+            true,
+            true,
+            Some("1"),
+            true,
+        ),
+    ];
+
+    /// The whole decision table: entry x credentials x what chose a preset.
+    #[test]
+    fn default_resolution_table() {
+        let ww = Some(SandboxPreset::WorkspaceWrite);
+        let choosers: [(&str, &[&str], Option<SandboxPreset>); 6] = [
+            ("nothing", &[], None),
+            (
+                "--sandbox workspace-write",
+                &["--sandbox", "workspace-write"],
+                None,
+            ),
+            (
+                "--sandbox danger-full-access",
+                &["--sandbox", "danger-full-access"],
+                None,
+            ),
+            ("--policy allow-all", &["--policy", "allow-all"], None),
+            ("--policy headless", &["--policy", "headless"], None),
+            (
+                "config sandbox.preset",
+                &[],
+                Some(SandboxPreset::DangerFullAccess),
+            ),
+        ];
+        for (entry, interactive, ttys, marker, framed) in ENTRIES {
+            let chat = interactive && !framed && (ttys || marker == Some("1"));
+            for creds in [true, false] {
+                for (chooser, flags, config) in choosers {
+                    let mut o = opts(flags);
+                    if framed {
+                        o.input_format = Some(InputFormat::StreamJson);
+                    }
+                    let got = default_sandbox(&o, interactive, ttys, marker, creds, config);
+                    let want = (chat && creds && chooser == "nothing")
+                        .then_some(ww)
+                        .flatten();
+                    assert_eq!(got, want, "{entry} / credentials {creds} / {chooser}");
+                }
+            }
+        }
+        // Pinned rows, so the table above cannot pass by a shared mistake.
+        let o = opts(&[]);
+        assert_eq!(default_sandbox(&o, true, true, None, true, None), ww);
+        assert_eq!(default_sandbox(&o, true, false, Some("1"), true, None), ww);
+        assert_eq!(default_sandbox(&o, true, false, None, true, None), None);
+        assert_eq!(
+            default_sandbox(&o, false, true, Some("1"), true, None),
+            None
+        );
+        assert_eq!(default_sandbox(&o, true, true, None, false, None), None);
+    }
+
+    /// The default is read like a config preset by every site: after the flag and the config.
+    #[test]
+    fn every_site_reads_the_default_last() {
+        let config = chela_kernel::ChelaConfig::defaults_in("/tmp/chela-config-test");
+        let o = opts(&[]);
+        assert_eq!(sandbox_preset(&o, &config), None);
+        o.sandbox_default.set(Some(SandboxPreset::WorkspaceWrite));
+        assert_eq!(
+            sandbox_preset(&o, &config),
+            Some(SandboxPreset::WorkspaceWrite)
+        );
+        let o = opts(&["--sandbox", "read-only"]);
+        o.sandbox_default.set(Some(SandboxPreset::WorkspaceWrite));
+        assert_eq!(sandbox_preset(&o, &config), Some(SandboxPreset::ReadOnly));
+    }
+
+    /// `/orchestrate` stays on under a defaulted preset; an explicit `--sandbox` still turns it off.
+    #[test]
+    fn orchestrate_is_not_restricted_by_the_default() {
+        let o = opts(&[]);
+        o.sandbox_default.set(Some(SandboxPreset::WorkspaceWrite));
+        assert!(!orchestrate_restricted(&o));
+        assert!(orchestrate_restricted(&opts(&[
+            "--sandbox",
+            "workspace-write"
+        ])));
+    }
+
+    #[test]
+    fn startup_line_is_exact() {
+        let tail = "To opt out, start with --sandbox danger-full-access or --policy allow-all.";
+        assert_eq!(
+            sandbox_default_line(true),
+            format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder and have no network. {tail}")
+        );
+        assert_eq!(
+            sandbox_default_line(false),
+            format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder. {tail}")
+        );
+    }
+
+    fn ctx() -> PolicyContext {
+        PolicyContext {
+            has_credentials: true,
+            cwd: std::path::PathBuf::from("/work"),
+            confinement_active: false,
+            ..PolicyContext::default()
+        }
+    }
+
+    /// A dropped default: not requested, but the note of why it could not start is given; the
+    /// notice names the reason and never advises the `--sandbox workspace-write` that failed.
+    #[test]
+    fn a_dropped_default_names_why_the_sandbox_could_not_start() {
+        let notes = [
+            (
+                "operator sandbox preset 'workspace-write' requires filesystem confinement: no userns",
+                "filesystem confinement is not available here",
+            ),
+            (
+                "operator sandbox preset 'workspace-write': secret path inside workspace: /work/.chela",
+                "a credential or secret path is inside the workspace",
+            ),
+            (
+                "operator sandbox preset 'workspace-write': secrets config failed to load",
+                "the secrets config failed to load",
+            ),
+            (
+                "operator sandbox preset 'workspace-write': HOME unset or not absolute",
+                "HOME is unset or not absolute",
+            ),
+        ];
+        for (note, words) in notes {
+            let msg = bash_unavailable_notice(
+                false,
+                Some(false),
+                PolicyChoice::Headless,
+                &ctx(),
+                false,
+                Some(note),
+            )
+            .expect("notice");
+            assert_eq!(
+                msg,
+                format!("{BASH_OFF} Could not start the sandbox: {words}.")
+            );
+            assert!(!msg.contains("/work"), "{msg}");
+        }
+        // No default, nothing dropped: today's advice, unchanged.
+        let msg = bash_unavailable_notice(
+            false,
+            Some(false),
+            PolicyChoice::Headless,
+            &ctx(),
+            false,
+            None,
+        )
+        .expect("notice");
+        assert_eq!(
+            msg,
+            format!("{BASH_OFF} Start with --sandbox workspace-write to turn them on.")
+        );
+    }
+}
+
 #[cfg(test)]
 #[cfg(unix)]
 mod p3b1b_ceiling_tests {
