@@ -130,8 +130,8 @@ pub fn run(mut cmd: Command, max: (usize, Duration), stop: &AtomicBool) -> Ran {
     let _ = Builder::new().spawn(move || {
         let mut bytes = Vec::new();
         let _ = err.by_ref().take(ERR).read_to_end(&mut bytes);
-        let cut = bytes.len() as u64 == ERR; // #561: its last line may be cut, a key in it short of
-        while cut && bytes.pop().is_some_and(|b| b != b'\n') {} // the scrubber's run: never read
+        let cut = bytes.len() as u64 == ERR; // #561: its last line may be cut, a key in it short
+        while cut && bytes.pop().is_some_and(|b| b != b'\n' && b != b'\r') {} // of a run: drop it
         let _ = etx.send(bytes);
         let _ = std::io::copy(&mut err, &mut std::io::sink()); // so chela never waits or fails on it
     });
@@ -1723,14 +1723,24 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
             format!("xoxb-1234567890-{body}"),
             format!("Bearer {body}"),
         ];
-        let pad = |n: usize| format!("head -c {n} /dev/zero | tr '\\0' '\\n' >&2");
-        for key in &keys {
+        let pads = |n: usize, end: &str| format!("head -c {n} /dev/zero | tr '\\0' '{end}' >&2");
+        let pad = |n: usize| pads(n, "\\n");
+        for (key, end) in keys.iter().flat_map(|key| [(key, "\\n"), (key, "\\r")]) {
             for k in 1..=key.len() {
                 let at = 4096 - k; // the key's first `k` bytes are kept, the rest is past the bound
-                let script = format!("{}; printf '%s\\n' '{key}' >&2; exit 1", pad(at));
-                assert_eq!(failed(&script), "chela exit status: 1", "{key} at {k}");
+                let script = format!("{}; printf '%s\\n' '{key}' >&2; exit 1", pads(at, end));
+                assert_eq!(
+                    failed(&script),
+                    "chela exit status: 1",
+                    "{key} at {k} {end}"
+                );
             }
         }
+        // Below the bound nothing is dropped; a line ended by CR alone at the bound is whole.
+        let late = format!("{}; printf late >&2; exit 1", pad(4091));
+        assert_eq!(failed(&late), "chela exit status: 1: late");
+        let whole = format!("{}; printf 'whole\\rmore' >&2; exit 1", pad(4090));
+        assert_eq!(failed(&whole), "chela exit status: 1: whole");
         let script = |head: &str| {
             let key = &keys[2];
             let early = format!("echo early >&2; {}", pad(4096 - 6 - 10));
@@ -1759,16 +1769,27 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         assert_eq!(why, format!(": {} [REDACTED", "x".repeat(190)));
         let held = "sleep 5 >/dev/null & ";
         let quick = (1000, Duration::from_secs(20));
-        let (got, took) = sh(&format!("{held}echo '[]'"), quick);
-        assert_eq!(got.unwrap(), "[]\n");
-        assert!(took < Duration::from_millis(900), "{took:?}");
-        let (got, took) = sh(&format!("{held}head -c 1001 /dev/zero; exit 1"), quick);
-        assert_eq!(got.unwrap_err(), "too much output");
-        assert!(took < Duration::from_millis(900), "{took:?}");
         let short = (1000, Duration::from_millis(200));
-        let (got, took) = sh(&format!("{held}exec sleep 5"), short);
-        assert_eq!(got.unwrap_err(), "timed out");
-        assert!(took < Duration::from_millis(1100), "{took:?}");
+        let pins = [
+            ("echo '[]'", quick, Ok("[]\n"), 900),
+            (
+                "head -c 1001 /dev/zero; exit 1",
+                quick,
+                Err("too much output"),
+                900,
+            ),
+            ("exec sleep 5", short, Err("timed out"), 1100),
+        ];
+        // The best of 3 tries: a loaded runner may stall one of them, the 1 s wait stalls all.
+        for (script, max, want, limit) in pins {
+            let tries = (0..3).map(|_| {
+                let (got, took) = sh(&format!("{held}{script}"), max);
+                assert_eq!(got.as_deref().map_err(String::as_str), want, "{script}");
+                took
+            });
+            let best = tries.min().expect("3 tries");
+            assert!(best < Duration::from_millis(limit), "{script}: {best:?}");
+        }
     }
 
     /// #527: the row of a failed action and the answer of a failed read end in chela's own
