@@ -44,6 +44,30 @@ const PING_REPLY_SSE: &str = concat!(
     "\n\n",
 );
 
+/// One assistant message that makes a single tool call (`input` is the call's JSON).
+fn tool_call_sse(id: &str, name: &str, input: &str) -> String {
+    let partial = serde_json::to_string(input).expect("json string");
+    format!(
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_{id}\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"mock\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":5,\"output_tokens\":1}}}}}}\n\n\
+         event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"{name}\",\"input\":{{}}}}}}\n\n\
+         event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{partial}}}}}\n\n\
+         event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\",\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":5,\"output_tokens\":9}}}}\n\n\
+         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+/// The calls that take a delegated task to a completed run: its goal's criterion passed, the
+/// task verified, then `done`.
+fn done_script() -> Vec<String> {
+    vec![
+        tool_call_sse("t1", "update_task_ac", r#"{"id":"ac1","status":"passed"}"#),
+        tool_call_sse("t2", "task_phase", r#"{"phase":"verifying"}"#),
+        tool_call_sse("t3", "task_phase", r#"{"phase":"done"}"#),
+        tool_call_sse("t4", "done", r#"{"summary":"finished"}"#),
+    ]
+}
+
 const TEXT_SSE: &str = concat!(
     "event: message_start\n",
     r#"data: {"type":"message_start","message":{"id":"m2","type":"message","role":"assistant","content":[],"model":"mock","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":9,"output_tokens":1}}}"#,
@@ -71,7 +95,9 @@ struct Sandbox(PathBuf, common::OwnedTmux);
 
 impl Sandbox {
     fn new(tag: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("chela-624-{tag}-{}", std::process::id()));
+        // A real path: on macOS `/var` is a symlink, and a symlinked HOME turns the mailbox off.
+        let tmp = std::env::temp_dir().canonicalize().expect("real temp dir");
+        let root = tmp.join(format!("chela-624-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for sub in ["home", "chela-home", "tmp", "cwd"] {
             std::fs::create_dir_all(root.join(sub)).expect("create sandbox dir");
@@ -108,8 +134,23 @@ impl Sandbox {
     }
 
     fn run_with_path(&self, base_url: &str, stdin: &str, path: std::ffi::OsString) -> Output {
+        self.run_args(
+            base_url,
+            stdin,
+            path,
+            &["--interactive", "--output-format", "stream-json"],
+        )
+    }
+
+    fn run_args(
+        &self,
+        base_url: &str,
+        stdin: &str,
+        path: std::ffi::OsString,
+        args: &[&str],
+    ) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
-            .args(["--interactive", "--output-format", "stream-json"])
+            .args(args)
             .current_dir(self.0.join("cwd"))
             .env_clear()
             .env("PATH", path)
@@ -181,6 +222,8 @@ enum Mode {
     /// Call ping_reply only once a ping from `vera` (another caller) is in the
     /// conversation — the reply goes to vera, not to the armed delegation.
     OtherCaller,
+    /// Answer every request with a `done` call (a clean, completed run).
+    Done,
 }
 
 /// Loopback Anthropic mock; returns the URL and every request body it received.
@@ -204,8 +247,16 @@ fn mock_provider(mode: Mode) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Str
                     Mode::Reply => fresh,
                     Mode::Never => false,
                     Mode::OtherCaller => fresh && body.contains("Ping from vera"),
+                    Mode::Done => false,
                 };
-                let sse = if call { PING_REPLY_SSE } else { TEXT_SSE };
+                let nth = captured.lock().unwrap().len();
+                let sse = if mode == Mode::Done && nth <= done_script().len() {
+                    done_script().swap_remove(nth - 1)
+                } else if call {
+                    PING_REPLY_SSE.to_string()
+                } else {
+                    TEXT_SSE.to_string()
+                };
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{sse}"
@@ -326,16 +377,11 @@ fn reply_to_another_caller_does_not_close_the_delegation() {
     );
 }
 
-/// chela#166 (155.1): the delegation's work ran clean, but its reply file was refused (the
-/// reply path is outside the mailbox) while the tmux inject went out. The process exits 11
-/// (`reply-undelivered`), not 0, and stderr says so. Control: the same run with a reply path
-/// inside the mailbox exits 0 (`unanswered_delegation_stays_open` pins that exit).
-#[test]
-fn undelivered_reply_exits_11_while_a_delivered_one_exits_0() {
-    let sandbox = Sandbox::new("undelivered");
+/// A tmux on PATH that accepts every call, so the inject is delivered and only the reply file
+/// can be skipped. Returns the PATH to run chela with.
+fn accepting_tmux_path(sandbox: &Sandbox) -> std::ffi::OsString {
     let bin = sandbox.0.join("bin");
     std::fs::create_dir_all(&bin).expect("wrapper dir");
-    // A tmux that accepts every call: the inject is delivered, so only the file is skipped.
     exec_support::write_executable(
         &bin.join("tmux"),
         "#!/bin/sh\ncase \"$1\" in load-buffer) cat >/dev/null ;; esac\nexit 0\n",
@@ -343,18 +389,39 @@ fn undelivered_reply_exits_11_while_a_delivered_one_exits_0() {
     let mut path = bin.into_os_string();
     path.push(":");
     path.push(std::env::var_os("PATH").unwrap_or_default());
+    path
+}
+
+/// A ping whose reply path is outside the mailbox, so the reply file is refused.
+fn refused_reply_prompt(sandbox: &Sandbox) -> (String, PathBuf) {
     let outside = sandbox
         .0
         .join("cwd/not-the-mailbox/00000000-0000-4000-8000-000000000166");
     let prompt = format!(
-        "[Ping from psak | tmux:chela-166-fake-pane | reply:{}] please check the build\n",
+        "[Ping from psak | tmux:chela-166-fake-pane | reply:{}] please check the build",
         outside.display()
     );
-    let (url, _bodies) = mock_provider(Mode::Never);
-    let out = sandbox.run_with_path(&url, &prompt, path);
+    (prompt, outside)
+}
+
+/// chela#166 (155.1), `-p`: the run completes (`done`), its reply file is refused (the reply
+/// path is outside the mailbox) while the tmux inject goes out. The process exits 11
+/// (`reply-undelivered`), stderr names the status, and nothing is written outside the mailbox.
+#[test]
+fn one_shot_done_with_an_undelivered_reply_exits_11() {
+    let sandbox = Sandbox::new("undelivered-p");
+    let path = accepting_tmux_path(&sandbox);
+    let (prompt, outside) = refused_reply_prompt(&sandbox);
+    let (url, _bodies) = mock_provider(Mode::Done);
+    let out = sandbox.run_args(
+        &url,
+        "",
+        path,
+        &["-p", &prompt, "--output-format", "stream-json"],
+    );
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(
-        err.contains("reply file NOT written") && err.contains("reply-undelivered"),
+        err.contains("reply file NOT written") && err.contains("this run exits 11"),
         "stderr must say the reply was not delivered:\n{err}"
     );
     assert!(
@@ -362,6 +429,44 @@ fn undelivered_reply_exits_11_while_a_delivered_one_exits_0() {
         "nothing written outside the mailbox"
     );
     assert_eq!(out.status.code(), Some(11), "stderr:\n{err}");
+}
+
+/// A `-p` run that did not complete (the model just stopped) keeps its own code: its BLOCKED
+/// reply was refused too, but the run exits 0, never 11.
+#[test]
+fn one_shot_that_did_not_complete_keeps_its_own_exit_code() {
+    let sandbox = Sandbox::new("undelivered-b");
+    let path = accepting_tmux_path(&sandbox);
+    let (prompt, _outside) = refused_reply_prompt(&sandbox);
+    let (url, _bodies) = mock_provider(Mode::Never);
+    let out = sandbox.run_args(
+        &url,
+        "",
+        path,
+        &["-p", &prompt, "--output-format", "stream-json"],
+    );
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("reply file NOT written"), "{err}");
+    assert!(!err.contains("exits 11"), "{err}");
+    assert_ne!(out.status.code(), Some(11), "stderr:\n{err}");
+}
+
+/// The same refused reply in a plain `--interactive` session: the session does not exit 11
+/// (it can hold many tasks), and stderr must not claim it does.
+#[test]
+fn interactive_session_with_an_undelivered_reply_does_not_exit_11() {
+    let sandbox = Sandbox::new("undelivered-i");
+    let path = accepting_tmux_path(&sandbox);
+    let (prompt, _outside) = refused_reply_prompt(&sandbox);
+    let (url, _bodies) = mock_provider(Mode::Never);
+    let out = sandbox.run_with_path(&url, &format!("{prompt}\n"), path);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("reply file NOT written"), "{err}");
+    assert!(
+        !err.contains("exits 11"),
+        "must not promise exit 11:\n{err}"
+    );
+    assert_ne!(out.status.code(), Some(11), "stderr:\n{err}");
 }
 
 /// T-X1 (chela#1025): every tmux call the delegation makes names the test-owned socket

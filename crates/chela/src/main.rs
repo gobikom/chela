@@ -8,8 +8,8 @@
 //!
 //! Exit codes per design §7: 0 clean, 1 task failed, 2 policy capability denied (L1, chela#103
 //! M1b), 3 credential or login failure, 4 context exhausted after compaction (chela#108), 10
-//! internal, 11 reply undelivered (chela#166: the run was clean but its delegation reply was
-//! not delivered). Exit 1 has TWO unlike producers: the agent REPORTING failure via `done`'s
+//! internal, 11 reply undelivered (chela#166: a plain `-p` run completed but its delegation reply was
+//! not delivered; no other mode returns it). Exit 1 has TWO unlike producers: the agent REPORTING failure via `done`'s
 //! `success` (its own claim, unverified), and the turn erroring before completion —
 //! `exit_code_for_completed_turn` and `exit_outcome_for_turn_error`. A PER-CALL policy denial
 //! (L2) stays an `is_error` tool_result and the turn continues; only an L1 denial returns 2.
@@ -260,7 +260,8 @@ EXIT CODES:
                                          session: auth_init/detach bootstrap, spool
                                          write, reader/signal death, input-spool
                                          overflow — see process_end.reason)
-    11  reply undelivered (the run was clean, but its delegation reply was not delivered)
+    11  reply undelivered (-p only: the run completed but its delegation reply was not
+        delivered)
     101 panic (no result file)
 
     A 401/403 mid-run is retried on the same model after 30s/60s/120s (credentials
@@ -8515,7 +8516,7 @@ fn run_one_shot_with_lifetime(
                     life.latch(terminal);
                 }
                 let _ = life.checkpoint();
-                send_pending_delegation_callback(&mut runtime, &outcome);
+                send_pending_delegation_callback(&mut runtime, &outcome, false);
                 let (usage, cost_usd) = usage_ledger.end_turn();
                 match outcome {
                     Ok(summary) => {
@@ -8665,7 +8666,7 @@ fn run_one_shot_with_lifetime(
     // chela#347 (AC3): delegation callback safety net — runs for BOTH the Ok
     // and Err endings (R3 fix), in BOTH one-shot and interactive modes
     // (review R1: interactive previously missed it entirely).
-    send_pending_delegation_callback(&mut runtime, &outcome);
+    let reply_undelivered = send_pending_delegation_callback(&mut runtime, &outcome, true);
 
     match outcome {
         Ok(summary) => {
@@ -8697,11 +8698,14 @@ fn run_one_shot_with_lifetime(
                 .is_some_and(|r| lock_renderer(r).delivery_failed());
             // chela#166 (155.1): the callback above ran; a clean run whose reply was not
             // delivered exits `reply-undelivered`, anything else keeps its own code.
-            let final_code = reply_undelivered_exit(final_exit_code(
-                exit_code_for_completed_turn(summary.ended),
-                emitter.delivery_failed() || text_failed,
-                chela_kernel::compact::warning_delivery_failed(),
-            ));
+            let final_code = with_reply_undelivered(
+                final_exit_code(
+                    exit_code_for_completed_turn(summary.ended),
+                    emitter.delivery_failed() || text_failed,
+                    chela_kernel::compact::warning_delivery_failed(),
+                ),
+                reply_undelivered && summary.ended == TurnEnd::Done,
+            );
 
             // chela#412: migration decision when context is exhausted.
             // Must run BEFORE TaskEnd/ProcessEnd so the events carry the
@@ -10218,6 +10222,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                                 format!("could not read /{skill_name}: {e}"),
                                 "skill_read_failed",
                             )),
+                            false,
                         );
                         runtime.archive_completed_task(TaskOutcome::Failed);
                         if emitter.delivery_failed() || text_failed {
@@ -10396,7 +10401,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     } else {
                         task_outcome_for(summary.ended)
                     };
-                    send_pending_delegation_callback(&mut runtime, &Ok(summary));
+                    send_pending_delegation_callback(&mut runtime, &Ok(summary), false);
                     runtime.archive_completed_task(outcome_for_archive);
                     if let Some(ref renderer) = text_renderer {
                         let completed = runtime
@@ -10516,7 +10521,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         usage: task_usage,
                     });
                     tasks_completed += 1;
-                    send_pending_delegation_callback(&mut runtime, &Err(error));
+                    send_pending_delegation_callback(&mut runtime, &Err(error), false);
                     runtime.archive_completed_task(TaskOutcome::AuthExpired);
                     if let Some(ref renderer) = text_renderer {
                         let completed = runtime
@@ -10602,7 +10607,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 tasks_completed += 1;
                 // chela#382 L2: archive the failed task (callback before archive
                 // takes task_state/delegation_info — same ordering as success path).
-                send_pending_delegation_callback(&mut runtime, &Err(error));
+                send_pending_delegation_callback(&mut runtime, &Err(error), false);
                 runtime.archive_completed_task(error_outcome);
                 if let Some(ref renderer) = text_renderer {
                     let completed = runtime
@@ -10665,13 +10670,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     send_pending_delegation_callback(
         &mut runtime,
         &Err(chela_kernel::RuntimeError::new("session ended")),
+        false,
     );
     if auth_unresolved && final_code == ExitCode::Clean {
         final_code = ExitCode::ProviderAuth;
     }
-    // chela#166 (155.1): the last of the exit-code lifts (3 outranks it); a clean session whose
-    // delegation reply was never delivered exits `reply-undelivered`.
-    final_code = reply_undelivered_exit(final_code);
     // Process-level close: exactly one ProcessEnd per process, on every exit
     // path (loop breaks land here) — chela#280.
     let (process_usage, total_cost_usd) = usage_ledger.process();
@@ -11610,31 +11613,34 @@ fn stored_mailbox_root() -> Result<&'static std::path::Path, &'static str> {
 /// - at the end of every `run_interactive` turn that ends a task (before
 ///   `runtime.reset()` clears the state), and
 /// - at process exit in both modes.
+///
+/// chela#166 (155.1): returns whether a DONE reply was left undelivered. Only the plain `-p`
+/// one-shot (`exit_may_be_11`) turns that into exit status 11; every other caller passes
+/// `false`, and the stderr line then says nothing about an exit status.
 fn send_pending_delegation_callback(
     runtime: &mut ConversationRuntime<Box<dyn chela_kernel::ApiClient>, ChelaToolExecutor>,
     outcome: &Result<chela_kernel::TurnSummary, chela_kernel::RuntimeError>,
-) {
+    exit_may_be_11: bool,
+) -> bool {
     let (Some(delegation), Some(state)) = (runtime.delegation_info(), runtime.task_state()) else {
-        return;
+        return false;
     };
     let callback_sent = state
         .acceptance_criteria
         .iter()
         .any(|ac| ac.id == "callback" && ac.status == chela_context::AcStatus::Passed);
     if callback_sent {
-        return;
+        return false;
     }
     let (outcome_word, detail) = delegation_callback_outcome(outcome, state.phase.as_str());
     let root = stored_mailbox_root();
     let sent = chela_kernel::send_delegation_callback(delegation, root, outcome_word, &detail);
     let caller = delegation.caller.clone();
-    let effect = report_callback_result(&caller, outcome_word, sent);
+    let effect = report_callback_result(&caller, outcome_word, sent, exit_may_be_11);
     if effect.mark_passed {
         runtime.mark_callback_ac_passed();
     }
-    if effect.undelivered {
-        REPLY_UNDELIVERED.store(true, Ordering::SeqCst);
-    }
+    effect.undelivered
 }
 
 /// What a finished callback attempt changes: whether the AC is marked passed, and whether the
@@ -11645,14 +11651,9 @@ struct CallbackEffect {
     undelivered: bool,
 }
 
-/// Set once the safety-net callback ran and its reply file was NOT written (`FileSkipped`):
-/// the run's work is done, the caller never got the reply. Read at process exit by
-/// [`with_reply_undelivered`]. The panic path never sets it (a panic is a failure already).
-static REPLY_UNDELIVERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// chela#166 (155.1): a run that would exit clean exits [`ExitCode::ReplyUndelivered`] when the
-/// delegation reply was not delivered. Any other code (a failure, a policy block, exhaustion,
-/// an internal error) is kept: it already tells the caller the run did not end well.
+/// chela#166 (155.1): a clean run exits [`ExitCode::ReplyUndelivered`] when its DONE reply was
+/// not delivered. Any other code (a failure, a policy block, exhaustion, an internal error) is
+/// kept: it already tells the caller the run did not end well.
 fn with_reply_undelivered(code: ExitCode, undelivered: bool) -> ExitCode {
     if undelivered && code == ExitCode::Clean {
         ExitCode::ReplyUndelivered
@@ -11661,17 +11662,24 @@ fn with_reply_undelivered(code: ExitCode, undelivered: bool) -> ExitCode {
     }
 }
 
-/// [`with_reply_undelivered`] for this process's recorded state.
-fn reply_undelivered_exit(code: ExitCode) -> ExitCode {
-    with_reply_undelivered(code, REPLY_UNDELIVERED.load(Ordering::SeqCst))
-}
-
 /// Log the result of a callback attempt (stderr) and say what it changes.
 fn report_callback_result(
     caller: &str,
     outcome_word: &str,
     sent: Result<chela_kernel::CallbackWriteOutcome, String>,
+    exit_may_be_11: bool,
 ) -> CallbackEffect {
+    // Only a DONE reply that never arrived is "undelivered work done"; a BLOCKED one is the
+    // run's own failure, and its code stays.
+    let done = outcome_word == "DONE";
+    let exit_note = if done && exit_may_be_11 {
+        format!(
+            "; this run exits {} (reply-undelivered)",
+            ExitCode::ReplyUndelivered.code()
+        )
+    } else {
+        String::new()
+    };
     match sent {
         Ok(
             chela_kernel::CallbackWriteOutcome::Wrote
@@ -11702,22 +11710,21 @@ fn report_callback_result(
                  written: {reason}"
             );
             eprintln!(
-                "[chela] reply-undelivered: the work is done but the reply for {caller} was not \
-                 written; exiting {} (reply-undelivered)",
-                ExitCode::ReplyUndelivered.code()
+                "[chela] reply-undelivered: the reply for {caller} [{outcome_word}] was not \
+                 written{exit_note}"
             );
             CallbackEffect {
                 mark_passed: true,
-                undelivered: true,
+                undelivered: done,
             }
         }
         Err(callback_error) => {
             // No channel reached the caller at all: the reply is undelivered too. The AC stays
             // open so a later attempt may still send it.
-            eprintln!("[chela] auto-callback failed: {callback_error}");
+            eprintln!("[chela] auto-callback failed: {callback_error}{exit_note}");
             CallbackEffect {
                 mark_passed: false,
-                undelivered: true,
+                undelivered: done,
             }
         }
     }
@@ -19078,7 +19085,7 @@ truncated-stream gap"
     #[test]
     fn s166_155_1_callback_results_say_what_is_undelivered() {
         use chela_kernel::CallbackWriteOutcome as O;
-        let effect = |sent| report_callback_result("psak", "DONE", sent);
+        let effect = |sent| report_callback_result("psak", "DONE", sent, true);
         let (passed, open) = (
             |undelivered| CallbackEffect {
                 mark_passed: true,
@@ -19099,6 +19106,21 @@ truncated-stream gap"
         );
         // No channel reached: the AC stays open for a retry, the reply is undelivered.
         assert_eq!(effect(Err("callback not delivered".into())), open);
+        // Only a DONE reply is "work done, result undelivered": a BLOCKED one keeps its code.
+        let blocked = |sent| report_callback_result("psak", "BLOCKED", sent, true);
+        assert_eq!(
+            blocked(Ok(O::FileSkipped("refused (exists)".into()))),
+            passed(false)
+        );
+        assert_eq!(
+            blocked(Err("callback not delivered".into())),
+            CallbackEffect {
+                mark_passed: false,
+                undelivered: false
+            }
+        );
+        // A later delivery is not undelivered: nothing sticks between calls.
+        assert_eq!(effect(Ok(O::Wrote)), passed(false));
     }
 
     /// chela#166 (155.1): the exit status. A clean run whose reply was not delivered exits 11;

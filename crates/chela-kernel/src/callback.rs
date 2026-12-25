@@ -114,8 +114,8 @@ pub fn refusal_word(kind: &str) -> &'static str {
 /// write, so both writers have one authority: the lexical contract and the symlink-component
 /// walk ([`check_reply_path`]), then the `O_NOFOLLOW` fd walk and the no-replace publish
 /// ([`write_reply_file`]). Unlike the callback no reply dir is made (the pinger makes it:
-/// `no-reply-dir`), and an existing non-empty `reply.md` is a refusal (`exists`), never
-/// replaced; an empty single-linked one is replaced, as the callback does (R1 A-M3).
+/// `no-reply-dir`), and any existing `reply.md`, empty or not, is a refusal (`exists`), never
+/// replaced (chela#166: one no-replace rule for both writers).
 /// Returns the file as shown (`ping-reply/<caller>/<id>/reply.md`).
 ///
 /// # Errors
@@ -469,11 +469,9 @@ fn send_delegation_callback_if(
 ///    non-empty or non-regular one, so neither a planted symlink nor a HARDLINK to a file
 ///    outside the tree is followed or clobbered (R1 Medium + R2 High), and a failed write or
 ///    close leaves no partial `reply.md`. A valid existing reply is preserved (first writer
-///    wins). The one replace is chela#131 A2's: a regular, single-linked, zero-length
-///    `reply.md`, re-checked by dev:ino and then CLAIMED by an atomic rename to a private
-///    name, so at most one racing writer replaces it (the others are refused `exists`); see
-///    [`claim_empty_and_publish`] (best-effort: a writer that writes into that empty inode
-///    inside the re-check-to-claim window loses its bytes).
+///    wins). NOTHING is ever replaced: an existing `reply.md` that is empty is refused
+///    (`exists`, naming the file) rather than overwritten, so there is no window in which two
+///    writers race for it.
 #[cfg(unix)]
 fn write_reply_file(
     validated_dir: &Path,
@@ -597,23 +595,18 @@ fn write_reply_file(
     // Review R6 finding: plain-form delegations can't use ping_reply (no
     // PingContext), so the model's only path is write_file → reply.md.
     //
-    // chela#131 A2: a ZERO-LENGTH regular `reply.md` (one link) is not a reply — a non-atomic
-    // writer (`>` in a shell, a plain `write_file`) made it and wrote nothing, or has not yet.
-    // It is treated as absent: the reply goes to the temp file as usual and is renamed OVER
-    // the empty file, but only if that same file (dev:ino) is still regular, single-linked
-    // and empty right before the rename; otherwise the existing file is kept. The same rule
-    // serves `ping_reply` (chela#166 R1 A-M3: an empty file must not wedge its replies). The
-    // leaf is looked at by `fstatat(AT_SYMLINK_NOFOLLOW)` through the verified dir handle, the
-    // no-open equivalent of `open(O_NOFOLLOW)` + `fstat` (a FIFO is never opened). Residual
-    // race, accepted (chela#166 155.R1.1, no cross-agent lock): bytes a writer puts into that
-    // empty inode between the dev:ino re-check and the claim rename are lost (the window is
-    // two syscalls wide). Writers racing on the empty file are serialized by the claim.
+    // chela#166: an EMPTY regular `reply.md` is not replaced either. No producer in this repo
+    // makes one on purpose; one that exists is another writer's file (possibly mid-write: a
+    // shell `>` creates the file before it writes) or a failed writer's leftover, and
+    // overwriting it can lose that writer's bytes or tell two writers "replied". It is refused
+    // (`exists`, naming the file): the sender sees the refusal in the inject and the run exits
+    // 11, and `await_reply` reports the empty file. The leaf is looked at by
+    // `fstatat(AT_SYMLINK_NOFOLLOW)` through the verified dir handle, the no-open equivalent of
+    // `open(O_NOFOLLOW)` + `fstat` (a FIFO is never opened).
     let leaf = c"reply.md";
     let shown_leaf = shown.join("reply.md");
-    let mut empty_leaf = None;
     match stat_at(&dir, leaf) {
         Ok(None) => {}
-        Ok(Some(st)) if is_empty_single_file(&st) => empty_leaf = Some((st.st_dev, st.st_ino)),
         Ok(Some(st)) => {
             return Err(match st.st_mode & libc::S_IFMT {
                 libc::S_IFLNK => refusal(
@@ -624,6 +617,7 @@ fn write_reply_file(
                     "hardlink",
                     format!("reply file has multiple hard links: {}", show(&shown_leaf)),
                 ),
+                libc::S_IFREG if st.st_size == 0 => empty_leaf_refusal(&show(&shown_leaf)),
                 libc::S_IFREG => return Ok(CallbackWriteOutcome::PreservedExisting),
                 _ => refusal(
                     "not-a-regular-file",
@@ -666,20 +660,8 @@ fn write_reply_file(
     let published = written
         .map_err(|e| io_failure("write reply file", &e))
         .and_then(|()| closed.map_err(|e| io_failure("close reply file", &e)))
-        .and_then(|()| match empty_leaf {
-            None => publish_no_replace(&dir, &temp, leaf)
-                .map_err(|e| io_failure("publish reply file", &e)),
-            Some(was) => match stat_at(&dir, leaf) {
-                // The empty file the check saw is gone: another writer has claimed it and is
-                // about to publish. Publishing here too would tell two writers `Wrote`.
-                Ok(None) => Err(lost_claim()),
-                Ok(Some(st)) if is_empty_single_file(&st) && (st.st_dev, st.st_ino) == was => {
-                    claim_empty_and_publish(&dir, &temp, leaf, was)
-                }
-                // Written to, or replaced, since the check: first writer wins.
-                Ok(Some(_)) => Ok(Published::Exists),
-                Err(error) => Err(io_failure("publish reply file", &error)),
-            },
+        .and_then(|()| {
+            publish_no_replace(&dir, &temp, leaf).map_err(|e| io_failure("publish reply file", &e))
         });
     if !matches!(published, Ok(Published::Renamed)) {
         // SAFETY: unlink the temp file this call made in the verified dir.
@@ -691,7 +673,14 @@ fn write_reply_file(
         }
     }
     match published? {
-        Published::Exists => Ok(CallbackWriteOutcome::PreservedExisting),
+        // A `reply.md` appeared since the check: a real one is kept (first writer wins), an
+        // empty one is refused like any other empty one.
+        Published::Exists => match stat_at(&dir, leaf) {
+            Ok(Some(st)) if st.st_mode & libc::S_IFMT == libc::S_IFREG && st.st_size == 0 => {
+                Err(empty_leaf_refusal(&show(&shown_leaf)))
+            }
+            _ => Ok(CallbackWriteOutcome::PreservedExisting),
+        },
         Published::Renamed | Published::Linked => Ok(CallbackWriteOutcome::Wrote),
     }
 }
@@ -701,8 +690,8 @@ fn write_reply_file(
 #[cfg(unix)]
 fn write_reply_bytes(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(test)]
-    if let Some(leaf) = LATE_WRITE.with(|l| l.borrow_mut().take()) {
-        std::fs::write(leaf, "late reply").expect("the late writer");
+    if let Some((leaf, text)) = LATE_WRITE.with(|l| l.borrow_mut().take()) {
+        std::fs::write(leaf, text).expect("the late writer");
     }
     #[cfg(test)]
     if FAIL_REPLY_WRITE.with(std::cell::Cell::get) {
@@ -710,13 +699,6 @@ fn write_reply_bytes(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<
         return Err(std::io::Error::other("injected mid-write failure"));
     }
     std::io::Write::write_all(file, bytes)
-}
-
-/// chela#131 A2: a regular file with one link and no bytes — an empty `reply.md` the callback
-/// may replace (a hard-linked one stays a refusal).
-#[cfg(unix)]
-fn is_empty_single_file(st: &libc::stat) -> bool {
-    st.st_mode & libc::S_IFMT == libc::S_IFREG && st.st_nlink == 1 && st.st_size == 0
 }
 
 /// A fresh name for a private file in the verified dir (`.reply.md.<what>-<pid>-<ns>-<seq>`).
@@ -735,144 +717,12 @@ fn private_name(what: &str) -> std::ffi::CString {
     std::ffi::CString::new(name).unwrap_or_default()
 }
 
-/// `renameat(old -> new)` inside the one verified dir.
-#[cfg(unix)]
-fn rename_in(
-    dir: &std::os::fd::OwnedFd,
-    old: &std::ffi::CStr,
-    new: &std::ffi::CStr,
-) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd as _;
-    // SAFETY: both names are NUL-terminated and both are in the one verified dir fd.
-    let rc =
-        unsafe { libc::renameat(dir.as_raw_fd(), old.as_ptr(), dir.as_raw_fd(), new.as_ptr()) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-/// The fixed name of the claim on an empty `reply.md` (see [`claim_empty_and_publish`]).
-#[cfg(unix)]
-const CLAIM: &std::ffi::CStr = c".reply.md.claim";
-/// A claim older than this is a writer that died holding it, and is taken over.
-#[cfg(unix)]
-const CLAIM_STALE_SECS: i64 = 60;
-
-/// chela#166 (#526 follow-up): replace an empty `reply.md` so that AT MOST ONE writer is told
-/// `Wrote`. A plain `rename(temp, leaf)` over the empty file lets two writers that both saw it
-/// empty both rename and both be told "replied" while one reply is overwritten.
-///
-/// The empty file is first CLAIMED: `linkat(leaf -> .reply.md.claim)` is atomic and the claim
-/// name is fixed, so exactly one writer's link succeeds; every other writer gets `EEXIST` and a
-/// refusal `exists`, and publishes nothing. (A rename of the empty file to a private name was
-/// tried first and is NOT used: a slow writer's rename can move a reply the winner has already
-/// published, and then no one can say which writers were told the truth.) The link changes
-/// nothing at the leaf, so `reply.md` never goes missing. The winner re-checks that the leaf is
-/// still the same empty inode (`was`, now with two links), renames `temp` over it, and removes
-/// the claim. A claim that landed on something else (a reply published since the check) is
-/// removed again and the writer refused: only the extra link name was ever touched.
-///
-/// A claim whose link is older than [`CLAIM_STALE_SECS`] belongs to a writer that died; it is
-/// removed once and the claim retried, so a crash cannot wedge replies.
-///
-/// Residual race, accepted (chela#166 155.R1.1, no cross-agent lock): bytes a non-atomic
-/// writer puts into the empty inode, through a descriptor it already holds, between the
-/// dev:ino re-check and the rename are lost with the replaced file. A refused straggler's
-/// claim link makes the winner's file show two links for a moment (a writer that looks then
-/// is refused `hardlink`).
-#[cfg(unix)]
-fn claim_empty_and_publish(
-    dir: &std::os::fd::OwnedFd,
-    temp: &std::ffi::CStr,
-    leaf: &std::ffi::CStr,
-    was: (libc::dev_t, libc::ino_t),
-) -> Result<Published, Refusal> {
-    use std::os::fd::AsRawFd as _;
-    let fd = dir.as_raw_fd();
-    let stat = |name: &std::ffi::CStr| -> Option<libc::stat> {
-        // SAFETY: an all-zero `stat` is a valid value for fstatat to overwrite.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: a live directory fd, a NUL-terminated name and a valid out-pointer.
-        (unsafe { libc::fstatat(fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0)
-            .then_some(st)
-    };
-    let unlink_claim = || {
-        // SAFETY: unlink the claim link this call made in the verified dir.
-        if unsafe { libc::unlinkat(fd, CLAIM.as_ptr(), 0) } != 0 {
-            eprintln!(
-                "[chela] auto-callback: could not remove the claim file ({:?})",
-                std::io::Error::last_os_error().kind()
-            );
-        }
-    };
-    let link_claim = || {
-        // SAFETY: both names are NUL-terminated and both are in the one verified dir fd.
-        let rc = unsafe { libc::linkat(fd, leaf.as_ptr(), fd, CLAIM.as_ptr(), 0) };
-        (rc == 0)
-            .then_some(())
-            .ok_or_else(std::io::Error::last_os_error)
-    };
-    let mut claimed = link_claim();
-    if claimed
-        .as_ref()
-        .is_err_and(|e| e.raw_os_error() == Some(libc::EEXIST))
-    {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-        if stat(CLAIM).is_some_and(|st| claim_is_stale(st.st_ctime, now)) {
-            unlink_claim();
-            claimed = link_claim();
-        }
-    }
-    match claimed {
-        Ok(()) => {}
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EEXIST | libc::ENOENT)) => {
-            return Err(lost_claim())
-        }
-        Err(e) => return Err(io_failure("claim empty reply file", &e)),
-    }
-    // We hold the claim. It must be on the very file that was checked, still empty (it now has
-    // the leaf and the claim as its two links); anything else is a reply that has landed.
-    let ours = stat(leaf).is_some_and(|st| {
-        st.st_mode & libc::S_IFMT == libc::S_IFREG
-            && st.st_nlink == 2
-            && st.st_size == 0
-            && (st.st_dev, st.st_ino) == was
-    });
-    let published = if ours {
-        rename_in(dir, temp, leaf)
-            .map(|()| Published::Renamed)
-            .map_err(|e| io_failure("publish reply file", &e))
-    } else {
-        Err(lost_claim())
-    };
-    unlink_claim();
-    published
-}
-
-/// Whether a claim link made at `ctime` (seconds) is old enough to be a dead writer's.
-#[cfg(unix)]
-fn claim_is_stale(ctime: i64, now: i64) -> bool {
-    now - ctime > CLAIM_STALE_SECS
-}
-
-/// The refusal for a writer that did not win an empty `reply.md`.
-#[cfg(unix)]
-fn lost_claim() -> Refusal {
-    refusal(
-        "exists",
-        "reply file already exists: another writer took the empty reply.md first; nothing was written",
-    )
-}
-
 /// How [`publish_no_replace`] put the temp file in place.
 #[cfg(unix)]
 #[derive(Debug)]
 enum Published {
-    /// Renamed onto the leaf name (the temp name is gone).
+    /// Renamed onto the leaf name (the temp name is gone). Only `renameat2` makes it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Renamed,
     /// Hard-linked onto the free leaf name (the temp name is still to unlink).
     Linked,
@@ -997,7 +847,9 @@ fn write_reply_file(
         }
         // chela#166 (155.R1.4): no dev:ino re-check exists here, so an empty reply.md could
         // be a writer's file mid-write. Never overwrite it: fail closed.
-        Ok(meta) if meta.is_file() && meta.len() == 0 => return Err(empty_leaf_refusal()),
+        Ok(meta) if meta.is_file() && meta.len() == 0 => {
+            return Err(empty_leaf_refusal("reply file"))
+        }
         Ok(meta) if meta.is_file() => return Ok(CallbackWriteOutcome::PreservedExisting),
         Ok(_) => {
             return Err(refusal(
@@ -1035,13 +887,15 @@ fn write_reply_file(
     published
 }
 
-/// chela#166 (155.R1.4): the refusal for an EMPTY existing `reply.md` where the dev:ino
-/// re-check is not available (non-unix). Built on every OS so a unix test can pin its shape.
-#[cfg_attr(unix, allow(dead_code))]
-fn empty_leaf_refusal() -> Refusal {
+/// chela#166: the refusal for an EMPTY existing `reply.md`, on every OS (155.R1.4 is the same
+/// rule everywhere). It names the file so the operator can look at it and decide.
+fn empty_leaf_refusal(shown: &str) -> Refusal {
     refusal(
         "exists",
-        "reply file already exists (empty): it is never overwritten on this platform; nothing was written",
+        format!(
+            "{shown} already exists and is empty: it is never replaced (it may be another \
+             writer's file); nothing was written. Remove it and re-send, or deliver the reply by hand"
+        ),
     )
 }
 
@@ -1052,7 +906,7 @@ thread_local! {
     /// chela#131 A1-B3: make this thread's next reply-file writes fail half way.
     static FAIL_REPLY_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// chela#166 (155.161.4): a `reply.md` a non-atomic writer fills after the leaf check.
-    static LATE_WRITE: std::cell::RefCell<Option<std::path::PathBuf>> =
+    static LATE_WRITE: std::cell::RefCell<Option<(std::path::PathBuf, &'static str)>> =
         const { std::cell::RefCell::new(None) };
     /// A fake tmux program for this thread's injects (chela#1223 M2 test seam).
     static FAKE_TMUX: std::cell::RefCell<Option<std::path::PathBuf>> =
@@ -1505,12 +1359,13 @@ mod tests {
         );
     }
 
-    /// chela#131 A2: a ZERO-LENGTH `reply.md` is not a reply. The callback replaces it with
-    /// its own (Wrote, the inject is the bare line); a non-empty one is still kept (first
-    /// writer wins, no inject); a hard-linked empty one is still refused.
+    /// chela#166: an existing `reply.md`, EMPTY or not, is never replaced. An empty one is
+    /// refused (`exists`, the inject says so and the reason names the file) and left as it is,
+    /// with no temp file; a non-empty one is kept (first writer wins, no inject); a hard-linked
+    /// empty one is still refused.
     #[cfg(unix)]
     #[test]
-    fn a2_zero_length_reply_md_is_replaced_by_the_callback() {
+    fn a2_zero_length_reply_md_is_refused_not_replaced() {
         let _env = crate::test_env_lock();
         let home = TempHome::new("a2empty");
         let capture = home.path().join("injected.txt");
@@ -1522,14 +1377,21 @@ mod tests {
         let mut deleg = delegation_with_reply(&dir.display().to_string());
         deleg.caller_tmux = Some("chela-fake-pane".to_string());
         let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "DONE", "x");
-        assert_eq!(sent, Ok(CallbackWriteOutcome::Wrote));
-        assert_eq!(
-            std::fs::read_to_string(dir.join("reply.md")).expect("reply"),
-            "[DELEGATE-DONE] task=tmux-test x"
+        let Ok(CallbackWriteOutcome::FileSkipped(reason)) = sent else {
+            panic!("expected FileSkipped, got {sent:?}");
+        };
+        assert!(reason.starts_with("refused (exists)"), "{reason}");
+        assert!(
+            reason.contains("ping-reply/psak/empty/reply.md"),
+            "names the file: {reason}"
         );
         assert_eq!(
             std::fs::read_to_string(&capture).expect("inject ran"),
-            "[DELEGATE-DONE] task=tmux-test x"
+            "[DELEGATE-DONE] task=tmux-test x reply-file: refused (exists)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("reply.md")).expect("kept"),
+            ""
         );
         let names: Vec<_> = std::fs::read_dir(&dir)
             .expect("dir")
@@ -1540,16 +1402,17 @@ mod tests {
             vec![std::ffi::OsString::from("reply.md")],
             "no temp left"
         );
-        // Now non-empty: kept, and no inject (chela#352 F3).
+        // Non-empty: kept, and no inject (chela#352 F3).
+        std::fs::write(dir.join("reply.md"), "the model's reply").expect("real reply");
         std::fs::remove_file(&capture).expect("reset capture");
         let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "BLOCKED", "y");
         assert_eq!(sent, Ok(CallbackWriteOutcome::PreservedExisting));
         assert_eq!(
             std::fs::read_to_string(dir.join("reply.md")).expect("reply"),
-            "[DELEGATE-DONE] task=tmux-test x"
+            "the model's reply"
         );
         assert!(!capture.exists(), "no inject for a preserved reply");
-        // A hard-linked empty reply.md stays a refusal (never replaced, never written through).
+        // A hard-linked empty reply.md is a refusal (never replaced, never written through).
         let linked = root.join("psak/linked");
         std::fs::create_dir_all(&linked).expect("reply dir");
         let outside = home.path().join("outside-empty");
@@ -2255,67 +2118,116 @@ mod tests {
         );
     }
 
-    /// chela#166 (155.161.4): an empty `reply.md` that a non-atomic writer fills after the
-    /// leaf check (before the re-check) is kept: first writer wins, and no temp file is left.
-    /// Mutation: rename over it in the "written to since the check" arm and this goes red.
+    /// chela#166 (155.161.4): a `reply.md` another writer puts in place after the leaf check
+    /// (before the publish) is kept, never replaced: a real reply is `PreservedExisting`, an
+    /// empty one is refused `exists`; no temp file is left either way. Mutation: replace in
+    /// the publish and both go red.
     #[cfg(unix)]
     #[test]
-    fn s166_161_4_an_empty_reply_written_since_the_check_is_kept() {
+    fn s166_161_4_a_reply_that_appears_since_the_check_is_kept() {
         let _env = crate::test_env_lock();
         let home = TempHome::new("late");
         let root = home.root();
-        let dir = root.join("psak/late");
-        std::fs::create_dir_all(&dir).expect("reply dir");
-        std::fs::write(dir.join("reply.md"), "").expect("empty reply.md");
-        LATE_WRITE.with(|l| *l.borrow_mut() = Some(dir.join("reply.md")));
-        let deleg = delegation_with_reply(&dir.display().to_string());
-        let sent = send_delegation_callback(&deleg, Ok(&root), "DONE", "x");
-        LATE_WRITE.with(|l| *l.borrow_mut() = None);
-        assert_eq!(sent, Ok(CallbackWriteOutcome::PreservedExisting));
-        let kept = std::fs::read_to_string(dir.join("reply.md")).expect("reply");
-        assert_eq!(kept, "late reply");
-        let names: Vec<_> = std::fs::read_dir(&dir).expect("dir").flatten().collect();
-        assert_eq!(names.len(), 1, "no temp file left: {names:?}");
+        for (text, want_kept) in [("late reply", true), ("", false)] {
+            let dir = root.join(format!("psak/late{}", u8::from(want_kept)));
+            std::fs::create_dir_all(&dir).expect("reply dir");
+            LATE_WRITE.with(|l| *l.borrow_mut() = Some((dir.join("reply.md"), text)));
+            let deleg = delegation_with_reply(&dir.display().to_string());
+            let sent = send_delegation_callback(&deleg, Ok(&root), "DONE", "x");
+            LATE_WRITE.with(|l| *l.borrow_mut() = None);
+            if want_kept {
+                assert_eq!(sent, Ok(CallbackWriteOutcome::PreservedExisting));
+            } else {
+                // No caller_tmux here: a skipped file with no other channel is an `Err`.
+                let said = sent.expect_err("not delivered");
+                assert!(said.contains("refused (exists)"), "{said}");
+            }
+            let kept = std::fs::read_to_string(dir.join("reply.md")).expect("reply");
+            assert_eq!(kept, text);
+            let names: Vec<_> = std::fs::read_dir(&dir).expect("dir").flatten().collect();
+            assert_eq!(names.len(), 1, "no temp file left: {names:?}");
+        }
     }
 
-    /// chela#166 (#526 Medium): writers racing on a pre-existing EMPTY `reply.md` are
-    /// serialized by the claim rename: at most one is told `Wrote`, every other gets a refusal
-    /// `exists`, and the surviving `reply.md` is exactly the winner's text. Mutation: rename the
-    /// temp file straight over the empty leaf (no claim) and several writers are told `Wrote`
-    /// while one text survives, which goes red here.
+    /// Run `WRITERS` writers at once on `dir` and return each text with its result.
     #[cfg(unix)]
-    #[test]
-    fn s166_526_racing_writers_on_an_empty_reply_have_one_winner() {
-        const WRITERS: usize = 12;
-        let base = std::env::temp_dir().join(format!(
-            "chela-race-{}-{}",
+    fn race(
+        root: &Path,
+        dir: &Path,
+        writers: usize,
+    ) -> Vec<(String, Result<CallbackWriteOutcome, Refusal>)> {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(writers));
+        let handles: Vec<_> = (0..writers)
+            .map(|n| {
+                let (barrier, dir, root) = (barrier.clone(), dir.to_path_buf(), root.to_path_buf());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let text = format!("reply-from-writer-{n}");
+                    let got = write_reply_file(&dir, &root, &text, false);
+                    (text, got)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("writer"))
+            .collect()
+    }
+
+    fn race_root(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "chela-race-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos()
-        ));
+        ))
+    }
+
+    /// chela#166 (#526 Medium, structural): writers racing on a pre-existing EMPTY `reply.md`
+    /// are ALL refused `exists` (an empty file is never replaced), none is told `Wrote`, and the
+    /// file stays empty with no temp or claim file around. Mutation: replace an empty leaf (the
+    /// pre-fix rule) and writers are told `Wrote` over each other, which goes red here.
+    #[cfg(unix)]
+    #[test]
+    fn s166_526_racing_writers_on_an_empty_reply_all_refused() {
+        let base = race_root("empty");
         for round in 0..20 {
             let root = base.join(format!("root{round}"));
             let dir = root.join("psak/race");
             std::fs::create_dir_all(&dir).expect("reply dir");
             std::fs::write(dir.join("reply.md"), "").expect("empty reply.md");
-            let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRITERS));
-            let handles: Vec<_> = (0..WRITERS)
-                .map(|n| {
-                    let (barrier, dir, root) = (barrier.clone(), dir.clone(), root.clone());
-                    std::thread::spawn(move || {
-                        barrier.wait();
-                        let text = format!("reply-from-writer-{n}");
-                        let got = write_reply_file(&dir, &root, &text, false);
-                        (text, got)
-                    })
-                })
-                .collect();
-            let results: Vec<_> = handles
-                .into_iter()
-                .map(|h| h.join().expect("writer"))
-                .collect();
+            for (text, got) in race(&root, &dir, 12) {
+                let r = got.expect_err(&format!("round {round}: {text} must be refused"));
+                assert_eq!(r.kind, "exists", "{text}: {r:?}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(dir.join("reply.md")).expect("r"),
+                ""
+            );
+            let names: Vec<_> = std::fs::read_dir(&dir).expect("dir").flatten().collect();
+            assert_eq!(
+                names.len(),
+                1,
+                "round {round}: no temp or claim file: {names:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The same race on a MISSING `reply.md`: exactly one writer is told `Wrote`, the surviving
+    /// text is the winner's, and the others are `PreservedExisting` (or, where the publish is a
+    /// `linkat` and the winner's temp name is still linked for a moment, refused `hardlink`).
+    #[cfg(unix)]
+    #[test]
+    fn s166_526_racing_writers_on_a_missing_reply_have_one_winner() {
+        let base = race_root("missing");
+        for round in 0..20 {
+            let root = base.join(format!("root{round}"));
+            let dir = root.join("psak/race");
+            std::fs::create_dir_all(&dir).expect("reply dir");
+            let results = race(&root, &dir, 12);
             let wins: Vec<_> = results
                 .iter()
                 .filter(|(_, got)| matches!(got, Ok(CallbackWriteOutcome::Wrote)))
@@ -2323,125 +2235,39 @@ mod tests {
             assert_eq!(
                 wins.len(),
                 1,
-                "round {round}: exactly one writer replied: {results:?}"
+                "round {round}: exactly one winner: {results:?}"
             );
             for (text, got) in &results {
                 match got {
-                    Ok(CallbackWriteOutcome::Wrote) => {}
-                    // Where the no-replace publish is a `linkat` (not Linux), the winner's file
-                    // has two links until its temp name is unlinked: a writer that stats it in
-                    // that span is refused `hardlink`. Still a refusal, never a reply.
-                    Err(r) => assert!(matches!(r.kind, "exists" | "hardlink"), "{text}: {r:?}"),
-                    // A writer that saw the winner's file at its own check: kept, not told replied.
-                    Ok(CallbackWriteOutcome::PreservedExisting) => {}
+                    Ok(CallbackWriteOutcome::Wrote | CallbackWriteOutcome::PreservedExisting) => {}
+                    Err(r) => assert_eq!(r.kind, "hardlink", "{text}: {r:?}"),
                     other => panic!("round {round}: {text}: {other:?}"),
                 }
             }
             assert_eq!(
                 std::fs::read_to_string(dir.join("reply.md")).expect("reply"),
-                wins[0].0,
-                "round {round}: the surviving reply is the winner's"
+                wins[0].0
             );
-            let names: Vec<_> = std::fs::read_dir(&dir)
-                .expect("dir")
-                .map(|e| e.expect("entry").file_name())
-                .collect();
-            assert_eq!(
-                names,
-                vec![std::ffi::OsString::from("reply.md")],
-                "round {round}: no temp or claim file left"
-            );
+            let names: Vec<_> = std::fs::read_dir(&dir).expect("dir").flatten().collect();
+            assert_eq!(names.len(), 1, "round {round}: no temp file: {names:?}");
         }
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// The claim never moves or deletes a reply. A claim that lands on a file other than the
-    /// empty one that was checked (a real reply landed since) is removed again and the writer
-    /// refused `exists`, the reply intact with a single link; a live claim held by another
-    /// writer is left alone; a lone writer on the empty file replaces it and leaves no claim.
-    #[cfg(unix)]
-    #[test]
-    fn s166_526_the_claim_never_touches_a_reply() {
-        use std::os::unix::fs::MetadataExt as _;
-        let home = std::env::temp_dir().join(format!("chela-claim-{}", std::process::id()));
-        let dir = home.join("psak/claim");
-        std::fs::create_dir_all(&dir).expect("reply dir");
-        let owned: std::os::fd::OwnedFd = std::fs::File::open(&dir).expect("open dir").into();
-        let names = || {
-            let mut n: Vec<_> = std::fs::read_dir(&dir)
-                .expect("dir")
-                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-                .collect();
-            n.sort();
-            n
-        };
-        let ino_of = |name: &str| {
-            let m = std::fs::metadata(dir.join(name)).expect("meta");
-            (m.dev() as libc::dev_t, m.ino() as libc::ino_t)
-        };
-        // 1. The leaf was empty when checked, then a real reply replaced it.
-        std::fs::write(dir.join("reply.md"), "").expect("empty");
-        let was = ino_of("reply.md");
-        std::fs::remove_file(dir.join("reply.md")).expect("remove");
-        std::fs::write(dir.join("reply.md"), "someone else's reply").expect("real reply");
-        std::fs::write(dir.join(".t"), "mine").expect("temp");
-        let got = claim_empty_and_publish(&owned, c".t", c"reply.md", was);
-        assert_eq!(got.expect_err("lost the claim").kind, "exists");
-        assert_eq!(
-            std::fs::read_to_string(dir.join("reply.md")).expect("reply"),
-            "someone else's reply"
-        );
-        assert_eq!(
-            std::fs::metadata(dir.join("reply.md")).expect("m").nlink(),
-            1
-        );
-        assert_eq!(names(), [".t", "reply.md"], "no claim file left");
-        // 2. Another writer holds a live claim: refused, and its claim is left alone.
-        std::fs::remove_file(dir.join("reply.md")).expect("remove");
-        std::fs::write(dir.join("reply.md"), "").expect("empty again");
-        let was = ino_of("reply.md");
-        std::fs::hard_link(dir.join("reply.md"), dir.join(".reply.md.claim")).expect("their claim");
-        let got = claim_empty_and_publish(&owned, c".t", c"reply.md", was);
-        assert_eq!(got.expect_err("claim held").kind, "exists");
-        assert_eq!(
-            names(),
-            [".reply.md.claim", ".t", "reply.md"],
-            "their claim stays"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("reply.md")).expect("r"),
-            ""
-        );
-        // 3. No claim held: the lone writer replaces the empty file and removes its claim.
-        std::fs::remove_file(dir.join(".reply.md.claim")).expect("release");
-        let got = claim_empty_and_publish(&owned, c".t", c"reply.md", was);
-        assert!(matches!(got, Ok(Published::Renamed)), "{got:?}");
-        assert_eq!(
-            std::fs::read_to_string(dir.join("reply.md")).expect("r"),
-            "mine"
-        );
-        assert_eq!(names(), ["reply.md"]);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    /// A claim is a dead writer's only past [`CLAIM_STALE_SECS`], on the claim's ctime.
-    #[cfg(unix)]
-    #[test]
-    fn s166_526_a_claim_goes_stale_after_the_limit() {
-        assert!(!claim_is_stale(1000, 1000));
-        assert!(!claim_is_stale(1000, 1000 + CLAIM_STALE_SECS));
-        assert!(claim_is_stale(1000, 1000 + CLAIM_STALE_SECS + 1));
-    }
-
-    /// chela#166 (155.R1.4): the non-unix refusal for an empty existing `reply.md` is `exists`
-    /// (fail closed). That path is not built on unix; its shape is pinned here, and the
-    /// `cfg(not(unix))` test below runs it for real.
+    /// chela#166: the refusal for an empty existing `reply.md` is `exists`, on every OS, and it
+    /// names the file. The `cfg(not(unix))` test below runs the non-unix writer for real.
     #[test]
     fn s166_155_r1_4_the_empty_leaf_refusal_is_exists() {
-        let r = empty_leaf_refusal();
+        let r = empty_leaf_refusal("ping-reply/psak/x/reply.md");
         assert_eq!(r.kind, "exists");
         assert_eq!(refusal_word(r.kind), "refused");
-        assert!(r.reason.contains("never overwritten"), "{}", r.reason);
+        assert!(
+            r.reason
+                .starts_with("ping-reply/psak/x/reply.md already exists"),
+            "{}",
+            r.reason
+        );
+        assert!(r.reason.contains("never replaced"), "{}", r.reason);
     }
 
     #[cfg(not(unix))]
