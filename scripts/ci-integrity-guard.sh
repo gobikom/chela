@@ -129,6 +129,12 @@ GUARDED_FILES=(
   # #164 round 2 (A-M3, B-L4): one level down, what two of those guarded tests run or test.
   ci/stub-chela-orchestrate.sh
   scripts/bench-branch-check.sh
+  # #164 r501.2: the review routing for .github/** (routing only today, see the file). GitHub reads
+  # the first of .github/, the root and docs/, so a PR could add a root or docs/ copy once the
+  # .github/ one is gone; all three names are guarded.
+  .github/CODEOWNERS
+  CODEOWNERS
+  docs/CODEOWNERS
 )
 # fold_path <path>: sets FOLDED to the path with ASCII A-Z folded to a-z (LC_ALL=C above makes
 # `,,` ASCII-only). A default macOS or Windows checkout is case-insensitive, so `Tools/local-gates.sh`

@@ -181,6 +181,7 @@ except ImportError:
     sys.exit(2)
 
 import copy
+import re
 
 out_path = sys.argv[1]
 try:
@@ -202,6 +203,10 @@ STEP_NAME = "vendor verify (digest + audit share one BLOBS.sha read \u2014 chela
 # today's values, None meaning the key must be absent.
 JOB_PIN = {"if": "github.event_name != 'pull_request' || github.event.pull_request.draft == false",
            "needs": None, "strategy": None, "env": None}
+
+
+PR_CODE_NAMES = {"gate-dependency self-test"}
+PR_CODE_RUN = re.compile(r"\bcargo\s+(?!fmt\b)[A-Za-z+]")
 
 
 def problems(doc):
@@ -246,6 +251,16 @@ def problems(doc):
         # gate as completely as an `if:` that skips it, and just as invisible to run: text.
         found.append("the 'vendor verify' step carries `continue-on-error: true`: a real failure here would "
                      "not fail the job. Refusing rather than proving something narrower than it claims.")
+    # #164 r503.1: the step must run before any step that compiles or runs PR code. A build.rs
+    # or proc macro could otherwise rewrite vendor/ or BLOBS.sha, or shim `base64`/`sha256sum`
+    # in the runner-writable ~/.cargo/bin first on PATH, before this step reads them. PR code =
+    # any cargo subcommand but fmt, or the gate-dependency self-test (it runs the product tests,
+    # which `cargo build`). G18 of the runs-on split self-test pins the whole job's split.
+    steps = [s for s in job.get("steps") or [] if isinstance(s, dict)]
+    for earlier in steps[:steps.index(step)]:
+        if earlier.get("name") in PR_CODE_NAMES or PR_CODE_RUN.search(str(earlier.get("run", ""))):
+            found.append(f"the 'vendor verify' step runs after {earlier.get('name')!r}, which compiles or "
+                         "runs PR code that can rewrite what the step verifies")
     run_text = step.get("run")
     if not run_text or not isinstance(run_text, str):
         found.append("the 'vendor verify' step has no run: text to extract")
@@ -273,6 +288,12 @@ def edit_job(key, value):
     return lambda d: d["jobs"][GATES_JOB].__setitem__(key, value)
 
 
+def move_after(d, name):
+    steps = d["jobs"][GATES_JOB]["steps"]
+    st = steps.pop(next(i for i, s in enumerate(steps) if s.get("name") == STEP_NAME))
+    steps.insert(next(i for i, s in enumerate(steps) if s.get("name") == name) + 1, st)
+
+
 MUTATIONS = (
     ("step renamed, still starting 'vendor verify'", edit_step("name", "vendor verify (renamed)"), "not exactly"),
     ("a second 'Vendor Verify' step in another job", lambda d: d["jobs"]["check"]["steps"].append(
@@ -291,6 +312,12 @@ MUTATIONS = (
     ("step shell: sh", edit_step("shell", "sh"), "shell"),
     ("step continue-on-error", edit_step("continue-on-error", True), "continue-on-error: true"),
     ("step run: removed", edit_step("run", None), "no run: text"),
+    ("step after cargo clippy (main's order before #164 r503.1)", lambda d: move_after(d, "cargo clippy"),
+     "runs after 'cargo clippy'"),
+    ("step after the gate-dependency self-test", lambda d: move_after(d, "gate-dependency self-test"),
+     "runs after 'gate-dependency self-test'"),
+    ("a cargo build step inserted first", lambda d: d["jobs"][GATES_JOB]["steps"].insert(
+        0, {"name": "warm", "run": "cargo build -p chela"}), "runs after 'warm'"),
 )
 for label, edit, expect in MUTATIONS:
     mutated = copy.deepcopy(doc)

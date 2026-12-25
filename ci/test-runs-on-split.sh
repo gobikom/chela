@@ -82,7 +82,8 @@
 # since PyYAML reads YAML 1.1 and GitHub YAML 1.2, everything the two could read differently: a
 # plain `on:` is the key "on" (so `on:` plus `"on":` is a duplicate), and `074`, `off`, `1e3`, `On`,
 # an explicit tag, a timestamp or a non-string key is refused with a named error (M250-M260).
-# Mutations M1-M273 below prove each rule rejects what it should.
+# G18 (#164 r503.1) pins that every gate runs before the first step that compiles or runs PR code.
+# Mutations M1-M342 below prove each rule rejects what it should.
 # Plain `python3` (not -I: that drops the PYTHONPATH shim of ci/test-gate-dependencies.sh and a
 # user-site PyYAML), with PYTHONSAFEPATH and a first-line sys.path guard so no module is read from
 # the cwd (M274); missing PyYAML fails closed.
@@ -369,6 +370,25 @@ ENV_WRITE_OK = set()  # step names whose `run:` may write GITHUB_ENV / GITHUB_PA
 ENV_WRITE = re.compile(r"GITHUB_(ENV|PATH|OUTPUT|STATE)\b|::(set-env|add-path|set-output|save-state)")
 LR_ACTION = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 CARGO_CMD = re.compile(r"\bcargo\s+(fmt|clippy|check|test)\b|\bscripts/ci-test\.sh\b")
+# G18 (#164 r503.1): in check-gates, every gate and gate self-test runs BEFORE the first step that
+# compiles or runs the PR's crates. A build.rs or proc macro runs as the runner user: it can rewrite
+# the checkout (vendor/, BLOBS.sha, any guarded script), shim a tool in the runner-writable
+# ~/.cargo/bin that is first on PATH, or leave a process running for the later steps of the job.
+# Closed classification: PR_CODE_STEPS are the steps that build (clippy, the product tests that
+# `cargo build`, and the gate-dependency self-test, which runs those tests); AFTER_PR_CODE_OK may sit
+# below them because they decide no verdict. Every other step must sit above the first PR_CODE step,
+# and a step whose run: calls any cargo subcommand but `fmt` must be a PR_CODE step.
+PR_CODE_STEPS = {
+    "gate-dependency self-test", "cargo clippy", "auth negative test (AC4)",
+    "worker result contract test (chela#412 P1)", "policy headless enforcement test (chela#103 M1b)",
+    "orchestrate black-box test (chela#412 Phase 3)", "session-dir CLI contract test (chela#651 P1a)",
+    "plan mode end to end (chela#651 P1d)",
+}
+AFTER_PR_CODE_OK = {
+    "busy-paste repro script (chela#876, self-skipping)": "self-skips in CI (no CHELA_BIN): runs nothing",
+    "LOC baselines drift check (advisory, chela#574)": "advisory; ci/test-local-gates.sh reads it after the gate-dependency self-test",
+}
+CARGO_BUILDS = re.compile(r"\bcargo\s+(?!fmt\b)[A-Za-z+]")
 
 # G12 (chela#371, widened in fix round 1): the workflow TEXT of ci.yml is pinned, field by field
 # of the parsed mapping (#164 chela#387: not "the whole of ci.yml": YAML comments are not pinned,
@@ -422,30 +442,30 @@ STEP_PINS_CHECK = {
     'portability summary self-test (chela#164)': 'e85cd093d3e1c1f9a23f11773fe010191617fe217dc1c43c5fd673a7b8a25884',
     'ci-provision self-test (CI-HOSTED)': 'e81940dba0b1abb0ca2640ec7c1affe3d26b51e922542255830d40b2128da2cb',
     'ci-test-parts self-test (chela#43)': 'a253b545b9e639435a22996594a05bf8c3402bcfe8e5a51c84da419c56adafc7',
-    'gate-dependency self-test': 'ec9ccee85e0dc0625528cfb4a08b2f413db85aabf228d1891c071b794f5ff724',
     'claim-drift gate': '35a162443a28aa0fc868b610ee2d9849249e47b225c5906337288f4ebc5e1a83',
     'claim-drift self-test': 'd06687bf867a31429ce79729083fe78e340951d037733c6e9d60125f5eaeb5e6',
     'vendored-skills gate': '25e631acfa57f5348160e9a484c53319419a295d2fec035af07e069fe1424730',
     'cargo fmt': 'ea0804a81102e28473dd49c558b22121e1e66fe053b511ed70c400943de1a0f6',
-    'cargo clippy': '7fabd9b7a4c79f505e1b10a35cbf2e02f02d5306f07115aaa844891e6e34a76c',
     'LOC gate': '92d22d7beb9875832cb79e10957ae4fa9034f94d24f91ee7811199a3fb543414',
     'LOC gate self-test': '9a291462c54d5b3ebec7be219e42777c8034a78f628ad423f9f7563519ab7d7c',
-    'busy-paste repro script (chela#876, self-skipping)': '817f9a135c0a57aeeb34db4e41e637a3d007ad9dfa8aa84f4831f31342fa183a',
-    'LOC baselines drift check (advisory, chela#574)': 'ad93934f42cae130bf4e71ac6a2c6fc79898bd3d3f301ed8f27190435f4bf6ec',
     'fetch vendored upstreams at their pins': '797ba628b62baba8337c78a728466e97d8b56b6c81523b0fdc11a3d4ac3ae830',
     'vendor verify (digest + audit share one BLOBS.sha read — chela#84)': 'dcdece1e897c35d865995bbf78987ee30bc10890100e3277507ad5af3a462cee',
     'vendor audit self-test': 'c3b4e1e0828ae58ad255515e24223c825f8fc9e73b41f3a05adbb360ccb003b9',
     'vendor step-ordering red-proof (chela#84)': '2ffef5b0b43f6d11a2fe436eb67581452e5cd8e7d08ac2fecb2edbce06557932',
+    'local-gates self-test (chela#631)': '287d3c90e12aab5852ceaf7d2652ce20c1013af593d39eb52f9b904edc988a3b',
+    'ci-target-dir self-test (chela#708)': '461e4ba216db9bde5f17fd9b29eb726640390ecba7f81bdfb5260e162b88eae7',
+    'prepush-fast self-test': '40d9cee9d367fafa1db4a41ca5ebfdb2d31ccc9856e51ce8b20314497615cbc7',
+    'ci-selftest-scope self-test (batch BCI)': '8a4ccf3f8e9b269d7b306af3d5da71b06390678b96007f031d8a21ce8da5c5ff',
+    'gate-dependency self-test': 'ec9ccee85e0dc0625528cfb4a08b2f413db85aabf228d1891c071b794f5ff724',
+    'cargo clippy': '7fabd9b7a4c79f505e1b10a35cbf2e02f02d5306f07115aaa844891e6e34a76c',
+    'busy-paste repro script (chela#876, self-skipping)': '817f9a135c0a57aeeb34db4e41e637a3d007ad9dfa8aa84f4831f31342fa183a',
+    'LOC baselines drift check (advisory, chela#574)': 'ad93934f42cae130bf4e71ac6a2c6fc79898bd3d3f301ed8f27190435f4bf6ec',
     'auth negative test (AC4)': 'a3aed73654f699fb269016f52d16aef5bac2dfd999927b0a0ea0ba4d436e9423',
     'worker result contract test (chela#412 P1)': 'fb3c03d42836df5b864a48577cc58602ed8a3bce6880e19b506e6e293524e493',
     'policy headless enforcement test (chela#103 M1b)': '4720cf6c0158017896cc00353f8f917f998f4b2f6b357cc3d5ffa146505c65b3',
     'orchestrate black-box test (chela#412 Phase 3)': 'ee12269493cd6c5b8f9fa6f90f3a434ff957e951f4157c05b9f4c44135695fcf',
     'session-dir CLI contract test (chela#651 P1a)': '55cb786bb21937c28deed4d73ace9a94120e28ba0cd0ff42e15c8b7bdc9784d8',
     'plan mode end to end (chela#651 P1d)': '334756ddf89bfb71882fc19b08b074724ee0a8ea230d10d554ffa8ecf39f0f38',
-    'local-gates self-test (chela#631)': '287d3c90e12aab5852ceaf7d2652ce20c1013af593d39eb52f9b904edc988a3b',
-    'ci-target-dir self-test (chela#708)': '461e4ba216db9bde5f17fd9b29eb726640390ecba7f81bdfb5260e162b88eae7',
-    'prepush-fast self-test': '40d9cee9d367fafa1db4a41ca5ebfdb2d31ccc9856e51ce8b20314497615cbc7',
-    'ci-selftest-scope self-test (batch BCI)': '8a4ccf3f8e9b269d7b306af3d5da71b06390678b96007f031d8a21ce8da5c5ff',
 }
 STEP_PINS_LR = {
     'actions/checkout@11d5960a326750d5838078e36cf38b85af677262': 'e2832866ea44f894dfacfeaba3d6ca66585772cf73fe123d5b5ca6d661db3bf0',
@@ -1045,6 +1065,17 @@ def check(docs):
             found.append("G10 ci.yml check-gates: the fetch-upstreams step must run bash scripts/ci-fetch-upstreams.sh")
         if (csteps[names.index(vend_n)].get("env") or {}).get("VENDOR_AUDIT_REQUIRE_UPSTREAM") != "thclaws,claw-code":
             found.append("G10 ci.yml check-gates: the vendor verify step must set VENDOR_AUDIT_REQUIRE_UPSTREAM: thclaws,claw-code")
+    # G18: gates before PR code (see PR_CODE_STEPS above).
+    first = next((i for i, n in enumerate(names) if n in PR_CODE_STEPS), None)
+    if first is None:
+        found.append("G18 ci.yml check-gates: no PR_CODE_STEPS step found (the classification is stale)")
+    for i, (st, n) in enumerate(zip(csteps, names)):
+        label = str(n or st.get("uses"))
+        if CARGO_BUILDS.search(str(st.get("run", ""))) and n not in PR_CODE_STEPS:
+            found.append(f"G18 ci.yml check-gates step {label!r}: runs cargo (not fmt) but is not in PR_CODE_STEPS")
+        if first is not None and i > first and n not in PR_CODE_STEPS and n not in AFTER_PR_CODE_OK:
+            found.append(f"G18 ci.yml check-gates step {label!r}: a gate below the first PR-code step "
+                         f"{names[first]!r}, which can rewrite what it checks")
     # G11: the structural contract. Parsed YAML, every job and step; see JOB_CONTRACT above.
     # (a) continue-on-error nowhere. (b) `if:` only from the exact allowlists. (c) env only for
     # allowlisted keys. (d) no run: text that writes the runner env files, unless the step is
@@ -2399,6 +2430,31 @@ if not probe_imports_planted("python3 -c 'import yaml'\n"):
     print("RUNS-ON-SPLIT FAIL: M336 the planted-module harness did not see an unisolated probe import it (the row is blind)")
 else:
     print("RUNS-ON-SPLIT ok:   M336 the planted-module harness catches an unisolated probe")
+
+# #164 r503.1: G18, every gate runs before the first step that compiles or runs PR code.
+def move_step(name, after):
+    """Move gates step `name` to just after step `after` (None: to the end)."""
+    def edit(d):
+        steps = d["jobs"][GATES_ID]["steps"]
+        st = steps.pop(steps.index(step_named(d, GATES_ID, name)))
+        steps.insert(len(steps) if after is None else steps.index(step_named(d, GATES_ID, after)) + 1, st)
+    return edit
+
+
+G18 = "G18 ci.yml check-gates step"
+mutate("M337 vendor verify after cargo clippy (main's shape before #164 r503.1)", CI, move_step(VEND, CLIPPY), f"{G18} {VEND!r}")
+mutate("M338 the gate-dependency self-test back above vendor verify", CI,
+       move_step("gate-dependency self-test", "ci-test-parts self-test (chela#43)"), f"{G18} {VEND!r}")
+mutate("M339 the LOC gate at the end of the job", CI, move_step("LOC gate", None), f"{G18} 'LOC gate'")
+mutate("M340 an unclassified step appended after the product tests", CI,
+       lambda d: d["jobs"][GATES_ID]["steps"].append({"name": "late gate", "run": "scripts/loc-gate.sh"}), f"{G18} 'late gate'")
+mutate("M341 a cargo build step above the boundary", CI,
+       lambda d: d["jobs"][GATES_ID]["steps"].insert(8, {"name": "early build", "run": "cargo build --locked"}),
+       f"{G18} 'early build': runs cargo")
+mutate("M342 no PR-code step left (stale classification)", CI,
+       lambda d: d["jobs"][GATES_ID].__setitem__("steps", [s for s in d["jobs"][GATES_ID]["steps"]
+                                                          if s.get("name") not in PR_CODE_STEPS]),
+       "G18 ci.yml check-gates: no PR_CODE_STEPS step found")
 
 mutate("M291 a strategy that is not a mapping (named, no traceback)", TUI,
        lambda d: d["jobs"]["tui-matrix"].__setitem__("strategy", "${{ fromJSON(vars.S) }}"), "is not a mapping")

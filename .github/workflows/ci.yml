@@ -273,20 +273,6 @@ jobs:
       # and refusals, with a mutation proof). Unscoped like the runs-on split above.
       - name: ci-test-parts self-test (chela#43)
         run: ci/test-ci-test-parts.sh
-      # On a pull_request whose merge diff touches no gate-bearing path, the harness skips
-      # allowlisted scripts this job also runs as their own step (reported as `--`, never counted
-      # as passes). Push to main, runs outside Actions, any gate-path diff and any
-      # uncertainty (no merge parent, fetch/diff failure) run every script. See the
-      # Invariant in ci/test-gate-dependencies.sh (pr_scope).
-      # Batch BCI: on a PR the wrapper runs this step when the merge diff matches the same
-      # GATE_PATH_RE or one of the wrapper's ALWAYS paths, or on any uncertainty, and
-      # otherwise skips the whole step. The harness's own SCOPED skip above can then fire only
-      # for a PR whose sole non-product change is .gitmodules/.gitattributes (ALWAYS but not
-      # GATE_PATH_RE), or if the two read the diff differently (one fetch failing and the other
-      # not); it skips only scripts that still run as their own step. Push to main runs it in
-      # full.
-      - name: gate-dependency self-test
-        run: bash scripts/ci-selftest-scope.sh ci/test-gate-dependencies.sh
       - name: claim-drift gate
         run: scripts/claim-drift-gate.sh
       - name: claim-drift self-test
@@ -302,34 +288,10 @@ jobs:
       # back within weeks (chela#30).
       - name: cargo fmt
         run: cargo fmt --all --check
-      # clippy type-checks exactly what `cargo check --workspace --all-targets --locked` does
-      # (same package, target and feature selection), so a separate cargo check step after
-      # it only repeated that work.
-      - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: LOC gate
         run: scripts/loc-gate.sh
       - name: LOC gate self-test
         run: bash scripts/ci-selftest-scope.sh ci/test-loc-gate.sh
-      # chela#876 PR-A: the busy-paste repro needs a built binary and provider
-      # credentials, neither of which CI has — it self-skips (exit 0) when
-      # CHELA_BIN is missing, so this step only proves the script stays
-      # runnable and exits cleanly on a host without its prerequisites.
-      - name: busy-paste repro script (chela#876, self-skipping)
-        run: scripts/repro-busy-paste.sh
-      # Advisory: drift (exit 3) never fails the job, but it is NAMED as drift in a notice
-      # annotation, which tools/local-gates.sh also lists in its summary (chela#635). Any
-      # other non-zero exit is a real failure of the step.
-      # The author resolves drift with a human push: no workflow commits it (chela#713 removed
-      # loc-baseline-sync, whose bot push poisoned PR branches for the runner hook).
-      - name: LOC baselines drift check (advisory, chela#574)
-        run: |
-          rc=0; ci/update-loc-baselines.sh --check || rc=$?
-          if [ "$rc" -eq 3 ]; then
-            echo "::notice::DRIFT (advisory): LOC test baselines drifted — run: bash ci/update-loc-baselines.sh --apply"
-          elif [ "$rc" -ne 0 ]; then
-            exit "$rc"
-          fi
       # chela#362 review B Important 1: a hosted runner has no ~/repos/agents/<upstream>
       # checkout, so the audit's pin cross-check used to be skipped with a log note. Fetch the
       # pinned commits (public repos, by SHA, no token) so it runs again. thclaws and claw-code are
@@ -437,18 +399,6 @@ jobs:
         # above (extracted from this file, not re-implemented, so it cannot silently drift
         # from what CI runs). See ci/test-vendor-ordering-redproof.sh.
         run: bash scripts/ci-selftest-scope.sh ci/test-vendor-ordering-redproof.sh
-      - name: auth negative test (AC4)
-        run: ci/test-auth-negative.sh
-      - name: worker result contract test (chela#412 P1)
-        run: ci/test-worker-result.sh
-      - name: policy headless enforcement test (chela#103 M1b)
-        run: ci/test-policy-headless-enforcement.sh
-      - name: orchestrate black-box test (chela#412 Phase 3)
-        run: ci/test-orchestrate.sh
-      - name: session-dir CLI contract test (chela#651 P1a)
-        run: ci/test-session-dir.sh
-      - name: plan mode end to end (chela#651 P1d)
-        run: ci/test-plan-mode.sh
       # tools/local-gates.sh reads THIS job to run the gates locally before a PR is opened
       # (chela#631). Its self-test pins that its step list is exactly this job's, and that a
       # failing, skipped or unresolvable step is never reported as verified.
@@ -464,6 +414,66 @@ jobs:
       # the wiring of the steps above.
       - name: ci-selftest-scope self-test (batch BCI)
         run: bash scripts/ci-selftest-scope.sh ci/test-ci-selftest-scope.sh
+      # ---- PR code runs from here on (#164 r503.1). ----
+      # Every step above runs only guarded scripts, so it sees the checkout as the PR left it.
+      # The steps below compile or run the PR's crates: a build.rs or proc macro (clippy, and the
+      # product tests that `cargo build`, which the gate-dependency self-test runs too) can rewrite
+      # the checkout, plant a shim in the runner-writable ~/.cargo/bin (first on PATH) or leave a
+      # process running for every later step. So every gate, and every self-test of a gate, sits
+      # above this line; below it only the PR-code steps and two that decide no verdict (the
+      # self-skipping busy-paste repro and the advisory LOC drift check, which ci/test-local-gates.sh
+      # reads after the gate-dependency self-test). ci/test-runs-on-split.sh G18 pins the split
+      # and ci/test-vendor-ordering-redproof.sh pins vendor verify above it.
+      # On a pull_request whose merge diff touches no gate-bearing path, the harness skips
+      # allowlisted scripts this job also runs as their own step (reported as `--`, never counted
+      # as passes). Push to main, runs outside Actions, any gate-path diff and any
+      # uncertainty (no merge parent, fetch/diff failure) run every script. See the
+      # Invariant in ci/test-gate-dependencies.sh (pr_scope).
+      # Batch BCI: on a PR the wrapper runs this step when the merge diff matches the same
+      # GATE_PATH_RE or one of the wrapper's ALWAYS paths, or on any uncertainty, and
+      # otherwise skips the whole step. The harness's own SCOPED skip above can then fire only
+      # for a PR whose sole non-product change is .gitmodules/.gitattributes (ALWAYS but not
+      # GATE_PATH_RE), or if the two read the diff differently (one fetch failing and the other
+      # not); it skips only scripts that still run as their own step. Push to main runs it in
+      # full.
+      - name: gate-dependency self-test
+        run: bash scripts/ci-selftest-scope.sh ci/test-gate-dependencies.sh
+      # clippy type-checks exactly what `cargo check --workspace --all-targets --locked` does
+      # (same package, target and feature selection), so a separate cargo check step after
+      # it only repeated that work.
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # chela#876 PR-A: the busy-paste repro needs a built binary and provider
+      # credentials, neither of which CI has — it self-skips (exit 0) when
+      # CHELA_BIN is missing, so this step only proves the script stays
+      # runnable and exits cleanly on a host without its prerequisites.
+      - name: busy-paste repro script (chela#876, self-skipping)
+        run: scripts/repro-busy-paste.sh
+      # Advisory: drift (exit 3) never fails the job, but it is NAMED as drift in a notice
+      # annotation, which tools/local-gates.sh also lists in its summary (chela#635). Any
+      # other non-zero exit is a real failure of the step.
+      # The author resolves drift with a human push: no workflow commits it (chela#713 removed
+      # loc-baseline-sync, whose bot push poisoned PR branches for the runner hook).
+      - name: LOC baselines drift check (advisory, chela#574)
+        run: |
+          rc=0; ci/update-loc-baselines.sh --check || rc=$?
+          if [ "$rc" -eq 3 ]; then
+            echo "::notice::DRIFT (advisory): LOC test baselines drifted — run: bash ci/update-loc-baselines.sh --apply"
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+      - name: auth negative test (AC4)
+        run: ci/test-auth-negative.sh
+      - name: worker result contract test (chela#412 P1)
+        run: ci/test-worker-result.sh
+      - name: policy headless enforcement test (chela#103 M1b)
+        run: ci/test-policy-headless-enforcement.sh
+      - name: orchestrate black-box test (chela#412 Phase 3)
+        run: ci/test-orchestrate.sh
+      - name: session-dir CLI contract test (chela#651 P1a)
+        run: ci/test-session-dir.sh
+      - name: plan mode end to end (chela#651 P1d)
+        run: ci/test-plan-mode.sh
 
   # chela#43 (CI wall time): the nextest suite of the former single `check` job, as 3 parallel
   # parts. Part K of 3 runs `cargo nextest run --workspace --partition hash:K/3` (scripts/ci-test.sh),

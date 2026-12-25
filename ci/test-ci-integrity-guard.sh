@@ -194,6 +194,20 @@ for own in ci/test-auth-negative.sh ci/test-bench-branch-check.sh ci/test-bench-
   grep -qF "$own" <<<"$out" || fail "guard passed a labelled edit without naming $own: $out"
 done
 
+# 8a3. #164 r501.2: CODEOWNERS, in each place GitHub reads it from, is guarded. An edit, a new
+# root or docs/ copy, a deletion and a case variant are rejected unlabelled; the edit passes with
+# the label. Look-alikes stay ordinary.
+for own in .github/CODEOWNERS CODEOWNERS docs/CODEOWNERS; do
+  commit_on "feat/owners-$(tr -c 'A-Za-z0-9\n' '-' <<<"$own")" "$own"
+  expect_reject "an unlabelled edit to $own" "$own"
+  out=$(HAS_LABEL=true "$GATE" "$BASE" HEAD 2>&1) || fail "guard rejected a labelled edit to $own: $out"
+  grep -qF "$own" <<<"$out" || fail "guard passed a labelled edit without naming $own: $out"
+done
+expect_reject "a deleted .github/CODEOWNERS" ".github/CODEOWNERS" "$(raw_commit -d .github/CODEOWNERS)"
+expect_reject "a case variant .github/codeowners" ".github/codeowners" "$(raw_commit .github/codeowners)"
+commit_on feat/owners-lookalike .github/CODEOWNERS.bak crates/chela/CODEOWNERS docs/x/CODEOWNERS
+expect_ok "look-alikes of CODEOWNERS"
+
 # 8b. #164 c3.1: a case-insensitive checkout (default macOS and Windows) writes a case variant
 # onto the guarded file, so every guarded name and prefix matches case-folded. Built with
 # raw_commit so the exact bytes reach the guard on any host filesystem.
