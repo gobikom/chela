@@ -25,7 +25,8 @@ pub const MAX_ROWS: usize = 500;
 const LIMITS: (usize, Duration) = (1024 * 1024, Duration::from_secs(5));
 const POLL: Duration = Duration::from_millis(5);
 /// #470: the actions, each the whole argv with `|` between its words and `#` for the id, and
-/// their keys in that order: three of the Tasks tab, three of the MCP tab. One may take `ACT_FOR`.
+/// their keys in that order: three of the Tasks tab, three of the MCP tab. One may take `ACT_FOR.0`;
+/// `mcp test` `ACT_FOR.1`, more than the 31 s chela gives a server, so chela ends and reaps it first.
 pub const ACTIONS: [&str; 6] = [
     "tasks|approve|#",
     "tasks|deny|#|--reason|denied from the terminal UI",
@@ -35,7 +36,7 @@ pub const ACTIONS: [&str; 6] = [
     "mcp|test|#|--json",
 ];
 pub const KEYS: &str = "adcext";
-const ACT_FOR: Duration = Duration::from_secs(30);
+pub const ACT_FOR: (Duration, Duration) = (Duration::from_secs(30), Duration::from_secs(45));
 
 /// #470: whether `id` may be an argument: `[A-Za-z0-9._-]{1,64}`, the first no mark (so no flag).
 pub fn is_safe_id(id: &str) -> bool {
@@ -157,6 +158,7 @@ pub struct Reads {
     pub dir: Option<PathBuf>,
     /// #470: the one action in flight: its command line as it is shown, its tab, its thread.
     pub acting: Option<(String, usize, JoinHandle<Ran>)>,
+    pub act_for: (Duration, Duration), // `ACT_FOR`, from `work_reads`
     stop: Arc<AtomicBool>,
 }
 
@@ -184,7 +186,8 @@ impl Reads {
     pub fn act(&mut self, at: usize, id: &str) -> Option<()> {
         let argv = argv(at, id).filter(|_| self.acting.is_none())?;
         let (cmd, stop) = (self.chela(argv.iter().copied()), self.stop.clone());
-        let run = move || run(cmd, (LIMITS.0, ACT_FOR), &stop);
+        let wait = [self.act_for.0, self.act_for.1][at / 5];
+        let run = move || run(cmd, (LIMITS.0, wait), &stop);
         let thread = Builder::new().spawn(run).ok()?;
         self.acting = Some((format!("chela {}", argv.join(" ")), at / 3, thread));
         Some(())
@@ -442,7 +445,7 @@ pub(crate) mod tests {
 
     fn reads_of(bin: impl Into<PathBuf>, dir: Option<PathBuf>) -> Reads {
         let mut reads = Reads::default();
-        (reads.bin, reads.dir) = (bin.into(), dir);
+        (reads.bin, reads.dir, reads.act_for) = (bin.into(), dir, ACT_FOR);
         reads
     }
 
@@ -991,7 +994,7 @@ echo "$(pwd -P)|$*" >> "$0.log"; cat "$0.$1""#;
                 assert!((0..got.len()).all(|i| same(&i)), "{got:?}");
             }
         }
-        assert_eq!(ACT_FOR, Duration::from_secs(30));
+        assert_eq!(ACT_FOR, (Duration::from_secs(30), Duration::from_secs(45)));
     }
 
     fn passed(at: usize, raw: &str) -> String {
@@ -1150,6 +1153,34 @@ echo "$(pwd -P)|$*" >> "$0.log"; cat "$0.$1""#;
             assert!(reads.acting.is_some(), "no action is in flight");
             std::thread::sleep(POLL);
         }
+    }
+
+    /// Review: an action has a time limit of its own, not the 5 s of a read and not none. A
+    /// chela that hangs is killed at the first of `act_for`; the one of `mcp test` at the
+    /// second, which in `ACT_FOR` is well over the 31 s chela itself gives a server, so
+    /// that chela ends first and stops the server it started.
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_action_is_killed_at_its_own_limit() {
+        assert!(ACT_FOR.1 >= Duration::from_secs(31 + 10) && ACT_FOR.0 < ACT_FOR.1);
+        let hang = r#"[ "$2" = list ] && exit 1; echo $$ > "$0.pid"; exec sleep 30"#;
+        let (dir, bin) = fake("act-limit", hang);
+        let mut reads = reads_of(bin, None);
+        let limits = (Duration::from_millis(300), Duration::from_secs(2));
+        reads.act_for = limits;
+        for at in 0..ACTIONS.len() {
+            let start = Instant::now();
+            assert_eq!(reads.act(at, "x"), Some(()));
+            let row = acted(&mut reads);
+            let took = start.elapsed();
+            assert!(row.ends_with(": failed, timed out"), "{row}");
+            let want = [limits.0, limits.1][usize::from(at == 5)];
+            let most = want + Duration::from_millis(1500);
+            assert!(took >= want && took < most, "{at}: {took:?}");
+            assert!(!alive(&dir.join("chela.pid")), "{at}: killed");
+            wait(&mut reads);
+        }
+        assert!(limits.0 + Duration::from_millis(1500) < limits.1);
     }
 
     /// A fake chela that waits for `chela.go.<second word>`, notes its folder and each
