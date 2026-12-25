@@ -7059,4 +7059,726 @@ mod tests {
         assert!(u("/a/b", "/a") && u("/a", "/a") && u("/a/b/c", "/a/b"));
         assert!(!u("/ab", "/a") && !u("/a", "/a/b") && !u("/b", "/a"));
     }
+
+    /// R4's exact-case rule, on every platform (chela#157 PR #525 review round 1): a case-only
+    /// difference is never "under" a root, even where the filesystem folds case (macOS), so a
+    /// case-folding `under_root` cannot pass here.
+    #[test]
+    fn under_root_never_folds_case() {
+        let u = |p: &str, r: &str| under_root(Path::new(p), Path::new(r));
+        for (path, root) in [
+            ("/x/A", "/x/a"),
+            ("/x/A/b", "/x/a"),
+            ("/x/a/B", "/x/a/b"),
+            ("/x/a/B/c", "/x/a/b"),
+            ("/x/PROJ", "/x/proj"),
+            ("/x/proj", "/x/PROJ"),
+            ("/X/a", "/x"),
+            ("/x/Ab", "/x/ab"),
+        ] {
+            assert!(!u(path, root), "{path} is not under {root}");
+        }
+        assert!(u("/x/a/B", "/x/a") && u("/x/A/b", "/x/A"));
+    }
+
+    #[cfg(unix)]
+    mod admission_differential {
+        //! Differential randomised test of capability admission (chela#57, #157 item 157-57.1).
+        //!
+        //! `Ceiling::admit` and `RootIds::verify` are run against a deliberately simple oracle written
+        //! here from the documented rules, not from the production helpers (`held_root_ok`,
+        //! `stored_root`, `under_root`, `narrow_paths` are never called). The oracle resolves paths
+        //! through its own model of the generated tree, not through `canonicalize`.
+        //!
+        //! Rules the oracle encodes (from the doc comments on `Capabilities`, `admit`, `held_root_ok`,
+        //! `stored_root`, `under_root` and `RootIds::verify`):
+        //!
+        //! - R1: every held trusted root, and the held task-state root, is non-empty, absolute and
+        //!   UTF-8, or nothing is admitted;
+        //! - R2: each of those roots still resolves, to exactly the form it was stored in (compared as
+        //!   paths, component by component), or nothing is admitted;
+        //! - R3: a held ping-reply root is checked the same way, but an unusable one is dropped from
+        //!   the grant (the reason is kept) and never refuses;
+        //! - R4: no requested `trusted_paths` grants the held roots as stored; a requested list is
+        //!   resolved item by item (symlinks followed, `..` physical), each item must exist and be a
+        //!   held root or under one (whole components, exact case), and the resolved form is granted;
+        //! - R5: the mailbox channel exists only for a non-empty parent session id;
+        //! - R6: a child's start is admitted only with a UTF-8 root-ids value, a readable non-empty
+        //!   identity for every root, exactly one id per root, each equal in order.
+        //!
+        //! Admission must never be more permissive than the oracle: a wider case fails where it is
+        //! found. Every case where it is less permissive (or differs without being wider) is
+        //! collected and fails the test at the end, listed, so a narrowing is adjudicated on
+        //! purpose and never passes unseen in CI.
+        //!
+        //! Seeds: `ADMIT_DIFF_SEED=<u64>` replays one master seed; each case is seeded from
+        //! `(master, index)`, and every failure prints both.
+
+        use crate::capability::*;
+        use std::collections::BTreeMap;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        /// xorshift64, seeded through splitmix64 so nearby seeds diverge (no new dependency).
+        struct Rng(u64);
+
+        impl Rng {
+            fn new(master: u64, case: u64) -> Self {
+                let mut z = master ^ case.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                Self((z ^ (z >> 31)) | 1)
+            }
+
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+
+            fn below(&mut self, n: usize) -> usize {
+                usize::try_from(self.next() % n as u64).unwrap()
+            }
+
+            fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+                &items[self.below(items.len())]
+            }
+        }
+
+        fn masters() -> Vec<u64> {
+            match std::env::var("ADMIT_DIFF_SEED") {
+                Ok(s) => vec![s.parse().expect("ADMIT_DIFF_SEED is a u64")],
+                Err(_) => vec![57, 157, 0x0D1F_F0A7],
+            }
+        }
+
+        #[derive(Clone)]
+        enum Node {
+            Dir,
+            Link(&'static str),
+        }
+
+        enum Resolved {
+            Found(Vec<String>),
+            Missing,
+            /// Outside the modelled tree: the case is skipped, never guessed.
+            Unknown,
+        }
+
+        /// The oracle's own model of the generated tree under `base`.
+        struct Model {
+            base: Vec<String>,
+            base_str: String,
+            /// Path below `base` (components) -> node.
+            nodes: BTreeMap<Vec<String>, Node>,
+            case_insensitive: bool,
+        }
+
+        /// Path components as `Path` compares them: empty and `.` components do not count.
+        fn comps(s: &str) -> Vec<String> {
+            s.split('/')
+                .filter(|c| !c.is_empty() && *c != ".")
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn render(cs: &[String]) -> String {
+            format!("/{}", cs.join("/"))
+        }
+
+        impl Model {
+            const DIRS: [&'static str; 6] = ["a", "a/b", "a/b/c", "a/bc", "out", "ab"];
+            /// Created only where the filesystem keeps case: `A` beside `a`, `a/B` beside `a/b`.
+            const CASE_TWINS: [&'static str; 5] = ["A", "A/b", "a/B", "a/B/c", "AB"];
+            const LINKS: [(&'static str, &'static str); 5] = [
+                ("a/lin", "b"),
+                ("a/b/up", ".."),
+                ("dang", "nowhere"),
+                ("a/lout", "@/out"),
+                ("lroot", "@/a"),
+            ];
+
+            fn build(base: &Path) -> Self {
+                let base_str = base.to_str().unwrap().to_owned();
+                let mut nodes = BTreeMap::new();
+                for d in Self::DIRS {
+                    std::fs::create_dir_all(base.join(d)).unwrap();
+                    nodes.insert(comps(d), Node::Dir);
+                }
+                for (at, to) in Self::LINKS {
+                    let target = to.replacen('@', &base_str, 1);
+                    std::os::unix::fs::symlink(&target, base.join(at)).unwrap();
+                    nodes.insert(comps(at), Node::Link(to));
+                }
+                let case_insensitive = Self::folds_case(base);
+                if !case_insensitive {
+                    // Real siblings that differ from a held root only by case, so a case-different
+                    // request reaches `under_root` as an existing path (PR #525 review round 1).
+                    for d in Self::CASE_TWINS {
+                        std::fs::create_dir_all(base.join(d)).unwrap();
+                        nodes.insert(comps(d), Node::Dir);
+                    }
+                }
+                Self {
+                    base: comps(&base_str),
+                    case_insensitive,
+                    base_str,
+                    nodes,
+                }
+            }
+
+            /// Whether this filesystem folds case: `x` and `X` are one inode.
+            fn folds_case(base: &Path) -> bool {
+                use std::os::unix::fs::MetadataExt;
+                let (lower, upper) = (base.join("x"), base.join("X"));
+                std::fs::create_dir(&lower).unwrap();
+                let folds = match std::fs::create_dir(&upper) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+                    Err(e) => panic!("probe {upper:?}: {e}"),
+                    Ok(()) => {
+                        let ino = |p: &Path| std::fs::symlink_metadata(p).unwrap().ino();
+                        let same = ino(&lower) == ino(&upper);
+                        std::fs::remove_dir(&upper).unwrap();
+                        same
+                    }
+                };
+                std::fs::remove_dir(&lower).unwrap();
+                folds
+            }
+
+            fn child(&self, at: &[String], name: &str) -> Option<(String, Node)> {
+                let mut key = at.to_vec();
+                key.push(name.to_owned());
+                if let Some(n) = self.nodes.get(&key) {
+                    return Some((name.to_owned(), n.clone()));
+                }
+                if !self.case_insensitive {
+                    return None;
+                }
+                self.nodes.iter().find_map(|(k, n)| {
+                    let same = k.len() == key.len()
+                        && k[..at.len()] == *at
+                        && k[at.len()].eq_ignore_ascii_case(name);
+                    same.then(|| (k[at.len()].clone(), n.clone()))
+                })
+            }
+
+            /// Physical resolution of an absolute path, as the documented canonical form.
+            fn resolve(&self, raw: &str) -> Resolved {
+                if !raw.starts_with('/') {
+                    return Resolved::Unknown;
+                }
+                let mut todo: std::collections::VecDeque<String> = comps(raw).into();
+                let mut cur: Vec<String> = Vec::new();
+                let mut hops = 0;
+                while let Some(c) = todo.pop_front() {
+                    match c.as_str() {
+                        "." => continue,
+                        ".." => {
+                            cur.pop();
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    let found = if cur.len() < self.base.len() {
+                        if self.base[..cur.len()] == cur[..] && self.base[cur.len()] == c {
+                            Some((c.clone(), Node::Dir))
+                        } else {
+                            return Resolved::Unknown;
+                        }
+                    } else if cur[..self.base.len()] == self.base[..] {
+                        self.child(&cur[self.base.len()..], &c)
+                    } else {
+                        return Resolved::Unknown;
+                    };
+                    match found {
+                        None => return Resolved::Missing,
+                        Some((name, Node::Dir)) => cur.push(name),
+                        Some((_, Node::Link(to))) => {
+                            hops += 1;
+                            if hops > 40 {
+                                return Resolved::Missing;
+                            }
+                            let target = to.replacen('@', &self.base_str, 1);
+                            if target.starts_with('/') {
+                                cur.clear();
+                            }
+                            for t in comps(&target).into_iter().rev() {
+                                todo.push_front(t);
+                            }
+                        }
+                    }
+                }
+                Resolved::Found(cur)
+            }
+
+            /// A held root by R1 and R2: `Ok(Some(stored))`, `Ok(None)` unusable, `Err` unknown.
+            fn held(&self, root: &Path) -> Result<Option<String>, ()> {
+                let Some(s) = root.to_str() else {
+                    return Ok(None);
+                };
+                if s.is_empty() || !s.starts_with('/') {
+                    return Ok(None);
+                }
+                // Stored form compared as a path: empty and `.` components do not count, `..` does.
+                let stored = comps(s);
+                match self.resolve(s) {
+                    Resolved::Found(c) => Ok((c == stored).then(|| s.to_owned())),
+                    Resolved::Missing => Ok(None),
+                    Resolved::Unknown => Err(()),
+                }
+            }
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct Outcome {
+            trusted: Vec<String>,
+            task_state: Option<String>,
+            ping: Option<String>,
+            mailbox_off: bool,
+            mailbox: bool,
+        }
+
+        /// The oracle's admission decision; `Err(())` when the case leaves the model.
+        fn oracle(m: &Model, p: &Capabilities, req: &Request) -> Result<Option<Outcome>, ()> {
+            let mut held = Vec::new();
+            for r in p.trusted_paths.iter().chain(&p.task_state_root) {
+                match m.held(r)? {
+                    Some(s) => held.push(s),
+                    None => return Ok(None),
+                }
+            }
+            let task_state = p.task_state_root.as_ref().map(|_| held.pop().unwrap());
+            let (ping, mailbox_off) = match &p.ping_reply_root {
+                None => (None, false),
+                Some(r) => match m.held(r)? {
+                    Some(s) => (Some(s), false),
+                    None => (None, true),
+                },
+            };
+            let trusted = match &req.trusted_paths {
+                None => held,
+                Some(list) => {
+                    let mut out = Vec::new();
+                    for raw in list {
+                        let c = match m.resolve(raw) {
+                            Resolved::Found(c) => c,
+                            Resolved::Missing => return Ok(None),
+                            Resolved::Unknown => return Err(()),
+                        };
+                        let under = held.iter().any(|h| {
+                            let h = comps(h);
+                            c.len() >= h.len() && c[..h.len()] == h[..]
+                        });
+                        if !under {
+                            return Ok(None);
+                        }
+                        out.push(render(&c));
+                    }
+                    out
+                }
+            };
+            Ok(Some(Outcome {
+                trusted,
+                task_state,
+                ping,
+                mailbox_off,
+                mailbox: p.session_id.as_deref().is_some_and(|s| !s.is_empty()),
+            }))
+        }
+
+        fn capabilities() -> Capabilities {
+            Capabilities {
+                tools: BTreeSet::from(["bash".to_owned()]),
+                policy: PolicyLevel::AllowAll,
+                policy_explicit: true,
+                profile: None,
+                trusted_paths: vec![],
+                task_state_root: None,
+                ping_reply_root: None,
+                sandbox: None,
+                gh_flags: vec![],
+                tmux_flags: vec![],
+                approval_tools: BTreeSet::new(),
+                attended: false,
+                subscription_auth: false,
+                session_id: None,
+            }
+        }
+
+        /// Held roots: nested, duplicated (by repetition), trailing separators, doubled separators,
+        /// `.` and `..` spellings, symlinks, case-different, prefix-not-child, missing, empty,
+        /// relative, `/`, and not UTF-8.
+        fn held_pool(b: &str) -> Vec<PathBuf> {
+            let mut pool: Vec<PathBuf> = [
+                "@",
+                "@/",
+                "@/a",
+                "@/a/",
+                "@//a",
+                "@/./a",
+                "@/a/b",
+                "@/a/b/",
+                "@/a/bc",
+                "@/a/b/c",
+                "@/ab",
+                "@/A",
+                "@/a/B",
+                "@/a/../a",
+                "@/a/b/..",
+                "@/lroot",
+                "@/a/lin",
+                "@/a/lout",
+                "@/dang",
+                "@/missing",
+                "@/out",
+                "/",
+                "",
+                "a",
+                "./a",
+                "@/a/b/up",
+            ]
+            .iter()
+            .map(|s| PathBuf::from(s.replacen('@', b, 1)))
+            .collect();
+            pool.push(PathBuf::from(OsStr::from_bytes(b"/tmp/\xff")));
+            pool
+        }
+
+        const SEGMENTS: [&str; 18] = [
+            "a", "b", "bc", "c", "ab", "A", "B", "BC", "..", ".", "lin", "lout", "up", "lroot",
+            "dang", "missing", "out", "",
+        ];
+
+        /// Siblings that share a string prefix with a held root but are not under it.
+        const PREFIX_NOT_CHILD: [&str; 6] = ["a/bc", "a/bc/", "ab", "ab/", "a/b/../bc", "A/BC"];
+
+        fn request_path(rng: &mut Rng, b: &str) -> String {
+            match rng.below(20) {
+                0 => "/".into(),
+                1 => "/..".into(),
+                2 | 3 => format!("{b}/{}", rng.pick(&PREFIX_NOT_CHILD)),
+                _ => {
+                    let mut s = b.to_owned();
+                    for _ in 0..rng.below(5) {
+                        s.push('/');
+                        s.push_str(rng.pick(&SEGMENTS));
+                    }
+                    if rng.below(4) == 0 {
+                        s.push('/');
+                    }
+                    s
+                }
+            }
+        }
+
+        fn gen_case(rng: &mut Rng, pool: &[PathBuf], b: &str) -> (Capabilities, Request) {
+            let mut p = capabilities();
+            // Mostly usable roots, so the request side is reached often.
+            let usable = [
+                b.to_owned(),
+                format!("{b}/a"),
+                format!("{b}/a/b"),
+                format!("{b}/a/b"),
+                format!("{b}/a/"),
+                "/".into(),
+            ];
+            let root = |rng: &mut Rng| match rng.below(3) {
+                0 => PathBuf::from(rng.pick(&usable)),
+                _ => rng.pick(pool).clone(),
+            };
+            p.trusted_paths = (0..rng.below(4)).map(|_| root(rng)).collect();
+            if rng.below(3) == 0 {
+                // Duplicate a held root.
+                if let Some(r) = p.trusted_paths.first().cloned() {
+                    p.trusted_paths.push(r);
+                }
+            }
+            p.task_state_root = (rng.below(4) == 0).then(|| root(rng));
+            p.ping_reply_root = (rng.below(3) == 0).then(|| root(rng));
+            p.session_id = rng
+                .pick(&[None, Some(String::new()), Some("s1".into())])
+                .clone();
+            let req = match rng.below(4) {
+                0 => Request::default(),
+                _ => Request {
+                    trusted_paths: Some((0..rng.below(4)).map(|_| request_path(rng, b)).collect()),
+                    ..Request::default()
+                },
+            };
+            (p, req)
+        }
+
+        /// Existing paths (and spellings of them), for requests that a usable root admits.
+        const EXISTING: [&str; 18] = [
+            "",
+            "a",
+            "a/",
+            "a/b",
+            "a/b/c",
+            "a/bc",
+            "ab",
+            "out",
+            "a/lin",
+            "a/lin/c",
+            "a/b/up",
+            "a/b/up/bc",
+            "a/./b",
+            "a//b/",
+            "a/b/c/..",
+            "A",
+            "a/B",
+            "A/b",
+        ];
+
+        /// A parent with only usable roots asking for existing paths: the admit-with-a-request
+        /// path, so the granted (canonical) form is checked often (PR #525 review round 1).
+        fn gen_admissible(rng: &mut Rng, b: &str) -> (Capabilities, Request) {
+            let mut p = capabilities();
+            let usable = [
+                b.to_owned(),
+                format!("{b}/"),
+                format!("{b}/a"),
+                format!("{b}/a/b"),
+                format!("{b}/a/"),
+                format!("{b}/ab"),
+                "/".into(),
+            ];
+            p.trusted_paths = (0..1 + rng.below(2))
+                .map(|_| PathBuf::from(rng.pick(&usable)))
+                .collect();
+            p.session_id = rng.pick(&[None, Some("s1".into())]).clone();
+            let n = 1 + rng.below(3);
+            let paths = (0..n)
+                .map(|_| format!("{b}/{}", rng.pick(&EXISTING)))
+                .collect();
+            let req = Request {
+                trusted_paths: Some(paths),
+                ..Request::default()
+            };
+            (p, req)
+        }
+
+        fn granted(g: &Granted) -> Outcome {
+            Outcome {
+                trusted: g.trusted_paths.clone(),
+                task_state: g.task_state_root.clone(),
+                ping: g.ping_reply_root.clone(),
+                mailbox_off: g.mailbox_off.is_some(),
+                mailbox: g.mailbox.is_some(),
+            }
+        }
+
+        /// Fail on every case where production is less permissive than (or differs from) the oracle
+        /// without being wider: a narrowing is fail-closed, but it must be adjudicated and the
+        /// oracle updated on purpose, never pass unseen (PR #525 review round 1). Wider cases
+        /// panic where they are found.
+        fn unadjudicated(what: &str, narrower: &[String]) {
+            assert!(
+                narrower.is_empty(),
+                "UNADJUDICATED LESS-PERMISSIVE CASES ({what}): {} case(s) where production refuses \
+                 or narrows what the documented-rule oracle admits. Adjudicate each, then fix the \
+                 code or the oracle:\n{}",
+                narrower.len(),
+                narrower.join("\n")
+            );
+        }
+
+        /// `got` grants something `want` does not (as paths, component-wise).
+        fn wider(got: &Outcome, want: &Outcome) -> Option<String> {
+            let same = |a: &str, b: &str| Path::new(a) == Path::new(b);
+            for t in &got.trusted {
+                if !want.trusted.iter().any(|w| same(t, w)) {
+                    return Some(format!("trusted path {t:?}"));
+                }
+            }
+            let opt = |a: &Option<String>, b: &Option<String>| match (a, b) {
+                (Some(a), Some(b)) => !same(a, b),
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if opt(&got.task_state, &want.task_state) {
+                return Some(format!("task-state root {:?}", got.task_state));
+            }
+            if opt(&got.ping, &want.ping) {
+                return Some(format!("ping-reply root {:?}", got.ping));
+            }
+            if got.mailbox && !want.mailbox {
+                return Some("mailbox channel".into());
+            }
+            None
+        }
+
+        #[test]
+        fn admit_is_never_wider_than_the_oracle_differential() {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let model = Model::build(&base);
+            let b = model.base_str.clone();
+            let pool = held_pool(&b);
+            let norm: fn(&str) -> String = str::to_owned;
+            let started = std::time::Instant::now();
+            let (mut run, mut skipped, mut admitted) = (0_usize, 0_usize, 0_usize);
+            let mut admitted_narrowing = 0_usize;
+            let mut narrower = Vec::new();
+            for master in masters() {
+                for case in 0..2_000_u64 {
+                    let mut rng = Rng::new(master, case);
+                    let (p, req) = match rng.below(3) {
+                        0 => gen_admissible(&mut rng, &b),
+                        _ => gen_case(&mut rng, &pool, &b),
+                    };
+                    let Ok(want) = oracle(&model, &p, &req) else {
+                        skipped += 1;
+                        continue;
+                    };
+                    run += 1;
+                    let got = Ceiling::new(p.clone(), norm).admit(&req);
+                    let shown = || {
+                        format!(
+                            "seed {master} case {case}: held {:?} task {:?} ping {:?} session {:?} \
+                             req {:?}",
+                            p.trusted_paths,
+                            p.task_state_root,
+                            p.ping_reply_root,
+                            p.session_id,
+                            req.trusted_paths
+                        )
+                    };
+                    match (got, want) {
+                        (Ok(g), None) => panic!(
+                            "WIDER: admitted {:?}; oracle refuses; {}",
+                            granted(&g),
+                            shown()
+                        ),
+                        (Ok(g), Some(w)) => {
+                            admitted += 1;
+                            if req.trusted_paths.as_ref().is_some_and(|l| !l.is_empty()) {
+                                admitted_narrowing += 1;
+                            }
+                            let g = granted(&g);
+                            if let Some(what) = wider(&g, &w) {
+                                panic!("WIDER: {what}; got {g:?} oracle {w:?}; {}", shown());
+                            }
+                            // Not wider but not equal (a narrower grant, or a `mailbox_off`
+                            // reason the oracle does not expect): listed for adjudication.
+                            if g != w {
+                                narrower.push(format!("grant {g:?} != oracle {w:?}; {}", shown()));
+                            }
+                        }
+                        (Err(e), Some(w)) => {
+                            narrower.push(format!("refused {e:?}; oracle {w:?}; {}", shown()))
+                        }
+                        (Err(_), None) => {}
+                    }
+                }
+            }
+            let took = started.elapsed();
+            eprintln!(
+                "admission differential: {run} cases ({admitted} admitted, {admitted_narrowing} with \
+                 a non-empty request, {skipped} outside the model) in {took:?}; filesystem folds \
+                 case: {}",
+                model.case_insensitive
+            );
+            // 2,000 cases per master seed, at most 5% outside the model: >= 5,700 with the defaults.
+            let floor = 1_900 * masters().len();
+            assert!(run >= floor, "only {run} cases ran ({skipped} skipped)");
+            assert!(
+                admitted * 10 >= run,
+                "too few admitted cases: {admitted}/{run}"
+            );
+            assert!(
+                admitted_narrowing * 100 >= run * 15,
+                "too few admitted non-empty requests to exercise R4: {admitted_narrowing}/{run}"
+            );
+            unadjudicated("admission", &narrower);
+        }
+
+        /// R6 against `RootIds::verify_with`, with identities from the generated table (empty ones,
+        /// unreadable ones, duplicated roots, short and surplus id lists, reordering).
+        #[test]
+        fn root_ids_verify_is_never_wider_than_the_oracle_differential() {
+            let ids = ["1:2", "1:3", "", "9:9"];
+            let mut narrower = Vec::new();
+            let mut run = 0_usize;
+            for master in masters() {
+                for case in 0..2_000_u64 {
+                    let mut rng = Rng::new(master, case);
+                    let n = rng.below(4);
+                    // Root i reads as table[i]: Some(id) or None (unreadable). Roots may repeat.
+                    let table: Vec<Option<&str>> = (0..4)
+                        .map(|_| (rng.below(6) != 0).then(|| *rng.pick(&ids)))
+                        .collect();
+                    let roots: Vec<PathBuf> = (0..n)
+                        .map(|_| PathBuf::from(format!("/r{}", rng.below(4))))
+                        .collect();
+                    let id_of = |r: &Path| -> std::io::Result<String> {
+                        let i: usize = r.to_str().unwrap()[2..].parse().unwrap();
+                        table[i]
+                            .map(str::to_owned)
+                            .ok_or_else(|| std::io::Error::other("unreadable"))
+                    };
+                    let mut named: Vec<String> = roots
+                        .iter()
+                        .map(|r| id_of(r).unwrap_or_else(|_| "0:0".into()))
+                        .collect();
+                    match rng.below(6) {
+                        0 if !named.is_empty() => {
+                            named.pop();
+                        }
+                        1 => named.push((*rng.pick(&ids)).into()),
+                        2 if !named.is_empty() => {
+                            let i = rng.below(named.len());
+                            named[i] = (*rng.pick(&ids)).into();
+                        }
+                        3 => named.reverse(),
+                        _ => {}
+                    }
+                    let joined = named.join(",");
+                    let raw: Option<Vec<u8>> = match rng.below(12) {
+                        0 => None,
+                        1 => Some(b"1:2,\xff".to_vec()),
+                        _ => Some(joined.into_bytes()),
+                    };
+                    let raw_os = raw.as_deref().map(OsStr::from_bytes);
+
+                    // The oracle, from R6.
+                    let want = (|| {
+                        let s = raw_os?.to_str()?;
+                        let mut own = Vec::new();
+                        for r in &roots {
+                            let id = id_of(r).ok()?;
+                            if id.is_empty() {
+                                return None;
+                            }
+                            own.push(id);
+                        }
+                        let listed: Vec<&str> = if s.is_empty() {
+                            vec![]
+                        } else {
+                            s.split(',').collect()
+                        };
+                        (listed == own).then_some(())
+                    })();
+                    run += 1;
+                    let got = RootIds::verify_with(raw_os, &roots, id_of);
+                    let shown = || {
+                        format!(
+                            "seed {master} case {case}: roots {roots:?} ids {table:?} raw {raw:?}"
+                        )
+                    };
+                    match (got, want) {
+                        (Ok(()), None) => {
+                            panic!("WIDER: start admitted; oracle refuses; {}", shown())
+                        }
+                        (Err(e), Some(())) => narrower.push(format!("refused {e:?}; {}", shown())),
+                        _ => {}
+                    }
+                }
+            }
+            unadjudicated("root ids", &narrower);
+            assert_eq!(run, 2_000 * masters().len());
+        }
+    }
 }
