@@ -1322,17 +1322,27 @@ mod tests {
 
     /// Which bytes of `canary` a text still shows: those inside a 4-byte window of it that
     /// occurs in `out`, or in `out` reduced to its lower-cased letters and digits (a spaced,
-    /// split or upper-cased spelling).
+    /// split or upper-cased spelling). Each `[REDACTED:<label>]` counts as a break first, so
+    /// the letters of a label are never read as shown bytes.
     fn shown(canary: &str, out: &str) -> Vec<bool> {
-        let bare: String = out
+        let mut plain = String::new();
+        let mut rest = out;
+        while let Some(at) = rest.find("[REDACTED:") {
+            plain.push_str(&rest[..at]);
+            plain.push('|');
+            let after = &rest[at..];
+            rest = after.find(']').map_or("", |end| &after[end + 1..]);
+        }
+        plain.push_str(rest);
+        let bare: String = plain
             .chars()
-            .filter(char::is_ascii_alphanumeric)
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '|')
             .map(|c| c.to_ascii_lowercase())
             .collect();
         let mut shown = vec![false; canary.len()];
         for at in 0..canary.len().saturating_sub(3) {
             let window = &canary[at..at + 4];
-            if out.contains(window) || bare.contains(window) {
+            if plain.contains(window) || bare.contains(window) {
                 shown[at..at + 4].fill(true);
             }
         }
