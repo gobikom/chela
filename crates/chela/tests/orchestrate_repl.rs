@@ -21,11 +21,16 @@ impl Repl {
         Self::in_format(extra, "text")
     }
     fn in_format(extra: &[&str], format: &str) -> Self {
+        Self::prepared(extra, format, |_| ())
+    }
+    /// [`Self::in_format`], with `prepare` run on the session's working folder first.
+    fn prepared(extra: &[&str], format: &str, prepare: impl FnOnce(&std::path::Path)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         for name in ["home", "chela-home", "tmp", "cwd"] {
             fs::create_dir_all(root.join(name)).unwrap();
         }
+        prepare(&root.join("cwd"));
         let stub = root.join("stub");
         exec_support::write_executable_mode(
             &stub,
@@ -449,7 +454,7 @@ fn stream_json_status_bg_skills_and_model_reply_as_events() {
         commands,
         [
             "status", "bg", "skills", "skills", "skills", "model", "model", "model", "model",
-            "model", "model", "tasks"
+            "model", "tasks"
         ],
         "{text}"
     );
@@ -468,9 +473,10 @@ fn stream_json_status_bg_skills_and_model_reply_as_events() {
         "{:?}",
         lines(0)
     );
-    assert_eq!(lines(1), ["no background work"]);
+    // The sentences of the plain REPL, word for word.
+    assert_eq!(lines(1), ["Background: nothing running"]);
     assert_eq!(lines(2), ["No skills discovered."]);
-    assert_eq!(lines(3), ["no skills match"]);
+    assert_eq!(lines(3), ["No skills matching \"zzz\"."]);
     assert_eq!(lines(4), lines(2), "a bare / lists the skills too");
     assert_eq!(lines(5)[..2], ["Model", "Current: claude-opus-5"]);
     assert_eq!(lines(6)[0], "Model");
@@ -489,12 +495,19 @@ fn stream_json_status_bg_skills_and_model_reply_as_events() {
         "{:?}",
         lines(8)
     );
-    assert_eq!(lines(9), ["═══ MODEL: claude-opus-5 → claude-sonnet-5 ═══"]);
-    assert!(
-        lines(10)[0].starts_with("[model] claude-sonnet-5 was added"),
-        "{:?}",
-        lines(10)
+    // One reply for the switch: the banner, and the note in the same event.
+    assert_eq!(lines(9).len(), 2, "{:?}", lines(9));
+    assert_eq!(
+        lines(9)[0],
+        "═══ MODEL: claude-opus-5 → claude-sonnet-5 ═══"
     );
+    assert!(
+        lines(9)[1].starts_with("[model] claude-sonnet-5 was added from its name alone"),
+        "{:?}",
+        lines(9)
+    );
+    let switches = events.iter().filter(|v| v["type"] == "model_switch");
+    assert_eq!(switches.count(), 1, "{text}");
     // The switch still has its own event, before its reply.
     let switch = events.iter().position(|v| v["type"] == "model_switch");
     let banner = events
@@ -504,7 +517,7 @@ fn stream_json_status_bg_skills_and_model_reply_as_events() {
     let err = fs::read_to_string(repl.p("repl.err")).unwrap();
     for word in [
         "Status",
-        "no background work",
+        "nothing running",
         "No skills",
         "Current:",
         "[model]",
@@ -515,6 +528,174 @@ fn stream_json_status_bg_skills_and_model_reply_as_events() {
             "a reply also went to stderr ({word}):\n{err}"
         );
     }
+}
+
+/// The `command_reply` events of a stream-json transcript, in order: (command, lines).
+fn replies(out: &str) -> Vec<(String, Vec<String>)> {
+    let events = out.lines().filter_map(|l| serde_json::from_str(l).ok());
+    events
+        .filter(|v: &serde_json::Value| v["type"] == "command_reply")
+        .map(|v| {
+            let lines = v["lines"].as_array().expect("lines").iter();
+            let lines = lines.map(|l| l.as_str().expect("a string").to_string());
+            (
+                v["command"].as_str().expect("command").to_string(),
+                lines.collect(),
+            )
+        })
+        .collect()
+}
+
+/// chela#463 (review round 1): the four replies go through the one redacting, cleaning
+/// path. Skill files whose names and descriptions hold a key, an escape sequence and a line
+/// break, and a key-shaped model name, never put a key part or a control character in
+/// `lines`; one skill is one row. The same session pins the `/status` rows that come from
+/// the loop's own state: the model after a switch and after a failed switch, and the skill
+/// and MCP counts each in its own row.
+#[test]
+fn stream_json_replies_are_redacted_and_status_follows_the_session() {
+    const KEY: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+    let mut repl = Repl::prepared(&["--policy", "allow-all"], "stream-json", |cwd| {
+        let commands = cwd.join(".claude/commands");
+        fs::create_dir_all(&commands).unwrap();
+        let skill = |name: &str, about: &str| {
+            let body = format!("---\ndescription: {about}\n---\nDo the thing.\n");
+            fs::write(commands.join(format!("{name}.md")), body).unwrap();
+        };
+        skill("plain", "an ordinary skill");
+        skill(KEY, &format!("clear\u{1b}[2J\u{1b}]0;title\u{7} and {KEY}"));
+        skill("nl\n  Policy     forged", "a line break in the name");
+        // The key where the 57-character cut of a description falls inside it.
+        skill("cut", &format!("{} {KEY} tail", "d".repeat(45)));
+    });
+    for line in [
+        "/status",
+        "/skills",
+        "/model deepseek-flash",
+        "/status",
+        "/model claude-sonnet-5",
+        "/status",
+        &format!("/model {KEY}"),
+        "/status",
+        // The key as a prefix: it is in the title of the reply, or in its one sentence.
+        &format!("/skills {KEY}"),
+        &format!("/skills x{KEY}"),
+        // Lines are handled in order: this reply means every earlier one was written.
+        "/skills zz-the-last-line",
+    ] {
+        repl.say(line);
+    }
+    let text = repl.wait_for("zz-the-last-line");
+    let out = fs::read_to_string(repl.p("repl.out")).unwrap();
+    let replies = replies(&out);
+    let commands: Vec<&str> = replies.iter().map(|(c, _)| c.as_str()).collect();
+    assert_eq!(
+        commands,
+        [
+            "status", "skills", "model", "status", "model", "status", "model", "status", "skills",
+            "skills", "skills"
+        ],
+        "{text}"
+    );
+    for (command, lines) in &replies {
+        for line in lines {
+            for part in ["sk-ant", "api03", "AbCdEf", "QrStUv", "0123456789"] {
+                assert!(!line.contains(part), "{command}: {part} in {line:?}");
+            }
+            assert!(!line.chars().any(char::is_control), "{command}: {line:?}");
+        }
+    }
+    let lines = |i: usize| replies[i].1.clone();
+    // Every row, from what the session holds: four skills and no MCP server.
+    let status = |model: &str| {
+        [
+            "Status".to_string(),
+            format!("  Model      {model}"),
+            "  Auth       API".to_string(),
+            "  Policy     allow-all".to_string(),
+            "  Cost       n/a".to_string(),
+            "  Context    ? used".to_string(),
+            "  Skills     4 discovered".to_string(),
+            "  MCP        0 servers".to_string(),
+        ]
+    };
+    assert_eq!(lines(0), status("claude-opus-5"));
+    // The listing: a title, a heading, one row per skill, the hint.
+    let skills = lines(1);
+    assert_eq!(skills.len(), 7, "{skills:?}");
+    assert_eq!(skills[0], "Available skills (4):");
+    assert_eq!(skills[1], "  [core]");
+    for row in &skills[2..6] {
+        assert!(
+            row.starts_with("    /"),
+            "not a skill row: {row:?} in {skills:?}"
+        );
+    }
+    assert!(
+        skills.iter().any(|row| row.starts_with("    /[REDACTED:")),
+        "{skills:?}"
+    );
+    assert!(
+        skills
+            .iter()
+            .any(|row| row.starts_with("    /nl ") && row.contains("Policy     forged")),
+        "{skills:?}"
+    );
+    assert_eq!(skills[6], "Type /skills <prefix> to filter.");
+    // A switch that fails is one reply and leaves the model as it was.
+    assert_eq!(lines(2).len(), 1, "{:?}", lines(2));
+    assert!(
+        lines(2)[0].starts_with("[model] cannot build client for deepseek-flash: ")
+            && lines(2)[0].ends_with("staying on claude-opus-5"),
+        "{:?}",
+        lines(2)
+    );
+    assert_eq!(lines(3), status("claude-opus-5"));
+    assert_eq!(
+        lines(5),
+        status("claude-sonnet-5"),
+        "the model after a switch"
+    );
+    assert!(lines(7)[1].starts_with("  Model      "), "{:?}", lines(7));
+    assert!(
+        lines(8)[0].starts_with("Skills matching \"[REDACTED:"),
+        "{:?}",
+        lines(8)
+    );
+    assert!(
+        lines(9)[0].starts_with("No skills matching \"x"),
+        "{:?}",
+        lines(9)
+    );
+}
+
+/// chela#463 (review round 1): the `Policy` row is the engine the run resolved, the one
+/// `process_start` reports, for every `--policy` option.
+#[test]
+fn stream_json_status_policy_row_is_the_resolved_engine() {
+    let options: [&[&str]; 3] = [&[], &["--policy", "headless"], &["--policy", "allow-all"]];
+    let mut seen = Vec::new();
+    for extra in options {
+        let mut repl = Repl::in_format(extra, "stream-json");
+        repl.say("/status");
+        repl.say("/skills zz-the-last-line");
+        let text = repl.wait_for("zz-the-last-line");
+        let out = fs::read_to_string(repl.p("repl.out")).unwrap();
+        let events = out.lines().filter_map(|l| serde_json::from_str(l).ok());
+        let start: Vec<serde_json::Value> = events
+            .filter(|v: &serde_json::Value| v["type"] == "process_start")
+            .collect();
+        assert_eq!(start.len(), 1, "{text}");
+        let policy = start[0]["policy"].as_str().expect("policy").to_string();
+        let status = &replies(&out)[0].1;
+        assert_eq!(
+            status[3],
+            format!("  Policy     {policy}"),
+            "{extra:?}: {status:?}"
+        );
+        seen.push(policy);
+    }
+    assert_eq!(seen[1..], ["headless", "allow-all"], "{seen:?}");
 }
 
 /// chela#463 V22: the same commands in the plain REPL write no event and no JSON to stdout.
@@ -543,10 +724,7 @@ fn text_mode_status_bg_skills_and_model_write_no_events() {
     ] {
         assert!(text.contains(shown), "missing {shown:?} in:\n{text}");
     }
-    assert!(
-        !text.contains("command_reply") && !text.contains("no background work"),
-        "{text}"
-    );
+    assert!(!text.contains("command_reply"), "{text}");
     let out = fs::read_to_string(repl.p("repl.out")).unwrap();
     assert!(
         !out.lines().any(|l| l.starts_with('{')),

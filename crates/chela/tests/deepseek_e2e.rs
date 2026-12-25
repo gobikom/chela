@@ -704,6 +704,91 @@ fn model_not_found_turn_error_carries_class() {
     assert_eq!(out.status.code(), Some(1), "stderr:\n{stderr}");
 }
 
+/// chela#463 (review round 1): the `Cost` and `Context` rows of the stream-json `/status`
+/// reply are the session's own: unknown before the first turn, and the turn's spend and
+/// context use after it.
+#[test]
+fn stream_json_status_shows_the_cost_and_context_of_the_session() {
+    // One priced answer: the model named as the session's, so the call has a price.
+    const ANSWER: &str = concat!(
+        r#"data: {"id":"c9","model":"deepseek-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"loop finished ok"},"finish_reason":null}]}"#,
+        "\n\n",
+        r#"data: {"id":"c9","model":"deepseek-flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        "\n\n",
+        r#"data: {"id":"c9","model":"deepseek-flash","choices":[],"usage":{"prompt_tokens":9000,"completion_tokens":400,"total_tokens":9400}}"#,
+        "\n\ndata: [DONE]\n\n",
+    );
+    let sandbox = Sandbox::new("463status");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let base = format!(
+        "http://127.0.0.1:{}/v1",
+        listener.local_addr().unwrap().port()
+    );
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            if read_request(&mut stream).is_none() {
+                continue;
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n",
+                ANSWER.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(ANSWER.as_bytes());
+        }
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args(["--interactive", "--output-format", "stream-json"])
+        .current_dir(sandbox.0.join("cwd"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", sandbox.0.join("home"))
+        .env("CHELA_HOME", sandbox.0.join("chela-home"))
+        .env("TMPDIR", sandbox.0.join("tmp"))
+        .env("CHELA_MODEL", "deepseek-flash")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("DEEPSEEK_API_KEY", FAKE_KEY)
+        .env("DEEPSEEK_BASE_URL", &base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn chela");
+    // Stdin ends after the three lines, so the session ends by itself.
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"/status\nhi\n/status\n").expect("write");
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let status: Vec<Vec<String>> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["type"] == "command_reply" && event["command"] == "status")
+        .map(|event| {
+            let lines = event["lines"].as_array().expect("lines").iter();
+            lines
+                .map(|l| l.as_str().expect("text").to_string())
+                .collect()
+        })
+        .collect();
+    assert_eq!(status.len(), 2, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains(REPLY), "the turn ran:\n{stdout}\n{stderr}");
+    let row = |reply: &[String], name: &str| {
+        let found = reply.iter().find(|l| l.trim_start().starts_with(name));
+        found
+            .unwrap_or_else(|| panic!("no {name} row in {reply:?}"))
+            .clone()
+    };
+    assert_eq!(row(&status[0], "Cost"), "  Cost       n/a");
+    assert_eq!(row(&status[0], "Context"), "  Context    ? used");
+    let cost = row(&status[1], "Cost");
+    assert!(cost.starts_with("  Cost       $"), "{cost:?}\n{stdout}");
+    assert_eq!(row(&status[1], "Context"), "  Context    1% used");
+}
+
 /// chela#464: a JSON error body reaches a person as its message, not as raw JSON, in both
 /// output formats. The message is read from the line the redactor has already masked, so a
 /// registered secret value that lies across the 300-character cut is a marker, never a part

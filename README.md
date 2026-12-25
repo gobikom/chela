@@ -1088,8 +1088,10 @@ the session) each reply is one `command_reply` event (`command`, redacted `lines
 reply the same way there (`command` is `status`, `bg`, `skills` or `model`), so every stdout
 line of such a session is JSON; in the plain REPL they are drawn as before. The `status` reply
 has the model, auth, policy, cost, context, skill and MCP rows (the turn count and the elapsed
-time are in the turn events), a `skills` reply carries at most 200 rows and then a count, and a
-`/model <name>` switch is still its own `model_switch` event, followed by the reply.
+time are in the turn events), a `skills` reply lists at most 200 skills and then counts the
+rest, and a `/model <name>` switch is still its own `model_switch` event, followed by the one
+reply. The sentences are those of the plain REPL (`Background: nothing running`,
+`No skills matching "x".`).
 
 When a provider error line reads `<provider> returned <status>: <body>` and the body is a JSON
 object with a message (`error.message`, `detail` or `message`), the terminal and the `error`

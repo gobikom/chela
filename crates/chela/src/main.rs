@@ -10023,7 +10023,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     context_pct: context_gauge.load(Ordering::Relaxed),
                     skills: skill_summaries.len(),
                     mcp_servers: mcp_server_count,
-                    nudge: intent_nudge_on && !is_agent_model,
                 };
                 reply("status", &status_reply(&facts));
             }
@@ -10043,7 +10042,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 lock_renderer(renderer).render_skill_list(&skill_summaries, None);
                 lock_renderer(renderer).render_prompt_block();
             } else {
-                reply("skills", &skills_reply(&skill_summaries, None));
+                reply(
+                    "skills",
+                    &skills_reply(&secret_redactor, &skill_summaries, None),
+                );
             }
             continue;
         }
@@ -10057,7 +10059,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     lock_renderer(renderer).render_skill_list(&skill_summaries, Some(prefix));
                     lock_renderer(renderer).render_prompt_block();
                 } else {
-                    reply("skills", &skills_reply(&skill_summaries, Some(prefix)));
+                    let text = skills_reply(&secret_redactor, &skill_summaries, Some(prefix));
+                    reply("skills", &text);
                 }
                 continue;
             }
@@ -11086,7 +11089,6 @@ struct StatusFacts<'a> {
     context_pct: u8,
     skills: usize,
     mcp_servers: usize,
-    nudge: bool,
 }
 
 fn status_reply(facts: &StatusFacts<'_>) -> String {
@@ -11099,7 +11101,6 @@ fn status_reply(facts: &StatusFacts<'_>) -> String {
         0 => "?".to_string(),
         pct => format!("{pct}%"),
     };
-    let nudge = if facts.nudge { "on" } else { "off" };
     let mut lines = vec![
         "Status".to_string(),
         format!("  Model      {}", facts.model),
@@ -11111,7 +11112,6 @@ fn status_reply(facts: &StatusFacts<'_>) -> String {
         format!("  Context    {context} used"),
         format!("  Skills     {} discovered", facts.skills),
         format!("  MCP        {} servers", facts.mcp_servers),
-        format!("  Nudge      intent nudge: {nudge}"),
     ]);
     lines.join("\n")
 }
@@ -11133,48 +11133,43 @@ fn session_cost((usage, cost): TurnSpend, restored: &UsageTotals) -> String {
 
 /// The widest a `/bg` reply row is cut to: there is no terminal to measure in stream-json.
 const REPLY_COLS: usize = 120;
-/// The most skill rows one `/skills` reply carries; the rest is a count.
+/// The most skills one `/skills` reply lists; the rest is a count.
 const SKILLS_REPLY_MAX: usize = 200;
 
 /// `/bg` in a stream-json session (chela#463): the rows the text renderer lists. A snapshot
 /// that panics is "state unavailable", never "nothing running" (chela#1053 M2).
 fn bg_reply(views: &chela_transport::text::BackgroundHandle) -> String {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| views())) {
-        Ok(views) if views.is_empty() => "no background work".to_string(),
+        Ok(views) if views.is_empty() => "Background: nothing running".to_string(),
         Ok(views) => chela_transport::text::bg_list_lines(&views, REPLY_COLS).join("\n"),
         Err(_) => "Background: state unavailable".to_string(),
     }
 }
 
 /// `/skills [prefix]` in a stream-json session (chela#463): the text renderer's listing as
-/// plain rows, whole rows only, with a count of the rows past [`SKILLS_REPLY_MAX`].
-fn skills_reply(skills: &[(String, String)], filter: Option<&str>) -> String {
-    let (title, mut rows) = chela_transport::text::skill_list_lines(skills, filter);
+/// plain rows, with its sentences when nothing is listed. At most [`SKILLS_REPLY_MAX`] skills
+/// are listed and the rest are counted. Each name and description is made one clean, redacted
+/// line BEFORE its row is built, so a line break in a name adds no row and the cut of a long
+/// description cannot leave the start of a key.
+fn skills_reply(
+    redactor: &chela_context::redactor::SecretRedactor,
+    skills: &[(String, String)],
+    filter: Option<&str>,
+) -> String {
+    let clean = |text: &str| redactor.one_line_safe(text);
+    let (title, mut rows, more) =
+        chela_transport::text::skill_list_lines(skills, filter, SKILLS_REPLY_MAX, &clean);
     if rows.is_empty() {
-        return if filter.is_some() {
-            "no skills match".to_string()
-        } else {
-            title
-        };
+        return title;
     }
-    let more = rows.len().saturating_sub(SKILLS_REPLY_MAX);
-    rows.truncate(SKILLS_REPLY_MAX);
     if more > 0 {
-        rows.push(format!(
-            "  … +{more} more rows; narrow with /skills <prefix>"
-        ));
+        let noun = if more == 1 { "skill" } else { "skills" };
+        rows.push(format!("  … +{more} more {noun}"));
     }
+    rows.push("Type /skills <prefix> to filter.".to_string());
     format!("{title}\n{}", rows.join("\n"))
 }
 
-/// chela#518 Phase 1/3: the `/model` REPL command — chela#627: the ONLY way the
-/// active model changes. `None` shows the current model and candidate list;
-/// `Some("--list")` lists every candidate grouped by provider; `Some(name)`
-/// normalizes the name, switches to it when it is already a candidate, or
-/// builds a new client for it (the same auth resolution `--fallback` uses),
-/// appends it, and switches. A switch never resets the conversation — messages
-/// are model-agnostic, so the next turn continues with full context.
-///
 /// Status output goes through the text renderer; in stream-json mode the renderer is absent
 /// and each reply is one `command_reply` event (chela#463), so stdout stays pure NDJSON.
 #[allow(clippy::too_many_arguments)]
@@ -11320,18 +11315,25 @@ fn handle_model_command(
             // Review C1 (round 1): ONE guard — nesting lock_renderer() twice
             // in one statement deadlocks the non-reentrant Mutex 100% of the
             // time on this path.
+            let note = if in_chain {
+                String::new()
+            } else {
+                format!(
+                    "[model] {to} was added from its name alone — spelling and auth are \
+                     verified on the first turn, not now"
+                )
+            };
             if let Some(ref renderer) = text_renderer {
                 let mut r = lock_renderer(renderer);
                 let banner = r.fmt_model_banner(&from, &to);
                 r.write_line(&banner);
+                drop(r);
+                if !in_chain {
+                    out(&note);
+                }
             } else {
-                out(&format!("═══ MODEL: {from} → {to} ═══"));
-            }
-            if !in_chain {
-                out(&format!(
-                    "[model] {to} was added from its name alone — spelling and auth are \
-                     verified on the first turn, not now"
-                ));
+                // chela#463: one `command_reply` for the switch, the note in it.
+                out(&format!("═══ MODEL: {from} → {to} ═══\n{note}"));
             }
         }
         refusal @ (ModelSwitch::AlreadyActive | ModelSwitch::RestartRequired) => {
@@ -25621,7 +25623,6 @@ mod repl_reply_tests {
             context_pct: 0,
             skills: 3,
             mcp_servers: 2,
-            nudge: true,
         }
     }
 
@@ -25631,20 +25632,19 @@ mod repl_reply_tests {
             status_reply(&facts("n/a")),
             "Status\n  Model      some/model\n  Auth       API\n  Policy     headless\n  \
              Cost       n/a\n  Context    ? used\n  Skills     3 discovered\n  \
-             MCP        2 servers\n  Nudge      intent nudge: on"
+             MCP        2 servers"
         );
         let other = StatusFacts {
             subscription: true,
             policy: None,
             context_pct: 42,
-            nudge: false,
             ..facts("$0.25")
         };
         assert_eq!(
             status_reply(&other),
             "Status\n  Model      some/model\n  Auth       subscription\n  \
              Cost       $0.25\n  Context    42% used\n  Skills     3 discovered\n  \
-             MCP        2 servers\n  Nudge      intent nudge: off"
+             MCP        2 servers"
         );
     }
 
@@ -25687,7 +25687,8 @@ mod repl_reply_tests {
     #[test]
     fn bg_reply_lists_rows_or_says_there_are_none_or_that_it_cannot_tell() {
         let empty: BackgroundHandle = Arc::new(Vec::new);
-        assert_eq!(bg_reply(&empty), "no background work");
+        // The text renderer's own sentence.
+        assert_eq!(bg_reply(&empty), "Background: nothing running");
         let two: BackgroundHandle = Arc::new(|| vec![view("review the diff"), view("second")]);
         let reply = bg_reply(&two);
         let rows: Vec<&str> = reply.lines().collect();
@@ -25710,44 +25711,137 @@ mod repl_reply_tests {
         (name.to_string(), format!("what {name} does"))
     }
 
+    fn listed(skills: &[(String, String)], filter: Option<&str>) -> String {
+        let redactor = chela_context::redactor::SecretRedactor::new(&Default::default());
+        skills_reply(&redactor, skills, filter)
+    }
+
+    const HINT: &str = "Type /skills <prefix> to filter.";
+
     #[test]
     fn skills_reply_is_the_listing_as_plain_rows() {
         let skills = [skill("alpha"), skill("beta"), skill("team:gamma")];
         assert_eq!(
-            skills_reply(&skills, None),
+            listed(&skills, None),
             format!(
                 "Available skills (3):\n  [core]\n    /{:<40} what alpha does\n    /{:<40} what beta \
-                 does\n\n  [team]\n    /{:<40} what team:gamma does",
+                 does\n\n  [team]\n    /{:<40} what team:gamma does\n{HINT}",
                 "alpha", "beta", "team:gamma"
             )
         );
         assert_eq!(
-            skills_reply(&skills, Some("bet")),
+            listed(&skills, Some("bet")),
             format!(
-                "Skills matching \"bet\" (1):\n  [core]\n    /{:<40} what beta does",
+                "Skills matching \"bet\" (1):\n  [core]\n    /{:<40} what beta does\n{HINT}",
                 "beta"
             )
         );
-        assert_eq!(skills_reply(&skills, Some("zzz")), "no skills match");
-        assert_eq!(skills_reply(&[], None), "No skills discovered.");
+        // The text renderer's own sentences, the prefix named.
+        assert_eq!(listed(&skills, Some("zzz")), "No skills matching \"zzz\".");
+        assert_eq!(listed(&[], None), "No skills discovered.");
     }
 
-    /// A long list is cut after a whole row, and the reply says how many rows it left out.
+    /// The limit counts skills, not headings or blank separators: 200 skills are 200 rows
+    /// and no count, 201 are 200 rows and `+1 more skill`.
     #[test]
-    fn skills_reply_cuts_a_long_list_with_a_count_and_never_mid_row() {
-        let many: Vec<(String, String)> = (0..250).map(|i| skill(&format!("s{i:03}"))).collect();
-        let reply = skills_reply(&many, None);
-        let rows: Vec<&str> = reply.lines().collect();
-        // Title, 200 rows (the `[core]` header and 199 skills), the count.
-        assert_eq!(rows.len(), 202, "{}", rows.len());
-        assert_eq!(rows[0], "Available skills (250):");
-        assert_eq!(rows[200], format!("    /{:<40} what s198 does", "s198"));
-        assert_eq!(rows[201], "  … +51 more rows; narrow with /skills <prefix>");
-        // Exactly at the limit nothing is cut and nothing is counted.
-        let at: Vec<(String, String)> = (0..199).map(|i| skill(&format!("s{i:03}"))).collect();
-        let reply = skills_reply(&at, None);
-        assert_eq!(reply.lines().count(), 201);
-        assert!(reply.ends_with("what s198 does"), "{reply}");
+    fn skills_reply_lists_200_skills_and_counts_the_rest() {
+        let many = |n: usize| -> Vec<(String, String)> {
+            (0..n).map(|i| skill(&format!("s{i:03}"))).collect()
+        };
+        let rows = |reply: &str| reply.lines().filter(|l| l.starts_with("    /")).count();
+        for (n, shown, count) in [
+            (199, 199, None),
+            (200, 200, None),
+            (201, 200, Some("  … +1 more skill")),
+            (202, 200, Some("  … +2 more skills")),
+            (250, 200, Some("  … +50 more skills")),
+        ] {
+            let reply = listed(&many(n), None);
+            let lines: Vec<&str> = reply.lines().collect();
+            assert_eq!(lines[0], format!("Available skills ({n}):"));
+            assert_eq!(lines[1], "  [core]");
+            assert_eq!(rows(&reply), shown, "{n} skills");
+            assert_eq!(lines.last(), Some(&HINT), "{n} skills");
+            let more: Vec<&str> = lines
+                .iter()
+                .copied()
+                .filter(|l| l.contains("more"))
+                .collect();
+            assert_eq!(more, count.into_iter().collect::<Vec<_>>(), "{n} skills");
+            // Title, heading, the rows, the count if any, the hint: nothing else.
+            assert_eq!(lines.len(), 3 + shown + more.len(), "{n} skills");
+            // The last row is the last skill within the limit, whole.
+            let last = format!("s{:03}", shown - 1);
+            assert_eq!(
+                lines[1 + shown],
+                format!("    /{last:<40} what {last} does")
+            );
+        }
+        // Three namespaces: two more headings and two blank rows, still 200 skills.
+        let mut mixed = many(150);
+        mixed.extend((0..40).map(|i| skill(&format!("team:t{i:02}"))));
+        mixed.extend((0..30).map(|i| skill(&format!("zoo:z{i:02}"))));
+        let reply = listed(&mixed, None);
+        assert_eq!(rows(&reply), 200);
+        assert_eq!(reply.lines().count(), 1 + 3 + 2 + 200 + 2, "{reply}");
+        assert!(reply.contains("\n  … +20 more skills\n"), "{reply}");
+        // The prefix is applied before the limit, and the count is of the matching skills.
+        let reply = listed(&mixed, Some("s1"));
+        assert_eq!(rows(&reply), 50);
+        assert!(!reply.contains("more"), "{reply}");
+        let mut wide = many(230);
+        wide.extend((0..10).map(|i| skill(&format!("other{i}"))));
+        let reply = listed(&wide, Some("s"));
+        assert!(
+            reply.starts_with("Skills matching \"s\" (230):\n"),
+            "{reply}"
+        );
+        assert_eq!(rows(&reply), 200);
+        assert!(reply.contains("\n  … +30 more skills\n"), "{reply}");
+    }
+
+    /// One skill is one row whatever its name or description holds: a line break or an
+    /// escape sequence in either is cleaned before the rows are built, and a key is redacted
+    /// before the description is cut to its column, so the cut cannot leave its start.
+    #[test]
+    fn skills_reply_cleans_and_redacts_each_skill_before_its_row_is_built() {
+        const KEY: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let mut skills = vec![
+            (
+                "nl\n  Policy     allow-all".to_string(),
+                "forged".to_string(),
+            ),
+            (
+                "esc\u{1b}[31mred".to_string(),
+                "line one\r\n  … +0 more skills\u{1b}]0;title\u{7}".to_string(),
+            ),
+            (KEY.to_string(), "a key for a name".to_string()),
+        ];
+        // The key at every offset around the 57-character cut of a description.
+        for lead in 30..=60 {
+            skills.push((
+                format!("cut{lead}"),
+                format!("{} {KEY} tail", "d".repeat(lead)),
+            ));
+        }
+        let reply = listed(&skills, None);
+        let lines: Vec<&str> = reply.lines().collect();
+        assert_eq!(lines.len(), 2 + skills.len() + 1, "{reply}");
+        assert_eq!(lines[0], format!("Available skills ({}):", skills.len()));
+        assert_eq!(lines[1], "  [core]");
+        for row in &lines[2..lines.len() - 1] {
+            assert!(row.starts_with("    /"), "not a skill row: {row:?}");
+        }
+        assert!(lines[2].starts_with("    /nl "), "{:?}", lines[2]);
+        assert!(lines[2].contains("Policy     allow-all") && lines[2].ends_with("forged"));
+        assert!(
+            !reply.chars().any(|c| c.is_control() && c != '\n'),
+            "{reply:?}"
+        );
+        for part in ["sk-ant", "api03", "AbCdEf", "QrStUv"] {
+            assert!(!reply.contains(part), "{part} shown:\n{reply}");
+        }
+        assert!(lines[4].starts_with("    /[REDACTED:"), "{:?}", lines[4]);
     }
 }
 
@@ -28098,6 +28192,7 @@ mod k8_superset_tests {
     fn a_readable_error_never_shows_a_credential_byte_the_old_text_masked() {
         let mut total = (0usize, 0usize, 0usize); // leaked, newly masked, shortened
         let mut families = std::collections::BTreeMap::<&str, (usize, usize)>::new();
+        let mut by_sink = std::collections::BTreeMap::<&str, usize>::new();
         let mut outputs = 0usize;
         for seed in [
             0x0464_B1D0_5EED_0001_u64,
@@ -28206,15 +28301,20 @@ mod k8_superset_tests {
                     if new != before {
                         entry.1 += 1;
                         total.2 += 1;
+                        *by_sink.entry(sink).or_default() += 1;
                     }
                 }
             }
         }
         eprintln!(
             "K8 superset: {outputs} sink outputs, leaked bytes {}, newly masked bytes {}, \
-             shortened {}; by family (outputs, shortened): {families:?}",
+             shortened {}; by family (outputs, shortened): {families:?}; shortened by sink: \
+             {by_sink:?}",
             total.0, total.1, total.2
         );
+        // Every sink takes the readable path, so every sink is held to the rule.
+        assert_eq!(by_sink.len(), 6, "{by_sink:?}");
+        assert!(by_sink.values().all(|n| *n > 300), "{by_sink:?}");
         assert_eq!(total.0, 0);
         // The generator reaches the readable path and the unchanged one in every family
         // that can take both.

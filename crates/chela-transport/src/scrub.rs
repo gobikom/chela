@@ -3117,6 +3117,10 @@ const ERROR_MESSAGE_MAX: usize = 300;
 /// `None`: nothing to shorten, the caller shows the line as before.
 #[must_use]
 pub fn error_message_line(redacted: &str, redact: &dyn Fn(&str) -> String) -> Option<String> {
+    // Any other error line costs one search here, not a scrub.
+    if !redacted.contains(" returned ") {
+        return None;
+    }
     let line = scrub_one_line(redacted);
     let label = line.find(" returned ")?;
     let open = label + line[label..].find(": {")? + 2;
@@ -7503,6 +7507,7 @@ mod tests {
             // Not a provider error line: no label, or the body is not where the line says.
             r#"tool failed: {"message":"m"}"#.to_string(),
             r#"{"message":"m"} codex returned 400 Bad Request"#.to_string(),
+            r#"tool said: {"message":"m"} before codex returned 400 Bad Request"#.to_string(),
         ] {
             assert_eq!(message_line(&line), None, "{line}");
         }

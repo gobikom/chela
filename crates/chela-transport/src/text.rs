@@ -1736,7 +1736,7 @@ impl TextRenderer {
     /// pre-#543 version drew is gone: the REPL renders the real prompt block
     /// right after, and write_line's auto re-arm guarantees it lands.
     pub fn render_skill_list(&mut self, skills: &[(String, String)], filter: Option<&str>) {
-        let (title, lines) = skill_list_lines(skills, filter);
+        let (title, lines, _) = skill_list_lines(skills, filter, usize::MAX, &str::to_string);
         if lines.is_empty() {
             self.render_info_block("Skills", &[&title]);
             return;
@@ -3150,13 +3150,18 @@ pub fn agent_done_line(v: &AgentDoneView, cols: usize) -> Option<String> {
 }
 
 /// The `/skills` listing as plain text, for the renderer and for a stream-json reply
-/// (chela#463): the title and the rows, grouped by namespace. With nothing to list the rows
-/// are empty and the title is the sentence that says so.
+/// (chela#463): the title, the rows grouped by namespace, and how many matching skills past
+/// `max` were left out. With nothing to list the rows are empty and the title is the sentence
+/// that says so. `clean` is applied to each namespace, name and description before its row is
+/// built (the renderer passes them as they are; a reply makes each one redacted line, so a
+/// line break adds no row and the cut of a description cannot leave the start of a key).
 #[must_use]
 pub fn skill_list_lines(
     skills: &[(String, String)],
     filter: Option<&str>,
-) -> (String, Vec<String>) {
+    max: usize,
+    clean: &dyn Fn(&str) -> String,
+) -> (String, Vec<String>, usize) {
     let filtered: Vec<&(String, String)> = if let Some(prefix) = filter {
         skills.iter().filter(|(n, _)| n.contains(prefix)).collect()
     } else {
@@ -3169,7 +3174,7 @@ pub fn skill_list_lines(
         } else {
             "No skills discovered.".to_string()
         };
-        return (msg, Vec::new());
+        return (msg, Vec::new(), 0);
     }
 
     let title = if let Some(prefix) = filter {
@@ -3180,7 +3185,7 @@ pub fn skill_list_lines(
 
     let mut lines: Vec<String> = Vec::new();
     let mut current_ns = String::new();
-    for (name, desc) in &filtered {
+    for (name, desc) in filtered.iter().take(max) {
         let ns = name.split(':').next().unwrap_or("core");
         let ns = if name.contains(':') { ns } else { "core" };
         if ns != current_ns {
@@ -3188,17 +3193,18 @@ pub fn skill_list_lines(
                 lines.push(String::new());
             }
             current_ns = ns.to_string();
-            lines.push(format!("  [{ns}]"));
+            lines.push(format!("  [{}]", clean(ns)));
         }
+        let (name, desc) = (clean(name), clean(desc));
         let desc_truncated = if desc.chars().count() > 60 {
             let s: String = desc.chars().take(57).collect();
             format!("{s}...")
         } else {
-            desc.clone()
+            desc
         };
         lines.push(format!("    /{name:<40} {desc_truncated}"));
     }
-    (title, lines)
+    (title, lines, filtered.len().saturating_sub(max))
 }
 
 /// chela#1011 UX4: the `/bg` listing — one row per entry (kind, id, label, age, idle),
@@ -7890,12 +7896,39 @@ mod ux4_tests {
         );
         assert_eq!(written(None, &[]), none("No skills discovered."));
         // The shared rows: empty with the sentence as the title when nothing is listed.
+        let plain = &str::to_string;
         assert_eq!(
-            skill_list_lines(&skills, Some("zzz")),
-            ("No skills matching \"zzz\".".to_string(), Vec::new())
+            skill_list_lines(&skills, Some("zzz"), usize::MAX, plain),
+            ("No skills matching \"zzz\".".to_string(), Vec::new(), 0)
         );
-        let (title, rows) = skill_list_lines(&skills, None);
-        assert_eq!((title.as_str(), rows.len()), ("Available skills (3):", 6));
+        let (title, rows, more) = skill_list_lines(&skills, None, usize::MAX, plain);
+        assert_eq!(
+            (title.as_str(), rows.len(), more),
+            ("Available skills (3):", 6, 0)
+        );
+        // chela#463 round 1: a reply's limit counts skills (the title still counts them all),
+        // and its cleaning is applied to each name and description BEFORE the row is built
+        // and cut; the namespace is the one of the name as it is on disk.
+        let upper = |text: &str| text.replace(':', ";").to_uppercase();
+        let (title, rows, more) = skill_list_lines(&skills, None, 2, &upper);
+        assert_eq!((title.as_str(), more), ("Available skills (3):", 1));
+        assert_eq!(
+            rows,
+            [
+                "  [CORE]".to_string(),
+                row("ALPHA", "FIRST"),
+                row("BETA", &format!("{}...", "D".repeat(57)))
+            ]
+        );
+        let (_, rows, more) = skill_list_lines(&skills, Some("a"), 3, &upper);
+        assert_eq!(more, 0);
+        assert_eq!(
+            rows[3..],
+            ["", "  [TEAM]", &row("TEAM;GAMMA", &"E".repeat(60))]
+        );
+        let cut = |text: &str| text.replace(&"d".repeat(61), &format!("{}x", "D".repeat(60)));
+        let (_, rows, _) = skill_list_lines(&skills, Some("beta"), 9, &cut);
+        assert_eq!(rows[1], row("beta", &format!("{}...", "D".repeat(57))));
     }
 
     #[test]
