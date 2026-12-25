@@ -21,4 +21,4 @@ Ready.
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
-chela-tui · 2 of 3 · ↑↓ select · 1-4 tab · esc close
+chela-tui · 2 of 3 · ↑↓ select · a approve · d deny · c cancel · esc close

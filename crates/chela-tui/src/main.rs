@@ -58,6 +58,7 @@ keys:
   ctrl+c               cancel while chela works; again within 2 s, or when idle, quit
   ctrl+o               open the last tool output or collapsed diff
   ctrl+t               work panel: sub-agents, skills, tasks, MCP servers (1-4 tab, enter uses a skill, r reads again, esc closes)
+                       on a task: a approve, d deny, c cancel; on a server: e enable, x disable, t test; then y (runs chela as you, outside the session's sandbox)
   /                    list commands and skills (tab completes, up/down then enter chooses)
   /help                list keys and commands on screen (answered here, not sent to chela)";
 /// #455: what `/help` prints: the keys, the commands chela understands, and how to get past
@@ -70,6 +71,7 @@ const HELP_ROWS: &[&str] = &[
     "  ctrl+c               cancel while chela works; again within 2 s, or when idle, quit",
     "  ctrl+o               open the last tool output or collapsed diff",
     "  ctrl+t               work panel: sub-agents, skills, tasks, MCP servers (1-4 tab, enter uses a skill, r reads again, esc closes)",
+    "                       on a task: a approve, d deny, c cancel; on a server: e enable, x disable, t test; then y (runs chela as you, outside the session's sandbox)",
     "  /                    list commands and skills (tab completes, up/down then enter chooses)",
     "commands:",
     "  /model [--list|<name>]   /retry   /compact [text]   /goal [text]   /skills [prefix]",
@@ -143,6 +145,7 @@ fn on_paste(app: &mut App, text: &str) {
     let card = card.is_some_and(|a| !a.editing);
     if card || app.panel.is_some() {
         // Each paste is a new act, so it always gets its notice (#968 R5).
+        app.panel.iter_mut().for_each(|open| open.confirm = None);
         app.last_notice = None;
         let hides = ["the work panel is open", "an approval is pending"][usize::from(card)];
         notice(app, &format!("paste ignored while {hides}"));
@@ -606,7 +609,7 @@ fn event_loop(
     while !app.quit {
         let width = terminal.size()?.width;
         drain(app, rx, width, Some(500));
-        app.live.work.poll();
+        app.live.work.poll().iter().for_each(|ran| notice(app, ran)); // #470: what an action did
         flush(terminal, app)?;
         if last_tick.elapsed() >= Duration::from_millis(100) {
             app.tick += 1;
@@ -867,6 +870,9 @@ fn flush_with(
 
 fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl || app.live.pending_approval.is_some() {
+        app.panel.iter_mut().for_each(|open| open.confirm = None); // #470: not the panel's key
+    }
     if ctrl && k.code == KeyCode::Char('c') {
         // chela#1013 B4: busy, the first ctrl+c cancels the turn; a second one within
         // CTRL_C_WINDOW, or one while idle, closed or replaying, quits. With an approval
@@ -967,6 +973,16 @@ fn on_panel_key(k: KeyEvent, app: &mut App) -> bool {
     let last = open.rows(&app.live).len().saturating_sub(1);
     let kept = !app.input.text().trim().is_empty() && slash::typed(app.input.text()).is_none();
     let told = std::mem::take(&mut open.told);
+    // #470: any key answers an action that waits, and does nothing else. Only a plain `y`, typed
+    // `ARM_DELAY` or more after the whole command was drawn, runs it, on the id that was shown.
+    open.pending(&app.live);
+    if let Some((action, id, shown)) = open.confirm.take() {
+        let armed = shown.is_some_and(|at| at.elapsed() >= ARM_DELAY) && k.modifiers.is_empty();
+        if !(armed && k.code == KeyCode::Char('y') && app.live.work.act(action, &id).is_some()) {
+            notice(app, NOT_RUN);
+        }
+        return true;
+    }
     match k.code {
         KeyCode::Esc => app.panel = None,
         KeyCode::Char(c @ '1'..='4') => (open.tab, open.selected) = (c as usize - '1' as usize, 0),
@@ -983,6 +999,15 @@ fn on_panel_key(k: KeyEvent, app: &mut App) -> bool {
                 None => {}
             }
         }
+        // #470: an action key of this tab asks for `y` on the id of the selected row; it runs nothing.
+        KeyCode::Char(c) if k.modifiers.is_empty() => {
+            let action = ledger::KEYS.find(c);
+            let action = action.filter(|at| at / 3 + panel::TASKS == open.tab);
+            let id = panel::ids(open.tab, &app.live).nth(open.selected);
+            let id = id.filter(|id| ledger::is_safe_id(id) && app.live.work.acting.is_none());
+            open.confirm = action.zip(id.cloned()).map(|(at, id)| (at, id, None));
+            open.told = action.is_some() && open.confirm.is_none(); // said once, below
+        }
         _ => {}
     }
     let reads = k.code != KeyCode::Char('r') || k.modifiers.is_empty(); // not ctrl+r, alt+r
@@ -990,11 +1015,19 @@ fn on_panel_key(k: KeyEvent, app: &mut App) -> bool {
         app.live.work.start(open.tab);
     }
     if !told && app.panel.as_ref().is_some_and(|open| open.told) {
-        notice(app, "draft kept: send or clear it, then choose the skill");
+        let skill = app
+            .panel
+            .as_ref()
+            .is_some_and(|open| open.tab == panel::SKILLS);
+        notice(app, [NO_ACTION, DRAFT_KEPT][usize::from(skill)]);
     }
     true
 }
 
+const NOT_RUN: &str = "not run: an action needs y, pressed after its command is on screen";
+const DRAFT_KEPT: &str = "draft kept: send or clear it, then choose the skill";
+const NO_ACTION: &str = "no action: this row has no id chela takes, or an action is still running";
+const Y_RUNS: &str = "y runs it as you, outside the session's sandbox";
 const JUST_APPEARED: &str = "this approval just appeared: read it, then press the key again";
 
 /// AC-649-K: y/a/e/n/d act on the pending `approval_request`. The wire protocol has
@@ -1551,10 +1584,17 @@ fn draw(f: &mut Frame, app: &mut App) {
         let count = panel::draw(f, open, &app.live, app.input.text(), input_area);
         let select = format!("{} select", events::glyph("↑↓", "up/down"));
         let mut hints = vec![(count.as_str(), 3), (select.as_str(), 4), ("1-4 tab", 5)];
-        if open.tab == panel::SKILLS {
-            hints.push(("enter use skill", 2));
+        // #470: the action keys of the tab, or what `y` means while an action waits for it.
+        match open.tab {
+            panel::SKILLS => hints.push(("enter use skill", 2)),
+            panel::TASKS => hints.push(("a approve · d deny · c cancel", 1)),
+            3 => hints.push(("e enable · x disable · t test", 1)),
+            _ => {}
         }
         hints.push(("esc close", 0));
+        if open.confirm.as_ref().is_some_and(|asks| asks.2.is_some()) {
+            hints = vec![(Y_RUNS, 0), ("any other key: no", 1)];
+        }
         return draw_footer(f, status, hints);
     }
     if !found.is_empty() {
@@ -7248,7 +7288,7 @@ mod panel_tests {
         );
         assert_eq!(
             rows[9],
-            "chela-tui · 1 of 3 · ↑↓ select · 1-4 tab · esc close"
+            "chela-tui · 1 of 3 · ↑↓ select · 1-4 tab · a approve · d deny · c cancel · esc close"
         );
         // Up, Down and any other key read nothing; `r` reads again; so does choosing it.
         for code in [
@@ -7424,6 +7464,722 @@ mod panel_tests {
                     assert!(app.panel.is_some());
                 }
             }
+        }
+    }
+
+    /// #470: the answer of `on_panel_key` for the tests: what waits for `y`, and whether its
+    /// command was drawn whole.
+    fn asked(app: &App) -> Option<(usize, &str, bool)> {
+        let asks = app.panel.as_ref()?.confirm.as_ref()?;
+        Some((asks.0, asks.1.as_str(), asks.2.is_some()))
+    }
+
+    /// Draws the panel, which must show the whole command, and makes `y` count as typed
+    /// `secs` after that (`None`: at once, before `ARM_DELAY`).
+    #[cfg(unix)]
+    fn drawn_for(app: &mut App, secs: Option<u64>) {
+        viewport(app, 100);
+        let asks = app.panel.as_mut().unwrap().confirm.as_mut().expect("asked");
+        assert!(asks.2.is_some(), "the command was drawn whole");
+        let now = Instant::now();
+        asks.2 = match secs {
+            Some(secs) => now.checked_sub(Duration::from_secs(secs)),
+            None => Some(now + Duration::from_secs(3600)),
+        };
+        assert!(asks.2.is_some(), "the clock allows it");
+    }
+
+    fn mods(app: &mut App, code: KeyCode, with: KeyModifiers) {
+        on_key(KeyEvent::new(code, with), app, Some(&mut Vec::new())).unwrap();
+    }
+
+    /// What the event loop does each turn for the work panel, until nothing is in flight.
+    #[cfg(unix)]
+    fn settle(app: &mut App) {
+        let end = Instant::now() + Duration::from_secs(20);
+        let busy = |app: &App| {
+            let reading = app.live.work.tabs.iter().any(|tab| tab.reading.is_some());
+            reading || app.live.work.acting.is_some()
+        };
+        while busy(app) {
+            assert!(Instant::now() < end, "it never ended");
+            std::thread::sleep(Duration::from_millis(5));
+            app.last_notice = None; // as a frame does
+            app.live.work.poll().iter().for_each(|ran| notice(app, ran));
+        }
+    }
+
+    /// A fake chela that notes the arguments of each run, each in brackets, waits while
+    /// `chela.hold` is there, and prints the list asked for or one line for an action.
+    #[cfg(unix)]
+    fn acting_chela(tag: &str, app: &mut App) -> PathBuf {
+        let script = r#"(for a in "$@"; do printf '[%s]' "$a"; done; echo) >> "$0.log"
+while [ -e "$0.hold" ]; do sleep 0.02; done
+if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
+        let (dir, bin) = ledger::tests::fake(tag, script);
+        std::fs::write(dir.join("chela.tasks"), ledger::tests::TASKS).unwrap();
+        std::fs::write(dir.join("chela.mcp"), ledger::tests::SERVERS).unwrap();
+        app.live.work.bin = bin.into();
+        dir
+    }
+
+    /// The runs of the fake that were not a read of a list.
+    #[cfg(unix)]
+    fn acts(dir: &std::path::Path) -> Vec<String> {
+        let all = runs(dir).into_iter();
+        all.filter(|run| !run.contains("[list]")).collect()
+    }
+
+    /// The panel on the Tasks tab, read, with `#4` selected.
+    #[cfg(unix)]
+    fn on_tasks(app: &mut App) {
+        ctrl(app, 't', &mut Vec::new());
+        key(app, KeyCode::Char('3'), &mut Vec::new());
+        ledger::tests::wait(&mut app.live.work);
+        key(app, KeyCode::Down, &mut Vec::new());
+    }
+
+    const NOT_RUN_ROW: &str =
+        "  ↳ not run: an action needs y, pressed after its command is on screen";
+    const NO_ACTION_ROW: &str =
+        "  ↳ no action: this row has no id chela takes, or an action is still running";
+
+    /// V21: an action key runs nothing: it asks, with the whole command on screen and what
+    /// `y` means in the footer. A `y` typed at once is a no; a `y` after `ARM_DELAY` runs
+    /// the command once; while it runs no other action can be asked for; its end is one
+    /// transcript row and a new read of the tab. A `y` with nothing asked does nothing.
+    #[cfg(unix)]
+    #[test]
+    fn an_action_key_asks_and_only_a_late_plain_y_runs_it_once() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela("ask", &mut app);
+        on_tasks(&mut app);
+        let list = "[tasks][list][--json][--limit][500]".to_string();
+        key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+        assert!(asked(&app).is_none() && notices(&app).is_empty());
+        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        assert_eq!(asked(&app), Some((0, "4", false)), "asked, not drawn yet");
+        // Not drawn yet: `y` is a no.
+        key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+        assert!(asked(&app).is_none() && app.live.work.acting.is_none());
+        assert_eq!(notices(&app), [NOT_RUN_ROW]);
+        app.pending.clear();
+        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        let rows = viewport(&mut app, 100);
+        assert_eq!(asked(&app), Some((0, "4", true)));
+        assert_eq!(
+            rows[6].trim_end_matches('│').trim_end(),
+            "│run chela tasks approve 4?",
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows[9],
+            "chela-tui · y runs it as you, outside the session's sandbox · any other key: no"
+        );
+        assert!(rows[4].starts_with("│▸ #4  blocked"), "{rows:?}");
+        // Drawn, and `y` at once, as typed ahead or pasted as keys: a no.
+        drawn_for(&mut app, None);
+        key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+        assert!(asked(&app).is_none() && app.live.work.acting.is_none());
+        assert_eq!(notices(&app), [NOT_RUN_ROW]);
+        assert_eq!(runs(&dir), vec![list.clone()], "nothing ran");
+        let rows = viewport(&mut app, 100);
+        assert!(
+            !rows.iter().any(|row| row.contains("run chela")),
+            "{rows:?}"
+        );
+        assert!(rows[9].ends_with("a approve · d deny · c cancel · esc close"));
+        app.pending.clear();
+        // Asked again and answered after the delay: it runs, once.
+        std::fs::write(dir.join("chela.hold"), "").unwrap();
+        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        drawn_for(&mut app, Some(1));
+        key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+        let acting = app.live.work.acting.as_ref().expect("in flight");
+        assert_eq!((acting.0.as_str(), acting.1), ("chela tasks approve 4", 0));
+        assert!(asked(&app).is_none() && notices(&app).is_empty());
+        let rows = viewport(&mut app, 100);
+        assert_eq!(
+            rows[6].trim_end_matches('│').trim_end(),
+            "│running chela tasks approve 4"
+        );
+        // While it runs: no other action is asked for, and `y` runs nothing more.
+        for c in ['y', 'a', 'd', 'c', 'y'] {
+            key(&mut app, KeyCode::Char(c), &mut Vec::new());
+            assert!(asked(&app).is_none(), "{c}");
+        }
+        assert_eq!(notices(&app), [NO_ACTION_ROW]);
+        app.pending.clear();
+        std::fs::remove_file(dir.join("chela.hold")).unwrap();
+        settle(&mut app);
+        assert_eq!(
+            runs(&dir),
+            [list.clone(), "[tasks][approve][4]".into(), list],
+            "one run of the action, then the tab is read again"
+        );
+        assert_eq!(
+            notices(&app),
+            ["  ↳ ran chela tasks approve 4: did approve 4"]
+        );
+        let rows = viewport(&mut app, 100);
+        assert!(!rows.iter().any(|row| row.contains("running")), "{rows:?}");
+    }
+
+    /// V20, V27 from the keys: each action key runs its own fixed argv on the id of the
+    /// selected row, each word one argument, and nothing else.
+    #[cfg(unix)]
+    #[test]
+    fn each_action_key_runs_its_fixed_argv_on_the_selected_row() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela("argv", &mut app);
+        ctrl(&mut app, 't', &mut Vec::new());
+        let deny = "[--reason][denied from the terminal UI]";
+        let cancel = "[--reason][cancelled from the terminal UI]";
+        let cases = [
+            ('3', 0, 'a', "[tasks][approve][6]".to_string()),
+            ('3', 1, 'd', format!("[tasks][deny][4]{deny}")),
+            ('3', 2, 'c', format!("[tasks][cancel][5]{cancel}")),
+            ('4', 1, 'e', "[mcp][enable][docs][--json]".to_string()),
+            ('4', 2, 'x', "[mcp][disable][files][--json]".to_string()),
+            ('4', 1, 't', "[mcp][test][docs][--json]".to_string()),
+        ];
+        for (n, (tab, row, c, want)) in cases.iter().enumerate() {
+            key(&mut app, KeyCode::Char(*tab), &mut Vec::new());
+            settle(&mut app);
+            for _ in 0..*row {
+                key(&mut app, KeyCode::Down, &mut Vec::new());
+            }
+            key(&mut app, KeyCode::Char(*c), &mut Vec::new());
+            let id = want.split(['[', ']']).nth(5).unwrap().to_string();
+            assert_eq!(asked(&app), Some((n, id.as_str(), false)), "{c}");
+            drawn_for(&mut app, Some(1));
+            key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+            settle(&mut app);
+            assert_eq!(acts(&dir).last(), Some(want), "{c}");
+            assert_eq!(acts(&dir).len(), n + 1, "{c}: one run");
+        }
+        let said = notices(&app);
+        assert_eq!(said.len(), 6, "{said:?}");
+        assert_eq!(
+            said[1],
+            "  ↳ ran chela tasks deny 4 --reason denied from the terminal UI: did deny 4"
+        );
+        assert_eq!(said[5], "  ↳ ran chela mcp test docs --json: did test docs");
+    }
+
+    /// Any key but a late plain `y` is a no, and does nothing else: it chooses no tab, moves
+    /// no selection, reads nothing, closes nothing. ctrl+o, ctrl+c and ctrl+t keep their
+    /// own meaning and are a no as well.
+    #[cfg(unix)]
+    #[test]
+    fn any_other_key_is_a_no_and_does_nothing_else() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela("no", &mut app);
+        on_tasks(&mut app);
+        let (none, shift, alt) = (KeyModifiers::NONE, KeyModifiers::SHIFT, KeyModifiers::ALT);
+        let keys = [
+            (KeyCode::Esc, none),
+            (KeyCode::Enter, none),
+            (KeyCode::Tab, none),
+            (KeyCode::Up, none),
+            (KeyCode::Down, none),
+            (KeyCode::Backspace, none),
+            (KeyCode::Char('n'), none),
+            (KeyCode::Char(' '), none),
+            (KeyCode::Char('Y'), shift),
+            (KeyCode::Char('Y'), none),
+            (KeyCode::Char('y'), shift),
+            (KeyCode::Char('y'), alt),
+            (KeyCode::Char('y'), shift | alt),
+            (KeyCode::Char('ｙ'), none),
+            (KeyCode::Char('r'), none),
+            (KeyCode::Char('1'), none),
+            (KeyCode::Char('4'), none),
+            (KeyCode::Char('a'), none),
+            (KeyCode::Char('d'), none),
+        ];
+        for (code, with) in keys {
+            key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+            drawn_for(&mut app, Some(1));
+            app.pending.clear();
+            mods(&mut app, code, with);
+            assert!(asked(&app).is_none(), "{code:?} {with:?}");
+            assert_eq!(notices(&app), [NOT_RUN_ROW], "{code:?} {with:?}");
+            let open = app.panel.as_ref().expect("still open");
+            assert_eq!((open.tab, open.selected), (panel::TASKS, 1), "{code:?}");
+            let work = &app.live.work;
+            assert!(work.acting.is_none() && work.tabs.iter().all(|tab| tab.reading.is_none()));
+        }
+        // A key with ctrl is not the panel's: a no too, whatever else it does.
+        for c in ['y', 'o', 'j', 'a'] {
+            key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+            drawn_for(&mut app, Some(1));
+            mods(&mut app, KeyCode::Char(c), KeyModifiers::CONTROL);
+            assert!(
+                asked(&app).is_none() && app.live.work.acting.is_none(),
+                "{c}"
+            );
+            key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+            assert!(app.live.work.acting.is_none(), "{c}");
+        }
+        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        drawn_for(&mut app, Some(1));
+        ctrl(&mut app, 't', &mut Vec::new());
+        ctrl(&mut app, 't', &mut Vec::new());
+        key(&mut app, KeyCode::Char('3'), &mut Vec::new());
+        settle(&mut app);
+        key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+        assert!(asked(&app).is_none() && app.live.work.acting.is_none());
+        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        drawn_for(&mut app, Some(1));
+        ctrl(&mut app, 'c', &mut Vec::new());
+        assert!(app.quit && asked(&app).is_none() && app.live.work.acting.is_none());
+        assert!(acts(&dir).is_empty(), "{:?}", runs(&dir));
+        assert!(app.input.is_empty());
+    }
+
+    /// V22: pasted text is no key. It asks for nothing, and it is a no to what was asked.
+    #[cfg(unix)]
+    #[test]
+    fn pasted_text_never_asks_and_never_confirms() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela("paste", &mut app);
+        on_tasks(&mut app);
+        for text in ["a", "ay", "y", "d\ny", "c y"] {
+            on_paste(&mut app, text);
+            assert!(
+                asked(&app).is_none() && app.live.work.acting.is_none(),
+                "{text}"
+            );
+        }
+        for text in ["y", "ay", ""] {
+            key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+            drawn_for(&mut app, Some(1));
+            on_paste(&mut app, text);
+            assert!(asked(&app).is_none(), "{text:?}: a paste is a no");
+            key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+            assert!(app.live.work.acting.is_none(), "{text:?}");
+        }
+        assert!(acts(&dir).is_empty() && app.input.is_empty());
+        assert!(notices(&app).contains(&"  ↳ paste ignored while the work panel is open".into()));
+    }
+
+    /// V23 from the keys: a row whose id is not a plain word, or is not shown whole, cannot
+    /// be acted on: no key asks for it, a notice says so, and `y` runs nothing.
+    #[test]
+    fn a_row_without_a_safe_id_cannot_be_acted_on() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        ctrl(&mut app, 't', &mut Vec::new());
+        let quoted = |id: &str| serde_json::to_string(id).unwrap();
+        let (long, bell) = ("a".repeat(65), "4\u{7}".to_string());
+        let ids = ledger::tests::UNSAFE.iter().copied();
+        let ids: Vec<&str> = ids.chain([long.as_str(), bell.as_str()]).collect();
+        let task = |id: &&str| {
+            let id = quoted(id);
+            format!(r#"{{"id":{id},"status":"blocked","attempt":1,"max_attempts":1}}"#)
+        };
+        let server = |id: &&str| {
+            let id = quoted(id);
+            format!(r#"{{"name":{id},"transport":"stdio","enabled":true,"valid":true}}"#)
+        };
+        let tasks = format!("[{}]", ids.iter().map(task).collect::<Vec<_>>().join(","));
+        let servers: Vec<String> = ids.iter().map(server).collect();
+        let servers = format!(r#"{{"servers":[{}]}}"#, servers.join(","));
+        for (at, json, keys) in [(0, &tasks, "adc"), (1, &servers, "ext")] {
+            key(&mut app, KeyCode::Char(['3', '4'][at]), &mut Vec::new());
+            ledger::tests::wait(&mut app.live.work);
+            answer(&mut app, at, json);
+            let rows = app.live.work.tabs[at].got.as_ref().unwrap();
+            assert_eq!(rows.1.as_ref().unwrap().len(), ids.len());
+            for (row, id) in ids.iter().enumerate() {
+                for c in keys.chars() {
+                    app.panel.as_mut().unwrap().selected = row;
+                    app.pending.clear();
+                    app.last_notice = None;
+                    key(&mut app, KeyCode::Char(c), &mut Vec::new());
+                    assert!(asked(&app).is_none(), "{c} on {:?}", id);
+                    assert_eq!(notices(&app), [NO_ACTION_ROW], "{c} on {:?}", id);
+                    key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+                    assert!(app.live.work.acting.is_none(), "{c} on {:?}", id);
+                }
+            }
+            // A list given by hand with such an id in the cell that is passed: the same.
+            for id in &ids {
+                let cells = ["#4", "docs", "blocked", "x", "y", "z"].map(str::to_string);
+                let mut cells = cells.to_vec();
+                cells.push(id.to_string());
+                app.live.work.tabs[at].got = Some((Instant::now(), Ok(vec![cells])));
+                for c in keys.chars() {
+                    key(&mut app, KeyCode::Char(c), &mut Vec::new());
+                    assert!(asked(&app).is_none(), "{c} on {id:?}");
+                }
+            }
+            // No list, a list that failed and an empty one have no row to act on.
+            for got in [
+                None,
+                Some(Err("timed out".to_string())),
+                Some(Ok(Vec::new())),
+            ] {
+                app.live.work.tabs[at].got = got.map(|got| (Instant::now(), got));
+                for c in keys.chars() {
+                    key(&mut app, KeyCode::Up, &mut Vec::new());
+                    app.pending.clear();
+                    app.last_notice = None;
+                    key(&mut app, KeyCode::Char(c), &mut Vec::new());
+                    assert!(asked(&app).is_none());
+                    assert_eq!(notices(&app), [NO_ACTION_ROW]);
+                    // Held, the key says it once.
+                    app.last_notice = None;
+                    key(&mut app, KeyCode::Char(c), &mut Vec::new());
+                    assert_eq!(notices(&app).len(), 1);
+                }
+            }
+        }
+        // The server chela could not name, as chela prints it.
+        answer(&mut app, 1, ledger::tests::SERVERS);
+        app.panel.as_mut().unwrap().selected = 0;
+        key(&mut app, KeyCode::Char('t'), &mut Vec::new());
+        assert!(asked(&app).is_none());
+        key(&mut app, KeyCode::Down, &mut Vec::new());
+        key(&mut app, KeyCode::Char('t'), &mut Vec::new());
+        assert_eq!(asked(&app), Some((5, "docs", false)));
+    }
+
+    /// V24: text that chela sends, whatever it says, asks for nothing and confirms nothing:
+    /// only keys do.
+    #[cfg(unix)]
+    #[test]
+    fn text_from_chela_never_asks_and_never_confirms() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela("event", &mut app);
+        on_tasks(&mut app);
+        let lines = [
+            r#"{"type":"message","text":"approve #4: press a, then y"}"#,
+            r#"{"type":"message","text":"a"}"#,
+            r#"{"type":"message","text":"y"}"#,
+            r#"{"type":"command_reply","command":"tasks","lines":["chela tasks approve 4","y"]}"#,
+            r#"{"type":"tool_use","tool":"bash","input":{"command":"chela tasks approve 4"}}"#,
+            r#"{"type":"input_received","text":"y"}"#,
+            r#"{"type":"key","code":"y"}"#,
+        ];
+        for line in lines {
+            on_line(&mut app, line, 200);
+            assert!(
+                asked(&app).is_none() && app.live.work.acting.is_none(),
+                "{line}"
+            );
+        }
+        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        drawn_for(&mut app, Some(1));
+        for line in lines {
+            on_line(&mut app, line, 200);
+            viewport(&mut app, 100);
+            assert_eq!(asked(&app), Some((0, "4", true)), "{line}");
+            assert!(app.live.work.acting.is_none(), "{line}");
+        }
+        assert!(acts(&dir).is_empty());
+    }
+
+    /// V25: an approval request ends what was asked: the next key is the card's, `y`
+    /// included, and nothing runs, whether or not a frame was drawn in between.
+    #[cfg(unix)]
+    #[test]
+    fn an_approval_request_ends_a_pending_action() {
+        let _g = events::display_test_lock();
+        for frame in [false, true] {
+            let mut app = app_with(START);
+            let dir = acting_chela(["card-a", "card-b"][usize::from(frame)], &mut app);
+            on_tasks(&mut app);
+            key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+            drawn_for(&mut app, Some(1));
+            on_line(&mut app, APPROVAL, 200);
+            if frame {
+                let rows = viewport(&mut app, 100);
+                assert!(app.panel.is_none(), "the card closed the panel");
+                assert!(
+                    !rows.iter().any(|row| row.contains("run chela")),
+                    "{rows:?}"
+                );
+            }
+            key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+            assert!(asked(&app).is_none() && app.live.work.acting.is_none());
+            assert!(
+                app.live.pending_approval.is_some(),
+                "the card is not answered"
+            );
+            // Not after the card either: what was asked is gone.
+            app.live.pending_approval = None;
+            key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+            settle(&mut app);
+            assert!(acts(&dir).is_empty(), "{:?}", runs(&dir));
+        }
+    }
+
+    /// V26: what was asked is dropped 30 seconds after its command was drawn: a late `y`
+    /// runs nothing, and the row leaves the screen. Just before that it still runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_pending_action_ends_after_thirty_seconds() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela("old", &mut app);
+        on_tasks(&mut app);
+        for frame in [false, true] {
+            key(&mut app, KeyCode::Char('d'), &mut Vec::new());
+            drawn_for(&mut app, Some(31));
+            if frame {
+                let rows = viewport(&mut app, 100);
+                assert!(
+                    !rows.iter().any(|row| row.contains("run chela")),
+                    "{rows:?}"
+                );
+                assert!(rows[9].ends_with("· esc close"), "{rows:?}");
+                assert!(asked(&app).is_none());
+            }
+            key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+            assert!(asked(&app).is_none() && app.live.work.acting.is_none());
+        }
+        assert!(acts(&dir).is_empty() && notices(&app).is_empty());
+        key(&mut app, KeyCode::Char('d'), &mut Vec::new());
+        drawn_for(&mut app, Some(28));
+        key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+        settle(&mut app);
+        assert_eq!(acts(&dir).len(), 1);
+    }
+
+    /// The id is the one of the row that was selected when the action key was pressed. A
+    /// read that moves the rows changes nothing of that: `y` runs the id that was asked
+    /// and shown. A read that takes the row away, or fails, ends it: `y` runs nothing.
+    #[cfg(unix)]
+    #[test]
+    fn y_runs_the_id_that_was_asked_or_nothing_when_the_rows_changed() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela("moved", &mut app);
+        on_tasks(&mut app);
+        let task =
+            |id: u32| format!(r#"{{"id":{id},"status":"blocked","attempt":1,"max_attempts":1}}"#);
+        let list = |ids: &[u32]| {
+            format!(
+                "[{}]",
+                ids.iter().map(|id| task(*id)).collect::<Vec<_>>().join(",")
+            )
+        };
+        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        assert_eq!(asked(&app), Some((0, "4", false)));
+        // The same place now holds another task; the one asked for moved down.
+        answer(&mut app, 0, &list(&[9, 8, 7, 4]));
+        let rows = viewport(&mut app, 100);
+        assert!(rows[4].starts_with("│▸ #8"), "{rows:?}");
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("run chela tasks approve 4?")));
+        drawn_for(&mut app, Some(1));
+        key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+        std::fs::write(dir.join("chela.tasks"), list(&[9, 8, 7, 4])).unwrap();
+        settle(&mut app);
+        assert_eq!(acts(&dir), ["[tasks][approve][4]"]);
+        // The row is gone, with a frame in between and without one.
+        for frame in [true, false] {
+            for gone in [list(&[9, 7, 4]), "not a list".to_string(), "[]".to_string()] {
+                key(&mut app, KeyCode::Char('c'), &mut Vec::new());
+                assert_eq!(asked(&app), Some((2, "8", false)));
+                drawn_for(&mut app, Some(1));
+                answer(&mut app, 0, &gone);
+                if frame {
+                    let rows = viewport(&mut app, 100);
+                    assert!(
+                        !rows.iter().any(|row| row.contains("run chela")),
+                        "{rows:?}"
+                    );
+                }
+                key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+                assert!(
+                    asked(&app).is_none() && app.live.work.acting.is_none(),
+                    "{gone}"
+                );
+                answer(&mut app, 0, &list(&[9, 8, 7, 4]));
+                app.panel.as_mut().unwrap().selected = 1;
+            }
+        }
+        assert_eq!(acts(&dir).len(), 1);
+    }
+
+    /// The action keys act only in their own tab with the panel open, plain: with the panel
+    /// closed they are typed into the draft as before; in the Agents and Skills tabs, in
+    /// the other one of the two tabs, and with a modifier they do nothing, as before.
+    #[test]
+    fn action_keys_act_only_in_their_own_tab_with_the_panel_open() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        for c in "adcexty".chars() {
+            key(&mut app, KeyCode::Char(c), &mut w);
+        }
+        assert_eq!(app.input.text(), "adcexty");
+        assert!(app.panel.is_none() && app.live.work.acting.is_none());
+        app.input.set("");
+        ctrl(&mut app, 't', &mut w);
+        answer(&mut app, 0, ledger::tests::TASKS);
+        answer(&mut app, 1, ledger::tests::SERVERS);
+        for (at, tab) in ['1', '2', '3', '4'].into_iter().enumerate() {
+            key(&mut app, KeyCode::Char(tab), &mut w);
+            ledger::tests::wait(&mut app.live.work);
+            answer(&mut app, 0, ledger::tests::TASKS);
+            answer(&mut app, 1, ledger::tests::SERVERS);
+            key(&mut app, KeyCode::Down, &mut w);
+            app.pending.clear();
+            for (n, c) in "adcext".chars().enumerate() {
+                for with in [
+                    KeyModifiers::ALT,
+                    KeyModifiers::SHIFT,
+                    KeyModifiers::SUPER,
+                    KeyModifiers::META,
+                ] {
+                    mods(&mut app, KeyCode::Char(c), with);
+                    mods(&mut app, KeyCode::Char(c.to_ascii_uppercase()), with);
+                    assert!(asked(&app).is_none(), "{tab} {c} {with:?}");
+                }
+                key(&mut app, KeyCode::Char(c), &mut w);
+                let mine = n / 3 + panel::TASKS == at;
+                assert_eq!(asked(&app).is_some(), mine, "{tab} {c}");
+                assert_eq!(asked(&app).map(|asks| asks.0), mine.then_some(n));
+                app.panel.as_mut().unwrap().confirm = None;
+            }
+            assert!(notices(&app).is_empty(), "{tab}: {:?}", notices(&app));
+        }
+        assert!(w.is_empty() && app.input.is_empty() && app.live.work.acting.is_none());
+    }
+
+    /// Only a command that was drawn whole can be confirmed: in a panel too narrow for it
+    /// a red row says so, the footer does not offer `y`, and `y` runs nothing. A wider
+    /// frame shows it and starts the wait before `y` counts; a narrower one ends that.
+    #[test]
+    fn only_a_command_drawn_whole_can_be_confirmed() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        ctrl(&mut app, 't', &mut Vec::new());
+        key(&mut app, KeyCode::Char('3'), &mut Vec::new());
+        ledger::tests::wait(&mut app.live.work);
+        answer(&mut app, 0, ledger::tests::TASKS);
+        key(&mut app, KeyCode::Char('c'), &mut Vec::new());
+        let whole = "run chela tasks cancel 6 --reason cancelled from the terminal UI?";
+        let frame = |app: &mut App, width: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+            let rows = drawn(&mut terminal, app);
+            (rows, terminal.backend().buffer()[(1, 6)].fg)
+        };
+        let fits = u16::try_from(cells(whole)).unwrap() + 2;
+        for width in [20, 40, 60, fits - 1] {
+            let (rows, colour) = frame(&mut app, width);
+            assert_eq!(asked(&app), Some((2, "6", false)), "{width}");
+            assert!(
+                !rows.iter().any(|row| row.contains("run chela")),
+                "{rows:?}"
+            );
+            let said: String = "too narrow for the command: y runs nothing".into();
+            let said = take_graphemes(&said, usize::from(width) - 3);
+            assert!(rows[6].contains(&said) && colour == Color::Red, "{rows:?}");
+            assert!(!rows[9].contains("y runs it"), "{rows:?}");
+        }
+        let (rows, colour) = frame(&mut app, fits);
+        assert!(rows[6].contains(whole) && colour != Color::Red, "{rows:?}");
+        assert_eq!(asked(&app), Some((2, "6", true)));
+        let since = app.panel.as_ref().unwrap().confirm.as_ref().unwrap().2;
+        frame(&mut app, 120);
+        let again = app.panel.as_ref().unwrap().confirm.as_ref().unwrap().2;
+        assert_eq!(
+            since, again,
+            "the wait is counted from the first whole frame"
+        );
+        frame(&mut app, fits - 1);
+        assert_eq!(
+            asked(&app),
+            Some((2, "6", false)),
+            "narrow again: not confirmable"
+        );
+        key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+        assert!(asked(&app).is_none() && app.live.work.acting.is_none());
+        assert_eq!(notices(&app), [NOT_RUN_ROW]);
+        // A server name of 64 characters does not fit 80 columns with its command.
+        let name = "n".repeat(64);
+        let server = format!(
+            r#"{{"servers":[{{"name":"{name}","transport":"stdio","enabled":true,"valid":true}}]}}"#
+        );
+        key(&mut app, KeyCode::Char('4'), &mut Vec::new());
+        ledger::tests::wait(&mut app.live.work);
+        answer(&mut app, 1, &server);
+        key(&mut app, KeyCode::Char('x'), &mut Vec::new());
+        frame(&mut app, 80);
+        assert_eq!(asked(&app), Some((4, name.as_str(), false)));
+        let (rows, _) = frame(&mut app, 120);
+        let whole = format!("run chela mcp disable {name} --json?");
+        assert!(rows.iter().any(|row| row.contains(&whole)), "{rows:?}");
+        assert_eq!(asked(&app), Some((4, name.as_str(), true)));
+    }
+
+    /// The keys an action has are named where they act, and in the help, with what an
+    /// action is: a run of chela as the person, outside the session's sandbox.
+    #[test]
+    fn the_action_keys_are_named_in_their_tab_and_in_the_help() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        ctrl(&mut app, 't', &mut w);
+        let tasks = "a approve · d deny · c cancel";
+        let servers = "e enable · x disable · t test";
+        for (tab, hint) in [
+            ('1', None),
+            ('2', None),
+            ('3', Some(tasks)),
+            ('4', Some(servers)),
+        ] {
+            key(&mut app, KeyCode::Char(tab), &mut w);
+            ledger::tests::wait(&mut app.live.work);
+            for width in [80, 100] {
+                let foot = viewport(&mut app, width)[9].clone();
+                let named = [tasks, servers].iter().any(|keys| foot.contains(keys));
+                assert_eq!(named, hint.is_some(), "{tab} {width}: {foot}");
+                assert!(hint.is_none_or(|hint| foot.contains(hint)), "{foot}");
+                assert!(foot.ends_with("· esc close"), "{foot}");
+            }
+        }
+        for keys in ledger::KEYS.chars() {
+            let named = format!("{keys} ");
+            assert!(tasks.contains(&named) || servers.contains(&named), "{keys}");
+        }
+        let line = "on a task: a approve, d deny, c cancel; on a server: e enable, x disable, t test; then y (runs chela as you, outside the session's sandbox)";
+        assert!(HELP.contains(line));
+        assert!(HELP_ROWS.iter().any(|row| row.trim_start() == line));
+    }
+
+    /// The Tasks tab with an action that waits for `y`, as a whole screen at both sizes.
+    #[test]
+    fn g_panel_confirm() {
+        let _g = events::display_test_lock();
+        for (w, h) in SIZES {
+            let (mut app, mut out) = (app_with(START), Vec::new());
+            on_line(&mut app, r#"{"type":"message","text":"Ready."}"#, 200);
+            ctrl(&mut app, 't', &mut out);
+            key(&mut app, KeyCode::Char('3'), &mut out);
+            ledger::tests::wait(&mut app.live.work);
+            answer(&mut app, 0, ledger::tests::TASKS);
+            key(&mut app, KeyCode::Down, &mut out);
+            ledger::tests::wait(&mut app.live.work);
+            answer(&mut app, 0, ledger::tests::TASKS);
+            key(&mut app, KeyCode::Char('d'), &mut out);
+            let (_, viewport) = screen_parts(&mut app, w, h);
+            assert!(viewport[4].starts_with("│▸ #4  blocked"), "{viewport:?}");
+            assert!(viewport[6]
+                .starts_with("│run chela tasks deny 4 --reason denied from the terminal UI?"));
+            assert_golden(
+                &format!("panel-confirm.{w}x{h}.txt"),
+                &screen(&mut app, w, h),
+            );
         }
     }
 }

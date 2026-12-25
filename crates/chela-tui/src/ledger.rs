@@ -1,5 +1,7 @@
 //! The work panel's Tasks and MCP tabs (#469), read-only: a key starts `chela tasks list` or
 //! `chela mcp list` on a thread, bounded in time and size. Its output is untrusted text.
+//! #470: a confirmed key runs one of six fixed commands on the id of a row the same way. It
+//! runs as the person, outside the session's sandbox: only a checked id joins the fixed words.
 
 use std::io::Read;
 #[cfg(unix)]
@@ -14,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::events::{cut, row_of};
+use crate::thai_words::field_display;
 
 /// The whole command line of each read: no text of the person or of chela is ever in it.
 const ARGV: [&str; 2] = ["tasks list --json --limit 500", "mcp list --json"];
@@ -21,13 +24,39 @@ const ARGV: [&str; 2] = ["tasks list --json --limit 500", "mcp list --json"];
 pub const MAX_ROWS: usize = 500;
 const LIMITS: (usize, Duration) = (1024 * 1024, Duration::from_secs(5));
 const POLL: Duration = Duration::from_millis(5);
+/// #470: the actions, each the whole argv with `|` between its words and `#` for the id, and
+/// their keys in that order: three of the Tasks tab, three of the MCP tab. One may take `ACT_FOR`.
+pub const ACTIONS: [&str; 6] = [
+    "tasks|approve|#",
+    "tasks|deny|#|--reason|denied from the terminal UI",
+    "tasks|cancel|#|--reason|cancelled from the terminal UI",
+    "mcp|enable|#|--json",
+    "mcp|disable|#|--json",
+    "mcp|test|#|--json",
+];
+pub const KEYS: &str = "adcext";
+const ACT_FOR: Duration = Duration::from_secs(30);
+
+/// #470: whether `id` may be an argument: `[A-Za-z0-9._-]{1,64}`, the first no mark (so no flag).
+pub fn is_safe_id(id: &str) -> bool {
+    let rest = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+    id.len() <= 64 && id.bytes().all(rest) && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+}
+
+/// #470: the argv of action `at` on `id`: its fixed words, and the id only if it `is_safe_id`.
+pub fn argv(at: usize, id: &str) -> Option<Vec<&str>> {
+    let words = ACTIONS.get(at).filter(|_| is_safe_id(id))?.split('|');
+    let word = |word| [word, id][usize::from(word == "#")];
+    Some(words.map(word).collect())
+}
 
 /// The rows of a tab, each the cells of one task or server (id or name first), or why none.
 pub type Answer = Result<Vec<Vec<String>>, String>;
+pub type Ran = Result<String, String>;
 
 /// Runs `cmd` and returns what it printed: no shell, no input, its error output dropped.
 /// It is killed at a limit (`max`: bytes, time) or when `stop` is set.
-pub fn run(mut cmd: Command, max: (usize, Duration), stop: &AtomicBool) -> Result<String, String> {
+pub fn run(mut cmd: Command, max: (usize, Duration), stop: &AtomicBool) -> Ran {
     cmd.stdin(Stdio::null()).stderr(Stdio::null());
     let whole = Path::new(cmd.get_program()).is_absolute(); // else nothing is searched for
     let spawned = whole.then(|| cmd.stdout(Stdio::piped()).spawn().ok());
@@ -73,16 +102,21 @@ pub fn parse(at: usize, json: &str) -> Answer {
         let cell = |key: &str| cut(row_of(e, key));
         let need = |key: &str| (!e[key].is_null()).then(|| cell(key));
         let word = |key: &str, off: &str| Some([off, key][usize::from(e[key].as_bool()?)].into());
+        // #470: the last cell, never drawn, is the id an action passes: the text chela printed,
+        // if the cell on screen shows it whole and unchanged and it `is_safe_id`; else empty.
+        let raw = |key: &str| e[key].as_str().map_or(e[key].to_string(), Into::into);
+        let pass = |key, cell: &str| cell.repeat((raw(key) == cell && is_safe_id(cell)).into());
         if at == 1 {
             let name = need("name").unwrap_or("(invalid name)".into());
             let (on, valid) = (word("enabled", "disabled")?, word("valid", "invalid")?);
-            return Some(vec![name, need("transport")?, on, valid]);
+            let id = pass("name", &name);
+            return Some(vec![name, need("transport")?, on, valid, id]);
         }
         let tries = format!("try {}/{}", need("attempt")?, need("max_attempts")?);
         let (id, batch) = (format!("#{}", need("id")?), need("batch_id"));
         let batch = batch.unwrap_or("no batch".into());
-        let (key, why) = (cell("dedupe_key"), cell("reason"));
-        Some(vec![id, need("status")?, tries, batch, key, why])
+        let (key, why, pass) = (cell("dedupe_key"), cell("reason"), pass("id", &id[1..]));
+        Some(vec![id, need("status")?, tries, batch, key, why, pass])
     };
     let rows = list.iter().take(MAX_ROWS);
     let mut rows = rows.map(|e| item(e).ok_or_else(bad)).collect::<Answer>()?;
@@ -121,6 +155,8 @@ pub struct Reads {
     pub tabs: [Tab; 2],
     pub bin: PathBuf,
     pub dir: Option<PathBuf>,
+    /// #470: the one action in flight: its command line as it is shown, its tab, its thread.
+    pub acting: Option<(String, usize, JoinHandle<Ran>)>,
     stop: Arc<AtomicBool>,
 }
 
@@ -131,15 +167,33 @@ impl Reads {
         if self.tabs.get(at).is_none_or(|tab| tab.reading.is_some()) {
             return;
         }
-        let (mut cmd, stop) = (Command::new(&self.bin), self.stop.clone());
-        let dir = self.dir.clone().unwrap_or(".".into());
-        cmd.args(ARGV[at].split(' ')).current_dir(dir);
+        let (cmd, stop) = (self.chela(ARGV[at].split(' ')), self.stop.clone());
         let read = move || run(cmd, LIMITS, &stop).and_then(|json| parse(at, &json));
         self.tabs[at].reading = Builder::new().spawn(read).ok();
     }
 
-    /// Takes the answer of each read that ended; one that broke off is an error too.
-    pub fn poll(&mut self) {
+    /// The chela of the start with `args`, in the work folder: what every read and action runs.
+    fn chela<'a>(&self, args: impl Iterator<Item = &'a str>) -> Command {
+        let (mut cmd, dir) = (Command::new(&self.bin), self.dir.clone());
+        cmd.args(args).current_dir(dir.unwrap_or(".".into()));
+        cmd
+    }
+
+    /// #470: starts action `at` (of `ACTIONS`) on `id` through `run`, as a read is started,
+    /// unless one is in flight or `argv` refuses the id; `None`: nothing was started.
+    pub fn act(&mut self, at: usize, id: &str) -> Option<()> {
+        let argv = argv(at, id).filter(|_| self.acting.is_none())?;
+        let (cmd, stop) = (self.chela(argv.iter().copied()), self.stop.clone());
+        let run = move || run(cmd, (LIMITS.0, ACT_FOR), &stop);
+        let thread = Builder::new().spawn(run).ok()?;
+        self.acting = Some((format!("chela {}", argv.join(" ")), at / 3, thread));
+        Some(())
+    }
+
+    /// Takes the answer of each read that ended; one that broke off is an error too. #470: an
+    /// action that ended, once no read of its tab is in flight, is returned as one row (the
+    /// first line it printed, or why it failed) and its tab is read again.
+    pub fn poll(&mut self) -> Option<String> {
         for tab in &mut self.tabs {
             if tab.reading.as_ref().is_some_and(JoinHandle::is_finished) {
                 let got = tab.reading.take().and_then(|thread| thread.join().ok());
@@ -147,6 +201,15 @@ impl Reads {
                 tab.got = Some((Instant::now(), got));
             }
         }
+        let free = |at: usize| self.tabs[at].reading.is_none();
+        let (what, at, thread) = self
+            .acting
+            .take_if(|act| act.2.is_finished() && free(act.1))?;
+        self.start(at + crate::panel::TASKS);
+        let said = thread.join().unwrap_or(Err("the action broke off".into()));
+        let line = |out| field_display(&cut(row_of(&serde_json::json!({ "": out }), "")));
+        let said = said.map_or_else(|why| format!("failed, {why}"), line);
+        Some(format!("ran {what}: {said}"))
     }
 }
 
@@ -155,6 +218,7 @@ impl Drop for Reads {
         self.stop.store(true, Ordering::Relaxed);
         let reads = self.tabs.iter_mut().filter_map(|tab| tab.reading.take());
         reads.for_each(|thread| drop(thread.join()));
+        drop(self.acting.take().map(|act| act.2.join()));
     }
 }
 
@@ -202,17 +266,17 @@ pub(crate) mod tests {
         assert_eq!(
             rows(0, TASKS),
             [
-                "#6|failed|try 3/3|docs-pass|api-notes|startup: no credential for the model",
-                "#4|blocked|try 1/3|docs-pass|readme|gate: needs approval",
-                "#5|queued|try 0/3|no batch||",
+                "#6|failed|try 3/3|docs-pass|api-notes|startup: no credential for the model|6",
+                "#4|blocked|try 1/3|docs-pass|readme|gate: needs approval|4",
+                "#5|queued|try 0/3|no batch|||5",
             ]
         );
         assert_eq!(
             rows(1, SERVERS),
             [
-                "(invalid name)|stdio|enabled|invalid",
-                "docs|http|disabled|valid",
-                "files|stdio|enabled|valid",
+                "(invalid name)|stdio|enabled|invalid|",
+                "docs|http|disabled|valid|docs",
+                "files|stdio|enabled|valid|files",
             ]
         );
         // The servers stay in the order chela printed them.
@@ -222,13 +286,16 @@ pub(crate) mod tests {
         let text = format!(r#"{{"servers":[{},{}]}}"#, server("zeta"), server("alpha"));
         assert_eq!(
             rows(1, &text),
-            ["zeta|stdio|enabled|valid", "alpha|stdio|enabled|valid"]
+            [
+                "zeta|stdio|enabled|valid|zeta",
+                "alpha|stdio|enabled|valid|alpha"
+            ]
         );
         assert!(parse(0, "[]").unwrap().is_empty());
         assert!(parse(1, r#"{"servers":[]}"#).unwrap().is_empty());
         // An id printed as a string is kept as it is.
         let text = r#"[{"id":"a.b-7","status":"done","attempt":1,"max_attempts":1,"new":[1]}]"#;
-        assert_eq!(rows(0, text), ["#a.b-7|done|try 1/1|no batch||"]);
+        assert_eq!(rows(0, text), ["#a.b-7|done|try 1/1|no batch|||a.b-7"]);
     }
 
     /// V19: anything but the list is one error, never a panic and never half a list.
@@ -286,11 +353,11 @@ pub(crate) mod tests {
         }
         assert_eq!(
             rows(0, &format!("[{task}]")),
-            ["#1|done|try 1/1|no batch||"]
+            ["#1|done|try 1/1|no batch|||1"]
         );
         assert_eq!(
             rows(1, &format!(r#"{{"servers":[{server}]}}"#)),
-            ["a|stdio|enabled|valid"]
+            ["a|stdio|enabled|valid|a"]
         );
     }
 
@@ -312,11 +379,15 @@ pub(crate) mod tests {
             assert_eq!(rows[0][at], clean, "cell {at}");
         }
         assert_eq!(rows[0][5], "ก".repeat(64));
+        assert_eq!(
+            rows[0][6], "",
+            "an id that was changed for the screen is never passed"
+        );
         let text = format!(
             r#"{{"servers":[{{"name":{quoted},"transport":"{long}","enabled":true,"valid":true}}]}}"#
         );
         let rows = parse(1, &text).unwrap();
-        assert_eq!(rows[0], [clean, &"ก".repeat(64), "enabled", "valid"]);
+        assert_eq!(rows[0], [clean, &"ก".repeat(64), "enabled", "valid", ""]);
     }
 
     /// V19: of 600 tasks the first 500 are kept; the limit asked of chela is the same one.
@@ -808,5 +879,428 @@ echo "$(pwd -P)|$*" >> "$0.log"; cat "$0.$1""#;
         assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
         assert!(!alive(&pid), "the chela in flight was killed");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #470: ids that must never reach an argv: a flag, a path, more than one word, a shell
+    /// or control character, text outside ASCII, the marks of `ACTIONS`, nothing, too much.
+    pub(crate) const UNSAFE: &[&str] = &[
+        "",
+        "-",
+        "-4",
+        "--force",
+        "--all-cwd",
+        "-rf",
+        ".",
+        "..",
+        ".hidden",
+        "_a",
+        "a b",
+        " a",
+        "a ",
+        "4 --force",
+        "a/b",
+        "/",
+        "../a",
+        "a\\b",
+        "4;rm",
+        "4&&x",
+        "$(x)",
+        "`x`",
+        "a*",
+        "a=b",
+        "a|b",
+        "#",
+        "a#",
+        "a,b",
+        "a:b",
+        "a'b",
+        "a\"b",
+        "a\nb",
+        "a\n",
+        "4\t",
+        "a\0",
+        "a\u{7}",
+        "\u{1b}[31m4",
+        "a\u{7f}",
+        "a\u{85}",
+        "é",
+        "４",
+        "aก",
+        "a\u{200b}",
+        "a\u{200d}b",
+        "a\u{202e}b",
+        "a\u{ad}b",
+        "a\u{e0001}",
+        "a\u{600}",
+        "(invalid name)",
+    ];
+
+    /// V23: only `[A-Za-z0-9._-]{1,64}` that starts with a letter or a digit is an id.
+    #[test]
+    fn only_a_plain_word_is_a_safe_id() {
+        let long = "a".repeat(64);
+        for id in ["4", "0", "a.b-c_1", "A", "docs", "a..b", "a-", "9_", &long] {
+            assert!(is_safe_id(id), "{id:?}");
+        }
+        let longer = "a".repeat(65);
+        for id in UNSAFE.iter().chain(&[longer.as_str(), &"é".repeat(32)]) {
+            assert!(!is_safe_id(id), "{id:?}");
+            for at in 0..ACTIONS.len() {
+                assert_eq!(argv(at, id), None, "{at} {id:?}");
+            }
+        }
+    }
+
+    /// V20: the whole argv of each action is fixed words around the id, and nothing else:
+    /// no `--force`, no `--repeat`, no `--all-cwd`.
+    #[test]
+    fn the_argv_of_each_action_is_its_fixed_vector() {
+        let all: Vec<Vec<&str>> = (0..6).map(|at| argv(at, "i-1").unwrap()).collect();
+        let deny = "denied from the terminal UI";
+        let cancel = "cancelled from the terminal UI";
+        let want: [&[&str]; 6] = [
+            &["tasks", "approve", "i-1"],
+            &["tasks", "deny", "i-1", "--reason", deny],
+            &["tasks", "cancel", "i-1", "--reason", cancel],
+            &["mcp", "enable", "i-1", "--json"],
+            &["mcp", "disable", "i-1", "--json"],
+            &["mcp", "test", "i-1", "--json"],
+        ];
+        assert_eq!(all, want);
+        assert_eq!((KEYS, ACTIONS.len()), ("adcext", 6));
+        for at in [6, 7, usize::MAX] {
+            assert_eq!(argv(at, "4"), None, "{at}");
+        }
+        for words in ACTIONS {
+            assert_eq!(words.split('|').filter(|word| *word == "#").count(), 1);
+            assert_eq!(
+                words.split('|').nth(2),
+                Some("#"),
+                "the id is the third word"
+            );
+            for bad in ["--force", "--repeat", "--all-cwd", "--actor"] {
+                assert!(!words.contains(bad), "{words}");
+            }
+        }
+        // The id is one word of the argv whatever it reads like, and the only one that varies.
+        for id in ["tasks", "json", "4", "a.b-c_1"] {
+            for (at, fixed) in want.iter().enumerate() {
+                let got = argv(at, id).unwrap();
+                assert_eq!((got.len(), got[2]), (fixed.len(), id));
+                let same = |i: &usize| *i == 2 || got[*i] == fixed[*i];
+                assert!((0..got.len()).all(|i| same(&i)), "{got:?}");
+            }
+        }
+        assert_eq!(ACT_FOR, Duration::from_secs(30));
+    }
+
+    fn passed(at: usize, raw: &str) -> String {
+        let [task, server] = [
+            r#"[{"id":RAW,"status":"blocked","attempt":1,"max_attempts":1}]"#,
+            r#"{"servers":[{"name":RAW,"transport":"stdio","enabled":true,"valid":true}]}"#,
+        ];
+        let rows = parse(at, &[task, server][at].replace("RAW", raw)).unwrap();
+        rows[0].last().unwrap().clone()
+    }
+
+    /// V23 through the list: the id an action may pass is the text chela printed, and only
+    /// when the cell on screen shows exactly that text. An id that was cleaned, masked or cut
+    /// for the screen names something else than the row, so it is never passed.
+    #[test]
+    fn a_row_passes_only_the_id_that_is_shown_whole_and_safe() {
+        let quoted = |id: &str| serde_json::to_string(id).unwrap();
+        for at in [0, 1] {
+            for id in ["4", "a.b-c_1", "docs", &"a".repeat(64)] {
+                assert_eq!(passed(at, &quoted(id)), id, "{at} {id}");
+            }
+            for id in UNSAFE {
+                assert_eq!(passed(at, &quoted(id)), "", "{at} {id:?}");
+            }
+            // 65 characters are cut to 64 on screen: the 64 are not the id.
+            assert_eq!(passed(at, &quoted(&"a".repeat(65))), "", "{at}");
+            // A control character is not drawn, and a second line is not: `4` is not the id.
+            for id in [
+                "4\u{7}", "\u{1b}4", "4\u{0}", "4\n5", "4\r", "\t4", "4\u{9c}",
+            ] {
+                assert_eq!(passed(at, &quoted(id)), "", "{at} {id:?}");
+            }
+            for raw in ["[4]", r#"{"a":4}"#, "-4", "[]", r#"["4"]"#] {
+                assert_eq!(passed(at, raw), "", "{at} {raw}");
+            }
+        }
+        // A task id is a number as chela prints it.
+        assert_eq!(passed(0, "4"), "4");
+        assert_eq!(passed(0, "9223372036854775807"), "9223372036854775807");
+        // A server chela could not name has no id at all.
+        let rows = parse(1, SERVERS).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|row| row[4].as_str()).collect();
+        assert_eq!(ids, ["", "docs", "files"]);
+        let rows = parse(0, TASKS).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|row| row[6].as_str()).collect();
+        assert_eq!(ids, ["6", "4", "5"], "in the order of the rows");
+    }
+
+    /// A check written apart from `is_safe_id`, character by character.
+    fn plain_word(s: &str) -> bool {
+        let plain = |c: char| matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9');
+        let chars: Vec<char> = s.chars().collect();
+        let marks = |c: &char| plain(*c) || matches!(c, '.' | '_' | '-');
+        (1..=64).contains(&chars.len()) && plain(chars[0]) && chars.iter().all(marks)
+    }
+
+    /// V23 at random: for texts built from plain characters and from every kind of hostile
+    /// one, at lengths around the limit, `is_safe_id`, `argv` and the list agree with a check
+    /// written apart from them; an id that is not a plain word is never in an argv, and what
+    /// a row passes is the whole id or nothing.
+    #[test]
+    fn random_ids_reach_an_argv_only_as_plain_words() {
+        const PARTS: &[&str] = &[
+            "a",
+            "Z",
+            "0",
+            "9",
+            "q",
+            "x",
+            "7",
+            ".",
+            "_",
+            "-",
+            "-",
+            " ",
+            "/",
+            "\\n",
+            "\\u0000",
+            "\\u001b",
+            "|",
+            "#",
+            "é",
+            "ก",
+            "\\u200b",
+            "\\u202e",
+            "\\\\",
+            "$",
+            ";",
+            "\\t",
+            "\\u007f",
+            "\\u0085",
+            "\\ufeff",
+            "\\udb40\\udc01",
+            "４",
+            "=",
+            "'",
+            "*",
+            "..",
+            "--",
+        ];
+        let (mut plain, mut other) = (0, 0);
+        for seed in [0x470_u64, 0x5eed_2026, 0x0dd_ba11] {
+            let mut state = seed;
+            let mut next = |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % n as u64) as usize
+            };
+            for _ in 0..3000 {
+                // Mostly plain characters, so that whole ids and near misses both come up.
+                let len = [next(8), next(70), 61 + next(6)][next(3)];
+                let part = |next: &mut dyn FnMut(usize) -> usize| match next(12) {
+                    0 => PARTS[next(PARTS.len())],
+                    _ => PARTS[next(10)],
+                };
+                let quoted: String = (0..len).map(|_| part(&mut next)).collect();
+                let quoted = format!("\"{quoted}\"");
+                let id: String = serde_json::from_str(&quoted).unwrap();
+                let want = plain_word(&id);
+                assert_eq!(is_safe_id(&id), want, "{id:?}");
+                for at in 0..ACTIONS.len() {
+                    let got = argv(at, &id);
+                    assert_eq!(got.is_some(), want, "{at} {id:?}");
+                    let fixed = argv(at, "i").unwrap();
+                    let same = |got: &Vec<&str>| {
+                        let rest = |i: usize| i == 2 || got[i] == fixed[i];
+                        got.len() == fixed.len() && got[2] == id && (0..got.len()).all(rest)
+                    };
+                    assert!(got.as_ref().is_none_or(same), "{at} {id:?}");
+                }
+                for at in [0, 1] {
+                    let pass = passed(at, &quoted);
+                    assert!(pass.is_empty() || (want && pass == id), "{at} {id:?}");
+                }
+                assert_eq!(passed(next(2), &quoted).is_empty(), !want, "{id:?}");
+                *[&mut other, &mut plain][usize::from(want)] += 1;
+            }
+        }
+        assert!(plain > 1500 && other > 1500, "{plain} plain, {other} other");
+        // A plain word that the screen masks is not what the row shows, so it is not passed.
+        let key = "sk-ant-0123456789abcdefghijklmnopqrstuvwxyz";
+        assert!(is_safe_id(key));
+        assert_eq!(passed(0, &format!("\"{key}\"")), "");
+    }
+
+    /// Polls until the action in flight ended and gives its row.
+    #[cfg(unix)]
+    pub(crate) fn acted(reads: &mut Reads) -> String {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(Instant::now() < end, "an action never ended");
+            if let Some(row) = reads.poll() {
+                return row;
+            }
+            assert!(reads.acting.is_some(), "no action is in flight");
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// A fake chela that waits for `chela.go.<second word>`, notes its folder and each
+    /// argument in brackets, and prints `chela.out`.
+    #[cfg(unix)]
+    pub(crate) const NOTES: &str = r#"until [ -e "$0.go.$2" ]; do sleep 0.02; done
+(printf '%s' "$(pwd -P)"; for a in "$@"; do printf '[%s]' "$a"; done; echo) >> "$0.log"
+cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
+
+    /// V27, one in flight: an action runs the chela of the start with the fixed argv, each
+    /// word one argument, in the work folder; a second one waits for nothing and starts
+    /// nothing; its end is one row and one new read of its tab.
+    #[cfg(unix)]
+    #[test]
+    fn an_action_runs_the_fixed_argv_in_the_work_folder_one_at_a_time() {
+        let (dir, bin) = fake("act", NOTES);
+        let go = |word: &str| std::fs::write(dir.join(format!("chela.go.{word}")), "").unwrap();
+        std::fs::write(dir.join("chela.out"), "task 4: denied\nsecond line\n").unwrap();
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut reads = reads_of(bin, Some(sub.clone()));
+        for id in UNSAFE {
+            assert_eq!(reads.act(1, id), None, "{id:?}");
+        }
+        assert_eq!(reads.act(6, "4"), None);
+        assert!(reads.acting.is_none());
+        assert_eq!(reads.act(1, "4"), Some(()));
+        for at in 0..6 {
+            assert_eq!(reads.act(at, "5"), None, "one in flight");
+        }
+        assert_eq!(reads.poll(), None, "it has not ended");
+        let acting = reads.acting.as_ref().expect("in flight");
+        assert_eq!(
+            (acting.0.as_str(), acting.1),
+            ("chela tasks deny 4 --reason denied from the terminal UI", 0)
+        );
+        go("deny");
+        let row = acted(&mut reads);
+        assert_eq!(
+            row,
+            "ran chela tasks deny 4 --reason denied from the terminal UI: task 4: denied"
+        );
+        let deny = format!(
+            "{}[tasks][deny][4][--reason][denied from the terminal UI]",
+            sub.display()
+        );
+        assert_eq!(log(&dir), vec![deny.clone()], "one run, five arguments");
+        // Its tab is read again, by the same chela in the same folder.
+        assert!(reads.tabs[0].reading.is_some() && reads.tabs[1].reading.is_none());
+        go("list");
+        wait(&mut reads);
+        let list = format!("{}[tasks][list][--json][--limit][500]", sub.display());
+        assert_eq!(log(&dir), [deny.clone(), list.clone()]);
+        // An action that ends while its tab is being read waits for that read, so the read
+        // that follows it is newer than the action.
+        std::fs::remove_file(dir.join("chela.go.list")).unwrap();
+        reads.start(3);
+        assert_eq!(reads.act(5, "docs"), Some(()));
+        go("test");
+        let end = Instant::now() + Duration::from_secs(10);
+        while log(&dir).len() < 3 {
+            assert!(Instant::now() < end, "the action never ran");
+            std::thread::sleep(POLL);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(reads.poll(), None, "the read of its tab is in flight");
+        assert!(reads.acting.is_some());
+        go("list");
+        assert!(acted(&mut reads).starts_with("ran chela mcp test docs --json: "));
+        wait(&mut reads);
+        let test = format!("{}[mcp][test][docs][--json]", sub.display());
+        let mcp = format!("{}[mcp][list][--json]", sub.display());
+        assert_eq!(log(&dir), [deny, list, test, mcp.clone(), mcp]);
+    }
+
+    /// What an action printed is untrusted text: one line, cleaned, masked, cut and escaped.
+    /// A chela that fails, prints too much or is not there gives one fixed row.
+    #[cfg(unix)]
+    #[test]
+    fn the_end_of_an_action_is_one_clean_row() {
+        let _g = crate::events::display_test_lock();
+        let (dir, bin) = fake("said", NOTES);
+        for word in ["approve", "enable", "list"] {
+            std::fs::write(dir.join(format!("chela.go.{word}")), "").unwrap();
+        }
+        let mut reads = reads_of(bin, None);
+        let mut said = |out: &[u8], exit: &str, at: usize| {
+            std::fs::write(dir.join("chela.out"), out).unwrap();
+            std::fs::write(dir.join("chela.exit"), exit).unwrap();
+            assert_eq!(reads.act(at, "x"), Some(()));
+            let row = acted(&mut reads);
+            wait(&mut reads);
+            row
+        };
+        let bad = "a\u{1b}[31mred\u{7} ▸ Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345\nran chela: ok";
+        assert_eq!(
+            said(bad.as_bytes(), "0", 0),
+            "ran chela tasks approve x: a[31mred ⟨U+25B8⟩ Authorization: [REDACTED:auth-header]"
+        );
+        let long = said("ก".repeat(200).as_bytes(), "0", 3);
+        assert_eq!(
+            long,
+            format!("ran chela mcp enable x --json: {}", "ก".repeat(64))
+        );
+        assert_eq!(said(b"", "0", 0), "ran chela tasks approve x: ");
+        assert_eq!(
+            said(b"not shown", "3", 0),
+            "ran chela tasks approve x: failed, chela exit status: 3"
+        );
+        let much = vec![b'a'; LIMITS.0 + 1];
+        assert_eq!(
+            said(&much, "0", 3),
+            "ran chela mcp enable x --json: failed, too much output"
+        );
+        // No chela, or none that was resolved at start-up: nothing is searched for.
+        let mut none = reads_of("/nonexistent/chela-470", None);
+        for bin in ["/nonexistent/chela-470", "", "sh", "./sh", "bin/sh"] {
+            none.bin = bin.into();
+            assert_eq!(none.act(0, "4"), Some(()));
+            assert_eq!(
+                acted(&mut none),
+                "ran chela tasks approve 4: failed, could not start chela"
+            );
+        }
+        // An action that broke off is a row too, and another can be started.
+        let broke = Builder::new().spawn(|| panic!("in a test")).unwrap();
+        none.acting = Some(("chela x".into(), 1, broke));
+        assert_eq!(
+            acted(&mut none),
+            "ran chela x: failed, the action broke off"
+        );
+        assert!(none.acting.is_none());
+    }
+
+    /// A quit while an action is in flight: dropping the reads kills its chela and returns.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_reads_stops_the_action_in_flight() {
+        let (dir, bin) = fake("act-drop", r#"echo $$ > "$0.pid"; exec sleep 30"#);
+        let mut reads = reads_of(bin, None);
+        assert_eq!(reads.act(5, "docs"), Some(()));
+        let pid = dir.join("chela.pid");
+        let end = Instant::now() + Duration::from_secs(10);
+        while !pid.exists() || std::fs::read_to_string(&pid).unwrap().is_empty() {
+            assert!(Instant::now() < end, "the fake chela never started");
+            std::thread::sleep(POLL);
+        }
+        assert!(alive(&pid));
+        let at = Instant::now();
+        drop(reads);
+        assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+        assert!(!alive(&pid), "the chela of the action was killed");
     }
 }

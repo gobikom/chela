@@ -7,6 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
+use std::time::{Duration, Instant};
 
 use crate::events::{self, AgentRun, Listed, Live};
 use crate::thai_words::field_display as shown;
@@ -27,7 +28,20 @@ type Row = Vec<(String, Style)>;
 pub struct Panel {
     pub tab: usize,
     pub selected: usize,
-    pub told: bool, // the kept-draft notice was written for the last key
+    pub told: bool,               // the kept-draft notice was written for the last key
+    pub confirm: Option<Confirm>, // #470: the action that waits for `y`
+}
+
+/// #470: an action that waits for `y`, for `CONFIRM_FOR` at most: which of `ledger::ACTIONS`, the
+/// id it passes (of the row selected when its key was pressed), since when it is drawn whole.
+pub type Confirm = (usize, String, Option<Instant>);
+pub const CONFIRM_FOR: Duration = Duration::from_secs(30);
+
+/// #470: of each row of a Tasks or MCP tab, the id chela may be asked to act on (`ledger::parse`).
+pub fn ids(tab: usize, live: &Live) -> impl Iterator<Item = &String> {
+    let read = live.work.tabs.get(tab.wrapping_sub(TASKS));
+    let rows = read.and_then(|read| read.got.as_ref()?.1.as_ref().ok());
+    rows.into_iter().flatten().filter_map(|cells| cells.last())
 }
 
 /// The skills Enter can use: the ones the slash list offers (`slash::items`), so a skill
@@ -85,8 +99,9 @@ fn run_row(run: &AgentRun) -> Row {
 fn work_rows(read: &ledger::Tab) -> Vec<Row> {
     let cell =
         |(at, text): (usize, &String)| (shown(text), [Style::new(), events::dim()][at.min(1)]);
-    let row = |cells: &Vec<String>| cells.iter().enumerate().map(cell).collect();
+    let row = |cells: &[String]| cells.iter().enumerate().map(cell).collect();
     let items = read.got.iter().flat_map(|got| got.1.iter().flatten());
+    let items = items.map(|cells| cells.split_last().map_or(&[][..], |last| last.1)); // not `ids`
     table(items.map(row).collect())
 }
 
@@ -126,6 +141,15 @@ impl Panel {
         };
         self.selected = self.selected.min(rows.len().saturating_sub(1));
         rows
+    }
+
+    /// #470: the action that waits for `y`. It is dropped when a read took its row away or it
+    /// was on screen for `CONFIRM_FOR`; any key drops it too (`on_panel_key`).
+    pub fn pending(&mut self, live: &Live) -> Option<&mut Confirm> {
+        let (tab, old) = (self.tab, |at: Instant| at.elapsed() >= CONFIRM_FOR);
+        let gone = |c: &mut Confirm| c.2.is_some_and(old) || !ids(tab, live).any(|id| *id == c.1);
+        self.confirm.take_if(gone);
+        self.confirm.as_mut()
     }
 }
 
@@ -181,8 +205,23 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
         let none = ["no sub-agents and no agent definitions", "no skills"][panel.tab];
         out.push(fit_spans(vec![(format!("{none} in this session"), dim)], width).into());
     }
-    let room = usize::from(block.inner(area).height).saturating_sub(out.len());
+    // #470: the last row is the action in flight, or the one that waits for `y`: the whole
+    // command, with the id as it is passed. Only a row that was drawn whole can be confirmed.
+    let high = usize::from(block.inner(area).height);
+    let running = |act: &(String, _, _)| (format!("running {}", act.0), dim);
+    let mut last = live.work.acting.as_ref().map(running);
+    if let Some(asks) = panel.pending(live) {
+        let argv = ledger::argv(asks.0, &asks.1).unwrap_or_default().join(" ");
+        let text = format!("run chela {}?", shown(&argv));
+        let whole = cells(&text) <= width && out.len() < high;
+        asks.2 = asks.2.filter(|_| whole).or(whole.then(Instant::now));
+        let narrow = "too narrow for the command: y runs nothing".to_string();
+        let red = events::fg(Color::Red);
+        last = Some(if whole { (text, on) } else { (narrow, red) });
+    }
+    let room = high.saturating_sub(out.len() + usize::from(last.is_some()));
     out.extend(lines(rows, panel.selected, width, room));
+    out.extend(last.map(|row| fit_spans(vec![row], width).into()));
     f.render_widget(Paragraph::new(out).block(block), area);
     count
 }
@@ -374,7 +413,7 @@ mod tests {
             let mut panel = Panel {
                 tab,
                 selected: 5,
-                told: false,
+                ..Default::default()
             };
             assert!(panel.rows(&live).is_empty());
             assert_eq!(panel.selected, 0);
@@ -418,7 +457,7 @@ mod tests {
                         let mut panel = Panel {
                             tab,
                             selected,
-                            told: false,
+                            ..Default::default()
                         };
                         let rows = panel.rows(&live);
                         for row in lines(rows, panel.selected, width, 6) {
@@ -634,5 +673,79 @@ mod tests {
             ascii,
             "tasks in the work folder: none - r reads again - as of 75s ago"
         );
+    }
+
+    /// #470: the id an action passes is the last cell of a row, which is never drawn; the
+    /// other tabs, a list not read and a read that failed have none.
+    #[test]
+    fn ids_are_the_cells_that_are_not_drawn() {
+        let _g = events::display_test_lock();
+        let mut live = work_live();
+        let of = |live: &Live, tab: usize| ids(tab, live).cloned().collect::<Vec<_>>();
+        assert_eq!(of(&live, TASKS), ["6", "4", "5"]);
+        assert_eq!(of(&live, TASKS + 1), ["", "docs", "files"]);
+        for tab in [0, SKILLS, 4, usize::MAX] {
+            assert!(of(&live, tab).is_empty(), "{tab}");
+        }
+        answer(
+            &mut live,
+            0,
+            Ok(vec![vec!["#7".into(), "queued".into(), "SECRET-ID".into()]]),
+        );
+        let mut panel = Panel {
+            tab: TASKS,
+            ..Default::default()
+        };
+        assert_eq!(shown_rows(&mut panel, &live, 80, 6), ["▸ #7  queued"]);
+        assert_eq!(of(&live, TASKS), ["SECRET-ID"]);
+        answer(&mut live, 0, Err("timed out".into()));
+        live.work.tabs[1].got = None;
+        assert!(of(&live, TASKS).is_empty() && of(&live, TASKS + 1).is_empty());
+    }
+
+    /// #470: an action waits for `y` only while a row of the tab still has its id, and for
+    /// `CONFIRM_FOR` after its command was drawn whole.
+    #[test]
+    fn a_pending_action_is_dropped_with_its_row_or_after_thirty_seconds() {
+        let _g = events::display_test_lock();
+        let mut live = work_live();
+        let ago = |secs: u64| std::time::Instant::now().checked_sub(Duration::from_secs(secs));
+        let mut panel = Panel {
+            tab: TASKS,
+            ..Default::default()
+        };
+        assert!(panel.pending(&live).is_none());
+        for (shown, kept) in [
+            (None, true),
+            (ago(0), true),
+            (ago(29), true),
+            (ago(31), false),
+        ] {
+            panel.confirm = Some((0, "4".into(), shown));
+            assert_eq!(panel.pending(&live).is_some(), kept, "{shown:?}");
+            assert_eq!(panel.confirm.is_some(), kept);
+        }
+        assert_eq!(CONFIRM_FOR, Duration::from_secs(30));
+        // The rows in another order: the id is still there. Without it, or with no list: gone.
+        panel.confirm = Some((1, "4".into(), None));
+        let mut rows = ledger::parse(0, ledger::tests::TASKS).unwrap();
+        rows.reverse();
+        answer(&mut live, 0, Ok(rows.clone()));
+        assert_eq!(
+            panel.pending(&live).map(|c| c.1.clone()).as_deref(),
+            Some("4")
+        );
+        rows.retain(|row| row[0] != "#4");
+        answer(&mut live, 0, Ok(rows));
+        assert!(panel.pending(&live).is_none() && panel.confirm.is_none());
+        for got in [Err("timed out".to_string()), Ok(Vec::new())] {
+            panel.confirm = Some((2, "6".into(), None));
+            answer(&mut live, 0, got);
+            assert!(panel.pending(&live).is_none() && panel.confirm.is_none());
+        }
+        // An id of the other tab's list is not an id of this one.
+        panel.confirm = Some((0, "docs".into(), None));
+        answer(&mut live, 0, ledger::parse(0, ledger::tests::TASKS));
+        assert!(panel.pending(&live).is_none());
     }
 }
