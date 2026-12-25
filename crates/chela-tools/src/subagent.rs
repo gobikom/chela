@@ -1935,6 +1935,13 @@ impl SubagentContext {
         .tool
     }
 
+    /// A spawn refusal: logs it to `[agents]` and builds the refusal. Every refusal in
+    /// [`Self::run_parsed_with`] goes through here, so no path can skip the log (chela#157).
+    fn refused_logged(&self, message: String) -> RunOut {
+        self.background.log(format!("[agents] {message}"));
+        RunOut::refused(message)
+    }
+
     /// The one shared run body (chela#43 P3-d1): the agent-tool path ([`Self::run_blocking`]
     /// via [`Self::run_parsed_if`], `grant` `None`: admit through `self.ceiling` here, as
     /// before) and the ledger path ([`Self::run_granted`], `grant` `Some`: the supervisor's
@@ -1964,22 +1971,22 @@ impl SubagentContext {
             None => "",
         };
         if !supported {
-            return RunOut::refused(format!(
+            return self.refused_logged(format!(
                 "subagents are refused on this OS: process-tree supervision is unsupported{charged}"
             ));
         }
         if let Some((_, error)) = self.launch_refusal(per_call) {
-            return RunOut::refused(format!("{error}{charged}"));
+            return self.refused_logged(format!("{error}{charged}"));
         }
         if let Some(reason) = self.budget.as_ref().and_then(|b| b.cost_closed()) {
-            return RunOut::refused(format!(
+            return self.refused_logged(format!(
                 "{}{charged}",
                 ProactiveBudget::limit_error(&reason)
             ));
         }
         let def = match self.definition(&input.subagent_type) {
             Ok(def) => def,
-            Err(error) => return RunOut::refused(error.to_string()),
+            Err(error) => return self.refused_logged(format!("{error}{charged}")),
         };
         // The ledger path's grant is the supervisor's sealed admit (one admit, one carve);
         // the agent-tool path admits here, as before.
@@ -1998,8 +2005,7 @@ impl SubagentContext {
                     };
                     let error =
                         format!("subagent refused by capability ceiling: {v} ({remedy}){charged}");
-                    self.background.log(format!("[agents] {error}"));
-                    return RunOut::refused(error);
+                    return self.refused_logged(error);
                 }
             },
         };
@@ -2026,7 +2032,7 @@ impl SubagentContext {
         let failed = |what: String| format!("{what}{charged}{refunded}");
         let scratch = match Scratch::new() {
             Ok(scratch) => scratch,
-            Err(e) => return RunOut::refused(failed(format!("scratch dir: {e}"))),
+            Err(e) => return self.refused_logged(failed(format!("scratch dir: {e}"))),
         };
         let write = |name: &str, text: &str| -> Result<PathBuf, String> {
             let path = scratch.0.join(name);
@@ -2036,11 +2042,11 @@ impl SubagentContext {
         };
         let prompt_file = match write("prompt.md", &input.prompt) {
             Ok(path) => path,
-            Err(message) => return RunOut::refused(message),
+            Err(message) => return self.refused_logged(message),
         };
         let system_file = match write("system.md", &def.body) {
             Ok(path) => path,
-            Err(message) => return RunOut::refused(message),
+            Err(message) => return self.refused_logged(message),
         };
         let result_path = scratch.0.join("result.json");
         let stderr_path = scratch.0.join("stderr.log");
@@ -2048,7 +2054,7 @@ impl SubagentContext {
 
         let stderr = match std::fs::File::create(&stderr_path) {
             Ok(stderr) => stderr,
-            Err(e) => return RunOut::refused(failed(format!("cannot create stderr log: {e}"))),
+            Err(e) => return self.refused_logged(failed(format!("cannot create stderr log: {e}"))),
         };
         let flags = [
             ("--prompt-file", prompt_file.into_os_string()),
@@ -2072,7 +2078,7 @@ impl SubagentContext {
         let req = child_request(&self.chela_bin, flags, env, stderr);
 
         if let Some((_, error)) = self.launch_refusal(per_call) {
-            return RunOut::refused(format!("{error}{charged}{refunded}"));
+            return self.refused_logged(format!("{error}{charged}{refunded}"));
         }
         self.note(SubagentNote::Start {
             call_id: call_id.to_string(),
@@ -2104,7 +2110,7 @@ impl SubagentContext {
         // stands; this is a run failure with exactly one End note.
         if chela_providers::process_group::shutting_down() {
             end("error", None, None);
-            return RunOut::refused(format!("{}{charged}{refunded}", self.shutdown_error()));
+            return self.refused_logged(format!("{}{charged}{refunded}", self.shutdown_error()));
         }
         let cancelled = || {
             self.launch_refusal(per_call).is_some()
@@ -2130,7 +2136,7 @@ impl SubagentContext {
                         .map(|(_, error)| error.to_string()),
                 };
                 if let Some(error) = cancel_stop(&e, stop) {
-                    return RunOut::refused(format!("{error}{charged}{refunded}"));
+                    return self.refused_logged(format!("{error}{charged}{refunded}"));
                 }
                 let e = match e {
                     SpawnError::Io(e) => e.to_string(),
@@ -2138,11 +2144,10 @@ impl SubagentContext {
                     refused => {
                         let bin = self.chela_bin.display();
                         let error = format!("cannot start {bin}: refused: {refused}");
-                        self.background.log(format!("[agents] {error}"));
-                        return RunOut::refused(failed(error));
+                        return self.refused_logged(failed(error));
                     }
                 };
-                return RunOut::refused(failed(format!(
+                return self.refused_logged(failed(format!(
                     "cannot start {}: {e}",
                     self.chela_bin.display()
                 )));
@@ -2164,13 +2169,20 @@ impl SubagentContext {
             Err(refused) => {
                 let note = owner.kill_and_reap();
                 end("error", None, None);
+                // The child started and was stopped, so the plain charge note ("no subagent
+                // started") would be wrong here (chela#157).
+                let stopped = match self.budget {
+                    Some(_) => "; spawn budget charge applied, a subagent started and was stopped",
+                    None => "",
+                };
                 let message = with_note(
                     format!(
-                        "cannot start {}: {refused}{charged}",
+                        "cannot start {}: {refused}{stopped}",
                         self.chela_bin.display()
                     ),
                     note,
                 );
+                self.background.log(format!("[agents] {message}"));
                 // The child was spawned before this refusal and then killed/reaped: it ran,
                 // so the typed outcome is `Ran(Stopped, "shutdown")`, not `Refused` (review L4).
                 return RunOut::ran(
@@ -3471,6 +3483,222 @@ pub(crate) mod tests {
                 .filter(|l| l.contains("cannot start"))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// chela#157 (138.5): runs `run` against a context whose `[agents]` lines are captured
+    /// per context, and returns its error text with the lines.
+    fn refusal_with_log(
+        ctx: &SubagentContext,
+        run: impl FnOnce() -> String,
+    ) -> (String, Vec<String>) {
+        let seen = recording(&ctx.background);
+        let error = run();
+        let lines = seen
+            .lock()
+            .unwrap()
+            .notes
+            .iter()
+            .map(|(_, l)| l.clone())
+            .collect();
+        (error, lines)
+    }
+
+    /// Runs past the `run_blocking` pre-gate (which refuses uncharged), as the dispatch path
+    /// does after the gate charged: the refusal text is what a charged call sees.
+    fn run_err(ctx: &SubagentContext, call: &str) -> String {
+        let input: AgentInput = serde_json::from_str(call).unwrap();
+        ctx.run_parsed_if(true, "c", input, false, &mut None)
+            .unwrap_err()
+            .to_string()
+    }
+
+    fn logged_once(error: &str, lines: &[String]) {
+        let want = format!("[agents] {error}");
+        assert_eq!(
+            lines.iter().filter(|l| **l == want).count(),
+            1,
+            "{error}: {lines:?}"
+        );
+    }
+
+    /// chela#157 (138.5): every refusal in the run body is logged to `[agents]`, with the
+    /// exact text it returns (charge note included): unsupported OS, a cancelled launch,
+    /// an unknown definition, and the ceiling. The spawn refusal is pinned above, the
+    /// shutdown and scratch refusals below.
+    #[test]
+    fn every_spawn_refusal_is_logged_to_agents() {
+        let budget = || {
+            Some(Arc::new(ProactiveBudget::new(
+                crate::budget::Limits::default(),
+            )))
+        };
+        let charged = "spawn budget charge applied, no subagent started";
+        let f = Fixture::new("refusal-logs", "exit 0");
+        // !supported
+        let mut ctx = f.ctx();
+        ctx.budget = budget();
+        let (error, lines) = refusal_with_log(&ctx, || {
+            let input: AgentInput = serde_json::from_str(CALL).unwrap();
+            ctx.run_parsed_if(false, "c", input, false, &mut None)
+                .unwrap_err()
+                .to_string()
+        });
+        assert!(
+            error.contains("unsupported") && error.ends_with(charged),
+            "{error}"
+        );
+        logged_once(&error, &lines);
+        // launch_refusal
+        let mut ctx = f.ctx();
+        ctx.budget = budget();
+        let token = CancellationToken::new();
+        token.cancel();
+        ctx.cancel = Some(token);
+        let (error, lines) = refusal_with_log(&ctx, || run_err(&ctx, CALL));
+        assert!(
+            error.starts_with("interrupted") && error.ends_with(charged),
+            "{error}"
+        );
+        logged_once(&error, &lines);
+        // definition: carries the charge note too (138.4)
+        let mut ctx = f.ctx();
+        ctx.budget = budget();
+        let call = CALL.replace("\"rev\"", "\"no-such-agent-157\"");
+        let (error, lines) = refusal_with_log(&ctx, || run_err(&ctx, &call));
+        assert!(
+            error.contains("no-such-agent-157") && error.ends_with(charged),
+            "{error}"
+        );
+        logged_once(&error, &lines);
+        // ceiling
+        let mut ctx = f.ctx();
+        ctx.budget = budget();
+        ctx.ceiling = fixture_ceiling(&f.dir, |c| c.trusted_paths = vec!["rel".into()]);
+        let (error, lines) = refusal_with_log(&ctx, || run_err(&ctx, CALL));
+        assert!(
+            error.contains("capability ceiling") && error.ends_with(charged),
+            "{error}"
+        );
+        logged_once(&error, &lines);
+        // spawn refusal (an unapproved program) and the OS-level spawn error
+        let mut ctx = f.ctx();
+        ctx.budget = budget();
+        let unapproved = f.dir.join("unapproved-chela");
+        crate::exec_support::write_executable(&unapproved, "#!/bin/sh\nexit 0\n");
+        ctx.chela_bin = unapproved;
+        let (error, lines) = refusal_with_log(&ctx, || run_err(&ctx, CALL));
+        assert!(error.contains("refused:"), "{error}");
+        logged_once(&error, &lines);
+        let mut ctx = f.ctx();
+        ctx.chela_bin = f.dir.join("does-not-exist");
+        let (error, lines) = refusal_with_log(&ctx, || run_err(&ctx, CALL));
+        assert!(error.starts_with("cannot start"), "{error}");
+        logged_once(&error, &lines);
+    }
+
+    /// Runs `body` in a fresh process (the shutdown flag and the scratch counter are
+    /// process-global): the parent re-executes this one test with the env var set.
+    fn isolated(name: &str, body: impl FnOnce()) {
+        if std::env::var_os("CHELA_157_ISOLATED").is_some() {
+            return body();
+        }
+        let path = module_path!().split_once("::").map_or("", |(_, rest)| rest);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
+            .env("CHELA_157_ISOLATED", "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// chela#157 (140.5 + 138.5): the shutdown refusal keeps the charge note, and is logged.
+    #[test]
+    fn shutdown_refusal_carries_the_charge_note_and_is_logged() {
+        isolated(
+            "shutdown_refusal_carries_the_charge_note_and_is_logged",
+            || {
+                let f = Fixture::new("shutdown-note", "exit 0");
+                let mut ctx = f.ctx();
+                ctx.budget = Some(Arc::new(ProactiveBudget::new(
+                    crate::budget::Limits::default(),
+                )));
+                chela_providers::process_group::kill_all();
+                let (error, lines) = refusal_with_log(&ctx, || run_err(&ctx, CALL));
+                assert!(
+                    error.contains(&chela_providers::process_group::shutdown_refusal().to_string()),
+                    "{error}"
+                );
+                assert!(
+                    error.ends_with("; spawn budget charge applied, no subagent started"),
+                    "{error}"
+                );
+                logged_once(&error, &lines);
+                assert!(!f.dir.join("argv").exists(), "no child may start");
+            },
+        );
+    }
+
+    /// chela#157 (140.1 + 138.5): shutdown beginning after the spawn kills the child, and
+    /// the refusal must not claim no subagent started; it is logged too.
+    #[test]
+    fn tracking_refusal_says_a_subagent_started_and_was_stopped() {
+        isolated(
+            "tracking_refusal_says_a_subagent_started_and_was_stopped",
+            || {
+                let f = Fixture::new("track-note", "sleep 30");
+                let mut ctx = f.ctx();
+                ctx.budget = Some(Arc::new(ProactiveBudget::new(
+                    crate::budget::Limits::default(),
+                )));
+                chela_policy::process_registry::set_seam_for_tests(Some(Box::new(|point| {
+                    if point == "subagent-spawned" {
+                        chela_providers::process_group::kill_all();
+                    }
+                })));
+                let (error, lines) = refusal_with_log(&ctx, || run_err(&ctx, CALL));
+                chela_policy::process_registry::set_seam_for_tests(None);
+                assert!(
+                    error.contains(
+                        "; spawn budget charge applied, a subagent started and was stopped"
+                    ),
+                    "{error}"
+                );
+                assert!(!error.contains("no subagent started"), "{error}");
+                logged_once(&error, &lines);
+            },
+        );
+    }
+
+    /// chela#157 (138.5): a scratch-dir failure is logged and keeps the charge note.
+    #[test]
+    fn scratch_dir_refusal_is_logged() {
+        isolated("scratch_dir_refusal_is_logged", || {
+            let f = Fixture::new("scratch-log", "exit 0");
+            let mut ctx = f.ctx();
+            ctx.budget = Some(Arc::new(ProactiveBudget::new(
+                crate::budget::Limits::default(),
+            )));
+            // Fresh process: the first scratch dir is number 0; occupy it so creation fails.
+            let taken = std::env::temp_dir().join(format!(
+                "chela-subagent-{}-{}",
+                std::process::id(),
+                SEQ.load(Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&taken).unwrap();
+            let (error, lines) = refusal_with_log(&ctx, || run_err(&ctx, CALL));
+            let _ = std::fs::remove_dir_all(&taken);
+            assert!(error.starts_with("scratch dir:"), "{error}");
+            assert!(
+                error.ends_with("; spawn budget charge applied, no subagent started"),
+                "{error}"
+            );
+            logged_once(&error, &lines);
+        });
     }
 
     /// #520 round 1 (r520a M1): an OS `Interrupted` (EINTR) spawn error during shutdown or a
