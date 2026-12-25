@@ -57,10 +57,9 @@ pub type Ran = Result<String, String>;
 /// #527: the gate request a blocked task waits on: the rows that show it, cleaned, and the dispatch
 /// id and digest that name it to `approve`; or the one row that says why approve is not asked.
 pub type Request = Result<(Vec<String>, (String, Option<String>)), String>;
-const UNREAD: [&str; 2] = [
-    "could not read the request",
-    "not blocked on a gate request",
-];
+const UNREAD: &str = "could not read the request";
+const FREE: &str = "not blocked on a gate request";
+const AGAIN: &str = "; press a to read the request again";
 
 /// #527: whether `s` is `n` lowercase hex digits, as chela prints a dispatch id (32) and a digest (64).
 fn is_hex(s: &str, n: usize) -> bool {
@@ -78,8 +77,9 @@ fn pin<'a>(id: &'a str, sha: Option<&'a str>) -> Option<Vec<&'a str>> {
 /// text is drawn only cleaned, and any shape but the one chela prints is not read (`UNREAD`).
 pub fn request(id: &str, json: &str) -> Request {
     let v: Value = serde_json::from_str(json).unwrap_or_default();
-    let (g, here) = (&v["gate_request"], v["task"]["id"].to_string() == id);
-    let bad = || UNREAD[usize::from(here && g.is_null())].to_string();
+    let (g, task) = (&v["gate_request"], v["task"]["id"].as_u64());
+    let here = task.is_some_and(|n| Ok(n) == id.parse());
+    let bad = || [UNREAD, FREE][usize::from(here && g.is_null())].to_string();
     let raw = |key: &str| g[key].as_str().ok_or_else(bad);
     let text = |key: &str| raw(key).map(field_display);
     let (point, of, why) = (raw("point")?, raw("dispatch_id")?, text("reason")?);
@@ -236,11 +236,8 @@ impl Reads {
     pub fn ask(&mut self, id: &str) -> Option<()> {
         let args = Some(["tasks", "show", id, "--json"]);
         let args = args.filter(|_| is_safe_id(id) && self.asking.is_none())?;
-        let (cmd, stop, of) = (
-            self.chela(args.into_iter()),
-            self.stop.clone(),
-            id.to_string(),
-        );
+        let (cmd, stop) = (self.chela(args.into_iter()), self.stop.clone());
+        let of = id.to_string();
         let read = move || request(&of, &run(cmd, LIMITS, &stop).unwrap_or_default());
         self.asking = Some(Builder::new().spawn(read).ok()?);
         self.asked = Some((id.to_string(), Instant::now(), None));
@@ -284,7 +281,7 @@ impl Reads {
         }
         if self.asking.as_ref().is_some_and(JoinHandle::is_finished) {
             let said = self.asking.take().and_then(|thread| thread.join().ok());
-            let said = (Instant::now(), Some(said.unwrap_or(Err(UNREAD[0].into()))));
+            let said = (Instant::now(), Some(said.unwrap_or(Err(UNREAD.into()))));
             self.asked
                 .iter_mut()
                 .for_each(|a| (a.1, a.2) = said.clone());
@@ -296,7 +293,9 @@ impl Reads {
         self.start(at + crate::panel::TASKS);
         let said = thread.join().unwrap_or(Err("the action broke off".into()));
         let line = |out| field_display(&cut(row_of(&serde_json::json!({ "": out }), "")));
-        let said = said.map_or_else(|why| format!("failed, {why}"), line);
+        // #527: a failed approve may mean another request by now, so its row says what to do next.
+        let again = ["", AGAIN][usize::from(what.starts_with("chela tasks approve "))];
+        let said = said.map_or_else(|why| format!("failed, {why}{again}"), line);
         Some(format!("ran {what}: {said}"))
     }
 }
@@ -1281,7 +1280,12 @@ echo "$(pwd -P)|$*" >> "$0.log"; cat "$0.$1""#;
             assert_eq!(reads.act(at, "x"), Some(()));
             let row = acted(&mut reads);
             let took = start.elapsed();
-            assert!(row.ends_with(": failed, timed out"), "{row}");
+            // #527: only the row of a failed approve says to read the request again.
+            let end = [
+                ": failed, timed out",
+                ": failed, timed out; press a to read the request again",
+            ];
+            assert!(row.ends_with(end[usize::from(at == 0)]), "{row}");
             if at == 5 {
                 assert!(took >= limits.1, "mcp test has the long limit: {took:?}");
             } else {
@@ -1403,7 +1407,7 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         assert_eq!(said(b"", "0", 0), format!("{approve}: "));
         assert_eq!(
             said(b"not shown", "3", 0),
-            format!("{approve}: failed, chela exit status: 3")
+            format!("{approve}: failed, chela exit status: 3; press a to read the request again")
         );
         let much = vec![b'a'; LIMITS.0 + 1];
         assert_eq!(
@@ -1419,7 +1423,7 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
             assert_eq!(
                 acted(&mut none),
                 format!(
-                    "ran chela tasks approve 4 --expect-request {D}: failed, could not start chela"
+                    "ran chela tasks approve 4 --expect-request {D}: failed, could not start chela{AGAIN}"
                 )
             );
         }
@@ -1521,7 +1525,7 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         );
         let unread = Err("could not read the request".to_string());
         // Another task, or no task: never "not blocked", and never a request.
-        for id in ["5", "44", "", "04", "\"4\""] {
+        for id in ["5", "44", "", "4.0", "-4", "x", "\"4\""] {
             assert_eq!(request(id, free), unread, "{id:?}");
             assert_eq!(request(id, &show("4", &gate("dispatch"))), unread, "{id:?}");
         }
@@ -1786,7 +1790,7 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         let want = format!("{}[tasks][show][4][--json]", sub.display());
         assert_eq!(
             log(&dir),
-            [want.clone()],
+            [want],
             "one run, four arguments, in the work folder"
         );
         assert!(

@@ -244,10 +244,8 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
     }
     let room = high.saturating_sub(out.len() + last.len());
     out.extend(lines(rows, panel.selected, width, room));
-    let last = last
-        .into_iter()
-        .map(|row| fit_spans(vec![row], width).into());
-    out.extend(last);
+    let fit = |row| Line::from(fit_spans(vec![row], width));
+    out.extend(last.into_iter().map(fit));
     f.render_widget(Paragraph::new(out).block(block), area);
     count
 }
