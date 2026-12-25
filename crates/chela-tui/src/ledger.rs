@@ -282,10 +282,8 @@ impl Reads {
         }
         if self.asking.as_ref().is_some_and(JoinHandle::is_finished) {
             let said = self.asking.take().and_then(|thread| thread.join().ok());
-            let said = (Instant::now(), Some(said.unwrap_or(Err(UNREAD.into()))));
-            self.asked
-                .iter_mut()
-                .for_each(|a| (a.1, a.2) = said.clone());
+            let said = Some(said.unwrap_or(Err(UNREAD.into())));
+            self.asked = self.asked.take().map(|a| (a.0, Instant::now(), said));
         }
         let free = |at: usize| self.tabs[at].reading.is_none();
         let (what, at, thread) = self
