@@ -75,7 +75,8 @@ pub struct LoadedSecrets {
 /// Refs #541: the `file` secrets plus the provider credentials in `env`. A name counts when the
 /// shared child-env credential list or its prefix family names it AND it ends like a secret, so
 /// never `*_HOME` or `*_BASE_URL`; names compare upper-cased, as Windows reads them. The value
-/// is trimmed as the provider reads it and needs 8 bytes; one that is not UTF-8 is skipped.
+/// is trimmed as the provider reads it and needs 20 bytes: a placeholder key for a local or
+/// proxy endpoint is a short ordinary word, a real provider key is longer. Non-UTF-8 is skipped.
 fn redactor_with_env(
     file: &HashMap<String, String>,
     env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
@@ -84,10 +85,10 @@ fn redactor_with_env(
     let mut known = file.clone();
     for (name, value) in env {
         let name = name.to_string_lossy().to_ascii_uppercase();
-        let listed = KEYS.contains(&&*name) || FAMILY.iter().any(|p| name.starts_with(p));
+        let named = KEYS.contains(&&*name) || FAMILY.iter().any(|p| name.starts_with(p));
         let ends = ["_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD"].map(|e| name.ends_with(e));
         let value = value.to_str().map_or("", str::trim);
-        if listed && ends.contains(&true) && value.len() >= 8 && !known.values().any(|v| v == value)
+        if named && ends.contains(&true) && value.len() >= 20 && !known.values().any(|v| v == value)
         {
             let free = |n: &usize| !known.contains_key(&("env:".repeat(*n) + &name));
             let n = (0..).find(free).unwrap_or(0);
@@ -803,10 +804,11 @@ mod tests {
     use std::ffi::OsString;
 
     /// The secret names of the shared credential list and of its prefix family.
-    const INCLUDED: [&str; 12] = [
+    const INCLUDED: [&str; 13] = [
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_FUTURE_SECRET",
+        "ANTHROPIC_PROXY_PASSWORD",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "TAVILY_API_KEY",
         "BRAVE_SEARCH_API_KEY",
@@ -970,26 +972,99 @@ mod tests {
         assert_eq!(head.redact(&text), text);
     }
 
-    /// An unset, empty, blank or short value adds nothing; 8 bytes is the floor, counted on
-    /// the value trimmed as the provider reads it.
+    /// An unset, empty, blank or short value adds nothing; 20 bytes is the floor, counted in
+    /// bytes on the value trimmed as the provider reads it.
     #[test]
     fn unset_empty_and_short_values_add_nothing() {
         assert!(redactor_with_env(&HashMap::new(), no_env()).is_empty());
-        for value in ["", " ", "\n\t  ", "1234567", "  1234567 \n", "é23456"] {
+        const B19: &str = "1234567890123456789";
+        let padded19 = format!("  {B19} \n");
+        // 18 chars, 19 bytes.
+        let wide19 = format!("\u{e9}{}", &B19[..17]);
+        for value in [
+            "", " ", "\n\t  ", "1234567", "12345678", B19, &padded19, &wide19,
+        ] {
+            assert!(value.trim().len() < 20);
             let head = redactor_with_env(&HashMap::new(), env_of(&[("OPENAI_API_KEY", value)]));
             assert!(head.is_empty(), "{value:?}");
         }
-        let head = redactor_with_env(&HashMap::new(), env_of(&[("OPENAI_API_KEY", "12345678")]));
-        assert_eq!(head.redact("a 12345678 b"), "a [REDACTED:OPENAI_API_KEY] b");
+        const B20: &str = "12345678901234567890";
+        let head = redactor_with_env(&HashMap::new(), env_of(&[("OPENAI_API_KEY", B20)]));
+        assert_eq!(
+            head.redact(&format!("a {B20} b {B19} c")),
+            format!("a [REDACTED:OPENAI_API_KEY] b {B19} c")
+        );
+        // The floor counts bytes: 19 chars that are 20 bytes are registered.
+        let wide20 = format!("\u{e9}{}", &B19[..18]);
+        assert_eq!((wide20.chars().count(), wide20.len()), (19, 20));
+        let wide = redactor_with_env(&HashMap::new(), env_of(&[("OPENAI_API_KEY", &wide20)]));
+        assert_eq!(wide.redact(&wide20), "[REDACTED:OPENAI_API_KEY]");
         let padded = redactor_with_env(
             &HashMap::new(),
-            env_of(&[("GLM_API_KEY", " \tabcd efgh-ijkl\r\n")]),
+            env_of(&[("GLM_API_KEY", " \tabcd efgh-ijkl-mnopq\r\n")]),
         );
-        assert_eq!(padded.max_value_len(), "abcd efgh-ijkl".len());
+        assert_eq!(padded.max_value_len(), 20);
         assert_eq!(
-            padded.redact("x abcd efgh-ijkl y"),
+            padded.redact("x abcd efgh-ijkl-mnopq y"),
             "x [REDACTED:GLM_API_KEY] y"
         );
+    }
+
+    /// A placeholder key for a local or proxy endpoint is an ordinary word and is not
+    /// registered: the word stays in every sink and a text that holds it holds no secret.
+    #[test]
+    fn placeholder_keys_are_not_registered() {
+        const WORDS: [&str; 8] = [
+            "not-needed",
+            "lm-studio",
+            "password",
+            "sk-no-key-required",
+            "anything",
+            "changeme",
+            "placeholder",
+            "dummy-key",
+        ];
+        assert_eq!("sk-no-key-required".len(), 18);
+        let text = format!("that flag is {} here", WORDS.join(" for "));
+        for word in WORDS {
+            let env = INCLUDED.map(|name| (name, word));
+            let head = redactor_with_env(&HashMap::new(), env_of(&env));
+            assert!(head.is_empty(), "{word}");
+            assert!(!head.contains_secret(&text), "{word}");
+            for (sink, out) in sinks(&head, &text, 5) {
+                assert!(out.contains(word), "{word} {sink}: {out}");
+                assert!(!out.contains("[REDACTED:"), "{word} {sink}: {out}");
+            }
+        }
+        // A file secret keeps its own rule: the same word in `secrets.yaml` is masked.
+        let file = redactor_with_env(&file_of(&[("LOCAL_KEY", "lm-studio")]), no_env());
+        assert_eq!(
+            file.redact("for lm-studio users"),
+            "for [REDACTED:LOCAL_KEY] users"
+        );
+    }
+
+    /// Each secret ending counts on its own, under the prefix family and with a 20-byte value.
+    #[test]
+    fn each_secret_ending_is_registered() {
+        for name in [
+            "ANTHROPIC_X_API_KEY",
+            "ANTHROPIC_X_TOKEN",
+            "ANTHROPIC_X_SECRET",
+            "ANTHROPIC_X_PASSWORD",
+            "ANTHROPIC_PASSWORD",
+        ] {
+            let head = redactor_with_env(&HashMap::new(), env_of(&[(name, PLAIN_KEY)]));
+            assert_eq!(head.redact(PLAIN_KEY), format!("[REDACTED:{name}]"));
+        }
+        for name in [
+            "ANTHROPIC_X_PASSWORDS",
+            "ANTHROPIC_PASSWORD_HINT",
+            "ANTHROPIC_X_PASS",
+        ] {
+            let head = redactor_with_env(&HashMap::new(), env_of(&[(name, PLAIN_KEY)]));
+            assert!(head.is_empty(), "{name}");
+        }
     }
 
     /// A value or a name that is not UTF-8 does not panic and adds nothing.
@@ -1003,19 +1078,16 @@ mod tests {
             vec![
                 (
                     OsString::from("OPENAI_API_KEY"),
-                    bad(b"abcdefgh\xff\xfeijklmnop"),
+                    bad(b"abcdefghijkl\xff\xfemnopqrstuvwx"),
                 ),
-                (
-                    OsString::from("ANTHROPIC_API_KEY"),
-                    bad(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff"),
-                ),
+                (OsString::from("ANTHROPIC_API_KEY"), bad(&[0xff; 24])),
                 (
                     bad(b"OPENAI_API_KEY\xff"),
-                    OsString::from("a-fine-value-0123"),
+                    OsString::from("a-fine-value-0123456789"),
                 ),
                 (
                     bad(b"\xffOPENAI_API_KEY"),
-                    OsString::from("a-fine-value-4567"),
+                    OsString::from("a-fine-value-4567890123"),
                 ),
             ],
         );
@@ -1025,15 +1097,18 @@ mod tests {
             vec![
                 (
                     OsString::from("OPENAI_API_KEY"),
-                    bad(b"\xc3\x28-not-utf8-value"),
+                    bad(b"\xc3\x28-not-a-utf8-value-0123"),
                 ),
                 (
                     OsString::from("GLM_API_KEY"),
-                    OsString::from("a-good-value-89"),
+                    OsString::from("a-good-value-89abcdef"),
                 ),
             ],
         );
-        assert_eq!(kept.redact("a-good-value-89"), "[REDACTED:GLM_API_KEY]");
+        assert_eq!(
+            kept.redact("a-good-value-89abcdef"),
+            "[REDACTED:GLM_API_KEY]"
+        );
     }
 
     /// A file secret is never lost to the environment: same name and another value keeps
@@ -1067,24 +1142,25 @@ mod tests {
         let twice = redactor_with_env(
             &HashMap::new(),
             env_of(&[
-                ("ANTHROPIC_API_KEY", "one-value-two-names"),
-                ("ANTHROPIC_AUTH_TOKEN", "one-value-two-names"),
+                ("ANTHROPIC_API_KEY", "one-value-two-names-x"),
+                ("ANTHROPIC_AUTH_TOKEN", "one-value-two-names-x"),
             ]),
         );
-        assert_eq!(twice.max_value_len(), 19);
+        assert_eq!(twice.max_value_len(), 21);
         assert!(twice
-            .redact("one-value-two-names")
+            .redact("one-value-two-names-x")
             .starts_with("[REDACTED:ANTHROPIC_A"));
         // A label is never taken twice: names that differ in case only, each with its value.
         let cased = redactor_with_env(
             &file_of(&[("GLM_API_KEY", "value-of-the-file-0")]),
             env_of(&[
-                ("GLM_API_KEY", "value-of-the-env-1"),
-                ("glm_api_key", "value-of-the-env-2"),
-                ("Glm_Api_Key", "value-of-the-env-3"),
+                ("GLM_API_KEY", "value-of-the-env-no-1"),
+                ("glm_api_key", "value-of-the-env-no-2"),
+                ("Glm_Api_Key", "value-of-the-env-no-3"),
             ]),
         );
-        let all = "value-of-the-file-0 value-of-the-env-1 value-of-the-env-2 value-of-the-env-3";
+        let all =
+            "value-of-the-file-0 value-of-the-env-no-1 value-of-the-env-no-2 value-of-the-env-no-3";
         let masked = cased.redact(all);
         assert!(!masked.contains("value-of"), "{masked}");
         assert!(
@@ -1094,10 +1170,10 @@ mod tests {
         // Windows reads names without case; the name is compared and shown upper-cased.
         let lower = redactor_with_env(
             &HashMap::new(),
-            env_of(&[("OpenAI_Api_Key", "mixed-case-name-1")]),
+            env_of(&[("OpenAI_Api_Key", "mixed-case-name-0001")]),
         );
         assert_eq!(
-            lower.redact("mixed-case-name-1"),
+            lower.redact("mixed-case-name-0001"),
             "[REDACTED:OPENAI_API_KEY]"
         );
     }
@@ -1375,13 +1451,13 @@ mod tests {
             &[64, 1024, 2000]
         };
         let lens: &[usize] = if big {
-            &[8, 9, 16, 24, 40, 64, 200, 900]
+            &[20, 21, 24, 40, 64, 96, 200, 900]
         } else {
-            &[8, 9, 16, 24, 40, 64]
+            &[20, 21, 24, 40, 64, 96]
         };
         let mut rng = Rng(seed);
         for case in 0..cases {
-            // The env key: a shape no scrubber knows, or one it knows; short to very long.
+            // The env key: a shape no scrubber knows, or one it knows; the 20-byte floor to very long.
             let len = lens[rng.below(lens.len())];
             let random = rng.word(len);
             let env_key = match rng.below(4) {
