@@ -1304,13 +1304,14 @@ fn live_command(bin: &str, extra: &[String]) -> Command {
 }
 
 /// What the start arguments say about the session, `(allow_all, sandboxed)`: the red
-/// strip mark, and whether the closing hint may still suggest `--sandbox`. A replay
-/// starts no chela, so neither holds.
+/// strip mark, and whether the closing hint may still suggest `--sandbox` (#465: not after a
+/// confining last `--sandbox`). A replay starts no chela, so neither holds.
+#[rustfmt::skip] // one line: chela-tui crate LOC budget
 fn start_flags(mode: &Mode) -> (bool, bool) {
     match mode {
         Mode::Live(extra) => (
             passes_allow_all(extra),
-            extra.iter().any(|a| a == "--sandbox"),
+            matches!(last_value(extra, "--sandbox").map(String::as_str), Some("read-only" | "workspace-write")),
         ),
         Mode::Replay(..) => (false, false),
     }
@@ -4087,6 +4088,10 @@ mod tests {
             (true, true)
         );
         assert_eq!(live(&["--model", "--sandbox-ish"]), (false, false));
+        // chela#465: `danger-full-access` confines nothing, so the hint may still suggest a sandbox.
+        assert_eq!(live(&["--sandbox", "danger-full-access"]), (false, false));
+        let last = ["--sandbox", "read-only", "--sandbox", "danger-full-access"];
+        assert_eq!(live(&last), (false, false));
         assert_eq!(live(&[]), (false, false));
         assert_eq!(start_flags(&Mode::Replay("f".into(), 0)), (false, false));
         // End to end from the command line, as `main` does it.
@@ -4357,6 +4362,23 @@ mod queue_tests {
             let rows = pending_text(&app);
             assert_eq!(rows.len(), 2, "{rows:?}");
             assert_eq!(rows[1].trim(), want, "{rows:?}");
+        }
+        // Round 2: `chela-tui --sandbox danger-full-access` (argv, as `run` reads it) keeps the
+        // working advice, as on main; `--sandbox workspace-write` still gets none.
+        for (flag, want) in [
+            ("danger-full-access", "denied by policy. Start again with: chela-tui --model m --sandbox workspace-write"),
+            ("workspace-write", "denied by policy, although this session ran in a sandbox — see /help for the other restart option"),
+        ] {
+            let mut app = new_app(true);
+            app.sandboxed = start_flags(&Mode::Live(vec!["--sandbox".into(), flag.into()])).1;
+            let start = serde_json::json!({"type":"process_start","model":"m","sandbox":flag});
+            for event in [start, serde_json::json!({"type":"process_end","exit_code":2})] {
+                on_line(&mut app, &event.to_string(), 80);
+            }
+            app.pending.clear();
+            on_closed(&mut app, "gone".into());
+            let rows = pending_text(&app);
+            assert_eq!(rows[1].trim(), want, "{flag}: {rows:?}");
         }
     }
 

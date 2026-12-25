@@ -170,7 +170,8 @@ Set `sandbox.preset` in `config.json`, for example `{"sandbox":{"preset":"worksp
 The `--sandbox` flag overrides this setting. The available presets are `read-only`,
 `workspace-write`, and `danger-full-access`. Without the setting a run has no preset, with one
 exception: a terminal chat (the plain prompt on a terminal, or `chela-tui`) that finds a credential
-and is given no `--sandbox` and no `--policy` runs under `workspace-write` (chela#465). It says so
+and is given no `--sandbox`, no `--policy` and no gh token file (`sandbox.gh_token_file` or
+`--gh-token-file`) runs under `workspace-write` (chela#465). It says so
 in one start-up line (`this chat runs sandboxed (workspace-write): …`), and `process_start`
 carries `"sandbox":"workspace-write","sandbox_default":true`. Commands may then write only inside
 the work folder, and on macOS they have no network and cannot read the home directory outside

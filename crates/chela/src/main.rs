@@ -5566,13 +5566,14 @@ fn sandbox_preset(o: &CommonOptions, config: &chela_kernel::ChelaConfig) -> Opti
 
 /// chela#465: `workspace-write` for a terminal chat (the plain REPL with a terminal on stdin and
 /// stdout and text output, or a chela-tui child: `CHELA_TERMINAL_CHAT=1`; no framed input, not
-/// unattended) with credentials and no `--sandbox`, `--policy` or `sandbox.preset`. Like a config
-/// preset: `/orchestrate` stays on.
+/// unattended) with credentials and no `--sandbox`, `--policy`, `sandbox.preset` or gh token file
+/// (its read fails per call). Like a config preset: `/orchestrate` stays on.
 #[rustfmt::skip] // compact: chela crate LOC budget
-fn default_sandbox(o: &CommonOptions, interactive: bool, ttys: bool, marker: Option<&str>, has_credentials: bool, config: Option<SandboxPreset>) -> Option<SandboxPreset> {
+fn default_sandbox(o: &CommonOptions, interactive: bool, ttys: bool, marker: Option<&str>, has_credentials: bool, config: Option<SandboxPreset>, gh_token_file: bool) -> Option<SandboxPreset> {
     let terminal = ttys && o.output_format == OutputFormat::Text;
     let chat = interactive && o.input_format.is_none() && o.unattended_idle_min.is_none() && (terminal || marker == Some("1"));
-    (chat && has_credentials && o.sandbox_preset.or(config).is_none() && o.policy.is_none()).then_some(SandboxPreset::WorkspaceWrite)
+    let chosen = o.sandbox_preset.or(config).is_some() || o.policy.is_some() || gh_token_file;
+    (chat && has_credentials && !chosen).then_some(SandboxPreset::WorkspaceWrite)
 }
 
 fn sandbox_default_line(macos: bool) -> String {
@@ -5593,7 +5594,7 @@ const TMUX_REFUSED: &str = "sandbox.tmux socket refused";
 fn sandbox_reason_words(note: &str) -> Option<&'static str> {
     #[rustfmt::skip] // one pair a line: chela crate LOC budget
     const WORDS: [(&str, &str); 7] = [
-        (TMUX_REFUSED, "the sandbox.tmux socket cannot be granted here"),
+        (TMUX_REFUSED, "the tmux socket grant cannot be given here"),
         ("requires filesystem confinement", "filesystem confinement is not available here"),
         ("secrets config failed to load", "the secrets config failed to load"),
         ("HOME unset or not absolute", "HOME is unset or not absolute"),
@@ -6964,7 +6965,7 @@ fn build_runtime_with_emitter(
         }
     };
     #[rustfmt::skip] // compact: chela crate LOC budget
-    let mut default = default_sandbox(&options, interactive, std::io::stdin().is_terminal() && std::io::stdout().is_terminal(), std::env::var("CHELA_TERMINAL_CHAT").ok().as_deref(), has_credentials, config.sandbox_preset());
+    let mut default = default_sandbox(&options, interactive, std::io::stdin().is_terminal() && std::io::stdout().is_terminal(), std::env::var("CHELA_TERMINAL_CHAT").ok().as_deref(), has_credentials, config.sandbox_preset(), sandbox_gh.token_file.is_some());
     // chela#465: the tmux check of an explicit preset (`resolve_sandbox`); a socket it refuses drops the default.
     let tmux_check = default.and(sandbox_tmux.socket.as_deref()).map(|path| {
         chela_tools::sandbox::validate_tmux_socket(
@@ -27233,7 +27234,7 @@ mod sandbox_default_465 {
                     if framed {
                         o.input_format = Some(InputFormat::StreamJson);
                     }
-                    let got = default_sandbox(&o, interactive, ttys, marker, creds, config);
+                    let got = default_sandbox(&o, interactive, ttys, marker, creds, config, false);
                     let want = (chat && creds && chooser == "nothing")
                         .then_some(ww)
                         .flatten();
@@ -27243,42 +27244,66 @@ mod sandbox_default_465 {
         }
         // Pinned rows, so the table above cannot pass by a shared mistake.
         let o = opts(&[]);
-        assert_eq!(default_sandbox(&o, true, true, None, true, None), ww);
-        assert_eq!(default_sandbox(&o, true, false, Some("1"), true, None), ww);
-        assert_eq!(default_sandbox(&o, true, false, None, true, None), None);
+        assert_eq!(default_sandbox(&o, true, true, None, true, None, false), ww);
         assert_eq!(
-            default_sandbox(&o, false, true, Some("1"), true, None),
-            None
-        );
-        assert_eq!(default_sandbox(&o, true, true, None, false, None), None);
-        // Round 1: stream-json on a terminal is a terminal chat only through the TUI marker.
-        let json = opts(&["--output-format", "stream-json"]);
-        assert_eq!(default_sandbox(&json, true, true, None, true, None), None);
-        assert_eq!(
-            default_sandbox(&json, true, true, Some("0"), true, None),
-            None
-        );
-        assert_eq!(
-            default_sandbox(&json, true, true, Some("1"), true, None),
+            default_sandbox(&o, true, false, Some("1"), true, None, false),
             ww
         );
         assert_eq!(
-            default_sandbox(&json, true, false, Some("1"), true, None),
+            default_sandbox(&o, true, false, None, true, None, false),
+            None
+        );
+        assert_eq!(
+            default_sandbox(&o, false, true, Some("1"), true, None, false),
+            None
+        );
+        assert_eq!(
+            default_sandbox(&o, true, true, None, false, None, false),
+            None
+        );
+        // Round 1: stream-json on a terminal is a terminal chat only through the TUI marker.
+        let json = opts(&["--output-format", "stream-json"]);
+        assert_eq!(
+            default_sandbox(&json, true, true, None, true, None, false),
+            None
+        );
+        assert_eq!(
+            default_sandbox(&json, true, true, Some("0"), true, None, false),
+            None
+        );
+        assert_eq!(
+            default_sandbox(&json, true, true, Some("1"), true, None, false),
+            ww
+        );
+        assert_eq!(
+            default_sandbox(&json, true, false, Some("1"), true, None, false),
             ww
         );
         // `--proactive --unattended`: nobody watches, so no default (today's run); attended
         // `--proactive` keeps it.
         let unattended = opts(&["--proactive", "--unattended"]);
         assert_eq!(
-            default_sandbox(&unattended, true, true, None, true, None),
+            default_sandbox(&unattended, true, true, None, true, None, false),
             None
         );
         assert_eq!(
-            default_sandbox(&unattended, true, false, Some("1"), true, None),
+            default_sandbox(&unattended, true, false, Some("1"), true, None, false),
+            None
+        );
+        // Round 2: a gh token file (config or `--gh-token-file`) is a sandbox choice: no default.
+        assert_eq!(
+            default_sandbox(&o, true, true, None, true, None, true),
+            None
+        );
+        assert_eq!(
+            default_sandbox(&o, true, false, Some("1"), true, None, true),
             None
         );
         let attended = opts(&["--proactive"]);
-        assert_eq!(default_sandbox(&attended, true, true, None, true, None), ww);
+        assert_eq!(
+            default_sandbox(&attended, true, true, None, true, None, false),
+            ww
+        );
     }
 
     /// Round 1: a config `sandbox.tmux` socket that fails the start-up check of an explicit preset
@@ -27287,7 +27312,7 @@ mod sandbox_default_465 {
     fn a_default_dropped_for_the_tmux_socket_says_so_in_fixed_words() {
         assert_eq!(
             super::sandbox_reason_words(super::TMUX_REFUSED),
-            Some("the sandbox.tmux socket cannot be granted here")
+            Some("the tmux socket grant cannot be given here")
         );
         let msg = bash_unavailable_notice(
             false,
@@ -27300,7 +27325,7 @@ mod sandbox_default_465 {
         .expect("notice");
         assert_eq!(
             msg,
-            format!("{BASH_OFF} Could not start the sandbox: the sandbox.tmux socket cannot be granted here.")
+            format!("{BASH_OFF} Could not start the sandbox: the tmux socket grant cannot be given here.")
         );
     }
 

@@ -58,6 +58,17 @@ fn pty_run_typed(
         )
     };
     assert_eq!(rc, 0, "openpty failed");
+    if !typed.is_empty() {
+        // No echo of the typed line: Linux writes a deferred echo into the child's output,
+        // which can split one of its lines (a stream-json event then no longer parses).
+        // SAFETY: `s` is the fresh slave fd; `t` is fully written by tcgetattr before use.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(s, &mut t), 0, "tcgetattr");
+            t.c_lflag &= !libc::ECHO;
+            assert_eq!(libc::tcsetattr(s, libc::TCSANOW, &t), 0, "tcsetattr");
+        }
+    }
     for fd in [m, s] {
         // SAFETY: fd is a fresh openpty fd; the child gets only the copy made for it below.
         assert_eq!(
@@ -1037,8 +1048,10 @@ mod bash_notice {
         let start = start(&events);
         let text = String::from_utf8_lossy(&out.stdout);
         if start["confinement_active"] != true {
-            // A host that cannot confine drops the default: covered by the drop tests.
+            // A host that cannot confine drops the default (the drop tests cover that); say so,
+            // so a skipped pin is visible in the test output.
             assert!(start.get("sandbox").is_none(), "{start}");
+            eprintln!("SKIP a_defaulted_chat_confines_the_bash_it_runs: this host cannot confine bash (confinement_active false), so the default was dropped");
             return;
         }
         assert_eq!(start["sandbox_default"], true, "{start}");
@@ -1101,8 +1114,36 @@ mod bash_notice {
         assert_eq!(start["confinement_active"], false, "{start}");
         let found = notices(&events);
         assert_eq!(found.len(), 1, "{events:#?}");
-        let why = "the sandbox.tmux socket cannot be granted here";
+        let why = "the tmux socket grant cannot be given here";
         assert_eq!(found[0]["message"], format!("{OFF} {COULD_NOT}: {why}."));
+        s.assert_no_secret(&out);
+    }
+
+    /// Round 2: a config `sandbox.gh_token_file` is a sandbox choice, so no default is chosen:
+    /// an unreadable token file cannot fail every bash call of a defaulted chat. Today's run.
+    #[test]
+    fn a_configured_gh_token_file_keeps_the_default_off() {
+        let s = Sandbox::new();
+        let config = s.path("home/.chela");
+        private(&config);
+        let token = s.path("tmp/no-such-dir/gh-token");
+        let body = serde_json::json!({"sandbox": {"gh_token_file": token}}).to_string();
+        std::fs::write(config.join("config.json"), body).unwrap();
+        let out = s
+            .command(&CHAT_JSON, true)
+            .env(MARKER, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let events = events(&out);
+        assert!(defaults(&events).is_empty(), "{events:#?}");
+        let start = start(&events);
+        assert!(start.get("sandbox").is_none(), "{start}");
+        assert_eq!(start["confinement_active"], false, "{start}");
+        assert_eq!(start["bash"], "off", "{start}");
+        let found = notices(&events);
+        assert_eq!(found.len(), 1, "{events:#?}");
+        assert_eq!(found[0]["message"], format!("{OFF} {TURN_ON}"));
         s.assert_no_secret(&out);
     }
 }

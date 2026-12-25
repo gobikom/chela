@@ -603,7 +603,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     `--sandbox`, else `sandbox.preset`, else the terminal-chat default; `sandbox_default: true`
     (omitted when false) marks the default, which applies only to a plain REPL on a terminal
     (text output) or a chela-tui child (`CHELA_TERMINAL_CHAT=1`), never `--unattended`, with
-    credentials and no `--sandbox`, `--policy` or config preset, and only when confinement is
+    credentials and no `--sandbox`, `--policy`, config preset or gh token file, and only when confinement is
     active and a configured `sandbox.tmux` socket passes the start-up check (otherwise it is
     dropped and neither key is written). One helper resolves the preset for the executor, `resolve_sandbox` and the
     sub-agent ceiling; `/orchestrate` treats the default like a config preset (not restricted).
