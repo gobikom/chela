@@ -130,6 +130,8 @@ pub fn run(mut cmd: Command, max: (usize, Duration), stop: &AtomicBool) -> Ran {
     let _ = Builder::new().spawn(move || {
         let mut bytes = Vec::new();
         let _ = err.by_ref().take(ERR).read_to_end(&mut bytes);
+        let cut = bytes.len() as u64 == ERR; // #561: its last line may be cut, a key in it short of
+        while cut && bytes.pop().is_some_and(|b| b != b'\n') {} // the scrubber's run: never read
         let _ = etx.send(bytes);
         let _ = std::io::copy(&mut err, &mut std::io::sink()); // so chela never waits or fails on it
     });
@@ -1667,16 +1669,17 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         assert_eq!(got.unwrap(), "[]\n");
         assert!(took < Duration::from_secs(10), "{took:?}");
         let (got, took) = sh(&format!("{much}; exit 1"), quick);
-        assert_eq!(
-            got.unwrap_err(),
-            format!("chela exit status: 1: {}", "e".repeat(200))
-        );
+        // #561: a line cut by the bound is never looked at, so here there is no line with text.
+        assert_eq!(got.unwrap_err(), "chela exit status: 1");
         assert!(took < Duration::from_secs(10), "{took:?}");
         // A line that starts after the first `ERR` bytes is not looked at.
         let late = "head -c 4096 /dev/zero | tr '\\0' '\\n' >&2; echo late >&2; exit 1";
         assert_eq!(failed(late), "chela exit status: 1");
-        let last = "head -c 4092 /dev/zero | tr '\\0' '\\n' >&2; echo late >&2; exit 1";
+        // #561: a line whose break is byte `ERR` is whole and kept; one byte later it may be cut.
+        let last = "head -c 4091 /dev/zero | tr '\\0' '\\n' >&2; echo late >&2; exit 1";
         assert_eq!(failed(last), "chela exit status: 1: late");
+        let last = "head -c 4092 /dev/zero | tr '\\0' '\\n' >&2; echo late >&2; exit 1";
+        assert_eq!(failed(last), "chela exit status: 1");
         // The limits of the read are the old ones: too much printed, or too long, says so only.
         let (got, took) = sh(&format!("{much}; head -c 1001 /dev/zero; exit 1"), quick);
         assert_eq!(got.unwrap_err(), "too much output");
@@ -1701,6 +1704,71 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
             took >= Duration::from_secs(1) && took < Duration::from_secs(4),
             "{took:?}"
         );
+    }
+
+    /// #561: a key that the bound of the error output cuts is never shown in part, at every
+    /// split of it across byte `ERR`; a whole line before the bound and what chela printed still are.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_cut_by_the_error_bound_is_never_shown_in_part() {
+        let quick = (1000, Duration::from_secs(20));
+        let failed = |script: &str| sh(script, quick).0.unwrap_err();
+        let body = "Q7wZ3kR9mX2pL5vN8tY4hB6cJ1fD0gS";
+        let keys = [
+            format!("sk-{body}"),
+            format!("sk-ant-api03-{body}"),
+            format!("ghp_{body}abcde"),
+            format!("github_pat_{body}"),
+            format!("glpat-{body}"),
+            format!("xoxb-1234567890-{body}"),
+            format!("Bearer {body}"),
+        ];
+        let pad = |n: usize| format!("head -c {n} /dev/zero | tr '\\0' '\\n' >&2");
+        for key in &keys {
+            for k in 1..=key.len() {
+                let at = 4096 - k; // the key's first `k` bytes are kept, the rest is past the bound
+                let script = format!("{}; printf '%s\\n' '{key}' >&2; exit 1", pad(at));
+                assert_eq!(failed(&script), "chela exit status: 1", "{key} at {k}");
+            }
+        }
+        let script = |head: &str| {
+            let key = &keys[2];
+            let early = format!("echo early >&2; {}", pad(4096 - 6 - 10));
+            format!("{head}{early}; printf '%s\\n' '{key}' >&2; exit 1")
+        };
+        assert_eq!(failed(&script("")), "chela exit status: 1: early");
+        assert_eq!(failed(&script("echo out; ")), "chela exit status: 1: out");
+        let much = "head -c 8388608 /dev/zero | tr '\\0' 'e' >&2";
+        assert_eq!(
+            failed(&format!("echo out; {much}; exit 1")),
+            "chela exit status: 1: out"
+        );
+        // What chela printed without a line end never joins its error output.
+        let glued = "printf out; echo ' glued' >&2; exit 1";
+        assert_eq!(failed(glued), "chela exit status: 1: out");
+    }
+
+    /// #561 (pins asked by the reviews of #527): the mask is made before the cut at 200
+    /// characters; only a failed exit waits for the error output.
+    #[cfg(unix)]
+    #[test]
+    fn the_mask_comes_before_the_cut_and_only_a_failure_waits() {
+        let key = format!("ghp_{}", "A".repeat(36));
+        let line = format!("{} {key}", "x".repeat(190));
+        let why = reason(line.as_bytes());
+        assert_eq!(why, format!(": {} [REDACTED", "x".repeat(190)));
+        let held = "sleep 5 >/dev/null & ";
+        let quick = (1000, Duration::from_secs(20));
+        let (got, took) = sh(&format!("{held}echo '[]'"), quick);
+        assert_eq!(got.unwrap(), "[]\n");
+        assert!(took < Duration::from_millis(900), "{took:?}");
+        let (got, took) = sh(&format!("{held}head -c 1001 /dev/zero; exit 1"), quick);
+        assert_eq!(got.unwrap_err(), "too much output");
+        assert!(took < Duration::from_millis(900), "{took:?}");
+        let short = (1000, Duration::from_millis(200));
+        let (got, took) = sh(&format!("{held}exec sleep 5"), short);
+        assert_eq!(got.unwrap_err(), "timed out");
+        assert!(took < Duration::from_millis(1100), "{took:?}");
     }
 
     /// #527: the row of a failed action and the answer of a failed read end in chela's own
