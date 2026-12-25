@@ -997,19 +997,21 @@ fn run_ping_reply(
         ping.caller, input.message
     );
     let written = confinement
-        .map_or(Err(file_ops::NO_CONFINEMENT), ConfinementContext::mailbox)
+        .map_or_else(
+            || Err(file_ops::NO_CONFINEMENT.to_owned()),
+            ConfinementContext::mailbox_checked,
+        )
         .map_err(|cause| ReplyNotWritten {
-            word: "not written",
-            kind: "no-mailbox-root",
+            kind: chela_kernel::RefusalKind::NoMailboxRoot,
             message: format!(
                 "ping_reply is unavailable: {}",
-                chela_kernel::no_mailbox_root(cause)
+                chela_kernel::no_mailbox_root(&cause)
             ),
         })
-        .and_then(|root| write_mailbox_reply(root, &ping.reply_path, &prefixed));
+        .and_then(|root| write_mailbox_reply(&root, &ping.reply_path, &prefixed));
     let outcome = match &written {
         Ok(_) => String::from("written"),
-        Err(not) => format!("{} ({})", not.word, not.kind),
+        Err(not) => format!("{} ({})", not.kind.word(), not.kind),
     };
 
     // tmux inject is best-effort BY DESIGN beside a written file: the file is the durable
@@ -1057,49 +1059,44 @@ fn no_file_written(tmux_result: &str) -> String {
 fn inject_line(prefixed: &str, written: &Result<String, ReplyNotWritten>) -> String {
     match written {
         Ok(_) => prefixed.to_string(),
-        Err(not) => format!("{prefixed} reply-file: {} ({})", not.word, not.kind),
+        Err(not) => format!("{prefixed} reply-file: {} ({})", not.kind.word(), not.kind),
     }
 }
 
-/// chela#131 A1: a `ping_reply` file that was not written. `word` and `kind` are what the
-/// pinger's inject names (`reply-file: <word> (<kind>)`); `message` is the model's error.
+/// chela#131 A1: a `ping_reply` file that was not written. The `kind` (and its word, chela#166
+/// 155.T2) is what the pinger's inject names (`reply-file: <word> (<kind>)`); `message` is
+/// the model's error.
 #[derive(Debug)]
 struct ReplyNotWritten {
-    word: &'static str,
-    kind: &'static str,
+    kind: chela_kernel::RefusalKind,
     message: String,
 }
 
 /// chela#131 v3 (C5): write `<reply_path>/reply.md` inside the mailbox root only. Returns the
 /// path written, relative to the mailbox (`ping-reply/<caller>/<uuid>/reply.md`).
 fn write_mailbox_reply(
-    mailbox_root: &std::path::Path,
+    mailbox_root: &chela_kernel::MailboxRoot,
     reply_path: &str,
     text: &str,
 ) -> Result<String, ReplyNotWritten> {
-    let not = |word, kind, why: String| ReplyNotWritten {
-        word,
+    let not = |kind: chela_kernel::RefusalKind, why: String| ReplyNotWritten {
         kind,
-        message: format!("write reply file: {word} — {why}"),
+        message: format!("write reply file: {} — {why}", kind.word()),
     };
     // chela#41: the file tools' fail-closed gate, as the shared resolver applies it.
     if let Err(error) = crate::user_read::session_root_check() {
-        let kind = chela_kernel::refused_io_kind(&error).unwrap_or("io");
-        return Err(not(
-            chela_kernel::refusal_word(kind),
-            kind,
-            error.to_string(),
-        ));
+        let kind = chela_kernel::refused_io_kind(&error).unwrap_or(chela_kernel::RefusalKind::Io);
+        return Err(not(kind, error.to_string()));
     }
     // chela#131 A1 (M7): a root deleted mid-session is named, never re-created.
-    if let Some(missing) = chela_kernel::mailbox_root_missing(mailbox_root) {
-        return Err(not("not written", "mailbox-missing", missing));
+    if let Some(missing) = chela_kernel::mailbox_root_missing(mailbox_root.as_path()) {
+        return Err(not(chela_kernel::RefusalKind::MailboxMissing, missing));
     }
     // chela#166 (R1 B-M1, B-M2): the callback's own path checks and write — one authority
     // for the contract (absolute, no `..`, inside, `<caller>/<id>` deep, no symlinked
     // component, `O_NOFOLLOW` walk, no-replace publish) and for the refusal kinds.
     chela_kernel::write_ping_reply(reply_path, mailbox_root, text)
-        .map_err(|(kind, why)| not(chela_kernel::refusal_word(kind), kind, why))
+        .map_err(|(kind, why)| not(kind, why))
 }
 
 /// chela#1216: a tmux command that could not run keeps its `io::ErrorKind`.
@@ -10590,14 +10587,30 @@ mod tests {
                 Ok("ping-reply/psak/u/reply.md".into());
             assert_eq!(crate::inject_line(prefixed, &written), prefixed);
             let refused: Result<String, crate::ReplyNotWritten> = Err(crate::ReplyNotWritten {
-                word: "refused",
-                kind: "outside-mailbox",
+                kind: chela_kernel::RefusalKind::OutsideMailbox,
                 message: String::new(),
             });
             assert_eq!(
                 crate::inject_line(prefixed, &refused),
                 "[Reply from a2 | re: psak] PR created: #42 reply-file: refused (outside-mailbox)"
             );
+            // chela#166 (155.T2) pin: the word follows the kind, not a fixed `refused`.
+            for (kind, shown) in [
+                (
+                    chela_kernel::RefusalKind::NoMailboxRoot,
+                    "not written (no-mailbox-root)",
+                ),
+                (chela_kernel::RefusalKind::Io, "failed (io)"),
+            ] {
+                let not: Result<String, crate::ReplyNotWritten> = Err(crate::ReplyNotWritten {
+                    kind,
+                    message: String::new(),
+                });
+                assert_eq!(
+                    crate::inject_line(prefixed, &not),
+                    format!("{prefixed} reply-file: {shown}")
+                );
+            }
         }
 
         /// chela#1307 B for `ping_reply`: the pane gets one line; the file keeps the text.
