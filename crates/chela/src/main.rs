@@ -340,35 +340,33 @@ fn select_mcp_servers(
     }
 }
 
-/// chela#157 item 248: a stdio server whose command launches an agent CLI, not allowlisted
-/// with `allow_agent_launch: true`. Such a server is an agent launch: no sub-agent gets it.
-fn agent_mcp_server_denied(entry: &chela_kernel::config::McpServerEntry) -> bool {
-    !entry.allow_agent_launch
-        && (entry.command.as_deref())
-            .is_some_and(|command| chela_policy::mcp_server_is_agent_launch(command, &entry.args))
+/// chela#157 item 248: a supervised child: a sub-agent (`CHELA_SUBAGENT`), a ledger worker
+/// (`ledger-` parent call id) or an orchestrate/supervise worker (`CHELA_MCP_CHILD`).
+fn mcp_child_process(subagent: bool) -> bool {
+    subagent
+        || parent_call_id().is_some_and(|id| id.starts_with(chela_kernel::LEDGER_CALL_ID_PREFIX))
+        || std::env::var_os(chela_policy::child_env::MCP_CHILD_ENV).is_some()
 }
 
-/// The servers this process starts: [`select_mcp_servers`], minus denied agent servers
-/// ([`agent_mcp_server_denied`]) when it is a sub-agent or ledger-supervised child.
-fn startup_mcp_servers(
+/// chela#157 item 248: the MCP servers this process may start by ANY path (`--mcp`, autoload,
+/// `memory_servers`, `--recall`): all of them for the operator's own session, only those with
+/// `allow_in_children: true` in a supervised child.
+fn process_mcp_servers(
     all: &std::collections::HashMap<String, chela_kernel::config::McpServerEntry>,
-    allowlist: Option<&[String]>,
     child: bool,
 ) -> std::collections::HashMap<String, chela_kernel::config::McpServerEntry> {
-    let mut servers = select_mcp_servers(all, allowlist);
-    let mut denied: Vec<String> = (servers.iter())
-        .filter(|(_, entry)| child && agent_mcp_server_denied(entry))
-        .map(|(name, _)| name.clone())
-        .collect();
-    denied.sort_unstable();
-    if !denied.is_empty() {
-        servers.retain(|name, _| !denied.contains(name));
+    let (kept, mut skipped): (Vec<_>, Vec<_>) = (all.iter())
+        .map(|(name, entry)| (name.clone(), entry.clone()))
+        .partition(|(_, entry)| !child || entry.allow_in_children);
+    skipped.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if !skipped.is_empty() {
+        let names: Vec<&str> = skipped.iter().map(|(name, _)| name.as_str()).collect();
         eprintln!(
-            "[mcp] skipped (agent launch, not allow_agent_launch): {}",
-            denied.join(", ")
+            "[mcp] child: skipped (no allow_in_children): {}",
+            names.join(", ")
         );
     }
-    servers
+    kept.into_iter().collect()
 }
 
 /// Close every fd >= 3 inherited from the parent (chela#832) — the literal
@@ -4631,16 +4629,17 @@ fn subagent_ceiling(
             options.trusted_paths.len()
         ));
     }
-    // chela#157 item 248: a denied agent server's `mcp__<server>__*` tools never reach a child.
-    let denied: Vec<String> = (config.mcp_servers().iter())
-        .filter(|(_, entry)| agent_mcp_server_denied(entry))
-        .map(|(name, _)| format!("mcp__{name}__"))
-        .collect();
+    // chela#157 item 248: a child is offered an `mcp__<server>__*` tool only from a server with
+    // `allow_in_children: true`; every other MCP-shaped name is dropped.
+    let child_tool = |tool: &String| {
+        tool.strip_prefix("mcp__").is_none_or(|rest| {
+            rest.split_once("__")
+                .and_then(|(server, _)| config.mcp_servers().get(server))
+                .is_some_and(|entry| entry.allow_in_children)
+        })
+    };
     let caps = chela_kernel::capability::Capabilities {
-        tools: (allowed.iter())
-            .filter(|tool| !denied.iter().any(|prefix| tool.starts_with(prefix)))
-            .cloned()
-            .collect(),
+        tools: allowed.iter().filter(|t| child_tool(t)).cloned().collect(),
         policy: [PolicyLevel::AllowAll, PolicyLevel::Headless]
             [usize::from(policy == PolicyChoice::Headless)],
         policy_explicit: options.policy.is_some(),
@@ -6754,11 +6753,9 @@ fn build_runtime_with_emitter(
     }
 
     // MCP server startup
-    let all_mcp_servers = config.mcp_servers();
-    let mcp_child = subagent
-        || parent_call_id().is_some_and(|id| id.starts_with(chela_kernel::LEDGER_CALL_ID_PREFIX));
-    let mcp_servers =
-        startup_mcp_servers(all_mcp_servers, options.mcp_allowlist.as_deref(), mcp_child);
+    // chela#157 item 248: the one filtered map both startup paths below read.
+    let all_mcp_servers = &process_mcp_servers(config.mcp_servers(), mcp_child_process(subagent));
+    let mcp_servers = select_mcp_servers(all_mcp_servers, options.mcp_allowlist.as_deref());
     let mcp_servers = &mcp_servers;
     let mut mcp_server_count: usize = 0;
     let (mcp_registry, extra_tools) = if !mcp_servers.is_empty() {
@@ -25159,7 +25156,7 @@ truncated-stream gap"
             cwd: None,
             timeout_secs: None,
             autoload,
-            allow_agent_launch: false,
+            allow_in_children: false,
         }
     }
 
@@ -25208,36 +25205,34 @@ truncated-stream gap"
         assert!(!selected.contains_key("bogus"));
     }
 
-    /// chela#157 item 248: a sub-agent or ledger-supervised child does not start an
-    /// agent-launching MCP server (autoload on, or even named by `--mcp`) unless it is
-    /// allowlisted; an ordinary server and the parent are unaffected. Red on base: the child
-    /// started `codex mcp-server`.
+    /// chela#157 item 248: a supervised child starts only servers with `allow_in_children: true`,
+    /// whatever autoload or `--mcp` say; the parent is unchanged. Red on base: the child's
+    /// startup selection had every server.
     #[test]
-    fn f248_child_skips_agent_mcp_servers_unless_allowlisted() {
+    fn f248_child_starts_only_allowlisted_mcp_servers() {
         let mut config = chela_kernel::ChelaConfig::defaults_in("/tmp/chela-config-test");
         let servers = serde_json::json!({"mcp_servers": {
             "codex": {"command": "codex", "args": ["mcp-server"]},
-            "wrapped": {"command": "/usr/bin/env", "args": ["codex", "mcp-server"]},
-            "trusted": {"command": "codex", "args": ["mcp-server"], "allow_agent_launch": true},
             "fs": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem"]},
-            "off": {"command": "claude", "args": ["mcp", "serve"], "autoload": false},
+            "kept": {"command": "npx", "args": ["-y", "@acme/docs"], "allow_in_children": true},
+            "off": {"command": "x", "autoload": false, "allow_in_children": true},
+            "no": {"command": "x", "allow_in_children": false},
         }});
         config
             .apply_file(&servers, std::path::Path::new("config.json"))
             .unwrap();
         let names = |child: bool, list: Option<&[String]>| {
+            let all = super::process_mcp_servers(config.mcp_servers(), child);
             let mut names: Vec<String> =
-                super::startup_mcp_servers(config.mcp_servers(), list, child)
-                    .into_keys()
-                    .collect();
+                super::select_mcp_servers(&all, list).into_keys().collect();
             names.sort_unstable();
             names.join(",")
         };
-        assert_eq!(names(true, None), "fs,trusted");
+        assert_eq!(names(true, None), "kept");
         let list = ["codex", "off", "fs"].map(String::from);
-        assert_eq!(names(true, Some(&list)), "fs");
+        assert_eq!(names(true, Some(&list)), "off");
         // The parent: the operator's own config, unchanged.
-        assert_eq!(names(false, None), "codex,fs,trusted,wrapped");
+        assert_eq!(names(false, None), "codex,fs,kept,no");
         assert_eq!(names(false, Some(&list)), "codex,fs,off");
     }
 
@@ -27255,34 +27250,33 @@ mod p3b1b_ceiling_tests {
         }
     }
 
-    /// chela#157 item 248: an agent-launching MCP server (by command, autoload on) is an agent
-    /// launch, so its tools never reach a child's `--tools`; an allowlisted one and an ordinary
-    /// server still do. Red on base: `mcp__codex__codex` was granted.
+    /// chela#157 item 248: a child's `--tools` carries an MCP tool only from a server with
+    /// `allow_in_children: true`; any other MCP-shaped name (unknown server, malformed) is
+    /// dropped and built-in tools are kept. Red on base: every `mcp__*` name was granted.
     #[test]
-    fn f248_agent_mcp_server_tools_are_not_granted_to_a_child() {
+    fn f248_child_is_offered_only_allowlisted_mcp_tools() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
         let mut config = config();
         let servers = serde_json::json!({"mcp_servers": {
             "codex": {"command": "codex", "args": ["mcp-server"]},
-            "pkg": {"command": "npx", "args": ["-y", "@openai/codex", "mcp-server"]},
-            "trusted": {"command": "/opt/bin/claude", "args": ["mcp", "serve"],
-                        "allow_agent_launch": true},
             "fs": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem"]},
-            // An agent's name in the server name is not an agent launch (classified by command).
-            "codex-docs": {"command": "uvx", "args": ["acme-docs-mcp"]},
+            "kept": {"command": "npx", "args": ["-y", "@acme/docs"], "allow_in_children": true},
+            "kept-two": {"url": "https://example.test/mcp", "allow_in_children": true},
         }});
         config
             .apply_file(&servers, Path::new("config.json"))
             .unwrap();
         let tools = set(&[
             "bash",
+            "read_file",
             "mcp__codex__codex",
-            "mcp__codex__codex-reply",
-            "mcp__pkg__codex",
-            "mcp__trusted__Task",
             "mcp__fs__read_file",
-            "mcp__codex-docs__search",
+            "mcp__kept__search",
+            "mcp__kept-two__fetch",
+            "mcp__kept",
+            "mcp__ghost__x",
+            "mcp__kept-tw__x",
         ]);
         let (gh, tmux) = (SandboxGh::default(), SandboxTmux::default());
         let roots = confinement(&base, &[]);
@@ -27304,7 +27298,7 @@ mod p3b1b_ceiling_tests {
         let at = argv.iter().position(|a| a == "--tools").expect("--tools");
         assert_eq!(
             argv[at + 1],
-            "bash,mcp__codex-docs__search,mcp__fs__read_file,mcp__trusted__Task",
+            "bash,mcp__kept-two__fetch,mcp__kept__search,read_file",
             "{argv:?}"
         );
     }

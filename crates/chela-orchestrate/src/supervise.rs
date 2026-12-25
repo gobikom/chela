@@ -222,6 +222,8 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
         }
 
         cmd.arg("--result").arg(&result_path);
+        // chela#157 item 248: a worker link is a child: it starts only allowlisted MCP servers.
+        cmd.env(chela_policy::child_env::MCP_CHILD_ENV, "1");
 
         // Pass remaining budget to worker via env var (the child's
         // Config reads CHELA_BUDGET_MAX_OUTPUT_TOKENS → budget_max_output_tokens).
@@ -837,6 +839,26 @@ exit 0
         );
         assert!(root.join("result-1.json").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// chela#157 item 248: a worker link is spawned as a child (`CHELA_MCP_CHILD=1`), so it
+    /// starts only MCP servers with `allow_in_children: true`. Red on base: no marker.
+    #[cfg(unix)]
+    #[test]
+    fn supervise_worker_carries_the_mcp_child_marker() {
+        let root = fresh_root("f248");
+        let (bin, seen) = (root.join("fake-chela"), root.join("seen"));
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' \"${{CHELA_MCP_CHILD-unset}}\" > '{}'\n",
+            seen.display()
+        );
+        crate::test_support::write_executable(&bin, script);
+        let mut a = args(bin.to_str().unwrap(), &root);
+        a.prompt = "p".to_string();
+        run_supervise_if(true, a);
+        let seen = std::fs::read_to_string(&seen).expect("the worker ran");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(seen, "1");
     }
 
     /// S4 (B12): when the final link writes no result file, `result_path` is None,
