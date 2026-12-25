@@ -3288,6 +3288,28 @@ mod tests {
         );
     }
 
+    /// chela#157 (110.1a, operator decision): `--mcp` and `--recall` are named here, not only
+    /// through the denied table, so moving them out of it and into the allowed list fails.
+    #[test]
+    fn mcp_and_recall_stay_refused_for_the_child() {
+        for flag in ["--mcp", "--recall"] {
+            for args in [
+                &[flag, "none"][..],
+                &[flag, "srv"],
+                &["--model", "m", flag, "x"],
+            ] {
+                let err = refused(launch(None, vec![]), request(args));
+                assert!(
+                    matches!(&err, SpawnError::UnlistedFlag(f) if f == flag),
+                    "{args:?}: {err}"
+                );
+            }
+            assert!(!ALLOWED_CHILD_FLAGS.contains(&flag), "{flag}");
+            let argv = launch(None, vec![]).argv().to_vec();
+            assert!(!argv.iter().any(|a| a == flag), "{argv:?}");
+        }
+    }
+
     #[test]
     fn unlisted_flag_refused() {
         let odd = [

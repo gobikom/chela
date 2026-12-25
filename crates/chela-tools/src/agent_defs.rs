@@ -420,7 +420,7 @@ pub fn allowed_for(def: &AgentDef, parent: &BTreeSet<String>) -> (BTreeSet<Strin
 /// Anthropic parent they map to the current ids; on every other parent provider (codex,
 /// grok, zai, openai) they inherit the parent, so a Claude alias never moves the child
 /// onto a different provider. Anything else, including a full id (`claude-sonnet-5`,
-/// `chatgpt-codex/…`, `agent/…`), passes through; [`check_model_route`] then refuses one on
+/// `chatgpt-codex/…`, `agent/…`), passes through; [`route_model`] then refuses one on
 /// another provider.
 #[must_use]
 pub fn resolve_model(call: Option<&str>, def: Option<&str>, parent: &str) -> String {
@@ -446,31 +446,84 @@ pub fn resolve_model(call: Option<&str>, def: Option<&str>, parent: &str) -> Str
 
 /// The provider and credential set a model runs on: the `agent/` bridge (the Claude CLI's own
 /// sign-in) apart from the provider families, after the `chela/` prefix the child strips.
-fn credential_route(model: &str) -> &'static str {
+/// The flag is whether a prefix names it (else `detect` only fell back to anthropic).
+fn credential_route(model: &str) -> (&'static str, bool) {
     let model = (model.strip_prefix(chela_providers::CHELA_MODEL_PREFIX)).unwrap_or(model);
     if model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
-        "agent"
-    } else {
-        chela_providers::provider_name_for_model(model)
+        return ("agent", true);
+    }
+    let label = chela_providers::provider_name_for_model(model);
+    (label, label != "anthropic" || model.starts_with("claude-"))
+}
+
+/// An env value as the child's startup reads it: trimmed, empty meaning unset.
+fn startup_env(key: &str) -> Option<String> {
+    let value = std::env::var(key).ok()?;
+    Some(value.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+/// The model registry a child chela reads at startup, found the way it finds it (chela
+/// `resolve_models`, with the same `locate`/`load`): `CHELA_MODEL_REGISTRY` (inherited), else
+/// `soul-orchestra/models.lastgood.yaml` under `$XDG_CONFIG_HOME` or `$HOME/.config` (both
+/// pinned to this process's value in the child). `None` when there is none, or it is invalid
+/// (the child then runs the name as given) or named but missing (the child does not start).
+#[must_use]
+pub fn child_model_registry() -> Option<chela_providers::model_registry::Registry> {
+    use chela_providers::model_registry::{load, locate, Lookup};
+    let home = (startup_env("XDG_CONFIG_HOME").map(PathBuf::from))
+        .or_else(|| startup_env("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("/tmp/.config"));
+    match locate(None, startup_env("CHELA_MODEL_REGISTRY"), home) {
+        Lookup::Found(path) => load(&path).ok(),
+        Lookup::Missing | Lookup::ExplicitMissing(_) => None,
     }
 }
 
 /// chela#157 (110.3): a subagent's resolved `model` must use the parent's provider and
-/// credential set, so neither the call nor a definition can move the child onto another
-/// account. The refusal names the model and both providers, never a credential.
+/// credential set, so neither the call, a definition nor a registry alias can move the child
+/// onto another account. The registry is the child's ([`child_model_registry`]): the alias is
+/// resolved here and the result is what the child gets, and the child's own second lookup of
+/// that result is checked too. A model other than the parent's must name its provider (fail
+/// closed: an unprefixed name would run wherever `detect` defaults). The refusal names the
+/// model and the providers, never a credential.
 ///
 /// # Errors
-/// The model's route differs from the parent's.
-pub fn check_model_route(model: &str, parent: &str) -> Result<(), String> {
-    let (child, own) = (credential_route(model), credential_route(parent));
-    if child == own {
-        return Ok(());
+/// A name the child would run is on another route, or names no provider.
+pub fn route_model(
+    model: &str,
+    parent: &str,
+    registry: Option<&chela_providers::model_registry::Registry>,
+) -> Result<String, String> {
+    let resolve = |name: &str| registry.map_or_else(|| name.to_owned(), |r| r.resolve(name));
+    let passed = resolve(model);
+    let own = credential_route(parent).0;
+    for name in [passed.clone(), resolve(&passed)] {
+        if name == parent {
+            continue;
+        }
+        let shown = if name == model {
+            format!("\"{}\"", printable(model))
+        } else {
+            format!(
+                "\"{}\" (registry: \"{}\")",
+                printable(model),
+                printable(&name)
+            )
+        };
+        let (route, named) = credential_route(&name);
+        if !named || route != own {
+            let found = if named {
+                format!("runs on provider {route}")
+            } else {
+                "names no provider".to_owned()
+            };
+            return Err(format!(
+                "subagent model {shown} {found}, not the parent's provider {own}; an agent model \
+                 must use the parent's provider and credential set"
+            ));
+        }
     }
-    Err(format!(
-        "subagent model \"{}\" runs on provider {child}, not the parent's provider {own}; \
-         an agent model must use the parent's provider and credential set",
-        printable(model)
-    ))
+    Ok(passed)
 }
 
 #[cfg(test)]
@@ -949,10 +1002,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn registry(aliases: &str) -> chela_providers::model_registry::Registry {
+        let yaml =
+            format!("version: 1\naliases:\n{aliases}fallbacks: {{}}\nplatform_defaults: {{}}\n");
+        chela_providers::model_registry::parse(&yaml).expect("registry")
+    }
+
     /// chela#157 (110.3): the route is the provider family, with the `agent/` bridge apart and
-    /// the `chela/` prefix stripped; only a model on the parent's route passes.
+    /// the `chela/` prefix stripped; only a model on the parent's route passes, and a model
+    /// other than the parent's must name its provider.
     #[test]
-    fn check_model_route_table() {
+    fn route_model_table() {
         let same = [
             ("claude-opus-5", "claude-sonnet-5"),
             ("chela/claude-opus-5", "claude-sonnet-5"),
@@ -960,53 +1020,133 @@ mod tests {
             ("chatgpt-codex/gpt-5.5", "chatgpt-codex/gpt-6.2-sol"),
             ("glm-5.3", "glm-5.2"),
             ("grok-sub/grok-4.7", "grok-sub/grok-4.6"),
+            ("claude-sonnet-5", "mock"),
+            ("mock", "mock"),
         ];
         for (model, parent) in same {
             assert_eq!(
-                check_model_route(model, parent),
-                Ok(()),
+                route_model(model, parent, None).as_deref(),
+                Ok(model),
                 "{model} on {parent}"
             );
         }
         let cross = [
-            ("agent/sonnet", "claude-sonnet-5", "agent", "anthropic"),
+            (
+                "agent/sonnet",
+                "claude-sonnet-5",
+                "runs on provider agent",
+                "anthropic",
+            ),
             (
                 "claude-sonnet-5",
                 "agent/claude-opus-4-6",
-                "anthropic",
+                "runs on provider anthropic",
                 "agent",
             ),
             (
                 "chatgpt-codex/gpt-5.5",
                 "claude-sonnet-5",
-                "codex",
+                "runs on provider codex",
                 "anthropic",
             ),
             (
                 "claude-sonnet-5",
                 "chatgpt-codex/gpt-6.2-sol",
-                "anthropic",
+                "runs on provider anthropic",
                 "codex",
             ),
-            ("gpt-5.5", "chatgpt-codex/gpt-5.5", "openai", "codex"),
-            ("opencode/glm-5.2", "glm-5.2", "opencode", "zai"),
+            (
+                "gpt-5.5",
+                "chatgpt-codex/gpt-5.5",
+                "runs on provider openai",
+                "codex",
+            ),
+            (
+                "opencode/glm-5.2",
+                "glm-5.2",
+                "runs on provider opencode",
+                "zai",
+            ),
             (
                 "deepseek-v4",
                 "opencode/deepseek-v4",
-                "deepseek",
+                "runs on provider deepseek",
                 "opencode",
             ),
+            ("fast", "claude-sonnet-5", "names no provider", "anthropic"),
+            (
+                "grok-4.7",
+                "claude-sonnet-5",
+                "names no provider",
+                "anthropic",
+            ),
         ];
-        for (model, parent, route, own) in cross {
-            let error = check_model_route(model, parent).expect_err(model);
-            let want = format!(
-                "subagent model \"{model}\" runs on provider {route}, not the parent's provider {own}"
-            );
+        for (model, parent, found, own) in cross {
+            let error = route_model(model, parent, None).expect_err(model);
+            let want =
+                format!("subagent model \"{model}\" {found}, not the parent's provider {own}");
             assert!(error.starts_with(&want), "{error}");
         }
-        // The model text in the refusal cannot rewrite the terminal.
-        let error = check_model_route("gpt-\u{1b}[2J\u{202e}x", "claude-sonnet-5").unwrap_err();
+        // The model text in the refusal cannot rewrite the terminal, and is capped.
+        let error = route_model("gpt-\u{1b}[2J\u{202e}x", "claude-sonnet-5", None).unwrap_err();
         assert!(error.contains("\"gpt-[2Jx\""), "{error}");
+        let long = format!("gpt-{}", "x".repeat(500));
+        let error = route_model(&long, "claude-sonnet-5", None).unwrap_err();
+        assert!(
+            error.contains(&format!("\"gpt-{}\" runs", "x".repeat(76))),
+            "{error}"
+        );
+        assert!(error.len() < 250, "{}", error.len());
+    }
+
+    /// chela#157 (110.3, round 2): an alias is judged by the model it resolves to in the
+    /// child's registry, and the resolved id is what the child gets. The repo fixture's
+    /// `gpt-default` names `gpt-` but maps to codex; an unprefixed alias maps anywhere.
+    #[test]
+    fn route_model_resolves_registry_aliases() {
+        let reg = registry(
+            "  gpt-default: {provider: openai-codex, model: chatgpt-codex/gpt-6-sol, auth: subscription-oauth}\n\
+             \x20 fast: {provider: zai, model: glm-5.3, auth: zai-key}\n\
+             \x20 claude-default: {provider: anthropic, model: claude-sonnet-5, auth: subscription-oauth}\n",
+        );
+        let reg = Some(&reg);
+        let error = route_model("gpt-default", "gpt-5.5", reg).unwrap_err();
+        assert!(
+            error.starts_with(
+                "subagent model \"gpt-default\" (registry: \"chatgpt-codex/gpt-6-sol\") runs on \
+                 provider codex, not the parent's provider openai"
+            ),
+            "{error}"
+        );
+        let codex = "chatgpt-codex/gpt-6.2-sol";
+        assert_eq!(
+            route_model("gpt-default", codex, reg).as_deref(),
+            Ok("chatgpt-codex/gpt-6-sol")
+        );
+        let error = route_model("fast", "claude-sonnet-5", reg).unwrap_err();
+        assert!(
+            error.contains("(registry: \"glm-5.3\") runs on provider zai"),
+            "{error}"
+        );
+        assert_eq!(
+            route_model("fast", "glm-5.2", reg).as_deref(),
+            Ok("glm-5.3")
+        );
+        assert_eq!(
+            route_model("claude-default", "claude-opus-5", reg).as_deref(),
+            Ok("claude-sonnet-5")
+        );
+        // The child looks the id it is given up once more: a target that is itself an alias
+        // is checked as what the child would run.
+        let chained = registry(
+            "  glm-5.3: {provider: openai-codex, model: chatgpt-codex/gpt-6-sol, auth: subscription-oauth}\n\
+             \x20 fast: {provider: zai, model: glm-5.3, auth: zai-key}\n",
+        );
+        let error = route_model("fast", "glm-5.2", Some(&chained)).unwrap_err();
+        assert!(
+            error.contains("(registry: \"chatgpt-codex/gpt-6-sol\") runs on provider codex"),
+            "{error}"
+        );
     }
 
     #[test]

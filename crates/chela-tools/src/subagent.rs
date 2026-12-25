@@ -36,7 +36,7 @@ use reap::{ReapGuard, ReapOwner};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::agent_defs::{allowed_for, check_model_route, resolve_model, AgentDef, AgentRegistry};
+use crate::agent_defs::{allowed_for, resolve_model, route_model, AgentDef, AgentRegistry};
 use crate::budget::{Kind, ProactiveBudget};
 use crate::spawn_gate::{decide, Chosen, Decision, Down, GateInput};
 use chela_context::worker_result::{
@@ -1989,14 +1989,17 @@ impl SubagentContext {
             Err(error) => return self.refused_logged(format!("{error}{charged}")),
         };
         // chela#157 (110.3): before the admit, so a refused model carves nothing.
+        // The child gets the registry-resolved id that was checked, not the alias.
         let model = resolve_model(
             input.model.as_deref(),
             def.model.as_deref(),
             &self.parent_model,
         );
-        if let Err(error) = check_model_route(&model, &self.parent_model) {
-            return self.refused_logged(format!("{error}{charged}"));
-        }
+        let registry = crate::agent_defs::child_model_registry();
+        let model = match route_model(&model, &self.parent_model, registry.as_ref()) {
+            Ok(model) => model,
+            Err(error) => return self.refused_logged(format!("{error}{charged}")),
+        };
         // The ledger path's grant is the supervisor's sealed admit (one admit, one carve);
         // the agent-tool path admits here, as before.
         let supervised = grant.is_some();
@@ -4240,6 +4243,143 @@ pub(crate) mod tests {
             r#"{"subagent_type":"rev","description":"d","prompt":"look","model":"claude-opus-5"}"#;
         f.ctx().run_blocking("toolu_same", call).expect("ok");
         assert!(f.argv().contains("--model claude-opus-5"), "{}", f.argv());
+    }
+
+    /// The repo's registry fixture, named by `CHELA_MODEL_REGISTRY` for as long as the guard
+    /// lives (with the env lock), plus an unprefixed `fast` alias onto zai. The variable comes
+    /// first, so it is restored before the lock is released.
+    fn with_registry(f: &Fixture) -> (crate::TestEnvVar, std::sync::MutexGuard<'static, ()>) {
+        let fixture = include_str!("../../chela-providers/tests/fixtures/models.v1.yaml");
+        let fast = "  fast: {provider: zai, model: glm-5.3, auth: zai-key}\n";
+        let yaml = fixture.replacen("aliases:\n", &format!("aliases:\n{fast}"), 1);
+        let path = f.dir.join("models.yaml");
+        std::fs::write(&path, yaml).expect("registry");
+        let lock = crate::test_env_lock();
+        (crate::TestEnvVar::set("CHELA_MODEL_REGISTRY", &path), lock)
+    }
+
+    /// chela#157 (110.3, round 2): a registry alias is checked as the model the child's
+    /// registry maps it to. `gpt-default` names `gpt-` but maps to codex, so it is refused on
+    /// a `gpt-5.5` (openai) parent; on a codex parent it runs, and the child gets the
+    /// resolved id, so it cannot resolve it differently.
+    #[test]
+    fn registry_alias_is_checked_as_its_target() {
+        let f = Fixture::new("registry-alias", &writes("x"));
+        let _registry = with_registry(&f);
+        let call =
+            r#"{"subagent_type":"rev","description":"d","prompt":"look","model":"gpt-default"}"#;
+        let mut ctx = f.ctx();
+        ctx.parent_model = "gpt-5.5".into();
+        let error = run_err(&ctx, call);
+        assert!(
+            error.starts_with(
+                "subagent model \"gpt-default\" (registry: \"chatgpt-codex/gpt-6-sol\") runs on \
+                 provider codex, not the parent's provider openai"
+            ),
+            "{error}"
+        );
+        assert!(!f.dir.join("argv").exists(), "the child ran");
+        let mut ctx = f.ctx();
+        ctx.parent_model = "chatgpt-codex/gpt-6.2-sol".into();
+        ctx.run_blocking("toolu_alias", call).expect("same route");
+        let argv = f.argv0();
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--model", "chatgpt-codex/gpt-6-sol"]),
+            "{argv:?}"
+        );
+    }
+
+    /// chela#157 (110.3, round 2): an unprefixed alias on an Anthropic parent is judged by its
+    /// target (`fast` is zai), and an unprefixed name no registry maps names no provider.
+    #[test]
+    fn unprefixed_alias_on_an_anthropic_parent_is_refused() {
+        let f = Fixture::new("registry-fast", &writes("x"));
+        let call = |m: &str| {
+            format!(r#"{{"subagent_type":"rev","description":"d","prompt":"look","model":"{m}"}}"#)
+        };
+        {
+            let _registry = with_registry(&f);
+            let error = run_err(&f.ctx(), &call("fast"));
+            assert!(
+                error.starts_with(
+                    "subagent model \"fast\" (registry: \"glm-5.3\") runs on provider zai, not \
+                     the parent's provider anthropic"
+                ),
+                "{error}"
+            );
+        }
+        let error = run_err(&f.ctx(), &call("speedy"));
+        assert!(
+            error.starts_with(
+                "subagent model \"speedy\" names no provider, not the parent's provider anthropic"
+            ),
+            "{error}"
+        );
+        assert!(!f.dir.join("argv").exists(), "the child ran");
+    }
+
+    /// chela#157 (110.3): the model is refused before the ceiling admit (so before the carve,
+    /// the scratch dir and the spawn). The task guard has no allowance left, so a check after
+    /// the admit would surface as "task budget exhausted" instead.
+    #[test]
+    fn model_refusal_comes_before_the_admit() {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ledger = BudgetLedger::new(tmp.path().join("p31-order.db"), 1_000_000);
+        let guard = Arc::new(TaskGuard::new(ledger, None, Some(0)));
+        let f = Fixture::new("model-order", &writes("x"));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |_| {})
+            .with_budget(guard.clone(), 0.5)
+            .0;
+        let call = r#"{"subagent_type":"rev","description":"d","prompt":"look","model":"glm-5.3"}"#;
+        let error = run_err(&ctx, call);
+        assert!(
+            error.starts_with("subagent model \"glm-5.3\" runs on provider zai"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("budget") && !error.contains("refunded"),
+            "{error}"
+        );
+        assert_eq!(guard.remaining(), Some(0));
+        // Control: the same context on the parent's provider reaches the admit and is refused
+        // there.
+        let error = run_err(&ctx, CALL);
+        assert!(error.contains("task budget exhausted"), "{error}");
+    }
+
+    /// chela#157 (110.3): the ledger path (`run_granted`) runs the same check: a foreign model
+    /// is refused with no spawn.
+    #[test]
+    fn run_granted_refuses_a_cross_provider_model() {
+        let f = Fixture::new("grant-model", &writes("done"));
+        let ctx = f.ctx();
+        let call = r#"{"subagent_type":"rev","description":"d","prompt":"look","model":"chatgpt-codex/gpt-6.2-sol"}"#;
+        let input: AgentInput = serde_json::from_str(call).expect("input");
+        let grant = ctx.ceiling.admit(&Request::default()).expect("grant");
+        let before = SUBAGENT_SPAWNS.with(std::cell::Cell::get);
+        let out = ctx.run_granted(
+            "ledger-model",
+            input,
+            grant,
+            CancellationToken::new(),
+            None,
+            None,
+        );
+        let InprocOutcome::Refused(error) = out else {
+            panic!("expected Refused, got {out:?}");
+        };
+        assert!(
+            error.starts_with(
+                "subagent model \"chatgpt-codex/gpt-6.2-sol\" runs on provider codex, not the \
+                 parent's provider anthropic"
+            ),
+            "{error}"
+        );
+        assert_eq!(SUBAGENT_SPAWNS.with(std::cell::Cell::get), before);
+        assert!(!f.dir.join("argv").exists(), "no child spawned");
     }
 
     #[test]
