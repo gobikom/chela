@@ -581,30 +581,6 @@ fn marker_ranges(
     out
 }
 
-/// chela#157 138.6: the shortest run of alternating NUL and non-NUL bytes that counts as
-/// UTF-16 text: four code units, `A\0B\0C\0D\0` (LE) or `\0A\0B\0C\0D` (BE). Shorter runs
-/// are what plain text with an occasional NUL holds (`a\0b`, `a\0b\0c`).
-pub const UTF16_RUN_MIN: usize = 8;
-
-/// chela#157 138.6: true when `bytes` holds at least `UTF16_RUN_MIN` consecutive bytes that
-/// alternate between NUL and non-NUL, the shape of ASCII written as BOM-less UTF-16LE or
-/// UTF-16BE. A run anywhere counts, so a UTF-16 region inside a larger UTF-8 file is found
-/// (a whole-file NUL share would dilute it). One pass, O(n), stops at the first hit. NUL
-/// runs (`\0\0\0\0`) and NUL-separated fields (`key\0value`) do not alternate long enough.
-pub fn looks_nul_interleaved(bytes: &[u8]) -> bool {
-    let mut run = 0usize;
-    let mut prev_nul = None;
-    for &b in bytes {
-        let nul = b == 0;
-        run = if prev_nul == Some(!nul) { run + 1 } else { 1 };
-        if run >= UTF16_RUN_MIN {
-            return true;
-        }
-        prev_nul = Some(nul);
-    }
-    false
-}
-
 impl SecretRedactor {
     pub fn new(secrets: &HashMap<String, String>) -> Self {
         let mut entries: Vec<(String, String)> = secrets
@@ -1276,17 +1252,17 @@ impl SecretRedactor {
             .any(|(_, value)| text.contains(value.as_str()))
     }
 
-    /// chela#157 138.6: `contains_secret` on `text`, then once more on a NUL-stripped view
-    /// when `text` looks like BOM-less UTF-16 (`looks_nul_interleaved`). ASCII written as
-    /// UTF-16LE or UTF-16BE is valid UTF-8 with a NUL beside every letter, so the plain scan
-    /// misses it. The view drops EVERY NUL in the text, not only those inside the detected
-    /// run, so a value that straddles the edge of a UTF-16 region is joined up too. A caller
-    /// that refuses on `true` therefore refuses the whole content: fail-closed. Not a
-    /// UTF-16 decode: a non-ASCII value in UTF-16 is not matched here.
+    /// chela#157 138.6: `contains_secret` on `text`, then once more on the text with every
+    /// NUL removed whenever it holds a NUL. ASCII written as BOM-less UTF-16 (LE or BE), as
+    /// UTF-32, or with NUL padding is valid UTF-8 with NULs between the letters, so the plain
+    /// scan misses it. Removing every NUL (not only those in a UTF-16-shaped run) is the
+    /// fail-closed form chosen in review (r546a): no shape heuristic to slip past, and a
+    /// value straddling a UTF-8 / UTF-16 edge is joined up too. A false hit needs the NUL-less
+    /// text to spell a configured value. Two O(n) passes at most; not a UTF-16 decode, so a
+    /// non-ASCII value in UTF-16 is not matched here.
     pub fn contains_secret_nul_aware(&self, text: &str) -> bool {
         self.contains_secret(text)
-            || (looks_nul_interleaved(text.as_bytes())
-                && self.contains_secret(&text.replace('\0', "")))
+            || (text.as_bytes().contains(&0) && self.contains_secret(&text.replace('\0', "")))
     }
 
     /// Redact designated content fields in a `serde_json::Value` tree.
@@ -4593,28 +4569,67 @@ mod utf16_scan_tests {
         std::str::from_utf8(bytes).map_or(true, |t| r.contains_secret_nul_aware(t))
     }
 
+    fn utf32(text: &str, big_endian: bool) -> Vec<u8> {
+        text.chars()
+            .flat_map(|c| {
+                let c = c as u32;
+                if big_endian {
+                    c.to_be_bytes()
+                } else {
+                    c.to_le_bytes()
+                }
+            })
+            .collect()
+    }
+
+    /// `text` with a NUL after every `every` chars.
+    fn nul_every(text: &str, every: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, b) in text.bytes().enumerate() {
+            out.push(b);
+            if (i + 1) % every == 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    /// r546a/r546b gaps of the UTF-16 run heuristic (main misses them too): UTF-32, two
+    /// NULs per char, one NUL every 3 chars, UTF-16 with a U+0000 unit every 1-3 chars.
+    /// Any NUL now runs the stripped scan, so every one is caught.
     #[test]
-    fn heuristic_threshold_and_shapes() {
-        // Exactly UTF16_RUN_MIN alternating bytes trigger, one fewer does not (both phases).
-        assert!(looks_nul_interleaved(b"A\0B\0C\0D\0"));
-        assert!(looks_nul_interleaved(b"\0A\0B\0C\0D"));
-        assert!(!looks_nul_interleaved(b"A\0B\0C\0D"));
-        assert!(!looks_nul_interleaved(b"\0A\0B\0C\0"));
-        // A run inside a larger UTF-8 file is found.
-        let mut mixed = b"plain utf-8 prefix ".to_vec();
-        mixed.extend(utf16("ABCD", false));
-        mixed.extend(b" suffix");
-        assert!(looks_nul_interleaved(&mixed));
-        // Not UTF-16: no NULs, NUL runs, NUL-separated fields, short interleaves.
-        for text in [
-            &b""[..],
-            b"plain text without any nul at all",
-            b"\0\0\0\0\0\0\0\0\0\0",
-            b"key\0value\0other\0field",
-            b"a\0b\0c then text a\0b\0c",
-            b"ab\0ab\0ab\0ab\0ab\0ab\0ab\0",
-        ] {
-            assert!(!looks_nul_interleaved(text), "{text:?}");
+    fn nul_aware_scan_catches_shapes_without_a_utf16_run() {
+        let secret = "sekritvalue123456";
+        let r = one(secret);
+        let body = format!("TOKEN={secret}\n");
+        let mut shapes = vec![
+            ("utf32le", utf32(&body, false)),
+            ("utf32be", utf32(&body, true)),
+            ("two-nuls", body.bytes().flat_map(|b| [b, 0, 0]).collect()),
+            ("nul-every-3", nul_every(&body, 3)),
+        ];
+        for every in 1..=3 {
+            for be in [false, true] {
+                let units: Vec<u8> = body
+                    .bytes()
+                    .enumerate()
+                    .flat_map(|(i, b)| {
+                        let unit = utf16(&(b as char).to_string(), be);
+                        let gap = if (i + 1) % every == 0 {
+                            vec![0, 0]
+                        } else {
+                            vec![]
+                        };
+                        unit.into_iter().chain(gap)
+                    })
+                    .collect();
+                shapes.push(("utf16-u0000-gap", units));
+            }
+        }
+        for (name, bytes) in &shapes {
+            let text = std::str::from_utf8(bytes).expect("valid UTF-8");
+            assert!(!r.contains_secret(text), "{name}: the plain scan misses it");
+            assert!(r.contains_secret_nul_aware(text), "{name}");
         }
     }
 
@@ -4633,17 +4648,19 @@ mod utf16_scan_tests {
         let empty = SecretRedactor::new(&HashMap::new());
         let bytes = utf16(secret, false);
         assert!(!empty.contains_secret_nul_aware(std::str::from_utf8(&bytes).unwrap()));
-        // NUL-separated fields that would spell the secret without the NULs: not UTF-16,
-        // so no second scan (no false refusal).
-        assert!(!r.contains_secret_nul_aware("sekrit\0value123456\0next"));
+        // NUL-separated text without the value: no hit, as on main.
+        assert!(!r.contains_secret_nul_aware("key\0value\0other\0field\0\0\0end"));
+        assert!(!r.contains_secret_nul_aware("\0\0\0\0"));
+        // Fields that spell the value once their NULs are gone: refused (fail-closed, the
+        // accepted price of stripping on any NUL).
+        assert!(r.contains_secret_nul_aware("sekrit\0value123456\0next"));
         // UTF-16 without the secret: the second scan runs and finds nothing.
         let clean = utf16("nothing secret in here", true);
         assert!(!r.contains_secret_nul_aware(std::str::from_utf8(&clean).unwrap()));
     }
 
-    /// chela#164 shared budget: the heuristic plus the second scan stays linear. Two shapes:
-    /// one that triggers at once (the strip and second scan run over all of it) and one that
-    /// never triggers (the heuristic walks every byte).
+    /// chela#164 shared budget: the NUL test plus the second scan stays linear. Two shapes:
+    /// NUL-dense (`x\0`) and NUL-sparse (`ab\0`); both run the strip and the second scan.
     #[test]
     fn nul_aware_scan_scales_linearly() {
         let r = one("sekritvalue123456");
@@ -4712,14 +4729,21 @@ mod utf16_scan_tests {
     }
 
     /// One file holding `secret`: plain UTF-8, UTF-16LE, UTF-16BE, a split across a
-    /// UTF-8 / UTF-16 edge, or UTF-8 with occasional NULs in the filler (never in the value).
+    /// UTF-8 / UTF-16 edge (any tail length), UTF-8 with NULs around the value, UTF-32LE/BE,
+    /// or a NUL after every 1-4 chars (round 2, r546a).
     fn encode(g: &mut XorShift, secret: &str) -> (&'static str, Vec<u8>) {
         let (n, m) = (1 + g.pick(12), g.pick(12));
         let pre = format!("{} = ", g.from(ALNUM, n));
         let post = format!(" # {}\n", g.from(ALNUM, m));
         let whole = format!("{pre}{secret}{post}");
-        match g.pick(5) {
+        match g.pick(8) {
             0 => ("utf8", whole.into_bytes()),
+            5 => ("utf32le", utf32(&whole, false)),
+            6 => ("utf32be", utf32(&whole, true)),
+            7 => {
+                let every = 1 + g.pick(4);
+                ("nul-every-k", nul_every(&whole, every))
+            }
             1 => ("utf16le", utf16(&whole, false)),
             2 => ("utf16be", utf16(&whole, true)),
             3 => {
@@ -4739,7 +4763,7 @@ mod utf16_scan_tests {
     }
 
     /// SUPERSET vs main: over every seed, no file main refuses is stored by HEAD, and every
-    /// UTF-16 or split file is refused by HEAD (each holds at least four UTF-16 units).
+    /// generated file (each holds the value, NUL-interleaved or not) is refused by HEAD.
     #[test]
     fn nul_aware_scan_is_a_superset_of_main() {
         let (mut main_only, mut head_only, mut both, mut total) = (0, 0, 0, 0);

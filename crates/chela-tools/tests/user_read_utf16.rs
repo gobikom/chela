@@ -108,3 +108,35 @@ fn attachment_refuses_ascii_secret_in_bomless_utf16_after_the_sniff() {
     assert!(text.contains("[attachment 1/1: attach-clean.txt"), "{text}");
     assert!(!text.contains("binary"), "{text}");
 }
+
+/// chela#157 r546b I1 (the reviewer's case): a 1500-char configured value (> 514 bytes)
+/// in UTF-16LE across the attachment read limit (98 600 bytes of prefix, budget 100 000).
+/// The window past the cut must cover the value's UTF-16 length (2x its bytes), or the scan
+/// sees only a prefix and up to ~700 chars of it are inlined. The plain UTF-8 placement is
+/// the control. Mutant: `max_value_len` back to the plain length.
+#[test]
+fn attachment_refuses_long_utf16_secret_across_the_read_limit() {
+    let mut s = 0x2545_u64;
+    let long: String = (0..1500)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (b'a' + (s % 26) as u8) as char
+        })
+        .collect();
+    let prefix = "x".repeat(98_600);
+    for (name, body) in [
+        ("long-le.txt", utf16(&long, false)),
+        ("long-be.txt", utf16(&long, true)),
+        ("long-utf8.txt", long.clone()),
+    ] {
+        session_write(name, &format!("{prefix}{body}{}", "y".repeat(5000)));
+        let got = scanning(&long).prompt_attachments(&[name.to_string()], &mut |_| Ok(()));
+        assert_eq!(
+            got.map(|b| b.text.len()).map_err(|e| e.policy_id),
+            Err("attachment.secret_content".to_string()),
+            "{name}"
+        );
+    }
+}

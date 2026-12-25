@@ -2293,9 +2293,9 @@ impl ChelaToolExecutor {
                     );
                     format!("content_store: cannot read {file}: {e}")
                 })?;
-                // chela#157 138.6: plus a NUL-stripped view when the text looks like
-                // BOM-less UTF-16 (an ASCII secret there is valid UTF-8). Refusing is the
-                // fail-closed outcome: nothing is stored, so no span needs mapping back.
+                // chela#157 138.6: plus a NUL-stripped view when the text holds a NUL
+                // (an ASCII secret in BOM-less UTF-16 or UTF-32 is valid UTF-8). Refusing is
+                // the fail-closed outcome: nothing is stored, so no span needs mapping back.
                 if redactor.contains_secret_nul_aware(text) {
                     return Err(
                         "content_store: content contains a configured secret value — write rejected"
@@ -3168,7 +3168,10 @@ impl ToolExecutor for ChelaToolExecutor {
                 paths,
                 Some(attachments::SecretScan {
                     has_secret: &has_secret,
-                    max_value_len: redactor.max_value_len(),
+                    // chela#157 r546b I1: the scan also matches a value in BOM-less UTF-16,
+                    // where it takes twice its bytes, so the window past a cut is sized for
+                    // that (else a long value across the read limit is half inlined).
+                    max_value_len: redactor.max_value_len().saturating_mul(2),
                 }),
                 check,
                 gate,
@@ -13151,16 +13154,14 @@ mod tests {
             assert_eq!(kept, 0, "nothing stored");
         }
 
-        /// chela#157 138.6 (guard, mutation: drop the heuristic and always strip NULs): UTF-8
-        /// text with occasional NULs is not UTF-16. It is stored as before, even where
-        /// dropping its NULs would spell the secret (NUL-separated fields), and a clean file
-        /// with NULs is stored too. A clean UTF-16 file (no secret) is stored as well: the
-        /// heuristic only adds a scan, it does not refuse by itself.
+        /// chela#157 138.6 (guard, mutation: refuse on any NUL): NUL-separated UTF-8 text and
+        /// a clean UTF-16 file hold no configured value, with or without their NULs, so they
+        /// are stored as on main. The stripped scan only adds a scan; it never refuses alone.
         #[test]
-        fn redactor_stores_utf8_with_occasional_nuls() {
+        fn redactor_stores_nul_separated_text_without_a_secret() {
             let secret = "sekritvalue123456";
             let files = [
-                ("fields.txt", b"sekrit\0value123456\0next\0field\n".to_vec()),
+                ("fields.txt", b"key\0value\0other\0field\n".to_vec()),
                 (
                     "clean.txt",
                     b"a\0b\0c plain text\0 more\0\0\0\0 end\n".to_vec(),
@@ -13172,6 +13173,45 @@ mod tests {
                 assert!(result.is_ok(), "{name}: {result:?}");
             }
             assert_eq!(kept, 3, "all stored");
+        }
+
+        /// chela#157 round 2 (r546a): shapes with no UTF-16 run, all valid UTF-8 that main
+        /// stores: UTF-32LE/BE, one NUL after every 3 chars, and fields that spell the value
+        /// without their NULs. The stripped scan runs on any NUL, so each is refused.
+        #[test]
+        fn redactor_refuses_secret_in_utf32_and_nul_every_three() {
+            let secret = "sekritvalue123456";
+            let body = format!("export TOKEN={secret}\n");
+            let utf32 = |be: bool| -> Vec<u8> {
+                body.chars()
+                    .flat_map(|c| {
+                        if be {
+                            (c as u32).to_be_bytes()
+                        } else {
+                            (c as u32).to_le_bytes()
+                        }
+                    })
+                    .collect()
+            };
+            let mut every3 = Vec::new();
+            for (i, b) in body.bytes().enumerate() {
+                every3.push(b);
+                if (i + 1) % 3 == 0 {
+                    every3.push(0);
+                }
+            }
+            let files = [
+                ("utf32le.txt", utf32(false)),
+                ("utf32be.txt", utf32(true)),
+                ("every3.txt", every3),
+                ("fields.txt", b"sekrit\0value123456\0next\0field\n".to_vec()),
+            ];
+            let (out, kept) = store_each("cstore-nul-shapes", secret, &files);
+            for ((name, _), result) in files.iter().zip(&out) {
+                let error = result.as_ref().expect_err(name);
+                assert!(error.contains("write rejected"), "{name}: {error}");
+            }
+            assert_eq!(kept, 0, "nothing stored");
         }
 
         /// chela#132 (mutation: switch back to the lossy decode): with a redactor set the
