@@ -32,9 +32,9 @@ pub struct Panel {
     pub confirm: Option<Confirm>, // #470: the action that waits for `y`
 }
 
-/// #470: an action that waits for `y`, for `CONFIRM_FOR` at most: which of `ledger::ACTIONS`, the
-/// row selected when its key was pressed (its last cell: the id passed), since when it is drawn whole.
-pub type Confirm = (usize, Vec<String>, Option<Instant>);
+/// #470: an action that waits for `y`, for `CONFIRM_FOR` from its key (the last part) at most: which of
+/// `ledger::ACTIONS`, the row then selected (its last cell: the id passed), since when it is drawn whole.
+pub type Confirm = (usize, Vec<String>, Option<Instant>, Instant);
 pub const CONFIRM_FOR: Duration = Duration::from_secs(30);
 
 /// #470: the rows of a Tasks or MCP tab as read: the cells drawn, then the id chela may be given.
@@ -144,10 +144,10 @@ impl Panel {
     }
 
     /// #470: the action that waits for `y`. It is dropped when its row left the list or changed in
-    /// any cell, or was on screen for `CONFIRM_FOR`; any key drops it too (`on_panel_key`).
+    /// any cell, or its key was pressed `CONFIRM_FOR` ago; any key drops it too (`on_panel_key`).
     pub fn pending(&mut self, live: &Live) -> Option<&mut Confirm> {
-        let (tab, old) = (self.tab, |at: Instant| at.elapsed() >= CONFIRM_FOR);
-        let gone = |c: &mut Confirm| c.2.is_some_and(old) || read(tab, live).all(|r| *r != c.1);
+        let (tab, old) = (self.tab, |c: &Confirm| c.3.elapsed() >= CONFIRM_FOR);
+        let gone = |c: &mut Confirm| old(c) || read(tab, live).all(|r| *r != c.1);
         self.confirm.take_if(gone);
         self.confirm.as_mut()
     }
@@ -726,19 +726,25 @@ mod tests {
         };
         assert!(panel.pending(&live).is_none());
         let four = row_of_id(&live, TASKS, "4");
-        for (shown, kept) in [
-            (None, true),
-            (ago(0), true),
-            (ago(29), true),
-            (ago(31), false),
+        // Review: the 30 s count from the key, drawn whole or not (`shown`), not from a frame.
+        let now = Instant::now();
+        for (shown, key, kept) in [
+            (None, ago(0), true),
+            (None, ago(29), true),
+            (None, ago(31), false),
+            (ago(0), ago(0), true),
+            (ago(29), ago(29), true),
+            (ago(0), ago(29), true),
+            (ago(0), ago(31), false),
+            (ago(31), ago(31), false),
         ] {
-            panel.confirm = Some((0, four.clone(), shown));
-            assert_eq!(panel.pending(&live).is_some(), kept, "{shown:?}");
+            panel.confirm = Some((0, four.clone(), shown, key.unwrap()));
+            assert_eq!(panel.pending(&live).is_some(), kept, "{shown:?} {key:?}");
             assert_eq!(panel.confirm.is_some(), kept);
         }
         assert_eq!(CONFIRM_FOR, Duration::from_secs(30));
         // Read again with the same rows, and in another order: the row is still there.
-        panel.confirm = Some((1, four.clone(), None));
+        panel.confirm = Some((1, four.clone(), None, now));
         let mut rows = ledger::parse(0, ledger::tests::TASKS).unwrap();
         answer(&mut live, 0, Ok(rows.clone()));
         assert_eq!(
@@ -757,12 +763,12 @@ mod tests {
         assert!(panel.pending(&live).is_none() && panel.confirm.is_none());
         let six = row_of_id(&work_live(), TASKS, "6");
         for got in [Err("timed out".to_string()), Ok(Vec::new())] {
-            panel.confirm = Some((2, six.clone(), None));
+            panel.confirm = Some((2, six.clone(), None, now));
             answer(&mut live, 0, got);
             assert!(panel.pending(&live).is_none() && panel.confirm.is_none());
         }
         // A row of the other tab's list is not a row of this one.
-        panel.confirm = Some((0, row_of_id(&work_live(), TASKS + 1, "docs"), None));
+        panel.confirm = Some((0, row_of_id(&work_live(), TASKS + 1, "docs"), None, now));
         answer(&mut live, 0, ledger::parse(0, ledger::tests::TASKS));
         assert!(panel.pending(&live).is_none());
     }
@@ -787,7 +793,7 @@ mod tests {
                 let row = new.iter_mut().find(|row| row.last().unwrap() == id);
                 row.unwrap()[cell].push('!');
                 answer(&mut live, at, Ok(new));
-                panel.confirm = Some((at * 3, asked.clone(), Instant::now().into()));
+                panel.confirm = Some((at * 3, asked.clone(), Some(Instant::now()), Instant::now()));
                 assert!(panel.pending(&live).is_none(), "{id}: cell {cell}");
                 assert!(panel.confirm.is_none(), "{id}: cell {cell}");
             }
@@ -797,7 +803,7 @@ mod tests {
             other.unwrap()[1].push('!');
             new.insert(0, vec!["#99".into(), "queued".into(), "99".into()]);
             answer(&mut live, at, Ok(new));
-            panel.confirm = Some((at * 3, asked.clone(), None));
+            panel.confirm = Some((at * 3, asked.clone(), None, Instant::now()));
             assert!(panel.pending(&live).is_some(), "{id}");
         }
     }

@@ -977,7 +977,7 @@ fn on_panel_key(k: KeyEvent, app: &mut App) -> bool {
     // #470: any key answers an action that waits, and does nothing else. Only a plain `y`, typed
     // `ARM_DELAY` or more after the whole command was drawn, runs it, on the id that was shown.
     open.pending(&app.live);
-    if let Some((action, row, shown)) = open.confirm.take() {
+    if let Some((action, row, shown, _)) = open.confirm.take() {
         let armed = shown.is_some_and(|at| at.elapsed() >= ARM_DELAY) && k.modifiers.is_empty();
         let id = row.last().map_or("", String::as_str);
         if !(armed && k.code == KeyCode::Char('y') && app.live.work.act(action, id).is_some()) {
@@ -1008,7 +1008,8 @@ fn on_panel_key(k: KeyEvent, app: &mut App) -> bool {
             let row = panel::read(open.tab, &app.live).nth(open.selected);
             let safe = |row: &&Vec<String>| row.last().is_some_and(|id| ledger::is_safe_id(id));
             let row = row.filter(safe).filter(|_| app.live.work.acting.is_none());
-            open.confirm = action.zip(row.cloned()).map(|(at, row)| (at, row, None));
+            let asks = action.zip(row.cloned()).zip(Some(Instant::now())); // 30 s from this key
+            open.confirm = asks.map(|((at, row), now)| (at, row, None, now));
             open.told = action.is_some() && open.confirm.is_none(); // said once, below
         }
         _ => {}
@@ -7491,6 +7492,8 @@ mod panel_tests {
             None => Some(now + Duration::from_secs(3600)),
         };
         assert!(asks.2.is_some(), "the clock allows it");
+        // The key was pressed no later than its command was drawn.
+        asks.3 = asks.2.unwrap().min(asks.3);
     }
 
     fn mods(app: &mut App, code: KeyCode, with: KeyModifiers) {
@@ -8235,6 +8238,99 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         assert_eq!(notices(&app), [NOT_RUN_ROW]);
     }
 
+    /// Review round 2: the 30 seconds count from the action key, whatever was drawn since. A
+    /// frame too narrow to ask does not stop them and a wider one does not start them
+    /// again: after 30 seconds the question is gone and `y` runs nothing. Within them a
+    /// wider frame shows the command again, and `y` counts `ARM_DELAY` after that frame.
+    #[cfg(unix)]
+    #[test]
+    fn the_thirty_seconds_count_from_the_key_whatever_was_drawn() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela("narrow30", &mut app);
+        on_tasks(&mut app);
+        let frame = |app: &mut App, width: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+            drawn(&mut terminal, app)
+        };
+        // As if the key, and the frame that showed the command whole, were `secs` earlier.
+        let earlier = |app: &mut App, secs: u64| {
+            let asks = app.panel.as_mut().unwrap().confirm.as_mut().expect("asked");
+            let ago = Duration::from_secs(secs);
+            asks.3 = asks.3.checked_sub(ago).expect("the clock allows it");
+            asks.2 = asks
+                .2
+                .map(|at| at.checked_sub(ago).expect("the clock allows it"));
+        };
+        let gone = |app: &mut App, rows: &[String]| {
+            assert!(asked(app).is_none(), "{rows:?}");
+            let asks = |row: &String| row.contains("run chela") || row.contains("y runs");
+            assert!(!rows.iter().any(asks), "{rows:?}");
+            key(app, KeyCode::Char('y'), &mut Vec::new());
+            assert!(app.live.work.acting.is_none());
+        };
+        // Drawn whole, then narrow for 33 seconds, then wide again.
+        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        frame(&mut app, 100);
+        assert_eq!(asked(&app), Some((0, "4", true)));
+        let rows = frame(&mut app, 50);
+        assert_eq!(asked(&app), Some((0, "4", false)));
+        assert!(rows[6].contains("too narrow to ask"), "{rows:?}");
+        earlier(&mut app, 33);
+        let rows = frame(&mut app, 100);
+        gone(&mut app, &rows);
+        // Never drawn whole, 33 seconds, then wide; and the same with no frame before `y`.
+        for wide in [true, false] {
+            key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+            frame(&mut app, 50);
+            assert_eq!(asked(&app), Some((0, "4", false)));
+            earlier(&mut app, 33);
+            if wide {
+                let rows = frame(&mut app, 100);
+                gone(&mut app, &rows);
+            }
+            key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+            assert!(asked(&app).is_none() && app.live.work.acting.is_none());
+        }
+        assert!(
+            notices(&app).is_empty(),
+            "an old question ends without a row"
+        );
+        // Narrow frames in between do not start the 30 seconds again: 20 and 11 are 31.
+        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        frame(&mut app, 50);
+        earlier(&mut app, 20);
+        let rows = frame(&mut app, 50);
+        assert_eq!(asked(&app), Some((0, "4", false)));
+        assert!(rows[6].contains("too narrow to ask"), "{rows:?}");
+        earlier(&mut app, 11);
+        let rows = frame(&mut app, 50);
+        assert!(!rows[6].contains("too narrow to ask"), "{rows:?}");
+        let rows = frame(&mut app, 100);
+        gone(&mut app, &rows);
+        assert!(
+            notices(&app).is_empty(),
+            "an old question ends without a row"
+        );
+        // Wide again after 20 seconds: asked again, `y` at once is a no; 11 seconds after the
+        // wide frame the 30 are over; 1 second after it `y` runs, 21 seconds after the key.
+        for (after, runs) in [(0, false), (11, false), (1, true)] {
+            key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+            frame(&mut app, 100);
+            frame(&mut app, 50);
+            earlier(&mut app, 20);
+            let rows = frame(&mut app, 100);
+            assert_eq!(asked(&app), Some((0, "4", true)), "{rows:?}");
+            assert!(rows[6].contains("run chela tasks approve 4?"), "{rows:?}");
+            earlier(&mut app, after);
+            key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+            assert_eq!(app.live.work.acting.is_some(), runs, "{after}");
+            assert!(asked(&app).is_none());
+        }
+        settle(&mut app);
+        assert_eq!(acts(&dir), ["[tasks][approve][4]"]);
+    }
+
     /// Review: with more rows than the panel has, one row is still kept for the question:
     /// the list gives up a row, the selected row stays in view, and the command is drawn.
     #[test]
@@ -8287,18 +8383,32 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         let dir = acting_chela("arm", &mut app);
         on_tasks(&mut app);
         let near = ARM_DELAY - Duration::from_millis(80);
+        let mut judged = 0;
         for (ago, runs) in [(ARM_DELAY / 2, false), (near, false), (ARM_DELAY, true)] {
             key(&mut app, KeyCode::Char('a'), &mut Vec::new());
             viewport(&mut app, 100);
             let asks = app.panel.as_mut().unwrap().confirm.as_mut().expect("asked");
-            asks.2 = Instant::now().checked_sub(ago);
+            let set = Instant::now();
+            asks.2 = set.checked_sub(ago);
             assert!(asks.2.is_some(), "the clock allows it");
             key(&mut app, KeyCode::Char('y'), &mut Vec::new());
-            assert_eq!(app.live.work.acting.is_some(), runs, "{ago:?}");
+            // Review round 2: a machine so slow that the delay passed between the two lines
+            // above proves nothing about a `y` before it; one that was fast enough does.
+            let before = set.elapsed() + ago < ARM_DELAY;
+            if runs || before {
+                assert_eq!(app.live.work.acting.is_some(), runs, "{ago:?}");
+                judged += 1;
+            }
             assert!(asked(&app).is_none());
             settle(&mut app);
         }
-        assert_eq!(acts(&dir), ["[tasks][approve][4]"]);
+        assert!(judged >= 1, "the `y` at the delay is always judged");
+        let ran = acts(&dir);
+        assert!(!ran.is_empty() && ran.len() <= 4 - judged, "{ran:?}");
+        assert!(
+            ran.iter().all(|run| run == "[tasks][approve][4]"),
+            "{ran:?}"
+        );
     }
 
     /// The keys an action has are named where they act, and in the help, with what an

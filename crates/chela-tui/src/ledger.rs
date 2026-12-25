@@ -1159,28 +1159,39 @@ echo "$(pwd -P)|$*" >> "$0.log"; cat "$0.$1""#;
     /// chela that hangs is killed at the first of `act_for`; the one of `mcp test` at the
     /// second, which in `ACT_FOR` is well over the 31 s chela itself gives a server, so
     /// that chela ends first and stops the server it started.
+    ///
+    /// Nothing here depends on how fast the machine starts the fake (review round 2): an
+    /// action never ends before its limit, the limits are far apart, and the fake is looked
+    /// at only when it had the time to say which process it is.
     #[cfg(unix)]
     #[test]
     fn a_hung_action_is_killed_at_its_own_limit() {
         assert!(ACT_FOR.1 >= Duration::from_secs(31 + 10) && ACT_FOR.0 < ACT_FOR.1);
         let hang = r#"[ "$2" = list ] && exit 1; echo $$ > "$0.pid"; exec sleep 30"#;
         let (dir, bin) = fake("act-limit", hang);
+        let pid = dir.join("chela.pid");
         let mut reads = reads_of(bin, None);
-        let limits = (Duration::from_millis(300), Duration::from_secs(2));
+        let limits = (Duration::from_millis(200), Duration::from_secs(4));
         reads.act_for = limits;
         for at in 0..ACTIONS.len() {
+            let _ = std::fs::remove_file(&pid);
             let start = Instant::now();
             assert_eq!(reads.act(at, "x"), Some(()));
             let row = acted(&mut reads);
             let took = start.elapsed();
             assert!(row.ends_with(": failed, timed out"), "{row}");
-            let want = [limits.0, limits.1][usize::from(at == 5)];
-            let most = want + Duration::from_millis(1500);
-            assert!(took >= want && took < most, "{at}: {took:?}");
-            assert!(!alive(&dir.join("chela.pid")), "{at}: killed");
+            if at == 5 {
+                assert!(took >= limits.1, "mcp test has the long limit: {took:?}");
+            } else {
+                let short = took >= limits.0 && took < limits.1;
+                assert!(short, "{at} has the short limit: {took:?}");
+            }
+            // A fake that was killed before it wrote its pid has nothing to look at.
+            let noted = std::fs::read_to_string(&pid).is_ok_and(|pid| pid.ends_with('\n'));
+            assert!(noted || at != 5, "the fake did not start within {took:?}");
+            assert!(!noted || !alive(&pid), "{at}: killed");
             wait(&mut reads);
         }
-        assert!(limits.0 + Duration::from_millis(1500) < limits.1);
     }
 
     /// A fake chela that waits for `chela.go.<second word>`, notes its folder and each
