@@ -53,7 +53,7 @@ usage: chela-tui [OPTIONS] [<chela options>]
 env:
   CHELA_BIN            chela binary (default: chela on PATH)
   CHELA_TUI_SARA_AM    on|off, same as --sara-am (the flag wins)
-  (the child gets CHELA_INPUT_EVENTS=1: queue events; an older chela ignores it)
+  (the child gets CHELA_INPUT_EVENTS=1 and CHELA_TERMINAL_CHAT=1: queue events and the chat's sandbox default)
 keys:
   enter                send (while chela works, the line waits in the queue strip)
   shift/alt+enter, ctrl+j  newline (alt+enter steers a one-line draft while chela works)
@@ -332,12 +332,7 @@ fn spawn_source(mode: &Mode, tx: Sender<Msg>) -> std::io::Result<Option<Spawned>
         Mode::Live(extra) => {
             let (log_file, log) = open_stderr_log()?;
             let bin = plain::chela_bin();
-            let mut child = Command::new(&bin)
-                .args(["--interactive", "--output-format", "stream-json"])
-                .args(extra)
-                // chela#1013: ask for `input_received`/`input_taken`; an older chela
-                // ignores it and the TUI keeps echoing at submit.
-                .env("CHELA_INPUT_EVENTS", "1")
+            let mut child = live_command(&bin, extra)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::from(log_file))
@@ -751,7 +746,7 @@ fn on_closed(app: &mut App, why: String) {
     app.pending.extend(rows);
     app.pending.push(vec![Span::styled(why, events::dim())]);
     // #457: what the exit means and the next command, when it is known.
-    let (live, boxed) = (&app.live, app.sandboxed);
+    let (live, boxed) = (&app.live, app.sandboxed || app.live.sandboxed);
     let hint = events::closing_hint(live.exit_code, &live.last_error_code, &live.model, boxed);
     if let Some(hint) = hint {
         app.pending.push(vec![Span::styled(hint, events::dim())]);
@@ -1295,6 +1290,17 @@ fn passes_allow_all(extra: &[String]) -> bool {
 fn last_value<'a>(extra: &'a [String], flag: &str) -> Option<&'a String> {
     let last = extra.windows(2).rev().find(|w| w[0] == flag);
     last.map(|w| &w[1])
+}
+
+/// The live chela child: queue events (chela#1013; an older chela ignores them, the TUI echoes
+/// at submit) and the terminal-chat marker (chela#465: a default sandbox, `process_start.sandbox`).
+fn live_command(bin: &str, extra: &[String]) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.args(["--interactive", "--output-format", "stream-json"])
+        .args(extra);
+    cmd.env("CHELA_INPUT_EVENTS", "1")
+        .env("CHELA_TERMINAL_CHAT", "1");
+    cmd
 }
 
 /// What the start arguments say about the session, `(allow_all, sandboxed)`: the red
@@ -4088,6 +4094,28 @@ mod tests {
         assert_eq!(start_flags(&mode), (true, false));
     }
 
+    /// chela#465: the live child is a terminal chat (the marker) next to the queue events,
+    /// with the start arguments after the fixed ones, unchanged.
+    #[test]
+    fn live_child_carries_the_terminal_chat_marker() {
+        let cmd = crate::live_command("chela", &args(&["--model", "X"]));
+        let argv: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        let fixed = ["--interactive", "--output-format", "stream-json"];
+        assert_eq!(argv, [&fixed[..], &["--model", "X"]].concat());
+        let envs: Vec<_> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|v| v.to_str())))
+            .collect();
+        assert!(
+            envs.contains(&("CHELA_INPUT_EVENTS", Some("1"))),
+            "{envs:?}"
+        );
+        assert!(
+            envs.contains(&("CHELA_TERMINAL_CHAT", Some("1"))),
+            "{envs:?}"
+        );
+    }
+
     /// chela#844 W3-2 (B9): `/compact …` must NOT be intercepted — it is
     /// forwarded to the child chela's stdin verbatim, where the REPL's own
     /// classifier runs it. /exit and /quit stay the only local commands.
@@ -4297,6 +4325,33 @@ mod queue_tests {
             );
             // No helper outlives chela: the strip stops counting them.
             assert!(app.live.agents.is_empty());
+        }
+    }
+
+    /// chela#465: with no `--sandbox` in the start arguments, a `process_start` that names a
+    /// sandbox (chela's terminal-chat default) means a denial is not answered with `--sandbox`.
+    #[test]
+    fn closing_hint_follows_the_sandbox_of_process_start() {
+        for (start, want) in [
+            (
+                serde_json::json!({"type":"process_start","model":"m","sandbox":"workspace-write","sandbox_default":true}),
+                "denied by policy, although this session ran in a sandbox — see /help for the other restart option",
+            ),
+            (
+                serde_json::json!({"type":"process_start","model":"m"}),
+                "denied by policy. Start again with: chela-tui --model m --sandbox workspace-write",
+            ),
+        ] {
+            let mut app = new_app(true);
+            assert!(!app.sandboxed);
+            for event in [start, serde_json::json!({"type":"process_end","exit_code":2})] {
+                on_line(&mut app, &event.to_string(), 80);
+            }
+            app.pending.clear();
+            on_closed(&mut app, "gone".into());
+            let rows = pending_text(&app);
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert_eq!(rows[1].trim(), want, "{rows:?}");
         }
     }
 

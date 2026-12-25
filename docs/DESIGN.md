@@ -599,6 +599,13 @@ resume(session_id) -> session                           # reattach from SQLite s
     host can confine the filesystem, and no credential or secret path lies inside the
     workspace; `false` is written. `false` means the policy engine treats the run as
     unconfined; it is not a statement that a write outside the work folder will succeed.
+    `sandbox` (chela#465, omitted when none) is the preset the executor runs commands under:
+    `--sandbox`, else `sandbox.preset`, else the terminal-chat default; `sandbox_default: true`
+    (omitted when false) marks the default, which applies only to a plain REPL on a terminal or
+    a chela-tui child (`CHELA_TERMINAL_CHAT=1`) with credentials and no `--sandbox`, `--policy`
+    or config preset, and only when confinement is active (otherwise it is dropped and neither
+    key is written). One helper resolves the preset for the executor, `resolve_sandbox` and the
+    sub-agent ceiling; `/orchestrate` treats the default like a config preset (not restricted).
     `bash` (chela#510: `off` | `confined` | `unconfined`, omitted when not known) is the
     policy engine's own answer to whether commands can run and whether they run confined,
     computed where the policy is chosen from the same decision the startup notice uses: `off`

@@ -87,7 +87,8 @@ const OUTPUT_ROWS: usize = 200;
 /// It promises only what a new start does: no resume of the closed session. `model` is the
 /// session's model as shown (`Live::model`); it is put into the command only when it is a
 /// plain token, so the row stays one command that can be pasted. `sandboxed`: the session
-/// already had `--sandbox`, so the same command would be denied again and none is given.
+/// already ran in a sandbox (`--sandbox` or `process_start.sandbox`), so the same command would be
+/// denied again and none is given.
 pub fn closing_hint(
     exit: Option<i64>,
     error_code: &str,
@@ -100,7 +101,7 @@ pub fn closing_hint(
     let model = model.map_or(String::new(), |m| format!(" --model {m}"));
     match exit {
         Some(2) if sandboxed => Some(
-            "denied by policy, although this session had --sandbox — see /help for the other restart option".into(),
+            "denied by policy, although this session ran in a sandbox — see /help for the other restart option".into(),
         ),
         Some(2) => Some(format!(
             "denied by policy. Start again with: chela-tui{model} --sandbox workspace-write"
@@ -195,6 +196,9 @@ pub struct Live {
     pub agent_defs: Vec<Listed>,
     pub agent_runs: Vec<AgentRun>,
     pub unconfined: &'static str,
+    /// chela#465: `process_start.sandbox` names a preset (given, configured or chela's
+    /// terminal-chat default), so the closing hint must not suggest `--sandbox`.
+    pub sandboxed: bool,
     pub work: crate::ledger::Reads, // #469: the work panel's Tasks and MCP tabs
 }
 
@@ -633,6 +637,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.skills = start_list(&v, "skills");
             live.agent_defs = start_list(&v, "agents");
             live.agent_runs.clear();
+            live.sandboxed = v["sandbox"].is_string();
             // #468: what the resolved policy does with commands (README, `process_start`).
             let open = v["bash_override"] == true && v["confinement_active"] != true;
             live.unconfined = match (v["policy"] == "allow-all", open) {

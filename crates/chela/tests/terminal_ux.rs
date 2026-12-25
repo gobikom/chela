@@ -31,7 +31,19 @@ fn with_pty(mut cmd: Command, on_stderr: bool) -> (Option<i32>, String, String) 
 
 #[cfg(unix)]
 fn pty_run(cmd: &mut Command, on_stderr: bool, tty_stdin: bool) -> (Option<i32>, String, String) {
-    use std::io::Read;
+    pty_run_typed(cmd, on_stderr, tty_stdin, b"")
+}
+
+/// `pty_run`, with `typed` written to the PTY once the child is started (a line the child
+/// reads when its stdin is the PTY).
+#[cfg(unix)]
+fn pty_run_typed(
+    cmd: &mut Command,
+    on_stderr: bool,
+    tty_stdin: bool,
+    typed: &[u8],
+) -> (Option<i32>, String, String) {
+    use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::process::Stdio;
     let (mut m, mut s) = (0, 0);
@@ -67,11 +79,9 @@ fn pty_run(cmd: &mut Command, on_stderr: bool, tty_stdin: bool) -> (Option<i32>,
     } else {
         cmd.stdout(child_end).stderr(Stdio::piped());
     }
-    let out = cmd
-        .spawn()
-        .expect("spawn chela")
-        .wait_with_output()
-        .unwrap();
+    let child = cmd.spawn().expect("spawn chela");
+    master.write_all(typed).expect("type into the PTY");
+    let out = child.wait_with_output().unwrap();
     // SAFETY: the master is a live fd; after the child exited a read must not block.
     assert_eq!(
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
@@ -634,6 +644,265 @@ mod bash_notice {
         let expected = reasons.map(|why| format!("chela: {OFF} {NOT_ACTIVE}: {why}."));
         assert!(expected.iter().any(|line| line == lines[0]), "{stderr}");
         s.assert_no_secret(&out);
+    }
+
+    // ---- chela#465: a terminal chat with a credential defaults to `--sandbox workspace-write` ----
+
+    const MARKER: &str = "CHELA_TERMINAL_CHAT";
+    const COULD_NOT: &str = "Could not start the sandbox";
+    const REASONS: [&str; 2] = [
+        "a credential or secret path is inside the workspace",
+        "filesystem confinement is not available here",
+    ];
+
+    /// The one start-up line of a chat under the default (macOS: no network inside commands).
+    fn default_line() -> String {
+        let net = if cfg!(target_os = "macos") {
+            " and have no network"
+        } else {
+            ""
+        };
+        format!(
+            "this chat runs sandboxed (workspace-write): commands write only inside the work \
+             folder{net}. To opt out, start with --sandbox danger-full-access or --policy allow-all."
+        )
+    }
+
+    fn start(events: &[serde_json::Value]) -> &serde_json::Value {
+        let found = events.iter().find(|e| e["type"] == "process_start");
+        found.unwrap_or_else(|| panic!("no process_start: {events:#?}"))
+    }
+
+    fn defaults(events: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+        events
+            .iter()
+            .filter(|e| e["code"] == "sandbox_default")
+            .collect()
+    }
+
+    /// A chela-tui child (the marker) with a credential and no choice of its own: where the
+    /// sandbox can start it is active, `process_start` says so and one start-up event says how
+    /// to opt out; where it cannot, the default is dropped (today's run) and the notice gives
+    /// the reason instead of `--sandbox workspace-write`. Never an operator-preset warning.
+    #[test]
+    fn a_tui_chat_with_a_credential_defaults_to_a_sandbox() {
+        let s = Sandbox::new();
+        let out = s
+            .command(&CHAT_JSON, true)
+            .env(MARKER, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let events = events(&out);
+        let start = start(&events);
+        let codes = ["sandbox_unavailable", "sandbox_confinement_downgraded"];
+        assert!(
+            !events.iter().any(|e| codes.iter().any(|c| e["code"] == *c)),
+            "{events:#?}"
+        );
+        let found = notices(&events);
+        if start["confinement_active"] == true {
+            assert_eq!(start["sandbox"], "workspace-write", "{start}");
+            assert_eq!(start["sandbox_default"], true, "{start}");
+            assert_eq!(start["bash"], "confined", "{start}");
+            let lines = defaults(&events);
+            assert_eq!(lines.len(), 1, "{events:#?}");
+            assert_eq!(lines[0]["type"], "error");
+            assert_eq!(lines[0]["fatal"], false);
+            assert_eq!(lines[0]["message"], default_line());
+            assert!(found.is_empty(), "{events:#?}");
+        } else {
+            assert!(
+                !cfg!(target_os = "macos"),
+                "the dev Mac confines: {events:#?}"
+            );
+            assert!(start.get("sandbox").is_none() && start.get("sandbox_default").is_none());
+            assert!(defaults(&events).is_empty(), "{events:#?}");
+            assert_eq!(found.len(), 1, "{events:#?}");
+            let message = found[0]["message"].as_str().unwrap();
+            let expected = REASONS.map(|why| format!("{OFF} {COULD_NOT}: {why}."));
+            assert!(expected.iter().any(|m| m == message), "{message}");
+        }
+        if cfg!(windows) {
+            assert_ne!(
+                start["confinement_active"], true,
+                "nothing confines bash on Windows"
+            );
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("runs sandboxed"), "{stderr}");
+        s.assert_no_secret(&out);
+
+        // Text mode: the line is printed once on stderr, as `chela: <line>`.
+        let out = s
+            .command(&CHAT_TEXT, true)
+            .env(MARKER, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let active = stderr.contains("runs sandboxed");
+        let line = if active {
+            format!("chela: {}", default_line())
+        } else {
+            format!("chela: {OFF} {COULD_NOT}: ")
+        };
+        assert_eq!(stderr.matches(&line).count(), 1, "{stderr}");
+        assert_eq!(active, !stderr.contains("commands (bash)"), "{stderr}");
+        s.assert_no_secret(&out);
+    }
+
+    /// Credentials inside the work folder: the default can confine on no host, so it is dropped:
+    /// exactly today's run, and the notice names the reason in fixed words, without the path.
+    #[test]
+    fn a_default_that_cannot_confine_is_dropped_with_the_reason() {
+        let s = Sandbox::new();
+        for format in [&CHAT_TEXT, &CHAT_JSON] {
+            let mut cmd = s.command(format, true);
+            let out = cmd.env(MARKER, "1").env("CHELA_HOME", s.path("ws/.chela"));
+            let out = out.output().unwrap();
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            let all =
+                String::from_utf8_lossy(&[&out.stdout[..], &out.stderr[..]].concat()).into_owned();
+            assert!(
+                !all.contains("runs sandboxed") && !all.contains("sandbox_default"),
+                "{all}"
+            );
+            assert!(!all.contains("sandbox_confinement_downgraded"), "{all}");
+            assert!(
+                !all.contains("sandbox_unavailable") && !all.contains("operator"),
+                "{all}"
+            );
+            assert!(!all.contains("Start with --sandbox"), "{all}");
+            let expected = REASONS.map(|why| format!("{OFF} {COULD_NOT}: {why}."));
+            if format == &CHAT_TEXT {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let off = |line: &&str| line.contains("commands (bash)");
+                let lines: Vec<&str> = stderr.lines().filter(off).collect();
+                assert_eq!(lines.len(), 1, "{stderr}");
+                let want = expected.map(|m| format!("chela: {m}"));
+                assert!(want.iter().any(|m| m == lines[0]), "{stderr}");
+            } else {
+                let events = events(&out);
+                let found = notices(&events);
+                assert_eq!(found.len(), 1, "{events:#?}");
+                let message = found[0]["message"].as_str().unwrap();
+                assert!(expected.iter().any(|m| m == message), "{message}");
+                let start = start(&events);
+                assert!(start.get("sandbox").is_none(), "{start}");
+                assert_eq!(start["confinement_active"], false, "{start}");
+                assert_eq!(start["bash"], "off", "{start}");
+            }
+            s.assert_no_secret(&out);
+        }
+    }
+
+    /// The default applies only where nothing chose: `--sandbox`, `--policy` and the config
+    /// preset each win; without a credential, in `-p` and in plain stream-json nothing is new.
+    #[test]
+    fn the_default_applies_only_when_nothing_chose() {
+        let s = Sandbox::new();
+        let quiet = |out: &Output| {
+            let all = [&out.stdout[..], &out.stderr[..]].concat();
+            let all = String::from_utf8_lossy(&all);
+            assert!(
+                !all.contains("sandbox_default") && !all.contains("runs sandboxed"),
+                "{all}"
+            );
+            assert!(!all.contains(COULD_NOT), "{all}");
+            s.assert_no_secret(out);
+        };
+        let opt_outs: [&[&str]; 3] = [
+            &["--sandbox", "danger-full-access"],
+            &["--policy", "allow-all"],
+            &["--policy", "headless"],
+        ];
+        for flags in opt_outs {
+            let args = [&CHAT_JSON[..], flags].concat();
+            let out = s.command(&args, true).env(MARKER, "1").output().unwrap();
+            assert_eq!(out.status.code(), Some(0), "{flags:?}: {out:?}");
+            quiet(&out);
+            let events = events(&out);
+            let want = (flags[0] == "--sandbox").then_some("danger-full-access");
+            assert_eq!(start(&events)["sandbox"].as_str(), want, "{flags:?}");
+        }
+        // A config preset (even the open one) is a choice.
+        let config = s.path("home/.chela");
+        std::fs::create_dir_all(&config).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let preset = r#"{"sandbox":{"preset":"danger-full-access"}}"#;
+        std::fs::write(config.join("config.json"), preset).unwrap();
+        let out = s
+            .command(&CHAT_JSON, true)
+            .env(MARKER, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        quiet(&out);
+        std::fs::remove_file(config.join("config.json")).unwrap();
+        // No credential: the chat stops at the sign-in (exit 3) with nothing new.
+        let out = s
+            .command(&CHAT_JSON, false)
+            .env(MARKER, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        quiet(&out);
+        // Plain stream-json (no marker, pipes): today's notice, no `sandbox` key.
+        let out = s.run(&CHAT_JSON, true);
+        quiet(&out);
+        let events = events(&out);
+        assert!(start(&events).get("sandbox").is_none());
+        assert_eq!(notices(&events)[0]["message"], format!("{OFF} {TURN_ON}"));
+        // `-p` with the marker: a one-shot run never gets the default.
+        let provider = refusing_provider();
+        for format in ["stream-json", "text"] {
+            let mut shot = s.command(&["-p", "hi", "--output-format", format], true);
+            let shot = shot.env(MARKER, "1").env("ANTHROPIC_BASE_URL", &provider);
+            let shot = shot.output().unwrap();
+            assert_eq!(shot.status.code(), Some(1), "{shot:?}");
+            quiet(&shot);
+            if format == "stream-json" {
+                assert!(start(&events_of(&shot)).get("sandbox").is_none());
+            }
+        }
+    }
+
+    /// Only the lines that are JSON (a one-shot run may print text around them).
+    fn events_of(out: &Output) -> Vec<serde_json::Value> {
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    /// The plain REPL with a terminal on stdin and stdout (no marker): the same default. The
+    /// chat reads `/exit` from the terminal and ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_chat_on_a_terminal_defaults_to_a_sandbox() {
+        let s = Sandbox::new();
+        let mut cmd = s.command(&[], true);
+        cmd.arg("--interactive");
+        let (code, stdout, stderr) = super::pty_run_typed(&mut cmd, false, true, b"/exit\n");
+        assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+        let active = format!("chela: {}", default_line());
+        let dropped = format!("chela: {OFF} {COULD_NOT}: ");
+        let n = stderr.matches(&active).count() + stderr.matches(&dropped).count();
+        assert_eq!(n, 1, "{stderr}");
+        if cfg!(target_os = "macos") {
+            assert!(stderr.contains(&active), "the dev Mac confines: {stderr}");
+        }
+        assert!(!stderr.contains("Start with --sandbox"), "{stderr}");
+        assert!(!stdout.contains(&s.key) && !stderr.contains(&s.key));
+        // The same chat with stdin a pipe is not a terminal chat: today's notice.
+        let (_, _, stderr) =
+            super::pty_run(s.command(&CHAT_TEXT, true).env_remove(MARKER), false, false);
+        assert!(!stderr.contains("runs sandboxed"), "{stderr}");
     }
 }
 
