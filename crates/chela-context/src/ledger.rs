@@ -679,8 +679,8 @@ impl<'a> Ledger<'a> {
     /// Pins this handle to one block (chela#527): an event append (held or not) inserts a new
     /// row and [`Ledger::unblock`] moves the task only while its row is `blocked` with exactly
     /// `reason`, checked in the write's own `BEGIN IMMEDIATE` transaction. Otherwise nothing
-    /// is written and the call returns `InvalidTransition` (`AlreadyTerminal` or `NotFound`
-    /// from `unblock`). A retry of an existing event key is still `Duplicate`.
+    /// is written and the call returns `InvalidTransition` (from `unblock` also `NotFound`,
+    /// `AlreadyTerminal` or `LiveLease`). A retry of an existing event key is still `Duplicate`.
     #[must_use]
     pub fn while_blocked_on(mut self, reason: &'a str) -> Self {
         self.blocked_on = Some(reason);
