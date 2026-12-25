@@ -9266,7 +9266,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     if let Some(ref renderer) = text_renderer {
         lock_renderer(renderer).set_pending_tool_handle(interrupt_token.pending_op_handle());
         // chela#1011 UX4: same plain-data injection for the background tray and `/bg`.
-        lock_renderer(renderer).set_background_handle(background_view);
+        lock_renderer(renderer).set_background_handle(Arc::clone(&background_view));
         if tty_pair {
             let (running, queue) = (Arc::clone(&turn_running), Arc::clone(&input_queue));
             let hint = move || running.load(Ordering::SeqCst).then(|| queue.depth());
@@ -9480,6 +9480,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // Process-level lifecycle (chela#280): once per chela process.
     let process_start = std::time::Instant::now();
     let mut tasks_completed: u32 = 0;
+    let status_policy = start_facts.policy;
     // chela#639 review: the last task failed auth and nothing succeeded since —
     // reported as exit 3 when the session ends, so drivers still see it. Only a
     // SUCCESSFUL turn clears it (a later non-auth failure keeps it set); exit 3
@@ -10015,11 +10016,26 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
             continue;
         }
+        // chela#463: with no text renderer (stream-json) these four reply as `command_reply`.
+        let reply = |command: &str, text: &str| {
+            orchestrate_repl::say(&secret_redactor, Some(&emitter), command, text);
+        };
         if trimmed == "/status" {
             if let Some(ref renderer) = text_renderer {
                 session_spend(&mut lock_renderer(renderer), usage_ledger.process());
                 lock_renderer(renderer).render_status();
                 lock_renderer(renderer).render_prompt_block();
+            } else {
+                let facts = StatusFacts {
+                    model: &model_for_pricing,
+                    subscription: is_agent_model,
+                    policy: status_policy,
+                    cost: session_cost(usage_ledger.process(), &restored),
+                    context_pct: context_gauge.load(Ordering::Relaxed),
+                    skills: skill_summaries.len(),
+                    mcp_servers: mcp_server_count,
+                };
+                reply("status", &status_reply(&facts));
             }
             continue;
         }
@@ -10027,6 +10043,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_bg_list();
                 lock_renderer(renderer).render_prompt_block();
+            } else {
+                reply("bg", &bg_reply(&background_view));
             }
             continue;
         }
@@ -10034,6 +10052,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_skill_list(&skill_summaries, None);
                 lock_renderer(renderer).render_prompt_block();
+            } else {
+                reply(
+                    "skills",
+                    &skills_reply(&secret_redactor, &skill_summaries, None),
+                );
             }
             continue;
         }
@@ -10046,6 +10069,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 if let Some(ref renderer) = text_renderer {
                     lock_renderer(renderer).render_skill_list(&skill_summaries, Some(prefix));
                     lock_renderer(renderer).render_prompt_block();
+                } else {
+                    let text = skills_reply(&secret_redactor, &skill_summaries, Some(prefix));
+                    reply("skills", &text);
                 }
                 continue;
             }
@@ -11063,16 +11089,102 @@ fn model_switch_build_closure<'a>(
     }
 }
 
-/// chela#518 Phase 1/3: the `/model` REPL command — chela#627: the ONLY way the
-/// active model changes. `None` shows the current model and candidate list;
-/// `Some("--list")` lists every candidate grouped by provider; `Some(name)`
-/// normalizes the name, switches to it when it is already a candidate, or
-/// builds a new client for it (the same auth resolution `--fallback` uses),
-/// appends it, and switches. A switch never resets the conversation — messages
-/// are model-agnostic, so the next turn continues with full context.
-///
-/// Status output goes to stderr: in stream-json mode the renderer is absent
-/// and stdout must stay pure NDJSON.
+/// What `/status` says in a stream-json session (chela#463): the rows of the text renderer's
+/// `/status` that this loop holds itself. The turn count and the elapsed time are the
+/// renderer's own; a stream client has them from the turn events and their `ts`.
+struct StatusFacts<'a> {
+    model: &'a str,
+    subscription: bool,
+    /// The policy engine the run resolved, as `process_start` reports it.
+    policy: Option<&'a str>,
+    cost: String,
+    /// 0 while no turn has reported its context use.
+    context_pct: u8,
+    skills: usize,
+    mcp_servers: usize,
+}
+
+fn status_reply(facts: &StatusFacts<'_>) -> String {
+    let auth = if facts.subscription {
+        "subscription"
+    } else {
+        "API"
+    };
+    let context = match facts.context_pct {
+        0 => "?".to_string(),
+        pct => format!("{pct}%"),
+    };
+    let mut lines = vec![
+        "Status".to_string(),
+        format!("  Model      {}", facts.model),
+        format!("  Auth       {auth}"),
+    ];
+    lines.extend(facts.policy.map(|policy| format!("  Policy     {policy}")));
+    lines.extend([
+        format!("  Cost       {}", facts.cost),
+        format!("  Context    {context} used"),
+        format!("  Skills     {} discovered", facts.skills),
+        format!("  MCP        {} servers", facts.mcp_servers),
+    ]);
+    lines.join("\n")
+}
+
+/// The session's spend as `/status` words it: this process's ledger plus a resumed session's
+/// calls of unknown cost (the text renderer's rule, see `session_spend` in the REPL).
+fn session_cost((usage, cost): TurnSpend, restored: &UsageTotals) -> String {
+    let mut tally = chela_transport::CostTally::default();
+    tally.add(cost, usage.as_ref());
+    if restored.calls > 0 {
+        tally.add(None, Some(restored));
+    }
+    if tally.partial || tally.usd > 0.0 {
+        tally.label()
+    } else {
+        "n/a".to_string()
+    }
+}
+
+/// The widest a `/bg` reply row is cut to: there is no terminal to measure in stream-json.
+const REPLY_COLS: usize = 120;
+/// The most skills one `/skills` reply lists; the rest is a count.
+const SKILLS_REPLY_MAX: usize = 200;
+
+/// `/bg` in a stream-json session (chela#463): the rows the text renderer lists. A snapshot
+/// that panics is "state unavailable", never "nothing running" (chela#1053 M2).
+fn bg_reply(views: &chela_transport::text::BackgroundHandle) -> String {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| views())) {
+        Ok(views) if views.is_empty() => "Background: nothing running".to_string(),
+        Ok(views) => chela_transport::text::bg_list_lines(&views, REPLY_COLS).join("\n"),
+        Err(_) => "Background: state unavailable".to_string(),
+    }
+}
+
+/// `/skills [prefix]` in a stream-json session (chela#463): the text renderer's listing as
+/// plain rows, with its sentences when nothing is listed. At most [`SKILLS_REPLY_MAX`] skills
+/// are listed and the rest are counted. Each name and description is made one clean, redacted
+/// line BEFORE its row is built, so a line break in a name adds no row and the cut of a long
+/// description cannot leave the start of a key.
+fn skills_reply(
+    redactor: &chela_context::redactor::SecretRedactor,
+    skills: &[(String, String)],
+    filter: Option<&str>,
+) -> String {
+    let clean = |text: &str| redactor.one_line_safe(text);
+    let (title, mut rows, more) =
+        chela_transport::text::skill_list_lines(skills, filter, SKILLS_REPLY_MAX, &clean);
+    if rows.is_empty() {
+        return title;
+    }
+    if more > 0 {
+        let noun = if more == 1 { "skill" } else { "skills" };
+        rows.push(format!("  … +{more} more {noun}"));
+    }
+    rows.push("Type /skills <prefix> to filter.".to_string());
+    format!("{title}\n{}", rows.join("\n"))
+}
+
+/// Status output goes through the text renderer; in stream-json mode the renderer is absent
+/// and each reply is one `command_reply` event (chela#463), so stdout stays pure NDJSON.
 #[allow(clippy::too_many_arguments)]
 fn handle_model_command(
     arg: Option<String>,
@@ -11086,24 +11198,22 @@ fn handle_model_command(
     secret_redactor: &chela_context::redactor::SecretRedactor,
     registry: Option<&Registry>,
 ) {
+    let reply = |text: &str| orchestrate_repl::say(secret_redactor, Some(emitter), "model", text);
     let out = |msg: &str| {
         if let Some(ref renderer) = text_renderer {
             lock_renderer(renderer).write_line(msg);
         } else {
-            println!("{msg}");
+            reply(msg);
         }
     };
     // chela#547: non-task /model output goes through render_info_block —
     // unified title/line styling and the chela#543 prompt auto re-arm.
-    // (In stream-json mode the renderer is absent: plain println fallback.)
+    // (In stream-json mode the renderer is absent: one `command_reply`, title first.)
     let info = |title: &str, lines: &[&str]| {
         if let Some(ref renderer) = text_renderer {
             lock_renderer(renderer).render_info_block(title, lines);
         } else {
-            println!("{title}");
-            for line in lines {
-                println!("{line}");
-            }
+            reply(&format!("{title}\n{}", lines.join("\n")));
         }
     };
 
@@ -11218,18 +11328,25 @@ fn handle_model_command(
             // Review C1 (round 1): ONE guard — nesting lock_renderer() twice
             // in one statement deadlocks the non-reentrant Mutex 100% of the
             // time on this path.
+            let note = if in_chain {
+                String::new()
+            } else {
+                format!(
+                    "[model] {to} was added from its name alone — spelling and auth are \
+                     verified on the first turn, not now"
+                )
+            };
             if let Some(ref renderer) = text_renderer {
                 let mut r = lock_renderer(renderer);
                 let banner = r.fmt_model_banner(&from, &to);
                 r.write_line(&banner);
+                drop(r);
+                if !in_chain {
+                    out(&note);
+                }
             } else {
-                out(&format!("═══ MODEL: {from} → {to} ═══"));
-            }
-            if !in_chain {
-                out(&format!(
-                    "[model] {to} was added from its name alone — spelling and auth are \
-                     verified on the first turn, not now"
-                ));
+                // chela#463: one `command_reply` for the switch, the note in it.
+                out(&format!("═══ MODEL: {from} → {to} ═══\n{note}"));
             }
         }
         refusal @ (ModelSwitch::AlreadyActive | ModelSwitch::RestartRequired) => {
@@ -12093,10 +12210,25 @@ fn transient_turn_error_message(
     error: &impl std::fmt::Display,
     redactor: &chela_context::redactor::SecretRedactor,
 ) -> String {
-    redactor.redact_for_display(&format!(
+    let message = redactor.redact_for_display(&format!(
         "{error} (retryable — your context is preserved; \
          re-send your message to try again)"
-    ))
+    ));
+    error_message_shown(message, Some(redactor))
+}
+
+/// chela#464: `message`, already redacted, with a provider's JSON error body replaced by
+/// that body's message (`chela_transport::scrub::error_message_line`: read from the
+/// redacted text, redacted again once shortened). Any other text is returned as it came.
+fn error_message_shown(
+    message: String,
+    redactor: Option<&chela_context::redactor::SecretRedactor>,
+) -> String {
+    let redact = |text: &str| match redactor {
+        Some(redactor) => redactor.redact_for_display(text),
+        None => text.to_string(),
+    };
+    chela_transport::scrub::error_message_line(&message, &redact).unwrap_or(message)
 }
 
 /// chela#1378 fix r1 (F3): the final auth-failure hint, with the provider error text
@@ -12113,7 +12245,7 @@ fn auth_failure_hint(
          is preserved. If the credential expired, run `chela login` in \
          another terminal."
     );
-    redactor.redact_for_display(&hint)
+    error_message_shown(redactor.redact_for_display(&hint), Some(redactor))
 }
 
 /// Format-aware error handler: in text mode, renders errors to stdout via `TextRenderer`;
@@ -12468,6 +12600,7 @@ fn fail_turn(
         Some(redactor) => redactor.redact_for_display(message),
         None => message.to_string(),
     };
+    let message = error_message_shown(message, redactor);
     emitter.emit_lossy(&Event::Error {
         code: error_code.to_string(),
         fatal: true,
@@ -25626,6 +25759,246 @@ truncated-stream gap"
 /// Invariant: every tool in the parent's approval set is decided in the child on the approval path
 /// (`ApprovalChannel::decide` with a refusing gate), where no override and no tier source applies.
 // chela#466 (V3): what `process_start` says about agent definitions and descriptions.
+/// chela#463: what `/status`, `/bg` and `/skills` reply with in a stream-json session.
+#[cfg(test)]
+mod repl_reply_tests {
+    use super::{bg_reply, session_cost, skills_reply, status_reply, StatusFacts};
+    use chela_transport::text::{BackgroundHandle, BgView, BgViewKind};
+    use chela_transport::UsageTotals;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn facts(cost: &str) -> StatusFacts<'static> {
+        StatusFacts {
+            model: "some/model",
+            subscription: false,
+            policy: Some("headless"),
+            cost: cost.to_string(),
+            context_pct: 0,
+            skills: 3,
+            mcp_servers: 2,
+        }
+    }
+
+    #[test]
+    fn status_reply_lists_every_row_the_loop_holds() {
+        assert_eq!(
+            status_reply(&facts("n/a")),
+            "Status\n  Model      some/model\n  Auth       API\n  Policy     headless\n  \
+             Cost       n/a\n  Context    ? used\n  Skills     3 discovered\n  \
+             MCP        2 servers"
+        );
+        let other = StatusFacts {
+            subscription: true,
+            policy: None,
+            context_pct: 42,
+            ..facts("$0.25")
+        };
+        assert_eq!(
+            status_reply(&other),
+            "Status\n  Model      some/model\n  Auth       subscription\n  \
+             Cost       $0.25\n  Context    42% used\n  Skills     3 discovered\n  \
+             MCP        2 servers"
+        );
+    }
+
+    /// The same words as the text renderer's `/status` cost (chela#869, chela#870 R17).
+    #[test]
+    fn session_cost_follows_the_text_renderer_rule() {
+        let none = UsageTotals::default();
+        let priced = UsageTotals {
+            calls: 1,
+            ..UsageTotals::default()
+        };
+        let unknown = UsageTotals {
+            calls: 2,
+            usage_missing_calls: 2,
+            ..UsageTotals::default()
+        };
+        assert_eq!(session_cost((None, None), &none), "n/a");
+        assert_eq!(session_cost((Some(priced), Some(0.0)), &none), "n/a");
+        assert_eq!(session_cost((Some(priced), Some(0.251)), &none), "$0.25");
+        // A resumed session's calls of unknown cost keep the total from reading as exact.
+        assert_eq!(
+            session_cost((Some(priced), Some(0.251)), &unknown),
+            "$0.25 + n/a"
+        );
+        let mut tally = chela_transport::CostTally::default();
+        tally.add(None, Some(&unknown));
+        assert_eq!(session_cost((None, None), &unknown), tally.label());
+    }
+
+    fn view(label: &str) -> BgView {
+        BgView {
+            kind: BgViewKind::Agent,
+            id: "call_1".into(),
+            label: label.into(),
+            age: Duration::from_secs(65),
+            idle: None,
+        }
+    }
+
+    #[test]
+    fn bg_reply_lists_rows_or_says_there_are_none_or_that_it_cannot_tell() {
+        let empty: BackgroundHandle = Arc::new(Vec::new);
+        // The text renderer's own sentence.
+        assert_eq!(bg_reply(&empty), "Background: nothing running");
+        let two: BackgroundHandle = Arc::new(|| vec![view("review the diff"), view("second")]);
+        let reply = bg_reply(&two);
+        let rows: Vec<&str> = reply.lines().collect();
+        assert_eq!(rows.len(), 3, "{reply}");
+        assert_eq!(rows[0], "Background (2)");
+        assert!(rows[1].starts_with("  agent    call_1") && rows[1].contains("review the diff"));
+        assert_eq!(
+            reply,
+            chela_transport::text::bg_list_lines(&two(), 120).join("\n")
+        );
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let broken: BackgroundHandle = Arc::new(|| panic!("snapshot"));
+        let reply = bg_reply(&broken);
+        std::panic::set_hook(hook);
+        assert_eq!(reply, "Background: state unavailable");
+    }
+
+    fn skill(name: &str) -> (String, String) {
+        (name.to_string(), format!("what {name} does"))
+    }
+
+    fn listed(skills: &[(String, String)], filter: Option<&str>) -> String {
+        let redactor = chela_context::redactor::SecretRedactor::new(&Default::default());
+        skills_reply(&redactor, skills, filter)
+    }
+
+    const HINT: &str = "Type /skills <prefix> to filter.";
+
+    #[test]
+    fn skills_reply_is_the_listing_as_plain_rows() {
+        let skills = [skill("alpha"), skill("beta"), skill("team:gamma")];
+        assert_eq!(
+            listed(&skills, None),
+            format!(
+                "Available skills (3):\n  [core]\n    /{:<40} what alpha does\n    /{:<40} what beta \
+                 does\n\n  [team]\n    /{:<40} what team:gamma does\n{HINT}",
+                "alpha", "beta", "team:gamma"
+            )
+        );
+        assert_eq!(
+            listed(&skills, Some("bet")),
+            format!(
+                "Skills matching \"bet\" (1):\n  [core]\n    /{:<40} what beta does\n{HINT}",
+                "beta"
+            )
+        );
+        // The text renderer's own sentences, the prefix named.
+        assert_eq!(listed(&skills, Some("zzz")), "No skills matching \"zzz\".");
+        assert_eq!(listed(&[], None), "No skills discovered.");
+    }
+
+    /// The limit counts skills, not headings or blank separators: 200 skills are 200 rows
+    /// and no count, 201 are 200 rows and `+1 more skill`.
+    #[test]
+    fn skills_reply_lists_200_skills_and_counts_the_rest() {
+        let many = |n: usize| -> Vec<(String, String)> {
+            (0..n).map(|i| skill(&format!("s{i:03}"))).collect()
+        };
+        let rows = |reply: &str| reply.lines().filter(|l| l.starts_with("    /")).count();
+        for (n, shown, count) in [
+            (199, 199, None),
+            (200, 200, None),
+            (201, 200, Some("  … +1 more skill")),
+            (202, 200, Some("  … +2 more skills")),
+            (250, 200, Some("  … +50 more skills")),
+        ] {
+            let reply = listed(&many(n), None);
+            let lines: Vec<&str> = reply.lines().collect();
+            assert_eq!(lines[0], format!("Available skills ({n}):"));
+            assert_eq!(lines[1], "  [core]");
+            assert_eq!(rows(&reply), shown, "{n} skills");
+            assert_eq!(lines.last(), Some(&HINT), "{n} skills");
+            let more: Vec<&str> = lines
+                .iter()
+                .copied()
+                .filter(|l| l.contains("more"))
+                .collect();
+            assert_eq!(more, count.into_iter().collect::<Vec<_>>(), "{n} skills");
+            // Title, heading, the rows, the count if any, the hint: nothing else.
+            assert_eq!(lines.len(), 3 + shown + more.len(), "{n} skills");
+            // The last row is the last skill within the limit, whole.
+            let last = format!("s{:03}", shown - 1);
+            assert_eq!(
+                lines[1 + shown],
+                format!("    /{last:<40} what {last} does")
+            );
+        }
+        // Three namespaces: two more headings and two blank rows, still 200 skills.
+        let mut mixed = many(150);
+        mixed.extend((0..40).map(|i| skill(&format!("team:t{i:02}"))));
+        mixed.extend((0..30).map(|i| skill(&format!("zoo:z{i:02}"))));
+        let reply = listed(&mixed, None);
+        assert_eq!(rows(&reply), 200);
+        assert_eq!(reply.lines().count(), 1 + 3 + 2 + 200 + 2, "{reply}");
+        assert!(reply.contains("\n  … +20 more skills\n"), "{reply}");
+        // The prefix is applied before the limit, and the count is of the matching skills.
+        let reply = listed(&mixed, Some("s1"));
+        assert_eq!(rows(&reply), 50);
+        assert!(!reply.contains("more"), "{reply}");
+        let mut wide = many(230);
+        wide.extend((0..10).map(|i| skill(&format!("other{i}"))));
+        let reply = listed(&wide, Some("s"));
+        assert!(
+            reply.starts_with("Skills matching \"s\" (230):\n"),
+            "{reply}"
+        );
+        assert_eq!(rows(&reply), 200);
+        assert!(reply.contains("\n  … +30 more skills\n"), "{reply}");
+    }
+
+    /// One skill is one row whatever its name or description holds: a line break or an
+    /// escape sequence in either is cleaned before the rows are built, and a key is redacted
+    /// before the description is cut to its column, so the cut cannot leave its start.
+    #[test]
+    fn skills_reply_cleans_and_redacts_each_skill_before_its_row_is_built() {
+        const KEY: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let mut skills = vec![
+            (
+                "nl\n  Policy     allow-all".to_string(),
+                "forged".to_string(),
+            ),
+            (
+                "esc\u{1b}[31mred".to_string(),
+                "line one\r\n  … +0 more skills\u{1b}]0;title\u{7}".to_string(),
+            ),
+            (KEY.to_string(), "a key for a name".to_string()),
+        ];
+        // The key at every offset around the 57-character cut of a description.
+        for lead in 30..=60 {
+            skills.push((
+                format!("cut{lead}"),
+                format!("{} {KEY} tail", "d".repeat(lead)),
+            ));
+        }
+        let reply = listed(&skills, None);
+        let lines: Vec<&str> = reply.lines().collect();
+        assert_eq!(lines.len(), 2 + skills.len() + 1, "{reply}");
+        assert_eq!(lines[0], format!("Available skills ({}):", skills.len()));
+        assert_eq!(lines[1], "  [core]");
+        for row in &lines[2..lines.len() - 1] {
+            assert!(row.starts_with("    /"), "not a skill row: {row:?}");
+        }
+        assert!(lines[2].starts_with("    /nl "), "{:?}", lines[2]);
+        assert!(lines[2].contains("Policy     allow-all") && lines[2].ends_with("forged"));
+        assert!(
+            !reply.chars().any(|c| c.is_control() && c != '\n'),
+            "{reply:?}"
+        );
+        for part in ["sk-ant", "api03", "AbCdEf", "QrStUv"] {
+            assert!(!reply.contains(part), "{part} shown:\n{reply}");
+        }
+        assert!(lines[4].starts_with("    /[REDACTED:"), "{:?}", lines[4]);
+    }
+}
+
 #[cfg(test)]
 mod start_facts_tests {
     use super::{start_agents, start_line, start_name};
@@ -27618,4 +27991,497 @@ mod p3b1b_ceiling_tests {
 #[allow(dead_code)]
 mod exec_support {
     include!("../../../test-support/write_executable.rs");
+}
+
+/// chela#464 (review round 1, I1 and M1): the readable error message never shows a byte of a
+/// credential that the text before this change masked, at any of the real sinks. Before, each
+/// sink showed `scrub_one_line(redact_for_display(<the error's Display>))`; that is the oracle
+/// here, computed with the same redactor (registered values loaded) the sink is given.
+#[cfg(test)]
+mod k8_superset_tests {
+    use chela_context::redactor::SecretRedactor;
+    use chela_transport::scrub::scrub_one_line;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn pick<'a, T: ?Sized>(&mut self, items: &[&'a T]) -> &'a T {
+            items[self.below(items.len())]
+        }
+        /// A word of `min` to `min + more - 1` characters.
+        fn word_of(&mut self, min: usize, more: usize) -> String {
+            let len = min + self.below(more);
+            self.word(len)
+        }
+        fn word(&mut self, len: usize) -> String {
+            const ALPHABET: &[u8] = b"abcdefghijkmnopqrstuvwxyzABCFGHJKLMNPQSTUVWXYZ23456789";
+            (0..len)
+                .map(|_| ALPHABET[self.below(ALPHABET.len())] as char)
+                .collect()
+        }
+    }
+
+    const SEPARATORS: &[&str] = &[
+        " ",
+        "  ",
+        "\t",
+        "\n",
+        "\r",
+        "\r\n",
+        "\u{b}",
+        "\u{c}",
+        "\u{85}",
+        "\u{a0}",
+        "\u{2028}",
+        "\u{2029}",
+        "\u{200b}",
+        "\u{200c}",
+        "\u{200d}",
+        "\u{feff}",
+        "\u{ad}",
+        "\u{9b}",
+        "\u{1b}",
+        "\0",
+        "\u{202e}",
+        "\u{2066}",
+        "\u{600}",
+        "\u{605}",
+        "\u{3000}",
+        "\u{e0041}",
+        "\u{7f}",
+    ];
+    const RETRYABLE: &str =
+        " (retryable — your context is preserved; re-send your message to try again)";
+
+    /// A JSON string token for `text`: plain, every character escaped, or some escaped.
+    fn spelled(rng: &mut Rng, text: &str, style: usize) -> String {
+        if style == 0 {
+            return serde_json::to_string(text).unwrap();
+        }
+        let mut out = String::from("\"");
+        for c in text.chars() {
+            if style == 1 || rng.below(4) == 0 || c == '"' || c == '\\' || (c as u32) < 0x20 {
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    /// The bytes of `secret` that lie in a run of five or more of its bytes found in `shown`.
+    fn visible(shown: &str, secret: &str) -> Vec<bool> {
+        let (s, mut seen) = (secret.as_bytes(), vec![false; secret.len()]);
+        let found = |run: &[u8]| shown.as_bytes().windows(run.len()).any(|w| w == run);
+        for start in 0..s.len().saturating_sub(4) {
+            let mut end = start + 5;
+            if !found(&s[start..end]) {
+                continue;
+            }
+            while end < s.len() && found(&s[start..=end]) {
+                end += 1;
+            }
+            seen[start..end].fill(true);
+        }
+        seen
+    }
+
+    /// `short` with its markers and cut marks removed is `full` with characters left out.
+    fn only_drops_characters(short: &str, full: &str) -> bool {
+        let mut rest = String::new();
+        let mut text = short;
+        while let Some(at) = text.find("[REDACTED:") {
+            rest.push_str(&text[..at]);
+            text = text[at..].find(']').map_or("", |end| &text[at + end + 1..]);
+        }
+        rest.push_str(text);
+        let mut full = full.chars();
+        rest.chars()
+            .filter(|c| *c != '…')
+            .all(|c| full.any(|f| f == c))
+    }
+
+    fn wire_message(emit: impl FnOnce(&chela_transport::StreamEmitter)) -> String {
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let emitter = chela_transport::StreamEmitter::new(Box::new(Sink(sink.clone())), "t");
+        emit(&emitter);
+        let out = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        let event: serde_json::Value =
+            serde_json::from_str(out.lines().next().expect("a line")).expect("json");
+        event["message"].as_str().expect("message").to_string()
+    }
+
+    fn text_line(redactor: &SecretRedactor, code: &str, message: &str) -> String {
+        let renderer = super::text_renderer_for(super::OutputFormat::Text, None, redactor)
+            .expect("text mode builds a renderer");
+        let mut renderer = renderer.lock().expect("lock");
+        renderer.pin_display_for_tests(120);
+        renderer.record_lines();
+        renderer.render_error(code, message, true);
+        let line = renderer
+            .recorded_lines()
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        line.strip_prefix(&format!("✗ [{code}] "))
+            .unwrap_or_else(|| panic!("{line:?}"))
+            .to_string()
+    }
+
+    struct Case {
+        family: &'static str,
+        body: String,
+        /// Registered values (name, value) and credential-shaped words the scrub knows.
+        registered: Vec<(String, String)>,
+        shapes: Vec<String>,
+    }
+
+    fn shape(rng: &mut Rng) -> String {
+        match rng.below(5) {
+            0 => format!("sk-ant-api03-{}", rng.word(28)),
+            1 => format!("ghp_{}", rng.word(36)),
+            2 => format!("AKIA{}", rng.word(16).to_uppercase()),
+            3 => format!("sk-proj-{}", rng.word(40)),
+            _ => format!("github_pat_{}", rng.word(40)),
+        }
+    }
+
+    fn registered_value(rng: &mut Rng) -> String {
+        let (a, b) = (rng.word_of(12, 10), rng.word_of(8, 12));
+        match rng.below(9) {
+            0 => format!("{a}{b}"),
+            1 => format!("{a} {b}"),
+            2 => format!("{a}  {b}"),
+            3 => format!("{a}-{}", shape(rng)),
+            4 => format!("{a} — {b}"),
+            5 => format!("{a}\"{b}"),
+            6 => format!("{a}\u{200d}{b}"),
+            7 => format!("{a}: {{{b}"),
+            _ => format!("ลับ{a}🙀{b}"),
+        }
+    }
+
+    fn case(rng: &mut Rng) -> Case {
+        let mut registered = Vec::new();
+        let mut shapes = Vec::new();
+        // The credential this case plants: a registered value or a shape the scrub knows.
+        let secret = if rng.below(3) > 0 {
+            let value = registered_value(rng);
+            registered.push(("MY_KEY".to_string(), value.clone()));
+            value
+        } else {
+            let value = shape(rng);
+            shapes.push(value.clone());
+            value
+        };
+        let style = rng.below(3);
+        let field = rng.below(3);
+        let wrap = |rng: &mut Rng, message: &str, style: usize, extra: &str| {
+            let token = spelled(rng, message, style);
+            match field {
+                0 => format!(
+                    r#"{{"error":{{"message":{token},"type":"invalid_request_error"{extra}}}}}"#
+                ),
+                1 => format!(r#"{{"detail":{token}{extra}}}"#),
+                _ => format!(r#"{{"message":{token}{extra}}}"#),
+            }
+        };
+        let pad = |rng: &mut Rng, chars: usize| {
+            let mut text = String::new();
+            while text.chars().count() < chars {
+                text.push_str(&rng.word_of(1, 9));
+                text.push(' ');
+            }
+            text.chars().take(chars).collect::<String>()
+        };
+        let (family, body) = match rng.below(12) {
+            0 | 1 => {
+                // The secret at every offset around the cut (the message is cut at 300).
+                let lead = (300 + 3usize).saturating_sub(rng.below(secret.chars().count() + 7));
+                let message = format!("{}{secret} {}", pad(rng, lead), pad(rng, 40));
+                ("cut", wrap(rng, &message, style, ""))
+            }
+            2 | 3 => {
+                // The secret split by one separator, raw or escaped.
+                let at = secret
+                    .char_indices()
+                    .nth(1 + rng.below(secret.chars().count() - 1));
+                let at = at.map_or(secret.len(), |(at, _)| at);
+                let sep = rng.pick(SEPARATORS);
+                let split = format!("{}{sep}{}", &secret[..at], &secret[at..]);
+                let lead = rng.below(320);
+                let message = format!("{}{split} tail", pad(rng, lead));
+                ("split", wrap(rng, &message, style, ""))
+            }
+            4 => {
+                // Inside JSON that is itself a string, in the message or beside it.
+                let inner = serde_json::json!({"inner": {"key": secret, "n": 1}}).to_string();
+                if rng.below(2) == 0 {
+                    (
+                        "nested",
+                        wrap(rng, &format!("upstream said {inner}"), style, ""),
+                    )
+                } else {
+                    let extra = format!(r#","raw":{}"#, spelled(rng, &inner, style));
+                    (
+                        "nested",
+                        wrap(rng, "The upstream refused the request.", 0, &extra),
+                    )
+                }
+            }
+            5 => {
+                // After a key name, with and without a space, quoted and unterminated.
+                let lead = rng.below(300);
+                let form = rng.pick(&[
+                    "token=",
+                    "token= ",
+                    "api_key: ",
+                    "api_key:\n ",
+                    "Authorization: Bearer ",
+                    "password=\"",
+                    "secret='",
+                    "x-api-key=",
+                    "--auth-token ",
+                    "a.b.token=",
+                ]);
+                let message = format!("{}{form}{secret} and more", pad(rng, lead));
+                ("key=", wrap(rng, &message, style, ""))
+            }
+            6 => {
+                // Only in another field; the message is plain.
+                let extra = format!(
+                    r#","param":{},"trace":[{}]"#,
+                    spelled(rng, &secret, style),
+                    spelled(rng, &format!("token={secret}"), style)
+                );
+                (
+                    "other field",
+                    wrap(rng, "The request was refused.", 0, &extra),
+                )
+            }
+            7 => {
+                // A registered value that only exists once the body around the message is
+                // gone: the colon after the status plus the start of the message, the end of
+                // the message plus the words a sink adds, or plus what follows the body.
+                let (head, tail) = (rng.word(3), rng.word(3));
+                let message = format!("{head} was refused by {tail}");
+                let (value, after) = match rng.below(3) {
+                    0 => (format!(": {head}"), String::new()),
+                    1 => (format!("{tail} (retryable"), String::new()),
+                    _ => (format!("{tail}{secret}"), secret.clone()),
+                };
+                registered.push(("JOINED".to_string(), value));
+                ("junction", format!("{}{after}", wrap(rng, &message, 0, "")))
+            }
+            8 => {
+                // Not a JSON object: as before, whatever it holds.
+                let body = match rng.below(5) {
+                    0 => format!("upstream error, key {secret}"),
+                    1 => format!("<html><title>{secret}</title></html>"),
+                    2 => format!(r#"{{"error":{{"message":"cut short {secret}"#),
+                    3 => format!(r#"[{{"message":"{secret}"}}]"#),
+                    _ => format!(r#""{secret}""#),
+                };
+                ("not an object", body)
+            }
+            9 => {
+                // Pretty-printed, with the key twice.
+                let token = spelled(rng, &format!("first {secret}"), style);
+                let body = format!(
+                    "{{\n  \"message\": {token},\n  \"message\": \"second {secret}\",\n  \"k\": 1\n}}"
+                );
+                ("pretty, repeated key", body)
+            }
+            10 => {
+                // A second label and body inside the message, and after the body.
+                let message = format!(r#"zai returned 502: {{"message":"{secret}"}} end"#);
+                let body = wrap(rng, &message, style, "");
+                (
+                    "label inside",
+                    format!(r#"{body} x returned 1: {{"detail":"{secret}"}}"#),
+                )
+            }
+            _ => {
+                // Plainly in the message, short enough to be shown whole.
+                (
+                    "plain",
+                    wrap(rng, &format!("bad value {secret} given"), style, ""),
+                )
+            }
+        };
+        if rng.below(4) == 0 {
+            registered.push(("OTHER".to_string(), registered_value(rng)));
+        }
+        Case {
+            family,
+            body,
+            registered,
+            shapes,
+        }
+    }
+
+    #[test]
+    fn a_readable_error_never_shows_a_credential_byte_the_old_text_masked() {
+        let mut total = (0usize, 0usize, 0usize); // leaked, newly masked, shortened
+        let mut families = std::collections::BTreeMap::<&str, (usize, usize)>::new();
+        let mut by_sink = std::collections::BTreeMap::<&str, usize>::new();
+        let mut outputs = 0usize;
+        for seed in [
+            0x0464_B1D0_5EED_0001_u64,
+            0x0464_B1D0_5EED_0002,
+            0x0464_B1D0_5EED_0003,
+        ] {
+            let mut rng = Rng(seed);
+            for n in 0..400 {
+                let case = case(&mut rng);
+                let redactor = SecretRedactor::new(&case.registered.iter().cloned().collect());
+                // The error's text as `ApiError` prints it, which is the old text: the
+                // provider crate's `display_of_a_json_body_is_still_the_whole_body` pins that.
+                let status = rng.pick(&[
+                    "400 Bad Request",
+                    "401 Unauthorized",
+                    "429 Too Many Requests",
+                    "529 <unknown status code>",
+                ]);
+                let label = rng.pick(&["codex", "deepseek", "zai", "opencode"]);
+                let wrapper = rng.pick(&["", "", "", "retries exhausted: "]);
+                let error = format!("{wrapper}{label} returned {status}: {}", case.body);
+                let display = error.to_string();
+                let old = |text: &str| scrub_one_line(&redactor.redact_for_display(text));
+                let hint = format!(
+                    "{display} — authentication failed on m after retries. Use /model <name> \
+                     to switch, then /retry (or re-send). Your context is preserved. If the \
+                     credential expired, run `chela login` in another terminal."
+                );
+                let transient = super::transient_turn_error_message(&error, &redactor);
+                let fatal = |redactor: Option<&SecretRedactor>| {
+                    wire_message(|emitter| {
+                        super::fail_turn(
+                            emitter,
+                            super::ExitCode::TaskFailed,
+                            "turn_failed",
+                            &display,
+                            (None, None),
+                            None,
+                            redactor,
+                        );
+                    })
+                };
+                let non_fatal = |message: String| {
+                    wire_message(|emitter| {
+                        emitter.emit_lossy(&chela_transport::Event::Error {
+                            code: "turn_error".to_string(),
+                            fatal: false,
+                            message,
+                            class: None,
+                        });
+                    })
+                };
+                // (sink, what it shows now, what it showed before).
+                let sinks = [
+                    (
+                        "text",
+                        text_line(&redactor, "turn_failed", &display),
+                        old(&display),
+                    ),
+                    ("stream-json fatal", fatal(Some(&redactor)), old(&display)),
+                    (
+                        "stream-json, no redactor",
+                        fatal(None),
+                        scrub_one_line(&display),
+                    ),
+                    (
+                        "stream-json transient",
+                        non_fatal(transient.clone()),
+                        old(&format!("{display}{RETRYABLE}")),
+                    ),
+                    (
+                        "text transient",
+                        text_line(&redactor, "turn_error", &transient),
+                        old(&format!("{display}{RETRYABLE}")),
+                    ),
+                    (
+                        "stream-json auth hint",
+                        non_fatal(super::auth_failure_hint(&error, "m", &redactor)),
+                        old(&hint),
+                    ),
+                ];
+                for (sink, new, before) in sinks {
+                    outputs += 1;
+                    let context = format!(
+                        "seed {seed:#x} #{n} [{}] {sink}\n body: {:?}\n registered: {:?}\n new: \
+                         {new:?}\n old: {before:?}",
+                        case.family, case.body, case.registered
+                    );
+                    assert!(!new.chars().any(char::is_control), "{context}");
+                    assert!(
+                        only_drops_characters(&new, &before),
+                        "not from the old text: {context}"
+                    );
+                    let secrets = case.registered.iter().map(|(_, value)| value);
+                    // Without a redactor the registered values are plain words to both texts.
+                    let secrets = secrets.filter(|_| sink != "stream-json, no redactor");
+                    for secret in secrets.chain(&case.shapes) {
+                        let (now, then) = (visible(&new, secret), visible(&before, secret));
+                        let leaked = (0..secret.len()).filter(|&i| now[i] && !then[i]).count();
+                        assert_eq!(leaked, 0, "{secret:?} shows more: {context}");
+                        total.0 += leaked;
+                        total.1 += (0..secret.len()).filter(|&i| then[i] && !now[i]).count();
+                    }
+                    let entry = families.entry(case.family).or_default();
+                    entry.0 += 1;
+                    if new != before {
+                        entry.1 += 1;
+                        total.2 += 1;
+                        *by_sink.entry(sink).or_default() += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "K8 superset: {outputs} sink outputs, leaked bytes {}, newly masked bytes {}, \
+             shortened {}; by family (outputs, shortened): {families:?}; shortened by sink: \
+             {by_sink:?}",
+            total.0, total.1, total.2
+        );
+        // Every sink takes the readable path, so every sink is held to the rule.
+        assert_eq!(by_sink.len(), 6, "{by_sink:?}");
+        assert!(by_sink.values().all(|n| *n > 300), "{by_sink:?}");
+        assert_eq!(total.0, 0);
+        // The generator reaches the readable path and the unchanged one in every family
+        // that can take both.
+        assert!(
+            total.2 > 500 && total.2 < outputs - 500,
+            "{total:?} of {outputs}"
+        );
+        for family in ["cut", "split", "key=", "junction", "plain", "other field"] {
+            assert!(
+                families[family].1 > 0,
+                "{family} is never shortened: {families:?}"
+            );
+        }
+        assert_eq!(families["not an object"].1, 0, "{families:?}");
+    }
 }

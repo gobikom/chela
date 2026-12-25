@@ -704,6 +704,203 @@ fn model_not_found_turn_error_carries_class() {
     assert_eq!(out.status.code(), Some(1), "stderr:\n{stderr}");
 }
 
+/// chela#463 (review round 1): the `Cost` and `Context` rows of the stream-json `/status`
+/// reply are the session's own: unknown before the first turn, and the turn's spend and
+/// context use after it.
+#[test]
+fn stream_json_status_shows_the_cost_and_context_of_the_session() {
+    // One priced answer: the model named as the session's, so the call has a price.
+    const ANSWER: &str = concat!(
+        r#"data: {"id":"c9","model":"deepseek-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"loop finished ok"},"finish_reason":null}]}"#,
+        "\n\n",
+        r#"data: {"id":"c9","model":"deepseek-flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        "\n\n",
+        r#"data: {"id":"c9","model":"deepseek-flash","choices":[],"usage":{"prompt_tokens":9000,"completion_tokens":400,"total_tokens":9400}}"#,
+        "\n\ndata: [DONE]\n\n",
+    );
+    let sandbox = Sandbox::new("463status");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let base = format!(
+        "http://127.0.0.1:{}/v1",
+        listener.local_addr().unwrap().port()
+    );
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            if read_request(&mut stream).is_none() {
+                continue;
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n",
+                ANSWER.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(ANSWER.as_bytes());
+        }
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args(["--interactive", "--output-format", "stream-json"])
+        .current_dir(sandbox.0.join("cwd"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", sandbox.0.join("home"))
+        .env("CHELA_HOME", sandbox.0.join("chela-home"))
+        .env("TMPDIR", sandbox.0.join("tmp"))
+        .env("CHELA_MODEL", "deepseek-flash")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("DEEPSEEK_API_KEY", FAKE_KEY)
+        .env("DEEPSEEK_BASE_URL", &base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn chela");
+    // Stdin ends after the three lines, so the session ends by itself.
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"/status\nhi\n/status\n").expect("write");
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let status: Vec<Vec<String>> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["type"] == "command_reply" && event["command"] == "status")
+        .map(|event| {
+            let lines = event["lines"].as_array().expect("lines").iter();
+            lines
+                .map(|l| l.as_str().expect("text").to_string())
+                .collect()
+        })
+        .collect();
+    assert_eq!(status.len(), 2, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains(REPLY), "the turn ran:\n{stdout}\n{stderr}");
+    let row = |reply: &[String], name: &str| {
+        let found = reply.iter().find(|l| l.trim_start().starts_with(name));
+        found
+            .unwrap_or_else(|| panic!("no {name} row in {reply:?}"))
+            .clone()
+    };
+    assert_eq!(row(&status[0], "Cost"), "  Cost       n/a");
+    assert_eq!(row(&status[0], "Context"), "  Context    ? used");
+    let cost = row(&status[1], "Cost");
+    assert!(cost.starts_with("  Cost       $"), "{cost:?}\n{stdout}");
+    assert_eq!(row(&status[1], "Context"), "  Context    1% used");
+}
+
+/// chela#464: a JSON error body reaches a person as its message, not as raw JSON, in both
+/// output formats. The message is read from the line the redactor has already masked, so a
+/// registered secret value that lies across the 300-character cut is a marker, never a part
+/// of the value; and a message spelled with JSON escapes is shown as it was before (the
+/// whole body, escapes as text), because decoding it would show what the redactor never saw.
+#[test]
+fn a_json_error_body_is_shown_as_its_message_after_redaction() {
+    const KEY: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv";
+    const SECRET: &str = "QaSyntheticBlueCedar7174QaSyntheticMaple";
+    const PLAIN: &str = concat!(
+        r#"{"error":{"message":"The 'some-model' model is not supported with this account.","#,
+        r#""type":"invalid_request_error","param":"sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv","code":null}}"#
+    );
+    // The registered value starts at character 280 of the message; the cut is at 300.
+    const ACROSS_THE_CUT: &str = concat!(
+        r#"{"error":{"message":""#,
+        "pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad ",
+        "QaSyntheticBlueCedar7174QaSyntheticMaple and then some more words after the value",
+        r#"","type":"invalid_request_error"}}"#
+    );
+    const ESCAPED: &str = concat!(
+        r#"{"error":{"message":"bad\r\nrequest \u001b[2J\u0007 zero\u200dwidth key "#,
+        r#"sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv end","type":"invalid_request_error"}}"#
+    );
+    const HEAD: &str = "deepseek returned 400 Bad Request: ";
+    for format in ["stream-json", "text"] {
+        for (name, body) in [
+            ("plain", PLAIN),
+            ("cut", ACROSS_THE_CUT),
+            ("escaped", ESCAPED),
+        ] {
+            let sandbox = Sandbox::new(&format!("464{format}{name}"));
+            let config = sandbox.0.join("home/.config/chela");
+            std::fs::create_dir_all(&config).expect("config dir");
+            let env_file = sandbox.0.join("home/secrets.env");
+            std::fs::write(&env_file, format!("MY_KEY={SECRET}\n")).expect("env file");
+            let secrets = serde_json::json!({
+                "sources": [{ "path": env_file, "format": "dotenv" }],
+                "secret_dirs": [],
+            });
+            std::fs::write(config.join("secrets.json"), secrets.to_string()).expect("secrets");
+            let base = mock_status_body("400 Bad Request", body);
+            let out = sandbox.run_args(
+                "deepseek-flash",
+                &["--output-format", format],
+                &[("DEEPSEEK_API_KEY", FAKE_KEY), ("DEEPSEEK_BASE_URL", &base)],
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let all = format!("{stdout}\n{stderr}");
+            let case = format!("{format} {name}");
+            assert_eq!(out.status.code(), Some(1), "{case}:\n{all}");
+            assert!(
+                !all.contains(KEY) && !all.contains("AbCdEfGh"),
+                "{case}: key shown:\n{all}"
+            );
+            // No run of eight characters of the registered value, anywhere.
+            for part in SECRET.as_bytes().windows(8) {
+                let part = std::str::from_utf8(part).unwrap();
+                assert!(!all.contains(part), "{case}: {part} shown:\n{all}");
+            }
+            assert!(
+                !all.contains(['\u{1b}', '\u{7}', '\u{200d}']),
+                "{case}: {all:?}"
+            );
+            // The error line: the `error` event's message, or the `✗` line of text mode.
+            let lines: Vec<String> = if format == "stream-json" {
+                stdout
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .filter(|event| event["type"] == "error")
+                    .map(|event| event["message"].as_str().expect("message").to_string())
+                    .collect()
+            } else {
+                let shown = all.lines().filter(|line| line.contains(HEAD));
+                shown.map(str::to_string).collect()
+            };
+            assert!(!lines.is_empty(), "{case}: no error line:\n{all}");
+            for line in lines {
+                let at = line.find(HEAD).unwrap_or_else(|| panic!("{case}: {line}"));
+                let message = &line[at + HEAD.len()..];
+                match name {
+                    "plain" => assert_eq!(
+                        message, "The 'some-model' model is not supported with this account.",
+                        "{case}"
+                    ),
+                    "cut" => {
+                        assert!(message.starts_with("pad pad pad"), "{case}: {message}");
+                        assert!(
+                            message.ends_with("pad [REDACTED:MY_KEY] an…"),
+                            "{case}: {message}"
+                        );
+                        assert_eq!(message.chars().count(), 301, "{case}: {message}");
+                    }
+                    _ => {
+                        // As before this change: the body, its escapes as text, the key masked.
+                        assert!(
+                            message.starts_with(r#"{"error":{"message":"bad"#),
+                            "{case}: {message}"
+                        );
+                        assert!(
+                            message.contains(r"\u001b[2J\u0007 zero\u200dwidth"),
+                            "{case}: {message}"
+                        );
+                        assert!(message.contains("[REDACTED:"), "{case}: {message}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// chela#1192 K6: the flag and its env alias reach the real request's system prompt (cwd file
 /// only); without either, the user-scope and parent files are there too (positive control).
 #[test]

@@ -1802,6 +1802,45 @@ mod tests {
         }
     }
 
+    /// chela#464: `Display` of an error with a JSON body is the whole body, exactly as before.
+    /// The readable message is made later, at the display sinks, from the text the redactor
+    /// has already seen (`chela_transport::scrub::error_message_line`); the retry classifier
+    /// and the context-overflow check read this text, so it must not move.
+    #[test]
+    fn display_of_a_json_body_is_still_the_whole_body() {
+        for body in [
+            r#"{"error":{"message":"The model is not supported.","type":"invalid_request_error"}}"#,
+            r#"{"detail":"d"}"#,
+            r#"{"message":"top"}"#,
+            r#"{"error":{"message":"Input too long.","code":"context_length_exceeded"}}"#,
+            "plain text, not JSON",
+            "",
+        ] {
+            for (status, name, label) in [
+                (400, "400 Bad Request", "codex"),
+                (503, "503 Service Unavailable", "deepseek"),
+            ] {
+                let error = ApiError::Api {
+                    status: reqwest::StatusCode::from_u16(status).unwrap(),
+                    error_type: None,
+                    message: Some(body.to_string()),
+                    body: body.to_string(),
+                    retryable: false,
+                    provider: Some(label.to_string()),
+                    rate_limit: Box::new(RateLimitInfo {
+                        code: parse_error_code(body),
+                        retry_after: None,
+                    }),
+                };
+                assert_eq!(
+                    error.to_string(),
+                    format!("{label} returned {name}: {body}"),
+                    "{body}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn credit_refusal_402_is_per_provider() {
         assert!(api(402, "deepseek").is_credits_exhausted());

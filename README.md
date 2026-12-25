@@ -1121,7 +1121,23 @@ shell instead. A `--batch` path must be a regular file. A wake turn or a pasted 
 
 Replies go to stderr in the plain REPL. In `--output-format stream-json` (how `chela-tui` runs
 the session) each reply is one `command_reply` event (`command`, redacted `lines`), which
-`chela-tui` shows as dim transcript lines.
+`chela-tui` shows as dim transcript lines. `/status`, `/bg`, `/skills [prefix]` and `/model`
+reply the same way there (`command` is `status`, `bg`, `skills` or `model`), so every stdout
+line of such a session is JSON; in the plain REPL they are drawn as before. The `status` reply
+has the model, auth, policy, cost, context, skill and MCP rows (the turn count and the elapsed
+time are in the turn events), a `skills` reply lists at most 200 skills and then counts the
+rest, and a `/model <name>` switch is still its own `model_switch` event, followed by the one
+reply. The sentences are those of the plain REPL (`Background: nothing running`,
+`No skills matching "x".`).
+
+When a provider error line reads `<provider> returned <status>: <body>` and the body is a JSON
+object with a message (`error.message`, `detail` or `message`), the terminal and the `error`
+event show that message in place of the body (`codex returned 400 Bad Request: <message>`): the
+first 300 characters, then `…` if it is longer. The message is taken from the line after it was
+redacted, so it shows nothing the whole line did not show. The line is shown whole, as before,
+when the body is not such JSON (plain text, HTML, a body cut short at 64 KiB) or when the
+message is spelled with JSON escapes (`\"`, `\n`, `\u…`). The text that retry and compaction
+decisions read is the whole body in every case.
 
 `/tasks <args>` runs `chela tasks <args>` for you, so a gate decision needs no shell:
 `/tasks list`, `/tasks show ID`, `/tasks approve ID`, `/tasks deny ID`, `/tasks cancel ID`.
