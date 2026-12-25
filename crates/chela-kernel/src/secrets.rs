@@ -1368,7 +1368,7 @@ mod tests {
 
     fn superset_run(seed: u64, cases: usize, counts: &mut Counts) {
         // `big` adds the sizes a debug build is too slow for (the report run uses them).
-        let big = std::env::var_os("CHELA_SUPERSET_BIG").is_some();
+        let big = std::env::var_os("REDACT_SUPERSET_BIG").is_some();
         let caps: &[usize] = if big {
             &[64, 1024, 2000, 4096, 8192, 65536]
         } else {
@@ -1461,7 +1461,7 @@ mod tests {
                     let (m, h) = (shown(canary, main_out), shown(canary, head_out));
                     let leak = m.iter().zip(&h).filter(|(m, h)| !**m && **h).count();
                     let known = format!("seed {seed} case {case} sink {sink}: {leak} bytes");
-                    if leak > 0 && std::env::var_os("CHELA_SUPERSET_SHOW").is_some() {
+                    if leak > 0 && std::env::var_os("REDACT_SUPERSET_SHOW").is_some() {
                         println!(
                             "{known}\ntext: {text:?}\nmain: {main_out:?}\nhead: {head_out:?}\n"
                         );
@@ -1493,16 +1493,16 @@ mod tests {
         }
     }
 
-    /// Own generator and seeds; `CHELA_SUPERSET_SEEDS=a,b,c`, `CHELA_SUPERSET_CASES=n` and
-    /// `CHELA_SUPERSET_BIG=1` run others, `CHELA_SUPERSET_SHOW=1` prints each counted input.
+    /// Own generator and seeds; `REDACT_SUPERSET_SEEDS=a,b,c`, `REDACT_SUPERSET_CASES=n` and
+    /// `REDACT_SUPERSET_BIG=1` run others, `REDACT_SUPERSET_SHOW=1` prints each counted input.
     /// Prints the counts the report quotes.
     #[test]
     fn superset_of_main_on_generated_inputs() {
-        let seeds: Vec<u64> = match std::env::var("CHELA_SUPERSET_SEEDS") {
+        let seeds: Vec<u64> = match std::env::var("REDACT_SUPERSET_SEEDS") {
             Ok(list) => list.split(',').map(|s| s.trim().parse().unwrap()).collect(),
             Err(_) => vec![541_008, 20_261_225],
         };
-        let cases = std::env::var("CHELA_SUPERSET_CASES")
+        let cases = std::env::var("REDACT_SUPERSET_CASES")
             .ok()
             .map_or(60, |n| n.parse().unwrap());
         let mut counts = Counts::default();
