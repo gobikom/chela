@@ -14826,11 +14826,12 @@ mod msg_send_gate_tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("s.db");
-        let parent = SessionStore::open_or_create(&db, "m", "/w").unwrap();
+        let cwd = chela_context::ledger::canonical_cwd(&dir).unwrap();
+        let parent = SessionStore::open_or_create(&db, "m", cwd.as_str()).unwrap();
         let sender = msg_send::MailboxSender::new(
             parent.session_id().to_string(),
             "kid".into(),
-            "/w".into(),
+            cwd,
             "toolu_p".into(),
             db,
         );

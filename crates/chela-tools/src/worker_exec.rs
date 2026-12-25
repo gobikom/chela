@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use chela_context::ledger::SystemClock;
+use chela_context::ledger::{CanonCwd, SystemClock};
 use chela_context::mailbox::{self, DispatchRef, MailError, MailStore, NewMail};
 use chela_context::worker_result::{CostSummary, WorkerResult};
 use chela_context::WorkerStatus;
@@ -63,8 +63,9 @@ struct Slot {
     last_seen: Option<u64>,
     /// P6-e2b: the per-dispatch file the child writes its persisted session id to.
     session_id_file: PathBuf,
-    /// The child's inherited cwd, as the session row records it (the same cwd the spawn uses).
-    cwd: String,
+    /// The child's inherited cwd, resolved once at dispatch (the same cwd the spawn uses);
+    /// `None` when it could not be resolved, so a nudge fails closed (chela#162 151.3).
+    cwd: Option<CanonCwd>,
 }
 
 /// A handle to one dispatched job: the worker's own opaque id for it.
@@ -700,8 +701,8 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
         // `SpawnRequest::cwd` is None: the child inherits this process's cwd, so the slot
         // records the same current dir (what the child's session row will hold).
         let cwd = std::env::current_dir()
-            .map(|dir| dir.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .ok()
+            .and_then(|dir| chela_context::ledger::canonical_cwd(&dir).ok());
         let (dispatched, spawned) = std::sync::mpsc::channel::<Result<(), String>>();
         let run = Run {
             kind: Arc::clone(&self.kind),
@@ -780,7 +781,8 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
     /// P6-e2b: mail one stall nudge to the child's own session, whose id the child wrote to
     /// the per-dispatch session-id file. Only a kind that opted in (`ChelaPrint`) is
     /// supported; every failure is a closed token (`unknown-handle`, `no-session-yet`,
-    /// `bad-session-id`, `no-store`, `unknown-session`, `mail-error`), never a panic.
+    /// `bad-session-id`, `no-store`, `cwd-unresolved`, `unknown-session`, `mail-error`), never
+    /// a panic.
     fn nudge(&mut self, h: &ExecHandle, ctx: &NudgeCtx) -> NudgeOutcome {
         let Some(slot) = self.slots.get(&h.0) else {
             return NudgeOutcome::Failed("unknown-handle".to_owned());
@@ -797,10 +799,13 @@ impl<K: ExecKind> Worker for ExecWorker<K> {
             Ok(meta) if meta.is_file() => {}
             _ => return NudgeOutcome::Failed("no-store".to_owned()),
         }
+        let Some(cwd) = slot.cwd.clone() else {
+            return NudgeOutcome::Failed("cwd-unresolved".to_owned());
+        };
         let mail = NewMail {
             addressed_session_id: session_id,
             sender: "supervisor".to_owned(),
-            cwd: slot.cwd.clone(),
+            cwd,
             cross_cwd: false,
             dedupe_key: Some(format!("nudge:{}:{}", ctx.dispatch_id, ctx.n)),
             // Dedupe-stable body (R1 I1): a function of `n` only, never the measured stall,
@@ -1853,7 +1858,7 @@ mod tests {
                 progress: Arc::new(AtomicU64::new(0)),
                 last_seen: None,
                 session_id_file: f.dir.join("session-id"),
-                cwd: String::new(),
+                cwd: None,
             },
         );
         let result = wait_result(&mut worker, &ExecHandle(13));
@@ -3111,7 +3116,11 @@ mod tests {
     }
 
     fn slot_cwd(worker: &ExecWorker<ChelaPrint>, handle: &ExecHandle) -> String {
-        worker.slots[&handle.0].cwd.clone()
+        let cwd = worker.slots[&handle.0]
+            .cwd
+            .as_ref()
+            .expect("resolved at dispatch");
+        cwd.as_str().to_owned()
     }
 
     /// The single `mail_messages` row in `db`.
@@ -3330,6 +3339,33 @@ mod tests {
             worker.nudge(&handle, &nudge_ctx(&job, 1, 1000)),
             NudgeOutcome::Failed("mail-error".to_owned())
         );
+        stop_and_reap(&mut worker, &handle, &f);
+    }
+
+    /// chela#162 151.3: a cwd that could not be resolved at dispatch is `cwd-unresolved`, never
+    /// an empty string that only the mailbox's input check happens to refuse; nothing is mailed.
+    #[test]
+    fn p6e2b_unresolved_dispatch_cwd_is_cwd_unresolved() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::TestEnvVar::set("CHELA_HOME", home.path());
+        let f = Fixture::new("p6e2b-cwd", ALIVE_CHILD);
+        let mut worker = worker_for(&f, None);
+        let job = job(12, &spec("look", None));
+        let handle = worker.dispatch(&job, grant_for(&f)).expect("dispatch");
+        let cwd = slot_cwd(&worker, &handle);
+        let parent = SessionStore::open_or_create(&home.path().join("sessions.db"), "m", &cwd)
+            .expect("store");
+        std::fs::write(session_id_path(&worker, &handle), parent.session_id()).expect("id");
+        worker.slots.get_mut(&handle.0).expect("slot").cwd = None;
+        assert_eq!(
+            worker.nudge(&handle, &nudge_ctx(&job, 1, 1000)),
+            NudgeOutcome::Failed("cwd-unresolved".to_owned())
+        );
+        let db = rusqlite::Connection::open(home.path().join("sessions.db")).expect("db");
+        let q = "SELECT COUNT(*) FROM mail_messages";
+        let n: i64 = db.query_row(q, [], |r| r.get(0)).unwrap_or(0);
+        assert_eq!(n, 0);
         stop_and_reap(&mut worker, &handle, &f);
     }
 

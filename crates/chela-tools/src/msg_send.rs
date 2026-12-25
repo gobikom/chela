@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chela_context::ledger::SystemClock;
+use chela_context::ledger::{CanonCwd, SystemClock};
 use chela_context::mailbox::{self, MailError, MailStore, NewMail};
 use chela_kernel::{PermissionMode, ToolError};
 use serde::Deserialize;
@@ -63,8 +63,9 @@ struct Input {
 pub struct MailboxSender {
     parent_session_id: String,
     sender: String,
-    /// The cwd string this process was started in: the parent's, as the parent passed it.
-    cwd: String,
+    /// The cwd this process was started in, resolved ONCE at startup (chela#162 151.1): every
+    /// send compares it with the parent's stored cwd and never reads the process cwd again.
+    cwd: CanonCwd,
     parent_call_id: String,
     db_path: PathBuf,
 }
@@ -74,7 +75,7 @@ impl MailboxSender {
     pub fn new(
         parent_session_id: String,
         sender: String,
-        cwd: String,
+        cwd: CanonCwd,
         parent_call_id: String,
         db_path: PathBuf,
     ) -> Self {
@@ -97,9 +98,9 @@ impl MailboxSender {
         &self.sender
     }
 
-    /// The cwd string the child was started in.
+    /// The cwd the child was started in, as resolved at startup.
     pub fn cwd(&self) -> &str {
-        &self.cwd
+        self.cwd.as_str()
     }
 
     /// The parent's call id the dedupe key is scoped by.
@@ -250,13 +251,15 @@ mod tests {
     use super::*;
     use chela_context::SessionStore;
 
+    /// A child of a parent stored in `dir`, its own cwd resolved from `dir` once.
     fn sender(dir: &std::path::Path, call: &str) -> (MailboxSender, SessionStore) {
         let db_path = dir.join("s.db");
-        let parent = SessionStore::open_or_create(&db_path, "m", "/w").unwrap();
+        let cwd = chela_context::ledger::canonical_cwd(dir).unwrap();
+        let parent = SessionStore::open_or_create(&db_path, "m", cwd.as_str()).unwrap();
         let s = MailboxSender {
             parent_session_id: parent.session_id().into(),
             sender: "parent-rev".into(),
-            cwd: "/w".into(),
+            cwd,
             parent_call_id: call.into(),
             db_path,
         };
@@ -302,9 +305,36 @@ mod tests {
             r.cross_cwd,
         );
         assert_eq!(got, (parent.session_id(), "parent-rev", false));
-        assert_eq!((r.body.as_str(), r.cwd.as_str()), ("found it", "/w"));
+        assert_eq!((r.body.as_str(), r.cwd.as_str()), ("found it", s.cwd()));
         let again = s.send(Some("toolu_c1"), r#"{"body":"found it"}"#).unwrap();
         assert_eq!(again, format!("already sent as mail {}", r.id));
+    }
+
+    /// chela#162 151.1: the child's cwd is resolved once, at startup. When the path it was
+    /// started from stops resolving later (here a symlink turned into a loop), the mail still
+    /// goes to the parent; the model is never told the mailbox store failed for the sender's
+    /// own directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_cwd_resolved_at_startup_is_never_reread_by_a_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, parent) = sender(dir.path(), "toolu_9");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let s = MailboxSender::new(
+            parent.session_id().into(),
+            "kid".into(),
+            chela_context::ledger::canonical_cwd(&link).unwrap(),
+            "toolu_9".into(),
+            dir.path().join("s.db"),
+        );
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&link, &link).unwrap();
+        let out = s.send(Some("toolu_c1"), r#"{"body":"hi"}"#);
+        assert!(
+            out.as_ref().is_ok_and(|o| o.starts_with("sent as mail")),
+            "{out:?}"
+        );
     }
 
     /// B9: two children of one definition, each answering its own `toolu_1`, get different

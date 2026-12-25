@@ -1607,10 +1607,11 @@ fn orchestrate_report_restart_x7_contract() {
     let cwd = sb.cwd.to_str().unwrap();
     let q = "INSERT INTO sessions (id, created_at, updated_at, model, cwd) VALUES ('parent', 't', 't', 'm', ?1)";
     mail_db.execute(q, [cwd]).unwrap();
+    let own = ledger::canonical_cwd(&sb.cwd).unwrap();
     let stamp = |sender: &str, key: &str, d: &str, seq, body: &str| NewMail {
         addressed_session_id: "parent".into(),
         sender: sender.into(),
-        cwd: cwd.into(),
+        cwd: own.clone(),
         cross_cwd: false,
         dedupe_key: Some(key.into()),
         body: body.into(),

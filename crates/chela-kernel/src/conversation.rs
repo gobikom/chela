@@ -16,7 +16,7 @@ use chela_context::{
     TaskState, TokenBudget, TokenUsage, UsageTracker, CONTEXT_OVERFLOW_PHRASES,
 };
 
-use chela_hooks::{CompactHookPayload, HookEngine, PreCompactOutcome};
+use chela_hooks::{CompactHookPayload, HookEngine, PostCompactRun, PreCompactOutcome};
 use chela_policy::{
     PolicyContext, PolicyDecision, PolicyEngine, GET_GOAL_TOOL, GOAL_STATUS_TOOL, SET_GOAL_TOOL,
     SET_TASK_GOAL_TOOL, TASK_PHASE_TOOL, UPDATE_TASK_AC_TOOL,
@@ -3046,6 +3046,10 @@ pub struct ConversationRuntime<C, T> {
     /// (every mode but `--approval-channel`) it is `PolicyEngine::check` — never wait.
     approvals: std::sync::Arc<ApprovalChannel>,
     hook_engine: Option<HookEngine>,
+    /// chela#162 151.3: the cwd every compact hook is told: the session's, read once at startup
+    /// and passed in by [`Self::with_compact_hook_cwd`]. Unset or not UTF-8 is an error naming
+    /// the current directory, never "" and never a fresh read.
+    compact_hook_cwd: Option<Result<String, String>>,
     /// chela#865: where `compact_with` writes the per-attempt transcript
     /// snapshot a compaction hook gets as `transcript_path`. `None` → hooks
     /// get `""`.
@@ -3376,6 +3380,7 @@ where
             ),
             approvals: std::sync::Arc::default(),
             hook_engine: None,
+            compact_hook_cwd: None,
             compact_transcript_dir: None,
             ledger_digest_mode: crate::config::LedgerDigestMode::Off,
             ledger_digest_warned: false,
@@ -4358,6 +4363,13 @@ where
     #[must_use]
     pub fn with_hook_engine(mut self, hook_engine: HookEngine) -> Self {
         self.hook_engine = Some(hook_engine);
+        self
+    }
+
+    /// chela#162 151.3: the session cwd, as read once at startup, for the compact hooks.
+    #[must_use]
+    pub fn with_compact_hook_cwd(mut self, cwd: &std::path::Path) -> Self {
+        self.compact_hook_cwd = Some(compact_hook_cwd(cwd));
         self
     }
 
@@ -6005,6 +6017,18 @@ where
             CompactTrigger::Auto => "",
         };
 
+        // chela#162 151.3: the cwd both compact hooks are told, the session's (never re-read).
+        // Without a usable one it is never "": PreCompact fails closed on it and PostCompact
+        // reports it as its failure, each naming the current directory's cause.
+        let has_hooks = self
+            .hook_engine
+            .as_ref()
+            .is_some_and(HookEngine::has_compact_hooks);
+        let hook_cwd = has_hooks.then(|| {
+            let unset = || Err("cannot read the current directory: not recorded".to_string());
+            self.compact_hook_cwd.clone().unwrap_or_else(unset)
+        });
+
         // chela#844 W3-3 re-plan (Invariant O): no hook engine, or no hooks
         // configured for this trigger, is `NoHook` — the gate below
         // overwrites this when a hook actually ran.
@@ -6065,26 +6089,29 @@ where
         // history. Both auto call sites and the manual REPL command reach this
         // through the one shared body above, so the gate runs exactly once per
         // compaction attempt regardless of trigger.
-        if let Some(hooks) = self.hook_engine.as_ref().filter(|h| h.has_compact_hooks()) {
-            let cwd = std::env::current_dir()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+        if let (Some(hooks), Some(cwd)) = (self.hook_engine.as_ref(), hook_cwd.as_ref()) {
             // chela#844 W3-3 round 2 (security review): the hook payload must
             // go through the same chokepoint as the summarisation request —
             // a pasted blob with terminal-unsafe characters or past
             // `MANUAL_COMPACT_INSTRUCTION_MAX_CHARS` must not reach a
             // PreCompact hook unsanitised, any more than it reaches the
             // provider unsanitised.
-            let payload = CompactHookPayload {
-                trigger: trigger.label(),
-                session_id: self.session_store_id().unwrap_or(""),
-                cwd: &cwd,
-                custom_instructions: sanitized_instructions,
-                transcript_path,
-                ledger_digest: ledger_digest.as_ref(),
+            let outcome = match cwd {
+                Ok(cwd) => hooks.run_pre_compact(&CompactHookPayload {
+                    trigger: trigger.label(),
+                    session_id: self.session_store_id().unwrap_or(""),
+                    cwd,
+                    custom_instructions: sanitized_instructions,
+                    transcript_path,
+                    ledger_digest: ledger_digest.as_ref(),
+                }),
+                Err(reason) if hooks.runs_compact_hook(true, trigger.label()) => {
+                    PreCompactOutcome::Blocked {
+                        reason: reason.clone(),
+                    }
+                }
+                Err(_) => PreCompactOutcome::NoHook,
             };
-            let outcome = hooks.run_pre_compact(&payload);
             self.emit_pre_compact_outcome(trigger, &outcome);
             if let PreCompactOutcome::Blocked { .. } = &outcome {
                 // Manual has no turn to end (between turns); auto mirrors the
@@ -6226,32 +6253,32 @@ where
                  nothing — ending the turn rather than sending a request that cannot fit"
             );
         }
-        let post_compact_run = if result.freed_room() {
-            self.hook_engine
-                .as_ref()
-                .filter(|h| h.has_compact_hooks())
-                .map(|hooks| {
-                    let cwd = std::env::current_dir()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let payload = CompactHookPayload {
-                        trigger: trigger.label(),
-                        session_id: self.session_store_id().unwrap_or(""),
-                        cwd: &cwd,
-                        custom_instructions: sanitized_instructions,
-                        transcript_path,
-                        ledger_digest: ledger_digest.as_ref(),
-                    };
-                    hooks.run_post_compact(
-                        &payload,
-                        result.tokens_before,
-                        result.tokens_after,
-                        result.outcome.label(),
-                    )
+        let post_compact_run = match (&self.hook_engine, &hook_cwd) {
+            (Some(hooks), Some(Ok(cwd))) if result.freed_room() => {
+                let payload = CompactHookPayload {
+                    trigger: trigger.label(),
+                    session_id: self.session_store_id().unwrap_or(""),
+                    cwd,
+                    custom_instructions: sanitized_instructions,
+                    transcript_path,
+                    ledger_digest: ledger_digest.as_ref(),
+                };
+                Some(hooks.run_post_compact(
+                    &payload,
+                    result.tokens_before,
+                    result.tokens_after,
+                    result.outcome.label(),
+                ))
+            }
+            (Some(hooks), Some(Err(reason)))
+                if result.freed_room() && hooks.runs_compact_hook(false, trigger.label()) =>
+            {
+                Some(PostCompactRun {
+                    text: None,
+                    failure: Some(reason.clone()),
                 })
-        } else {
-            None
+            }
+            _ => None,
         };
         self.session = result.compacted_session;
         // chela#43 P2-b (R4.1): mail whose message compaction removed or rewrote is re-offered.
@@ -9009,6 +9036,12 @@ impl SkillPreparer for StaticToolExecutor {
     }
 }
 
+/// chela#162 151.3: the text a compact hook is told for the session cwd `dir`. Not UTF-8 is an
+/// error naming the current directory, never its lossy spelling (another directory's name).
+fn compact_hook_cwd(dir: &std::path::Path) -> Result<String, String> {
+    let text = dir.to_str().map(str::to_owned);
+    text.ok_or_else(|| "cannot read the current directory: not UTF-8".to_string())
+}
 #[cfg(test)]
 mod tests {
 
@@ -9043,7 +9076,7 @@ mod tests {
         }
     }
     use std::cell::RefCell;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
 
     struct ScriptedApiClient {
@@ -13741,7 +13774,9 @@ mod tests {
             "PreCompact": [{"command":["sh","-c","echo 'not ready: handoff stale' >&2; exit 2"]}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
         let report = runtime.compact_manual(None).unwrap();
         assert!(matches!(
             report.pre_compact_outcome,
@@ -13775,7 +13810,9 @@ mod tests {
             "PreCompact": [{"command":["sh","-c","echo 'not ready: handoff stale' >&2; exit 2"]}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
         let report = runtime.compact_manual(None).unwrap();
         assert!(matches!(
             report.pre_compact_outcome,
@@ -13816,7 +13853,9 @@ mod tests {
             "PreCompact": [{"command":["sh","-c","exit 2"]}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
         let report = runtime.compact_manual(None).unwrap();
         assert!(matches!(
             report.pre_compact_outcome,
@@ -13849,7 +13888,9 @@ mod tests {
             "PreCompact": [{"command": ["sh", "-c", format!("cat > {}; exit 2", capture.display())]}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
 
         let osc52 = "\u{1b}]52;c;aGVsbG8=\u{07}";
         let oversized = format!(
@@ -13919,7 +13960,9 @@ mod tests {
             "PreCompact": [{"command": ["sh", "-c", "exit 0"]}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
 
         let report = runtime.compact_manual(None).unwrap();
 
@@ -13940,7 +13983,9 @@ mod tests {
             "PreCompact": [{"command": ["sh", "-c", "echo 'not ready' >&2; exit 2"]}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
 
         let report = runtime.compact_manual(None).unwrap();
 
@@ -13974,7 +14019,9 @@ mod tests {
             "PreCompact": [{"command": ["sh", "-c", "exit 2"]}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
 
         let report = runtime.compact_manual(None).unwrap();
 
@@ -14004,7 +14051,9 @@ mod tests {
             "PreCompact": [{"command": ["/definitely/missing/chela-hook"]}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
 
         let report = runtime.compact_manual(None).unwrap();
 
@@ -14036,7 +14085,9 @@ mod tests {
             "PreCompact": [{"command": ["sh", "-c", "exec sleep 2"], "timeout_secs": 1}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
 
         let report = runtime.compact_manual(None).unwrap();
 
@@ -14076,7 +14127,9 @@ mod tests {
             "PreCompact": [{"command": ["sh", "-c", "exit 0"]}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
 
         let summary = runtime.compact_now(&CompactTrigger::Auto).unwrap();
 
@@ -14102,7 +14155,9 @@ mod tests {
             }]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
 
         let error = runtime
             .run_turn("go")
@@ -14133,7 +14188,9 @@ mod tests {
             "PreCompact": [{"command": ["sh", "-c", "exit 2"], "fail_mode": "closed"}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
 
         let error = runtime
             .run_turn("go")
@@ -14161,7 +14218,9 @@ mod tests {
             "PreCompact": [{"command": ["/definitely/missing/chela-hook"]}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
 
         let summary = runtime.compact_now(&CompactTrigger::Auto).unwrap();
 
@@ -14193,7 +14252,9 @@ mod tests {
             "PreCompact": [{"command": ["sh", "-c", "exec sleep 2"], "timeout_secs": 1}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
 
         let summary = runtime.compact_now(&CompactTrigger::Auto).unwrap();
 
@@ -14231,7 +14292,9 @@ mod tests {
             "PreCompact": [{"command":["sh","-c","exit 2"],"fail_mode":"closed"}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
         let summary = runtime.run_turn("go").unwrap();
         assert_eq!(summary.ended, TurnEnd::ContextExhausted);
         assert_eq!(runtime.session().messages[0..before.len()], before);
@@ -14245,7 +14308,9 @@ mod tests {
             "PreToolUse": [{"tool":"bash", "command":["sh","-c","exit 2"]}]
         }))
         .unwrap();
-        with_tool_hooks = with_tool_hooks.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        with_tool_hooks = with_tool_hooks
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
         let first = baseline.run_turn("go").unwrap();
         let second = with_tool_hooks.run_turn("go").unwrap();
         assert_eq!(first.ended, second.ended);
@@ -14262,7 +14327,9 @@ mod tests {
             "PostCompact": [{"command":["sh","-c","yes x | head -c 10240"]}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
         runtime.run_turn("go").unwrap();
         let injected: Vec<_> = runtime
             .session()
@@ -14283,7 +14350,9 @@ mod tests {
             "PostCompact": [{"command":["sh","-c","echo no; exit 2"]}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
         let before = runtime.session().messages.len();
         runtime.run_turn("go").unwrap();
         assert!(runtime.session().messages.len() < before);
@@ -14320,13 +14389,86 @@ mod tests {
             "PostCompact": [{"command":["sh","-c","echo no; exit 2"]}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
         runtime.run_turn("go").unwrap();
         assert_eq!(notices.borrow().len(), 1);
         let (code, reason, trigger) = notices.borrow()[0].clone();
         assert_eq!(code, "post_compact_hook_failed");
         assert_eq!(reason.as_deref(), Some("PostCompact hook exited 2"));
         assert_eq!(trigger, "auto");
+    }
+
+    /// chela#162 151.3: compact hooks are told the session cwd passed in at startup, never a
+    /// fresh read. Without a usable one no compact hook runs with cwd "": PreCompact fails closed
+    /// (`compact_blocked`), PostCompact reports its failure, both naming the current directory.
+    #[cfg(unix)]
+    #[test]
+    fn compact_hooks_without_a_session_cwd_never_run() {
+        use std::os::unix::ffi::OsStrExt;
+        type Notices = std::rc::Rc<std::cell::RefCell<Vec<(String, Option<String>)>>>;
+        struct Recorder(Notices);
+        impl super::TurnObserver for Recorder {
+            fn on_compact_notice(&mut self, code: &str, reason: Option<&str>, _: &str) {
+                let reason = reason.map(str::to_string);
+                self.0.borrow_mut().push((code.to_string(), reason));
+            }
+        }
+        let marks = tempfile::tempdir().unwrap();
+        let not_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/a\xff"));
+        for (event, code) in [
+            ("PreCompact", "compact_blocked"),
+            ("PostCompact", "post_compact_hook_failed"),
+        ] {
+            for (cwd, why) in [(None, "not recorded"), (Some(not_utf8), "not UTF-8")] {
+                let mark = marks.path().join(event);
+                let notices = Notices::default();
+                let mut runtime = runtime_over_budget(20, 4_000)
+                    .with_observer(Box::new(Recorder(notices.clone())));
+                let touch = format!("touch '{}'", mark.display());
+                let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+                    event: [{"command":["sh","-c",touch],"fail_mode":"open"}]
+                }))
+                .unwrap();
+                runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+                if let Some(cwd) = cwd {
+                    runtime = runtime.with_compact_hook_cwd(cwd);
+                }
+                let _ = runtime.run_turn("go");
+                assert!(!mark.exists(), "{event} ran without a session cwd");
+                let want = format!("cannot read the current directory: {why}");
+                let got = notices.borrow().clone();
+                let hit = |(c, r): &(String, Option<String>)| c == code && *r == Some(want.clone());
+                assert!(got.iter().any(hit), "{got:?}");
+            }
+        }
+        let mark = marks.path().join("ran");
+        let touch = format!("printf %s \"$(cat)\" > '{}'", mark.display());
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{"command":["sh","-c",touch]}]
+        }))
+        .unwrap();
+        let mut runtime = runtime_over_budget(20, 4_000)
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/session/cwd"));
+        runtime.run_turn("go").unwrap();
+        let seen: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mark).unwrap()).unwrap();
+        assert_eq!(seen["cwd"], "/session/cwd");
+    }
+
+    /// chela#162 151.3: the hook cwd is the session cwd's exact text; a non-UTF-8 one is an
+    /// error naming the current directory, never its lossy spelling.
+    #[cfg(unix)]
+    #[test]
+    fn compact_hook_cwd_is_exact_or_a_named_error() {
+        use std::os::unix::ffi::OsStrExt;
+        let ok = super::compact_hook_cwd(Path::new("/w/x"));
+        assert_eq!(ok.as_deref(), Ok("/w/x"));
+        let bad = std::ffi::OsStr::from_bytes(b"/a\xff");
+        let err = super::compact_hook_cwd(Path::new(bad)).unwrap_err();
+        assert_eq!(err, "cannot read the current directory: not UTF-8");
     }
 
     /// chela#43 P6-b: the ledger digest in shadow mode.
@@ -14463,7 +14605,9 @@ mod tests {
                 let section =
                     serde_json::json!({"PreCompact": [rec("pre")], "PostCompact": [rec("post")]});
                 let section: chela_hooks::HooksSection = serde_json::from_value(section).unwrap();
-                runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(section));
+                runtime = runtime
+                    .with_hook_engine(chela_hooks::HookEngine::new(section))
+                    .with_compact_hook_cwd(Path::new("/"));
             }
             Fx {
                 _env: env,
@@ -15443,6 +15587,7 @@ mod tests {
         .unwrap();
         runtime
             .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"))
             .with_compact_transcript_dir(transcripts.to_path_buf())
     }
 
@@ -15635,8 +15780,9 @@ mod tests {
             "PreCompact": [{"command": transcript_recorder(rec.path(), "true")}]
         }))
         .unwrap();
-        let mut runtime =
-            runtime_over_budget(20, 4_000).with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        let mut runtime = runtime_over_budget(20, 4_000)
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
         let _ = runtime.compact_manual(None).unwrap();
         assert_eq!(recorded_paths(rec.path()), vec![String::new()]);
     }
@@ -15660,6 +15806,7 @@ mod tests {
         let mut runtime = runtime_over_budget(20, 4_000)
             .with_observer(Box::new(NoticeRecorder(notices.clone())))
             .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"))
             .with_compact_transcript_dir(link);
         let _ = runtime.compact_manual(None).unwrap();
         assert_eq!(recorded_paths(rec.path()), vec![String::new()]);
@@ -15692,7 +15839,9 @@ mod tests {
             "PreCompact": [{"command": ["sh", "-c", "echo 'state stale' >&2; exit 2"], "fail_mode": "open"}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
         let report = runtime.compact_manual(None).unwrap();
         assert_eq!(
             report.pre_compact_outcome,
@@ -15732,7 +15881,9 @@ mod tests {
                 "PostCompact": [{"command": ["sh", "-c", "printf hello"]}]
             }))
             .unwrap();
-            runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+            runtime = runtime
+                .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+                .with_compact_hook_cwd(Path::new("/"));
             if manual {
                 let _ = runtime.compact_manual(None).unwrap();
             } else {
@@ -15769,7 +15920,9 @@ mod tests {
                 "PostCompact": [{"command": ["sh", "-c", script]}]
             }))
             .unwrap();
-            runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+            runtime = runtime
+                .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+                .with_compact_hook_cwd(Path::new("/"));
             let _ = runtime.compact_manual(None).unwrap();
             assert!(context_notices(&notices).is_empty(), "{script}");
         }
@@ -15786,7 +15939,9 @@ mod tests {
             "PostCompact": [{"command":["sh","-c","printf 'safe\\342\\200\\213\\342\\200\\256text'"]}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
         runtime.run_turn("go").unwrap();
         let injected = runtime
             .session()
@@ -15807,7 +15962,9 @@ mod tests {
             "PostCompact": [{"command":["sh","-c",command]}]
         }))
         .unwrap();
-        runtime = runtime.with_hook_engine(chela_hooks::HookEngine::new(hooks));
+        runtime = runtime
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(Path::new("/"));
         runtime.run_turn("go").unwrap();
         assert!(!path.exists());
     }

@@ -1742,22 +1742,16 @@ pub fn search(
     Ok((hits, skipped))
 }
 
-/// Same directory: equal strings, or both canonicalize to one path (`/tmp` and
-/// `/private/tmp`, a trailing slash). A missing path does not match a different string; any
-/// other canonicalize failure is returned, so "another directory" never hides "could not
-/// tell" (#92 item 2). Both sides are stored values (the mailbox); the caller's own cwd goes
-/// through [`CanonicalCwd`] and [`cwd_matches`] instead.
-pub(crate) fn cwd_same(stored: &str, want: &str) -> std::io::Result<bool> {
-    if stored == want {
-        return Ok(true);
-    }
-    match (canonical_cwd(stored)?, canonical_cwd(want)?) {
-        (Some(stored), Some(want)) => Ok(stored == want),
-        _ => Ok(false),
-    }
+/// A stored session cwd against the sender's own cwd, which the sender resolved ONCE before
+/// the send (chela#162 151.1): only the stored side is canonicalised here, so its error is
+/// the stored row's, never the sender's. A missing or relative stored cwd is another
+/// directory; any other canonicalize failure is returned, so "another directory" never hides
+/// "could not tell" (#92 item 2). No string shortcut, as in [`cwd_matches`] (154.4a).
+pub(crate) fn stored_cwd_is(stored: &str, own: &crate::ledger::CanonCwd) -> std::io::Result<bool> {
+    Ok(canonical_cwd(stored)?.is_some_and(|stored| stored == Path::new(own.as_str())))
 }
 
-/// The distinct stored session cwds that [`cwd_same`] (the mailbox send rule) equates with
+/// The distinct stored session cwds that [`stored_cwd_is`] (the mailbox send rule) equates with
 /// `own`, `own` itself first. A stored cwd that is not UTF-8 or cannot be canonicalised is left
 /// out: such a row stays hidden, never widened (chela#166 99.SL1).
 pub(crate) fn equivalent_cwds(db: &Connection, own: &str) -> rusqlite::Result<Vec<String>> {
@@ -5446,33 +5440,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// chela#129: `cwd_same` — equal, trailing slash and symlink alias are the same dir; a
-    /// missing path is not; a canonicalize failure other than NotFound keeps its cause.
+    /// chela#162 151.1: `stored_cwd_is` — the stored side equal, with a trailing slash, or a
+    /// symlink alias is the sender's dir; a missing or relative one is not; a canonicalize
+    /// failure of the stored side keeps its cause.
     #[cfg(unix)]
     #[test]
-    fn cwd_same_compares_and_keeps_the_error() {
+    fn stored_cwd_is_compares_and_keeps_the_error() {
         let dir = std::env::temp_dir().join(format!("chela-cwd-same-{}", make_token()));
         let real = dir.join("real");
         std::fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, dir.join("alias")).unwrap();
+        let own = crate::ledger::canonical_cwd(&real).unwrap();
+        let is = |stored: &str| super::stored_cwd_is(stored, &own);
         let (r, l) = (
             real.to_string_lossy().into_owned(),
             dir.join("alias").to_string_lossy().into_owned(),
         );
-        assert!(super::cwd_same(&r, &r).unwrap());
+        assert!(is(own.as_str()).unwrap());
+        assert!(is(&r).unwrap());
+        assert!(is(&format!("{r}/")).unwrap(), "trailing slash");
+        assert!(is(&l).unwrap(), "symlink alias");
+        assert!(!is("/nonexistent-chela-a").unwrap());
         assert!(
-            super::cwd_same(&format!("{r}/"), &r).unwrap(),
-            "trailing slash"
+            !is(".").unwrap(),
+            "a relative stored cwd names no directory"
         );
-        assert!(super::cwd_same(&l, &r).unwrap(), "symlink alias");
-        assert!(!super::cwd_same("/nonexistent-chela-a", &r).unwrap());
         let other = dir.join("other");
         std::fs::create_dir_all(&other).unwrap();
-        assert!(!super::cwd_same(&other.to_string_lossy(), &r).unwrap());
+        assert!(!is(&other.to_string_lossy()).unwrap());
         let a = dir.join("loop-a");
         std::os::unix::fs::symlink(dir.join("loop-b"), &a).unwrap();
         std::os::unix::fs::symlink(&a, dir.join("loop-b")).unwrap();
-        let err = super::cwd_same(&a.to_string_lossy(), &r).expect_err("a loop has no cwd");
+        let err = is(&a.to_string_lossy()).expect_err("a loop has no cwd");
         assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }

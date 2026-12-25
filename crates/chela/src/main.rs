@@ -5890,6 +5890,9 @@ struct RuntimeBundle {
     unattended: Option<proposals::Unattended>,
     /// chela#43 P6-d d2: the effective ledger watch switch (off when hermetic).
     ledger_watch: chela_kernel::config::LedgerWatchMode,
+    /// chela#162 151.3: the cwd read ONCE at startup (after `--cwd`; unreadable is fatal there).
+    /// `process_start` and the migrate WIP commit use it instead of re-reading with a "" fallback.
+    start_cwd: std::path::PathBuf,
 }
 
 /// chela#999 PR-2: a `--proactive-max-*` count; `0` is valid and means none of that kind.
@@ -5936,23 +5939,31 @@ fn push_wake_tool(extra_tools: &mut Vec<chela_rpc::McpToolDef>, allowed: &BTreeS
 
 /// chela#43 P2-c2b (B10): the child's `msg_send` route, only with the subagent marker, a
 /// non-empty parent session id, `msg_send` in `--tools` and the parent's call id (the dedupe
-/// namespace, B9). Mail goes to the session DB this process uses, as `sender`, from `cwd`.
+/// namespace, B9). Mail goes to the session DB this process uses, as `sender`, from `cwd`,
+/// which is resolved here ONCE for every later send (chela#162 151.1); a granted route whose
+/// cwd does not resolve is an error naming the current directory and its cause, never a mail
+/// route with a raw or empty cwd.
 fn child_mailbox(
     subagent: bool,
     tools: Option<&[String]>,
     parent_session: Option<String>,
     parent_call: Option<String>,
-    (db_path, cwd, sender): (&Path, &str, &str),
-) -> Option<chela_tools::msg_send::MailboxSender> {
+    (db_path, cwd, sender): (&Path, &Path, &str),
+) -> Result<Option<chela_tools::msg_send::MailboxSender>, String> {
     let granted = tools.is_some_and(|t| t.iter().any(|t| t == MSG_SEND_TOOL));
-    let parent_session_id = parent_session.filter(|s| !s.is_empty() && subagent && granted)?;
-    Some(chela_tools::msg_send::MailboxSender::new(
+    let parent = parent_session.filter(|s| !s.is_empty() && subagent && granted);
+    let (Some(parent_session_id), Some(parent_call)) = (parent, parent_call) else {
+        return Ok(None);
+    };
+    let cwd = chela_context::ledger::canonical_cwd(cwd)
+        .map_err(|e| format!("msg_send: cannot resolve the current directory: {e}"))?;
+    Ok(Some(chela_tools::msg_send::MailboxSender::new(
         parent_session_id,
         sender.to_owned(),
-        cwd.to_owned(),
-        parent_call?,
+        cwd,
+        parent_call,
         db_path.to_path_buf(),
-    ))
+    )))
 }
 
 /// chela#129 (B14): whether a `tool_tiers` key names no built-in tool. `msg_send` is a
@@ -6661,13 +6672,16 @@ fn build_runtime_with_emitter(
     }
     allowed.extend(proactive_tool_names(options.proactive));
     // chela#43 P2-c2b (I5-child-mail): a child launched with its parent's session mails it.
-    let mailbox = child_mailbox(
+    let mailbox = match child_mailbox(
         subagent,
         options.tools.as_deref(),
         std::env::var(chela_kernel::capability::PARENT_SESSION_ENV).ok(),
         parent_call_id(),
-        (&store_path, &cwd.to_string_lossy(), &agent_id),
-    );
+        (&store_path, &cwd, &agent_id),
+    ) {
+        Ok(mailbox) => mailbox,
+        Err(error) => return Err(fail(&emitter, ExitCode::Internal, "cwd", &error)),
+    };
     allowed.extend(mailbox.as_ref().map(|_| MSG_SEND_TOOL.to_string()));
     allowed.retain(|name| !hermetic || name == "bash"); // chela#625: --self-test offers the probe tool only
 
@@ -7465,6 +7479,8 @@ fn build_runtime_with_emitter(
     .with_policy_context(policy_context)
     .with_approval_channel(approval_channel)
     .with_hook_engine(hook_engine)
+    // chela#162 151.3: compact hooks are told the cwd read once above, never a fresh read.
+    .with_compact_hook_cwd(&cwd)
     // chela#865: compact hooks get a `transcript_path` snapshot under here.
     .with_compact_transcript_dir(config.home().join("compact-transcripts"))
     // chela#43 P6-b: shadow mode hands the ledger digest to compaction hooks; hermetic runs
@@ -7693,6 +7709,7 @@ fn build_runtime_with_emitter(
         budget,
         unattended,
         ledger_watch: ledger_watch_mode,
+        start_cwd: cwd,
     })
 }
 
@@ -8302,6 +8319,7 @@ fn run_one_shot_with_lifetime(
         budget: _,
         unattended: _,
         ledger_watch: _,
+        start_cwd,
     } = bundle;
     if let Some(life) = lifetime {
         if let Some(end) = life.checkpoint() {
@@ -8465,9 +8483,7 @@ fn run_one_shot_with_lifetime(
     emitter.emit_lossy(&Event::ProcessStart {
         provider: Some(chela_providers::provider_name_for_model(&model_for_pricing).into()),
         model: model_for_pricing.clone(),
-        cwd: std::env::current_dir()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+        cwd: start_cwd.to_string_lossy().into_owned(),
         version: chela_policy::BUILD_VERSION.to_string(),
         interactive: false,
         skill_count,
@@ -8728,11 +8744,10 @@ fn run_one_shot_with_lifetime(
                     None, // TODO: wire current ProgressSnapshot from runtime state
                 ) {
                     chela_orchestrate::migrate::MigrateDecision::Migrate => {
-                        let cwd_path = std::env::current_dir().unwrap_or_default();
                         let session_id_str =
                             runtime.session_store_id().unwrap_or("unknown").to_string();
                         let wip =
-                            chela_orchestrate::migrate::wip_commit(&cwd_path, &session_id_str);
+                            chela_orchestrate::migrate::wip_commit(&start_cwd, &session_id_str);
                         let summary_text = summary
                             .done_summary()
                             .or_else(|| {
@@ -9187,6 +9202,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         budget,
         unattended,
         ledger_watch: ledger_watch_mode,
+        start_cwd,
     } = bundle;
     // chela#832 (AC-B5): runs `kill_all()` on every exit from here on — EOF,
     // `/exit`, a stdin error, or an uncaught panic unwind.
@@ -9489,9 +9505,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     emitter.emit_lossy(&Event::ProcessStart {
         provider: Some(chela_providers::provider_name_for_model(&model_for_pricing).into()),
         model: model_for_pricing.clone(),
-        cwd: std::env::current_dir()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+        cwd: start_cwd.to_string_lossy().into_owned(),
         version: chela_policy::BUILD_VERSION.to_string(),
         interactive: true,
         skill_count,
@@ -24942,6 +24956,7 @@ truncated-stream gap"
                 vec!["system".to_string()],
             )
             .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(std::path::Path::new("/"))
             .with_observer(Box::new(observer));
             let report = runtime.compact_manual(None).unwrap();
             assert!(matches!(
@@ -27350,13 +27365,16 @@ mod p3b1b_ceiling_tests {
     #[test]
     fn msg_send_only_registered_with_marker_and_env_and_grant() {
         let tools = ["read_file".to_owned(), "msg_send".to_owned()];
-        let at = (Path::new("/db/s.db"), "/w", "parent-rev");
+        let here = std::env::temp_dir();
+        let at = (Path::new("/db/s.db"), here.as_path(), "parent-rev");
         let sid = || Some("S1".to_owned());
         let call = || Some("toolu_7".to_owned());
-        let m = child_mailbox(true, Some(&tools), sid(), call(), at).expect("registered");
+        let m = child_mailbox(true, Some(&tools), sid(), call(), at);
+        let m = m.expect("resolves").expect("registered");
         let got = (m.parent_session_id(), m.parent_call_id(), m.sender());
         assert_eq!(got, ("S1", "toolu_7", "parent-rev"));
-        assert_eq!((m.cwd(), m.db_path()), ("/w", at.0));
+        let own = chela_context::ledger::canonical_cwd(&here).unwrap();
+        assert_eq!((m.cwd(), m.db_path()), (own.as_str(), at.0));
         let refused = [
             child_mailbox(false, Some(&tools), sid(), call(), at),
             child_mailbox(true, Some(&tools[..1]), sid(), call(), at),
@@ -27365,7 +27383,34 @@ mod p3b1b_ceiling_tests {
             child_mailbox(true, Some(&tools), Some(String::new()), call(), at),
             child_mailbox(true, Some(&tools), sid(), None, at),
         ];
-        assert!(refused.iter().all(Option::is_none));
+        assert!(refused.iter().all(|r| matches!(r, Ok(None))), "{refused:?}");
+    }
+
+    /// chela#162 151.1: the child's cwd is resolved once, when the route is built. A granted
+    /// route whose cwd does not resolve fails closed, naming the current directory and its
+    /// cause (never a path); an ungranted one needs no cwd and is still just absent.
+    #[test]
+    fn msg_send_route_with_an_unresolvable_cwd_fails_closed() {
+        let tools = ["msg_send".to_owned()];
+        let gone = Path::new("/chela-no-such-dir-p10/child");
+        let at = (Path::new("/db/s.db"), gone, "kid");
+        let sid = || Some("S1".to_owned());
+        let call = || Some("toolu_7".to_owned());
+        let err = child_mailbox(true, Some(&tools), sid(), call(), at).unwrap_err();
+        assert_eq!(
+            err,
+            "msg_send: cannot resolve the current directory: does not exist"
+        );
+        let relative = (Path::new("/db/s.db"), Path::new("."), "kid");
+        let err = child_mailbox(true, Some(&tools), sid(), call(), relative).unwrap_err();
+        assert_eq!(
+            err,
+            "msg_send: cannot resolve the current directory: is not absolute"
+        );
+        assert!(matches!(
+            child_mailbox(false, Some(&tools), sid(), call(), at),
+            Ok(None)
+        ));
     }
 
     /// `src` with comments, string and char literals blanked (newlines kept), so a scan sees
@@ -27482,6 +27527,23 @@ mod p3b1b_ceiling_tests {
             scan("/* /* session_store = 1 */ */ let c = '\"'; let l: &'a str = x;"),
             None
         );
+    }
+
+    /// chela#162 151.3: the cwd read once by the runtime build is the one the compact hooks,
+    /// both `process_start` events and the migrate WIP commit use; none of them reads the
+    /// process cwd again with a "" fallback.
+    #[test]
+    fn start_cwd_is_the_one_cwd_of_hooks_process_start_and_migrate() {
+        let src = code_only(include_str!("main.rs"));
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod ").expect("tests")];
+        let body = prod.split("fn build_runtime_with_emitter(").nth(1).unwrap();
+        let body = body.split("\n}\n").next().unwrap();
+        assert!(body.contains(".with_compact_hook_cwd(&cwd)"));
+        assert!(body.contains("start_cwd: cwd,"));
+        let starts = prod.matches("cwd: start_cwd.to_string_lossy().into_owned(),");
+        assert_eq!(starts.count(), 2, "one-shot and interactive process_start");
+        assert!(prod.contains("wip_commit(&start_cwd, "));
+        assert!(!prod.contains("current_dir().unwrap_or_default()"));
     }
 
     /// P3-b1b-2 (I2-live, mutation f): the ceiling is built from the parent's FINAL session
