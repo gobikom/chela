@@ -1018,7 +1018,8 @@ fn run_framed_loop(
                                 set_model_failure_line(detail, &bundle.secret_redactor)
                             );
                         }
-                        let (audit, result) = model_switch_result(id, resolved);
+                        let (audit, result) =
+                            model_switch_result(id, resolved, &bundle.secret_redactor);
                         if let Some(audit) = audit {
                             emitter.emit_lossy(&audit);
                         }
@@ -1163,6 +1164,7 @@ fn run_framed_loop(
                     field("text"),
                     bundle.log_prompts,
                     &bundle.model_for_pricing,
+                    &bundle.secret_redactor,
                 ));
                 let result = match skill {
                     Some(skill_context) => runtime.run_turn_with_skill(&input, &skill_context),
@@ -1262,8 +1264,14 @@ fn set_model_failure_line(
 /// chela#51: the `model_switch_result` for frame `id`, plus the audit `model_switch`
 /// event that precedes it on a success. A failure result names no model and has no
 /// free text: the code and the target's provider label only.
-fn model_switch_result(id: &str, resolved: crate::SetModelResolved) -> (Option<Event>, Event) {
+/// chela#541 item 7: the model names are redacted and made one control-free line.
+fn model_switch_result(
+    id: &str,
+    resolved: crate::SetModelResolved,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> (Option<Event>, Event) {
     use crate::SetModelOutcome as Outcome;
+    let name = |model: String| redactor.one_line_safe(&model);
     let provider = resolved.provider.map(str::to_string);
     let result = |code: &str, from: Option<String>, to: Option<String>| Event::ModelSwitchResult {
         id: id.to_string(),
@@ -1283,6 +1291,7 @@ fn model_switch_result(id: &str, resolved: crate::SetModelResolved) -> (Option<E
             provider_changed,
             auth,
         } => {
+            let (from, to) = (name(from), name(to));
             let audit = Event::ModelSwitch {
                 from: from.clone(),
                 to: to.clone(),
@@ -1301,10 +1310,13 @@ fn model_switch_result(id: &str, resolved: crate::SetModelResolved) -> (Option<E
             }
             (Some(audit), event)
         }
-        Outcome::AlreadyActive { model } => (
-            None,
-            result("already_active", Some(model.clone()), Some(model)),
-        ),
+        Outcome::AlreadyActive { model } => {
+            let model = name(model);
+            (
+                None,
+                result("already_active", Some(model.clone()), Some(model)),
+            )
+        }
         Outcome::Invalid => (None, result("invalid_model", None, None)),
         Outcome::RestartRequired => (None, result("restart_required", None, None)),
         Outcome::SignInRequired => (None, result("sign_in_required", None, None)),
@@ -1422,8 +1434,14 @@ fn begin_turn(
 /// `archive_completed_task` follow in this mode: archiving writes an archive record to the
 /// session file and clears the task state and budget, which a framed session has never done
 /// per prompt, so the task number is per session (the kernel's current task number).
-fn task_start_event(task_number: u32, prompt: &str, log_prompts: bool, model: &str) -> Event {
-    let (prompt, prompt_truncated) = crate::truncate_prompt(prompt, log_prompts);
+fn task_start_event(
+    task_number: u32,
+    prompt: &str,
+    log_prompts: bool,
+    model: &str,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> Event {
+    let (prompt, prompt_truncated) = crate::truncate_prompt(prompt, log_prompts, redactor);
     Event::TaskStart {
         task_number,
         prompt,
@@ -1803,7 +1821,13 @@ mod tests {
         }
         let capture = Capture::default();
         let emitter = StreamEmitter::new(Box::new(capture.clone()), "t");
-        emitter.emit_lossy(&super::task_start_event(3, "hello", false, "m-1"));
+        emitter.emit_lossy(&super::task_start_event(
+            3,
+            "hello",
+            false,
+            "m-1",
+            &chela_context::redactor::SecretRedactor::new(&Default::default()),
+        ));
         emitter.plan_snapshot(vec![("a".into(), StepStatus::InProgress)]);
         let out = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
         let events: Vec<serde_json::Value> = out
@@ -1832,6 +1856,56 @@ mod tests {
         );
         assert!(line.starts_with("chela: set_model failed: "), "{line}");
         assert!(!line.contains("sk-detail-canary-value-51"), "{line}");
+    }
+
+    /// chela#541 item 7: the `model_switch` audit event and its result carry the model
+    /// names redacted and as one control-free line (a typed key, a raw DEL, U+202E, a line
+    /// break), on a switch and when the name is already active.
+    #[test]
+    fn model_switch_names_are_redacted_and_one_line() {
+        let value = "Zq9vLm3Xr7Wp2Ks8Tn4";
+        let redactor = chela_context::redactor::SecretRedactor::new(
+            &std::collections::HashMap::from([("MY_KEY".to_string(), value.to_string())]),
+        );
+        let token = format!("ghp_{}", "A1b2C3d4E5".repeat(4));
+        let typed = format!("m-{value}\u{7f}\u{202e}x\n{token}");
+        let check = |event: &Event| {
+            let json = serde_json::to_string(event).unwrap();
+            let value_json: serde_json::Value = serde_json::from_str(&json).unwrap();
+            for key in ["from", "to"] {
+                let name = value_json[key].as_str().unwrap_or("");
+                assert!(!name.contains(value) && !name.contains(&token), "{json}");
+                assert!(
+                    !name.chars().any(|c| c.is_control() || c == '\u{202e}'),
+                    "{json}"
+                );
+            }
+        };
+        let switched = crate::SetModelResolved {
+            outcome: crate::SetModelOutcome::Switched {
+                from: "old".to_string(),
+                to: typed.clone(),
+                in_chain: false,
+                provider_changed: false,
+                auth: "unknown",
+            },
+            provider: None,
+        };
+        let (audit, result) = super::model_switch_result("1", switched, &redactor);
+        let audit = audit.expect("audit event");
+        check(&audit);
+        check(&result);
+        let Event::ModelSwitch { to, .. } = &audit else {
+            panic!("{audit:?}");
+        };
+        assert!(to.contains("[REDACTED:MY_KEY]"), "{to}");
+        let active = crate::SetModelResolved {
+            outcome: crate::SetModelOutcome::AlreadyActive { model: typed },
+            provider: None,
+        };
+        let (none, result) = super::model_switch_result("2", active, &redactor);
+        assert!(none.is_none());
+        check(&result);
     }
 
     use super::*;
