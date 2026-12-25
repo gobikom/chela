@@ -63,8 +63,9 @@ pub const SUBAGENT_ENV: &str = "CHELA_SUBAGENT";
 /// the parent holds none). A subagent confines to this exact string and refuses to start unless
 /// its own default root resolves to it.
 pub const TASK_STATE_ROOT_ENV: &str = "CHELA_SUBAGENT_TASK_STATE_ROOT";
-/// Render-owned: [`root_ids`] of the granted roots (task-state root first), taken by
-/// `spawn_with` right after its re-check; a subagent refuses to start unless its own match.
+/// Render-owned: the [`RootIds`] of the granted roots (task-state root first), taken by
+/// `spawn_with` right after its re-check; a subagent refuses to start unless
+/// [`RootIds::verify`] matches its own (the one writer and reader of the value, chela#136).
 pub const ROOT_IDS_ENV: &str = "CHELA_SUBAGENT_ROOT_IDS";
 /// Render-owned (chela#131 v3): the parent's ping-reply mailbox root, set by `render` (removed
 /// when the parent holds none). A subagent takes this exact string as its own mailbox root
@@ -220,7 +221,10 @@ pub struct Capabilities {
     /// [`TASK_STATE_ROOT_ENV`].
     pub task_state_root: Option<PathBuf>,
     /// chela#131 v3: the parent's ping-reply mailbox root, canonical like `task_state_root`
-    /// and checked the same way at admit; always granted, rendered as [`PING_REPLY_ROOT_ENV`].
+    /// and checked the same way at admit, but optional: a usable one is always granted and
+    /// rendered as [`PING_REPLY_ROOT_ENV`]; an unusable one (gone, moved) is not granted and
+    /// never refuses the spawn: the child has no mailbox, and the grant records why
+    /// ([`Granted::mailbox_off`], for the launcher to report, chela#155).
     pub ping_reply_root: Option<PathBuf>,
     pub sandbox: Option<String>,
     pub gh_flags: Vec<String>,
@@ -788,18 +792,15 @@ impl Ceiling {
             .transpose()?;
         // chela#131 A1 (M2): the mailbox is optional, so a held mailbox root that is gone or
         // moved never blocks the spawn: the child gets no mailbox (the key is removed at
-        // render) and its mailbox tools refuse, naming that it is off in the parent.
-        let ping_reply_root = (p.ping_reply_root.as_deref()).and_then(|r| {
-            held_root_ok(r)
-                .and_then(stored_root)
-                .map_err(|why| {
-                    eprintln!(
-                        "[agents] WARNING: the ping-reply mailbox root is unusable ({why}); \
-                         the subagent gets no mailbox"
-                    );
-                })
-                .ok()
-        });
+        // render) and its mailbox tools refuse, naming that it is off in the parent. The cause
+        // is kept in the grant for the launcher to report (chela#155), never only on stderr.
+        let held_mailbox = p.ping_reply_root.as_deref();
+        let mailbox_root = held_mailbox.map(|r| held_root_ok(r).and_then(stored_root));
+        let (ping_reply_root, mailbox_off) = match mailbox_root {
+            Some(Ok(root)) => (Some(root), None),
+            Some(Err(why)) => (None, Some(why.to_string())),
+            None => (None, None),
+        };
         // One canonical form from here on: rendered, re-checked before exec and matched by the
         // cwd check, so the child trusts exactly the path the parent checked. A request that
         // carries `trusted_paths` narrowed them, even to empty (GG review round 2), so the
@@ -831,6 +832,7 @@ impl Ceiling {
             trusted_paths,
             task_state_root,
             ping_reply_root,
+            mailbox_off,
             sandbox,
             gh_flags: p.gh_flags.clone(),
             tmux_flags: p.tmux_flags.clone(),
@@ -897,7 +899,7 @@ impl Ceiling {
                 let canon = std::fs::canonicalize(raw)
                     .map_err(|e| refuse(PathWhy::Unresolvable(e.kind())))?;
                 held.iter()
-                    .any(|r| canon.starts_with(r))
+                    .any(|r| under_root(&canon, Path::new(r)))
                     .then_some(())
                     .ok_or_else(|| refuse(PathWhy::Outside))?;
                 utf8(&canon, raw)
@@ -950,6 +952,36 @@ fn stored_root(root: &str) -> Result<String, CeilingViolation> {
     Ok(root.to_owned())
 }
 
+/// `path` is `root` or under it, both canonical: the one root-prefix match of `admit` and
+/// `spawn_with` (chela#105). Windows: the verbatim `\\?\` form and the drive-letter case do
+/// not decide (`windows_root_key`); every other component compares exactly, so a case-only
+/// difference refuses (fail closed, never wider), and a path that is not Unicode never matches.
+fn under_root(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let key = |p: &Path| p.to_str().map(windows_root_key).map(PathBuf::from);
+        matches!((key(path), key(root)), (Some(p), Some(r)) if p.starts_with(&r))
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
+    }
+}
+
+/// A canonical Windows path with `\\?\UNC\` as `\\`, `\\?\` dropped and the drive letter
+/// upper-cased: the same volume however `canonicalize` spelled it.
+#[cfg(any(windows, test))]
+fn windows_root_key(path: &str) -> String {
+    let mut key = match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+    };
+    if key.as_bytes().get(1) == Some(&b':') {
+        key[..1].make_ascii_uppercase();
+    }
+    key
+}
+
 fn utf8(p: &Path, shown: &str) -> Result<String, CeilingViolation> {
     p.to_str()
         .map(str::to_owned)
@@ -959,18 +991,117 @@ fn utf8(p: &Path, shown: &str) -> Result<String, CeilingViolation> {
         })
 }
 
-/// `dev:ino` of each root (a final symlink is not followed), comma-joined in order: the identity
-/// [`ROOT_IDS_ENV`] carries from the parent's last check to the child's startup check. Empty off
-/// Unix, which has no stable identity here (the canonical-string checks still apply).
-///
-/// # Errors
-/// A root that cannot be `lstat`-ed.
-pub fn root_ids<P: AsRef<Path>>(roots: &[P]) -> std::io::Result<String> {
-    let ids = roots.iter().map(|r| root_id(r.as_ref()));
-    Ok(ids.collect::<Result<Vec<_>, _>>()?.join(","))
+/// The [`ROOT_IDS_ENV`] value: each root's `dev:ino` ([`root_id`]), comma-joined in root order.
+/// The parent takes it in `spawn_with` right after the roots' re-check; the child checks its
+/// own roots against it with [`RootIds::verify`]. Both sides go through this one type (#136).
+#[derive(Debug)]
+pub struct RootIds(Vec<String>);
+
+impl RootIds {
+    /// The env value.
+    #[must_use]
+    pub fn render(&self) -> String {
+        self.0.join(",")
+    }
+
+    /// The child's startup check of its `roots` against the rendered `raw` value: present,
+    /// UTF-8, every root's identity readable and non-empty (off Unix there is none, so the
+    /// start is refused rather than checked by nothing, chela#136), exactly one id per root
+    /// (a surplus or a short list refuses, chela#132), then each id equal in order.
+    ///
+    /// # Errors
+    /// The first [`RootIdsRefusal`].
+    pub fn verify<P: AsRef<Path>>(
+        raw: Option<&std::ffi::OsStr>,
+        roots: &[P],
+    ) -> Result<(), RootIdsRefusal> {
+        Self::verify_with(raw, roots, root_id)
+    }
+
+    fn verify_with<P: AsRef<Path>>(
+        raw: Option<&std::ffi::OsStr>,
+        roots: &[P],
+        id: impl Fn(&Path) -> std::io::Result<String>,
+    ) -> Result<(), RootIdsRefusal> {
+        let raw = raw.ok_or(RootIdsRefusal::Missing)?;
+        let raw = raw.to_str().ok_or(RootIdsRefusal::NotUtf8)?;
+        let mut own = Vec::with_capacity(roots.len());
+        for root in roots.iter().map(AsRef::as_ref) {
+            let root_of = || root.to_path_buf();
+            let got = id(root).map_err(|e| RootIdsRefusal::Unreadable(root_of(), e))?;
+            if got.is_empty() {
+                return Err(RootIdsRefusal::NoIdentity(root_of()));
+            }
+            own.push((root, got));
+        }
+        let named: Vec<&str> = match raw.is_empty() {
+            true => Vec::new(),
+            false => raw.split(',').collect(),
+        };
+        if named.len() != own.len() {
+            return Err(RootIdsRefusal::Count {
+                named: named.len(),
+                held: own.len(),
+            });
+        }
+        match own
+            .into_iter()
+            .zip(named)
+            .find(|((_, got), want)| got != want)
+        {
+            Some(((root, _), _)) => Err(RootIdsRefusal::Replaced(root.to_path_buf())),
+            None => Ok(()),
+        }
+    }
 }
 
-/// One root's `dev:ino` for [`root_ids`] (empty off Unix).
+/// Why a subagent's roots do not match [`ROOT_IDS_ENV`]; each refuses the start.
+#[derive(Debug)]
+pub enum RootIdsRefusal {
+    Missing,
+    NotUtf8,
+    Unreadable(PathBuf, std::io::Error),
+    /// No `dev:ino` identity on this OS (empty [`root_id`]).
+    NoIdentity(PathBuf),
+    Count {
+        named: usize,
+        held: usize,
+    },
+    Replaced(PathBuf),
+}
+
+impl std::fmt::Display for RootIdsRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let k = ROOT_IDS_ENV;
+        match self {
+            Self::Missing => write!(
+                f,
+                "subagent started without {k}: launch it through the agent tool"
+            ),
+            Self::NotUtf8 => write!(
+                f,
+                "{k} is not valid UTF-8: cannot match it against the held roots"
+            ),
+            Self::Unreadable(root, e) => write!(f, "subagent trusted root {root:?}: {e}"),
+            Self::NoIdentity(root) => write!(
+                f,
+                "subagent trusted root {root:?} has no dev:ino identity on this OS, so it \
+                 cannot be matched against {k}: the start is refused"
+            ),
+            Self::Count { named, held } => {
+                write!(f, "{k} names {named} root(s) but the subagent holds {held}")
+            }
+            Self::Replaced(root) => write!(
+                f,
+                "subagent trusted root {root:?} is not the object the parent checked ({k}): it \
+                 was replaced since"
+            ),
+        }
+    }
+}
+
+/// One root's `dev:ino` for [`RootIds`] (a final symlink is not followed). Empty off Unix,
+/// which has no stable identity here: [`RootIds::verify`] then refuses the child's start.
 ///
 /// # Errors
 /// The root cannot be `lstat`-ed.
@@ -1078,6 +1209,8 @@ pub struct Granted {
     task_state_root: Option<String>,
     /// Canonical at admit; rendered as [`PING_REPLY_ROOT_ENV`] (chela#131 v3).
     ping_reply_root: Option<String>,
+    /// Why a held ping-reply mailbox root was not granted (chela#155).
+    mailbox_off: Option<String>,
     sandbox: Option<String>,
     gh_flags: Vec<String>,
     tmux_flags: Vec<String>,
@@ -1135,6 +1268,18 @@ impl Granted {
     #[must_use]
     pub fn mailbox(&self) -> Option<&ParentChannel> {
         self.mailbox.as_ref()
+    }
+
+    /// chela#155: the warning for a parent mailbox root admit could not grant (gone, moved),
+    /// naming the cause; `None` when the parent held none or it was granted. The `agent`
+    /// launcher reports it on the agents log (a supervisor ceiling holds no mailbox root, I4).
+    #[must_use]
+    pub fn mailbox_off(&self) -> Option<String> {
+        let why = self.mailbox_off.as_deref()?;
+        Some(format!(
+            "[agents] WARNING: the ping-reply mailbox root is unusable ({why}); the subagent \
+             gets no mailbox"
+        ))
     }
 
     /// Keep only the granted tools also in `keep` (a definition's list): shrink only, a name not
@@ -1692,25 +1837,81 @@ impl Spawner {
         self.spawned = Some(child.id());
         Ok(child)
     }
+
+    /// The error a spawn closure returns to cancel: `spawn_with` maps it, and only it, to
+    /// [`SpawnError::Cancelled`] (an OS `Interrupted` carries no [`CancelMark`]).
+    #[must_use]
+    pub fn cancelled() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::Interrupted, CancelMark)
+    }
 }
+
+/// The private payload of [`Spawner::cancelled`].
+#[derive(Debug)]
+struct CancelMark;
+
+impl std::fmt::Display for CancelMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("spawn cancelled")
+    }
+}
+
+impl std::error::Error for CancelMark {}
 
 impl Drop for Spawner {
     /// A child this launch started but `spawn_with` did not return (the closure failed,
-    /// panicked or returned another child) is killed and reaped. `WNOHANG` first: a pid the
-    /// closure already reaped (which the OS may reuse) is never signalled.
+    /// panicked or returned another child) is killed and reaped ([`reap_unreturned`]); a
+    /// failure is written to stderr (never a panic), naming the pid and the failed step.
     fn drop(&mut self) {
         #[cfg(unix)]
         if let Some(pid) = self.spawned.and_then(|p| libc::pid_t::try_from(p).ok()) {
             let mut status = 0;
             // SAFETY: waitpid and kill on our own child, still unreaped when signalled.
-            unsafe {
-                if libc::waitpid(pid, &mut status, libc::WNOHANG) == 0 {
-                    libc::kill(pid, libc::SIGKILL);
-                    libc::waitpid(pid, &mut status, 0);
-                }
+            let wait = |nohang: bool| match unsafe {
+                libc::waitpid(pid, &mut status, if nohang { libc::WNOHANG } else { 0 })
+            } {
+                -1 => Err(std::io::Error::last_os_error()),
+                got => Ok(got),
+            };
+            // SAFETY: as above; `reap_unreturned` signals only a child still unreaped.
+            let kill = || match unsafe { libc::kill(pid, libc::SIGKILL) } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            };
+            if let Err((step, e)) = reap_unreturned(wait, kill) {
+                use std::io::Write as _;
+                let line =
+                    format!("[agents] WARNING: unreturned child {pid} not reaped ({step}: {e})");
+                let _ = writeln!(std::io::stderr(), "{line}");
             }
         }
     }
+}
+
+/// Kill and reap a child `spawn_with` did not return (chela#106): `WNOHANG` first, so a pid
+/// already reaped (which the OS may reuse) is never signalled (`ECHILD`: reaped elsewhere);
+/// `ESRCH` from the kill means it exited in between and is still reaped; every `waitpid` is
+/// retried on `EINTR`. The error names the failed step (`kill` refused: not waited for).
+#[cfg(unix)]
+fn reap_unreturned(
+    mut wait: impl FnMut(bool) -> std::io::Result<libc::pid_t>,
+    kill: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), (&'static str, std::io::Error)> {
+    let mut wait = |nohang| loop {
+        match wait(nohang) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.raw_os_error() == Some(libc::ECHILD) => return Ok(-1),
+            other => return other.map_err(|e| ("waitpid", e)),
+        }
+    };
+    if wait(true)? != 0 {
+        return Ok(());
+    }
+    match kill() {
+        Err(e) if e.raw_os_error() != Some(libc::ESRCH) => return Err(("kill", e)),
+        _ => {}
+    }
+    wait(false).map(drop)
 }
 
 impl PreparedSpawn {
@@ -1787,7 +1988,7 @@ impl PreparedSpawn {
             }
             ids.push(root_id(Path::new(root)).map_err(gone)?);
         }
-        let ids = ids.join(",");
+        let ids = RootIds(ids).render();
         if foreign {
             // Foreign spawn (chela#43 P4-c1): caller args and env are refused outright.
             if let Some(first) = req.args.first() {
@@ -1882,7 +2083,10 @@ impl PreparedSpawn {
             pin_cwd(&mut cmd, &dir)?;
         }
         let mut spawner = Spawner { cmd, spawned: None };
-        let mut child = spawn(&mut spawner).map_err(SpawnError::Io)?;
+        let mut child = spawn(&mut spawner).map_err(|e| match e.get_ref() {
+            Some(mark) if mark.is::<CancelMark>() => SpawnError::Cancelled,
+            _ => SpawnError::Io(e),
+        })?;
         if spawner.spawned != Some(child.id()) {
             // Not ours: stop it rather than hand back a process the checks never saw.
             let stopped = child.kill().and_then(|()| child.wait().map(drop));
@@ -1948,7 +2152,7 @@ impl PreparedSpawn {
         };
         let canon =
             std::fs::canonicalize(cwd).map_err(|e| refuse(PathWhy::Unresolvable(e.kind())))?;
-        if self.roots.iter().any(|r| canon.starts_with(r)) {
+        if self.roots.iter().any(|r| under_root(&canon, Path::new(r))) {
             return Ok(canon);
         }
         match std::env::current_dir().and_then(std::fs::canonicalize) {
@@ -1975,22 +2179,31 @@ fn die_with_parent(cmd: &mut Command, _foreign: bool) -> Result<(), SpawnError> 
     Ok(())
 }
 
-/// The child half: a failed `prctl` aborts the spawn, and a child whose parent is no longer
-/// `parent` (it died before the `prctl` took effect) exits before exec.
+/// The child half: a failed `prctl` aborts the spawn, and so does a parent that is no longer
+/// `parent` (it died before the `prctl` took effect): [`still_parent`]'s `ESRCH` goes back
+/// through std's error pipe, so `spawn` fails instead of reporting a child that never ran
+/// (chela#106; an `_exit` here read as a successful spawn).
 #[cfg(target_os = "linux")]
 fn pdeathsig(cmd: &mut Command, parent: libc::pid_t) {
     use std::os::unix::process::CommandExt;
-    // SAFETY: prctl, getppid and _exit are async-signal-safe; nothing allocates.
+    // SAFETY: prctl and getppid are async-signal-safe; nothing allocates.
     unsafe {
         cmd.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            if libc::getppid() != parent {
-                libc::_exit(1);
-            }
-            Ok(())
+            still_parent(libc::getppid(), parent)
         });
+    }
+}
+
+/// `ESRCH` unless the child's parent `ppid` is still the spawning `parent` (no allocation:
+/// runs between fork and exec).
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn still_parent(ppid: libc::pid_t, parent: libc::pid_t) -> std::io::Result<()> {
+    match ppid == parent {
+        true => Ok(()),
+        false => Err(std::io::Error::from_raw_os_error(libc::ESRCH)),
     }
 }
 
@@ -2193,8 +2406,11 @@ pub enum SpawnError {
     /// The closure returned a child the `Spawner` did not start. It was killed and reaped;
     /// the error, if that failed.
     ForeignChild(Option<std::io::Error>),
-    /// The spawn did not start a child: the closure's final error (by convention kind
-    /// `Interrupted` is its own cancel; `AlreadyExists` is a second `Spawner::spawn`), an
+    /// The closure returned [`Spawner::cancelled`]: the caller's own cancel, never an OS error
+    /// (an OS `Interrupted` stays `Io`, chela#105). A child it had started is killed and reaped.
+    Cancelled,
+    /// The spawn did not start a child: the closure's final error (`AlreadyExists` is a
+    /// second `Spawner::spawn`), an
     /// errno from the child before exec (`ESTALE`: the pinned cwd is no longer the checked
     /// path; a `prctl` or `/proc` read failure), an approved program that does not resolve,
     /// or `Unsupported` (`die_with_parent` on an OS without a mechanism).
@@ -2249,6 +2465,7 @@ impl std::fmt::Display for SpawnError {
                     "the spawn closure returned a foreign child (not stopped: {e})"
                 )
             }
+            Self::Cancelled => f.write_str("spawn cancelled"),
             Self::Io(e) => write!(f, "spawn failed: {e}"),
         }
     }
@@ -3232,8 +3449,7 @@ mod tests {
         let mut tries = 0;
         loop {
             if cancelled() {
-                let kind = std::io::ErrorKind::Interrupted;
-                return Err(std::io::Error::new(kind, "spawn interrupted"));
+                return Err(Spawner::cancelled());
             }
             match s.spawn() {
                 Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 5 => {
@@ -3286,11 +3502,36 @@ mod tests {
         );
         let err = (ok().spawn_with(SpawnRequest::new(&path), |s| live_retry(s, || true, || {})))
             .unwrap_err();
-        let cancel = std::io::ErrorKind::Interrupted;
-        assert!(
-            matches!(&err, SpawnError::Io(e) if e.kind() == cancel),
-            "{err}"
-        );
+        assert!(matches!(&err, SpawnError::Cancelled), "{err}");
+    }
+
+    /// chela#105: the closure's cancel is `Cancelled`; an OS `Interrupted` (EINTR included) is
+    /// an `Io` error with its cause, never read as a cancel.
+    #[test]
+    fn cancel_is_its_own_variant_not_an_os_interrupt() {
+        let run = |e: std::io::Error| {
+            let req = SpawnRequest::new(exe());
+            let mut e = Some(e);
+            let once = |_: &mut Spawner| Err(e.take().expect("one call"));
+            launch(None, vec![]).spawn_with(req, once).unwrap_err()
+        };
+        let err = run(Spawner::cancelled());
+        assert!(matches!(err, SpawnError::Cancelled), "{err}");
+        assert_eq!(err.to_string(), "spawn cancelled");
+        let interrupted = std::io::ErrorKind::Interrupted;
+        let os = [
+            std::io::Error::from(interrupted),
+            std::io::Error::new(interrupted, "spawn cancelled"),
+            #[cfg(unix)]
+            std::io::Error::from_raw_os_error(libc::EINTR),
+        ];
+        for e in os {
+            let err = run(e);
+            assert!(
+                matches!(&err, SpawnError::Io(e) if e.kind() == interrupted),
+                "{err}"
+            );
+        }
     }
 
     /// Sets env vars and puts each previous value back on drop, a panic included.
@@ -3411,7 +3652,9 @@ mod tests {
             p.ping_reply_root = Some(m.to_owned());
             p
         };
-        let g = admit(held(&mailbox), &Request::default()).unwrap().render();
+        let granted = admit(held(&mailbox), &Request::default()).unwrap();
+        assert_eq!(granted.mailbox_off(), None, "a usable root is granted");
+        let g = granted.render();
         let m = mailbox.to_str().unwrap().to_owned();
         assert!(g
             .env_set()
@@ -3421,15 +3664,29 @@ mod tests {
         let link = mailbox.with_file_name("ping-reply-link");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
         let gone = mailbox.with_file_name("ping-reply-gone");
-        for unusable in [&link, &gone] {
-            let g = admit(held(unusable), &Request::default())
-                .expect("a mailbox root never blocks the spawn")
-                .render();
+        for (unusable, cause) in [(&link, "resolves to itself"), (&gone, "does not resolve")] {
+            let granted = admit(held(unusable), &Request::default())
+                .expect("a mailbox root never blocks the spawn");
+            // chela#155: the grant names the cause for the launcher to report.
+            let off = granted.mailbox_off().expect("the mailbox-off status");
+            assert!(
+                off.contains("subagent gets no mailbox") && off.contains(cause),
+                "{off}"
+            );
+            let g = granted.render();
             assert!(g.env_remove().contains(&PING_REPLY_ROOT_ENV.into()));
             assert!(!g.env_set().iter().any(|(k, _)| k == PING_REPLY_ROOT_ENV));
         }
-        let none = admit(parent(), &Request::default()).unwrap().render();
-        assert!(none.env_remove().contains(&PING_REPLY_ROOT_ENV.into()));
+        let none = admit(parent(), &Request::default()).unwrap();
+        assert_eq!(
+            none.mailbox_off(),
+            None,
+            "no held root is not an off mailbox"
+        );
+        assert!(none
+            .render()
+            .env_remove()
+            .contains(&PING_REPLY_ROOT_ENV.into()));
     }
 
     /// chela#114 B4: the held task-state root is checked like a trusted root, always granted,
@@ -3996,7 +4253,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn parent_gone_before_prctl_exits_child() {
+    fn parent_gone_before_prctl_fails_the_spawn() {
         let tmp = tempfile::tempdir().unwrap();
         let mark = tmp.path().join("ran");
         let run = |parent: libc::pid_t| {
@@ -4004,15 +4261,25 @@ mod tests {
             let mut cmd = Command::new("/bin/sh");
             cmd.args(["-c", &format!("touch '{}'", mark.display())]);
             pdeathsig(&mut cmd, parent);
-            (cmd.status().unwrap().code(), mark.exists())
+            let status = cmd.status().map(|s| s.code());
+            (status.map_err(|e| e.raw_os_error()), mark.exists())
         };
         // SAFETY: getpid has no preconditions.
-        assert_eq!(run(unsafe { libc::getpid() }), (Some(0), true));
+        assert_eq!(run(unsafe { libc::getpid() }), (Ok(Some(0)), true));
         assert_eq!(
             run(libc::pid_t::MAX),
-            (Some(1), false),
-            "not our parent: exit before exec"
+            (Err(Some(libc::ESRCH)), false),
+            "not our parent: the spawn fails before exec (chela#106), never a success"
         );
+    }
+
+    /// chela#106: a parent that is no longer the spawner is `ESRCH`, the spawner is `Ok`.
+    #[cfg(unix)]
+    #[test]
+    fn still_parent_refuses_another_parent() {
+        assert!(still_parent(7, 7).is_ok());
+        let err = still_parent(1, 7).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ESRCH));
     }
 
     #[cfg(unix)]
@@ -4104,15 +4371,173 @@ mod tests {
     }
 
     /// Every string literal that begins with `CHELA_`: its key, or `PREFIX*` when the name
-    /// ends in `_` (a prefix scan, a `format!`/`concat!` part). No code is excluded.
+    /// ends in `_` (a prefix scan), and every `stringify!(CHELA_…)` name (any delimiter). A
+    /// name built at runtime is its prefix class when it extends a `CHELA_…_` prefix
+    /// (`"CHELA_INNER_{k}"`: `CHELA_INNER_*`, which must be listed), and otherwise
+    /// `RUNTIME_ENV`, which no list may hold (chela#106). Fail closed (#520 round 1), each
+    /// `RUNTIME_ENV` rather than the key: a `CHELA_` literal followed by `+` (after optional
+    /// `.method()` calls), a part of a multi-part `concat!` or a format argument after the
+    /// format string, one with an escape or line continuation after the name, a bare `"CHELA"`,
+    /// any literal whose `\x`/`\u{}` escapes decode to `CHELA`, a lowercase `chela_` name read
+    /// with `var`/`var_os` or upper-cased, and a const holding a `CHELA` name that is spliced
+    /// into a longer name (`{P}_X`, `P + …`). Not seen (documented residue): split literals
+    /// (`concat!("CHE", "LA_X")`), names passed through macro parameters, files outside
+    /// `crates/`. No code is excluded.
     fn chela_literals(src: &str) -> Vec<String> {
-        let literal = regex::Regex::new(r#""(CHELA_[A-Z0-9_]*)"#).unwrap();
-        let name = |k: &str| match k.ends_with('_') {
-            true => format!("{k}*"),
-            false => k.to_owned(),
-        };
-        literal.captures_iter(src).map(|c| name(&c[1])).collect()
+        // Compiled once: the scan runs over every file in the workspace.
+        macro_rules! re {
+            ($p:expr) => {{
+                static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                R.get_or_init(|| regex::Regex::new($p).unwrap())
+            }};
+        }
+        let mut runtime_at = runtime_contexts(src);
+        let plus = re!(r#"^"(\s*\.\s*\w+\s*\(\s*\))*\s*\+"#);
+        const PAT: &str =
+            r#""(CHELA_[A-Z0-9_]*)|stringify!\s*[\(\[\{]\s*(CHELA_[A-Z0-9_]*)|"CHELA""#;
+        let mut out: Vec<(usize, String)> = Vec::new();
+        for c in re!(PAT).captures_iter(src) {
+            let at = c.get(0).unwrap().start();
+            let Some(k) = c.get(1) else {
+                let name = c.get(2).map_or(RUNTIME_ENV, |k| k.as_str());
+                out.push((at, name.to_owned()));
+                continue;
+            };
+            let (name, rest) = (k.as_str(), &src[k.end()..]);
+            let runtime = runtime_at.contains(&at)
+                || rest.starts_with('\\')
+                || plus.is_match(rest)
+                || (rest.starts_with('{') && (name == "CHELA_" || !name.ends_with('_')));
+            out.push((
+                at,
+                match () {
+                    () if runtime => RUNTIME_ENV.to_owned(),
+                    () if name.ends_with('_') => format!("{name}*"),
+                    () => name.to_owned(),
+                },
+            ));
+        }
+        // Escaped literals, lowercase reads and spliced consts.
+        let literal = re!(r#""((?:[^"\\\n]|\\.)*)""#);
+        let unescape = re!(r"\\x([0-9a-fA-F]{2})|\\u\{([0-9a-fA-F]{1,6})\}");
+        for m in literal.captures_iter(src) {
+            let body = &m[1];
+            if !body.contains("\\x") && !body.contains("\\u{") {
+                continue;
+            }
+            let decoded = unescape.replace_all(body, |e: &regex::Captures| {
+                let hex = e.get(1).or(e.get(2)).unwrap().as_str();
+                let c = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
+                c.map_or(String::new(), String::from)
+            });
+            if decoded.matches("CHELA_").count() > body.matches("CHELA_").count() {
+                runtime_at.insert(m.get(0).unwrap().start());
+                out.push((m.get(0).unwrap().start(), RUNTIME_ENV.to_owned()));
+            }
+        }
+        let lower = re!(
+            r#"var(?:_os)?\s*\(\s*"(?i:chela_)|"(?i:chela_)[^"]*"\s*\.\s*to_(?:ascii_)?uppercase"#
+        );
+        for m in lower
+            .find_iter(src)
+            .filter(|m| !m.as_str().contains("\"CHELA_"))
+        {
+            out.push((m.start(), RUNTIME_ENV.to_owned()));
+        }
+        let held =
+            re!(r#"(?:const|static|let)\s+([A-Za-z_]\w*)\s*(?::[^=;]*)?=\s*"(CHELA[A-Z0-9_]*)""#);
+        let then_plus = re!(r"^(\s*\.\s*\w+\s*\(\s*\))*\s*\+");
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        for c in held.captures_iter(src) {
+            let name = &c[1];
+            // `{P}_X` / `X{P}` in a format string, or `P + …` (after optional method calls).
+            let spliced = src.match_indices(name).find(|&(i, _)| {
+                let (before, after) = (&src[..i], &src[i + name.len()..]);
+                let braced = before.ends_with('{') && after.starts_with('}');
+                (braced
+                    && (word(after[1..].chars().next()) || word(before[..i - 1].chars().last())))
+                    || (!word(before.chars().last())
+                        && !word(after.chars().next())
+                        && then_plus.is_match(after))
+            });
+            // A held `CHELA_…_` prefix extended is its prefix class, like `"CHELA_INNER_{k}"`.
+            let class = match &c[2] {
+                v if v.ends_with('_') && v != "CHELA_" => format!("{v}*"),
+                _ => RUNTIME_ENV.to_owned(),
+            };
+            if let Some((at, _)) = spliced {
+                out.push((at, class));
+            }
+        }
+        out.sort_by_key(|(at, _)| *at);
+        out.into_iter().map(|(_, k)| k).collect()
     }
+
+    /// Start offsets of `"CHELA…` literals that are a part of a multi-part `concat!` or a
+    /// format argument after the format string (the first argument; the second for
+    /// `write!`/`writeln!`).
+    fn runtime_contexts(src: &str) -> BTreeSet<usize> {
+        const CALL: &str = r"\b(concat|format|format_args|print|println|eprint|eprintln|write|writeln|panic)!\s*[\(\[\{]";
+        let mut at = BTreeSet::new();
+        static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let call = RE.get_or_init(|| regex::Regex::new(CALL).unwrap());
+        for c in call.captures_iter(src) {
+            let open = c.get(0).unwrap().end();
+            let (mut depth, mut args, mut starts) = (1, 0, Vec::new());
+            let mut chars = src[open..].char_indices();
+            while let Some((i, ch)) = chars.next() {
+                match ch {
+                    '"' => {
+                        let before = src[..open + i].trim_end();
+                        let whole = depth == 1 && (before.ends_with(',') || before.len() == open);
+                        starts.push((open + i, if whole { args } else { usize::MAX }));
+                        while let Some((_, c)) = chars.next() {
+                            match c {
+                                '\\' => drop(chars.next()),
+                                '"' => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    ',' if depth == 1 => args += 1,
+                    _ => {}
+                }
+            }
+            let format_arg = match &c[1] {
+                "concat" => (args > 0).then_some(0),
+                "write" | "writeln" => Some(1),
+                _ => Some(0),
+            };
+            let chela = |s: &&(usize, usize)| src[s.0..].starts_with("\"CHELA");
+            for (pos, arg) in starts.iter().filter(chela).filter(|s| s.1 != usize::MAX) {
+                if format_arg.is_some_and(|f| c[1] == *"concat" || *arg > f) {
+                    at.insert(*pos);
+                }
+            }
+        }
+        at
+    }
+
+    /// A `CHELA_` name built at runtime: never classified, so any one fails the drift test.
+    const RUNTIME_ENV: &str = "CHELA_{runtime}";
+
+    /// Where a bare `"CHELA_"` prefix literal may stand, each a scan or scrub of every chela key
+    /// (the `Inert` `CHELA_*` class), with its count: a new one (a `format!` or `concat!` part
+    /// that builds a name) fails until it is reviewed and listed (chela#106).
+    const PREFIX_SITES: [(&str, usize); 5] = [
+        ("chela-providers/src/agent_sdk.rs", 1),
+        ("chela-kernel/src/secrets.rs", 1),
+        ("chela-tools/src/bash.rs", 1),
+        ("chela-tools/src/sandbox.rs", 2),
+        ("chela/tests/supervisor_cli.rs", 1),
+    ];
 
     #[test]
     fn env_drift_scans_whole_file() {
@@ -4125,13 +4550,94 @@ mod tests {
             fn c() { std::env::vars().filter(|(k, _)| k.starts_with("CHELA_INNER_")); }
             fn d() { var(&format!("CHELA_{x}")); let _ = "CHELA_E is set"; "say CHELA_F"; }
         "##;
-        let want = "CHELA_A CHELA_T CHELA_B CHELA_INNER_* CHELA_* CHELA_E";
+        let want = "CHELA_A CHELA_T CHELA_B CHELA_INNER_* CHELA_{runtime} CHELA_E";
+        assert_eq!(chela_literals(src), want.split(' ').collect::<Vec<_>>());
+        // chela#106: stringify! names, runtime-built names and a bare prefix part.
+        let src = r#"stringify!(CHELA_S); stringify!( CHELA_S2 ); format!("CHELA_X_{y}");
+            format!("CHELA_X{y}"); concat!("CHELA_", "C"); stringify!(OTHER); "CHELA_""#;
+        let want = "CHELA_S CHELA_S2 CHELA_X_* CHELA_{runtime} CHELA_{runtime} CHELA_*";
         assert_eq!(chela_literals(src), want.split(' ').collect::<Vec<_>>());
     }
 
+    /// #520 round 1: every stringify! delimiter, and a listed name extended at runtime is
+    /// `RUNTIME_ENV`, never the listed key (fail closed: a CHELA_ literal that is a part of a
+    /// concatenation or a format argument, escaped, bare, lowercase-read, or a const spliced
+    /// into a longer name).
+    #[test]
+    fn env_drift_flags_runtime_built_shapes() {
+        let r = RUNTIME_ENV;
+        for (src, want) in [
+            ("stringify!(CHELA_P)", "CHELA_P"),
+            ("stringify!{CHELA_P}", "CHELA_P"),
+            ("stringify![ CHELA_P ]", "CHELA_P"),
+            (r#"concat!("CHELA_HOME", "_X")"#, r),
+            (r#"concat!( "A", "CHELA_HOME" )"#, r),
+            (r#""CHELA_HOME".to_owned() + "_X""#, r),
+            (r#""CHELA_HOME" + x"#, r),
+            (r#"format!("{}{}", "CHELA_HOME", "_X")"#, r),
+            (r#"writeln!(f, "{}", "CHELA_HOME")"#, r),
+            ("\"CHELA_HOME\\\n_X\"", r),
+            (r#""\x43HELA_HOME""#, r),
+            (r#""CHELA\x5fHOME""#, r),
+            (r#""\u{43}HELA_HOME""#, r),
+            (r#"var("chela_home")"#, r),
+            (r#"var_os( "Chela_HOME" )"#, r),
+            (r#""chela_home".to_uppercase()"#, r),
+            (r#"["CHELA", "HOME"].join("_")"#, r),
+            (r#"const P: &str = "CHELA"; format!("{P}_X")"#, r),
+            (r#"const P: &str = "CHELA_A"; format!("{P}_X")"#, r),
+            (r#"const P: &str = "CHELA_A"; P.to_owned() + "_X""#, r),
+        ] {
+            let got = chela_literals(src);
+            assert!(got.contains(&want.to_owned()), "{src}: {got:?}");
+            if want == r && !src.starts_with("const") {
+                let listed = |k: &String| k == "CHELA_HOME" || k == "CHELA_A";
+                assert!(
+                    !got.iter().any(listed),
+                    "{src}: a part read as the key: {got:?}"
+                );
+            }
+        }
+        // Not runtime: a whole name, a format string naming one, a message, a const used whole.
+        let src = r#"var("CHELA_A"); format!("CHELA_B is {}", v); write!(f, "CHELA_C {x}");
+            ["CHELA_D", "CHELA_E"]; const Q: &str = "CHELA_F"; var(Q); format!("{Q} is set")"#;
+        let want = "CHELA_A CHELA_B CHELA_C CHELA_D CHELA_E CHELA_F";
+        assert_eq!(chela_literals(src), want.split(' ').collect::<Vec<_>>());
+    }
+
+    /// #520 round 1: the capability.rs cut is CRLF-safe, and code after the test module (which
+    /// the cut would hide) fails the scan instead.
+    #[test]
+    fn code_before_tests_is_crlf_safe_and_refuses_code_after_the_module() {
+        let lf = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
+        assert_eq!(code_before_tests(lf), "fn a() {}");
+        assert_eq!(code_before_tests(&lf.replace('\n', "\r\n")), "fn a() {}");
+        let after = format!("{lf}fn hidden() {{ var(\"CHELA_H\"); }}\n");
+        let caught = std::panic::catch_unwind(|| code_before_tests(&after));
+        assert!(caught.is_err(), "code after the test module is not scanned");
+    }
+
+    /// #520 round 1 (r520b L1): a listed key read only by capability.rs's own list entry is
+    /// "not read any more": its own entries never count as a read elsewhere.
+    #[test]
+    fn a_key_only_capability_rs_names_is_not_read_any_more() {
+        let found = chela_env_reads();
+        let key = ALLOWED_CHILD_ENV[0];
+        let own = "chela-kernel/src/capability.rs";
+        assert!(found.iter().any(|f| f.0 == own && f.1 == key), "{key}");
+        let only_own: Vec<_> = (found.iter())
+            .filter(|f| f.1 != key || f.0 == own)
+            .cloned()
+            .collect();
+        let caught = std::panic::catch_unwind(|| check_drift(&only_own)).unwrap_err();
+        let text = caught.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert_eq!(text, format!("{key} is not read any more"));
+    }
+
     /// Every `CHELA_` literal ([`chela_literals`]) in every `.rs` file under `crates/`, tests,
-    /// build scripts and fixtures included; capability.rs aside, as it holds the lists.
-    fn chela_env_reads() -> Vec<String> {
+    /// build scripts and fixtures included, by path under `crates/`. capability.rs is read up
+    /// to its test module only (chela#106): its code is scanned, its test fixtures are not.
+    fn chela_env_reads() -> Vec<(String, String)> {
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
                 let path = entry.path();
@@ -4146,21 +4652,66 @@ mod tests {
         let mut files = Vec::new();
         walk(&crates, &mut files);
         assert!(files.len() > 50, "{}", crates.display());
-        let skip = |p: &&PathBuf| p.ends_with("chela-kernel/src/capability.rs");
         let mut keys = Vec::new();
-        for file in files.iter().filter(|p| !skip(p)) {
-            keys.extend(chela_literals(&std::fs::read_to_string(file).unwrap()));
+        for file in &files {
+            let mut src = std::fs::read_to_string(file).unwrap();
+            if file.ends_with("chela-kernel/src/capability.rs") {
+                src = code_before_tests(&src);
+            }
+            let rel = file.strip_prefix(&crates).unwrap().to_string_lossy();
+            let rel = rel.replace('\\', "/");
+            keys.extend(chela_literals(&src).into_iter().map(|k| (rel.clone(), k)));
         }
         keys
     }
 
+    /// capability.rs up to its test module (its code, not its fixtures).
+    /// CRLF is read as LF, and nothing but the module may follow it (code after it would go
+    /// unscanned): every unindented line from the cut on is the module's own.
+    fn code_before_tests(src: &str) -> String {
+        let src = src.replace("\r\n", "\n");
+        let end = src
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("the test module");
+        let top: Vec<&str> = (src[end..].lines())
+            .filter(|l| !l.is_empty() && !l.starts_with(char::is_whitespace))
+            .collect();
+        assert_eq!(
+            top,
+            ["#[cfg(test)]", "mod tests {", "}"],
+            "code after the test module"
+        );
+        src[..end].to_owned()
+    }
+
     #[test]
     fn chela_env_read_drift_test() {
-        let found = chela_env_reads();
+        check_drift(&chela_env_reads());
+    }
+
+    /// The drift rules over `(file, name)` pairs (panics naming the first broken rule).
+    fn check_drift(found: &[(String, String)]) {
         // Pinned near today's 481: a scan that silently finds little fails, not passes.
         assert!(found.len() >= 450, "{}", found.len());
-        let reads: BTreeSet<&str> = found.iter().map(String::as_str).collect();
+        let own = |f: &&(String, String)| f.0 == "chela-kernel/src/capability.rs";
+        // capability.rs is scanned (its own keys must be classified), but a listed key must
+        // still be read elsewhere: its own list entries do not count (chela#106).
+        let reads: BTreeSet<&str> = (found.iter())
+            .filter(|f| !own(f))
+            .map(|f| f.1.as_str())
+            .collect();
         assert!(reads.contains("CHELA_REQUIRE_CONFINEMENT"), "{reads:?}");
+        let all: BTreeSet<&str> = found.iter().map(|f| f.1.as_str()).collect();
+        assert!(found.iter().any(|f| own(&f) && f.1 == ROOT_IDS_ENV));
+        let mut sites = BTreeMap::new();
+        for (file, _) in found.iter().filter(|f| f.1 == "CHELA_*") {
+            *sites.entry(file.as_str()).or_insert(0) += 1;
+        }
+        assert_eq!(
+            sites,
+            BTreeMap::from(PREFIX_SITES),
+            "review each bare CHELA_ prefix"
+        );
         // Classes: RenderOwned (may be read by the child only), Allowed + Removed, Pinned,
         // Inert, TestOnly, Prefix; each key in one class, every non-rendered one still found.
         // CHELA_TASK_BUDGET_USD is "pinned unless rendered" (chela#139 fix round 1, A1): it is
@@ -4188,12 +4739,16 @@ mod tests {
             assert!(reads.contains(key), "{key} is not read any more");
         }
         let carrier = |k: &&&str| k.starts_with(DENIED_CHILD_ENV_PREFIX);
-        let unlisted: Vec<&&str> = (reads.iter())
+        let unlisted: Vec<&&str> = (all.iter())
             .filter(|k| !listed.contains(**k) && !carrier(k))
+            .collect();
+        let runtime: Vec<&String> = (found.iter())
+            .filter(|f| f.1 == RUNTIME_ENV)
+            .map(|f| &f.0)
             .collect();
         assert!(
             unlisted.is_empty(),
-            "classify these CHELA_* env keys: {unlisted:?}"
+            "classify these CHELA_* env keys: {unlisted:?} (runtime-built in {runtime:?})"
         );
     }
 
@@ -6374,5 +6929,134 @@ mod tests {
             pinned_budget_env().collect::<Vec<_>>(),
             PINNED_BUDGET_ENV.to_vec()
         );
+    }
+
+    /// chela#106: `reap_unreturned` over a scripted `waitpid`/`kill`: the calls it makes, in
+    /// order (`w` = WNOHANG wait, `W` = blocking wait, `k` = kill), and its result.
+    #[cfg(unix)]
+    fn reap_script(
+        waits: Vec<std::io::Result<libc::pid_t>>,
+        kill: std::io::Result<()>,
+    ) -> (String, Result<(), &'static str>) {
+        let calls = std::cell::RefCell::new(String::new());
+        let mut waits = waits.into_iter();
+        let wait = |nohang: bool| {
+            calls.borrow_mut().push(if nohang { 'w' } else { 'W' });
+            waits.next().expect("an unscripted waitpid")
+        };
+        let kill = || {
+            calls.borrow_mut().push('k');
+            kill
+        };
+        let result = reap_unreturned(wait, kill).map_err(|(step, _)| step);
+        (calls.into_inner(), result)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_unreturned_retries_eintr_and_keeps_every_result() {
+        let os = std::io::Error::from_raw_os_error;
+        let (eintr, echild, esrch) = (libc::EINTR, libc::ECHILD, libc::ESRCH);
+        // Running: kill, then a blocking wait; EINTR on either wait is retried, not dropped.
+        let r = reap_script(vec![Err(os(eintr)), Ok(0), Err(os(eintr)), Ok(9)], Ok(()));
+        assert_eq!(r, ("wwkWW".into(), Ok(())));
+        // Already exited: reaped by the WNOHANG wait, never signalled.
+        assert_eq!(reap_script(vec![Ok(9)], Ok(())), ("w".into(), Ok(())));
+        // Reaped elsewhere (ECHILD): never signalled, not an error.
+        let r = reap_script(vec![Err(os(echild))], Ok(()));
+        assert_eq!(r, ("w".into(), Ok(())));
+        // Exited between the two calls (ESRCH): still reaped.
+        let r = reap_script(vec![Ok(0), Ok(9)], Err(os(esrch)));
+        assert_eq!(r, ("wkW".into(), Ok(())));
+        // A refused kill is reported and not waited for (it could block for ever).
+        let r = reap_script(vec![Ok(0)], Err(os(libc::EPERM)));
+        assert_eq!(r, ("wk".into(), Err("kill")));
+        // A failed wait is reported, either one.
+        let r = reap_script(vec![Err(os(libc::EINVAL))], Ok(()));
+        assert_eq!(r, ("w".into(), Err("waitpid")));
+        let r = reap_script(vec![Ok(0), Err(os(libc::EINVAL))], Ok(()));
+        assert_eq!(r, ("wkW".into(), Err("waitpid")));
+    }
+
+    /// chela#136: one typed helper renders and verifies ROOT_IDS. The count is checked:
+    /// a surplus id (the leading ones matching) and a short list both refuse.
+    #[test]
+    fn root_ids_verify_checks_count_then_each_id() {
+        let roots = [PathBuf::from("/r/a"), PathBuf::from("/r/b")];
+        let id = |p: &Path| Ok(p.to_str().unwrap().replace('/', ""));
+        let verify = |raw: Option<&str>| {
+            let raw = raw.map(std::ffi::OsStr::new);
+            RootIds::verify_with(raw, &roots, id).map_err(|e| e.to_string())
+        };
+        let ids = RootIds(vec!["ra".into(), "rb".into()]).render();
+        assert_eq!(ids, "ra,rb");
+        assert_eq!(verify(Some(&ids)), Ok(()));
+        let count = |n: usize| format!("{ROOT_IDS_ENV} names {n} root(s) but the subagent holds 2");
+        assert_eq!(verify(Some("ra,rb,rc")), Err(count(3)), "surplus");
+        assert_eq!(verify(Some("ra")), Err(count(1)), "short");
+        assert_eq!(verify(Some("")), Err(count(0)), "empty is no id");
+        assert_eq!(verify(Some("ra,rb,")), Err(count(3)), "trailing comma");
+        let replaced = verify(Some("ra,rx")).unwrap_err();
+        assert!(replaced.contains("\"/r/b\"") && replaced.contains("replaced since"));
+        let missing = verify(None).unwrap_err();
+        assert!(missing.starts_with("subagent started without"), "{missing}");
+        // Zero roots: only the empty value matches.
+        let none: [PathBuf; 0] = [];
+        assert!(RootIds::verify_with(Some("".as_ref()), &none, id).is_ok());
+        assert!(RootIds::verify_with(Some("ra".as_ref()), &none, id).is_err());
+    }
+
+    /// chela#136 (round 2 Low): a root with no identity (off Unix `root_id` is empty) refuses
+    /// the start instead of being matched by nothing; an unreadable root names its error.
+    #[test]
+    fn root_ids_verify_refuses_an_empty_or_unreadable_identity() {
+        let roots = [PathBuf::from("/r/a")];
+        let empty = |_: &Path| Ok(String::new());
+        let err = RootIds::verify_with(Some("".as_ref()), &roots, empty).unwrap_err();
+        assert!(
+            matches!(&err, RootIdsRefusal::NoIdentity(r) if r == &roots[0]),
+            "{err}"
+        );
+        assert!(err.to_string().contains("no dev:ino identity"), "{err}");
+        let gone = |_: &Path| Err(std::io::ErrorKind::NotFound.into());
+        let err = RootIds::verify_with(Some("1:2".as_ref()), &roots, gone).unwrap_err();
+        assert!(matches!(err, RootIdsRefusal::Unreadable(..)), "{err}");
+    }
+
+    /// chela#136: the parent's rendered value verifies against the real roots (Unix ids).
+    #[cfg(unix)]
+    #[test]
+    fn root_ids_round_trip_on_real_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = [tmp.path().to_path_buf(), std::env::temp_dir()];
+        let ids = roots.iter().map(|r| root_id(r).unwrap()).collect();
+        let raw = RootIds(ids).render();
+        assert_eq!(
+            RootIds::verify(Some(raw.as_ref()), &roots).map_err(|e| e.to_string()),
+            Ok(())
+        );
+        let swapped: Vec<_> = roots.iter().rev().cloned().collect();
+        assert!(RootIds::verify(Some(raw.as_ref()), &swapped).is_err());
+    }
+
+    /// chela#105: Windows root keys ignore only the verbatim prefix and the drive-letter case.
+    #[test]
+    fn windows_root_key_normalises_only_prefix_and_drive() {
+        let k = windows_root_key;
+        assert_eq!(k(r"\\?\C:\work"), r"C:\work");
+        assert_eq!(k(r"c:\work"), r"C:\work");
+        assert_eq!(k(r"\\?\c:\Work"), r"C:\Work");
+        assert_eq!(k(r"\\?\UNC\srv\share\x"), r"\\srv\share\x");
+        assert_eq!(k(r"\\srv\share"), r"\\srv\share");
+        assert_ne!(k(r"C:\Work"), k(r"C:\work"), "component case still decides");
+    }
+
+    /// chela#105: the root match is by whole components, the root itself included.
+    #[cfg(unix)]
+    #[test]
+    fn under_root_matches_whole_components() {
+        let u = |p: &str, r: &str| under_root(Path::new(p), Path::new(r));
+        assert!(u("/a/b", "/a") && u("/a", "/a") && u("/a/b/c", "/a/b"));
+        assert!(!u("/ab", "/a") && !u("/a", "/a/b") && !u("/b", "/a"));
     }
 }

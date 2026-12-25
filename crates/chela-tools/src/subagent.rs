@@ -2003,6 +2003,9 @@ impl SubagentContext {
                 }
             },
         };
+        if let Some(warning) = grant.mailbox_off() {
+            self.background.log(warning);
+        }
         let (tools, dropped) = allowed_for(&def, grant.tools());
         let launch = grant.narrow_tools(&tools).render();
         // chela#43 P3-a2b-2 (I2-budget): the carve admitted at render is refunded when this
@@ -2120,8 +2123,18 @@ impl SubagentContext {
             Ok(child) => child,
             Err(e) => {
                 end("error", None, None);
+                let stop = || match chela_providers::process_group::shutting_down() {
+                    true => Some(self.shutdown_error().to_string()),
+                    false => self
+                        .launch_refusal(per_call)
+                        .map(|(_, error)| error.to_string()),
+                };
+                if let Some(error) = cancel_stop(&e, stop) {
+                    return RunOut::refused(format!("{error}{charged}{refunded}"));
+                }
                 let e = match e {
-                    SpawnError::Io(e) => e,
+                    SpawnError::Io(e) => e.to_string(),
+                    cancel @ SpawnError::Cancelled => cancel.to_string(),
                     refused => {
                         let bin = self.chela_bin.display();
                         let error = format!("cannot start {bin}: refused: {refused}");
@@ -2129,19 +2142,6 @@ impl SubagentContext {
                         return RunOut::refused(failed(error));
                     }
                 };
-                // A retry that stopped because shutdown or a hard STOP began says so, not
-                // "spawn interrupted". Only those stops: a real spawn error keeps its cause.
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    if chela_providers::process_group::shutting_down() {
-                        return RunOut::refused(format!(
-                            "{}{charged}{refunded}",
-                            self.shutdown_error()
-                        ));
-                    }
-                    if let Some((_, error)) = self.launch_refusal(per_call) {
-                        return RunOut::refused(format!("{error}{charged}{refunded}"));
-                    }
-                }
                 return RunOut::refused(failed(format!(
                     "cannot start {}: {e}",
                     self.chela_bin.display()
@@ -2972,6 +2972,13 @@ fn child_request(
     req
 }
 
+/// The shutdown or hard-STOP text for a spawn the retry's own cancel stopped (`stop`), and
+/// `None` for every other error: an OS error, `Interrupted` included, keeps its own cause
+/// even while shutdown or a STOP is under way (chela#105).
+fn cancel_stop(e: &SpawnError, stop: impl FnOnce() -> Option<String>) -> Option<String> {
+    matches!(e, SpawnError::Cancelled).then(stop).flatten()
+}
+
 /// ETXTBSY: another thread's fork can briefly hold a just-written script open.
 pub(crate) fn spawn_with_retry(
     s: &mut Spawner,
@@ -2984,10 +2991,7 @@ pub(crate) fn spawn_with_retry(
     loop {
         chela_policy::process_registry::seam("subagent-spawn-attempt");
         if cancelled() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "spawn interrupted",
-            ));
+            return Err(Spawner::cancelled());
         }
         match s.spawn() {
             #[cfg(unix)]
@@ -3466,6 +3470,47 @@ pub(crate) mod tests {
                 .iter()
                 .filter(|l| l.contains("cannot start"))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// #520 round 1 (r520a M1): an OS `Interrupted` (EINTR) spawn error during shutdown or a
+    /// hard STOP keeps its cause; only the retry's own cancel takes the stop text.
+    #[test]
+    fn an_os_interrupt_during_a_stop_keeps_its_cause() {
+        let stop = || Some("shutting down".to_owned());
+        let eintr = SpawnError::Io(std::io::Error::from_raw_os_error(libc::EINTR));
+        assert_eq!(cancel_stop(&eintr, stop), None);
+        let interrupted = SpawnError::Io(std::io::ErrorKind::Interrupted.into());
+        assert_eq!(cancel_stop(&interrupted, stop), None);
+        assert_eq!(
+            cancel_stop(&SpawnError::Cancelled, stop).as_deref(),
+            Some("shutting down")
+        );
+        assert_eq!(cancel_stop(&SpawnError::Cancelled, || None), None);
+    }
+
+    /// chela#155: a parent mailbox root admit cannot grant (gone) still spawns the child with
+    /// no mailbox, and the launcher reports why on the agents log, not only on stderr.
+    #[test]
+    fn mailbox_off_at_admit_is_logged_to_agents() {
+        let f = Fixture::new("mailbox-off", &writes("done"));
+        let mut ctx = f.ctx();
+        let gone = f.dir.join("ping-reply-gone-mbx155");
+        ctx.ceiling = fixture_ceiling(&f.dir, |c| c.ping_reply_root = Some(gone.clone()));
+        let out = ctx
+            .run_blocking("mbx", CALL)
+            .expect("the spawn is not blocked");
+        assert!(out.ends_with("done"), "{out}");
+        let want = "ping-reply mailbox root is unusable (a parent trusted root does not resolve";
+        let logged: Vec<String> = test_logs()
+            .into_iter()
+            .filter(|l| l.contains("ping-reply-gone-mbx155"))
+            .collect();
+        assert!(
+            logged
+                .iter()
+                .any(|l| l.starts_with("[agents] WARNING: the ") && l.contains(want)),
+            "{logged:?}"
         );
     }
 
@@ -7073,7 +7118,7 @@ pub(crate) mod tests {
     }
 
     /// chela#1212: a hard STOP or an interrupt that lands during the Start note is reported
-    /// as that, not as "spawn interrupted".
+    /// as that, not as the bare cancel (chela#105: `SpawnError::Cancelled`).
     #[test]
     fn t_halt_during_start_note_reports_the_stop_not_spawn_interrupted() {
         for halt in [true, false] {
@@ -7102,7 +7147,7 @@ pub(crate) mod tests {
                 "interrupted"
             };
             assert!(error.contains(want), "halt={halt}: {error}");
-            assert!(!error.contains("spawn interrupted"), "{error}");
+            assert!(!error.contains("spawn cancelled"), "{error}");
             let ends: Vec<&'static str> = seen
                 .lock()
                 .unwrap()

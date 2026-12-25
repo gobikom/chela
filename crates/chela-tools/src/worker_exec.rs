@@ -489,6 +489,17 @@ struct Run<K: ExecKind> {
 /// One dispatch's thread body: spawn through the rendered [`PreparedSpawn`], report the spawn
 /// outcome to `dispatched`, then run the wait loop, charge the budget and return the job's one
 /// result.
+/// A failed spawn's message: the shutdown refusal only for the retry's own cancel under
+/// shutdown; every other error, an OS `Interrupted` included, keeps its cause (chela#105).
+fn spawn_failure(error: &SpawnError, shutdown: impl Fn() -> bool) -> String {
+    match error {
+        SpawnError::Cancelled if shutdown() => {
+            chela_providers::process_group::shutdown_refusal().to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
 fn run_dispatch<K: ExecKind>(run: Run<K>) -> WorkerResult {
     let Run {
         kind,
@@ -526,14 +537,7 @@ fn run_dispatch<K: ExecKind>(run: Run<K>) -> WorkerResult {
             child
         }
         Err(error) => {
-            let message = match &error {
-                SpawnError::Io(io)
-                    if io.kind() == std::io::ErrorKind::Interrupted && shutdown() =>
-                {
-                    chela_providers::process_group::shutdown_refusal().to_string()
-                }
-                other => other.to_string(),
-            };
+            let message = spawn_failure(&error, || shutdown());
             let _ = dispatched.send(Err(message));
             // Discarded: `dispatch` returns the spawn error and never stores this result.
             return synthetic_result(&job, WorkerStatus::Error, "spawn_failed", String::new());
@@ -2074,6 +2078,26 @@ mod tests {
         assert_eq!(names.len(), 1, "{names:?}");
         assert!(!names[0].starts_with("chela-exec-"), "{names:?}");
         assert!(!f.dir.join("marker").exists(), "no process may start");
+    }
+
+    /// #520 round 1 (r520a M1): an OS `Interrupted` (EINTR) spawn error during shutdown keeps
+    /// its cause; only the retry's own cancel under shutdown is the shutdown refusal.
+    #[test]
+    fn an_os_interrupt_during_shutdown_keeps_its_cause() {
+        let refusal = chela_providers::process_group::shutdown_refusal().to_string();
+        let eintr = SpawnError::Io(std::io::Error::from_raw_os_error(libc::EINTR));
+        let text = spawn_failure(&eintr, || true);
+        assert!(
+            text.starts_with("spawn failed: ") && text != refusal,
+            "{text}"
+        );
+        let interrupted = SpawnError::Io(std::io::ErrorKind::Interrupted.into());
+        assert_ne!(spawn_failure(&interrupted, || true), refusal);
+        assert_eq!(spawn_failure(&SpawnError::Cancelled, || true), refusal);
+        assert_eq!(
+            spawn_failure(&SpawnError::Cancelled, || false),
+            "spawn cancelled"
+        );
     }
 
     /// T22 (R1 M1): shutdown beginning after the dispatch check still stops the spawn retry

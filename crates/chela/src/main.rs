@@ -5207,7 +5207,7 @@ fn subagent_confinement(
     rendered: Option<std::ffi::OsString>,
     rendered_ids: Option<std::ffi::OsString>,
 ) -> Result<chela_tools::file_ops::ConfinementContext, String> {
-    use chela_kernel::capability::{root_id, ROOT_IDS_ENV, TASK_STATE_ROOT_ENV};
+    use chela_kernel::capability::{RootIds, TASK_STATE_ROOT_ENV};
     let rendered = if let Some(computed) = computed {
         Some(verified_task_state_root(computed, rendered)?)
     } else {
@@ -5223,34 +5223,8 @@ fn subagent_confinement(
         .into_iter()
         .chain(trusted.iter().map(std::path::PathBuf::from))
         .collect();
-    let rendered_ids = rendered_ids.ok_or_else(|| {
-        format!("subagent started without {ROOT_IDS_ENV}: launch it through the agent tool")
-    })?;
-    let rendered_ids = rendered_ids.to_str().ok_or_else(|| {
-        format!("{ROOT_IDS_ENV} is not valid UTF-8: cannot match it against the held roots")
-    })?;
-    // Count first: a short or long list is a missing/extra id, not "replaced since" (chela#132).
-    let count = if rendered_ids.is_empty() {
-        0
-    } else {
-        rendered_ids.split(',').count()
-    };
-    if count != roots.len() {
-        return Err(format!(
-            "{ROOT_IDS_ENV} names {count} root(s) but the subagent holds {}",
-            roots.len()
-        ));
-    }
-    let mut held = rendered_ids.split(',');
-    for root in &roots {
-        let gone = |e: std::io::Error| format!("subagent trusted root {root:?}: {e}");
-        if held.next() != Some(root_id(root).map_err(gone)?.as_str()) {
-            return Err(format!(
-                "subagent trusted root {root:?} is not the object the parent checked \
-                 ({ROOT_IDS_ENV}): it was replaced since"
-            ));
-        }
-    }
+    // The one typed helper that writes and reads the ids (chela#136).
+    RootIds::verify(rendered_ids.as_deref(), &roots).map_err(|e| e.to_string())?;
     chela_tools::file_ops::ConfinementContext::from_verified(roots).map_err(|e| e.to_string())
 }
 
@@ -12655,6 +12629,26 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    /// chela#136 / #140: the ROOT_IDS count check in `subagent_confinement`: a surplus id (the
+    /// first one still matching) and a short list refuse the start, each naming the count.
+    #[test]
+    fn subagent_confinement_refuses_a_surplus_or_short_root_ids() {
+        use chela_kernel::capability::{root_id, ROOT_IDS_ENV};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let root = root.to_str().unwrap().to_owned();
+        let id = root_id(std::path::Path::new(&root)).unwrap();
+        let run = |ids: String| {
+            let trusted = std::slice::from_ref(&root);
+            super::subagent_confinement(None, trusted, None, Some(ids.into())).map(drop)
+        };
+        assert_eq!(run(id.clone()), Ok(()));
+        for (ids, n) in [(format!("{id},{id}"), 2), (String::new(), 0)] {
+            let want = format!("{ROOT_IDS_ENV} names {n} root(s) but the subagent holds 1");
+            assert_eq!(run(ids), Err(want));
+        }
     }
 
     #[test]
@@ -27045,7 +27039,7 @@ mod p3b1b_ceiling_tests {
         let _ = std::fs::remove_file(&link);
     }
 
-    /// `dev:ino` of each root, read here with `MetadataExt` (the oracle for `root_ids`).
+    /// `dev:ino` of each root, read here with `MetadataExt` (the oracle for `RootIds`).
     fn ids(roots: &[&Path]) -> std::ffi::OsString {
         use std::os::unix::fs::MetadataExt;
         let id =
