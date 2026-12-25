@@ -237,20 +237,14 @@ fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Pa
                                 }
                             }
                             Err(e) => {
-                                eprintln!(
-                                    "[skills] warning: could not read {}: {e}",
-                                    path.display()
-                                );
+                                eprintln!("{}", unreadable(&path, &format!(": {e}")));
                             }
                         }
                     }
                 }
             }
             Err(e) => {
-                eprintln!(
-                    "[skills] warning: could not read {}: {e}",
-                    commands_dir.display()
-                );
+                eprintln!("{}", unreadable(&commands_dir, &format!(": {e}")));
             }
         }
     }
@@ -283,13 +277,18 @@ fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Pa
                 }
             }
             Err(e) => {
-                eprintln!(
-                    "[skills] warning: could not read {}: {e}",
-                    skills_dir.display()
-                );
+                eprintln!("{}", unreadable(&skills_dir, &format!(": {e}")));
             }
         }
     }
+}
+
+/// chela#541: the warning for an unreadable skill path, on one clean line: a cloned project
+/// names these files, so a control, bidi or zero-width character in the path or the error
+/// becomes a space ([`crate::callback::one_line`]); an ordinary path prints as it is.
+fn unreadable(path: &Path, why: &str) -> String {
+    let line = format!("[skills] warning: could not read {}{why}", path.display());
+    crate::callback::one_line(&line).into_owned()
 }
 
 /// Check if a path has a `.md` extension (case-insensitive).
@@ -312,8 +311,8 @@ fn read_frontmatter(path: &Path) -> SkillFrontmatter {
         Ok(c) => c,
         Err(e) => {
             eprintln!(
-                "[skills] warning: could not read {} for description ({e}); using default",
-                path.display()
+                "{}",
+                unreadable(path, &format!(" for description ({e}); using default"))
             );
             return SkillFrontmatter {
                 description: "A skill command.".to_string(),
@@ -640,5 +639,64 @@ mod tests {
         assert_eq!(registry.len(), 1);
         assert_eq!(registry.get("recap").unwrap().description, "Child recap");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// chela#541: an unreadable skill path (a cloned project names these files) and its error
+    /// reach the terminal on one line with none of their control, bidi or zero-width
+    /// characters; an ordinary path prints exactly as main did.
+    #[test]
+    fn s541_unreadable_skill_warning_is_one_clean_line() {
+        let raw = [
+            "\u{1b}[2J",
+            "\u{1b}]0;title\u{7}",
+            "\u{7}",
+            "\r",
+            "\n[skills] forged",
+            "\u{202e}",
+            "\u{200b}",
+        ];
+        for evil in raw {
+            let path = Path::new(".claude")
+                .join(format!("sk{evil}ill"))
+                .join("SKILL.md");
+            for why in [
+                ": denied".to_string(),
+                format!(" for description ({evil}); x"),
+            ] {
+                let line = unreadable(&path, &why);
+                assert!(
+                    line.starts_with("[skills] warning: could not read "),
+                    "{line:?}"
+                );
+                assert!(!line.contains(evil), "raw {evil:?} in {line:?}");
+                assert!(!line.chars().any(char::is_control), "{line:?}");
+                assert!(!line.contains(['\u{202e}', '\u{200b}']), "{line:?}");
+                assert_eq!(line.lines().count(), 1, "{line:?}");
+            }
+        }
+        let plain = Path::new("/home/a b/.claude/commands/ns/ré-cap.md");
+        let e = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let main_form = format!("[skills] warning: could not read {}: {e}", plain.display());
+        assert_eq!(unreadable(plain, &format!(": {e}")), main_form);
+        let main_form = format!(
+            "[skills] warning: could not read {} for description ({e}); using default",
+            plain.display()
+        );
+        let why = format!(" for description ({e}); using default");
+        assert_eq!(unreadable(plain, &why), main_form);
+    }
+
+    /// chela#541: a non-UTF-8 skill file name with an escape in it, as the reviewer of #560
+    /// reproduced, is one clean line too.
+    #[cfg(unix)]
+    #[test]
+    fn s541_non_utf8_skill_name_warning_is_one_clean_line() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"sk\xff\x1b[31m\r\nfake\x07.md");
+        let path = Path::new(".claude").join("commands").join(name);
+        let line = unreadable(&path, ": stream did not contain valid UTF-8\u{1b}[0m");
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert_eq!(line.lines().count(), 1, "{line:?}");
+        assert!(line.contains("sk\u{fffd} [31m  fake .md"), "{line:?}");
     }
 }
