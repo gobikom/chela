@@ -1,0 +1,3 @@
+# chela#166 items 155.T1 and 155.T2: the MailboxRoot newtype (shape-checked root) and the RefusalKind enum replacing the stringly-typed refusal kinds. Measured with scripts/loc-gate.sh on base 1a7d9b78 plus this change: chela-kernel 21971 to 22077 (chela-tools shrinks, within its own budget).
+[budgets]
+chela-kernel = 106

@@ -58,15 +58,129 @@ pub fn mailbox_root_missing(mailbox_root: &Path) -> Option<String> {
     }
 }
 
+/// chela#166 (155.T2): why a reply-file write did not happen. The closed set of refusal
+/// kinds, shown as a short word (`symlink`, `exists`, ...) in the sender's inject and in the
+/// outcome. [`Self::as_str`] is the wire spelling; [`Self::word`] the verb it is shown with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalKind {
+    NotAbsolute,
+    DotDot,
+    BadComponent,
+    OutsideMailbox,
+    TooShallow,
+    Symlink,
+    PermissionDenied,
+    NotADirectory,
+    Hardlink,
+    NotARegularFile,
+    NoReplyDir,
+    Exists,
+    Io,
+    NoMailboxRoot,
+    MailboxMissing,
+}
+
+impl RefusalKind {
+    /// The short kind as the sender's inject spells it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotAbsolute => "not-absolute",
+            Self::DotDot => "dotdot",
+            Self::BadComponent => "bad-component",
+            Self::OutsideMailbox => "outside-mailbox",
+            Self::TooShallow => "too-shallow",
+            Self::Symlink => "symlink",
+            Self::PermissionDenied => "permission-denied",
+            Self::NotADirectory => "not-a-directory",
+            Self::Hardlink => "hardlink",
+            Self::NotARegularFile => "not-a-regular-file",
+            Self::NoReplyDir => "no-reply-dir",
+            Self::Exists => "exists",
+            Self::Io => "io",
+            Self::NoMailboxRoot => "no-mailbox-root",
+            Self::MailboxMissing => "mailbox-missing",
+        }
+    }
+
+    /// The one word this kind is shown with: `failed` (the write was tried), `not written`
+    /// (no mailbox), else `refused`.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Io | Self::NoReplyDir => "failed",
+            Self::NoMailboxRoot | Self::MailboxMissing => "not written",
+            Self::NotAbsolute
+            | Self::DotDot
+            | Self::BadComponent
+            | Self::OutsideMailbox
+            | Self::TooShallow
+            | Self::Symlink
+            | Self::PermissionDenied
+            | Self::NotADirectory
+            | Self::Hardlink
+            | Self::NotARegularFile
+            | Self::Exists => "refused",
+        }
+    }
+}
+
+impl std::fmt::Display for RefusalKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// chela#166 (155.T1): a mailbox root that passed the shape check: absolute, with no `..`
+/// or prefix component. The only way to get one is [`MailboxRoot::new`], so a function
+/// that takes a `&MailboxRoot` cannot be handed a raw, unchecked path. (That the directory
+/// is its own real path is proved once at startup, `establish_mailbox_root`.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxRoot(PathBuf);
+
+impl MailboxRoot {
+    /// # Errors
+    /// Why `path` is not a usable mailbox root.
+    pub fn new(path: &Path) -> Result<Self, String> {
+        if !path.is_absolute() {
+            return Err(format!(
+                "the mailbox root is not absolute ({})",
+                path.display()
+            ));
+        }
+        if path
+            .components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+        {
+            return Err(format!(
+                "the mailbox root has a `..` or prefix component ({})",
+                path.display()
+            ));
+        }
+        Ok(Self(path.to_path_buf()))
+    }
+
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for MailboxRoot {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
 /// A reply-file write that did not happen: a short `kind` (what the sender's inject names)
 /// and the full `reason` (logged, and in the outcome).
 #[derive(Debug)]
 struct Refusal {
-    kind: &'static str,
+    kind: RefusalKind,
     reason: String,
 }
 
-fn refusal(kind: &'static str, reason: impl Into<String>) -> Refusal {
+fn refusal(kind: RefusalKind, reason: impl Into<String>) -> Refusal {
     Refusal {
         kind,
         reason: reason.into(),
@@ -77,7 +191,7 @@ fn refusal(kind: &'static str, reason: impl Into<String>) -> Refusal {
 /// ([`refused_io_kind`]), anything else is `io`; the reason carries the context.
 fn io_failure(what: &str, error: &std::io::Error) -> Refusal {
     refusal(
-        refused_io_kind(error).unwrap_or("io"),
+        refused_io_kind(error).unwrap_or(RefusalKind::Io),
         format!("{what}: {error} ({:?})", error.kind()),
     )
 }
@@ -86,28 +200,23 @@ fn io_failure(what: &str, error: &std::io::Error) -> Refusal {
 /// symlink met by `O_NOFOLLOW` (ELOOP), no permission, a non-directory component. `None`:
 /// a failed write (`io`). One table for the callback and `ping_reply`.
 #[must_use]
-pub fn refused_io_kind(error: &std::io::Error) -> Option<&'static str> {
+pub fn refused_io_kind(error: &std::io::Error) -> Option<RefusalKind> {
     #[cfg(unix)]
     if error.kind() == std::io::Error::from_raw_os_error(libc::ELOOP).kind() {
-        return Some("symlink");
+        return Some(RefusalKind::Symlink);
     }
     match error.kind() {
-        std::io::ErrorKind::PermissionDenied => Some("permission-denied"),
-        std::io::ErrorKind::NotADirectory => Some("not-a-directory"),
+        std::io::ErrorKind::PermissionDenied => Some(RefusalKind::PermissionDenied),
+        std::io::ErrorKind::NotADirectory => Some(RefusalKind::NotADirectory),
         _ => None,
     }
 }
 
 /// chela#166 (155.R1.3, R1 B-M2): the one word a refusal kind is shown with, by the
-/// callback and `ping_reply` alike: `failed` (the write was tried), `not written` (no
-/// mailbox), else `refused`.
+/// callback and `ping_reply` alike. See [`RefusalKind::word`].
 #[must_use]
-pub fn refusal_word(kind: &str) -> &'static str {
-    match kind {
-        "io" | "no-reply-dir" => "failed",
-        "no-mailbox-root" | "mailbox-missing" => "not written",
-        _ => "refused",
-    }
+pub fn refusal_word(kind: RefusalKind) -> &'static str {
+    kind.word()
 }
 
 /// chela#166 (R1 B-M1): `ping_reply`'s reply file, written by the callback's own checks and
@@ -122,16 +231,17 @@ pub fn refusal_word(kind: &str) -> &'static str {
 /// The refusal kind and reason, the peer path shown escaped.
 pub fn write_ping_reply(
     reply_path: &str,
-    mailbox_root: &Path,
+    mailbox_root: &MailboxRoot,
     text: &str,
-) -> Result<String, (&'static str, String)> {
+) -> Result<String, (RefusalKind, String)> {
+    let mailbox_root = mailbox_root.as_path();
     let safe = check_reply_path(reply_path, mailbox_root).map_err(|r| (r.kind, r.reason))?;
     let rel = safe.strip_prefix(mailbox_root).unwrap_or(&safe);
     let file = Path::new("ping-reply").join(rel).join("reply.md");
     let shown = shown_untrusted(&file.to_string_lossy());
     match write_reply_file(&safe, mailbox_root, text, false) {
         Ok(CallbackWriteOutcome::PreservedExisting) => Err((
-            "exists",
+            RefusalKind::Exists,
             format!("{shown} already exists — refused: a reply is never replaced"),
         )),
         Ok(_) => Ok(shown),
@@ -252,7 +362,7 @@ fn reply_path_shape<'a>(reply_path: &'a str, mailbox_root: &Path) -> Result<&'a 
             ""
         };
         return Err(refusal(
-            "not-absolute",
+            RefusalKind::NotAbsolute,
             format!("reply_path must be absolute{why}: {shown}"),
         ));
     }
@@ -263,13 +373,13 @@ fn reply_path_shape<'a>(reply_path: &'a str, mailbox_root: &Path) -> Result<&'a 
             Component::RootDir | Component::Normal(_) => {}
             Component::ParentDir => {
                 return Err(refusal(
-                    "dotdot",
+                    RefusalKind::DotDot,
                     format!("reply_path contains '..': {shown}"),
                 ));
             }
             other => {
                 return Err(refusal(
-                    "bad-component",
+                    RefusalKind::BadComponent,
                     format!("reply_path contains disallowed component {other:?}: {shown}"),
                 ));
             }
@@ -279,13 +389,13 @@ fn reply_path_shape<'a>(reply_path: &'a str, mailbox_root: &Path) -> Result<&'a 
     // 4. Must be under the stored mailbox root, `<caller>/<id>` deep at least.
     let Ok(relative) = path.strip_prefix(mailbox_root) else {
         return Err(refusal(
-            "outside-mailbox",
+            RefusalKind::OutsideMailbox,
             format!("reply_path outside the ping-reply mailbox root: {shown}"),
         ));
     };
     if relative.components().count() < REPLY_DIR_DEPTH {
         return Err(refusal(
-            "too-shallow",
+            RefusalKind::TooShallow,
             format!("reply_path must name a <caller>/<id> dir below the mailbox root: {shown}"),
         ));
     }
@@ -303,7 +413,7 @@ fn check_reply_path(reply_path: &str, mailbox_root: &Path) -> Result<PathBuf, Re
             match std::fs::symlink_metadata(&check_path) {
                 Ok(meta) if meta.file_type().is_symlink() => {
                     return Err(refusal(
-                        "symlink",
+                        RefusalKind::Symlink,
                         format!(
                             "reply_path contains symlink component: {}",
                             shown_untrusted(&check_path.to_string_lossy())
@@ -364,6 +474,29 @@ pub fn send_delegation_callback(
     outcome: &str,
     detail: &str,
 ) -> Result<CallbackWriteOutcome, String> {
+    // Thin adapter: a raw path is shape-checked into a `MailboxRoot` here; one that fails
+    // the check is a root-less callback naming why.
+    let checked = mailbox_root
+        .map_err(str::to_owned)
+        .and_then(MailboxRoot::new);
+    send_delegation_callback_checked(
+        delegation,
+        checked.as_ref().map_err(String::as_str),
+        outcome,
+        detail,
+    )
+}
+
+/// [`send_delegation_callback`] for a root that already passed [`MailboxRoot::new`].
+///
+/// # Errors
+/// As [`send_delegation_callback`].
+pub fn send_delegation_callback_checked(
+    delegation: &DelegationInfo,
+    mailbox_root: Result<&MailboxRoot, &str>,
+    outcome: &str,
+    detail: &str,
+) -> Result<CallbackWriteOutcome, String> {
     send_delegation_callback_if(
         chela_policy::process_registry::process_tree_supervision_supported(),
         delegation,
@@ -379,7 +512,7 @@ pub fn send_delegation_callback(
 fn send_delegation_callback_if(
     supported: bool,
     delegation: &DelegationInfo,
-    mailbox_root: Result<&Path, &str>,
+    mailbox_root: Result<&MailboxRoot, &str>,
     outcome: &str,
     detail: &str,
 ) -> Result<CallbackWriteOutcome, String> {
@@ -395,12 +528,12 @@ fn send_delegation_callback_if(
 
     // 1. Durable reply file (PRIMARY — always attempted when a path exists).
     let written = match (&delegation.reply_path, mailbox_root) {
-        (Some(reply_path), Ok(root)) => match mailbox_root_missing(root) {
-            Some(missing) => Err(refusal("mailbox-missing", missing)),
-            None => check_reply_path(reply_path, root)
-                .and_then(|safe_path| write_reply_file(&safe_path, root, &msg, true)),
+        (Some(reply_path), Ok(root)) => match mailbox_root_missing(root.as_path()) {
+            Some(missing) => Err(refusal(RefusalKind::MailboxMissing, missing)),
+            None => check_reply_path(reply_path, root.as_path())
+                .and_then(|safe_path| write_reply_file(&safe_path, root.as_path(), &msg, true)),
         },
-        (Some(_), Err(cause)) => Err(refusal("no-mailbox-root", no_mailbox_root(cause))),
+        (Some(_), Err(cause)) => Err(refusal(RefusalKind::NoMailboxRoot, no_mailbox_root(cause))),
         (None, _) => Ok(CallbackWriteOutcome::TmuxOnly),
     };
     // chela#131 v3: a refusal is surfaced to the sender — the inject names it.
@@ -485,7 +618,7 @@ fn write_reply_file(
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     let c_name = |name: &std::ffi::OsStr| {
         std::ffi::CString::new(name.as_bytes())
-            .map_err(|_| refusal("bad-component", "reply path contains a NUL byte"))
+            .map_err(|_| refusal(RefusalKind::BadComponent, "reply path contains a NUL byte"))
     };
     // `fstatat(dir, name, AT_SYMLINK_NOFOLLOW)`: `Ok(None)` when missing.
     let stat_at = |dir: &OwnedFd, name: &std::ffi::CStr| {
@@ -525,7 +658,7 @@ fn write_reply_file(
 
     let relative = validated_dir.strip_prefix(mailbox_root).map_err(|_| {
         refusal(
-            "outside-mailbox",
+            RefusalKind::OutsideMailbox,
             "reply path outside the ping-reply mailbox root",
         )
     })?;
@@ -575,11 +708,11 @@ fn write_reply_file(
             Err(error) => {
                 return Err(match stat_at(&dir, &c) {
                     Ok(Some(st)) if st.st_mode & libc::S_IFMT == libc::S_IFLNK => refusal(
-                        "symlink",
+                        RefusalKind::Symlink,
                         format!("reply dir contains symlink component: {}", show(&shown)),
                     ),
                     Ok(Some(st)) if st.st_mode & libc::S_IFMT != libc::S_IFDIR => refusal(
-                        "not-a-directory",
+                        RefusalKind::NotADirectory,
                         format!("reply dir component is not a directory: {}", show(&shown)),
                     ),
                     _ => io_failure(&format!("open reply dir {}", show(&shown)), &error),
@@ -610,17 +743,17 @@ fn write_reply_file(
         Ok(Some(st)) => {
             return Err(match st.st_mode & libc::S_IFMT {
                 libc::S_IFLNK => refusal(
-                    "symlink",
+                    RefusalKind::Symlink,
                     format!("reply file is a symlink: {}", show(&shown_leaf)),
                 ),
                 libc::S_IFREG if st.st_nlink > 1 => refusal(
-                    "hardlink",
+                    RefusalKind::Hardlink,
                     format!("reply file has multiple hard links: {}", show(&shown_leaf)),
                 ),
                 libc::S_IFREG if st.st_size == 0 => empty_leaf_refusal(&show(&shown_leaf)),
                 libc::S_IFREG => return Ok(CallbackWriteOutcome::PreservedExisting),
                 _ => refusal(
-                    "not-a-regular-file",
+                    RefusalKind::NotARegularFile,
                     format!("reply file is not a regular file: {}", show(&shown_leaf)),
                 ),
             })
@@ -785,7 +918,7 @@ fn publish_no_replace(
 /// `ping_reply` (no dirs made): the pinger's reply dir is missing.
 fn no_reply_dir(shown: &str) -> Refusal {
     refusal(
-        "no-reply-dir",
+        RefusalKind::NoReplyDir,
         format!(
             "{shown}: directory does not exist — the pinger must create its reply dir before \
              pinging (the /ping skill runs `mkdir -p`); nothing was written"
@@ -805,15 +938,18 @@ fn write_reply_file(
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => {
             return Err(refusal(
-                "not-a-directory",
+                RefusalKind::NotADirectory,
                 "the mailbox root is not a directory",
             ))
         }
         Err(e) => return Err(io_failure("the ping-reply mailbox root is unusable", &e)),
     }
-    let relative = validated_dir
-        .strip_prefix(mailbox_root)
-        .map_err(|_| refusal("outside-mailbox", "reply path outside the mailbox root"))?;
+    let relative = validated_dir.strip_prefix(mailbox_root).map_err(|_| {
+        refusal(
+            RefusalKind::OutsideMailbox,
+            "reply path outside the mailbox root",
+        )
+    })?;
     let mut current = mailbox_root.to_path_buf();
     for component in relative.components() {
         let Component::Normal(name) = component else {
@@ -822,11 +958,14 @@ fn write_reply_file(
         current = current.join(name);
         match std::fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(refusal("symlink", "reply dir contains symlink component"))
+                return Err(refusal(
+                    RefusalKind::Symlink,
+                    "reply dir contains symlink component",
+                ))
             }
             Ok(meta) if !meta.is_dir() => {
                 return Err(refusal(
-                    "not-a-directory",
+                    RefusalKind::NotADirectory,
                     "reply dir component is not a directory",
                 ))
             }
@@ -843,7 +982,7 @@ fn write_reply_file(
     let reply_file = current.join("reply.md");
     match std::fs::symlink_metadata(&reply_file) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(refusal("symlink", "reply file is a symlink"))
+            return Err(refusal(RefusalKind::Symlink, "reply file is a symlink"))
         }
         // chela#166 (155.R1.4): no dev:ino re-check exists here, so an empty reply.md could
         // be a writer's file mid-write. Never overwrite it: fail closed.
@@ -853,7 +992,7 @@ fn write_reply_file(
         Ok(meta) if meta.is_file() => return Ok(CallbackWriteOutcome::PreservedExisting),
         Ok(_) => {
             return Err(refusal(
-                "not-a-regular-file",
+                RefusalKind::NotARegularFile,
                 "reply file is not a regular file",
             ))
         }
@@ -891,7 +1030,7 @@ fn write_reply_file(
 /// rule everywhere). It names the file so the operator can look at it and decide.
 fn empty_leaf_refusal(shown: &str) -> Refusal {
     refusal(
-        "exists",
+        RefusalKind::Exists,
         format!(
             "{shown} already exists and is empty: it is never replaced (it may be another \
              writer's file); nothing was written. Remove it and re-send, or deliver the reply by hand"
@@ -998,6 +1137,24 @@ mod tests {
 
     /// The off cause a test session without a mailbox root carries (chela#131 A1, M6).
     const NO_ROOT: &str = "HOME is unset (test)";
+
+    /// The pre-#166 call shape (a raw path), shape-checked into a `MailboxRoot` on the way in.
+    fn send_if(
+        supported: bool,
+        delegation: &DelegationInfo,
+        root: Result<&Path, &str>,
+        outcome: &str,
+        detail: &str,
+    ) -> Result<CallbackWriteOutcome, String> {
+        let checked = root.map(|r| MailboxRoot::new(r).expect("a test root is absolute"));
+        send_delegation_callback_if(
+            supported,
+            delegation,
+            checked.as_ref().map_err(|e| *e),
+            outcome,
+            detail,
+        )
+    }
 
     /// chela#294: the tmux inject child (real and fake path) drops the supervisor's grant.
     #[test]
@@ -1180,7 +1337,7 @@ mod tests {
         let reply = under(&home.path().join(".task-state/ping-reply"), "psak/b3");
         let mut deleg = delegation_with_reply(&reply);
         deleg.caller_tmux = Some("chela-fake-pane".to_string());
-        let sent = send_delegation_callback_if(true, &deleg, Err(NO_ROOT), "DONE", "x");
+        let sent = send_if(true, &deleg, Err(NO_ROOT), "DONE", "x");
         let Ok(CallbackWriteOutcome::FileSkipped(reason)) = sent else {
             panic!("expected FileSkipped, got {sent:?}");
         };
@@ -1196,7 +1353,7 @@ mod tests {
         );
         assert!(!home.path().join(".task-state").exists(), "no file written");
         deleg.caller_tmux = None;
-        let err = send_delegation_callback_if(true, &deleg, Err(NO_ROOT), "DONE", "x")
+        let err = send_if(true, &deleg, Err(NO_ROOT), "DONE", "x")
             .expect_err("no root and no tmux: not delivered");
         assert!(err.contains(NO_MAILBOX_ROOT), "{err}");
         assert!(err.contains("no caller_tmux configured"), "{err}");
@@ -1219,7 +1376,7 @@ mod tests {
         let real_home_path = under(&home.path().join(".task-state/ping-reply"), "psak/u5");
         let mut deleg = delegation_with_reply(&real_home_path);
         deleg.caller_tmux = Some("chela-fake-pane".to_string());
-        let sent = send_delegation_callback_if(true, &deleg, Ok(&scratch_root), "DONE", "pr=7");
+        let sent = send_if(true, &deleg, Ok(&scratch_root), "DONE", "pr=7");
         let Ok(CallbackWriteOutcome::FileSkipped(reason)) = sent else {
             panic!("expected FileSkipped, got {sent:?}");
         };
@@ -1233,8 +1390,8 @@ mod tests {
             "nothing under HOME"
         );
         // The inject fails too -> an Err naming the refusal and the inject failure.
-        let err = send_delegation_callback_if(false, &deleg, Ok(&scratch_root), "DONE", "x")
-            .expect_err("no channel reached");
+        let err =
+            send_if(false, &deleg, Ok(&scratch_root), "DONE", "x").expect_err("no channel reached");
         assert!(
             err.contains("reply file refused (outside-mailbox)"),
             "{err}"
@@ -1257,7 +1414,7 @@ mod tests {
         let mut deleg = delegation_with_reply(&dir.display().to_string());
         deleg.caller_tmux = Some("chela-fake-pane".to_string());
         FAIL_REPLY_WRITE.with(|f| f.set(true));
-        let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "DONE", "x");
+        let sent = send_if(true, &deleg, Ok(&root), "DONE", "x");
         FAIL_REPLY_WRITE.with(|f| f.set(false));
         let Ok(CallbackWriteOutcome::FileSkipped(reason)) = sent else {
             panic!("expected FileSkipped, got {sent:?}");
@@ -1271,7 +1428,7 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&dir).expect("dir").collect();
         assert!(left.is_empty(), "no partial reply.md, no temp: {left:?}");
         // The next callback writes the whole reply, and the inject says it was written.
-        let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "DONE", "x");
+        let sent = send_if(true, &deleg, Ok(&root), "DONE", "x");
         assert_eq!(sent, Ok(CallbackWriteOutcome::Wrote));
         assert_eq!(
             std::fs::read_to_string(dir.join("reply.md")).expect("reply"),
@@ -1313,7 +1470,7 @@ mod tests {
         let dir = root.join("psak/a2");
         let mut deleg = delegation_with_reply(&dir.display().to_string());
         deleg.caller_tmux = Some("chela-fake-pane".to_string());
-        let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "DONE", "pr=9");
+        let sent = send_if(true, &deleg, Ok(&root), "DONE", "pr=9");
         assert_eq!(sent, Ok(CallbackWriteOutcome::Wrote));
         let file = std::fs::read_to_string(dir.join("reply.md")).expect("reply.md");
         let pasted = std::fs::read_to_string(&capture).expect("inject ran");
@@ -1376,7 +1533,7 @@ mod tests {
         std::fs::write(dir.join("reply.md"), "").expect("empty reply.md");
         let mut deleg = delegation_with_reply(&dir.display().to_string());
         deleg.caller_tmux = Some("chela-fake-pane".to_string());
-        let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "DONE", "x");
+        let sent = send_if(true, &deleg, Ok(&root), "DONE", "x");
         let Ok(CallbackWriteOutcome::FileSkipped(reason)) = sent else {
             panic!("expected FileSkipped, got {sent:?}");
         };
@@ -1405,7 +1562,7 @@ mod tests {
         // Non-empty: kept, and no inject (chela#352 F3).
         std::fs::write(dir.join("reply.md"), "the model's reply").expect("real reply");
         std::fs::remove_file(&capture).expect("reset capture");
-        let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "BLOCKED", "y");
+        let sent = send_if(true, &deleg, Ok(&root), "BLOCKED", "y");
         assert_eq!(sent, Ok(CallbackWriteOutcome::PreservedExisting));
         assert_eq!(
             std::fs::read_to_string(dir.join("reply.md")).expect("reply"),
@@ -1420,7 +1577,7 @@ mod tests {
         std::fs::hard_link(&outside, linked.join("reply.md")).expect("hard link");
         let mut deleg = delegation_with_reply(&linked.display().to_string());
         deleg.caller_tmux = Some("chela-fake-pane".to_string());
-        let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "DONE", "x");
+        let sent = send_if(true, &deleg, Ok(&root), "DONE", "x");
         let Ok(CallbackWriteOutcome::FileSkipped(reason)) = sent else {
             panic!("expected FileSkipped, got {sent:?}");
         };
@@ -1441,7 +1598,7 @@ mod tests {
         let root = home.path().join(".task-state/ping-reply");
         let mut deleg = delegation_with_reply(&root.join("psak/b5").display().to_string());
         deleg.caller_tmux = Some("chela-fake-pane".to_string());
-        let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "DONE", "x");
+        let sent = send_if(true, &deleg, Ok(&root), "DONE", "x");
         let Ok(CallbackWriteOutcome::FileSkipped(reason)) = sent else {
             panic!("expected FileSkipped, got {sent:?}");
         };
@@ -1457,7 +1614,7 @@ mod tests {
             "[DELEGATE-DONE] task=tmux-test x reply-file: not written (mailbox-missing)"
         );
         assert!(!root.exists(), "never re-created");
-        let sent = send_delegation_callback_if(true, &deleg, Err(NO_ROOT), "DONE", "x");
+        let sent = send_if(true, &deleg, Err(NO_ROOT), "DONE", "x");
         let Ok(CallbackWriteOutcome::FileSkipped(reason)) = sent else {
             panic!("expected FileSkipped, got {sent:?}");
         };
@@ -1502,7 +1659,7 @@ mod tests {
         std::fs::create_dir(root.join("psak")).expect("psak");
         std::os::unix::fs::symlink(&outside, root.join("psak/late")).expect("plant");
         let refused = write_reply_file(&validated, &root, "m", true).expect_err("plant caught");
-        assert_eq!(refused.kind, "symlink", "{refused:?}");
+        assert_eq!(refused.kind.as_str(), "symlink", "{refused:?}");
         assert!(
             refused.reason.contains("ping-reply/psak/late"),
             "relative name: {refused:?}"
@@ -1516,7 +1673,7 @@ mod tests {
         // SAFETY: a NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
         let refused = write_reply_file(&fifo_dir, &root, "m", true).expect_err("fifo");
-        assert_eq!(refused.kind, "not-a-regular-file", "{refused:?}");
+        assert_eq!(refused.kind.as_str(), "not-a-regular-file", "{refused:?}");
         // A symlinked mailbox root is refused by the root open itself.
         let link_root = home.path().join("link-root");
         std::os::unix::fs::symlink(&outside, &link_root).expect("root link");
@@ -1801,7 +1958,7 @@ mod tests {
         let before = TMUX_SPAWNS.with(std::cell::Cell::get);
         for supported in [true, false] {
             assert_eq!(
-                send_delegation_callback_if(supported, &deleg, Err(NO_ROOT), "DONE", "x"),
+                send_if(supported, &deleg, Err(NO_ROOT), "DONE", "x"),
                 Err("callback not delivered: no reply_path or caller_tmux configured".to_string())
             );
         }
@@ -1821,7 +1978,7 @@ mod tests {
         deleg.caller_tmux = Some("chela-no-such-session".to_string());
         let before = TMUX_SPAWNS.with(std::cell::Cell::get);
         assert_eq!(
-            send_delegation_callback_if(false, &deleg, Err(NO_ROOT), "DONE", "x"),
+            send_if(false, &deleg, Err(NO_ROOT), "DONE", "x"),
             Err(
                 "callback not delivered: no reply file configured and tmux inject refused: \
                  process-tree supervision is unsupported on this OS"
@@ -1830,8 +1987,7 @@ mod tests {
         );
         assert_eq!(TMUX_SPAWNS.with(std::cell::Cell::get), before);
         // chela#166 (155.3): no session on a private server, or no tmux installed at all.
-        let err = send_delegation_callback_if(true, &deleg, Err(NO_ROOT), "DONE", "x")
-            .expect_err("not delivered");
+        let err = send_if(true, &deleg, Err(NO_ROOT), "DONE", "x").expect_err("not delivered");
         assert!(
             err == "callback not delivered: no reply file configured and unknown session: \
                     chela-no-such-session (tmux has-session exit status: 1)"
@@ -1844,7 +2000,7 @@ mod tests {
         let mut with_file = delegation_with_reply(&under(&root, "ping-reply/psak/u1"));
         with_file.caller_tmux = Some("chela-no-such-session".to_string());
         assert_eq!(
-            send_delegation_callback_if(false, &with_file, Ok(&root), "DONE", "x"),
+            send_if(false, &with_file, Ok(&root), "DONE", "x"),
             Ok(CallbackWriteOutcome::Wrote)
         );
         drop(home);
@@ -1876,7 +2032,7 @@ mod tests {
         let mut deleg = delegation_with_reply("unused");
         deleg.reply_path = None;
         deleg.caller_tmux = Some("chela-cb-ok".to_string());
-        let sent = send_delegation_callback_if(true, &deleg, Err(NO_ROOT), "DONE", "x");
+        let sent = send_if(true, &deleg, Err(NO_ROOT), "DONE", "x");
         let _ = tmux(&["kill-server"]);
         assert_eq!(sent, Ok(CallbackWriteOutcome::TmuxOnly));
         drop(home);
@@ -1911,7 +2067,7 @@ mod tests {
         deleg.reply_path = None;
         deleg.caller_tmux = Some("chela-fake-pane".to_string());
         assert_eq!(
-            send_delegation_callback_if(true, &deleg, Err(NO_ROOT), "DONE", "x"),
+            send_if(true, &deleg, Err(NO_ROOT), "DONE", "x"),
             Err(
                 "callback not delivered: no reply file configured and tmux send-keys Enter failed \
                  (exit status: 1)"
@@ -1923,7 +2079,7 @@ mod tests {
         let mut with_file = delegation_with_reply(&under(&root, "ping-reply/psak/e1"));
         with_file.caller_tmux = Some("chela-fake-pane".to_string());
         assert_eq!(
-            send_delegation_callback_if(true, &with_file, Ok(&root), "DONE", "x"),
+            send_if(true, &with_file, Ok(&root), "DONE", "x"),
             Ok(CallbackWriteOutcome::Wrote)
         );
         drop(home);
@@ -1944,7 +2100,7 @@ mod tests {
         deleg.caller_tmux = Some("chela-fake-pane".to_string());
         deleg.task_id = Some("t1\n/proactive resume".to_string());
         let detail = "x\r\u{2028}y\t\u{202e}z\u{e0041}";
-        let sent = send_delegation_callback_if(true, &deleg, Ok(&root), "DONE", detail);
+        let sent = send_if(true, &deleg, Ok(&root), "DONE", detail);
         assert_eq!(sent, Ok(CallbackWriteOutcome::Wrote));
         let injected = std::fs::read_to_string(&capture).expect("inject ran");
         assert_eq!(
@@ -2070,10 +2226,13 @@ mod tests {
             "nothing made through the link"
         );
         let eloop = std::io::Error::from_raw_os_error(libc::ELOOP);
-        assert_eq!(refused_io_kind(&eloop), Some("symlink"));
+        assert_eq!(
+            refused_io_kind(&eloop).map(RefusalKind::as_str),
+            Some("symlink")
+        );
         let wrapped = std::io::Error::new(eloop.kind(), "open the dir of psak/x: loop");
         assert_eq!(
-            refused_io_kind(&wrapped),
+            refused_io_kind(&wrapped).map(RefusalKind::as_str),
             Some("symlink"),
             "kept through a re-wrap"
         );
@@ -2094,8 +2253,7 @@ mod tests {
         let send = |body: &str| {
             crate::exec_support::write_executable(&script, body);
             let _fake = FakeTmux::new(&script);
-            send_delegation_callback_if(true, &deleg, Err(NO_ROOT), "DONE", "x")
-                .expect_err("not delivered")
+            send_if(true, &deleg, Err(NO_ROOT), "DONE", "x").expect_err("not delivered")
         };
         let err = send("#!/bin/sh\n[ \"$1\" = has-session ] && exit 3\nexit 0\n");
         assert!(
@@ -2110,8 +2268,7 @@ mod tests {
             "{err}"
         );
         let _fake = FakeTmux::new(&home.path().join("no-such-tmux"));
-        let err = send_delegation_callback_if(true, &deleg, Err(NO_ROOT), "DONE", "x")
-            .expect_err("no tmux");
+        let err = send_if(true, &deleg, Err(NO_ROOT), "DONE", "x").expect_err("no tmux");
         assert!(
             err.ends_with("tmux unavailable for has-session (NotFound)"),
             "{err}"
@@ -2200,7 +2357,7 @@ mod tests {
             std::fs::write(dir.join("reply.md"), "").expect("empty reply.md");
             for (text, got) in race(&root, &dir, 12) {
                 let r = got.expect_err(&format!("round {round}: {text} must be refused"));
-                assert_eq!(r.kind, "exists", "{text}: {r:?}");
+                assert_eq!(r.kind.as_str(), "exists", "{text}: {r:?}");
             }
             assert_eq!(
                 std::fs::read_to_string(dir.join("reply.md")).expect("r"),
@@ -2240,7 +2397,7 @@ mod tests {
             for (text, got) in &results {
                 match got {
                     Ok(CallbackWriteOutcome::Wrote | CallbackWriteOutcome::PreservedExisting) => {}
-                    Err(r) => assert_eq!(r.kind, "hardlink", "{text}: {r:?}"),
+                    Err(r) => assert_eq!(r.kind.as_str(), "hardlink", "{text}: {r:?}"),
                     other => panic!("round {round}: {text}: {other:?}"),
                 }
             }
@@ -2259,7 +2416,7 @@ mod tests {
     #[test]
     fn s166_155_r1_4_the_empty_leaf_refusal_is_exists() {
         let r = empty_leaf_refusal("ping-reply/psak/x/reply.md");
-        assert_eq!(r.kind, "exists");
+        assert_eq!(r.kind.as_str(), "exists");
         assert_eq!(refusal_word(r.kind), "refused");
         assert!(
             r.reason
@@ -2278,7 +2435,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("reply dir");
         std::fs::write(dir.join("reply.md"), "").expect("empty reply.md");
         let got = write_reply_file(&dir, &root, "x", false).expect_err("refused");
-        assert_eq!(got.kind, "exists");
+        assert_eq!(got.kind.as_str(), "exists");
         assert_eq!(
             std::fs::read_to_string(dir.join("reply.md")).expect("kept"),
             ""
@@ -2294,5 +2451,101 @@ mod tests {
         assert_eq!(TMUX_SPAWNS.with(std::cell::Cell::get), before);
         let _ = inject_tmux_message_if(true, "chela-no-such-session", "x");
         assert!(TMUX_SPAWNS.with(std::cell::Cell::get) > before);
+    }
+
+    /// chela#166 (155.T2) PIN: the closed kind table. Every kind's wire spelling and the
+    /// word it is shown with are byte-identical to the pre-enum strings (`refusal_word`'s
+    /// old match). Mutation: change any spelling or move a kind between words and this
+    /// goes red.
+    #[test]
+    fn s166_t2_refusal_kind_spelling_and_word_table() {
+        use RefusalKind as K;
+        let table = [
+            (K::NotAbsolute, "not-absolute", "refused"),
+            (K::DotDot, "dotdot", "refused"),
+            (K::BadComponent, "bad-component", "refused"),
+            (K::OutsideMailbox, "outside-mailbox", "refused"),
+            (K::TooShallow, "too-shallow", "refused"),
+            (K::Symlink, "symlink", "refused"),
+            (K::PermissionDenied, "permission-denied", "refused"),
+            (K::NotADirectory, "not-a-directory", "refused"),
+            (K::Hardlink, "hardlink", "refused"),
+            (K::NotARegularFile, "not-a-regular-file", "refused"),
+            (K::NoReplyDir, "no-reply-dir", "failed"),
+            (K::Exists, "exists", "refused"),
+            (K::Io, "io", "failed"),
+            (K::NoMailboxRoot, "no-mailbox-root", "not written"),
+            (K::MailboxMissing, "mailbox-missing", "not written"),
+        ];
+        for (kind, spelled, word) in table {
+            assert_eq!(kind.as_str(), spelled);
+            assert_eq!(kind.to_string(), spelled, "Display is the wire spelling");
+            assert_eq!(kind.word(), word, "{spelled}");
+            assert_eq!(refusal_word(kind), word, "{spelled}");
+        }
+    }
+
+    /// chela#166 (155.T2) PIN: the io-error table maps each OS refusal to its kind, and any
+    /// other error to no kind (`io_failure` then says `io`).
+    #[test]
+    fn s166_t2_io_failure_maps_os_errors_to_kinds() {
+        let perm = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(refused_io_kind(&perm), Some(RefusalKind::PermissionDenied));
+        let not_dir = std::io::Error::from(std::io::ErrorKind::NotADirectory);
+        assert_eq!(refused_io_kind(&not_dir), Some(RefusalKind::NotADirectory));
+        let other = std::io::Error::other("boom");
+        assert_eq!(io_failure("stat x", &other).kind, RefusalKind::Io);
+        assert_eq!(
+            io_failure("stat x", &perm).kind,
+            RefusalKind::PermissionDenied
+        );
+    }
+
+    /// chela#166 (155.T1): a `MailboxRoot` cannot be built from an unchecked path.
+    #[test]
+    fn s166_t1_mailbox_root_refuses_an_unchecked_path() {
+        for bad in ["", "rel/ping-reply", "./ping-reply", "/h/../x/ping-reply"] {
+            assert!(MailboxRoot::new(Path::new(bad)).is_err(), "{bad:?}");
+        }
+        let err = MailboxRoot::new(Path::new("rel/x")).expect_err("relative");
+        assert!(
+            err.contains("not absolute") && err.contains("rel/x"),
+            "{err}"
+        );
+        let err = MailboxRoot::new(Path::new("/a/../b")).expect_err("dotdot");
+        assert!(err.contains("`..`"), "{err}");
+        let ok = MailboxRoot::new(Path::new("/h/.task-state/ping-reply")).expect("absolute");
+        assert_eq!(ok.as_path(), Path::new("/h/.task-state/ping-reply"));
+        assert_eq!(
+            AsRef::<Path>::as_ref(&ok),
+            Path::new("/h/.task-state/ping-reply")
+        );
+    }
+
+    /// chela#166 (155.T1): the `Result<&Path, &str>` adapter shape-checks a raw root. An
+    /// unchecked (relative) one is a root-less callback naming why, with nothing written;
+    /// the inject names `no-mailbox-root`.
+    #[cfg(unix)]
+    #[test]
+    fn s166_t1_adapter_treats_an_unchecked_root_as_no_mailbox() {
+        let _env = crate::test_env_lock();
+        let home = TempHome::new("t1adapter");
+        let capture = home.path().join("injected.txt");
+        let _fake = FakeTmux::new(&recording_tmux(&home, &capture));
+        let reply = under(&home.path().join(".task-state/ping-reply"), "psak/t1");
+        let mut deleg = delegation_with_reply(&reply);
+        deleg.caller_tmux = Some("chela-fake-pane".to_string());
+        let sent = send_delegation_callback(&deleg, Ok(Path::new("rel/ping-reply")), "DONE", "x");
+        let Ok(CallbackWriteOutcome::FileSkipped(reason)) = sent else {
+            panic!("expected FileSkipped, got {sent:?}");
+        };
+        assert!(reason.contains(NO_MAILBOX_ROOT), "{reason}");
+        assert!(reason.contains("not absolute"), "{reason}");
+        let injected = std::fs::read_to_string(&capture).expect("inject ran");
+        assert_eq!(
+            injected,
+            "[DELEGATE-DONE] task=tmux-test x reply-file: not written (no-mailbox-root)"
+        );
+        assert!(!home.path().join(".task-state").exists(), "nothing written");
     }
 }

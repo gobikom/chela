@@ -1138,6 +1138,17 @@ impl ConfinementContext {
             .as_deref()
             .ok_or_else(|| self.mailbox_off.as_deref().unwrap_or(MAILBOX_NOT_RECORDED))
     }
+
+    /// chela#166 (155.T1): [`Self::mailbox`] as a shape-checked [`chela_kernel::MailboxRoot`].
+    /// The stored fields stay public and plain, so the check happens here, at the point of
+    /// use: a stored root that is not absolute or carries `.`/`..` reads as no mailbox.
+    ///
+    /// # Errors
+    /// The recorded cause, or why the stored root is not a valid mailbox root.
+    pub fn mailbox_checked(&self) -> Result<chela_kernel::MailboxRoot, String> {
+        let root = self.mailbox().map_err(str::to_owned)?;
+        chela_kernel::MailboxRoot::new(root)
+    }
 }
 
 /// chela#131 A1 (M6): the cause named when a confinement carries neither a mailbox root nor
@@ -1191,6 +1202,15 @@ pub fn mailbox_root_from(
 /// # Errors
 /// The creation error, or the mismatch, naming the root.
 pub fn establish_mailbox_root(lexical: &Path) -> Result<PathBuf, String> {
+    establish_mailbox(lexical).map(|root| root.as_path().to_path_buf())
+}
+
+/// [`establish_mailbox_root`], returning the checked [`chela_kernel::MailboxRoot`]
+/// (chela#166 155.T1); the PathBuf form is a thin adapter over this.
+///
+/// # Errors
+/// As [`establish_mailbox_root`], plus a root that fails the shape check.
+pub fn establish_mailbox(lexical: &Path) -> Result<chela_kernel::MailboxRoot, String> {
     // chela#131 A1: the deepest existing ancestor must already be its own real path, so a
     // symlinked HOME ancestor turns the mailbox off BEFORE anything is created through it.
     let mut existing = lexical;
@@ -1221,7 +1241,7 @@ pub fn establish_mailbox_root(lexical: &Path) -> Result<PathBuf, String> {
         ));
     }
     match fs::symlink_metadata(lexical) {
-        Ok(meta) if meta.is_dir() => Ok(real),
+        Ok(meta) if meta.is_dir() => chela_kernel::MailboxRoot::new(&real),
         _ => Err(format!("{} is not a real directory", lexical.display())),
     }
 }
@@ -5290,5 +5310,48 @@ mod tests {
         assert!(!warning.contains("t157-home"), "{warning}");
         let (root, _) = super::default_task_state_root(Some(&home));
         assert_eq!(root, home.join("task-state"), "hermetic wins");
+    }
+
+    /// chela#166 (155.T1): `mailbox_checked` hands out a `MailboxRoot` only for a stored
+    /// root that passes the shape check; the public fields stay plain, so the check is here.
+    #[test]
+    fn s166_t1_mailbox_checked_gates_the_stored_root() {
+        use super::ConfinementContext;
+        let mut ctx = ConfinementContext::workspace_only().expect("ctx");
+        assert_eq!(
+            ctx.mailbox_checked(),
+            Err(super::MAILBOX_NOT_RECORDED.to_string())
+        );
+        ctx.mailbox_off = Some("HOME is unset".into());
+        assert_eq!(ctx.mailbox_checked(), Err("HOME is unset".to_string()));
+        ctx.mailbox_root = Some(std::path::PathBuf::from("rel/ping-reply"));
+        let err = ctx.mailbox_checked().expect_err("relative root");
+        assert!(err.contains("not absolute"), "{err}");
+        ctx.mailbox_root = Some(std::path::PathBuf::from("/h/.task-state/ping-reply"));
+        let ok = ctx.mailbox_checked().expect("absolute root");
+        assert_eq!(ok.as_path(), ctx.mailbox_root().expect("stored"));
+    }
+
+    /// chela#166 (155.T1) PIN: `establish_mailbox_root` is a thin adapter over
+    /// `establish_mailbox`: same root, same errors.
+    #[test]
+    fn s166_t1_establish_mailbox_root_adapts_establish_mailbox() {
+        let base = std::env::temp_dir().join(format!("chela-p23-est-{}", std::process::id()));
+        let real = base.canonicalize().unwrap_or_else(|_| {
+            std::fs::create_dir_all(&base).expect("base");
+            base.canonicalize().expect("canonical")
+        });
+        let lexical = real.join(".task-state").join("ping-reply");
+        let checked = super::establish_mailbox(&lexical).expect("established");
+        assert_eq!(checked.as_path(), lexical.as_path());
+        assert_eq!(super::establish_mailbox_root(&lexical), Ok(lexical.clone()));
+        let blocked = real.join("file-home");
+        std::fs::write(&blocked, "x").expect("file");
+        let via = blocked.join("ping-reply");
+        assert_eq!(
+            super::establish_mailbox(&via).map(|r| r.as_path().to_path_buf()),
+            super::establish_mailbox_root(&via)
+        );
+        let _ = std::fs::remove_dir_all(&real);
     }
 }
