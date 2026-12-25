@@ -1,0 +1,5 @@
+# chela#157 items 105.3 and 160.3a: the four XDG base-directory keys join PINNED_CHILD_ENV (with a doc
+# comment on the unset-parent case), and FakeCadence::set refuses to move time backwards (test-hooks code,
+# counted as production). Measured with scripts/loc-gate.sh on base 30cdf42a plus this change: chela-kernel 22077 to 22094.
+[budgets]
+chela-kernel = 17
