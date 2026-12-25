@@ -8837,6 +8837,24 @@ else echo "did $2 $3"; fi"#;
         }
     }
 
+    /// #527: the request that was read for one task is not shown, and not named, for another.
+    #[test]
+    fn the_request_of_another_task_is_not_shown() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        approve_asked(&mut app, &ledger::tests::irreversible("git push"));
+        app.live.work.asked.as_mut().unwrap().0 = "6".into();
+        let rows = viewport(&mut app, 100);
+        assert_eq!(asked(&app), Some((0, "4", false)), "{rows:?}");
+        assert_eq!(
+            rows[6].trim_end_matches('│').trim_end(),
+            "│reading the request of #4"
+        );
+        let of_it = |row: &String| row.contains("run chela") || row.contains("git push");
+        assert!(!rows.iter().any(of_it), "{rows:?}");
+        assert!(app.live.work.words(0, "4").is_none());
+    }
+
     /// #527: the question of approve with an irreversible request, as a whole screen.
     #[test]
     fn g_panel_approve() {
