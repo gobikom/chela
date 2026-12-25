@@ -2161,6 +2161,12 @@ mod tests {
         let here = hit_line(id_a, ids_a[0], &at_a, None, "[alpha] here");
         assert_eq!(out, format!("{here}1 hits\n"));
         assert!(!out.contains(&gone_id), "{out}");
+        // Only hidden sessions match: an empty, clean result (hidden is not skipped), with the line.
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["search", "gone"], &empty_redactor());
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (ExitCode::Clean, "0 hits\n", hint)
+        );
         let all = ["search", "alpha", "--all-cwd"];
         let (code, out, err) = run_args(&seeded.db, cwd_a, &all, &empty_redactor());
         assert_eq!((code, err.as_str()), (ExitCode::Clean, ""), "{out}");
