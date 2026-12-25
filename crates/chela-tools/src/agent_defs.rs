@@ -420,7 +420,8 @@ pub fn allowed_for(def: &AgentDef, parent: &BTreeSet<String>) -> (BTreeSet<Strin
 /// Anthropic parent they map to the current ids; on every other parent provider (codex,
 /// grok, zai, openai) they inherit the parent, so a Claude alias never moves the child
 /// onto a different provider. Anything else, including a full id (`claude-sonnet-5`,
-/// `chatgpt-codex/…`, `agent/…`), passes through.
+/// `chatgpt-codex/…`, `agent/…`), passes through; [`check_model_route`] then refuses one on
+/// another provider.
 #[must_use]
 pub fn resolve_model(call: Option<&str>, def: Option<&str>, parent: &str) -> String {
     let chosen = [call, def]
@@ -441,6 +442,35 @@ pub fn resolve_model(call: Option<&str>, def: Option<&str>, parent: &str) -> Str
         }
         Some(full) => full.to_string(),
     }
+}
+
+/// The provider and credential set a model runs on: the `agent/` bridge (the Claude CLI's own
+/// sign-in) apart from the provider families, after the `chela/` prefix the child strips.
+fn credential_route(model: &str) -> &'static str {
+    let model = (model.strip_prefix(chela_providers::CHELA_MODEL_PREFIX)).unwrap_or(model);
+    if model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
+        "agent"
+    } else {
+        chela_providers::provider_name_for_model(model)
+    }
+}
+
+/// chela#157 (110.3): a subagent's resolved `model` must use the parent's provider and
+/// credential set, so neither the call nor a definition can move the child onto another
+/// account. The refusal names the model and both providers, never a credential.
+///
+/// # Errors
+/// The model's route differs from the parent's.
+pub fn check_model_route(model: &str, parent: &str) -> Result<(), String> {
+    let (child, own) = (credential_route(model), credential_route(parent));
+    if child == own {
+        return Ok(());
+    }
+    Err(format!(
+        "subagent model \"{}\" runs on provider {child}, not the parent's provider {own}; \
+         an agent model must use the parent's provider and credential set",
+        printable(model)
+    ))
 }
 
 #[cfg(test)]
@@ -917,6 +947,66 @@ mod tests {
         assert!(reg.resolve("evil").is_err());
         assert_eq!(reg.errors().len(), 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// chela#157 (110.3): the route is the provider family, with the `agent/` bridge apart and
+    /// the `chela/` prefix stripped; only a model on the parent's route passes.
+    #[test]
+    fn check_model_route_table() {
+        let same = [
+            ("claude-opus-5", "claude-sonnet-5"),
+            ("chela/claude-opus-5", "claude-sonnet-5"),
+            ("agent/sonnet", "agent/claude-opus-4-6"),
+            ("chatgpt-codex/gpt-5.5", "chatgpt-codex/gpt-6.2-sol"),
+            ("glm-5.3", "glm-5.2"),
+            ("grok-sub/grok-4.7", "grok-sub/grok-4.6"),
+        ];
+        for (model, parent) in same {
+            assert_eq!(
+                check_model_route(model, parent),
+                Ok(()),
+                "{model} on {parent}"
+            );
+        }
+        let cross = [
+            ("agent/sonnet", "claude-sonnet-5", "agent", "anthropic"),
+            (
+                "claude-sonnet-5",
+                "agent/claude-opus-4-6",
+                "anthropic",
+                "agent",
+            ),
+            (
+                "chatgpt-codex/gpt-5.5",
+                "claude-sonnet-5",
+                "codex",
+                "anthropic",
+            ),
+            (
+                "claude-sonnet-5",
+                "chatgpt-codex/gpt-6.2-sol",
+                "anthropic",
+                "codex",
+            ),
+            ("gpt-5.5", "chatgpt-codex/gpt-5.5", "openai", "codex"),
+            ("opencode/glm-5.2", "glm-5.2", "opencode", "zai"),
+            (
+                "deepseek-v4",
+                "opencode/deepseek-v4",
+                "deepseek",
+                "opencode",
+            ),
+        ];
+        for (model, parent, route, own) in cross {
+            let error = check_model_route(model, parent).expect_err(model);
+            let want = format!(
+                "subagent model \"{model}\" runs on provider {route}, not the parent's provider {own}"
+            );
+            assert!(error.starts_with(&want), "{error}");
+        }
+        // The model text in the refusal cannot rewrite the terminal.
+        let error = check_model_route("gpt-\u{1b}[2J\u{202e}x", "claude-sonnet-5").unwrap_err();
+        assert!(error.contains("\"gpt-[2Jx\""), "{error}");
     }
 
     #[test]

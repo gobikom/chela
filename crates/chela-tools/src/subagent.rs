@@ -36,7 +36,7 @@ use reap::{ReapGuard, ReapOwner};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::agent_defs::{allowed_for, resolve_model, AgentDef, AgentRegistry};
+use crate::agent_defs::{allowed_for, check_model_route, resolve_model, AgentDef, AgentRegistry};
 use crate::budget::{Kind, ProactiveBudget};
 use crate::spawn_gate::{decide, Chosen, Decision, Down, GateInput};
 use chela_context::worker_result::{
@@ -1988,6 +1988,15 @@ impl SubagentContext {
             Ok(def) => def,
             Err(error) => return self.refused_logged(format!("{error}{charged}")),
         };
+        // chela#157 (110.3): before the admit, so a refused model carves nothing.
+        let model = resolve_model(
+            input.model.as_deref(),
+            def.model.as_deref(),
+            &self.parent_model,
+        );
+        if let Err(error) = check_model_route(&model, &self.parent_model) {
+            return self.refused_logged(format!("{error}{charged}"));
+        }
         // The ledger path's grant is the supervisor's sealed admit (one admit, one carve);
         // the agent-tool path admits here, as before.
         let supervised = grant.is_some();
@@ -2023,11 +2032,6 @@ impl SubagentContext {
             ),
             None => String::new(),
         };
-        let model = resolve_model(
-            input.model.as_deref(),
-            def.model.as_deref(),
-            &self.parent_model,
-        );
         let child_agent_id = safe_id(&format!("{}-{}", self.parent_agent_id, def.name));
         let failed = |what: String| format!("{what}{charged}{refunded}");
         let scratch = match Scratch::new() {
@@ -4175,6 +4179,67 @@ pub(crate) mod tests {
             "{tail}"
         );
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    /// chela#157 (110.3): a per-call or definition `model` on another provider or credential
+    /// set than the parent's (`claude-sonnet-5`, anthropic) is refused before the admit and the
+    /// spawn, logged once; the refusal names the model, never a credential.
+    #[test]
+    fn cross_provider_model_is_refused_before_spawn() {
+        let f = Fixture::new("x-provider", &writes("x"));
+        let call = |model: &str| {
+            format!(
+                r#"{{"subagent_type":"rev","description":"d","prompt":"look","model":"{model}"}}"#
+            )
+        };
+        let refused = |call: &str, model: &str, route: &str| {
+            let ctx = f.ctx();
+            let (error, lines) = refusal_with_log(&ctx, || run_err(&ctx, call));
+            let want = format!(
+                "subagent model \"{model}\" runs on provider {route}, not the parent's provider anthropic"
+            );
+            assert!(error.starts_with(&want), "{error}");
+            assert!(
+                !error.contains("KEY") && !error.contains("TOKEN"),
+                "{error}"
+            );
+            logged_once(&error, &lines);
+            assert!(!f.dir.join("argv").exists(), "{model}: the child ran");
+        };
+        for (model, route) in [
+            ("chatgpt-codex/gpt-6.2-sol", "codex"),
+            ("agent/claude-opus-4-6", "agent"),
+            ("chela/glm-5.3", "zai"),
+            ("gpt-5.5", "openai"),
+            ("opencode/deepseek-v4", "opencode"),
+        ] {
+            refused(&call(model), model, route);
+        }
+        // A definition's own `model:` is held to the same rule.
+        std::fs::write(
+            f.dir.join("proj/.claude/agents/far.md"),
+            "---\nname: far\ndescription: d\nmodel: grok-sub/grok-4.7\n---\nx",
+        )
+        .expect("def");
+        let mut ctx = f.ctx();
+        ctx.registry = AgentRegistry::discover(&f.dir.join("proj"), None);
+        let far = r#"{"subagent_type":"far","description":"d","prompt":"look"}"#;
+        let (error, _) = refusal_with_log(&ctx, || run_err(&ctx, far));
+        assert!(
+            error.starts_with("subagent model \"grok-sub/grok-4.7\" runs on provider grok"),
+            "{error}"
+        );
+        assert!(!f.dir.join("argv").exists(), "the definition's child ran");
+    }
+
+    /// chela#157 (110.3): a full id on the parent's own provider still starts the child with it.
+    #[test]
+    fn same_provider_model_starts_the_child() {
+        let f = Fixture::new("same-provider", &writes("x"));
+        let call =
+            r#"{"subagent_type":"rev","description":"d","prompt":"look","model":"claude-opus-5"}"#;
+        f.ctx().run_blocking("toolu_same", call).expect("ok");
+        assert!(f.argv().contains("--model claude-opus-5"), "{}", f.argv());
     }
 
     #[test]

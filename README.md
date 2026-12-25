@@ -567,6 +567,22 @@ other rendered keys; without them it refuses to start, before any tool or model 
 agent tool` and exit 10. With no credential at all, such a start fails earlier with exit 3
 (`provider_auth`). Unset it to run chela normally.
 
+A subagent is never launched with `--mcp` or `--recall`, and a caller cannot add them: each
+starts servers (operator-configured commands), and `--mcp NAME` would start even an
+`autoload: false` server the parent never started. The child's MCP tools are bounded by the
+`--tools` list it is given, which holds only the parent's. An `agent` tool `model` (per call or
+from a definition's `model:`) must run on the parent's provider and credential set: the `agent/`
+bridge, `anthropic`, `codex`, `openai`, `zai`, `grok`, `deepseek` and `opencode` are separate.
+Any other model is refused before the child starts, with an error that names the model and both
+providers but no credential (chela#157).
+
+ภาษาไทย — ซับเอเจนต์ไม่ได้รับ `--mcp` หรือ `--recall` และผู้เรียกใส่เพิ่มเองไม่ได้ เพราะทั้งสองสั่งให้เริ่ม
+server (คำสั่งที่ operator ตั้งไว้) และ `--mcp NAME` จะเริ่มได้แม้ server ที่ตั้ง `autoload: false` ซึ่งพาเรนต์ไม่ได้เริ่ม
+เครื่องมือ MCP ของซับเอเจนต์ถูกจำกัดด้วยรายการ `--tools` ที่ได้รับ ซึ่งมีเฉพาะของพาเรนต์ ส่วน `model` ของเครื่องมือ
+`agent` (ต่อการเรียก หรือจาก `model:` ใน definition) ต้องใช้ provider และชุด credential เดียวกับพาเรนต์ โดย bridge
+`agent/`, `anthropic`, `codex`, `openai`, `zai`, `grok`, `deepseek` และ `opencode` นับเป็นคนละชุด model อื่นจะถูกปฏิเสธ
+ก่อนเริ่มซับเอเจนต์ ข้อความ error ระบุชื่อ model และ provider ทั้งสองฝั่ง แต่ไม่ระบุ credential ใดๆ (chela#157)
+
 ## Read-only review pass (chela#747)
 
 A one-shot run that can read the workspace (plus the trusted roots below) through its tools, with no write tools, no shell and no MCP. The model's prompt also carries project context chela loads itself (see the last bullet):

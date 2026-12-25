@@ -1,0 +1,4 @@
+# chela#157 items 110.1a and 110.3: the documented `--mcp` denial for the child (capability.rs doc comment), and the subagent model provider/credential route check (agent_defs.rs `check_model_route`, its call before the admit in subagent.rs). Measured with scripts/loc-gate.sh on base 5224e70b plus this change: chela-kernel 22125 to 22130, chela-tools 27637 to 27656.
+[budgets]
+chela-kernel = 5
+chela-tools = 19
