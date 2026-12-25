@@ -474,7 +474,6 @@ fn main() {
 /// #469: the work panel's reads: chela's work folder, and the chela resolved for it at start-up.
 fn work_reads(mode: &Mode, name: &str, path: Option<std::ffi::OsString>) -> ledger::Reads {
     let mut work = ledger::Reads::default();
-    work.act_for = ledger::ACT_FOR;
     if let Mode::Live(extra) = mode {
         work.dir = last_value(extra, "--cwd").map(PathBuf::from);
     }
@@ -585,6 +584,7 @@ fn apply_msg(app: &mut App, msg: Msg, width: u16) {
 /// for the exit paths). A live reader gone without its `Closed` (it panicked) closes the
 /// session once; a replay ends by disconnecting, which is normal.
 fn drain(app: &mut App, rx: &Receiver<Msg>, width: u16, cap: Option<usize>) {
+    app.live.work.poll().iter().for_each(|ran| notice(app, ran)); // #470: what an action did
     let mut applied = 0;
     while cap.is_none_or(|cap| applied < cap) {
         match rx.try_recv() {
@@ -611,7 +611,6 @@ fn event_loop(
     while !app.quit {
         let width = terminal.size()?.width;
         drain(app, rx, width, Some(500));
-        app.live.work.poll().iter().for_each(|ran| notice(app, ran)); // #470: what an action did
         flush(terminal, app)?;
         if last_tick.elapsed() >= Duration::from_millis(100) {
             app.tick += 1;
@@ -7498,9 +7497,11 @@ mod panel_tests {
         on_key(KeyEvent::new(code, with), app, Some(&mut Vec::new())).unwrap();
     }
 
-    /// What the event loop does each turn for the work panel, until nothing is in flight.
+    /// What the event loop does each turn for the work panel (its `drain`, here with no
+    /// message), until nothing is in flight.
     #[cfg(unix)]
     fn settle(app: &mut App) {
+        let (_tx, rx) = std::sync::mpsc::channel();
         let end = Instant::now() + Duration::from_secs(20);
         let busy = |app: &App| {
             let reading = app.live.work.tabs.iter().any(|tab| tab.reading.is_some());
@@ -7510,7 +7511,7 @@ mod panel_tests {
             assert!(Instant::now() < end, "it never ended");
             std::thread::sleep(Duration::from_millis(5));
             app.last_notice = None; // as a frame does
-            app.live.work.poll().iter().for_each(|ran| notice(app, ran));
+            drain(app, &rx, 100, Some(0));
         }
     }
 
