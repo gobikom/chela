@@ -189,14 +189,20 @@ the mtime of `<common>/worktrees/<name>/HEAD`). This stops an untrusted repo tha
 or unpacked at the path of a stale registration (a worktree dir deleted without
 `git worktree prune`) from getting the grant. Known limits of that check: **(I1)** a
 directory that existed before the registration and is then moved (`mv`) onto the stale path
-keeps its old ctime and passes; **(M1)** any git command in the main repo that rewrites the
-stale registration's `HEAD` (for example `git branch -m`) refreshes it, so a later gitfile
-passes again. Both need either an attacker-prepared tree at a predicted path or an action by
-you in the main repo, and either one gives read-only access to the repository's git data.
-To avoid the grant: run chela in a separate clone (where `.git` is a directory, not a
-gitfile) instead of a linked worktree; remove worktrees with `git worktree remove`, or run
-`git worktree prune` after deleting a worktree dir, so no stale registration is left; and
-check `git worktree list` before putting a repo you do not trust at a path that was once a
+keeps its old ctime and passes (this needs an attacker-prepared tree at a predicted path);
+**(M1)** a gitfile already planted at the stale path passes once a git command in the main
+repo rewrites that registration's `HEAD`, for example `git branch -m` on the branch the
+stale worktree had checked out (renaming any other branch does not touch it). M1 needs both
+a planted tree and that action by you in the main repo. A gitfile written after the refresh
+still fails, because its ctime is later than the new `HEAD` mtime. Either limit gives
+read-only access to the repository's git data. To avoid the grant, run chela in a separate
+clone (where `.git` is a directory, not a gitfile) instead of a linked worktree. To avoid
+the stale-registration risk: remove worktrees with `git worktree remove`; `git worktree
+prune` drops only registrations that are both unlocked and missing, so a **locked**
+worktree survives it (and `git worktree list` marks it `locked`, not `prunable`). Run
+`git worktree unlock <path>` first and then prune or remove it (plain `git worktree remove`
+also refuses a locked worktree; `git worktree remove -f -f <path>` overrides the lock); and check
+`git worktree list` before putting a repo you do not trust at a path that was once a
 worktree.
 
 ภาษาไทย — สิทธิ์อ่าน git ของ linked worktree นี้ให้อัตโนมัติ ไม่มีสวิตช์เปิด/ปิด (chela#363):
@@ -207,12 +213,17 @@ branch อื่นและ worktree อื่น) แต่เขียนอ�
 `<common>/worktrees/<name>/HEAD` เพื่อกัน repo ที่ไม่น่าไว้ใจซึ่งถูก clone หรือแตกไฟล์ลงที่ path
 ของ registration ค้าง (ลบโฟลเดอร์ worktree โดยไม่รัน `git worktree prune`) ข้อจำกัดที่รู้อยู่:
 **(I1)** โฟลเดอร์ที่มีอยู่ก่อน registration แล้วถูก `mv` มาวางที่ path นั้น ctime เดิมติดมาด้วย
-จึงผ่านการตรวจ; **(M1)** คำสั่ง git ใน repo หลักที่เขียน `HEAD` ของ registration ค้างใหม่ (เช่น
-`git branch -m`) ทำให้ gitfile ที่มาทีหลังผ่านได้อีก ทั้งสองกรณีต้องมีโฟลเดอร์ที่ผู้โจมตีเตรียมไว้ที่
-path ที่เดาได้ หรือต้องมีการกระทำของผู้ใช้ใน repo หลัก และผลคืออ่าน git data ได้อย่างเดียว
-วิธีเลี่ยง: ใช้ clone แยก (ที่ `.git` เป็นโฟลเดอร์ ไม่ใช่ gitfile) แทน linked worktree; ลบ worktree
-ด้วย `git worktree remove` หรือรัน `git worktree prune` หลังลบโฟลเดอร์ worktree เพื่อไม่ให้เหลือ
-registration ค้าง; และดู `git worktree list` ก่อนวาง repo ที่ไม่น่าไว้ใจลงใน path ที่เคยเป็น worktree
+จึงผ่านการตรวจ (ต้องมีโฟลเดอร์ที่ผู้โจมตีเตรียมไว้ที่ path ที่เดาได้); **(M1)** gitfile ที่ถูกวางไว้ที่ path
+ค้างอยู่ก่อนแล้วจะผ่าน เมื่อคำสั่ง git ใน repo หลักเขียน `HEAD` ของ registration นั้นใหม่ เช่น
+`git branch -m` กับ branch ที่ worktree ค้างนั้น checkout อยู่ (เปลี่ยนชื่อ branch อื่นไม่กระทบ) M1
+ต้องมีทั้งโฟลเดอร์ที่ถูกวางไว้และการกระทำของผู้ใช้ใน repo หลัก ส่วน gitfile ที่เขียนหลังจากนั้นยังไม่ผ่าน
+เพราะ ctime ใหม่กว่า mtime ของ `HEAD` ใหม่ ผลของทั้งสองกรณีคืออ่าน git data ได้อย่างเดียว
+วิธีเลี่ยงสิทธิ์นี้: ใช้ clone แยก (ที่ `.git` เป็นโฟลเดอร์ ไม่ใช่ gitfile) แทน linked worktree
+วิธีเลี่ยงความเสี่ยงจาก registration ค้าง: ลบ worktree ด้วย `git worktree remove`; `git worktree prune`
+ลบเฉพาะ registration ที่ไม่ได้ lock และโฟลเดอร์หายไปแล้ว worktree ที่ **lock** อยู่จะรอด prune (และ
+`git worktree list` แสดงเป็น `locked` ไม่ใช่ `prunable`) ให้รัน `git worktree unlock <path>` ก่อน แล้วจึง
+prune หรือ remove (`git worktree remove` แบบปกติก็ปฏิเสธ worktree ที่ lock อยู่เช่นกัน
+`git worktree remove -f -f <path>` ข้าม lock ได้); และดู `git worktree list` ก่อนวาง repo ที่ไม่น่าไว้ใจลงใน path ที่เคยเป็น worktree
 
 `--trusted-path` roots (and the default `~/.task-state`) are readable and editable by every
 file tool (`read_file`, `read_files`, `edit_file`, `grep_search`, `glob_search`,

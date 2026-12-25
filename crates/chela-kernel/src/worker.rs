@@ -949,6 +949,14 @@ mod tests {
         clock.set(5);
     }
 
+    /// 157-160.3a boundary: even a 1 ms rewind panics.
+    #[test]
+    #[should_panic(expected = "FakeCadence::set: time would move backwards (125 ms -> 124 ms)")]
+    fn fake_cadence_set_one_ms_back_panics() {
+        let clock = FakeCadence::new(125);
+        clock.set(124);
+    }
+
     #[test]
     fn clock_seams_are_send_and_sync() {
         fn assert_clock<T: CadenceClock + Send + Sync>() {}
