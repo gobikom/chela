@@ -5592,18 +5592,19 @@ fn bash_refused(policy_choice: PolicyChoice, ctx: &PolicyContext) -> bool {
 
 /// chela#510: `process_start.bash`: `off` when the policy refuses commands and no override
 /// names that rule, else `confined` or `unconfined` by the same `confinement_active` the policy
-/// was given. Computed from the decision itself, so a client never rebuilds the rule. Under
-/// `--approval-channel` no override lifts the refusal (a denial from any layer stays a denial on
-/// the approval path), the same as `bash_unavailable_notice` says, so the fact and the notice
-/// cannot disagree.
+/// was given. Computed from the decision itself, so a client never rebuilds the rule. On the
+/// approval path (`attended`: `--approval-channel`, or the child of an attended parent, which
+/// runs under a gate that refuses) no override lifts the refusal (a denial from any layer stays
+/// a denial there), the same as `bash_unavailable_notice` says, so the fact and the notice
+/// cannot disagree, and the fact is the decision the child's command gate takes.
 fn bash_fact(
     policy_choice: PolicyChoice,
     ctx: &PolicyContext,
     override_named: bool,
-    approval_channel: bool,
+    attended: bool,
 ) -> &'static str {
     match (
-        bash_refused(policy_choice, ctx) && !(override_named && !approval_channel),
+        bash_refused(policy_choice, ctx) && !(override_named && !attended),
         ctx.confinement_active,
     ) {
         (true, _) => "off",
@@ -7118,7 +7119,7 @@ fn build_runtime_with_emitter(
                 policy_choice,
                 &policy_context,
                 override_named,
-                options.approval_channel,
+                options.approval_channel || options.approval_parent_tools.is_some(),
             )
         }),
     };

@@ -2304,6 +2304,23 @@ fn process_start_bash_is_off_under_the_approval_channel_with_an_override() {
     assert_eq!(start["bash_override"], true, "{start}");
 }
 
+/// chela#512: the child of an attended parent (`--approval-parent-tools`) runs under a gate that
+/// refuses and applies no override, so its `bash` is `off` with an override too, not `unconfined`.
+#[test]
+fn process_start_bash_is_off_for_a_child_of_an_attended_parent_with_an_override() {
+    let over = Some(("CHELA_POLICY_OVERRIDE", "headless.bash-capability"));
+    let events = idle_session_in(
+        MODEL,
+        Some("ANTHROPIC_API_KEY"),
+        true,
+        &["--approval-parent-tools", ""],
+        over,
+        "cwd",
+    );
+    let start = start_of(&events);
+    assert_eq!(start["bash"], "off", "{start}");
+}
+
 /// chela#466: text from definition files, on the wire of a one-shot run. A name with a key shape
 /// (the same patterns as for a description) is not listed; a description is one clean line, redacted
 /// and at most 200 characters; no definition file path or body.
