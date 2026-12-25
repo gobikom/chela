@@ -655,6 +655,7 @@ fn summarise<C: ApiClient>(
         system_prompt: vec![SUMMARY_SYSTEM.to_string()],
         task_state: None,
         ledger_block: None,
+        turn_skill: None,
         messages: vec![ConversationMessage::user_text(user_message)],
     };
     let (events, provider_finished) = match client.stream(request) {

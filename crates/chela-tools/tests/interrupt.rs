@@ -280,6 +280,7 @@ fn interrupt_drops_a_stalled_provider_stream_at_once() {
         system_prompt: vec!["interrupt test".to_string()],
         task_state: None,
         ledger_block: None,
+        turn_skill: None,
         messages: vec![ConversationMessage::user_text("hello")],
     });
     let elapsed = start.elapsed();
@@ -398,6 +399,7 @@ fn truncated_stream_retry_counts_as_its_own_call() {
             system_prompt: vec!["truncation test".to_string()],
             task_state: None,
             ledger_block: None,
+            turn_skill: None,
             messages: vec![ConversationMessage::user_text("hello")],
         });
         canceller.join().expect("canceller");
@@ -443,6 +445,7 @@ fn interrupt_counts_an_issued_request(
         system_prompt: vec!["interrupt test".to_string()],
         task_state: None,
         ledger_block: None,
+        turn_skill: None,
         messages: vec![ConversationMessage::user_text("hello")],
     };
     let canceller = {
@@ -539,6 +542,7 @@ fn hello() -> ApiRequest {
         system_prompt: vec!["provider test".to_string()],
         task_state: None,
         ledger_block: None,
+        turn_skill: None,
         messages: vec![ConversationMessage::user_text("hello")],
     }
 }
@@ -788,6 +792,7 @@ fn agent_interrupt_counts_only_after_the_user_message_was_sent() {
                 system_prompt: vec!["interrupt test".to_string()],
                 task_state: None,
                 ledger_block: None,
+                turn_skill: None,
                 messages: vec![ConversationMessage::user_text("hello")],
             });
             canceller.join().expect("canceller");
@@ -2969,6 +2974,230 @@ fn agent_synthetic_clean_eof_reads_every_text_of_the_message() {
             }
             assert!(msg.len() < 1024, "{mode}: unbounded ({} bytes)", msg.len());
         }
+    });
+}
+
+/// chela#536: the scope line and delimiters an `agent/` skill frame carries, as they appear
+/// inside the JSON user frame the fake `claude` logs (newlines are the two characters `\n`).
+const SKILL_SCOPE: &str = "[chela] The skill below applies to this message only. Skill instructions from earlier messages no longer apply unless loaded again.";
+
+fn skill_block_json(skill: &str) -> String {
+    format!("{SKILL_SCOPE}\\n<skill_context>\\n{skill}\\n</skill_context>")
+}
+
+/// A fake `claude` that logs `SPAWN <argv>` per start and `USER <frame>` per user frame.
+/// A frame whose text holds `DIE` ends the process once (a marker file remembers it), after
+/// an unreadable stdout line. That read error is transient, so the kernel retries. The
+/// failure is an event, not a timing race.
+fn skill_fake_claude(dir: &std::path::Path, log: &std::path::Path) -> PathBuf {
+    let reply = sdk_frames(
+        &[(
+            "a1",
+            "claude-sonnet-5-5",
+            r#"{"input_tokens":10,"output_tokens":2}"#,
+        )],
+        "",
+    );
+    let script = r#"#!/bin/sh
+printf 'SPAWN %s\n' "$*" >> LOG
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*) INIT ;;
+    *'"type":"user"'*)
+      printf 'USER %s\n' "$line" >> LOG
+      case "$line" in
+        *DIE*) if [ ! -e 'LOG.died' ]; then : > 'LOG.died'; ERR; exit 1; fi ;;
+      esac
+      TURN ;;
+  esac
+done
+"#
+    .replace("LOG", &log.display().to_string())
+    .replace("ERR", r"printf '\377\n'")
+    .replace("INIT", INIT_OK)
+    .replace("TURN", &reply);
+    let fake = dir.join("claude");
+    exec_support::write_executable(&fake, script);
+    fake
+}
+
+/// The logged frames: the user frames, and the text of every spawn (argv, the system prompt).
+fn skill_log(log: &std::path::Path) -> (Vec<String>, String) {
+    let text = std::fs::read_to_string(log).expect("frames log");
+    let users = text
+        .lines()
+        .filter(|l| l.starts_with("USER "))
+        .map(str::to_owned)
+        .collect();
+    let spawns = text
+        .lines()
+        .filter(|l| !l.starts_with("USER "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (users, spawns)
+}
+
+fn skill_runtime(
+    fake: &std::path::Path,
+    max_retries: u32,
+) -> ConversationRuntime<ActiveModel, ChelaToolExecutor> {
+    ConversationRuntime::new(
+        Session::new(),
+        ActiveModel(agent_client(fake)),
+        ChelaToolExecutor::new(),
+        PermissionPolicy::allow_all(),
+        vec!["provider test".to_string()],
+    )
+    .with_max_retries(max_retries)
+    .with_retry_backoff_base(0.0)
+}
+
+/// chela#536: a skill applies to exactly its own turn on the `agent/` path. One live fake
+/// `claude`: the spawn prompt never carries a skill, the skill's own turn carries it in the
+/// user frame as a scoped, delimited block, and the turn after it does not.
+#[test]
+fn agent_skill_rides_only_its_own_turn_user_frame() {
+    let (_lock, _token) = session_token();
+    with_fake_claude_dir("skill-turn", |dir| {
+        let log = dir.join("frames.log");
+        let fake = skill_fake_claude(dir, &log);
+        let mut runtime = skill_runtime(&fake, 0);
+        runtime
+            .run_turn_with_skill("first-input", "SKILLONE")
+            .expect("turn 1");
+        runtime.run_turn("second-input").expect("turn 2");
+        runtime
+            .run_turn_with_skill("third-input", "SKILLTHREE")
+            .expect("turn 3");
+
+        let (users, spawns) = skill_log(&log);
+        assert_eq!(users.len(), 3, "{users:?}");
+        assert_eq!(spawns.matches("SPAWN ").count(), 1, "one live subprocess");
+        assert!(!spawns.contains("SKILL"), "spawn prompt: {spawns}");
+        assert!(
+            users[0].contains(&format!(
+                "{}\\n\\nfirst-input",
+                skill_block_json("SKILLONE")
+            )),
+            "{}",
+            users[0]
+        );
+        assert!(!users[1].contains("SKILL"), "turn 2 frame: {}", users[1]);
+        assert!(
+            users[2].contains(&format!(
+                "{}\\n\\nthird-input",
+                skill_block_json("SKILLTHREE")
+            )),
+            "{}",
+            users[2]
+        );
+        assert!(!users[2].contains("SKILLONE"), "turn 3 frame: {}", users[2]);
+    });
+}
+
+/// chela#536: within one turn the skill goes to a live subprocess once (on the turn's first
+/// request), and again on the first frame after the subprocess was respawned mid-turn.
+#[test]
+fn agent_skill_is_sent_once_per_turn_and_again_after_a_respawn() {
+    let (_lock, _token) = session_token();
+    with_fake_claude_dir("skill-once", |dir| {
+        let log = dir.join("frames.log");
+        let fake = skill_fake_claude(dir, &log);
+        let mut client = agent_client(&fake);
+        let request = |text: &str, first_request: bool| ApiRequest {
+            turn_skill: Some(chela_kernel::TurnSkill {
+                text: "SKILLX".to_string(),
+                first_request,
+            }),
+            messages: vec![ConversationMessage::user_text(text)],
+            ..hello()
+        };
+        client.stream(request("m1", true)).expect("first request");
+        client.stream(request("m2", false)).expect("re-prompt");
+        client
+            .stream(request("DIE-m3", false))
+            .expect_err("the subprocess ends");
+        client.stream(request("m4", false)).expect("after respawn");
+        // A new turn with the same skill text starts with its own first request.
+        client.stream(request("m5", true)).expect("next turn");
+
+        let (users, spawns) = skill_log(&log);
+        assert_eq!(users.len(), 5, "{users:?}");
+        assert_eq!(spawns.matches("SPAWN ").count(), 2, "{spawns}");
+        assert!(!spawns.contains("SKILL"), "spawn prompts: {spawns}");
+        let carries = |frame: &String| frame.contains(&skill_block_json("SKILLX"));
+        let got: Vec<bool> = users.iter().map(carries).collect();
+        assert_eq!(got, [true, false, false, true, true], "{users:?}");
+    });
+}
+
+/// chela#536: failure exits on the real client. A failed skill turn then a plain turn: the
+/// respawn and its replayed frame hold no skill.
+#[test]
+fn agent_failed_skill_turn_leaves_no_skill_for_the_respawn() {
+    let (_lock, _token) = session_token();
+    with_fake_claude_dir("skill-failed", |dir| {
+        let log = dir.join("frames.log");
+        let fake = skill_fake_claude(dir, &log);
+        let mut runtime = skill_runtime(&fake, 0);
+        runtime
+            .run_turn_with_skill("DIE-one", "SKILLONE")
+            .expect_err("the subprocess ends without a reply");
+        runtime
+            .run_turn("two")
+            .expect("plain turn after the failure");
+
+        let (users, spawns) = skill_log(&log);
+        assert_eq!(spawns.matches("SPAWN ").count(), 2, "{spawns}");
+        assert!(!spawns.contains("SKILL"), "spawn prompts: {spawns}");
+        assert_eq!(users.len(), 2, "{users:?}");
+        assert!(
+            users[0].contains(&skill_block_json("SKILLONE")),
+            "{}",
+            users[0]
+        );
+        assert!(!users[1].contains("SKILL"), "replayed frame: {}", users[1]);
+    });
+}
+
+/// chela#536: a skill turn that respawns mid-turn (failed attempt, retry). The frame to the
+/// new subprocess reads replay block, scoped skill block, user input, in that order.
+#[test]
+fn agent_skill_turn_that_respawns_sends_replay_then_skill_then_input() {
+    let (_lock, _token) = session_token();
+    with_fake_claude_dir("skill-respawn", |dir| {
+        let log = dir.join("frames.log");
+        let fake = skill_fake_claude(dir, &log);
+        let mut runtime = skill_runtime(&fake, 1);
+        runtime.run_turn("one").expect("plain turn");
+        runtime
+            .run_turn_with_skill("DIE-two", "SKILLTWO")
+            .expect("the retry after the respawn succeeds");
+
+        let (users, spawns) = skill_log(&log);
+        assert_eq!(spawns.matches("SPAWN ").count(), 2, "{spawns}");
+        assert!(!spawns.contains("SKILL"), "spawn prompts: {spawns}");
+        assert_eq!(users.len(), 3, "{users:?}");
+        assert!(!users[0].contains("SKILL"), "{}", users[0]);
+        // The attempt that died carried the skill (a live subprocess, first request).
+        assert!(
+            users[1].contains(&format!("{}\\n\\nDIE-two", skill_block_json("SKILLTWO"))),
+            "{}",
+            users[1]
+        );
+        // The retry's frame: replay first, then the scoped skill, then the input.
+        let frame = &users[2];
+        let replay_end = frame.find("</prior_conversation>").expect("replay block");
+        let skill_at = frame.find(SKILL_SCOPE).expect("scope line");
+        assert!(frame.contains("<prior_conversation>"), "{frame}");
+        assert!(
+            frame.contains(&format!(
+                "</prior_conversation>\\n\\n{}\\n\\nDIE-two",
+                skill_block_json("SKILLTWO")
+            )),
+            "{frame}"
+        );
+        assert!(replay_end < skill_at, "{frame}");
     });
 }
 

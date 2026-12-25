@@ -92,6 +92,7 @@ async fn run(label: &str, before_init: &[&str], after_user: &[&str]) -> Vec<Valu
         system_prompt: vec![],
         task_state: None,
         ledger_block: None,
+        turn_skill: None,
         messages: vec![ConversationMessage::user_text("hi")],
     };
     // Short bound: unfixed code waits ~30 s for the init response, so fail fast instead.

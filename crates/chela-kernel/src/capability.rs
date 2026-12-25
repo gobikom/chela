@@ -93,6 +93,11 @@ const SCRUBBED_ENV: [&str; 6] = [
 /// The flags a caller may pass, each with one value: exactly what the live `agent` launch
 /// passes besides the rendered ones (chela-tools subagent.rs `run_parsed_if`). Any other token is
 /// refused, so a capability flag the child parser accepts cannot be smuggled in.
+///
+/// `--mcp` (and `--recall`) stay refused, and `render` never emits them (chela#157 110.1a,
+/// operator decision): each starts servers, that is runs operator-configured commands, and
+/// `--mcp NAME` starts even an `autoload: false` server the parent never started. The child's
+/// MCP tools are already bounded by the rendered `--tools`, which holds only the parent's.
 const ALLOWED_CHILD_FLAGS: [&str; 4] = [
     "--prompt-file",
     "--result",
@@ -3174,7 +3179,10 @@ mod tests {
             "--run-budget",
             "a run token budget (not the task cap; not passed by the live launch)",
         ),
-        ("--mcp --recall", "starts MCP or memory servers"),
+        (
+            "--mcp --recall",
+            "starts MCP or memory servers (chela#157 110.1a: kept denied, see ALLOWED_CHILD_FLAGS)",
+        ),
         ("--session-dir", "moves the session store"),
         ("--detach", "outlives the parent"),
         ("--approval-channel", "changes the approval gate"),
@@ -3278,6 +3286,28 @@ mod tests {
             (calls, err.to_string().as_str()),
             (1, "spawn failed: reached")
         );
+    }
+
+    /// chela#157 (110.1a, operator decision): `--mcp` and `--recall` are named here, not only
+    /// through the denied table, so moving them out of it and into the allowed list fails.
+    #[test]
+    fn mcp_and_recall_stay_refused_for_the_child() {
+        for flag in ["--mcp", "--recall"] {
+            for args in [
+                &[flag, "none"][..],
+                &[flag, "srv"],
+                &["--model", "m", flag, "x"],
+            ] {
+                let err = refused(launch(None, vec![]), request(args));
+                assert!(
+                    matches!(&err, SpawnError::UnlistedFlag(f) if f == flag),
+                    "{args:?}: {err}"
+                );
+            }
+            assert!(!ALLOWED_CHILD_FLAGS.contains(&flag), "{flag}");
+            let argv = launch(None, vec![]).argv().to_vec();
+            assert!(!argv.iter().any(|a| a == flag), "{argv:?}");
+        }
     }
 
     #[test]

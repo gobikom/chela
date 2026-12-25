@@ -172,7 +172,7 @@ fn lines(rows: Vec<Row>, selected: usize, width: usize, height: usize) -> Vec<Li
 
 /// Draws the panel over `area`: the tabs on the top border, a non-empty draft named on the
 /// bottom one, a red row for allow-all or an unconfined override, then the rows. Returns the footer's
-/// count (`3 of 14`).
+/// count (`3 of 14`). #547: approve's question may put that red row on the top border, see there.
 pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Rect) -> String {
     let dim = events::dim();
     let on = events::fg(Color::Cyan).add_modifier(Modifier::BOLD);
@@ -186,17 +186,17 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
     }
     // The last tab, chosen, does not touch the border.
     title.push((" ".repeat(panel.tab / (TABS.len() - 1)), dim));
-    let mut block = Block::bordered()
-        .border_style(events::fg(Color::Cyan))
-        .title(Line::from(fit_spans(title, width)));
+    let mut block = Block::bordered().border_style(events::fg(Color::Cyan));
     if !draft.is_empty() {
         let kept = format!(" draft kept: {} ", shown(draft));
         block = block.title_bottom(Line::from(fit_spans(vec![(kept, dim)], width)));
     }
     let mut out: Vec<Line> = Vec::new();
-    if !live.unconfined.is_empty() {
-        let mark = format!("{} {}", events::glyph("⚠", "!"), live.unconfined);
-        out.push(fit_spans(vec![(mark, events::fg(Color::Red))], width).into());
+    let mark = format!("{} {}", events::glyph("⚠", "!"), live.unconfined);
+    let mark = vec![(mark, events::fg(Color::Red))];
+    let red_row = !live.unconfined.is_empty();
+    if red_row {
+        out.push(fit_spans(mark.clone(), width).into());
     }
     let rows = panel.rows(live);
     let count = format!("{} of {}", rows.len().min(panel.selected + 1), rows.len());
@@ -242,7 +242,13 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
             None => (ask, why, tone) = (vec![], format!("reading the request of #{id}"), dim),
         }
         let wide = |row: &(String, _)| cells(&row.0).max(cells(crate::Y_RUNS) + 10) <= width;
-        let whole = !ask.is_empty() && ask.iter().all(wide) && out.len() + ask.len() <= high;
+        let fits = |used| !ask.is_empty() && ask.iter().all(wide) && used + ask.len() <= high;
+        // #547: a question one row too long under the red row (`out[0]`) is asked with that row,
+        // whole, on the top border in place of the tabs.
+        if red_row && !fits(out.len()) && cells(&mark[0].0) <= width && fits(out.len() - 1) {
+            (title, _) = (mark, out.remove(0));
+        }
+        let whole = fits(out.len());
         asks.2 = asks.2.filter(|_| whole).or(whole.then(Instant::now));
         last = if whole { ask } else { vec![(why, tone)] };
     }
@@ -250,6 +256,7 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
     out.extend(lines(rows, panel.selected, width, room));
     let fit = |row| Line::from(fit_spans(vec![row], width));
     out.extend(last.into_iter().map(fit));
+    let block = block.title(Line::from(fit_spans(title, width)));
     f.render_widget(Paragraph::new(out).block(block), area);
     count
 }

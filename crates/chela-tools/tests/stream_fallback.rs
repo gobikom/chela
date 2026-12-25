@@ -362,6 +362,7 @@ fn one_turn_request() -> ApiRequest {
         system_prompt: vec!["integration".to_string()],
         task_state: None,
         ledger_block: None,
+        turn_skill: None,
         messages: vec![ConversationMessage::user_text("read the greeting")],
     }
 }
