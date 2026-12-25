@@ -336,6 +336,8 @@ fn llm_decide_if(
     cmd.arg("--prompt-file").arg(&prompt_path);
     cmd.arg("--profile").arg("orchestrate");
     cmd.arg("--result").arg(&result_path);
+    // chela#157 item 248: it reads untrusted output, so it is a child: allowlisted MCP only.
+    cmd.env(chela_policy::child_env::MCP_CHILD_ENV, "1");
 
     for arg in passthrough_without(passthrough, &["--profile", "--recall"]) {
         cmd.arg(arg);
@@ -1178,6 +1180,34 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
             .collect();
         assert!(left.is_empty(), "decision dir left behind: {left:?}");
+    }
+
+    /// chela#157 item 248: the decision process reads untrusted worker output, so it is spawned
+    /// as a child (`CHELA_MCP_CHILD=1`) and starts only allowlisted MCP servers. Red on base.
+    #[cfg(unix)]
+    #[test]
+    fn llm_decide_spawns_the_decision_process_as_an_mcp_child() {
+        let root = std::env::temp_dir().join(format!("chela-f248-orch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (fake, seen) = (root.join("fake-chela"), root.join("seen"));
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' \"${{CHELA_MCP_CHILD-unset}}\" > '{}'\n",
+            seen.display()
+        );
+        crate::test_support::write_executable(&fake, script);
+        let task = Task {
+            dedupe_id: "f248".to_string(),
+            worker_task_id: "w".to_string(),
+            prompt: "fix the build".to_string(),
+            completed: false,
+            line_number: 1,
+        };
+        let decision = llm_decide(&fake, Some(&failed_worker_result()), &task, &[]);
+        let seen = std::fs::read_to_string(&seen).expect("the decision process ran");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(decision, Decision::Abort, "the fake writes no result");
+        assert_eq!(seen, "1");
     }
 
     /// chela#469: the decision result dir is created fresh (never adopted), 0700, under an

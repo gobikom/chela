@@ -340,6 +340,35 @@ fn select_mcp_servers(
     }
 }
 
+/// chela#157 item 248: a supervised child: a sub-agent (`CHELA_SUBAGENT`), a ledger worker
+/// (`ledger-` parent call id) or an orchestrate/supervise worker (`CHELA_MCP_CHILD`).
+fn mcp_child_process(subagent: bool) -> bool {
+    subagent
+        || parent_call_id().is_some_and(|id| id.starts_with(chela_kernel::LEDGER_CALL_ID_PREFIX))
+        || std::env::var_os(chela_policy::child_env::MCP_CHILD_ENV).is_some()
+}
+
+/// chela#157 item 248: the MCP servers this process may start by ANY path (`--mcp`, autoload,
+/// `memory_servers`, `--recall`): all of them for the operator's own session, only those with
+/// `allow_in_children: true` in a supervised child.
+fn process_mcp_servers(
+    all: &std::collections::HashMap<String, chela_kernel::config::McpServerEntry>,
+    child: bool,
+) -> std::collections::HashMap<String, chela_kernel::config::McpServerEntry> {
+    let (kept, mut skipped): (Vec<_>, Vec<_>) = (all.iter())
+        .map(|(name, entry)| (name.clone(), entry.clone()))
+        .partition(|(_, entry)| !child || entry.allow_in_children);
+    skipped.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if !skipped.is_empty() {
+        let names: Vec<&str> = skipped.iter().map(|(name, _)| name.as_str()).collect();
+        eprintln!(
+            "[mcp] child: skipped (no allow_in_children): {}",
+            names.join(", ")
+        );
+    }
+    kept.into_iter().collect()
+}
+
 /// Close every fd >= 3 inherited from the parent (chela#832) — the literal
 /// first thing this process does, before tokio, logging or anything else
 /// opens one of its own. As of this PR nothing tells chela to keep a
@@ -4600,8 +4629,17 @@ fn subagent_ceiling(
             options.trusted_paths.len()
         ));
     }
+    // chela#157 item 248: a child is offered an `mcp__<server>__*` tool only from a server with
+    // `allow_in_children: true`; every other MCP-shaped name is dropped.
+    let child_tool = |tool: &String| {
+        tool.strip_prefix("mcp__").is_none_or(|rest| {
+            rest.split_once("__")
+                .and_then(|(server, _)| config.mcp_servers().get(server))
+                .is_some_and(|entry| entry.allow_in_children)
+        })
+    };
     let caps = chela_kernel::capability::Capabilities {
-        tools: allowed.clone(),
+        tools: allowed.iter().filter(|t| child_tool(t)).cloned().collect(),
         policy: [PolicyLevel::AllowAll, PolicyLevel::Headless]
             [usize::from(policy == PolicyChoice::Headless)],
         policy_explicit: options.policy.is_some(),
@@ -6716,7 +6754,8 @@ fn build_runtime_with_emitter(
     }
 
     // MCP server startup
-    let all_mcp_servers = config.mcp_servers();
+    // chela#157 item 248: the one filtered map both startup paths below read.
+    let all_mcp_servers = &process_mcp_servers(config.mcp_servers(), mcp_child_process(subagent));
     let mcp_servers = select_mcp_servers(all_mcp_servers, options.mcp_allowlist.as_deref());
     let mcp_servers = &mcp_servers;
     let mut mcp_server_count: usize = 0;
@@ -25131,6 +25170,7 @@ truncated-stream gap"
             cwd: None,
             timeout_secs: None,
             autoload,
+            allow_in_children: false,
         }
     }
 
@@ -25177,6 +25217,37 @@ truncated-stream gap"
         assert_eq!(selected.len(), 1);
         assert!(selected.contains_key("real"));
         assert!(!selected.contains_key("bogus"));
+    }
+
+    /// chela#157 item 248: a supervised child starts only servers with `allow_in_children: true`,
+    /// whatever autoload or `--mcp` say; the parent is unchanged. Red on base: the child's
+    /// startup selection had every server.
+    #[test]
+    fn f248_child_starts_only_allowlisted_mcp_servers() {
+        let mut config = chela_kernel::ChelaConfig::defaults_in("/tmp/chela-config-test");
+        let servers = serde_json::json!({"mcp_servers": {
+            "codex": {"command": "codex", "args": ["mcp-server"]},
+            "fs": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem"]},
+            "kept": {"command": "npx", "args": ["-y", "@acme/docs"], "allow_in_children": true},
+            "off": {"command": "x", "autoload": false, "allow_in_children": true},
+            "no": {"command": "x", "allow_in_children": false},
+        }});
+        config
+            .apply_file(&servers, std::path::Path::new("config.json"))
+            .unwrap();
+        let names = |child: bool, list: Option<&[String]>| {
+            let all = super::process_mcp_servers(config.mcp_servers(), child);
+            let mut names: Vec<String> =
+                super::select_mcp_servers(&all, list).into_keys().collect();
+            names.sort_unstable();
+            names.join(",")
+        };
+        assert_eq!(names(true, None), "kept");
+        let list = ["codex", "off", "fs"].map(String::from);
+        assert_eq!(names(true, Some(&list)), "off");
+        // The parent: the operator's own config, unchanged.
+        assert_eq!(names(false, None), "codex,fs,kept,no");
+        assert_eq!(names(false, Some(&list)), "codex,fs,off");
     }
 
     fn pr3_store(name: &str) -> (std::path::PathBuf, chela_context::store::SessionStore) {
@@ -27191,6 +27262,59 @@ mod p3b1b_ceiling_tests {
             .unwrap();
             assert_eq!(rendered(c, &dump_script(&base), None), want);
         }
+    }
+
+    /// chela#157 item 248: a child's `--tools` carries an MCP tool only from a server with
+    /// `allow_in_children: true`; any other MCP-shaped name (unknown server, malformed) is
+    /// dropped and built-in tools are kept. Red on base: every `mcp__*` name was granted.
+    #[test]
+    fn f248_child_is_offered_only_allowlisted_mcp_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let mut config = config();
+        let servers = serde_json::json!({"mcp_servers": {
+            "codex": {"command": "codex", "args": ["mcp-server"]},
+            "fs": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem"]},
+            "kept": {"command": "npx", "args": ["-y", "@acme/docs"], "allow_in_children": true},
+            "kept-two": {"url": "https://example.test/mcp", "allow_in_children": true},
+        }});
+        config
+            .apply_file(&servers, Path::new("config.json"))
+            .unwrap();
+        let tools = set(&[
+            "bash",
+            "read_file",
+            "mcp__codex__codex",
+            "mcp__fs__read_file",
+            "mcp__kept__search",
+            "mcp__kept-two__fetch",
+            "mcp__kept",
+            "mcp__ghost__x",
+            "mcp__kept-tw__x",
+        ]);
+        let (gh, tmux) = (SandboxGh::default(), SandboxTmux::default());
+        let roots = confinement(&base, &[]);
+        let ceiling = subagent_ceiling(
+            &interactive(&[]),
+            &config,
+            &tools,
+            PolicyChoice::Headless,
+            &roots,
+            crate::LegacyRoots::Include,
+            &gh,
+            &tmux,
+            set(&[]),
+            None,
+            None,
+        )
+        .unwrap();
+        let argv = rendered(ceiling, &dump_script(&base), None);
+        let at = argv.iter().position(|a| a == "--tools").expect("--tools");
+        assert_eq!(
+            argv[at + 1],
+            "bash,mcp__kept-two__fetch,mcp__kept__search,read_file",
+            "{argv:?}"
+        );
     }
 
     // This guard recognizes same-line calls (method or UFCS), not split-line expressions.

@@ -111,6 +111,12 @@ pub const STARTUP_INJECTION_PREFIX: &str = "BASH_FUNC_";
 /// ledger child's own policy reads it; no hook, verify or MCP child inherits it (chela#240).
 pub const IRREVERSIBLE_GRANT_ENV: &str = "CHELA_IRREVERSIBLE_GRANT";
 
+/// chela#157 item 248: set by `chela orchestrate` (decision process) and `chela supervise`
+/// (worker links) on the chela children they spawn. Such a process, like a sub-agent or a
+/// ledger worker, starts only MCP servers with `allow_in_children: true`. Inherited, so a
+/// grandchild stays a child.
+pub const MCP_CHILD_ENV: &str = "CHELA_MCP_CHILD";
+
 /// The startup-injection variables present in this process's environment right now.
 #[must_use]
 pub fn startup_injection_keys() -> Vec<OsString> {
