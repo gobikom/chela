@@ -110,10 +110,9 @@ fn attachment_refuses_ascii_secret_in_bomless_utf16_after_the_sniff() {
 }
 
 /// chela#157 r546b I1 (the reviewer's case): a 1500-char configured value (> 514 bytes)
-/// in UTF-16LE across the attachment read limit (98 600 bytes of prefix, budget 100 000).
-/// The window past the cut must cover the value's UTF-16 length (2x its bytes), or the scan
-/// sees only a prefix and up to ~700 chars of it are inlined. The plain UTF-8 placement is
-/// the control. Mutant: `max_value_len` back to the plain length.
+/// in UTF-16LE/BE across the attachment read limit (98 600 bytes of prefix, budget
+/// 100 000). The value ends inside the read, so the NUL-aware scan sees all of it and the
+/// file is refused (before round 2, ~700 chars were inlined). Plain UTF-8 is the control.
 #[test]
 fn attachment_refuses_long_utf16_secret_across_the_read_limit() {
     let mut s = 0x2545_u64;
@@ -139,4 +138,91 @@ fn attachment_refuses_long_utf16_secret_across_the_read_limit() {
             "{name}"
         );
     }
+}
+
+/// chela#157 r546b2 (round 3): a 1500-char value in UTF-32LE/BE or padded with 7 NULs per
+/// char, at start offsets swept across the attachment read limit (budget 100 000). Either
+/// the scan refuses the file, or no 8-char piece of the value reaches the block once its
+/// NULs are removed. UTF-8 and UTF-16 are swept as well. Round 2 (a 2x window) inlined up to
+/// 700 (UTF-32) and 1100 (7 NULs) chars. Mutant: drop the non-NUL tail rule.
+#[test]
+fn attachment_hides_padded_long_secret_across_the_read_limit() {
+    let mut s = 0x2545_u64;
+    let long: String = (0..1500)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (b'a' + (s % 26) as u8) as char
+        })
+        .collect();
+    let utf32 = |be: bool| -> String {
+        let bytes: Vec<u8> = long
+            .chars()
+            .flat_map(|c| {
+                if be {
+                    (c as u32).to_be_bytes()
+                } else {
+                    (c as u32).to_le_bytes()
+                }
+            })
+            .collect();
+        String::from_utf8(bytes).expect("valid UTF-8")
+    };
+    let pad7: String = long
+        .chars()
+        .flat_map(|c| std::iter::once(c).chain(std::iter::repeat_n('\0', 7)))
+        .collect();
+    let encodings = [
+        ("utf8", long.clone()),
+        ("utf16le", utf16(&long, false)),
+        ("utf16be", utf16(&long, true)),
+        ("utf32le", utf32(false)),
+        ("utf32be", utf32(true)),
+        ("pad7", pad7),
+    ];
+    let pieces: Vec<&str> = (0..long.len() - 8)
+        .step_by(8)
+        .map(|i| &long[i..i + 8])
+        .collect();
+    let (mut cases, mut leaks) = (0, Vec::new());
+    for (kind, body) in &encodings {
+        for back in (200..13_000).step_by(800) {
+            let start = 100_000 - back;
+            let name = format!("pad-{kind}-{back}.txt");
+            session_write(
+                &name,
+                &format!("{}{body}{}", "x".repeat(start), "y".repeat(20_000)),
+            );
+            cases += 1;
+            match scanning(&long).prompt_attachments(std::slice::from_ref(&name), &mut |_| Ok(())) {
+                Err(e) => assert_eq!(e.policy_id, "attachment.secret_content", "{name}"),
+                Ok(block) => {
+                    let shown = block.text.replace('\0', "");
+                    let leaked = pieces.iter().filter(|p| shown.contains(**p)).count();
+                    if leaked > 0 {
+                        leaks.push(format!("{name}: {} of 1500 chars", leaked * 8));
+                    }
+                }
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "value shown: {leaks:#?}");
+    assert_eq!(cases, 6 * 16);
+}
+
+/// chela#157 round 3: a plain UTF-8 attachment longer than the budget is cut exactly where
+/// it was before the tail rule (no NULs: the byte window decides).
+#[test]
+fn plain_utf8_attachment_cut_is_unchanged() {
+    session_write("plain-big.txt", &"a".repeat(150_000));
+    let block = scanning(SECRET)
+        .prompt_attachments(&["plain-big.txt".to_string()], &mut |_| Ok(()))
+        .expect("inlined")
+        .text;
+    assert!(
+        block.contains("[truncated: showed 100000 of 150000 bytes]"),
+        "{}",
+        &block[block.len() - 80..]
+    );
 }

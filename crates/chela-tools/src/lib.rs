@@ -3168,10 +3168,7 @@ impl ToolExecutor for ChelaToolExecutor {
                 paths,
                 Some(attachments::SecretScan {
                     has_secret: &has_secret,
-                    // chela#157 r546b I1: the scan also matches a value in BOM-less UTF-16,
-                    // where it takes twice its bytes, so the window past a cut is sized for
-                    // that (else a long value across the read limit is half inlined).
-                    max_value_len: redactor.max_value_len().saturating_mul(2),
+                    max_value_len: redactor.max_value_len(),
                 }),
                 check,
                 gate,

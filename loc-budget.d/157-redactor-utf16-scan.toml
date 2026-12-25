@@ -1,5 +1,5 @@
-# chela#157 item 138.6 (operator decision 2026-12-25; round 2 per review r546a/r546b): a second secret scan on the text with every NUL removed whenever it holds a NUL (SecretRedactor::contains_secret_nul_aware), used by content_store, the user read_file scan and the prompt-attachment scan (window sized for the UTF-16 length).
-# Measured with scripts/loc-gate.sh on base a5dba47d plus this change: chela-context 13207 to 13220, chela-tools 27620 to 27632.
+# chela#157 item 138.6 (operator decision 2026-12-25; round 2 per review r546a/r546b): a second secret scan on the text with every NUL removed whenever it holds a NUL (SecretRedactor::contains_secret_nul_aware), used by content_store, the user read_file scan and the prompt-attachment scan (its read reach and hidden tail counted in non-NUL bytes).
+# Measured with scripts/loc-gate.sh on base a5dba47d plus this change: chela-context 13207 to 13220, chela-tools 27620 to 27668 (round 3: non-NUL read reach and hidden tail at the attachment cut).
 [budgets]
 chela-context = 13
-chela-tools = 12
+chela-tools = 48
