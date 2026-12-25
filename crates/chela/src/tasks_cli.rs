@@ -990,7 +990,13 @@ pub fn run_with(
             say(err, &msg);
             match &options.command {
                 Command::List { .. } if options.json => Ok("[]".to_string()),
-                Command::List { .. } => return ExitCode::Clean,
+                // chela#158 87.L4: a text list says so on stdout too, not just nothing.
+                Command::List { .. } => {
+                    return match writeln!(out, "no task ledger") {
+                        Ok(()) => ExitCode::Clean,
+                        Err(_) => ExitCode::Internal,
+                    };
+                }
                 Command::Show(_)
                 | Command::Approve { .. }
                 | Command::Deny { .. }
@@ -1526,7 +1532,7 @@ mod tests {
         let (ok, failed) = (ExitCode::Clean, ExitCode::TaskFailed);
         assert_eq!(
             run_args(&db, &a(), "list"),
-            (ok, String::new(), want.clone())
+            (ok, "no task ledger\n".to_string(), want.clone())
         );
         let empty = (ok, "[]\n".to_string(), want.clone());
         assert_eq!(run_args(&db, &a(), "list --json"), empty);

@@ -5967,9 +5967,12 @@ fn child_mailbox(
 }
 
 /// chela#129 (B14): whether a `tool_tiers` key names no built-in tool. `msg_send` is a
-/// built-in tool registered only for a subagent child, so a parent naming it is not a typo.
-fn unknown_tier_tool(tool_name: &str, allowed: &BTreeSet<String>) -> bool {
-    !tool_name.starts_with("mcp__") && !allowed.contains(tool_name) && tool_name != MSG_SEND_TOOL
+/// built-in tool registered only for a subagent child, so a parent that offers `agent` (whose
+/// children read the shared config) naming it is not a typo. Any other process without the
+/// tool gets the warning like any other unknown key (chela#162 144.L3).
+fn unknown_tier_tool(tool_name: &str, allowed: &BTreeSet<String>, agent_offered: bool) -> bool {
+    let child_tool = agent_offered && tool_name == MSG_SEND_TOOL;
+    !tool_name.starts_with("mcp__") && !allowed.contains(tool_name) && !child_tool
 }
 
 /// #122 R2 (B14): the parent's startup warning when it offers `agent` and the shared config
@@ -6686,7 +6689,19 @@ fn build_runtime_with_emitter(
     allowed.retain(|name| !hermetic || name == "bash"); // chela#625: --self-test offers the probe tool only
 
     for tool_name in config.tool_tiers().keys() {
-        if unknown_tier_tool(tool_name, &allowed) {
+        if unknown_tier_tool(tool_name, &allowed, agent_tool_offered) {
+            if tool_name == MSG_SEND_TOOL {
+                // chela#162 (r544 L3): the tool exists; this process just has no route.
+                // A child's stderr is not shown, so only a non-subagent launch says so.
+                if !subagent {
+                    eprintln!(
+                        "[policy] WARNING: tool_tiers lists `{MSG_SEND_TOOL}` but this process \
+                         has no mail route (only a parent offering `agent` or a subagent \
+                         granted `{MSG_SEND_TOOL}` uses it); the tier is unused here."
+                    );
+                }
+                continue;
+            }
             eprintln!(
                 "[policy] WARNING: tool_tiers lists `{tool_name}` but no built-in tool \
                  with that name exists — the tier will never match. Check for typos."
@@ -27347,16 +27362,33 @@ mod p3b1b_ceiling_tests {
     }
 
     /// chela#129 (B14): a `tool_tiers` key naming `msg_send` is not a typo — the tool is
-    /// built-in (registered for a child), so a parent naming it must not print the warning.
+    /// built-in (registered for a child), so a parent offering `agent` must not print the warning.
     #[test]
     fn msg_send_tier_is_not_a_typo() {
-        let allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
+        let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
             .iter()
             .map(|s| s.name.clone())
             .collect();
-        assert!(!unknown_tier_tool("msg_send", &allowed));
-        assert!(!unknown_tier_tool("mcp__x__y", &allowed));
-        assert!(unknown_tier_tool("msg_sned", &allowed));
+        allowed.remove(MSG_SEND_TOOL);
+        assert!(!unknown_tier_tool("msg_send", &allowed, true));
+        assert!(!unknown_tier_tool("mcp__x__y", &allowed, true));
+        assert!(unknown_tier_tool("msg_sned", &allowed, true));
+    }
+
+    /// chela#162 144.L3: the B14 exemption is the parent's only. A process that offers no
+    /// `agent` tool and has no mail route warns for a `msg_send` key like any unknown name; a
+    /// child holding the route has the tool, so it never warns.
+    #[test]
+    fn msg_send_exemption_needs_the_agent_tool() {
+        let mut allowed: BTreeSet<String> = chela_tools::chela_tool_specs()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        allowed.remove(MSG_SEND_TOOL);
+        assert!(unknown_tier_tool("msg_send", &allowed, false));
+        assert!(!unknown_tier_tool("mcp__x__y", &allowed, false));
+        allowed.insert(MSG_SEND_TOOL.to_string());
+        assert!(!unknown_tier_tool("msg_send", &allowed, false));
     }
 
     /// I5-child-mail (B10): `msg_send` is registered only with the subagent marker, a

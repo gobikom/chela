@@ -1,0 +1,16 @@
+# chela#162 / chela#158 operator decisions of 2026-12-25 (144.L2, 144.L3, 154.2, 154.3, 87.L4).
+# chela-context: store.rs classifies a stored session cwd for listing only (same, other, or gone),
+# hides and counts a gone one in a scoped search (a scoped show names it as a missing directory),
+# marks it on an unscoped hit and transcript, and leaves the mail routing rule untouched; mailbox.rs drops non_exhaustive so msg_send can name every MailError
+# variant.
+# chela-tools: msg_send.rs names every MailError variant in both matches instead of a wildcard.
+# chela: main.rs limits the B14 msg_send tool_tiers exemption to a parent offering agent;
+# sessions.rs prints the hidden-count line, the directory-missing refusal and the dir missing
+# mark and count, and fails a search whose every hit was skipped;
+# tasks_cli.rs prints the no task ledger line on stdout for a text list.
+# Measured with scripts/loc-gate.sh on base d3b6612 plus this change: chela-context 13209 to
+# 13268, chela-tools 27629 to 27632, chela 28044 to 28105. On main bfacfa48 the merged tree measures chela-tools +7.
+[budgets]
+chela-context = 59
+chela-tools = 7
+chela = 61
