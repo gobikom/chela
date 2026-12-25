@@ -14,11 +14,15 @@
 //! Threat model of that check. It stops: a clone or extract (new file, new ctime) at a stale
 //! registration path. It does NOT stop, and is not meant to: (I1) a directory that already
 //! existed before the registration and is then `mv`ed onto the path, because a directory rename
-//! keeps the child's ctime; (M1) `git branch -m` (or any git write that rewrites `G/HEAD`) run in
-//! C by the user, which refreshes the stale registration's HEAD. Both need an attacker-prepared
-//! tree plus a predicted registration name, or a user action in C. The impact of either is
+//! keeps the child's ctime; (M1) a gitfile already planted at the stale path, which passes once
+//! the user runs a git write in C that rewrites `G/HEAD` (e.g. `git branch -m` on the branch the
+//! stale worktree had checked out; a gitfile written after that refresh still fails). I1 needs
+//! an attacker-prepared tree plus a predicted registration name; M1 needs both a planted tree
+//! and that user action in C. The impact of either is
 //! read-only access to C's git data (refs, objects, config); nothing in C becomes writable.
 //! No further timestamp heuristics are planned.
+//! The grant stays automatic, with no opt-in (chela#363, 363.2); README "Sandbox configuration"
+//! documents I1, M1 and how a user avoids the grant.
 //!
 //! Fail-closed side effects on a LEGITIMATE worktree: anything that bumps the gitfile's ctime
 //! without rewriting `G/HEAD` silently drops the grant (chmod, touch, xattr or quarantine

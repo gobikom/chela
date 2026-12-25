@@ -600,7 +600,14 @@ mod fake {
             self.now_ms.fetch_add(ms, Ordering::Relaxed);
         }
 
+        /// Moves the clock to `ms`. Panics if that is earlier than now (157-160.3a): the
+        /// monotonic clock this stands in for never runs backwards. An equal time is allowed.
         pub fn set(&self, ms: u64) {
+            let now = self.now_ms.load(Ordering::Relaxed);
+            assert!(
+                ms >= now,
+                "FakeCadence::set: time would move backwards ({now} ms -> {ms} ms)"
+            );
             self.now_ms.store(ms, Ordering::Relaxed);
         }
     }
@@ -926,8 +933,28 @@ mod tests {
         assert_eq!(clock.now_ms(), 100);
         clock.advance(25);
         assert_eq!(clock.now_ms(), 125);
+        clock.set(125);
+        assert_eq!(clock.now_ms(), 125, "an equal set is allowed");
+        clock.set(500);
+        assert_eq!(clock.now_ms(), 500);
+    }
+
+    /// 157-160.3a: a fake clock never runs backwards, as the monotonic clock it stands in
+    /// for cannot.
+    #[test]
+    #[should_panic(expected = "FakeCadence::set: time would move backwards (125 ms -> 5 ms)")]
+    fn fake_cadence_set_backwards_panics() {
+        let clock = FakeCadence::new(100);
+        clock.advance(25);
         clock.set(5);
-        assert_eq!(clock.now_ms(), 5);
+    }
+
+    /// 157-160.3a boundary: even a 1 ms rewind panics.
+    #[test]
+    #[should_panic(expected = "FakeCadence::set: time would move backwards (125 ms -> 124 ms)")]
+    fn fake_cadence_set_one_ms_back_panics() {
+        let clock = FakeCadence::new(125);
+        clock.set(124);
     }
 
     #[test]
