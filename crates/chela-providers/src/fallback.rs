@@ -4203,6 +4203,33 @@ mod tests {
         }
     }
 
+    /// chela#464: `classify` now reads `text_signals`; the order it applies them in is the
+    /// one it had. A provider status outranks a model status in the same text, both outrank
+    /// the phrases, and a request phrase outranks them all.
+    #[test]
+    fn classify_keeps_its_order_over_the_text_signals() {
+        let both = err("zai returned 502 Bad Gateway: upstream said status: 429");
+        assert!(is_provider_error(&both) && is_retryable_error(&both));
+        let model = err("zai returned 429 Too Many Requests: internal server error");
+        assert!(!is_provider_error(&model) && is_retryable_error(&model));
+        let phrase = err("the endpoint is overloaded, connection reset");
+        assert!(
+            is_provider_error(&phrase),
+            "a transport pattern outranks a model phrase"
+        );
+        let request = err("zai returned 502 Bad Gateway: context_length_exceeded");
+        assert!(!is_retryable_error(&request));
+        assert_eq!(
+            text_signals("ZAI returned 502: Rate Limit, timeout, bad gateway, HTTP 429"),
+            [false, true, true, true, true, true]
+        );
+        assert_eq!(
+            text_signals("maximum context length"),
+            [true, false, false, false, false, false]
+        );
+        assert_eq!(text_signals("token 502 in body"), [false; 6]);
+    }
+
     #[test]
     fn non_retryable_text_containing_502() {
         // R4 #17: a bare number in body text is not a status context.

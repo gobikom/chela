@@ -1092,8 +1092,8 @@ time are in the turn events), a `skills` reply carries at most 200 rows and then
 `/model <name>` switch is still its own `model_switch` event, followed by the reply.
 
 When a provider answers with an error whose body is JSON with a message (`error.message`,
-`detail` or `message`), the error line shows that message on one line, at most 300 characters
-and cut between words (`codex returned 400 Bad Request: <message>`), instead of the raw body.
+`detail` or `message`), the error line shows that message, scrubbed, on one line of at most 300
+characters (`codex returned 400 Bad Request: <message>`), instead of the raw body.
 A body that is not such JSON, or whose other fields say something a retry decision reads and
 the message does not (a `context_length_exceeded` code, for example), is shown whole as before.
 

@@ -639,36 +639,29 @@ pub fn parse_error_code(body: &str) -> Option<String> {
 const BODY_MESSAGE_MAX: usize = 300;
 
 /// chela#464: the message of a JSON error body (`error.message`, then `detail`, then
-/// `message`), as one line of single-spaced words, at most [`BODY_MESSAGE_MAX`] characters.
-/// The cut is between words, so a key-shaped word reaches the redactor whole or not at all.
-/// `None` when the body is not JSON, has no such string, or its first word alone is too long.
+/// `message`) for `Display`. It is provider-controlled text, so the shared scrub runs twice:
+/// on the body as it was shown before, so that what it masked there stays masked however
+/// the JSON spelled it, and on the decoded message (one line, no control or bidi character,
+/// key shapes masked). Only then is it cut to [`BODY_MESSAGE_MAX`] characters, so a cut
+/// never leaves part of a key unmasked. `None` when the scrubbed body is not JSON or has no
+/// such text: the body is then shown as before.
 fn body_message(body: &str) -> Option<String> {
-    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    use chela_transport::scrub::scrub_one_line;
+    let json: serde_json::Value = serde_json::from_str(&scrub_one_line(body)).ok()?;
     let fields = [
         json.pointer("/error/message"),
         json.get("detail"),
         json.get("message"),
     ];
-    let gap = |c: char| c.is_whitespace() || c.is_control();
-    let words = fields.into_iter().flatten().find_map(|value| {
-        let words: Vec<&str> = value
-            .as_str()?
-            .split(gap)
-            .filter(|w| !w.is_empty())
-            .collect();
-        (!words.is_empty()).then_some(words)
+    let line = fields.into_iter().flatten().find_map(|value| {
+        let line = scrub_one_line(value.as_str()?);
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!line.is_empty()).then_some(line)
     })?;
-    let mut shown = String::new();
-    for word in &words {
-        let sep = usize::from(!shown.is_empty());
-        if shown.chars().count() + sep + word.chars().count() > BODY_MESSAGE_MAX {
-            shown.push('…');
-            break;
-        }
-        shown.push_str(&" "[..sep]);
-        shown.push_str(word);
-    }
-    (shown != "…").then_some(shown)
+    Some(match line.char_indices().nth(BODY_MESSAGE_MAX) {
+        Some((cut, _)) => format!("{}…", line[..cut].trim_end()),
+        None => line,
+    })
 }
 
 impl Display for ApiError {
@@ -1914,9 +1907,9 @@ mod tests {
         );
     }
 
-    /// chela#464 V23: a long message is cut between words at 300 characters, with `…`.
+    /// chela#464 V23: a long message is cut at 300 characters, with `…` and no space before it.
     #[test]
-    fn display_cuts_a_long_message_between_words() {
+    fn display_cuts_a_long_message_at_300_characters() {
         let long = "word ".repeat(400);
         let text = shown(&serde_json::json!({"error": {"message": long}}).to_string());
         let message = text.strip_prefix(HEAD_400).expect("head");
@@ -1934,36 +1927,73 @@ mod tests {
         let cut = shown(&serde_json::json!({"detail": thai}).to_string());
         let cut = cut.strip_prefix(HEAD_400).expect("head");
         assert_eq!(cut, format!("{}…", "คำ ".repeat(99) + "คำ"));
-        // One word longer than the limit cannot be cut between words: the body, as before.
-        let one_word = serde_json::json!({"detail": "x".repeat(2000)}).to_string();
-        assert_eq!(shown(&one_word), format!("{HEAD_400}{one_word}"));
+        // One 2,000-character word: 300 characters and the mark.
+        let one_word = serde_json::json!({"detail": "é".repeat(2000)}).to_string();
+        assert_eq!(shown(&one_word), format!("{HEAD_400}{}…", "é".repeat(300)));
     }
 
+    const KEY: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv";
+
     /// chela#464: a hostile body's message is one bounded line with no control character,
-    /// and a key-shaped word is kept whole or left out, never cut (the redactor runs later,
-    /// on the whole text, and knows a key only by its full shape).
+    /// and a key-shaped word is masked before the cut, wherever the cut falls.
     #[test]
-    fn display_of_a_hostile_body_is_one_bounded_line_and_never_cuts_a_word() {
-        const KEY: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv";
+    fn display_of_a_hostile_body_is_one_scrubbed_bounded_line() {
         let hostile = format!(
             "bad\r\nrequest\u{1b}[2J\u{7}\u{0}\tkey {KEY}\u{85}\u{2028}end {}",
             "pad ".repeat(1000)
         );
         let text = shown(&serde_json::json!({"error": {"message": hostile}}).to_string());
+        let message = text.strip_prefix(HEAD_400).expect("head");
         assert!(
-            text.starts_with(&format!("{HEAD_400}bad request [2J key {KEY} end pad pad")),
+            message.starts_with("bad request[2J key [REDACTED:api-key] end pad pad"),
             "{text}"
         );
+        assert!(message.ends_with('…'), "{text}");
         assert!(!text.chars().any(char::is_control), "{text:?}");
         assert!(!text.contains(['\u{85}', '\u{2028}']), "{text:?}");
-        assert!(text.chars().count() <= HEAD_400.len() + 300, "{text}");
-        // The key at every offset around the cut: whole, or absent.
-        for lead in 250..=300 {
+        assert!(message.chars().count() <= 301, "{text}");
+        // The key at every offset around the cut: never any part of it.
+        for lead in 240..=310 {
             let message = format!("{} {KEY} tail", "a".repeat(lead));
             let text = shown(&serde_json::json!({"detail": message}).to_string());
-            let whole = lead + 1 + KEY.len() <= 300;
-            assert_eq!(text.contains(KEY), whole, "lead {lead}: {text}");
-            assert_eq!(text.contains("sk-ant"), whole, "lead {lead}: {text}");
+            assert!(
+                !text.contains("sk-ant") && !text.contains("AbCd"),
+                "{lead}: {text}"
+            );
+            assert!(
+                text.chars().count() <= HEAD_400.len() + 301,
+                "{lead}: {text}"
+            );
+        }
+    }
+
+    /// chela#464: the shown message is exactly what the shared scrub makes of it, so
+    /// zero-width, bidi, soft-hyphen, NUL and tag characters do not reach the line and a key
+    /// split by one of them is masked. U+200D and U+0600 to U+0605 are the scrub's to decide
+    /// (it keeps them today, here as everywhere else); this path adds nothing of its own.
+    #[test]
+    fn display_shows_what_the_shared_scrub_makes_of_invisible_characters() {
+        let (head, tail) = KEY.split_at(20);
+        let stripped = [
+            '\u{200b}', '\u{feff}', '\u{202e}', '\u{2066}', '\u{ad}', '\u{0}',
+        ];
+        let kept = ['\u{200d}', '\u{600}', '\u{605}'];
+        for hidden in stripped.into_iter().chain(['\u{e0041}']).chain(kept) {
+            let message = format!("see{hidden} this {head}{hidden}{tail} now");
+            let text = shown(&serde_json::json!({"error": {"message": message}}).to_string());
+            let scrubbed = chela_transport::scrub::scrub_one_line(&message);
+            assert_eq!(text, format!("{HEAD_400}{scrubbed}"), "{hidden:?}");
+            if !kept.contains(&hidden) {
+                assert!(!text.contains(hidden), "{hidden:?} shown: {text:?}");
+                assert!(
+                    !text.contains(tail) && !text.contains("AbCd"),
+                    "{hidden:?}: {text:?}"
+                );
+                assert!(
+                    text.starts_with(&format!("{HEAD_400}see this ")),
+                    "{hidden:?}: {text:?}"
+                );
+            }
         }
     }
 
