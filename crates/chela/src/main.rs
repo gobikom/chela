@@ -648,8 +648,10 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         Err(message) => {
             let bin_refusal = |tail: &str| {
                 // Text that carries an operator-given path or argument is sanitised here.
+                // The secrets note is dropped, so its command prefix is never seen.
                 let mut note = Vec::new();
-                sessions::load_session_redactor(&mut note).one_line_safe(tail)
+                sessions::load_session_redactor(sessions::SecretsUser::Supervisor, &mut note)
+                    .one_line_safe(tail)
             };
             if args.first().is_some_and(|arg| arg == "orchestrate")
                 && message
@@ -712,20 +714,21 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                     Some(&message),
                     || (),
                 ))
-            } else if args.first().is_some_and(|arg| {
-                matches!(arg.as_str(), "sessions" | "tasks" | "msg" | "supervisor")
-            }) {
+            } else if let Some(user) = args
+                .first()
+                .and_then(|arg| sessions::SecretsUser::from_arg(arg))
+            {
                 // chela#996 (and chela#1388 tasks): every sessions error, including one that also names a
                 // one-shot flag, is rejected here. Building an emitter would create
-                // logs/ under CHELA_EVENT_LOG=1.
+                // logs/ under CHELA_EVENT_LOG=1. The secrets warning names this command (#158 87.L2).
                 let mut note = Vec::new();
-                let redactor = sessions::load_session_redactor(&mut note);
+                let redactor = sessions::load_session_redactor(user, &mut note);
                 eprint!("{}", String::from_utf8_lossy(&note));
                 let message = redactor.one_line_safe(&message);
                 eprintln!("chela: {message}\n");
                 eprint!("{USAGE}");
                 // chela#43 P4-w (plan b8): a bad supervisor flag is a usage error, exit 2.
-                let code = if args.first().is_some_and(|arg| arg == "supervisor") {
+                let code = if user == sessions::SecretsUser::Supervisor {
                     ExitCode::PolicyBlock
                 } else {
                     ExitCode::Internal
@@ -20197,7 +20200,10 @@ truncated-stream gap"
         let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", &config_root);
         let _log = EnvVarGuard::unset("CHELA_EVENT_LOG");
         let mut warning = Vec::new();
-        let redactor = super::sessions::load_session_redactor(&mut warning);
+        let redactor = super::sessions::load_session_redactor(
+            super::sessions::SecretsUser::Sessions,
+            &mut warning,
+        );
         let warning = String::from_utf8(warning).unwrap();
         assert!(
             warning.contains("pattern scrub"),

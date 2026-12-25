@@ -1121,11 +1121,29 @@ fn check_caps(tx: &Connection, to: &str, sender: &str, now: i64) -> Result<(), M
 }
 
 /// One listed row and whether it is [`stranded`].
-pub type Listed = (MailRow, bool);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub row: MailRow,
+    pub stranded: bool,
+}
+
+/// The `list` query. By id it is a rowid lookup (chela#166 99.P2): the id is never inside an
+/// OR, so the visibility filter is checked on one row, not over the table.
+fn list_sql(by_id: bool) -> String {
+    let id = if by_id { "id=:id" } else { ":id IS NULL" };
+    format!(
+        "SELECT {MAIL_COLS} FROM mail_messages WHERE {id} AND (:cwds IS NULL \
+         OR cwd IN (SELECT value FROM json_each(:cwds)) OR EXISTS (SELECT 1 FROM sessions s \
+         WHERE s.id=addressed_session_id AND s.cwd IN (SELECT value FROM json_each(:cwds)))) \
+         AND (:state IS NULL OR state=:state) ORDER BY id DESC LIMIT :limit"
+    )
+}
 
 /// `chela msg list|show` (P2-c1): rows newest first, at most `limit`, `id` picks one. With
-/// `cwd`, a row is visible when sent from `cwd` or its addressed session's stored cwd is `cwd`
-/// (string equality, as `chela tasks`), filtered in SQL before `LIMIT` (B20). A read only.
+/// `cwd`, a row is visible when sent from, or addressed to a session stored under, a cwd that
+/// the send rule (`cwd_same`) equates with `cwd`, so every row a `send` from `cwd` could reach
+/// (and confirm by dedupe key) is one `show` lists (chela#166 99.SL1). Filtered in SQL before
+/// `LIMIT` (B20). A read only.
 pub fn list(
     db: &Connection,
     cwd: Option<&str>,
@@ -1133,19 +1151,18 @@ pub fn list(
     id: Option<i64>,
     limit: u32,
 ) -> Result<Vec<Listed>, MailError> {
-    let sql = format!(
-        "SELECT {MAIL_COLS} FROM mail_messages WHERE (:cwd IS NULL OR cwd=:cwd OR EXISTS \
-         (SELECT 1 FROM sessions s WHERE s.id=addressed_session_id AND s.cwd=:cwd)) \
-         AND (:state IS NULL OR state=:state) AND (:id IS NULL OR id=:id) \
-         ORDER BY id DESC LIMIT :limit"
-    );
-    let args = named_params! {":cwd": cwd, ":state": state.map(MailState::as_str),
+    let cwds = match cwd {
+        Some(own) => Some(crate::store::equivalent_cwds(db, own)?),
+        None => None,
+    };
+    let cwds = cwds.map(|c| serde_json::Value::from(c).to_string());
+    let args = named_params! {":cwds": cwds, ":state": state.map(MailState::as_str),
     ":id": id, ":limit": limit};
-    let mut stmt = db.prepare(&sql)?;
+    let mut stmt = db.prepare(&list_sql(id.is_some()))?;
     let listed = |row: rusqlite::Result<MailRow>| -> Result<Listed, MailError> {
         let row = row?;
         let stranded = stranded(db, &row)?;
-        Ok((row, stranded))
+        Ok(Listed { row, stranded })
     };
     let listed = stmt.query_map(args, mail_row)?.map(listed).collect();
     listed
@@ -3827,6 +3844,41 @@ NN state='bogus'";
             if e.kind() == std::io::ErrorKind::PermissionDenied);
         assert!(denied, "{r:?}");
         assert_eq!(rows(&db), 0);
+    }
+
+    /// 166-99.P2: `show`/`cancel` by id is a rowid lookup under the cwd filter, never a scan
+    /// of the mail table; the plain list keeps its newest-first walk.
+    #[test]
+    fn list_by_id_does_not_scan_the_mail_table() {
+        let db = sdb();
+        let plan = |by_id: bool| -> Vec<String> {
+            let sql = format!("EXPLAIN QUERY PLAN {}", list_sql(by_id));
+            let args = named_params! {":cwds": "[\"/w\"]", ":state": None::<&str>,
+            ":id": by_id.then_some(1), ":limit": 1};
+            let mut stmt = db.prepare(&sql).unwrap();
+            let rows = stmt.query_map(args, |r| r.get::<_, String>(3)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let by_id = plan(true);
+        let top = by_id.first().unwrap();
+        assert!(
+            top.contains("mail_messages USING INTEGER PRIMARY KEY"),
+            "{by_id:?}"
+        );
+        assert!(
+            !by_id.iter().any(|l| l.starts_with("SCAN mail_messages")),
+            "{by_id:?}"
+        );
+        assert!(plan(false).iter().any(|l| l.contains("mail_messages")));
+        for cwd in ["/w", "/other"] {
+            let mut db = sdb();
+            let id = send(&mut db, &FakeClock::new(1), &mail("s1", None, "hi"))
+                .unwrap()
+                .id;
+            let got = list(&db, Some(cwd), None, Some(id), 1).unwrap();
+            assert_eq!(got.len(), usize::from(cwd == "/w"), "{cwd}");
+            assert!(list(&db, None, None, Some(id + 1), 1).unwrap().is_empty());
+        }
     }
 
     /// A pending row with `body`, as `send` would store it.

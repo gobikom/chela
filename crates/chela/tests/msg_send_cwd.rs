@@ -80,3 +80,40 @@ fn send_from_a_bad_cwd_fails_and_stores_nothing() {
         .unwrap();
     assert_eq!(rows, 0);
 }
+
+/// chela#158 87.L2: on a parse error the secrets-loader warning names the command that was
+/// run, never `chela sessions` for `tasks`, `msg` or `supervisor`; so does a parsed `msg` run.
+#[test]
+fn parse_error_secrets_warning_names_its_command() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    std::fs::create_dir_all(home.join(".config/chela")).unwrap();
+    std::fs::write(home.join(".config/chela/secrets.json"), "{").unwrap();
+    let cases = [
+        ("sessions", "--no-such-flag-p9b"),
+        ("tasks", "--no-such-flag-p9b"),
+        ("msg", "--no-such-flag-p9b"),
+        ("supervisor", "--no-such-flag-p9b"),
+        ("msg", "list"), // a parsed `chela msg` run loads the redactor itself
+    ];
+    for (cmd, arg) in cases {
+        let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args([cmd, arg])
+            .current_dir(&home)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("CHELA_HOME", &home)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        let want = format!(
+            "chela {cmd}: could not load registered secrets; continuing with pattern scrub"
+        );
+        assert_eq!(
+            err.lines().next(),
+            Some(want.as_str()),
+            "{cmd} {arg}: {err}"
+        );
+    }
+}
