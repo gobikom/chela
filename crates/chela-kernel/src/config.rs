@@ -1788,10 +1788,24 @@ impl ChelaConfig {
 /// task is the workspace the model can read and write. Upstream claw-code also
 /// failed closed here (`io::Error` "HOME is not set"); refusing to run beats
 /// quietly writing tokens somewhere the agent can read them.
+///
+/// A set but relative `$CHELA_HOME` is refused the same way (chela#157): it would
+/// resolve against the cwd, so the credential store and every other path under the
+/// chela home would land inside the workspace. The message does not echo the value.
 pub fn default_home() -> Result<PathBuf, ConfigError> {
     if let Some(explicit) = std::env::var_os(CHELA_HOME_ENV) {
         if !explicit.is_empty() {
-            return Ok(PathBuf::from(explicit));
+            let explicit = PathBuf::from(explicit);
+            if !explicit.is_absolute() {
+                return Err(ConfigError::Field {
+                    key: CHELA_HOME_ENV,
+                    message: "CHELA_HOME is not an absolute path; refusing to use it \
+                              as the credential directory (a relative path would sit \
+                              inside the model-visible workspace)"
+                        .to_string(),
+                });
+            }
+            return Ok(explicit);
         }
     }
     home_env()
@@ -3721,6 +3735,48 @@ mod tests {
 
         let error = outcome.expect_err("must refuse to guess a credential directory");
         assert!(error.to_string().contains("refusing to guess"), "{error}");
+    }
+
+    /// chela#157 (c483.1): a relative CHELA_HOME is refused, not resolved against the cwd;
+    /// an absolute HOME does not rescue it, and the message does not echo the value.
+    #[test]
+    fn default_home_refuses_a_relative_chela_home() {
+        for chela in ["rel-chela", "./.chela", "..", "sub/dir"] {
+            with_env(
+                &[
+                    ("HOME", Some("/tmp/host-home")),
+                    (CHELA_HOME_ENV, Some(chela)),
+                ],
+                || {
+                    let error = default_home().expect_err(chela);
+                    assert!(
+                        matches!(
+                            error,
+                            ConfigError::Field {
+                                key: CHELA_HOME_ENV,
+                                ..
+                            }
+                        ),
+                        "{chela}: {error}"
+                    );
+                    let shown = error.to_string();
+                    assert!(shown.contains("not an absolute path"), "{shown}");
+                    assert!(shown.contains("model-visible workspace"), "{shown}");
+                    assert!(!shown.contains(chela), "{shown}");
+                    assert!(ChelaConfig::defaults().is_err(), "{chela}");
+                    assert!(ChelaConfig::load().is_err(), "{chela}");
+                    assert!(event_log_path("a", "s", 0).is_err(), "{chela}");
+                },
+            );
+        }
+        let empty = with_env(
+            &[("HOME", Some("/tmp/host-home")), (CHELA_HOME_ENV, Some(""))],
+            default_home,
+        );
+        assert_eq!(
+            empty.expect("empty falls back"),
+            PathBuf::from("/tmp/host-home/.chela")
+        );
     }
 
     // ---------------------------------------------------------- event_log_path (chela#181)
