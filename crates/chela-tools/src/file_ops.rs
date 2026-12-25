@@ -1344,13 +1344,6 @@ pub(crate) fn single_root_context(
     )
 }
 
-/// chela#131 v3 (C5): a confinement context over the WHOLE mailbox root — `ping_reply`
-/// writes into the caller's scope `<mailbox_root>/<caller>/<uuid>`, so its root is the
-/// mailbox itself, never the general trusted paths and never the workspace.
-pub(crate) fn mailbox_context(mailbox_root: &Path) -> io::Result<ConfinementContext> {
-    reply_root_context(mailbox_root, mailbox_root)
-}
-
 /// A single-root context at `root` (the mailbox root or a scope below it); every dir from
 /// the mailbox root down to `root` must be a real directory or missing, never a symlink.
 fn reply_root_context(mailbox_root: &Path, root: &Path) -> io::Result<ConfinementContext> {
@@ -1413,12 +1406,13 @@ fn reply_root_context(mailbox_root: &Path, root: &Path) -> io::Result<Confinemen
 }
 
 /// chela#131 fix: a path as the model sees it — relative to the reply root when it is under
-/// it, else the spelling as given. Error strings never carry the absolute root.
+/// it, else the spelling as given. Error strings never carry the absolute root. chela#166
+/// (155.161.2): a reply path's components come from a peer, so it is shown escaped.
 pub(crate) fn shown_path(ctx: &ConfinementContext, path: &Path) -> String {
     match path.strip_prefix(&ctx.root) {
         Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
-        Ok(rel) => rel.display().to_string(),
-        Err(_) => path.display().to_string(),
+        Ok(rel) => chela_kernel::shown_untrusted(&rel.to_string_lossy()),
+        Err(_) => chela_kernel::shown_untrusted(&path.to_string_lossy()),
     }
 }
 

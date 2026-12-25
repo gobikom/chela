@@ -37,7 +37,8 @@ pub mod worker;
 
 pub use builtin_skills::{has_builtins, resolve_builtin, BUILTIN_NAMES};
 pub use callback::{
-    mailbox_root_missing, no_mailbox_root, send_delegation_callback, validate_reply_path,
+    mailbox_root_missing, no_mailbox_root, one_line, refusal_word, refused_io_kind,
+    send_delegation_callback, shown_untrusted, validate_reply_path, write_ping_reply,
     CallbackWriteOutcome, NO_MAILBOX_ROOT,
 };
 pub use compact::{

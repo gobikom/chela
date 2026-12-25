@@ -1,0 +1,4 @@
+# chela#166 P3 (155.SL1, 155.SL2, 155.161.1, 155.161.2, 155.R1.3, 155.3, review round 1): one shared one-line rule (control, non-space whitespace and format characters) for the callback and every chela-tools inject; ping_reply written by the callback's own path checks and fd-walk write (write_ping_reply: depth floor, no symlinked component, no-replace publish, an empty single-linked reply.md replaced, a non-empty one refused); one table of refusal kinds and words for both writers; peer paths and tmux targets shown escaped; tmux step failures that name their exit status or io kind.
+# Measured with scripts/loc-gate.sh on base 5f0ee52b plus this change: chela-kernel 21814 to 21971; chela-tools 27629 to 27591 (shrinks, so no row).
+[budgets]
+chela-kernel = 157
