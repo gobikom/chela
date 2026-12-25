@@ -4,13 +4,14 @@
 
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
 use std::time::{Duration, Instant};
 
 use crate::events::{self, AgentRun, Listed, Live};
 use crate::thai_words::field_display as shown;
+use crate::wrap::wrap;
 use crate::{cells, fit_spans, ledger, slash};
 
 pub const TABS: [&str; 4] = ["Agents", "Skills", "Tasks", "MCP"];
@@ -95,13 +96,13 @@ fn run_row(run: &AgentRun) -> Row {
     row([kind, model, at, run.work.clone(), secs], styles)
 }
 
-/// #469: the rows of a Tasks or MCP answer, the id or the name first.
-fn work_rows(read: &ledger::Tab) -> Vec<Row> {
+/// #469: the rows of a Tasks or MCP answer, the id or the name first, without the last `hidden` cells.
+fn work_rows(read: &ledger::Tab, hidden: usize) -> Vec<Row> {
     let cell =
         |(at, text): (usize, &String)| (shown(text), [Style::new(), events::dim()][at.min(1)]);
     let row = |cells: &[String]| cells.iter().enumerate().map(cell).collect();
     let items = read.got.iter().flat_map(|got| got.1.iter().flatten());
-    let items = items.map(|cells| cells.split_last().map_or(&[][..], |last| last.1)); // not `ids`
+    let items = items.map(|cells| &cells[..cells.len().saturating_sub(hidden)]); // not `ids`
     table(items.map(row).collect())
 }
 
@@ -137,7 +138,7 @@ impl Panel {
                 rows
             }
             SKILLS => listed(skills(live).into_iter(), ""),
-            tab => work_rows(&live.work.tabs[(tab - TASKS).min(1)]),
+            tab => work_rows(&live.work.tabs[(tab - TASKS).min(1)], 4 - tab.min(3)),
         };
         self.selected = self.selected.min(rows.len().saturating_sub(1));
         rows
@@ -146,7 +147,9 @@ impl Panel {
     /// #470: the action that waits for `y`. It is dropped when its row left the list or changed in
     /// any cell, or its key was pressed `CONFIRM_FOR` ago; any key drops it too (`on_panel_key`).
     pub fn pending(&mut self, live: &Live) -> Option<&mut Confirm> {
-        let (tab, old) = (self.tab, |c: &Confirm| c.3.elapsed() >= CONFIRM_FOR);
+        let asked = live.work.asked.as_ref(); // #527: approve's time counts from its request read
+        let came = |c: &Confirm| asked.filter(|_| c.0 == 0).map_or(c.3, |a| a.1.max(c.3));
+        let (tab, old) = (self.tab, |c: &Confirm| came(c).elapsed() >= CONFIRM_FOR);
         let gone = |c: &mut Confirm| old(c) || read(tab, live).all(|r| *r != c.1);
         self.confirm.take_if(gone);
         self.confirm.as_mut()
@@ -209,20 +212,42 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
     // It can be confirmed only when drawn whole with the footer's `Y_RUNS` (its row: 10 more) whole.
     let high = usize::from(block.inner(area).height);
     let running = |act: &(String, _, _)| (format!("running {}", act.0), dim);
-    let mut last = live.work.acting.as_ref().map(running);
+    let mut last: Vec<_> = live.work.acting.as_ref().map(running).into_iter().collect();
     if let Some(asks) = panel.pending(live) {
         let id = asks.1.last().map_or("", String::as_str);
-        let argv = ledger::argv(asks.0, id).unwrap_or_default().join(" ");
+        let argv = live.work.words(asks.0, id).unwrap_or_default().join(" ");
         let text = format!("run chela {}?", shown(&argv));
-        let whole = cells(&text).max(cells(crate::Y_RUNS) + 10) <= width && out.len() < high;
+        let (red, narrow) = (events::fg(Color::Red), "too narrow to ask: y runs nothing");
+        let (mut ask, mut why, mut tone) = (vec![(text, on)], narrow.to_string(), red);
+        // #527: approve asks under the request it names, a long text going on in the next row, never
+        // cut; until that request is read, and when it cannot be approved from here, a row says so.
+        let asked = live.work.asked.as_ref().filter(|a| a.0 == id);
+        match asked.and_then(|a| a.2.as_ref()) {
+            _ if asks.0 != 0 => {}
+            Some(Ok((rows, _))) if cells(crate::Y_RUNS) + 10 <= width => {
+                let part = |row: &String, style: Style| {
+                    let rows = wrap(&[Span::raw(row.clone())], width as u16).into_iter();
+                    rows.map(move |row| (row.to_string(), style))
+                };
+                let rows = rows.iter().flat_map(|row| part(row, Style::new()));
+                ask = rows.chain(part(&ask[0].0, on)).collect();
+                why = format!("too long to show here: read it with chela tasks show {id}");
+            }
+            Some(Ok(_)) => ask = vec![],
+            Some(Err(no)) => (ask, why) = (vec![], no.clone()),
+            None => (ask, why, tone) = (vec![], format!("reading the request of #{id}"), dim),
+        }
+        let wide = |row: &(String, _)| cells(&row.0).max(cells(crate::Y_RUNS) + 10) <= width;
+        let whole = !ask.is_empty() && ask.iter().all(wide) && out.len() + ask.len() <= high;
         asks.2 = asks.2.filter(|_| whole).or(whole.then(Instant::now));
-        let narrow = "too narrow to ask: y runs nothing".to_string();
-        let red = events::fg(Color::Red);
-        last = Some(if whole { (text, on) } else { (narrow, red) });
+        last = if whole { ask } else { vec![(why, tone)] };
     }
-    let room = high.saturating_sub(out.len() + usize::from(last.is_some()));
+    let room = high.saturating_sub(out.len() + last.len());
     out.extend(lines(rows, panel.selected, width, room));
-    out.extend(last.map(|row| fit_spans(vec![row], width).into()));
+    let last = last
+        .into_iter()
+        .map(|row| fit_spans(vec![row], width).into());
+    out.extend(last);
     f.render_widget(Paragraph::new(out).block(block), area);
     count
 }
@@ -694,7 +719,12 @@ mod tests {
         answer(
             &mut live,
             0,
-            Ok(vec![vec!["#7".into(), "queued".into(), "SECRET-ID".into()]]),
+            Ok(vec![vec![
+                "#7".into(),
+                "queued".into(),
+                "WHOLE-REASON".into(),
+                "SECRET-ID".into(),
+            ]]),
         );
         let mut panel = Panel {
             tab: TASKS,

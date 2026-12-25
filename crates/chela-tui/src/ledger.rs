@@ -54,6 +54,51 @@ pub fn argv(at: usize, id: &str) -> Option<Vec<&str>> {
 /// The rows of a tab, each the cells of one task or server (id or name first), or why none.
 pub type Answer = Result<Vec<Vec<String>>, String>;
 pub type Ran = Result<String, String>;
+/// #527: the gate request a blocked task waits on: the rows that show it, cleaned, and the dispatch
+/// id and digest that name it to `approve`; or the one row that says why approve is not asked.
+pub type Request = Result<(Vec<String>, (String, Option<String>)), String>;
+const UNREAD: [&str; 2] = [
+    "could not read the request",
+    "not blocked on a gate request",
+];
+
+/// #527: whether `s` is `n` lowercase hex digits, as chela prints a dispatch id (32) and a digest (64).
+fn is_hex(s: &str, n: usize) -> bool {
+    s.len() == n && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// #527: the words that name a request to `approve`, each value checked again: none if one fails.
+fn pin<'a>(id: &'a str, sha: Option<&'a str>) -> Option<Vec<&'a str>> {
+    let ok = is_hex(id, 32) && sha.is_none_or(|sha| is_hex(sha, 64));
+    let sha = sha.into_iter().flat_map(|sha| ["--expect-sha", sha]);
+    ok.then(|| ["--expect-request", id].into_iter().chain(sha).collect())
+}
+
+/// #527: the request of task `id` in what `chela tasks show <id> --json` printed. Untrusted: a
+/// text is drawn only cleaned, and any shape but the one chela prints is not read (`UNREAD`).
+pub fn request(id: &str, json: &str) -> Request {
+    let v: Value = serde_json::from_str(json).unwrap_or_default();
+    let (g, here) = (&v["gate_request"], v["task"]["id"].to_string() == id);
+    let bad = || UNREAD[usize::from(here && g.is_null())].to_string();
+    let raw = |key: &str| g[key].as_str().ok_or_else(bad);
+    let text = |key: &str| raw(key).map(field_display);
+    let (point, of, why) = (raw("point")?, raw("dispatch_id")?, text("reason")?);
+    let by = [text("by"), Ok("no gate".into())][usize::from(g["by"].is_null())].clone()?;
+    let known = here && ["dispatch", "accept", "irreversible"].contains(&point) && is_hex(of, 32);
+    let repeat = g["repeat"].as_bool().filter(|_| known).ok_or_else(bad)?;
+    let first = format!("approve #{id}? {point} request, asked by {by}: {why}");
+    let (mut rows, mut sha) = (vec![first], None);
+    if point == "irreversible" {
+        rows.push(format!("  {}: {}", text("action")?, text("command")?));
+        if !g["approvable"].as_bool().ok_or_else(bad)? {
+            return Err(format!("not approvable: {}", text("unapprovable_reason")?));
+        }
+        sha = Some(raw("command_sha256")?.to_string()).filter(|sha| is_hex(sha, 64));
+        sha.as_ref().ok_or_else(bad)?;
+    }
+    let repeats = "repeat request: approve it from a shell with --repeat";
+    [Ok((rows, (of.to_string(), sha))), Err(repeats.into())][usize::from(repeat)].clone()
+}
 
 /// Runs `cmd` and returns what it printed: no shell, no input, its error output dropped.
 /// It is killed at a limit (`max`: bytes, time) or when `stop` is set.
@@ -117,7 +162,9 @@ pub fn parse(at: usize, json: &str) -> Answer {
         let (id, batch) = (format!("#{}", need("id")?), need("batch_id"));
         let batch = batch.unwrap_or("no batch".into());
         let (key, why, pass) = (cell("dedupe_key"), cell("reason"), pass("id", &id[1..]));
-        Some(vec![id, need("status")?, tries, batch, key, why, pass])
+        // #527: before it the whole reason, not drawn either: a block that changed past the cut is seen.
+        let (state, all) = (need("status")?, raw("reason"));
+        Some(vec![id, state, tries, batch, key, why, all, pass])
     };
     let rows = list.iter().take(MAX_ROWS);
     let mut rows = rows.map(|e| item(e).ok_or_else(bad)).collect::<Answer>()?;
@@ -159,6 +206,9 @@ pub struct Reads {
     /// #470: the one action in flight: its command line as it is shown, its tab, its thread.
     pub acting: Option<(String, usize, JoinHandle<Ran>)>,
     pub act_for: (Duration, Duration), // `ACT_FOR`, from `work_reads`
+    /// #527: the request read for approve: the id it is of, when it was asked for or came, and it.
+    pub asked: Option<(String, Instant, Option<Request>)>,
+    pub asking: Option<JoinHandle<Request>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -181,10 +231,38 @@ impl Reads {
         cmd
     }
 
+    /// #527: starts the read of the request task `id` waits on, as a read is started, and forgets
+    /// the one before; `None`: one is in flight or the id is refused, and nothing was started.
+    pub fn ask(&mut self, id: &str) -> Option<()> {
+        let args = Some(["tasks", "show", id, "--json"]);
+        let args = args.filter(|_| is_safe_id(id) && self.asking.is_none())?;
+        let (cmd, stop, of) = (
+            self.chela(args.into_iter()),
+            self.stop.clone(),
+            id.to_string(),
+        );
+        let read = move || request(&of, &run(cmd, LIMITS, &stop).unwrap_or_default());
+        self.asking = Some(Builder::new().spawn(read).ok()?);
+        self.asked = Some((id.to_string(), Instant::now(), None));
+        Some(())
+    }
+
+    /// #527: the argv of action `at` on `id`, as it is shown and as it is run. Approve's ends in the
+    /// words that name the request read for that id: without that request there is no argv.
+    pub fn words<'a>(&'a self, at: usize, id: &'a str) -> Option<Vec<&'a str>> {
+        let mut argv = argv(at, id)?;
+        if at == 0 {
+            let asked = self.asked.as_ref().filter(|asked| asked.0 == id)?;
+            let (_, (of, sha)) = asked.2.as_ref()?.as_ref().ok()?;
+            argv.extend(pin(of, sha.as_deref())?);
+        }
+        Some(argv)
+    }
+
     /// #470: starts action `at` (of `ACTIONS`) on `id` through `run`, as a read is started,
     /// unless one is in flight or `argv` refuses the id; `None`: nothing was started.
     pub fn act(&mut self, at: usize, id: &str) -> Option<()> {
-        let argv = argv(at, id).filter(|_| self.acting.is_none())?;
+        let argv = self.words(at, id).filter(|_| self.acting.is_none())?;
         let (cmd, stop) = (self.chela(argv.iter().copied()), self.stop.clone());
         let wait = [self.act_for.0, self.act_for.1][at / 5];
         let run = move || run(cmd, (LIMITS.0, wait), &stop);
@@ -204,6 +282,13 @@ impl Reads {
                 tab.got = Some((Instant::now(), got));
             }
         }
+        if self.asking.as_ref().is_some_and(JoinHandle::is_finished) {
+            let said = self.asking.take().and_then(|thread| thread.join().ok());
+            let said = (Instant::now(), Some(said.unwrap_or(Err(UNREAD[0].into()))));
+            self.asked
+                .iter_mut()
+                .for_each(|a| (a.1, a.2) = said.clone());
+        }
         let free = |at: usize| self.tabs[at].reading.is_none();
         let (what, at, thread) = self
             .acting
@@ -222,6 +307,7 @@ impl Drop for Reads {
         let reads = self.tabs.iter_mut().filter_map(|tab| tab.reading.take());
         reads.for_each(|thread| drop(thread.join()));
         drop(self.acting.take().map(|act| act.2.join()));
+        drop(self.asking.take().map(JoinHandle::join));
     }
 }
 
@@ -269,9 +355,9 @@ pub(crate) mod tests {
         assert_eq!(
             rows(0, TASKS),
             [
-                "#6|failed|try 3/3|docs-pass|api-notes|startup: no credential for the model|6",
-                "#4|blocked|try 1/3|docs-pass|readme|gate: needs approval|4",
-                "#5|queued|try 0/3|no batch|||5",
+                "#6|failed|try 3/3|docs-pass|api-notes|startup: no credential for the model|startup: no credential for the model|6",
+                "#4|blocked|try 1/3|docs-pass|readme|gate: needs approval|gate: needs approval|4",
+                "#5|queued|try 0/3|no batch|||null|5",
             ]
         );
         assert_eq!(
@@ -298,7 +384,7 @@ pub(crate) mod tests {
         assert!(parse(1, r#"{"servers":[]}"#).unwrap().is_empty());
         // An id printed as a string is kept as it is.
         let text = r#"[{"id":"a.b-7","status":"done","attempt":1,"max_attempts":1,"new":[1]}]"#;
-        assert_eq!(rows(0, text), ["#a.b-7|done|try 1/1|no batch|||a.b-7"]);
+        assert_eq!(rows(0, text), ["#a.b-7|done|try 1/1|no batch|||null|a.b-7"]);
     }
 
     /// V19: anything but the list is one error, never a panic and never half a list.
@@ -356,7 +442,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             rows(0, &format!("[{task}]")),
-            ["#1|done|try 1/1|no batch|||1"]
+            ["#1|done|try 1/1|no batch|||null|1"]
         );
         assert_eq!(
             rows(1, &format!(r#"{{"servers":[{server}]}}"#)),
@@ -382,8 +468,9 @@ pub(crate) mod tests {
             assert_eq!(rows[0][at], clean, "cell {at}");
         }
         assert_eq!(rows[0][5], "ก".repeat(64));
+        assert_eq!(rows[0][6], long, "#527: the whole reason, never drawn");
         assert_eq!(
-            rows[0][6], "",
+            rows[0][7], "",
             "an id that was changed for the screen is never passed"
         );
         let text = format!(
@@ -450,6 +537,20 @@ pub(crate) mod tests {
     }
 
     /// Polls until no read is in flight; a read is bounded, so this is too.
+    /// #527: a dispatch id and a digest as chela prints them.
+    pub(crate) const D: &str = "0123456789abcdef0123456789abcdef";
+    pub(crate) const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab";
+    /// #527: what `chela tasks show <id> --json` prints for a task with the `gate_request` given.
+    pub(crate) fn show(id: &str, gate: &str) -> String {
+        format!(r#"{{"task":{{"id":{id},"status":"blocked"}},"events":[],"gate_request":{gate}}}"#)
+    }
+    /// #527: the request of `id` as read: one row, the dispatch id `D` and the digest given.
+    pub(crate) fn named(reads: &mut Reads, id: &str, sha: Option<&str>) {
+        let pin = (D.to_string(), sha.map(str::to_string));
+        let rows = vec![format!("approve #{id}? dispatch request, asked by g: why")];
+        reads.asked = Some((id.into(), Instant::now(), Some(Ok((rows, pin)))));
+    }
+
     pub(crate) fn wait(reads: &mut Reads) {
         let end = Instant::now() + Duration::from_secs(20);
         while reads.tabs.iter().any(|tab| tab.reading.is_some()) {
@@ -1039,7 +1140,7 @@ echo "$(pwd -P)|$*" >> "$0.log"; cat "$0.$1""#;
         let ids: Vec<&str> = rows.iter().map(|row| row[4].as_str()).collect();
         assert_eq!(ids, ["", "docs", "files"]);
         let rows = parse(0, TASKS).unwrap();
-        let ids: Vec<&str> = rows.iter().map(|row| row[6].as_str()).collect();
+        let ids: Vec<&str> = rows.iter().map(|row| row[7].as_str()).collect();
         assert_eq!(ids, ["6", "4", "5"], "in the order of the rows");
     }
 
@@ -1176,6 +1277,7 @@ echo "$(pwd -P)|$*" >> "$0.log"; cat "$0.$1""#;
         for at in 0..ACTIONS.len() {
             let _ = std::fs::remove_file(&pid);
             let start = Instant::now();
+            named(&mut reads, "x", None);
             assert_eq!(reads.act(at, "x"), Some(()));
             let row = acted(&mut reads);
             let took = start.elapsed();
@@ -1281,6 +1383,7 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         let mut said = |out: &[u8], exit: &str, at: usize| {
             std::fs::write(dir.join("chela.out"), out).unwrap();
             std::fs::write(dir.join("chela.exit"), exit).unwrap();
+            named(&mut reads, "x", None);
             assert_eq!(reads.act(at, "x"), Some(()));
             let row = acted(&mut reads);
             wait(&mut reads);
@@ -1289,17 +1392,18 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         let bad = "a\u{1b}[31mred\u{7} ▸ Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345\nran chela: ok";
         assert_eq!(
             said(bad.as_bytes(), "0", 0),
-            "ran chela tasks approve x: a[31mred ⟨U+25B8⟩ Authorization: [REDACTED:auth-header]"
+            "ran chela tasks approve x --expect-request 0123456789abcdef0123456789abcdef: a[31mred ⟨U+25B8⟩ Authorization: [REDACTED:auth-header]"
         );
         let long = said("ก".repeat(200).as_bytes(), "0", 3);
         assert_eq!(
             long,
             format!("ran chela mcp enable x --json: {}", "ก".repeat(64))
         );
-        assert_eq!(said(b"", "0", 0), "ran chela tasks approve x: ");
+        let approve = format!("ran chela tasks approve x --expect-request {D}");
+        assert_eq!(said(b"", "0", 0), format!("{approve}: "));
         assert_eq!(
             said(b"not shown", "3", 0),
-            "ran chela tasks approve x: failed, chela exit status: 3"
+            format!("{approve}: failed, chela exit status: 3")
         );
         let much = vec![b'a'; LIMITS.0 + 1];
         assert_eq!(
@@ -1310,10 +1414,13 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         let mut none = reads_of("/nonexistent/chela-470", None);
         for bin in ["/nonexistent/chela-470", "", "sh", "./sh", "bin/sh"] {
             none.bin = bin.into();
+            named(&mut none, "4", None);
             assert_eq!(none.act(0, "4"), Some(()));
             assert_eq!(
                 acted(&mut none),
-                "ran chela tasks approve 4: failed, could not start chela"
+                format!(
+                    "ran chela tasks approve 4 --expect-request {D}: failed, could not start chela"
+                )
             );
         }
         // An action that broke off is a row too, and another can be started.

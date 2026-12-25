@@ -1008,10 +1008,13 @@ fn on_panel_key(k: KeyEvent, app: &mut App) -> bool {
         KeyCode::Char(c) if k.modifiers.is_empty() => {
             let action = ledger::KEYS.find(c);
             let action = action.filter(|at| at / 3 + panel::TASKS == open.tab);
-            let row = panel::read(open.tab, &app.live).nth(open.selected);
-            let safe = |row: &&Vec<String>| row.last().is_some_and(|id| ledger::is_safe_id(id));
+            let row = panel::read(open.tab, &app.live).nth(open.selected).cloned();
+            let safe = |row: &Vec<String>| row.last().is_some_and(|id| ledger::is_safe_id(id));
             let row = row.filter(safe).filter(|_| app.live.work.acting.is_none());
-            let asks = action.zip(row.cloned()).zip(Some(Instant::now())); // 30 s from this key
+            // #527: approve first reads the request the task waits on: no question without that read.
+            let read = |id: &String| action != Some(0) || app.live.work.ask(id).is_some();
+            let row = row.filter(|row| row.last().is_some_and(read));
+            let asks = action.zip(row).zip(Some(Instant::now())); // 30 s from this key
             open.confirm = asks.map(|((at, row), now)| (at, row, None, now));
             open.told = action.is_some() && open.confirm.is_none(); // said once, below
         }
@@ -7486,6 +7489,7 @@ mod panel_tests {
     /// `secs` after that (`None`: at once, before `ARM_DELAY`).
     #[cfg(unix)]
     fn drawn_for(app: &mut App, secs: Option<u64>) {
+        settle(app); // #527: the request approve reads has come
         viewport(app, 100);
         let asks = app.panel.as_mut().unwrap().confirm.as_mut().expect("asked");
         assert!(asks.2.is_some(), "the command was drawn whole");
@@ -7495,8 +7499,11 @@ mod panel_tests {
             None => Some(now + Duration::from_secs(3600)),
         };
         assert!(asks.2.is_some(), "the clock allows it");
-        // The key was pressed no later than its command was drawn.
+        // The key was pressed no later than its command was drawn; #527: nor did the request come later.
         asks.3 = asks.2.unwrap().min(asks.3);
+        if let Some(read) = app.live.work.asked.as_mut() {
+            read.1 = read.1.min(asks.3);
+        }
     }
 
     fn mods(app: &mut App, code: KeyCode, with: KeyModifiers) {
@@ -7511,7 +7518,7 @@ mod panel_tests {
         let end = Instant::now() + Duration::from_secs(20);
         let busy = |app: &App| {
             let reading = app.live.work.tabs.iter().any(|tab| tab.reading.is_some());
-            reading || app.live.work.acting.is_some()
+            reading || app.live.work.acting.is_some() || app.live.work.asking.is_some()
         };
         while busy(app) {
             assert!(Instant::now() < end, "it never ended");
@@ -7527,10 +7534,15 @@ mod panel_tests {
     fn acting_chela(tag: &str, app: &mut App) -> PathBuf {
         let script = r#"(for a in "$@"; do printf '[%s]' "$a"; done; echo) >> "$0.log"
 while [ -e "$0.hold" ]; do sleep 0.02; done
-if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
+if [ "$2" = list ]; then cat "$0.$1"; elif [ "$2" = show ]; then sed "s/ID/$3/" "$0.show"
+else echo "did $2 $3"; fi"#;
         let (dir, bin) = ledger::tests::fake(tag, script);
         std::fs::write(dir.join("chela.tasks"), ledger::tests::TASKS).unwrap();
         std::fs::write(dir.join("chela.mcp"), ledger::tests::SERVERS).unwrap();
+        let gate = format!(
+            r#"{{"point":"dispatch","dispatch_id":"{D}","reason":"needs a person","by":"gate-1","repeat":false}}"#
+        );
+        std::fs::write(dir.join("chela.show"), ledger::tests::show("ID", &gate)).unwrap();
         (app.live.work.bin, app.live.work.act_for) = (bin.into(), ledger::ACT_FOR);
         dir
     }
@@ -7539,7 +7551,8 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
     #[cfg(unix)]
     fn acts(dir: &std::path::Path) -> Vec<String> {
         let all = runs(dir).into_iter();
-        all.filter(|run| !run.contains("[list]")).collect()
+        let read = |run: &String| run.contains("[list]") || run.contains("[show]");
+        all.filter(|run| !read(run)).collect()
     }
 
     /// The panel on the Tasks tab, read, with `#4` selected.
@@ -7549,6 +7562,15 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         key(app, KeyCode::Char('3'), &mut Vec::new());
         ledger::tests::wait(&mut app.live.work);
         key(app, KeyCode::Down, &mut Vec::new());
+    }
+
+    use ledger::tests::D;
+
+    /// #527: `a`, then the read of the request it starts, until its answer came.
+    #[cfg(unix)]
+    fn approve_key(app: &mut App) {
+        key(app, KeyCode::Char('a'), &mut Vec::new());
+        settle(app);
     }
 
     const NOT_RUN_ROW: &str =
@@ -7568,23 +7590,28 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         let dir = acting_chela("ask", &mut app);
         on_tasks(&mut app);
         let list = "[tasks][list][--json][--limit][500]".to_string();
+        let show = "[tasks][show][4][--json]".to_string();
+        let approve = format!("chela tasks approve 4 --expect-request {D}");
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
         assert!(asked(&app).is_none() && notices(&app).is_empty());
-        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        approve_key(&mut app);
         assert_eq!(asked(&app), Some((0, "4", false)), "asked, not drawn yet");
         // Not drawn yet: `y` is a no.
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
         assert!(asked(&app).is_none() && app.live.work.acting.is_none());
         assert_eq!(notices(&app), [NOT_RUN_ROW]);
         app.pending.clear();
-        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        approve_key(&mut app);
         let rows = viewport(&mut app, 100);
         assert_eq!(asked(&app), Some((0, "4", true)));
+        // #527: the request it read, then the command that names that request.
+        let row = |at: usize| rows[at].trim_end_matches('│').trim_end().to_string();
         assert_eq!(
-            rows[6].trim_end_matches('│').trim_end(),
-            "│run chela tasks approve 4?",
+            row(6),
+            "│approve #4? dispatch request, asked by gate-1: needs a person",
             "{rows:?}"
         );
+        assert_eq!(row(7), format!("│run {approve}?"), "{rows:?}");
         assert_eq!(
             rows[9],
             "chela-tui · y runs it as you, outside the session's sandbox · any other key: no"
@@ -7595,7 +7622,8 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
         assert!(asked(&app).is_none() && app.live.work.acting.is_none());
         assert_eq!(notices(&app), [NOT_RUN_ROW]);
-        assert_eq!(runs(&dir), vec![list.clone()], "nothing ran");
+        let read = vec![list.clone(), show.clone(), show.clone()];
+        assert_eq!(runs(&dir), read, "nothing ran but the reads");
         let rows = viewport(&mut app, 100);
         assert!(
             !rows.iter().any(|row| row.contains("run chela")),
@@ -7604,17 +7632,17 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         assert!(rows[9].ends_with("a approve · d deny · c cancel · esc close"));
         app.pending.clear();
         // Asked again and answered after the delay: it runs, once.
-        std::fs::write(dir.join("chela.hold"), "").unwrap();
-        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        approve_key(&mut app);
         drawn_for(&mut app, Some(1));
+        std::fs::write(dir.join("chela.hold"), "").unwrap();
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
         let acting = app.live.work.acting.as_ref().expect("in flight");
-        assert_eq!((acting.0.as_str(), acting.1), ("chela tasks approve 4", 0));
+        assert_eq!((acting.0.as_str(), acting.1), (approve.as_str(), 0));
         assert!(asked(&app).is_none() && notices(&app).is_empty());
         let rows = viewport(&mut app, 100);
         assert_eq!(
             rows[6].trim_end_matches('│').trim_end(),
-            "│running chela tasks approve 4"
+            format!("│running {approve}")
         );
         // While it runs: no other action is asked for, and `y` runs nothing more.
         for c in ['y', 'a', 'd', 'c', 'y'] {
@@ -7625,15 +7653,13 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         app.pending.clear();
         std::fs::remove_file(dir.join("chela.hold")).unwrap();
         settle(&mut app);
+        let ran = format!("[tasks][approve][4][--expect-request][{D}]");
         assert_eq!(
-            runs(&dir),
-            [list.clone(), "[tasks][approve][4]".into(), list],
-            "one run of the action, then the tab is read again"
+            runs(&dir)[3..],
+            [show, ran, list],
+            "one run of the action, as it was shown, then the tab is read again"
         );
-        assert_eq!(
-            notices(&app),
-            ["  ↳ ran chela tasks approve 4: did approve 4"]
-        );
+        assert_eq!(notices(&app), [format!("  ↳ ran {approve}: did approve 4")]);
         let rows = viewport(&mut app, 100);
         assert!(!rows.iter().any(|row| row.contains("running")), "{rows:?}");
     }
@@ -7650,7 +7676,12 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         let deny = "[--reason][denied from the terminal UI]";
         let cancel = "[--reason][cancelled from the terminal UI]";
         let cases = [
-            ('3', 0, 'a', "[tasks][approve][6]".to_string()),
+            (
+                '3',
+                0,
+                'a',
+                format!("[tasks][approve][6][--expect-request][{D}]"),
+            ),
             ('3', 1, 'd', format!("[tasks][deny][4]{deny}")),
             ('3', 2, 'c', format!("[tasks][cancel][5]{cancel}")),
             ('4', 1, 'e', "[mcp][enable][docs][--json]".to_string()),
@@ -7714,7 +7745,7 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
             (KeyCode::Char('d'), none),
         ];
         for (code, with) in keys {
-            key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+            approve_key(&mut app);
             drawn_for(&mut app, Some(1));
             app.pending.clear();
             mods(&mut app, code, with);
@@ -7727,7 +7758,7 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         }
         // A key with ctrl is not the panel's: a no too, whatever else it does.
         for c in ['y', 'o', 'j', 'a'] {
-            key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+            approve_key(&mut app);
             drawn_for(&mut app, Some(1));
             mods(&mut app, KeyCode::Char(c), KeyModifiers::CONTROL);
             assert!(
@@ -7737,7 +7768,7 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
             key(&mut app, KeyCode::Char('y'), &mut Vec::new());
             assert!(app.live.work.acting.is_none(), "{c}");
         }
-        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        approve_key(&mut app);
         drawn_for(&mut app, Some(1));
         ctrl(&mut app, 't', &mut Vec::new());
         ctrl(&mut app, 't', &mut Vec::new());
@@ -7745,7 +7776,7 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         settle(&mut app);
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
         assert!(asked(&app).is_none() && app.live.work.acting.is_none());
-        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        approve_key(&mut app);
         drawn_for(&mut app, Some(1));
         ctrl(&mut app, 'c', &mut Vec::new());
         assert!(app.quit && asked(&app).is_none() && app.live.work.acting.is_none());
@@ -7769,7 +7800,7 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
             );
         }
         for text in ["y", "ay", ""] {
-            key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+            approve_key(&mut app);
             drawn_for(&mut app, Some(1));
             on_paste(&mut app, text);
             assert!(asked(&app).is_none(), "{text:?}: a paste is a no");
@@ -7887,7 +7918,7 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
                 "{line}"
             );
         }
-        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        approve_key(&mut app);
         drawn_for(&mut app, Some(1));
         for line in lines {
             on_line(&mut app, line, 200);
@@ -7908,7 +7939,7 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
             let mut app = app_with(START);
             let dir = acting_chela(["card-a", "card-b"][usize::from(frame)], &mut app);
             on_tasks(&mut app);
-            key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+            approve_key(&mut app);
             drawn_for(&mut app, Some(1));
             on_line(&mut app, APPROVAL, 200);
             if frame {
@@ -7988,7 +8019,7 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
             ledger::tests::TASKS.replacen('[', &format!("[{more}"), 1)
         };
         let moved = list(&[(9, "blocked"), (8, "blocked")]);
-        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        approve_key(&mut app);
         assert_eq!(asked(&app), Some((0, "4", false)));
         drawn_for(&mut app, Some(1));
         // Read again, the same: the question stays as it is, with its wait.
@@ -7999,15 +8030,21 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         answer(&mut app, 0, &moved);
         let rows = viewport(&mut app, 100);
         assert!(rows[4].starts_with("│▸ #8"), "{rows:?}");
-        assert!(rows[6].starts_with("│  #4  blocked"), "{rows:?}");
-        assert!(rows
-            .iter()
-            .any(|row| row.contains("run chela tasks approve 4?")));
+        // #527: the request of the task asked for, and the command that names it, take the last rows.
+        assert!(
+            rows[6].starts_with("│approve #4? dispatch request"),
+            "{rows:?}"
+        );
+        let asks = format!("│run chela tasks approve 4 --expect-request {D}?  ");
+        assert!(rows[7].starts_with(&asks), "{rows:?}");
         assert_eq!(asked(&app), Some((0, "4", true)));
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
         std::fs::write(dir.join("chela.tasks"), &moved).unwrap();
         settle(&mut app);
-        assert_eq!(acts(&dir), ["[tasks][approve][4]"]);
+        assert_eq!(
+            acts(&dir),
+            [format!("[tasks][approve][4][--expect-request][{D}]")]
+        );
         // The row is gone or is not the same, with a frame in between and without one.
         for frame in [true, false] {
             for gone in [
@@ -8264,6 +8301,13 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
             asks.2 = asks
                 .2
                 .map(|at| at.checked_sub(ago).expect("the clock allows it"));
+            let read = app
+                .live
+                .work
+                .asked
+                .as_mut()
+                .expect("#527: the request was read");
+            read.1 = read.1.checked_sub(ago).expect("the clock allows it");
         };
         let gone = |app: &mut App, rows: &[String]| {
             assert!(asked(app).is_none(), "{rows:?}");
@@ -8273,7 +8317,7 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
             assert!(app.live.work.acting.is_none());
         };
         // Drawn whole, then narrow for 33 seconds, then wide again.
-        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        approve_key(&mut app);
         frame(&mut app, 100);
         assert_eq!(asked(&app), Some((0, "4", true)));
         let rows = frame(&mut app, 50);
@@ -8284,7 +8328,7 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         gone(&mut app, &rows);
         // Never drawn whole, 33 seconds, then wide; and the same with no frame before `y`.
         for wide in [true, false] {
-            key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+            approve_key(&mut app);
             frame(&mut app, 50);
             assert_eq!(asked(&app), Some((0, "4", false)));
             earlier(&mut app, 33);
@@ -8300,7 +8344,7 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
             "an old question ends without a row"
         );
         // Narrow frames in between do not start the 30 seconds again: 20 and 11 are 31.
-        key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+        approve_key(&mut app);
         frame(&mut app, 50);
         earlier(&mut app, 20);
         let rows = frame(&mut app, 50);
@@ -8318,20 +8362,25 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         // Wide again after 20 seconds: asked again, `y` at once is a no; 11 seconds after the
         // wide frame the 30 are over; 1 second after it `y` runs, 21 seconds after the key.
         for (after, runs) in [(0, false), (11, false), (1, true)] {
-            key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+            approve_key(&mut app);
             frame(&mut app, 100);
             frame(&mut app, 50);
             earlier(&mut app, 20);
             let rows = frame(&mut app, 100);
             assert_eq!(asked(&app), Some((0, "4", true)), "{rows:?}");
-            assert!(rows[6].contains("run chela tasks approve 4?"), "{rows:?}");
+            assert!(rows[6].contains("approve #4? dispatch request"), "{rows:?}");
+            let asks = format!("run chela tasks approve 4 --expect-request {D}?");
+            assert!(rows[7].contains(&asks), "{rows:?}");
             earlier(&mut app, after);
             key(&mut app, KeyCode::Char('y'), &mut Vec::new());
             assert_eq!(app.live.work.acting.is_some(), runs, "{after}");
             assert!(asked(&app).is_none());
         }
         settle(&mut app);
-        assert_eq!(acts(&dir), ["[tasks][approve][4]"]);
+        assert_eq!(
+            acts(&dir),
+            [format!("[tasks][approve][4][--expect-request][{D}]")]
+        );
     }
 
     /// Review: with more rows than the panel has, one row is still kept for the question:
@@ -8340,6 +8389,7 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
     fn a_long_list_keeps_a_row_for_the_question() {
         let _g = events::display_test_lock();
         let mut app = app_with(START);
+        let _dir = acting_chela("long", &mut app);
         ctrl(&mut app, 't', &mut Vec::new());
         key(&mut app, KeyCode::Char('3'), &mut Vec::new());
         ledger::tests::wait(&mut app.live.work);
@@ -8358,7 +8408,7 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         );
         for selected in [0, 5, 29] {
             app.panel.as_mut().unwrap().selected = selected;
-            key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+            approve_key(&mut app);
             let id = (selected + 1).to_string();
             assert_eq!(asked(&app), Some((0, id.as_str(), false)));
             let rows = viewport(&mut app, 100);
@@ -8366,8 +8416,12 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
             let marked: Vec<_> = rows.iter().filter(|row| row.starts_with("│▸")).collect();
             assert_eq!(marked.len(), 1, "{rows:?}");
             assert!(marked[0].starts_with(&format!("│▸ #{id} ")), "{rows:?}");
-            assert_eq!(listed(&rows), 4, "{rows:?}");
-            let asks = format!("│run chela tasks approve {id}?  ");
+            // #527: the request and the command that names it take two rows of the list.
+            assert_eq!(listed(&rows), 3, "{rows:?}");
+            let asks =
+                format!("│approve #{id}? dispatch request, asked by gate-1: needs a person  ");
+            assert!(rows[6].starts_with(&asks), "{rows:?}");
+            let asks = format!("│run chela tasks approve {id} --expect-request {D}?  ");
             assert!(rows[7].starts_with(&asks), "{rows:?}");
             assert!(rows[8].starts_with("└"), "{rows:?}");
             key(&mut app, KeyCode::Esc, &mut Vec::new());
@@ -8388,7 +8442,7 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         let near = ARM_DELAY - Duration::from_millis(80);
         let mut judged = 0;
         for (ago, runs) in [(ARM_DELAY / 2, false), (near, false), (ARM_DELAY, true)] {
-            key(&mut app, KeyCode::Char('a'), &mut Vec::new());
+            approve_key(&mut app);
             viewport(&mut app, 100);
             let asks = app.panel.as_mut().unwrap().confirm.as_mut().expect("asked");
             let set = Instant::now();
@@ -8409,7 +8463,8 @@ if [ "$2" = list ]; then cat "$0.$1"; else echo "did $2 $3"; fi"#;
         let ran = acts(&dir);
         assert!(!ran.is_empty() && ran.len() <= 4 - judged, "{ran:?}");
         assert!(
-            ran.iter().all(|run| run == "[tasks][approve][4]"),
+            ran.iter()
+                .all(|run| *run == format!("[tasks][approve][4][--expect-request][{D}]")),
             "{ran:?}"
         );
     }
