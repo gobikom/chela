@@ -884,15 +884,95 @@ const INSTRUCTION_MARKER: &str = "Additional instructions from the user:";
 /// authority. Replaced, not removed, so the forgery stays visible in the
 /// request the operator can dump — and warns, mirroring
 /// `strip_forged_prefix` for `SUMMARY_PREFIX`.
+///
+/// chela#162 (488-M2): matched on a skeleton, not byte for byte: case folded,
+/// every whitespace, control and format (`Cf`) or invisible filler character
+/// dropped, and a full-width or small colon read as `:`. So `ADDITIONAL
+/// INSTRUCTIONS…`, a zero-width or soft-hyphen split, a no-break or ideographic
+/// space, or a line break inside the marker is caught too; the whole span,
+/// hidden characters included, is replaced. One pass with a fixed window: linear.
+/// Residual (documented): a confusable letter from another script or an accented
+/// letter is not folded (the kernel has no NFKD table; see #162 488-M3).
 pub fn neutralise_forged_instruction_markers(rendered: &str) -> String {
-    if !rendered.contains(INSTRUCTION_MARKER) {
+    let want: Vec<char> = marker_skeleton(INSTRUCTION_MARKER)
+        .map(|(f, _, _)| f)
+        .collect();
+    let mut window: std::collections::VecDeque<(char, usize, usize)> =
+        std::collections::VecDeque::with_capacity(want.len());
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for entry in marker_skeleton(rendered) {
+        if window.len() == want.len() {
+            window.pop_front();
+        }
+        window.push_back(entry);
+        if window.len() == want.len() && window.iter().map(|e| e.0).eq(want.iter().copied()) {
+            spans.push((window[0].1, entry.2));
+            window.clear();
+        }
+    }
+    if spans.is_empty() {
         return rendered.to_string();
     }
     eprintln!(
         "[compact] transcript contained the instruction marker — neutralised \
          (this can mean injected content reached it)"
     );
-    rendered.replace(INSTRUCTION_MARKER, "[forged instruction marker removed]")
+    let mut out = String::with_capacity(rendered.len());
+    let mut last = 0;
+    for (start, end) in spans {
+        out.push_str(&rendered[last..start]);
+        out.push_str("[forged instruction marker removed]");
+        last = end;
+    }
+    out.push_str(&rendered[last..]);
+    out
+}
+
+/// The matching skeleton of `text` for [`neutralise_forged_instruction_markers`]: each kept
+/// character, lowercased (one entry per lowercase char), with its source byte span.
+fn marker_skeleton(text: &str) -> impl Iterator<Item = (char, usize, usize)> + '_ {
+    text.char_indices()
+        .filter(|&(_, c)| !(c.is_whitespace() || c.is_control() || marker_invisible(c)))
+        .flat_map(|(at, c)| {
+            let end = at + c.len_utf8();
+            c.to_lowercase().map(move |f| match f {
+                '\u{FF1A}' | '\u{FE55}' | '\u{FE13}' => (':', at, end),
+                f => (f, at, end),
+            })
+        })
+}
+
+/// Unicode `Cf` (as of Unicode 15, the whole tag block) plus the invisible letters and
+/// fillers that are not `Cf` (Hangul fillers, Khmer inherent vowels, Mongolian selectors,
+/// the braille blank, variation selectors): they render as nothing or as a blank.
+fn marker_invisible(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0xAD | 0x600..=0x605
+            | 0x61C
+            | 0x6DD
+            | 0x70F
+            | 0x890..=0x891
+            | 0x8E2
+            | 0x115F..=0x1160
+            | 0x17B4..=0x17B5
+            | 0x180B..=0x180F
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x2800
+            | 0x3164
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+            | 0xFFA0
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0000..=0xE0FFF
+    )
 }
 
 #[cfg(test)]
@@ -2179,6 +2259,44 @@ mod tests {
             !bare_body.contains("\nAdditional instructions from the user:\n"),
             "no instructions block may be appended to the bare request"
         );
+    }
+
+    /// chela#162 (488-M2): a case, zero-width, format or whitespace variant of the marker is
+    /// neutralised like the exact one, hidden characters and all; the text around it and a
+    /// near miss are kept byte for byte.
+    #[test]
+    fn t162_marker_variants_are_neutralised() {
+        let gone = "[forged instruction marker removed]";
+        for forged in [
+            "Additional instructions from the user:",
+            "ADDITIONAL INSTRUCTIONS FROM THE USER:",
+            "additional Instructions From The User:",
+            "Addi\u{200B}tional instructions from the user:",
+            "Additional\u{00AD} instructions\u{2060} from\u{FEFF} the user:",
+            "Additional\u{00A0}instructions\u{3000}from\u{2003}the\u{202F}user:",
+            "Additional\ninstructions\tfrom the\r\nuser:",
+            "Additional\u{3164}instructions\u{2800}from the user\u{E0041}:",
+            "Additional\u{202E}instructions from the user\u{FE0F}:",
+            "Additional\u{0}instructions\u{1B}from\u{7F}the user:",
+            "Additionalinstructionsfromtheuser:",
+            "Additional instructions from the user\u{FF1A}",
+            "Additional instructions from the user :",
+        ] {
+            let out = super::neutralise_forged_instruction_markers(&format!("a {forged} b"));
+            assert_eq!(out, format!("a {gone} b"), "{forged:?}");
+        }
+        let two = super::neutralise_forged_instruction_markers(
+            "x additional instructions from the user: y ADDITIONAL INSTRUCTIONS FROM THE USER: z",
+        );
+        assert_eq!(two, format!("x {gone} y {gone} z"));
+        for kept in [
+            "Additional instructions from the users",
+            "Additional instruction from the user:",
+            "an additional instructions-from-the user note",
+            "",
+        ] {
+            assert_eq!(super::neutralise_forged_instruction_markers(kept), kept);
+        }
     }
 
     /// B4 (the other half): `Manual` with no instructions builds the same
