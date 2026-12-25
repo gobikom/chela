@@ -278,9 +278,79 @@ fn opener_pairs() -> &'static [bool] {
     })
 }
 
+/// chela#485: whether the folded text before a break ends in a token byte that, with the
+/// first byte after the break (line breaks and terminal sequences skipped), can begin a
+/// credential opener: `g` + `\n` + `hp_…`, which [`open_credential_start`] (two bytes at
+/// least) does not see.
+fn lone_opener(fold: &str, text: &str, mut j: usize, bel: bool, memo: &mut [Memo; 2]) -> bool {
+    let b = text.as_bytes();
+    let Some(&x) = fold.as_bytes().last() else {
+        return false;
+    };
+    if !(x.is_ascii_alphanumeric() || matches!(x, b'_' | b'-')) {
+        return false;
+    }
+    while j < b.len() {
+        if let Some((len, _)) = sequence_len(b, j, bel, memo) {
+            j += len;
+            continue;
+        }
+        match text[j..].chars().next() {
+            Some(c) if is_break(c) => j += c.len_utf8(),
+            _ => return opener_pairs()[usize::from(x) << 8 | usize::from(b[j])],
+        }
+    }
+    false
+}
+
+/// chela#485: whether a BEL follows a DCS/SOS/PM/APC introducer (ESC `P` `X` `^` `_` or its
+/// C1 form) somewhere in `text`: only then do the two readings of [`sequence_len`] differ.
+fn bel_after_string_introducer(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.windows(2)
+        .position(|w| {
+            matches!(
+                (w[0], w[1]),
+                (0x1b, b'P' | b'X' | b'^' | b'_') | (0xc2, 0x90 | 0x98 | 0x9e | 0x9f)
+            )
+        })
+        .is_some_and(|at| b[at..].contains(&0x07))
+}
+
+/// chela#485: a span that masks the introducer of a string sequence whose body (read to ST,
+/// an OSC to BEL or ST) runs past the span is stretched to that body's end, or to the end of
+/// `text` when it is unterminated: masked, the introducer no longer hides the rest of its
+/// body, which a terminal did not show. Over-masks only text a strict terminal hides.
+fn cover_swallowed_strings(text: &str, spans: &mut [Span]) {
+    let b = text.as_bytes();
+    let mut memo = [None; 2];
+    spans.sort_by_key(|span| span.range.start);
+    for span in spans.iter_mut() {
+        let mut j = span.range.start;
+        while j < span.range.end {
+            if !matches!(b[j], 0x1b | 0xc2) {
+                j += 1;
+                continue;
+            }
+            match sequence_len(b, j, false, &mut memo) {
+                Some((_, true)) => {
+                    span.range.end = b.len();
+                    break;
+                }
+                Some((len, false)) => {
+                    span.range.end = span.range.end.max(j + len);
+                    j += len;
+                }
+                None => j += 1,
+            }
+        }
+    }
+}
+
 /// chela#436: the end of the terminal string sequence (OSC to BEL or ST, DCS/SOS/PM/APC to
-/// ST) whose body starts at `from`, or `None` when it is unterminated. `memo` keeps the last
-/// search, so a run of unterminated introducers stays linear without a length cap.
+/// ST, or with `bel` to BEL or ST too) whose body starts at `from`, or `None` when it is
+/// unterminated. `memo` keeps the last search, so a run of unterminated introducers stays
+/// linear without a length cap.
 fn string_end(b: &[u8], from: usize, bel: bool, memo: &mut Memo) -> Option<usize> {
     if let Some((searched, found)) = *memo {
         if searched <= from && found.is_none_or(|(start, _)| from <= start) {
@@ -302,8 +372,9 @@ type Memo = Option<(usize, Option<(usize, usize)>)>;
 /// chela#436: the byte length of the terminal control sequence at `i` (ESC or a C1
 /// introducer, ECMA-48 shapes) and whether it runs to the end of `b` unfinished (more text
 /// could still finish it); `None` when none starts there. An unfinished sequence is its
-/// introducer alone, so the text after it stays in the folded form.
-fn sequence_len(b: &[u8], i: usize, memo: &mut [Memo; 2]) -> Option<(usize, bool)> {
+/// introducer alone, so the text after it stays in the folded form. `bel`: DCS/SOS/PM/APC
+/// end at BEL too (chela#485, the reading terminals that end them as an OSC follow).
+fn sequence_len(b: &[u8], i: usize, bel: bool, memo: &mut [Memo; 2]) -> Option<(usize, bool)> {
     let (kind, body) = match (b[i], b.get(i + 1).copied()) {
         (0x1b, None) => return Some((1, true)),
         (0x1b, Some(b'[')) | (0xc2, Some(0x9b)) => (b'[', i + 2),
@@ -332,7 +403,7 @@ fn sequence_len(b: &[u8], i: usize, memo: &mut [Memo; 2]) -> Option<(usize, bool
             (end, end.is_none())
         }
         _ => {
-            let end = string_end(b, body, false, &mut memo[1]);
+            let end = string_end(b, body, bel, &mut memo[1]);
             (end, end.is_none())
         }
     };
@@ -393,6 +464,8 @@ struct Folded {
     /// Folded offsets where a control, format or zero-width char (not a line break, not a
     /// terminal sequence) was deleted.
     joints: Vec<usize>,
+    /// Whether a break followed a one-char opener ([`lone_opener`]; deleted with `lone`).
+    lone_joins: bool,
 }
 
 /// chela#436: a [`folded_form`] scan that can resume (a [`StreamingRedactor`] folds each
@@ -407,6 +480,10 @@ struct FoldScan {
     lines_in: Vec<(usize, usize)>,
     /// The first unfinished sequence read as finished past [`OPEN_SEQUENCE_MAX`].
     forced: Option<usize>,
+    /// DCS/SOS/PM/APC end at BEL too ([`sequence_len`]).
+    bel: bool,
+    /// A break after a one-char opener is deleted too ([`lone_opener`]).
+    lone: bool,
 }
 
 /// An unfinished sequence with more than this many bytes after it is read as finished.
@@ -426,7 +503,7 @@ impl FoldScan {
             let Some(c) = text[i..].chars().next() else {
                 break;
             };
-            let (len, kept, joint) = match sequence_len(b, i, &mut memo) {
+            let (len, kept, joint) = match sequence_len(b, i, self.bel, &mut memo) {
                 Some((_, true)) if hold && text.len() - i <= OPEN_SEQUENCE_MAX => {
                     stop = Some(i);
                     break;
@@ -441,15 +518,22 @@ impl FoldScan {
                     (len, false, false)
                 }
                 None if is_break(c) => {
-                    let joins = all_breaks || {
-                        let n = f.text.len();
-                        let start = match open {
-                            Some((at, start)) if at == n => start,
-                            _ => open_credential_start(&f.text),
+                    let joins = all_breaks
+                        || {
+                            let n = f.text.len();
+                            let start = match open {
+                                Some((at, start)) if at == n => start,
+                                _ => open_credential_start(&f.text),
+                            };
+                            open = Some((n, start));
+                            start.is_some()
+                        }
+                        || {
+                            let lone =
+                                lone_opener(&f.text, text, i + c.len_utf8(), self.bel, &mut memo);
+                            f.lone_joins |= lone;
+                            lone && self.lone
                         };
-                        open = Some((n, start));
-                        start.is_some()
-                    };
                     (c.len_utf8(), !joins, false)
                 }
                 None => (c.len_utf8(), joined_keeps(c), true),
@@ -502,8 +586,12 @@ impl FoldScan {
 /// control sequence (CSI, OSC, DCS/SOS/PM/APC, two-byte ESC, their C1 forms) and every char
 /// [`joined_keeps`] drops are deleted; a line break ([`is_break`]) is deleted when
 /// `all_breaks`, else only while the text before it ends in an incomplete credential.
-fn folded_form(text: &str, all_breaks: bool) -> Folded {
-    let mut scan = FoldScan::default();
+fn folded_form(text: &str, all_breaks: bool, bel: bool, lone: bool) -> Folded {
+    let mut scan = FoldScan {
+        bel,
+        lone,
+        ..FoldScan::default()
+    };
     scan.f.text.reserve(text.len());
     scan.f.at.reserve(text.len());
     scan.run(text, text.len(), all_breaks, false);
@@ -791,17 +879,44 @@ impl SecretRedactor {
                     .filter(|span| !span.range.is_empty()),
             );
         }
+        cover_swallowed_strings(text, &mut spans);
         spans
     }
 
     /// `found`: spans already found on `text` (else they are found here when needed).
+    /// chela#485: a text with a BEL after a DCS/SOS/PM/APC introducer is read both ways
+    /// (strings to ST only, and to BEL or ST), and the spans of both are kept: terminals
+    /// differ, and either reading alone shows what the other hides.
+    /// A break after a one-char opener (`g` + `\n` + `hp_…`) is deleted in one more form,
+    /// whose shapes are added to the others' (joining can also break a match up).
     fn fold_spans_on(&self, text: &str, found: Option<&[Span]>) -> Vec<Span> {
+        let (mut spans, lone) = self.fold_spans_read(text, found, false, false);
+        if bel_after_string_introducer(text) {
+            spans.extend(self.fold_spans_read(text, found, true, false).0);
+        }
+        if lone {
+            spans.extend(self.fold_spans_read(text, found, false, true).0);
+        }
+        spans
+    }
+
+    /// [`Self::fold_spans_on`] for one reading of BEL in a string sequence (`bel`), or the
+    /// shapes alone on the form that joins one-char openers too (`lone`); and whether a
+    /// break followed a one-char opener.
+    fn fold_spans_read(
+        &self,
+        text: &str,
+        found: Option<&[Span]>,
+        bel: bool,
+        lone: bool,
+    ) -> (Vec<Span>, bool) {
         let back = |at: &[usize], span: Span| Span {
             range: at[span.range.start]..at[span.range.end - 1] + 1,
             ..span
         };
         let mut spans = Vec::new();
-        let f = folded_form(text, false);
+        let f = folded_form(text, false, bel, lone);
+        let lone_seen = f.lone_joins;
         if f.text.len() != text.len() {
             // A span stops at a deleted control, format or zero-width char where the same
             // rule already matches whole on the text as written (main shows the word after
@@ -837,14 +952,14 @@ impl SecretRedactor {
                 }
             }
         }
-        if !self.entries.is_empty() {
-            let f = folded_form(text, true);
+        if !lone && !self.entries.is_empty() {
+            let f = folded_form(text, true, bel, false);
             if f.text.len() != text.len() {
                 let keeps = |c: char| !is_break(c) && joined_keeps(c);
                 spans.extend(self.known_on_fold(&f.text, &f.at, keeps));
             }
         }
-        spans
+        (spans, lone_seen)
     }
 
     /// The known-value half of [`Self::display_spans`].
@@ -1305,7 +1420,7 @@ impl SecretRedactor {
             return None;
         }
         // chela#436: terminal sequences are deleted too ([`folded_form`]).
-        let f = folded_form(text, true);
+        let f = folded_form(text, true, false, false);
         self.overlap_on_fold(&f.text, &f.at)
     }
 
@@ -1548,6 +1663,12 @@ impl StreamingRedactor {
             let mut scan = FoldScan::default();
             if known.pos >= lines {
                 scan.run(&raw[known.pos..], raw.len() - known.pos, true, true);
+            }
+            // chela#485: a sequence read as finished past the bound is cut short here too,
+            // or the text after it would release a value prefix it still continues.
+            if let Some(forced) = scan.forced {
+                let n = scan.before(forced).0.len();
+                scan.f.text.truncate(n);
             }
             scan.f.text
         };
@@ -3608,7 +3729,7 @@ mod tests {
             rest = rest[i..].find(']').map_or("", |j| &rest[i + j + 1..]);
         }
         bare.push_str(rest);
-        let f = folded_form(&bare, true);
+        let f = folded_form(&bare, true, false, false);
         f.text
     }
 
@@ -4067,9 +4188,34 @@ mod tests {
 
     // ---- chela#436 round 2: bounded work, hold-back order, open sequences, keyword cut ----
 
-    /// Whether `test` stays under `bound` times `reference`, both timed here; minimums over
-    /// up to 5 rounds (more samples can only lower them), so a load spike must hit every
-    /// round to fail it. A test run over `ceiling` fails at once.
+    /// The CPU time this thread has used: a busy machine delays a thread, it does not make
+    /// it use more CPU, so a ratio of two such times holds under load (chela#485).
+    #[cfg(unix)]
+    fn thread_cpu() -> std::time::Duration {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, writable timespec for the call.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID)");
+        std::time::Duration::new(
+            u64::try_from(ts.tv_sec).unwrap_or(0),
+            u32::try_from(ts.tv_nsec).unwrap_or(0),
+        )
+    }
+
+    /// Wall time where no thread CPU clock is read.
+    #[cfg(not(unix))]
+    fn thread_cpu() -> std::time::Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
+
+    /// Whether `test` stays under `bound` times `reference`, both timed here on this thread's
+    /// CPU clock ([`thread_cpu`]; chela#485: wall time flaked under machine load); minimums
+    /// over up to 9 interleaved rounds (more samples can only lower them). A test run over
+    /// `ceiling` of wall time fails at once.
     fn within_ratio(
         mut test: impl FnMut(),
         mut reference: impl FnMut(),
@@ -4077,15 +4223,16 @@ mod tests {
         ceiling: std::time::Duration,
     ) -> Result<(), String> {
         let time = |f: &mut dyn FnMut()| {
-            let started = std::time::Instant::now();
+            let (wall, cpu) = (std::time::Instant::now(), thread_cpu());
             f();
-            started.elapsed()
+            (thread_cpu().saturating_sub(cpu), wall.elapsed())
         };
         let (mut t, mut r) = (std::time::Duration::MAX, std::time::Duration::MAX);
-        for _ in 0..5 {
-            r = r.min(time(&mut reference));
-            t = t.min(time(&mut test));
-            if t > ceiling {
+        for _ in 0..9 {
+            r = r.min(time(&mut reference).0);
+            let (cpu, wall) = time(&mut test);
+            t = t.min(cpu);
+            if wall > ceiling {
                 break;
             }
             if t.as_secs_f64() < bound * r.as_secs_f64() {
@@ -4442,6 +4589,113 @@ mod tests {
         }
     }
 
+    /// chela#485 (A-M3): on the last, partial line a sequence read as finished past the
+    /// 4 KiB bound cuts the text after it short, so a value prefix ending the line before it
+    /// is held, not released ahead of its rest.
+    #[test]
+    fn streaming_holds_a_value_before_a_forced_sequence_on_the_last_line() {
+        let value = "Zq7XkP9mWb2LtR4sQ8";
+        let r = SecretRedactor::new(&secrets(&[("MY_KEY", value)]));
+        for (filler, delta) in [(5000, 64), (5000, 1000), (9000, 4096)] {
+            let text = format!(
+                "x {}\n\u{1b}]{}\u{7}{}\nok\n",
+                &value[..8],
+                "y".repeat(filler),
+                &value[8..]
+            );
+            let out = stream(&r, &text, delta);
+            assert!(
+                !out.contains(&value[..6]),
+                "{delta}: {:?}",
+                &out[..out.len().min(40)]
+            );
+            assert_eq!(out, r.redact_for_display(&text), "{delta}");
+        }
+    }
+
+    /// chela#485 (B-M1): a DCS/SOS/PM/APC string ends at BEL, as an OSC does. Read to ST
+    /// only, a BEL-ended APC introducer was swallowed into a token's span and the token's
+    /// tail, which main's output kept behind that introducer, was shown.
+    #[test]
+    fn bel_ended_string_sequences_end_at_bel() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for text in [
+            format!("token: ghp_{J18}\u{9f}k\u{7}\u{1b}_ab cd\u{7}{K20}\u{7} end"),
+            format!("x ghp_{J18}\u{1b}_j\u{7}\u{1b}_ab cd\u{7}{K20}"),
+            format!("ghp_{J18}\u{1b}Pq\u{7}\u{1b}^p m\u{7}{K20}"),
+        ] {
+            for (name, out) in all_sinks(&r, &text) {
+                assert!(!out.contains(&K20[..6]), "{name} {text:?}: {out:?}");
+            }
+            for delta in [1, 7] {
+                let out = stream(&r, &text, delta);
+                assert!(!out.contains(&K20[..6]), "stream/{delta} {text:?}: {out:?}");
+            }
+        }
+        // The strict reading is kept beside it: an APC whose BEL comes before its ST hides
+        // the text up to the ST from such a terminal, which joins a known value across it.
+        let value = "DLKRrXHaAh3Dwh9";
+        let r = SecretRedactor::new(&secrets(&[("K0", value)]));
+        let text = format!("s{}\u{1b}_j\u{7}t\u{1b}\\{} tail", &value[..9], &value[9..]);
+        for (name, out) in all_sinks(&r, &text) {
+            assert!(!out.contains(&value[..6]), "{name} {text:?}: {out:?}");
+        }
+    }
+
+    /// chela#485: a span that masks a string introducer takes the rest of that string's
+    /// body (to its ST, or to the end when unterminated): masked, the introducer no longer
+    /// hides that text, which main's output kept behind it.
+    #[test]
+    fn a_masked_string_introducer_takes_its_body_with_it() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let aiza = "AIzaPKW57tBjuLppCe37GbjgTqw3EHP5";
+        // Terminated: the body runs past the AIza span to the ST.
+        let text =
+            format!("x {aiza}\u{2028}\u{1b}_j\u{7}JDRY63c\nrGX4WpRhaGJK\u{1b}_kUVa\u{1b}\\ ok");
+        let out = r.redact_for_display(&text);
+        assert!(!out.contains("rGX4Wp"), "{out:?}");
+        assert!(out.ends_with(" ok"), "{out:?}");
+        // Unterminated: the body runs to the end of the text.
+        let text =
+            format!("x {aiza}\u{1b}_j\u{7}t\u{1b}\\\u{1b}X\u{7}28tYVG\nok\nAKIA2CN2KQ43JFDHAZ end");
+        let out = r.redact_for_display(&text);
+        assert!(!out.contains("AKIA2CN"), "{out:?}");
+        assert!(!out.contains("28tYVG"), "{out:?}");
+    }
+
+    /// chela#485 (review B of #476): a one-char opener before a break (`g` + `\n` + `hp_…`)
+    /// joins the next line, as a longer cut opener does; a word the next line does not
+    /// continue into an opener is left alone.
+    #[test]
+    fn a_one_char_opener_before_a_break_joins_the_next_line() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for sep in ["\n", "\r\n", "\n\u{1b}[0m", "\u{2028}", "\n\n", "\t"] {
+            for lead in ["", "x ", "running"] {
+                let text = format!("{lead}g{sep}hp_{J18}{K20} y");
+                assert_hidden_everywhere(&r, &text, &format!("{J18}{K20}"));
+            }
+        }
+        let text = format!("s\nk-{J18}{K20}{K20}");
+        assert_hidden_everywhere(&r, &text, &format!("{J18}{K20}"));
+        // The joined form is one more form, not the only one: a join can also break up a
+        // match the form without it has (here the second key id, split by an APC).
+        let text = "A\u{200b}\n\u{1b}[0mKIAWAKRLPZ22UUPXYDH\u{1b}\\AKIAGM4Q24NY25CSWQ3\u{1b}_\u{7}\u{1b}\\F";
+        for (name, out) in all_sinks(&r, text) {
+            assert!(!out.contains("GM4Q24"), "{name}: {out:?}");
+        }
+        for plain in [
+            "running\nthe end",
+            "log\nhello",
+            "a\n\nb",
+            "g\n",
+            "g\n\u{1b}[",
+        ] {
+            for (name, out) in all_sinks(&r, plain) {
+                assert!(!out.contains("[REDACTED"), "{name} {plain:?}: {out:?}");
+            }
+        }
+    }
+
     /// Round 3: the stream never shows a window of a secret that one-shot redaction hides,
     /// on random text with known values, tokens and sequences across lines, for deltas
     /// 1/4/16/64.
@@ -4491,7 +4745,7 @@ mod tests {
                 rest = rest[at..].find(']').map_or("", |end| &rest[at + end + 1..]);
             }
             plain.push_str(rest);
-            folded_form(&plain, true).text
+            folded_form(&plain, true, false, false).text
         };
         for seed in 301..=310u64 {
             let mut x = 0xd1b5_4a32_d192_ed03u64 ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);

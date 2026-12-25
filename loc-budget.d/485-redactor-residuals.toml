@@ -1,0 +1,15 @@
+# Sweep 2026-12-25 P41 (Refs #485 #436 #541 #512): display redactor residuals. chela-context
+# (redactor.rs): DCS/SOS/PM/APC read both to ST and to BEL (bel_after_string_introducer, a
+# bel flag on sequence_len/string_end/FoldScan/folded_form), a span that masks a string
+# introducer takes that string's body (cover_swallowed_strings), a one-char opener before a
+# break joins the next line in one more form (lone_opener, lone_joins), and the streamed
+# last line cuts the text after a forced sequence. chela-transport (text.rs): the goal/AC
+# width cut keeps a marker whole. chela (main.rs, session_mode.rs): task_start.prompt is
+# redacted before the cut, /goal is shown through display_safe, the model_switch event and
+# result names are redacted and made one line (model_switch_event). Measured with
+# scripts/loc-gate.sh on origin/main 861cc414 plus this change: chela-context 13281 to
+# 13398, chela-transport 11653 to 11655, chela 28105 to 28152.
+[budgets]
+chela-context = 117
+chela-transport = 2
+chela = 47

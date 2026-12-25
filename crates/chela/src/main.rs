@@ -8514,7 +8514,8 @@ fn run_one_shot_with_lifetime(
     // Task-level lifecycle: once per user prompt. In one-shot mode the task
     // and the process overlap — both pairs are emitted (chela#280).
     let task_start = std::time::Instant::now();
-    let (task_prompt, task_prompt_truncated) = truncate_prompt(&prompt_for_result, log_prompts);
+    let (task_prompt, task_prompt_truncated) =
+        truncate_prompt(&prompt_for_result, log_prompts, &secret_redactor);
     emitter.emit_lossy(&Event::TaskStart {
         task_number: 1,
         prompt: task_prompt,
@@ -9936,7 +9937,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             LineAction::Goal(arg) => {
                 // chela#888 P3a: show / set / clear the durable goal, between turns — no task
                 // boundary, no turn events.
-                eprintln!("{}", handle_goal_command(arg.as_deref(), &mut runtime));
+                eprintln!(
+                    "{}",
+                    handle_goal_command(arg.as_deref(), &mut runtime, &secret_redactor)
+                );
                 // chela#999 PR-4 (G12): a new goal's base is HEAD now.
                 if goal_check {
                     let head = proactive::head_for_goal(cwd.as_deref());
@@ -10118,7 +10122,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // prompt, nested inside the single ProcessStart/ProcessEnd pair.
         let task_number = runtime.current_task_number();
         let task_start = std::time::Instant::now();
-        let (task_prompt, task_prompt_truncated) = truncate_prompt(&prompt, log_prompts);
+        let (task_prompt, task_prompt_truncated) =
+            truncate_prompt(&prompt, log_prompts, &secret_redactor);
 
         // chela#827 PR-A (AC-A1): re-arm the token before every turn, mirroring
         // session mode's begin_turn; mark the turn running so a SIGINT cancels
@@ -10765,9 +10770,27 @@ enum LineAction {
     Send(String),
 }
 
+/// chela#541 item 7: the REPL `/model` audit event, its names redacted and made one
+/// control-free line (a typed key, a raw DEL, U+202E).
+fn model_switch_event(
+    redactor: &chela_context::redactor::SecretRedactor,
+    from: &str,
+    to: &str,
+) -> Event {
+    Event::ModelSwitch {
+        from: redactor.one_line_safe(from),
+        to: redactor.one_line_safe(to),
+    }
+}
+
 /// chela#888 P3a: run one `/goal` command against the runtime; returns the line to print.
 /// `/goal clear` clears, so a goal whose text is literally "clear" cannot be set from the REPL.
-fn handle_goal_command<C, T>(arg: Option<&str>, runtime: &mut ConversationRuntime<C, T>) -> String
+/// chela#485 (436-L5): the goal is shown through `display_safe` (redacted, control-free lines).
+fn handle_goal_command<C, T>(
+    arg: Option<&str>,
+    runtime: &mut ConversationRuntime<C, T>,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> String
 where
     C: chela_kernel::ApiClient,
     T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
@@ -10775,7 +10798,10 @@ where
     match arg {
         None => match (runtime.goal(), runtime.goal_load_error()) {
             // Continuation lines are indented so a multi-line goal cannot forge a `[chela]` line.
-            (Some(goal), _) => format!("[chela] goal: {}", goal.replace('\n', "\n    ")),
+            (Some(goal), _) => format!(
+                "[chela] goal: {}",
+                redactor.display_safe(goal).replace('\n', "\n    ")
+            ),
             (None, Some(e)) => format!("[chela] goal: could not be loaded ({e})"),
             (None, None) => "[chela] goal: none set".to_string(),
         },
@@ -11348,10 +11374,7 @@ fn handle_model_command(
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).set_model_name(&to);
             }
-            emitter.emit_lossy(&Event::ModelSwitch {
-                from: from.clone(),
-                to: to.clone(),
-            });
+            emitter.emit_lossy(&model_switch_event(secret_redactor, &from, &to));
             // chela#538: cyan banner via the renderer when present; plain
             // text keeps stream-json / no-color modes unchanged.
             // Review C1 (round 1): ONE guard — nesting lock_renderer() twice
@@ -12682,13 +12705,20 @@ const PROMPT_LOG_LIMIT: usize = 10_000;
 /// Gate + truncate a prompt for `task_start` logging (chela#280).
 /// Returns `(None, false)` unless `log_prompts` (CHELA_LOG_PROMPTS=1, opt-in
 /// privacy gate R1#6) — the default path logs no prompt text at all.
+/// chela#485 (436-L4): redacted for display first, then cut, so no prefix of a
+/// secret survives the cut.
 #[must_use]
-fn truncate_prompt(prompt: &str, log_prompts: bool) -> (Option<String>, bool) {
+fn truncate_prompt(
+    prompt: &str,
+    log_prompts: bool,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> (Option<String>, bool) {
     if !log_prompts {
         return (None, false);
     }
+    let prompt = redactor.redact_for_display(prompt);
     if prompt.chars().count() <= PROMPT_LOG_LIMIT {
-        return (Some(prompt.to_string()), false);
+        return (Some(prompt), false);
     }
     let truncated: String = prompt.chars().take(PROMPT_LOG_LIMIT).collect();
     (Some(truncated), true)
@@ -18841,24 +18871,61 @@ truncated-stream gap"
 
     // --- chela#280: prompt gate + truncation -----------------------------------------------
 
+    fn no_secrets() -> chela_context::redactor::SecretRedactor {
+        chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new())
+    }
+
     #[test]
     fn truncate_prompt_gated_off_by_default() {
         // CHELA_LOG_PROMPTS unset → no prompt text at all, no truncation flag.
-        assert_eq!(truncate_prompt("secret prompt", false), (None, false));
+        assert_eq!(
+            truncate_prompt("secret prompt", false, &no_secrets()),
+            (None, false)
+        );
     }
 
     #[test]
     fn truncate_prompt_passthrough_when_enabled() {
         assert_eq!(
-            truncate_prompt("hello", true),
+            truncate_prompt("hello", true, &no_secrets()),
             (Some("hello".to_string()), false)
+        );
+    }
+
+    /// chela#485 (436-L4): the logged prompt is redacted before the cut — a registered
+    /// value and a credential shape, one of them straddling the cut.
+    #[test]
+    fn truncate_prompt_redacts_before_the_cut() {
+        let value = "Zq9vLm3Xr7Wp2Ks8Tn4";
+        let redactor = chela_context::redactor::SecretRedactor::new(
+            &std::collections::HashMap::from([("DB_PASS".to_string(), value.to_string())]),
+        );
+        let token = format!("ghp_{}", "A1b2C3d4E5".repeat(4));
+        let short = format!("use {value} and {token} now");
+        let (Some(out), false) = truncate_prompt(&short, true, &redactor) else {
+            panic!("short prompt");
+        };
+        assert_eq!(
+            out,
+            "use [REDACTED:DB_PASS] and [REDACTED:github-token] now"
+        );
+        let lead = "x".repeat(PROMPT_LOG_LIMIT - 10);
+        let long = format!("{lead}{value} {token}");
+        let (Some(out), true) = truncate_prompt(&long, true, &redactor) else {
+            panic!("long prompt");
+        };
+        assert!(!out.contains(&value[..8]), "{}", &out[lead.len()..]);
+        assert!(
+            out[lead.len()..].starts_with("[REDACTED:"),
+            "{}",
+            &out[lead.len()..]
         );
     }
 
     #[test]
     fn truncate_prompt_caps_at_limit() {
         let long: String = "x".repeat(PROMPT_LOG_LIMIT + 5);
-        let (Some(out), truncated) = truncate_prompt(&long, true) else {
+        let (Some(out), truncated) = truncate_prompt(&long, true, &no_secrets()) else {
             panic!("enabled + long must yield Some");
         };
         assert!(truncated);
@@ -21603,23 +21670,23 @@ truncated-stream gap"
             vec!["system".to_string()],
         );
         assert_eq!(
-            handle_goal_command(None, &mut runtime),
+            handle_goal_command(None, &mut runtime, &no_secrets()),
             "[chela] goal: none set"
         );
         assert_eq!(
-            handle_goal_command(Some("clear"), &mut runtime),
+            handle_goal_command(Some("clear"), &mut runtime, &no_secrets()),
             "[chela] goal: none set"
         );
         assert_eq!(
-            handle_goal_command(Some("ship it"), &mut runtime),
+            handle_goal_command(Some("ship it"), &mut runtime, &no_secrets()),
             "[chela] goal set (not persisted)"
         );
         assert_eq!(
-            handle_goal_command(None, &mut runtime),
+            handle_goal_command(None, &mut runtime, &no_secrets()),
             "[chela] goal: ship it"
         );
         let too_long = "x".repeat(chela_kernel::conversation::MAX_GOAL_CHARS + 1);
-        let line = handle_goal_command(Some(&too_long), &mut runtime);
+        let line = handle_goal_command(Some(&too_long), &mut runtime, &no_secrets());
         assert!(
             line.starts_with("[chela] /goal: goal is 2001 characters"),
             "{line}"
@@ -21630,7 +21697,7 @@ truncated-stream gap"
             "a rejected set changes nothing"
         );
         assert_eq!(
-            handle_goal_command(Some("clear"), &mut runtime),
+            handle_goal_command(Some("clear"), &mut runtime, &no_secrets()),
             "[chela] goal cleared"
         );
         assert_eq!(runtime.goal(), None);
@@ -21646,7 +21713,7 @@ truncated-stream gap"
                 panic!("{line:?} is not a /goal line");
             };
             assert_eq!(
-                handle_goal_command(arg.as_deref(), &mut runtime),
+                handle_goal_command(arg.as_deref(), &mut runtime, &no_secrets()),
                 "[chela] /goal: goal must not contain control or invisible characters",
                 "{line:?}"
             );
@@ -21696,7 +21763,7 @@ truncated-stream gap"
         )
         .with_session_store(store);
         assert_eq!(
-            handle_goal_command(Some("old"), &mut runtime),
+            handle_goal_command(Some("old"), &mut runtime, &no_secrets()),
             "[chela] goal set"
         );
         // another process takes the session over
@@ -21707,9 +21774,9 @@ truncated-stream gap"
                 [&session_id],
             )
             .unwrap();
-        let line = handle_goal_command(Some("new"), &mut runtime);
+        let line = handle_goal_command(Some("new"), &mut runtime, &no_secrets());
         assert!(line.starts_with("[chela] /goal: goal not saved"), "{line}");
-        let line = handle_goal_command(Some("clear"), &mut runtime);
+        let line = handle_goal_command(Some("clear"), &mut runtime, &no_secrets());
         assert!(
             line.starts_with("[chela] /goal: goal not cleared"),
             "{line}"
@@ -21960,13 +22027,13 @@ truncated-stream gap"
         )
         .with_session_store(store);
         assert!(runtime.goal_load_error().is_some());
-        let shown = handle_goal_command(None, &mut runtime);
+        let shown = handle_goal_command(None, &mut runtime, &no_secrets());
         assert!(
             shown.starts_with("[chela] goal: could not be loaded"),
             "{shown}"
         );
         for arg in [Some("new"), Some("clear")] {
-            let line = handle_goal_command(arg, &mut runtime);
+            let line = handle_goal_command(arg, &mut runtime, &no_secrets());
             assert!(line.contains("not overwriting"), "{line}");
         }
         assert_eq!(runtime.goal(), None);
@@ -22042,17 +22109,74 @@ truncated-stream gap"
             vec!["system".to_string()],
         );
         for bad in ["a\u{1b}[31mb", "a\u{202e}b", "a\u{7}b", "a\u{0}b"] {
-            let line = handle_goal_command(Some(bad), &mut runtime);
+            let line = handle_goal_command(Some(bad), &mut runtime, &no_secrets());
             assert!(line.contains("control or invisible"), "{bad:?}: {line}");
         }
         assert_eq!(runtime.goal(), None);
         assert_eq!(
-            handle_goal_command(Some("line one\n[chela] forged"), &mut runtime),
+            handle_goal_command(
+                Some("line one\n[chela] forged"),
+                &mut runtime,
+                &no_secrets()
+            ),
             "[chela] goal set (not persisted)"
         );
         assert_eq!(
-            handle_goal_command(None, &mut runtime),
+            handle_goal_command(None, &mut runtime, &no_secrets()),
             "[chela] goal: line one\n    [chela] forged"
+        );
+    }
+
+    /// chela#541 item 7: the REPL `/model` audit event carries the names redacted and as
+    /// one control-free line.
+    #[test]
+    fn repl_model_switch_event_is_redacted_and_one_line() {
+        let value = "Zq9vLm3Xr7Wp2Ks8Tn4";
+        let redactor = chela_context::redactor::SecretRedactor::new(
+            &std::collections::HashMap::from([("MY_KEY".to_string(), value.to_string())]),
+        );
+        let token = format!("ghp_{}", "A1b2C3d4E5".repeat(4));
+        let typed = format!("m-{value}\u{7f}\u{202e}x\n{token}");
+        let chela_transport::Event::ModelSwitch { from, to } =
+            super::model_switch_event(&redactor, &typed, &typed)
+        else {
+            panic!("model_switch");
+        };
+        for name in [&from, &to] {
+            assert_eq!(name, "m-[REDACTED:MY_KEY]x [REDACTED:github-token]");
+        }
+    }
+
+    /// chela#485 (436-L5): `/goal` shows the stored goal redacted (a registered value and a
+    /// credential shape, on either line), the continuation indent kept.
+    #[test]
+    fn goal_display_is_redacted() {
+        struct NoApi;
+        impl chela_kernel::ApiClient for NoApi {
+            fn stream(
+                &mut self,
+                _request: chela_kernel::ApiRequest,
+            ) -> Result<chela_kernel::StreamOutcome, chela_kernel::RuntimeError> {
+                unreachable!()
+            }
+        }
+        let mut runtime = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            NoApi,
+            chela_kernel::StaticToolExecutor::new(),
+            chela_kernel::PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        let value = "Zq9vLm3Xr7Wp2Ks8Tn4";
+        let redactor = chela_context::redactor::SecretRedactor::new(
+            &std::collections::HashMap::from([("DB_PASS".to_string(), value.to_string())]),
+        );
+        let token = format!("ghp_{}", "A1b2C3d4E5".repeat(4));
+        let goal = format!("ship with {value}\nthen push {token}");
+        handle_goal_command(Some(&goal), &mut runtime, &redactor);
+        assert_eq!(
+            handle_goal_command(None, &mut runtime, &redactor),
+            "[chela] goal: ship with [REDACTED:DB_PASS]\n    then push [REDACTED:github-token]"
         );
     }
 
