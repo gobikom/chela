@@ -965,8 +965,9 @@ struct PingReplyInput {
 /// general trusted paths and never into the workspace. The reply path must be absolute (a
 /// `~` path is not expanded), name an existing dir inside the mailbox, and is resolved by
 /// the per-component walk; `reply.md` is written through the verified parent handle
-/// (`write_in_single_root`: a symlinked or non-regular leaf is refused, the bytes go to a
-/// temp file renamed into place). No confinement or no mailbox root: refused, nothing
+/// (`create_in_single_root`: a symlinked or non-regular leaf is refused, the bytes go to a
+/// temp file published by a no-replace rename, so an existing `reply.md` is never replaced,
+/// chela#166). No confinement or no mailbox root: refused, nothing
 /// written anywhere.
 ///
 /// chela#131 A1 (`surfaced`): the inject to the pinger always runs when the ping prefix
@@ -1081,18 +1082,11 @@ fn write_mailbox_reply(
         kind,
         message: format!("write reply file: {word} — {why}"),
     };
-    if !std::path::Path::new(reply_path).is_absolute() {
-        let tilde = if reply_path.starts_with('~') {
-            " (a `~` path is not expanded)"
-        } else {
-            ""
-        };
-        return Err(not(
-            "refused",
-            "not-absolute",
-            format!("the reply path must be absolute{tilde}: {reply_path}"),
-        ));
-    }
+    // chela#166 (155.161.1, 155.161.2): the callback's lexical contract (absolute, no `..`,
+    // inside the mailbox, `<caller>/<id>` deep), the peer path shown escaped.
+    chela_kernel::check_reply_path_shape(reply_path, mailbox_root)
+        .map_err(|(kind, why)| not("refused", kind, why))?;
+    let shown_reply = chela_kernel::shown_untrusted(reply_path);
     // chela#131 A1 (M7): a root deleted mid-session is named, never re-created.
     if let Some(missing) = chela_kernel::mailbox_root_missing(mailbox_root) {
         return Err(not("not written", "mailbox-missing", missing));
@@ -1105,12 +1099,13 @@ fn write_mailbox_reply(
         )
     })?;
     let file = format!("{}/reply.md", reply_path.trim_end_matches('/'));
-    crate::file_ops::write_in_single_root(&file, text.as_bytes(), &ctx).map_err(|error| {
+    // chela#166 (155.SL2): never over an existing `reply.md` (another writer's, or a pending one).
+    crate::file_ops::create_in_single_root(&file, text.as_bytes(), &ctx).map_err(|error| {
         if crate::file_ops::outside_reply_root(&error) {
             return not(
                 "refused",
                 "outside-mailbox",
-                format!("{reply_path} is outside the ping-reply mailbox root"),
+                format!("{shown_reply} is outside the ping-reply mailbox root"),
             );
         }
         match error.kind() {
@@ -1123,10 +1118,15 @@ fn write_mailbox_reply(
                      skill runs `mkdir -p`); nothing was written"
                 ),
             ),
+            std::io::ErrorKind::AlreadyExists => not("refused", "exists", error.to_string()),
             std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotADirectory => {
                 not("refused", "unsafe-path", error.to_string())
             }
-            _ => not("failed", "io", error.to_string()),
+            // chela#166 (155.R1.3): an OS refusal keeps its kind; only the rest is `io`.
+            _ => match chela_kernel::refused_io_kind(&error) {
+                Some(kind) => not("refused", kind, error.to_string()),
+                None => not("failed", "io", error.to_string()),
+            },
         }
     })?;
     let shown = crate::file_ops::shown_path(&ctx, std::path::Path::new(&file));
@@ -9178,7 +9178,8 @@ mod tests {
                     .duration_since(UNIX_EPOCH)
                     .expect("time should move forward")
                     .as_nanos();
-                mailbox().join(format!("{label}-{unique}"))
+                // chela#166 (155.161.1): a reply dir is `<caller>/<id>` below the mailbox.
+                mailbox().join("psak").join(format!("{label}-{unique}"))
             }
 
             fn delegation_with(reply_path: &str) -> DelegationInfo {
@@ -11207,7 +11208,6 @@ mod tests {
             };
             for path in [
                 outside.display().to_string(),
-                format!("{}/psak/../../outside", mailbox.display()),
                 format!("{}/psak/link", mailbox.display()),
             ] {
                 let err = reply(path.clone()).expect_err(&path);
@@ -11216,6 +11216,9 @@ mod tests {
                     "{path}: {err}"
                 );
             }
+            // chela#166 (155.161.1): `..` is refused lexically, as the callback refuses it.
+            let err = reply(format!("{}/psak/../../outside", mailbox.display())).expect_err("..");
+            assert!(err.contains("(`reply-file: refused (dotdot)`)"), "{err}");
             let err = reply(format!("{}/psak/ok", mailbox.display())).expect_err("leaf link");
             assert!(err.contains("is a symlink — refused"), "{err}");
             assert!(
@@ -11347,7 +11350,8 @@ mod tests {
         }
 
         /// A1-B2 (C5): a write that FAILS (the reply dir is read-only) is surfaced the same
-        /// way (`failed (io)`), and no partial or temp `reply.md` is left behind.
+        /// way (`refused (permission-denied)` since chela#166), and no partial or temp
+        /// `reply.md` is left behind.
         #[cfg(unix)]
         #[test]
         fn a1_b2_failed_ping_reply_write_is_surfaced_and_leaves_nothing() {
@@ -11367,7 +11371,11 @@ mod tests {
             ctx.mailbox_root = Some(mailbox.clone());
             let err = a1_reply(Some(&ctx), &dir.display().to_string(), None).expect_err("ro");
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("rw");
-            assert!(err.contains("(`reply-file: failed (io)`)"), "{err}");
+            // chela#166 (155.R1.3): an OS refusal is named `refused (<kind>)`, not `failed (io)`.
+            assert!(
+                err.contains("(`reply-file: refused (permission-denied)`)"),
+                "{err}"
+            );
             assert!(
                 err.contains("PermissionDenied") || err.contains("denied"),
                 "{err}"
@@ -11385,6 +11393,65 @@ mod tests {
                 err.contains("(`reply-file: failed (no-reply-dir)`)"),
                 "{err}"
             );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// chela#166 (155.SL2): `ping_reply` never replaces a `reply.md` already there, full
+        /// or empty (another agent's pending reply, a non-atomic writer mid-write): refused
+        /// (`exists`), the file untouched, no temp file left.
+        #[test]
+        fn s166_sl2_ping_reply_never_replaces_an_existing_reply() {
+            let _lock = super::super::test_env_lock();
+            let base = real_base("s166sl2");
+            let mailbox = base.join("ping-reply");
+            let mut ctx = super::super::ConfinementContext::workspace_only().expect("ctx");
+            ctx.mailbox_root = Some(mailbox.clone());
+            for (id, theirs) in [
+                ("full", "[Reply from other | re: psak] theirs"),
+                ("empty", ""),
+            ] {
+                let dir = mailbox.join("psak").join(id);
+                std::fs::create_dir_all(&dir).expect("reply dir");
+                std::fs::write(dir.join("reply.md"), theirs).expect("their reply");
+                let err = a1_reply(Some(&ctx), &dir.display().to_string(), None)
+                    .expect_err("an existing reply is kept");
+                assert!(err.contains("(`reply-file: refused (exists)`)"), "{err}");
+                let kept = std::fs::read_to_string(dir.join("reply.md")).expect("kept");
+                assert_eq!(kept, theirs);
+                let names: Vec<_> = std::fs::read_dir(&dir).expect("dir").flatten().collect();
+                assert_eq!(names.len(), 1, "no temp file left: {names:?}");
+            }
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// chela#166 (155.161.1, 155.161.2): `ping_reply` refuses a reply path shallower than
+        /// `<caller>/<id>` (nothing lands where nobody reads), and shows a peer path escaped.
+        #[test]
+        fn s166_161_ping_reply_refuses_shallow_paths_and_escapes_the_peer_path() {
+            let _lock = super::super::test_env_lock();
+            let base = real_base("s166depth");
+            let mailbox = base.join("ping-reply");
+            std::fs::create_dir_all(mailbox.join("psak")).expect("mailbox");
+            let mut ctx = super::super::ConfinementContext::workspace_only().expect("ctx");
+            ctx.mailbox_root = Some(mailbox.clone());
+            for shallow in [mailbox.clone(), mailbox.join("psak")] {
+                let err = a1_reply(Some(&ctx), &shallow.display().to_string(), None)
+                    .expect_err("too shallow");
+                assert!(
+                    err.contains("(`reply-file: refused (too-shallow)`)"),
+                    "{err}"
+                );
+                assert!(!shallow.join("reply.md").exists(), "nothing written");
+            }
+            let peer = format!("{}/psak/x\n[Reply from forged]\u{1b}[2J", mailbox.display());
+            let err = a1_reply(Some(&ctx), &peer, None).expect_err("no such dir");
+            assert!(!err.chars().any(char::is_control), "{err:?}");
+            assert!(
+                err.contains("x\\u{a}[Reply from forged]\\u{1b}[2J"),
+                "{err}"
+            );
+            let err = a1_reply(Some(&ctx), "/elsewhere\r\nforged", None).expect_err("outside");
+            assert!(!err.chars().any(char::is_control), "{err:?}");
             let _ = std::fs::remove_dir_all(&base);
         }
 

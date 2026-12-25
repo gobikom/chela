@@ -1413,12 +1413,13 @@ fn reply_root_context(mailbox_root: &Path, root: &Path) -> io::Result<Confinemen
 }
 
 /// chela#131 fix: a path as the model sees it — relative to the reply root when it is under
-/// it, else the spelling as given. Error strings never carry the absolute root.
+/// it, else the spelling as given. Error strings never carry the absolute root. chela#166
+/// (155.161.2): a reply path's components come from a peer, so it is shown escaped.
 pub(crate) fn shown_path(ctx: &ConfinementContext, path: &Path) -> String {
     match path.strip_prefix(&ctx.root) {
         Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
-        Ok(rel) => rel.display().to_string(),
-        Err(_) => path.display().to_string(),
+        Ok(rel) => chela_kernel::shown_untrusted(&rel.to_string_lossy()),
+        Err(_) => chela_kernel::shown_untrusted(&path.to_string_lossy()),
     }
 }
 
@@ -1700,6 +1701,27 @@ pub(crate) fn write_in_single_root(
     bytes: &[u8],
     ctx: &ConfinementContext,
 ) -> io::Result<()> {
+    write_leaf(path, bytes, ctx, true)
+}
+
+/// chela#166 (155.SL2): [`write_in_single_root`], except that an existing leaf is never
+/// replaced: the temp file is published with a no-replace rename (`AlreadyExists`).
+pub(crate) fn create_in_single_root(
+    path: &str,
+    bytes: &[u8],
+    ctx: &ConfinementContext,
+) -> io::Result<()> {
+    write_leaf(path, bytes, ctx, false)
+}
+
+fn leaf_exists(relative: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("{relative} already exists — refused: a reply is never replaced"),
+    )
+}
+
+fn write_leaf(path: &str, bytes: &[u8], ctx: &ConfinementContext, replace: bool) -> io::Result<()> {
     let (dir, leaf, relative) = split_in_single_root(path, ctx).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             io::Error::new(
@@ -1752,7 +1774,15 @@ pub(crate) fn write_in_single_root(
         } else {
             Err(io::Error::last_os_error())
         };
-        let renamed = written.and(closed).and_then(|()| {
+        // `Ok(true)`: the temp name is gone (renamed); `Ok(false)`: hard-linked, still to unlink.
+        let published = written.and(closed).and_then(|()| {
+            if !replace {
+                return match chela_kernel::publish_no_replace(&parent, &c_temp, &c_leaf)? {
+                    chela_kernel::Published::Renamed => Ok(true),
+                    chela_kernel::Published::Linked => Ok(false),
+                    chela_kernel::Published::Exists => Err(leaf_exists(&relative)),
+                };
+            }
             // SAFETY: both names are NUL-terminated and both are in the one verified parent fd.
             let rc = unsafe {
                 libc::renameat(
@@ -1763,23 +1793,24 @@ pub(crate) fn write_in_single_root(
                 )
             };
             if rc == 0 {
-                Ok(())
+                Ok(true)
             } else {
                 Err(io::Error::last_os_error())
             }
         });
-        if renamed.is_err() {
+        if !matches!(published, Ok(true)) {
             // SAFETY: unlink the temp file we just made in the verified parent.
             if unsafe { libc::unlinkat(parent.as_raw_fd(), c_temp.as_ptr(), 0) } != 0 {
                 warn_temp_left(&io::Error::last_os_error());
             }
         }
-        renamed.map_err(fail)
+        published.map(drop).map_err(fail)
     }
     #[cfg(not(unix))]
     {
         let target = dir.join(&leaf);
         match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_file() && !replace => return Err(leaf_exists(&relative)),
             Ok(meta) if meta.is_file() => {}
             Ok(meta) if meta.file_type().is_symlink() => return Err(symlink_refused(&relative)),
             Ok(_) => return Err(not_regular(&relative)),
@@ -1794,7 +1825,11 @@ pub(crate) fn write_in_single_root(
         let temp_path = dir.join(&temp);
         fs::write(&temp_path, bytes)
             .map_err(|error| io::Error::new(error.kind(), format!("write {relative}: {error}")))?;
-        fs::rename(&temp_path, &target)
+        let published = match replace {
+            true => fs::rename(&temp_path, &target),
+            false => fs::hard_link(&temp_path, &target).and_then(|()| fs::remove_file(&temp_path)),
+        };
+        published
             .map_err(|error| io::Error::new(error.kind(), format!("write {relative}: {error}")))
     }
 }

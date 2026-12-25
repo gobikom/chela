@@ -1,0 +1,5 @@
+# chela#166 P3 (155.SL1, 155.SL2, 155.161.1, 155.161.2, 155.R1.3, 155.3): one-line callback text, ping_reply never replaces an existing reply.md (shared no-replace publish), a <caller>/<id> depth floor shared by the callback and ping_reply, peer reply paths shown escaped, OS refusals named refused with their kind, and tmux step failures that name their exit status or io kind.
+# Measured with scripts/loc-gate.sh on base 5f0ee52b plus this change: chela-kernel 21814 to 21891, chela-tools 27629 to 27661.
+[budgets]
+chela-kernel = 77
+chela-tools = 32
