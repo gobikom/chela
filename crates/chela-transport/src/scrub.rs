@@ -17,6 +17,51 @@ thread_local! {
     /// The last staged New pass under main's rule set, for [`spans_by_alignment`].
     static MAIN_FLOOR: std::cell::RefCell<Option<(Vec<Span>, Vec<Span>)>> =
         const { std::cell::RefCell::new(None) };
+    static EXTRAS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The last staged New passes with the PR 567 producers, each keyed by the spans the same
+    /// pass gave without them (what the sink got, and hands [`spans_by_alignment`]).
+    static EXTRA_PASS: std::cell::RefCell<Vec<ExtraPass>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A staged pass's spans without the PR 567 producers, and the pass with them.
+type ExtraPass = (Vec<Span>, (Vec<Span>, Vec<Span>));
+
+/// The spans of a staged pass's result: its pair, or its one span list.
+fn pass_spans(r: &dyn std::any::Any) -> Option<(Vec<Span>, Vec<Span>)> {
+    r.downcast_ref::<(Vec<Span>, Vec<Span>)>()
+        .cloned()
+        .or_else(|| {
+            r.downcast_ref::<Vec<Span>>()
+                .map(|v| (v.clone(), Vec::new()))
+        })
+}
+
+fn same_spans(a: &[Span], b: &[Span]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.range == b.range && a.label == b.label && a.known == b.known)
+}
+
+/// chela#541: whether the producers this change adds run ([`without_extras`] turns them off).
+fn extras() -> bool {
+    EXTRAS.with(std::cell::Cell::get)
+}
+
+/// Run `f` without the span producers chela#440/#541 (PR 567) adds: every sink then gives the
+/// exact output of the code before it. Each of those producers runs apart from main's rules,
+/// on the original text, and its spans only join main's (a union), so a sink's masks with
+/// them are a superset of its masks without them, which the superset tests check.
+#[doc(hidden)]
+pub fn without_extras<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXTRAS.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(EXTRAS.with(|c| c.replace(false)));
+    f()
 }
 
 /// chela#44 round 3b: the rule-A mode on this thread: `None` both, `Some(false)` every rule
@@ -104,6 +149,22 @@ pub fn only_rules<R: 'static>(only: Only, f: impl Fn() -> R) -> R {
         let floor: Box<dyn std::any::Any> = Box::new(without_rule_a(|| in_scope(only, &f)));
         if let Ok(pair) = floor.downcast::<(Vec<Span>, Vec<Span>)>() {
             MAIN_FLOOR.with(|c| c.replace(Some(*pair)));
+        }
+        // PR 567: the sink gets this pass without the new producers, so every later stage of
+        // it (a re-run on text these spans mask) reads what it read before them; the pass with
+        // them is kept, by the spans the sink got, and joins when the sink places those.
+        if let Some(with) = pass_spans(&head).filter(|_| extras()) {
+            let base = without_extras(|| in_scope(only, &f));
+            if let Some((key, _)) = pass_spans(&base) {
+                EXTRA_PASS.with(|c| {
+                    let mut c = c.borrow_mut();
+                    if c.len() >= 8 {
+                        c.remove(0);
+                    }
+                    c.push((key, with));
+                });
+                return base;
+            }
         }
     }
     head
@@ -244,14 +305,11 @@ const PATTERNS: [(&str, &str); 23] = [
     // a private mode) is a boundary before the key, read from its `[`, so the raw
     // `\x1b[31mtoken=v`, the caret `^[[31m` and the `[31m` a sanitizer leaves all count; so is
     // a JSON `\uXXXX` escape (`\u0007credential=v`, an OSC title's BEL inside a JSON string).
-    // chela#541: a spaced `name = "v"` (`sp`) owns a QUOTED value only, and only after a call's
-    // string argument on its line (`input('Password: '); api_key = "v"`), where main's old mask
-    // ran to the line end; elsewhere `password = 'x'` stays code, as on main.
     // chela#485: a URL query parameter named `key` or `sig` is a credential key too (`k3`),
     // read the same way: after `?`, `&`, `;`, `#`, `&amp;`, JSON's `\u0026` or a percent-encoded
     // `?`/`&`, with `=` or `%3D`.
     (
-        r#"(?i)(?:(?:^|[^A-Za-z0-9+]|\\[nrt]|\\u[0-9A-Fa-f]{4}|(?:\^\[)?\[[0-9;:?<=>]*[A-Za-z])(?P<k2>(?:[A-Za-z0-9]*[_.\-]+)?(?:password|passwd|pwd|secret|token|api[_-]?key|signature|credential|passphrase))(?:=|(?P<sp>[ \t]+=)[ \t]*|(?P<c>\\?["']?[ \t]*:)[ \t]*)|(?:[?&;#]|&amp;|\\u0026|%3[Ff]|%26)(?P<k3>key|sig)(?:=|%3[Dd]))(?P<s>)"#,
+        r#"(?i)(?:(?:^|[^A-Za-z0-9+]|\\[nrt]|\\u[0-9A-Fa-f]{4}|(?:\^\[)?\[[0-9;:?<=>]*[A-Za-z])(?P<k2>(?:[A-Za-z0-9]*[_.\-]+)?(?:password|passwd|pwd|secret|token|api[_-]?key|signature|credential|passphrase))(?:=|(?P<c>\\?["']?[ \t]*:)[ \t]*)|(?:[?&;#]|&amp;|\\u0026|%3[Ff]|%26)(?P<k3>key|sig)(?:=|%3[Dd]))(?P<s>)"#,
         "auth-param",
     ),
     // chela#541 ([`Rules::New`] only): a Google API key, glued to a word or not.
@@ -1095,7 +1153,7 @@ fn is_path_value(v: &[u8]) -> bool {
 /// exception. A quoted value masks its content, quotes excluded, so an existing quoted-value
 /// mask keeps its label. A bare value (`=` only: an unquoted `name: v` is YAML prose, a
 /// documented exception, except a `passphrase:` and any key after a call's string argument on
-/// its line, [`after_call_string`]) is [`bare_param_end`]'s run, extended over a `$` and the group it
+/// its line in [`rule_a_extra_spans`], [`after_call_string`]) is [`bare_param_end`]'s run, extended over a `$` and the group it
 /// opens (`$(..)`, `${..}`), a backtick or a `(..)` group, and a quoted string after an inner
 /// `=` (`token=password='x'`) or glued between value bytes (`ab"cd"ef`, `""x`; a quote
 /// before `,` `:` `}` `]` or a blank closes a JSON string the value sits in).
@@ -1109,10 +1167,11 @@ fn rule_a_value(
     i: usize,
     (key, key_at): (&str, usize),
     colon: bool,
+    extra: bool,
 ) -> (usize, Option<Range<usize>>) {
     let b = text.as_bytes();
     if !colon && b.get(i) == Some(&b'$') && matches!(b.get(i + 1), Some(b'\'' | b'"')) {
-        return rule_a_value(text, i + 1, (key, key_at), colon);
+        return rule_a_value(text, i + 1, (key, key_at), colon, extra);
     }
     // Whether a value byte follows at `p` (not a blank or JSON structure).
     let glued = |p: usize| match b.get(p) {
@@ -1134,7 +1193,7 @@ fn rule_a_value(
             return (end, mask.then_some(open..close));
         }
         j = end;
-    } else if colon && (is_passphrase_key(key) || after_call_string(b, key_at)) {
+    } else if colon && (is_passphrase_key(key) || extra && after_call_string(b, key_at)) {
         // r554 round 2: a bare YAML `passphrase:` value (`a passphrase: v w`) is a secret to its
         // plain scalar's end; `passphrase` is not a prose word the way `token` is. chela#541:
         // so is any credential key's bare value after a call's string argument on its line
@@ -1214,6 +1273,74 @@ fn after_call_string(b: &[u8], k: usize) -> bool {
 /// chela#541: the longest masked rule-A value whose inner keys still read their own values
 /// (see `base_spans`). Bounded, so a byte is rescanned by at most a few dozen nested keys.
 const INNER_KEY_SCAN: usize = 256;
+
+/// chela#541: rule A with a spaced `name = "v"` (`sp`) too. It owns a QUOTED value only, and
+/// only after a call's string argument on its line (`input('Password: '); api_key = "v"`),
+/// where main's old mask ran to the line end; elsewhere `password = 'x'` stays code, as on main.
+fn rule_a_extra() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        let src = PATTERNS[AUTH_PARAM_A].0.replacen(
+            "(?:=|(?P<c>",
+            r"(?:=|(?P<sp>[ \t]+=)[ \t]*|(?P<c>",
+            1,
+        );
+        Regex::new(&src).expect("rule A with a spaced `=` compiles")
+    })
+}
+
+/// chela#541: rule A's extra values, a span producer of its own: [`base_spans`] runs rule A as
+/// before and these spans only join its spans, so they can add masks and never remove one.
+/// Over [`rule_a_extra`], it also reads the bare value of any key after a call's string
+/// argument ([`after_call_string`]), a bare `key:` value's keys (`secret: v access_token="w`),
+/// and the keys inside a short masked value that holds a `=` or `:` (`"secret=")apikey=" v`).
+/// The scan resumes right after each key, so a match it drops never hides the boundary the
+/// next key needs (`password = token=v`).
+fn rule_a_extra_spans(text: &str) -> Vec<Span> {
+    let b = text.as_bytes();
+    let (mut spans, mut at, mut auth_end, mut bare_end) = (Vec::new(), 0, 0, 0);
+    while let Some(caps) = rule_a_extra().captures_at(text, at) {
+        let start = caps.name("s").expect("rule A names its value").start();
+        let k = caps
+            .name("k2")
+            .or_else(|| caps.name("k3"))
+            .expect("rule A names its key");
+        at = k.end();
+        let colon = caps.name("c").is_some();
+        let spaced = caps.name("sp").is_some();
+        // A bare `key:` value inside an earlier bare `key:` value is a suffix of it (both end
+        // where the plain scalar ends), masked already.
+        let bare = colon && quoted_end(b, start).is_none();
+        if start < auth_end
+            || bare && start < bare_end
+            || !colon && is_working_dir(text, k.range(), start)
+            || spaced && (quoted_end(b, start).is_none() || !after_call_string(b, k.start()))
+        {
+            continue;
+        }
+        let (end, value) = rule_a_value(text, start, (k.as_str(), k.start()), colon, true);
+        let v = &b[start..end];
+        let inner = v.contains(&b'=') || v.contains(&b':');
+        auth_end = if value.is_none() && inner {
+            start
+        } else if bare && value.is_some() {
+            bare_end = end;
+            start
+        } else if value.is_some() && v.len() <= INNER_KEY_SCAN && inner || spaced {
+            start
+        } else {
+            end
+        };
+        if let Some(value) = value {
+            spans.push(Span {
+                range: value,
+                label: "auth-param".to_string(),
+                known: false,
+            });
+        }
+    }
+    spans
+}
 
 /// A rule-A key whose credential word is `passphrase` (`passphrase`, `gpg_passphrase`).
 fn is_passphrase_key(key: &str) -> bool {
@@ -1430,6 +1557,7 @@ fn pattern_spans_with(text: &str, rules: Rules) -> Vec<Span> {
     if rules == Rules::New && rule_a_mode().is_none() {
         let mut spans = with_rule_a(Some(false), || pattern_spans_with(text, rules));
         spans.extend(rule_a_spans(text));
+        spans.extend(block_extra_spans(text));
         return spans;
     }
     let mut tokens = Vec::new();
@@ -1477,7 +1605,10 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>, rules: Rules) -> Vec
         {
             continue;
         }
-        let (mut auth_end, mut bare_end) = (0, 0);
+        if i == AUTH_PARAM_A && extras() {
+            spans.extend(rule_a_extra_spans(text));
+        }
+        let mut auth_end = 0;
         for caps in re.captures_iter(text) {
             let m = caps
                 .name("s")
@@ -1561,37 +1692,12 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>, rules: Rules) -> Vec
                 if !colon && is_working_dir(text, k.range(), range.start) {
                     continue;
                 }
-                // chela#541: a bare `key:` value inside an earlier bare `key:` value is a suffix
-                // of it (both end where the plain scalar ends), masked already: not scanned again.
-                let bare = colon && quoted_end(text.as_bytes(), range.start).is_none();
-                if bare && range.start < bare_end {
-                    continue;
-                }
-                if caps.name("sp").is_some()
-                    && (quoted_end(text.as_bytes(), range.start).is_none()
-                        || !after_call_string(text.as_bytes(), k.start()))
-                {
-                    continue;
-                }
-                let (end, value) = rule_a_value(text, range.start, (k.as_str(), k.start()), colon);
+                let (end, value) =
+                    rule_a_value(text, range.start, (k.as_str(), k.start()), colon, false);
                 // An exempt value holding `=`/`:` (whole markers) is not skipped: a key in it
                 // still reads its own value.
                 let v = &text.as_bytes()[range.start..end];
                 auth_end = if value.is_none() && (v.contains(&b'=') || v.contains(&b':')) {
-                    range.start
-                } else if bare && value.is_some() {
-                    // chela#541: a bare `key:` value (a plain YAML scalar) is not skipped either:
-                    // a `key=` in it (`secret: v access_token="w…`) still reads its own value,
-                    // which may run past the scalar's end.
-                    bare_end = end;
-                    range.start
-                } else if value.is_some()
-                    && v.len() <= INNER_KEY_SCAN
-                    && (v.contains(&b'=') || v.contains(&b':'))
-                {
-                    // chela#541: nor is a short masked value that holds a `=` or `:`
-                    // (`"secret=")apikey=" v`, `$a\"token=\"}v … passphrase="w`): a key in it
-                    // reads its own value, which may run past this one's end, as on main.
                     range.start
                 } else {
                     end
@@ -1879,6 +1985,24 @@ fn is_list_item(b: &[u8], at: usize) -> bool {
 /// Lines are real breaks; [`scan_base`] runs it on the [`escape_view`] for JSON-escaped ones.
 /// A candidate inside a block already taken is skipped, and every line is read once.
 fn block_spans(text: &str, next_line: bool) -> Vec<Span> {
+    block_spans_with(text, next_line, false)
+}
+
+/// chela#440 (#377): [`block_spans`] that also masks a nested mapping or list under the key
+/// and a list at the key's own indent. A span producer of its own: its spans only join the
+/// rest ([`pattern_spans_with`], [`scrub_one_line`]), never the text another rule reads.
+fn block_extra_spans(text: &str) -> Vec<Span> {
+    if !extras() {
+        return Vec::new();
+    }
+    let mut spans = block_spans_with(text, true, true);
+    if let Some(view) = escape_view(text) {
+        spans.extend(snap(block_spans_with(&view, true, true), text, &view));
+    }
+    spans
+}
+
+fn block_spans_with(text: &str, next_line: bool, extra: bool) -> Vec<Span> {
     let b = text.as_bytes();
     let (mut spans, mut covered) = (Vec::new(), 0);
     // The start of the line holding the last key looked at, kept forward so a long single line
@@ -1954,6 +2078,13 @@ fn block_spans(text: &str, next_line: bool) -> Vec<Span> {
             // chela#440 (#377): a nested mapping or a list under the key (`password:` then
             // `  correct: horse`) is masked whole like a scalar, fail-closed: its lines can hold
             // the secret itself (the one-line sinks, which flatten it, always masked it).
+            // Before it (the shared pipeline), its own keys decide (`password:` then
+            // `minLength: 12`).
+            (false, Some(f))
+                if !extra && (is_mapping_key(b, f, line_end(b, f)) || is_list_item(b, f)) =>
+            {
+                continue
+            }
             (false, Some(f)) => f..last,
             // A bare scalar at the key's own indent: `password:` then `hunter2`.
             (false, None) if j < b.len() => {
@@ -1971,7 +2102,7 @@ fn block_spans(text: &str, next_line: bool) -> Vec<Span> {
                         .count();
                 // chela#440 (#377): a list at the key's own indent (`token:` then `- a`) is the
                 // key's value: masked through its last item, fail-closed.
-                if is_list_item(b, at) && at - j == col {
+                if extra && is_list_item(b, at) && at - j == col {
                     let mut last = end;
                     let mut n = after_break(b, line_end(b, at));
                     while n < b.len() {
@@ -2846,8 +2977,19 @@ fn org_marker_fill(org: &mut Org, markers: &[Range<usize>], pos: usize, cover: (
 pub fn spans_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Span> {
     // chela#44 round 3c: the same New pass under main's rule set ([`only_rules`]) is placed
     // as main placed it and joins, so the result masks every byte main's masks.
+    let with = EXTRA_PASS.with(|c| {
+        let mut c = c.borrow_mut();
+        let i = c.iter().rposition(|(key, _)| same_spans(key, &extra))?;
+        Some(c.remove(i).1)
+    });
     let mut spans = place_by_alignment(original, out, extra);
     if let Some((on_original, on_out)) = MAIN_FLOOR.with(std::cell::RefCell::take) {
+        spans.extend(place_by_alignment(original, out, on_original));
+        spans.extend(on_out);
+    }
+    // PR 567: the same pass with the new producers joins, placed on its own: alignment reads
+    // the ends of the spans it places, so the new spans never move where it puts main's.
+    if let Some((on_original, on_out)) = with {
         spans.extend(place_by_alignment(original, out, on_original));
         spans.extend(on_out);
     }
@@ -2870,16 +3012,19 @@ fn place_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Span> 
     let mut ends: Vec<u32> = extra.iter().map(|s| s.range.end as u32).collect();
     ends.sort_unstable();
     let (org, markers) = align_origin(original, out, &ends);
-    spans_from_origin(out, &org, &markers, extra)
+    spans_from_origin(out, &org, &markers, extra, true)
 }
 
 /// The spans over `main` (main's output, `markers` its emitted markers, `org` its origins)
-/// that cover bytes of the original input in `extra`: only plain text, never a marker.
+/// that cover bytes of the original input in `extra`: only plain text, never a marker. With
+/// `join` (only on a finished output, never on text a rule reads next), a marker that touches
+/// such a span joins it.
 fn spans_from_origin(
     main: &str,
     org: &Org,
     markers: &[Range<usize>],
     mut extra: Vec<Span>,
+    join: bool,
 ) -> Vec<Span> {
     if extra.is_empty() {
         return Vec::new();
@@ -2922,8 +3067,9 @@ fn spans_from_origin(
     }
     // chela#440 (#377): a marker that touches a run and stands for bytes of the same source
     // range joins it, so one source value gives one marker, not two side by side
-    // (`password: |` block: main's marker for `|`, then the block's).
-    let joins = |r: &Range<usize>| org.get(r.start).and_then(hit).is_some();
+    // (`password: |` block: main's marker for `|`, then the block's). A merge over the union
+    // of the two, which masks nothing more and nothing less.
+    let joins = |r: &Range<usize>| join && extras() && org.get(r.start).and_then(hit).is_some();
     for s in &mut spans {
         let i = markers.partition_point(|r| r.end < s.range.start);
         if let Some(r) = markers
@@ -3120,14 +3266,6 @@ fn password_spans(text: &str, opaque: impl Fn(usize) -> bool) -> (Vec<Span>, usi
 /// the result. Nothing new ever changes the text main's rules read.
 #[must_use]
 pub fn scrub_one_line(text: &str) -> String {
-    // chela#541 item 6: the line keeps ZWNJ/ZWJ (scripts, emoji), so a credential split by one
-    // is read joined first: its spans, mapped back onto the text, are masked before the rest.
-    if current_only() != Some(Only::Main) && rule_a_mode().is_none() {
-        let spans = joiner_split_spans(text);
-        if !spans.is_empty() {
-            return scrub_one_line(&replace_spans(text, spans));
-        }
-    }
     // Inside an `only_rules(Only::Main, ..)` scope this is main's sink alone: the legacy
     // reference every sink is held to.
     if current_only() == Some(Only::Main) {
@@ -3146,6 +3284,20 @@ pub fn scrub_one_line(text: &str) -> String {
         let on_original = rule_a_spans(text);
         if !on_original.is_empty() {
             spans.extend(place_by_alignment(text, &floor, on_original));
+            // PR 567: rule A's spans as before its extra values, placed on their own (see
+            // below), so those extra values never move where alignment puts the rest.
+            if extras() {
+                let base = without_extras(|| rule_a_spans(text));
+                spans.extend(without_extras(|| place_by_alignment(text, &floor, base)));
+            }
+        }
+        // chela#440/#541 (PR 567): the producers that only add masks join here, on the finished
+        // line, never before a rule reads it: the nested-YAML and same-indent-list block rule,
+        // and (the line keeps ZWNJ/ZWJ: scripts, emoji) the credentials read on the text without
+        // its joiners. Each is placed on its own: alignment reads the ends of the spans it
+        // places, so one set never moves where another lands.
+        for extra in [block_extra_spans(text), joiner_split_spans(text)] {
+            spans.extend(place_by_alignment(text, &floor, extra));
         }
         return replace_spans(&floor, spans);
     }
@@ -3170,7 +3322,9 @@ pub fn scrub_one_line(text: &str) -> String {
         &mut Vec::new(),
         org.as_mut(),
     );
-    let spans = org.map_or_else(Vec::new, |o| spans_from_origin(&main, &o, &markers, extra));
+    let spans = org.map_or_else(Vec::new, |o| {
+        spans_from_origin(&main, &o, &markers, extra, false)
+    });
     let (added, map) = replace_mapped(&main, spans);
     let mut markers = carry_markers(&markers, &map);
     // The tokens after an unknown scheme are read where the scheme word is still visible: in
@@ -3185,10 +3339,11 @@ fn is_joiner(c: char) -> bool {
     matches!(c, '\u{200C}' | '\u{200D}')
 }
 
-/// chela#541 item 6: the credential spans of `text` read with its ZWNJ/ZWJ removed that a
-/// joiner splits, as ranges of `text` (a span crossing no joiner is found on `text` itself).
+/// chela#541 item 6: the credential spans of `text` read with its ZWNJ/ZWJ removed, as ranges
+/// of `text`: a value a joiner splits (`ghp_ab<ZWJ>cd…`) and a key one splits
+/// (`pa<ZWJ>ssword=v`). They only join the spans found on `text` itself.
 fn joiner_split_spans(text: &str) -> Vec<Span> {
-    if !text.contains(is_joiner) {
+    if !extras() || !text.contains(is_joiner) {
         return Vec::new();
     }
     let (mut view, mut at) = (
@@ -3206,7 +3361,6 @@ fn joiner_split_spans(text: &str) -> Vec<Span> {
             range: at[s.range.start]..at[s.range.end - 1] + 1,
             ..s
         })
-        .filter(|s| text[s.range.clone()].contains(is_joiner))
         .collect()
 }
 
@@ -3266,11 +3420,17 @@ pub fn error_message_line(redacted: &str, redact: &dyn Fn(&str) -> String) -> Op
         None => message.to_string(),
     };
     let short = format!("{}{shown}{}", &line[..open], &line[close..]);
-    // chela#541 item 6: the error line shows no ZWNJ/ZWJ. They go before `redact`, so a known
-    // value they split is whole again when it is looked for (removing them after the scrub
-    // would rejoin a split key past it).
-    let short: String = short.chars().filter(|c| !is_joiner(*c)).collect();
-    Some(scrub_one_line(&redact(&short)))
+    let line = scrub_one_line(&redact(&short));
+    // chela#541 item 6: the error line shows no ZWNJ/ZWJ. They are dropped only from the line
+    // already redacted and scrubbed (with the joiner-folded spans [`scrub_one_line`] adds),
+    // never before, so every mask of the line as it came stays. Dropping them can bring a
+    // known value or a key back together (`s3cr<ZWNJ>et`): the joined line goes through
+    // `redact` and the scrub once more, which only adds masks.
+    if !extras() || !line.contains(is_joiner) {
+        return Some(line);
+    }
+    let joined: String = line.chars().filter(|c| !is_joiner(*c)).collect();
+    Some(scrub_one_line(&redact(&joined)))
 }
 
 /// Main's [`scrub_one_line`], alone: the reference the new one must stay a superset of.
@@ -7782,9 +7942,12 @@ mod tests {
             "v = [REDACTED:google-api-key]\n"
         );
         // A main mask inside the key (`sk-…`) does not leave its head on the stderr line: main's
-        // marker joins the new span over the rest, one marker (chela#440).
+        // marker stays and the new one covers the rest.
         let inner = format!("AIzaNa{}", "sk-F6emXDgkXZ8Nddb6v9k6wQ9dxXsZ6N");
-        assert_eq!(scrub_one_line(&inner), "[REDACTED:google-api-key]");
+        assert_eq!(
+            scrub_one_line(&inner),
+            "[REDACTED:google-api-key][REDACTED:api-key]"
+        );
         // One character short is not the shape.
         p36_stays(&format!("x {}", &key[..38]));
     }
@@ -8335,10 +8498,22 @@ mod tests {
             label: l.to_string(),
             known: false,
         };
-        let out = spans_from_origin(text, &org, &[], vec![span(4..6, "b"), span(1..4, "a")]);
+        let out = spans_from_origin(
+            text,
+            &org,
+            &[],
+            vec![span(4..6, "b"), span(1..4, "a")],
+            true,
+        );
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!((out[0].range.clone(), out[0].label.as_str()), (1..6, "a"));
-        let out = spans_from_origin(text, &org, &[], vec![span(1..3, "a"), span(4..6, "b")]);
+        let out = spans_from_origin(
+            text,
+            &org,
+            &[],
+            vec![span(1..3, "a"), span(4..6, "b")],
+            true,
+        );
         assert_eq!(out.len(), 2, "{out:?}");
     }
 
@@ -8379,5 +8554,342 @@ mod tests {
             "{out:?}"
         );
         assert!(out.contains("bad ab [REDACTED:"), "{out:?}");
+    }
+
+    /// The provider error line as the caller builds it (`text.rs`): the shortened JSON
+    /// message, else the whole line scrubbed.
+    fn p40_error_line(message: &str, redact: &dyn Fn(&str) -> String) -> String {
+        let body = serde_json::json!({ "error": { "message": message } });
+        let line = redact(&format!("anthropic returned 401: {body}"));
+        error_message_line(&line, redact).unwrap_or_else(|| scrub_one_line(&line))
+    }
+
+    /// PR 567 fix round 1 (C1): a ZWNJ/ZWJ inside a value no longer hides the key glued
+    /// after it. The joiner-folded spans join main's spans; they are never masked first.
+    #[test]
+    fn p40_joiner_split_value_never_hides_the_next_key() {
+        for (text, secrets) in [
+            (
+                "api_key=QYG9rEhT\u{200C}password: |\n  QQhNkrGEqYgBrwo\nnext: ok",
+                &["QYG9rEhT", "QQhNkrGEqYgBrwo"][..],
+            ),
+            (
+                "glpat-QSad7SGOzQSad7SGOz\u{200D}token: >\n  QmofdZOu4fMJ\n  QU4iej3ss4x\nnext: ok",
+                &["QSad7SGOz", "QmofdZOu4fMJ", "QU4iej3ss4x"],
+            ),
+            (
+                "prompt('secret:') gpg_passphrase=Q3UxPmL8\u{200C}pwd: |\n  QxLtY5A\n  QhbyNNA\nnext: ok",
+                &["Q3UxPmL8", "QxLtY5A", "QhbyNNA"],
+            ),
+            (
+                "token=\"Zq7\u{200D}vK9mP2xTa\"password: Wq8nL3rT5y",
+                &["vK9mP2xTa", "Wq8nL3rT5y"],
+            ),
+            (
+                "token=\\\"Zq7\u{200D}vK9mP2xTa\\\"password: Wq8nL3rT5y",
+                &["vK9mP2xTa", "Wq8nL3rT5y"],
+            ),
+            (
+                "token='Zq7\u{200D}vK9mP2xTa'password: Wq8nL3rT5y",
+                &["vK9mP2xTa", "Wq8nL3rT5y"],
+            ),
+        ] {
+            let out = scrub_one_line(text);
+            for secret in secrets {
+                assert!(!out.contains(secret), "{text:?} -> {out:?}");
+            }
+            assert!(out.ends_with("next: ok") || !text.contains("next"), "{out:?}");
+            assert_eq!(scrub_one_line(&out), out, "fixed point {text:?}");
+        }
+        let none = |t: &str| t.to_string();
+        for (message, secret) in [
+            (
+                "Token= QLnAtbvf4Tj\u{200D}passphrase='\"Qx5e8rlNPl1AS1X\"}",
+                "Qx5e8rlNPl1AS1X",
+            ),
+            (
+                "Authorization: Digest username=\"Q9N3\u{200C}Unn}input('Password: ') passwd\":\"QtyaS12ED6q;",
+                "QtyaS12ED6q",
+            ),
+        ] {
+            let out = p40_error_line(message, &none);
+            assert!(!out.contains(secret), "{message:?} -> {out:?}");
+        }
+    }
+
+    /// PR 567 fix round 1 (M2): a key split by a joiner is read whole on the one-line sink
+    /// (main showed `pa<ZWJ>ssword=v`); benign joiner text stays as it was.
+    #[test]
+    fn p40_joiner_split_key_is_masked_on_the_line() {
+        for z in ['\u{200C}', '\u{200D}'] {
+            let text = format!("pa{z}ssword=Qq7P3LZqRR2QT9 end");
+            let out = scrub_one_line(&text);
+            assert!(!out.contains("Qq7P3LZq"), "{out:?}");
+            assert!(out.ends_with(" end"), "{out:?}");
+        }
+        for benign in [
+            "ไทย 👨\u{200D}💻 a\u{200C}b — ok",
+            "क्\u{200D}ष token: required",
+        ] {
+            assert_eq!(scrub_one_line(benign), benign);
+        }
+    }
+
+    /// PR 567 fix round 1 (C2): a dropped spaced-`=` match consumes nothing, so the key after
+    /// it still reads its value (`password = token=v`), on every sink.
+    #[test]
+    fn p40_spaced_assignment_never_hides_the_next_key() {
+        for (text, secret) in [
+            ("password = token=Zq7vK9mP2xTabc rest", "Zq7vK9mP2xTabc"),
+            ("password =token=Zq7vK9mP2xTabc rest", "Zq7vK9mP2xTabc"),
+            ("secret = api_key=$Zq7vK9mP2xT rest", "Zq7vK9mP2xT"),
+            (
+                "set password =  passphrase=Zq7vK9mP2xT\"x rest",
+                "Zq7vK9mP2xT",
+            ),
+            (
+                "x = input('Password: ') ; password = token=Zq7vK9mP2xT",
+                "Zq7vK9mP2xT",
+            ),
+            // A value only the after-call rule reads: its own scan resumes after the key too.
+            (
+                "x = input('Password: ') ; password = secret: Zq7vK9mP2xT ok",
+                "Zq7vK9mP2xT",
+            ),
+        ] {
+            hidden(text, secret);
+        }
+    }
+
+    /// PR 567 fix round 1 (M1 of r567a): the re-read of the keys in a masked value adds
+    /// masks only; a value it reads past 256 bytes never takes back main's mask of a later key.
+    #[test]
+    fn p40_inner_key_reread_never_hides_a_later_key() {
+        let text = format!(
+            "_token: '$API_KEY: \"on='{}'pwd: Q3Pz signature=\"QxN9Z7vK3m",
+            "a-b./".repeat(50)
+        );
+        // Past 256 bytes the inner key stays visible, as on main (r567b L3).
+        for n in [200, 240] {
+            let text = format!("u?sig=${}\\\"token=\\\"}}Zq7vK9mP2xT", "a".repeat(n));
+            hidden(&text, "Zq7vK9mP2xT");
+        }
+        // (Not a fixed point: a second pass folds the lone `"` between the two markers.)
+        for out in [pattern_scrub(&text), scrub_one_line(&text)] {
+            assert!(!out.contains("QxN9Z7vK3m"), "{out:?}");
+        }
+    }
+
+    /// PR 567 fix round 1: the call-string window ([`after_call_string`]) reaches 256 bytes
+    /// back on the key's line, and no further.
+    #[test]
+    fn p40_after_call_string_window_is_256_bytes() {
+        let at = |pad: usize| {
+            format!(
+                "x = input('Password: '){}; token: Zq7vK9mP2xT ok",
+                " ".repeat(pad)
+            )
+        };
+        // The key stands 200 bytes after the call: masked.
+        p36_goes(&at(200 - 23), "Zq7vK9mP2xT", "auth-param");
+        // 300 bytes after it: prose, as on main.
+        let far = at(300);
+        assert_eq!(pattern_scrub(&far), far);
+        // Only the extra producer reads it: rule A's own pass, as before, does not.
+        let near = at(10);
+        assert_eq!(without_extras(|| pattern_scrub(&near)), near);
+    }
+
+    /// PR 567 fix round 1 (M1 of r567b): a list at the key's own indent is masked through its
+    /// LAST item, whichever item holds the secret.
+    #[test]
+    fn p40_same_indent_list_is_masked_through_its_last_item() {
+        let text = "token:\n- a\n- Zq7vK9second\n- Zq8third\nnext: ok";
+        for secret in ["Zq7vK9second", "Zq8third"] {
+            hidden(text, secret);
+        }
+        assert_eq!(
+            pattern_scrub(text),
+            "token:\n[REDACTED:auth-param]\nnext: ok"
+        );
+    }
+
+    /// PR 567 fix round 1 (M2 of r567b): the error line drops ZWJ as well as ZWNJ, after the
+    /// redaction, and a known value they split is masked once joined.
+    #[test]
+    fn p40_error_line_drops_both_joiners_after_redaction() {
+        let redact = |t: &str| t.replace("s3cretvalue", "[REDACTED:K]");
+        for z in ['\u{200C}', '\u{200D}'] {
+            let out = p40_error_line(&format!("bad a{z}b xs3cr{z}etvalue end"), &redact);
+            assert!(!out.contains(is_joiner), "{out:?}");
+            assert!(out.contains("bad ab x[REDACTED:K] end"), "{out:?}");
+        }
+    }
+
+    /// A deterministic document of credential-ish pieces for the superset property:
+    /// `(text, secrets)`. Secrets avoid the letters of marker text, so a 4-gram of one never
+    /// matches a marker.
+    fn p40_doc(seed: &mut u64) -> (String, Vec<String>) {
+        const KEYS: [&str; 16] = [
+            "password",
+            "token",
+            "api_key",
+            "secret",
+            "passphrase",
+            "pwd",
+            "x-amz-signature",
+            "Token",
+            "client_secret",
+            "access_token",
+            "Authorization: Bearer ",
+            "Authorization: Digest username=",
+            "?sig=",
+            "&key=",
+            "glpat-",
+            "ghp_",
+        ];
+        const SEPS: [&str; 32] = [
+            "=",
+            " = ",
+            " =",
+            ": ",
+            ":\"",
+            "=\"",
+            "='",
+            "\":\"",
+            "\\\"",
+            "\"",
+            "'",
+            "}",
+            ")",
+            "; ",
+            " ",
+            "\u{200C}",
+            "\u{200D}",
+            "\n",
+            "\n  ",
+            "\n- ",
+            ": |\n  ",
+            ": >\n  ",
+            ":\n  ",
+            ":\n- ",
+            "input('Password: ') ",
+            "f('a') ",
+            "$",
+            "\\n",
+            "\x1b[31m",
+            "x: ",
+            "${",
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+        ];
+        const ALPHABET: &[u8] = b"BFGJKLQVWXYZ23456789";
+        let mut next = |n: usize| {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            (*seed % n as u64) as usize
+        };
+        let (mut text, mut secrets) = (String::new(), Vec::new());
+        for _ in 0..4 + next(9) {
+            match next(3) {
+                0 => text.push_str(KEYS[next(KEYS.len())]),
+                1 => text.push_str(SEPS[next(SEPS.len())]),
+                _ => {
+                    let len = 8 + next(30);
+                    let s: String = (0..len)
+                        .map(|_| ALPHABET[next(ALPHABET.len())] as char)
+                        .collect();
+                    // Sometimes split by a joiner, sometimes past the 256-byte re-read bound.
+                    match next(6) {
+                        0 => text.push_str(&format!("{}\u{200D}{}", &s[..4], &s[4..])),
+                        1 => text.push_str(&format!("{}{s}", "a-b./".repeat(52))),
+                        _ => text.push_str(&s),
+                    }
+                    secrets.push(s);
+                }
+            }
+        }
+        (text, secrets)
+    }
+
+    /// The 4-grams of `secrets` that `head` shows and `base` does not.
+    fn p40_leaks(head: &str, base: &str, secrets: &[String]) -> Vec<String> {
+        secrets
+            .iter()
+            .flat_map(|s| (0..s.len().saturating_sub(3)).map(move |i| &s[i..i + 4]))
+            .filter(|w| head.contains(w) && !base.contains(w))
+            .map(str::to_string)
+            .collect()
+    }
+
+    type P40Sink<'a> = dyn Fn(&str) -> String + 'a;
+
+    /// PR 567 fix round 1: the structural property behind every PR 567 rule. On a fixed seed
+    /// list, each sink masks a superset of what it masks with those rules off
+    /// ([`without_extras`], the code before them): `pattern_spans` byte for byte, and on every
+    /// sink no 4-gram of a secret shows that the code before hid.
+    #[test]
+    fn p40_new_rules_only_add_masks_on_every_sink() {
+        let bytes = |spans: Vec<Span>| {
+            let mut set = std::collections::BTreeSet::new();
+            for s in spans {
+                set.extend(s.range);
+            }
+            set
+        };
+        let unjoined = |t: String| t.replace(is_joiner, "");
+        // Two documents the out-of-repo generator found while the block rule's spans were
+        // still placed before the one-line New loop read the line.
+        let found = [
+            (
+                "print('a') access_token=\\\"QxN1\\npassphrase: >-\n  QxQL/L\n  more\nclient_secret:\n  sub: Qx-LXXQKx919Mb\n^[[31mpassphrase:Qx-aa\u{85}\x1b[31mtoken=Qxx1MZL21+3q2qL+a9\tglpat-QxxXK-b2bQxQxQxQxQxQxQxQxQxQxQxQxQxQxQxQxQxQx;^[[31mapi_key=\\\"$abc'password=]QxL--KLxZ7_ rest",
+                &["QxN1", "QxQL/L", "Qx-LXXQKx919Mb", "Qx-aa", "Qxx1MZL21+3q2qL+a9", "QxL--KLxZ7_"][..],
+            ),
+            (
+                "\x1b[31mtoken:Qxz)x-amz-signature:Qx-++dbQNQN}glpat-QxZQZxMa2MqQxQxQxQxQxQxQxQxQxQxQxQxQxQ\tdb_password:\n- QxZQ3x\nx_credential:\n  sub: QxKbLXbM\nnext: ok\nx=1 password = input('Password: ') apikey='QxX20c\x0cx = getpass(\"Token: \"); PWD = Qxa_Zxa-22M_\u{85}",
+                &["QxZQ3x", "QxKbLXbM", "QxX20c", "Qxa_Zxa-22M_", "Qx-++dbQNQN"],
+            ),
+        ];
+        let mut docs: Vec<(String, Vec<String>)> = found
+            .iter()
+            .map(|(t, s)| (t.to_string(), s.iter().map(|s| s.to_string()).collect()))
+            .collect();
+        let mut seed = 0;
+        for start in [1_u64, 7, 41, 541, 567, 440, 2026, 99_991] {
+            seed = start;
+            docs.extend((0..120).map(|_| p40_doc(&mut seed)));
+        }
+        for (text, secrets) in docs {
+            // The caller knows the first secret (a registered value).
+            let first = secrets.first().cloned().unwrap_or_default();
+            let known = |t: &str| {
+                if first.is_empty() {
+                    t.to_string()
+                } else {
+                    t.replace(&first, "[REDACTED:K]")
+                }
+            };
+            let (head, base) = (
+                pattern_spans(&text),
+                without_extras(|| pattern_spans(&text)),
+            );
+            let (head, base) = (bytes(head), bytes(base));
+            assert!(head.is_superset(&base), "pattern_spans {text:?}");
+            let sinks: [(&str, &P40Sink<'_>); 5] = [
+                ("pattern_scrub", &pattern_scrub),
+                ("credential_scrub", &credential_scrub),
+                ("carry", &|t: &str| {
+                    credential_scrub_carry(t, &mut PemCarry::Clear)
+                }),
+                ("scrub_one_line", &scrub_one_line),
+                ("error_line", &|t: &str| unjoined(p40_error_line(t, &known))),
+            ];
+            for (name, sink) in sinks {
+                let (h, b) = (sink(&text), without_extras(|| sink(&text)));
+                let leaks = p40_leaks(&h, &b, &secrets);
+                assert!(leaks.is_empty(), "{name} {text:?}\nhead {h:?}\nbase {b:?}");
+            }
+        }
+        assert_ne!(seed, 0);
     }
 }
