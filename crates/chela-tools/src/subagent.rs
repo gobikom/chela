@@ -3589,23 +3589,46 @@ pub(crate) mod tests {
         let (error, lines) = refusal_with_log(&ctx, || run_err(&ctx, CALL));
         assert!(error.contains("refused:"), "{error}");
         logged_once(&error, &lines);
+        // The OS spawn error (`SpawnError::Io`): the approved program exists but is not
+        // executable, so exec fails with EACCES instead of the ceiling refusing it.
         let mut ctx = f.ctx();
-        ctx.chela_bin = f.dir.join("does-not-exist");
+        ctx.budget = budget();
+        let bin = f.dir.join("fake-chela");
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .unwrap();
         let (error, lines) = refusal_with_log(&ctx, || run_err(&ctx, CALL));
-        assert!(error.starts_with("cannot start"), "{error}");
+        assert!(
+            error.starts_with("cannot start") && !error.contains("refused:"),
+            "{error}"
+        );
+        assert!(error.ends_with(charged), "{error}");
+        logged_once(&error, &lines);
+        // cost_closed: a passed cost cap refuses after the charge, logged
+        let mut ctx = f.ctx();
+        let closed = Arc::new(ProactiveBudget::new(crate::budget::Limits {
+            max_tokens: Some(1),
+            ..crate::budget::Limits::default()
+        }));
+        closed.add_cost(Some(0.0), Some(1));
+        ctx.budget = Some(closed);
+        let (error, lines) = refusal_with_log(&ctx, || run_err(&ctx, CALL));
+        assert!(
+            error.contains("max_tokens") && error.ends_with(charged),
+            "{error}"
+        );
         logged_once(&error, &lines);
     }
 
     /// Runs `body` in a fresh process (the shutdown flag and the scratch counter are
     /// process-global): the parent re-executes this one test with the env var set.
     fn isolated(name: &str, body: impl FnOnce()) {
-        if std::env::var_os("CHELA_157_ISOLATED").is_some() {
+        if std::env::var_os("P157_ISOLATED_CHILD").is_some() {
             return body();
         }
         let path = module_path!().split_once("::").map_or("", |(_, rest)| rest);
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
-            .env("CHELA_157_ISOLATED", "1")
+            .env("P157_ISOLATED_CHILD", "1")
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
