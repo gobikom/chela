@@ -616,19 +616,9 @@ impl SecretRedactor {
         )
     }
 
-    /// Replace every known secret value in `text` with `[REDACTED:<key>]`.
+    /// Replace every known secret value in `text` with `[REDACTED:<key>]`, all matches joined (#541).
     pub fn redact(&self, text: &str) -> String {
-        if self.entries.is_empty() {
-            return text.to_string();
-        }
-        let mut result = text.to_string();
-        for (key, value) in self.entries.iter() {
-            if result.contains(value.as_str()) {
-                let marker = format!("{REDACTION_MARKER_PREFIX}{key}{REDACTION_MARKER_SUFFIX}");
-                result = result.replace(value.as_str(), &marker);
-            }
-        }
-        result
+        replace_spans(text, self.known_spans(text, false))
     }
 
     /// The one way a display sink runs (chela#66 round 2). `Sink` lists every sink; each match
@@ -764,7 +754,7 @@ impl SecretRedactor {
     #[must_use]
     pub fn display_spans(&self, text: &str) -> Vec<Span> {
         let mut spans = pattern_spans(text);
-        spans.extend(self.known_spans(text));
+        spans.extend(self.known_spans(text, true));
         spans
     }
 
@@ -847,11 +837,12 @@ impl SecretRedactor {
         spans
     }
 
-    /// The known-value half of [`Self::display_spans`].
-    fn known_spans(&self, text: &str) -> Vec<Span> {
+    /// The known-value half of [`Self::display_spans`]; `exempt`: not inside a genuine marker.
+    fn known_spans(&self, text: &str, exempt: bool) -> Vec<Span> {
         let mut spans = Vec::new();
         let markers = marker_ranges(text, self.marker_label_window(), |label| {
-            is_marker_label(label)
+            exempt
+                && is_marker_label(label)
                 && (is_pattern_label(label) || self.entries.iter().any(|(k, _)| k == label))
         });
         for (key, value) in self.entries.iter() {
@@ -1217,10 +1208,19 @@ impl SecretRedactor {
         if !is_incomplete {
             return redacted;
         }
-        // chela#404: the known-value tail and the credential-opener tail; cut at the earlier.
-        let known = self.longest_suffix_prefix_overlap(&redacted);
+        // chela#541: the tail found on the original too, where no marker took its head; the cut
+        // moves before any match it lies in. chela#404: cut at the earliest tail, opener included.
+        let spans = self.known_spans(text, false);
+        let inside = |c: usize| spans.iter().find(|s| s.range.start < c && c < s.range.end);
+        let tail = self.longest_suffix_prefix_overlap(text);
+        let mut cut = tail.unwrap_or(text.len());
+        while let Some(s) = inside(cut) {
+            cut = s.range.start;
+        }
+        let known = (cut < text.len()).then(|| self.redact(&text[..cut]).len());
+        let old = self.longest_suffix_prefix_overlap(&redacted);
         let shape = chela_transport::scrub::credential_prefix_tail(&redacted);
-        match known.into_iter().chain(shape).min() {
+        match known.into_iter().chain(old).chain(shape).min() {
             Some(safe_end) => {
                 let mut truncated = redacted[..safe_end].to_string();
                 truncated.push('\n');
@@ -4793,5 +4793,496 @@ mod utf16_scan_tests {
              main-only {main_only}, head-only {head_only}, both {both}"
         );
         assert_eq!(main_only, 0);
+    }
+}
+
+#[cfg(test)]
+mod union_spans_tests {
+    //! chela#541: the exact-value sinks mask the union of every known-value match on the
+    //! original. `main_*` below are main's sequential replace and guard, kept as the reference.
+    use super::*;
+
+    fn redactor(pairs: &[(&str, &str)]) -> SecretRedactor {
+        SecretRedactor::new(
+            &pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        )
+    }
+
+    /// Each original byte of a sink's output, or `None` for a marker byte (main's redact).
+    fn main_tagged(r: &SecretRedactor, text: &str) -> Vec<(u8, Option<usize>)> {
+        let mut cur: Vec<_> = text
+            .bytes()
+            .enumerate()
+            .map(|(i, b)| (b, Some(i)))
+            .collect();
+        for (key, value) in r.entries.iter() {
+            let (v, marker) = (value.as_bytes(), format!("[REDACTED:{key}]"));
+            let (mut out, mut i) = (Vec::new(), 0);
+            while i < cur.len() {
+                if cur[i..].len() >= v.len()
+                    && cur[i..i + v.len()]
+                        .iter()
+                        .map(|x| x.0)
+                        .eq(v.iter().copied())
+                {
+                    out.extend(marker.bytes().map(|b| (b, None)));
+                    i += v.len();
+                } else {
+                    out.push(cur[i]);
+                    i += 1;
+                }
+            }
+            cur = out;
+        }
+        cur
+    }
+
+    /// main's `redact`, verbatim.
+    fn main_redact(r: &SecretRedactor, text: &str) -> String {
+        let mut result = text.to_string();
+        for (key, value) in r.entries.iter() {
+            if result.contains(value.as_str()) {
+                let marker = format!("{REDACTION_MARKER_PREFIX}{key}{REDACTION_MARKER_SUFFIX}");
+                result = result.replace(value.as_str(), &marker);
+            }
+        }
+        result
+    }
+
+    /// main's incomplete-guard cut on its redaction (None: no cut).
+    fn main_guard_cut(redacted: &str) -> impl Fn(&SecretRedactor) -> Option<usize> + '_ {
+        move |r| {
+            let known = r.longest_suffix_prefix_overlap(redacted);
+            known
+                .into_iter()
+                .chain(credential_prefix_tail(redacted))
+                .min()
+        }
+    }
+
+    /// The same for HEAD's `redact`: the union of the matches, named as `replace_spans` names it.
+    fn head_tagged(r: &SecretRedactor, text: &str) -> Vec<(u8, Option<usize>)> {
+        let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+        for (key, value) in r.entries.iter() {
+            spans.extend(
+                text.match_indices(value.as_str())
+                    .map(|(at, _)| (at, at + value.len(), key.as_str())),
+            );
+        }
+        spans.sort_by_key(|s| (s.0, std::cmp::Reverse(s.1)));
+        let (mut out, mut cursor, mut i) = (Vec::new(), 0, 0);
+        while i < spans.len() {
+            let (start, mut end, mut j) = (spans[i].0, spans[i].1, i + 1);
+            while j < spans.len() && spans[j].0 < end {
+                end = end.max(spans[j].1);
+                j += 1;
+            }
+            let label = spans[i..j]
+                .iter()
+                .find(|s| (s.0, s.1) == (start, end))
+                .unwrap_or(&spans[i])
+                .2;
+            out.extend((cursor..start).map(|k| (text.as_bytes()[k], Some(k))));
+            out.extend(format!("[REDACTED:{label}]").bytes().map(|b| (b, None)));
+            (cursor, i) = (end, j);
+        }
+        out.extend((cursor..text.len()).map(|k| (text.as_bytes()[k], Some(k))));
+        out
+    }
+
+    fn bytes_of(t: &[(u8, Option<usize>)]) -> String {
+        String::from_utf8(t.iter().map(|x| x.0).collect()).unwrap()
+    }
+
+    fn masked(len: usize, shown: &[(u8, Option<usize>)]) -> Vec<bool> {
+        let mut m = vec![true; len];
+        shown.iter().filter_map(|x| x.1).for_each(|i| m[i] = false);
+        m
+    }
+
+    fn redact_value_of(r: &SecretRedactor, text: &str) -> String {
+        let mut v = serde_json::json!({"text": text, "content": [{"text": text}]});
+        r.redact_value(&mut v, &["text", "content"]);
+        let (a, b) = (
+            v["text"].as_str().unwrap(),
+            v["content"][0]["text"].as_str().unwrap(),
+        );
+        assert_eq!(a, b);
+        a.to_string()
+    }
+
+    /// Every exact-value sink on `text`: the bytes of `text` it masks, for main and HEAD. Each
+    /// model is first checked against the real function's output.
+    fn sinks(r: &SecretRedactor, text: &str) -> Vec<(&'static str, Vec<bool>, Vec<bool>)> {
+        let (main, head) = (main_tagged(r, text), head_tagged(r, text));
+        let (main_s, head_s) = (bytes_of(&main), bytes_of(&head));
+        assert_eq!(main_s, main_redact(r, text), "main model {text:?}");
+        assert_eq!(head_s, r.redact(text), "head model {text:?}");
+        assert_eq!(redact_value_of(r, text), head_s, "redact_value {text:?}");
+        assert_eq!(r.redact_with_incomplete_guard(text, false), head_s);
+        let n = text.len();
+        let mut out = vec![
+            ("redact", masked(n, &main), masked(n, &head)),
+            ("redact_value", masked(n, &main), masked(n, &head)),
+            ("guard_complete", masked(n, &main), masked(n, &head)),
+        ];
+        let main_cut = main_guard_cut(&main_s)(r).unwrap_or(main.len());
+        let guarded = r.redact_with_incomplete_guard(text, true);
+        let head_cut = match guarded.strip_suffix(INCOMPLETE_GUARD_NOTICE) {
+            Some(kept) => {
+                let kept = kept.strip_suffix('\n').expect("notice on its own line");
+                assert!(
+                    head_s.starts_with(kept),
+                    "guard output is a prefix {text:?}"
+                );
+                kept.len()
+            }
+            None => {
+                assert_eq!(guarded, head_s);
+                head.len()
+            }
+        };
+        out.push((
+            "guard_incomplete",
+            masked(n, &main[..main_cut]),
+            masked(n, &head[..head_cut]),
+        ));
+        out
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+        fn word(&mut self, lo: usize, hi: usize, alphabet: &[&str]) -> String {
+            let len = lo + self.below(hi - lo + 1);
+            (0..len)
+                .map(|_| alphabet[self.below(alphabet.len())])
+                .collect()
+        }
+    }
+
+    const ALNUM: &[&str] = &[
+        "a", "b", "c", "x", "y", "z", "A", "Q", "Z", "0", "1", "7", "9", "-", "_", "s", "k", ".",
+    ];
+    /// Characters the checklist families need: escapes, folds, quotes, Unicode and controls.
+    const ODD: &[&str] = &[
+        " ",
+        "\t",
+        "\n",
+        "\r\n",
+        "\\ ",
+        "\\n",
+        "%20",
+        "\u{a0}",
+        "\u{200b}",
+        "\u{200d}",
+        "\u{202e}",
+        "\u{ad}",
+        "\0",
+        "\u{e0041}",
+        "\u{600}",
+        "é",
+        "日",
+        "\"",
+        "'",
+        "`",
+        "=",
+        ":",
+        "&",
+        "\\\n",
+        "[REDACTED:",
+        "]",
+        "REDACTED",
+    ];
+
+    /// One generated case: the secrets, the text, and the family name.
+    fn case(g: &mut Rng) -> (Vec<(String, String)>, String, &'static str) {
+        let alnum = |g: &mut Rng, lo, hi| g.word(lo, hi, ALNUM);
+        let hi = if g.below(10) == 0 { 400 } else { 40 };
+        let a = alnum(g, 8, hi);
+        let n = 1 + g.below(a.len() - 1);
+        let edge = a[a.len() - n..].to_string();
+        let b = format!("{edge}{}", alnum(g, 1, 40));
+        let filler = |g: &mut Rng| {
+            let pick = if g.below(2) == 0 { ODD } else { ALNUM };
+            g.word(0, 12, pick)
+        };
+        let (pre, post) = (filler(g), filler(g));
+        let fam = g.below(12);
+        let (secrets, body, name): (Vec<(&str, String)>, String, _) = match fam {
+            // a's tail is b's head, written run together, both orders of length.
+            0 => (
+                vec![("A", a.clone()), ("B", b.clone())],
+                format!("{a}{}", &b[n..]),
+                "overlap_a_then_b",
+            ),
+            1 => (
+                vec![("A", b.clone()), ("B", a.clone())],
+                format!("{a}{}", &b[n..]),
+                "overlap_b_then_a",
+            ),
+            2 => {
+                let m = 1 + g.below(b.len() - 1);
+                let c = format!("{}{}", &b[b.len() - m..], alnum(g, 1, 30));
+                let text = format!("{a}{}{}", &b[n..], &c[m.min(b.len() - n)..]);
+                (
+                    vec![("A", a.clone()), ("B", b.clone()), ("C", c)],
+                    text,
+                    "chain3",
+                )
+            }
+            3 => {
+                let at = g.below(a.len() - 4);
+                let inner = a[at..at + 4 + g.below(a.len() - at - 4)].to_string();
+                let cut = g.below(a.len());
+                (
+                    vec![("OUTER", a.clone()), ("INNER", inner.clone())],
+                    format!("{a} {inner}{} {}", &a[..cut], &a[cut..]),
+                    "contained",
+                )
+            }
+            4 => (
+                vec![("ONE", a.clone()), ("TWO", a.clone())],
+                format!("{a}{}{a}", &a[n..]),
+                "identical",
+            ),
+            // whole values only, never overlapping: must be main's output byte for byte.
+            5 => (
+                vec![("A", a.clone()), ("B", alnum(g, 8, 40))],
+                format!("k={a} {}={a}", filler(g)),
+                "non_overlap",
+            ),
+            6 => {
+                let unit = alnum(g, 2, 6);
+                let v = unit.repeat(2 + g.below(5));
+                let text = format!("{v}{}", &v[unit.len()..]);
+                (vec![("REP", v)], text, "self_overlap")
+            }
+            // the text is cut anywhere (an incomplete capture) inside a run-together pair.
+            7 => {
+                let text = format!("{a}{}", &b[n..]);
+                let cut = 1 + g.below(text.len() - 1);
+                (
+                    vec![("A", a.clone()), ("B", b.clone())],
+                    text[..cut].to_string(),
+                    "cut_overlap",
+                )
+            }
+            8 => {
+                let sep = g.word(1, 3, ODD);
+                (
+                    vec![("A", a.clone()), ("B", b.clone())],
+                    format!(
+                        "Authorization: Bearer {a}{sep}{}{sep}--x-token={b}",
+                        &b[n..]
+                    ),
+                    "header_chain",
+                )
+            }
+            // a value that starts with a marker's tail or holds marker text.
+            9 => {
+                let tail = ["]", "D]", "]x", "REDACTED", "[REDACTED:A]"][g.below(5)];
+                let c = format!("{tail}{}", alnum(g, 3, 20));
+                let text = format!(
+                    "{a}{}{} [REDACTED:A]{c}",
+                    &c[tail.len()..],
+                    g.word(0, 3, ODD)
+                );
+                (vec![("A", a.clone()), ("C", c)], text, "marker_edge")
+            }
+            // a value straddling a cap boundary in a long text, with a shared edge.
+            10 => {
+                let cap = [64usize, 1024, 4096][g.below(3)];
+                let at = (cap + g.below(7)).saturating_sub(3);
+                let pad = "p".repeat(at.saturating_sub(a.len() / 2));
+                (
+                    vec![("A", a.clone()), ("B", b.clone())],
+                    format!("{pad}{a}{}", &b[n..]),
+                    "cap_offset",
+                )
+            }
+            _ => {
+                let ins = g.word(1, 2, ODD);
+                let k = 1 + g.below(a.len() - 1);
+                let text = format!("{}{ins}{} {a}{}", &a[..k], &a[k..], &b[n..]);
+                (vec![("A", a.clone()), ("B", b.clone())], text, "odd_chars")
+            }
+        };
+        let text = format!("{pre}{body}{post}");
+        let secrets = secrets
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        (secrets, text, name)
+    }
+
+    /// The SUPERSET check of the exact-value sinks against main. Seeds and size from the
+    /// environment for a long run (`R541_SEEDS=1,2,3 R541_CASES=20000`).
+    #[test]
+    fn exact_sinks_mask_a_superset_of_main() {
+        let seeds: Vec<u64> = std::env::var("R541_SEEDS")
+            .map(|s| s.split(',').map(|x| x.trim().parse().unwrap()).collect())
+            .unwrap_or_else(|_| vec![541, 20261226, 0x9E37_79B9_7F4A_7C15]);
+        let cases: usize = std::env::var("R541_CASES").map_or(400, |s| s.parse().unwrap());
+        let mut tally: std::collections::BTreeMap<&str, [usize; 5]> = Default::default();
+        for &seed in &seeds {
+            let mut g = Rng(seed | 1);
+            for _ in 0..cases {
+                let (secrets, text, family) = case(&mut g);
+                let r = SecretRedactor::new(&secrets.iter().cloned().collect());
+                let cred = {
+                    let mut c = vec![false; text.len()];
+                    for (_, v) in &secrets {
+                        for (at, _) in text.match_indices(v.as_str()) {
+                            c[at..at + v.len()].iter_mut().for_each(|x| *x = true);
+                        }
+                    }
+                    c
+                };
+                for (sink, main, head) in sinks(&r, &text) {
+                    let t = tally.entry(family).or_default();
+                    for i in 0..text.len() {
+                        if main[i] && !head[i] && cred[i] {
+                            t[0] += 1;
+                            eprintln!(
+                                "LEAK seed {seed} {family} {sink} byte {i} {text:?} {secrets:?}"
+                            );
+                        }
+                        t[4] += usize::from(main[i] && !head[i] && !cred[i]);
+                        t[1] += usize::from(head[i] && !main[i]);
+                    }
+                    t[2] += 1;
+                    if family == "non_overlap" && sink == "redact" {
+                        assert_eq!(
+                            r.redact(&text),
+                            main_redact(&r, &text),
+                            "non-overlap differs"
+                        );
+                    }
+                    t[3] +=
+                        usize::from(sink == "redact" && r.redact(&text) != main_redact(&r, &text));
+                }
+            }
+        }
+        eprintln!("SUPERSET seeds {seeds:?} cases/seed {cases}");
+        for (family, [leak, new, outputs, differ, other]) in &tally {
+            eprintln!(
+                "  {family:18} leak {leak} non-credential {other} newly masked {new} \
+                 outputs {outputs} redact differs {differ}"
+            );
+        }
+        assert_eq!(tally.values().map(|t| t[0]).sum::<usize>(), 0);
+    }
+
+    /// Two values whose edges overlap by 1..N bytes, written run together, at either edge.
+    #[test]
+    fn values_run_together_over_a_shared_edge_show_no_byte() {
+        let a = "sk-file-AAAABBBBCCCC";
+        for n in 1..a.len() {
+            // `a`'s tail is `b`'s head: `a` then the rest of `b`.
+            let b = format!("{}tail-0123456789", &a[a.len() - n..]);
+            let r = redactor(&[("A", a), ("B", b.as_str())]);
+            let text = format!("<{a}{}>", &b[n..]);
+            for out in [
+                r.redact(&text),
+                redact_value_of(&r, &text),
+                r.redact_with_incomplete_guard(&text, false),
+                r.redact_with_incomplete_guard(&text, true),
+            ] {
+                assert_eq!(out, "<[REDACTED:A]>", "n {n}");
+            }
+            // `a`'s head is `c`'s tail: the rest of `c` then `a`.
+            let c = format!("head-9876543210{}", &a[..n]);
+            let r = redactor(&[("A", a), ("C", c.as_str())]);
+            let text = format!("<{}{a}>", &c[..c.len() - n]);
+            for out in [
+                r.redact(&text),
+                redact_value_of(&r, &text),
+                r.redact_with_incomplete_guard(&text, false),
+                r.redact_with_incomplete_guard(&text, true),
+            ] {
+                assert_eq!(out, "<[REDACTED:C]>", "n {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn three_chained_contained_and_identical_values() {
+        let r = redactor(&[
+            ("A", "alpha-one-XYZ"),
+            ("B", "XYZ-beta-two-QRS"),
+            ("C", "QRS-gamma-three"),
+        ]);
+        let text = "x alpha-one-XYZ-beta-two-QRS-gamma-three y";
+        assert_eq!(r.redact(text), "x [REDACTED:A] y");
+        assert_eq!(redact_value_of(&r, text), "x [REDACTED:A] y");
+        // A value inside another, also where its match runs past the outer one's end.
+        let r = redactor(&[("OUTER", "outer-0123456789"), ("INNER", "456789-inner")]);
+        assert_eq!(r.redact("<outer-0123456789>"), "<[REDACTED:OUTER]>");
+        assert_eq!(r.redact("<outer-0123456789-inner>"), "<[REDACTED:OUTER]>");
+        let r = redactor(&[("OUTER", "outer-0123456789"), ("INNER", "0123")]);
+        assert_eq!(
+            r.redact("a outer-0123456789 b 0123 c"),
+            "a [REDACTED:OUTER] b [REDACTED:INNER] c"
+        );
+        // One value under two names: one marker, the name main's order gives.
+        let r = redactor(&[("ONE", "same-value-abcabc"), ("TWO", "same-value-abcabc")]);
+        let text = "<same-value-abcabc>";
+        assert_eq!(r.redact(text), main_redact(&r, text));
+        assert!(["<[REDACTED:ONE]>", "<[REDACTED:TWO]>"].contains(&r.redact(text).as_str()));
+    }
+
+    /// Outputs of main for inputs with no overlapping matches (golden strings), unchanged.
+    #[test]
+    fn non_overlapping_inputs_are_main_s_output() {
+        let r = redactor(&[
+            ("A", "alpha-secret-1"),
+            ("BB", "beta-secret-22"),
+            ("SHORT", "abc"),
+            ("LONG", "abcdef"),
+        ]);
+        for (text, want) in [
+            (
+                "x alpha-secret-1 y beta-secret-22 z alpha-secret-1",
+                "x [REDACTED:A] y [REDACTED:BB] z [REDACTED:A]",
+            ),
+            ("alpha-secret-1beta-secret-22", "[REDACTED:A][REDACTED:BB]"),
+            (
+                "abcdef abc abcabc",
+                "[REDACTED:LONG] [REDACTED:SHORT] [REDACTED:SHORT][REDACTED:SHORT]",
+            ),
+            ("no secret here", "no secret here"),
+            ("é日alpha-secret-1\u{200b}", "é日[REDACTED:A]\u{200b}"),
+        ] {
+            assert_eq!(main_redact(&r, text), want, "golden {text:?}");
+            assert_eq!(r.redact(text), want, "{text:?}");
+            assert_eq!(redact_value_of(&r, text), want, "{text:?}");
+            assert_eq!(r.redact_with_incomplete_guard(text, false), want);
+        }
+    }
+
+    /// The incomplete guard reads the tail on the original: a marker that took the shared edge
+    /// no longer hides that the rest is the head of a value.
+    #[test]
+    fn incomplete_guard_cuts_a_value_head_behind_a_marker() {
+        let a = "sk-file-AAAABBBBCCCC";
+        for n in 1..8 {
+            let b = format!("{}tail-0123456789", &a[a.len() - n..]);
+            let r = redactor(&[("A", a), ("B", b.as_str())]);
+            let text = format!("x {a}{}", &b[n..n + 3]);
+            let want = format!("x \n{INCOMPLETE_GUARD_NOTICE}");
+            assert_eq!(r.redact_with_incomplete_guard(&text, true), want, "n {n}");
+        }
     }
 }
