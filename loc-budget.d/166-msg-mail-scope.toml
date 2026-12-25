@@ -1,0 +1,3 @@
+# chela#166 P9b (loc_bump): `mailbox::list` scopes by the cwds the send rule equates with the own cwd (store::equivalent_cwds, 99.SL1), a by-id rowid lookup (list_sql, 99.P2), `Listed` as a named struct (99.TY3), and the sessions_parent index (99.P1). Measured with scripts/loc-gate.sh on base 5f0ee52b plus this change: chela-context 13139 to 13175.
+[budgets]
+chela-context = 36

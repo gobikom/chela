@@ -1757,6 +1757,24 @@ pub(crate) fn cwd_same(stored: &str, want: &str) -> std::io::Result<bool> {
     }
 }
 
+/// The distinct stored session cwds that [`cwd_same`] (the mailbox send rule) equates with
+/// `own`, `own` itself first. A stored cwd that is not UTF-8 or cannot be canonicalised is left
+/// out: such a row stays hidden, never widened (chela#166 99.SL1).
+pub(crate) fn equivalent_cwds(db: &Connection, own: &str) -> rusqlite::Result<Vec<String>> {
+    let canon = canonical_cwd(own).ok().flatten();
+    let mut out = vec![own.to_string()];
+    let mut stmt = db.prepare("SELECT DISTINCT cwd FROM sessions")?;
+    let text = |r: &rusqlite::Row<'_>| Ok(r.get_ref(0)?.as_str().ok().map(String::from));
+    for stored in stmt.query_map([], text)? {
+        let Some(stored) = stored? else { continue };
+        let same = canon.is_some() && canonical_cwd(&stored).ok().flatten() == canon;
+        if same && stored != own {
+            out.push(stored);
+        }
+    }
+    Ok(out)
+}
+
 /// A stored cwd against the caller's own, already resolved cwd: the own side is never re-read.
 /// Only the stored side is canonicalised, and its error is the one the caller skips and counts.
 /// No string shortcut: a stored string can name another directory now (chela#162 154.4a).
@@ -2455,6 +2473,9 @@ CREATE TABLE IF NOT EXISTS proposals (
     install_mailbox(db)?;
     // chela#412 Phase 2: continuation columns
     ensure_column(db, "sessions", "parent", "TEXT")?;
+    // chela#166 99.P1: the mailbox `stranded` walk joins `c.parent=d.id` at every hop. Added
+    // after the column, so an existing database gains it on its next writer open.
+    db.execute_batch("CREATE INDEX IF NOT EXISTS sessions_parent ON sessions(parent);")?;
     ensure_column(db, "sessions", "chain_depth", "INTEGER DEFAULT 0")?;
     ensure_column(db, "sessions", "migrated_at", "TEXT")?;
     ensure_column(db, "sessions", "handoff_summary", "TEXT")?;
@@ -4796,6 +4817,47 @@ mod tests {
     }
 
     /// T7 (B7) at the store: a missing path is an error and nothing is created.
+    /// 166-99.P1: a database made before `sessions.parent` (or before its index) gains the
+    /// `sessions_parent` index on the next schema check, keeps its rows, and the `stranded`
+    /// walk's `c.parent=?` step searches the index instead of scanning `sessions`.
+    #[test]
+    fn existing_db_gains_the_sessions_parent_index() {
+        let path = temp_db("parent-index");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, \
+             updated_at TEXT NOT NULL, model TEXT NOT NULL, cwd TEXT NOT NULL, \
+             status TEXT DEFAULT 'active', task_count INTEGER DEFAULT 0, owner_token TEXT, \
+             heartbeat_at TEXT, subprocess_session_id TEXT); \
+             INSERT INTO sessions (id, created_at, updated_at, model, cwd) \
+             VALUES ('old', 't', 't', 'm', '/w');",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            ensure_schema(&db).unwrap();
+        }
+        let sql: String = db
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='sessions_parent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sql, "CREATE INDEX sessions_parent ON sessions(parent)");
+        let kept: String = db
+            .query_row("SELECT cwd FROM sessions WHERE id='old'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, "/w");
+        let plan: String = db
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM sessions WHERE parent=?1",
+                ["old"],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("INDEX sessions_parent"), "{plan}");
+    }
+
     #[test]
     fn open_read_only_does_not_create_a_missing_db() {
         let path = temp_db("ro-missing");

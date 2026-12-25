@@ -2,7 +2,8 @@
 //!
 //! Invariant MSG-CLI: `list` and `show` open the store read-only (no write, create, lock or
 //! sidecar). Without `--all-cwd` only rows sent from the canonical cwd, or addressed to a
-//! session of it, are visible, filtered before `LIMIT`; a hidden id reads exactly as an absent
+//! session of it (any stored spelling `send` accepts as it, chela#166 99.SL1), are visible,
+//! filtered before `LIMIT`; a hidden id reads exactly as an absent
 //! one, for `cancel` too (and it changes nothing). A body is printed only by `show`, redacted.
 //! `send` and `cancel` go only through
 //! `mailbox::send` / `mailbox::cancel`. Every failure exits non-zero naming its step and its
@@ -133,7 +134,7 @@ impl MsgOptions {
 /// default (`$CHELA_AGENT_ID`, else `operator`), registered secrets when loadable.
 pub fn run(options: MsgOptions) -> ExitCode {
     let (path, mut err) = (SessionStore::default_path(), std::io::stderr());
-    let r = crate::sessions::load_session_redactor(&mut err);
+    let r = crate::sessions::load_session_redactor(crate::sessions::SecretsUser::Msg, &mut err);
     let dir = std::env::current_dir();
     let cwd = match resolve_cwd(dir, &options) {
         Ok(cwd) => cwd,
@@ -266,7 +267,7 @@ fn command_text(
     }
     let miss = [ABSENT, HIDDEN][usize::from(scope.is_some())];
     let l = rows.first().ok_or_else(|| miss.to_string())?;
-    let present = mailbox::delivered_message_present(&db, &l.0).map_err(|e| read(&e))?;
+    let present = mailbox::delivered_message_present(&db, &l.row).map_err(|e| read(&e))?;
     Ok(match o.json {
         true => mail_json(l, r, Some(present)).to_string(),
         false => show_text(l, present, r, now_ms(clock)?),
@@ -285,11 +286,11 @@ fn read_body(stdin: &mut dyn Read) -> Result<String, String> {
 }
 
 fn stranded(l: &Listed) -> &'static str {
-    ["", "  stranded"][usize::from(l.1)]
+    ["", "  stranded"][usize::from(l.stranded)]
 }
 
 fn list_line(l: &Listed, r: &SecretRedactor, now: i64) -> String {
-    let (m, age) = (&l.0, crate::tasks_cli::age(now, l.0.created_ms));
+    let (m, age) = (&l.row, crate::tasks_cli::age(now, l.row.created_ms));
     let (from, to) = (
         r.one_line_safe(&m.sender),
         r.one_line_safe(&m.addressed_session_id),
@@ -299,7 +300,7 @@ fn list_line(l: &Listed, r: &SecretRedactor, now: i64) -> String {
 }
 
 fn show_text(l: &Listed, present: bool, r: &SecretRedactor, now: i64) -> String {
-    let (m, one) = (&l.0, |s: &str| r.one_line_safe(s));
+    let (m, one) = (&l.row, |s: &str| r.one_line_safe(s));
     let opt = |v: &Option<String>| v.as_deref().map_or_else(|| "-".to_string(), one);
     let delivered = match (&m.delivered_session_id, m.delivered_msg_id) {
         (Some(s), Some(id)) if present => format!("delivered to {} as message {id}", one(s)),
@@ -324,7 +325,7 @@ fn show_text(l: &Listed, present: bool, r: &SecretRedactor, now: i64) -> String 
 
 /// The body only with `present` (`show`), redacted; `list` never carries it.
 fn mail_json(l: &Listed, r: &SecretRedactor, present: Option<bool>) -> Value {
-    let (m, one) = (&l.0, |s: &str| r.one_line_safe(s));
+    let (m, one) = (&l.row, |s: &str| r.one_line_safe(s));
     let o = |v: &Option<String>| v.as_deref().map(one);
     let mut v = json!({
         "id": m.id, "state": m.state.as_str(), "attempts": m.attempts,
@@ -332,7 +333,7 @@ fn mail_json(l: &Listed, r: &SecretRedactor, present: Option<bool>) -> Value {
         "cross_cwd": m.cross_cwd, "dedupe_key": o(&m.dedupe_key), "created_ms": m.created_ms,
         "delivered_session_id": o(&m.delivered_session_id),
         "delivered_msg_id": m.delivered_msg_id, "delivered_at_ms": m.delivered_at_ms,
-        "terminal_reason": o(&m.terminal_reason), "stranded": l.1,
+        "terminal_reason": o(&m.terminal_reason), "stranded": l.stranded,
     });
     if let Some(present) = present {
         v["message_present"] = Value::from(present);
@@ -892,6 +893,34 @@ mod tests {
         has(
             &String::from_utf8(err).unwrap(),
             "chela msg: cannot write output: closed",
+        );
+    }
+
+    /// 166-99.SL1: a session stored under a non-canonical spelling of this cwd (a trailing
+    /// slash) takes a send from the canonical cwd, so every row a `send --key` can reuse or
+    /// refuse by id must also be one `show`, `list` and `cancel` from that cwd can see.
+    #[test]
+    fn send_key_never_confirms_a_hidden_row() {
+        let t = T::new("sl1", &[]);
+        let own = t.0.canonicalize().unwrap().display().to_string();
+        let stored = format!("{own}/");
+        t.add(&[("sx", stored.as_str(), "active", None, false)]);
+        let first = t.send(&own, "--to sx --key k1 hello");
+        let reused = t.ok(&own, "send --to sx --key k1 hello");
+        assert_eq!(reused, format!("id {first} created false\n"));
+        let other = t.send(B, "--to sx --all-cwd --key k2 hi");
+        let conflict = t.run(&own, "send --to sx --key k2 not-hi", b"").2;
+        has(&conflict, &format!("mail {other}"));
+        for id in [first, other] {
+            has(
+                &t.ok(&own, &format!("show {id}")),
+                &format!("mail {id}  pending"),
+            );
+        }
+        assert_eq!(ids(&t.ok(&own, "list")), [other, first]);
+        assert_eq!(
+            t.ok(&own, &format!("cancel {other}")),
+            format!("{CANCELLED}\n")
         );
     }
 }

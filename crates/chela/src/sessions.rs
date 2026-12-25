@@ -135,20 +135,53 @@ pub fn run(options: SessionsOptions) -> ExitCode {
 fn run_io(options: &SessionsOptions, out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
     let path = SessionStore::default_path();
     let own = CanonicalCwd::current();
-    let redactor = load_session_redactor(err);
+    let redactor = load_session_redactor(SecretsUser::Sessions, err);
     run_resolved(options, &path, own, &redactor, out, err)
 }
 
+/// The operator commands that share [`load_session_redactor`]; each warning names its own
+/// command (chela#158 87.L2), never another's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretsUser {
+    Sessions,
+    Tasks,
+    Msg,
+    Supervisor,
+}
+
+impl SecretsUser {
+    /// The command for `argv[1]`, when it is one of these; the one mapping `main` uses.
+    pub fn from_arg(arg: &str) -> Option<Self> {
+        match arg {
+            "sessions" => Some(Self::Sessions),
+            "tasks" => Some(Self::Tasks),
+            "msg" => Some(Self::Msg),
+            "supervisor" => Some(Self::Supervisor),
+            _ => None,
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Sessions => "chela sessions",
+            Self::Tasks => "chela tasks",
+            Self::Msg => "chela msg",
+            Self::Supervisor => "chela supervisor",
+        }
+    }
+}
+
 /// Registered secrets when that load is a read. On failure, one fixed warning
-/// and the pattern-only redactor. The loader's message can quote the config
-/// line, so it is never printed.
-pub fn load_session_redactor(err: &mut dyn Write) -> SecretRedactor {
-    secrets_or_pattern(chela_kernel::secrets::load_secrets(None), err)
+/// prefixed with `user`'s command, and the pattern-only redactor. The loader's
+/// message can quote the config line, so it is never printed.
+pub fn load_session_redactor(user: SecretsUser, err: &mut dyn Write) -> SecretRedactor {
+    secrets_or_pattern(chela_kernel::secrets::load_secrets(None), user, err)
 }
 
 /// Split out from [`load_session_redactor`] so the failure path is testable.
 fn secrets_or_pattern(
     loaded: Result<chela_kernel::secrets::LoadedSecrets, String>,
+    user: SecretsUser,
     err: &mut dyn Write,
 ) -> SecretRedactor {
     match loaded {
@@ -157,7 +190,8 @@ fn secrets_or_pattern(
             let redactor = SecretRedactor::new(&std::collections::HashMap::new());
             let _ = writeln!(
                 err,
-                "chela sessions: could not load registered secrets; continuing with pattern scrub"
+                "{}: could not load registered secrets; continuing with pattern scrub",
+                user.prefix()
             );
             redactor
         }
@@ -1345,7 +1379,7 @@ mod tests {
         assert_no_six_char_fragments(&error, value);
 
         let mut warning = Vec::new();
-        let redactor = secrets_or_pattern(Err(error), &mut warning);
+        let redactor = secrets_or_pattern(Err(error), SecretsUser::Sessions, &mut warning);
         let warning = String::from_utf8(warning).unwrap();
         assert!(
             warning.contains("could not load registered secrets"),
