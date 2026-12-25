@@ -827,10 +827,10 @@ fn names_verb(words: &[String]) -> bool {
         return false;
     };
     // c1.6: `wc --files0-from=F`, `git add --pathspec-from-file=F` read F (a name per entry,
-    // echoed back in each error), so they are readers, not name verbs.
+    // echoed back in each error), so they are readers, not name verbs. Abbreviated too.
     if words[1..]
         .iter()
-        .any(|a| a.starts_with("--files0-from") || a.starts_with("--pathspec-from-file"))
+        .any(|a| long_opt(a, &["files0-from", "pathspec-from-file"]))
     {
         return false;
     }
@@ -841,6 +841,17 @@ fn names_verb(words: &[String]) -> bool {
             None => row == base,
             Some((verb, sub)) => verb == base && git_subcommand(&words[1..]) == Some(sub),
         })
+}
+
+/// Whether `a` is `--X` or `--X=v` with X a non-empty prefix of one of `names`. git and GNU
+/// getopt take any unambiguous prefix (`--patc`, `--files0-fr`), even one letter when it is
+/// unique; any prefix counts, an ambiguous one too (fail closed).
+fn long_opt(a: &str, names: &[&str]) -> bool {
+    let Some(x) = a.strip_prefix("--") else {
+        return false;
+    };
+    let x = x.split_once('=').map_or(x, |(n, _)| n);
+    !x.is_empty() && names.iter().any(|n| n.starts_with(x))
 }
 
 /// Leading assignments and reserved words: not the command.
@@ -1527,20 +1538,69 @@ fn git_sub_at(args: &[String]) -> Option<usize> {
     None
 }
 
+/// Global long options of git that take no value (or are skipped with theirs by [`git_sub_at`]).
+const GIT_GLOBAL_FLAGS: &str = "no-pager paginate bare no-replace-objects literal-pathspecs \
+    glob-pathspecs noglob-pathspecs icase-pathspecs no-optional-locks no-advice no-lazy-fetch \
+    version help html-path man-path info-path exec-path git-dir work-tree namespace";
+
+/// A pathspec past its magic: `:(literal)F`, `:(glob,icase)F`, `:!F`, `:^F`, `:/F`, `:/!:F`.
+fn pathspec(a: &str) -> &str {
+    let Some(rest) = a.strip_prefix(':') else {
+        return a;
+    };
+    let rest = match rest.strip_prefix('(') {
+        Some(long) => long.split_once(')').map_or("", |(_, r)| r),
+        None => rest.trim_start_matches(['/', '!', '^']),
+    };
+    rest.strip_prefix(':').unwrap_or(rest)
+}
+
 /// Git subcommands that print names, never content, unless an option shows hunks or a diff.
 const GIT_QUIET: &str = "add stage rm mv status check-ignore commit reset restore ls-files";
 
 /// c1.4: records in [`GIT_STEPS`] what git command `args` does: name a credential path (stage,
 /// unstage or move it) and print content (`diff --cached`, `show`, `log -p`, `add -p`, any
 /// subcommand outside [`GIT_QUIET`]). Both in one check: the credential reaches the output.
+/// No subcommand (`xargs git`, `echo diff | parallel git`: it comes from stdin) counts as
+/// printing, and so does a global long option outside [`GIT_GLOBAL_FLAGS`] (it may take the
+/// next word, so the subcommand is not known). A repository named by `-C`, `--git-dir` or
+/// `--work-tree` counts as naming, and a pathspec is read past its magic (`:(literal)F`).
 fn note_git(args: &[String]) {
-    let Some(at) = git_sub_at(args) else { return };
-    let (sub, tail) = (args[at].as_str(), &args[at + 1..]);
-    let names = sub != "check-ignore" && tail.iter().any(|a| credential_class(a).is_some());
-    let shows = !GIT_QUIET.split_ascii_whitespace().any(|q| q == sub)
-        || tail.iter().any(|a| match a.strip_prefix("--") {
-            Some(long) => matches!(long, "patch" | "interactive" | "edit" | "verbose"),
-            None => a.len() > 1 && a.starts_with('-') && a[1..].contains(['p', 'i', 'e', 'v']),
+    let at = git_sub_at(args).unwrap_or(args.len());
+    let (pre, sub, tail) = (
+        &args[..at],
+        args.get(at).map_or("", String::as_str),
+        args.get(at + 1..).unwrap_or(&[]),
+    );
+    let repo = pre.windows(2).any(|w| {
+        matches!(w[0].as_str(), "-C" | "--git-dir" | "--work-tree")
+            && credential_class(&w[1]).is_some()
+    }) || pre.iter().any(|a| {
+        (a.starts_with("--git-dir=") || a.starts_with("--work-tree="))
+            && credential_class(a).is_some()
+    });
+    let names = repo
+        || (sub != "check-ignore"
+            && tail.iter().any(|a| {
+                credential_class(a)
+                    .or_else(|| credential_class(pathspec(a)))
+                    .is_some()
+            }));
+    let unknown = pre.iter().any(|a| {
+        a.starts_with("--")
+            && !a.contains('=')
+            && !GIT_GLOBAL_FLAGS
+                .split_ascii_whitespace()
+                .any(|f| a[2..] == *f)
+    });
+    let shows = unknown
+        || !GIT_QUIET.split_ascii_whitespace().any(|q| q == sub)
+        || tail.iter().any(|a| {
+            long_opt(a, &["patch", "interactive", "edit", "verbose"])
+                || (!a.starts_with("--")
+                    && a.len() > 1
+                    && a.starts_with('-')
+                    && a[1..].contains(['p', 'i', 'e', 'v']))
         });
     let (named, shown) = GIT_STEPS.get();
     GIT_STEPS.set((named || names, shown || shows));
@@ -1560,6 +1620,16 @@ fn classify(
     let args = words.get(1..).unwrap_or(&[]);
     if base == "git" {
         note_git(args);
+    }
+    // `parallel git ::: diff`, `xargs -I{} git {}`: the git these run, its subcommand unknown.
+    if matches!(base, "xargs" | "parallel") {
+        for (k, _) in args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| shell_basename(a) == "git")
+        {
+            note_git(&args[k + 1..]);
+        }
     }
     if base == "gh" {
         if let Some(class) = gh_class(args) {
@@ -4383,6 +4453,82 @@ mod tests {
             "wc --files0-from=list.txt",
             "git add --pathspec-from-file=paths.txt",
             "git add .gitignore",
+        ]);
+    }
+
+    /// chela#435 round 2 (PR #549 reviews): long options abbreviated as git and GNU getopt
+    /// accept them, the subcommand hidden behind `xargs`/`parallel`, pathspec magic, a
+    /// repository named by `-C`, and each short and long showing option.
+    #[test]
+    fn r549_abbreviations_magic_and_hidden_subcommands() {
+        const F: &str = ".git-credentials";
+        let rows = [
+            // I1/I2: every reviewer example, and each listed option abbreviated
+            "git add --patc F",
+            "git add --pathspec-from=F",
+            "git add --pathspec-from-fil=~/F",
+            "git add F && git status --verbo",
+            "git add F && git status --verb",
+            "git add F && GIT_EDITOR=cat git commit --verb",
+            "git add F && git commit --dry-run --verbo",
+            "wc --files0-fro=F",
+            "wc --files0-fr ~/F",
+            "wc --files0=~/F",
+            "wc --f=~/F",
+            "git add --inter F",
+            "git add --ed F",
+            "git add F && git reset --pat",
+            "git add F && git restore --staged --patc .",
+            // mutation survivors: each short and long showing option
+            "git add -i F",
+            "git add -e F",
+            "GIT_EDITOR=cat git add -e F",
+            "git add --interactive F",
+            "git add --edit F",
+            // M1: the subcommand comes from stdin
+            "git add F && echo diff --cached | xargs git",
+            "git add F && printf '%s\\n' diff --cached | xargs git",
+            "git add F && parallel git ::: diff",
+            // M2: pathspec magic
+            "git add ':(literal)F' && git diff --cached",
+            "git add ':(glob,icase)F' && git diff --cached",
+            "git add :!F && git diff --cached",
+            "git add :^F && git diff --cached",
+            "git add :/F && git diff --cached",
+            "git add :/!:F && git diff --cached",
+            // a credential repository, and a global option that may take the subcommand
+            "git -C ~/.config/gh add hosts.yml && git -C ~/.config/gh diff --cached",
+            "git --git-dir=~/.config/gh add x && git diff --cached",
+            "git add F && git --attr-source status diff --cached",
+        ];
+        let rows: Vec<String> = rows.iter().map(|r| r.replace('F', F)).collect();
+        for r in &rows {
+            assert_eq!(class(r).as_deref(), Some(CREDENTIAL_FILE), "{r:?}");
+        }
+        allowed(&[
+            // each quiet subcommand after a staged credential, and `-C` skipped to the subcommand
+            "git add .git-credentials && git stage x",
+            "git add .git-credentials && git rm --cached x",
+            "git add .git-credentials && git mv a b",
+            "git add .git-credentials && git status -s",
+            "git add .git-credentials && git commit -m x",
+            "git add .git-credentials && git reset",
+            "git add .git-credentials && git restore --staged x",
+            "git add .git-credentials && git ls-files",
+            "git add .git-credentials && git check-ignore x",
+            "git -C repo add .git-credentials && git -C repo status",
+            "git --no-pager -C repo add .git-credentials && git status",
+            // `--` alone ends options; it abbreviates nothing
+            "git add -- .git-credentials && git status",
+            "rm -- ~/.git-credentials",
+            // a config value is not a pathspec
+            "git -c user.name=.git-credentials add x && git log",
+            // abbreviations that name no showing option, and file lists that are not credentials
+            "git add --forc .gitignore && git diff --cached",
+            "wc --files0-fr=list.txt",
+            "git add --pathspec-from=paths.txt && git diff --cached",
+            "echo diff | xargs git",
+            "git add ':(literal)README.md' && git diff --cached",
         ]);
     }
 }
