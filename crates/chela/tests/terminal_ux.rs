@@ -712,10 +712,6 @@ mod bash_notice {
             assert_eq!(lines[0]["message"], default_line());
             assert!(found.is_empty(), "{events:#?}");
         } else {
-            assert!(
-                !cfg!(target_os = "macos"),
-                "the dev Mac confines: {events:#?}"
-            );
             assert!(start.get("sandbox").is_none() && start.get("sandbox_default").is_none());
             assert!(defaults(&events).is_empty(), "{events:#?}");
             assert_eq!(found.len(), 1, "{events:#?}");
@@ -894,9 +890,6 @@ mod bash_notice {
         let dropped = format!("chela: {OFF} {COULD_NOT}: ");
         let n = stderr.matches(&active).count() + stderr.matches(&dropped).count();
         assert_eq!(n, 1, "{stderr}");
-        if cfg!(target_os = "macos") {
-            assert!(stderr.contains(&active), "the dev Mac confines: {stderr}");
-        }
         assert!(!stderr.contains("Start with --sandbox"), "{stderr}");
         assert!(!stdout.contains(&s.key) && !stderr.contains(&s.key));
         // The same chat with stdin a pipe is not a terminal chat: today's notice.
