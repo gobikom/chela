@@ -704,6 +704,64 @@ fn model_not_found_turn_error_carries_class() {
     assert_eq!(out.status.code(), Some(1), "stderr:\n{stderr}");
 }
 
+/// chela#464: a JSON error body reaches a person as its message, not as raw JSON, through
+/// the same scrub as before: one line, no control character, a key-shaped word masked, and
+/// bounded however long the body is. Both output formats, and stderr.
+#[test]
+fn a_json_error_body_is_shown_as_its_scrubbed_message() {
+    const KEY: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv";
+    // 6,000 body bytes: an escape sequence, a bell, line breaks, a key, then padding.
+    const BODY: &str = concat!(
+        r#"{"error":{"message":"bad\r\nrequest \u001b[2J\u0007 key sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv end "#,
+        "pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad \
+         pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad \
+         pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad \
+         pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad",
+        r#"","type":"invalid_request_error"}}"#
+    );
+    for format in ["stream-json", "text"] {
+        let sandbox = Sandbox::new(&format!("464{format}"));
+        let base = mock_status_body("400 Bad Request", BODY);
+        let out = sandbox.run_args(
+            "deepseek-flash",
+            &["--output-format", format],
+            &[("DEEPSEEK_API_KEY", FAKE_KEY), ("DEEPSEEK_BASE_URL", &base)],
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let all = format!("{stdout}\n{stderr}");
+        assert_eq!(out.status.code(), Some(1), "{format}:\n{all}");
+        assert!(
+            !all.contains(KEY) && !all.contains("AbCdEfGh"),
+            "{format}: key shown:\n{all}"
+        );
+        assert!(
+            !all.contains('\u{1b}') && !all.contains('\u{7}'),
+            "{format}: {all:?}"
+        );
+        assert!(
+            !all.contains(r#"{"error""#) && !all.contains(r#"\"error\""#),
+            "{format}:\n{all}"
+        );
+        let shown = "deepseek returned 400 Bad Request: bad request [2J key [REDACTED";
+        assert!(all.contains(shown), "{format}: message not shown:\n{all}");
+        if format == "stream-json" {
+            let messages: Vec<String> = stdout
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|event| event["type"] == "error")
+                .map(|event| event["message"].as_str().expect("message").to_string())
+                .collect();
+            assert!(!messages.is_empty(), "{stdout}");
+            for message in messages {
+                assert!(message.contains(shown), "{message}");
+                assert!(message.ends_with('…'), "cut with a mark: {message}");
+                assert!(message.chars().count() < 400, "{}", message.chars().count());
+            }
+        }
+    }
+}
+
 /// chela#1192 K6: the flag and its env alias reach the real request's system prompt (cwd file
 /// only); without either, the user-scope and parent files are there too (positive control).
 #[test]

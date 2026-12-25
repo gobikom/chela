@@ -1084,7 +1084,18 @@ shell instead. A `--batch` path must be a regular file. A wake turn or a pasted 
 
 Replies go to stderr in the plain REPL. In `--output-format stream-json` (how `chela-tui` runs
 the session) each reply is one `command_reply` event (`command`, redacted `lines`), which
-`chela-tui` shows as dim transcript lines.
+`chela-tui` shows as dim transcript lines. `/status`, `/bg`, `/skills [prefix]` and `/model`
+reply the same way there (`command` is `status`, `bg`, `skills` or `model`), so every stdout
+line of such a session is JSON; in the plain REPL they are drawn as before. The `status` reply
+has the model, auth, policy, cost, context, skill and MCP rows (the turn count and the elapsed
+time are in the turn events), a `skills` reply carries at most 200 rows and then a count, and a
+`/model <name>` switch is still its own `model_switch` event, followed by the reply.
+
+When a provider answers with an error whose body is JSON with a message (`error.message`,
+`detail` or `message`), the error line shows that message on one line, at most 300 characters
+and cut between words (`codex returned 400 Bad Request: <message>`), instead of the raw body.
+A body that is not such JSON, or whose other fields say something a retry decision reads and
+the message does not (a `context_length_exceeded` code, for example), is shown whole as before.
 
 `/tasks <args>` runs `chela tasks <args>` for you, so a gate decision needs no shell:
 `/tasks list`, `/tasks show ID`, `/tasks approve ID`, `/tasks deny ID`, `/tasks cancel ID`.

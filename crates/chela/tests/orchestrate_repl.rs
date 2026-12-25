@@ -405,6 +405,155 @@ fn stream_json_mode_carries_replies_as_command_reply_events() {
     );
 }
 
+/// chela#463 V21: in stream-json mode `/status`, `/bg`, `/skills` and `/model` reply as
+/// `command_reply` events; nothing that is not JSON reaches stdout, and nothing goes to stderr.
+#[test]
+fn stream_json_status_bg_skills_and_model_reply_as_events() {
+    let mut repl = Repl::in_format(&[], "stream-json");
+    for line in [
+        "/status",
+        "/bg",
+        "/skills",
+        "/skills zzz",
+        "/",
+        "/model",
+        "/model --list",
+        "/model --bogus",
+        "/model claude-opus-5",
+        "/model claude-sonnet-5",
+    ] {
+        repl.say(line);
+    }
+    // Lines are handled in order, so the last reply means every earlier one was written.
+    repl.say("/tasks bogus");
+    let text = repl.wait_for("unknown tasks command");
+    let out = fs::read_to_string(repl.p("repl.out")).unwrap();
+    let events: Vec<serde_json::Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("not JSON ({e}): {l:?}")))
+        .collect();
+    let replies: Vec<(String, Vec<String>)> = events
+        .iter()
+        .filter(|v| v["type"] == "command_reply")
+        .map(|v| {
+            let lines = v["lines"].as_array().expect("lines").iter();
+            let lines = lines.map(|l| l.as_str().expect("a string").to_string());
+            (
+                v["command"].as_str().expect("command").to_string(),
+                lines.collect(),
+            )
+        })
+        .collect();
+    let commands: Vec<&str> = replies.iter().map(|(c, _)| c.as_str()).collect();
+    assert_eq!(
+        commands,
+        [
+            "status", "bg", "skills", "skills", "skills", "model", "model", "model", "model",
+            "model", "model", "tasks"
+        ],
+        "{text}"
+    );
+    let lines = |i: usize| replies[i].1.clone();
+    assert_eq!(
+        lines(0)[..3],
+        ["Status", "  Model      claude-opus-5", "  Auth       API"]
+    );
+    assert!(
+        lines(0).contains(&"  Context    ? used".to_string()),
+        "{:?}",
+        lines(0)
+    );
+    assert!(
+        lines(0).contains(&"  Cost       n/a".to_string()),
+        "{:?}",
+        lines(0)
+    );
+    assert_eq!(lines(1), ["no background work"]);
+    assert_eq!(lines(2), ["No skills discovered."]);
+    assert_eq!(lines(3), ["no skills match"]);
+    assert_eq!(lines(4), lines(2), "a bare / lists the skills too");
+    assert_eq!(lines(5)[..2], ["Model", "Current: claude-opus-5"]);
+    assert_eq!(lines(6)[0], "Model");
+    assert!(
+        lines(6).iter().any(|l| l == "  claude-opus-5 [active]"),
+        "{:?}",
+        lines(6)
+    );
+    assert!(
+        lines(7)[0].starts_with("[model] unknown option `--bogus`"),
+        "{:?}",
+        lines(7)
+    );
+    assert!(
+        lines(8)[0].starts_with("[model] claude-opus-5 is already active"),
+        "{:?}",
+        lines(8)
+    );
+    assert_eq!(lines(9), ["═══ MODEL: claude-opus-5 → claude-sonnet-5 ═══"]);
+    assert!(
+        lines(10)[0].starts_with("[model] claude-sonnet-5 was added"),
+        "{:?}",
+        lines(10)
+    );
+    // The switch still has its own event, before its reply.
+    let switch = events.iter().position(|v| v["type"] == "model_switch");
+    let banner = events
+        .iter()
+        .position(|v| v["lines"][0] == lines(9)[0].as_str());
+    assert!(switch.is_some() && switch < banner, "{switch:?} {banner:?}");
+    let err = fs::read_to_string(repl.p("repl.err")).unwrap();
+    for word in [
+        "Status",
+        "no background work",
+        "No skills",
+        "Current:",
+        "[model]",
+        "MODEL:",
+    ] {
+        assert!(
+            !err.contains(word),
+            "a reply also went to stderr ({word}):\n{err}"
+        );
+    }
+}
+
+/// chela#463 V22: the same commands in the plain REPL write no event and no JSON to stdout.
+#[test]
+fn text_mode_status_bg_skills_and_model_write_no_events() {
+    let mut repl = Repl::new(&[]);
+    for line in [
+        "/status",
+        "/bg",
+        "/skills",
+        "/skills zzz",
+        "/model",
+        "/model --bogus",
+    ] {
+        repl.say(line);
+    }
+    repl.say("/tasks bogus");
+    let text = repl.wait_for("unknown tasks command");
+    for shown in [
+        "Status",
+        "Background: nothing running",
+        "No skills discovered.",
+        "No skills matching \"zzz\".",
+        "Current: claude-opus-5",
+        "[model] unknown option `--bogus`",
+    ] {
+        assert!(text.contains(shown), "missing {shown:?} in:\n{text}");
+    }
+    assert!(
+        !text.contains("command_reply") && !text.contains("no background work"),
+        "{text}"
+    );
+    let out = fs::read_to_string(repl.p("repl.out")).unwrap();
+    assert!(
+        !out.lines().any(|l| l.starts_with('{')),
+        "JSON on a text stdout:\n{out}"
+    );
+}
+
 // chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
 #[allow(dead_code)]
 mod exec_support {

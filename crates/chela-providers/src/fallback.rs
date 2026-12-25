@@ -1340,8 +1340,9 @@ fn classify(error: &RuntimeError) -> Class {
     // PROVIDER_PHRASES: the Responses API wraps it in a 502 "bad gateway"
     // that triggers the transient flag via is_server_error(), and "bad gateway"
     // matches PROVIDER_PHRASES. Both would mask a permanent request condition.
-    let lower = error.to_string().to_lowercase();
-    if REQUEST_ERROR_PHRASES.iter().any(|p| lower.contains(p)) {
+    let [request, provider_status, model_status, transport, provider_phrase, model_phrase] =
+        text_signals(&error.to_string());
+    if request {
         return Class::NonRetryable;
     }
     // chela#378: the structured transient flag outranks string sniffing.
@@ -1366,27 +1367,39 @@ fn classify(error: &RuntimeError) -> Class {
     if error.is_rate_limited() {
         return Class::Provider;
     }
-    if PROVIDER_STATUSES
-        .iter()
-        .any(|s| has_status_context(&lower, s))
-    {
+    if provider_status {
         return Class::Provider;
     }
-    if MODEL_STATUSES.iter().any(|s| has_status_context(&lower, s)) {
+    if model_status {
         return Class::Model;
     }
-    if TRANSPORT_PATTERNS.iter().any(|p| lower.contains(p)) {
+    if transport || provider_phrase {
         return Class::Provider;
     }
-    if PROVIDER_PHRASES.iter().any(|p| lower.contains(p)) {
-        return Class::Provider;
-    }
-    if MODEL_PHRASES.iter().any(|p| lower.contains(p)) {
+    if model_phrase {
         return Class::Model;
     }
     // 400/401/403/404, content policy, refusals, parse errors, auth failures,
     // and everything else the table does not list.
     Class::NonRetryable
+}
+
+/// chela#464: everything `classify` (and the kernel's overflow check, which shares the first
+/// list) reads in an error's text: a request phrase, a provider status, a model status, a
+/// transport pattern, a provider phrase, a model phrase. `ApiError`'s `Display` shortens a
+/// JSON body to its message only when these stay the same, so no retry decision moves.
+pub(crate) fn text_signals(text: &str) -> [bool; 6] {
+    let lower = text.to_lowercase();
+    let any = |list: &[&str]| list.iter().any(|p| lower.contains(p));
+    let status = |list: &[&str]| list.iter().any(|s| has_status_context(&lower, s));
+    [
+        any(REQUEST_ERROR_PHRASES),
+        status(PROVIDER_STATUSES),
+        status(MODEL_STATUSES),
+        any(TRANSPORT_PATTERNS),
+        any(PROVIDER_PHRASES),
+        any(MODEL_PHRASES),
+    ]
 }
 
 /// Canonical provider name for a model string — `ProviderKind::detect` with

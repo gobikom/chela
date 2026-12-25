@@ -9255,7 +9255,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     if let Some(ref renderer) = text_renderer {
         lock_renderer(renderer).set_pending_tool_handle(interrupt_token.pending_op_handle());
         // chela#1011 UX4: same plain-data injection for the background tray and `/bg`.
-        lock_renderer(renderer).set_background_handle(background_view);
+        lock_renderer(renderer).set_background_handle(Arc::clone(&background_view));
         if tty_pair {
             let (running, queue) = (Arc::clone(&turn_running), Arc::clone(&input_queue));
             let hint = move || running.load(Ordering::SeqCst).then(|| queue.depth());
@@ -9469,6 +9469,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // Process-level lifecycle (chela#280): once per chela process.
     let process_start = std::time::Instant::now();
     let mut tasks_completed: u32 = 0;
+    let status_policy = start_facts.policy;
     // chela#639 review: the last task failed auth and nothing succeeded since —
     // reported as exit 3 when the session ends, so drivers still see it. Only a
     // SUCCESSFUL turn clears it (a later non-auth failure keeps it set); exit 3
@@ -10004,11 +10005,27 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
             continue;
         }
+        // chela#463: with no text renderer (stream-json) these four reply as `command_reply`.
+        let reply = |command: &str, text: &str| {
+            orchestrate_repl::say(&secret_redactor, Some(&emitter), command, text);
+        };
         if trimmed == "/status" {
             if let Some(ref renderer) = text_renderer {
                 session_spend(&mut lock_renderer(renderer), usage_ledger.process());
                 lock_renderer(renderer).render_status();
                 lock_renderer(renderer).render_prompt_block();
+            } else {
+                let facts = StatusFacts {
+                    model: &model_for_pricing,
+                    subscription: is_agent_model,
+                    policy: status_policy,
+                    cost: session_cost(usage_ledger.process(), &restored),
+                    context_pct: context_gauge.load(Ordering::Relaxed),
+                    skills: skill_summaries.len(),
+                    mcp_servers: mcp_server_count,
+                    nudge: intent_nudge_on && !is_agent_model,
+                };
+                reply("status", &status_reply(&facts));
             }
             continue;
         }
@@ -10016,6 +10033,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_bg_list();
                 lock_renderer(renderer).render_prompt_block();
+            } else {
+                reply("bg", &bg_reply(&background_view));
             }
             continue;
         }
@@ -10023,6 +10042,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_skill_list(&skill_summaries, None);
                 lock_renderer(renderer).render_prompt_block();
+            } else {
+                reply("skills", &skills_reply(&skill_summaries, None));
             }
             continue;
         }
@@ -10035,6 +10056,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 if let Some(ref renderer) = text_renderer {
                     lock_renderer(renderer).render_skill_list(&skill_summaries, Some(prefix));
                     lock_renderer(renderer).render_prompt_block();
+                } else {
+                    reply("skills", &skills_reply(&skill_summaries, Some(prefix)));
                 }
                 continue;
             }
@@ -11050,6 +11073,100 @@ fn model_switch_build_closure<'a>(
     }
 }
 
+/// What `/status` says in a stream-json session (chela#463): the rows of the text renderer's
+/// `/status` that this loop holds itself. The turn count and the elapsed time are the
+/// renderer's own; a stream client has them from the turn events and their `ts`.
+struct StatusFacts<'a> {
+    model: &'a str,
+    subscription: bool,
+    /// The policy engine the run resolved, as `process_start` reports it.
+    policy: Option<&'a str>,
+    cost: String,
+    /// 0 while no turn has reported its context use.
+    context_pct: u8,
+    skills: usize,
+    mcp_servers: usize,
+    nudge: bool,
+}
+
+fn status_reply(facts: &StatusFacts<'_>) -> String {
+    let auth = if facts.subscription {
+        "subscription"
+    } else {
+        "API"
+    };
+    let context = match facts.context_pct {
+        0 => "?".to_string(),
+        pct => format!("{pct}%"),
+    };
+    let nudge = if facts.nudge { "on" } else { "off" };
+    let mut lines = vec![
+        "Status".to_string(),
+        format!("  Model      {}", facts.model),
+        format!("  Auth       {auth}"),
+    ];
+    lines.extend(facts.policy.map(|policy| format!("  Policy     {policy}")));
+    lines.extend([
+        format!("  Cost       {}", facts.cost),
+        format!("  Context    {context} used"),
+        format!("  Skills     {} discovered", facts.skills),
+        format!("  MCP        {} servers", facts.mcp_servers),
+        format!("  Nudge      intent nudge: {nudge}"),
+    ]);
+    lines.join("\n")
+}
+
+/// The session's spend as `/status` words it: this process's ledger plus a resumed session's
+/// calls of unknown cost (the text renderer's rule, see `session_spend` in the REPL).
+fn session_cost((usage, cost): TurnSpend, restored: &UsageTotals) -> String {
+    let mut tally = chela_transport::CostTally::default();
+    tally.add(cost, usage.as_ref());
+    if restored.calls > 0 {
+        tally.add(None, Some(restored));
+    }
+    if tally.partial || tally.usd > 0.0 {
+        tally.label()
+    } else {
+        "n/a".to_string()
+    }
+}
+
+/// The widest a `/bg` reply row is cut to: there is no terminal to measure in stream-json.
+const REPLY_COLS: usize = 120;
+/// The most skill rows one `/skills` reply carries; the rest is a count.
+const SKILLS_REPLY_MAX: usize = 200;
+
+/// `/bg` in a stream-json session (chela#463): the rows the text renderer lists. A snapshot
+/// that panics is "state unavailable", never "nothing running" (chela#1053 M2).
+fn bg_reply(views: &chela_transport::text::BackgroundHandle) -> String {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| views())) {
+        Ok(views) if views.is_empty() => "no background work".to_string(),
+        Ok(views) => chela_transport::text::bg_list_lines(&views, REPLY_COLS).join("\n"),
+        Err(_) => "Background: state unavailable".to_string(),
+    }
+}
+
+/// `/skills [prefix]` in a stream-json session (chela#463): the text renderer's listing as
+/// plain rows, whole rows only, with a count of the rows past [`SKILLS_REPLY_MAX`].
+fn skills_reply(skills: &[(String, String)], filter: Option<&str>) -> String {
+    let (title, mut rows) = chela_transport::text::skill_list_lines(skills, filter);
+    if rows.is_empty() {
+        return if filter.is_some() {
+            "no skills match".to_string()
+        } else {
+            title
+        };
+    }
+    let more = rows.len().saturating_sub(SKILLS_REPLY_MAX);
+    rows.truncate(SKILLS_REPLY_MAX);
+    if more > 0 {
+        rows.push(format!(
+            "  … +{more} more rows; narrow with /skills <prefix>"
+        ));
+    }
+    format!("{title}\n{}", rows.join("\n"))
+}
+
 /// chela#518 Phase 1/3: the `/model` REPL command — chela#627: the ONLY way the
 /// active model changes. `None` shows the current model and candidate list;
 /// `Some("--list")` lists every candidate grouped by provider; `Some(name)`
@@ -11058,8 +11175,8 @@ fn model_switch_build_closure<'a>(
 /// appends it, and switches. A switch never resets the conversation — messages
 /// are model-agnostic, so the next turn continues with full context.
 ///
-/// Status output goes to stderr: in stream-json mode the renderer is absent
-/// and stdout must stay pure NDJSON.
+/// Status output goes through the text renderer; in stream-json mode the renderer is absent
+/// and each reply is one `command_reply` event (chela#463), so stdout stays pure NDJSON.
 #[allow(clippy::too_many_arguments)]
 fn handle_model_command(
     arg: Option<String>,
@@ -11073,24 +11190,22 @@ fn handle_model_command(
     secret_redactor: &chela_context::redactor::SecretRedactor,
     registry: Option<&Registry>,
 ) {
+    let reply = |text: &str| orchestrate_repl::say(secret_redactor, Some(emitter), "model", text);
     let out = |msg: &str| {
         if let Some(ref renderer) = text_renderer {
             lock_renderer(renderer).write_line(msg);
         } else {
-            println!("{msg}");
+            reply(msg);
         }
     };
     // chela#547: non-task /model output goes through render_info_block —
     // unified title/line styling and the chela#543 prompt auto re-arm.
-    // (In stream-json mode the renderer is absent: plain println fallback.)
+    // (In stream-json mode the renderer is absent: one `command_reply`, title first.)
     let info = |title: &str, lines: &[&str]| {
         if let Some(ref renderer) = text_renderer {
             lock_renderer(renderer).render_info_block(title, lines);
         } else {
-            println!("{title}");
-            for line in lines {
-                println!("{line}");
-            }
+            reply(&format!("{title}\n{}", lines.join("\n")));
         }
     };
 
@@ -25472,6 +25587,154 @@ truncated-stream gap"
 /// Invariant: every tool in the parent's approval set is decided in the child on the approval path
 /// (`ApprovalChannel::decide` with a refusing gate), where no override and no tier source applies.
 // chela#466 (V3): what `process_start` says about agent definitions and descriptions.
+/// chela#463: what `/status`, `/bg` and `/skills` reply with in a stream-json session.
+#[cfg(test)]
+mod repl_reply_tests {
+    use super::{bg_reply, session_cost, skills_reply, status_reply, StatusFacts};
+    use chela_transport::text::{BackgroundHandle, BgView, BgViewKind};
+    use chela_transport::UsageTotals;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn facts(cost: &str) -> StatusFacts<'static> {
+        StatusFacts {
+            model: "some/model",
+            subscription: false,
+            policy: Some("headless"),
+            cost: cost.to_string(),
+            context_pct: 0,
+            skills: 3,
+            mcp_servers: 2,
+            nudge: true,
+        }
+    }
+
+    #[test]
+    fn status_reply_lists_every_row_the_loop_holds() {
+        assert_eq!(
+            status_reply(&facts("n/a")),
+            "Status\n  Model      some/model\n  Auth       API\n  Policy     headless\n  \
+             Cost       n/a\n  Context    ? used\n  Skills     3 discovered\n  \
+             MCP        2 servers\n  Nudge      intent nudge: on"
+        );
+        let other = StatusFacts {
+            subscription: true,
+            policy: None,
+            context_pct: 42,
+            nudge: false,
+            ..facts("$0.25")
+        };
+        assert_eq!(
+            status_reply(&other),
+            "Status\n  Model      some/model\n  Auth       subscription\n  \
+             Cost       $0.25\n  Context    42% used\n  Skills     3 discovered\n  \
+             MCP        2 servers\n  Nudge      intent nudge: off"
+        );
+    }
+
+    /// The same words as the text renderer's `/status` cost (chela#869, chela#870 R17).
+    #[test]
+    fn session_cost_follows_the_text_renderer_rule() {
+        let none = UsageTotals::default();
+        let priced = UsageTotals {
+            calls: 1,
+            ..UsageTotals::default()
+        };
+        let unknown = UsageTotals {
+            calls: 2,
+            usage_missing_calls: 2,
+            ..UsageTotals::default()
+        };
+        assert_eq!(session_cost((None, None), &none), "n/a");
+        assert_eq!(session_cost((Some(priced), Some(0.0)), &none), "n/a");
+        assert_eq!(session_cost((Some(priced), Some(0.251)), &none), "$0.25");
+        // A resumed session's calls of unknown cost keep the total from reading as exact.
+        assert_eq!(
+            session_cost((Some(priced), Some(0.251)), &unknown),
+            "$0.25 + n/a"
+        );
+        let mut tally = chela_transport::CostTally::default();
+        tally.add(None, Some(&unknown));
+        assert_eq!(session_cost((None, None), &unknown), tally.label());
+    }
+
+    fn view(label: &str) -> BgView {
+        BgView {
+            kind: BgViewKind::Agent,
+            id: "call_1".into(),
+            label: label.into(),
+            age: Duration::from_secs(65),
+            idle: None,
+        }
+    }
+
+    #[test]
+    fn bg_reply_lists_rows_or_says_there_are_none_or_that_it_cannot_tell() {
+        let empty: BackgroundHandle = Arc::new(Vec::new);
+        assert_eq!(bg_reply(&empty), "no background work");
+        let two: BackgroundHandle = Arc::new(|| vec![view("review the diff"), view("second")]);
+        let reply = bg_reply(&two);
+        let rows: Vec<&str> = reply.lines().collect();
+        assert_eq!(rows.len(), 3, "{reply}");
+        assert_eq!(rows[0], "Background (2)");
+        assert!(rows[1].starts_with("  agent    call_1") && rows[1].contains("review the diff"));
+        assert_eq!(
+            reply,
+            chela_transport::text::bg_list_lines(&two(), 120).join("\n")
+        );
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let broken: BackgroundHandle = Arc::new(|| panic!("snapshot"));
+        let reply = bg_reply(&broken);
+        std::panic::set_hook(hook);
+        assert_eq!(reply, "Background: state unavailable");
+    }
+
+    fn skill(name: &str) -> (String, String) {
+        (name.to_string(), format!("what {name} does"))
+    }
+
+    #[test]
+    fn skills_reply_is_the_listing_as_plain_rows() {
+        let skills = [skill("alpha"), skill("beta"), skill("team:gamma")];
+        assert_eq!(
+            skills_reply(&skills, None),
+            format!(
+                "Available skills (3):\n  [core]\n    /{:<40} what alpha does\n    /{:<40} what beta \
+                 does\n\n  [team]\n    /{:<40} what team:gamma does",
+                "alpha", "beta", "team:gamma"
+            )
+        );
+        assert_eq!(
+            skills_reply(&skills, Some("bet")),
+            format!(
+                "Skills matching \"bet\" (1):\n  [core]\n    /{:<40} what beta does",
+                "beta"
+            )
+        );
+        assert_eq!(skills_reply(&skills, Some("zzz")), "no skills match");
+        assert_eq!(skills_reply(&[], None), "No skills discovered.");
+    }
+
+    /// A long list is cut after a whole row, and the reply says how many rows it left out.
+    #[test]
+    fn skills_reply_cuts_a_long_list_with_a_count_and_never_mid_row() {
+        let many: Vec<(String, String)> = (0..250).map(|i| skill(&format!("s{i:03}"))).collect();
+        let reply = skills_reply(&many, None);
+        let rows: Vec<&str> = reply.lines().collect();
+        // Title, 200 rows (the `[core]` header and 199 skills), the count.
+        assert_eq!(rows.len(), 202, "{}", rows.len());
+        assert_eq!(rows[0], "Available skills (250):");
+        assert_eq!(rows[200], format!("    /{:<40} what s198 does", "s198"));
+        assert_eq!(rows[201], "  … +51 more rows; narrow with /skills <prefix>");
+        // Exactly at the limit nothing is cut and nothing is counted.
+        let at: Vec<(String, String)> = (0..199).map(|i| skill(&format!("s{i:03}"))).collect();
+        let reply = skills_reply(&at, None);
+        assert_eq!(reply.lines().count(), 201);
+        assert!(reply.ends_with("what s198 does"), "{reply}");
+    }
+}
+
 #[cfg(test)]
 mod start_facts_tests {
     use super::{start_agents, start_line, start_name};

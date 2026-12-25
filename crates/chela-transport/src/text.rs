@@ -1733,47 +1733,10 @@ impl TextRenderer {
     /// pre-#543 version drew is gone: the REPL renders the real prompt block
     /// right after, and write_line's auto re-arm guarantees it lands.
     pub fn render_skill_list(&mut self, skills: &[(String, String)], filter: Option<&str>) {
-        let filtered: Vec<&(String, String)> = if let Some(prefix) = filter {
-            skills.iter().filter(|(n, _)| n.contains(prefix)).collect()
-        } else {
-            skills.iter().collect()
-        };
-
-        if filtered.is_empty() {
-            let msg = if let Some(prefix) = filter {
-                format!("No skills matching \"{prefix}\".")
-            } else {
-                "No skills discovered.".to_string()
-            };
-            self.render_info_block("Skills", &[&msg]);
+        let (title, lines) = skill_list_lines(skills, filter);
+        if lines.is_empty() {
+            self.render_info_block("Skills", &[&title]);
             return;
-        }
-
-        let title = if let Some(prefix) = filter {
-            format!("Skills matching \"{prefix}\" ({}):", filtered.len())
-        } else {
-            format!("Available skills ({}):", filtered.len())
-        };
-
-        let mut lines: Vec<String> = Vec::new();
-        let mut current_ns = String::new();
-        for (name, desc) in &filtered {
-            let ns = name.split(':').next().unwrap_or("core");
-            let ns = if name.contains(':') { ns } else { "core" };
-            if ns != current_ns {
-                if !current_ns.is_empty() {
-                    lines.push(String::new());
-                }
-                current_ns = ns.to_string();
-                lines.push(format!("  [{ns}]"));
-            }
-            let desc_truncated = if desc.chars().count() > 60 {
-                let s: String = desc.chars().take(57).collect();
-                format!("{s}...")
-            } else {
-                desc.clone()
-            };
-            lines.push(format!("    /{name:<40} {desc_truncated}"));
         }
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         self.render_info_block(&title, &refs);
@@ -3181,6 +3144,58 @@ pub fn agent_done_line(v: &AgentDoneView, cols: usize) -> Option<String> {
     forms.extend(cut_label_form(&format!("{mark} "), &v.label, &tail, cols));
     forms.extend([format!("{mark} {tools}"), format!("{mark} {n}")]);
     first_fit(forms, cols)
+}
+
+/// The `/skills` listing as plain text, for the renderer and for a stream-json reply
+/// (chela#463): the title and the rows, grouped by namespace. With nothing to list the rows
+/// are empty and the title is the sentence that says so.
+#[must_use]
+pub fn skill_list_lines(
+    skills: &[(String, String)],
+    filter: Option<&str>,
+) -> (String, Vec<String>) {
+    let filtered: Vec<&(String, String)> = if let Some(prefix) = filter {
+        skills.iter().filter(|(n, _)| n.contains(prefix)).collect()
+    } else {
+        skills.iter().collect()
+    };
+
+    if filtered.is_empty() {
+        let msg = if let Some(prefix) = filter {
+            format!("No skills matching \"{prefix}\".")
+        } else {
+            "No skills discovered.".to_string()
+        };
+        return (msg, Vec::new());
+    }
+
+    let title = if let Some(prefix) = filter {
+        format!("Skills matching \"{prefix}\" ({}):", filtered.len())
+    } else {
+        format!("Available skills ({}):", filtered.len())
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut current_ns = String::new();
+    for (name, desc) in &filtered {
+        let ns = name.split(':').next().unwrap_or("core");
+        let ns = if name.contains(':') { ns } else { "core" };
+        if ns != current_ns {
+            if !current_ns.is_empty() {
+                lines.push(String::new());
+            }
+            current_ns = ns.to_string();
+            lines.push(format!("  [{ns}]"));
+        }
+        let desc_truncated = if desc.chars().count() > 60 {
+            let s: String = desc.chars().take(57).collect();
+            format!("{s}...")
+        } else {
+            desc.clone()
+        };
+        lines.push(format!("    /{name:<40} {desc_truncated}"));
+    }
+    (title, lines)
 }
 
 /// chela#1011 UX4: the `/bg` listing — one row per entry (kind, id, label, age, idle),
@@ -7822,6 +7837,64 @@ mod ux4_tests {
 
     /// BUX-1 P1: every `/bg` row fits the renderer width in display cells, columns stay
     /// aligned, and at 120 columns and wider the rows keep their 40-column label field.
+    /// chela#463 V22: `/skills` in the text renderer writes what it wrote before its rows
+    /// moved to `skill_list_lines`, which a stream-json reply now shares.
+    #[test]
+    fn skill_list_text_output_is_unchanged() {
+        let skill = |name: &str, desc: &str| (name.to_string(), desc.to_string());
+        let skills = [
+            skill("alpha", "first"),
+            skill("beta", &"d".repeat(61)),
+            skill("team:gamma", &"e".repeat(60)),
+        ];
+        let written = |filter: Option<&str>, skills: &[(String, String)]| {
+            let mut r = TextRenderer::with_settings(false, 120);
+            r.record_lines();
+            r.render_skill_list(skills, filter);
+            r.recorded_lines().to_vec()
+        };
+        let row = |name: &str, desc: &str| format!("    /{name:<40} {desc}");
+        assert_eq!(
+            written(None, &skills),
+            [
+                String::new(),
+                "Available skills (3):".into(),
+                "  [core]".into(),
+                row("alpha", "first"),
+                row("beta", &format!("{}...", "d".repeat(57))),
+                String::new(),
+                "  [team]".into(),
+                row("team:gamma", &"e".repeat(60)),
+                String::new(),
+                "Type /skills <prefix> to filter.".into(),
+            ]
+        );
+        assert_eq!(
+            written(Some("amm"), &skills),
+            [
+                String::new(),
+                "Skills matching \"amm\" (1):".into(),
+                "  [team]".into(),
+                row("team:gamma", &"e".repeat(60)),
+                String::new(),
+                "Type /skills <prefix> to filter.".into(),
+            ]
+        );
+        let none = |text: &str| vec![String::new(), "Skills".into(), text.into(), String::new()];
+        assert_eq!(
+            written(Some("zzz"), &skills),
+            none("No skills matching \"zzz\".")
+        );
+        assert_eq!(written(None, &[]), none("No skills discovered."));
+        // The shared rows: empty with the sentence as the title when nothing is listed.
+        assert_eq!(
+            skill_list_lines(&skills, Some("zzz")),
+            ("No skills matching \"zzz\".".to_string(), Vec::new())
+        );
+        let (title, rows) = skill_list_lines(&skills, None);
+        assert_eq!((title.as_str(), rows.len()), ("Available skills (3):", 6));
+    }
+
     #[test]
     fn bg_list_rows_fit_the_width() {
         let mut idle = agent("rev", 125);
