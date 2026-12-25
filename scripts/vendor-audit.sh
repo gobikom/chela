@@ -73,7 +73,6 @@ P_ROW_RE="^\\| 20[${P_DIG}]{2}-(0[1-9]|1[012])-(0[1-9]|[12][${P_DIG}]|3[01]) \\|
 PATCHES_DIR=patches.d
 PATCHES_LOG=""  # PATCHES.md only (legacy rows; read by exact cells since chela#164 c4.2)
 PATCHES_FRAG_PATHS=""  # newline list: the plain (non-removed:) file-cell tokens of every valid fragment
-PATCHES_FRAG_CHANGES=""  # newline list of "<plain token><TAB><change cell>", one per plain token of a fragment
 [ -f "$PATCHES" ] && PATCHES_LOG=$(cat "$PATCHES")
 # Day number of a proleptic Gregorian date (plain bash arithmetic: no GNU/BSD `date` arithmetic).
 p_day_number() { # $1 year, $2 month, $3 day
@@ -167,7 +166,7 @@ patches_load_fragments() { # appends every valid fragment row to PATCHES_LOG; fa
   if [ -L "$PATCHES_DIR" ] || [ ! -d "$PATCHES_DIR" ]; then
     fail "$PATCHES_DIR exists but is not a plain directory"; return 0
   fi
-  local path name nnn why n=0 line cell chg toks tok b64 entries=() sorted lrc=0
+  local path name nnn why n=0 line cell toks tok b64 entries=() sorted lrc=0
   local seen_nnn=" "  # ' <number>:<name> ...', an associative array would need bash 4
   # chela#164 r503a M1: an unlistable directory must not read as "0 fragments". The listing is
   # taken into a variable so find's status is checked (a process substitution would lose it).
@@ -207,15 +206,15 @@ patches_load_fragments() { # appends every valid fragment row to PATCHES_LOG; fa
     fi
     if ! patches_frag_check "$b64"; then fail "$PATCHES_DIR/$name: $P_WHY"; continue; fi
     # Fragment rows are NOT appended to PATCHES_LOG: every read of a fragment is by exact token
-    # (PATCHES_FRAG_PATHS for the dated check, PATCHES_FRAG_CHANGES for the verdict check), never
+    # (PATCHES_FRAG_PATHS, for the dated check), never
     # by substring over the merged text. `removed:` tokens are skipped everywhere: they grant nothing.
     # The file cell was validated above, so each token is a strict path or removed:<path>.
     line=$P_LINE
-    cell=${line:15}; chg=${cell#* | }; chg=${chg%% | *}; cell=${cell%% | *}
+    cell=${line:15}; cell=${cell%% | *}
     IFS=',' read -ra toks <<<"$cell"
     for tok in ${toks[@]+"${toks[@]}"}; do
       tok=${tok#"${tok%%[! ]*}"}; tok=${tok%"${tok##*[! ]}"}
-      case $tok in removed:*) ;; *) PATCHES_FRAG_PATHS+=$tok$'\n'; PATCHES_FRAG_CHANGES+=$tok$'\t'$chg$'\n' ;; esac
+      case $tok in removed:*) ;; *) PATCHES_FRAG_PATHS+=$tok$'\n' ;; esac
     done
     n=$((n + 1))
   done
@@ -537,20 +536,16 @@ runtime/usage.rs runtime/session.rs runtime/sandbox.rs runtime/json.rs"
 # PATCHES.md verdict table: a table whose header row's first cell is `Module (upstream)` and which
 # has a `Verdict` column. The row's first cell must BE the module, and its Verdict cell must be
 # exactly one allowed token, optionally in bold: no negation ("not a DELETE"), no extra words.
-# A fragment supplies a verdict only when the module is an EXACT plain file-cell token of that
-# fragment AND its whole change cell is exactly one bare verdict token. The why cell, the module
-# as a substring of another token, removed:<module> and a mention in prose grant nothing.
+# chela#164 430.2: a fragment supplies NO verdict. The route (exact module token + a bare verdict
+# change cell) was nearly unreachable, so it was removed; a support-module verdict is read only
+# from the PATCHES.md verdict table, and a fragment row (its change or why cell) grants nothing.
 VERDICT_TOKENS='REWRITE DELETE STUB COPY RE-POINTED'
 LEGACY_VERDICT_TOKENS="${VERDICT_TOKENS// /|}|COPY (slimmed)|COPY (partial)"  # '|'-separated, closed list
 p_trim() { local v=$1; v=${v#"${v%%[! ]*}"}; v=${v%"${v##*[! ]}"}; printf '%s' "$v"; }
-p_is_verdict_token() { # $1 = cell (trimmed), $2 = 'legacy' to also accept **bold** and the qualified forms
+p_is_verdict_token() { # $1 = Verdict cell (trimmed): one allowed token, optionally in **bold**
   local cell=$1 tok IFS='|'
-  if [ "${2:-}" = legacy ] && [[ "$cell" == '**'*'**' ]] && [ "${#cell}" -gt 4 ]; then cell=${cell:2:${#cell}-4}; fi
-  if [ "${2:-}" = legacy ]; then
-    for tok in $LEGACY_VERDICT_TOKENS; do [ "$cell" = "$tok" ] && return 0; done
-  else
-    IFS=' '; for tok in $VERDICT_TOKENS; do [ "$cell" = "$tok" ] && return 0; done
-  fi
+  if [[ "$cell" == '**'*'**' ]] && [ "${#cell}" -gt 4 ]; then cell=${cell:2:${#cell}-4}; fi
+  for tok in $LEGACY_VERDICT_TOKENS; do [ "$cell" = "$tok" ] && return 0; done
   return 1
 }
 # One pass over PATCHES.md: "<module cell><TAB><verdict cell>" for every row of a verdict table.
@@ -600,18 +595,13 @@ done <<<"$PATCHES_LOG"
 [ "$p_want_sep" -eq 1 ] && p_sep_missing "$p_ln"
 verdict_count=0
 for module in $SUPPORT_MODULES; do
-  frag_verdict=0
-  while IFS=$'\t' read -r ftok fchg; do
-    [ "$ftok" = "$module" ] || continue
-    if p_is_verdict_token "$fchg"; then frag_verdict=1; break; fi
-  done <<<"$PATCHES_FRAG_CHANGES"
   named=0; legacy_verdict=0
   while IFS=$'\t' read -r lmod lverdict; do
     [ "$lmod" = "$module" ] || continue
     named=1
-    if p_is_verdict_token "$lverdict" legacy; then legacy_verdict=1; break; fi
+    if p_is_verdict_token "$lverdict"; then legacy_verdict=1; break; fi
   done <<<"$LEGACY_VERDICT_ROWS"
-  if [ "$frag_verdict" -eq 1 ] || [ "$legacy_verdict" -eq 1 ]; then
+  if [ "$legacy_verdict" -eq 1 ]; then
     verdict_count=$((verdict_count + 1))
   elif [ "$named" -eq 0 ]; then
     fail "support module absent from PATCHES.md: $module (no verdict-table row names it exactly)"

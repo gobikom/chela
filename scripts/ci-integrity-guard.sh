@@ -84,6 +84,8 @@ GUARDED_FILES=(
   ci/provision-toolchain.sh
   # B2-P0: the gate that keeps agent skill trees (.claude/, .codex/) out of the repo.
   ci/test-vendored-skills.sh
+  # #164 c3.2: the toolchain pin itself, so a bump needs `ci-change`.
+  ci/rust-toolchain.version
   # #164: local readers of ci/rust-toolchain.version.
   .githooks/pre-commit
   tools/local-gates.sh
