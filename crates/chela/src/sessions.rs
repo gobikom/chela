@@ -312,9 +312,19 @@ fn run_search(
         );
         scrubbed(redactor, err, &line);
     }
+    if skipped.hidden_missing() > 0 {
+        // chela#162 154.2: a gone stored directory is never this cwd, so a scoped view does
+        // not list it; it says how many it hid and how to see them.
+        let line = format!(
+            "chela sessions: {at_least}{} session(s) with a missing directory are hidden from \
+             this view; use --all-cwd to see them",
+            skipped.hidden_missing()
+        );
+        scrubbed(redactor, err, &line);
+    }
     for hit in &hits {
         let id = redactor.one_line_safe(&hit.session_id);
-        // chela#162 154.2: a session whose stored directory is gone is shown, marked.
+        // chela#162 154.2: `--all-cwd` lists a session whose stored directory is gone, marked.
         let id = if hit.dir_missing {
             format!("{id} {DIR_MISSING}")
         } else {
@@ -395,6 +405,11 @@ fn run_show(
             let _ = writeln!(err, "session is not in this cwd (use --all-cwd)");
             return ExitCode::TaskFailed;
         }
+        Err(SessionMessagesError::DirMissing) => {
+            // chela#162 154.2: foreign like any other session, named for what it is.
+            let _ = writeln!(err, "session directory missing (use --all-cwd)");
+            return ExitCode::TaskFailed;
+        }
         Err(SessionMessagesError::Cwd(e)) => {
             // Only the session's STORED cwd reaches here (the own cwd is resolved at entry).
             let line = format!(
@@ -414,7 +429,7 @@ fn run_show(
             return ExitCode::TaskFailed;
         }
     };
-    // chela#162 154.2: shown, marked, instead of "not in this cwd".
+    // chela#162 154.2: `--all-cwd` shows a session whose stored directory is gone, marked.
     if transcript.dir_missing && writeln!(out, "--- {DIR_MISSING} ---").is_err() {
         return ExitCode::Internal;
     }
@@ -2127,50 +2142,43 @@ mod tests {
         let _ = fs::remove_dir_all(&seeded.home);
     }
 
-    /// chela#162 154.2: a session whose stored directory is gone is shown and counted with a
-    /// `(dir missing)` mark by `search` (scoped and `--all-cwd`), and `show` prints it marked
-    /// instead of "not in this cwd". Red on base: the hit was hidden and `show` refused it.
+    /// chela#162 154.2: a session whose stored directory is gone is never this cwd. A scoped
+    /// `search` does not list it and says on stderr how many it hid and which flag shows them;
+    /// `--all-cwd` lists and counts it with a `(dir missing)` mark. A scoped `show` refuses it
+    /// as "directory missing"; `show --all-cwd` prints it marked.
     #[test]
-    fn dir_missing_session_is_shown_marked() {
+    fn dir_missing_session_is_hidden_when_scoped_and_marked_when_not() {
         let seeded = seed("dir-missing", &[("/cwd-a", &["alpha here"])]);
         let gone = seeded.home.join("gone").to_string_lossy().into_owned();
         let gone_id = seed_session(&seeded.db, &gone, "alpha gone");
         let (cwd_a, id_a, ids_a) = &seeded.sessions[0];
         let at_a = created_at(&seeded.db, id_a, ids_a[0]);
         let at_g = created_at(&seeded.db, &gone_id, 1);
-        let marked = format!("{gone_id} (dir missing)");
-        let resume = resume_hint(&gone_id);
+        let hint = "chela sessions: 1 session(s) with a missing directory are hidden from this \
+                    view; use --all-cwd to see them\n";
         let (code, out, err) = run_args(&seeded.db, cwd_a, &["search", "alpha"], &empty_redactor());
-        assert_eq!((code, err.as_str()), (ExitCode::Clean, ""), "{out}");
-        assert_eq!(
-            out,
-            format!(
-                "{}{marked}  msg 1  turn 1  {at_g}  [alpha] gone\n{resume}\n2 hits (1 dir missing)\n",
-                hit_line(id_a, ids_a[0], &at_a, None, "[alpha] here")
-            )
-        );
+        assert_eq!((code, err.as_str()), (ExitCode::Clean, hint), "{out}");
+        let here = hit_line(id_a, ids_a[0], &at_a, None, "[alpha] here");
+        assert_eq!(out, format!("{here}1 hits\n"));
+        assert!(!out.contains(&gone_id), "{out}");
         let all = ["search", "alpha", "--all-cwd"];
         let (code, out, err) = run_args(&seeded.db, cwd_a, &all, &empty_redactor());
         assert_eq!((code, err.as_str()), (ExitCode::Clean, ""), "{out}");
-        assert!(
-            out.contains(&format!(
-                "{marked}  msg 1  turn 1  {at_g}  {gone}  [alpha] gone\n"
-            )),
-            "{out}"
-        );
+        let marked =
+            format!("{gone_id} (dir missing)  msg 1  turn 1  {at_g}  {gone}  [alpha] gone\n");
+        assert!(out.contains(&marked), "{out}");
         assert!(out.ends_with("2 hits (1 dir missing)\n"), "{out}");
         assert!(!out.contains(&format!("{id_a} (dir missing)")), "{out}");
-        for args in [
-            vec!["show", gone_id.as_str()],
-            vec!["show", gone_id.as_str(), "--all-cwd"],
-        ] {
-            let (code, out, err) = run_args(&seeded.db, cwd_a, &args, &empty_redactor());
-            assert_eq!((code, err.as_str()), (ExitCode::Clean, ""), "{args:?}");
-            assert_eq!(
-                out,
-                "--- (dir missing) ---\n--- msg 1 (turn 1) ---\nalpha gone\n"
-            );
-        }
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["show", &gone_id], &empty_redactor());
+        assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""));
+        assert_eq!(err, "session directory missing (use --all-cwd)\n");
+        let args = ["show", gone_id.as_str(), "--all-cwd"];
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &args, &empty_redactor());
+        assert_eq!((code, err.as_str()), (ExitCode::Clean, ""));
+        assert_eq!(
+            out,
+            "--- (dir missing) ---\n--- msg 1 (turn 1) ---\nalpha gone\n"
+        );
         let (code, out, _) = run_args(&seeded.db, cwd_a, &["show", id_a], &empty_redactor());
         assert_eq!(
             (code, out.as_str()),
