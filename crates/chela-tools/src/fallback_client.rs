@@ -510,6 +510,7 @@ mod tests {
             system_prompt: Vec::new(),
             task_state: None,
             ledger_block: None,
+            turn_skill: None,
             messages: Vec::new(),
         }
     }

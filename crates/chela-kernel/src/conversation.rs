@@ -41,6 +41,10 @@ pub struct ApiRequest {
     /// per-request providers can append it to the request tail while the `agent/` subprocess
     /// spawn-time system prompt (which reads `task_state` only) never receives it.
     pub ledger_block: Option<String>,
+    /// chela#536: the skill context of this turn, carried beside `system_prompt` so the
+    /// per-request providers append it as the last system section while the `agent/`
+    /// subprocess spawn-time system prompt never receives it (it rides the turn's user frame).
+    pub turn_skill: Option<String>,
     pub messages: Vec<ConversationMessage>,
 }
 
@@ -846,6 +850,7 @@ mod box_dyn_api_client_forwarding_tests {
                     system_prompt: Vec::new(),
                     task_state: None,
                     ledger_block: None,
+                    turn_skill: None,
                     messages: Vec::new(),
                 },
                 &mut Collect(&mut live),
@@ -3063,6 +3068,9 @@ pub struct ConversationRuntime<C, T> {
     ledger_digest_failed_kinds: Vec<&'static str>,
     /// chela#43 P6-c: the cached framed ledger digest block for the request tail (`On` only).
     ledger_block: Option<String>,
+    /// chela#536: the skill context of the turn in flight; set and cleared by
+    /// `run_turn_with_skill` around exactly that turn, never part of `system_prompt`.
+    turn_skill: Option<String>,
     /// Test seam: ledger digest probes performed by this runtime (P6c-bounded).
     #[cfg(test)]
     ledger_probe_calls: usize,
@@ -3386,6 +3394,7 @@ where
             ledger_digest_warned: false,
             ledger_digest_failed_kinds: Vec::new(),
             ledger_block: None,
+            turn_skill: None,
             #[cfg(test)]
             ledger_probe_calls: 0,
             #[cfg(test)]
@@ -6427,9 +6436,12 @@ where
         user_input: impl Into<String>,
         skill_context: &str,
     ) -> Result<TurnSummary, RuntimeError> {
-        self.system_prompt.push(skill_context.to_string());
+        // chela#536: a typed per-turn field, not a `system_prompt` section: the long-lived
+        // `agent/` subprocess reads the system prompt once at spawn, so a section would
+        // leak into later turns there and be missed mid-session.
+        self.turn_skill = Some(skill_context.to_string());
         let result = self.run_turn(user_input);
-        self.system_prompt.pop();
+        self.turn_skill = None;
         result
     }
 
@@ -7170,6 +7182,7 @@ where
                 system_prompt: self.request_system_prompt(),
                 task_state: self.request_tail(),
                 ledger_block: self.ledger_block.clone(),
+                turn_skill: self.turn_skill.clone(),
                 messages: self.request_messages(),
             };
             self.api_client
@@ -19411,6 +19424,57 @@ for line in sys.stdin:
         assert!(state.contains("Phase: executing"), "{state}");
         assert!(state.contains("Goal: ship task state"), "{state}");
         assert!(state.contains("[ ] AC1: state visible"), "{state}");
+    }
+
+    /// chela#536 T5: a skill belongs to its own turn. After a successful skill turn and
+    /// after a failed one, the next request carries no skill and the system prompt is the
+    /// one the runtime started with.
+    #[test]
+    fn run_turn_with_skill_leaves_no_skill_behind_on_success_or_error() {
+        struct FailOnSecondCall(Rc<RefCell<Vec<ApiRequest>>>);
+        impl ApiClient for FailOnSecondCall {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                let call = {
+                    let mut seen = self.0.borrow_mut();
+                    seen.push(request);
+                    seen.len()
+                };
+                if call == 2 {
+                    return Err(RuntimeError::new("boom"));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            FailOnSecondCall(observed.clone()),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["base".to_string()],
+        )
+        .with_max_retries(0);
+        runtime
+            .run_turn_with_skill("one", "SKILL-A")
+            .expect("skill turn succeeds");
+        assert_eq!(runtime.turn_skill, None);
+        runtime
+            .run_turn_with_skill("two", "SKILL-B")
+            .expect_err("the second call fails");
+        assert_eq!(runtime.turn_skill, None);
+        runtime.run_turn("three").expect("plain turn");
+        let requests = observed.borrow();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].turn_skill.as_deref(), Some("SKILL-A"));
+        assert_eq!(requests[1].turn_skill.as_deref(), Some("SKILL-B"));
+        assert_eq!(requests[2].turn_skill, None);
+        for request in requests.iter() {
+            assert_eq!(request.system_prompt, ["base"], "skill is not a section");
+        }
+        assert_eq!(runtime.system_prompt, ["base"]);
     }
 
     #[test]

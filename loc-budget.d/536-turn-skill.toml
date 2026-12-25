@@ -1,0 +1,4 @@
+# chela#536 (a skill applies to exactly its own turn, loc_bump): ApiRequest gains a typed turn_skill field beside the ledger block so the agent subprocess spawn prompt never receives a skill; the runtime holds it for one turn and clears it on every exit, the per-request providers append it through one helper, and the agent path puts it in the user frame preamble through a second helper. Measured with scripts/loc-gate.sh on base a5dba47 plus this change: chela-kernel 22108 to 22121, chela-tools 27637 to 27641.
+[budgets]
+chela-kernel = 13
+chela-tools = 4

@@ -280,6 +280,7 @@ fn interrupt_drops_a_stalled_provider_stream_at_once() {
         system_prompt: vec!["interrupt test".to_string()],
         task_state: None,
         ledger_block: None,
+        turn_skill: None,
         messages: vec![ConversationMessage::user_text("hello")],
     });
     let elapsed = start.elapsed();
@@ -398,6 +399,7 @@ fn truncated_stream_retry_counts_as_its_own_call() {
             system_prompt: vec!["truncation test".to_string()],
             task_state: None,
             ledger_block: None,
+            turn_skill: None,
             messages: vec![ConversationMessage::user_text("hello")],
         });
         canceller.join().expect("canceller");
@@ -443,6 +445,7 @@ fn interrupt_counts_an_issued_request(
         system_prompt: vec!["interrupt test".to_string()],
         task_state: None,
         ledger_block: None,
+        turn_skill: None,
         messages: vec![ConversationMessage::user_text("hello")],
     };
     let canceller = {
@@ -539,6 +542,7 @@ fn hello() -> ApiRequest {
         system_prompt: vec!["provider test".to_string()],
         task_state: None,
         ledger_block: None,
+        turn_skill: None,
         messages: vec![ConversationMessage::user_text("hello")],
     }
 }
@@ -788,6 +792,7 @@ fn agent_interrupt_counts_only_after_the_user_message_was_sent() {
                 system_prompt: vec!["interrupt test".to_string()],
                 task_state: None,
                 ledger_block: None,
+                turn_skill: None,
                 messages: vec![ConversationMessage::user_text("hello")],
             });
             canceller.join().expect("canceller");
@@ -2969,6 +2974,74 @@ fn agent_synthetic_clean_eof_reads_every_text_of_the_message() {
             }
             assert!(msg.len() < 1024, "{mode}: unbounded ({} bytes)", msg.len());
         }
+    });
+}
+
+/// chela#536: a skill applies to exactly its own turn on the `agent/` path. One live fake
+/// `claude` logs its spawn arguments and every user frame; the spawn prompt never carries a
+/// skill, the skill's own turn carries it in the user frame, and the turn after it does not.
+#[test]
+fn agent_skill_rides_only_its_own_turn_user_frame() {
+    let (_lock, _token) = session_token();
+    with_fake_claude_dir("skill-turn", |dir| {
+        let log = dir.join("frames.log");
+        let reply = sdk_frames(
+            &[(
+                "a1",
+                "claude-sonnet-5-5",
+                r#"{"input_tokens":10,"output_tokens":2}"#,
+            )],
+            "",
+        );
+        let script = r#"#!/bin/sh
+printf 'SPAWN %s\n' "$*" >> LOG
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*) INIT ;;
+    *'"type":"user"'*) printf 'USER %s\n' "$line" >> LOG; TURN ;;
+  esac
+done
+"#
+        .replace("LOG", &format!("'{}'", log.display()))
+        .replace("INIT", INIT_OK)
+        .replace("TURN", &reply);
+        let fake = dir.join("claude");
+        exec_support::write_executable(&fake, script);
+
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            ActiveModel(agent_client(&fake)),
+            ChelaToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["provider test".to_string()],
+        )
+        .with_max_retries(0);
+        runtime
+            .run_turn_with_skill("first-input", "SKILLONE")
+            .expect("turn 1");
+        runtime.run_turn("second-input").expect("turn 2");
+        runtime
+            .run_turn_with_skill("third-input", "SKILLTHREE")
+            .expect("turn 3");
+
+        let text = std::fs::read_to_string(&log).expect("frames log");
+        let users: Vec<&str> = text.lines().filter(|l| l.starts_with("USER ")).collect();
+        assert_eq!(users.len(), 3, "{text}");
+        let spawn_text: String = text
+            .lines()
+            .filter(|l| !l.starts_with("USER "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            spawn_text.matches("SPAWN ").count(),
+            1,
+            "one live subprocess"
+        );
+        assert!(!spawn_text.contains("SKILL"), "spawn prompt: {spawn_text}");
+        assert!(users[0].contains("SKILLONE") && users[0].contains("first-input"));
+        assert!(!users[1].contains("SKILL"), "turn 2 frame: {}", users[1]);
+        assert!(users[2].contains("SKILLTHREE") && users[2].contains("third-input"));
+        assert!(!users[2].contains("SKILLONE"), "turn 3 frame: {}", users[2]);
     });
 }
 
