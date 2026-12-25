@@ -43,7 +43,7 @@ pub use callback::{
 };
 pub use compact::{
     compact_session, estimate_session_tokens, is_context_exhausted, CompactionConfig,
-    CompactionResult,
+    CompactionResult, COMPACT_SUMMARY_SYSTEM,
 };
 pub use config::{
     agent_config, default_home, event_log_config_if_enabled, event_log_path, ChelaConfig,

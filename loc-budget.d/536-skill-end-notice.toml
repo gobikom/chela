@@ -1,0 +1,4 @@
+# chela#536 (skill end notice, loc_bump): the agent path arms a one-shot flag when a skill is delivered and sends one notice line on the first skill-less turn frame after it; compaction summariser requests are told apart by the now public summary prompt constant. Measured with scripts/loc-gate.sh on the tree merged with main: chela-kernel 22264 and chela-tools 27853 at head against the 22260 and 27820 measured on main.
+[budgets]
+chela-kernel = 4
+chela-tools = 33

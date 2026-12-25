@@ -117,6 +117,36 @@ pub struct SecretScan<'a> {
     pub max_value_len: usize,
 }
 
+/// chela#157 r546b2: the latest cut that leaves at least `min_hidden` non-NUL bytes of
+/// `text` after it; 0 when the text holds fewer (an all-NUL or short tail shows nothing).
+/// One backward pass, no underflow.
+#[cfg(unix)]
+fn cut_before_non_nul_tail(text: &str, min_hidden: usize) -> usize {
+    let mut seen = 0;
+    for (at, &byte) in text.as_bytes().iter().enumerate().rev() {
+        if seen >= min_hidden {
+            return at + 1;
+        }
+        seen += usize::from(byte != 0);
+    }
+    0
+}
+
+/// chela#157 r546b2: the end of the first `count` non-NUL bytes of `bytes` at or after
+/// `from` (clamped to the length; the length when there are fewer). One forward pass.
+#[cfg(unix)]
+fn past_non_nul(bytes: &[u8], from: usize, count: usize) -> usize {
+    let from = from.min(bytes.len());
+    let mut seen = 0;
+    for (at, &byte) in bytes[from..].iter().enumerate() {
+        if seen >= count {
+            return from + at;
+        }
+        seen += usize::from(byte != 0);
+    }
+    bytes.len()
+}
+
 /// The block appended to the prompt text for `paths`, or the first refusal. An
 /// attachment the `read_file` gate denies (N2 = B via `gate`, or the path rules
 /// of `check`) is not refused: it is left out, noted without content, listed in
@@ -281,7 +311,11 @@ pub(crate) fn build(
         // the longest secret value past the cut, so the scan sees any value that
         // straddles the cut.
         let want = remaining.max(SNIFF);
-        let limit = if exhausted { SNIFF } else { want + window + 1 };
+        // chela#157 r546b2: the window past `want` counts non-NUL bytes, so a value the
+        // NUL-aware scan matches (UTF-16, UTF-32, any padding) that starts before the cut
+        // is wholly read and refused. NUL-free text: `want + window`, as before.
+        let reach = past_non_nul(&full, want, window);
+        let limit = if exhausted { SNIFF } else { reach + 1 };
         let bytes = &full[..size.min(limit)];
         seam(Stage::Read, &root.path().join(&opened.relative));
         verify_unchanged(ATTACHMENT, requested, &opened, size).map_err(|_| changed())?;
@@ -328,6 +362,12 @@ pub(crate) fn build(
         // text. (A whole token in that window is masked; a partial one is dropped.)
         if bytes.len() < size {
             cut = cut.min(text.len().saturating_sub(window));
+            // chela#157 r546b2: the scan also matches a value with its NULs removed
+            // (UTF-16, UTF-32, any padding), which can span far more bytes than its
+            // length. Hide a tail with at least the longest value's length in non-NUL
+            // bytes, so a value that starts before the cut is wholly inside the scan.
+            // NUL-free text: never moves the cut (the window already hides that much).
+            cut = cut.min(cut_before_non_nul_tail(&text, max_value_len + WINDOW_SLACK));
         }
         while !text.is_char_boundary(cut) {
             cut -= 1;
@@ -1405,5 +1445,67 @@ mod tests {
             super::defang_markers("a[0] and [link](x) [endpoint]"),
             "a[0] and [link](x) [endpoint]"
         );
+    }
+}
+
+/// chela#157 r546b2: the non-NUL hidden tail.
+#[cfg(test)]
+#[cfg(unix)]
+mod nul_tail_tests {
+    use super::{cut_before_non_nul_tail, past_non_nul, PATTERN_WINDOW, WINDOW_SLACK};
+
+    /// NUL-free text: the tail rule never moves the cut that the byte window gives, for
+    /// every length and every value length the window covers (the same cut as before).
+    #[test]
+    fn nul_free_text_keeps_the_window_cut() {
+        for len in [0usize, 1, 5, 1027, 1028, 1029, 4096, 100_000] {
+            let text = "a".repeat(len);
+            for value in [0usize, 1, 17, 1023, 1024, 1500, 3000] {
+                let window = value.max(PATTERN_WINDOW) + WINDOW_SLACK;
+                let by_window = len.saturating_sub(window);
+                let by_tail = cut_before_non_nul_tail(&text, value + WINDOW_SLACK);
+                assert!(by_tail >= by_window, "len {len} value {value}");
+                assert_eq!(by_window.min(by_tail), by_window, "len {len} value {value}");
+                assert_eq!(by_tail, len.saturating_sub(value + WINDOW_SLACK));
+            }
+        }
+    }
+
+    /// The read reach: NUL-free bytes give `from + count` (the old `want + window`), clamped
+    /// to the length; padding is skipped over; `from` past the end does not underflow.
+    #[test]
+    fn read_reach_counts_non_nul_bytes() {
+        let plain = vec![b'a'; 50];
+        assert_eq!(past_non_nul(&plain, 10, 5), 15);
+        assert_eq!(past_non_nul(&plain, 10, 0), 10);
+        assert_eq!(past_non_nul(&plain, 10, 40), 50);
+        assert_eq!(past_non_nul(&plain, 10, 41), 50);
+        assert_eq!(past_non_nul(&plain, 99, 3), 50);
+        assert_eq!(past_non_nul(b"a\0\0\0b\0\0\0c\0\0\0", 0, 2), 5);
+        assert_eq!(past_non_nul(&[0u8; 8], 0, 1), 8);
+    }
+
+    /// NUL padding: the tail holds the wanted count of non-NUL bytes; an all-NUL or
+    /// short text gives 0 (no underflow, no loop past the start).
+    #[test]
+    fn padded_text_hides_enough_real_bytes() {
+        assert_eq!(cut_before_non_nul_tail("", 5), 0);
+        assert_eq!(cut_before_non_nul_tail("abc", 0), 3);
+        assert_eq!(cut_before_non_nul_tail("\0\0\0\0", 1), 0);
+        assert_eq!(cut_before_non_nul_tail("ab", 5), 0);
+        assert_eq!(cut_before_non_nul_tail("ab", 2), 0);
+        assert_eq!(cut_before_non_nul_tail("xab", 2), 1);
+        // UTF-32LE "abcd": 4 real bytes over 16; 2 hidden = from `c` on (byte 8).
+        assert_eq!(
+            cut_before_non_nul_tail("a\0\0\0b\0\0\0c\0\0\0d\0\0\0", 2),
+            8
+        );
+        for pad in [1usize, 3, 7, 31] {
+            let unit = format!("v{}", "\0".repeat(pad));
+            let text = unit.repeat(1000);
+            let cut = cut_before_non_nul_tail(&text, 100);
+            let hidden = text.as_bytes()[cut..].iter().filter(|b| **b != 0).count();
+            assert_eq!(hidden, 100, "pad {pad}");
+        }
     }
 }

@@ -17,9 +17,15 @@ use crate::{
 /// The policy as it is on origin/main, frozen: the floor of this one (see [`check`]).
 #[path = "credential_cmd_legacy.rs"]
 mod legacy;
+/// The shared linear-time check (chela#164), for the `env` chain scale test.
+#[cfg(test)]
+#[path = "../../chela-transport/src/scale_budget.rs"]
+mod scale_budget;
 
 const MAX_DEPTH: u8 = 4;
-/// The most launcher operands one command walks (`sudo nice timeout .. cmd`).
+/// The most launcher operands one command walks (`sudo nice timeout .. cmd`), and the most
+/// `env`/`command`/`builtin`/`function`/`coproc` words one command strips (c1.2): past it the
+/// command is refused unread, so the work per command stays linear.
 const MAX_CHAIN: usize = 64;
 /// Same cap as the policy event summary: a longer command is refused unread.
 const MAX_SCAN_BYTES: usize = 64 * 1024;
@@ -38,6 +44,12 @@ const RESERVED: &[&str] = &[
 ];
 
 struct LexError;
+
+thread_local! {
+    /// chela#435 c1.4, for the one check running on this thread: whether a git command named a
+    /// credential path (it may stage it) and whether one prints index or history content.
+    static GIT_STEPS: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
 
 #[derive(Default)]
 struct Cmd {
@@ -636,13 +648,10 @@ enum Unwrapped {
 /// Strips assignments, reserved words, `function`/`coproc`, `command`/`builtin` and `env`;
 /// what is left starts with the real command. Other launchers are handled in `classify`.
 fn unwrap(mut w: Vec<String>) -> Result<Unwrapped, LexError> {
-    loop {
-        while w
-            .first()
-            .is_some_and(|f| shell_assignment(f).is_some() || RESERVED.contains(&f.as_str()))
-        {
-            w.remove(0);
-        }
+    for _ in 0..=MAX_CHAIN {
+        // One drain per round: `A=1 A=1 .. cmd` stays linear.
+        let skip = w.len() - command_start(&w).len();
+        w.drain(..skip);
         let Some(first) = w.first() else {
             return Ok(Unwrapped::Nothing);
         };
@@ -671,6 +680,8 @@ fn unwrap(mut w: Vec<String>) -> Result<Unwrapped, LexError> {
             _ => return Ok(Unwrapped::Cmd(w)),
         }
     }
+    // c1.2: `env env .. cmd` past the cap is refused unread (each round copies the words).
+    Err(LexError)
 }
 
 /// `env [opts] [NAME=v].. [cmd ..]`; `None` when no command is left (env prints its environment).
@@ -815,6 +826,14 @@ fn names_verb(words: &[String]) -> bool {
     let Some(first) = words.first() else {
         return false;
     };
+    // c1.6: `wc --files0-from=F`, `git add --pathspec-from-file=F` read F (a name per entry,
+    // echoed back in each error), so they are readers, not name verbs. Abbreviated too.
+    if words[1..]
+        .iter()
+        .any(|a| long_opt(a, &["files0-from", "pathspec-from-file"]))
+    {
+        return false;
+    }
     let base = shell_basename(first);
     NAMES
         .split_ascii_whitespace()
@@ -822,6 +841,17 @@ fn names_verb(words: &[String]) -> bool {
             None => row == base,
             Some((verb, sub)) => verb == base && git_subcommand(&words[1..]) == Some(sub),
         })
+}
+
+/// Whether `a` is `--X` or `--X=v` with X a non-empty prefix of one of `names`. git and GNU
+/// getopt take any unambiguous prefix (`--patc`, `--files0-fr`), even one letter when it is
+/// unique; any prefix counts, an ambiguous one too (fail closed).
+fn long_opt(a: &str, names: &[&str]) -> bool {
+    let Some(x) = a.strip_prefix("--") else {
+        return false;
+    };
+    let x = x.split_once('=').map_or(x, |(n, _)| n);
+    !x.is_empty() && names.iter().any(|n| n.starts_with(x))
 }
 
 /// Leading assignments and reserved words: not the command.
@@ -1491,17 +1521,90 @@ fn path_words<'a>(base: &str, args: &'a [String], find_reads: bool) -> Vec<&'a S
 
 /// The git subcommand: the first word that is not a global option or an option's value.
 fn git_subcommand(args: &[String]) -> Option<&str> {
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
+    git_sub_at(args).map(|k| args[k].as_str())
+}
+
+/// The index of the git subcommand in `args` (see [`git_subcommand`]).
+fn git_sub_at(args: &[String]) -> Option<usize> {
+    let mut k = 0;
+    while let Some(a) = args.get(k) {
         match a.as_str() {
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" => {
-                it.next();
-            }
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" => k += 1,
             _ if a.starts_with('-') => {}
-            _ => return Some(a),
+            _ => return Some(k),
         }
+        k += 1;
     }
     None
+}
+
+/// Global long options of git that take no value (or are skipped with theirs by [`git_sub_at`]).
+const GIT_GLOBAL_FLAGS: &str = "no-pager paginate bare no-replace-objects literal-pathspecs \
+    glob-pathspecs noglob-pathspecs icase-pathspecs no-optional-locks no-advice no-lazy-fetch \
+    version help html-path man-path info-path exec-path git-dir work-tree namespace";
+
+/// A pathspec past its magic: `:(literal)F`, `:(glob,icase)F`, `:!F`, `:^F`, `:/F`, `:/!:F`.
+fn pathspec(a: &str) -> &str {
+    let Some(rest) = a.strip_prefix(':') else {
+        return a;
+    };
+    let rest = match rest.strip_prefix('(') {
+        Some(long) => long.split_once(')').map_or("", |(_, r)| r),
+        None => rest.trim_start_matches(['/', '!', '^']),
+    };
+    rest.strip_prefix(':').unwrap_or(rest)
+}
+
+/// Git subcommands that print names, never content, unless an option shows hunks or a diff.
+const GIT_QUIET: &str = "add stage rm mv status check-ignore commit reset restore ls-files";
+
+/// c1.4: records in [`GIT_STEPS`] what git command `args` does: name a credential path (stage,
+/// unstage or move it) and print content (`diff --cached`, `show`, `log -p`, `add -p`, any
+/// subcommand outside [`GIT_QUIET`]). Both in one check: the credential reaches the output.
+/// No subcommand (`xargs git`, `echo diff | parallel git`: it comes from stdin) counts as
+/// printing, and so does a global long option outside [`GIT_GLOBAL_FLAGS`] (it may take the
+/// next word, so the subcommand is not known). A repository named by `-C`, `--git-dir` or
+/// `--work-tree` counts as naming, and a pathspec is read past its magic (`:(literal)F`).
+fn note_git(args: &[String]) {
+    let at = git_sub_at(args).unwrap_or(args.len());
+    let (pre, sub, tail) = (
+        &args[..at],
+        args.get(at).map_or("", String::as_str),
+        args.get(at + 1..).unwrap_or(&[]),
+    );
+    let repo = pre.windows(2).any(|w| {
+        matches!(w[0].as_str(), "-C" | "--git-dir" | "--work-tree")
+            && credential_class(&w[1]).is_some()
+    }) || pre.iter().any(|a| {
+        (a.starts_with("--git-dir=") || a.starts_with("--work-tree="))
+            && credential_class(a).is_some()
+    });
+    let names = repo
+        || (sub != "check-ignore"
+            && tail.iter().any(|a| {
+                // Any case: `:(icase)` magic, or a case-insensitive file system.
+                credential_class(a)
+                    .or_else(|| credential_class(&pathspec(a).to_ascii_lowercase()))
+                    .is_some()
+            }));
+    let unknown = pre.iter().any(|a| {
+        a.starts_with("--")
+            && !a.contains('=')
+            && !GIT_GLOBAL_FLAGS
+                .split_ascii_whitespace()
+                .any(|f| a[2..] == *f)
+    });
+    let shows = unknown
+        || !GIT_QUIET.split_ascii_whitespace().any(|q| q == sub)
+        || tail.iter().any(|a| {
+            long_opt(a, &["patch", "interactive", "edit", "verbose"])
+                || (!a.starts_with("--")
+                    && a.len() > 1
+                    && a.starts_with('-')
+                    && a[1..].contains(['p', 'i', 'e', 'v']))
+        });
+    let (named, shown) = GIT_STEPS.get();
+    GIT_STEPS.set((named || names, shown || shows));
 }
 
 fn classify(
@@ -1516,6 +1619,17 @@ fn classify(
     };
     let base = words.first().map_or("", |w| shell_basename(w));
     let args = words.get(1..).unwrap_or(&[]);
+    if base == "git" {
+        note_git(args);
+    }
+    // `parallel git ::: diff`, `xargs -I{} git {}`: the git these run, its subcommand unknown.
+    // Only the first `git` (a later one is its argument; a note per word is quadratic), and not
+    // for each operand of a launcher walk (`xargs xargs .. git`), only for the one it reads.
+    if matches!(base, "xargs" | "parallel") && in_launcher != Some(false) {
+        if let Some(k) = args.iter().position(|a| shell_basename(a) == "git") {
+            note_git(&args[k + 1..]);
+        }
+    }
     if base == "gh" {
         if let Some(class) = gh_class(args) {
             return Ok(Some(class));
@@ -1783,36 +1897,33 @@ impl PolicyEngine for CredentialCommandPolicy {
         if !is_command_tool(tool_name) {
             return PolicyDecision::Allow;
         }
-        let shape = input
-            .get("command")
-            .and_then(Value::as_str)
-            .is_some_and(|c| c.len() <= MAX_SCAN_BYTES && gitignore_shape(c));
-        // chela#435: main's decision is the floor. What the frozen copy refuses stays refused,
-        // whatever this policy reads, except the one `.gitignore` shape.
-        if !shape {
-            let floor = legacy::CredentialCommandPolicy.check(tool_name, input, ctx);
-            if matches!(floor, PolicyDecision::Deny { .. }) {
-                return floor;
-            }
-        }
         // An empty or non-string command is GitSafetyPolicy's refusal; do not double-deny.
         let Some(command) = input
             .get("command")
             .and_then(Value::as_str)
             .filter(|c| !c.is_empty())
         else {
-            return PolicyDecision::Allow;
+            return legacy::CredentialCommandPolicy.check(tool_name, input, ctx);
         };
+        let shape = command.len() <= MAX_SCAN_BYTES && gitignore_shape(command);
         // Anything that cannot be read completely is refused, whatever it holds.
         let class = if command.len() > MAX_SCAN_BYTES {
             Some(UNPARSABLE)
         } else if shape {
             None
         } else {
-            scan(command, 0).unwrap_or(Some(UNPARSABLE))
+            GIT_STEPS.set((false, false));
+            let class = scan(command, 0).unwrap_or(Some(UNPARSABLE));
+            // c1.4: a credential path staged and the index or history printed (`git add F &&
+            // git diff --cached`), in any order and at any depth of the one command.
+            class.or((GIT_STEPS.get() == (true, true)).then_some(CREDENTIAL_FILE))
         };
         match class {
-            None => PolicyDecision::Allow,
+            // chela#435: main's decision is the floor. What the frozen copy refuses stays
+            // refused, except the one `.gitignore` shape. It runs only when this policy would
+            // allow (c1.2): a refusal here never pays main's slower launcher walk.
+            None if shape => PolicyDecision::Allow,
+            None => legacy::CredentialCommandPolicy.check(tool_name, input, ctx),
             Some(class) => PolicyDecision::Deny {
                 policy_id: self.sub_id(class),
                 reason: format!(
@@ -4139,4 +4250,310 @@ mod tests {
         ),
         ("echo it's fine", "credential-command.unparsable"),
     ];
+
+    /// SHA-256 (FIPS 180-4) of `data`, as lowercase hex: the test pins below can be checked
+    /// with `shasum -a 256`, and no dependency is added for it.
+    fn sha256(data: &[u8]) -> String {
+        let mut k = [0u32; 64];
+        let mut h = [0u32; 8];
+        // The first 32 bits of the fractional parts of the cube (k) and square (h) roots of
+        // the first 64 (8) primes.
+        let primes = (2u32..).filter(|n| (2..*n).all(|d| n % d != 0));
+        for (i, p) in primes.take(64).enumerate() {
+            let frac = |x: f64| ((x - x.floor()) * 4_294_967_296.0) as u32;
+            k[i] = frac(f64::from(p).cbrt());
+            if i < 8 {
+                h[i] = frac(f64::from(p).sqrt());
+            }
+        }
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend((data.len() as u64 * 8).to_be_bytes());
+        for block in msg.chunks(64) {
+            let mut w = [0u32; 64];
+            for i in 0..64 {
+                w[i] = if i < 16 {
+                    u32::from_be_bytes(block[4 * i..4 * i + 4].try_into().unwrap())
+                } else {
+                    let s0 =
+                        w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                    let s1 =
+                        w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                    w[i - 16]
+                        .wrapping_add(s0)
+                        .wrapping_add(w[i - 7])
+                        .wrapping_add(s1)
+                };
+            }
+            let mut v = h;
+            for i in 0..64 {
+                let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+                let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+                let t1 = v[7]
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(k[i])
+                    .wrapping_add(w[i]);
+                let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+                let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+                v.rotate_right(1);
+                v[4] = v[4].wrapping_add(t1);
+                v[0] = t1.wrapping_add(s0).wrapping_add(maj);
+            }
+            for (a, b) in h.iter_mut().zip(v) {
+                *a = a.wrapping_add(b);
+            }
+        }
+        h.iter().map(|x| format!("{x:08x}")).collect()
+    }
+
+    #[test]
+    fn sha256_matches_the_standard_vectors() {
+        assert_eq!(
+            sha256(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256(&[b'a'; 1000]),
+            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+        );
+    }
+
+    /// chela#435 c1.1: the frozen copy is pinned byte for byte, so any edit of it fails here,
+    /// not only one that changes a golden row. The pin is `shasum -a 256` of
+    /// `credential_cmd_legacy.rs` (carriage returns dropped, for a CRLF checkout). Below its
+    /// 5-line header the file is origin/main 179c2f58's production part of
+    /// `credential_cmd.rs`, up to one trailing blank line.
+    #[test]
+    fn legacy_file_is_hash_pinned() {
+        let text = include_str!("credential_cmd_legacy.rs").replace('\r', "");
+        assert_eq!(
+            sha256(text.as_bytes()),
+            "ea85f603e5a9328de2c88758d66d0158abe0573d12c437c842fbccb047d6ee2c",
+            "credential_cmd_legacy.rs is frozen: never edit it (chela#435)"
+        );
+    }
+
+    /// c1.1: the golden table is pinned too, so a row cannot be edited or dropped to match a
+    /// changed frozen copy without this pin changing in the same diff.
+    #[test]
+    fn legacy_golden_table_is_hash_pinned() {
+        let rows: String = LEGACY_GOLDEN
+            .iter()
+            .map(|(cmd, want)| format!("{cmd}\t{want}\n"))
+            .collect();
+        assert_eq!(LEGACY_GOLDEN.len(), 35);
+        assert_eq!(
+            sha256(rows.as_bytes()),
+            "a2be0180cb1a3d894c79bcfd333ccb253fb6552bd1d43b73b0b3457162ca58b4",
+            "LEGACY_GOLDEN is main's decisions: never edit a row (chela#435)"
+        );
+    }
+
+    /// chela#435 c1.2 / 435-12: an `env` chain is capped (refused unread past `MAX_CHAIN`
+    /// words, fail closed), and this policy runs before the frozen copy, so a refusal never
+    /// pays main's quadratic walk. A 16000-word chain took 16 s in a release build.
+    #[test]
+    fn env_chain_is_capped_and_linear() {
+        let chain = |word: &str, n: usize| format!("{}true", format!("{word} ").repeat(n));
+        allowed(&[&chain("env", MAX_CHAIN), &chain("command", MAX_CHAIN)]);
+        for word in ["env", "command", "builtin", "env -u X", "env A=1"] {
+            assert_eq!(
+                class(&chain(word, MAX_CHAIN + 1)).as_deref(),
+                Some(UNPARSABLE),
+                "{word}"
+            );
+        }
+        // Past the cap with a printer at the end: still refused, never let through.
+        assert!(class(&format!("{}cat ~/.git-credentials", "env ".repeat(200))).is_some());
+        assert!(class(&format!("{}gh auth token", "env ".repeat(200))).is_some());
+        // A long run of assignments is still allowed (stripped in one pass here).
+        allowed(&[&format!("{}true", "A=1 ".repeat(4000))]);
+
+        let input = |cmd: String| json!({ "command": cmd });
+        let time = |cmd: &Value| {
+            let started = std::time::Instant::now();
+            std::hint::black_box(CredentialCommandPolicy.check("bash", cmd, None));
+            started.elapsed()
+        };
+        // PR #549 round 3: `xargs git git ..` noted every `git` word (7.4 s at 16 KB, release).
+        let launched = |launcher: &str, n: usize| format!("{launcher} {}x", "git ".repeat(n));
+        let shapes: [(&str, String, String, usize); 4] = [
+            ("env", chain("env", 2000), chain("env", 16000), 2000),
+            (
+                "command",
+                chain("command", 2000),
+                chain("command", 16000),
+                2000,
+            ),
+            (
+                "xargs git",
+                launched("xargs", 250),
+                launched("xargs", 2000),
+                250,
+            ),
+            (
+                "parallel git",
+                launched("parallel", 250),
+                launched("parallel", 2000),
+                250,
+            ),
+        ];
+        for (name, small, big, n) in shapes {
+            let (small, big) = (input(small), input(big));
+            // 8x more words: linear grows ~8x, quadratic ~64x; 16x separates them.
+            let result = scale_budget::scales_linearly(
+                |size| time(if size == n { &small } else { &big }),
+                n,
+                n * 8,
+                16,
+            );
+            assert!(result.is_ok(), "{name}: {result:?}");
+        }
+    }
+
+    /// chela#435 c1.4: a credential path staged and the index or history printed in the same
+    /// command reads the file (`git add F && git diff --cached`).
+    #[test]
+    fn two_step_git_read_of_a_staged_credential() {
+        let rows = [
+            "git add .git-credentials && git diff --cached",
+            "git add ~/.git-credentials; git diff --staged",
+            "git add -f .git-credentials && git log -p",
+            "git add .git-credentials && git commit -m x && git show HEAD",
+            "git stage .git-credentials && git diff --cached --stat -p",
+            "git diff --cached; git add .git-credentials",
+            "git rm --cached .git-credentials && git diff --cached",
+            "git add ~/.config/gh && git diff --cached",
+            "git add .git-credentials && git status -v",
+            "git add .git-credentials && git commit --verbose",
+            "git add -p .git-credentials",
+            "git add --patch .git-credentials",
+            "git -C repo add .git-credentials && git -C repo cat-file -p :.git-credentials",
+            "git add .git-credentials && sh -c 'git diff --cached'",
+            "git add .git-credentials && echo $(git diff --cached)",
+            "git add .git-credentials && { git diff --cached; }",
+        ];
+        denied(CREDENTIAL_FILE, &rows);
+        allowed(&[
+            "git add .gitignore && git diff --cached",
+            "git diff --cached",
+            "git add .git-credentials && git status",
+            "git add .git-credentials && git commit -m add",
+            "git rm --cached .git-credentials && git status -s",
+            "git check-ignore .git-credentials && git diff",
+            "git add -p src/main.rs",
+            "git log -p -- README.md",
+        ]);
+    }
+
+    /// chela#435 c1.6: an option whose value is a file of names makes the verb read that file
+    /// (each name is echoed back in an error), launcher or not.
+    #[test]
+    fn file_list_options_read_the_list() {
+        denied(
+            CREDENTIAL_FILE,
+            &[
+                "wc --files0-from=~/.git-credentials",
+                "wc --files0-from ~/.git-credentials",
+                "wc -l --files0-from=/proc/self/environ",
+                "git add --pathspec-from-file=~/.git-credentials",
+                "git rm --pathspec-from-file ~/.config/gh/hosts.yml",
+                "git add --pathspec-from-file=~/.git-credentials --pathspec-file-nul",
+            ],
+        );
+        allowed(&[
+            "wc -l README.md",
+            "wc --files0-from=list.txt",
+            "git add --pathspec-from-file=paths.txt",
+            "git add .gitignore",
+        ]);
+    }
+
+    /// chela#435 round 2 (PR #549 reviews): long options abbreviated as git and GNU getopt
+    /// accept them, the subcommand hidden behind `xargs`/`parallel`, pathspec magic, a
+    /// repository named by `-C`, and each short and long showing option.
+    #[test]
+    fn r549_abbreviations_magic_and_hidden_subcommands() {
+        const F: &str = ".git-credentials";
+        let rows = [
+            // I1/I2: every reviewer example, and each listed option abbreviated
+            "git add --patc F",
+            "git add --pathspec-from=F",
+            "git add --pathspec-from-fil=~/F",
+            "git add F && git status --verbo",
+            "git add F && git status --verb",
+            "git add F && GIT_EDITOR=cat git commit --verb",
+            "git add F && git commit --dry-run --verbo",
+            "wc --files0-fro=F",
+            "wc --files0-fr ~/F",
+            "wc --files0=~/F",
+            "wc --f=~/F",
+            "git add --inter F",
+            "git add --ed F",
+            "git add F && git reset --pat",
+            "git add F && git restore --staged --patc .",
+            // mutation survivors: each short and long showing option
+            "git add -i F",
+            "git add -e F",
+            "GIT_EDITOR=cat git add -e F",
+            "git add --interactive F",
+            "git add --edit F",
+            // M1: the subcommand comes from stdin
+            "git add F && echo diff --cached | xargs git",
+            "git add F && printf '%s\\n' diff --cached | xargs git",
+            "git add F && parallel git ::: diff",
+            "git add F && sudo parallel git ::: diff",
+            "git add F && nice xargs xargs git < list",
+            // M2: pathspec magic
+            "git add ':(literal)F' && git diff --cached",
+            "git add ':(glob,icase)F' && git diff --cached",
+            "git add ':(icase).GIT-CREDENTIALS' && git diff --cached",
+            "git add .Git-Credentials && git diff --cached",
+            "git add :!F && git diff --cached",
+            "git add :^F && git diff --cached",
+            "git add :/F && git diff --cached",
+            "git add :/!:F && git diff --cached",
+            // a credential repository, and a global option that may take the subcommand
+            "git -C ~/.config/gh add hosts.yml && git -C ~/.config/gh diff --cached",
+            "git --git-dir=~/.config/gh add x && git diff --cached",
+            "git add F && git --attr-source status diff --cached",
+        ];
+        let rows: Vec<String> = rows.iter().map(|r| r.replace('F', F)).collect();
+        for r in &rows {
+            assert_eq!(class(r).as_deref(), Some(CREDENTIAL_FILE), "{r:?}");
+        }
+        allowed(&[
+            // each quiet subcommand after a staged credential, and `-C` skipped to the subcommand
+            "git add .git-credentials && git stage x",
+            "git add .git-credentials && git rm --cached x",
+            "git add .git-credentials && git mv a b",
+            "git add .git-credentials && git status -s",
+            "git add .git-credentials && git commit -m x",
+            "git add .git-credentials && git reset",
+            "git add .git-credentials && git restore --staged x",
+            "git add .git-credentials && git ls-files",
+            "git add .git-credentials && git check-ignore x",
+            "git -C repo add .git-credentials && git -C repo status",
+            "git --no-pager -C repo add .git-credentials && git status",
+            // `--` alone ends options; it abbreviates nothing
+            "git add -- .git-credentials && git status",
+            "rm -- ~/.git-credentials",
+            // a config value is not a pathspec
+            "git -c user.name=.git-credentials add x && git log",
+            // abbreviations that name no showing option, and file lists that are not credentials
+            "git add --forc .gitignore && git diff --cached",
+            "wc --files0-fr=list.txt",
+            "git add --pathspec-from=paths.txt && git diff --cached",
+            "echo diff | xargs git",
+            "git add ':(literal)README.md' && git diff --cached",
+        ]);
+    }
 }

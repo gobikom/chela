@@ -6634,11 +6634,12 @@ fn build_runtime_with_emitter(
     } = resolve_tools(&options, &cwd, is_agent_model, &secret_redactor);
     // chela#347 (AC11) / chela#625: see resolve_tools.
     if !is_agent_model && !skill_registry.is_empty() {
-        let names = skill_registry.skill_names().join(", ");
-        eprintln!(
-            "[skills] discovered {} skills: {names}",
-            skill_registry.len()
-        );
+        // chela#541: a name comes from a skill file; the terminal gets its clean, redacted line.
+        let names = skill_registry.skill_names();
+        let clean = |n: &&str| secret_redactor.one_line_safe(n);
+        let shown = names.iter().map(clean).collect::<Vec<_>>().join(", ");
+        eprintln!("[skills] discovered {} skills: {shown}", names.len());
+        let names = names.join(", ");
         system_prompt.push(format!(
             "\nWhen user input starts with /<skill-name> (e.g. /recap), invoke the \
              skill tool with {{ \"skill\": \"<skill-name>\", \"args\": \"<rest of input>\" }} \
@@ -9380,7 +9381,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         r.render_welcome(
             &model_for_pricing,
             auth_type,
-            "headless",
+            start_facts.policy.unwrap_or("?"),
             skill_summaries.len(),
             mcp_server_count,
         );
@@ -10079,7 +10080,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         }
         if trimmed == "/skills" || trimmed == "/" {
             if let Some(ref renderer) = text_renderer {
-                lock_renderer(renderer).render_skill_list(&skill_summaries, None);
+                let shown = shown_skills(&secret_redactor, &skill_summaries);
+                lock_renderer(renderer).render_skill_list(&shown, None);
                 lock_renderer(renderer).render_prompt_block();
             } else {
                 reply(
@@ -10096,7 +10098,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             let prefix = prefix.trim();
             if !prefix.is_empty() {
                 if let Some(ref renderer) = text_renderer {
-                    lock_renderer(renderer).render_skill_list(&skill_summaries, Some(prefix));
+                    let shown = shown_skills(&secret_redactor, &skill_summaries);
+                    lock_renderer(renderer).render_skill_list(&shown, Some(prefix));
                     lock_renderer(renderer).render_prompt_block();
                 } else {
                     let text = skills_reply(&secret_redactor, &skill_summaries, Some(prefix));
@@ -11186,6 +11189,17 @@ fn bg_reply(views: &chela_transport::text::BackgroundHandle) -> String {
         Ok(views) => chela_transport::text::bg_list_lines(&views, REPLY_COLS).join("\n"),
         Err(_) => "Background: state unavailable".to_string(),
     }
+}
+
+/// chela#541: the skills as the text `/skills` lists them. A name and a description come from
+/// a skill file, so each is made the one clean, redacted line [`skills_reply`] makes of it
+/// before the renderer writes it to the terminal.
+fn shown_skills(
+    redactor: &chela_context::redactor::SecretRedactor,
+    skills: &[(String, String)],
+) -> Vec<(String, String)> {
+    let clean = |text: &String| redactor.one_line_safe(text);
+    skills.iter().map(|(n, d)| (clean(n), clean(d))).collect()
 }
 
 /// `/skills [prefix]` in a stream-json session (chela#463): the text renderer's listing as

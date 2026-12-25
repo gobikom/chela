@@ -381,14 +381,20 @@ mod tests {
     }
 
     /// B21 round 1 / chela#1318: a long adversarial run is scanned in linear time, not once
-    /// per position. Same ratio as chela-transport `adversarial_shapes_scrub_in_linear_time`
-    /// (#1311): 4n must cost under 8x n (quadratic is ~16x). Judged by the one shared
-    /// `scales_linearly` (chela#164), so the budget and floor are the same as in chela-transport.
+    /// per position. Judged by the one shared `scales_linearly` (chela#164).
+    ///
+    /// chela#513: 4n against a bound of 8x left no room. The unloaded 4n/n ratio of the `sk-`
+    /// shape is already ~5.8 (linear is 4), and a loaded host pushed it to 13: the ~50 ms small
+    /// run still finds an unpreempted slice, the ~0.4 s big run never does, so wall time
+    /// inflates the big side only. The 20 s budget floor was not the cause (a small round is
+    /// ~50 ms, so the rounds are capped by `SCALE_ROUNDS`, not by the budget). A bigger gap
+    /// between the sizes dwarfs that inflation: 16n must cost under 128x n, where linear is
+    /// 16 (~25 measured unloaded, ~75 under 2x oversubscription) and quadratic is 256.
     #[test]
     fn scrub_is_linear_on_adversarial_input() {
         use crate::scale_budget::scales_linearly;
         use std::time::Instant;
-        // (unit, n). 4n is the size the old absolute bound timed.
+        // (unit, n). The big size is 16n.
         let shapes: [(&str, usize); 5] = [
             ("sk-", 25_000),
             ("Authorization:", 12_500),
@@ -405,8 +411,8 @@ mod tests {
                 assert!(count <= input.len() / 3 && !out.is_empty());
                 elapsed
             };
-            let result = scales_linearly(time, n, n * 4, 8);
-            assert!(result.is_ok(), "{unit:?}: {result:?} is not under 8x");
+            let result = scales_linearly(time, n, n * 16, 128);
+            assert!(result.is_ok(), "{unit:?}: {result:?} is not under 128x");
         }
     }
 
