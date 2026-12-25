@@ -1582,8 +1582,9 @@ fn note_git(args: &[String]) {
     let names = repo
         || (sub != "check-ignore"
             && tail.iter().any(|a| {
+                // Any case: `:(icase)` magic, or a case-insensitive file system.
                 credential_class(a)
-                    .or_else(|| credential_class(pathspec(a)))
+                    .or_else(|| credential_class(&pathspec(a).to_ascii_lowercase()))
                     .is_some()
             }));
     let unknown = pre.iter().any(|a| {
@@ -1622,12 +1623,10 @@ fn classify(
         note_git(args);
     }
     // `parallel git ::: diff`, `xargs -I{} git {}`: the git these run, its subcommand unknown.
-    if matches!(base, "xargs" | "parallel") {
-        for (k, _) in args
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| shell_basename(a) == "git")
-        {
+    // Only the first `git` (a later one is its argument; a note per word is quadratic), and not
+    // for each operand of a launcher walk (`xargs xargs .. git`), only for the one it reads.
+    if matches!(base, "xargs" | "parallel") && in_launcher != Some(false) {
+        if let Some(k) = args.iter().position(|a| shell_basename(a) == "git") {
             note_git(&args[k + 1..]);
         }
     }
@@ -4384,17 +4383,39 @@ mod tests {
             std::hint::black_box(CredentialCommandPolicy.check("bash", cmd, None));
             started.elapsed()
         };
-        for word in ["env", "command"] {
-            let small = input(chain(word, 2000));
-            let big = input(chain(word, 16000));
+        // PR #549 round 3: `xargs git git ..` noted every `git` word (7.4 s at 16 KB, release).
+        let launched = |launcher: &str, n: usize| format!("{launcher} {}x", "git ".repeat(n));
+        let shapes: [(&str, String, String, usize); 4] = [
+            ("env", chain("env", 2000), chain("env", 16000), 2000),
+            (
+                "command",
+                chain("command", 2000),
+                chain("command", 16000),
+                2000,
+            ),
+            (
+                "xargs git",
+                launched("xargs", 250),
+                launched("xargs", 2000),
+                250,
+            ),
+            (
+                "parallel git",
+                launched("parallel", 250),
+                launched("parallel", 2000),
+                250,
+            ),
+        ];
+        for (name, small, big, n) in shapes {
+            let (small, big) = (input(small), input(big));
             // 8x more words: linear grows ~8x, quadratic ~64x; 16x separates them.
             let result = scale_budget::scales_linearly(
-                |n| time(if n == 2000 { &small } else { &big }),
-                2000,
-                16000,
+                |size| time(if size == n { &small } else { &big }),
+                n,
+                n * 8,
                 16,
             );
-            assert!(result.is_ok(), "{word}: {result:?}");
+            assert!(result.is_ok(), "{name}: {result:?}");
         }
     }
 
@@ -4489,9 +4510,13 @@ mod tests {
             "git add F && echo diff --cached | xargs git",
             "git add F && printf '%s\\n' diff --cached | xargs git",
             "git add F && parallel git ::: diff",
+            "git add F && sudo parallel git ::: diff",
+            "git add F && nice xargs xargs git < list",
             // M2: pathspec magic
             "git add ':(literal)F' && git diff --cached",
             "git add ':(glob,icase)F' && git diff --cached",
+            "git add ':(icase).GIT-CREDENTIALS' && git diff --cached",
+            "git add .Git-Credentials && git diff --cached",
             "git add :!F && git diff --cached",
             "git add :^F && git diff --cached",
             "git add :/F && git diff --cached",
