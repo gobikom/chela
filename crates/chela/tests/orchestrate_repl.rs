@@ -732,6 +732,107 @@ fn text_mode_status_bg_skills_and_model_write_no_events() {
     );
 }
 
+/// chela#541: the text `/skills` writes a skill file's name and description to the terminal
+/// as the stream-json reply shows them: an escape sequence, a carriage return, a bell, a bidi
+/// override and a zero-width character never reach it, with or without a prefix. A plain
+/// skill is the row it always was.
+#[test]
+fn text_mode_skills_rows_are_the_cleaned_rows_of_the_stream_json_reply() {
+    const RAW: [char; 5] = ['\u{1b}', '\r', '\u{7}', '\u{202e}', '\u{200b}'];
+    let prepare = |cwd: &std::path::Path| {
+        let commands = cwd.join(".claude/commands");
+        fs::create_dir_all(&commands).unwrap();
+        let skill = |name: &str, about: &str| {
+            let body = format!("---\ndescription: {about}\n---\nDo the thing.\n");
+            fs::write(commands.join(format!("{name}.md")), body).unwrap();
+        };
+        skill("plain", "an ordinary skill");
+        skill(
+            "hostile\u{1b}[2J\u{1b}]0;title\u{7}\rname\u{202e}gpj\u{200b}x",
+            "clear\u{1b}[2J\u{1b}[31m red\u{1b}]0;title\u{7} back\rover \u{202e}txt\u{200b}.",
+        );
+    };
+    let rows = |text: &str| -> Vec<String> {
+        let rows = text.lines().filter(|l| l.starts_with("    /"));
+        rows.map(str::to_string).collect()
+    };
+    let mut json = Repl::prepared(&[], "stream-json", prepare);
+    json.say("/skills");
+    json.say("/skills hostile");
+    json.say("/skills zz-the-last-line");
+    json.wait_for("zz-the-last-line");
+    let replies = replies(&fs::read_to_string(json.p("repl.out")).unwrap());
+    let (all, filtered) = (
+        rows(&replies[0].1.join("\n")),
+        rows(&replies[1].1.join("\n")),
+    );
+    assert_eq!(all.len(), 2, "{replies:?}");
+    assert_eq!(filtered.len(), 1, "{replies:?}");
+
+    let mut repl = Repl::prepared(&[], "text", prepare);
+    repl.say("/skills");
+    repl.say("/skills zz-the-first-wait");
+    repl.wait_for("zz-the-first-wait");
+    let listed = fs::read_to_string(repl.p("repl.out")).unwrap();
+    repl.say("/skills hostile");
+    repl.say("/skills zz-the-last-line");
+    repl.wait_for("zz-the-last-line");
+    let out = fs::read_to_string(repl.p("repl.out")).unwrap();
+    assert!(listed.contains("Available skills (2):"), "{listed:?}");
+    assert!(out.contains("Skills matching \"hostile\" (1):"), "{out:?}");
+    // No row holds a raw character of the skill file, and no line anywhere holds its text
+    // in a place that is not a row.
+    for line in out
+        .lines()
+        .filter(|l| l.contains("hostile") || l.contains("clear"))
+    {
+        assert!(
+            line.starts_with("    /") || line.starts_with("Skills matching"),
+            "{line:?}"
+        );
+        assert!(!line.contains(RAW), "{line:?}");
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+    }
+    assert_eq!(rows(&listed), all, "text rows against the stream-json rows");
+    assert_eq!(rows(&out)[2..], filtered[..], "the filtered listing");
+    assert!(
+        all.contains(&format!("    /{:<40} an ordinary skill", "plain")),
+        "{all:?}"
+    );
+}
+
+/// chela#541: the `Policy` row of the text `/status`, and the policy the banner names, are
+/// the engine the run resolved: the row the stream-json reply has for the same options.
+#[test]
+fn text_mode_status_policy_row_is_the_resolved_engine() {
+    let options: [(&[&str], &str); 3] = [
+        (&[], "headless"),
+        (&["--policy", "headless"], "headless"),
+        (&["--policy", "allow-all"], "allow-all"),
+    ];
+    for (extra, policy) in options {
+        let mut json = Repl::in_format(extra, "stream-json");
+        json.say("/status");
+        json.say("/skills zz-the-last-line");
+        json.wait_for("zz-the-last-line");
+        let out = fs::read_to_string(json.p("repl.out")).unwrap();
+        let row = replies(&out)[0].1[3].clone();
+        assert_eq!(row, format!("  Policy     {policy}"), "{extra:?}");
+
+        let mut repl = Repl::new(extra);
+        repl.say("/status");
+        repl.say("/skills zz-the-last-line");
+        repl.wait_for("zz-the-last-line");
+        let out = fs::read_to_string(repl.p("repl.out")).unwrap();
+        let rows: Vec<&str> = out.lines().filter(|l| l.contains("Policy")).collect();
+        assert_eq!(rows, [row.as_str()], "{extra:?}:\n{out}");
+        assert!(
+            out.contains(&format!(" via API · {policy}")),
+            "{extra:?}:\n{out}"
+        );
+    }
+}
+
 // chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
 #[allow(dead_code)]
 mod exec_support {
