@@ -9,8 +9,8 @@
 # mark and count, and fails a search whose every hit was skipped;
 # tasks_cli.rs prints the no task ledger line on stdout for a text list.
 # Measured with scripts/loc-gate.sh on base d3b6612 plus this change: chela-context 13209 to
-# 13268, chela-tools 27629 to 27632, chela 28044 to 28093.
+# 13268, chela-tools 27629 to 27632, chela 28044 to 28105.
 [budgets]
 chela-context = 59
 chela-tools = 3
-chela = 49
+chela = 61

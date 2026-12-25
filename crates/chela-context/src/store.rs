@@ -1778,7 +1778,7 @@ pub fn search(
 /// the send (chela#162 151.1): only the stored side is canonicalised here, so its error is
 /// the stored row's, never the sender's. A missing or relative stored cwd is another
 /// directory; any other canonicalize failure is returned, so "another directory" never hides
-/// "could not tell" (#92 item 2). No string shortcut, as in [`cwd_matches`] (154.4a).
+/// "could not tell" (#92 item 2). No string shortcut, as in [`stored_dir`] (154.4a).
 pub(crate) fn stored_cwd_is(stored: &str, own: &crate::ledger::CanonCwd) -> std::io::Result<bool> {
     Ok(canonical_cwd(stored)?.is_some_and(|stored| stored == Path::new(own.as_str())))
 }

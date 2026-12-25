@@ -6690,6 +6690,18 @@ fn build_runtime_with_emitter(
 
     for tool_name in config.tool_tiers().keys() {
         if unknown_tier_tool(tool_name, &allowed, agent_tool_offered) {
+            if tool_name == MSG_SEND_TOOL {
+                // chela#162 (r544 L3): the tool exists; this process just has no route.
+                // A child's stderr is not shown, so only a non-subagent launch says so.
+                if !subagent {
+                    eprintln!(
+                        "[policy] WARNING: tool_tiers lists `{MSG_SEND_TOOL}` but this process \
+                         has no mail route (only a parent offering `agent` or a subagent \
+                         granted `{MSG_SEND_TOOL}` uses it); the tier is unused here."
+                    );
+                }
+                continue;
+            }
             eprintln!(
                 "[policy] WARNING: tool_tiers lists `{tool_name}` but no built-in tool \
                  with that name exists — the tier will never match. Check for typos."
