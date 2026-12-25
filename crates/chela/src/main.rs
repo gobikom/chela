@@ -6917,7 +6917,7 @@ fn build_runtime_with_emitter(
             for warning in &loaded.warnings {
                 eprintln!("[chela] {warning}");
             }
-            if !loaded.redactor.is_empty() {
+            if !loaded.env_vars.is_empty() {
                 eprintln!(
                     "[chela] secret isolation active: {} env var(s) loaded, {} secret dir(s)",
                     loaded.env_vars.len(),
