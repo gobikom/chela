@@ -676,8 +676,8 @@ impl<'a> Ledger<'a> {
         }
     }
 
-    /// Pins this handle to one block (chela#527): [`Ledger::append_event`] inserts a new row
-    /// and [`Ledger::unblock`] moves the task only while its row is `blocked` with exactly
+    /// Pins this handle to one block (chela#527): an event append (held or not) inserts a new
+    /// row and [`Ledger::unblock`] moves the task only while its row is `blocked` with exactly
     /// `reason`, checked in the write's own `BEGIN IMMEDIATE` transaction. Otherwise nothing
     /// is written and the call returns `InvalidTransition` (`AlreadyTerminal` or `NotFound`
     /// from `unblock`). A retry of an existing event key is still `Duplicate`.

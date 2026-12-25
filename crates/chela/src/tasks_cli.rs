@@ -4163,8 +4163,9 @@ mod tests {
             approve.join().unwrap()
         });
         assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""), "{err}");
+        let lost_the_lock = err.contains("database is locked");
         assert!(
-            err.contains("the request changed") || err.contains("locked"),
+            err.contains("the request changed") || lost_the_lock,
             "{err}"
         );
         let after = written(&db, id);
