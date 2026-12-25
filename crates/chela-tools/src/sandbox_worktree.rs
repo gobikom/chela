@@ -19,6 +19,8 @@
 //! tree plus a predicted registration name, or a user action in C. The impact of either is
 //! read-only access to C's git data (refs, objects, config); nothing in C becomes writable.
 //! No further timestamp heuristics are planned.
+//! The grant stays automatic, with no opt-in (chela#363, 363.2); README "Sandbox configuration"
+//! documents I1, M1 and how a user avoids the grant.
 //!
 //! Fail-closed side effects on a LEGITIMATE worktree: anything that bumps the gitfile's ctime
 //! without rewriting `G/HEAD` silently drops the grant (chmod, touch, xattr or quarantine

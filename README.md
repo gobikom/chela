@@ -179,6 +179,41 @@ that is not HOME or an ancestor of HOME), the repository's common git dir is rea
 history. `objects/info/alternates` targets are not granted. A common dir that holds the
 workspace, or sits at or above HOME, is never granted.
 
+**This read grant is automatic.** There is no opt-in and no setting to turn it off (chela#363):
+whenever the workspace is a linked worktree of a repository, confined Bash can read that
+repository's whole common git dir (all refs, objects and `config`, including other branches
+and other worktrees' registrations), read-only. Nothing in it becomes writable. Besides the
+checks above, chela requires the worktree's `.git` gitfile to be no newer than the
+registration's `HEAD` (`registration_not_older`: the gitfile's ctime must not be later than
+the mtime of `<common>/worktrees/<name>/HEAD`). This stops an untrusted repo that is cloned
+or unpacked at the path of a stale registration (a worktree dir deleted without
+`git worktree prune`) from getting the grant. Known limits of that check: **(I1)** a
+directory that existed before the registration and is then moved (`mv`) onto the stale path
+keeps its old ctime and passes; **(M1)** any git command in the main repo that rewrites the
+stale registration's `HEAD` (for example `git branch -m`) refreshes it, so a later gitfile
+passes again. Both need either an attacker-prepared tree at a predicted path or an action by
+you in the main repo, and either one gives read-only access to the repository's git data.
+To avoid the grant: run chela in a separate clone (where `.git` is a directory, not a
+gitfile) instead of a linked worktree; remove worktrees with `git worktree remove`, or run
+`git worktree prune` after deleting a worktree dir, so no stale registration is left; and
+check `git worktree list` before putting a repo you do not trust at a path that was once a
+worktree.
+
+ภาษาไทย — สิทธิ์อ่าน git ของ linked worktree นี้ให้อัตโนมัติ ไม่มีสวิตช์เปิด/ปิด (chela#363):
+ถ้า workspace เป็น linked worktree ของ repository ใด confined Bash จะอ่าน common git dir
+ทั้งหมดของ repository นั้นได้แบบอ่านอย่างเดียว (refs, objects และ `config` ทั้งหมด รวมถึง
+branch อื่นและ worktree อื่น) แต่เขียนอะไรในนั้นไม่ได้ นอกจากการตรวจด้านบนแล้ว chela ยังตรวจ
+ลำดับเวลา (`registration_not_older`): ctime ของไฟล์ `.git` (gitfile) ต้องไม่ใหม่กว่า mtime ของ
+`<common>/worktrees/<name>/HEAD` เพื่อกัน repo ที่ไม่น่าไว้ใจซึ่งถูก clone หรือแตกไฟล์ลงที่ path
+ของ registration ค้าง (ลบโฟลเดอร์ worktree โดยไม่รัน `git worktree prune`) ข้อจำกัดที่รู้อยู่:
+**(I1)** โฟลเดอร์ที่มีอยู่ก่อน registration แล้วถูก `mv` มาวางที่ path นั้น ctime เดิมติดมาด้วย
+จึงผ่านการตรวจ; **(M1)** คำสั่ง git ใน repo หลักที่เขียน `HEAD` ของ registration ค้างใหม่ (เช่น
+`git branch -m`) ทำให้ gitfile ที่มาทีหลังผ่านได้อีก ทั้งสองกรณีต้องมีโฟลเดอร์ที่ผู้โจมตีเตรียมไว้ที่
+path ที่เดาได้ หรือต้องมีการกระทำของผู้ใช้ใน repo หลัก และผลคืออ่าน git data ได้อย่างเดียว
+วิธีเลี่ยง: ใช้ clone แยก (ที่ `.git` เป็นโฟลเดอร์ ไม่ใช่ gitfile) แทน linked worktree; ลบ worktree
+ด้วย `git worktree remove` หรือรัน `git worktree prune` หลังลบโฟลเดอร์ worktree เพื่อไม่ให้เหลือ
+registration ค้าง; และดู `git worktree list` ก่อนวาง repo ที่ไม่น่าไว้ใจลงใน path ที่เคยเป็น worktree
+
 `--trusted-path` roots (and the default `~/.task-state`) are readable and editable by every
 file tool (`read_file`, `read_files`, `edit_file`, `grep_search`, `glob_search`,
 `write_file`). Confined Bash does not get them. The operator preset alone decides whether

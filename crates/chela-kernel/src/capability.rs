@@ -136,9 +136,19 @@ const DENIED_CHILD_ENV_PREFIX: &str = "CHELA_INNER_";
 /// to the parent's value when no budget ceiling is wired (the behaviour before the carve);
 /// overridden by `render` with the carve when a budget is wired and a carve admitted; removed
 /// by `render` when a budget is wired and the ledger has no task cap.
-const PINNED_CHILD_ENV: [&str; 12] = [
+///
+/// The four `XDG_*` base-directory keys (157-105.3) select where the child reads its config
+/// (secrets, model registry) and keeps its session store and TUI state (`XDG_CACHE_HOME` is
+/// not read today and is pinned with the rest), so they are pinned like `HOME`: the child gets
+/// the parent's exact value, and a key the parent has unset is removed (the child then falls
+/// back to its `HOME`-derived default, as the parent does).
+const PINNED_CHILD_ENV: [&str; 16] = [
     "HOME",
     "CHELA_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
     "CHELA_STORE_DIR",
     "CHELA_REQUIRE_CONFINEMENT",
     "CHELA_NO_USER_INSTRUCTIONS",
@@ -3634,6 +3644,54 @@ mod tests {
                 matches!(&err, SpawnError::UnlistedEnv(k) if k == key),
                 "{err}"
             );
+        }
+    }
+
+    /// 157-105.3: the XDG config roots are pinned like `HOME`. The spawn sets each one to the
+    /// parent's value, or removes it when the parent has none, so nothing applied before the
+    /// pin can steer the child elsewhere, and a caller can never supply one.
+    #[test]
+    fn xdg_config_roots_pinned_to_the_parent() {
+        const XDG: [&str; 4] = [
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+        ];
+        for key in XDG {
+            let mut r = request(&[]);
+            r.env = vec![(key.to_owned(), "/child/steered".into())];
+            let err = refused(launch(None, vec![]), r);
+            assert!(
+                matches!(&err, SpawnError::UnlistedEnv(k) if k == key),
+                "{err}"
+            );
+        }
+        for parent_set in [true, false] {
+            let _lock = crate::test_env_lock();
+            let vars = XDG.map(|k| (k, "/parent/xdg"));
+            let _guard = EnvGuard::set(&vars);
+            if !parent_set {
+                for key in XDG {
+                    std::env::remove_var(key);
+                }
+            }
+            let mut got = None;
+            let err = (launch(None, vec![]).spawn_with(request(&[]), |s| {
+                got = Some(seen(&s.cmd).1);
+                Err(std::io::Error::other("captured"))
+            }))
+            .unwrap_err();
+            assert!(matches!(err, SpawnError::Io(_)));
+            let env = got.expect("the spawn closure ran");
+            let want = parent_set.then(|| "/parent/xdg".to_owned());
+            for key in XDG {
+                assert_eq!(
+                    env.get(key),
+                    Some(&want),
+                    "{key} (parent set: {parent_set})"
+                );
+            }
         }
     }
 
