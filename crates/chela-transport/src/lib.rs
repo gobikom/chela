@@ -198,6 +198,13 @@ pub struct StartFacts {
     /// `confinement_active` alone do not say commands are gated. Omitted when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub bash_override: bool,
+    /// chela#510: whether commands (`bash`) can run in this session, as the policy engine this
+    /// run resolved decides it: `off` (refused), `confined` or `unconfined`. Computed where the
+    /// policy is chosen, so a client does not rebuild the rule from `policy`,
+    /// `confinement_active` and `bash_override`. Other layers (a hook, a tier, an approval
+    /// prompt) can still refuse or ask for a call. Omitted when not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bash: Option<&'static str>,
 }
 
 /// An instruction layer's load summary, without file paths or contents.
@@ -4945,6 +4952,7 @@ mod subagent_event_tests {
             "policy",
             "confinement_active",
             "bash_override",
+            "bash",
             "facts",
         ] {
             assert!(before.get(key).is_none(), "{key} in {before}");
@@ -4973,6 +4981,7 @@ mod subagent_event_tests {
             policy: Some("headless"),
             confinement_active: Some(false),
             bash_override: true,
+            bash: Some("unconfined"),
         };
         let after = json_of(&start);
         assert_eq!(
@@ -4989,6 +4998,7 @@ mod subagent_event_tests {
         assert_eq!(after["policy"], "headless");
         assert_eq!(after["confinement_active"], false);
         assert_eq!(after["bash_override"], true);
+        assert_eq!(after["bash"], "unconfined");
         assert!(after.get("facts").is_none(), "{after}");
         // Every key an older reader knows is still there with the same value.
         for (key, value) in before.as_object().expect("object") {

@@ -599,9 +599,15 @@ resume(session_id) -> session                           # reattach from SQLite s
     host can confine the filesystem, and no credential or secret path lies inside the
     workspace; `false` is written. `false` means the policy engine treats the run as
     unconfined; it is not a statement that a write outside the work folder will succeed.
-    `bash_override: true` (omitted when false) says a policy override, the committed file or
-    `CHELA_POLICY_OVERRIDE`, names the rule that turns commands off when credentials are
-    available and no sandbox is active. It matters when `policy` is `headless` and
+    `bash` (chela#510: `off` | `confined` | `unconfined`, omitted when not known) is the
+    policy engine's own answer to whether commands can run and whether they run confined,
+    computed where the policy is chosen from the same decision the startup notice uses: `off`
+    when the engine refuses commands and no override names the rule, else `confined` or
+    `unconfined` by `confinement_active`; a hook, a tier or an approval prompt can still
+    refuse or ask. `bash_override: true` (omitted when false) says a policy override, the
+    committed file or `CHELA_POLICY_OVERRIDE`, names the rule that turns commands off when
+    credentials are available and no sandbox is active (without credentials there is no such
+    rule and the override changes nothing). It matters when `policy` is `headless` and
     `confinement_active` is `false`: commands then run unconfined except on the approval
     path, while the session is unattended, or after the override expires. With
     `confinement_active: true` commands are confined regardless, and with `policy: allow-all`

@@ -660,20 +660,33 @@ the skills and agent definitions it found (`skills[].description`, and `agents: 
 description, source}]` with `source` one of `project`, `user`, `built-in`), and three facts
 about how commands are treated:
 
+- `bash` (chela#510): `off`, `confined` or `unconfined`: whether commands (`bash`) can run in
+  this session and whether they run confined, as the policy this run resolved decides it, so a
+  client does not rebuild the rule from the three keys below. `off` means the policy refuses
+  commands (credentials are available and no sandbox is active) and no override lifts that.
+  Other layers (a hook, a tier, an approval prompt) can still refuse or ask for a call. Left
+  out when not known.
 - `policy`: the policy the run resolved, `headless` or `allow-all`. It is not always the
   `--policy` you typed: with none typed, a run that finds no credential resolves to `allow-all`.
 - `confinement_active`: whether the policy engine treats the run as confined to the work
   folder. `false` is not a statement that a write outside the work folder will succeed.
 - `bash_override: true` (left out otherwise): a policy override names the rule that turns
-  commands off. It matters when `policy` is `headless` and `confinement_active` is `false`:
+  commands off. That rule exists only when credentials are available (on disk or in the
+  environment) and no sandbox is active, so the override changes nothing in a session without
+  credentials. It matters when `policy` is `headless` and `confinement_active` is `false`:
   commands then run unconfined, except calls that need approval, calls made while the
   session is unattended, and calls after the override expires. With `confinement_active:
   true` commands are confined regardless; with `policy: allow-all` there is no rule to lift.
 
 A key is left out when there is nothing to report or the value is not known. The path and
 the body of a definition file are never sent. A name is listed only when it has a plain
-shape, no run of more than 16 letters and digits, and redaction leaves it unchanged, so some
-harmless names are not listed while the skill or agent itself still works. A description is the author's own first line,
+shape, no run of more than 16 letters and digits, is not a UUID or a long (20 or more letters
+and digits) name that holds a digit or a mixed-case run, and redaction leaves it unchanged. This
+is a heuristic that errs towards not listing: some harmless names are not listed while the
+skill or agent itself still works. At most 200 skills are listed (`skill_count` is the whole
+count), and the descriptions of one start are read up to 2 MB of first-line text in all: a
+description past that is left empty, never cut before redaction. When the `agent` tool cannot
+be built (a sub-agent context error), `agents` is left out. A description is the author's own first line,
 redacted by pattern and cut at 200 characters, so text the author wrote, including a path
 they typed, can appear. Example (shortened):
 
@@ -1216,7 +1229,10 @@ has the model, auth, policy, cost, context, skill and MCP rows (the turn count a
 time are in the turn events), a `skills` reply lists at most 200 skills and then counts the
 rest, and a `/model <name>` switch is still its own `model_switch` event, followed by the one
 reply. The sentences are those of the plain REPL (`Background: nothing running`,
-`No skills matching "x".`).
+`No skills matching "x".`). `/status` and `/bg` take no argument: a one-line `/status <text>`
+or `/bg <text>` runs the command, ignores the text and says so in its first line (it is never
+sent to the model); a pasted text with a line break is still a turn. The plain REPL's `/skills`
+prints each name and description as one clean, redacted line, as the stream-json reply does.
 
 When a provider error line reads `<provider> returned <status>: <body>` and the body is a JSON
 object with a message (`error.message`, `detail` or `message`), the terminal and the `error`
@@ -1225,7 +1241,11 @@ first 300 characters, then `…` if it is longer. The message is taken from the 
 redacted, so it shows nothing the whole line did not show. The line is shown whole, as before,
 when the body is not such JSON (plain text, HTML, a body cut short at 64 KiB) or when the
 message is spelled with JSON escapes (`\"`, `\n`, `\u…`). The text that retry and compaction
-decisions read is the whole body in every case.
+decisions read is the whole body in every case. A line longer than 4,000 characters (a very
+large body) is cut after redaction to its first 3,500 characters, a count of what was left out
+and its last 500 characters, and a provider status with no name (`529`) or an empty body reads
+`... returned 529 (provider overloaded) — the provider sent no message`; a 403 on the final
+retry says access was refused rather than that authentication failed.
 
 `/tasks <args>` runs `chela tasks <args>` for you, so a gate decision needs no shell:
 `/tasks list`, `/tasks show ID`, `/tasks approve ID`, `/tasks deny ID`, `/tasks cancel ID`.

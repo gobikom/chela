@@ -2266,9 +2266,18 @@ fn process_start_reports_a_bash_override() {
                 "{value:?}: {start}"
             );
             assert_eq!(start["policy"], "headless", "{start}");
+            // chela#510: credentials, no sandbox: commands are off unless the override names the rule.
+            assert_eq!(
+                start["bash"],
+                if want { "unconfined" } else { "off" },
+                "{value:?}: {start}"
+            );
             assert!(!start.to_string().contains(ID), "{start}");
         }
     }
+    // chela#510: with `--policy allow-all` there is no rule to turn commands off.
+    let events = idle_session(MODEL, anthropic, false, &["--policy", "allow-all"]);
+    assert_eq!(start_of(&events)["bash"], "unconfined", "{events:?}");
     // An `agent/` model is not offered the `agent` tool: no `agents`, the other keys stay.
     let events = idle_session("agent/claude-sonnet-5", anthropic, false, &[]);
     let start = start_of(&events);
