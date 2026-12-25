@@ -240,12 +240,15 @@ const PATTERNS: [(&str, &str); 23] = [
     ),
     // chela#44 rule A ([`Rules::New`] only): a key whose name ENDS in a credential word owns
     // its value at any length, `name=value` or a quoted value after `name:` (JSON, YAML).
-    // chela#440: a CSI sequence (an SGR colour code, an erase) is a boundary before the key,
-    // read from its `[`, so the raw `\x1b[31mtoken=v`, the caret `^[[31m` and the `[31m` a
-    // sanitizer leaves all count. chela#485: a URL query parameter named
-    // `key` or `sig` (`?key=v`, `&sig=v`) is a credential key too (`k3`), read the same way.
+    // chela#440: a CSI sequence (an SGR colour code, colon sub-parameters included, an erase,
+    // a private mode) is a boundary before the key, read from its `[`, so the raw
+    // `\x1b[31mtoken=v`, the caret `^[[31m` and the `[31m` a sanitizer leaves all count; so is
+    // a JSON `\uXXXX` escape (`\u0007credential=v`, an OSC title's BEL inside a JSON string).
+    // chela#485: a URL query parameter named `key` or `sig` is a credential key too (`k3`),
+    // read the same way: after `?`, `&`, `;`, `#`, `&amp;`, JSON's `\u0026` or a percent-encoded
+    // `?`/`&`, with `=` or `%3D`.
     (
-        r#"(?i)(?:(?:^|[^A-Za-z0-9+]|\\[nrt]|(?:\^\[)?\[[0-9;?]*[A-Za-z])(?P<k2>(?:[A-Za-z0-9]*[_.\-]+)?(?:password|passwd|pwd|secret|token|api[_-]?key|signature|credential|passphrase))(?:=|(?P<c>\\?["']?[ \t]*:)[ \t]*)|(?:[?&]|&amp;)(?P<k3>key|sig)=)(?P<s>)"#,
+        r#"(?i)(?:(?:^|[^A-Za-z0-9+]|\\[nrt]|\\u[0-9A-Fa-f]{4}|(?:\^\[)?\[[0-9;:?<=>]*[A-Za-z])(?P<k2>(?:[A-Za-z0-9]*[_.\-]+)?(?:password|passwd|pwd|secret|token|api[_-]?key|signature|credential|passphrase))(?:=|(?P<c>\\?["']?[ \t]*:)[ \t]*)|(?:[?&;#]|&amp;|\\u0026|%3[Ff]|%26)(?P<k3>key|sig)(?:=|%3[Dd]))(?P<s>)"#,
         "auth-param",
     ),
     // chela#541 ([`Rules::New`] only): a Google API key, glued to a word or not.
@@ -761,13 +764,25 @@ fn quoted_closed(b: &[u8], i: usize, end: usize) -> bool {
     end > open && b[end - 1] == b[open - 1] && run >= depth && (run - depth) % (2 * depth + 2) == 0
 }
 
-/// chela#440: a quote at `i` (after `name:`) that closes the string the key sits in rather than
-/// opening a value: `)`, `]`, `}`, `,` or `;` follows it and nothing closes it on its line
-/// (`input('Password: ')`). There is no value, so no mask runs on over the following words.
-fn closes_enclosing_string(b: &[u8], i: usize) -> bool {
-    let depth = b[i..].iter().take_while(|c| **c == b'\\').count();
-    matches!(b.get(i + depth + 1), Some(b')' | b']' | b'}' | b',' | b';'))
-        && quoted_end(b, i).is_some_and(|end| !quoted_closed(b, i, end))
+/// chela#440: the quote at `i` (after the key at `k` and its `:`) closes a call's string
+/// argument the key sits in, not a value: `input('Password: ')`. The shape is exact: a plain
+/// quote, then `)`, and the same quote opens the string right after a `(` earlier on the key's
+/// line (at most 128 bytes back, no line break or quote of that kind between). A later quote on
+/// the line does not change it: it opens a string of its own (`getpass("Token: ") or
+/// secret: "v"`). Any other quote (a cut `"password": ")Zq7`) opens a value.
+fn closes_call_string(b: &[u8], k: usize, i: usize) -> bool {
+    let Some(&q) = b.get(i) else {
+        return false;
+    };
+    if !matches!(q, b'"' | b'\'') || b.get(i + 1) != Some(&b')') {
+        return false;
+    }
+    let from = k.saturating_sub(128);
+    let open = b[from..k]
+        .iter()
+        .rposition(|c| *c == q || matches!(c, b'\r' | b'\n'))
+        .map(|p| from + p);
+    open.is_some_and(|p| b[p] == q && p > 0 && b[p - 1] == b'(')
 }
 
 /// The length of the backslash run at `j` when it stays inside a bare value, or `None`
@@ -1021,28 +1036,55 @@ fn bare_param_end(b: &[u8], i: usize) -> usize {
     j
 }
 
-/// `PWD`/`OLDPWD` are the shell's working directory when the value `v` starts as a path:
-/// absolute (`/`, `~`, `$HOME`, `${HOME}`), a Windows drive (`C:\`, `C:/`) or relative (`.`,
-/// `..`, `./`, `../`, `.\`). Otherwise (`Uid=sa;PWD=x`, ODBC) the value is a password (round
-/// 3b). chela#440: any case of the name (`pwd=/home/x`, JSON `"pwd":"/home/x"`).
-fn is_working_dir(key: &str, v: &str) -> bool {
-    let b = v.as_bytes();
-    // `.` or `..`, then the value's end or a path separator.
-    let relative = |n: usize| {
-        b.len() >= n
-            && b[..n].iter().all(|c| *c == b'.')
-            && b.get(n).is_none_or(|c| b"/\\\"' \t".contains(c))
+/// `PWD`, exact case, assigned with `=` as a shell variable (at the text start or after
+/// a blank or a JSON-escaped break: `PWD=/x`, `declare -x PWD="/home/u"`), whose value at `at`
+/// is a path ([`is_path_value`]): the shell's working directory. (`OLDPWD` never reaches here:
+/// rule A reads `pwd` only alone or after a separator.) Any other spelling or place
+/// (`Uid=sa;PWD=x`, ODBC `Pwd=`, JSON `"pwd":`) is a password (round 3b; chela#440 round 2).
+fn is_working_dir(text: &str, key: Range<usize>, at: usize) -> bool {
+    let b = text.as_bytes();
+    let k = key.start;
+    let shell = k == 0
+        || b[k - 1].is_ascii_whitespace()
+        || k >= 2 && b[k - 2] == b'\\' && matches!(b[k - 1], b'n' | b'r' | b't');
+    let start = at + usize::from(matches!(b.get(at), Some(b'"' | b'\'')));
+    shell && &text[key] == "PWD" && is_path_value(&b[start..start + path_run(&b[start..])])
+}
+
+/// The length of the run a shell would read as one word at the start of `b`: up to a blank, a
+/// quote or a shell metacharacter (`$`, `{`, `}` and `\` stay in it).
+fn path_run(b: &[u8]) -> usize {
+    b.iter()
+        .take_while(|c| !c.is_ascii_whitespace() && !b";&\"'|<>()`".contains(c))
+        .count()
+}
+
+/// The whole value `v` is a path: absolute (`/`), home (`~`, `$HOME`, `${HOME}`, then the end
+/// or `/`), relative (`.`/`..`, then the end, `/` or `\`) or a Windows drive (`C:\`, `C:/`), then
+/// only letters, digits and `._-~/\`. A `=`, `+` or any other byte (a base64 secret such as
+/// `/xK9…==`) is not a path.
+fn is_path_value(v: &[u8]) -> bool {
+    let sep = |p: usize| v.get(p).is_none_or(|c| matches!(c, b'/' | b'\\'));
+    let head = if v.starts_with(b"/") {
+        1
+    } else if v.starts_with(b"${HOME}") && sep(7) {
+        7
+    } else if v.starts_with(b"$HOME") && sep(5) {
+        5
+    } else if v.starts_with(b"~") && sep(1) {
+        1
+    } else if v.starts_with(b"..") && sep(2) {
+        2
+    } else if v.starts_with(b".") && sep(1) {
+        1
+    } else if v.len() >= 3 && v[0].is_ascii_alphabetic() && v[1] == b':' && sep(2) {
+        3
+    } else {
+        return false;
     };
-    (key.eq_ignore_ascii_case("pwd") || key.eq_ignore_ascii_case("oldpwd"))
-        && (v.starts_with(['/', '~'])
-            || v.starts_with("$HOME")
-            || v.starts_with("${HOME}")
-            || b.len() >= 3
-                && b[0].is_ascii_alphabetic()
-                && b[1] == b':'
-                && matches!(b[2], b'/' | b'\\')
-            || relative(1)
-            || relative(2))
+    v[head..]
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || b"._-~/\\".contains(c))
 }
 
 /// chela#44 rule A: the value a credential key `key` owns at `i` (after `=`, or after `:`
@@ -1058,10 +1100,15 @@ fn is_working_dir(key: &str, v: &str) -> bool {
 /// empty or `==`; whole markers; printf placeholders only; a mask shape (`*****`); one shell
 /// reference ([`is_reference`]); for a key that is not password-type (`pass`, `pwd`,
 /// `secret`), a call or subscript ([`is_call`]), `true`/`false`/`null` or digits only.
-fn rule_a_value(text: &str, i: usize, key: &str, colon: bool) -> (usize, Option<Range<usize>>) {
+fn rule_a_value(
+    text: &str,
+    i: usize,
+    (key, key_at): (&str, usize),
+    colon: bool,
+) -> (usize, Option<Range<usize>>) {
     let b = text.as_bytes();
     if !colon && b.get(i) == Some(&b'$') && matches!(b.get(i + 1), Some(b'\'' | b'"')) {
-        return rule_a_value(text, i + 1, key, colon);
+        return rule_a_value(text, i + 1, (key, key_at), colon);
     }
     // Whether a value byte follows at `p` (not a blank or JSON structure).
     let glued = |p: usize| match b.get(p) {
@@ -1074,7 +1121,7 @@ fn rule_a_value(text: &str, i: usize, key: &str, colon: bool) -> (usize, Option<
         let depth = b[i..].iter().take_while(|c| **c == b'\\').count();
         let open = i + depth + 1;
         let closed = quoted_closed(b, i, end);
-        if colon && closes_enclosing_string(b, i) {
+        if colon && closes_call_string(b, key_at, i) {
             return (i, None);
         }
         if colon || !closed || !glued(end) {
@@ -1083,6 +1130,14 @@ fn rule_a_value(text: &str, i: usize, key: &str, colon: bool) -> (usize, Option<
             return (end, mask.then_some(open..close));
         }
         j = end;
+    } else if colon && is_passphrase_key(key) {
+        // r554 round 2: a bare YAML `passphrase:` value (`a passphrase: v w`) is a secret to its
+        // plain scalar's end; `passphrase` is not a prose word the way `token` is.
+        let end = yaml_value_scan(b, i).0;
+        let v = &b[i..end];
+        let null = v == b"~" || v.eq_ignore_ascii_case(b"null");
+        let mask = end > i && !null && marker_run(text, i) != end - i;
+        return (end, mask.then_some(i..end));
     } else if colon || b.get(i) == Some(&b'=') {
         return (i, None);
     }
@@ -1115,7 +1170,7 @@ fn rule_a_value(text: &str, i: usize, key: &str, colon: bool) -> (usize, Option<
         || marker_run(text, i) == j - i
         || plain
             && (only_placeholders(v)
-                || is_named_placeholder(v)
+                || !password && is_named_placeholder(v)
                 || v.len() >= 3 && v.iter().all(|c| b"*.xX".contains(c))
                 // Round 3b: under a password-type key only `$NAME`/`${NAME}`, not `$(..)`.
                 || is_reference(v) && (!password || v[0] == b'$' && v.get(1) != Some(&b'('))
@@ -1126,6 +1181,11 @@ fn rule_a_value(text: &str, i: usize, key: &str, colon: bool) -> (usize, Option<
                             .any(|w| v.eq_ignore_ascii_case(w))
                         || v.iter().all(u8::is_ascii_digit)));
     (j, (!exempt).then_some(i..j))
+}
+
+/// A rule-A key whose credential word is `passphrase` (`passphrase`, `gpg_passphrase`).
+fn is_passphrase_key(key: &str) -> bool {
+    key.len() >= 10 && key[key.len() - 10..].eq_ignore_ascii_case("passphrase")
 }
 
 /// chela#440: a template placeholder that names the value it stands for: `YOUR_API_KEY`,
@@ -1375,11 +1435,11 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>, rules: Rules) -> Vec
     let mut spans = Vec::new();
     for (i, (re, label)) in patterns().iter().enumerate() {
         // Every auth-param match needs an `=`: skip the scan on text with none. Rule A is not
-        // main's: [`Rules::Main`] never reads it.
+        // main's: [`Rules::Main`] never reads it; it needs `=`, `:` or a `%3D`.
         let mode = rule_a_mode();
         if i == AUTH_PARAM && !text.contains('=')
             || i == AUTH_PARAM_A
-                && (rules == Rules::Main || mode == Some(false) || !text.contains(['=', ':']))
+                && (rules == Rules::Main || mode == Some(false) || !text.contains(['=', ':', '%']))
             || i >= NEW_SHAPES && rules == Rules::Main
             || i != AUTH_PARAM_A && mode == Some(true)
         {
@@ -1461,15 +1521,15 @@ fn base_spans(text: &str, tokens: &mut Vec<(String, bool)>, rules: Rules) -> Vec
                 if range.start < auth_end {
                     continue;
                 }
-                let key = caps
+                let k = caps
                     .name("k2")
                     .or_else(|| caps.name("k3"))
-                    .map_or("", |m| m.as_str());
-                let v = &text[range.start..];
-                if is_working_dir(key, v.strip_prefix(['"', '\'']).unwrap_or(v)) {
+                    .expect("rule A names its key");
+                let colon = caps.name("c").is_some();
+                if !colon && is_working_dir(text, k.range(), range.start) {
                     continue;
                 }
-                let (end, value) = rule_a_value(text, range.start, key, caps.name("c").is_some());
+                let (end, value) = rule_a_value(text, range.start, (k.as_str(), k.start()), colon);
                 // An exempt value holding `=`/`:` (whole markers) is not skipped: a key in it
                 // still reads its own value.
                 let v = &text.as_bytes()[range.start..end];
@@ -3090,7 +3150,7 @@ fn password_spans(text: &str, opaque: impl Fn(usize) -> bool) -> (Vec<Span>, usi
         if start < field_end || opaque(start) || matches!(b.get(start), Some(b':' | b'=')) {
             continue;
         }
-        if closes_enclosing_string(b, start) {
+        if closes_call_string(b, caps.name("k").map_or(0, |m| m.start()), start) {
             continue;
         }
         let (end, quoted) = match quoted_end(b, start) {
@@ -3160,7 +3220,16 @@ pub fn scrub_one_line(text: &str) -> String {
     // line, so every byte main masks stays masked.
     if rule_a_mode().is_none() {
         let floor = without_rule_a(|| scrub_one_line(text));
-        let spans = rule_a_spans(&floor);
+        let mut spans = rule_a_spans(&floor);
+        // r554 round 2: rule A also reads the original, and those spans are placed on the line
+        // by alignment. The sanitizer drops an OSC sequence's ESC and BEL but keeps its body, so
+        // on the line a title glues to the key after it (`]0;tcredential=v`); and a key that an
+        // earlier mask on the line swallowed (`x-api-key: v status=done pwd=S`) still masks its
+        // own value.
+        let on_original = rule_a_spans(text);
+        if !on_original.is_empty() {
+            spans.extend(place_by_alignment(text, &floor, on_original));
+        }
         return replace_spans(&floor, spans);
     }
     // Main's whole pipeline runs first on the original text, as on main, and tracks where each
@@ -7844,14 +7913,14 @@ mod tests {
             "PWD=C:/Users/bob ls",
             "PWD=. ls",
             "OLDPWD=../up ls",
-            "pwd=/home/x ls",
-            r#"{"pwd":"/home/x"}"#,
             "token=None",
             "token=nil x=undefined",
+            "token=undefined",
             "api_key=YOUR_API_KEY",
             "token=your-token-here api_key=YOUR_KEY",
             "password = input('Password: ') then more words",
             "x = getpass('Enter token: '), more",
+            "x = getpass(\"Enter token: \") ok",
         ] {
             p36_stays(text);
         }
@@ -7925,5 +7994,202 @@ mod tests {
             }
         }
         assert_eq!(slow, Vec::new());
+    }
+
+    // ---- PR #554 fix round 2 (r554a I1, M1, M2) ----------------------------------------------
+
+    /// r554a I1: the working-directory exemption is exact-case `PWD`/`OLDPWD`, assigned with `=`
+    /// in shell position, with a path-shaped value. Every other `pwd` spelling or place is a
+    /// password, as on main, and a base64 value is never a path.
+    #[test]
+    fn p36r2_pwd_exemption_is_exact_shell_and_path_shaped() {
+        for (text, secret) in [
+            (
+                "Server=db;Database=app;Uid=sa;Pwd=/xK9mQ2zL7vN5pR8tY1w==;",
+                "xK9mQ2zL7vN5",
+            ),
+            (
+                "Server=db;Uid=sa;pwd=/xK9mQ2zL7vN5pR8tY1w==;",
+                "xK9mQ2zL7vN5",
+            ),
+            (
+                r#"{"user":"sa","pwd":"/xK9mQ2zL7vN5pR8tY1w=="}"#,
+                "xK9mQ2zL7vN5",
+            ),
+            (
+                r#"{"user":"sa","Pwd":"~xK9mQ2zL7vN5pR8tY1w"}"#,
+                "xK9mQ2zL7vN5",
+            ),
+            ("pwd: '/xK9mQ2zL7vN5pR8tY1w=='", "xK9mQ2zL7vN5"),
+            ("pwd=/Zq7vK9mP2xT extra", "Zq7vK9mP2xT"),
+            ("pwd=./Zq7vK9mP2xT", "Zq7vK9mP2xT"),
+            ("pwd=$HOMEZq7vK9mP2xT", "Zq7vK9mP2xT"),
+            ("PWD=$HOMEZq7vK9mP2xT", "Zq7vK9mP2xT"),
+            ("pwd=${HOME}Zq7vK9mP2xT", "Zq7vK9mP2xT"),
+            ("PWD=~Zq7vK9mP2xT", "Zq7vK9mP2xT"),
+            ("pwd=C:/Zq7vK9mP2xT", "Zq7vK9mP2xT"),
+            // Exact case, but a base64 value, or not in shell position (ODBC), or `:`.
+            ("PWD=/xK9mQ2zL7vN5pR8tY1w==", "xK9mQ2zL7vN5"),
+            ("Uid=sa;PWD=/home/x;", "/home/x"),
+            (r#"{"PWD":"/home/x"}"#, "/home/x"),
+            (r#"PWD: "/srv/app""#, "/srv/app"),
+            // r554b I1: an ODBC `Pwd=` that starts with `/`.
+            ("Uid=sa;Pwd=/Tr0ub4dor&3;", "Tr0ub4dor"),
+        ] {
+            p36_goes(text, secret, "auth-param");
+        }
+        // A secret after an exempt-looking value joined by a zero-width space stays hidden.
+        let line = scrub_one_line("pwd=/home/x\u{200b}secret=SJxNMp;");
+        assert!(!line.contains("SJxNMp"), "{line:?}");
+        for text in [
+            "PWD=/Users/x/proj",
+            "PWD=$HOME/proj",
+            "OLDPWD=~/x",
+            "export OLDPWD=/tmp/y",
+            // `OLDPWD` is not a credential key at all (rule A needs a separator before `pwd`).
+            "OLDPWD=/xK9+mQ2zL7vN5pR8 oldpwd=/tmp/y",
+            "env PWD=/srv/app OLDPWD=..",
+            r"PWD=C:\Users\bob",
+            r#"declare -x PWD="/home/u""#,
+            r"a\nPWD=/srv/app",
+        ] {
+            p36_stays(text);
+        }
+    }
+
+    /// r554a M1: only a call's string argument (`input('Password: ')`) closes before the value;
+    /// an unclosed quoted value that starts with a closer, cut at the line end, is masked as on
+    /// main.
+    #[test]
+    fn p36r2_unclosed_value_starting_with_a_closer_is_masked() {
+        for text in [
+            r#""password": ")Zq7vK9mP2xT"#,
+            r#"password: ")Zq7vK9mP2xT # comment"#,
+            r#""password": ")Zq7vK9mP2xT and more words after it"#,
+            r#""password": ")Zq7vK9mP2xT\"#,
+            r#""token": ",Zq7vK9mP2xT"#,
+            r#""api_key": ";Zq7vK9mP2xT"#,
+            r#""secret": "}Zq7vK9mP2xT"#,
+            r#""secret": "]Zq7vK9mP2xT"#,
+            "password: ')Zq7vK9mP2xT",
+            r#"\"password\": \"]Zq7vK9mP2xT"#,
+            r#"\"password\": \")Zq7vK9mP2xT"#,
+            // A `)` after the quote, but no `(` opened the string the key sits in.
+            "x 'token: ')Zq7vK9mP2xT",
+            "x (y) 'token: ')Zq7vK9mP2xT",
+            "f(\npassword: ')Zq7vK9mP2xT",
+            // Only `)` closes a call's argument; an escaped quote is not the call's own.
+            "fn('token: ']Zq7vK9mP2xT",
+            r"f(\'token: \')Zq7vK9mP2xT",
+        ] {
+            p36_goes(text, "Zq7vK9mP2xT", "auth-param");
+        }
+        // A call's closing quote with a later string on the line: that string's own key reads
+        // its value (main hid it only by masking on to the line end).
+        p36_goes(
+            r#"x = getpass("Enter token: ") ok, secret: "Zq7vK9mP2xT""#,
+            "Zq7vK9mP2xT",
+            "auth-param",
+        );
+        let text = r#"x = getpass("Enter token: ") ok, secret: "Zq7vK9mP2xT""#;
+        assert!(pattern_scrub(text).starts_with(r#"x = getpass("Enter token: ") ok, secret: ""#));
+    }
+
+    /// r554a M2: the reviewer's surviving mutants, each pinned.
+    #[test]
+    fn p36r2_reviewer_mutants_are_pinned() {
+        // A private-mode CSI (`\x1b[?25l`, the spinner's cursor hide) is a boundary.
+        p36_goes("\x1b[?25ltoken=Zq7 done", "Zq7", "auth-param");
+        p36_goes("[?25lpassword=Zq7 done", "Zq7", "auth-param");
+        // A Google key longer than 39 characters is masked to its end, in every sink.
+        let long = format!("AIza{}", "Sy0b-C_d9Q".repeat(5));
+        let text = format!("k {long} end");
+        for out in p36_sinks(&text)
+            .into_iter()
+            .chain([credential_scrub(&text)])
+        {
+            assert_eq!(out, "k [REDACTED:google-api-key] end", "{text:?}");
+        }
+        // r554b X2 and L2: a bare `your_` is not a named placeholder, and a password-type key
+        // never takes the placeholder exemption.
+        p36_goes("api_key=your_ ok", "your_", "auth-param");
+        p36_goes(
+            "passphrase=YOUR_horse_battery_staple ok",
+            "horse",
+            "auth-param",
+        );
+        // r554b X5: on the stderr line a merged origin range keeps its first span's label (the
+        // block rule's), not a later one's.
+        let key = format!("AIza{}", &"Sy0b-C_d9Q".repeat(4)[..35]);
+        assert_eq!(
+            scrub_one_line(&format!("secret:\n  {key} tail")),
+            "secret:   [REDACTED:auth-param]"
+        );
+    }
+
+    /// r554b M1: the encoded spellings of a `key`/`sig` query parameter (percent-encoded `?`,
+    /// `&` and `=`, JSON's `\u0026`, a `;` or `#` join) are masked like `?key=`.
+    #[test]
+    fn p36r2_encoded_query_params_are_masked() {
+        for text in [
+            "/p%3Fkey%3DZq7vK9mP2xT end",
+            "/p?a=1%26key%3DZq7vK9mP2xT%26x%3D1",
+            "/p%3fsig%3dZq7vK9mP2xT",
+            r#"{"u":"/p?a=1\u0026key=Zq7vK9mP2xT"}"#,
+            r#"{"u":"/p?a=1\u0026sig=Zq7vK9mP2xT"}"#,
+            "/p;key=Zq7vK9mP2xT",
+            "/p#sig=Zq7vK9mP2xT",
+        ] {
+            p36_goes(text, "Zq7vK9mP2xT", "auth-param");
+        }
+        p36_stays("/p%3Fmonkey%3DZq7 /p%26keys%3DZq7 \\u0026sigma=Zq7 #keyring");
+    }
+
+    /// r554b M1: a bare YAML `passphrase:` value is masked to its plain scalar's end; null and
+    /// an empty value stay.
+    #[test]
+    fn p36r2_bare_yaml_passphrase_is_masked() {
+        for (text, secret) in [
+            (
+                "a passphrase: correct horse battery # c",
+                "correct horse battery",
+            ),
+            (
+                "password = input('Password: '), passphrase: KlHu6yH6404dpyGxm ok",
+                "KlHu6yH6404dpyGxm",
+            ),
+            ("gpg_passphrase: Zq7", "Zq7"),
+        ] {
+            p36_goes(text, secret, "auth-param");
+        }
+        p36_stays("passphrase: ~ x: 1");
+        p36_stays("the passphrase: null");
+        p36_stays("passphrase: # set later");
+        // A key at the very end of the text has no value (and no out-of-bounds read).
+        p36_stays("x password:");
+        p36_stays("x passphrase: ");
+        // Only `passphrase` reads a bare value: `token: required` is prose (s9).
+        p36_stays("token: required, my_secret: later, credential: later");
+    }
+
+    /// r554b M2: colon-form SGR sub-parameters are a CSI boundary, and an OSC title right before
+    /// a key does not glue to it on the stderr line.
+    #[test]
+    fn p36r2_colon_sgr_and_osc_title_are_boundaries() {
+        for text in [
+            "\x1b[38:5:196mtoken=Zq7vK9mP2xT ok",
+            "\x1b[38:2::255:0:0mapi_key=Zq7vK9mP2xT ok",
+            "\x1b[4:3mpwd=Zq7vK9mP2xT ok",
+            "\x1b]0;title\x07credential=Zq7vK9mP2xT ok",
+            "\x1b]0;t\x1b\\api_key=Zq7vK9mP2xT ok",
+            "\x1b]2;build\x07token=Zq7 ok",
+        ] {
+            p36_goes(text, "Zq7", "auth-param");
+        }
+        // A key an earlier mask on the line swallowed still masks its own value there.
+        let line = scrub_one_line(
+            "x-api-key: wWE4wff2T~y5zTNUtm7kj  status=done\tpwd=${HOME}BUd-73 extra",
+        );
+        assert!(!line.contains("BUd-73"), "{line:?}");
     }
 }
