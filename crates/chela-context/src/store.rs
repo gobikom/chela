@@ -1504,6 +1504,9 @@ pub struct SessionHit {
     pub turn_number: Option<i64>,
     pub created_at: String,
     pub snippet: String,
+    /// The stored cwd is absolute and names no directory now (NotFound / NotADirectory): the
+    /// hit is shown with a mark, never hidden (chela#162 154.2).
+    pub dir_missing: bool,
 }
 
 /// Why [`search`] failed. A hit whose **stored** cwd cannot be read is skipped and counted,
@@ -1638,6 +1641,14 @@ pub struct SessionMessage {
     pub plain_text: String,
 }
 
+/// A session's transcript from [`session_messages`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTranscript {
+    pub messages: Vec<SessionMessage>,
+    /// The stored cwd is absolute and names no directory now (chela#162 154.2).
+    pub dir_missing: bool,
+}
+
 /// Why [`session_messages`] did not return a transcript.
 #[derive(Debug)]
 pub enum SessionMessagesError {
@@ -1715,23 +1726,26 @@ pub fn search(
                 turn_number: row.get(3)?,
                 created_at: row.get(4)?,
                 snippet: row.get(5)?,
+                dir_missing: false,
             })
         })
         .map_err(store)?;
     let mut hits = Vec::new();
     let mut skipped = SkippedHits::default();
     while let Some(row) = rows.next() {
-        let hit = row.map_err(|error| row_error(db, error))?;
-        if let Some(own) = cwd {
-            match cwd_matches(&hit.cwd, own) {
-                Ok(true) => {}
-                Ok(false) => continue,
+        let mut hit = row.map_err(|error| row_error(db, error))?;
+        hit.dir_missing = match cwd {
+            Some(own) => match stored_dir(&hit.cwd, own) {
+                Ok(StoredDir::Same) => false,
+                Ok(StoredDir::Missing) => true,
+                Ok(StoredDir::Other) => continue,
                 Err(error) => {
                     skipped.kinds.push(error.kind());
                     continue;
                 }
-            }
-        }
+            },
+            None => dir_missing(&hit.cwd),
+        };
         hits.push(hit);
         if hits.len() >= limit as usize {
             let next = rows.next().transpose();
@@ -1769,11 +1783,34 @@ pub(crate) fn equivalent_cwds(db: &Connection, own: &str) -> rusqlite::Result<Ve
     Ok(out)
 }
 
+/// Where a stored cwd stands against the caller's own, for `chela sessions` only.
+#[derive(Debug, PartialEq, Eq)]
+enum StoredDir {
+    Same,
+    Other,
+    /// Absolute, and names no directory now (NotFound / NotADirectory).
+    Missing,
+}
+
 /// A stored cwd against the caller's own, already resolved cwd: the own side is never re-read.
 /// Only the stored side is canonicalised, and its error is the one the caller skips and counts.
-/// No string shortcut: a stored string can name another directory now (chela#162 154.4a).
-fn cwd_matches(stored: &str, own: &CanonicalCwd) -> std::io::Result<bool> {
-    Ok(canonical_cwd(stored)?.is_some_and(|stored| stored == own.canonical))
+/// No string shortcut: a stored string can name another directory now (chela#162 154.4a). A
+/// relative stored cwd names no directory and is another one (chela#528 B-L1); an absolute one
+/// that is gone is [`StoredDir::Missing`], which listing shows with a mark (chela#162 154.2).
+/// Mail routing never uses this: [`stored_cwd_is`] keeps "gone = another directory".
+fn stored_dir(stored: &str, own: &CanonicalCwd) -> std::io::Result<StoredDir> {
+    Ok(match canonical_cwd(stored)? {
+        Some(path) if path == own.canonical => StoredDir::Same,
+        Some(_) => StoredDir::Other,
+        None if Path::new(stored).is_absolute() => StoredDir::Missing,
+        None => StoredDir::Other,
+    })
+}
+
+/// `--all-cwd`: whether an absolute stored cwd names no directory now. Any other canonicalize
+/// failure is not a missing directory, so it carries no mark (nothing is skipped there).
+fn dir_missing(stored: &str) -> bool {
+    Path::new(stored).is_absolute() && matches!(canonical_cwd(stored), Ok(None))
 }
 
 /// `None` for a cwd that names no directory now, and for a relative one: a stored `.` would
@@ -1792,12 +1829,13 @@ fn canonical_cwd(path: &str) -> std::io::Result<Option<std::path::PathBuf>> {
     }
 }
 
-/// Messages of `session_id` in order. `Some(cwd)` refuses a session from elsewhere.
+/// Messages of `session_id` in order. `Some(cwd)` refuses a session from another directory
+/// that exists; one whose stored directory is gone is returned, marked (chela#162 154.2).
 pub fn session_messages(
     db: &Connection,
     session_id: &str,
     cwd: Option<&CanonicalCwd>,
-) -> std::result::Result<Vec<SessionMessage>, SessionMessagesError> {
+) -> std::result::Result<SessionTranscript, SessionMessagesError> {
     let stored: Option<String> = db
         .query_row(
             "SELECT cwd FROM sessions WHERE id=?1",
@@ -1809,12 +1847,14 @@ pub fn session_messages(
     let Some(stored) = stored else {
         return Err(SessionMessagesError::NoSuchSession);
     };
-    if let Some(own) = cwd {
-        let same = cwd_matches(&stored, own).map_err(SessionMessagesError::Cwd)?;
-        if !same {
-            return Err(SessionMessagesError::OtherCwd);
-        }
-    }
+    let dir_missing = match cwd {
+        Some(own) => match stored_dir(&stored, own).map_err(SessionMessagesError::Cwd)? {
+            StoredDir::Same => false,
+            StoredDir::Missing => true,
+            StoredDir::Other => return Err(SessionMessagesError::OtherCwd),
+        },
+        None => dir_missing(&stored),
+    };
     let mut stmt = db
         .prepare(
             "SELECT message_id, turn_number, plain_text FROM messages \
@@ -1830,8 +1870,13 @@ pub fn session_messages(
             })
         })
         .map_err(|error| SessionMessagesError::Store(error.into()))?;
-    rows.collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|error| SessionMessagesError::Store(error.into()))
+    let messages = rows
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| SessionMessagesError::Store(error.into()))?;
+    Ok(SessionTranscript {
+        messages,
+        dir_missing,
+    })
 }
 
 // ---- chela#412 Phase 3: orchestrate task completion ----
@@ -4901,7 +4946,9 @@ mod tests {
             "committed wal row must be visible, got {hits:?}"
         );
         let msgs = super::session_messages(&db, &id, Some(&own)).unwrap();
+        assert!(!msgs.dir_missing);
         assert!(msgs
+            .messages
             .iter()
             .any(|m| m.plain_text.contains("wal-marker-unique")));
         drop(db);
@@ -5429,7 +5476,11 @@ mod tests {
         assert_eq!((skipped.count(), hits.len()), (1, 1), "{hits:?}");
         assert!(!skipped.limit_reached(), "no row left: the count is exact");
         drop(db);
-        seed_hit(&path, "/elsewhere", "alpha and a long tail of other words");
+        // Another directory that exists (a gone one would be shown, chela#162 154.2).
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let other_s = other.to_string_lossy().into_owned();
+        seed_hit(&path, &other_s, "alpha and a long tail of other words");
         let db = super::open_read_only(&path).unwrap();
         let (hits, skipped) = super::search(&db, "alpha", Some(&own), false, 1).unwrap();
         assert_eq!((skipped.count(), hits.len()), (1, 1), "{hits:?}");
@@ -5499,7 +5550,13 @@ mod tests {
             panic!("expected Cwd, got {err:?}");
         };
         assert_eq!(io.raw_os_error(), Some(libc::ELOOP), "{io}");
-        assert_eq!(super::session_messages(&db, &id, None).unwrap().len(), 1);
+        assert_eq!(
+            super::session_messages(&db, &id, None)
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
     }
 
     /// chela#129 A2-B5: a row that cannot be read is `SearchError::Store`, never
@@ -5659,11 +5716,11 @@ mod tests {
         assert!(!err.to_string().contains("chela-own-cwd-display"), "{err}");
     }
 
-    /// chela#162 (144.5b): negative symlinks. A stored cwd that is a dangling link or a link
-    /// to a file is another directory (no hit, no skip, `show` says OtherCwd: the #92
-    /// NotFound / NotADirectory rule, still open as a #162 Medium); a link to the own cwd is
-    /// the same directory. As the own cwd, a dangling link is NotFound and a link to a file is
-    /// NotADirectory.
+    /// chela#162 (144.5b): negative symlinks. A stored cwd that is a dangling link names no
+    /// directory now: shown, marked `dir_missing`, not skipped (154.2). A link to a file
+    /// resolves to that file, another path (no hit, no skip, `show` says OtherCwd); a link to
+    /// the own cwd is the same directory. As the own cwd, a dangling link is NotFound and a
+    /// link to a file is NotADirectory.
     #[cfg(unix)]
     #[test]
     fn negative_symlinks_are_other_directories() {
@@ -5691,26 +5748,82 @@ mod tests {
         let (hits, skipped) = super::search(&db, "alpha", Some(&own), false, 20).unwrap();
         assert_eq!(
             (hits.len(), skipped.count()),
-            (1, 0),
+            (2, 0),
             "{hits:?} {skipped:?}"
         );
-        assert!(hits[0].snippet.contains("alpha alias"), "{hits:?}");
-        for id in [&dangling_id, &file_id] {
-            let got = super::session_messages(&db, id, Some(&own));
-            assert!(
-                matches!(got, Err(SessionMessagesError::OtherCwd)),
-                "{got:?}"
-            );
-        }
-        assert_eq!(
-            super::session_messages(&db, &alias_id, Some(&own))
-                .unwrap()
-                .len(),
-            1
+        let marked = |text: &str| {
+            let hit = hits.iter().find(|h| h.snippet.contains(text)).unwrap();
+            hit.dir_missing
+        };
+        assert!(
+            marked("alpha dangling") && !marked("alpha alias"),
+            "{hits:?}"
         );
+        let got = super::session_messages(&db, &file_id, Some(&own));
+        assert!(
+            matches!(got, Err(SessionMessagesError::OtherCwd)),
+            "{got:?}"
+        );
+        let gone = super::session_messages(&db, &dangling_id, Some(&own)).unwrap();
+        assert!(gone.dir_missing && gone.messages.len() == 1, "{gone:?}");
+        let alias = super::session_messages(&db, &alias_id, Some(&own)).unwrap();
+        assert!(!alias.dir_missing && alias.messages.len() == 1, "{alias:?}");
         let kind = |p: &std::path::Path| super::CanonicalCwd::resolve(p).unwrap_err().kind();
         assert_eq!(kind(&dangling), ErrorKind::NotFound);
         assert_eq!(kind(&to_file), ErrorKind::NotADirectory);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#162 154.2: a session whose absolute stored cwd is gone (NotFound) or runs through
+    /// a file (NotADirectory) is shown and marked by `search` (scoped and `--all-cwd`) and by
+    /// `show`, never hidden or "OtherCwd". A relative stored cwd still names no directory and
+    /// stays another one (#528), and mail routing still treats a gone cwd as another directory
+    /// (#539). Red on base: both missing hits were hidden and `show` said OtherCwd.
+    #[test]
+    fn dir_missing_sessions_are_shown_and_marked() {
+        let path = temp_db("dir-missing");
+        let dir = path.parent().unwrap().to_path_buf();
+        let (here, file) = (dir.join("here"), dir.join("file"));
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let gone_id = seed_one(&path, &s(&dir.join("gone")), "alpha gone");
+        let notdir_id = seed_one(&path, &s(&file.join("sub")), "alpha notdir");
+        let relative_id = seed_one(&path, "rel/dir", "alpha relative");
+        let here_id = seed_one(&path, &s(&here), "alpha here");
+        let own = own_cwd(&here);
+        let db = super::open_read_only(&path).unwrap();
+        let (hits, skipped) = super::search(&db, "alpha", Some(&own), false, 20).unwrap();
+        let mut seen: Vec<(String, bool)> = hits
+            .iter()
+            .map(|h| (h.session_id.clone(), h.dir_missing))
+            .collect();
+        seen.sort();
+        let mut want = vec![
+            (gone_id.clone(), true),
+            (notdir_id.clone(), true),
+            (here_id.clone(), false),
+        ];
+        want.sort();
+        assert_eq!((seen, skipped.count()), (want, 0));
+        let (all, _) = super::search(&db, "alpha", None, false, 20).unwrap();
+        let mark = |id: &str| all.iter().find(|h| h.session_id == id).unwrap().dir_missing;
+        assert!(mark(&gone_id) && mark(&notdir_id));
+        assert!(!mark(&here_id) && !mark(&relative_id));
+        for id in [&gone_id, &notdir_id] {
+            for scope in [Some(&own), None] {
+                let got = super::session_messages(&db, id, scope).unwrap();
+                assert!(got.dir_missing && got.messages.len() == 1, "{got:?}");
+            }
+        }
+        let got = super::session_messages(&db, &relative_id, Some(&own));
+        assert!(
+            matches!(got, Err(SessionMessagesError::OtherCwd)),
+            "{got:?}"
+        );
+        let canon = crate::ledger::canonical_cwd(&here).unwrap();
+        assert!(!super::stored_cwd_is(&s(&dir.join("gone")), &canon).unwrap());
+        assert!(!super::stored_cwd_is(&s(&file.join("sub")), &canon).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

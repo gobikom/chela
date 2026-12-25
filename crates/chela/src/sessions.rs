@@ -17,6 +17,9 @@ const SHOW_BYTES: usize = 2048;
 /// A search line, including the id and the snippet, never exceeds this.
 const LINE_CAP: usize = 240;
 const SNIPPET_TOKENS: usize = 24;
+/// The mark on a session whose stored directory no longer exists (chela#162 154.2).
+const DIR_MISSING: &str = "(dir missing)";
+const DIR_MISSING_WORDS: &str = "dir missing";
 
 #[derive(Debug, PartialEq)]
 pub struct SessionsOptions {
@@ -311,6 +314,12 @@ fn run_search(
     }
     for hit in &hits {
         let id = redactor.one_line_safe(&hit.session_id);
+        // chela#162 154.2: a session whose stored directory is gone is shown, marked.
+        let id = if hit.dir_missing {
+            format!("{id} {DIR_MISSING}")
+        } else {
+            id
+        };
         let turn = hit
             .turn_number
             .map(|turn| turn.to_string())
@@ -333,7 +342,8 @@ fn run_search(
         if writeln!(out, "{line}").is_err() {
             return ExitCode::Internal;
         }
-        if writeln!(out, "{}", resume_hint(&id)).is_err() {
+        let bare = redactor.one_line_safe(&hit.session_id);
+        if writeln!(out, "{}", resume_hint(&bare)).is_err() {
             return ExitCode::Internal;
         }
     }
@@ -343,8 +353,19 @@ fn run_search(
     } else {
         String::new()
     };
-    if writeln!(out, "{} hits{skipped_note}", hits.len()).is_err() {
+    let missing = hits.iter().filter(|hit| hit.dir_missing).count();
+    let missing_note = if missing > 0 {
+        format!(" ({missing} {DIR_MISSING_WORDS})")
+    } else {
+        String::new()
+    };
+    if writeln!(out, "{} hits{missing_note}{skipped_note}", hits.len()).is_err() {
         return ExitCode::Internal;
+    }
+    // chela#162 154.3: every hit skipped is a failure (exit 1, the sessions convention), not
+    // an empty success; zero hits with nothing skipped stays a clean empty result.
+    if hits.is_empty() && skipped.count() > 0 {
+        return ExitCode::TaskFailed;
     }
     ExitCode::Clean
 }
@@ -364,8 +385,8 @@ fn run_show(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
-    let messages = match session_messages(db, id, scope) {
-        Ok(messages) => messages,
+    let transcript = match session_messages(db, id, scope) {
+        Ok(transcript) => transcript,
         Err(SessionMessagesError::NoSuchSession) => {
             let _ = writeln!(err, "no such session");
             return ExitCode::TaskFailed;
@@ -393,7 +414,11 @@ fn run_show(
             return ExitCode::TaskFailed;
         }
     };
-    for message in messages {
+    // chela#162 154.2: shown, marked, instead of "not in this cwd".
+    if transcript.dir_missing && writeln!(out, "--- {DIR_MISSING} ---").is_err() {
+        return ExitCode::Internal;
+    }
+    for message in transcript.messages {
         let turn = message
             .turn_number
             .map(|turn| turn.to_string())
@@ -1684,7 +1709,8 @@ mod tests {
             seed_session(&seeded.db, &denied.path_str(), "alpha alpha alpha");
             // A further row (ranked last) that the limited search never examines.
             let tail = "alpha and a long tail of other words";
-            seed_session(&seeded.db, "/elsewhere", tail);
+            // In another directory that exists (a gone one would be shown, chela#162 154.2).
+            seed_session(&seeded.db, &real_cwd(&seeded.home, "/cwd-b"), tail);
             denied.lock();
             let (cwd_a, id_a, ids_a) = &seeded.sessions[0];
             let at = created_at(&seeded.db, id_a, ids_a[0]);
@@ -2068,6 +2094,88 @@ mod tests {
             assert!(!blob.contains(&token[..12]), "{blob}");
             assert!(!blob.contains(&home), "{blob}");
         }
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#162 154.3: a search whose every hit was skipped exits 1 (the sessions failure
+    /// code), still with the skip line and `0 hits (N skipped)`; zero hits with nothing
+    /// skipped stays a clean empty result. Red on base: exit 0.
+    #[cfg(unix)]
+    #[test]
+    fn search_with_every_hit_skipped_exits_nonzero() {
+        let seeded = seed("all-skipped", &[("/cwd-a", &["beta one"])]);
+        let looped = seeded.home.join("loop-a");
+        std::os::unix::fs::symlink(seeded.home.join("loop-b"), &looped).unwrap();
+        std::os::unix::fs::symlink(&looped, seeded.home.join("loop-b")).unwrap();
+        seed_session(&seeded.db, &looped.to_string_lossy(), "alpha two");
+        let kind = std::fs::canonicalize(&looped).unwrap_err().kind();
+        let cwd_a = seeded.sessions[0].0.as_str();
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["search", "alpha"], &empty_redactor());
+        assert_eq!(code, ExitCode::TaskFailed, "{err}");
+        assert_eq!(out, "0 hits (1 skipped)\n");
+        assert_eq!(
+            err,
+            format!(
+                "chela sessions: skipped 1 hit(s) whose stored directory could not be read ({kind:?})\n"
+            )
+        );
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["search", "gamma"], &empty_redactor());
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (ExitCode::Clean, "0 hits\n", "")
+        );
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#162 154.2: a session whose stored directory is gone is shown and counted with a
+    /// `(dir missing)` mark by `search` (scoped and `--all-cwd`), and `show` prints it marked
+    /// instead of "not in this cwd". Red on base: the hit was hidden and `show` refused it.
+    #[test]
+    fn dir_missing_session_is_shown_marked() {
+        let seeded = seed("dir-missing", &[("/cwd-a", &["alpha here"])]);
+        let gone = seeded.home.join("gone").to_string_lossy().into_owned();
+        let gone_id = seed_session(&seeded.db, &gone, "alpha gone");
+        let (cwd_a, id_a, ids_a) = &seeded.sessions[0];
+        let at_a = created_at(&seeded.db, id_a, ids_a[0]);
+        let at_g = created_at(&seeded.db, &gone_id, 1);
+        let marked = format!("{gone_id} (dir missing)");
+        let resume = resume_hint(&gone_id);
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["search", "alpha"], &empty_redactor());
+        assert_eq!((code, err.as_str()), (ExitCode::Clean, ""), "{out}");
+        assert_eq!(
+            out,
+            format!(
+                "{}{marked}  msg 1  turn 1  {at_g}  [alpha] gone\n{resume}\n2 hits (1 dir missing)\n",
+                hit_line(id_a, ids_a[0], &at_a, None, "[alpha] here")
+            )
+        );
+        let all = ["search", "alpha", "--all-cwd"];
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &all, &empty_redactor());
+        assert_eq!((code, err.as_str()), (ExitCode::Clean, ""), "{out}");
+        assert!(
+            out.contains(&format!(
+                "{marked}  msg 1  turn 1  {at_g}  {gone}  [alpha] gone\n"
+            )),
+            "{out}"
+        );
+        assert!(out.ends_with("2 hits (1 dir missing)\n"), "{out}");
+        assert!(!out.contains(&format!("{id_a} (dir missing)")), "{out}");
+        for args in [
+            vec!["show", gone_id.as_str()],
+            vec!["show", gone_id.as_str(), "--all-cwd"],
+        ] {
+            let (code, out, err) = run_args(&seeded.db, cwd_a, &args, &empty_redactor());
+            assert_eq!((code, err.as_str()), (ExitCode::Clean, ""), "{args:?}");
+            assert_eq!(
+                out,
+                "--- (dir missing) ---\n--- msg 1 (turn 1) ---\nalpha gone\n"
+            );
+        }
+        let (code, out, _) = run_args(&seeded.db, cwd_a, &["show", id_a], &empty_redactor());
+        assert_eq!(
+            (code, out.as_str()),
+            (ExitCode::Clean, "--- msg 1 (turn 1) ---\nalpha here\n")
+        );
         let _ = fs::remove_dir_all(&seeded.home);
     }
 }

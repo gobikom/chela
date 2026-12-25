@@ -176,9 +176,9 @@ impl Debug for MailRow {
     }
 }
 
-/// Mailbox errors. None carries a sender or a body.
+/// Mailbox errors. None carries a sender or a body. Not `#[non_exhaustive]`: `msg_send`
+/// matches every variant, so a new one must be routed there (chela#162 144.L2).
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum MailError {
     /// No such session, or one in another cwd without `cross_cwd`: one variant and one text.
     UnknownRecipient,
