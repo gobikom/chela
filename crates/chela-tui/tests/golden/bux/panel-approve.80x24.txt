@@ -1,0 +1,24 @@
+
+
+
+
+
+
+
+
+
+
+
+
+Ready.
+
+○ idle   turn 0 · $0.00 · events 3
+┌ work  1 Agents  2 Skills [3 Tasks] 4 MCP ────────────────────────────────────┐
+│tasks in the work folder: 3 · r reads again · as of 0s ago                    │
+│▸ #4  blocked  try 1/3  docs-pass  readme     gate: needs approval            │
+│approve #4? irreversible request, asked by gate-1: pushes need a person       │
+│  git_push: git push origin topic                                             │
+│run chela tasks approve 4 --expect-request 0123456789abcdef0123456789abcdef --│
+│expect-sha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab?  │
+└──────────────────────────────────────────────────────────────────────────────┘
+chela-tui · y runs it as you, outside the session's sandbox · any other key: no
