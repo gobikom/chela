@@ -705,8 +705,7 @@ for i in reversed(n): del lines[i]
 open(p, "w", encoding="utf-8").write("\n".join(lines))
 PY
 pt_expect_fail "runtime/hooks.rs with no verdict anywhere" "support module absent from PATCHES.md: runtime/hooks.rs"
-# r4 (r427b M): a fragment supplies a verdict ONLY when the module is an exact plain file-cell token
-# of that fragment AND a verdict word stands alone in its change cell. The token must exist, so the
+# r4 (r427b M), narrowed by 430.2 below: no fragment form supplies a verdict. The token must exist, so the
 # probe tree carries a runtime/hooks.rs file (and an xruntime/hooks.rs.bak look-alike).
 mkdir -p "$PT_TREE/patches.d" "$PT_TREE/runtime" "$PT_TREE/xruntime"
 : > "$PT_TREE/runtime/hooks.rs"; : > "$PT_TREE/xruntime/hooks.rs.bak"
@@ -727,8 +726,7 @@ rm -f "$PT_TREE/runtime/hooks.rs"
 pt_vfrag '| 2026-01-02 | removed:runtime/hooks.rs | DELETE | probe |'
 pt_expect_fail "removed:<module> carrying a verdict word" "support module absent from PATCHES.md: runtime/hooks.rs"
 : > "$PT_TREE/runtime/hooks.rs"
-# chela#164 430.1: the change cell must be EXACTLY one bare verdict token; extra words, a
-# negation or bold around it grant nothing.
+# chela#164 430.1: extra words, a negation or bold around a verdict word grant nothing either.
 pt_vfrag '| 2026-01-02 | runtime/hooks.rs | verdict: DELETE (call sites stripped) | probe |'
 pt_expect_fail "a verdict word with extra words around it in the change cell" "support module absent from PATCHES.md: runtime/hooks.rs"
 pt_vfrag '| 2026-01-02 | runtime/hooks.rs | not a DELETE | probe |'
@@ -737,8 +735,10 @@ pt_vfrag '| 2026-01-02 | runtime/hooks.rs | DELETE? | probe |'
 pt_expect_fail "a verdict word with punctuation (DELETE?)" "support module absent from PATCHES.md: runtime/hooks.rs"
 pt_vfrag '| 2026-01-02 | runtime/hooks.rs | **DELETE** | probe |'
 pt_expect_fail "a bold verdict in a fragment (fragments take the bare token only)" "support module absent from PATCHES.md: runtime/hooks.rs"
+# chela#164 430.2: a fragment supplies NO verdict at all, not even the exact module token with a bare
+# verdict token in the change cell (that route was removed); only the PATCHES.md verdict table counts.
 pt_vfrag '| 2026-01-02 | runtime/hooks.rs | DELETE | probe |'
-if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: patches.d (b): an exact module token with an exact verdict change cell must satisfy the verdict check"; pt_run; exit 1; fi
+pt_expect_fail "an exact module token with a bare DELETE in a fragment (fragments grant no verdict)" "support module absent from PATCHES.md: runtime/hooks.rs"
 # Dates follow the legacy reader's 20xx rule.
 pt_vfrag '| 1999-01-02 | vendor/MANIFEST.md | runtime/hooks.rs DELETE | probe |'
 pt_expect_fail "a 1999 date" "not a '| YYYY-MM-DD"

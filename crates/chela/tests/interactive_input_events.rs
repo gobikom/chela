@@ -826,10 +826,9 @@ fn a_panicking_body_is_reraised_by_within() {
 /// since the text renderer prints clock times and durations).
 #[test]
 fn t9_text_mode_is_byte_identical_with_the_env_set() {
-    // A hang under the threaded runner was never explained (chela#366); bound it. 120 s, not
-    // BOUND (20 s): this body runs two whole sessions back to back, and a loaded CI runner
-    // has been seen to take far longer than one wait's bound (chela#391 decision: keep it).
-    within(Duration::from_secs(120), "t9", || {
+    // A hang under the threaded runner was never explained (chela#366); bound it. 30 s, not
+    // BOUND (20 s): this body runs two whole sessions back to back (chela#164 391.2).
+    within(Duration::from_secs(30), "t9", || {
         let digits = |bytes: Vec<u8>| -> Vec<u8> {
             bytes
                 .into_iter()
