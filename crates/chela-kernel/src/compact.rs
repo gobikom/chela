@@ -347,7 +347,11 @@ pub fn calibrated_target(target_tokens: usize, ratio: f64) -> usize {
 /// Short, and written here rather than loaded from a prompt registry: chela has no
 /// registry, and porting thclaws' `prompts` machinery to hold one string would be a
 /// subsystem nobody asked for.
-const SUMMARY_SYSTEM: &str = "You compress a conversation so that it can continue with less \
+///
+/// chela#536: public so the `agent/` client can tell a summariser request (its whole system
+/// prompt is this one string) from a turn frame.
+pub const COMPACT_SUMMARY_SYSTEM: &str =
+    "You compress a conversation so that it can continue with less \
 context. Reply with prose only: what was asked, what was done and found, decisions taken, and \
 what is still outstanding. Preserve file paths, identifiers and error messages verbatim. Do not \
 call tools.";
@@ -652,7 +656,7 @@ fn summarise<C: ApiClient>(
         user_message.push_str(text);
     }
     let request = ApiRequest {
-        system_prompt: vec![SUMMARY_SYSTEM.to_string()],
+        system_prompt: vec![COMPACT_SUMMARY_SYSTEM.to_string()],
         task_state: None,
         ledger_block: None,
         turn_skill: None,
@@ -1011,7 +1015,7 @@ mod tests {
 
     use super::{
         estimate_session_tokens, is_context_exhausted, provider_warning_line, CompactTrigger,
-        CompactionConfig, CompactionOutcome, CompactionResult, SUMMARY_SYSTEM,
+        CompactionConfig, CompactionOutcome, CompactionResult, COMPACT_SUMMARY_SYSTEM,
     };
     use crate::conversation::{ApiClient, ApiRequest, AssistantEvent, RuntimeError, StreamOutcome};
     use chela_context::{
@@ -1589,7 +1593,10 @@ mod tests {
         );
 
         let request = &client.seen[0];
-        assert_eq!(request.system_prompt, vec![SUMMARY_SYSTEM.to_string()]);
+        assert_eq!(
+            request.system_prompt,
+            vec![COMPACT_SUMMARY_SYSTEM.to_string()]
+        );
         assert_eq!(request.messages.len(), 1);
         assert!(request.messages[0].plain_text().contains("Summarise this"));
     }

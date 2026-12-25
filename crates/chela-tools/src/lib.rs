@@ -4465,9 +4465,16 @@ impl ApiClient for AnthropicRuntimeClient {
                 .filter(|_| !self.skill_delivered)
                 .map(|skill| skill.text.as_str());
             self.skill_delivered |= skill.is_some();
-            // The first frame of a skill-less turn after a delivered skill carries the end
-            // notice once: the subprocess still holds the skill frame and obeys it otherwise.
-            let end_notice = request.turn_skill.is_none() && self.skill_in_history;
+            // The first skill-less frame after a delivered skill carries the end notice once:
+            // the subprocess still holds the skill frame and obeys it otherwise. A compaction
+            // summariser request (its whole system prompt is `COMPACT_SUMMARY_SYSTEM`) is not
+            // a turn frame: it neither takes the notice nor disarms it. The flag changes
+            // before `send_turn`, which is safe because every error path drops the session
+            // and the next spawn clears it.
+            let is_summariser =
+                request.system_prompt == [chela_kernel::COMPACT_SUMMARY_SYSTEM.to_string()];
+            let end_notice =
+                request.turn_skill.is_none() && !is_summariser && self.skill_in_history;
             if end_notice || skill.is_some() {
                 self.skill_in_history = skill.is_some();
             }
