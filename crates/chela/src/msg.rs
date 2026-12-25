@@ -922,5 +922,61 @@ mod tests {
             t.ok(&own, &format!("cancel {other}")),
             format!("{CANCELLED}\n")
         );
+        // A symlink spelling of this cwd, on a session that is not active (#528 N1, N12).
+        std::os::unix::fs::symlink(&own, t.0.join("alias")).unwrap();
+        let alias = format!("{own}/alias");
+        t.add(&[("sy", alias.as_str(), "ended", None, false)]);
+        let third = t.send(&own, "--to sy hello");
+        has(
+            &t.ok(&own, &format!("show {third}")),
+            &format!("mail {third}"),
+        );
+        assert_eq!(ids(&t.ok(&own, "list"))[0], third);
+    }
+
+    /// #528 B-M1, B-L1: a stored cwd that cannot be resolved (a mode-000 parent) or is relative
+    /// (`.`, which would resolve against the reader's own cwd) is never this cwd: rows addressed
+    /// to it stay hidden from list/show/cancel, and a plain send to it is refused.
+    #[test]
+    fn unresolvable_or_relative_stored_cwd_stays_hidden() {
+        const NO: &str = "chela msg: cancel: mail: no such message";
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions. Root ignores the 000 mode.
+        let root = unsafe { libc::geteuid() } == 0;
+        let t = T::new("unresolvable", &[]);
+        let own = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let own = own.display().to_string();
+        let locked = t.0.join("locked");
+        fs::create_dir_all(locked.join("in")).unwrap();
+        let inner = locked.join("in").display().to_string();
+        t.add(&[("su", inner.as_str(), "active", None, false)]);
+        t.add(&[("sr", ".", "active", None, false)]);
+        let hidden = [
+            t.send(B, "--to su --all-cwd hi"),
+            t.send(B, "--to sr --all-cwd hi"),
+        ];
+        let mode = |m| fs::set_permissions(&locked, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        let (list, shown, cancel, send) = (
+            t.run(&own, "list", b""),
+            hidden.map(|id| t.run(&own, &format!("show {id}"), b"")),
+            hidden.map(|id| t.run(&own, &format!("cancel {id}"), b"")),
+            t.run(&own, "send --to sr hello", b""),
+        );
+        mode(0o755);
+        if !root {
+            assert_eq!(list.1, "0 messages\n", "{list:?}");
+            for (r, want) in shown
+                .iter()
+                .zip([HIDDEN; 2])
+                .chain(cancel.iter().zip([NO; 2]))
+            {
+                assert_eq!(r.0, ExitCode::TaskFailed, "{r:?}");
+                has(&r.2, want);
+            }
+        }
+        assert_eq!(send.0, ExitCode::TaskFailed, "{send:?}");
+        has(&send.2, "no such recipient session");
+        assert_eq!(ids(&t.ok(B, "list --all-cwd --state pending")).len(), 2);
     }
 }

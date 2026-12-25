@@ -1782,8 +1782,13 @@ fn cwd_matches(stored: &str, own: &CanonicalCwd) -> std::io::Result<bool> {
     Ok(canonical_cwd(stored)?.is_some_and(|stored| stored == own.canonical))
 }
 
+/// `None` for a cwd that names no directory now, and for a relative one: a stored `.` would
+/// resolve against the reader's own cwd and so match every caller (chela#528 B-L1).
 fn canonical_cwd(path: &str) -> std::io::Result<Option<std::path::PathBuf>> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
+    if !std::path::Path::new(path).is_absolute() {
+        return Ok(None);
+    }
     let trimmed = path.trim_end_matches('/');
     let candidate = if trimmed.is_empty() { path } else { trimmed };
     match std::fs::canonicalize(candidate) {
@@ -4816,7 +4821,6 @@ mod tests {
         assert_eq!(store.proactive_ledger().unwrap().load().unwrap(), None);
     }
 
-    /// T7 (B7) at the store: a missing path is an error and nothing is created.
     /// 166-99.P1: a database made before `sessions.parent` (or before its index) gains the
     /// `sessions_parent` index on the next schema check, keeps its rows, and the `stranded`
     /// walk's `c.parent=?` step searches the index instead of scanning `sessions`.
@@ -4858,6 +4862,7 @@ mod tests {
         assert!(plan.contains("INDEX sessions_parent"), "{plan}");
     }
 
+    /// T7 (B7) at the store: a missing path is an error and nothing is created.
     #[test]
     fn open_read_only_does_not_create_a_missing_db() {
         let path = temp_db("ro-missing");

@@ -179,7 +179,7 @@ pub fn load_session_redactor(user: SecretsUser, err: &mut dyn Write) -> SecretRe
 }
 
 /// Split out from [`load_session_redactor`] so the failure path is testable.
-fn secrets_or_pattern(
+pub(crate) fn secrets_or_pattern(
     loaded: Result<chela_kernel::secrets::LoadedSecrets, String>,
     user: SecretsUser,
     err: &mut dyn Write,

@@ -28,7 +28,6 @@ use chela_context::ledger::{
 use chela_context::redactor::SecretRedactor;
 use chela_context::{open_read_only, SessionStore};
 use chela_kernel::gate::sanitize_reason;
-use chela_kernel::secrets::LoadedSecrets;
 use chela_transport::ExitCode;
 use serde_json::{json, Value};
 
@@ -191,23 +190,11 @@ impl TasksOptions {
 /// Operator entry: the default store, the canonical cwd, registered secrets when loadable.
 pub fn run(options: TasksOptions) -> ExitCode {
     let (path, mut err) = (SessionStore::default_path(), std::io::stderr());
-    let r = redactor_or_pattern(chela_kernel::secrets::load_secrets(None), &mut err);
+    let r = crate::sessions::load_session_redactor(crate::sessions::SecretsUser::Tasks, &mut err);
     let Some(cwd) = scope_cwd(std::env::current_dir(), options.all_cwd, &r, &mut err) else {
         return ExitCode::TaskFailed;
     };
     run_with(&options, &path, &cwd, &r, &mut std::io::stdout(), &mut err)
-}
-
-/// Registered secrets when loadable; else one fixed warning (never the loader's message, which
-/// can quote a config line) and the pattern-only redactor.
-fn redactor_or_pattern(
-    loaded: Result<LoadedSecrets, String>,
-    err: &mut dyn Write,
-) -> SecretRedactor {
-    loaded.map(|l| l.redactor).unwrap_or_else(|_| {
-        let _ = writeln!(err, "chela tasks: could not load registered secrets; registered secrets will not be masked (pattern scrub only)");
-        SecretRedactor::new(&std::collections::HashMap::new())
-    })
 }
 
 /// The cwd scope. An unreadable cwd is an error (never an empty scope) unless `--all-cwd`, which
@@ -1684,14 +1671,19 @@ mod tests {
     #[test]
     fn secrets_warning_prefix() {
         let mut err = Vec::new();
-        let r = redactor_or_pattern(Err("line 3: KEY=raw-config-text".into()), &mut err);
+        let tasks = crate::sessions::SecretsUser::Tasks;
+        let r = crate::sessions::secrets_or_pattern(
+            Err("line 3: KEY=raw-config-text".into()),
+            tasks,
+            &mut err,
+        );
         let err = String::from_utf8(err).unwrap();
         assert!(
             r.is_empty() && err.starts_with("chela tasks: ") && !err.contains("raw-config-text"),
             "{err}"
         );
         assert!(
-            err.contains("registered secrets will not be masked"),
+            err.contains("could not load registered secrets; continuing with pattern scrub"),
             "{err}"
         );
     }
