@@ -664,7 +664,7 @@ about how commands are treated:
   this session and whether they run confined, as the policy this run resolved decides it, so a
   client does not rebuild the rule from the three keys below. `off` means the policy refuses
   commands (credentials are available and no sandbox is active) and no override lifts that.
-  Other layers (a hook, a tier, an approval prompt) can still refuse or ask for a call. Left
+  Under `--approval-channel` no override lifts the refusal, so it reads `off` there, as the startup notice says. Other layers (a hook, a tier, an approval prompt) can still refuse or ask for a call. Left
   out when not known.
 - `policy`: the policy the run resolved, `headless` or `allow-all`. It is not always the
   `--policy` you typed: with none typed, a run that finds no credential resolves to `allow-all`.

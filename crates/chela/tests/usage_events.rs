@@ -2285,6 +2285,25 @@ fn process_start_reports_a_bash_override() {
     assert_eq!(start["policy"], "headless", "{start}");
 }
 
+/// chela#510: under `--approval-channel` no override lifts the refusal, so `bash` is `off`
+/// like the startup notice says. Linux only: the channel is refused elsewhere.
+#[cfg(target_os = "linux")]
+#[test]
+fn process_start_bash_is_off_under_the_approval_channel_with_an_override() {
+    let over = Some(("CHELA_POLICY_OVERRIDE", "headless.bash-capability"));
+    let events = idle_session_in(
+        MODEL,
+        Some("ANTHROPIC_API_KEY"),
+        true,
+        &["--approval-channel"],
+        over,
+        "cwd",
+    );
+    let start = start_of(&events);
+    assert_eq!(start["bash"], "off", "{start}");
+    assert_eq!(start["bash_override"], true, "{start}");
+}
+
 /// chela#466: text from definition files, on the wire of a one-shot run. A name with a key shape
 /// (the same patterns as for a description) is not listed; a description is one clean line, redacted
 /// and at most 200 characters; no definition file path or body.

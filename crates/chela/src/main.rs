@@ -5434,16 +5434,16 @@ fn start_name(redactor: &chela_context::redactor::SecretRedactor, name: &str) ->
 fn start_agents(
     registry: Option<&chela_tools::agent_defs::AgentRegistry>,
     redactor: &chela_context::redactor::SecretRedactor,
+    left: &mut usize,
 ) -> Vec<chela_transport::AgentEntry> {
     let defs = registry
         .into_iter()
         .flat_map(|reg| reg.defs().map(move |def| (reg, def)));
-    let mut left = START_TEXT_BUDGET;
     defs.filter(|(_, def)| start_name(redactor, &def.name))
         .take(200)
         .map(|(reg, def)| chela_transport::AgentEntry {
             name: def.name.clone(),
-            description: start_line_within(redactor, &def.description, &mut left),
+            description: start_line_within(redactor, &def.description, left),
             source: reg.source_of(def),
         })
         .collect()
@@ -5554,14 +5554,18 @@ fn bash_refused(policy_choice: PolicyChoice, ctx: &PolicyContext) -> bool {
 
 /// chela#510: `process_start.bash`: `off` when the policy refuses commands and no override
 /// names that rule, else `confined` or `unconfined` by the same `confinement_active` the policy
-/// was given. Computed from the decision itself, so a client never rebuilds the rule.
+/// was given. Computed from the decision itself, so a client never rebuilds the rule. Under
+/// `--approval-channel` no override lifts the refusal (a denial from any layer stays a denial on
+/// the approval path), the same as `bash_unavailable_notice` says, so the fact and the notice
+/// cannot disagree.
 fn bash_fact(
     policy_choice: PolicyChoice,
     ctx: &PolicyContext,
     override_named: bool,
+    approval_channel: bool,
 ) -> &'static str {
     match (
-        bash_refused(policy_choice, ctx) && !override_named,
+        bash_refused(policy_choice, ctx) && !(override_named && !approval_channel),
         ctx.confinement_active,
     ) {
         (true, _) => "off",
@@ -7065,14 +7069,19 @@ fn build_runtime_with_emitter(
         agents: start_agents(
             agent_tool_offered.then_some(&agent_registry),
             &secret_redactor,
+            &mut text_left,
         ),
         policy: Some(policy_flag(policy_choice)),
         confinement_active: Some(policy_context.confinement_active),
         bash_override: override_named,
-        bash: options
-            .hermetic
-            .is_none()
-            .then(|| bash_fact(policy_choice, &policy_context, override_named)),
+        bash: options.hermetic.is_none().then(|| {
+            bash_fact(
+                policy_choice,
+                &policy_context,
+                override_named,
+                options.approval_channel,
+            )
+        }),
     };
     // A duplicate can be present without contributing any text of its own.
     let instructions = if layers
@@ -26331,7 +26340,11 @@ mod start_facts_tests {
         }
         write(&home, "d.md", "helper.v2", "from the user folder");
         let reg = AgentRegistry::discover(&cwd, Some(&home));
-        let agents = start_agents(Some(&reg), &redactor(secret));
+        let agents = start_agents(
+            Some(&reg),
+            &redactor(secret),
+            &mut crate::START_TEXT_BUDGET.clone(),
+        );
         let rows: Vec<_> = agents.iter().map(|a| (a.name.as_str(), a.source)).collect();
         assert_eq!(
             rows,
@@ -26366,7 +26379,12 @@ mod start_facts_tests {
             assert!(!ok(&name), "{name}");
         }
         // The `agent` tool is not offered: nothing is listed.
-        assert!(start_agents(None, &redactor(secret)).is_empty());
+        assert!(start_agents(
+            None,
+            &redactor(secret),
+            &mut crate::START_TEXT_BUDGET.clone()
+        )
+        .is_empty());
     }
 
     #[test]
@@ -26379,7 +26397,11 @@ mod start_facts_tests {
             std::fs::write(dir.join(format!("{i}.md")), text).expect("write");
         }
         let reg = AgentRegistry::discover(root.path(), None);
-        let agents = start_agents(Some(&reg), &redactor("unused-secret-value-0123456789"));
+        let agents = start_agents(
+            Some(&reg),
+            &redactor("unused-secret-value-0123456789"),
+            &mut crate::START_TEXT_BUDGET.clone(),
+        );
         assert_eq!(agents.len(), 200);
         assert!(agents.windows(2).all(|pair| pair[0].name < pair[1].name));
     }
@@ -28939,11 +28961,17 @@ mod p42_tests {
             confinement_active,
             ..PolicyContext::default()
         };
-        let fact = |choice, ctx: &PolicyContext, over| bash_fact(choice, ctx, over);
+        let fact = |choice, ctx: &PolicyContext, over| bash_fact(choice, ctx, over, false);
         let head = PolicyChoice::Headless;
         assert_eq!(fact(head, &ctx(true, false), false), "off");
         assert_eq!(fact(head, &ctx(true, false), true), "unconfined");
         assert_eq!(fact(head, &ctx(true, true), false), "confined");
+        // The approval path applies no override: the fact says what the notice says.
+        let approval = |ctx: &PolicyContext, over| bash_fact(head, ctx, over, true);
+        assert_eq!(approval(&ctx(true, false), true), "off");
+        assert_eq!(approval(&ctx(true, false), false), "off");
+        assert_eq!(approval(&ctx(true, true), true), "confined");
+        assert_eq!(approval(&ctx(false, false), true), "unconfined");
         assert_eq!(fact(head, &ctx(false, false), false), "unconfined");
         assert_eq!(
             fact(PolicyChoice::AllowAll, &ctx(true, false), false),
@@ -29024,6 +29052,56 @@ mod p42_tests {
 
     fn shown(redactor: &SecretRedactor, text: &str) -> String {
         error_message_shown(redactor.redact_for_display(text), Some(redactor))
+    }
+
+    /// chela#512: agents and skills draw on one budget, so the total stays 2 MB.
+    #[test]
+    fn agents_share_the_description_budget() {
+        let root = tempfile::tempdir().expect("scratch");
+        let cwd = root.path().canonicalize().expect("resolve");
+        let dir = cwd.join(".claude/agents");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("a.md"),
+            "---\nname: reviewer\ndescription: a short one\n---\nB\n",
+        )
+        .expect("write");
+        let reg = chela_tools::agent_defs::AgentRegistry::discover(&cwd, None);
+        let described = |mut left: usize| {
+            let agents = start_agents(Some(&reg), &plain(), &mut left);
+            agents
+                .iter()
+                .find(|a| a.name == "reviewer")
+                .map(|a| (a.description.clone(), left))
+        };
+        let (text, left) = described(100_000).expect("listed");
+        // The built-in agents' lines and this one draw on the same count.
+        assert!(
+            text == "a short one" && left < 100_000 - 11,
+            "{text} {left}"
+        );
+        assert_eq!(described(5), Some((String::new(), 5)));
+    }
+
+    /// chela#541 (6): a joiner in a skill name or description is dropped from the text rows.
+    #[test]
+    fn shown_skills_drop_zero_width_joiners() {
+        let rows = shown_skills(&plain(), &[("x\u{200d}y".into(), "d\u{200c}e".into())]);
+        assert_eq!(rows, [("xy".to_string(), "de".to_string())]);
+    }
+
+    /// chela#541 (13): a body that begins with a dash is a body, an empty one is not.
+    #[test]
+    fn the_empty_body_rule_reads_the_body_after_the_colon() {
+        let r = plain();
+        assert_eq!(
+            shown(&r, "api returned 500 Internal Server Error:  — authentication failed on m"),
+            "api returned 500 Internal Server Error — the provider sent no message — authentication failed on m"
+        );
+        assert_eq!(
+            shown(&r, "api returned 500 X: real body"),
+            "api returned 500 X: real body"
+        );
     }
 
     /// chela#541 (13): fixed words for a status without a name and for an empty body.
