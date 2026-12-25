@@ -203,11 +203,25 @@ impl MailboxSender {
 
 /// A permanent fault's model-facing text, per kind (chela#129) — never a path, a body or an
 /// OS string. Only a missing store reads as the parent being unreachable.
+///
+/// Both matches are exhaustive (chela#162 144.L2): a new `MailError` variant or store kind
+/// must be routed here. `Clock` (either layer) is transient, so [`MailboxSender::fault`]
+/// answers it with the retry hint before this runs; it keeps its own text all the same.
+/// `Locked` is reachable: a busy `Open` or `WalSwitch` is not transient.
 fn permanent_fault_text(e: &MailError) -> &'static str {
     use chela_context::store::StoreErrorKind as K;
     let kind = match e {
         MailError::Open { source, .. } | MailError::Store(source) => source.kind(),
-        _ => K::Store,
+        MailError::Clock(_) => K::Clock,
+        // A rule, not a store fault: the generic write failure if one ever reaches `fault`.
+        MailError::UnknownRecipient
+        | MailError::InvalidMessage(_)
+        | MailError::DedupeConflict { .. }
+        | MailError::RateLimited { .. }
+        | MailError::MailboxFull
+        | MailError::NotFound
+        | MailError::AlreadyTerminal { .. }
+        | MailError::NotOwner => K::Store,
     };
     match kind {
         K::MissingDb => UNREACHABLE,
@@ -242,7 +256,13 @@ fn model_error(e: &MailError) -> Option<String> {
         MailError::DedupeConflict { .. } => {
             "msg_send: this key was already used with a different body".into()
         }
-        _ => return None,
+        MailError::UnknownRecipient
+        | MailError::NotFound
+        | MailError::AlreadyTerminal { .. }
+        | MailError::NotOwner
+        | MailError::Open { .. }
+        | MailError::Clock(_)
+        | MailError::Store(_) => return None,
     })
 }
 
@@ -528,10 +548,11 @@ mod tests {
         }
     }
 
-    /// chela#162 item 144.5e: `MailError` is `#[non_exhaustive]` in another crate, so both
-    /// matches keep a required wildcard; a rule that is not a store fault (or a variant added
-    /// later) reads as the generic write failure if it reaches `fault`, and only the four model
-    /// rules reach the model.
+    /// chela#162 items 144.5e / 144.L2: both matches name every `MailError` variant (no
+    /// wildcard, so a new variant must be routed); a rule that is not a store fault reads as
+    /// the generic write failure if it reaches `fault`, and only the four model rules reach
+    /// the model. `Clock` never reaches the per-kind text through `fault` (it is transient),
+    /// while `Locked` does: a busy `Open` or WAL switch is not transient.
     #[test]
     fn non_store_errors_take_the_generic_text_and_only_model_rules_reach_the_model() {
         let dir = tempfile::tempdir().unwrap();
@@ -550,6 +571,21 @@ mod tests {
             MailError::NotOwner,
         ] {
             assert_eq!(s.fault(&e, true).to_string(), generic, "{e}");
+        }
+        assert_eq!(
+            permanent_fault_text(&MailError::Clock("x")),
+            "msg_send: the mailbox clock could not be read"
+        );
+        let busy = || rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(5), None);
+        for e in [
+            chela_context::store::StoreError::WalSwitch(busy()),
+            chela_context::store::StoreError::Open {
+                sql: busy(),
+                gone: false,
+            },
+        ] {
+            let text = s.fault(&MailError::Store(e), true).to_string();
+            assert_eq!(text, "msg_send: the mailbox store is locked");
         }
         assert!(model_error(&MailError::InvalidMessage("body")).is_some());
         assert!(model_error(&MailError::RateLimited { retry_after_ms: 1 }).is_some());

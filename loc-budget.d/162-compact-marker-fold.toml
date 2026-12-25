@@ -1,0 +1,3 @@
+# chela#162 item 488-M2 (E1): the forged compact instruction marker is matched on a folded skeleton (case, whitespace, control, Cf and invisible fillers, full-width colon) with a fixed sliding window. Measured with scripts/loc-gate.sh on base a5dba47d plus H1 and this change: chela-kernel 22122 to 22200.
+[budgets]
+chela-kernel = 78

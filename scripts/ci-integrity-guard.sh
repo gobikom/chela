@@ -56,6 +56,13 @@ CI_PREFIX='.github/workflows/'
 # Directory prefixes: anything at any depth below, and the bare directory itself (a symlink
 # swap of the whole directory shows up as the bare path).
 GUARDED_DIRS=("$CI_PREFIX" patches.d/)
+# #164 r550 I1: what cargo and rustup read as configuration, at any depth (cargo reads
+# `.cargo/config` and `.cargo/config.toml` in the cwd and every parent; rustup reads
+# rust-toolchain / rust-toolchain.toml the same way). A PR-added `[alias] fmt = ["run", ...]`
+# makes `cargo fmt` build and run PR code; a `build.rustc-wrapper` does the same for builds.
+# Any path with a `.cargo` component, or whose last component is one of GUARDED_BASENAMES.
+GUARDED_COMPONENTS=(.cargo)
+GUARDED_BASENAMES=(rust-toolchain rust-toolchain.toml)
 LABEL='ci-change'
 GUARDED_FILES=(
   ci/test-gates-wired.sh
@@ -129,6 +136,12 @@ GUARDED_FILES=(
   # #164 round 2 (A-M3, B-L4): one level down, what two of those guarded tests run or test.
   ci/stub-chela-orchestrate.sh
   scripts/bench-branch-check.sh
+  # #164 r501.2: the review routing for .github/** (routing only today, see the file). GitHub reads
+  # the first of .github/, the root and docs/, so a PR could add a root or docs/ copy once the
+  # .github/ one is gone; all three names are guarded.
+  .github/CODEOWNERS
+  CODEOWNERS
+  docs/CODEOWNERS
 )
 # fold_path <path>: sets FOLDED to the path with ASCII A-Z folded to a-z (LC_ALL=C above makes
 # `,,` ASCII-only). A default macOS or Windows checkout is case-insensitive, so `Tools/local-gates.sh`
@@ -158,13 +171,20 @@ fold_guarded_files() {
 }
 fold_guarded_files
 # is_guarded <path>: an alias name (is_alias_name), under a GUARDED_DIRS prefix (or the bare
-# directory), or one of GUARDED_FILES matched whole — the last two compared case-folded.
+# directory), a GUARDED_COMPONENTS component or GUARDED_BASENAMES name at any depth, or one of
+# GUARDED_FILES matched whole; all but the alias rule compare case-folded.
 is_guarded() {
   local g d
   is_alias_name "$1" && return 0
   fold_path "$1"
   for d in "${GUARDED_DIRS[@]}"; do
     case "$FOLDED" in "$d"?* | "${d%/}") return 0 ;; esac
+  done
+  for d in "${GUARDED_COMPONENTS[@]}"; do
+    case "/$FOLDED/" in */"$d"/*) return 0 ;; esac
+  done
+  for d in "${GUARDED_BASENAMES[@]}"; do
+    case "/$FOLDED" in */"$d") return 0 ;; esac
   done
   for g in "${FOLDED_FILES[@]}"; do [ "$FOLDED" = "$g" ] && return 0; done
   return 1

@@ -889,10 +889,19 @@ The directory you invoke chela from is read once, at the start. If it cannot be 
 resolved (deleted, not a directory, a parent without permission), `search` and `show` exit 1
 with `cannot read the current directory: <kind>` or `cannot resolve the current directory:
 <kind>` before any hit is examined; `--all-cwd` does not use it. A hit whose stored directory
-cannot be read is skipped, never an error: stderr gets one line with the count and the error
-kinds (never a path), and stdout's last line reads `N hits (M skipped)`. When `--limit` stops
-the search while rows remain unexamined, both say `at least M`. A store that cannot be read
-exits 1 with `could not read the session store`, not `invalid search query`.
+cannot be read is skipped: stderr gets one line with the count and the error kinds (never a
+path), and stdout's last line reads `N hits (M skipped)`. When every hit was skipped, `search`
+exits 1. When `--limit` stops the search while rows remain unexamined, both say `at least M`.
+A store that cannot be read exits 1 with `could not read the session store`, not `invalid
+search query`.
+
+A session whose stored directory no longer exists is never in this directory, so the default
+view does not list it. `search` instead prints one stderr line, `N session(s) with a missing
+directory are hidden from this view; use --all-cwd to see them` (`at least N` when `--limit` stops
+the search with rows unexamined), and `show <id>` of such a
+session exits 1 with `session directory missing (use --all-cwd)`. With `--all-cwd`, `search`
+lists it with `(dir missing)` after its id and the last line reads `N hits (M dir missing)`;
+`show` prints `--- (dir missing) ---` before its messages.
 
 ภาษาไทย — `chela sessions` ค้นเซสชันเก่าผ่านดัชนี FTS5 ที่มีอยู่แล้วบน
 `messages.plain_text` โดยเปิดฐานข้อมูลแบบอ่านอย่างเดียว และไม่สร้างเซสชัน ไฟล์ล็อก
@@ -914,9 +923,16 @@ chela sessions show <id> [--all-cwd] [--full]
 ไม่มีสิทธิ์ในไดเรกทอรีแม่) `search` และ `show` จบด้วยรหัส 1 พร้อม `cannot read the current directory: <kind>`
 หรือ `cannot resolve the current directory: <kind>` ก่อนตรวจผลใด ๆ (`--all-cwd` ไม่ใช้ค่านี้) ผลที่อ่าน
 ไดเรกทอรีที่บันทึกไว้ไม่ได้จะถูกข้ามและนับ: stderr หนึ่งบรรทัดบอกจำนวนและชนิดข้อผิดพลาด (ไม่พิมพ์ path)
-และบรรทัดสุดท้ายของ stdout เป็น `N hits (M skipped)` ถ้า `--limit` หยุดการค้นขณะยังมีแถวที่ไม่ได้ตรวจ
+และบรรทัดสุดท้ายของ stdout เป็น `N hits (M skipped)` ถ้าทุกผลถูกข้าม `search` จบด้วยรหัส 1
+ถ้า `--limit` หยุดการค้นขณะยังมีแถวที่ไม่ได้ตรวจ
 จะบอก `at least M` ฐานข้อมูลที่อ่านไม่ได้จบด้วยรหัส 1 พร้อม `could not read the session store`
 ไม่ใช่ `invalid search query`
+
+เซสชันที่ไดเรกทอรีที่บันทึกไว้ไม่มีอยู่แล้วไม่มีทางเป็นไดเรกทอรีนี้ มุมมองค่าเริ่มต้นจึงไม่แสดง `search`
+พิมพ์ stderr หนึ่งบรรทัดแทน `N session(s) with a missing directory are hidden from this view; use
+--all-cwd to see them` (เป็น `at least N` เมื่อ `--limit` หยุดการค้นขณะยังมีแถวที่ไม่ได้ตรวจ) และ `show <id>` ของเซสชันแบบนี้จบด้วยรหัส 1 พร้อม `session directory missing
+(use --all-cwd)` เมื่อใส่ `--all-cwd` `search` แสดงเซสชันนั้นโดยมี `(dir missing)` ต่อท้าย id และบรรทัด
+สุดท้ายเป็น `N hits (M dir missing)` ส่วน `show` พิมพ์ `--- (dir missing) ---` ก่อนข้อความ
 
 ## Task ledger view
 
@@ -940,7 +956,8 @@ fixed list of fields of that one ledger row, each string through the redactor, a
 else of the payload; a field that is missing or not text is `null`. `approvable` is what
 `tasks approve` itself would answer, so a command the redactor would change is shown changed,
 with `approvable: false` and no digest. A store without a
-ledger prints `no task ledger in <path>`: exit 0 for `list` (`[]` with `--json`), 1 for `show`.
+ledger prints `no task ledger in <path>` on stderr: exit 0 for `list` (which also prints `no task ledger`
+on stdout in text mode, `[]` with `--json`), 1 for `show`.
 Any other failure (unreadable cwd, half-present ledger, a read or write error) exits non-zero
 with the failing step and its redacted cause on stderr.
 
@@ -1008,8 +1025,8 @@ between cannot turn it into a forced cancel; the loser of a concurrent double ca
 ภาษาไทย — `chela tasks list` และ `show` อ่าน task ledger ใน `sessions.db` แบบอ่านอย่างเดียว (ไม่สร้าง ไม่เขียน
 ไม่ล็อก) `list` แสดงงานละบรรทัด ใหม่สุดก่อน (ค่าเริ่มต้น 50) `show` เพิ่ม spec ผลลัพธ์ และ event
 เห็นเฉพาะงานที่ส่งจากไดเรกทอรีนี้เว้นแต่ใส่ `--all-cwd` ไม่พิมพ์ lease token หรือ payload ของ event
-และทุกข้อความผ่านตัวกรองแสดงผล ถ้ายังไม่มี ledger จะพิมพ์ `no task ledger in <path>` แล้วจบด้วย
-รหัส 0 สำหรับ `list` และ 1 สำหรับ `show` ความล้มเหลวอื่น (อ่าน cwd ไม่ได้, ledger ไม่ครบ, อ่าน/เขียนผิดพลาด)
+และทุกข้อความผ่านตัวกรองแสดงผล ถ้ายังไม่มี ledger จะพิมพ์ `no task ledger in <path>` ทาง stderr แล้วจบด้วย
+รหัส 0 สำหรับ `list` (โหมดข้อความพิมพ์ `no task ledger` ทาง stdout ด้วย) และ 1 สำหรับ `show` ความล้มเหลวอื่น (อ่าน cwd ไม่ได้, ledger ไม่ครบ, อ่าน/เขียนผิดพลาด)
 จบด้วยรหัสไม่เป็นศูนย์ และพิมพ์ขั้นตอนที่ล้มเหลวพร้อมสาเหตุ (ผ่านตัวกรอง) ทาง stderr
 ส่วน `approve`/`deny` เปิด store แบบอ่าน-เขียน (ไม่สร้าง schema) เขียนหนึ่ง human `gate_decision` event
 กับหนึ่ง transition `blocked` เป็น `queued` โดยมีขอบเขต cwd เดียวกับ `show` เว้นแต่ใส่ `--all-cwd`
