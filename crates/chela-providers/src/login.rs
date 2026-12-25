@@ -811,9 +811,11 @@ mod tests {
         Instant::now() + Duration::from_secs(30)
     }
 
-    /// Sends one callback request and waits for the first byte of the answer. A connect,
-    /// write or read that fails is tried again until `deadline`, and then panics with the
-    /// last error: one failed write must not leave the wait without its callback.
+    /// Sends a callback request at least once and waits for the first byte of the answer.
+    /// A connect, write or read that fails is tried again until `deadline`, and then panics
+    /// with the last error: one failed write must not leave the wait without its callback.
+    /// A retry after a request that did arrive delivers it a second time. Each request goes
+    /// out in one write, because the server takes it with a single read.
     fn send_callback(port: u16, target: &str, deadline: Instant) {
         let address = ([127, 0, 0, 1], port).into();
         loop {
@@ -826,7 +828,8 @@ mod tests {
                 };
                 let mut stream = TcpStream::connect_timeout(&address, remaining()?)?;
                 stream.set_write_timeout(Some(remaining()?))?;
-                write!(stream, "GET {target} HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n")?;
+                let request = format!("GET {target} HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
+                stream.write_all(request.as_bytes())?;
                 stream.set_read_timeout(Some(remaining()?))?;
                 let mut response = [0];
                 stream.read_exact(&mut response)
