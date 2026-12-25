@@ -801,6 +801,59 @@ fn text_mode_skills_rows_are_the_cleaned_rows_of_the_stream_json_reply() {
     );
 }
 
+/// chela#541: the `[skills] discovered` line a session writes to stderr when it starts names
+/// each skill as `/skills` does: no control, bidi or zero-width character of a skill file's
+/// name reaches the terminal, a line break in a name starts no line, and a name shaped like
+/// a key is not written. Plain names are the line they always were.
+#[test]
+fn session_start_names_the_discovered_skills_as_clean_lines_on_stderr() {
+    const RAW: [char; 10] = [
+        '\u{1b}', '\u{7}', '\r', '\u{7f}', '\u{8}', '\u{9b}', '\u{85}', '\u{202e}', '\u{200b}',
+        '\u{feff}',
+    ];
+    let key = format!("sk-ant-api03-{}", "aB3dE6gH9".repeat(11));
+    let start = |names: &[&str], format: &str| -> String {
+        let mut repl = Repl::prepared(&[], format, |cwd| {
+            let commands = cwd.join(".claude/commands");
+            fs::create_dir_all(&commands).unwrap();
+            for name in names {
+                let body = "---\ndescription: a skill\n---\nDo the thing.\n";
+                fs::write(commands.join(format!("{name}.md")), body).unwrap();
+            }
+        });
+        repl.say("/skills zz-the-last-line");
+        repl.wait_for("zz-the-last-line");
+        fs::read_to_string(repl.p("repl.err")).unwrap()
+    };
+    let hostile = [
+        "plain",
+        "osc\u{1b}]0;title\u{7}esc\u{1b}[2Jx",
+        "over\rwrite\u{7f}del\u{8}back",
+        "c1\u{9b}2J\u{85}next",
+        "bidi\u{202e}gpj\u{200b}zero\u{feff}bom",
+        "forged\n[skills] discovered 99 skills: line",
+        key.as_str(),
+    ];
+    for format in ["text", "stream-json"] {
+        let err = start(&hostile, format);
+        assert!(!err.contains(RAW), "{format}: {err:?}");
+        assert!(!err.contains(&key), "{format}: {err:?}");
+        let lines: Vec<&str> = err.lines().filter(|l| l.contains("discovered")).collect();
+        assert_eq!(lines.len(), 1, "{format}: {err:?}");
+        let (head, tail) = (
+            "[skills] discovered 7 skills: bidi",
+            ", plain, [REDACTED:api-key]",
+        );
+        assert!(
+            lines[0].starts_with(head) && lines[0].ends_with(tail),
+            "{format}: {err:?}"
+        );
+        let err = start(&["plain", "name:spaced", "ไทย-skill"], format);
+        let line = "[skills] discovered 3 skills: name:spaced, plain, ไทย-skill\n";
+        assert!(err.contains(line), "{format}: {err:?}");
+    }
+}
+
 /// chela#541: the `Policy` row of the text `/status`, and the policy the banner names, are
 /// the engine the run resolved: the row the stream-json reply has for the same options.
 #[test]

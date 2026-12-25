@@ -6634,11 +6634,12 @@ fn build_runtime_with_emitter(
     } = resolve_tools(&options, &cwd, is_agent_model, &secret_redactor);
     // chela#347 (AC11) / chela#625: see resolve_tools.
     if !is_agent_model && !skill_registry.is_empty() {
-        let names = skill_registry.skill_names().join(", ");
-        eprintln!(
-            "[skills] discovered {} skills: {names}",
-            skill_registry.len()
-        );
+        // chela#541: a name comes from a skill file; the terminal gets its clean, redacted line.
+        let names = skill_registry.skill_names();
+        let clean = |n: &&str| secret_redactor.one_line_safe(n);
+        let shown = names.iter().map(clean).collect::<Vec<_>>().join(", ");
+        eprintln!("[skills] discovered {} skills: {shown}", names.len());
+        let names = names.join(", ");
         system_prompt.push(format!(
             "\nWhen user input starts with /<skill-name> (e.g. /recap), invoke the \
              skill tool with {{ \"skill\": \"<skill-name>\", \"args\": \"<rest of input>\" }} \
