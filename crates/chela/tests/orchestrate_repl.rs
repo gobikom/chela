@@ -732,6 +732,76 @@ fn text_mode_status_bg_skills_and_model_write_no_events() {
     );
 }
 
+/// chela#541 (14): `/status <text>` and `/bg <text>` are the command, with a note that the text
+/// is ignored, in both formats; neither reaches the model.
+#[test]
+fn status_and_bg_with_text_are_the_command_not_a_turn() {
+    let mut repl = Repl::in_format(&["--policy", "allow-all"], "stream-json");
+    for line in ["/status please", "/bg now", "/skills zz-the-last-line"] {
+        repl.say(line);
+    }
+    let text = repl.wait_for("zz-the-last-line");
+    let out = fs::read_to_string(repl.p("repl.out")).unwrap();
+    let replies = replies(&out);
+    let commands: Vec<&str> = replies.iter().map(|(c, _)| c.as_str()).collect();
+    assert_eq!(commands, ["status", "bg", "skills"], "{text}");
+    assert_eq!(
+        replies[0].1[0],
+        "/status takes no arguments; the text after it is ignored."
+    );
+    assert_eq!(replies[0].1[1], "Status");
+    assert_eq!(
+        replies[1].1[0],
+        "/bg takes no arguments; the text after it is ignored."
+    );
+    assert!(
+        replies[1].1[1].starts_with("Background"),
+        "{:?}",
+        replies[1].1
+    );
+    assert!(
+        !out.contains("\"task_start\""),
+        "a turn was started:\n{out}"
+    );
+    let mut repl = Repl::new(&[]);
+    repl.say("/status please");
+    repl.say("/bg now");
+    repl.say("/skills zz-the-last-line");
+    let text = repl.wait_for("zz-the-last-line");
+    assert!(
+        text.contains("/status takes no arguments") && text.contains("/bg takes no arguments"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Model") && text.contains("Background: nothing running"),
+        "{text}"
+    );
+}
+
+/// chela#512: `process_start` lists at most 200 skills; `skill_count` is the whole count.
+#[test]
+fn process_start_lists_at_most_200_skills() {
+    let mut repl = Repl::prepared(&["--policy", "allow-all"], "stream-json", |cwd| {
+        let commands = cwd.join(".claude/commands");
+        fs::create_dir_all(&commands).unwrap();
+        for i in 0..250 {
+            let body = format!("---\ndescription: skill {i}\n---\nDo it.\n");
+            fs::write(commands.join(format!("s{i:03}.md")), body).unwrap();
+        }
+    });
+    repl.say("/skills zz-the-last-line");
+    repl.wait_for("zz-the-last-line");
+    let out = fs::read_to_string(repl.p("repl.out")).unwrap();
+    let start: serde_json::Value = out
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .find(|v: &serde_json::Value| v["type"] == "process_start")
+        .expect("process_start");
+    assert_eq!(start["skill_count"], 250, "{start}");
+    assert_eq!(start["skills"].as_array().unwrap().len(), 200, "{start}");
+    assert_eq!(start["skills"][199]["name"], "s199");
+}
+
 /// chela#541: the text `/skills` writes a skill file's name and description to the terminal
 /// as the stream-json reply shows them: an escape sequence, a carriage return, a bell, a bidi
 /// override and a zero-width character never reach it, with or without a prefix. A plain

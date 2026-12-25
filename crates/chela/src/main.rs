@@ -5361,31 +5361,108 @@ fn policy_flag(p: PolicyChoice) -> &'static str {
 
 /// chela#466: one line of a description for `process_start`: the first line, redacted whole
 /// as other one-line event text is, and only then cut at 200 characters. A redaction marker
-/// the cut left open, at any length, is dropped.
+/// the cut split (a `[REDACTED:label]` of the whole line whose `]` falls past the cut) is
+/// dropped, at any length; an author-typed `[REDACTED:` that never closes is the author's text
+/// and stays (chela#512).
 fn start_line(redactor: &chela_context::redactor::SecretRedactor, text: &str) -> String {
     let safe = redactor.one_line_safe(text.lines().next().unwrap_or(""));
     let mut line: String = safe.chars().take(200).collect();
     let markers = safe.match_indices("[REDACTED:");
     if let Some((open, _)) = markers.take_while(|(at, _)| *at < line.len()).last() {
-        if !line[open..].contains(']') {
+        // A marker of the whole line: plain label characters, then the `]` past the cut.
+        let rest = &safe[open + "[REDACTED:".len()..];
+        let label = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':');
+        let split = rest
+            .find(']')
+            .is_some_and(|close| close <= 64 && rest[..close].bytes().all(label));
+        if split && !line[open..].contains(']') {
             line.truncate(open);
         }
     }
     line
 }
 
-/// chela#466: a name `process_start` may carry. Fail-closed: a plain shape, no run of more
-/// than 16 letters and digits (every token format has one, whether or not redaction knows
-/// it), and redaction leaves it as it is. Any other name is not listed at all.
+/// chela#512: the `[skills] discovered` stderr line: each name is one clean redacted line (a
+/// name is file-controlled), at most [`SKILLS_STDERR_MAX`] of them, then how many were left out.
+fn skills_stderr_line(
+    redactor: &chela_context::redactor::SecretRedactor,
+    names: &[&str],
+) -> String {
+    let shown: Vec<String> = names
+        .iter()
+        .take(SKILLS_STDERR_MAX)
+        .map(|name| redactor.one_line_safe(&drop_zero_width(name)))
+        .collect();
+    let more = names.len().saturating_sub(SKILLS_STDERR_MAX);
+    let more = if more > 0 {
+        format!(" (+{more} more not shown)")
+    } else {
+        String::new()
+    };
+    format!(
+        "[skills] discovered {} skills: {}{more}",
+        names.len(),
+        shown.join(", ")
+    )
+}
+
+/// chela#541 (6): U+200C and U+200D, the zero-width characters the shared one-line cleaner
+/// leaves; dropped from a skill name or description BEFORE the redactor reads it, so a key a
+/// joiner split is whole again for redaction instead of being joined after it.
+fn drop_zero_width(text: &str) -> String {
+    text.replace(['\u{200c}', '\u{200d}'], "")
+}
+
+/// How many bytes of first-line description text one `process_start` reads in all
+/// (chela#512). Redaction is linear and runs on the WHOLE line (never a cut text), so the cost is
+/// bounded by skipping a description that no longer fits, not by cutting it first: measured in a
+/// release build, 40 lines of 50,000 characters (2 MB) take 0.67 s, against 6.9 s for 350.
+const START_TEXT_BUDGET: usize = 2_000_000;
+
+/// [`start_line`] against what is left of [`START_TEXT_BUDGET`]: a description whose first line
+/// no longer fits is left out (the name is still listed).
+fn start_line_within(
+    redactor: &chela_context::redactor::SecretRedactor,
+    text: &str,
+    left: &mut usize,
+) -> String {
+    let first = text.lines().next().unwrap_or("");
+    if first.len() > *left {
+        return String::new();
+    }
+    *left -= first.len();
+    start_line(redactor, text)
+}
+
+/// The most skills `process_start` lists, and the most names the `[skills]` stderr line shows;
+/// `skill_count` is the whole count (chela#512).
+const START_SKILLS_MAX: usize = 200;
+const SKILLS_STDERR_MAX: usize = 30;
+
+/// chela#466: a name `process_start` may carry. A HEURISTIC, fail-closed: a plain shape, no run
+/// of more than 16 letters and digits (every token format has one, whether or not redaction
+/// knows it), no UUID shape, nothing from a long mixed name (20 or more letters and digits that
+/// hold a digit or a mixed-case run: `sq0atp-`, `dckr_pat_` and key-shaped names with `-` or `_`
+/// break up their runs), and redaction leaves it as it is. Any other name is not listed at all;
+/// the skill or agent itself still works (chela#512).
 fn start_name(redactor: &chela_context::redactor::SecretRedactor, name: &str) -> bool {
     let mut bytes = name.bytes();
     let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.');
+    let runs = || name.split(|c: char| !c.is_ascii_alphanumeric());
+    let alnum = name.bytes().filter(u8::is_ascii_alphanumeric).count();
+    let mixed = |run: &str| {
+        run.bytes().any(|b| b.is_ascii_lowercase()) && run.bytes().any(|b| b.is_ascii_uppercase())
+    };
+    let uuid = name.len() == 36
+        && runs().map(str::len).eq([8, 4, 4, 4, 12])
+        && name.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit());
+    let long_mixed = alnum >= 20 && (name.bytes().any(|b| b.is_ascii_digit()) || runs().any(mixed));
     name.len() <= 64
         && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
         && bytes.all(plain)
-        && name
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .all(|run| run.len() <= 16)
+        && runs().all(|run| run.len() <= 16)
+        && !uuid
+        && !long_mixed
         && redactor.one_line_safe(name) == name
 }
 
@@ -5395,6 +5472,7 @@ fn start_name(redactor: &chela_context::redactor::SecretRedactor, name: &str) ->
 fn start_agents(
     registry: Option<&chela_tools::agent_defs::AgentRegistry>,
     redactor: &chela_context::redactor::SecretRedactor,
+    left: &mut usize,
 ) -> Vec<chela_transport::AgentEntry> {
     let defs = registry
         .into_iter()
@@ -5403,7 +5481,7 @@ fn start_agents(
         .take(200)
         .map(|(reg, def)| chela_transport::AgentEntry {
             name: def.name.clone(),
-            description: start_line(redactor, &def.description),
+            description: start_line_within(redactor, &def.description, left),
             source: reg.source_of(def),
         })
         .collect()
@@ -5503,6 +5581,37 @@ fn bash_deny_override_named(config: &chela_policy::ConfigOverrides, human: Optio
     config.reason_for(id).is_some() || human.map(str::trim) == Some(id)
 }
 
+/// chela#510: the one place that asks the selected policy whether it turns commands off
+/// (`headless.bash-capability`) on the context this run measured.
+fn bash_refused(policy_choice: PolicyChoice, ctx: &PolicyContext) -> bool {
+    let probe = serde_json::json!({"command": "true"});
+    let decision = selected_policy(policy_choice).check("bash", &probe, Some(ctx));
+    matches!(decision, chela_policy::PolicyDecision::DenyTerminal { policy_id, .. }
+        if policy_id == "headless.bash-capability")
+}
+
+/// chela#510: `process_start.bash`: `off` when the policy refuses commands and no override
+/// names that rule, else `confined` or `unconfined` by the same `confinement_active` the policy
+/// was given. Computed from the decision itself, so a client never rebuilds the rule. Under
+/// `--approval-channel` no override lifts the refusal (a denial from any layer stays a denial on
+/// the approval path), the same as `bash_unavailable_notice` says, so the fact and the notice
+/// cannot disagree.
+fn bash_fact(
+    policy_choice: PolicyChoice,
+    ctx: &PolicyContext,
+    override_named: bool,
+    approval_channel: bool,
+) -> &'static str {
+    match (
+        bash_refused(policy_choice, ctx) && !(override_named && !approval_channel),
+        ctx.confinement_active,
+    ) {
+        (true, _) => "off",
+        (false, true) => "confined",
+        (false, false) => "unconfined",
+    }
+}
+
 const BASH_OFF: &str = "commands (bash) are off in this session: credentials are available (on \
     disk or in the environment) and no sandbox is active.";
 const BASH_OVERRIDDEN: &str = "a policy override is set for the rule that turns commands (bash) \
@@ -5526,10 +5635,7 @@ fn bash_unavailable_notice(
     if !(approval_channel || chat.is_some()) {
         return None;
     }
-    let probe = serde_json::json!({"command": "true"});
-    let decision = selected_policy(policy_choice).check("bash", &probe, Some(ctx));
-    let refused = matches!(decision, chela_policy::PolicyDecision::DenyTerminal { policy_id, .. }
-        if policy_id == "headless.bash-capability");
+    let refused = bash_refused(policy_choice, ctx);
     let inactive = "--sandbox was requested but confinement is not active";
     let ww = "--sandbox workspace-write";
     let note = sandbox_note.filter(|note| !note.is_empty());
@@ -6672,12 +6778,11 @@ fn build_runtime_with_emitter(
     } = resolve_tools(&options, &cwd, is_agent_model, &secret_redactor);
     // chela#347 (AC11) / chela#625: see resolve_tools.
     if !is_agent_model && !skill_registry.is_empty() {
-        // chela#541: a name comes from a skill file; the terminal gets its clean, redacted line.
-        let names = skill_registry.skill_names();
-        let clean = |n: &&str| secret_redactor.one_line_safe(n);
-        let shown = names.iter().map(clean).collect::<Vec<_>>().join(", ");
-        eprintln!("[skills] discovered {} skills: {shown}", names.len());
-        let names = names.join(", ");
+        let names = skill_registry.skill_names().join(", ");
+        eprintln!(
+            "{}",
+            skills_stderr_line(&secret_redactor, &skill_registry.skill_names())
+        );
         system_prompt.push(format!(
             "\nWhen user input starts with /<skill-name> (e.g. /recap), invoke the \
              skill tool with {{ \"skill\": \"<skill-name>\", \"args\": \"<rest of input>\" }} \
@@ -6983,27 +7088,39 @@ fn build_runtime_with_emitter(
     // Capture summaries + file paths before the registry is moved into the executor.
     let skill_summaries = skill_registry.summaries();
     let (skill_count, entries) = skill_registry.listing();
+    let mut text_left = START_TEXT_BUDGET;
     let skills = entries
         .into_iter()
         .filter(|(name, _)| start_name(&secret_redactor, name))
+        .take(START_SKILLS_MAX)
         .map(|(name, source)| chela_transport::SkillEntry {
-            description: start_line(
+            description: start_line_within(
                 &secret_redactor,
                 skill_registry.get(&name).map_or("", |s| &s.description),
+                &mut text_left,
             ),
             name,
             source: source.as_str().into(),
         })
         .collect();
     // chela#466, chela#480: taken from the state the run uses (never measured again here).
-    let start_facts = chela_transport::StartFacts {
+    let mut start_facts = chela_transport::StartFacts {
         agents: start_agents(
             agent_tool_offered.then_some(&agent_registry),
             &secret_redactor,
+            &mut text_left,
         ),
         policy: Some(policy_flag(policy_choice)),
         confinement_active: Some(policy_context.confinement_active),
         bash_override: override_named,
+        bash: options.hermetic.is_none().then(|| {
+            bash_fact(
+                policy_choice,
+                &policy_context,
+                override_named,
+                options.approval_channel,
+            )
+        }),
     };
     // A duplicate can be present without contributing any text of its own.
     let instructions = if layers
@@ -7517,6 +7634,8 @@ fn build_runtime_with_emitter(
                         };
                         eprintln!("[agents] WARNING: agent tool unavailable, every spawn would be refused: {} {hint}", secret_redactor.one_line_safe(&why.to_string()));
                     }
+                    // chela#512: no agent can be spawned, so none is listed.
+                    start_facts.agents.clear();
                     executor.with_subagents_unavailable(model_facing_probe_reason(&why))
                 }
             }
@@ -10089,7 +10208,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         let reply = |command: &str, text: &str| {
             orchestrate_repl::say(&secret_redactor, Some(&emitter), command, text);
         };
-        if trimmed == "/status" {
+        let status_note = no_argument_note(trimmed, "/status");
+        if trimmed == "/status" || status_note.is_some() {
+            if let (Some(note), Some(renderer)) = (&status_note, &text_renderer) {
+                lock_renderer(renderer).write_line(note);
+            }
             if let Some(ref renderer) = text_renderer {
                 session_spend(&mut lock_renderer(renderer), usage_ledger.process());
                 lock_renderer(renderer).render_status();
@@ -10104,16 +10227,23 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     skills: skill_summaries.len(),
                     mcp_servers: mcp_server_count,
                 };
-                reply("status", &status_reply(&facts));
+                let text = status_reply(&facts);
+                let note = status_note.map_or(String::new(), |note| format!("{note}\n"));
+                reply("status", &format!("{note}{text}"));
             }
             continue;
         }
-        if trimmed == "/bg" {
+        let bg_note = no_argument_note(trimmed, "/bg");
+        if trimmed == "/bg" || bg_note.is_some() {
             if let Some(ref renderer) = text_renderer {
+                if let Some(note) = &bg_note {
+                    lock_renderer(renderer).write_line(note);
+                }
                 lock_renderer(renderer).render_bg_list();
                 lock_renderer(renderer).render_prompt_block();
             } else {
-                reply("bg", &bg_reply(&background_view));
+                let note = bg_note.map_or(String::new(), |note| format!("{note}\n"));
+                reply("bg", &format!("{note}{}", bg_reply(&background_view)));
             }
             continue;
         }
@@ -10980,6 +11110,8 @@ fn input_kind(
                 .is_some_and(|p| !t.contains('\n') && !p.trim().is_empty());
             if matches!(t, "/status" | "/bg" | "/skills" | "/")
                 || skills_prefix
+                || no_argument_note(t, "/status").is_some()
+                || no_argument_note(t, "/bg").is_some()
                 || (proactive && proactive_arg(t).is_some())
                 || (unattended && proposals::proposals_arg(t).is_some())
                 || orchestrate_repl::command_line(t, false).is_some()
@@ -11237,8 +11369,18 @@ fn shown_skills(
     redactor: &chela_context::redactor::SecretRedactor,
     skills: &[(String, String)],
 ) -> Vec<(String, String)> {
-    let clean = |text: &String| redactor.one_line_safe(text);
+    let clean = |text: &String| redactor.one_line_safe(&drop_zero_width(text));
     skills.iter().map(|(n, d)| (clean(n), clean(d))).collect()
+}
+
+/// chela#541 (14): `/status` and `/bg` take no argument. A one-line `/status <text>` or `/bg <text>`
+/// is the command (never a turn for the model): the argument is ignored, with this note.
+fn no_argument_note(trimmed: &str, command: &str) -> Option<String> {
+    let rest = trimmed.strip_prefix(command)?;
+    let typed = rest.starts_with(' ')
+        && !rest.trim().is_empty()
+        && !trimmed.chars().any(|c| c.is_control() && c != '\t');
+    typed.then(|| format!("{command} takes no arguments; the text after it is ignored."))
 }
 
 /// `/skills [prefix]` in a stream-json session (chela#463): the text renderer's listing as
@@ -11251,7 +11393,7 @@ fn skills_reply(
     skills: &[(String, String)],
     filter: Option<&str>,
 ) -> String {
-    let clean = |text: &str| redactor.one_line_safe(text);
+    let clean = |text: &str| redactor.one_line_safe(&drop_zero_width(text));
     let (title, mut rows, more) =
         chela_transport::text::skill_list_lines(skills, filter, SKILLS_REPLY_MAX, &clean);
     if rows.is_empty() {
@@ -12310,7 +12452,75 @@ fn error_message_shown(
         Some(redactor) => redactor.redact_for_display(text),
         None => text.to_string(),
     };
-    chela_transport::scrub::error_message_line(&message, &redact).unwrap_or(message)
+    let message = error_wording(&message);
+    let shown = chela_transport::scrub::error_message_line(&message, &redact).unwrap_or(message);
+    cap_error_text(&shown, &redact)
+}
+
+/// The most characters an error line shows (chela#541 (11)).
+const ERROR_TEXT_MAX: usize = 4_000;
+/// The tail an over-long error line keeps: what the sinks add after a body (the retry and
+/// sign-in advice) comes last.
+const ERROR_TEXT_TAIL: usize = 500;
+
+/// chela#541 (11): `text`, already redacted, cut to [`ERROR_TEXT_MAX`] characters: its start, how
+/// many characters were left out, and its last [`ERROR_TEXT_TAIL`]. Redacted once more after the
+/// cut, so the cut cannot leave the start of a key.
+fn cap_error_text(text: &str, redact: &dyn Fn(&str) -> String) -> String {
+    let count = text.chars().count();
+    if text.len() <= ERROR_TEXT_MAX || count <= ERROR_TEXT_MAX {
+        return text.to_string();
+    }
+    let head: String = text
+        .chars()
+        .take(ERROR_TEXT_MAX - ERROR_TEXT_TAIL)
+        .collect();
+    let tail: String = text.chars().skip(count - ERROR_TEXT_TAIL).collect();
+    let left_out = count - (ERROR_TEXT_MAX - ERROR_TEXT_TAIL) - ERROR_TEXT_TAIL;
+    redact(&format!(
+        "{head}… ({left_out} characters not shown) …{tail}"
+    ))
+}
+
+/// chela#541 (13): plain words for the provider errors whose own text misleads: a status the HTTP
+/// library has no name for (`529 <unknown status code>`), and an empty body (the line ended in a
+/// bare `:`, before any sentence a sink adds). Only fixed words are put in; the body is not read.
+fn error_wording(text: &str) -> String {
+    let Some(at) = text.find(" returned ").map(|at| at + " returned ".len()) else {
+        return text.to_string();
+    };
+    let (head, rest) = text.split_at(at);
+    let Some(colon) = rest.find(':') else {
+        return text.to_string();
+    };
+    let (status, body) = rest.split_at(colon);
+    let code: String = status.chars().take_while(char::is_ascii_digit).collect();
+    if code.len() != 3 {
+        return text.to_string();
+    }
+    let unknown = match code.as_str() {
+        "529" => "(provider overloaded)",
+        _ => "(status not named)",
+    };
+    let status = status.replacen("<unknown status code>", unknown, 1);
+    let after = &body[1..];
+    let empty = after.trim().is_empty()
+        || after.trim_start().starts_with("(retryable")
+        || after.trim_start().starts_with("— ");
+    let (body, gap) = match (empty, code.as_str()) {
+        (true, "429") => (
+            " — the provider sent no message (rate limited, try again later)",
+            after.trim_start(),
+        ),
+        (true, _) => (" — the provider sent no message", after.trim_start()),
+        (false, _) => (body, ""),
+    };
+    let joiner = if gap.is_empty() || body == ":" {
+        ""
+    } else {
+        " "
+    };
+    format!("{head}{status}{body}{joiner}{gap}")
 }
 
 /// chela#1378 fix r1 (F3): the final auth-failure hint, with the provider error text
@@ -12321,8 +12531,14 @@ fn auth_failure_hint(
     model: &str,
     redactor: &chela_context::redactor::SecretRedactor,
 ) -> String {
+    // chela#541 (13): a 403 is a refusal, not always a credential problem.
+    let what = if error.to_string().contains(" returned 403") {
+        "access was refused (the credential, its permissions or your region may be the cause)"
+    } else {
+        "authentication failed"
+    };
     let hint = format!(
-        "{error} — authentication failed on {model} after retries. \
+        "{error} — {what} on {model} after retries. \
          Use /model <name> to switch, then /retry (or re-send). Your context \
          is preserved. If the credential expired, run `chela login` in \
          another terminal."
@@ -12347,7 +12563,9 @@ fn fail_aware(
 ) -> ExitCode {
     if output_format == OutputFormat::Text {
         if let Some(renderer) = text_renderer {
-            lock_renderer(renderer).render_error(error_code, message, true);
+            // chela#541: the same words and cap as the event sinks.
+            let shown = error_message_shown(redactor.redact_for_display(message), Some(redactor));
+            lock_renderer(renderer).render_error(error_code, &shown, true);
         } else {
             // TextRenderer not yet built (early error) — fall back to stderr
             eprintln!("{}", fail_aware_stderr_line(error_code, message, redactor));
@@ -21112,10 +21330,18 @@ truncated-stream gap"
             "/skills",
             "/",
             "/skills re",
+            "/status please",
+            "/bg now",
         ] {
             assert_eq!(kind(command), InputKind::Command, "{command}");
         }
-        for turn in ["hello", "/skills x\ny", "/status please", "/review"] {
+        for turn in [
+            "hello",
+            "/skills x\ny",
+            "/status x\ny",
+            "/statusx",
+            "/review",
+        ] {
             assert_eq!(kind(turn), InputKind::Turn, "{turn}");
         }
         // BUX-1: `/goal` is always a command; `/proactive` and `/proposals` only in the
@@ -26185,7 +26411,11 @@ mod start_facts_tests {
         }
         write(&home, "d.md", "helper.v2", "from the user folder");
         let reg = AgentRegistry::discover(&cwd, Some(&home));
-        let agents = start_agents(Some(&reg), &redactor(secret));
+        let agents = start_agents(
+            Some(&reg),
+            &redactor(secret),
+            &mut crate::START_TEXT_BUDGET.clone(),
+        );
         let rows: Vec<_> = agents.iter().map(|a| (a.name.as_str(), a.source)).collect();
         assert_eq!(
             rows,
@@ -26220,7 +26450,12 @@ mod start_facts_tests {
             assert!(!ok(&name), "{name}");
         }
         // The `agent` tool is not offered: nothing is listed.
-        assert!(start_agents(None, &redactor(secret)).is_empty());
+        assert!(start_agents(
+            None,
+            &redactor(secret),
+            &mut crate::START_TEXT_BUDGET.clone()
+        )
+        .is_empty());
     }
 
     #[test]
@@ -26233,7 +26468,11 @@ mod start_facts_tests {
             std::fs::write(dir.join(format!("{i}.md")), text).expect("write");
         }
         let reg = AgentRegistry::discover(root.path(), None);
-        let agents = start_agents(Some(&reg), &redactor("unused-secret-value-0123456789"));
+        let agents = start_agents(
+            Some(&reg),
+            &redactor("unused-secret-value-0123456789"),
+            &mut crate::START_TEXT_BUDGET.clone(),
+        );
         assert_eq!(agents.len(), 200);
         assert!(agents.windows(2).all(|pair| pair[0].name < pair[1].name));
     }
@@ -28601,7 +28840,10 @@ mod k8_superset_tests {
                 let wrapper = rng.pick(&["", "", "", "retries exhausted: "]);
                 let error = format!("{wrapper}{label} returned {status}: {}", case.body);
                 let display = error.to_string();
-                let old = |text: &str| scrub_one_line(&redactor.redact_for_display(text));
+                // The fixed words of chela#541 (13) are in the old text too: only the body is compared.
+                let old = |text: &str| {
+                    scrub_one_line(&redactor.redact_for_display(&super::error_wording(text)))
+                };
                 let hint = format!(
                     "{display} — authentication failed on m after retries. Use /model <name> \
                      to switch, then /retry (or re-send). Your context is preserved. If the \
@@ -28635,14 +28877,22 @@ mod k8_superset_tests {
                 let sinks = [
                     (
                         "text",
-                        text_line(&redactor, "turn_failed", &display),
+                        // As `fail_aware` hands the message to the renderer.
+                        text_line(
+                            &redactor,
+                            "turn_failed",
+                            &super::error_message_shown(
+                                redactor.redact_for_display(&display),
+                                Some(&redactor),
+                            ),
+                        ),
                         old(&display),
                     ),
                     ("stream-json fatal", fatal(Some(&redactor)), old(&display)),
                     (
                         "stream-json, no redactor",
                         fatal(None),
-                        scrub_one_line(&display),
+                        scrub_one_line(&super::error_wording(&display)),
                     ),
                     (
                         "stream-json transient",
@@ -28715,5 +28965,356 @@ mod k8_superset_tests {
             );
         }
         assert_eq!(families["not an object"].1, 0, "{families:?}");
+    }
+}
+
+/// chela#512, chela#541: `process_start` text, the skills line, the `/status` and `/bg`
+/// arguments and the readable provider error.
+#[cfg(test)]
+mod p42_tests {
+    use super::*;
+    use chela_context::redactor::SecretRedactor;
+
+    fn plain() -> SecretRedactor {
+        SecretRedactor::new(&Default::default())
+    }
+
+    fn registered(value: &str) -> SecretRedactor {
+        SecretRedactor::new(&[("P42_SECRET".to_string(), value.to_string())].into())
+    }
+
+    /// chela#512: an author-typed `[REDACTED:` with no `]` is the author's text and stays;
+    /// a marker the cut split is still dropped.
+    #[test]
+    fn an_open_author_marker_keeps_the_rest_of_the_description() {
+        let r = plain();
+        let text = "uses [REDACTED: as a word and then says more after it";
+        assert_eq!(start_line(&r, text), text);
+        let two = "first [REDACTED: open, then [x] and more text";
+        assert_eq!(start_line(&r, two), two);
+        let secret = "p42-known-value-0123456789abcdef";
+        let r = registered(secret);
+        for lead in 180..200 {
+            let line = format!("{}{secret} tail", "y".repeat(lead));
+            assert_eq!(start_line(&r, &line), "y".repeat(lead), "{lead}");
+        }
+    }
+
+    /// chela#512: the shape rule is a heuristic that also refuses names whose `-` or `_`
+    /// break a token into short runs; the 64-character cap is pinned at both edges.
+    #[test]
+    fn start_name_refuses_token_shapes_with_separators_and_pins_the_cap() {
+        let r = plain();
+        for name in [
+            "sq0atp-AbC1dEfGhIj-KlMn_OpQrSt",
+            "dckr_pat_aBcDeFgHiJkL_mNoPqRsTuVwX",
+            "123e4567-e89b-12d3-a456-426614174000",
+            "abcdefab-cdef-abcd-efab-cdefabcdefab",
+            "k3y-9f8e7d6c5b4a-3210fedcba98-7654",
+        ] {
+            assert!(!start_name(&r, name), "{name}");
+        }
+        for name in [
+            "accounting-financial-snapshot",
+            "marketing:competitive-brief",
+            "team:check_1.v2-x",
+            "code-reviewer",
+            "gpt4-helper",
+        ] {
+            assert!(start_name(&r, name), "{name}");
+        }
+        let at_cap = format!("{}a", "ab-".repeat(21));
+        assert_eq!(at_cap.len(), 64);
+        assert!(start_name(&r, &at_cap));
+        assert!(!start_name(&r, &format!("{at_cap}b")));
+    }
+
+    /// chela#512: the stderr line names are clean and redacted, and capped with a count.
+    #[test]
+    fn the_skills_stderr_line_is_clean_and_capped() {
+        let secret = "p42-known-value-0123456789abcdef";
+        let r = registered(secret);
+        let owned: Vec<String> = (0..3000).map(|i| format!("s{i:04}")).collect();
+        let mut names: Vec<&str> = owned.iter().map(String::as_str).collect();
+        names.insert(0, "esc\u{1b}[2Jname\u{200d}x");
+        names.insert(1, secret);
+        let line = skills_stderr_line(&r, &names);
+        assert!(!line.contains(['\u{1b}', '\u{200d}']), "{line:?}");
+        assert!(!line.contains(secret), "{line}");
+        assert!(
+            line.starts_with("[skills] discovered 3002 skills: "),
+            "{line}"
+        );
+        assert!(line.ends_with("(+2972 more not shown)"), "{line}");
+        assert!(line.len() < 1000, "{}", line.len());
+        let few = skills_stderr_line(&plain(), &["a", "b"]);
+        assert_eq!(few, "[skills] discovered 2 skills: a, b");
+    }
+
+    /// chela#512: many huge descriptions are skipped, never cut before redaction, so the work
+    /// is bounded; the names stay.
+    #[test]
+    fn many_huge_descriptions_are_bounded_without_a_cut_before_redaction() {
+        let secret = "p42-known-value-0123456789abcdef";
+        let r = registered(secret);
+        let huge = format!("{} {secret}", "d".repeat(50_000));
+        // A tenth of the real budget keeps a debug run short; the rule is the same.
+        let budget = START_TEXT_BUDGET / 10;
+        let mut left = budget;
+        let started = std::time::Instant::now();
+        let shown: Vec<String> = (0..350)
+            .map(|_| start_line_within(&r, &huge, &mut left))
+            .collect();
+        let took = started.elapsed();
+        let described = shown.iter().filter(|s| !s.is_empty()).count();
+        assert_eq!(described, budget / huge.len(), "{described}");
+        assert!(shown.iter().all(|s| !s.contains("p42-known")), "{shown:?}");
+        // Measured, not asserted tightly: a debug build on a loaded runner stays far from this.
+        assert!(took < std::time::Duration::from_secs(60), "{took:?}");
+        eprintln!("350 x 50,000-character descriptions: {took:?}");
+        assert_eq!(start_line_within(&r, "short", &mut 3), "");
+        assert_eq!(start_line_within(&r, "short", &mut 5), "short");
+    }
+
+    /// chela#510: `bash` is `off` when the policy refuses commands and no override lifts it.
+    #[test]
+    fn the_bash_fact_is_the_policy_decision() {
+        let ctx = |has_credentials, confinement_active| PolicyContext {
+            has_credentials,
+            cwd: std::path::PathBuf::from("/work"),
+            confinement_active,
+            ..PolicyContext::default()
+        };
+        let fact = |choice, ctx: &PolicyContext, over| bash_fact(choice, ctx, over, false);
+        let head = PolicyChoice::Headless;
+        assert_eq!(fact(head, &ctx(true, false), false), "off");
+        assert_eq!(fact(head, &ctx(true, false), true), "unconfined");
+        assert_eq!(fact(head, &ctx(true, true), false), "confined");
+        // The approval path applies no override: the fact says what the notice says.
+        let approval = |ctx: &PolicyContext, over| bash_fact(head, ctx, over, true);
+        assert_eq!(approval(&ctx(true, false), true), "off");
+        assert_eq!(approval(&ctx(true, false), false), "off");
+        assert_eq!(approval(&ctx(true, true), true), "confined");
+        assert_eq!(approval(&ctx(false, false), true), "unconfined");
+        assert_eq!(fact(head, &ctx(false, false), false), "unconfined");
+        assert_eq!(
+            fact(PolicyChoice::AllowAll, &ctx(true, false), false),
+            "unconfined"
+        );
+        assert_eq!(
+            fact(PolicyChoice::AllowAll, &ctx(true, true), false),
+            "confined"
+        );
+    }
+
+    /// chela#541 (14): a one-line `/status <text>` and `/bg <text>` are the command.
+    #[test]
+    fn status_and_bg_with_text_are_the_command() {
+        assert_eq!(no_argument_note("/status", "/status"), None);
+        assert_eq!(no_argument_note("/statusx", "/status"), None);
+        assert_eq!(no_argument_note("/status x\ny", "/status"), None);
+        assert_eq!(no_argument_note("/bg", "/bg"), None);
+        let note = no_argument_note("/status please", "/status").expect("a note");
+        assert!(note.starts_with("/status takes no arguments"), "{note}");
+        assert!(no_argument_note("/bg now", "/bg").is_some());
+        for line in ["/status please", "/bg now"] {
+            let action = classify_line(line);
+            assert_eq!(
+                input_kind(&action, false, false),
+                chela_transport::InputKind::Command
+            );
+        }
+        assert_eq!(
+            input_kind(&classify_line("/status x\ny"), false, false),
+            chela_transport::InputKind::Turn
+        );
+    }
+
+    /// chela#541 (9), (6): the text renderer's rows are cleaned like the stream-json reply.
+    #[test]
+    fn text_mode_skill_rows_are_clean_and_redacted() {
+        const KEY: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let rows = shown_skills(
+            &plain(),
+            &[(
+                "a\u{1b}[31mb\u{200c}".to_string(),
+                format!("see {KEY} \u{1b}]0;t\u{7}\u{200d}"),
+            )],
+        );
+        let shown = format!("{rows:?}");
+        assert!(
+            !shown.contains(['\u{1b}', '\u{200c}', '\u{200d}']),
+            "{shown}"
+        );
+        assert!(!shown.contains("AbCdEf"), "{shown}");
+        let reply = skills_reply(
+            &plain(),
+            &[("x\u{200d}y".into(), "d\u{200c}e".into())],
+            None,
+        );
+        assert!(reply.contains("/xy ") && reply.contains("de"), "{reply:?}");
+    }
+
+    /// chela#541 (6): a key a zero-width joiner splits is redacted whole, never joined after redaction.
+    #[test]
+    fn a_key_split_by_a_joiner_is_redacted_in_the_skill_rows() {
+        let secret = "p42-known-value-0123456789abcdef";
+        let r = registered(secret);
+        let split = format!("{}\u{200d}{}", &secret[..10], &secret[10..]);
+        let rows = shown_skills(&r, &[(format!("n{split}"), format!("d {split}"))]);
+        let shown = format!("{rows:?}");
+        assert!(
+            !shown.contains("p42-known") && !shown.contains("0123456789abcdef"),
+            "{shown}"
+        );
+        let line = skills_stderr_line(&r, &[split.as_str()]);
+        assert!(
+            !line.contains("p42-known") && !line.contains("0123456789abcdef"),
+            "{line}"
+        );
+    }
+
+    fn shown(redactor: &SecretRedactor, text: &str) -> String {
+        error_message_shown(redactor.redact_for_display(text), Some(redactor))
+    }
+
+    /// chela#512: agents and skills draw on one budget, so the total stays 2 MB.
+    #[test]
+    fn agents_share_the_description_budget() {
+        let root = tempfile::tempdir().expect("scratch");
+        let cwd = root.path().canonicalize().expect("resolve");
+        let dir = cwd.join(".claude/agents");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("a.md"),
+            "---\nname: reviewer\ndescription: a short one\n---\nB\n",
+        )
+        .expect("write");
+        let reg = chela_tools::agent_defs::AgentRegistry::discover(&cwd, None);
+        let described = |mut left: usize| {
+            let agents = start_agents(Some(&reg), &plain(), &mut left);
+            agents
+                .iter()
+                .find(|a| a.name == "reviewer")
+                .map(|a| (a.description.clone(), left))
+        };
+        let (text, left) = described(100_000).expect("listed");
+        // The built-in agents' lines and this one draw on the same count.
+        assert!(
+            text == "a short one" && left < 100_000 - 11,
+            "{text} {left}"
+        );
+        assert_eq!(described(5), Some((String::new(), 5)));
+    }
+
+    /// chela#541 (6): a joiner in a skill name or description is dropped from the text rows.
+    #[test]
+    fn shown_skills_drop_zero_width_joiners() {
+        let rows = shown_skills(&plain(), &[("x\u{200d}y".into(), "d\u{200c}e".into())]);
+        assert_eq!(rows, [("xy".to_string(), "de".to_string())]);
+    }
+
+    /// chela#541 (13): a body that begins with a dash is a body, an empty one is not.
+    #[test]
+    fn the_empty_body_rule_reads_the_body_after_the_colon() {
+        let r = plain();
+        assert_eq!(
+            shown(&r, "api returned 500 Internal Server Error:  — authentication failed on m"),
+            "api returned 500 Internal Server Error — the provider sent no message — authentication failed on m"
+        );
+        assert_eq!(
+            shown(&r, "api returned 500 X: real body"),
+            "api returned 500 X: real body"
+        );
+    }
+
+    /// chela#541 (13): fixed words for a status without a name and for an empty body.
+    #[test]
+    fn provider_errors_without_a_message_say_so() {
+        let r = plain();
+        let s = shown(&r, "zai returned 529 <unknown status code>: ");
+        assert_eq!(
+            s,
+            "zai returned 529 (provider overloaded) — the provider sent no message"
+        );
+        let s = shown(&r, "api returned 403 Forbidden: ");
+        assert_eq!(
+            s,
+            "api returned 403 Forbidden — the provider sent no message"
+        );
+        let s = shown(&r, "api returned 429 Too Many Requests: ");
+        assert!(s.contains("rate limited") && !s.ends_with(": "), "{s}");
+        // With the sentence a sink adds after the body.
+        let s = shown(
+            &r,
+            "api returned 500 Internal Server Error:  (retryable — re-send)",
+        );
+        assert_eq!(
+            s,
+            "api returned 500 Internal Server Error — the provider sent no message (retryable — re-send)"
+        );
+        // A body is left as it was; so is text that is not a provider line.
+        assert_eq!(
+            shown(&r, "api returned 400 Bad Request: bad"),
+            "api returned 400 Bad Request: bad"
+        );
+        assert_eq!(
+            shown(&r, "tool returned 5 items: a"),
+            "tool returned 5 items: a"
+        );
+        let hint = auth_failure_hint(&"api returned 403 Forbidden: nope", "m", &r);
+        assert!(
+            hint.contains("access was refused") && !hint.contains("authentication failed"),
+            "{hint}"
+        );
+        let hint = auth_failure_hint(&"api returned 401 Unauthorized: nope", "m", &r);
+        assert!(hint.contains("authentication failed"), "{hint}");
+    }
+
+    /// chela#541 (11): a body over the cap is cut after redaction and keeps its end; a key
+    /// at the cut is not left half shown.
+    #[test]
+    fn a_huge_provider_body_is_capped_after_redaction() {
+        let secret = "p42-known-value-0123456789abcdef";
+        let r = registered(secret);
+        let body = "b".repeat(100_000);
+        let input = format!("api returned 500: {body} (retryable — re-send)");
+        let s = shown(&r, &input);
+        let skip = input.chars().count() - ERROR_TEXT_TAIL;
+        let last: String = input.chars().skip(skip).collect();
+        let first: String = input
+            .chars()
+            .take(ERROR_TEXT_MAX - ERROR_TEXT_TAIL)
+            .collect();
+        assert!(
+            s.ends_with(&last) && s.starts_with(&format!("{first}…")),
+            "{s}"
+        );
+        assert!(s.chars().count() < ERROR_TEXT_MAX + 100, "{}", s.len());
+        assert!(
+            s.contains("characters not shown") && s.ends_with("(retryable — re-send)"),
+            "{s}"
+        );
+        for lead in 3440..3520 {
+            let text = format!(
+                "api returned 500: {}{secret}{}",
+                "c".repeat(lead),
+                "e".repeat(5000)
+            );
+            let s = shown(&r, &text);
+            for part in ["p42-known", "0123456789abcdef", "known-value"] {
+                assert!(!s.contains(part), "{lead}: {part} in {s}");
+            }
+        }
+        assert_eq!(shown(&r, "short"), "short");
+    }
+
+    /// chela#512: no agent is listed when the sub-agent context could not be built.
+    #[test]
+    fn agents_are_cleared_when_the_subagent_context_fails() {
+        let src = include_str!("main.rs");
+        let marker = "no agent can be spawned, so none is listed";
+        let at = src.find(marker).expect("the marker");
+        assert!(src[at..at + 160].contains("start_facts.agents.clear()"));
     }
 }
