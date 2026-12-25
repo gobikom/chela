@@ -4315,6 +4315,12 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
+    /// Exit code, stdout and stderr of one run.
+    type Answer = (ExitCode, String, String);
+    /// The check of one round of `approve_while_a_move_is_held`: store, task id, the approve's
+    /// answer and the event rows from before it; true when the approve read the old row.
+    type HeldCheck<'a> = dyn Fn(&Path, i64, Answer, Vec<(i64, String)>) -> bool + 'a;
+
     /// One store per round: `line` runs while another connection holds the write lock with
     /// the task row changed by `moved` (the `SET` of an `UPDATE`) and not yet committed, so
     /// the approve reads the old row and then waits for the lock at its first write.
@@ -4326,7 +4332,7 @@ mod tests {
         seed: &dyn Fn(&Path, i64),
         moved: &str,
         line: &str,
-        check: &dyn Fn(&Path, i64, (ExitCode, String, String), Vec<(i64, String)>) -> bool,
+        check: &HeldCheck,
     ) {
         let cwd = a();
         for hold_ms in [0, 2, 10, 50, 250, 1000, 3000] {
