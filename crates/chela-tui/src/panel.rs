@@ -225,15 +225,16 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
         match asked.and_then(|a| a.2.as_ref()) {
             _ if asks.0 != 0 => {}
             Some(Ok((rows, _))) if cells(crate::Y_RUNS) + 10 <= width => {
-                // A text of the request never starts a row: what goes on in the next row is set in.
-                let part = |row: &String, style: Style, pad: usize| {
-                    let rows = wrap(&[Span::raw(row.clone())], (width - pad) as u16).into_iter();
-                    let set =
-                        move |n: usize, r: Line| (" ".repeat(pad * n) + &r.to_string(), style);
-                    rows.enumerate().map(move |(at, r)| set(at.min(1), r))
-                };
-                let rows = rows.iter().flat_map(|row| part(row, Style::new(), 4));
-                ask = rows.chain(part(&ask[0].0, on, 0)).collect();
+                // No text of the request starts a row: its next rows are set in by four, and dim.
+                let cut = |s: &str, w| wrap(&[Span::raw(s.to_string())], w as u16).into_iter();
+                let run = cut(&ask.remove(0).0, width).map(|r| (r.to_string(), on));
+                for (n, row) in rows.iter().enumerate() {
+                    let head = cut(row, width).next().unwrap_or_default().to_string();
+                    let more = cut(&row[head.len()..], width - 4).filter(|r| !r.spans.is_empty());
+                    ask.push((head, [Style::new(), dim][n.min(1)]));
+                    ask.extend(more.map(|r| (format!("    {r}"), dim)));
+                }
+                ask.extend(run);
                 why = format!("too long to show here: read it with chela tasks show {id}");
             }
             Some(Ok(_)) => ask = vec![],

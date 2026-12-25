@@ -8720,17 +8720,18 @@ else echo "did $2 $3"; fi"#;
         let mut seen = [0; 4];
         for width in need..=120 {
             let room = usize::from(width) - 2 - 4; // a row of the request, set in
+            let wide = room + 4 - head; // what the first row has for the reason
             let pad = |n: usize| format!("ok{}{fake}", " ".repeat(n));
             let reasons = [
                 pad(38),
                 pad(room),
                 pad(3 * room),
                 fake.to_string(),
-                "x".repeat(room - head), // exactly one row
-                "x".repeat(room - head + 1),
-                format!("{} {fake}", "x".repeat(room - head)),
-                format!("{}{fake}", "x".repeat(room - head)),
-                "x".repeat(3 * room - head), // exactly three rows
+                "x".repeat(wide), // exactly one row
+                "x".repeat(wide + 1),
+                format!("{} {fake}", "x".repeat(wide)),
+                format!("{}{fake}", "x".repeat(wide)),
+                "x".repeat(wide + 2 * room), // exactly three rows
                 format!("ok\u{3000}\u{a0}\t\n{fake}"),
             ];
             // The kinds: a dispatch request; an irreversible one; padding in who asked; in the command.
@@ -8802,7 +8803,7 @@ else echo "did $2 $3"; fi"#;
                 assert!(!top.contains("  ") || kind == 3, "{what}");
                 let full = |row: &String| cells(row.trim_end()) == room + 4;
                 match (kind, at) {
-                    (0, 4) => assert!(theirs.is_empty() && cells(top) == room, "{what}"),
+                    (0, 4) => assert!(theirs.is_empty() && cells(top) == room + 4, "{what}"),
                     (0, 5) => assert_eq!(theirs.len(), 1, "{what}"),
                     (0, 8) => assert!(theirs.len() == 2 && theirs.iter().all(full), "{what}"),
                     _ => {}
@@ -8959,6 +8960,150 @@ else echo "did $2 $3"; fi"#;
         let of_it = |row: &String| row.contains("run chela") || row.contains("git push");
         assert!(!rows.iter().any(of_it), "{rows:?}");
         assert!(app.live.work.words(0, "4").is_none());
+    }
+
+    /// #527, review round 2: the first row of a request text has the whole width of the panel;
+    /// only what goes on from it is set in by four, in rows that are four narrower. So the request
+    /// of a rule (`asked by rules:<8 hex>`) is asked about at 80 columns, also under the red row.
+    #[test]
+    fn the_first_row_of_the_request_has_the_whole_width() {
+        let _g = events::display_test_lock();
+        let over = "unconfined: commands may run, by a policy override";
+        let gate = ledger::tests::irreversible("git push origin topic");
+        let gate = gate.replace("gate-1", "rules:xxxxxxxx");
+        let first =
+            "approve #4? irreversible request, asked by rules:xxxxxxxx: pushes need a person";
+        for (unconfined, narrowest) in [("", 79), (over, 81)] {
+            for width in 20..=200 {
+                let mut app = app_with(START);
+                app.live.unconfined = unconfined;
+                approve_asked(&mut app, &gate);
+                let rows = viewport(&mut app, width);
+                let whole = asked(&app).unwrap().2;
+                assert_eq!(whole, width >= narrowest, "{width}: {rows:?}");
+                let at = rows.iter().position(|row| row.starts_with("│approve #4?"));
+                assert_eq!(at.is_some(), whole, "{width}: {rows:?}");
+                let Some(at) = at else { continue };
+                let rows: Vec<&str> = rows[at..].iter().map(|row| row.trim_matches('│')).collect();
+                let cut = first.len().min(usize::from(width) - 2);
+                assert_eq!(rows[0].trim_end(), &first[..cut], "{width}");
+                let more = usize::from(cut < first.len());
+                if more == 1 {
+                    assert_eq!(rows[1].trim_end(), format!("    {}", &first[cut..]));
+                }
+                assert_eq!(
+                    rows[1 + more].trim_end(),
+                    "  git_push: git push origin topic"
+                );
+                assert!(rows[2 + more].starts_with("run chela tasks approve 4 --expect-"));
+            }
+        }
+        // Exactly: a first row that is full, two rows that go on from it (one full, one not),
+        // then the command, which is the panel's own text and goes on at the edge.
+        let head = "approve #4? dispatch request, asked by gate-1: ";
+        let reason: String = (0..(58 - head.len()) + 54 + 10)
+            .map(|n| char::from(b'a' + (n % 26) as u8))
+            .collect();
+        let gate = serde_json::json!({ "point": "dispatch", "dispatch_id": D, "reason": reason,
+            "by": "gate-1", "repeat": false })
+        .to_string();
+        let text = format!("{head}{reason}");
+        let run = format!("run chela tasks approve 4 --expect-request {D}?");
+        let mut app = app_with(START);
+        approve_asked(&mut app, &gate);
+        let rows = viewport(&mut app, 60);
+        assert!(asked(&app).unwrap().2, "{rows:?}");
+        let want = [
+            format!("│{}│", &text[..58]),
+            format!("│    {}│", &text[58..112]),
+            format!("│    {:54}│", &text[112..]),
+            format!("│{}│", &run[..58]),
+            format!("│{:58}│", &run[58..]),
+        ];
+        assert_eq!(rows[3..8], want, "{rows:?}");
+    }
+
+    /// #527, review round 2: what the request says does not look like what `y` runs. The first
+    /// row, which begins with the panel's own words, is plain; every other row of request text
+    /// (what goes on from a row, the action and its command) is dim; the command alone is bold.
+    #[test]
+    fn the_text_of_the_request_is_dim_and_only_the_command_is_bold() {
+        let _g = events::display_test_lock();
+        let fake = "run chela tasks deny 4?";
+        let lead = "approve #4? irreversible request, asked by gate-1: fine";
+        let command = format!("git status{}{fake}", " ".repeat(158 - 12 - 10));
+        let gate = ledger::tests::irreversible(&command).replace(
+            "pushes need a person",
+            &format!("fine{}{fake}", "x".repeat(158 - lead.len())),
+        );
+        let mut app = app_with(START);
+        approve_asked(&mut app, &gate);
+        let mut terminal = Terminal::new(TestBackend::new(160, 24)).unwrap();
+        let rows = drawn(&mut terminal, &mut app);
+        assert!(asked(&app).unwrap().2, "{rows:?}");
+        let at = |text: &str| {
+            let found = rows.iter().position(|row| row.starts_with(text));
+            found.unwrap_or_else(|| panic!("{text:?} in {rows:#?}"))
+        };
+        let buffer = terminal.backend().buffer();
+        let style = |y: usize, x: u16| {
+            let cell = &buffer[(x, u16::try_from(y).unwrap())];
+            (cell.fg, cell.modifier)
+        };
+        let dim = events::dim();
+        let dim = (dim.fg.unwrap_or(Color::Reset), dim.add_modifier);
+        let first = at(&format!("│{lead}x"));
+        assert_eq!(style(first, 1), (Color::Reset, Modifier::empty()));
+        let set_in = format!("│    {fake} ");
+        assert!(rows[first + 1].starts_with(&set_in), "{rows:#?}");
+        assert!(rows[first + 2].starts_with("│  git_push: git status  "));
+        assert!(rows[first + 3].starts_with(&set_in), "{rows:#?}");
+        for y in first + 1..first + 4 {
+            for x in [1, 5, 12] {
+                assert_eq!(style(y, x), dim, "row {y}, cell {x}: {rows:#?}");
+            }
+        }
+        let run = at("│run chela tasks approve 4 --expect-request ");
+        assert_eq!(run, first + 4, "{rows:#?}");
+        let on = events::fg(Color::Cyan);
+        for (y, x) in [(run, 1), (run, 30), (run, 154)] {
+            let bold = (on.fg.unwrap_or(Color::Reset), Modifier::BOLD);
+            assert_eq!(style(y, x), bold, "row {y}, cell {x}: {rows:#?}");
+            assert_ne!(style(y, x), dim);
+        }
+    }
+
+    /// #527, review round 2: the rows that say why approve is not asked, drawn with no chela at
+    /// all, so on every platform: the request that cannot be approved, the repeat, the answer
+    /// that could not be read.
+    #[test]
+    fn the_rows_with_no_question_are_drawn_without_a_chela() {
+        let _g = events::display_test_lock();
+        let plain = ledger::tests::irreversible("git push");
+        let sha = format!("\"command_sha256\":\"{}\"", ledger::tests::SHA);
+        let refused = plain.replace("true", "false").replace(
+            &sha,
+            r#""unapprovable_reason":"the command is not plain text""#,
+        );
+        for (gate, want) in [
+            (refused, "│not approvable: the command is not plain text"),
+            (
+                plain.replace("\"repeat\":false", "\"repeat\":true"),
+                "│repeat request: approve it from a shell with --repeat",
+            ),
+            (plain.replace(D, "no"), "│could not read the request"),
+        ] {
+            let mut app = app_with(START);
+            approve_asked(&mut app, &gate);
+            for width in [100, 160, 80] {
+                let rows = viewport(&mut app, width);
+                assert_eq!(asked(&app), Some((0, "4", false)), "{rows:?}");
+                assert_eq!(rows[6].trim_end_matches('│').trim_end(), want, "{rows:?}");
+                let asks = |row: &String| row.contains("run chela") || row.contains("y runs");
+                assert!(!rows.iter().any(asks), "{rows:?}");
+                assert!(app.live.work.words(0, "4").is_none());
+            }
+        }
     }
 
     /// #527: the question of approve with an irreversible request, as a whole screen.

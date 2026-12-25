@@ -1494,6 +1494,9 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         ];
         assert_eq!(got.0, rows);
         assert_eq!(got.1, (D.to_string(), Some(SHA.to_string())));
+        // The command is shown blank for blank: the digest that `y` names covers every one.
+        let got = request("4", &show("4", &irreversible(" a  b   c "))).unwrap();
+        assert_eq!(got.0[1], "  git_push:  a  b   c ");
         // No gate named: said so, the request is still whole.
         let none = gate("accept").replace(r#""gate-1""#, "null");
         let got = request("4", &show("4", &none)).unwrap();
@@ -1706,6 +1709,9 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
             assert_eq!(reads.words(0, id), None, "{id:?}");
         }
         assert_eq!(reads.words(6, "4"), None);
+        // A request read for `44` is not the request of `4` (nor the other way, above).
+        assert_eq!(asked_with("44", (D, None)).words(0, "4"), None);
+        assert!(asked_with("44", (D, None)).words(0, "44").is_some());
         // Nothing read, a read in flight, a refusal.
         let mut none = Reads::default();
         assert_eq!(none.words(0, "4"), None);
