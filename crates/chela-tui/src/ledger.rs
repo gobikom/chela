@@ -1298,9 +1298,11 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
             std::thread::sleep(POLL);
         }
         assert!(alive(&pid));
-        let at = Instant::now();
+        // The thread of the action holds the other handle of the stop flag until it ends.
+        let (at, stop) = (Instant::now(), reads.stop.clone());
         drop(reads);
         assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+        assert_eq!(Arc::strong_count(&stop), 1, "quit waited for the thread");
         assert!(!alive(&pid), "the chela of the action was killed");
     }
 }
