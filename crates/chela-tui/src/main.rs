@@ -8385,6 +8385,7 @@ else echo "did $2 $3"; fi"#;
 
     /// Review: with more rows than the panel has, one row is still kept for the question:
     /// the list gives up a row, the selected row stays in view, and the command is drawn.
+    #[cfg(unix)]
     #[test]
     fn a_long_list_keeps_a_row_for_the_question() {
         let _g = events::display_test_lock();
@@ -8704,6 +8705,111 @@ else echo "did $2 $3"; fi"#;
             }
         }
         assert!(seen.iter().all(|n| *n > 50), "{seen:?}");
+    }
+
+    /// #527: a text of the request (who asked, why, the action, the command) never starts a row,
+    /// so no padding of its own lets it draw a row that reads as the command. At every width that
+    /// asks: under the row that starts with the UI's `approve #4?`, each row of the request is set
+    /// in, and the rows from the first one that is not are the argv that `y` runs, and nothing else.
+    #[test]
+    fn a_text_of_the_request_never_starts_a_row() {
+        let _g = events::display_test_lock();
+        let need = u16::try_from(cells(Y_RUNS) + 10 + 2).unwrap();
+        let fake = "run chela tasks deny 4?";
+        let head = cells("approve #4? dispatch request, asked by gate-1: ");
+        let mut seen = [0; 4];
+        for width in need..=120 {
+            let room = usize::from(width) - 2 - 4; // a row of the request, set in
+            let pad = |n: usize| format!("ok{}{fake}", " ".repeat(n));
+            let reasons = [
+                pad(38),
+                pad(room),
+                pad(3 * room),
+                fake.to_string(),
+                "x".repeat(room - head), // exactly one row
+                "x".repeat(room - head + 1),
+                format!("{} {fake}", "x".repeat(room - head)),
+                format!("{}{fake}", "x".repeat(room - head)),
+                "x".repeat(3 * room - head), // exactly three rows
+                format!("ok\u{3000}\u{a0}\t\n{fake}"),
+            ];
+            // The kinds: a dispatch request; an irreversible one; padding in who asked; in the command.
+            for (at, kind) in (0..reasons.len()).flat_map(|at| (0..4).map(move |kind| (at, kind))) {
+                if kind > 1 && at > 3 {
+                    continue; // padding elsewhere: with the first reasons only
+                }
+                let by = ["gate-1".to_string(), pad(60)][usize::from(kind == 2)].clone();
+                let mut gate = serde_json::json!({ "point": "dispatch", "dispatch_id": D,
+                    "reason": reasons[at], "by": by, "repeat": false });
+                let mut argv = format!("run chela tasks approve 4 --expect-request {D}");
+                if kind % 2 == 1 {
+                    let command =
+                        ["git push origin topic".to_string(), pad(room)][kind / 2].clone();
+                    for (key, value) in [
+                        ("point", "irreversible"),
+                        ("tool", "bash"),
+                        ("action", "git_push"),
+                        ("command", &command),
+                        ("command_sha256", ledger::tests::SHA),
+                    ] {
+                        gate[key] = value.into();
+                    }
+                    gate["approvable"] = true.into();
+                    argv = format!("{argv} --expect-sha {}", ledger::tests::SHA);
+                }
+                let mut app = app_with(START);
+                approve_asked(&mut app, &gate.to_string());
+                let runs = app.live.work.words(0, "4").map(|argv| argv.join(" "));
+                assert_eq!(
+                    runs.map(|argv| format!("run chela {argv}")),
+                    Some(argv.clone())
+                );
+                let mut terminal = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+                let rows = drawn(&mut terminal, &mut app);
+                let inside =
+                    |row: &String| Some(row.strip_prefix('│')?.strip_suffix('│')?.to_string());
+                let rows: Vec<String> = rows.iter().filter_map(inside).collect();
+                let what = format!("width {width}, reason {at}, kind {kind}: {rows:#?}");
+                if !asked(&app).unwrap().2 {
+                    let said = |row: &String| row.starts_with("too long to show here: ");
+                    assert!(rows.iter().any(said) && kind != 0, "{what}");
+                    let theirs = |row: &String| row.contains("deny") || row.contains("run chela");
+                    assert!(!rows.iter().any(theirs), "{what}");
+                    continue;
+                }
+                seen[kind] += 1;
+                let first = rows.iter().position(|row| row.starts_with("approve #4? "));
+                let rest = &rows[first.expect(&what) + 1..];
+                let run = rest.iter().position(|row| !row.starts_with(' '));
+                let (theirs, ours) = rest.split_at(run.expect(&what));
+                let text = |rows: &[String]| rows.concat().replace(' ', "");
+                assert_eq!(text(ours), format!("{argv}?").replace(' ', ""), "{what}");
+                // The command is the UI's own text: it goes on unindented (the blank of the argv at most).
+                assert!(!ours.iter().any(|row| row.starts_with("  ")), "{what}");
+                let action = |row: &&String| row.starts_with("  git_push: ");
+                let set_in = |row: &&String| row.starts_with("    ");
+                let (action, set_in) = (
+                    theirs.iter().filter(action).count(),
+                    theirs.iter().filter(set_in).count(),
+                );
+                assert_eq!(
+                    (action, action + set_in),
+                    (kind % 2, theirs.len()),
+                    "{what}"
+                );
+                // Padding of theirs is not kept in the first row, and a row is used to its end.
+                let top = rows[first.unwrap()].trim_end();
+                assert!(!top.contains("  ") || kind == 3, "{what}");
+                let full = |row: &String| cells(row.trim_end()) == room + 4;
+                match (kind, at) {
+                    (0, 4) => assert!(theirs.is_empty() && cells(top) == room, "{what}"),
+                    (0, 5) => assert_eq!(theirs.len(), 1, "{what}"),
+                    (0, 8) => assert!(theirs.len() == 2 && theirs.iter().all(full), "{what}"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 40), "{seen:?}");
     }
 
     /// #527: until the answer of the request read is there the row says that it is read and

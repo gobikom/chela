@@ -88,6 +88,7 @@ pub fn request(id: &str, json: &str) -> Request {
     let known = here && ["dispatch", "accept", "irreversible"].contains(&point) && is_hex(of, 32);
     let repeat = g["repeat"].as_bool().filter(|_| known).ok_or_else(bad)?;
     let first = format!("approve #{id}? {point} request, asked by {by}: {why}");
+    let first = first.split_whitespace().collect::<Vec<_>>().join(" "); // no padding of theirs
     let (mut rows, mut sha) = (vec![first], None);
     if point == "irreversible" {
         rows.push(format!("  {}: {}", text("action")?, text("command")?));
@@ -542,6 +543,7 @@ pub(crate) mod tests {
         format!(r#"{{"task":{{"id":{id},"status":"blocked"}},"events":[],"gate_request":{gate}}}"#)
     }
     /// #527: the request of `id` as read: one row, the dispatch id `D` and the digest given.
+    #[cfg(unix)]
     pub(crate) fn named(reads: &mut Reads, id: &str, sha: Option<&str>) {
         let pin = (D.to_string(), sha.map(str::to_string));
         let rows = vec![format!("approve #{id}? dispatch request, asked by g: why")];
