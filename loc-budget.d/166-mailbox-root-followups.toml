@@ -1,0 +1,3 @@
+# chela#166 P29 (loc_bump): agent_send and await_reply take the shape-checked MailboxRoot (mailbox_for goes through mailbox_checked), and MailboxRoot::new refuses a `.` component and the filesystem root. Measured with scripts/loc-count.py on base 30cdf42a plus this change: chela-tools lib.rs 5454 to 5462, await_reply.rs 301 to 301 (+8); chela-kernel unchanged (callback.rs +1, lib.rs -1).
+[budgets]
+chela-tools = 8

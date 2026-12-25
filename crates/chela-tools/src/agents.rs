@@ -1664,7 +1664,7 @@ mod tests {
             &serde_json::json!({"target": "peer", "message": "hi"}),
             4096,
             None,
-            Some(&ts),
+            Some(&crate::test_mailbox_root(&ts)),
         );
         assert!(
             send.is_err_and(|e| e == TMUX_REFUSED),

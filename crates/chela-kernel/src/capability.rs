@@ -7681,6 +7681,10 @@ mod tests {
                  case: {}",
                 model.case_insensitive
             );
+            // chela#157 (#525 follow-up): Linux CI must run the case-twin branch, so a probe that
+            // wrongly reports case folding there cannot skip it silently.
+            #[cfg(target_os = "linux")]
+            assert!(!model.case_insensitive, "the Linux temp dir must keep case");
             // 2,000 cases per master seed, at most 5% outside the model: >= 5,700 with the defaults.
             let floor = 1_900 * masters().len();
             assert!(run >= floor, "only {run} cases ran ({skipped} skipped)");

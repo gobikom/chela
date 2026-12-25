@@ -1142,12 +1142,13 @@ fn pasted_not_submitted(why: &str) -> String {
 /// builds its reply dir under — the one source `await_reply`, `ping_reply` and the callback
 /// use. No stored root: refused. The scope is checked by the same `single_root_context`
 /// `await_reply` uses (a symlinked `ping-reply` or `<agent id>` is refused). HOME and
-/// CHELA_HOME are never read.
+/// CHELA_HOME are never read. chela#166 (P29 M1): the root is a shape-checked
+/// [`chela_kernel::MailboxRoot`], so a `..` root never reaches the dir creation below.
 fn send_reply_root<'a>(
-    mailbox_root: Option<&'a std::path::Path>,
+    mailbox_root: Option<&'a chela_kernel::MailboxRoot>,
     agent_id: &str,
 ) -> Result<&'a std::path::Path, String> {
-    let Some(mailbox_root) = mailbox_root else {
+    let Some(mailbox_root) = mailbox_root.map(chela_kernel::MailboxRoot::as_path) else {
         return Err(format!("agent_send is unavailable: {NO_MAILBOX_ROOT}"));
     };
     crate::file_ops::single_root_context(mailbox_root, agent_id).map_err(|error| {
@@ -1162,17 +1163,22 @@ fn send_reply_root<'a>(
 pub(crate) use chela_kernel::NO_MAILBOX_ROOT;
 
 /// chela#131 A1 (M6): the session's stored mailbox root for `tool`, or the one refusal text
-/// naming the cause startup recorded (or that there is no confinement).
-fn mailbox_for<'a>(
+/// naming the cause startup recorded (or that there is no confinement). chela#166 (P29 M1):
+/// shape-checked as the callback and `ping_reply` do, so a stored root that is not a valid
+/// [`chela_kernel::MailboxRoot`] means no mailbox, naming why.
+fn mailbox_for(
     tool: &str,
-    confinement: Option<&'a ConfinementContext>,
-) -> Result<&'a std::path::Path, String> {
+    confinement: Option<&ConfinementContext>,
+) -> Result<chela_kernel::MailboxRoot, String> {
     confinement
-        .map_or(Err(file_ops::NO_CONFINEMENT), ConfinementContext::mailbox)
+        .map_or_else(
+            || Err(file_ops::NO_CONFINEMENT.to_owned()),
+            ConfinementContext::mailbox_checked,
+        )
         .map_err(|cause| {
             format!(
                 "{tool} is unavailable: {}",
-                chela_kernel::no_mailbox_root(cause)
+                chela_kernel::no_mailbox_root(&cause)
             )
         })
 }
@@ -1302,7 +1308,7 @@ fn run_agent_send(
     input_value: &Value,
     max_chars: usize,
     agents_dir: Option<&std::path::Path>,
-    mailbox_root: Option<&std::path::Path>,
+    mailbox_root: Option<&chela_kernel::MailboxRoot>,
 ) -> Result<RenderedOutput, String> {
     let input: AgentSendInput =
         serde_json::from_value(input_value.clone()).map_err(|e| e.to_string())?;
@@ -2843,7 +2849,7 @@ impl ToolExecutor for ChelaToolExecutor {
             // confinement holds, never from HOME. None: refused, naming the cause (A1, M6).
             let mailbox_root =
                 mailbox_for("await_reply", self.confinement.as_ref()).map_err(ToolError::new)?;
-            return await_reply::run_await_reply(&input_value, max_chars, Some(mailbox_root))
+            return await_reply::run_await_reply(&input_value, max_chars, Some(&mailbox_root))
                 .map(|rendered| rendered.text)
                 .map_err(ToolError::new);
         }
@@ -2862,7 +2868,7 @@ impl ToolExecutor for ChelaToolExecutor {
                         &input_value,
                         max_chars,
                         self.agents_dir.as_deref(),
-                        Some(mailbox_root),
+                        Some(&mailbox_root),
                     )
                 })
             } else if tool_name == "agent_status" {
@@ -5973,6 +5979,13 @@ pub(crate) static SEAM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Serialises tests that mutate process-wide environment variables — the `bash`
 /// hardening tests set credential vars to sentinels. Copied from claw-code
 /// `runtime/lib.rs`.
+/// chela#166 (P29 M1): a test's mailbox root as the checked type `agent_send` and
+/// `await_reply` take.
+#[cfg(test)]
+pub(crate) fn test_mailbox_root(path: &std::path::Path) -> chela_kernel::MailboxRoot {
+    chela_kernel::MailboxRoot::new(path).expect("a test mailbox root passes the shape check")
+}
+
 #[cfg(test)]
 pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -9846,7 +9859,7 @@ mod tests {
                 &json!({"target": ghost, "message": "hello"}),
                 chela_context::NO_TRUNCATION,
                 None,
-                Some(&ts),
+                Some(&crate::test_mailbox_root(&ts)),
             )
             .expect_err("unresolvable target must error");
             assert!(
@@ -9916,7 +9929,7 @@ mod tests {
                 &json!({"target": "self-refusal-agent", "message": "self ping"}),
                 chela_context::NO_TRUNCATION,
                 Some(&dir),
-                Some(&ts),
+                Some(&crate::test_mailbox_root(&ts)),
             )
             .expect("self-send refusal is a delivered:false result, not an error")
             .text;
@@ -9977,7 +9990,7 @@ mod tests {
                 &json!({"target": name, "message": "integration hello"}),
                 chela_context::NO_TRUNCATION,
                 None,
-                Some(&ts),
+                Some(&crate::test_mailbox_root(&ts)),
             )
             .expect("live-session send must succeed")
             .text;
@@ -10134,7 +10147,7 @@ mod tests {
                 &json!({"target": name, "message": "too late"}),
                 chela_context::NO_TRUNCATION,
                 None,
-                Some(&ts),
+                Some(&crate::test_mailbox_root(&ts)),
             )
             .expect_err("a target with no live session is an Err naming it");
             assert!(
@@ -10199,7 +10212,7 @@ mod tests {
                 &json!({"target": name, "message": "too late"}),
                 chela_context::NO_TRUNCATION,
                 None,
-                Some(&ts),
+                Some(&crate::test_mailbox_root(&ts)),
             )
             .expect_err("a killed session is an Err naming it");
             assert!(
@@ -10243,7 +10256,7 @@ mod tests {
                 &json!({"target": name, "message": "self hello"}),
                 chela_context::NO_TRUNCATION,
                 None,
-                Some(&ts),
+                Some(&crate::test_mailbox_root(&ts)),
             )
             .expect("self-send refusal is an outcome, not an Err")
             .text;
@@ -10330,7 +10343,7 @@ mod tests {
                 &json!({"target": name, "message": "hi codex"}),
                 chela_context::NO_TRUNCATION,
                 None,
-                Some(&ts),
+                Some(&crate::test_mailbox_root(&ts)),
             )
             .expect("send to codex pane must succeed")
             .text;
@@ -10380,7 +10393,7 @@ mod tests {
                 &json!({"target": "h:s", "message": "m"}),
                 chela_context::NO_TRUNCATION,
                 None,
-                Some(&ts),
+                Some(&crate::test_mailbox_root(&ts)),
             )
             .expect_err("address syntax is an error");
             assert_eq!(
@@ -10412,7 +10425,7 @@ mod tests {
                 &json!({"target": "at-agent", "message": "m"}),
                 chela_context::NO_TRUNCATION,
                 Some(&dir),
-                Some(&ts),
+                Some(&crate::test_mailbox_root(&ts)),
             )
             .expect_err("a YAML session with address syntax is an error");
             assert_eq!(
@@ -10443,7 +10456,7 @@ mod tests {
                 &json!({"target": name, "message": "self via pane"}),
                 chela_context::NO_TRUNCATION,
                 None,
-                Some(&ts),
+                Some(&crate::test_mailbox_root(&ts)),
             )
             .expect("refusal is an outcome")
             .text;
@@ -10473,7 +10486,7 @@ mod tests {
                 &json!({"target": name, "message": "to parent"}),
                 chela_context::NO_TRUNCATION,
                 None,
-                Some(&ts),
+                Some(&crate::test_mailbox_root(&ts)),
             )
             .expect("child send runs")
             .text;
@@ -10512,7 +10525,7 @@ mod tests {
                 &json!({"target": name, "message": "x\r/proactive resume"}),
                 chela_context::NO_TRUNCATION,
                 None,
-                Some(&ts),
+                Some(&crate::test_mailbox_root(&ts)),
             )
             .expect("send runs")
             .text;
@@ -10763,7 +10776,7 @@ mod tests {
                 &json!({"target": name, "message": "hi"}),
                 chela_context::NO_TRUNCATION,
                 None,
-                Some(&ts),
+                Some(&crate::test_mailbox_root(&ts)),
             )
             .expect("send runs")
             .text;
@@ -10931,7 +10944,7 @@ mod tests {
                 &json!({"target": "receiver", "message": "m"}),
                 chela_context::NO_TRUNCATION,
                 None,
-                Some(&ts),
+                Some(&crate::test_mailbox_root(&ts)),
             )
             .expect_err("no tmux");
             assert_eq!(
@@ -10962,7 +10975,8 @@ mod tests {
         /// writes the reply there; C2 `await_reply` delivers it; C5 `ping_reply` writes a
         /// reply into a second dir under the same mailbox, which `await_reply` delivers too.
         fn every_consumer_uses(mailbox: &std::path::Path) {
-            let root = super::super::send_reply_root(Some(mailbox), "a2-sender").expect("root");
+            let checked = crate::test_mailbox_root(mailbox);
+            let root = super::super::send_reply_root(Some(&checked), "a2-sender").expect("root");
             assert_eq!(root, mailbox);
             let (_, dir) = super::super::make_reply_dir(
                 root,
@@ -10990,7 +11004,7 @@ mod tests {
             let out = super::super::await_reply::run_await_reply(
                 &json!({"reply_dir": dir, "timeout_secs": 0}),
                 chela_context::NO_TRUNCATION,
-                Some(mailbox),
+                Some(&crate::test_mailbox_root(mailbox)),
             )
             .expect("await_reply accepts the dir agent_send made");
             assert!(out.text.contains("[DELEGATE-DONE] task=t1"), "{}", out.text);
@@ -11015,7 +11029,7 @@ mod tests {
             let out2 = super::super::await_reply::run_await_reply(
                 &json!({"reply_dir": dir2, "timeout_secs": 0}),
                 chela_context::NO_TRUNCATION,
-                Some(mailbox),
+                Some(&crate::test_mailbox_root(mailbox)),
             )
             .expect("await_reply delivers the ping_reply file");
             assert!(out2.text.contains("c5 reply"), "{}", out2.text);
@@ -11584,7 +11598,7 @@ mod tests {
                     &json!({"target": name, "message": "m"}),
                     chela_context::NO_TRUNCATION,
                     None,
-                    Some(&mailbox),
+                    Some(&crate::test_mailbox_root(&mailbox)),
                 )
                 .expect_err("the root is gone");
                 assert_eq!(err, format!("agent_send is unavailable: {missing}"));
@@ -11593,7 +11607,7 @@ mod tests {
             let err = super::super::await_reply::run_await_reply(
                 &json!({"reply_dir": "x", "timeout_secs": 30}),
                 chela_context::NO_TRUNCATION,
-                Some(&mailbox),
+                Some(&crate::test_mailbox_root(&mailbox)),
             )
             .expect_err("await refuses");
             assert!(
@@ -11768,6 +11782,50 @@ mod tests {
             let _ = std::fs::remove_dir_all(&home);
         }
 
+        /// chela#166 (P29 M1): a stored root that is not a valid `MailboxRoot` (`..`, `.`,
+        /// the filesystem root) means no mailbox for `agent_send` and `await_reply`, as for
+        /// the callback: both refuse through the executor naming why, and nothing is made
+        /// under the root, even though the `..` spelling resolves to a real mailbox.
+        #[test]
+        fn p29_m1_unchecked_stored_root_is_no_mailbox_for_send_and_await() {
+            let _lock = super::super::test_env_lock();
+            let _id = super::super::TestEnvVar::set("CHELA_AGENT_ID", "a2-sender");
+            let base = real_base("p29m1");
+            std::fs::create_dir_all(base.join("a")).expect("a");
+            std::fs::create_dir_all(base.join("ping-reply")).expect("mailbox");
+            let dotdot = base.join("a/../ping-reply");
+            let dot = base.join("./ping-reply");
+            for (root, why) in [
+                (dotdot.as_path(), "`..`"),
+                (dot.as_path(), "a `.` component"),
+                (std::path::Path::new("/"), "the filesystem root"),
+            ] {
+                let mut confinement =
+                    super::super::ConfinementContext::workspace_only().expect("confinement");
+                confinement.mailbox_root = Some(root.to_path_buf());
+                let mut ex = ChelaToolExecutor::new().with_confinement(confinement);
+                for (tool, input) in [
+                    ("agent_send", r#"{"target":"someone","message":"m"}"#),
+                    ("await_reply", r#"{"reply_dir":"x","timeout_secs":0}"#),
+                ] {
+                    let error = ex.execute(tool, input).expect_err(tool).to_string();
+                    let want = format!(
+                        "{tool} is unavailable: {} (the mailbox root",
+                        super::super::NO_MAILBOX_ROOT
+                    );
+                    assert!(
+                        error.starts_with(&want) && error.contains(why),
+                        "{root:?} {tool}: {error}"
+                    );
+                }
+            }
+            assert!(
+                !base.join("ping-reply/a2-sender").exists(),
+                "no reply scope may be created"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
         /// HOME unset or relative AFTER startup does not matter to agent_send — the stored
         /// mailbox root is the only source of the reply path.
         #[test]
@@ -11801,7 +11859,7 @@ mod tests {
                     &json!({"target": name, "message": "m"}),
                     chela_context::NO_TRUNCATION,
                     None,
-                    Some(&mailbox),
+                    Some(&crate::test_mailbox_root(&mailbox)),
                 )
                 .expect("HOME is not consulted")
                 .text;

@@ -66,8 +66,8 @@ struct AwaitReplyInput {
 }
 
 /// Run the `await_reply` tool. `mailbox_root` is the stored ping-reply mailbox root the
-/// executor's confinement holds (`ConfinementContext::mailbox_root`); the reply root is
-/// derived from it and nothing else — HOME is not read.
+/// executor's confinement holds, shape-checked (`ConfinementContext::mailbox_checked`,
+/// chela#166 P29 M1); the reply root is derived from it and nothing else — HOME is not read.
 ///
 /// # Errors
 /// Returns a message string (caller renders it as an error tool_result) when the
@@ -77,9 +77,9 @@ struct AwaitReplyInput {
 pub(crate) fn run_await_reply(
     input_value: &Value,
     max_chars: usize,
-    mailbox_root: Option<&Path>,
+    mailbox_root: Option<&chela_kernel::MailboxRoot>,
 ) -> Result<RenderedOutput, String> {
-    let Some(mailbox_root) = mailbox_root else {
+    let Some(mailbox_root) = mailbox_root.map(chela_kernel::MailboxRoot::as_path) else {
         return Err(format!(
             "await_reply is unavailable: {}",
             crate::NO_MAILBOX_ROOT
@@ -753,8 +753,12 @@ mod tests {
         }
         let _lock = crate::test_env_lock();
         let _env = crate::TestEnvVar::set("CHELA_AGENT_ID", "../escape");
-        let err = run_await_reply(&input(&dir, Some(0)), NO_TRUNCATION, Some(&mb(&ts)))
-            .expect_err("bad env id");
+        let err = run_await_reply(
+            &input(&dir, Some(0)),
+            NO_TRUNCATION,
+            Some(&crate::test_mailbox_root(&mb(&ts))),
+        )
+        .expect_err("bad env id");
         assert!(err.contains("CHELA_AGENT_ID"), "{err}");
         let _ = fs::remove_dir_all(&scratch);
     }
