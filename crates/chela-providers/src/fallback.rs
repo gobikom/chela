@@ -1340,9 +1340,8 @@ fn classify(error: &RuntimeError) -> Class {
     // PROVIDER_PHRASES: the Responses API wraps it in a 502 "bad gateway"
     // that triggers the transient flag via is_server_error(), and "bad gateway"
     // matches PROVIDER_PHRASES. Both would mask a permanent request condition.
-    let [request, provider_status, model_status, transport, provider_phrase, model_phrase] =
-        text_signals(&error.to_string());
-    if request {
+    let lower = error.to_string().to_lowercase();
+    if REQUEST_ERROR_PHRASES.iter().any(|p| lower.contains(p)) {
         return Class::NonRetryable;
     }
     // chela#378: the structured transient flag outranks string sniffing.
@@ -1367,39 +1366,27 @@ fn classify(error: &RuntimeError) -> Class {
     if error.is_rate_limited() {
         return Class::Provider;
     }
-    if provider_status {
+    if PROVIDER_STATUSES
+        .iter()
+        .any(|s| has_status_context(&lower, s))
+    {
         return Class::Provider;
     }
-    if model_status {
+    if MODEL_STATUSES.iter().any(|s| has_status_context(&lower, s)) {
         return Class::Model;
     }
-    if transport || provider_phrase {
+    if TRANSPORT_PATTERNS.iter().any(|p| lower.contains(p)) {
         return Class::Provider;
     }
-    if model_phrase {
+    if PROVIDER_PHRASES.iter().any(|p| lower.contains(p)) {
+        return Class::Provider;
+    }
+    if MODEL_PHRASES.iter().any(|p| lower.contains(p)) {
         return Class::Model;
     }
     // 400/401/403/404, content policy, refusals, parse errors, auth failures,
     // and everything else the table does not list.
     Class::NonRetryable
-}
-
-/// chela#464: everything `classify` (and the kernel's overflow check, which shares the first
-/// list) reads in an error's text: a request phrase, a provider status, a model status, a
-/// transport pattern, a provider phrase, a model phrase. `ApiError`'s `Display` shortens a
-/// JSON body to its message only when these stay the same, so no retry decision moves.
-pub(crate) fn text_signals(text: &str) -> [bool; 6] {
-    let lower = text.to_lowercase();
-    let any = |list: &[&str]| list.iter().any(|p| lower.contains(p));
-    let status = |list: &[&str]| list.iter().any(|s| has_status_context(&lower, s));
-    [
-        any(REQUEST_ERROR_PHRASES),
-        status(PROVIDER_STATUSES),
-        status(MODEL_STATUSES),
-        any(TRANSPORT_PATTERNS),
-        any(PROVIDER_PHRASES),
-        any(MODEL_PHRASES),
-    ]
 }
 
 /// Canonical provider name for a model string — `ProviderKind::detect` with
@@ -4201,33 +4188,6 @@ mod tests {
                 "case must be NonRetryable: {case}"
             );
         }
-    }
-
-    /// chela#464: `classify` now reads `text_signals`; the order it applies them in is the
-    /// one it had. A provider status outranks a model status in the same text, both outrank
-    /// the phrases, and a request phrase outranks them all.
-    #[test]
-    fn classify_keeps_its_order_over_the_text_signals() {
-        let both = err("zai returned 502 Bad Gateway: upstream said status: 429");
-        assert!(is_provider_error(&both) && is_retryable_error(&both));
-        let model = err("zai returned 429 Too Many Requests: internal server error");
-        assert!(!is_provider_error(&model) && is_retryable_error(&model));
-        let phrase = err("the endpoint is overloaded, connection reset");
-        assert!(
-            is_provider_error(&phrase),
-            "a transport pattern outranks a model phrase"
-        );
-        let request = err("zai returned 502 Bad Gateway: context_length_exceeded");
-        assert!(!is_retryable_error(&request));
-        assert_eq!(
-            text_signals("ZAI returned 502: Rate Limit, timeout, bad gateway, HTTP 429"),
-            [false, true, true, true, true, true]
-        );
-        assert_eq!(
-            text_signals("maximum context length"),
-            [true, false, false, false, false, false]
-        );
-        assert_eq!(text_signals("token 502 in body"), [false; 6]);
     }
 
     #[test]

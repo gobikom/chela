@@ -635,35 +635,6 @@ pub fn parse_error_code(body: &str) -> Option<String> {
     }
 }
 
-/// The most characters of a body's message that `Display` shows.
-const BODY_MESSAGE_MAX: usize = 300;
-
-/// chela#464: the message of a JSON error body (`error.message`, then `detail`, then
-/// `message`) for `Display`. It is provider-controlled text, so the shared scrub runs twice:
-/// on the body as it was shown before, so that what it masked there stays masked however
-/// the JSON spelled it, and on the decoded message (one line, no control or bidi character,
-/// key shapes masked). Only then is it cut to [`BODY_MESSAGE_MAX`] characters, so a cut
-/// never leaves part of a key unmasked. `None` when the scrubbed body is not JSON or has no
-/// such text: the body is then shown as before.
-fn body_message(body: &str) -> Option<String> {
-    use chela_transport::scrub::scrub_one_line;
-    let json: serde_json::Value = serde_json::from_str(&scrub_one_line(body)).ok()?;
-    let fields = [
-        json.pointer("/error/message"),
-        json.get("detail"),
-        json.get("message"),
-    ];
-    let line = fields.into_iter().flatten().find_map(|value| {
-        let line = scrub_one_line(value.as_str()?);
-        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!line.is_empty()).then_some(line)
-    })?;
-    Some(match line.char_indices().nth(BODY_MESSAGE_MAX) {
-        Some((cut, _)) => format!("{}…", line[..cut].trim_end()),
-        None => line,
-    })
-}
-
 impl Display for ApiError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -733,16 +704,7 @@ impl Display for ApiError {
                     (Some(error_type), Some(message)) => {
                         write!(f, "{label} returned {status} ({error_type}): {message}")
                     }
-                    _ => {
-                        let raw = format!("{label} returned {status}: {body}");
-                        let signals = crate::fallback::text_signals;
-                        // chela#464: the body's own message, unless a retry decision reads
-                        // the two texts differently; then the body is shown as before.
-                        let short = body_message(body)
-                            .map(|message| format!("{label} returned {status}: {message}"))
-                            .filter(|short| signals(short) == signals(&raw));
-                        f.write_str(short.as_deref().unwrap_or(&raw))
-                    }
+                    _ => write!(f, "{label} returned {status}: {body}"),
                 }
             }
             Self::RetriesExhausted {
@@ -1840,262 +1802,43 @@ mod tests {
         }
     }
 
-    /// An OpenAI-compatible error as `openai.rs` and `responses_api.rs` build it: the whole
-    /// body in `message` and `body`, no `error_type`.
-    fn with_body(status: u16, provider: &str, body: &str) -> ApiError {
-        ApiError::Api {
-            status: reqwest::StatusCode::from_u16(status).unwrap(),
-            error_type: None,
-            message: Some(body.to_string()),
-            body: body.to_string(),
-            retryable: false,
-            provider: Some(provider.to_string()),
-            rate_limit: Box::new(RateLimitInfo {
-                code: parse_error_code(body),
-                retry_after: None,
-            }),
-        }
-    }
-
-    fn shown(body: &str) -> String {
-        with_body(400, "codex", body).to_string()
-    }
-
-    const HEAD_400: &str = "codex returned 400 Bad Request: ";
-
-    /// chela#464 V23: a JSON body is shown as its message; any other body as before.
+    /// chela#464: `Display` of an error with a JSON body is the whole body, exactly as before.
+    /// The readable message is made later, at the display sinks, from the text the redactor
+    /// has already seen (`chela_transport::scrub::error_message_line`); the retry classifier
+    /// and the context-overflow check read this text, so it must not move.
     #[test]
-    fn display_shows_the_message_of_a_json_body() {
-        for (body, message) in [
-            (r#"{"error":{"message":"m"}}"#, "m"),
-            (r#"{"detail":"d"}"#, "d"),
-            (r#"{"message":"top"}"#, "top"),
-            // The first non-empty one, in the order error.message, detail, message.
-            (
-                r#"{"error":{"message":" \n "},"detail":"d2","message":"m2"}"#,
-                "d2",
-            ),
-            (r#"{"error":{"message":"m1"},"detail":"d1"}"#, "m1"),
-            (r#"{"error":{"message":7},"message":"m3"}"#, "m3"),
-        ] {
-            assert_eq!(shown(body), format!("{HEAD_400}{message}"), "{body}");
-        }
+    fn display_of_a_json_body_is_still_the_whole_body() {
         for body in [
+            r#"{"error":{"message":"The model is not supported.","type":"invalid_request_error"}}"#,
+            r#"{"detail":"d"}"#,
+            r#"{"message":"top"}"#,
+            r#"{"error":{"message":"Input too long.","code":"context_length_exceeded"}}"#,
             "plain text, not JSON",
             "",
-            r#"{"error":"a string"}"#,
-            r#"{"error":{"code":"x"}}"#,
-            r#"{"detail":[{"msg":"a list"}]}"#,
-            r#"{"error":{"message":""}}"#,
-            r#"["message"]"#,
-            r#"{"error":{"message":"m"}"#,
         ] {
-            assert_eq!(shown(body), format!("{HEAD_400}{body}"), "{body}");
-        }
-        assert_eq!(
-            with_body(503, "deepseek", r#"{"message":"down"}"#).to_string(),
-            "deepseek returned 503 Service Unavailable: down"
-        );
-        // A typed error (Anthropic) keeps its own shape.
-        let mut typed = with_body(400, "anthropic", r#"{"error":{"message":"m"}}"#);
-        if let ApiError::Api { error_type, .. } = &mut typed {
-            *error_type = Some("invalid_request_error".into());
-        }
-        assert_eq!(
-            typed.to_string(),
-            r#"anthropic returned 400 Bad Request (invalid_request_error): {"error":{"message":"m"}}"#
-        );
-    }
-
-    /// chela#464 V23: a long message is cut at 300 characters, with `…` and no space before it.
-    #[test]
-    fn display_cuts_a_long_message_at_300_characters() {
-        let long = "word ".repeat(400);
-        let text = shown(&serde_json::json!({"error": {"message": long}}).to_string());
-        let message = text.strip_prefix(HEAD_400).expect("head");
-        assert_eq!(message.chars().count(), 300, "{message}");
-        assert_eq!(message, format!("{}word…", "word ".repeat(59)));
-        // Exactly 300 characters fit whole; one more word does not.
-        let exact = format!("{}z", "word ".repeat(59) + "wor ");
-        assert_eq!(exact.chars().count(), 300);
-        let fits = shown(&serde_json::json!({"detail": exact}).to_string());
-        assert_eq!(fits, format!("{HEAD_400}{exact}"));
-        let over = shown(&serde_json::json!({"detail": format!("{exact} more")}).to_string());
-        assert_eq!(over, format!("{HEAD_400}{exact}…"));
-        // Counted in characters, not bytes.
-        let thai = "คำ ".repeat(200);
-        let cut = shown(&serde_json::json!({"detail": thai}).to_string());
-        let cut = cut.strip_prefix(HEAD_400).expect("head");
-        assert_eq!(cut, format!("{}…", "คำ ".repeat(99) + "คำ"));
-        // One 2,000-character word: 300 characters and the mark.
-        let one_word = serde_json::json!({"detail": "é".repeat(2000)}).to_string();
-        assert_eq!(shown(&one_word), format!("{HEAD_400}{}…", "é".repeat(300)));
-    }
-
-    const KEY: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv";
-
-    /// chela#464: a hostile body's message is one bounded line with no control character,
-    /// and a key-shaped word is masked before the cut, wherever the cut falls.
-    #[test]
-    fn display_of_a_hostile_body_is_one_scrubbed_bounded_line() {
-        let hostile = format!(
-            "bad\r\nrequest\u{1b}[2J\u{7}\u{0}\tkey {KEY}\u{85}\u{2028}end {}",
-            "pad ".repeat(1000)
-        );
-        let text = shown(&serde_json::json!({"error": {"message": hostile}}).to_string());
-        let message = text.strip_prefix(HEAD_400).expect("head");
-        assert!(
-            message.starts_with("bad request[2J key [REDACTED:api-key] end pad pad"),
-            "{text}"
-        );
-        assert!(message.ends_with('…'), "{text}");
-        assert!(!text.chars().any(char::is_control), "{text:?}");
-        assert!(!text.contains(['\u{85}', '\u{2028}']), "{text:?}");
-        assert!(message.chars().count() <= 301, "{text}");
-        // The key at every offset around the cut: never any part of it.
-        for lead in 240..=310 {
-            let message = format!("{} {KEY} tail", "a".repeat(lead));
-            let text = shown(&serde_json::json!({"detail": message}).to_string());
-            assert!(
-                !text.contains("sk-ant") && !text.contains("AbCd"),
-                "{lead}: {text}"
-            );
-            assert!(
-                text.chars().count() <= HEAD_400.len() + 301,
-                "{lead}: {text}"
-            );
-        }
-    }
-
-    /// chela#464: the shown message is exactly what the shared scrub makes of it, so
-    /// zero-width, bidi, soft-hyphen, NUL and tag characters do not reach the line and a key
-    /// split by one of them is masked. U+200D and U+0600 to U+0605 are the scrub's to decide
-    /// (it keeps them today, here as everywhere else); this path adds nothing of its own.
-    #[test]
-    fn display_shows_what_the_shared_scrub_makes_of_invisible_characters() {
-        let (head, tail) = KEY.split_at(20);
-        let stripped = [
-            '\u{200b}', '\u{feff}', '\u{202e}', '\u{2066}', '\u{ad}', '\u{0}',
-        ];
-        let kept = ['\u{200d}', '\u{600}', '\u{605}'];
-        for hidden in stripped.into_iter().chain(['\u{e0041}']).chain(kept) {
-            let message = format!("see{hidden} this {head}{hidden}{tail} now");
-            let text = shown(&serde_json::json!({"error": {"message": message}}).to_string());
-            let scrubbed = chela_transport::scrub::scrub_one_line(&message);
-            assert_eq!(text, format!("{HEAD_400}{scrubbed}"), "{hidden:?}");
-            if !kept.contains(&hidden) {
-                assert!(!text.contains(hidden), "{hidden:?} shown: {text:?}");
-                assert!(
-                    !text.contains(tail) && !text.contains("AbCd"),
-                    "{hidden:?}: {text:?}"
-                );
-                assert!(
-                    text.starts_with(&format!("{HEAD_400}see this ")),
-                    "{hidden:?}: {text:?}"
+            for (status, name, label) in [
+                (400, "400 Bad Request", "codex"),
+                (503, "503 Service Unavailable", "deepseek"),
+            ] {
+                let error = ApiError::Api {
+                    status: reqwest::StatusCode::from_u16(status).unwrap(),
+                    error_type: None,
+                    message: Some(body.to_string()),
+                    body: body.to_string(),
+                    retryable: false,
+                    provider: Some(label.to_string()),
+                    rate_limit: Box::new(RateLimitInfo {
+                        code: parse_error_code(body),
+                        retry_after: None,
+                    }),
+                };
+                assert_eq!(
+                    error.to_string(),
+                    format!("{label} returned {name}: {body}"),
+                    "{body}"
                 );
             }
         }
-    }
-
-    /// chela#464 V24: classification reads the typed fields and the kept body, so it is the
-    /// same whatever `Display` shows.
-    #[test]
-    fn classification_is_unchanged_by_the_shown_message() {
-        let body = r#"{"error":{"message":"The model `x` does not exist","type":"invalid_request_error","code":"model_not_found"}}"#;
-        let error = with_body(404, "opencode", body);
-        assert_eq!(
-            error.to_string(),
-            "opencode returned 404 Not Found: The model `x` does not exist"
-        );
-        assert!(error.is_model_unavailable());
-        assert!(matches!(&error, ApiError::Api { body: kept, .. } if kept == body));
-        let quota = with_body(
-            429,
-            "zai",
-            r#"{"error":{"message":"slow down","code":"1113"}}"#,
-        );
-        assert_eq!(
-            quota.to_string(),
-            "zai returned 429 Too Many Requests: slow down"
-        );
-        assert!(!quota.is_rate_limited(), "1113 is a quota code");
-        let credit = with_body(
-            402,
-            "deepseek",
-            r#"{"error":{"message":"Insufficient Balance"}}"#,
-        );
-        assert!(credit.is_credits_exhausted());
-    }
-
-    /// chela#464: when the body says something the text classifiers read (fallback.rs
-    /// `classify`, the kernel's overflow check) and its message does not, the body is shown
-    /// as before, so compaction and retries decide exactly as they did.
-    #[test]
-    fn display_keeps_the_body_when_its_message_would_change_a_text_signal() {
-        for body in [
-            r#"{"error":{"message":"Input too long.","code":"context_length_exceeded"}}"#,
-            r#"{"error":{"message":"try later","type":"overloaded"}}"#,
-            r#"{"error":{"message":"upstream failed","metadata":{"raw":"status: 502"}}}"#,
-            r#"{"detail":"no","note":"Rate limit reached"}"#,
-            r#"{"message":"gone","cause":"connection reset by peer"}"#,
-            r#"{"message":"gone","cause":"Bad Gateway"}"#,
-        ] {
-            assert_eq!(shown(body), format!("{HEAD_400}{body}"), "{body}");
-        }
-        for (body, message) in [
-            (
-                r#"{"error":{"message":"This model's maximum context length is 8 tokens.","code":"context_length_exceeded"}}"#,
-                "This model's maximum context length is 8 tokens.",
-            ),
-            (
-                r#"{"error":{"message":"Rate limit reached","code":"rate_limit_exceeded"}}"#,
-                "Rate limit reached",
-            ),
-        ] {
-            assert_eq!(shown(body), format!("{HEAD_400}{message}"), "{body}");
-        }
-        // Differential: over generated bodies, the shown text and the old text (the body)
-        // always carry the same signals.
-        let parts = [
-            "context_length_exceeded",
-            "maximum context length",
-            "rate limit",
-            "overloaded",
-            "bad gateway",
-            "timeout",
-            "status: 503",
-            "http 429",
-            "plain words",
-            "model x",
-        ];
-        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state % parts.len() as u64) as usize
-        };
-        let (mut short, mut kept) = (0, 0);
-        for _ in 0..2000 {
-            let body = serde_json::json!({
-                "error": {"message": parts[next()], "code": parts[next()], "type": parts[next()]},
-                "detail": parts[next()],
-            })
-            .to_string();
-            let old = format!("{HEAD_400}{body}");
-            let new = shown(&body);
-            assert_eq!(
-                crate::fallback::text_signals(&new),
-                crate::fallback::text_signals(&old),
-                "{body}"
-            );
-            if new == old {
-                kept += 1
-            } else {
-                short += 1
-            }
-        }
-        assert!(short > 50 && kept > 50, "short {short}, kept {kept}");
     }
 
     #[test]

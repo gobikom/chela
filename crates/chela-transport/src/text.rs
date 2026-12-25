@@ -1655,11 +1655,14 @@ impl TextRenderer {
             Some(redact) => (redact(code), redact(message)),
             None => (code.to_string(), message.to_string()),
         };
-        let line = format!(
-            "✗ [{}] {}",
-            crate::scrub::scrub_one_line(&code),
-            crate::scrub::scrub_one_line(&message)
-        );
+        // chela#464: a JSON body's message, read from the redacted line (else the line).
+        let redact = |text: &str| match &self.display_redactor {
+            Some(redact) => redact(text),
+            None => text.to_string(),
+        };
+        let message = crate::scrub::error_message_line(&message, &redact)
+            .unwrap_or_else(|| crate::scrub::scrub_one_line(&message));
+        let line = format!("✗ [{}] {message}", crate::scrub::scrub_one_line(&code));
         self.write_line(&self.fmt_color("31", &line));
     }
 

@@ -704,59 +704,113 @@ fn model_not_found_turn_error_carries_class() {
     assert_eq!(out.status.code(), Some(1), "stderr:\n{stderr}");
 }
 
-/// chela#464: a JSON error body reaches a person as its message, not as raw JSON, through
-/// the same scrub as before: one line, no control character, a key-shaped word masked, and
-/// bounded however long the body is. Both output formats, and stderr.
+/// chela#464: a JSON error body reaches a person as its message, not as raw JSON, in both
+/// output formats. The message is read from the line the redactor has already masked, so a
+/// registered secret value that lies across the 300-character cut is a marker, never a part
+/// of the value; and a message spelled with JSON escapes is shown as it was before (the
+/// whole body, escapes as text), because decoding it would show what the redactor never saw.
 #[test]
-fn a_json_error_body_is_shown_as_its_scrubbed_message() {
+fn a_json_error_body_is_shown_as_its_message_after_redaction() {
     const KEY: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv";
-    // 6,000 body bytes: an escape sequence, a bell, line breaks, a key, then padding.
-    const BODY: &str = concat!(
-        r#"{"error":{"message":"bad\r\nrequest \u001b[2J\u0007 key sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv end "#,
-        "pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad \
-         pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad \
-         pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad \
-         pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad",
+    const SECRET: &str = "QaSyntheticBlueCedar7174QaSyntheticMaple";
+    const PLAIN: &str = concat!(
+        r#"{"error":{"message":"The 'some-model' model is not supported with this account.","#,
+        r#""type":"invalid_request_error","param":"sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv","code":null}}"#
+    );
+    // The registered value starts at character 280 of the message; the cut is at 300.
+    const ACROSS_THE_CUT: &str = concat!(
+        r#"{"error":{"message":""#,
+        "pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad ",
+        "QaSyntheticBlueCedar7174QaSyntheticMaple and then some more words after the value",
         r#"","type":"invalid_request_error"}}"#
     );
+    const ESCAPED: &str = concat!(
+        r#"{"error":{"message":"bad\r\nrequest \u001b[2J\u0007 zero\u200dwidth key "#,
+        r#"sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv end","type":"invalid_request_error"}}"#
+    );
+    const HEAD: &str = "deepseek returned 400 Bad Request: ";
     for format in ["stream-json", "text"] {
-        let sandbox = Sandbox::new(&format!("464{format}"));
-        let base = mock_status_body("400 Bad Request", BODY);
-        let out = sandbox.run_args(
-            "deepseek-flash",
-            &["--output-format", format],
-            &[("DEEPSEEK_API_KEY", FAKE_KEY), ("DEEPSEEK_BASE_URL", &base)],
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        let all = format!("{stdout}\n{stderr}");
-        assert_eq!(out.status.code(), Some(1), "{format}:\n{all}");
-        assert!(
-            !all.contains(KEY) && !all.contains("AbCdEfGh"),
-            "{format}: key shown:\n{all}"
-        );
-        assert!(
-            !all.contains('\u{1b}') && !all.contains('\u{7}'),
-            "{format}: {all:?}"
-        );
-        assert!(
-            !all.contains(r#"{"error""#) && !all.contains(r#"\"error\""#),
-            "{format}:\n{all}"
-        );
-        let shown = "deepseek returned 400 Bad Request: bad request [2J key [REDACTED";
-        assert!(all.contains(shown), "{format}: message not shown:\n{all}");
-        if format == "stream-json" {
-            let messages: Vec<String> = stdout
-                .lines()
-                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                .filter(|event| event["type"] == "error")
-                .map(|event| event["message"].as_str().expect("message").to_string())
-                .collect();
-            assert!(!messages.is_empty(), "{stdout}");
-            for message in messages {
-                assert!(message.contains(shown), "{message}");
-                assert!(message.ends_with('…'), "cut with a mark: {message}");
-                assert!(message.chars().count() < 400, "{}", message.chars().count());
+        for (name, body) in [
+            ("plain", PLAIN),
+            ("cut", ACROSS_THE_CUT),
+            ("escaped", ESCAPED),
+        ] {
+            let sandbox = Sandbox::new(&format!("464{format}{name}"));
+            let config = sandbox.0.join("home/.config/chela");
+            std::fs::create_dir_all(&config).expect("config dir");
+            let env_file = sandbox.0.join("home/secrets.env");
+            std::fs::write(&env_file, format!("MY_KEY={SECRET}\n")).expect("env file");
+            let secrets = serde_json::json!({
+                "sources": [{ "path": env_file, "format": "dotenv" }],
+                "secret_dirs": [],
+            });
+            std::fs::write(config.join("secrets.json"), secrets.to_string()).expect("secrets");
+            let base = mock_status_body("400 Bad Request", body);
+            let out = sandbox.run_args(
+                "deepseek-flash",
+                &["--output-format", format],
+                &[("DEEPSEEK_API_KEY", FAKE_KEY), ("DEEPSEEK_BASE_URL", &base)],
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let all = format!("{stdout}\n{stderr}");
+            let case = format!("{format} {name}");
+            assert_eq!(out.status.code(), Some(1), "{case}:\n{all}");
+            assert!(
+                !all.contains(KEY) && !all.contains("AbCdEfGh"),
+                "{case}: key shown:\n{all}"
+            );
+            // No run of eight characters of the registered value, anywhere.
+            for part in SECRET.as_bytes().windows(8) {
+                let part = std::str::from_utf8(part).unwrap();
+                assert!(!all.contains(part), "{case}: {part} shown:\n{all}");
+            }
+            assert!(
+                !all.contains(['\u{1b}', '\u{7}', '\u{200d}']),
+                "{case}: {all:?}"
+            );
+            // The error line: the `error` event's message, or the `✗` line of text mode.
+            let lines: Vec<String> = if format == "stream-json" {
+                stdout
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .filter(|event| event["type"] == "error")
+                    .map(|event| event["message"].as_str().expect("message").to_string())
+                    .collect()
+            } else {
+                let shown = all.lines().filter(|line| line.contains(HEAD));
+                shown.map(str::to_string).collect()
+            };
+            assert!(!lines.is_empty(), "{case}: no error line:\n{all}");
+            for line in lines {
+                let at = line.find(HEAD).unwrap_or_else(|| panic!("{case}: {line}"));
+                let message = &line[at + HEAD.len()..];
+                match name {
+                    "plain" => assert_eq!(
+                        message, "The 'some-model' model is not supported with this account.",
+                        "{case}"
+                    ),
+                    "cut" => {
+                        assert!(message.starts_with("pad pad pad"), "{case}: {message}");
+                        assert!(
+                            message.ends_with("pad [REDACTED:MY_KEY] an…"),
+                            "{case}: {message}"
+                        );
+                        assert_eq!(message.chars().count(), 301, "{case}: {message}");
+                    }
+                    _ => {
+                        // As before this change: the body, its escapes as text, the key masked.
+                        assert!(
+                            message.starts_with(r#"{"error":{"message":"bad"#),
+                            "{case}: {message}"
+                        );
+                        assert!(
+                            message.contains(r"\u001b[2J\u0007 zero\u200dwidth"),
+                            "{case}: {message}"
+                        );
+                        assert!(message.contains("[REDACTED:"), "{case}: {message}");
+                    }
+                }
             }
         }
     }

@@ -3103,6 +3103,45 @@ pub fn scrub_one_line(text: &str) -> String {
     one_line(&added, Rules::New, &mut markers, &mut tokens, None)
 }
 
+/// The most characters of a body's message that [`error_message_line`] keeps.
+const ERROR_MESSAGE_MAX: usize = 300;
+
+/// chela#464: a provider error line (`<label> returned <status>: <body>`) whose body is a
+/// JSON object, with the body replaced by its message (`error.message`, then `detail`, then
+/// `message`). `redacted` is the line AFTER the caller's redaction; it is scrubbed to one
+/// line here first, so the message is read from the very text the sink showed before, and
+/// it is shown only when it stands in that text character for character: one spelled with
+/// JSON escapes leaves the line as it was. The message is cut at [`ERROR_MESSAGE_MAX`]
+/// characters, and the new line goes through `redact` and the scrub once more, so words
+/// that dropping the rest of the body brought together are masked like any other text.
+/// `None`: nothing to shorten, the caller shows the line as before.
+#[must_use]
+pub fn error_message_line(redacted: &str, redact: &dyn Fn(&str) -> String) -> Option<String> {
+    let line = scrub_one_line(redacted);
+    let label = line.find(" returned ")?;
+    let open = label + line[label..].find(": {")? + 2;
+    let mut values = serde_json::Deserializer::from_str(&line[open..]).into_iter();
+    let json: serde_json::Value = values.next()?.ok()?;
+    let close = open + values.byte_offset();
+    let fields = [
+        json.pointer("/error/message"),
+        json.get("detail"),
+        json.get("message"),
+    ];
+    let spelled = (fields.into_iter().flatten())
+        .find_map(|value| value.as_str().filter(|text| !text.trim().is_empty()))?;
+    if !line[open..close].contains(&format!("\"{spelled}\"")) {
+        return None;
+    }
+    let message = spelled.trim();
+    let shown = match message.char_indices().nth(ERROR_MESSAGE_MAX) {
+        Some((cut, _)) => format!("{}…", message[..cut].trim_end()),
+        None => message.to_string(),
+    };
+    let short = format!("{}{shown}{}", &line[..open], &line[close..]);
+    Some(scrub_one_line(&redact(&short)))
+}
+
 /// Main's [`scrub_one_line`], alone: the reference the new one must stay a superset of.
 fn main_one_line(text: &str) -> String {
     one_line(text, Rules::Main, &mut Vec::new(), &mut Vec::new(), None)
@@ -7410,5 +7449,164 @@ mod tests {
                 );
             }
         }
+    }
+
+    const HEAD_400: &str = "codex returned 400 Bad Request: ";
+
+    fn message_line(line: &str) -> Option<String> {
+        error_message_line(line, &|text| text.to_string())
+    }
+
+    /// chela#464: the body of a provider error line is replaced by its message; the words
+    /// before and after the body stay; any other line is left to the caller.
+    #[test]
+    fn error_message_line_shows_the_message_of_a_json_body() {
+        for (body, message) in [
+            (r#"{"error":{"message":"m one"}}"#, "m one"),
+            (r#"{"detail":"d"}"#, "d"),
+            (r#"{"message":"top"}"#, "top"),
+            // The first one that is not blank, in the order error.message, detail, message.
+            (
+                r#"{"error":{"message":"   "},"detail":"d2","message":"m2"}"#,
+                "d2",
+            ),
+            (r#"{"error":{"message":"m1"},"detail":"d1"}"#, "m1"),
+            (r#"{"error":{"message":7},"message":"m3"}"#, "m3"),
+            (r#"{"message":"  padded  ","x":1}"#, "padded"),
+            (r#"{"detail":"ข้อความ 🙀 ไทย"}"#, "ข้อความ 🙀 ไทย"),
+        ] {
+            let line = format!("{HEAD_400}{body}");
+            assert_eq!(
+                message_line(&line),
+                Some(format!("{HEAD_400}{message}")),
+                "{body}"
+            );
+            // What stands before the label and after the body is kept.
+            let around = format!("retries exhausted: {line} (retryable — re-send)");
+            assert_eq!(
+                message_line(&around),
+                Some(format!(
+                    "retries exhausted: {HEAD_400}{message} (retryable — re-send)"
+                )),
+                "{body}"
+            );
+        }
+        for line in [
+            format!("{HEAD_400}plain text, not JSON"),
+            HEAD_400.to_string(),
+            format!(r#"{HEAD_400}{{"error":"a string"}}"#),
+            format!(r#"{HEAD_400}{{"error":{{"code":"x"}}}}"#),
+            format!(r#"{HEAD_400}{{"detail":[{{"msg":"a list"}}]}}"#),
+            format!(r#"{HEAD_400}{{"error":{{"message":""}}}}"#),
+            format!(r#"{HEAD_400}["message"]"#),
+            format!(r#"{HEAD_400}{{"error":{{"message":"m"}}"#),
+            // Not a provider error line: no label, or the body is not where the line says.
+            r#"tool failed: {"message":"m"}"#.to_string(),
+            r#"{"message":"m"} codex returned 400 Bad Request"#.to_string(),
+        ] {
+            assert_eq!(message_line(&line), None, "{line}");
+        }
+    }
+
+    /// chela#464: a message is shown only when it stands in the line character for
+    /// character. One spelled with JSON escapes would put characters on the line that the
+    /// redactor never saw (a key, a zero-width joiner, a line break), so the line stays.
+    #[test]
+    fn error_message_line_leaves_a_message_spelled_with_escapes() {
+        for message in [
+            r"\u0073\u006b-ant-api03-AbCdEfGhIjKlMnOpQrStUv",
+            r"sk-ant\u002dapi03-AbCdEfGhIjKlMnOpQrStUv",
+            r"zero\u200dwidth \u200c",
+            r"line\nbreak",
+            r"tab\tbed",
+            r#"a \"quoted\" word"#,
+            r"back\\slash",
+            r"sol\/idus",
+            r"\ud83d\ude40",
+            r"esc \u001b[2J",
+        ] {
+            for body in [
+                format!(r#"{{"error":{{"message":"{message}"}}}}"#),
+                format!(r#"{{"detail":"{message}"}}"#),
+                // The first field decides; a later plain one does not stand in for it.
+                format!(r#"{{"detail":"{message}","message":"plain"}}"#),
+            ] {
+                assert!(serde_json::from_str::<serde_json::Value>(&body).is_ok());
+                assert_eq!(message_line(&format!("{HEAD_400}{body}")), None, "{body}");
+            }
+        }
+    }
+
+    /// chela#464: a long message is cut at 300 characters (not bytes), with `…` and no space
+    /// before it; exactly 300 fit whole.
+    #[test]
+    fn error_message_line_cuts_a_long_message_at_300_characters() {
+        let shown = |message: &str| {
+            let body = serde_json::json!({"error": {"message": message}}).to_string();
+            let line = message_line(&format!("{HEAD_400}{body} tail")).expect("shortened");
+            let rest = line.strip_prefix(HEAD_400).expect("head").to_string();
+            rest.strip_suffix(" tail").expect("tail").to_string()
+        };
+        let cut = shown(&"word ".repeat(400));
+        assert_eq!(cut, format!("{}word…", "word ".repeat(59)));
+        assert_eq!(cut.chars().count(), 300);
+        let exact = format!("{}z", "word ".repeat(59) + "wor ");
+        assert_eq!(exact.chars().count(), 300);
+        assert_eq!(shown(&exact), exact);
+        assert_eq!(shown(&format!("{exact} more")), format!("{exact}…"));
+        assert_eq!(
+            shown(&"คำ ".repeat(200)),
+            format!("{}…", "คำ ".repeat(99) + "คำ")
+        );
+        assert_eq!(shown(&"é".repeat(2000)), format!("{}…", "é".repeat(300)));
+    }
+
+    /// chela#464: the order is redact, scrub, read the message, cut, redact, scrub. The
+    /// message comes out of the scrubbed line (a key in it is already a marker, wherever the
+    /// cut falls), and the shortened line is redacted again: a value that only exists once
+    /// the rest of the body is gone is masked too.
+    #[test]
+    fn error_message_line_reads_the_scrubbed_line_and_redacts_the_short_one() {
+        const KEY: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv";
+        for lead in 240..=310 {
+            let message = format!("{} {KEY} tail", "a".repeat(lead));
+            let body = serde_json::json!({"detail": message}).to_string();
+            let line = message_line(&format!("{HEAD_400}{body}")).expect("shortened");
+            assert!(
+                !line.contains("sk-ant") && !line.contains("AbCd"),
+                "{lead}: {line}"
+            );
+            assert!(
+                line.chars().count() <= HEAD_400.len() + 301,
+                "{lead}: {line}"
+            );
+        }
+        // The second redaction sees the short line: `calls` holds what it was given.
+        let calls = std::cell::RefCell::new(Vec::new());
+        let redact = |text: &str| {
+            calls.borrow_mut().push(text.to_string());
+            text.replace("Request: joined value", "Request: [REDACTED:JOINED]")
+        };
+        let line = format!(r#"{HEAD_400}{{"message":"joined value","k":"other"}} after"#);
+        assert_eq!(
+            error_message_line(&line, &redact).as_deref(),
+            Some("codex returned 400 Bad Request: [REDACTED:JOINED] after")
+        );
+        assert_eq!(
+            *calls.borrow(),
+            ["codex returned 400 Bad Request: joined value after"]
+        );
+        // And the scrub runs on what `redact` returns.
+        let leaky = |_: &str| format!("x {KEY} y");
+        assert_eq!(
+            error_message_line(&line, &leaky).as_deref(),
+            Some("x [REDACTED:api-key] y")
+        );
+        // A message that is all marker stays a marker; the body's other fields are gone.
+        let body = format!(r#"{{"error":{{"message":"{KEY}","param":"{KEY}"}}}}"#);
+        assert_eq!(
+            message_line(&format!("{HEAD_400}{body}")).as_deref(),
+            Some("codex returned 400 Bad Request: [REDACTED:api-key]")
+        );
     }
 }

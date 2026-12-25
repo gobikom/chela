@@ -1091,11 +1091,14 @@ has the model, auth, policy, cost, context, skill and MCP rows (the turn count a
 time are in the turn events), a `skills` reply carries at most 200 rows and then a count, and a
 `/model <name>` switch is still its own `model_switch` event, followed by the reply.
 
-When a provider answers with an error whose body is JSON with a message (`error.message`,
-`detail` or `message`), the error line shows that message, scrubbed, on one line of at most 300
-characters (`codex returned 400 Bad Request: <message>`), instead of the raw body.
-A body that is not such JSON, or whose other fields say something a retry decision reads and
-the message does not (a `context_length_exceeded` code, for example), is shown whole as before.
+When a provider error line reads `<provider> returned <status>: <body>` and the body is a JSON
+object with a message (`error.message`, `detail` or `message`), the terminal and the `error`
+event show that message in place of the body (`codex returned 400 Bad Request: <message>`): the
+first 300 characters, then `…` if it is longer. The message is taken from the line after it was
+redacted, so it shows nothing the whole line did not show. The line is shown whole, as before,
+when the body is not such JSON (plain text, HTML, a body cut short at 64 KiB) or when the
+message is spelled with JSON escapes (`\"`, `\n`, `\u…`). The text that retry and compaction
+decisions read is the whole body in every case.
 
 `/tasks <args>` runs `chela tasks <args>` for you, so a gate decision needs no shell:
 `/tasks list`, `/tasks show ID`, `/tasks approve ID`, `/tasks deny ID`, `/tasks cancel ID`.
