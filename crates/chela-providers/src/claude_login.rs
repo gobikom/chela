@@ -119,16 +119,20 @@ pub async fn claude_login_with(bin: &OsStr, timeout: Duration) -> ClaudeLogin {
 #[cfg(unix)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+
+    // chela#395: the shared ETXTBSY-safe `write_executable`.
+    #[allow(dead_code)]
+    mod exec_support {
+        include!("../../../test-support/write_executable.rs");
+    }
 
     /// A stub `claude` running `body` as a shell script, in a scratch directory of its own.
     fn stub(name: &str, body: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("chela-574-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("claude");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        exec_support::write_executable(&path, format!("#!/bin/sh\n{body}\n"));
         path
     }
 

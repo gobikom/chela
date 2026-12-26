@@ -103,8 +103,7 @@ impl Sandbox {
     #[cfg(unix)]
     fn claude_stub(&self, body: &str) {
         let path = self.home.parent().unwrap().join("claude");
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        set_mode(&path, 0o755);
+        exec_support::write_executable(&path, format!("#!/bin/sh\n{body}\n"));
     }
 
     fn oauth(&self) {
@@ -644,4 +643,10 @@ fn signed_in_usage_network_error_is_a_fixed_enum_not_display_text() {
             assert_eq!(value, expected);
         }
     }
+}
+
+// chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }
