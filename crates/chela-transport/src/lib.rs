@@ -1215,6 +1215,12 @@ pub struct StreamEmitter {
     plan: Arc<Mutex<plan_snapshot::PlanState>>,
 }
 
+/// The heartbeat's context percent from the raw gauge. The gauge holds the percent plus one;
+/// 0 means no turn has reported yet.
+fn heartbeat_pct(raw: u8) -> Option<u8> {
+    raw.checked_sub(1)
+}
+
 impl StreamEmitter {
     fn lock_strict(&self) -> std::sync::MutexGuard<'_, StrictDelivery> {
         self.strict.lock().unwrap_or_else(|poison| {
@@ -1871,7 +1877,7 @@ impl StreamEmitter {
                 if waited >= HEARTBEAT_INTERVAL {
                     waited = Duration::ZERO;
                     let raw = gauge.load(Ordering::Relaxed);
-                    let context_pct = if raw == 0 { None } else { Some(raw) };
+                    let context_pct = heartbeat_pct(raw);
                     emitter.emit_lossy(&Event::Heartbeat {
                         heartbeat_unix_secs: unix_now(),
                         context_pct,
@@ -2047,6 +2053,13 @@ pub(crate) mod test_seams {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn heartbeat_pct_decodes_the_gauge() {
+        assert_eq!(super::heartbeat_pct(0), None);
+        assert_eq!(super::heartbeat_pct(1), Some(0));
+        assert_eq!(super::heartbeat_pct(43), Some(42));
+    }
+
     use super::{
         CommitDecision, DeliveryFailure, EmitterInner, Event, ExitCode, FailureRecorder,
         StreamEmitter, HEARTBEAT_INTERVAL,

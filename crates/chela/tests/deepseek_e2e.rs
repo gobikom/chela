@@ -786,7 +786,7 @@ fn stream_json_status_shows_the_cost_and_context_of_the_session() {
     assert_eq!(row(&status[0], "Context"), "  Context    ? used");
     let cost = row(&status[1], "Cost");
     assert!(cost.starts_with("  Cost       $"), "{cost:?}\n{stdout}");
-    assert_eq!(row(&status[1], "Context"), "  Context    1% used");
+    assert_eq!(row(&status[1], "Context"), "  Context    0% used");
 }
 
 /// chela#464: a JSON error body reaches a person as its message, not as raw JSON, in both
