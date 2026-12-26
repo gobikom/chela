@@ -2055,7 +2055,12 @@ pub fn digest(
             return Err(LedgerError::Inconsistent { task_id: 0, why });
         }
     }
-    with_note(|n| n.announce(&hidden, &mut std::io::stderr()));
+    with_note(|n| {
+        n.announce(
+            &hidden,
+            &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+        )
+    });
     let mut out = LedgerDigest {
         clamped,
         hidden,
@@ -2698,7 +2703,10 @@ fn forget_legacy_scan(db: &Connection) {
 fn note_hidden_legacy(db: &Connection, cwd: &CanonCwd) {
     with_note(|n| {
         if !n.spent() {
-            n.announce(&scan_hidden_legacy(db, cwd), &mut std::io::stderr());
+            n.announce(
+                &scan_hidden_legacy(db, cwd),
+                &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+            );
         }
     });
 }

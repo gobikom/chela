@@ -592,7 +592,7 @@ pub(crate) async fn read_error_body_with_hold(
         Ok(body) => {
             if let Some(kind) = credit_demotion(status, &body, provider) {
                 let _ = writeln!(
-                    std::io::stderr(),
+                    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                     "[chela] WARNING: HTTP {} credit-balance text with error.type {kind:?}; not treated as credits_exhausted",
                     status.as_u16()
                 );
@@ -607,7 +607,10 @@ pub(crate) async fn read_error_body_with_hold(
         }
         Err(decode_error) => {
             let text = format!("<undecodable {status} response body: {decode_error}>");
-            let _ = writeln!(std::io::stderr(), "[chela] WARNING: {text}");
+            let _ = writeln!(
+                chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+                "[chela] WARNING: {text}"
+            );
             text
         }
     }

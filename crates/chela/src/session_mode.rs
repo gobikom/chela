@@ -43,7 +43,8 @@ use crate::{build_runtime_with_emitter, AttachOptions, CommonOptions, OutputForm
 /// disk a panicking `eprintln!` would turn a fail-closed exit 10 into 101.
 macro_rules! elog {
     ($($arg:tt)*) => {{
-        let _ = writeln!(std::io::stderr(), $($arg)*);
+        let _ = writeln!(
+    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()), $($arg)*);
     }};
 }
 
@@ -508,7 +509,7 @@ fn detach_bootstrap(
         drop(write_end);
         let outcome = await_readiness(read_end);
         if outcome == "ok" {
-            println!("{{\"type\":\"detached\",\"pid\":{pid}}}");
+            chela_transport::fprintln!("{{\"type\":\"detached\",\"pid\":{pid}}}");
             return ExitCode::Clean;
         }
         elog!(
@@ -872,7 +873,10 @@ fn run_framed_loop(
     let demux = Arc::new(Demux::default());
     let approvals = Arc::new(Approvals::default());
     let plans = Arc::new(Plans::new(emitter.plan_event_sink(Box::new(|line| {
-        let _ = writeln!(std::io::stderr(), "{line}");
+        let _ = writeln!(
+            chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+            "{line}"
+        );
     }))));
     let sink = Arc::new(EmitterSink {
         emitter: emitter.clone(),
@@ -1679,7 +1683,10 @@ fn replay_and_follow_if(supported: bool, dir: &Path, from_seq: Option<u64>) -> R
             };
             // A full parse is the point: only a valid JSON event reaches the
             // terminal (serde escapes control bytes), never raw spool bytes.
-            let parsed = serde_json::from_str::<serde_json::Value>(&line).ok();
+            // chela#512: the spool is a final output; its fields are read gated (the line
+            // itself is passed through as written).
+            let parsed = chela_transport::scrub::ChildLine::parse(line.as_bytes(), "child-output")
+                .map(chela_transport::scrub::ChildLine::into_value);
             let Some((seq, kind)) = parsed.as_ref().and_then(|v| {
                 Some((
                     v.get("seq")?.as_u64()?,

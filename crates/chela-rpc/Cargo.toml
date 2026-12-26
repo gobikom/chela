@@ -10,6 +10,8 @@ test-support = ["dep:rcgen"]
 
 [dependencies]
 chela-policy = { workspace = true }
+# chela#512: `scrub::final_mask` at this crate's stderr writes (a workspace edge, no new package).
+chela-transport = { workspace = true }
 libc = { workspace = true }
 # chela#516: MCP Streamable HTTP transport. Same call as `libc` above — both are
 # already in the tree via chela-providers/chela-tools, so the direct edges add no

@@ -942,7 +942,10 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             let _ = writeln!(sink, "{WARNING}");
             return;
         }
-        let _ = writeln!(std::io::stderr(), "{WARNING}");
+        let _ = writeln!(
+            chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+            "{WARNING}"
+        );
     }
 
     fn flush_one_budget_observation(&mut self) {
@@ -1163,16 +1166,17 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         collected: Collected,
     ) -> Result<Option<TickOutcome>, SupervisorError> {
         let Some(active) = self.active.as_ref() else {
-            eprintln!(
+            chela_transport::feprintln!(
                 "[chela] supervisor: dropped a result from dispatch {}: no active dispatch",
                 from.dispatch_id
             );
             return Ok(None);
         };
         if !is_active_dispatch(active, from) {
-            eprintln!(
+            chela_transport::feprintln!(
                 "[chela] supervisor: dropped a result from dispatch {}: active dispatch is {}",
-                from.dispatch_id, active.job.dispatch_id
+                from.dispatch_id,
+                active.job.dispatch_id
             );
             return Ok(None);
         }
@@ -1220,7 +1224,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         let outcome = self.commit_pending();
         if already_taken {
             let _ = writeln!(
-                std::io::stderr(),
+                chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                 "[chela] supervisor: dispatch {} answered AlreadyTaken; treating it as lost",
                 from.dispatch_id
             );

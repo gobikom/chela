@@ -546,7 +546,7 @@ fn send_delegation_callback_if(
         Err(refused) => {
             let word = refusal_word(refused.kind);
             let reason = format!("{word} ({}): {}", refused.kind, refused.reason);
-            eprintln!("[chela] auto-callback: reply file {reason}");
+            chela_transport::feprintln!("[chela] auto-callback: reply file {reason}");
             let text = format!("{msg} reply-file: {word} ({})", refused.kind);
             (CallbackWriteOutcome::FileSkipped(reason), text)
         }
@@ -571,7 +571,9 @@ fn send_delegation_callback_if(
         (Some(tmux), no_file) => {
             if let Err(e) = inject_tmux_message_if(supported, tmux, &inject_text) {
                 match no_file {
-                    None => eprintln!("[chela] tmux inject failed (reply file still written): {e}"),
+                    None => chela_transport::feprintln!(
+                        "[chela] tmux inject failed (reply file still written): {e}"
+                    ),
                     Some(why) => return Err(format!("callback not delivered: {why} and {e}")),
                 }
             }
@@ -799,7 +801,7 @@ fn write_reply_file(
     if !matches!(published, Ok(Published::Renamed)) {
         // SAFETY: unlink the temp file this call made in the verified dir.
         if unsafe { libc::unlinkat(dir.as_raw_fd(), temp.as_ptr(), 0) } != 0 {
-            eprintln!(
+            chela_transport::feprintln!(
                 "[chela] auto-callback: could not remove a temp reply file ({:?})",
                 std::io::Error::last_os_error().kind()
             );
@@ -1017,7 +1019,7 @@ fn write_reply_file(
     });
     if let Err(e) = std::fs::remove_file(&temp) {
         if e.kind() != std::io::ErrorKind::NotFound {
-            eprintln!(
+            chela_transport::feprintln!(
                 "[chela] auto-callback: could not remove a temp reply file ({:?})",
                 e.kind()
             );

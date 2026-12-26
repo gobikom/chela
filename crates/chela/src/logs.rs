@@ -10,6 +10,7 @@
 //!
 //! Files are streamed line by line — a large log never loads wholesale.
 
+use chela_transport::scrub::ChildLine;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
@@ -112,7 +113,7 @@ fn usage_partial(value: &serde_json::Value) -> bool {
 /// Locate `~/.chela/logs/`, listing `events-*.jsonl` sorted newest-first.
 fn log_files() -> Result<Vec<PathBuf>, ExitCode> {
     let home = chela_kernel::default_home().map_err(|e| {
-        eprintln!("chela logs: cannot resolve home ({e})");
+        chela_transport::feprintln!("chela logs: cannot resolve home ({e})");
         ExitCode::Internal
     })?;
     let dir = home.join("logs");
@@ -121,7 +122,7 @@ fn log_files() -> Result<Vec<PathBuf>, ExitCode> {
     }
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map_err(|e| {
-            eprintln!("chela logs: cannot read {} ({e})", dir.display());
+            chela_transport::feprintln!("chela logs: cannot read {} ({e})", dir.display());
             ExitCode::Internal
         })?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
@@ -189,7 +190,7 @@ fn scan_file(path: &std::path::Path) -> SessionRow {
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("chela logs: could not read {}: {e}", path.display());
+            chela_transport::feprintln!("chela logs: could not read {}: {e}", path.display());
             return row;
         }
     };
@@ -198,7 +199,10 @@ fn scan_file(path: &std::path::Path) -> SessionRow {
     let (mut turns_cost, mut closed, mut any_turn) = (CostTally::default(), false, false);
     for line in reader.lines() {
         let Ok(line) = line else { break };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+        // chela#512: an events log is a final output; every field is read gated.
+        let Some(value) =
+            ChildLine::parse(line.as_bytes(), "child-output").map(ChildLine::into_value)
+        else {
             continue; // corrupt line — skip
         };
         let event_type = value.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -302,7 +306,7 @@ pub fn run(options: LogsOptions) -> ExitCode {
             s == *wanted || s.contains(wanted.as_str())
         });
         let Some(path) = found else {
-            eprintln!("chela logs: no session matching {wanted:?}");
+            chela_transport::feprintln!("chela logs: no session matching {wanted:?}");
             return ExitCode::TaskFailed;
         };
         return show_session(path, &options);
@@ -388,7 +392,7 @@ fn show_summary(rows: &[SessionRow], options: &LogsOptions) {
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string(&entries).unwrap_or_default());
+        chela_transport::fprintln!("{}", serde_json::to_string(&entries).unwrap_or_default());
         return;
     }
     println!(
@@ -423,25 +427,27 @@ fn show_json(rows: &[SessionRow]) {
             })
         })
         .collect();
-    println!("{}", serde_json::to_string(&entries).unwrap_or_default());
+    chela_transport::fprintln!("{}", serde_json::to_string(&entries).unwrap_or_default());
 }
 
 /// `--session <id>`: stream the file, printing each event line.
 fn show_session(path: &std::path::Path, options: &LogsOptions) -> ExitCode {
     let Ok(file) = std::fs::File::open(path) else {
-        eprintln!("chela logs: cannot open {}", path.display());
+        chela_transport::feprintln!("chela logs: cannot open {}", path.display());
         return ExitCode::Internal;
     };
     for line in BufReader::new(file).lines() {
         let Ok(line) = line else { break };
         if options.json {
-            println!("{line}");
-        } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+            chela_transport::fprintln!("{line}");
+        } else if let Some(value) =
+            ChildLine::parse(line.as_bytes(), "child-output").map(ChildLine::into_value)
+        {
             let ts = value.get("ts").and_then(|t| t.as_str()).unwrap_or("?");
             let agent = value.get("agent").and_then(|a| a.as_str()).unwrap_or("?");
             let kind = value.get("type").and_then(|t| t.as_str()).unwrap_or("?");
             let detail = summarize_event(&value);
-            println!("{ts}  {agent:<10} {kind:<16} {detail}");
+            chela_transport::fprintln!("{ts}  {agent:<10} {kind:<16} {detail}");
         }
     }
     ExitCode::Clean
@@ -579,6 +585,20 @@ mod tests {
     fn civil_from_days_matches_known_date() {
         // 2026-08-14 is day 20679 since epoch.
         assert_eq!(civil_from_days(20_679), (2026, 8, 14));
+    }
+
+    /// chela#512 r592a2: an events log is a final output; its fields are read through
+    /// `ChildLine`, so a value the final write masked is withheld whole.
+    #[test]
+    fn p51_scan_file_reads_the_log_gated() {
+        let dir = std::env::temp_dir().join(format!("chela-logs-p51-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("events-a-chela-20261227T000000-7.jsonl");
+        let line = r#"{"ts":"t","agent":"a [REDACTED:docker-token]9LmZ","type":"process_start"}"#;
+        std::fs::write(&path, format!("{line}\n")).expect("write");
+        assert_eq!(scan_file(&path).agent, "[REDACTED:child-output]");
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir(&dir).ok();
     }
 
     #[test]

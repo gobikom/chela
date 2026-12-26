@@ -48,7 +48,9 @@ fn cap_line(mut line: String) -> String {
 pub(crate) fn say(r: &SecretRedactor, sink: Option<&StreamEmitter>, command: &str, text: &str) {
     let lines: Vec<String> = text.lines().map(|l| cap_line(r.one_line_safe(l))).collect();
     match sink {
-        None => lines.iter().for_each(|l| eprintln!("{l}")),
+        None => lines
+            .iter()
+            .for_each(|l| chela_transport::feprintln!("{l}")),
         Some(_) if lines.is_empty() => {}
         Some(emitter) => emitter.emit_lossy(&Event::CommandReply {
             command: command.to_string(),

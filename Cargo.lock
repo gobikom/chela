@@ -290,6 +290,7 @@ name = "chela-hooks"
 version = "1.64.0"
 dependencies = [
  "chela-policy",
+ "chela-transport",
  "libc",
  "regex",
  "serde",
@@ -305,6 +306,7 @@ dependencies = [
  "chela-hooks",
  "chela-policy",
  "chela-rpc",
+ "chela-transport",
  "getrandom 0.4.3",
  "libc",
  "regex",
@@ -367,6 +369,7 @@ name = "chela-rpc"
 version = "1.64.0"
 dependencies = [
  "chela-policy",
+ "chela-transport",
  "futures-util",
  "libc",
  "rcgen",
@@ -383,6 +386,7 @@ dependencies = [
 name = "chela-store"
 version = "1.64.0"
 dependencies = [
+ "chela-transport",
  "rusqlite",
  "serde",
  "serde_json",

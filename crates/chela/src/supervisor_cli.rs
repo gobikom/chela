@@ -336,14 +336,14 @@ pub(crate) fn run_hooked(mut options: SupervisorCliOptions, hooks: &mut dyn Loop
         match chela_kernel::config::load_host_workers().map(|mut workers| workers.remove(name)) {
             Ok(Some(worker)) => { options.claude_bin = Some(worker.bin); options.worker = WorkerChoice::ExecClaude; worker.model }
             Ok(None) => { eprintln!("chela supervisor: unknown worker"); return SupervisorExit::Code(ExitCode::PolicyBlock); }
-            Err(error) => { eprintln!("chela supervisor: workers: {error}"); return SupervisorExit::Code(ExitCode::TaskFailed); }
+            Err(error) => { chela_transport::feprintln!("chela supervisor: workers: {error}"); return SupervisorExit::Code(ExitCode::TaskFailed); }
         }
     } else { None };
     // Block terminal signals before any thread (heartbeat, signal collector) or child
     // process exists, so they inherit the mask.
     #[cfg(unix)]
-    if let Err(message) = crate::interactive_signals::prepare_process_signals() { eprintln!("chela supervisor: {message}"); return SupervisorExit::Code(ExitCode::Internal); }
-    let mut err = std::io::stderr();
+    if let Err(message) = crate::interactive_signals::prepare_process_signals() { chela_transport::feprintln!("chela supervisor: {message}"); return SupervisorExit::Code(ExitCode::Internal); }
+    let mut err = chela_transport::scrub::FinalMaskWriter::new(std::io::stderr());
     let foreign = options.worker == WorkerChoice::ExecClaude;
     let mut redactor_note = Vec::new();
     let redactor = load_redactor(&mut redactor_note);

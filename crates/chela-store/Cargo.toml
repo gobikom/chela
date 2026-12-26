@@ -9,6 +9,8 @@ rusqlite.workspace = true
 sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# chela#512: `scrub::final_mask` at this crate's stderr writes (a workspace edge, no new package).
+chela-transport.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
