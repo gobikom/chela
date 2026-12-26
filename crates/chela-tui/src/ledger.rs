@@ -85,9 +85,13 @@ pub fn request(id: &str, json: &str) -> Request {
     let raw = |key: &str| g[key].as_str().ok_or_else(bad);
     let text = |key: &str| raw(key).map(field_display);
     // A key that is there as `null` says none was given; a key that is not there is not read.
+    // #547: a blank one is as none.
     let said = |key: &str| match g.get(key) {
         Some(Value::Null) => Ok("no reason given".to_string()),
-        _ => text(key),
+        _ => match raw(key)?.trim().is_empty() {
+            true => Ok("no reason given".to_string()),
+            false => text(key),
+        },
     };
     let (point, of, why) = (raw("point")?, raw("dispatch_id")?, said("reason")?);
     let by = [text("by"), Ok("no gate".into())][usize::from(g["by"].is_null())].clone()?;
@@ -222,10 +226,13 @@ const UNDER: &str = "chela is under the work folder, so it is not run";
 const LINKED: &str = "chela has other links to it, so it is not run";
 const MOVED: &str = "chela is not where it was at start-up, so it is not run";
 
-/// The file name to look for: on Windows a name with no extension is `name.exe`.
-fn file_name(name: &str, windows: bool) -> String {
+/// The file name to look for: on Windows a name with no extension is `name.exe`. `None`: the name
+/// ends in a separator (a folder, as it is written), checked before any `.exe` is added.
+fn file_name(name: &str, windows: bool) -> Option<String> {
+    let sep = ['/', ['/', '\\'][usize::from(windows)]];
     let bare = windows && !name.is_empty() && Path::new(name).extension().is_none();
-    [name.to_string(), format!("{name}.exe")][usize::from(bare)].clone()
+    let file = [name.to_string(), format!("{name}.exe")][usize::from(bare)].clone();
+    (!name.ends_with(sep)).then_some(file)
 }
 
 /// The chela of every read, resolved once at start-up as the session's chela is found: a
@@ -243,10 +250,7 @@ pub fn locate(
         true => vec![PathBuf::new()],
         false => std::env::split_paths(&path.ok_or(NONE)?).collect(),
     };
-    let name = file_name(name, cfg!(windows)).to_string();
-    if name.ends_with(sep) {
-        return Err(NONE); // a folder, as it is written
-    }
+    let name = file_name(name, cfg!(windows)).ok_or(NONE)?;
     let files = dirs.iter().map(|d| at[0].join(d).join(&name));
     let files = files.filter_map(|f| f.canonicalize().ok().filter(|f| f.is_file()));
     #[cfg(unix)]
@@ -269,12 +273,26 @@ pub fn found(name: &str, path: Option<std::ffi::OsString>, at: [&Path; 2]) -> Op
 /// What a child of a read or an action may inherit of the UI's environment: where chela keeps its
 /// store and its home, the language and the time zone, and what a program needs to start. Every other
 /// name (a key, a token, a proxy with a password) is left out.
-const ENV: [&str; 25] = [
+const ENV: [&str; 39] = [
     "PATH",
     "HOME",
     "USER",
     "LOGNAME",
     "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_ADDRESS",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_IDENTIFICATION",
+    "LC_MEASUREMENT",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NAME",
+    "LC_NUMERIC",
+    "LC_PAPER",
+    "LC_TELEPHONE",
+    "LC_TIME",
     "TZ",
     "TMPDIR",
     "XDG_CONFIG_HOME",
@@ -297,7 +315,8 @@ const ENV: [&str; 25] = [
     "HOMEDRIVE",
 ];
 
-/// The variables of `vars` a child may have: the names of `ENV` (on Windows, in any case) and `LC_*`.
+/// The variables of `vars` a child may have: the names of `ENV` (on Windows, in any case), the
+/// locale ones by name, so no other `LC_` name (`LC_GITHUB_TOKEN`) passes.
 pub fn child_env(
     vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
@@ -305,7 +324,7 @@ pub fn child_env(
         let name = name
             .to_str()
             .map(|n| [n.to_string(), n.to_ascii_uppercase()][usize::from(cfg!(windows))].clone());
-        name.is_some_and(|n| ENV.contains(&n.as_str()) || n.starts_with("LC_"))
+        name.is_some_and(|n| ENV.contains(&n.as_str()))
     };
     vars.filter(|(name, _)| ok(name)).collect()
 }
@@ -324,9 +343,8 @@ pub struct Reads {
     pub tabs: [Tab; 2],
     pub bin: PathBuf,
     pub dir: Option<PathBuf>,
-    /// #545: the work folder as it was at start-up, canonical (empty: not set), and why no chela
-    /// was resolved (empty: one was, or none is asked for): the text of every run, in place of a result.
-    pub work: PathBuf,
+    /// #545: why no chela was resolved (empty: one was, or none is asked for): the text of every
+    /// run, in place of a result.
     pub why: &'static str,
     /// #470: the one action in flight: its command line as it is shown, its tab, its thread.
     pub acting: Option<(String, usize, JoinHandle<Ran>)>,
@@ -343,7 +361,6 @@ impl Reads {
     pub fn at_start(&mut self, name: &str, path: Option<std::ffi::OsString>, cwd: Option<PathBuf>) {
         let canon = |d: &Path| Path::new(".").join(d).canonicalize().ok();
         self.dir = cwd.map(|d| canon(&d).unwrap_or(d));
-        self.work = canon(self.dir.as_deref().unwrap_or(Path::new(""))).unwrap_or_default();
         let at = [".".as_ref(), self.dir.as_deref().unwrap_or("".as_ref())];
         (self.bin, self.why) = match locate(name, path, at) {
             Ok(bin) => (bin, ""),
@@ -351,20 +368,24 @@ impl Reads {
         };
     }
 
-    /// #545: why nothing is run now, if so: no chela was resolved, or the file is no longer the one
-    /// found at start-up (the folder holding it is a link now, or leads into the work folder).
+    /// #545: why nothing is run now, if so: no chela was resolved, the file is no longer the one
+    /// found at start-up (the folder holding it is a link now: as it was checked then not to be under
+    /// the work folder, it is not now either), or it has other links now. Checked as each command is
+    /// made; a change between this check and the start of the run is not seen.
     fn blocked(&self) -> Option<&'static str> {
         let now = self
             .bin
             .canonicalize()
             .ok()
             .filter(|_| self.bin.is_absolute());
-        let moved = now.is_some_and(|now| {
-            now != self.bin || (!self.work.as_os_str().is_empty() && now.starts_with(&self.work))
-        });
+        #[cfg(unix)]
+        let linked = now.is_some() && self.bin.metadata().is_ok_and(|m| m.nlink() > 1);
+        #[cfg(not(unix))]
+        let linked = false;
         Some(self.why)
             .filter(|why| !why.is_empty())
-            .or(moved.then_some(MOVED))
+            .or(now.is_some_and(|now| now != self.bin).then_some(MOVED))
+            .or(linked.then_some(LINKED))
     }
 
     /// Starts the read of the panel's `tab` if it is Tasks or MCP with none in flight.
@@ -403,8 +424,16 @@ impl Reads {
     pub fn ask(&mut self, id: &str) -> Option<()> {
         let args = Some(["tasks", "show", id, "--json"]);
         let args = args.filter(|_| is_safe_id(id) && self.asking.is_none())?;
-        let (job, of) = (self.job(args.into_iter(), LIMITS), id.to_string());
-        let read = move || request(&of, &job().unwrap_or_default());
+        let (job, of, no) = (
+            self.job(args.into_iter(), LIMITS),
+            id.to_string(),
+            self.blocked(),
+        );
+        // #545: a refused chela says why here too; a run that failed is a request not read.
+        let read = move || match no {
+            Some(why) => Err(why.into()),
+            None => request(&of, &job().unwrap_or_default()),
+        };
         self.asking = Some(Builder::new().spawn(read).ok()?);
         self.asked = Some((id.to_string(), Instant::now(), None));
         Some(())
@@ -2413,6 +2442,15 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
             got.0,
             ["approve #4? dispatch request, asked by gate-1: no reason given"]
         );
+        // A blank reason is as none.
+        for blank in ["\"\"", "\"   \""] {
+            let blank = gate("dispatch").replace("\"needs a person\"", blank);
+            assert_eq!(
+                request("4", &show("4", &blank)).unwrap().0,
+                got.0,
+                "{blank}"
+            );
+        }
         let gone = null.replace("\"reason\":null,", "");
         assert_eq!(request("4", &show("4", &gone)), Err(UNREAD.into()));
         let padded = irreversible("git push").replace("git_push", "  git \\t  push  ");
@@ -2441,6 +2479,7 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
             "\"unapprovable_reason\":null",
         );
         assert_eq!(request("4", &show("4", &null)), said("no reason given"));
+        assert_eq!(with(" \t "), said("no reason given"));
     }
 
     /// #545 (521-1, 13, 15): the refusals of `locate` each have their own text; a hard link to the
@@ -2489,21 +2528,44 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
         reads.start(2);
         wait(&mut reads);
         assert_eq!(reads.tabs[0].got.as_ref().unwrap().1, Err(UNDER.into()));
+        assert!(reads.ask("4").is_some());
+        let asked = reads.asking.take().unwrap().join().unwrap();
+        assert_eq!(asked, Err(UNDER.into()), "the request read says it too");
+        // 521-13: a link made to the chela after start-up is seen before the next run, too.
+        let mut reads = Reads::default();
+        reads.at_start(name, path(), Some(work.clone()));
+        assert_eq!((reads.bin.clone(), reads.blocked()), (outer.clone(), None));
+        std::fs::hard_link(&outer, work.join("planted")).unwrap();
+        assert_eq!(reads.blocked(), Some(LINKED));
+        assert!(reads.ask("4").is_some());
+        let asked = reads.asking.take().unwrap().join().unwrap();
+        assert_eq!(asked, Err(LINKED.into()), "the request read says it too");
     }
 
     /// #545 (521-6): on Windows a name with no extension is looked up as `name.exe`.
     #[test]
     fn a_bare_name_is_looked_up_with_exe_on_windows() {
-        assert_eq!(file_name("chela", true), "chela.exe");
-        assert_eq!(file_name("sub/chela", true), "sub/chela.exe");
+        let some = |name: &str| Some(name.to_string());
+        assert_eq!(file_name("chela", true), some("chela.exe"));
+        assert_eq!(file_name("sub/chela", true), some("sub/chela.exe"));
         for same in ["chela.exe", "chela.cmd", ""] {
-            assert_eq!(file_name(same, true), same);
+            assert_eq!(file_name(same, true), some(same));
         }
-        assert_eq!(file_name("chela", false), "chela");
+        assert_eq!(file_name("chela", false), some("chela"));
+        // 521-15: a trailing separator is a folder, seen before `.exe` (not `chela/.exe`).
+        for folder in ["chela/", "bin/", "chela\\", "sub\\bin\\"] {
+            assert_eq!(file_name(folder, true), None, "{folder}");
+        }
+        assert_eq!(file_name("chela/", false), None);
+        assert_eq!(
+            file_name("chela\\", false),
+            some("chela\\"),
+            "no separator off Windows"
+        );
     }
 
     /// #545 (521-19, 521-20): the work folder is resolved at start-up, and a chela that is not the
-    /// file found then (a folder swapped for a link into the work folder) is not run.
+    /// file found then (a folder swapped for a link, elsewhere or into the work folder) is not run.
     #[cfg(unix)]
     #[test]
     fn a_work_folder_or_a_chela_that_moved_after_start_is_not_followed() {
@@ -2524,7 +2586,14 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
         assert_eq!(reads.dir, Some(real.canonicalize().unwrap()));
         assert_eq!(reads.bin, outer.join("bin/chela"));
         assert_eq!(reads.blocked(), None);
-        // 521-20: the folder that holds chela becomes a link into the work folder.
+        // 521-20: the folder that holds chela becomes a link to another folder, outside the work one.
+        std::fs::rename(outer.join("bin"), outer.join("bin-old")).unwrap();
+        std::os::unix::fs::symlink(&other, outer.join("bin")).unwrap();
+        assert_eq!(reads.blocked(), Some(MOVED));
+        std::fs::remove_file(outer.join("bin")).unwrap();
+        std::fs::rename(outer.join("bin-old"), outer.join("bin")).unwrap();
+        assert_eq!(reads.blocked(), None, "back as it was");
+        // Or a link into the work folder.
         let work = reads.dir.clone().unwrap();
         std::fs::write(work.join("chela"), LIST).unwrap();
         std::fs::rename(outer.join("bin"), outer.join("bin-old")).unwrap();
@@ -2538,10 +2607,9 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
             !work.join("chela.ran").exists(),
             "the planted chela did not run"
         );
-        let _ = other;
     }
 
-    /// #545 (521-16): a child gets the names of `ENV` and `LC_*` and no other, whatever else the UI
+    /// #545 (521-16): a child gets the names of `ENV` (the locale ones by name) and no other, whatever else the UI
     /// has: a random mix of names (seed 545), none of the secret ones passes.
     #[test]
     fn a_child_of_a_read_has_only_the_names_it_needs() {
@@ -2567,7 +2635,7 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
             let word = secrets[next() as usize % secrets.len()];
             let name = format!(
                 "{}{n}_{word}",
-                ["ANTHROPIC_", "AWS_", "CHELA_", "GH_", "HTTPS_", ""][next() as usize % 6]
+                ["ANTHROPIC_", "AWS_", "LC_", "GH_", "HTTPS_", ""][next() as usize % 6]
             );
             secret_names += 1;
             vars.push((OsString::from(name), OsString::from("canary")));
@@ -2586,8 +2654,9 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
         for name in [
             "path",
             "LCALL",
-            "CHELA_HOME2",
-            "CHELA_API_KEY",
+            "CHELA_TEST_SECRET",
+            "LC_GITHUB_TOKEN",
+            "LC_ALL_TOKEN",
             "HOMEx",
             "ANTHROPIC_API_KEY",
             "LC",
@@ -2614,7 +2683,6 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
         assert!(dir.is_none() || !now, "{names:?}");
         assert!(
             names.iter().all(|n| ENV.contains(n)
-                || n.starts_with("LC_")
                 || *n == "PWD"
                 || *n == "SHLVL"
                 || *n == "_"
