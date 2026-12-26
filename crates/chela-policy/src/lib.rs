@@ -2078,11 +2078,13 @@ impl PolicyEngine for GitSafetyPolicy {
             };
         }
 
-        if pane_injection(command, 0) {
+        if pane_injection(command) {
             return PolicyDecision::Deny {
                 policy_id: self.sub_id("pane-injection"),
                 reason: "blocked: model-run bash cannot type into or script a terminal pane \
-                         (tmux send-keys / paste-buffer / load-buffer, screen stuff). \
+                         (tmux send-keys / paste-buffer / load-buffer, screen stuff). The check \
+                         reads the raw text: a multiplexer name and an injecting command anywhere \
+                         in it, even in quotes, a comment or a here-doc, are refused together. \
                          Recovery: ask the human, or use the host's own message tools"
                     .to_string(),
             };
@@ -2096,10 +2098,9 @@ impl PolicyEngine for GitSafetyPolicy {
     }
 }
 
-// chela#28: every tmux command as `name` or `name:alias`. TMUX_INJECT lists the ones that
-// type into a pane, paste into it, or run commands from a string or file. The whole list is
-// kept so an abbreviation resolves as tmux does: an exact name or alias first, else a unique
-// prefix.
+// chela#28: every tmux command as `name` or `name:alias`, so an abbreviation resolves as tmux
+// does (an exact name or alias first, else a unique prefix). TMUX_INJECT lists the ones that type
+// into a pane, paste into it, or run commands from a string or file.
 const TMUX_COMMANDS: &str = concat!(
     "attach-session:attach bind-key:bind break-pane:breakp capture-pane:capturep ",
     "choose-buffer choose-client choose-tree clear-history:clearhist ",
@@ -2124,34 +2125,30 @@ const TMUX_COMMANDS: &str = concat!(
     "unlink-window:unlinkw wait-for:wait ",
 );
 const TMUX_INJECT: &str = concat!(
-    "send-keys send-prefix paste-buffer load-buffer set-buffer run-shell respawn-pane ",
-    "respawn-window if-shell source-file bind-key set-hook command-prompt confirm-before ",
+    "send-keys send-prefix paste-buffer load-buffer set-buffer pipe-pane run-shell ",
+    "respawn-pane respawn-window if-shell source-file bind-key set-hook command-prompt ",
+    "confirm-before",
 );
-// (program, word after it) pairs of other multiplexers and terminals that type into a pane.
-// A word after the program counts when it is the entry or holds it as a word (`eval 'stuff x'`).
-const PANE_TYPERS: &[(&str, &str)] = &[
-    ("screen", "stuff"),
-    ("screen", "paste"),
-    ("screen", "exec"),
-    ("screen", "source"),
-    ("screen", "process"),
-    ("wezterm", "send-text"),
-    ("kitten", "send-text"),
-    ("kitten", "send-key"),
-    ("kitten", "send_text"),
-    ("kitten", "send_key"),
-    ("kitty", "send-text"),
-    ("kitty", "send-key"),
-    ("kitty", "send_text"),
-    ("kitty", "send_key"),
-    ("zellij", "write-chars"),
-    ("zellij", "write"),
-    ("zellij", "paste"),
+// tmux hook options (`set-option` can set them like `set-hook`); `after-*` is matched by prefix.
+const TMUX_HOOKS: &str = concat!(
+    "alert-activity alert-bell alert-silence client-active client-attached client-detached ",
+    "client-focus-in client-focus-out client-resized client-session-changed command-error ",
+    "pane-died pane-exited pane-focus-in pane-focus-out pane-mode-changed pane-set-clipboard ",
+    "pane-title-changed session-closed session-created session-renamed session-window-changed ",
+    "window-layout-changed window-linked window-pane-changed window-renamed window-resized ",
+    "window-unlinked",
+);
+// Terminal multiplexers and terminals whose command line can type into a pane. A word that is
+// one of them plus `-...` counts too (`wezterm-gui`, `byobu-tmux`).
+const PANE_PROGRAMS: [&str; 7] = [
+    "tmux", "screen", "kitty", "kitten", "wezterm", "zellij", "byobu",
 ];
+// The injecting words of screen, kitty/kitten, wezterm and zellij. Any word starting with
+// `paste`, `send-`, `send_` or `after-` counts too (kitty `paste_from_clipboard`, tmux hooks).
+const PANE_WORDS: &str = "stuff paste eval exec source process write write-chars action ac";
 
 // The tmux command a word names: an exact name or alias, else a unique prefix.
 fn tmux_command(word: &str) -> Option<&'static str> {
-    let word = word.to_ascii_lowercase();
     let table = || {
         TMUX_COMMANDS
             .split_ascii_whitespace()
@@ -2161,308 +2158,286 @@ fn tmux_command(word: &str) -> Option<&'static str> {
         .find(|&(name, alias)| name == word || (!alias.is_empty() && alias == word))
         .map(|(name, _)| name)
         .or_else(|| {
-            let mut hits = table().filter(|(name, _)| name.starts_with(&word));
+            let mut hits = table().filter(|(name, _)| name.starts_with(word));
             hits.next()
                 .filter(|_| hits.next().is_none())
                 .map(|(name, _)| name)
         })
 }
 
-// Words of each shell command segment, quotes and backslashes stripped (`\;` stays a word
-// character, as tmux wants it); a word with a `$` outside single quotes is flagged dynamic.
-fn pane_segments(command: &str) -> Vec<Vec<(String, bool)>> {
-    let (mut out, mut seg) = (Vec::new(), Vec::new());
-    let (mut word, mut dynamic, mut quote) = (None::<String>, false, None::<char>);
-    // chela#28: a redirection is not an argument. Its operator and target word are dropped
-    // wherever they sit (`tmux 2>/dev/null send-keys`, `tmux>/dev/null send-keys`), except a
-    // here-document or here-string, whose word is kept (`bash <<< 'tmux send-keys'`).
-    let mut drop_target = false;
-    let mut chars = command.chars();
-    while let Some(c) = chars.next() {
-        let text = word.get_or_insert_default();
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some('\''), c) => text.push(c),
-            (_, '\\') => text.extend(chars.next().filter(|&n| n != '\n')),
-            (Some(_), c) => {
-                dynamic |= matches!(c, '$' | '`');
-                text.push(c);
+// Every word that injects once a multiplexer word is also present: the injecting tmux commands
+// with their aliases and every prefix tmux resolves to them, `command-alias` (and prefixes),
+// the hook options, and the other programs' words.
+fn pane_injection_words() -> &'static HashSet<String> {
+    static WORDS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    WORDS.get_or_init(|| {
+        let mut words: HashSet<String> = PANE_WORDS
+            .split_ascii_whitespace()
+            .chain(TMUX_HOOKS.split_ascii_whitespace())
+            .map(str::to_string)
+            .collect();
+        for entry in TMUX_COMMANDS.split_ascii_whitespace() {
+            let (name, alias) = entry.split_once(':').unwrap_or((entry, ""));
+            if TMUX_INJECT.split_ascii_whitespace().any(|i| i == name) {
+                words.extend((!alias.is_empty()).then(|| alias.to_string()));
+                let prefixes = (1..=name.len()).map(|end| &name[..end]);
+                words.extend(
+                    prefixes
+                        .filter(|p| tmux_command(p) == Some(name))
+                        .map(str::to_string),
+                );
             }
-            (None, '\'' | '"') => quote = Some(c),
-            (None, '$') => {
-                dynamic = true;
-                text.push(c);
-            }
-            (None, '<' | '>' | '&')
-                if match (c, chars.clone().next()) {
-                    ('&', next) => next == Some('>'),
-                    (_, next) => next != Some('('),
-                } =>
-            {
-                let fd = word
-                    .as_deref()
-                    .is_some_and(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()));
-                if let Some(done) = word.take().filter(|w| !w.is_empty() && !fd) {
-                    seg.push((done, std::mem::take(&mut dynamic)));
-                }
-                dynamic = false;
-                let mut op = String::from(c);
-                while let Some(n) = chars.clone().next().filter(|n| "<>&|".contains(*n)) {
-                    op.push(n);
-                    chars.next();
-                }
-                drop_target = !op.starts_with("<<");
-            }
-            (None, c) if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`') => {
-                if let Some(done) = word.take().filter(|w| !w.is_empty()) {
-                    if !std::mem::take(&mut drop_target) {
-                        seg.push((done, std::mem::take(&mut dynamic)));
-                    }
-                }
-                if !c.is_whitespace() || c == '\n' {
-                    drop_target = false;
-                }
-                dynamic = false;
-                if c != ' ' && c != '\t' && !seg.is_empty() {
-                    out.push(std::mem::take(&mut seg));
-                }
-            }
-            (None, c) => text.push(c),
         }
-    }
-    if let Some(done) = word.filter(|w| !w.is_empty()).filter(|_| !drop_target) {
-        seg.push((done, dynamic));
-    }
-    out.push(seg);
-    out
-}
-
-// tmux hook options (`set-option` can set them like `set-hook`); `after-*` are matched by prefix.
-const TMUX_HOOKS: &str = concat!(
-    "alert-activity alert-bell alert-silence client-active client-attached client-detached ",
-    "client-focus-in client-focus-out client-resized client-session-changed command-error ",
-    "pane-died pane-exited pane-focus-in pane-focus-out pane-mode-changed pane-set-clipboard ",
-    "pane-title-changed session-closed session-created session-renamed session-window-changed ",
-    "window-layout-changed window-linked window-pane-changed window-renamed window-resized ",
-    "window-unlinked",
-);
-
-// Is `name` an option that runs tmux commands: `command-alias`, or a hook? An abbreviation
-// of either counts (tmux takes a unique prefix), as does a `[index]` suffix.
-fn tmux_scripting_option(name: &str) -> bool {
-    let name = name.split('[').next().unwrap_or("").to_ascii_lowercase();
-    !name.is_empty()
-        && ("command-alias".starts_with(&name)
-            || name.starts_with("after-")
-            || "after-".starts_with(&name)
-            || TMUX_HOOKS
-                .split_ascii_whitespace()
-                .any(|hook| hook.starts_with(&name)))
-}
-
-// Where the scan of one segment is inside a `tmux` command line (chela#28).
-#[derive(Clone, Copy, PartialEq)]
-enum Tmux {
-    Off,
-    Options,
-    OptionArg,
-    Command,
-    /// After `set-option`: flags, then the option name.
-    SetName,
-    SetArg,
-    /// After the option name of a `set-option`: the value is read as a tmux command line.
-    SetValue,
-    Args(&'static str),
-}
-
-// A tmux command word: refused when it injects or cannot be read (`$`).
-fn tmux_command_word(word: &str, dynamic: bool) -> Result<Tmux, ()> {
-    // An argument that ends in `;` ends the command: `pasteb\;` is `paste-buffer`.
-    let name = tmux_command(word.trim_end_matches(';'));
-    if dynamic || name.is_some_and(|n| TMUX_INJECT.split_ascii_whitespace().any(|i| i == n)) {
-        return Err(());
-    }
-    Ok(if word.ends_with(';') {
-        Tmux::Command
-    } else if matches!(name, Some("set-option" | "set-window-option")) {
-        Tmux::SetName
-    } else {
-        Tmux::Args(name.unwrap_or(""))
+        words.extend((3..=13).map(|end| "command-alias"[..end].to_string()));
+        words
     })
 }
 
-// One step of the tmux scan: the next state, or `Err` when the word injects. `-C` (control
-// mode) reads commands from stdin; `pipe-pane -I` types its command's output into the pane;
-// setting `command-alias` can name an injecting command for a later bare word, so it is refused
-// (the simpler choice than reading the alias value).
-fn tmux_step(state: Tmux, word: &str, dynamic: bool) -> Result<Tmux, ()> {
-    let flag = word.len() > 1 && word.starts_with('-');
-    match state {
-        Tmux::Off => Ok(Tmux::Off),
-        Tmux::OptionArg => Ok(Tmux::Options),
-        Tmux::Options if flag => {
-            for (at, f) in word.char_indices().skip(1) {
-                if f == 'C' {
-                    return Err(());
+// Two readings of the command text with quote characters and backslashes removed (a
+// backslash-newline is removed whole, a `$'..'` body is decoded), so `s''end-keys`, `send\-keys`
+// and `t$'\x6d'ux` read as the words they run. An expansion may give a blank or nothing: the
+// first reading splits words at each expansion (`tmux$IFS'send-keys'`), the second removes it
+// whole (`t$()mux`, `t${x}mux`).
+fn pane_text(command: &str, drop_expansions: bool) -> String {
+    let name = |n: &char| n.is_ascii_alphanumeric() || *n == '_';
+    let mut out = String::with_capacity(command.len());
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        let close = match (c, chars.peek().copied()) {
+            ('\\', Some('\n')) => chars.next().and(None),
+            ('$', Some('\'')) => {
+                chars.next();
+                ansi_c_string(&mut chars, &mut out);
+                None
+            }
+            ('$', Some('"')) => None,
+            ('$', Some('(')) if drop_expansions => Some(')'),
+            ('$', Some('{')) if drop_expansions => Some('}'),
+            ('`', _) if drop_expansions => Some('`'),
+            ('$', Some(n)) if drop_expansions => {
+                if name(&n) {
+                    while chars.next_if(name).is_some() {}
+                } else if "@*#?$!-".contains(n) {
+                    chars.next();
                 }
-                if "cfLST".contains(f) {
-                    return Ok(if at + 1 == word.len() {
-                        Tmux::OptionArg
-                    } else {
-                        Tmux::Options
-                    });
+                None
+            }
+            ('$', Some(n)) if name(&n) => {
+                out.push(' ');
+                out.extend(std::iter::from_fn(|| chars.next_if(name)));
+                out.push(' ');
+                None
+            }
+            ('$' | '`', _) => {
+                out.push(' ');
+                None
+            }
+            ('\\' | '\'' | '"', _) => None,
+            _ => {
+                out.push(c);
+                None
+            }
+        };
+        if let Some(close) = close {
+            chars.next_if(|&n| n != '`');
+            for n in chars.by_ref() {
+                if n == close {
+                    break;
                 }
             }
-            Ok(Tmux::Options)
         }
-        Tmux::Options | Tmux::Command => tmux_command_word(word, dynamic),
-        Tmux::SetArg => Ok(Tmux::SetName),
-        Tmux::SetName if flag => Ok(if word.ends_with('t') {
-            Tmux::SetArg
-        } else {
-            Tmux::SetName
-        }),
-        Tmux::SetName if tmux_scripting_option(word.trim_end_matches(';')) => Err(()),
-        Tmux::SetName => Ok(if word.ends_with(';') {
-            Tmux::Command
-        } else {
-            Tmux::SetValue
-        }),
-        // A hook or alias value is a tmux command line, whatever the option is called (so a
-        // hook added by a later tmux is covered): refuse when it would be refused as a command.
-        Tmux::SetValue => {
-            if tmux_command_line_injects(word) {
-                return Err(());
+    }
+    out
+}
+
+// Decodes the body of a `$'..'` string up to its closing quote, so `t$'\x6d'ux` reads as
+// `tmux`: `\xHH`, `\uHHHH`, `\UHHHHHHHH` and octal `\NNN` give their character; `\cX` and any
+// other escape give the escaped character (a non-word character only splits words).
+fn ansi_c_string(chars: &mut std::iter::Peekable<std::str::Chars>, out: &mut String) {
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => return,
+            '\\' => {
+                let (radix, max) = match chars.next() {
+                    Some('x') => (16, 2),
+                    Some('u') => (16, 4),
+                    Some('U') => (16, 8),
+                    Some(d @ '0'..='7') => {
+                        let mut value = d.to_digit(8).unwrap_or(0);
+                        for _ in 0..2 {
+                            match chars.next_if(|n| n.is_digit(8)) {
+                                Some(n) => value = value * 8 + n.to_digit(8).unwrap_or(0),
+                                None => break,
+                            }
+                        }
+                        out.extend(char::from_u32(value));
+                        continue;
+                    }
+                    Some(other) => {
+                        out.push(other);
+                        continue;
+                    }
+                    None => return,
+                };
+                let mut value = 0;
+                for _ in 0..max {
+                    match chars.next_if(|n| n.is_digit(radix)) {
+                        Some(n) => value = value * radix + n.to_digit(radix).unwrap_or(0),
+                        None => break,
+                    }
+                }
+                out.extend(char::from_u32(value));
             }
-            Ok(if dynamic || word.ends_with(';') {
-                Tmux::Command
-            } else {
-                state
-            })
-        }
-        Tmux::Args(command) => {
-            if command == "pipe-pane" && flag && !word.starts_with("-t") && word.contains('I') {
-                return Err(());
-            }
-            // An expansion here may be tmux's `;`: the next word is read as a command.
-            Ok(if dynamic || word.ends_with(';') {
-                Tmux::Command
-            } else {
-                state
-            })
+            c => out.push(c),
         }
     }
 }
 
-// Would `text`, run as a tmux command line, be refused? `;` splits commands even without spaces.
-fn tmux_command_line_injects(text: &str) -> bool {
-    let mut state = Tmux::Command;
-    for word in text.replace(';', " ; ").split_ascii_whitespace() {
-        match tmux_step(state, word, false) {
-            Ok(next) => state = next,
-            Err(()) => return true,
+// Does `pattern` (a glob word: `*`, `?`, `[..]`) match `name`? Star backtracking, so the cost is
+// at most the product of the two lengths, and `name` is a short program name.
+fn glob_matches(pattern: &[u8], name: &[u8]) -> bool {
+    // One pattern element at `p`: (does it match byte `c`, length of the element).
+    let element = |p: usize, c: u8| -> (bool, usize) {
+        if pattern[p] == b'?' {
+            return (true, 1);
         }
+        let close = (pattern[p] == b'[')
+            .then(|| pattern[p + 1..].iter().skip(1).position(|&b| b == b']'))
+            .flatten();
+        let Some(close) = close.map(|at| p + at + 2) else {
+            return (pattern[p] == c, 1);
+        };
+        let negate = matches!(pattern[p + 1], b'!' | b'^');
+        let set = &pattern[p + 1 + usize::from(negate)..close];
+        let hit = (0..set.len()).any(|i| match (set.get(i + 1), set.get(i + 2)) {
+            (Some(b'-'), Some(&hi)) => (set[i]..=hi).contains(&c),
+            _ => set[i] == c,
+        });
+        (hit != negate, close + 1 - p)
+    };
+    let (mut p, mut n, mut star) = (0, 0, None);
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some((p + 1, n));
+            p += 1;
+            continue;
+        }
+        if p < pattern.len() {
+            let (hit, len) = element(p, name[n]);
+            if hit {
+                p += len;
+                n += 1;
+                continue;
+            }
+        }
+        match star {
+            Some((sp, sn)) => {
+                star = Some((sp, sn + 1));
+                (p, n) = (sp, sn + 1);
+            }
+            None => return false,
+        }
+    }
+    pattern[p..].iter().all(|&b| b == b'*')
+}
+
+// Is there a brace expansion (`{a,b}`, `{a..b}`) anywhere? `${` and `#{` (a parameter or a
+// tmux format) do not open one.
+fn brace_expansion(command: &str) -> bool {
+    let (mut stage, mut prev) = (0, ' ');
+    for c in command.chars() {
+        match (stage, c) {
+            (0, '{') if prev != '$' && prev != '#' => stage = 1,
+            (1, ',') => stage = 2,
+            (1, '.') if prev == '.' => stage = 2,
+            (2, '}') => return true,
+            _ => {}
+        }
+        prev = c;
     }
     false
 }
 
-// chela#28: lifts each `$(..)`, `${..}` and backtick expansion out of the command text. The
-// outer text keeps a `$E` word part where it stood (so it still reads as an expansion that may
-// be tmux's `;` separator) and the inner text is scanned on its own, so a `;` or `(` inside an
-// expansion neither splits the outer command nor hides what the expansion runs.
-fn lift_expansions(command: &str) -> (String, Vec<String>) {
-    let chars: Vec<char> = command.chars().collect();
-    let (mut outer, mut inner) = (String::new(), Vec::new());
-    let (mut i, mut single, mut double) = (0, false, false);
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        if single {
-            single = c != '\'';
-        } else if c == '\\' {
-            outer.push(c);
-            outer.extend(next);
-            i += 2;
-            continue;
-        } else if c == '\'' && !double {
-            single = true;
-        } else if c == '"' {
-            double = !double;
-        } else if c == '`' || (c == '$' && matches!(next, Some('(' | '{'))) {
-            let (open, close) = match (c, next) {
-                ('$', Some('(')) => ('(', ')'),
-                ('$', _) => ('{', '}'),
-                _ => ('`', '`'),
-            };
-            let start = i + if c == '`' { 1 } else { 2 };
-            let (mut at, mut level) = (start, 1);
-            while at < chars.len() {
-                match chars[at] {
-                    '\\' => at += 1,
-                    ch if ch == close && open != close => level -= 1,
-                    ch if ch == close => level = 0,
-                    ch if ch == open && open != close => level += 1,
-                    _ => {}
-                }
-                if level == 0 {
-                    break;
-                }
-                at += 1;
-            }
-            let end = at.min(chars.len());
-            inner.push(chars[start.min(end)..end].iter().collect());
-            outer.push_str("$E");
-            i = end + 1;
-            continue;
-        }
-        outer.push(c);
-        i += 1;
-    }
-    (outer, inner)
+// A one-word brace range (`{t..t}`, `{t..t..2}`) can build any name unseen, so it is refused
+// on its own; no command needs one.
+fn one_word_brace_range(command: &str) -> bool {
+    let b = command.as_bytes();
+    (0..b.len()).any(|i| {
+        b[i] == b'{'
+            && b.get(i + 2..i + 4) == Some(b"..")
+            && b.get(i + 1) == b.get(i + 4)
+            && matches!(b.get(i + 5..i + 6), Some(b"}" | b"."))
+    })
 }
 
-// Does the command type into, or script, a terminal pane? One pass over the words of each
-// segment (no word is scanned twice, so a long command is linear); the nested strings of a
-// shell, ssh or eval word are read the same way, to depth 4. Best effort on the text: a
-// command built behind a variable or a decoded string is not seen (see `GitSafetyPolicy`).
-fn pane_injection(command: &str, depth: u8) -> bool {
-    let named = |w: &str, name: &str| shell_basename(w).eq_ignore_ascii_case(name);
-    let (command, lifted) = lift_expansions(command);
-    // Nested past the depth limit, an expansion cannot be read: refuse.
-    if !lifted.is_empty()
-        && (depth >= 4 || lifted.iter().any(|text| pane_injection(text, depth + 1)))
-    {
-        return true;
+// chela#28: does the command type into, or script, a terminal pane? A raw-text rule, with no
+// command-position parsing: refuse when the text holds a multiplexer word (tmux, screen, kitty,
+// kitten, wezterm, zellij, byobu; any case) and an injecting word (above), anywhere and in any
+// order; a brace expansion next to either one; or a tmux `-C` (control mode) flag next to the
+// multiplexer word. A word is a run of letters, digits, `-` and `_`, read after quote
+// characters, backslashes and `$` are removed. It over-refuses (`echo tmux send-keys`), by
+// design. A constant number of passes over the text. Not seen: names built at run time
+// (variables, command output, `$'\x..'`, base64), see the PR residuals.
+fn pane_injection(command: &str) -> bool {
+    let words = pane_injection_words();
+    let (mut program, mut inject, mut program_inside) = (false, false, false);
+    for text in [pane_text(command, false), pane_text(command, true)] {
+        let glob = |c: char| "*?[]!^".contains(c);
+        let word = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c) || glob(c);
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find(word) {
+            let after_slash = rest[..start].ends_with('/');
+            rest = &rest[start..];
+            let end = rest.find(|c: char| !word(c)).unwrap_or(rest.len());
+            let (token, tail) = rest.split_at(end);
+            rest = tail;
+            // A glob can name the program (`/usr/bin/tmu?`); a bare `*` or `?` counts only
+            // after a `/`, so `find -name '*.rs' -exec` stays allowed.
+            if token.contains(['*', '?', '['])
+                && (after_slash || token.contains(|c: char| c.is_ascii_alphabetic() || c == '['))
+            {
+                let pattern = token.to_ascii_lowercase();
+                program |= PANE_PROGRAMS
+                    .iter()
+                    .any(|name| glob_matches(pattern.as_bytes(), name.as_bytes()));
+            }
+            for piece in token.split(glob).filter(|p| !p.is_empty()) {
+                // tmux `-C` reads commands from stdin and `-f` from a file.
+                let flag = piece.strip_prefix('-').filter(|f| !f.starts_with('-'));
+                inject |= flag.is_some_and(|f| f.contains(['C', 'f']));
+                let piece = piece.to_ascii_lowercase();
+                program_inside |= PANE_PROGRAMS.iter().any(|name| piece.contains(name));
+                program |= PANE_PROGRAMS.iter().any(|name| {
+                    piece
+                        .strip_prefix(name)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+                });
+                inject |= words.contains(&piece)
+                    || ["paste", "send-", "send_", "after-"]
+                        .iter()
+                        .any(|p| piece.starts_with(p));
+            }
+        }
     }
-    pane_segments(&command).iter().any(|seg| {
-        let runs_text = seg.iter().any(|(w, _)| {
-            shell_word(w)
-                || agent_launcher(shell_basename(w))
-                || ["ssh", "eval", "su", "watch"].iter().any(|n| named(w, n))
+    (program && inject)
+        || ((program || inject) && brace_expansion(command))
+        || one_word_brace_range(command)
+        || (program_inside && ifs_changed(command))
+}
+
+// Does the command give `IFS` a value (anything but an empty `IFS=` before a blank or the end)?
+// Then a glued word such as `tmux_send-keys` can split at run time, so a multiplexer name
+// anywhere inside a word is enough to refuse.
+fn ifs_changed(command: &str) -> bool {
+    command.match_indices("IFS").any(|(at, _)| {
+        let rest = &command[at + 3..];
+        let empty = rest.strip_prefix('=').is_some_and(|value| {
+            value
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || ";&|".contains(c))
         });
-        let mut tmux = Tmux::Off;
-        let mut armed = [false; PANE_TYPERS.len()];
-        seg.iter().any(|(w, dynamic)| {
-            if named(w, "tmux") {
-                tmux = Tmux::Options;
-            } else if let Ok(next) = tmux_step(tmux, w, *dynamic) {
-                tmux = next;
-            } else {
-                return true;
-            }
-            let mut typed = false;
-            for (k, &(program, sub)) in PANE_TYPERS.iter().enumerate() {
-                typed |= armed[k]
-                    && w.split_ascii_whitespace()
-                        .any(|t| t.trim_end_matches(';') == sub);
-                armed[k] |= named(w, program);
-            }
-            typed
-                || (runs_text
-                    && depth < 4
-                    && w.contains(char::is_whitespace)
-                    && pane_injection(w, depth + 1))
-        })
+        !empty
     })
 }
 
@@ -5643,7 +5618,6 @@ mod tests {
             "tmux bind-key x send-keys y",
             "tmux -C attach",
             "tmux -CC attach",
-            "tmux $SUB -t 0 x",
             "bash -c 'tmux send-keys x'",
             "sh -c \"tmux paste-buffer\"",
             "ssh host 'tmux send-keys x'",
@@ -5721,6 +5695,82 @@ mod tests {
             "wezterm cli send-text x",
             "kitty @ send-text x",
             "zellij action write-chars x",
+            // Round 4 (r585a I1): a here-string, here-document or `{fd}>` before the command.
+            "tmux -L s <<< x send-keys -t t HERE1 Enter",
+            "tmux -L s <<EOF send-keys -t t HERE2 Enter\nx\nEOF",
+            "tmux <<'EOF' send-keys y\nx\nEOF",
+            "tmux <<<x send-keys y",
+            "tmux <<< \"a b\" send-keys y",
+            "tmux 2>/dev/null <<< x send-keys y",
+            "tmux <<< x set -g foo 'send-keys y'",
+            "tmux <<< x pasteb",
+            "tmux <<-EOF send-keys y\nx\nEOF",
+            "tmux -L s {fd}>/dev/null send-keys -t t NAMEDFD Enter",
+            // Round 4 (r585b4 I1): a quoted `)` or `}` ends an expansion early.
+            "echo $(echo ')' ; tmux send-keys -t 0 y)",
+            "echo \"$(echo ')'; tmux send-keys -t 0 y)\"",
+            "echo ${x:-'}'} $(tmux send-keys y)",
+            "echo $(echo \"a)b\"; tmux send-keys y)",
+            // Round 4 (r585b4 I2): an apostrophe in a comment, a here-doc body or `$'..'`.
+            "# it's fine\ntmux send-keys -t 0 y",
+            "cat > n <<'EOF2'\ndon't\nEOF2\ntmux send-keys -t 0 y",
+            "echo $'\\'' ; tmux send-keys -t 0 y",
+            "echo $'\\'' $(tmux send-keys y)",
+            // Round 4 (r585a M2, r585b4 L2): brace expansion, `@send-text`.
+            "tmux {send-keys,-t,0,x}",
+            "tmux se{nd-,}keys x",
+            "tmux {s..s}end-keys x",
+            "t{m,}ux send-keys x",
+            "kitty @send-text y",
+            // Names split by quotes, escapes, empty expansions, case or a glob.
+            "tm''ux send-ke''ys x",
+            "t\\mux se\\nd-keys x",
+            "tm\\\nux send-keys x",
+            "t$''mux send-keys x",
+            "t$\"\"mux send-keys x",
+            "t``mux send-keys x",
+            "t$()mux send-keys x",
+            "t$(:)mux send-keys x",
+            "TMUX SEND-KEYS x",
+            "Tmux send-keys x",
+            "tmux s''end-keys x",
+            "tmux send\\-keys x",
+            "/opt/homebrew/bin/tmu? send-keys x",
+            "/usr/bin/tm[u]x send-keys x",
+            "/usr/bin/t*x send-keys x",
+            // Unique prefixes and aliases.
+            "tmux pa -t 0",
+            "tmux loa f",
+            "tmux set-b x",
+            "tmux i true 'neww'",
+            "tmux so /tmp/x",
+            "tmux pi -o 'cat'",
+            "tmux set -s command-a x",
+            // Every pipe-pane form, either order of the two words, other programs.
+            "tmux pipe-pane -O 'cat >> log'",
+            "tmux pipe-pane -t 0 'cat >> log'",
+            "tmux pipep",
+            "printf 'send-keys x' | xargs tmux",
+            "echo tmux send-keys",
+            "byobu send-keys x",
+            "zellij ac write 105",
+            "wezterm-gui cli send-text x",
+            "kitty @ action paste_from_clipboard",
+            "tmux -uC attach",
+            // Encodings this rule still reads: ANSI-C escapes, a one-word brace range.
+            "t$'\\x6d'ux s$'\\145'nd-keys x",
+            "tmux $'\\x73end-keys' x",
+            "tmux $'\\u0073end-keys' x",
+            "{t..t}mux {s..s}end-keys x",
+            // An expansion that gives a blank or nothing; a bracket glob; a config file.
+            "tmux$IFS'send-keys' x",
+            "tmux`echo \" \"`send-keys x",
+            "tmux$(echo \" \")send-keys x",
+            "t${x}mux send-keys x",
+            "/opt/homebrew/bin/[^0-9]??? send-keys x",
+            "tmux -L x -f evil.conf new -d",
+            "IFS=_; a=tmux_send-keys_x; $a",
+            "IFS=q; c=tmuxqpasteb; $c",
         ];
         let mut failures = Vec::new();
         for tool in super::COMMAND_TOOLS {
@@ -5733,47 +5783,48 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// chela#28: the scan is one pass, so a long command is read in linear time. Each shape
-    /// ran for minutes at 64 KiB when it re-scanned the rest of the segment per word. A refusal
-    /// or an allow is fine here; what must not happen is a stall, so each input runs on its own
-    /// thread with a deadline.
+    /// chela#28: the check is a constant number of passes over the text, so a long command is
+    /// read in linear time. A refusal or an allow is fine here; what must not happen is a stall,
+    /// so each input runs on its own thread with a deadline, at 1 MiB and at 4 MiB.
     #[test]
     fn pane_scan_stays_linear_on_long_commands() {
         let unit_shapes = [
             "tmux ",
-            "tmux -L ",
-            "screen ",
-            "tmux x\\; ",
-            "kitty @ ",
             "a;tmux ",
-            "tmux ls $S ",
-            "tmux set -g ",
-            "tmux set -g x send-k ",
+            "tm''ux ",
+            "t?ux ",
+            "t$(:)mux ",
+            "{a,",
             "$( ",
             "`a ",
-            "${x ",
-            "a $(b) ",
-            "tmux 2>&1 ",
-            "tmux > ",
+            "[",
+            "*",
+            "x\\\n",
+            "s",
+            "IFS=_ tmux_",
+            "$'\\x41",
         ];
-        for unit in unit_shapes {
-            let command = unit.repeat((1 << 20) / unit.len());
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let started = std::time::Instant::now();
-                let verdict = pane_verdict(&command, "bash");
-                let _ = tx.send((started.elapsed(), verdict));
-            });
-            let (took, _) = rx
-                .recv_timeout(std::time::Duration::from_secs(20))
-                .unwrap_or_else(|_| panic!("{unit:?} x 1 MiB did not finish in 20 s"));
-            assert!(
-                took < std::time::Duration::from_secs(10),
-                "{unit:?} x 1 MiB took {took:?}"
-            );
+        for size in [1 << 20, 4 << 20] {
+            for unit in unit_shapes {
+                let command = unit.repeat(size / unit.len());
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let started = std::time::Instant::now();
+                    let verdict = pane_verdict(&command, "bash");
+                    let _ = tx.send((started.elapsed(), verdict));
+                });
+                let (took, _) = rx
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .unwrap_or_else(|_| panic!("{unit:?} x {size} did not finish in 60 s"));
+                assert!(
+                    took < std::time::Duration::from_secs(30),
+                    "{unit:?} x {size} took {took:?}"
+                );
+            }
         }
     }
 
+    /// No multiplexer word, or no injection word: allowed.
     #[test]
     fn pane_reads_and_other_tmux_use_stay_allowed() {
         let allowed = [
@@ -5781,10 +5832,14 @@ mod tests {
             "tmux attach",
             "tmux ls",
             "tmux list-sessions",
+            "tmux list-panes",
+            "tmux list-panes -a -F '#{pane_id},#{pane_index}'",
             "tmux capture-pane -p -t 0",
-            "tmux capture-pane -p -t send-keys",
+            "tmux display -p '#{session_name}'",
+            "tmux display -p '#{?pane_active,1,0}'",
             "tmux display-message -p '#{pane_id}'",
-            "tmux rename-window send",
+            "tmux has-session -t work",
+            "tmux has -t work",
             "tmux set -g mouse on",
             "tmux set-option -g status off",
             "tmux new-session -d -s work",
@@ -5793,31 +5848,28 @@ mod tests {
             "tmux -V",
             "tmux b x", // ambiguous prefix (bind-key, break-pane): tmux itself refuses it
             "tmux -L \"$SOCK\" ls",
-            "command -v tmux",
             "which tmux",
-            "git commit -m 'document tmux send-keys policy'",
-            "grep -rn 'tmux send-keys' docs/",
+            "grep send-keys file",
+            "grep -rn send-keys docs/",
+            "rg 'paste-buffer|send-keys' src/",
             "echo send-keys | tee notes.txt",
-            "bash -c 'git commit -m \"tmux send-keys\"'",
+            "git commit -m 'paste the send-keys output'",
             "screen -ls",
-            "tmux pipe-pane -O 'cat >> log'",
-            "tmux pipe-pane -t 0 'cat >> log'",
-            "tmux pipep",
+            "kitty @ ls",
+            "wezterm cli list",
+            "zellij ls",
             "tmux set -s escape-time 0",
             "tmux set -g status-right 'committed'",
             "tmux set -g status-left 'commits #{session_name}'",
             "tmux set -g pane-border-style fg=red",
             "tmux set -g window-status-format x",
             "tmux set -g -t 0 mouse on",
-            "tmux show -s command-alias",
             "tmux ls \\; ls",
             "tmux display -p \"$X\"",
-            "tmux set -g window-status-format x",
             "tmux set -g pane-border-status top",
             "tmux set -g window-size latest",
             "tmux set -g status-right '#(date) %H:%M'",
             "tmux set -g default-terminal screen-256color",
-            "tmux set -g mouse on",
             "tmux set -g status-left 'on air'",
             "tmux set -g @plugin 'tmux-plugins/tpm'",
             "tmux ls $(echo x)",
@@ -5830,6 +5882,13 @@ mod tests {
             "tmux ls &>/dev/null",
             "cat <<EOF\nhello\nEOF",
             "tmux ls <(echo x)",
+            "mkdir -p a/{b,c}",
+            "cp f{,.bak}",
+            "git -C repo log",
+            "find . -name '*.rs' -exec grep -l foo {} +",
+            "tmux ls; ls src/*",
+            "paste -d, a.csv *.csv",
+            "tmux list-panes -F '#{pane_id}' | while IFS= read -r p; do echo $p; done",
             "cargo test",
         ];
         let mut failures = Vec::new();

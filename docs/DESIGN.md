@@ -179,27 +179,33 @@ agent-devops#1567, not a boundary: interpreter payloads, variable indirection an
 are out of scope (output redaction is chela#404, the ping-reply guard is soul-skills#476).
 
 **Pane-injection refusal (chela#28).** `GitSafetyPolicy` also refuses, as `git-safety.pane-injection`,
-a model-run `bash` or `monitor_start` command that types into or scripts a terminal pane, whatever
-the target pane: `tmux send-keys` (and `send`, `send-prefix`), `paste-buffer`, `load-buffer`,
-`set-buffer`, `pipe-pane` with `-I` (it types its command's output into the pane), and the tmux
-commands that run a string or file (`run-shell`, `respawn-pane`, `if-shell`, `source-file`,
-`bind-key`, `set-hook`, `command-prompt`, `confirm-before`). `set-option`, `set-window-option` and
-`setw` are refused by rule, not by hook name: the value (every word after the option name, flags
-skipped) is read as a tmux command line, split on `;`, and refused when any of its commands would
-be refused as a command, so every hook and `command-alias`, present or future, is covered. The
-`command-alias` and hook option names (`after-*` and the listed hooks) are refused as an extra
-layer. An unquoted expansion is lifted out of the command and read on its own, so `$(..)`,
-`${..}` and backticks (nested too) cannot hide a `;` or a command; in a tmux argument any
-expansion may be tmux's `;` separator, so the next word is read as a command. Also refused: `tmux -C` (control mode reads commands from stdin), `screen` `stuff`/`paste`/`exec`/`source`/`process`, `wezterm cli
-send-text`, `kitty @`/`kitten @` `send-text`/`send-key` (and `action send_text`/`send_key`), and
-`zellij action write`/`write-chars`/`paste`. tmux command names resolve as tmux does (alias, or
-unique prefix: `send-k`; a trailing `;` is the separator, so `pasteb\;` is `paste-buffer`),
-after the global options, after `;` chaining, through `bash -c`/`ssh`/`env`/`xargs`, and a
-command word with `$` is refused as unreadable. Reading a pane (`capture-pane`, `list-*`,
-`display-message`) and the host's own tmux helpers stay allowed. The scan is one pass, linear in
-the command length (1 MiB takes well under a second in a release build).
-This is a text-level guardrail, like the rest of git-safety: a command built behind a variable or
-a decoded string is not seen. OS isolation (chela#6) stays the long-term fix.
+a model-run `bash` or `monitor_start` command that could type into or script a terminal pane,
+whatever the target. It is a raw-text rule with no command parsing: the command is refused when
+its text holds, anywhere and in any order, both a multiplexer or terminal word (`tmux`, `screen`,
+`kitty`, `kitten`, `wezterm`, `zellij`, `byobu`, any case, also as `name-...`) and an injecting
+word. The injecting words are the tmux commands `send-keys`, `send-prefix`, `paste-buffer`,
+`load-buffer`, `set-buffer`, `pipe-pane` (any form), `run-shell`, `respawn-pane`/`-window`,
+`if-shell`, `source-file`, `bind-key`, `set-hook`, `command-prompt` and `confirm-before`, with their
+aliases and every prefix tmux resolves to them (`send`, `pasteb`, `pa`, `i`); `command-alias`; the
+hook options (`after-*` and the named hooks); a tmux `-C` (commands from stdin) or `-f` (commands
+from a file) flag; screen `stuff`/`paste`/`eval`/`exec`/`source`/`process`; kitty and wezterm
+`send-text`/`send-key` (also `_`); kitty `paste*` actions; zellij `write`/`write-chars`/`paste`/
+`action`/`ac`. A word is a run of letters, digits, `-` and `_`, read twice after quote characters
+and backslashes are removed and `$'..'` is decoded: once with every expansion as a word break, once
+with every expansion removed, so `s''end-keys`, `send\-keys`, `t$()mux` and `tmux$IFS'send-keys'`
+all match. A glob can name the program (`/usr/bin/tmu?`). When the command gives `IFS` a
+value, a multiplexer name inside any word (`tmux_send-keys`) is enough. A brace expansion next to either word
+(`tmux se{nd-,}keys`), or a one-word brace range anywhere (`{t..t}mux`), is refused too. The rule
+over-refuses on purpose: `echo tmux send-keys`, a commit message or here-doc that names both
+words, a shell `if`/`source`/`exec` in the same command as `tmux`, `tmux list-keys | grep send`,
+`git -C` or `rm -rf` next to `tmux`. `tmux ls`, `list-panes`, `capture-pane`, `display -p`,
+`has-session`, and words like `grep send-keys file` with no multiplexer word stay allowed. The
+check is a constant number of passes over the text (about 40 ms per MiB in a release build).
+Not seen: a name built at run time (variables, command output, base64 or `printf` escapes),
+files written by an earlier command (a script, a tmux config, a renamed copy of the binary, a
+file named like a tmux command that a glob picks up), interpreters, terminal apps driven through
+osascript, xdotool or TIOCSTI, and the tmux socket protocol spoken directly. OS isolation (chela#6)
+stays the long-term fix.
 
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 

@@ -644,8 +644,11 @@ fn list(home: &Path, as_json: bool, show_paths: bool) -> Result<(), Failure> {
 /// process group running. The three are blocked here, before the probe starts any thread
 /// (every later thread inherits the mask, and a child's mask is cleared at spawn), and one
 /// thread takes them with `sigwait`: it sweeps every tracked group (TERM, a grace, KILL) and
-/// leaves with the shell's `128 + signal` status. A signal that arrives while the probe is
-/// finishing therefore ends the process too, so it never reads as `ok`.
+/// leaves with the shell's `128 + signal` status. The exit status is decided by `EXIT_GATE`:
+/// the signal thread holds it from before the sweep to `_exit`, and `test_server` takes it
+/// before it reports, so a probe that failed because the sweep killed its connector waits for
+/// the `128 + signal` exit instead of racing it with its own status. A signal that comes after
+/// `test_server` took the gate stays blocked and the probe's own result is the status.
 /// Residual: a signal in the microseconds between the connector's spawn and its registration
 /// finds no group to sweep and the connector is orphaned; closing that needs a lock shared with
 /// the spawn in chela-rpc, and a delay here would let the probe's own exit race the status.
@@ -667,6 +670,7 @@ fn sweep_on_signal() {
             let mut sig = 0;
             // SAFETY: `set` is the blocked set above; `sigwait` only reads it.
             if unsafe { libc::sigwait(&set, &mut sig) } == 0 {
+                let _gate = EXIT_GATE.lock();
                 let failures = chela_policy::process_registry::terminate_all(SIGNAL_GRACE);
                 chela_policy::process_registry::report_sweep_failures(&failures);
                 // SAFETY: leaves at once, after the sweep, without running destructors.
@@ -679,11 +683,14 @@ fn sweep_on_signal() {
 }
 
 const SIGNAL_GRACE: Duration = Duration::from_secs(2);
+static EXIT_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn test_server(name: &str, as_json: bool) -> u8 {
     sweep_on_signal();
     let start = Instant::now();
     let result = probe(name);
+    // Held until the process exits; blocks for good if the signal thread got it first.
+    std::mem::forget(EXIT_GATE.lock());
     let status = result.as_ref().map_or_else(|status| *status, |_| "ok");
     let tool_count = result.ok();
     let elapsed_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;

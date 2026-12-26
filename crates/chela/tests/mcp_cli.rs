@@ -975,16 +975,23 @@ mod exec_support {
 // guard runs only after them, so a command that leaves it alive fails the test.
 const LEAKY_SERVER: &str = r#"#!/bin/sh
 sh -c 'trap "" TERM; echo $$ > "$0"; while :; do sleep 1; done' "$1" &
+i=0
+while [ ! -s "$1" ] && [ "$i" -lt 400 ]; do sleep 0.025; i=$((i + 1)); done
 case "$2" in
   hang) while IFS= read -r line; do :; done ;;
   exit) exit 0 ;;
 esac
 "#;
 
-// A descendant that cleans up for 0.3 s after SIGTERM, then records it. The leader exits first.
+// A descendant that records its SIGTERM cleanup (builtins only, so it needs no fork inside the
+// grace on a loaded machine). The leader exits first, but only once the descendant has set its
+// trap and written its pid (a readiness marker, polled with a 10 s deadline, not a fixed sleep).
+// The descendant's stdio is /dev/null, so the leader's exit closes the connector's stdout and
+// the probe fails at once, without the timeout.
 const GRACEFUL_SERVER: &str = r#"#!/bin/sh
-sh -c 'echo $$ > "$0"; trap "sleep 0.3; echo cleaned > \"$0.done\"; exit 0" TERM; while :; do sleep 1; done' "$1" &
-sleep 0.3
+sh -c 'trap "echo cleaned > \"$0.done\"; exit 0" TERM; echo $$ > "$0"; while :; do sleep 1; done' "$1" </dev/null >/dev/null 2>&1 &
+i=0
+while [ ! -s "$1" ] && [ "$i" -lt 400 ]; do sleep 0.025; i=$((i + 1)); done
 exit 0
 "#;
 
@@ -1055,7 +1062,7 @@ fn start_probe(home: &Path) -> std::process::Child {
 fn probe_timeout_leaves_no_descendant() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
-    let pid_file = leaky(home, LEAKY_SERVER, "hang", 1);
+    let pid_file = leaky(home, LEAKY_SERVER, "hang", 3);
     probe(home, "x", "timeout", None);
     let guard = Descendant(Descendant::read(&pid_file));
     let pid = guard.0.expect("the descendant started");
@@ -1072,7 +1079,7 @@ fn probe_leader_exit_still_gives_a_live_descendant_its_term_grace() {
     for round in 0..6 {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let pid_file = leaky(home, GRACEFUL_SERVER, "exit", 1);
+        let pid_file = leaky(home, GRACEFUL_SERVER, "exit", 15);
         let _ = cli_json(home, &["test", "x", "--json"], 1);
         let guard = Descendant(Descendant::read(&pid_file));
         let pid = guard.0.expect("the descendant started");
@@ -1121,4 +1128,28 @@ fn sigint_during_probe_sweeps_the_connector_group() {
 #[test]
 fn sighup_during_probe_sweeps_the_connector_group() {
     signal_sweeps_the_group(libc::SIGHUP);
+}
+
+// A connector that dies on the sweep's SIGTERM at once: the probe sees it fail before the sweep
+// returns, and the status must still be the signal's, every time (r585a M1).
+const PLAIN_SERVER: &str = r#"#!/bin/sh
+echo $$ > "$1"
+while IFS= read -r line; do :; done
+"#;
+
+#[test]
+fn signal_status_holds_when_the_connector_dies_at_once() {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        for round in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            let pid_file = leaky(home, PLAIN_SERVER, "hang", 20);
+            let mut chela = start_probe(home);
+            let _guard = Descendant(Some(Descendant::wait_started(&pid_file)));
+            // SAFETY: signals the chela child this test started.
+            unsafe { libc::kill(chela.id() as i32, sig) };
+            let status = chela.wait().unwrap();
+            assert_eq!(status.code(), Some(128 + sig), "signal {sig} round {round}");
+        }
+    }
 }
