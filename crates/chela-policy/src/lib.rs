@@ -2127,23 +2127,28 @@ const TMUX_INJECT: &str = concat!(
     "respawn-window if-shell source-file bind-key set-hook command-prompt confirm-before ",
 );
 // (program, word after it) pairs of other multiplexers and terminals that type into a pane.
+// A word after the program counts when it is the entry or holds it as a word (`eval 'stuff x'`).
 const PANE_TYPERS: &[(&str, &str)] = &[
     ("screen", "stuff"),
+    ("screen", "paste"),
     ("wezterm", "send-text"),
     ("kitten", "send-text"),
+    ("kitten", "send-key"),
     ("kitty", "send-text"),
+    ("kitty", "send-key"),
     ("zellij", "write-chars"),
     ("zellij", "write"),
 ];
 
-fn tmux_injects(word: &str) -> bool {
+// The tmux command a word names: an exact name or alias, else a unique prefix.
+fn tmux_command(word: &str) -> Option<&'static str> {
     let word = word.to_ascii_lowercase();
     let table = || {
         TMUX_COMMANDS
             .split_ascii_whitespace()
             .map(|entry| entry.split_once(':').unwrap_or((entry, "")))
     };
-    let name = table()
+    table()
         .find(|&(name, alias)| name == word || (!alias.is_empty() && alias == word))
         .map(|(name, _)| name)
         .or_else(|| {
@@ -2151,8 +2156,7 @@ fn tmux_injects(word: &str) -> bool {
             hits.next()
                 .filter(|_| hits.next().is_none())
                 .map(|(name, _)| name)
-        });
-    name.is_some_and(|name| TMUX_INJECT.split_ascii_whitespace().any(|n| n == name))
+        })
 }
 
 // Words of each shell command segment, quotes and backslashes stripped (`\;` stays a word
@@ -2195,52 +2199,100 @@ fn pane_segments(command: &str) -> Vec<Vec<(String, bool)>> {
     out
 }
 
-// Do the words after a `tmux` word name an injecting command: the first non-option word, and
-// the one after each `;`? The control-mode flag (`-C`) reads commands from stdin, and a
-// command word with a `$` cannot be read, so both count.
-fn tmux_injection(rest: &[(String, bool)]) -> bool {
-    let mut i = 0;
-    while let Some((flag, _)) = rest
-        .get(i)
-        .filter(|(w, _)| w.len() > 1 && w.starts_with('-'))
-    {
-        i += 1;
-        for (at, f) in flag.char_indices().skip(1) {
-            if f == 'C' {
-                return true;
-            }
-            if "cfLST".contains(f) {
-                i += usize::from(at + 1 == flag.len());
-                break;
-            }
-        }
-    }
-    let mut command = true;
-    for (word, dynamic) in rest.iter().skip(i) {
-        if command && (*dynamic || tmux_injects(word)) {
-            return true;
-        }
-        command = word.ends_with(';');
-    }
-    false
+// Where the scan of one segment is inside a `tmux` command line (chela#28).
+#[derive(Clone, Copy, PartialEq)]
+enum Tmux {
+    Off,
+    Options,
+    OptionArg,
+    Command,
+    Args(&'static str),
 }
 
-// Does the command type into, or script, a terminal pane? Best effort on the text: a command
-// built behind a variable or a decoded string is not seen (see `GitSafetyPolicy`).
+// A tmux command word: refused when it injects or cannot be read (`$`).
+fn tmux_command_word(word: &str, dynamic: bool) -> Result<Tmux, ()> {
+    let name = tmux_command(word);
+    if dynamic || name.is_some_and(|n| TMUX_INJECT.split_ascii_whitespace().any(|i| i == n)) {
+        return Err(());
+    }
+    Ok(if word.ends_with(';') {
+        Tmux::Command
+    } else {
+        Tmux::Args(name.unwrap_or(""))
+    })
+}
+
+// One step of the tmux scan: the next state, or `Err` when the word injects. `-C` (control
+// mode) reads commands from stdin; `pipe-pane -I` types its command's output into the pane;
+// setting `command-alias` can name an injecting command for a later bare word, so it is refused
+// (the simpler choice than reading the alias value).
+fn tmux_step(state: Tmux, word: &str, dynamic: bool) -> Result<Tmux, ()> {
+    let flag = word.len() > 1 && word.starts_with('-');
+    match state {
+        Tmux::Off => Ok(Tmux::Off),
+        Tmux::OptionArg => Ok(Tmux::Options),
+        Tmux::Options if flag => {
+            for (at, f) in word.char_indices().skip(1) {
+                if f == 'C' {
+                    return Err(());
+                }
+                if "cfLST".contains(f) {
+                    return Ok(if at + 1 == word.len() {
+                        Tmux::OptionArg
+                    } else {
+                        Tmux::Options
+                    });
+                }
+            }
+            Ok(Tmux::Options)
+        }
+        Tmux::Options | Tmux::Command => tmux_command_word(word, dynamic),
+        Tmux::Args(command) => {
+            let bad = match command {
+                "pipe-pane" => flag && !word.starts_with("-t") && word.contains('I'),
+                "set-option" | "set-window-option" => word.to_ascii_lowercase().starts_with("comm"),
+                _ => false,
+            };
+            if bad {
+                return Err(());
+            }
+            Ok(if word.ends_with(';') {
+                Tmux::Command
+            } else {
+                state
+            })
+        }
+    }
+}
+
+// Does the command type into, or script, a terminal pane? One pass over the words of each
+// segment (no word is scanned twice, so a long command is linear); the nested strings of a
+// shell, ssh or eval word are read the same way, to depth 4. Best effort on the text: a
+// command built behind a variable or a decoded string is not seen (see `GitSafetyPolicy`).
 fn pane_injection(command: &str, depth: u8) -> bool {
+    let named = |w: &str, name: &str| shell_basename(w).eq_ignore_ascii_case(name);
     pane_segments(command).iter().any(|seg| {
-        let named = |w: &str, name: &str| shell_basename(w).eq_ignore_ascii_case(name);
         let runs_text = seg.iter().any(|(w, _)| {
             shell_word(w)
                 || agent_launcher(shell_basename(w))
                 || ["ssh", "eval", "su", "watch"].iter().any(|n| named(w, n))
         });
-        (0..seg.len()).any(|i| {
-            let (w, _) = &seg[i];
-            (named(w, "tmux") && tmux_injection(&seg[i + 1..]))
-                || PANE_TYPERS
-                    .iter()
-                    .any(|&(p, sub)| named(w, p) && seg[i + 1..].iter().any(|(s, _)| s == sub))
+        let mut tmux = Tmux::Off;
+        let mut armed = [false; PANE_TYPERS.len()];
+        seg.iter().any(|(w, dynamic)| {
+            if named(w, "tmux") {
+                tmux = Tmux::Options;
+            } else if let Ok(next) = tmux_step(tmux, w, *dynamic) {
+                tmux = next;
+            } else {
+                return true;
+            }
+            let mut typed = false;
+            for (k, &(program, sub)) in PANE_TYPERS.iter().enumerate() {
+                typed |= armed[k] && w.split_ascii_whitespace().any(|t| t == sub);
+                armed[k] |= named(w, program);
+            }
+            typed
                 || (runs_text
                     && depth < 4
                     && w.contains(char::is_whitespace)
@@ -5433,6 +5485,19 @@ mod tests {
             "echo $(tmux send-keys x)",
             "xargs -n1 tmux send-keys",
             "screen -S s -X stuff 'ls'",
+            "tmux pipe-pane -I -t 0 'echo rm'",
+            "tmux pipep -I 'echo y'",
+            "tmux pipe-pane -t 0 -I 'echo y'",
+            "tmux pipe-pane -IO 'echo y'",
+            "tmux pipe-p -OI 'echo y'",
+            "tmux set -s command-alias[99] 'zz=send-keys -t 0 y'",
+            "tmux set-option -s command-alias 'a=b'",
+            "tmux set -s command-alias[1] zz=paste-buffer; tmux zz",
+            "screen -X eval 'stuff y'",
+            "screen -X paste .",
+            "screen -X register . y; screen -X paste .",
+            "kitty @ send-key ctrl+c",
+            "kitten @ send-key x",
             "wezterm cli send-text x",
             "kitty @ send-text x",
             "zellij action write-chars x",
@@ -5446,6 +5511,38 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// chela#28: the scan is one pass, so a long command is read in linear time. Each shape
+    /// ran for minutes at 64 KiB when it re-scanned the rest of the segment per word. A refusal
+    /// or an allow is fine here; what must not happen is a stall, so each input runs on its own
+    /// thread with a deadline.
+    #[test]
+    fn pane_scan_stays_linear_on_long_commands() {
+        let unit_shapes = [
+            "tmux ",
+            "tmux -L ",
+            "screen ",
+            "tmux x\\; ",
+            "kitty @ ",
+            "a;tmux ",
+        ];
+        for unit in unit_shapes {
+            let command = unit.repeat((1 << 20) / unit.len());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let verdict = pane_verdict(&command, "bash");
+                let _ = tx.send((started.elapsed(), verdict));
+            });
+            let (took, _) = rx
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("{unit:?} x 1 MiB did not finish in 20 s"));
+            assert!(
+                took < std::time::Duration::from_secs(10),
+                "{unit:?} x 1 MiB took {took:?}"
+            );
+        }
     }
 
     #[test]
@@ -5474,6 +5571,10 @@ mod tests {
             "echo send-keys | tee notes.txt",
             "bash -c 'git commit -m \"tmux send-keys\"'",
             "screen -ls",
+            "tmux pipe-pane -O 'cat >> log'",
+            "tmux pipe-pane -t 0 'cat >> log'",
+            "tmux pipep",
+            "tmux set -s escape-time 0",
             "cargo test",
         ];
         let mut failures = Vec::new();

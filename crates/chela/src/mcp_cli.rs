@@ -646,6 +646,9 @@ fn list(home: &Path, as_json: bool, show_paths: bool) -> Result<(), Failure> {
 /// thread takes them with `sigwait`: it sweeps every tracked group (TERM, a grace, KILL) and
 /// leaves with the shell's `128 + signal` status. A signal that arrives while the probe is
 /// finishing therefore ends the process too, so it never reads as `ok`.
+/// Residual: a signal in the microseconds between the connector's spawn and its registration
+/// finds no group to sweep and the connector is orphaned; closing that needs a lock shared with
+/// the spawn in chela-rpc, and a delay here would let the probe's own exit race the status.
 fn sweep_on_signal() {
     // SAFETY: plain libc signal-set calls on a local set; the mask is changed before the
     // thread below exists, so it is inherited by it and by every thread started later.
