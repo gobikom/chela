@@ -828,7 +828,7 @@ mod tests {
                 }
             }
         }
-        eprintln!("straddle generator: seeds={SEEDS:#x?} tried={tried} refused={refused} returned={returned} leaks=0");
+        chela_transport::feprintln!("straddle generator: seeds={SEEDS:#x?} tried={tried} refused={refused} returned={returned} leaks=0");
         assert!(refused > 0);
     }
 
@@ -1181,7 +1181,7 @@ mod tests {
                 }
             }
         }
-        eprintln!(
+        chela_transport::feprintln!(
             "confinement generator: seeds={SEEDS:#x?} tried={tried} accepted={accepted} refused={refused} leaks=0"
         );
         assert!(

@@ -1588,7 +1588,7 @@ struct AgentStatusInput {
 fn emit_tool_path_note(background: Option<&subagent::Background>, line: String) {
     match background {
         Some(background) => background.log(line),
-        None => eprintln!("{line}"),
+        None => chela_transport::feprintln!("{line}"),
     }
 }
 
@@ -1610,11 +1610,26 @@ fn read_last_phase_from_log(
             return None;
         }
     };
-    let log_dir = std::path::Path::new(&home).join(".chela").join("logs");
+    last_phase_in(
+        &std::path::Path::new(&home).join(".chela").join("logs"),
+        agent_id,
+        background,
+    )
+}
+
+/// [`read_last_phase_from_log`] in `log_dir`. Every line is read through
+/// [`ChildLine`](chela_transport::scrub::ChildLine): another agent's events log is a final
+/// output (chela#512), so no field reaches the tool result ungated.
+fn last_phase_in(
+    log_dir: &std::path::Path,
+    agent_id: &str,
+    background: Option<&subagent::Background>,
+) -> Option<PhaseInfo> {
+    use chela_transport::scrub::ChildLine;
     if !log_dir.is_dir() {
         return None;
     }
-    let entries = match std::fs::read_dir(&log_dir) {
+    let entries = match std::fs::read_dir(log_dir) {
         Ok(rd) => rd,
         Err(e) => {
             emit_tool_path_note(
@@ -1646,23 +1661,17 @@ fn read_last_phase_from_log(
         // Verify this log belongs to the target agent by checking the
         // first parseable line's `agent` field.
         let belongs_to_target = content.lines().take(5).any(|line| {
-            serde_json::from_str::<serde_json::Value>(line)
-                .ok()
-                .and_then(|v| {
-                    v.get("agent")
-                        .and_then(Value::as_str)
-                        .map(|a| a == agent_id)
-                })
-                .unwrap_or(false)
+            ChildLine::parse(line.as_bytes(), "child-output")
+                .is_some_and(|v| v.str("agent") == Some(agent_id))
         });
         if !belongs_to_target {
             continue;
         }
 
         for line in content.lines().rev().take(50) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
-                if val.get("type").and_then(Value::as_str) == Some("phase_change") {
-                    let Some(phase_str) = val.get("to").and_then(Value::as_str) else {
+            if let Some(val) = ChildLine::parse(line.as_bytes(), "child-output") {
+                if val.str("type") == Some("phase_change") {
+                    let Some(phase_str) = val.str("to") else {
                         emit_tool_path_note(
                             background,
                             format!(
@@ -1682,7 +1691,7 @@ fn read_last_phase_from_log(
                             .get("total")
                             .and_then(Value::as_u64)
                             .map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
-                        label: val.get("label").and_then(Value::as_str).map(String::from),
+                        label: val.str("label").map(String::from),
                     });
                 }
             }
@@ -2552,7 +2561,7 @@ impl Drop for ChelaToolExecutor {
         if stats.hits + stats.misses == 0 {
             return;
         }
-        eprintln!(
+        chela_transport::feprintln!(
             "[tool-cache] {} hits / {} lookups ({:.0}% hit rate), {} invalidations",
             stats.hits,
             stats.hits + stats.misses,
@@ -3569,10 +3578,11 @@ impl PolicyAwareBridge {
             for def in registry.tool_defs() {
                 let bridge_name = Self::flatten_mcp_name(&def.name);
                 if let Some(existing) = seen.get(&bridge_name) {
-                    eprintln!(
+                    chela_transport::feprintln!(
                         "[bridge] WARNING: bridge_name collision — \"{bridge_name}\" maps to \
                          both \"{}\" and \"{}\"; skipping the latter",
-                        existing, def.name
+                        existing,
+                        def.name
                     );
                     continue;
                 }
@@ -3806,7 +3816,7 @@ fn assemble_tool_definitions(
         Ok(ref v) if v == "0" => false,
         Ok(ref v) if v.is_empty() => true,
         Ok(v) => {
-            eprintln!(
+            chela_transport::feprintln!(
                 "[tools] CHELA_SCHEMA_PROJECT={v:?} not recognized as disable value \"0\"; \
                  projection remains ON"
             );
@@ -3835,7 +3845,7 @@ fn assemble_tool_definitions(
         let raw = match serde_json::to_string(&tools) {
             Ok(s) => Some(s.len()),
             Err(e) => {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[tools] failed to measure unprojected size for {} tools: {e}",
                     tools.len()
                 );
@@ -3863,7 +3873,7 @@ fn log_tool_array_once(
         let tools_json = match serde_json::to_string(tools) {
             Ok(json) => json,
             Err(e) => {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[tools] failed to serialize {} tools for logging: {e}",
                     tools.len()
                 );
@@ -3885,7 +3895,7 @@ fn log_tool_array_once(
             }
             None => String::new(),
         };
-        eprintln!(
+        chela_transport::feprintln!(
             "[tools] {} total ({} builtin + {} mcp), {} bytes, hash={:016x}{}",
             tools.len(),
             builtin_count,
@@ -4457,7 +4467,7 @@ impl ApiClient for AnthropicRuntimeClient {
             // lives in the `chela` crate (a cycle from here), and `LiveSink::warn` /
             // `ProviderWarning` would relabel this as a provider warning event.
             if let Some(line) = agent_replay_cut_warning(&self.model, replay.cut) {
-                eprintln!("{line}");
+                chela_transport::feprintln!("{line}");
             }
 
             // chela#536: this turn's skill rides the user frame, after the replay block. The
@@ -5389,7 +5399,7 @@ fn warn_if_only_dropped(events: &[AssistantEvent], dropped: u32) {
             || matches!(event, AssistantEvent::ToolUse { .. })
     });
     if dropped > 0 && !visible {
-        eprintln!(
+        chela_transport::feprintln!(
             "[chela] turn carried only {dropped} thinking/unknown content block(s) and no text or tool_use — \
              the kernel will report it as an empty turn (chela#475)"
         );
@@ -15566,4 +15576,41 @@ mod msg_send_gate_tests {
 #[allow(dead_code)]
 mod exec_support {
     include!("../../../test-support/write_executable.rs");
+}
+
+#[cfg(test)]
+mod p51_child_log_tests {
+    use super::last_phase_in;
+
+    /// chela#512 r592a2 C1: `agent_status` reads another agent's events log, a final output;
+    /// a phase label the final write masked is withheld whole, like every other field.
+    #[test]
+    fn p51_agent_status_label_the_final_write_masked_is_withheld() {
+        let dir = std::env::temp_dir().join(format!("p51-label-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("events-a-a-20261227T000000-1.jsonl");
+        let write = |label: &str| {
+            let line = serde_json::json!({"agent": "a", "type": "phase_change", "to": "build",
+                "step": 1, "total": 2, "label": label});
+            std::fs::write(&path, format!("{line}\n")).expect("write");
+        };
+        write("[REDACTED:square-token]SyAbCdEfGhIjKlMnOpQrStUvWxYz0123456");
+        let got = last_phase_in(&dir, "a", None).expect("phase");
+        assert_eq!(got.label.as_deref(), Some("[REDACTED:child-output]"));
+        assert_eq!(
+            (got.phase.as_str(), got.step, got.total),
+            ("build", Some(1), Some(2))
+        );
+        // r592b2 L3: the phase is read through the same gate.
+        let line = serde_json::json!({"agent": "a", "type": "phase_change",
+            "to": "[REDACTED:docker-token]9LmZ", "label": "ok"});
+        std::fs::write(&path, format!("{line}\n")).expect("write");
+        let got = last_phase_in(&dir, "a", None).expect("phase");
+        assert_eq!(got.phase, "[REDACTED:child-output]");
+        write("step two");
+        let got = last_phase_in(&dir, "a", None).expect("phase");
+        assert_eq!(got.label.as_deref(), Some("step two"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

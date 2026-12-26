@@ -29,7 +29,7 @@ impl ContentStore {
         let db_path = store_dir.join("content.db");
 
         if let Err(e) = fs::create_dir_all(&blob_dir) {
-            eprintln!("content-store: failed to create store dir: {e}");
+            chela_transport::feprintln!("content-store: failed to create store dir: {e}");
             return Self {
                 db: None,
                 store_dir,
@@ -48,7 +48,7 @@ impl ContentStore {
         let db = match Connection::open(&db_path) {
             Ok(conn) => conn,
             Err(e) => {
-                eprintln!("content-store: failed to open SQLite: {e}");
+                chela_transport::feprintln!("content-store: failed to open SQLite: {e}");
                 return Self {
                     db: None,
                     store_dir,
@@ -60,7 +60,7 @@ impl ContentStore {
         };
 
         if let Err(e) = db::init_store_db(&db) {
-            eprintln!("content-store: failed to init schema: {e}");
+            chela_transport::feprintln!("content-store: failed to init schema: {e}");
             return Self {
                 db: None,
                 store_dir,
@@ -144,7 +144,9 @@ impl ContentStore {
         match blob::read_blob(&self.blob_dir, &manifest.sha256, range) {
             Ok(data) => Ok(data),
             Err(StoreError::NotFound(_)) => {
-                eprintln!("content-store: blob missing for ref {id}, cleaning dangling row");
+                chela_transport::feprintln!(
+                    "content-store: blob missing for ref {id}, cleaning dangling row"
+                );
                 let _ = db::delete_ref(db, id);
                 Err(StoreError::Corrupt {
                     ref_id: id.to_string(),

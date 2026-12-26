@@ -237,14 +237,17 @@ fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Pa
                                 }
                             }
                             Err(e) => {
-                                eprintln!("{}", unreadable(&path, &format!(": {e}")));
+                                chela_transport::feprintln!(
+                                    "{}",
+                                    unreadable(&path, &format!(": {e}"))
+                                );
                             }
                         }
                     }
                 }
             }
             Err(e) => {
-                eprintln!("{}", unreadable(&commands_dir, &format!(": {e}")));
+                chela_transport::feprintln!("{}", unreadable(&commands_dir, &format!(": {e}")));
             }
         }
     }
@@ -277,7 +280,7 @@ fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Pa
                 }
             }
             Err(e) => {
-                eprintln!("{}", unreadable(&skills_dir, &format!(": {e}")));
+                chela_transport::feprintln!("{}", unreadable(&skills_dir, &format!(": {e}")));
             }
         }
     }
@@ -310,7 +313,7 @@ fn read_frontmatter(path: &Path) -> SkillFrontmatter {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!(
+            chela_transport::feprintln!(
                 "{}",
                 unreadable(path, &format!(" for description ({e}); using default"))
             );

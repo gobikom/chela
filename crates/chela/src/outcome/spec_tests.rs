@@ -235,7 +235,7 @@ fn rows_match_spec_over_reachable_space() {
             assert_eq!(phases.contains(&(phase, false, forcing)), phase <= LATCHED);
         }
     }
-    println!(
+    chela_transport::fprintln!(
         "{} reachable words × {} operations",
         visited.len(),
         ops.len()

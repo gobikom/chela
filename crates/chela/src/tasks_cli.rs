@@ -238,12 +238,22 @@ impl TasksOptions {
 
 /// Operator entry: the default store, the canonical cwd, registered secrets when loadable.
 pub fn run(options: TasksOptions) -> ExitCode {
-    let (path, mut err) = (SessionStore::default_path(), std::io::stderr());
+    let (path, mut err) = (
+        SessionStore::default_path(),
+        chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+    );
     let r = crate::sessions::load_session_redactor(crate::sessions::SecretsUser::Tasks, &mut err);
     let Some(cwd) = scope_cwd(std::env::current_dir(), options.all_cwd, &r, &mut err) else {
         return ExitCode::TaskFailed;
     };
-    run_with(&options, &path, &cwd, &r, &mut std::io::stdout(), &mut err)
+    run_with(
+        &options,
+        &path,
+        &cwd,
+        &r,
+        &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stdout()),
+        &mut err,
+    )
 }
 
 /// The cwd scope. An unreadable cwd is an error (never an empty scope) unless `--all-cwd`, which

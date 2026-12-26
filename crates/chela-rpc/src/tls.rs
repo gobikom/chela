@@ -60,7 +60,10 @@ fn setup() -> &'static TlsSetup {
 
 fn warn(text: &str) {
     use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "[chela] WARNING: {text}");
+    let _ = writeln!(
+        chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+        "[chela] WARNING: {text}"
+    );
 }
 
 /// Pure seam for tests: the platform verifier and `override_set` are injected.

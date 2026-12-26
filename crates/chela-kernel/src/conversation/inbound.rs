@@ -65,7 +65,10 @@ struct MailEntry {
 fn warn(line: std::fmt::Arguments<'_>) {
     #[cfg(test)]
     WARNED.with(|w| w.borrow_mut().push(line.to_string()));
-    let _ = writeln!(std::io::stderr(), "{line}");
+    let _ = writeln!(
+        chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+        "{line}"
+    );
 }
 
 #[cfg(test)]
