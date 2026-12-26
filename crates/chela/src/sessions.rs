@@ -190,13 +190,12 @@ pub(crate) fn secrets_or_pattern(
     match loaded {
         Ok(loaded) => loaded.redactor,
         Err(_) => {
-            let redactor = SecretRedactor::new(&std::collections::HashMap::new());
             let _ = writeln!(
                 err,
                 "{}: could not load registered secrets; continuing with pattern scrub",
                 user.prefix()
             );
-            redactor
+            chela_kernel::secrets::redactor_with_env(&<_>::default(), std::env::vars_os())
         }
     }
 }

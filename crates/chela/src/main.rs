@@ -6744,7 +6744,7 @@ fn build_runtime_with_emitter(
         .as_ref()
         .map(|loaded| loaded.redactor.clone())
         .unwrap_or_else(|_| {
-            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new())
+            chela_kernel::secrets::redactor_with_env(&<_>::default(), std::env::vars_os())
         });
     // chela#301 / chela#131 v3: shared startup confinement + mailbox resolution.
     // A ledger worker is a rendered Chela child, not an ordinary one-shot session.
@@ -9584,6 +9584,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         }
     }
     if let Some(ref renderer) = text_renderer {
+        #[rustfmt::skip] // chela#541 (b): name (values never) the env vars that are known secrets
+        let env = Vec::from_iter(std::collections::BTreeSet::from_iter(std::env::vars_os().filter(|(n, v)| !chela_kernel::secrets::redactor_with_env(&<_>::default(), [(n.clone(), v.clone())]).is_empty()).map(|(n, _)| secret_redactor.one_line_safe(&n.to_string_lossy())))).join(", ");
+        if !env.is_empty() {
+            eprintln!("[chela] secrets from the environment: {env} (masked in output)");
+        }
         let mut r = lock_renderer(renderer);
         r.set_interactive(true);
         // chela#1086 M3: `/status` says whether the nudge reached the system prompt
@@ -19465,6 +19470,22 @@ truncated-stream gap"
         }
     }
 
+    /// chela#541 (c): clears, while the guards live, every variable whose value a failed
+    /// secrets load still registers, so a provider key the developer exports does not reach
+    /// a test that pins the fallback redactor. Hold `test_env_lock` around it.
+    pub(super) fn unset_env_secrets() -> Vec<EnvVarGuard> {
+        let registers = |(n, v): &(std::ffi::OsString, std::ffi::OsString)| {
+            let one = [(n.clone(), v.clone())];
+            !chela_kernel::secrets::redactor_with_env(&<_>::default(), one).is_empty()
+        };
+        let names = std::env::vars_os()
+            .filter(registers)
+            .filter_map(|(n, _)| n.into_string().ok());
+        names
+            .map(|n| EnvVarGuard::unset(Box::leak(n.into_boxed_str())))
+            .collect()
+    }
+
     impl Drop for EnvVarGuard {
         fn drop(&mut self) {
             match self.previous.take() {
@@ -20923,6 +20944,9 @@ truncated-stream gap"
         let _home = EnvVarGuard::set("CHELA_HOME", &home);
         let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", &config_root);
         let _log = EnvVarGuard::unset("CHELA_EVENT_LOG");
+        let _env = unset_env_secrets();
+        let key = "zq541ProviderKeyOfThirtyTwoBytes";
+        let _key = EnvVarGuard::set_str("ANTHROPIC_API_KEY", key);
         let mut warning = Vec::new();
         let redactor = super::sessions::load_session_redactor(
             super::sessions::SecretsUser::Sessions,
@@ -20934,9 +20958,10 @@ truncated-stream gap"
             "missing secrets warning: {warning}"
         );
         assert!(!warning.contains('\u{1b}'), "{warning:?}");
-        assert!(
-            redactor.is_empty(),
-            "a failed load must not register secrets"
+        assert_eq!(
+            (redactor.max_value_len(), redactor.redact(key).contains(key)),
+            (key.len(), false),
+            "a failed load still registers the environment keys, and only them"
         );
         let recovery = super::Recovery::default();
         let code = super::run_cli(

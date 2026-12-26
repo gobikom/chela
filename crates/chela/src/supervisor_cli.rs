@@ -185,7 +185,7 @@ pub(crate) fn say(stderr: &mut dyn Write, redactor: &SecretRedactor, message: &s
 fn load_redactor(stderr: &mut dyn Write) -> SecretRedactor {
     match chela_kernel::secrets::load_secrets(None) {
         Ok(loaded) => loaded.redactor,
-        Err(_) => { let _ = writeln!(stderr, "chela supervisor: could not load registered secrets; continuing with pattern scrub"); SecretRedactor::new(&std::collections::HashMap::new()) }
+        Err(_) => { let _ = writeln!(stderr, "chela supervisor: could not load registered secrets; continuing with pattern scrub"); chela_kernel::secrets::redactor_with_env(&<_>::default(), std::env::vars_os()) }
     }
 }
 
