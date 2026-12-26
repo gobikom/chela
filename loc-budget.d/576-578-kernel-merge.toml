@@ -1,5 +1,0 @@
-# Merge interaction of #576 and #578 in chela-kernel. Each PR measured its own chela-kernel delta against its own base and passed alone.
-# On main 96a4da30 chela-kernel measures 22370 against a cap of 22368. This raises the cap by exactly the 2 lines that the combined merge counts.
-# No code change. Measured with scripts/loc-gate.sh on main 96a4da30.
-[budgets]
-chela-kernel = 2
