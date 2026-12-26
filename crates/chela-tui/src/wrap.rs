@@ -60,6 +60,42 @@ pub fn wrap(spans: &[Span<'static>], width: u16) -> Vec<Line<'static>> {
     rows
 }
 
+/// Breaks `text` at spaces into rows of at most `width` cells; every row after the first
+/// starts with `hang` spaces. A word wider than a row is cut by grapheme (the only case
+/// where a word is split). Used for fixed English text, where `wrap` would cut mid-word.
+pub fn wrap_words(text: &str, width: usize, hang: usize) -> Vec<String> {
+    let hang = hang.min(width.saturating_sub(8));
+    let lead = text.len() - text.trim_start().len();
+    let (mut rows, mut row, mut indent) = (Vec::new(), " ".repeat(lead), lead);
+    let (mut used, mut gap) = (lead, 0);
+    for word in text.trim_start().split(' ') {
+        if word.is_empty() {
+            gap += 1; // a run of spaces (the key column) stays when the row does not break
+            continue;
+        }
+        let sep = if used > indent { gap + 1 } else { 0 };
+        gap = 0;
+        if used > indent && used + sep + thai_words::width(word) > width {
+            rows.push(std::mem::replace(&mut row, " ".repeat(hang)));
+            (used, indent) = (hang, hang);
+        } else {
+            row.push_str(&" ".repeat(sep));
+            used += sep;
+        }
+        for g in word.graphemes(true) {
+            let gw = thai_words::cell_width(g);
+            if used + gw > width && used > indent {
+                rows.push(std::mem::replace(&mut row, " ".repeat(hang)));
+                (used, indent) = (hang, hang);
+            }
+            row.push_str(g);
+            used += gw;
+        }
+    }
+    rows.push(row);
+    rows
+}
+
 fn flush_chunk(row: &mut Vec<Span<'static>>, chunk: &mut String, like: &Span<'static>) {
     if !chunk.is_empty() {
         row.push(Span::styled(std::mem::take(chunk), like.style));
@@ -93,6 +129,29 @@ mod tests {
     fn combining_marks_take_no_columns() {
         assert_eq!("ที่".width(), 1);
         assert_eq!("ผู้ใหญ่".width(), 4);
+    }
+
+    #[test]
+    fn wrap_words_breaks_at_spaces_and_hangs_the_continuation() {
+        let text =
+            "  ctrl+t               work panel: sub-agents, skills, tasks, MCP servers (1-4 tab)";
+        for width in [40usize, 60, 80] {
+            let rows = wrap_words(text, width, 23);
+            assert!(
+                rows.iter().all(|r| thai_words::width(r) <= width),
+                "{rows:?}"
+            );
+            let words: Vec<&str> = rows.iter().flat_map(|r| r.split_whitespace()).collect();
+            assert_eq!(
+                words,
+                text.split_whitespace().collect::<Vec<_>>(),
+                "{rows:?}"
+            );
+            assert!(rows.iter().skip(1).all(|r| r.starts_with(&" ".repeat(23))));
+        }
+        assert_eq!(wrap_words(text, 200, 23), vec![text.to_string()]);
+        let long = wrap_words("  aaaaaaaaaaaaaaaaaaaaaaaaa", 12, 2);
+        assert!(long.iter().all(|r| r.len() <= 12), "{long:?}");
     }
 
     #[test]
