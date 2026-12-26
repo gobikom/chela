@@ -305,6 +305,7 @@ dependencies = [
  "chela-hooks",
  "chela-policy",
  "chela-rpc",
+ "chela-transport",
  "getrandom 0.4.3",
  "libc",
  "regex",
