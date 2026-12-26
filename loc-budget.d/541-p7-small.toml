@@ -1,4 +1,4 @@
-# chela#541 item 5 and #545 571-echo (loc_bump): the context gauge keeps a true 0 percent apart from "not reported yet" (stored as percent plus one; gauge_raw / heartbeat_pct decode it), and the terminal reader no longer hand-echoes typed text into stream-json output on the same terminal. Terminal and gauge state live in the binary and the transport, so they cannot move to an MCP server. Owner-approved batch budget (2026-12-26). Measured with scripts/loc-gate.sh on origin/main d075f04 plus this change: chela 28508 to 28527, chela-transport 11848 to 11853.
+# chela#541 item 5 and #545 571-echo (loc_bump): the context gauge keeps a true 0 percent apart from "not reported yet" (stored as percent plus one; gauge_raw / heartbeat_pct decode it), and the terminal reader no longer hand-echoes typed text into stream-json output on the same terminal. Terminal and gauge state live in the binary and the transport, so they cannot move to an MCP server. Owner-approved batch budget (2026-12-26). Measured with scripts/loc-gate.sh on origin/main f9c2188 plus this change: chela 28508 to 28527, chela-transport 11848 to 11853.
 [budgets]
 chela = 19
 chela-transport = 5
