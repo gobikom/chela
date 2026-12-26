@@ -5608,12 +5608,10 @@ fn sandbox_reason_words(note: &str) -> Option<&'static str> {
         ("secret path could not be resolved", "a credential or secret path could not be resolved"),
     ];
     // The earliest marker is the real reason: a path or probe text after it may hold another.
-    let at = |marker: &str| note.find(marker);
     let known = WORDS
         .iter()
-        .filter_map(|(m, w)| at(m).map(|i| (i, *w)))
-        .min_by_key(|(i, _)| *i);
-    known.map(|(_, words)| words)
+        .filter_map(|(m, w)| note.find(m).map(|i| (i, *w)));
+    known.min_by_key(|(i, _)| *i).map(|(_, words)| words)
 }
 
 /// chela#462: a policy override (the committed file or `CHELA_POLICY_OVERRIDE`) names the bash deny.
