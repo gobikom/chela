@@ -3,11 +3,11 @@
 # feprintln!/fprintln! macros and FinalMaskWriter at every dynamic stdout/stderr write), the
 # child-output gate (child_output for a child's stderr, ChildLine for every JSON line of a
 # child's events log or a spool), the opener-join fail-closed mask and the linear opener_hid
-# in the redactor. Measured with scripts/loc-count.py on main d075f04e and on this change
-# (crate: main to head): chela 28508 to 28640, chela-context 13504 to 13585, chela-hooks 776
+# in the redactor. Measured with scripts/loc-count.py on main 9b7bfc8c and on this change
+# (crate: main to head): chela 28527 to 28659, chela-context 13504 to 13585, chela-hooks 776
 # to 778, chela-kernel 22393 to 22424, chela-orchestrate 2065 to 2080, chela-providers 13251
 # to 13278, chela-rpc 1509 to 1515, chela-store 597 to 599, chela-tools 27975 to 28004,
-# chela-transport 11848 to 12160.
+# chela-transport 11853 to 12165.
 [budgets]
 chela = 132
 chela-context = 81
