@@ -33,6 +33,8 @@ const MAX_SCAN_BYTES: usize = 64 * 1024;
 const SUB_MARK: char = '\u{1}';
 /// The most nested [`STRING_LAUNCHERS`] readings one check makes: past it, refused unread.
 const MAX_STRING_LAUNCHERS: usize = 16;
+/// The most pipe-literal bytes the readers of one check lex: past it, refused unread.
+const MAX_LITERAL_BYTES: usize = 4 * MAX_SCAN_BYTES;
 
 const GH_TOKEN: &str = "gh-token";
 const GIT_CREDENTIAL: &str = "git-credential";
@@ -54,6 +56,8 @@ thread_local! {
     /// [`string_launcher`] readings open now, and how many nested ones this check made
     /// (chela#435, the work cap).
     static STRING_SEEN: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// Bytes of pipe literals read by readers in this check (chela#435, [`literal_budget`]).
+    static LITERAL_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Default)]
@@ -95,7 +99,7 @@ enum Pipe {
     /// `echo`/`printf`/`cat <<EOF` of literal text: known, so it can be lexed. Each reading
     /// is lexed on its own (a `printf` is read both as its format would print and word by word);
     /// the flag is false when the text may still be something else (an escape, a conversion).
-    Literal(Vec<String>, bool),
+    Literal(std::rc::Rc<[String]>, bool),
     Unknown,
 }
 
@@ -162,20 +166,24 @@ fn lex_stdin(c: &[char], depth: u8) -> Result<(Vec<Cmd>, bool), LexError> {
             writers[w.out] = (writers[w.out].0 + 1, k);
         }
     }
-    let inputs: Vec<Pipe> = all
-        .iter()
-        .map(|c| match (c.pipe_from, c.piped, c.inp) {
+    // A writer's literal is built once and shared by every body command reading it.
+    let mut built: Vec<Option<Pipe>> = vec![None; all.len()];
+    let mut inputs: Vec<Pipe> = Vec::with_capacity(all.len());
+    for c in &all {
+        inputs.push(match (c.pipe_from, c.piped, c.inp) {
             (Some(j), _, _) => literal_output(&all[j]),
             (None, true, _) => Pipe::Unknown,
             // chela#435: a compound body reads the pipe into the compound (`echo env | if ..;
             // then sh; fi`): its one writer's literal, else unknown.
             (None, false, Some(s)) if s != 0 && c.in_body => match writers[s] {
-                (1, k) => literal_output(&all[k]),
+                (1, k) => built[k]
+                    .get_or_insert_with(|| literal_output(&all[k]))
+                    .clone(),
                 _ => Pipe::Unknown,
             },
             _ => Pipe::No,
-        })
-        .collect();
+        });
+    }
     // Taint, back to front: a stream reaches a reader when a command reading it is one, or
     // passes it on (every command may copy its stdin to its stdout) to a stream that does.
     let mut hits = vec![false; l.streams + 1];
@@ -676,10 +684,10 @@ fn literal_output(c: &Cmd) -> Pipe {
                 readings.extend(out);
                 known
             };
-            Pipe::Literal(readings, known)
+            Pipe::Literal(readings.into(), known)
         }
         "cat" if args.is_empty() && !c.stdin.is_empty() => {
-            Pipe::Literal(vec![c.stdin.join("\n")], true)
+            Pipe::Literal(vec![c.stdin.join("\n")].into(), true)
         }
         _ => Pipe::Unknown,
     }
@@ -725,6 +733,11 @@ fn printf_output(args: &[String]) -> Option<String> {
         }
         if !used || rest.is_empty() {
             return Some(out);
+        }
+        // chela#435: the format is reused per argument (length x count): past the scan cap the
+        // output is unknown, so a shell reading it is refused.
+        if out.len() > MAX_SCAN_BYTES {
+            return None;
         }
     }
 }
@@ -1851,12 +1864,24 @@ fn note_git(args: &[String]) {
     GIT_STEPS.set((named || names, shown || shows));
 }
 
+/// chela#435: charges `n` bytes of literal stdin read again by one more reader; false past
+/// `MAX_LITERAL_BYTES` per check (the reader then treats the text as unknown: refused).
+fn literal_budget(n: usize) -> bool {
+    let used = LITERAL_READ.get().saturating_add(n);
+    LITERAL_READ.set(used);
+    used <= MAX_LITERAL_BYTES
+}
+
 /// The class of the script a shell reads from its pipe: each literal reading, and a script
 /// nobody can read ahead of time is refused.
 fn pipe_script(cmd: &Cmd, depth: u8) -> Result<Option<&'static str>, LexError> {
     match &cmd.pipe_in {
         Pipe::Literal(texts, known) => {
-            for text in texts {
+            for text in texts.iter() {
+                // Every reader of one literal lexes it again: the bytes are budgeted per check.
+                if !literal_budget(text.len()) {
+                    return Err(LexError);
+                }
                 if let Some(class) = scan(text, depth + 1)? {
                     return Ok(Some(class));
                 }
@@ -1909,7 +1934,11 @@ fn classify(
             let words = |t: &String| t.split_whitespace().map(String::from).collect::<Vec<_>>();
             match &cmd.pipe_in {
                 Pipe::Literal(texts, known) => {
-                    tail.extend(texts.iter().flat_map(words));
+                    if literal_budget(texts.iter().map(String::len).sum()) {
+                        tail.extend(texts.iter().flat_map(words));
+                    } else {
+                        tail.push("--verbose".into());
+                    }
                     if !known {
                         tail.push("--verbose".into());
                     }
@@ -2206,6 +2235,7 @@ fn lower_case(command: &str) -> String {
 fn head_class(command: &str) -> Option<&'static str> {
     GIT_STEPS.set((false, false));
     STRING_SEEN.set((0, 0));
+    LITERAL_READ.set(0);
     let class = scan(command, 0).unwrap_or(Some(UNPARSABLE));
     // c1.4: a credential path staged and the index or history printed (`git add F &&
     // git diff --cached`), in any order and at any depth of the one command.
@@ -5156,6 +5186,87 @@ mod tests {
                 16,
             );
             assert!(result.is_ok(), "{unit}: {result:?}");
+        }
+    }
+
+    /// chela#435 fix round 1 (merger probe): every expander is bounded. A `printf` format
+    /// reused over many arguments grows as length x count (15 s and 3.5 GB at 64 KB before):
+    /// past `MAX_SCAN_BYTES` its output is unknown, so `| sh` is refused. One pipe literal read
+    /// by many body commands (`sh`, `eval "$l"`, `xargs git`) is lexed once per reader: the
+    /// bytes are budgeted per check. Each shape scales linearly.
+    #[test]
+    fn r435_expanders_are_bounded_and_linear() {
+        let reuse = |b: usize| {
+            let n = b / 4;
+            format!("printf '%s{}' {}| sh", "x".repeat(2 * n), "a ".repeat(n))
+        };
+        let probe = reuse(64_000);
+        assert!(probe.len() <= MAX_SCAN_BYTES);
+        assert_eq!(class(&probe).as_deref(), Some(UNPARSABLE));
+        allowed(&[
+            "printf '%s\\n' a b c | sh",
+            &format!("printf '%s\\n' {}| sh", "ls ".repeat(500)),
+        ]);
+        // Past the literal budget a reader treats the text as unknown: refused, not skipped.
+        let readers = format!("echo ls | {{ {}}}", "sh; ".repeat(4));
+        allowed(&[&readers]);
+        let big = format!("echo {} | {{ sh; sh; sh; sh; sh; }}", "ls ".repeat(20_000));
+        assert_eq!(class(&big).as_deref(), Some(UNPARSABLE));
+        denied(
+            CREDENTIAL_FILE,
+            &[&format!(
+                "git add .git-credentials; echo {} | {{ xargs git status; xargs git status; \
+                 xargs git status; xargs git status; xargs git status; }}",
+                "x ".repeat(30_000)
+            )],
+        );
+
+        let input = |cmd: String| json!({ "command": cmd });
+        let time = |cmd: &Value| {
+            let started = std::time::Instant::now();
+            std::hint::black_box(CredentialCommandPolicy.check("bash", cmd, None));
+            started.elapsed()
+        };
+        type Shape = fn(usize) -> String;
+        let shapes: [(&str, Shape); 5] = [
+            // Body commands that only share the literal: it is built once, not per command.
+            ("plain readers", |b| {
+                format!(
+                    "echo {} | {{ {}}}",
+                    "x ".repeat(b / 4),
+                    "true; ".repeat(b / 12)
+                )
+            }),
+            ("printf reuse", |b| {
+                let n = b / 4;
+                format!("printf '%s{}' {}| sh", "x".repeat(2 * n), "a ".repeat(n))
+            }),
+            ("sh readers", |b| {
+                format!(
+                    "echo {} | {{ {}}}",
+                    "x ".repeat(b / 4),
+                    "sh; ".repeat(b / 8)
+                )
+            }),
+            ("eval readers", |b| {
+                let evals = "eval \"$l\"; ".repeat(b / 24);
+                format!("echo {} | while read l; do {evals}done", "x ".repeat(b / 4))
+            }),
+            ("xargs git readers", |b| {
+                let runs = "xargs git status; ".repeat(b / 36);
+                format!("git add F; echo {} | {{ {runs}}}", "x ".repeat(b / 4))
+            }),
+        ];
+        for (name, make) in shapes {
+            let n = 2_000;
+            let (small, big) = (input(make(n)), input(make(n * 8)));
+            let result = scale_budget::scales_linearly(
+                |size| time(if size == n { &small } else { &big }),
+                n,
+                n * 8,
+                16,
+            );
+            assert!(result.is_ok(), "{name}: {result:?}");
         }
     }
 
