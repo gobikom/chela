@@ -372,6 +372,9 @@ pub struct FallbackApiClient {
     /// task tools "work" but every mutation dies in the wrapper (chela#285
     /// review H1).
     current_task_state: Option<TaskState>,
+    /// chela#553: the runtime's announced per-turn system sections, pushed to the active client
+    /// before each stream so an `agent/` primary behind the wrapper keeps them out of its spawn prompt.
+    current_turn_sections: Vec<String>,
     /// chela#627 review F1: same pattern for delegation, so a bridge-mode
     /// `ping_reply` still credits the callback AC (chela#346).
     current_delegation: Option<chela_context::DelegationInfo>,
@@ -474,6 +477,7 @@ impl FallbackApiClient {
             sleeper: Box::new(RealSleeper),
             current_ping: None,
             current_task_state: None,
+            current_turn_sections: Vec::new(),
             current_delegation: None,
             current_budget_spent: 0,
             paid_budget: None,
@@ -777,12 +781,14 @@ impl FallbackApiClient {
         let notes = self.notes.clone();
         let redact = self.redact.clone();
         let (ping, state) = (self.current_ping.clone(), self.current_task_state.clone());
+        let sections = self.current_turn_sections.clone();
         let (delegation, spent) = (self.current_delegation.clone(), self.current_budget_spent);
         let client = &mut self.groups[self.active_group].models[self.active_model].client;
         if let Some(ping) = ping {
             client.set_ping_context(ping);
         }
         client.set_task_state_context(state);
+        client.set_turn_sections(sections);
         client.set_delegation_context(delegation);
         client.set_budget_spent(spent);
         let (mut attempt, mut auth_retry, mut rate_limit_retries) = (0, 0, 0u32);
@@ -1085,6 +1091,7 @@ impl ApiClient for FallbackApiClient {
         // chela#627: the active position is the operator's choice — kept.
         self.current_ping = None;
         self.current_task_state = None;
+        self.current_turn_sections.clear();
         self.current_delegation = None;
         Ok(())
     }
@@ -1143,6 +1150,10 @@ impl ApiClient for FallbackApiClient {
 
     fn set_task_state_context(&mut self, task_state: Option<TaskState>) {
         self.current_task_state = task_state;
+    }
+
+    fn set_turn_sections(&mut self, sections: Vec<String>) {
+        self.current_turn_sections = sections;
     }
 
     /// Pull a bridge-mode mutation from the ACTIVE candidate — the only one
@@ -1503,6 +1514,8 @@ mod tests {
         rollbacks: Arc<Mutex<usize>>,
         /// Recorded goals from `set_task_state_context` pushes (None → "<none>").
         task_goals: Arc<Mutex<Vec<String>>>,
+        /// chela#553: recorded `set_turn_sections` pushes.
+        turn_sections: Arc<Mutex<Vec<Vec<String>>>>,
         /// A pending update `take_task_state_update` hands out once.
         pending_update: Arc<Mutex<Option<TaskState>>>,
         /// chela#627 F1: recorded `set_delegation_context` callers (None → "<none>").
@@ -1546,6 +1559,7 @@ mod tests {
                 reload_error: Arc::new(Mutex::new(None)),
                 rollbacks: Arc::new(Mutex::new(0)),
                 task_goals: Arc::new(Mutex::new(Vec::new())),
+                turn_sections: Arc::new(Mutex::new(Vec::new())),
                 pending_update: Arc::new(Mutex::new(None)),
                 delegations: Arc::new(Mutex::new(Vec::new())),
                 budgets: Arc::new(Mutex::new(Vec::new())),
@@ -1703,6 +1717,10 @@ mod tests {
                 .map(|s| s.goal.clone())
                 .unwrap_or_else(|| "<none>".to_string());
             self.task_goals.lock().unwrap().push(goal);
+        }
+
+        fn set_turn_sections(&mut self, sections: Vec<String>) {
+            self.turn_sections.lock().unwrap().push(sections);
         }
 
         fn take_task_state_update(&mut self) -> Option<TaskState> {
@@ -3270,6 +3288,27 @@ mod tests {
         fb.set_task_state_context(Some(TaskState::new("ship it")));
         assert!(fb.stream(request()).is_ok());
         assert_eq!(opus.recorded_task_goals(), vec!["ship it".to_string()]);
+    }
+
+    /// chela#553: the per-turn sections the runtime announces reach the active client behind the
+    /// wrapper (an `agent/` primary keeps them out of its spawn prompt), and only that client.
+    /// Mutant: do not forward `set_turn_sections` (the trait default drops it).
+    #[test]
+    fn fallback_turn_sections_reach_only_the_active_client() {
+        let opus = ScriptedClient::new("opus", vec![Ok(ok_outcome())]);
+        let gpt = ScriptedClient::new("gpt", vec![Ok(ok_outcome())]);
+        let mut fb = wrapper(
+            vec![opus.clone(), gpt.clone()],
+            vec![1, 1],
+            RecordingSleeper::default(),
+        );
+        fb.set_turn_sections(vec!["recall".to_string()]);
+        assert!(fb.stream(request()).is_ok());
+        assert_eq!(
+            *opus.turn_sections.lock().unwrap(),
+            vec![vec!["recall".to_string()]]
+        );
+        assert!(gpt.turn_sections.lock().unwrap().is_empty());
     }
 
     #[test]
