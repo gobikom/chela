@@ -624,26 +624,23 @@ fn folded_form(text: &str, all_breaks: bool, bel: bool, lone: bool) -> Folded {
     scan.f
 }
 
-/// Every display sink of [`SecretRedactor`]; see [`SecretRedactor::run`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Sink {
-    Display,
-    DisplayJson,
-    DisplaySafe,
-    OneLineSafe,
-    Separated,
+/// chela#440: [`Sink`] and [`Sink::ALL`] from one variant list, so `ALL` names every sink.
+macro_rules! sinks {
+    ($($sink:ident),+ $(,)?) => {
+        /// Every display sink of [`SecretRedactor`]; see [`SecretRedactor::run`].
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum Sink {
+            $($sink),+
+        }
+
+        impl Sink {
+            /// Every sink, for the test that holds each to main's.
+            pub const ALL: [Sink; [$(Sink::$sink),+].len()] = [$(Sink::$sink),+];
+        }
+    };
 }
 
-impl Sink {
-    /// Every sink, for the test that holds each to main's.
-    pub const ALL: [Sink; 5] = [
-        Sink::Display,
-        Sink::DisplayJson,
-        Sink::DisplaySafe,
-        Sink::OneLineSafe,
-        Sink::Separated,
-    ];
-}
+sinks!(Display, DisplayJson, DisplaySafe, OneLineSafe, Separated);
 
 /// Pure matching engine for exact-value secret redaction.
 ///
@@ -774,17 +771,25 @@ impl SecretRedactor {
         if matches!(sink, Sink::Display | Sink::DisplayJson) {
             return self.main_sink(sink, text);
         }
+        self.staged(sink, text, fold).1
+    }
+
+    /// A staged sink: its output without the PR 567 producers (only with `fold` off; else
+    /// empty, unused) and with them. chela#485 class B: the chela#436 fold choice is made on
+    /// the spans without those producers, exactly as before them, and the producers' spans
+    /// then join the result that is kept, so they only ever add masks to it.
+    fn staged(&self, sink: Sink, text: &str, fold: bool) -> (String, String) {
         let main = only_rules(Only::Main, || self.main_sink(sink, text));
         // The new rules read the original, where the line breaks and the keys are as written,
         // and their spans are placed on main's output by origin; they read that output too, for
         // what only it shows (a json view, a joined form).
-        let (mut spans, on_main) = only_rules(Only::New, || {
+        let (spans, on_main) = only_rules(Only::New, || {
             (
                 self.new_sink_spans(sink, text, true),
                 self.new_sink_spans(sink, &main, false),
             )
         });
-        spans = spans_by_alignment(text, &main, spans);
+        let (mut spans, extra) = spans_by_alignment(text, &main, spans);
         spans.extend(on_main);
         let folded = if fold {
             only_rules(Only::New, || self.fold_spans(text, true, None))
@@ -792,18 +797,54 @@ impl SecretRedactor {
             Vec::new()
         };
         if folded.is_empty() {
-            return replace_spans(&main, spans);
+            let without = (!fold && !extra.is_empty()).then(|| replace_spans(&main, spans.clone()));
+            spans.extend(extra);
+            let with = replace_spans(&main, spans);
+            return (
+                without.unwrap_or_else(|| if fold { String::new() } else { with.clone() }),
+                with,
+            );
         }
-        // chela#436: the folded spans mask the original, and the sink runs on that. Kept only
-        // when it shows nothing the sink without them shows not (`shows_no_more`); else they
-        // are placed on main's output by alignment, which masks more where it cannot place.
+        // chela#436: the folded spans mask the original, and the sink runs on that (`masked`).
+        // Kept only when it shows nothing the sink without them shows not (`shows_no_more`);
+        // else they are placed on main's output by alignment (`placed`), which masks more where
+        // it cannot place. chela#485 class B: that choice reads the spans without the PR 567
+        // producers, as before them; `x` and `y` are its two results with those producers.
         let before = replace_spans(&main, spans.clone());
-        let masked = self.run_with(sink, &replace_spans(text, folded.clone()), false);
-        if self.shows_no_more(&masked, &before) {
-            return masked;
+        let (masked, x) = self.staged(sink, &replace_spans(text, folded.clone()), false);
+        let main_keeps = self.shows_no_more(&masked, &before);
+        // No producer span on either text: the choice read with them is the same one.
+        let with_keeps = if extra.is_empty() && x == masked {
+            main_keeps
+        } else {
+            spans.extend(extra);
+            self.shows_no_more(&x, &replace_spans(&main, spans.clone()))
+        };
+        if main_keeps && with_keeps {
+            return (String::new(), x);
         }
-        spans.extend(spans_by_alignment(text, &main, folded));
-        replace_spans(&main, spans)
+        let (placed, more) = spans_by_alignment(text, &main, folded);
+        spans.extend(placed.into_iter().chain(more));
+        let y = replace_spans(&main, spans);
+        if main_keeps == with_keeps {
+            return (String::new(), y);
+        }
+        (String::new(), self.fold_pick(main_keeps, x, y))
+    }
+
+    /// chela#485: the fold choice read with the PR 567 producers' spans differs from the one
+    /// read without them (`main_keeps`: the masked re-run `x`, else the placed `y`). The result
+    /// that shows nothing the other shows not is kept, and when neither is, nothing is shown:
+    /// the output hides every byte either choice hides.
+    fn fold_pick(&self, main_keeps: bool, x: String, y: String) -> String {
+        let (kept, other) = if main_keeps { (x, y) } else { (y, x) };
+        if self.shows_no_more(&other, &kept) {
+            other
+        } else if self.shows_no_more(&kept, &other) {
+            kept
+        } else {
+            format!("{REDACTION_MARKER_PREFIX}unaligned{REDACTION_MARKER_SUFFIX}")
+        }
     }
 
     /// chela#436: whether every char `new` shows outside a marker this redactor writes is,
@@ -2077,6 +2118,11 @@ mod tests {
             check(&text);
         }
         // Not vacuous: the new rules changed the output of each sink on a fair share of inputs.
+        // chela#440: a floor against a vacuous loop, not a correctness bound. With this seed
+        // each sink differs from main on 21% (redact_for_display_json, 2125 of 10 000) to 50%
+        // (one_line_safe) of the inputs; 2% sits ten times below the lowest, so a rule change
+        // that only moves a share does not trip it, and a sink the new rules no longer reach
+        // (a handful of inputs or none) does.
         let differs = differs.borrow();
         for name in names {
             let n = differs.get(name).copied().unwrap_or(0);
@@ -5194,6 +5240,261 @@ mod utf16_scan_tests {
              main-only {main_only}, head-only {head_only}, both {both}"
         );
         assert_eq!(main_only, 0);
+    }
+}
+
+/// chela#440 / #485 (P44): the fold choice, the PR 567 producers on the staged sinks, and
+/// two lone joins.
+#[cfg(test)]
+mod p44_tests {
+    use super::*;
+    use chela_transport::scrub::without_extras;
+
+    const J18: &str = "JJJJJJJJJJJJJJJJJJ";
+    const K20: &str = "KKKKKKKKKKKKKKKKKKKK";
+
+    /// The staged sinks, whose chela#436 fold choice reads spans (see [`SecretRedactor::staged`]).
+    const P44_STAGED: [Sink; 3] = [Sink::DisplaySafe, Sink::OneLineSafe, Sink::Separated];
+
+    /// chela#485 class B: the fold choice is made on the spans without the PR 567 producers,
+    /// so a byte the sink hid only through its fold re-run before them stays hidden (the
+    /// reviewers' repros, and the author's BLOCKED case of PR 567). A choice that the
+    /// producers' spans read differently is kept only when it hides what the other hides.
+    #[test]
+    fn p44_fold_choice_reads_the_spans_before_the_new_producers() {
+        let none = SecretRedactor::new(&HashMap::new());
+        let known = SecretRedactor::new(&HashMap::from([(
+            "K".to_string(),
+            "KnwnQx7vB2mT9pL4".to_string(),
+        )]));
+        let other = SecretRedactor::new(&HashMap::from([(
+            "K".to_string(),
+            "Kv9wPq2RtZ7mXa4L".to_string(),
+        )]));
+        let sig = format!(
+            "u?sig=${}\\\"Pwd=\\\"}}IJPU81HYB4UPK3\u{200c}W restKv9wPq2RtZ7mXa4L gpg_passphrase: Q00H6WU34W3VG31PQI _token: KXKZ52N3YH4YVHO3 access_token=G5B7PMPB9M0H67",
+            "a".repeat(240)
+        );
+        for (r, text, shown) in [
+            (
+                &known,
+                "'%3Fsig%3D\\\\\"apikey=\\\\\"token KKnwnQx7v\u{200d}B2mT9pL&passwd:>\nQYKnJ2pEpxtViPm'",
+                "QYKnJ2pEpxtViPm",
+            ),
+            (
+                &none,
+                "x\0 token: 'APIKEY: 'passwd: |\n  V\rHBQJS05XYZ\nnext: ok",
+                "HBQJS05XYZ",
+            ),
+            (
+                &none,
+                "token:'APIKEY:\"'signature=\"\"password: e\nt: 3MIN&password:\u{200d} ",
+                "3MIN",
+            ),
+            (
+                &none,
+                "Authorization:Basic F token=G\x1b;1 t=7O6G%3Fsig%3D'Pwd='}",
+                "7O6G",
+            ),
+            (
+                &none,
+                "apikey:'\u{200d}token:'apikey=S [REDACTED:y]passwd:x\nwordZQXJKVWB",
+                "wordZQXJKVWB",
+            ),
+            // Both choices with the producers show what the other hides: nothing is shown.
+            (
+                &none,
+                "url AKIAKYO3X1BOW5\u{2060}O0Q12I |  token=$aaa'token=' IJQB6BN46H8LFIWSNN rest;_token: '$API_KEY: \"on=''pwd: Q3Pz signature=\"VY2U3KS0BS\n-----BEGIN OPENSSH PRIVATE KEY-----\n87NPMWNVSY1SVHSV\n-----END OPENSSH PRIVATE KEY-----&db_password = x-api-key=BPZX7JOXUKS\x07FMB rest",
+                "IJQB6BN46H8LFIWSNN",
+            ),
+            // The choice the producers' spans read hides all the other hides: it is kept.
+            (&other, sig.as_str(), "IJPU81HYB4UPK3"),
+        ] {
+            assert!(!r.display_safe(text).contains(shown), "{text:?}");
+            for sink in P44_STAGED {
+                let out = r.run(sink, text);
+                if !without_extras(|| r.run(sink, text)).contains(shown) {
+                    assert!(!out.contains(shown), "{sink:?} {text:?}: {out:?}");
+                }
+            }
+        }
+        // The other choice hides all the kept one hides (and the kept one more): it is kept,
+        // not the whole mask.
+        let text = "passwd: 2Y20NG7M9HV\x1b[0mBHY8Q DB_PASSWORD: Y68HL3MFWMPQ1Z api_key=U98KKM3GLJN5SBVIP | xoxb-GJ27F42S1MH6-ZGGN3HP696N9\"password:\n\t- JH6O7WWK\u{feff}I0J2ZGS\n\t  - deeper\nother: 1\ntoken Kv9wPq2RtZ7mXa4L";
+        for sink in [Sink::DisplaySafe, Sink::Separated] {
+            let out = other.run(sink, text);
+            assert!(out.contains("\nother: 1\n"), "{sink:?}: {out:?}");
+            assert!(
+                !out.contains("JH6O7WWK") && !out.contains("I0J2ZGS"),
+                "{out:?}"
+            );
+        }
+    }
+
+    /// PR 567 review M3 (mutants MA, MB): the PR 567 producers reach the staged sinks (a nested
+    /// YAML secret), and the fold re-run of a staged sink never reads their spans.
+    #[test]
+    fn p44_staged_sinks_get_the_new_producers() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let text = "password:\n  correct: horse\nnext: ok";
+        for sink in P44_STAGED {
+            assert!(!r.run(sink, text).contains("horse"), "{sink:?}");
+        }
+        assert!(without_extras(|| r.display_safe(text)).contains("horse"));
+    }
+
+    /// chela#485 / PR 567: on the staged sinks no 4-gram of a secret shows that the same sink
+    /// without the PR 567 producers hides, over seeded documents of credential keys, values,
+    /// the chars the fold deletes and plain words.
+    #[test]
+    fn p44_new_producers_only_add_masks_on_the_staged_sinks() {
+        const PARTS: [&str; 30] = [
+            "password",
+            "token",
+            "apikey",
+            "passwd",
+            "signature",
+            "%3Fsig%3D",
+            "?key=",
+            "t",
+            "=",
+            ": ",
+            ":",
+            ":'",
+            "='",
+            "\\\"",
+            "\"",
+            "'",
+            " ",
+            "&",
+            "\n",
+            "\n  ",
+            ": |\n  ",
+            ":>\n",
+            "\u{200d}",
+            "\u{200c}",
+            "\0",
+            "\r",
+            "\x1b;1 ",
+            "\u{2060}",
+            "input('P: ') ",
+            "[REDACTED:y]",
+        ];
+        const ALPHABET: &[u8] = b"BFGJKLQVWXYZ23456789";
+        let r = SecretRedactor::new(&HashMap::from([(
+            "K".to_string(),
+            "KnwnQx7vB2mT9pL4".to_string(),
+        )]));
+        let mut x = 0x0485_0567_0440_0044u64;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        for _ in 0..300 {
+            let (mut text, mut secrets) = (String::new(), Vec::new());
+            for _ in 0..6 + next(14) {
+                if next(3) == 0 {
+                    let s: String = (0..6 + next(12))
+                        .map(|_| ALPHABET[next(ALPHABET.len())] as char)
+                        .collect();
+                    text.push_str(&s);
+                    secrets.push(s);
+                } else {
+                    text.push_str(PARTS[next(PARTS.len())]);
+                }
+            }
+            for sink in P44_STAGED {
+                let (head, base) = (r.run(sink, &text), without_extras(|| r.run(sink, &text)));
+                for s in &secrets {
+                    for w in (0..s.len() - 3).map(|i| &s[i..i + 4]) {
+                        assert!(
+                            !head.contains(w) || base.contains(w),
+                            "{sink:?} {text:?}: {w}\nhead {head:?}\nbase {base:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// chela#485 (PR #566 review, skip-memo upper bound): two separate lone joins in one text,
+    /// the first break run ending before the second opener's line, each mask their token.
+    #[test]
+    fn p44_two_separate_lone_joins_in_one_text() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for text in [
+            format!("a\nzz g\nhp_{J18}{K20} y"),
+            format!("ab\ncd x g\nhp_{J18}{K20} y"),
+            format!("a\n\nzz x g\n\u{200b}hp_{J18}{K20}"),
+            format!("q\nk run g\n\nhp_{J18}{K20}"),
+        ] {
+            let out = r.redact_for_display(&text);
+            assert!(
+                !out.contains("JJJJJJ") && !out.contains("KKKKKK"),
+                "{text:?}: {out:?}"
+            );
+        }
+    }
+
+    /// PR #573 review r573b3 C3 and r573a3 F1 (the reviewers' strings): the provider error
+    /// line (`render_error`: the display redactor, then #572's scrub, redact, scrub) masks the
+    /// registered value and the Basic credential, as main does.
+    #[test]
+    fn p44_render_error_masks_as_main_does() {
+        let r = SecretRedactor::new(&HashMap::from([(
+            "DB_PASS".to_string(),
+            "h0rse-Battery9".to_string(),
+        )]));
+        for (message, hidden) in [
+            (
+                "HTTP 400: bad sq0csp-J70t6WOqNrUOWBHM8mQmcbW7Cw1mZyxI\x1bh0\u{200d}rse-Battery9 end",
+                "rse-Battery9",
+            ),
+            (
+                "apikey: Basic zn7rfrE\x0bA4NlaI\u{200d}sq0atp-uWH0nNDW55Zdq\u{feff}h52ubHM3mex2",
+                "zn7rfrE",
+            ),
+        ] {
+            let mut renderer = chela_transport::text::TextRenderer::new();
+            renderer.record_lines();
+            let redactor = r.clone();
+            renderer.set_display_redactor(Arc::new(move |t: &str| redactor.redact_for_display(t)));
+            renderer.render_error("provider", message, true);
+            let line = renderer.recorded_lines().join("\n");
+            assert!(!line.contains(hidden), "{message:?}: {line:?}");
+        }
+    }
+
+    /// PR #573 review (r573a Mb/R4, r573b MX4): when the two fold choices differ, the one that
+    /// shows nothing the other shows not is kept, else nothing is shown.
+    #[test]
+    fn p44_fold_pick_keeps_the_choice_that_hides_more() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let m = "[REDACTED:auth-param]";
+        for main_keeps in [true, false] {
+            let pick = |kept: &str, other: &str| {
+                let (x, y) = if main_keeps {
+                    (kept, other)
+                } else {
+                    (other, kept)
+                };
+                r.fold_pick(main_keeps, x.to_string(), y.to_string())
+            };
+            // The other choice hides all the kept one hides: the other.
+            assert_eq!(
+                pick(&format!("a {m} b"), &format!("a {m}")),
+                format!("a {m}")
+            );
+            // The kept choice hides all the other hides: the kept one, never the other.
+            assert_eq!(
+                pick(&format!("a {m}"), &format!("a {m} b")),
+                format!("a {m}")
+            );
+            // Neither: nothing.
+            assert_eq!(pick("a b", "a c"), "[REDACTED:unaligned]");
+        }
     }
 }
 

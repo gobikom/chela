@@ -2972,9 +2972,12 @@ fn org_marker_fill(org: &mut Org, markers: &[Range<usize>], pos: usize, cover: (
 }
 
 /// The new rules' spans (`extra`, ranges of `original`) as ranges of `out`, a multi-stage
-/// sink's output for it: plain text only, never a marker. See [`align_origin`].
+/// sink's output for it: plain text only, never a marker. See [`align_origin`]. Two sets:
+/// the spans as the code before PR 567 placed them, and that same pass with the PR 567
+/// producers, placed on its own (empty under [`without_extras`]); the caller makes every
+/// decision on the first and only adds the second (chela#485 class B).
 #[must_use]
-pub fn spans_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Span> {
+pub fn spans_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> (Vec<Span>, Vec<Span>) {
     // chela#44 round 3c: the same New pass under main's rule set ([`only_rules`]) is placed
     // as main placed it and joins, so the result masks every byte main's masks.
     let with = EXTRA_PASS.with(|c| {
@@ -2987,14 +2990,16 @@ pub fn spans_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Sp
         spans.extend(place_by_alignment(original, out, on_original));
         spans.extend(on_out);
     }
-    // PR 567: the same pass with the new producers joins, placed on its own: alignment reads
-    // the ends of the spans it places, so the new spans never move where it puts main's.
+    // PR 567: the same pass with the new producers, placed on its own: alignment reads the
+    // ends of the spans it places, so the new spans never move where it puts main's.
+    let mut added = Vec::new();
     if let Some((on_original, on_out)) = with {
-        spans.extend(place_by_alignment(original, out, on_original));
-        spans.extend(on_out);
+        added.extend(place_by_alignment(original, out, on_original));
+        added.extend(on_out);
     }
     spans.retain(|s| s.range.end <= out.len());
-    spans
+    added.retain(|s| s.range.end <= out.len());
+    (spans, added)
 }
 
 /// [`spans_by_alignment`] of one span set.
@@ -3398,7 +3403,52 @@ pub fn error_message_line(redacted: &str, redact: &dyn Fn(&str) -> String) -> Op
     if !redacted.contains(" returned ") {
         return None;
     }
-    let line = scrub_one_line(redacted);
+    // chela#541 item 6: the error line shows no ZWNJ/ZWJ. They are dropped only from the line
+    // already redacted and scrubbed (with the joiner-folded spans [`scrub_one_line`] adds),
+    // never before, so every mask of the line as it came stays. Dropping them can bring a
+    // known value or a key back together (`s3cr<ZWNJ>et`): the joined line goes through
+    // `redact` and the scrub once more, which only adds masks.
+    let finish = |short: String| {
+        let line = scrub_one_line(&redact(&short));
+        if !extras() || !line.contains(is_joiner) {
+            return line;
+        }
+        let joined: String = line.chars().filter(|c| !is_joiner(*c)).collect();
+        scrub_one_line(&redact(&joined))
+    };
+    let shorten = |line: &str, shown: Option<&str>| {
+        let (open, close, message) = error_message_parts(line)?;
+        let shown = shown.unwrap_or(&message);
+        Some(finish(format!(
+            "{}{shown}{}",
+            &line[..open],
+            &line[close..]
+        )))
+    };
+    let whole = scrub_one_line(redacted);
+    let head = shorten(&whole, None);
+    if !extras() {
+        return head;
+    }
+    // PR 567 review M2: a mask of the PR 567 producers that swallows the JSON close (`None`
+    // above) or moves the cut must not cost the shortening: the message is also read and cut
+    // on the line as the code before them scrubbed it. That line is kept when it shows nothing
+    // the line above (what the caller shows otherwise) hides; else with its message masked.
+    let main = without_extras(|| scrub_one_line(redacted));
+    if main == whole {
+        return head;
+    }
+    let shown = head.as_deref().unwrap_or(&whole);
+    [None, Some("[REDACTED:unaligned]")]
+        .into_iter()
+        .filter_map(|message| shorten(&main, message))
+        .find(|short| shows_no_more(short, shown))
+        .or(head)
+}
+
+/// The JSON body of an error line (`<label> returned <status>: <body>`) as `line[open..close]`,
+/// and its message cut at [`ERROR_MESSAGE_MAX`] characters (see [`error_message_line`]).
+fn error_message_parts(line: &str) -> Option<(usize, usize, String)> {
     let label = line.find(" returned ")?;
     let open = label + line[label..].find(": {")? + 2;
     let mut values = serde_json::Deserializer::from_str(&line[open..]).into_iter();
@@ -3419,18 +3469,32 @@ pub fn error_message_line(redacted: &str, redact: &dyn Fn(&str) -> String) -> Op
         Some((cut, _)) => format!("{}…", message[..cut].trim_end()),
         None => message.to_string(),
     };
-    let short = format!("{}{shown}{}", &line[..open], &line[close..]);
-    let line = scrub_one_line(&redact(&short));
-    // chela#541 item 6: the error line shows no ZWNJ/ZWJ. They are dropped only from the line
-    // already redacted and scrubbed (with the joiner-folded spans [`scrub_one_line`] adds),
-    // never before, so every mask of the line as it came stays. Dropping them can bring a
-    // known value or a key back together (`s3cr<ZWNJ>et`): the joined line goes through
-    // `redact` and the scrub once more, which only adds masks.
-    if !extras() || !line.contains(is_joiner) {
-        return Some(line);
-    }
-    let joined: String = line.chars().filter(|c| !is_joiner(*c)).collect();
-    Some(scrub_one_line(&redact(&joined)))
+    Some((open, close, shown))
+}
+
+/// Whether every char `new` shows outside a marker (a cut's `…` and a joiner aside) is, in
+/// order, a char `old` shows outside one.
+fn shows_no_more(new: &str, old: &str) -> bool {
+    let bare = |text: &str| {
+        let (mut out, mut rest) = (String::with_capacity(text.len()), text);
+        while let Some(at) = rest.find("[REDACTED:") {
+            out.push_str(&rest[..at]);
+            let body = &rest[at + "[REDACTED:".len()..];
+            match body.find(']').filter(|&end| is_marker_label(&body[..end])) {
+                Some(end) => rest = &body[end + 1..],
+                None => {
+                    out.push_str("[REDACTED:");
+                    rest = body;
+                }
+            }
+        }
+        out.push_str(rest);
+        out.retain(|c| c != '…' && !is_joiner(c));
+        out
+    };
+    let old = bare(old);
+    let mut rest = old.chars();
+    bare(new).chars().all(|c| rest.any(|d| d == c))
 }
 
 /// Main's [`scrub_one_line`], alone: the reference the new one must stay a superset of.
@@ -8354,7 +8418,7 @@ mod tests {
             "secret: >-\n  Zq7vK9mP2xT\nnext: ok\n",
         ] {
             let main = only_rules(Only::Main, || pattern_scrub(text));
-            let spans = spans_by_alignment(text, &main, block_spans(text, true));
+            let spans = spans_by_alignment(text, &main, block_spans(text, true)).0;
             let out = replace_spans(&main, spans);
             assert_eq!(out.matches("[REDACTED:").count(), 1, "{text:?} -> {out:?}");
             assert!(out.ends_with("\nnext: ok\n"), "{out:?}");
@@ -8362,7 +8426,7 @@ mod tests {
         // A marker of a different source range is not joined: two values, two markers.
         let text = "a password=Zq7 b\nsecret: |\n  Zq8vK9\nnext: ok\n";
         let main = only_rules(Only::Main, || pattern_scrub(text));
-        let spans = spans_by_alignment(text, &main, block_spans(text, true));
+        let spans = spans_by_alignment(text, &main, block_spans(text, true)).0;
         let out = replace_spans(&main, spans);
         assert_eq!(out.matches("[REDACTED:").count(), 2, "{out:?}");
         assert!(out.contains(" b\nsecret: "), "{out:?}");
@@ -8891,5 +8955,83 @@ mod tests {
             }
         }
         assert_ne!(seed, 0);
+    }
+
+    /// PR 567 review (mutant E/MJ): a nested YAML list under a credential key inside a JSON
+    /// string (escaped line breaks) is masked like the raw one.
+    #[test]
+    fn p44_json_escaped_nested_yaml_is_masked() {
+        let text = r#"{"m":"token:\n- Zq7vK9mP2xT\n- Zq8nL3rT5y\nnext: ok"}"#;
+        for out in [pattern_scrub(text), scrub_one_line(text)] {
+            assert!(
+                !out.contains("Zq7vK9") && !out.contains("Zq8nL3"),
+                "{out:?}"
+            );
+            assert!(out.contains(r"\nnext: ok"), "{out:?}");
+        }
+    }
+
+    /// PR 567 review (mutant G/ME): a credential a joiner splits is masked on the line through
+    /// its last byte.
+    #[test]
+    fn p44_joiner_split_value_is_masked_through_its_last_byte() {
+        for z in ['\u{200C}', '\u{200D}'] {
+            let text = format!("ghp_Zq7vK9mP2x{z}TabcdefghijklmnopqrsZ end");
+            assert_eq!(scrub_one_line(&text), "[REDACTED:github-token] end");
+        }
+    }
+
+    /// PR 567 review (mutant A): only a call string that closes with the quote it opened with
+    /// (`f('a')`) makes the bare value after it a value; `f('a")` does not.
+    #[test]
+    fn p44_call_string_closes_with_its_own_quote() {
+        for (open, close) in [("'", "\""), ("\"", "'")] {
+            let text = format!("print({open}a{close}) secret: Zq7vK9mP2xT ok");
+            assert_eq!(pattern_scrub(&text), text);
+            let text = format!("print({open}a{open}) secret: Zq7vK9mP2xT ok");
+            assert!(!pattern_scrub(&text).contains("Zq7vK9"), "{text:?}");
+        }
+    }
+
+    /// PR 567 review M2: a PR 567 mask that swallows the JSON close no longer costs the
+    /// provider error line its shortening; the short line hides what the whole line hides.
+    #[test]
+    fn p44_error_line_is_shortened_after_an_extra_mask() {
+        let none = |t: &str| t.to_string();
+        for message in [
+            "password = input('Password: ') secret: Zq7vK9mP2xT ok",
+            "f('a') token: Zq7vK9mP2xT tail",
+        ] {
+            let body = serde_json::json!({ "error": { "message": message } });
+            let line = format!("anthropic returned 401: {body}");
+            let out = error_message_line(&line, &none).expect("shortened");
+            assert!(!out.contains("Zq7vK9") && !out.contains("error"), "{out:?}");
+            assert!(out.starts_with("anthropic returned 401: "), "{out:?}");
+            // The short line hides every byte the code before PR 567 hid.
+            let base = without_extras(|| error_message_line(&line, &none)).expect("short");
+            assert!(shows_no_more(&out, &base), "{out:?} / {base:?}");
+        }
+        // A short line from the line before them that would show what the whole line hides
+        // is not kept.
+        let message = format!(
+            "u?key=${}'auth_token=' V0676L6K9O0U9UMY0L rest",
+            "a".repeat(200)
+        );
+        let line = format!(
+            "anthropic returned 401: {}",
+            serde_json::json!({ "message": message })
+        );
+        let out = error_message_line(&line, &none).unwrap_or_else(|| scrub_one_line(&line));
+        assert!(!out.contains("V0676L6K9"), "{out:?}");
+        // When that short line shows more, but not with its message masked, that is shown.
+        let message = "%3Fsig%3D$aaa\"_token=\"Z022SQXGI14Y29F205 rest | Authorization: Digest username=\"u\", response=\"QZ2HXV3GPZ3\"";
+        let line = format!(
+            "anthropic returned 401: {}",
+            serde_json::json!({ "detail": message })
+        );
+        assert_eq!(
+            error_message_line(&line, &none).as_deref(),
+            Some("anthropic returned 401: [REDACTED:unaligned]")
+        );
     }
 }

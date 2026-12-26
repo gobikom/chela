@@ -1,0 +1,5 @@
+# P44 (Refs #440 #485), crates/chela-context/src/redactor.rs and crates/chela-transport/src/scrub.rs: the chela#436 fold choice of the staged display sinks is made on the spans without the PR 567 producers and their spans join the result kept (with the choice the producers' spans read kept when it hides all the other hides, and nothing shown when neither does), the second fold pass only when the choice needs it; spans_by_alignment returns that split; Sink and Sink::ALL from one macro; the provider error line also reads and cuts the message on the line before the PR 567 producers, kept only when it shows nothing the whole line hides (else with the message masked).
+# Measured with scripts/loc-gate.sh on 25b23d19 (main) plus this change: chela-context 13461 to 13501, chela-transport 11786 to 11848.
+[budgets]
+chela-context = 40
+chela-transport = 62
