@@ -4863,7 +4863,7 @@ fn resolve_sandbox(
     tmux.validate().map_err(|error| ("sandbox_tmux_invalid", error.to_string()))?;
     let confined = matches!(sandbox_preset(options, config), Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite));
     if let (Some(path), true) = (&tmux.socket, confined) {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        let cwd = std::env::current_dir().map_err(|e| ("sandbox_tmux", format!("cannot read the current directory: {e}")))?;
         let canonical = chela_tools::sandbox::validate_tmux_socket(path, std::env::var("TMUX").ok().as_deref(), &cwd)
             .map_err(|error| ("sandbox_tmux", error))?;
         tmux.socket = Some(canonical);
@@ -8105,10 +8105,12 @@ fn validate_result_path(
     })
 }
 
-fn current_cwd_string() -> String {
+/// chela#162 (Q5, fail closed): the cwd a `--result` record names, or the error line to print
+/// when it is unknown; then no record is written (its task id would name no directory).
+fn current_cwd_string() -> Result<String, String> {
     std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default()
+        .map_err(|e| format!("[chela] ERROR: cannot read the current directory ({e}); no --result record written"))
 }
 
 fn status_for(ended: chela_kernel::TurnEnd) -> chela_context::WorkerStatus {
@@ -8162,6 +8164,13 @@ fn error_result(
     prompt: &str,
 ) -> Option<ExitCode> {
     use chela_context::worker_result::{NewResult, WorkerResult};
+    let cwd = match current_cwd_string() {
+        Ok(cwd) => cwd,
+        Err(line) => {
+            eprintln!("{line}");
+            return Some(ExitCode::Internal);
+        }
+    };
     let r = WorkerResult::new_capped(NewResult {
         status: chela_context::WorkerStatus::Error,
         exit_reason,
@@ -8173,7 +8182,7 @@ fn error_result(
         cost,
         duration_secs: start.elapsed().as_secs_f64(),
         prompt,
-        cwd: &current_cwd_string(),
+        cwd: &cwd,
     });
     write_result_or_fail(&r, rp)
 }
@@ -9126,7 +9135,13 @@ fn run_one_shot_with_lifetime(
                         }
                     }
                 }
-                let cwd_now = current_cwd_string();
+                let cwd_now = match current_cwd_string() {
+                    Ok(cwd) => cwd,
+                    Err(line) => {
+                        eprintln!("{line}");
+                        return ExitCode::Internal;
+                    }
+                };
                 let mut result = WorkerResult::new_capped(NewResult {
                     status: result_status,
                     exit_reason: result_exit_reason,
