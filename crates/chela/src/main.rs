@@ -6744,7 +6744,7 @@ fn build_runtime_with_emitter(
         .as_ref()
         .map(|loaded| loaded.redactor.clone())
         .unwrap_or_else(|_| {
-            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new())
+            chela_kernel::secrets::redactor_with_env(&<_>::default(), std::env::vars_os())
         });
     // chela#301 / chela#131 v3: shared startup confinement + mailbox resolution.
     // A ledger worker is a rendered Chela child, not an ordinary one-shot session.
@@ -9584,6 +9584,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         }
     }
     if let Some(ref renderer) = text_renderer {
+        #[rustfmt::skip] // chela#541 (b): name (values never) the env vars that are known secrets
+        let env = Vec::from_iter(std::collections::BTreeSet::from_iter(std::env::vars_os().filter(|(n, v)| !chela_kernel::secrets::redactor_with_env(&<_>::default(), [(n.clone(), v.clone())]).is_empty()).map(|(n, _)| secret_redactor.one_line_safe(&n.to_string_lossy().to_ascii_uppercase())))).join(", ");
+        if !env.is_empty() {
+            eprintln!("[chela] secrets from the environment: {env} (masked in output)");
+        }
         let mut r = lock_renderer(renderer);
         r.set_interactive(true);
         // chela#1086 M3: `/status` says whether the nudge reached the system prompt
