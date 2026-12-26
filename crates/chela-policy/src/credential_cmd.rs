@@ -37,6 +37,11 @@ const MAX_SCAN_BYTES: usize = 64 * 1024;
 const SUB_MARK: char = '\u{1}';
 /// The most nested [`STRING_LAUNCHERS`] readings one check makes: past it, refused unread.
 const MAX_STRING_LAUNCHERS: usize = 16;
+/// chela#435, PR #591 round 5: the one depth authority. Every recursive edge of this reader
+/// enters [`lex_stdin`], [`classify`] or [`read_string_launcher`], and each entry holds one
+/// [`Frame`] while it runs: past `MAX_FRAMES` nested frames the reading is refused. The other
+/// caps bound work; this one alone bounds the stack (see `r435_round_5_..`).
+const MAX_FRAMES: u16 = 24;
 /// The most pipe-literal bytes the readers of one check lex: past it, refused unread.
 const MAX_LITERAL_BYTES: usize = 4 * MAX_SCAN_BYTES;
 
@@ -67,6 +72,8 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
     /// Bytes of the distinct texts [`ssh_scan`] read in this check.
     static SSH_READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The nested [`Frame`]s held now (see [`MAX_FRAMES`]).
+    static FRAMES: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Default, Clone)]
@@ -97,17 +104,36 @@ struct Cmd {
 type SshRead = Result<Option<&'static str>, ()>;
 
 impl Cmd {
-    /// What a reading of this command's words needs of it: its stdin stream, whether it is in a
-    /// compound body, and whether a reader is downstream. Not its words, redirections or stdin
-    /// texts, nor the lexer's own pipe bookkeeping (`piped`, `pipe_from`, `out`, `touched`),
-    /// which nothing reads after the lex.
+    /// What a reading of this command's words needs of it: whether it is in a compound body,
+    /// and whether a reader is downstream. Not its words, redirections or stdin texts, nor the
+    /// lexer's own stream bookkeeping (`inp`, `out`, `piped`, `pipe_from`, `touched`), which
+    /// nothing reads after the lex.
     fn clone_streams(&self) -> Cmd {
         Cmd {
-            inp: self.inp,
             in_body: self.in_body,
             reader_downstream: self.reader_downstream,
             ..Cmd::default()
         }
+    }
+}
+
+/// One nested reading held against [`MAX_FRAMES`] (released when dropped).
+struct Frame;
+
+impl Frame {
+    fn enter() -> Result<Frame, LexError> {
+        let n = FRAMES.get();
+        if n >= MAX_FRAMES {
+            return Err(LexError);
+        }
+        FRAMES.set(n + 1);
+        Ok(Frame)
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        FRAMES.set(FRAMES.get().saturating_sub(1));
     }
 }
 
@@ -175,6 +201,7 @@ fn lex(c: &[char], depth: u8) -> Result<Vec<Cmd>, LexError> {
 
 /// [`lex`], plus whether the script's own stdin reaches a command that reads the files it names.
 fn lex_stdin(c: &[char], depth: u8) -> Result<(Vec<Cmd>, bool), LexError> {
+    let _frame = Frame::enter()?;
     if depth > MAX_DEPTH {
         return Err(LexError);
     }
@@ -1703,7 +1730,7 @@ fn parse_launcher<'a>(spec: &Launcher<'_>, args: &'a [String], mut k: usize) -> 
         } else if a.len() > 1 && a.starts_with('-') {
             // `-u root`, `-uroot`, `-nu root`: a value-taking letter ends the cluster.
             for (at, ch) in a[1..].char_indices() {
-                let rest = &a[2 + at..];
+                let rest = &a[1 + at + ch.len_utf8()..];
                 if spec.short_value.contains(ch) {
                     let v = if rest.is_empty() {
                         k += 1;
@@ -2038,6 +2065,7 @@ fn read_string_launcher(
     outer: &Cmd,
     depth: u8,
 ) -> Result<Option<&'static str>, LexError> {
+    let _frame = Frame::enter()?;
     let scan_all = |texts: &mut dyn Iterator<Item = &str>| -> Result<_, LexError> {
         for t in texts {
             // The same depth: `MAX_STRING_LAUNCHERS` bounds this recursion.
@@ -2495,6 +2523,7 @@ fn classify(
     depth: u8,
     in_launcher: Option<bool>,
 ) -> Result<Option<&'static str>, LexError> {
+    let _frame = Frame::enter()?;
     if let Some(words) = ifs_split(&cmd.words) {
         // The split never holds `$IFS` again; were it to, refused rather than split again.
         if ifs_split(&words).is_some() {
@@ -2903,6 +2932,7 @@ fn lower_case(command: &str) -> String {
 
 /// This policy's own class for `command` (the floor is applied by the caller).
 fn head_class(command: &str) -> Option<&'static str> {
+    FRAMES.set(0);
     GIT_STEPS.set((false, false));
     SSH_READS.with_borrow_mut(|m| m.clear());
     SSH_READ_BYTES.set(0);
@@ -6647,6 +6677,148 @@ mod tests {
         assert!(read.is_ok(), "a reading panicked");
     }
 
+    /// chela#435, PR #591 round 5 (r591b5 C1): the deepest short command of every recursive
+    /// edge, and of chains mixing them, returns on a 256 KiB debug thread through `head_class`
+    /// and the public check (main floor included): [`MAX_FRAMES`] bounds the stack, not the
+    /// product of the other caps. Each shape is built 1 to 48 levels deep, past the cap.
+    #[test]
+    fn r435_round_5_deepest_short_readings_return_on_a_small_stack() {
+        let rep =
+            |pre: &str, unit: &str, post: &str, n: usize| format!("{pre}{}{post}", unit.repeat(n));
+        let shapes: Vec<Box<dyn Fn(usize) -> String + Send>> = vec![
+            Box::new(move |n| rep("", "watch ", "env", n)),
+            Box::new(move |n| rep("", "screen -X stuff ", "env", n)),
+            Box::new(move |n| rep("", "sem ", "env", n)),
+            Box::new(move |n| rep("", "parallel ", "env", n)),
+            Box::new(move |n| rep("", "flock x ", "env", n)),
+            Box::new(move |n| rep("", "tmux new ", "env", n)),
+            Box::new(move |n| rep("tmux ", "-L x new \\; ", "env", n)),
+            Box::new(move |n| rep("", "watch${IFS}", "env", n)),
+            Box::new(move |n| rep("", "watch tmux send-keys $'", "env\\n'", n)),
+            Box::new(move |n| rep("", "ssh h ", "env", n)),
+            Box::new(move |n| rep("", "eval ", "env", n)),
+            Box::new(move |n| rep("", "nice ", "env", n)),
+            Box::new(move |n| rep("", "sudo ", "env", n)),
+            Box::new(move |n| rep("", "xargs ", "env", n)),
+            Box::new(move |n| rep("", "xargs ", "sh <<E\nenv\nE\n", n)),
+            Box::new(move |n| format!("{}env{}", "echo $(".repeat(n), ")".repeat(n))),
+            Box::new(move |n| {
+                format!(
+                    "echo env | {}sh{}",
+                    "case x in x) ".repeat(n),
+                    ";; esac".repeat(n)
+                )
+            }),
+            Box::new(move |n| {
+                format!(
+                    "printf env | {}sh{}",
+                    "{ ( if true; then ".repeat(n),
+                    "; fi ) }".repeat(n)
+                )
+            }),
+            Box::new(move |n| {
+                format!(
+                    "printf env | {}sh{}",
+                    "while true; do ".repeat(n),
+                    "; done".repeat(n)
+                )
+            }),
+            Box::new(move |n| rep("", "watch sudo nice ssh h tmux new flock x sem ", "env", n)),
+            Box::new(move |n| rep("", "sudo watch ", "env", n)),
+            Box::new(move |n| rep("", "watch ssh h ", "env", n)),
+            Box::new(move |n| rep("", "watch eval ", "env", n)),
+            Box::new(move |n| rep("", "screen -X stuff watch ", "env", n)),
+            Box::new(move |n| rep("echo env | ", "while read l; do watch ", "$l; done", n)),
+        ];
+        let read = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                for shape in &shapes {
+                    for n in 1..=48 {
+                        let cmd = shape(n);
+                        std::hint::black_box(head_class(&cmd));
+                        let input = json!({ "command": cmd });
+                        std::hint::black_box(CredentialCommandPolicy.check("bash", &input, None));
+                    }
+                }
+            })
+            .unwrap()
+            .join();
+        assert!(read.is_ok(), "a reading panicked");
+    }
+
+    /// chela#435, PR #591 round 5 (r591b5 I1): a multi-byte option letter or word never panics
+    /// the new reader (`parse_launcher` sliced inside a char). Through the public check for the
+    /// commands main's floor reads without panicking; `head_class` for all of them (main's own
+    /// copy still slices inside a char on `sudo -é x`, `env -é ls`: a follow-up, the floor
+    /// stays frozen).
+    #[test]
+    fn r435_multibyte_options_never_panic() {
+        let public = [
+            "parallel ${IFS} -é",
+            "parallel ${IFS} -é env ::: a",
+            "sudo${IFS}-é${IFS}env",
+            "timeout${IFS}-é 5 env",
+            "xargs${IFS}-é env",
+            "watch -é env",
+            "tmux -é new env",
+            "ssh -é h env",
+            "git -c é=1 status",
+            "echo é | xargs -I{} sh -c {}",
+            "su -cé env",
+            "flock -é -c env",
+            "nice -né env",
+            "screen -X stuff $'é\\n'",
+            "ssh -oé h 'cat ~/.ssh/é'",
+        ];
+        for cmd in public {
+            std::hint::black_box(CredentialCommandPolicy.check(
+                "bash",
+                &json!({ "command": cmd }),
+                None,
+            ));
+            std::hint::black_box(head_class(cmd));
+        }
+        for cmd in [
+            "sudo -é x",
+            "timeout -é 5 env",
+            "xargs -é env",
+            "parallel -é env ::: a",
+            "nice -é😀 env",
+            "env -é ls",
+            "printf '%s\\n' 'é' | parallel -é echo",
+        ] {
+            std::hint::black_box(head_class(cmd));
+        }
+    }
+
+    /// r591b5 I1: random UTF-8 commands (option letters, quotes, separators, launchers) never
+    /// panic the new reader.
+    #[test]
+    fn r435_random_utf8_never_panics_the_reader() {
+        let atoms = [
+            "-", "--", "-é", "é", "😀", "ß", "\u{301}", "ü=1", "'", "\"", "$", "${IFS}", ";", "|",
+            "&&", "\\", "\n", "(", ")", "{", "}", "<<E", "<<<", "=", ":::", "{}", " ", "-c", "-o",
+            "sudo", "xargs", "parallel", "timeout", "nice", "env", "watch", "tmux", "ssh", "su",
+            "flock", "screen", "git", "case", "esac", "sh", "eval", "\u{1}", "\u{7f}",
+        ];
+        let mut x: u64 = 0x5eed_0435_0591_0005;
+        for _ in 0..20_000 {
+            let mut cmd = String::new();
+            let len = 1 + (x % 12) as usize;
+            for _ in 0..len {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                cmd.push_str(atoms[(x % atoms.len() as u64) as usize]);
+                if x & 0x100 != 0 {
+                    cmd.push(' ');
+                }
+            }
+            std::hint::black_box(head_class(&cmd));
+        }
+    }
+
     /// r591b4 M1: the cap on nested string-launcher readings is pinned at its boundary.
     #[test]
     fn r435_string_launcher_cap_boundary() {
@@ -6673,9 +6845,10 @@ mod tests {
             ..Cmd::default()
         };
         let bare = cmd.clone_streams();
+        assert_eq!((bare.in_body, bare.reader_downstream), (true, true));
         assert_eq!(
-            (bare.inp, bare.in_body, bare.reader_downstream),
-            (Some(3), true, true)
+            bare.inp, None,
+            "lexer bookkeeping, read by nothing after the lex"
         );
         assert!(bare.words.is_empty() && bare.stdin.is_empty() && bare.herestrings.is_empty());
         assert!(bare.redirs.is_empty() && matches!(bare.pipe_in, Pipe::No));
