@@ -1,0 +1,3 @@
+# chela#511 policy wording (490-6): the headless bash denial names the same remedy as the startup notice, --sandbox workspace-write, with --policy allow-all kept as the explicit opt-out. The reason text lives in the policy engine, so it cannot move out of the crate. Owner-approved batch budget (2026-12-27); this row is only what was measured with scripts/loc-gate.sh on base 83121a3 plus this change: chela-policy 8087 to 8088.
+[budgets]
+chela-policy = 1

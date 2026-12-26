@@ -628,8 +628,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     committed file or `CHELA_POLICY_OVERRIDE`, names the rule that turns commands off when
     credentials are available and no sandbox is active (without credentials there is no such
     rule and the override changes nothing). It matters when `policy` is `headless` and
-    `confinement_active` is `false`: commands then run unconfined except on the approval
-    path, while the session is unattended, or after the override expires. With
+    `confinement_active` is `false`: commands can then run unconfined, but other rules can
+    still refuse a call, such as calls that need approval, calls made while the session is
+    unattended, and calls after the expiry date of an override file entry. With
     `confinement_active: true` commands are confined regardless, and with `policy: allow-all`
     there is no deny to lift. The reason and the source of the override are not sent. All three are taken from the state the run uses, never measured again for the
     event, and are the same at the three places the event is written. A framed session whose
@@ -957,9 +958,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     path). A text session prints it as one `chela: …` line on stderr; a plain stream-json
     session emits it before `process_start`, as `policy_waived` already is. A one-shot run gets
     none. It is a startup statement, not a decision: given when the engine the run selected gives
-    `bash` the terminal `headless.bash-capability` deny. If a policy override names that rule it
-    says instead that commands run unconfined, except calls that need approval, calls made while
-    unattended, and calls after the override expires. Other layers (tiers, hooks, profiles) can
+    `bash` the terminal `headless.bash-capability` deny. That deny's own reason names the same remedy
+    (`--sandbox workspace-write`), with `--policy allow-all` as the explicit opt-out. If a policy override names that rule it
+    says instead that commands can run unconfined, but other rules can still refuse a call, such
+    as calls that need approval, calls made while the session is unattended, and calls after the
+    expiry date of an override file entry. Other layers (tiers, hooks, profiles) can
     still refuse `bash` without it; no decision or exit code changes. A prompt re-sent
     inside the 300 s dedup window makes no provider call: its `input_ack` (accepted) is
     followed directly by `turn_end {stop_reason: "duplicate_skipped"}`, with no `turn_start`

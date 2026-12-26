@@ -6575,6 +6575,8 @@ fn build_runtime_with_emitter(
     let config_overrides = chela_policy::load_config_overrides(config.home());
     let human_override = std::env::var("CHELA_POLICY_OVERRIDE").ok();
     let override_named = bash_deny_override_named(&config_overrides, human_override.as_deref());
+    // Read once: the agent/ bridge reuses these, so both paths run the same overrides.
+    let bridge_overrides = (config_overrides.clone(), human_override.clone());
     let mut policy_engine = policy_stack(chain, config_overrides, human_override);
     // chela#625: --self-test (hermetic) allows only its `echo test` probe. The gate sits
     // outside the override layer, so no policy override can lift its denial.
@@ -7127,11 +7129,8 @@ fn build_runtime_with_emitter(
         // The same base chain as the direct path, `--profile` tiers included
         // (PR #990 review: the bridge chain used to omit them).
         let bridge_chain = base_chain_for(bridge_selected);
-        policy_stack(
-            bridge_chain,
-            chela_policy::load_config_overrides(config.home()),
-            std::env::var("CHELA_POLICY_OVERRIDE").ok(),
-        )
+        let (config_overrides, human_override) = bridge_overrides.clone();
+        policy_stack(bridge_chain, config_overrides, human_override)
     };
     let (bridge, executor, mcp_runtime) = select_agent_bridge(
         mcp_registry,
@@ -14411,6 +14410,30 @@ mod tests {
             assert!(msg.contains("chela#24"), "{msg}");
         }
 
+        /// The interactive startup notice and the later denial of a `bash` call name the
+        /// same remedy, so a user is not told two different things.
+        #[test]
+        fn startup_notice_and_later_denial_name_the_same_remedy() {
+            let c = ctx(true, false);
+            let notice = bash_unavailable_notice(
+                false,
+                Some(false),
+                PolicyChoice::Headless,
+                &c,
+                false,
+                None,
+            )
+            .expect("notice");
+            let remedy = "Start with --sandbox workspace-write to turn";
+            assert!(notice.contains(remedy), "{notice}");
+            let decision =
+                crate::selected_policy(PolicyChoice::Headless).check("bash", &ls(), Some(&c));
+            let chela_policy::PolicyDecision::DenyTerminal { reason, .. } = decision else {
+                panic!("expected a terminal denial, got {decision:?}");
+            };
+            assert!(reason.contains(remedy), "{reason}");
+        }
+
         #[test]
         fn notice_omits_start_with_sandbox_when_sandbox_was_requested() {
             let msg = bash_unavailable_notice(
@@ -18824,6 +18847,19 @@ mod tests {
     /// Production code in this file ends where the unit-test module begins; a `#[cfg(test)]`
     /// item above it (the legacy argv oracle) is not where production ends.
     const TESTS_MOD: &str = "\n#[cfg(test)]\nmod tests {";
+
+    /// The policy override file and `CHELA_POLICY_OVERRIDE` are read once per run; the
+    /// agent/ bridge reuses that read, so it cannot see a different override than the direct path.
+    #[test]
+    fn policy_overrides_are_read_once_for_direct_and_bridge_paths() {
+        const SRC: &str = include_str!("main.rs");
+        let prod = SRC.split(TESTS_MOD).next().expect("test mod exists");
+        let file = concat!("load_config_overrides", "(");
+        let env = "_POLICY_OVERRIDE\")";
+        assert_eq!(prod.matches(file).count(), 1);
+        assert_eq!(prod.matches(env).count(), 1);
+        assert!(prod.contains("bridge_overrides.clone()"));
+    }
 
     /// chela#1223 M3: the one-shot `--continue` path runs the shared fail-closed HEAD check,
     /// not its own inline `rev-parse` (which skipped the check when the head was unreadable).
