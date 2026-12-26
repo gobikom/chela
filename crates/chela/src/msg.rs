@@ -6,7 +6,7 @@
 //! filtered before `LIMIT`; a hidden id reads exactly as an absent
 //! one, for `cancel` too (and it changes nothing). A body is printed only by `show`, redacted.
 //! `send` and `cancel` go only through
-//! `mailbox::send` / `mailbox::cancel`. Every failure exits non-zero naming its step and its
+//! `mailbox::send` / `mailbox::cancel_in`. Every failure exits non-zero naming its step and its
 //! redacted cause; none reads as "no mail".
 
 use std::io::{Read, Write};
@@ -224,7 +224,7 @@ fn command_text(
     // The one scope: rows sent from, or addressed to a session of, this cwd; `None` = all.
     let scope = match (o.all_cwd, cwd) {
         (true, _) => None,
-        (false, Some(cwd)) => Some(cwd.as_str()),
+        (false, Some(cwd)) => Some(cwd),
         (false, None) => return Err(NO_CWD.to_string()),
     };
     let writer = || MailStore::open_writer(db_path).map_err(|e| open(&e));
@@ -244,16 +244,9 @@ fn command_text(
             return Ok(format!("id {} created {}", sent.id, sent.created));
         }
         Command::Cancel(id) => {
-            // The `show` visibility rule: a hidden id is the absent id's NotFound, nothing changed.
-            let mut w = writer()?;
-            let seen = mailbox::list(w.conn(), scope, None, Some(*id), 1);
-            let hidden = seen
-                .map_err(|e| format!("chela msg: cancel: {e}"))?
-                .is_empty();
-            let done = match hidden {
-                true => Err(mailbox::MailError::NotFound),
-                false => mailbox::cancel(w.conn(), *id),
-            };
+            // The `show` visibility rule, checked in the cancel's own transaction: a hidden id
+            // is the absent id's NotFound, nothing changed.
+            let done = mailbox::cancel_in(writer()?.conn(), scope, *id);
             done.map_err(|e| format!("chela msg: cancel: {e}"))?;
             return Ok(CANCELLED.to_string());
         }

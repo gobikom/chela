@@ -1785,16 +1785,19 @@ pub(crate) fn stored_cwd_is(stored: &str, own: &crate::ledger::CanonCwd) -> std:
 
 /// The distinct stored session cwds that [`stored_cwd_is`] (the mailbox send rule) equates with
 /// `own`, `own` itself first. A stored cwd that is not UTF-8 or cannot be canonicalised is left
-/// out: such a row stays hidden, never widened (chela#166 99.SL1).
-pub(crate) fn equivalent_cwds(db: &Connection, own: &str) -> rusqlite::Result<Vec<String>> {
-    let canon = canonical_cwd(own).ok().flatten();
-    let mut out = vec![own.to_string()];
+/// out: such a row stays hidden, never widened (chela#166 99.SL1). `own` was resolved once by
+/// the caller and is never canonicalised again here (chela#162): a path of it swapped for a
+/// symlink since then cannot widen the scope to the link's target.
+pub(crate) fn equivalent_cwds(
+    db: &Connection,
+    own: &crate::ledger::CanonCwd,
+) -> rusqlite::Result<Vec<String>> {
+    let mut out = vec![own.as_str().to_string()];
     let mut stmt = db.prepare("SELECT DISTINCT cwd FROM sessions")?;
     let text = |r: &rusqlite::Row<'_>| Ok(r.get_ref(0)?.as_str().ok().map(String::from));
     for stored in stmt.query_map([], text)? {
         let Some(stored) = stored? else { continue };
-        let same = canon.is_some() && canonical_cwd(&stored).ok().flatten() == canon;
-        if same && stored != own {
+        if stored != own.as_str() && stored_cwd_is(&stored, own).unwrap_or(false) {
             out.push(stored);
         }
     }

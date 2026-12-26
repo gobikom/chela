@@ -8896,14 +8896,15 @@ fn run_one_shot_with_lifetime(
                 .as_ref()
                 .is_some_and(|r| lock_renderer(r).delivery_failed());
             // chela#166 (155.1): the callback above ran; a clean run whose reply was not
-            // delivered exits `reply-undelivered`, anything else keeps its own code.
+            // delivered exits `reply-undelivered`, anything else keeps its own code. Only a
+            // DONE reply (a run that ended `Done`) can be undelivered, so no other check here.
             let final_code = with_reply_undelivered(
                 final_exit_code(
                     exit_code_for_completed_turn(summary.ended),
                     emitter.delivery_failed() || text_failed,
                     chela_kernel::compact::warning_delivery_failed(),
                 ),
-                reply_undelivered && summary.ended == TurnEnd::Done,
+                reply_undelivered,
             );
 
             // chela#412: migration decision when context is exhausted.

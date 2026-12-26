@@ -85,11 +85,13 @@ impl Sandbox {
     /// A tmux on PATH that accepts every call, so the inject is delivered and only the reply
     /// file can be skipped. Returns the PATH to run chela with.
     fn accepting_tmux_path(&self) -> std::ffi::OsString {
+        self.tmux_path("#!/bin/sh\ncase \"$1\" in load-buffer) cat >/dev/null ;; esac\nexit 0\n")
+    }
+
+    /// A tmux on PATH running `script`. Returns the PATH to run chela with.
+    fn tmux_path(&self, script: &str) -> std::ffi::OsString {
         let bin = self.0.join("bin");
-        exec_support::write_executable(
-            &bin.join("tmux"),
-            "#!/bin/sh\ncase \"$1\" in load-buffer) cat >/dev/null ;; esac\nexit 0\n",
-        );
+        exec_support::write_executable(&bin.join("tmux"), script);
         let mut path = bin.into_os_string();
         path.push(":");
         path.push(std::env::var_os("PATH").unwrap_or_default());
@@ -109,11 +111,21 @@ impl Sandbox {
     }
 
     fn run(&self, base_url: &str, stdin: &str, args: &[&str]) -> Output {
+        self.run_path(base_url, stdin, args, self.accepting_tmux_path())
+    }
+
+    fn run_path(
+        &self,
+        base_url: &str,
+        stdin: &str,
+        args: &[&str],
+        path: std::ffi::OsString,
+    ) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
             .args(args)
             .current_dir(self.0.join("cwd"))
             .env_clear()
-            .env("PATH", self.accepting_tmux_path())
+            .env("PATH", path)
             .env("HOME", self.0.join("home"))
             .env("CHELA_HOME", self.0.join("chela-home"))
             .env("TMPDIR", self.0.join("tmp"))
@@ -176,21 +188,28 @@ fn read_request(stream: &mut TcpStream) -> bool {
 
 /// Loopback Anthropic mock answering request N with step N of [`done_script`], then text.
 fn mock_done_provider() -> String {
+    mock_provider(done_script())
+}
+
+/// Loopback Anthropic mock answering request N with step N of `script`, then text.
+fn mock_provider(script: Vec<String>) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let script = std::sync::Arc::new(script);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let served = std::sync::Arc::clone(&served);
+            let script = std::sync::Arc::clone(&script);
             std::thread::spawn(move || {
                 if !read_request(&mut stream) {
                     return;
                 }
                 let nth = served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let sse = done_script()
-                    .into_iter()
-                    .nth(nth)
+                let sse = script
+                    .get(nth)
+                    .cloned()
                     .unwrap_or_else(|| TEXT_SSE.to_string());
                 let _ = write!(
                     stream,
@@ -230,6 +249,72 @@ fn interactive_completed_task_with_an_undelivered_reply_never_exits_11() {
         "nothing written outside the mailbox"
     );
     assert_ne!(out.status.code(), Some(11), "stderr:\n{err}");
+}
+
+/// chela#166 (P29 follow-up): the lifetime `-p` path (`--proactive`, a run with a wall clock)
+/// does not exit 11 and must not say it will, even when its delegated task completes with
+/// the reply file refused. Kills the mutant "the lifetime path passes `true`".
+#[test]
+fn lifetime_one_shot_completed_task_with_an_undelivered_reply_never_promises_exit_11() {
+    let sandbox = Sandbox::new("lifetime-done");
+    let (prompt, outside) = sandbox.refused_reply_prompt();
+    let url = mock_done_provider();
+    let out = sandbox.run(
+        &url,
+        &prompt,
+        &[
+            "-p",
+            "-",
+            "--proactive",
+            "--proactive-max-wall",
+            "60s",
+            "--output-format",
+            "stream-json",
+        ],
+    );
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        err.contains("reply-undelivered: the reply for psak [DONE] was not written"),
+        "the completed task's reply must be reported undelivered:\n{err}"
+    );
+    assert!(
+        !err.contains("exits 11"),
+        "the lifetime path must not promise exit 11:\n{err}"
+    );
+    assert!(
+        !outside.join("reply.md").exists(),
+        "nothing written outside the mailbox"
+    );
+    assert_ne!(out.status.code(), Some(11), "stderr:\n{err}");
+}
+
+/// chela#166 (P28 follow-up): a `-p` run that did not complete (the model just stopped) and
+/// whose callback reached the caller by NO channel (the reply file refused, tmux failing)
+/// keeps its own exit code: its reply is BLOCKED, so it never exits 11 nor says it will.
+/// Kills the mutant "a failed callback is undelivered whatever the outcome" now that the
+/// exit-11 site has no `TurnEnd::Done` check of its own.
+#[test]
+fn one_shot_unfinished_with_no_channel_never_exits_11() {
+    let sandbox = Sandbox::new("unfinished-none");
+    let (prompt, outside) = sandbox.refused_reply_prompt();
+    let url = mock_provider(Vec::new());
+    let path = sandbox.tmux_path("#!/bin/sh\ncat >/dev/null 2>&1\nexit 1\n");
+    let args = ["-p", prompt.as_str(), "--output-format", "stream-json"];
+    let out = sandbox.run_path(&url, "", &args, path);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        err.contains("auto-callback failed"),
+        "no channel must have reached the caller:\n{err}"
+    );
+    assert!(
+        !err.contains("exits 11"),
+        "must not promise exit 11:\n{err}"
+    );
+    assert!(
+        !outside.join("reply.md").exists(),
+        "nothing written outside"
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
 }
 
 // chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).

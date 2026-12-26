@@ -1,0 +1,7 @@
+# chela#162 / #158 (P48): mailbox::cancel_in checks the msg scope in the cancel's own
+# transaction; equivalent_cwds takes the resolved CanonCwd (no re-canonicalise);
+# ledger::get_scoped puts the tasks cwd scope in the one read (replaces task_cwd).
+# Measured with scripts/loc-gate.sh on base b04bef28 plus this change: chela-context
+# 13453 to 13470 (chela went down, 28413 cap, 28399 measured).
+[budgets]
+chela-context = 17
