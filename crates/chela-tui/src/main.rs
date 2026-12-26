@@ -1048,6 +1048,9 @@ fn on_panel_key(k: KeyEvent, app: &mut App) -> bool {
             let asks = action.zip(row).zip(Some(Instant::now())); // 30 s from this key
             open.confirm = asks.map(|((at, row), now)| (at, row, None, now));
             open.told = action.is_some() && open.confirm.is_none(); // said once, below
+            if open.confirm.is_some() {
+                open.ended = None; // the new question is the one that counts: no "y runs nothing"
+            }
         }
         _ => {}
     }
@@ -1661,8 +1664,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         }
         draw_footer(f, status, hints);
         if let Some(why) = ended {
-            app.last_notice = None; // each end is told, though the words are the same
-            notice(app, why);
+            notice(app, why); // each frame cleared `last_notice` above: each end is told
         }
         return;
     }
@@ -8248,6 +8250,59 @@ else echo "did $2 $3"; fi"#;
         key(&mut app, KeyCode::Char('d'), &mut Vec::new());
         assert_eq!(asked(&app).map(|a| a.0), Some(1), "d asks its own question");
         assert!(app.live.work.acting.is_none() && acts(&dir).is_empty());
+    }
+
+    /// A question that ended by itself and a key that asks a new one in the same turn: the screen
+    /// must not say "y runs nothing" beside a footer that says `y runs it`.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_question_does_not_come_with_the_notice_of_the_old_end() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela("newq", &mut app);
+        on_tasks(&mut app);
+        key(&mut app, KeyCode::Char('d'), &mut Vec::new());
+        drawn_for(&mut app, Some(31));
+        key(&mut app, KeyCode::Char('d'), &mut Vec::new());
+        viewport(&mut app, 100);
+        assert_eq!(asked(&app).map(|a| a.0), Some(1), "d asks again");
+        assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+        assert!(acts(&dir).is_empty());
+    }
+
+    /// Two questions that end by time one after the other are each told, though the words are
+    /// the same: the frame clears the last notice, so the dedupe never hides the second.
+    #[cfg(unix)]
+    #[test]
+    fn each_end_by_time_is_told_even_with_the_same_words() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let _dir = acting_chela("twice", &mut app);
+        on_tasks(&mut app);
+        let why = "the question ended after 30 s: y runs nothing";
+        for _ in 0..2 {
+            // As `pending` leaves it when a question ends; no key (which clears the notice) between.
+            app.panel.as_mut().unwrap().ended = Some(why);
+            viewport(&mut app, 100);
+        }
+        let ended = "  ↳ the question ended after 30 s: y runs nothing";
+        let told = notices(&app);
+        assert_eq!(told.iter().filter(|n| *n == ended).count(), 2, "{told:?}");
+    }
+
+    /// `y` only answers: it is no action key, so a `y` after a question asks nothing new.
+    #[cfg(unix)]
+    #[test]
+    fn y_is_never_an_action_key() {
+        assert!(!ledger::KEYS.contains(['y', 'Y']));
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let _dir = acting_chela("yonly", &mut app);
+        on_tasks(&mut app);
+        key(&mut app, KeyCode::Char('d'), &mut Vec::new());
+        drawn_for(&mut app, Some(1));
+        key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+        assert!(asked(&app).is_none());
     }
 
     /// Any key but a late plain `y` is a no, and a key that has no use in the panel does nothing
