@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::approval::PendingApproval;
@@ -77,32 +77,40 @@ impl Live {
     }
 }
 
+/// #467, #468: the most skills, or agents, read from a `process_start`.
+const START_LIST: usize = 200;
+
 /// The most open tool calls remembered by id (`Live::tool_names`).
 const TOOL_NAMES: usize = 256;
 
-/// #456: the most lines of one tool output kept for ctrl+o.
+/// #456: the most lines of one tool output kept for ctrl+o, and the most characters of each.
 const OUTPUT_ROWS: usize = 200;
+const ROW_CHARS: usize = 1000;
 
 /// #457: what a closed session's exit code (or last error) means, and the next command.
 /// It promises only what a new start does: no resume of the closed session. `model` is the
 /// session's model as shown (`Live::model`); it is put into the command only when it is a
-/// plain token, so the row stays one command that can be pasted. `sandboxed`: the session
-/// already ran in a sandbox (`--sandbox` or `process_start.sandbox`), so the same command would be
-/// denied again and none is given.
+/// plain token of at most 64 chars, so the row stays one command that can be pasted.
+/// `sandboxed`: the session already ran in a sandbox (`--sandbox` or `process_start.sandbox`), so
+/// the same command would be denied again and none is given. `sandbox_failed`: the sandbox chela
+/// chose by default could not start, so `--sandbox` would fail the same way.
 pub fn closing_hint(
     exit: Option<i64>,
     error_code: &str,
     model: &str,
-    sandboxed: bool,
+    (sandboxed, sandbox_failed): (bool, bool),
 ) -> Option<String> {
     let plain = |c: char| c.is_ascii_alphanumeric() || "._:/@+-".contains(c);
-    let model =
-        Some(model).filter(|m| !m.is_empty() && !m.starts_with('-') && m.chars().all(plain));
+    let fits = |m: &&str| !m.is_empty() && !m.starts_with('-') && m.chars().count() <= 64;
+    let model = Some(model).filter(fits).filter(|m| m.chars().all(plain));
     let model = model.map_or(String::new(), |m| format!(" --model {m}"));
     match exit {
-        Some(2) if sandboxed => Some(
-            "denied by policy, although this session ran in a sandbox — see /help for the other restart option".into(),
-        ),
+        Some(2) if sandbox_failed => Some(format!(
+            "denied by policy, and the sandbox could not start here — {RESTART}"
+        )),
+        Some(2) if sandboxed => Some(format!(
+            "denied by policy, although this session ran in a sandbox — {RESTART}"
+        )),
         Some(2) => Some(format!(
             "denied by policy. Start again with: chela-tui{model} --sandbox workspace-write"
         )),
@@ -115,7 +123,69 @@ pub fn closing_hint(
         _ => None,
     }
 }
+const RESTART: &str = "the other restart option is --policy allow-all (see /help)";
 const NO_SIGN_IN: &str = "no sign-in for this model — run chela doctor";
+
+/// T13: the mark that starts the rows chela-tui writes when chela has exited. No other row
+/// starts with it or a char like it once painted (`fence_row`), so such a row cannot be imitated.
+pub fn closing_mark() -> &'static str {
+    glyph("▍", "^")
+}
+
+/// The tag on a span chela-tui writes itself at the start of a row (the closing mark, a
+/// glyph such as `●`): a removed modifier that draws nothing and that text from outside
+/// never gets. `fence_row` leaves a row that starts with such a span alone.
+fn own(style: Style) -> Style {
+    style.remove_modifier(Modifier::HIDDEN)
+}
+
+/// The closing mark's style: dim, tagged as chela-tui's own.
+fn closing_style() -> Style {
+    own(dim())
+}
+
+/// A row of the closing report: the mark, then `text` dim.
+pub fn closing_row(text: String) -> Logical {
+    vec![
+        s(format!("{} ", closing_mark()), closing_style()),
+        s(text, dim()),
+    ]
+}
+
+/// Chars that may pass for the closing mark, by Unicode range, in the current mode. Unicode:
+/// box drawing, block elements (but the full block `█` of a progress bar), geometric
+/// shapes, the dingbat bars and legacy-computing blocks. ASCII: `^` and its lookalikes.
+fn mark_like(c: char) -> bool {
+    if ascii() {
+        matches!(c, '^' | 'ˆ' | '＾' | '‸')
+    } else {
+        matches!(c, '\u{2500}'..='\u{25FF}' | '\u{2758}'..='\u{275A}' | '\u{1FB00}'..='\u{1FBFF}')
+            && c != '█'
+    }
+}
+
+/// T13: a painted row that is not chela-tui's own never starts with a char like the mark,
+/// whatever the text and wherever it wrapped. Leading chars that some terminal may draw as
+/// nothing (anything but the approval card's allowlist: format, prepend, marks) are looked
+/// through. A `\` goes in front; a full row is wrapped one cluster earlier.
+pub fn fence_row(mut row: Line<'static>, width: u16) -> Vec<Line<'static>> {
+    let mut chars = row.spans.iter().flat_map(|s| s.content.chars());
+    let drawn = chars.find(|&c| mark_like(c) || crate::thai_words::spacing_char(c));
+    let first = row.spans.iter_mut().find(|s| !s.content.is_empty());
+    let Some(first) = first.filter(|_| drawn.is_some_and(mark_like)) else {
+        return vec![row];
+    };
+    if first.style.sub_modifier.contains(Modifier::HIDDEN) {
+        return vec![row];
+    }
+    first.content = format!("\\{}", first.content).into();
+    let mut rows = crate::wrap::wrap(&row.spans, width).into_iter();
+    let head = rows.next().unwrap_or_default();
+    // Only a 2-cell mark on a 2-cell terminal leaves no room after the `\`; no row fits there.
+    let fence = head.width() > 1;
+    let rest = rows.flat_map(|r| if fence { fence_row(r, width) } else { vec![r] });
+    std::iter::once(head).chain(rest).collect()
+}
 
 /// How long with no event but `heartbeat` before AC-649-M's stuck card shows.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -157,8 +227,8 @@ pub struct Live {
     /// `last_collapsed_diff` are never both set: ctrl+o opens the most recent one.
     pub last_output: Option<Vec<Logical>>,
     /// Open tool calls, call id to tool name, so a result is read as its own tool's shape.
-    /// Bounded: an entry leaves with its result, and the map is emptied at `TOOL_NAMES`.
-    tool_names: HashMap<String, String>,
+    /// Bounded: an entry leaves with its result, and at `TOOL_NAMES` the oldest one is dropped.
+    tool_names: Vec<(String, String)>,
     /// #454: running sub-agents, call id to sub-agent type (`subagent_start` to `subagent_end`).
     pub agents: HashMap<String, String>,
     /// #457: `process_end.exit_code` and the last `error.code`, for the closing hint.
@@ -195,10 +265,17 @@ pub struct Live {
     /// start order; and the warning row for `process_start`'s allow-all or unconfined override.
     pub agent_defs: Vec<Listed>,
     pub agent_runs: Vec<AgentRun>,
+    /// 514-9: the runs dropped from `agent_runs` for its bound, so the cut has a sign.
+    runs_dropped: usize,
+    /// The skill the last `tool_call` named, for `skill_loaded` to not repeat its row.
+    called_skill: Option<String>,
     pub unconfined: &'static str,
     /// chela#465: `process_start.sandbox` names a confining preset (given, configured or chela's
     /// terminal-chat default), so the closing hint must not suggest `--sandbox`.
     pub sandboxed: bool,
+    /// The sandbox chela chose by default could not start (`bash_unavailable` says so), so
+    /// `--sandbox workspace-write` is not a way out.
+    pub sandbox_failed: bool,
     pub work: crate::ledger::Reads, // #469: the work panel's Tasks and MCP tabs
 }
 
@@ -313,13 +390,47 @@ pub fn row_of(v: &Value, key: &str) -> String {
 /// each, of at most 200 and 24 characters, empty when absent.
 fn start_list(v: &Value, key: &str) -> Vec<Listed> {
     let entries = v.get(key).and_then(Value::as_array);
-    let named = entries.into_iter().flatten().take(200).filter_map(|e| {
-        let name = e.get("name")?.as_str()?;
-        let cut = |key: &str, n: usize| row_of(e, key).chars().take(n).collect::<String>();
-        let entry = (name.to_string(), cut("description", 200), cut("source", 24));
-        crate::slash::plain_name(name).then_some(entry)
-    });
+    let named = entries
+        .into_iter()
+        .flatten()
+        .take(START_LIST)
+        .filter_map(|e| {
+            let name = e.get("name")?.as_str()?;
+            let cut = |key: &str, n: usize| row_of(e, key).chars().take(n).collect::<String>();
+            let entry = (name.to_string(), cut("description", 200), cut("source", 24));
+            crate::slash::plain_name(name).then_some(entry)
+        });
     named.collect()
+}
+
+/// One line of output as kept: a line of any length never makes a row of any length.
+fn bound(line: &str) -> String {
+    let mut chars = line.chars();
+    let head: String = chars.by_ref().take(ROW_CHARS).collect();
+    format!("{head}{}", if chars.next().is_some() { "…" } else { "" })
+}
+
+/// #456: the rows of a long output kept for ctrl+o. Head-first, but the last `tail` lines (the
+/// stderr block) keep a share of the budget, so a long stdout never cuts it off whole; a sign
+/// of what was left out stands at each cut, with its own count.
+fn kept_rows(lines: &[String], tail: usize, style: Style) -> Vec<Logical> {
+    let row = |l: &String| vec![s(format!("    {l}"), style)];
+    let (n, head) = (lines.len(), lines.len().saturating_sub(tail));
+    let (head_kept, tail_kept) = if n <= OUTPUT_ROWS {
+        (head, tail)
+    } else {
+        let head_kept = head.min(OUTPUT_ROWS - tail.min(OUTPUT_ROWS / 4));
+        (head_kept, tail.min(OUTPUT_ROWS - head_kept))
+    };
+    let sign = |hidden: usize| {
+        let more = format!("    {} {hidden} more lines not shown", glyph("…", "..."));
+        (hidden > 0).then(|| vec![s(more, style)])
+    };
+    let mut rows: Vec<Logical> = lines[..head_kept].iter().map(row).collect();
+    rows.extend(sign(head - head_kept));
+    rows.extend(lines[head..head + tail_kept].iter().map(row));
+    rows.extend(sign(tail - tail_kept));
+    rows
 }
 
 /// A number drawn only when it is a sane amount: a row never grows by hundreds of digits.
@@ -332,10 +443,22 @@ pub fn cut(text: String) -> String {
     text.chars().take(64).collect()
 }
 
+/// 514-6: a run's id as kept: the id itself up to 64 chars; a longer one is cut to 55 and ends
+/// in a hash of the whole, so two long ids that share a start are two runs.
+fn run_id(id: String) -> String {
+    if id.chars().count() <= 64 {
+        return id;
+    }
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&id, &mut hash);
+    let head: String = id.chars().take(55).collect();
+    format!("{head}~{:08x}", std::hash::Hasher::finish(&hash) as u32)
+}
+
 /// #468: a `subagent_progress` or a `subagent_end` (`ended`) for a run that is still
 /// running; any other is ignored. Of the ended runs the last 20 are kept.
 fn agent_run_update(live: &mut Live, v: &Value, ended: bool) {
-    let id = cut(str_of(v, "call_id"));
+    let id = run_id(str_of(v, "call_id"));
     let running = |r: &&mut AgentRun| r.running && r.call_id == id;
     let Some(run) = live.agent_runs.iter_mut().find(running) else {
         return;
@@ -552,7 +675,7 @@ pub(crate) fn approval_transcript_hidden(tool: &str, action: &str, hidden: usize
     let mut out = vec![vec![
         s(
             format!("{} approval requested ", glyph("◆", "*")),
-            fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            own(fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         ),
         s(
             format!(
@@ -643,15 +766,19 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.skills = start_list(&v, "skills");
             live.agent_defs = start_list(&v, "agents");
             live.agent_runs.clear();
+            (live.runs_dropped, live.called_skill, live.sandbox_failed) = (0, None, false);
             live.sandboxed = matches!(v["sandbox"].as_str(), Some("read-only" | "workspace-write"));
             // #468: what the resolved policy does with commands (README, `process_start`).
             let open = v["bash_override"] == true && v["confinement_active"] != true;
             live.unconfined = match (v["policy"] == "allow-all", open) {
+                (true, true) => {
+                    "no approval and unconfined: policy allow-all, and a policy override"
+                }
                 (true, _) => "no approval: policy allow-all runs commands unasked",
                 (_, true) => "unconfined: commands may run, by a policy override",
                 _ => "",
             };
-            vec![vec![
+            let mut rows = vec![vec![
                 s(
                     format!("{} chela ", glyph("❯", ">")),
                     fg(Color::Cyan).add_modifier(Modifier::BOLD),
@@ -665,7 +792,21 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     ),
                     dim(),
                 ),
-            ]]
+            ]];
+            // 507-8: `start_list` reads 200 of each; a longer list says so.
+            for (key, what) in [("skills", "skills"), ("agents", "agents")] {
+                match v[key].as_array().map_or(0, Vec::len) {
+                    n if n > START_LIST => {
+                        let more = format!(
+                            "  {} only the first {START_LIST} of {n} {what} are listed",
+                            glyph("…", "...")
+                        );
+                        rows.push(vec![s(more, dim())]);
+                    }
+                    _ => {}
+                }
+            }
+            rows
         }
         "turn_start" => {
             live.busy = true;
@@ -698,13 +839,16 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             let name = str_of(&v, "name");
             live.tool = Some((name.clone(), Instant::now()));
             live.task_tools += 1;
+            let id = str_of(&v, "id");
+            live.tool_names.retain(|(open, _)| *open != id);
             if live.tool_names.len() >= TOOL_NAMES {
-                live.tool_names.clear();
+                live.tool_names.remove(0);
             }
-            live.tool_names.insert(str_of(&v, "id"), name.clone());
+            live.tool_names.push((id, name.clone()));
             let summary = tool_summary(&name, v.get("input"));
+            live.called_skill = (name == "skill").then(|| summary.clone());
             vec![vec![
-                s(format!("{} ", glyph("●", "*")), fg(Color::Green)),
+                s(format!("{} ", glyph("●", "*")), own(fg(Color::Green))),
                 s(name, bold()),
                 s(format!(" {summary}"), dim()),
             ]]
@@ -714,8 +858,12 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             let is_error = v.get("is_error").and_then(Value::as_bool) == Some(true);
             // The shapes below belong to one tool each; a result with no known call, or
             // from any other tool, is drawn as sent.
-            let tool = live.tool_names.remove(&str_of(&v, "id"));
-            let tool = tool.as_deref().unwrap_or("");
+            let id = str_of(&v, "id");
+            let at = live.tool_names.iter().position(|(open, _)| *open == id);
+            let tool = at
+                .map(|at| live.tool_names.remove(at).1)
+                .unwrap_or_default();
+            let tool = tool.as_str();
             let doc = json_doc(v.get("output"));
             let style = if is_error { fg(Color::Red) } else { dim() };
             // The `agent` tool answers with a JSON round report: say what it started.
@@ -726,10 +874,13 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     glyph("⎿", "L"),
                     spawned.len()
                 );
-                for key in ["refused", "proposed"] {
+                for (key, said) in [
+                    ("refused", "refused"),
+                    ("proposed", "proposed, not started"),
+                ] {
                     match doc[key].as_array().map_or(0, Vec::len) {
                         0 => {}
-                        n => text.push_str(&format!(", {n} {key}")),
+                        n => text.push_str(&format!(", {n} {said}")),
                     }
                 }
                 return vec![vec![s(text, style)]];
@@ -741,19 +892,30 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 let part = |key: &str| {
                     let text = Some(str_of(&doc, key)).filter(|t| !t.trim().is_empty());
                     let text = text.unwrap_or_default();
-                    text.lines().map(str::to_string).collect::<Vec<_>>()
+                    text.lines().map(bound).collect::<Vec<_>>()
                 };
-                let (mut rows, err) = (part("stdout"), part("stderr"));
-                if !rows.is_empty() && !err.is_empty() {
-                    rows.push("stderr:".to_string());
+                let (mut rows, mut err) = (part("stdout"), part("stderr"));
+                // The stderr rows always say so: after a `stderr:` row, or in the first row
+                // when stdout printed nothing.
+                let tail = err.len() + usize::from(!rows.is_empty() && !err.is_empty());
+                match (rows.is_empty(), err.first_mut()) {
+                    (false, Some(_)) => rows.push("stderr:".to_string()),
+                    (true, Some(first)) => *first = format!("stderr: {first}"),
+                    _ => {}
                 }
                 rows.extend(err);
                 if rows.is_empty() {
                     rows.push("(no output)".to_string());
                 }
                 // How the command ended, when the envelope says (absent on a clean exit).
-                let code = Some(row_of(&doc, "returnCodeInterpretation")).filter(|c| !c.is_empty());
-                (rows, code.map_or(String::new(), |c| format!(" · {c}")))
+                let code = Some(cut(row_of(&doc, "returnCodeInterpretation")));
+                let code =
+                    code.filter(|c| !c.is_empty())
+                        .map(|c| match c.strip_prefix("exit_code:") {
+                            Some(n) => format!(" · exit code {n}"),
+                            None => format!(" · {c}"),
+                        });
+                (rows, tail, code.unwrap_or_default())
             });
             let out = str_of(&v, "output");
             if envelope.is_none() && !is_error && (width as usize) < 100 && looks_like_diff(&out) {
@@ -768,24 +930,13 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     dim(),
                 )]]
             } else {
-                let (lines, code) = envelope
-                    .unwrap_or_else(|| (out.lines().map(str::to_string).collect(), String::new()));
+                let (lines, tail, code) = envelope
+                    .unwrap_or_else(|| (out.lines().map(bound).collect(), 0, String::new()));
                 let first = lines.first().cloned().unwrap_or_default();
                 let n = lines.len();
                 let more = if n > 1 {
                     // #456: kept (already sanitized and scrubbed by `str_of`) for ctrl+o.
-                    let mut rows: Vec<Logical> = (lines.iter().take(OUTPUT_ROWS))
-                        .map(|l| vec![s(format!("    {l}"), style)])
-                        .collect();
-                    if n > OUTPUT_ROWS {
-                        let cut = format!(
-                            "    {} {} more lines not shown",
-                            glyph("…", "..."),
-                            n - OUTPUT_ROWS
-                        );
-                        rows.push(vec![s(cut, style)]);
-                    }
-                    live.last_output = Some(rows);
+                    live.last_output = Some(kept_rows(&lines, tail, style));
                     live.last_collapsed_diff = None;
                     format!("  (+{} lines · ctrl+o)", n - 1)
                 } else {
@@ -805,7 +956,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             let mut spans = vec![
                 s(
                     format!("{} blocked ", glyph("■", "#")),
-                    fg(Color::Red).add_modifier(Modifier::BOLD),
+                    own(fg(Color::Red).add_modifier(Modifier::BOLD)),
                 ),
                 s(
                     format!(
@@ -981,7 +1132,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     "──── {} compacted {before} → {after} ({pct:.0}%) ────",
                     glyph("⟲", "~")
                 ),
-                fg(Color::Cyan),
+                own(fg(Color::Cyan)),
             )]]
         }
         // chela#844 W3-2 round 2 (I2): the manual /compact outcomes that emit no
@@ -1013,10 +1164,10 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             } else {
                 format!("{base} — {reason}")
             };
-            vec![vec![s(
-                format!("──── {} /compact: {label} ────", glyph("⟲", "~")),
-                fg(Color::Cyan),
-            )]]
+            vec![vec![
+                s(format!("──── {} ", glyph("⟲", "~")), own(fg(Color::Cyan))),
+                s(format!("/compact: {label} ────"), fg(Color::Cyan)),
+            ]]
         }
         "turn_end" => {
             live.busy = false;
@@ -1042,11 +1193,10 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 "context_exhausted" | "interrupted" => (glyph("▲", "!"), Color::Yellow),
                 _ => (glyph("✗", "X"), Color::Red),
             };
+            let style = fg(color).add_modifier(Modifier::BOLD);
             vec![vec![
-                s(
-                    format!("{gl} {reason}"),
-                    fg(color).add_modifier(Modifier::BOLD),
-                ),
+                s(format!("{gl} "), own(style)),
+                s(reason, style),
                 s(
                     format!("  · turn {} · session {}", live.turn, live.session_cost()),
                     dim(),
@@ -1070,7 +1220,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         "subagent_start" => {
             let kind = row_of(&v, "subagent_type");
             live.agents.insert(str_of(&v, "call_id"), kind.clone());
-            let id = cut(str_of(&v, "call_id"));
+            let id = run_id(str_of(&v, "call_id"));
             let repeat = live.agent_runs.iter().any(|r| r.running && r.call_id == id);
             live.agent_runs.extend((!repeat).then(|| AgentRun {
                 call_id: id,
@@ -1083,14 +1233,26 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             }));
             let over = live.agent_runs.len().saturating_sub(200);
             live.agent_runs.drain(..over); // bounded, whatever the stream sends
-            vec![vec![s(
+            let mut rows = vec![vec![s(
                 format!(
                     "  {} agent {kind} started · {}",
                     glyph("▸", ">"),
                     row_of(&v, "model")
                 ),
                 dim(),
-            )]]
+            )]];
+            // 514-9: the panel lists 200 runs; the first cut says so, then every 100th.
+            let before = live.runs_dropped;
+            live.runs_dropped += over;
+            if over > 0 && (before == 0 || before / 100 != live.runs_dropped / 100) {
+                let n = live.runs_dropped;
+                let said = format!(
+                    "  {} the panel lists 200 agents: {n} older not shown",
+                    glyph("…", "...")
+                );
+                rows.push(vec![s(said, dim())]);
+            }
+            rows
         }
         "subagent_end" => {
             agent_run_update(live, &v, true);
@@ -1115,17 +1277,29 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             // An empty `to` names no model: the footer keeps the one it has.
             let to = row_of(&v, "to");
             if !to.is_empty() {
-                live.model = to.clone();
+                live.model.clone_from(&to);
             }
-            vec![vec![s(
-                format!("  model {} → {to}", row_of(&v, "from")),
-                dim(),
-            )]]
+            let named = |m: String| {
+                if m.is_empty() {
+                    "(none named)".to_string()
+                } else {
+                    m
+                }
+            };
+            let from = named(row_of(&v, "from"));
+            vec![vec![s(format!("  model {from} → {}", named(to)), dim())]]
         }
-        "skill_loaded" => vec![vec![s(
-            format!("{} skill {}", glyph("●", "*"), row_of(&v, "name")),
-            dim(),
-        )]],
+        // The row of the `skill` call that loaded it already names it: not drawn twice.
+        "skill_loaded" => match row_of(&v, "name") {
+            name if live.called_skill.as_ref() == Some(&name) => {
+                live.called_skill = None;
+                vec![]
+            }
+            name => vec![vec![
+                s(format!("{} skill ", glyph("●", "*")), own(dim())),
+                s(name, dim()),
+            ]],
+        },
         "task_end" => {
             let added = close_marks_partial(live, &v, "cost_usd", live.task_counted);
             let process = live.process_counted;
@@ -1151,7 +1325,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             vec![vec![
                 s(
                     format!("══ task {bucket} "),
-                    fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    own(fg(Color::Cyan).add_modifier(Modifier::BOLD)),
                 ),
                 s(
                     format!(
@@ -1171,6 +1345,9 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 (glyph("✗", "X"), Color::Red)
             };
             live.last_error_code = str_of(&v, "code");
+            let (code, text) = (&live.last_error_code, str_of(&v, "message"));
+            live.sandbox_failed |=
+                code == "bash_unavailable" && text.contains("Could not start the sandbox");
             vec![vec![s(
                 format!("{mark} {} · {}", str_of(&v, "code"), str_of(&v, "message")),
                 fg(colour),
@@ -1194,20 +1371,22 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     "{} input rejected · {count} line(s), {bytes} byte(s) dropped since seq {since_seq}",
                     glyph("■", "#")
                 ),
-                fg(Color::Red),
+                own(fg(Color::Red)),
             )]]
         }
         "attach_rejected" => {
             let count = v.get("count").and_then(Value::as_u64).unwrap_or(0);
             let epoch = v.get("epoch").and_then(Value::as_u64).unwrap_or(0);
-            vec![vec![s(
-                format!(
-                    "{} reattach rejected · {} ({count}x, epoch {epoch})",
-                    glyph("■", "#"),
-                    str_of(&v, "reason")
+            vec![vec![
+                s(format!("{} ", glyph("■", "#")), own(fg(Color::Red))),
+                s(
+                    format!(
+                        "reattach rejected · {} ({count}x, epoch {epoch})",
+                        str_of(&v, "reason")
+                    ),
+                    fg(Color::Red),
                 ),
-                fg(Color::Red),
-            )]]
+            ]]
         }
         other => vec![vec![s(format!("[{}]", first_line(other)), dim())]],
     }
@@ -2373,7 +2552,7 @@ mod tests {
             "interrupted":false,"returnCodeInterpretation":"exit_code:2\nsecond",
             "sandboxStatus":{"enabled":true}});
         let (row, colour, kept) = bash(both, true);
-        assert_eq!(row, "  ⎿  out 1  (+4 lines · ctrl+o) · exit_code:2");
+        assert_eq!(row, "  ⎿  out 1  (+4 lines · ctrl+o) · exit code 2");
         assert_eq!(colour, Some(Color::Red));
         assert_eq!(kept, "    out 1|    out 2|    stderr:|    boom|    more");
         // A control character and a credential shape through either stream never reach the row.
@@ -2389,8 +2568,9 @@ mod tests {
         assert_eq!((row.as_str(), kept.as_str()), ("  ⎿  only", ""));
         let err_only = serde_json::json!({"stdout":"","stderr":"boom\nmore\n"});
         let (row, _, kept) = bash(err_only, false);
-        assert_eq!(row, "  ⎿  boom  (+1 lines · ctrl+o)");
-        assert_eq!(kept, "    boom|    more");
+        // T4: stderr alone is still named as stderr.
+        assert_eq!(row, "  ⎿  stderr: boom  (+1 lines · ctrl+o)");
+        assert_eq!(kept, "    stderr: boom|    more");
         for empty in [
             serde_json::json!({"stdout":"","stderr":"","returnCodeInterpretation":null}),
             serde_json::json!({"stdout":"\n"}),
@@ -2449,7 +2629,16 @@ mod tests {
             let call = serde_json::json!({"type":"tool_call","id":i.to_string(),"name":"bash","input":"{}"});
             apply(&call.to_string(), &mut live, 200);
         }
-        assert_eq!(live.tool_names.len(), 1);
+        // T5/T6: at the bound the oldest id is dropped, the newest are kept.
+        assert_eq!(live.tool_names.len(), TOOL_NAMES);
+        assert_eq!(live.tool_names[0].0, "1");
+        assert_eq!(live.tool_names[TOOL_NAMES - 1].0, TOOL_NAMES.to_string());
+        let start = r#"{"type":"process_start","model":"m"}"#;
+        apply(start, &mut live, 200);
+        assert!(
+            live.tool_names.is_empty(),
+            "a new start forgets the open calls"
+        );
         // A stray `skill` or `subagent_type` field names no other tool's call.
         let stray = serde_json::json!({"type":"tool_call","id":"s","name":"bash",
             "input":{"command":"ls","skill":"x","subagent_type":"y"}});
@@ -2471,7 +2660,10 @@ mod tests {
         let mixed = serde_json::json!({"round_id":"r","spawned":[{},{}],"refused":[{"why":"x"}],
             "proposed":[{},{},{}]});
         let row = result(mixed, true);
-        assert_eq!(plain(&row), "  ⎿  2 helpers started, 1 refused, 3 proposed");
+        assert_eq!(
+            plain(&row),
+            "  ⎿  2 helpers started, 1 refused, 3 proposed, not started"
+        );
         assert_eq!(row[0][0].style.fg, Some(Color::Red));
         let none = serde_json::json!({"spawned":[],"refused":[{},{}],"proposed":[]});
         assert_eq!(
@@ -2534,7 +2726,7 @@ mod tests {
             &mut live,
         );
         assert_eq!(live.model, "next");
-        let hint = closing_hint(Some(2), "", &live.model, false).unwrap();
+        let hint = closing_hint(Some(2), "", &live.model, (false, false)).unwrap();
         assert!(
             !hint.contains('\n') && hint.contains("--model next "),
             "{hint}"
@@ -2564,7 +2756,7 @@ mod tests {
     /// #457 V17: exit codes 2, 3 and 4 and an auth error have a next step; others do not.
     #[test]
     fn closing_hint_names_the_next_step_for_known_exits() {
-        let hint = |exit, code, model| closing_hint(exit, code, model, false);
+        let hint = |exit, code, model| closing_hint(exit, code, model, (false, false));
         let policy = "denied by policy. Start again with: chela-tui";
         for model in ["prov/m-1", "a.b_c:d/e@f+g-1", "X"] {
             assert_eq!(
@@ -2590,7 +2782,7 @@ mod tests {
             );
         }
         // The session already had --sandbox: no command that would be denied again.
-        let boxed = closing_hint(Some(2), "", "m", true).unwrap();
+        let boxed = closing_hint(Some(2), "", "m", (true, false)).unwrap();
         assert!(
             boxed.starts_with("denied by policy") && boxed.contains("/help"),
             "{boxed}"
@@ -2603,7 +2795,10 @@ mod tests {
             hint(Some(4), "", "m").unwrap(),
             "context is full. Start a new session, and use /compact earlier next time"
         );
-        assert_eq!(closing_hint(Some(4), "", "m", true), hint(Some(4), "", "m"));
+        assert_eq!(
+            closing_hint(Some(4), "", "m", (true, false)),
+            hint(Some(4), "", "m")
+        );
         // Nothing here promises a resume of the closed session.
         for exit in [2, 3, 4] {
             let text = hint(Some(exit), "", "m").unwrap();
@@ -3202,7 +3397,9 @@ mod tests {
         line(&progress.to_string(), &mut live);
         let run = &live.agent_runs[0];
         let cut = "x".repeat(64);
-        assert_eq!((&run.call_id, &run.kind, &run.model), (&cut, &cut, &cut));
+        let id = run_id(long.clone());
+        assert_eq!((&run.call_id, &run.kind, &run.model), (&id, &cut, &cut));
+        assert_eq!(id.chars().count(), 64);
         assert_eq!(run.work, format!("2 tools · {cut}"));
         let end = serde_json::json!({"type": "subagent_end", "call_id": long, "status": long});
         line(&end.to_string(), &mut live);
@@ -3219,7 +3416,10 @@ mod tests {
             line(&end.to_string(), &mut live);
             let run = &live.agent_runs[0];
             let cut: String = long.chars().take(64).collect();
-            assert_eq!((&run.call_id, &run.kind, &run.model), (&cut, &cut, &cut));
+            assert_eq!(
+                (&run.call_id, &run.kind, &run.model),
+                (&run_id(long.clone()), &cut, &cut)
+            );
             assert_eq!((run.running, &run.state), (false, &cut), "{wide}");
         }
         // Ended, so the same id may start again, once.
@@ -3239,6 +3439,11 @@ mod tests {
             (
                 r#""policy":"allow-all","confinement_active":true,"bash_override":true"#,
                 all,
+            ),
+            // 514-14: both facts are said, not only the allow-all one.
+            (
+                r#""policy":"allow-all","confinement_active":false,"bash_override":true"#,
+                "no approval and unconfined: policy allow-all, and a policy override",
             ),
             (
                 r#""policy":"headless","confinement_active":false,"bash_override":true"#,
@@ -3264,5 +3469,263 @@ mod tests {
             );
             assert_eq!(live.unconfined, want, "{fields}");
         }
+    }
+
+    /// T3: a long stdout never cuts the stderr block off whole; the sign stands at the cut, and
+    /// no kept row is longer than `ROW_CHARS`.
+    #[test]
+    fn kept_output_keeps_room_for_stderr_and_bounds_each_line() {
+        let _guard = display_test_lock();
+        let out: Vec<String> = (0..500).map(|i| format!("out {i}")).collect();
+        let doc = serde_json::json!({"stdout":out.join("\n"),"stderr":"bad 1\nbad 2\n"});
+        let mut live = Live::default();
+        run_tool(&mut live, "bash", doc, false, 200);
+        let kept: Vec<String> = live
+            .last_output
+            .take()
+            .expect("kept")
+            .iter()
+            .map(|r| plain(std::slice::from_ref(r)))
+            .collect();
+        assert_eq!(kept.len(), OUTPUT_ROWS + 1, "{}", kept.len());
+        let cut = kept
+            .iter()
+            .position(|r| r.contains("more lines not shown"))
+            .expect("sign");
+        assert_eq!(kept[cut], "    … 303 more lines not shown");
+        assert_eq!(kept[cut - 1], format!("    out {}", cut - 1));
+        assert_eq!(&kept[cut + 1..], ["    stderr:", "    bad 1", "    bad 2"]);
+        // A stderr longer than its share is cut at the end, and says so there.
+        let err: Vec<String> = (0..300).map(|i| format!("bad {i}")).collect();
+        let doc = serde_json::json!({"stdout":out.join("\n"),"stderr":err.join("\n")});
+        run_tool(&mut live, "bash", doc, false, 200);
+        let kept: Vec<String> = live
+            .last_output
+            .take()
+            .expect("kept")
+            .iter()
+            .map(|r| plain(std::slice::from_ref(r)))
+            .collect();
+        assert_eq!(kept.len(), OUTPUT_ROWS + 2);
+        let at = kept
+            .iter()
+            .position(|r| r == "    stderr:")
+            .expect("stderr");
+        assert_eq!(
+            kept[at - 2..=at + 1],
+            [
+                "    out 149",
+                "    … 350 more lines not shown",
+                "    stderr:",
+                "    bad 0"
+            ]
+        );
+        assert_eq!(kept[kept.len() - 1], "    … 251 more lines not shown");
+        // A line of any length is a bounded row, in the summary row and in the kept ones.
+        let long = "y".repeat(5000);
+        let doc =
+            serde_json::json!({"stdout":format!("{long}\n{long}"),"returnCodeInterpretation":long});
+        let row = plain(&run_tool(&mut live, "bash", doc, false, 200));
+        let kept = plain(&live.last_output.take().expect("kept"));
+        assert!(row.chars().count() < 1200, "{}", row.chars().count());
+        assert!(row.ends_with(&format!(" · {}", "y".repeat(64))));
+        assert_eq!(kept.chars().count(), 2 * (4 + ROW_CHARS + 1));
+    }
+
+    /// T7: a `model_switch` that names no model has no dangling arrow.
+    #[test]
+    fn model_switch_names_what_is_missing() {
+        let mut live = Live::default();
+        let row = line(r#"{"type":"model_switch","from":"a","to":""}"#, &mut live);
+        assert_eq!(plain(&row), "  model a → (none named)");
+        let row = line(r#"{"type":"model_switch","to":"b"}"#, &mut live);
+        assert_eq!(plain(&row), "  model (none named) → b");
+    }
+
+    /// T9: the load of a skill the `skill` call just named is not a second row; any other is.
+    #[test]
+    fn a_skill_is_drawn_once() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        let call = r#"{"type":"tool_call","id":"1","name":"skill","input":{"skill":"hello"}}"#;
+        assert_eq!(plain(&line(call, &mut live)), "● skill hello");
+        let loaded = r#"{"type":"skill_loaded","name":"hello"}"#;
+        assert!(line(loaded, &mut live).is_empty());
+        assert_eq!(
+            plain(&line(loaded, &mut live)),
+            "● skill hello",
+            "the call is used up"
+        );
+        line(call, &mut live);
+        let other = r#"{"type":"skill_loaded","name":"other"}"#;
+        assert_eq!(plain(&line(other, &mut live)), "● skill other");
+        assert!(
+            line(loaded, &mut live).is_empty(),
+            "only its own load uses the call"
+        );
+        line(call, &mut live);
+        line(
+            r#"{"type":"tool_call","id":"2","name":"bash","input":"{}"}"#,
+            &mut live,
+        );
+        assert_eq!(
+            plain(&line(loaded, &mut live)),
+            "● skill hello",
+            "a later call clears it"
+        );
+    }
+
+    /// 571-a: after the default sandbox could not start, the hint does not send the user to
+    /// `--sandbox workspace-write`; only chela's own notice for it counts.
+    #[test]
+    fn closing_hint_follows_a_sandbox_that_could_not_start() {
+        let mut live = Live::default();
+        let notice = |live: &mut Live, code: &str, text: &str| {
+            let event =
+                serde_json::json!({"type":"error","code":code,"fatal":false,"message":text});
+            line(&event.to_string(), live);
+        };
+        notice(
+            &mut live,
+            "sandbox_default",
+            "Could not start the sandbox: x",
+        );
+        notice(
+            &mut live,
+            "provider_error",
+            "Could not start the sandbox: x",
+        );
+        notice(&mut live, "bash_unavailable", "Commands are off.");
+        assert!(!live.sandbox_failed);
+        notice(
+            &mut live,
+            "bash_unavailable",
+            "Commands are off. Could not start the sandbox: no namespaces",
+        );
+        assert!(live.sandbox_failed);
+        let hint = closing_hint(Some(2), "", "m", (false, live.sandbox_failed)).unwrap();
+        assert_eq!(hint, "denied by policy, and the sandbox could not start here — the other restart option is --policy allow-all (see /help)");
+        line(r#"{"type":"process_start"}"#, &mut live);
+        assert!(
+            !live.sandbox_failed,
+            "a new chela starts with no failed sandbox"
+        );
+        // The other restart option is named, in a session that ran in a sandbox as well.
+        let hint = closing_hint(Some(2), "", "m", (true, false)).unwrap();
+        assert!(hint.ends_with("--policy allow-all (see /help)"), "{hint}");
+        // A model token of any length is not pasted into the command.
+        let long = "m".repeat(65);
+        let hint = closing_hint(Some(2), "", &long, (false, false)).unwrap();
+        assert!(!hint.contains("--model"), "{hint}");
+    }
+
+    /// T13: model text keeps every mark-like char as written; only the painter fences a row
+    /// start (`fence_row`, pinned in main.rs).
+    #[test]
+    fn model_text_keeps_its_carets() {
+        let _guard = display_test_lock();
+        for ascii in [false, true] {
+            set_ascii(ascii);
+            let row = closing_row("denied by policy".into());
+            assert_eq!(
+                plain(&[row]),
+                format!("{} denied by policy", closing_mark())
+            );
+            let said = r#"{"type":"message","text":"git reset HEAD^; 2^10; ^abc$ ▍"}"#;
+            let shown = plain(&line(said, &mut Live::default())[..1]);
+            assert_eq!(shown, "git reset HEAD^; 2^10; ^abc$ ▍");
+        }
+        set_ascii(false);
+    }
+
+    /// 507-8: a `process_start` that lists more than 200 skills or agents says it read 200.
+    #[test]
+    fn a_cut_skill_list_says_so() {
+        let _guard = display_test_lock();
+        let skills = |n: usize| {
+            (0..n)
+                .map(|i| serde_json::json!({"name":format!("s{i}")}))
+                .collect::<Vec<_>>()
+        };
+        for (n, rows) in [(200, 1), (201, 2)] {
+            let start = serde_json::json!({"type":"process_start","skills":skills(n)});
+            let shown = line(&start.to_string(), &mut Live::default());
+            assert_eq!(shown.len(), rows, "{n}");
+        }
+        let start =
+            serde_json::json!({"type":"process_start","skills":skills(250),"agents":skills(201)});
+        let shown = line(&start.to_string(), &mut Live::default());
+        assert_eq!(
+            plain(&shown[1..2]),
+            "  … only the first 200 of 250 skills are listed"
+        );
+        assert_eq!(
+            plain(&shown[2..]),
+            "  … only the first 200 of 201 agents are listed"
+        );
+    }
+
+    /// 514-6: two long ids that share their first 64 chars are two runs, each ended by its own.
+    #[test]
+    fn long_ids_with_one_start_are_separate_runs() {
+        let _guard = display_test_lock();
+        let (a, b) = (
+            format!("{}a", "p".repeat(80)),
+            format!("{}b", "p".repeat(80)),
+        );
+        let mut live = Live::default();
+        for id in [&a, &b] {
+            let start =
+                serde_json::json!({"type":"subagent_start","call_id":id,"subagent_type":"t"});
+            line(&start.to_string(), &mut live);
+        }
+        assert_eq!(live.agent_runs.len(), 2);
+        assert!(live
+            .agent_runs
+            .iter()
+            .all(|r| r.call_id.chars().count() == 64));
+        let end = serde_json::json!({"type":"subagent_end","call_id":b,"status":"ok"});
+        line(&end.to_string(), &mut live);
+        assert_eq!(
+            live.agent_runs
+                .iter()
+                .map(|r| r.running)
+                .collect::<Vec<_>>(),
+            [true, false]
+        );
+    }
+
+    /// 514-9: the panel's 200 runs are a cut that says so, once, then at every 100th.
+    #[test]
+    fn a_cut_run_list_says_so() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        let mut said = Vec::new();
+        for n in 0..450 {
+            let start = serde_json::json!({"type":"subagent_start","call_id":format!("c{n}"),"subagent_type":"t"});
+            let rows = line(&start.to_string(), &mut live);
+            if rows.len() > 1 {
+                said.push((n, plain(&rows[1..])));
+            }
+        }
+        let want = [(200, 1), (299, 100), (399, 200)];
+        let said: Vec<(usize, String)> = said
+            .into_iter()
+            .map(|(n, t)| {
+                (
+                    n,
+                    t.replace("  … the panel lists 200 agents: ", "")
+                        .replace(" older not shown", ""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            said.iter()
+                .map(|(n, t)| (*n, t.parse::<usize>().unwrap()))
+                .collect::<Vec<_>>(),
+            want,
+            "{said:?}"
+        );
+        assert_eq!(live.agent_runs.len(), 200);
     }
 }
