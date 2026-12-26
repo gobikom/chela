@@ -3254,6 +3254,16 @@ fn password_spans(text: &str, opaque: impl Fn(usize) -> bool) -> (Vec<Span>, usi
     (spans, work)
 }
 
+/// chela#541: [`scrub_one_line`] of `text`, also masking `spans` (ranges of the raw `text`, a
+/// redactor's) placed on the line by origin, so it masks the union of both views. A placed run
+/// that touches a scrub mark joins it as one mark (the earliest span's label, so a caller lists
+/// registered values first); a span that cannot be placed masks the whole line (`unaligned`).
+#[must_use]
+pub fn scrub_one_line_union(text: &str, spans: Vec<Span>) -> String {
+    let line = scrub_one_line(text);
+    replace_spans(&line, spans_by_alignment(text, &line, spans).0)
+}
+
 /// chela#1014: a provider or subprocess diagnostic made safe for one stderr line —
 /// scrubbed, then [`crate::text::sanitize_one_line`], then scrubbed again. The first pass
 /// sees the raw text (a multi-line key, a value holding a control character); the second

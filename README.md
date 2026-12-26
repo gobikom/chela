@@ -1280,15 +1280,16 @@ prints each name and description as one clean, redacted line, as the stream-json
 When a provider error line reads `<provider> returned <status>: <body>` and the body is a JSON
 object with a message (`error.message`, `detail` or `message`), the terminal and the `error`
 event show that message in place of the body (`codex returned 400 Bad Request: <message>`): the
-first 300 characters, then `…` if it is longer. When the cut falls in a mark the redactor
-writes for a credential shape (`[REDACTED:api-key]`), that mark is kept whole, then ` …`, so
+first 300 characters, then `…` if it is longer. When the cut falls in a mark with one of the
+scrub's own labels (`[REDACTED:api-key]`) or `[REDACTED:unaligned]`, that mark is kept whole, then ` …`, so
 the message runs past 300 characters by at most that one mark; any other bracketed text is cut
 like plain text. The message is taken from the line after it was
 redacted, so it shows nothing the whole line did not show. The line is shown whole, as before,
 when the body is not such JSON (plain text, HTML, a body cut short at 64 KiB) or when the
 message's own string is spelled with JSON escapes (`\"`, `\n`, `\u…`). For these error lines
 (a turn error, a sign-in failure, a fatal error, a credit refusal) the terminal shows the same
-text as the `error` event. The text that retry and compaction
+text as the `error` event; a credit refusal masks everything the scrub and the display redaction (registered
+secrets included) each find in the raw message. The text that retry and compaction
 decisions read is the whole body in every case. A line longer than 4,000 characters (a very
 large body) is cut after redaction to its first 3,500 characters, a count of what was left out
 and its last 500 characters, and a provider status with no name (`529`) or an empty body reads

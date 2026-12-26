@@ -1,4 +1,4 @@
-# chela#541 items 1 to 3: the message's own token check, a cut that keeps a marker whole, and render_shortened_error in chela-transport scrub.rs and text.rs.
-# chela-transport measured 11894 after against a cap of 11848, so plus 46: own_token, marker_end_around (scrub labels only), the cut branch and the render_error split with their doc comments.
+# chela#541 items 1 to 3: the message's own token check, a cut that keeps a marker whole, render_shortened_error and the credit line's union of both masks in chela-transport scrub.rs and text.rs.
+# chela-transport measured 11903 after against a cap of 11848, so plus 55: own_token, marker_end_around (scrub labels only), the cut branch, the render_error split and scrub_one_line_union with their doc comments.
 [budgets]
-chela-transport = 46
+chela-transport = 55

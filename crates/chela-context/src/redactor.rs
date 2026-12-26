@@ -1076,6 +1076,13 @@ impl SecretRedactor {
         self.run(Sink::Display, text)
     }
 
+    /// Every span [`Self::redact_for_display`] masks in `text`, registered values first.
+    pub fn display_sink_spans(&self, text: &str) -> Vec<Span> {
+        let mut spans = [self.known_spans(text, true), self.display_spans(text)].concat();
+        spans.extend(self.fold_spans(text, false, None));
+        spans
+    }
+
     /// BUX-3 #1114 item 1: spans of `text` found on its one-level JSON-unescaped view
     /// (known values and credential shapes), mapped back onto `text`. Empty when `text`
     /// holds no `\\`.

@@ -12973,9 +12973,10 @@ fn report_interactive_billing_error(
     class: Option<chela_transport::ErrorClass>,
     redactor: &chela_context::redactor::SecretRedactor,
 ) {
-    // chela#541: the event's own scrub first (as on main), then both sinks show one text.
-    let scrubbed = chela_transport::scrub::scrub_one_line(message);
-    let message = error_message_shown(redactor.redact_for_display(&scrubbed), Some(redactor));
+    // chela#541: one text for both sinks, masking all the scrub and the redaction find in it.
+    let spans = redactor.display_sink_spans(message);
+    let line = chela_transport::scrub::scrub_one_line_union(message, spans);
+    let message = error_message_shown(line, Some(redactor));
     if let Some(renderer) = renderer {
         lock_renderer(renderer).render_shortened_error("credits_exhausted", &message);
     }
@@ -29408,6 +29409,10 @@ mod k8_superset_tests {
         }
     }
 
+    /// Review r1 M1: a generated body whose unterminated `token=\"` the scrub masks to the end
+    /// of the line, which the display redaction alone does not mask that far.
+    const R1_BODY: &str = r#"codex "x" returned 429 Too Many Requests: {"a":"ipsum lorem secretary request request ipsum ipsum request quota lorem error error request request ipsum lorem bXA ipsum request failed token=\"dhkTChR563gJheSi9VjacW4SZP error request 8ZhJ4 see https://docs.example.com error failed quota lorem \\u0041 \u0000 \u2029","detail":"ipsum lorem secretary request request ipsum ipsum request quota lorem error error request request ipsum lorem bXA ipsum request failed token=\"dhkTChR563gJheSi9VjacW4SZP error request 8ZhJ4 see https://docs.example.com error failed quota lorem \\u0041 \u0000 \u2029","detail":"Api-Key: fKSG4LQCJ6tiGFrH3 the xjuwkTHY rate limited the token was rejected lorem request error x9 ghp_g8TtkugTMrnNimnzQsuDgveLypr9uFezBzbF 3HepQXG lorem error ZhMaTLis failed ipsum quota error cPr2 failed lorem"}"#;
+
     /// chela#541 item 2: a text error line shows the error event's text. The turn-error
     /// lines are shortened once (a body whose message reads like another error line), and a
     /// credit refusal is redacted and shortened on both sinks.
@@ -29475,7 +29480,7 @@ mod k8_superset_tests {
         // Review r1 M1: the event's scrub runs before the shortening, as on main: a value it
         // masks to the end of the line (a quote it reads as unterminated) stays masked. The
         // body is a generated one the display redaction alone did not mask that far.
-        let body = r#"codex "x" returned 429 Too Many Requests: {"a":"ipsum lorem secretary request request ipsum ipsum request quota lorem error error request request ipsum lorem bXA ipsum request failed token=\"dhkTChR563gJheSi9VjacW4SZP error request 8ZhJ4 see https://docs.example.com error failed quota lorem \\u0041 \u0000 \u2029","detail":"ipsum lorem secretary request request ipsum ipsum request quota lorem error error request request ipsum lorem bXA ipsum request failed token=\"dhkTChR563gJheSi9VjacW4SZP error request 8ZhJ4 see https://docs.example.com error failed quota lorem \\u0041 \u0000 \u2029","detail":"Api-Key: fKSG4LQCJ6tiGFrH3 the xjuwkTHY rate limited the token was rejected lorem request error x9 ghp_g8TtkugTMrnNimnzQsuDgveLypr9uFezBzbF 3HepQXG lorem error ZhMaTLis failed ipsum quota error cPr2 failed lorem"}"#;
+        let body = R1_BODY;
         let message = format!("credits_exhausted: p/m has no credit left ({body}).");
         let (line, event) = run(&|emitter, renderer| {
             super::report_interactive_billing_error(
@@ -29491,6 +29496,79 @@ mod k8_superset_tests {
                 !shown.contains("fKSG4") && !shown.contains("dhkTC"),
                 "{shown}"
             );
+        }
+    }
+
+    /// Review r2 I1: a credit refusal masks the union of the scrub's and the display
+    /// redaction's views of the raw message. A registered value with a char the scrub's mask
+    /// stops at, a control char inside it, or a token glued before it is masked whole on both
+    /// sinks; scrubbing first alone shows its rest, redacting first alone loses the scrub's
+    /// mask to the end of the line (the `Api-Key` case above).
+    #[test]
+    fn a_credit_refusal_masks_a_registered_value_whole() {
+        let tok = format!("ghp_{}", "R".repeat(36));
+        let cases: Vec<(String, String)> = [
+            ("Hunt3rPass|W0rd99xyz", "password=Hunt3rPass|W0rd99xyz"),
+            (
+                "Hunt3rPass;W0rd99xyz",
+                r#"{"error":{"message":"password=Hunt3rPass;W0rd99xyz"}}"#,
+            ),
+            ("Hunt3rPass&W0rd99xyz", "password=Hunt3rPass&W0rd99xyz"),
+            ("Hunt3rPass@W0rd99xyz", "see https://u:Hunt3rPass@W0rd99xyz"),
+            (
+                "Hunt3rPass%W0rd99xyz",
+                "https://u:{tok}Hunt3rPass%W0rd99xyz",
+            ),
+            ("Hunt3rPass\rW0rd99xyz", "password=Hunt3rPass\rW0rd99xyz"),
+            ("Hunt3rPass\tW0rd99xyz", "password=Hunt3rPass\tW0rd99xyz"),
+            (
+                "Hunt3rPass\x1b[31mW0rd99xyz",
+                "secret: Hunt3rPass\x1b[31mW0rd99xyz",
+            ),
+            ("Hunt3rPass%W0rd99xyz", "secret: {tok}Hunt3rPass%W0rd99xyz"),
+            ("Hunt3rPass|W0rd99xyz", "password=Hunt3rPass|W0rd99xyz {r1}"),
+        ]
+        .iter()
+        .map(|(v, body)| {
+            (
+                v.to_string(),
+                body.replace("{tok}", &tok).replace("{r1}", R1_BODY),
+            )
+        })
+        .collect();
+        for (value, body) in cases {
+            let redactor = SecretRedactor::new(&std::collections::HashMap::from([(
+                "DB_PASS".to_string(),
+                value.clone(),
+            )]));
+            let renderer = super::text_renderer_for(super::OutputFormat::Text, None, &redactor)
+                .expect("text mode builds a renderer");
+            renderer.lock().expect("lock").pin_display_for_tests(400);
+            renderer.lock().expect("lock").record_lines();
+            let message = format!("credits_exhausted: p/m has no credit left (codex returned 402 Payment Required: {body}).");
+            let event = wire_message(|emitter| {
+                super::report_interactive_billing_error(
+                    emitter,
+                    Some(&renderer),
+                    &message,
+                    None,
+                    &redactor,
+                );
+            });
+            let line = renderer
+                .lock()
+                .expect("lock")
+                .recorded_lines()
+                .last()
+                .cloned();
+            for shown in [line.unwrap_or_default(), event] {
+                // The value's name where its rest joins the scrub's mark (the `|` case).
+                let named = !value.contains('|') || shown.contains("password=[REDACTED:DB_PASS]");
+                assert!(named && shown.contains("[REDACTED:"), "{body:?}: {shown}");
+                for part in ["Hunt3r", "W0rd99", "99xyz", "fKSG4", "dhkTC"] {
+                    assert!(!shown.contains(part), "{body:?}: {shown}");
+                }
+            }
         }
     }
 
