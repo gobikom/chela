@@ -744,12 +744,18 @@ fn on_closed(app: &mut App, why: String) {
     app.live.agent_runs.retain(|run| !run.running);
     let rows = app.queue.closed("chela exited", true);
     app.pending.extend(rows);
-    app.pending.push(vec![Span::styled(why, events::dim())]);
+    app.pending.push(events::closing_row(why));
     // #457: what the exit means and the next command, when it is known.
     let (live, boxed) = (&app.live, app.sandboxed || app.live.sandboxed);
-    let hint = events::closing_hint(live.exit_code, &live.last_error_code, &live.model, boxed);
+    let failed = live.sandbox_failed;
+    let hint = events::closing_hint(
+        live.exit_code,
+        &live.last_error_code,
+        &live.model,
+        (boxed, failed),
+    );
     if let Some(hint) = hint {
-        app.pending.push(vec![Span::styled(hint, events::dim())]);
+        app.pending.push(events::closing_row(hint));
     }
 }
 
@@ -4208,7 +4214,10 @@ mod queue_tests {
 
     fn pending_text(app: &App) -> Vec<String> {
         let row = |l: &events::Logical| l.iter().map(|s| &*s.content).collect::<String>();
-        app.pending.iter().map(row).collect()
+        // The closing rows' mark is pinned by `closing_rows_carry_the_mark_the_model_cannot_print`.
+        let mark = format!("{} ", events::closing_mark());
+        let plain = |l: &events::Logical| row(l).trim_start_matches(&mark).to_string();
+        app.pending.iter().map(plain).collect()
     }
 
     /// #455 V16: `/help` prints the keys and commands, sends nothing, and still works
@@ -4270,6 +4279,28 @@ mod queue_tests {
         assert_eq!(pending_text(&app), ["+x", "-y"]);
     }
 
+    /// T13: both closing rows start with the mark that model text cannot carry.
+    #[test]
+    fn closing_rows_carry_the_mark_the_model_cannot_print() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        on_line(&mut app, r#"{"type":"process_end","exit_code":2}"#, 80);
+        app.pending.clear();
+        on_closed(&mut app, "gone".into());
+        let mark = events::closing_mark();
+        let rows: Vec<String> = app
+            .pending
+            .iter()
+            .map(|l| l.iter().map(|s| &*s.content).collect())
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(
+            rows.iter().all(|r| r.starts_with(&format!("{mark} "))),
+            "{rows:?}"
+        );
+        assert!(app.pending.iter().all(|l| l[1].style == events::dim()));
+    }
+
     /// #457: after the row that says chela stopped, one more says what to run next.
     #[test]
     fn closing_hint_row_follows_the_closed_row() {
@@ -4307,7 +4338,7 @@ mod queue_tests {
             (
                 "p/m-2".to_string(),
                 true,
-                "see /help for the other restart option",
+                "the other restart option is --policy allow-all (see /help)",
             ),
         ] {
             let mut app = new_app(true);
@@ -4340,7 +4371,7 @@ mod queue_tests {
         for (start, want) in [
             (
                 serde_json::json!({"type":"process_start","model":"m","sandbox":"workspace-write","sandbox_default":true}),
-                "denied by policy, although this session ran in a sandbox — see /help for the other restart option",
+                "denied by policy, although this session ran in a sandbox — the other restart option is --policy allow-all (see /help)",
             ),
             (
                 serde_json::json!({"type":"process_start","model":"m"}),
@@ -4367,7 +4398,7 @@ mod queue_tests {
         // restart command (main gave only the /help pointer); `--sandbox workspace-write` gets none.
         for (flag, want) in [
             ("danger-full-access", "denied by policy. Start again with: chela-tui --model m --sandbox workspace-write"),
-            ("workspace-write", "denied by policy, although this session ran in a sandbox — see /help for the other restart option"),
+            ("workspace-write", "denied by policy, although this session ran in a sandbox — the other restart option is --policy allow-all (see /help)"),
         ] {
             let mut app = new_app(true);
             app.sandboxed = start_flags(&Mode::Live(vec!["--sandbox".into(), flag.into()])).1;
@@ -4463,7 +4494,9 @@ mod queue_tests {
     /// The transcript rows written since the last call, as plain text.
     fn drain(app: &mut App) -> Vec<String> {
         let rows = app.pending.drain(..);
-        rows.map(|l| l.iter().map(|s| s.content.as_ref()).collect())
+        let mark = format!("{} ", events::closing_mark());
+        let row = |l: events::Logical| l.iter().map(|s| s.content.as_ref()).collect::<String>();
+        rows.map(|l| row(l).trim_start_matches(&mark).to_string())
             .collect()
     }
 
@@ -4593,7 +4626,7 @@ mod queue_tests {
         .unwrap();
         assert_eq!(drawn.iter().filter(|r| r.starts_with("row ")).count(), 600);
         assert!(drawn.iter().any(|r| r == "row 600"));
-        assert!(drawn.iter().any(|r| r == "x-closed"));
+        assert!(drawn.iter().any(|r| r.ends_with(" x-closed")));
         // Disconnected without `Closed`: once, live mode only.
         let (tx, rx) = mpsc::channel::<Msg>();
         drop(tx);
