@@ -1678,32 +1678,44 @@ mod env_secrets {
         assert!(!stdout.contains(LINE) && !stderr.contains(LINE), "{stderr}");
     }
 
-    /// (b): a variable name is printed as one clean line: an ESC in it never reaches the
-    /// terminal. A lower-case name is shown as it is set, not as the kernel compares it.
+    /// (b): a variable name is printed as one clean line: an ESC, a newline, a CR or a bidi
+    /// override in it never reaches the terminal, and a name that holds another registered
+    /// value shows it masked. A lower-case name is shown as it is set, not as the kernel
+    /// compares it.
     #[cfg(unix)]
     #[test]
     fn a_name_with_a_control_byte_is_cleaned() {
         let (_root, root) = dirs();
         let args = ["--interactive", "--output-format", "text"];
         let mut cmd = command(&root, &args, "http://127.0.0.1:9");
-        cmd.env("ANTHROPIC_API_KEY", "lm-studio")
-            .env("ANTHROPIC_\u{1b}[2J_API_KEY", key("c"))
-            .env("anthropic_lower_api_key", key("f"));
+        let (a, c, f, g, h, i) = (key("a"), key("c"), key("f"), key("g"), key("h"), key("i"));
+        cmd.env("ANTHROPIC_API_KEY", &a)
+            .env("ANTHROPIC_\u{1b}[2J_API_KEY", &c)
+            .env("anthropic_lower_api_key", &f)
+            .env("ANTHROPIC_NL\nBREAK_API_KEY", &g)
+            .env("ANTHROPIC_CR\rOVER_API_KEY", &h)
+            .env("ANTHROPIC_BIDI\u{202e}_API_KEY", &i)
+            .env(format!("ANTHROPIC_{a}_API_KEY"), key("j"));
         let (code, stdout, stderr) = super::with_pty(cmd, false);
         assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+        assert_eq!(stderr.matches(LINE).count(), 1, "{stderr:?}");
         let line = stderr.lines().find(|l| l.starts_with(LINE)).expect(&stderr);
+        for bad in ['\u{1b}', '\r', '\u{202e}'] {
+            assert!(!line.contains(bad), "{line:?}");
+        }
+        assert!(line.contains("_API_KEY, "), "{line:?}");
+        assert!(line.contains("ANTHROPIC_[REDACTED:"), "{line:?}");
         assert!(
-            !line.contains('\u{1b}') && line.contains("_API_KEY, "),
-            "{line}"
+            !stderr.lines().any(|l| l.starts_with("BREAK_")),
+            "{stderr:?}"
         );
         assert!(
             line.ends_with(", anthropic_lower_api_key (masked in output)"),
-            "{line}"
+            "{line:?}"
         );
-        assert!(
-            !stderr.contains(&key("c")) && !stderr.contains(&key("f")),
-            "{stderr}"
-        );
+        for value in [&a, &c, &f, &g, &h, &i, &key("j")] {
+            assert!(!stderr.contains(value.as_str()), "{stderr:?}");
+        }
     }
 
     /// (b): `-p` and a stream-json chat do not print the line.

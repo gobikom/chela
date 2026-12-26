@@ -19470,6 +19470,22 @@ truncated-stream gap"
         }
     }
 
+    /// chela#541 (c): clears, while the guards live, every variable whose value a failed
+    /// secrets load still registers, so a provider key the developer exports does not reach
+    /// a test that pins the fallback redactor. Hold `test_env_lock` around it.
+    pub(super) fn unset_env_secrets() -> Vec<EnvVarGuard> {
+        let registers = |(n, v): &(std::ffi::OsString, std::ffi::OsString)| {
+            let one = [(n.clone(), v.clone())];
+            !chela_kernel::secrets::redactor_with_env(&<_>::default(), one).is_empty()
+        };
+        let names = std::env::vars_os()
+            .filter(registers)
+            .filter_map(|(n, _)| n.into_string().ok());
+        names
+            .map(|n| EnvVarGuard::unset(Box::leak(n.into_boxed_str())))
+            .collect()
+    }
+
     impl Drop for EnvVarGuard {
         fn drop(&mut self) {
             match self.previous.take() {
@@ -20928,6 +20944,9 @@ truncated-stream gap"
         let _home = EnvVarGuard::set("CHELA_HOME", &home);
         let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", &config_root);
         let _log = EnvVarGuard::unset("CHELA_EVENT_LOG");
+        let _env = unset_env_secrets();
+        let key = "zq541ProviderKeyOfThirtyTwoBytes";
+        let _key = EnvVarGuard::set_str("ANTHROPIC_API_KEY", key);
         let mut warning = Vec::new();
         let redactor = super::sessions::load_session_redactor(
             super::sessions::SecretsUser::Sessions,
@@ -20939,9 +20958,10 @@ truncated-stream gap"
             "missing secrets warning: {warning}"
         );
         assert!(!warning.contains('\u{1b}'), "{warning:?}");
-        assert!(
-            redactor.is_empty(),
-            "a failed load must not register secrets"
+        assert_eq!(
+            (redactor.max_value_len(), redactor.redact(key).contains(key)),
+            (key.len(), false),
+            "a failed load still registers the environment keys, and only them"
         );
         let recovery = super::Recovery::default();
         let code = super::run_cli(
