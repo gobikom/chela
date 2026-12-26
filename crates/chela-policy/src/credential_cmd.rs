@@ -97,16 +97,15 @@ struct Cmd {
 type SshRead = Result<Option<&'static str>, ()>;
 
 impl Cmd {
-    /// This command's streams and flags, without its words, redirections or stdin texts.
+    /// What a reading of this command's words needs of it: its stdin stream, whether it is in a
+    /// compound body, and whether a reader is downstream. Not its words, redirections or stdin
+    /// texts, nor the lexer's own pipe bookkeeping (`piped`, `pipe_from`, `out`, `touched`),
+    /// which nothing reads after the lex.
     fn clone_streams(&self) -> Cmd {
         Cmd {
-            piped: self.piped,
-            pipe_from: self.pipe_from,
             inp: self.inp,
-            out: self.out,
             in_body: self.in_body,
             reader_downstream: self.reader_downstream,
-            touched: self.touched,
             ..Cmd::default()
         }
     }
@@ -2075,8 +2074,13 @@ fn read_string_launcher(
             if let Some(class) = scan_all(&mut scripts.iter().copied())? {
                 return Ok(Some(class));
             }
+            // Each tmux command is read one level deeper: its words hold no separator any more
+            // (one pass split them all), and the depth bounds the recursion regardless.
+            if depth >= MAX_DEPTH {
+                return Err(LexError);
+            }
             for words in commands {
-                if let Some(class) = read_string_launcher(base, &words, outer, depth)? {
+                if let Some(class) = read_string_launcher(base, &words, outer, depth + 1)? {
                     return Ok(Some(class));
                 }
             }
@@ -2209,17 +2213,18 @@ fn tmux_commands(args: &[String]) -> Option<Vec<Vec<String>>> {
     if k == 0 && !args.iter().any(separator) {
         return None;
     }
+    // One pass: every trailing `;` of a word ends a command (`a;;;` is `a` and two empty ones).
     let mut out = vec![Vec::new()];
     for w in args.get(k..).unwrap_or(&[]) {
-        match w.strip_suffix(';') {
-            Some(head) => {
-                if !head.is_empty() {
-                    out.last_mut()?.push(head.to_string());
-                }
-                out.push(Vec::new());
-            }
-            None => out.last_mut()?.push(w.clone()),
+        let head = w.trim_end_matches(';');
+        if head.len() == w.len() {
+            out.last_mut()?.push(w.clone());
+            continue;
         }
+        if !head.is_empty() {
+            out.last_mut()?.push(head.to_string());
+        }
+        out.push(Vec::new());
     }
     out.retain(|c| !c.is_empty());
     Some(out)
@@ -6592,6 +6597,88 @@ mod tests {
             missed.len(),
             &missed[..missed.len().min(20)]
         );
+    }
+
+    /// chela#435, PR #591 round 4 (merger-bot): every reading this PR adds returns on a small
+    /// stack. `tmux 'a;;;..'` recursed once per `;` at the same depth and aborted the process
+    /// (stack overflow); each self-call now takes depth or budget, or is a loop. Each shape is
+    /// the worst of one self-call, near the 64 KiB scan limit, read by `head_class` and by the
+    /// public check (the main floor included) on a 256 KiB thread.
+    #[test]
+    fn r435_round_4_readings_return_on_a_small_stack() {
+        let near = |pre: &str, unit: &str, post: &str| {
+            let n = (MAX_SCAN_BYTES - 64 - pre.len() - post.len()) / unit.len();
+            format!("{pre}{}{post}", unit.repeat(n))
+        };
+        let shapes = [
+            // tmux separators: one quoted word, words, and options after each separator.
+            near("tmux 'a", ";", "'"),
+            near("tmux a", ";", ""),
+            near("tmux new ", "\\; ", ""),
+            near("tmux ", "-L x new \\; ", ""),
+            near("tmux if-shell true '", "run a\\; ", "'"),
+            // String launchers nested (the cap), and inside a tmux command.
+            near("", "watch ", "true"),
+            near("tmux new ", "watch ", "true"),
+            near("", "flock -c ", "true"),
+            // Remote text: nested ssh, and ssh options.
+            near("", "ssh h ", "true"),
+            near("ssh ", "-o X=1 ", "h true"),
+            // Case bodies, compound scopes, `$IFS`, `$'..'`, many heredocs into a launcher.
+            near("echo a | ", "case x in x) ", "sh"),
+            near("", "{ ( if true; then ", "sh"),
+            near("echo", "${IFS}a", ""),
+            near("tmux send-keys $'", "a\\n", "'"),
+            near("xargs nice ", "<<E ", "\na\nE\n"),
+            near("", "xargs ", "true"),
+            near("", "nice ", "true"),
+        ];
+        let read = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                for cmd in &shapes {
+                    std::hint::black_box(head_class(cmd));
+                    let input = json!({ "command": cmd });
+                    std::hint::black_box(CredentialCommandPolicy.check("bash", &input, None));
+                }
+            })
+            .unwrap()
+            .join();
+        assert!(read.is_ok(), "a reading panicked");
+    }
+
+    /// r591b4 M1: the cap on nested string-launcher readings is pinned at its boundary.
+    #[test]
+    fn r435_string_launcher_cap_boundary() {
+        // Each `watch` level reads its joined words again (nested readings add up): three levels
+        // read within `MAX_STRING_LAUNCHERS`, a fourth passes it and is refused unread.
+        let nest = |n: usize| format!("{}true", "watch ".repeat(n));
+        assert_eq!(head_class(&nest(3)), None);
+        assert_eq!(head_class(&nest(4)), Some(UNPARSABLE));
+    }
+
+    /// r591b4 M1: the commands `stdin_args` builds keep what their reading needs of the
+    /// launcher (stdin stream, compound body, a reader downstream) and none of its stdin texts.
+    #[test]
+    fn r435_built_commands_keep_their_streams() {
+        let cmd = Cmd {
+            words: vec!["xargs".into()],
+            stdin: vec!["a".into()],
+            herestrings: vec!["b".into()],
+            redirs: vec!["<f".into()],
+            pipe_in: Pipe::Unknown,
+            inp: Some(3),
+            in_body: true,
+            reader_downstream: true,
+            ..Cmd::default()
+        };
+        let bare = cmd.clone_streams();
+        assert_eq!(
+            (bare.inp, bare.in_body, bare.reader_downstream),
+            (Some(3), true, true)
+        );
+        assert!(bare.words.is_empty() && bare.stdin.is_empty() && bare.herestrings.is_empty());
+        assert!(bare.redirs.is_empty() && matches!(bare.pipe_in, Pipe::No));
     }
 
     /// chela#435, PR #591 round 3: main's reader is the floor, run whole, so its readings need no
