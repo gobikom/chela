@@ -240,8 +240,10 @@ Each `--json` status command prints one JSON object followed by a newline.
   targets without starting a session. JSON has `providers`, grouped by provider;
   each group contains `provider` and `models` rows with `model` and `active`.
   `registry` is `ok`, `missing`, or `invalid`.
-- `chela auth status [--json]` checks local sign-in state without network activity
-  or changes to the stores. JSON has `providers` rows with `provider`, `signed_in`
+- `chela auth status [--json]` checks local sign-in state: chela itself makes no
+  network call and changes no store (the `claude_code` row below runs the `claude`
+  CLI, which is outside chela's control and may contact its service or refresh its
+  own login, and can take up to its 5 s limit). JSON has `providers` rows with `provider`, `signed_in`
   (`true`, `false`, or `null` for an unreadable credential), and `source`
   (`oauth`, `oauth_expired`, `device_auth`, `device_auth_expired`, `env`, `none`,
   or `unknown`). Claude subscription OAuth is reported under `anthropic`.

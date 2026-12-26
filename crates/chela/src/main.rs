@@ -2843,7 +2843,8 @@ fn provider_auth_rows() -> Vec<AuthRow> {
 }
 
 /// `chela doctor`: where sign-in, model and config stand, and the next step. Read-only like
-/// `auth status` and `models`: no file written, no network, no credential refreshed. The
+/// `models`, and like `auth status` minus its `claude_code` row (that one runs the `claude` CLI,
+/// which doctor does not): no file written, no network, no credential refreshed. The
 /// config error text and every credential value stay out of the report.
 fn run_doctor() -> i32 {
     let rows = provider_auth_rows();

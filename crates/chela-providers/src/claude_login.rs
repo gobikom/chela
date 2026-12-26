@@ -78,22 +78,40 @@ pub async fn claude_login_with(bin: &OsStr, timeout: Duration) -> ClaudeLogin {
     let Some(stdout) = child.stdout.take() else {
         return ClaudeLogin::Unknown("claude_error");
     };
-    let run = async {
-        let mut out = Vec::new();
-        stdout.take(MAX_STATUS_BYTES).read_to_end(&mut out).await?;
-        Ok::<_, std::io::Error>((child.wait().await?, out))
+    // One deadline for the read and the exit. The bytes read so far survive it, so a valid
+    // answer is still used when a descendant holds the pipe open after `claude` exited.
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut out = Vec::new();
+    let read = tokio::time::timeout_at(
+        deadline,
+        stdout.take(MAX_STATUS_BYTES).read_to_end(&mut out),
+    )
+    .await;
+    let exit = match read {
+        Ok(Ok(_)) => tokio::time::timeout_at(deadline, child.wait()).await.ok(),
+        Ok(Err(_)) => return ClaudeLogin::Unknown("claude_error"),
+        Err(_) => child.try_wait().transpose(),
     };
-    match tokio::time::timeout(timeout, run).await {
-        Err(_) => ClaudeLogin::Unknown("claude_timeout"),
-        // A clean `loggedIn: false` counts whatever the exit status (the CLI may exit non-zero
-        // when signed out); `true` needs a clean exit.
-        Ok(Ok((status, out))) => match (serde_json::from_slice::<Status>(&out), status.success()) {
-            (Ok(Status { logged_in: true }), true) => ClaudeLogin::SignedIn,
-            (Ok(Status { logged_in: false }), _) => ClaudeLogin::SignedOut,
-            (Err(_), true) => ClaudeLogin::Unknown("claude_unparsable"),
-            _ => ClaudeLogin::Unknown("claude_error"),
-        },
-        Ok(Err(_)) => ClaudeLogin::Unknown("claude_error"),
+    let Some(exit) = exit else {
+        // Still running at the deadline: kill it and reap it (no zombie).
+        let parsed = serde_json::from_slice::<Status>(&out);
+        let _ = child.kill().await;
+        return match parsed {
+            Ok(Status { logged_in: false }) => ClaudeLogin::SignedOut,
+            _ => ClaudeLogin::Unknown("claude_timeout"),
+        };
+    };
+    // A clean `loggedIn: false` counts whatever the exit status, a deliberate choice over the
+    // issue's "non-zero exit is unknown" (the CLI may exit 1 when signed out); `true` needs a
+    // clean exit.
+    match (
+        serde_json::from_slice::<Status>(&out),
+        exit.map(|e| e.success()),
+    ) {
+        (Ok(Status { logged_in: true }), Ok(true)) => ClaudeLogin::SignedIn,
+        (Ok(Status { logged_in: false }), _) => ClaudeLogin::SignedOut,
+        (Err(_), Ok(true)) => ClaudeLogin::Unknown("claude_unparsable"),
+        _ => ClaudeLogin::Unknown("claude_error"),
     }
 }
 
@@ -196,6 +214,41 @@ mod tests {
         );
         let out = r#"echo '{"loggedIn":false}'; exit 1"#;
         assert_eq!(login("exit-out", out), ClaudeLogin::SignedOut);
+    }
+
+    /// `claude` exits with its answer but a descendant keeps the pipe open: the answer counts.
+    #[test]
+    fn a_descendant_holding_the_pipe_does_not_hide_a_valid_answer() {
+        let dir = std::env::temp_dir().join(format!("chela-574-{}-holder", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("never");
+        let pid_file = dir.join("pid");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let body = format!(
+            "read x < '{}' &\necho $! > '{}'\necho '{{\"loggedIn\":true}}'",
+            fifo.display(),
+            pid_file.display()
+        );
+        let bin = stub("holder", &body);
+        let got = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(claude_login_with(bin.as_os_str(), Duration::from_secs(3)));
+        // Kill only the holder this test started.
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            std::process::Command::new("kill")
+                .arg(pid.trim())
+                .status()
+                .unwrap();
+        }
+        assert_eq!(got, ClaudeLogin::SignedIn);
+        std::fs::remove_dir_all(bin.parent().unwrap()).ok();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A stub that never answers: it blocks opening a FIFO nobody writes to, so the only way
