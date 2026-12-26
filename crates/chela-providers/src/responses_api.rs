@@ -717,12 +717,8 @@ fn warn(events: &mut Vec<AssistantEvent>, message: String) {
 /// chela#1050 (N7): server text folded onto one scrubbed line; a text that is only control
 /// characters names itself rather than printing an empty diagnostic (as
 /// `fallback.rs::one_line` does for provider errors).
-/// The warning is redacted and scrubbed again where it is shown, which adds the chela#512
-/// Square/Docker masks on the finished line; none is added here, so no later rule reads one.
 fn one_line(text: &str) -> String {
-    let line = chela_transport::scrub::without_token_shapes(|| {
-        chela_transport::scrub::scrub_one_line(text)
-    });
+    let line = chela_transport::scrub::scrub_one_line(text);
     match line.trim() {
         "" => "<unprintable error text>".to_string(),
         _ => line,

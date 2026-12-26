@@ -18,7 +18,6 @@ thread_local! {
     static MAIN_FLOOR: std::cell::RefCell<Option<(Vec<Span>, Vec<Span>)>> =
         const { std::cell::RefCell::new(None) };
     static EXTRAS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-    static TOKEN_SHAPES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// The last staged New passes with the PR 567 producers, each keyed by the spans the same
     /// pass gave without them (what the sink got, and hands [`spans_by_alignment`]).
     static EXTRA_PASS: std::cell::RefCell<Vec<ExtraPass>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -63,58 +62,6 @@ pub fn without_extras<R>(f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(EXTRAS.with(|c| c.replace(false)));
     f()
-}
-
-/// Run `f` without the chela#512 Square/Docker masks ([`with_token_shapes`]): every sink
-/// then gives the output it gave before them. A chain of sinks (one sink's output read by
-/// another) runs every sink but the last in here, so no later rule reads those masks.
-#[doc(hidden)]
-pub fn without_token_shapes<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            TOKEN_SHAPES.with(|c| c.set(self.0));
-        }
-    }
-    let _restore = Restore(TOKEN_SHAPES.with(|c| c.replace(false)));
-    f()
-}
-
-/// chela#512: a Square access token or OAuth secret, or a Docker personal access token.
-const TOKEN_SHAPES_RE: &str = r"sq0(?:atp|csp)-[0-9A-Za-z_\-]{22,}|dckr_pat_[0-9A-Za-z_\-]{20,}";
-
-/// chela#512: `sink()` with the Square and Docker tokens left in its FINISHED output masked
-/// (a union at the end). `sink` itself runs [`without_token_shapes`], so no rule, main's or
-/// a new one, ever reads one of these masks: not in this sink, and not in a sink it calls.
-/// Only the outermost scrub sink adds them; the display redactor's sinks never do (their
-/// output is often read again by a scrub). Off inside a scope that reads one rule set alone.
-pub fn with_token_shapes(sink: impl FnOnce() -> String) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let on = extras()
-        && TOKEN_SHAPES.with(std::cell::Cell::get)
-        && current_only() != Some(Only::Main)
-        && rule_a_mode().is_none();
-    if !on {
-        return sink();
-    }
-    let text = without_token_shapes(sink);
-    if !(text.contains("sq0") || text.contains("dckr_pat_")) {
-        return text;
-    }
-    let re = RE.get_or_init(|| Regex::new(TOKEN_SHAPES_RE).expect("token shapes compile"));
-    let spans = (re.find_iter(&text))
-        .map(|m| Span {
-            range: m.range(),
-            label: if m.as_str().starts_with('s') {
-                "square-token"
-            } else {
-                "docker-token"
-            }
-            .to_string(),
-            known: false,
-        })
-        .collect();
-    replace_spans(&text, spans)
 }
 
 /// chela#44 round 3b: the rule-A mode on this thread: `None` both, `Some(false)` every rule
@@ -378,7 +325,7 @@ const PATTERNS: [(&str, &str); 23] = [
 /// chela#1075: whether `label` is one of the labels [`pattern_spans`] emits.
 #[must_use]
 pub fn is_pattern_label(label: &str) -> bool {
-    PATTERNS.iter().any(|(_, l)| *l == label) || matches!(label, "square-token" | "docker-token")
+    PATTERNS.iter().any(|(_, l)| *l == label)
 }
 
 /// chela#1371: whether `label` is a shape the redactor can write between `[REDACTED:` and
@@ -2280,7 +2227,7 @@ fn replace_mapped(text: &str, mut spans: Vec<Span>) -> (String, MarkerMap) {
 /// headers, private keys, URL userinfo, JWTs) with `[REDACTED:<shape>]`.
 #[must_use]
 pub fn pattern_scrub(text: &str) -> String {
-    with_token_shapes(|| replace_spans(text, pattern_spans(text)))
+    replace_spans(text, pattern_spans(text))
 }
 
 /// chela#404: one credential shape of the model-path subset. This table is the single source
@@ -2518,7 +2465,11 @@ pub fn credential_scrub_carry(text: &str, state: &mut PemCarry) -> String {
     }
     let (spans, next) = credential_spans_open(text, false);
     *state = next;
-    with_token_shapes(|| replace_spans(text, spans))
+    if spans.is_empty() {
+        text.to_string()
+    } else {
+        replace_spans(text, spans)
+    }
 }
 
 /// Replace every credential-shaped span in `text` with `[REDACTED:<label>]`; every other
@@ -2527,7 +2478,11 @@ pub fn credential_scrub_carry(text: &str, state: &mut PemCarry) -> String {
 /// marker, so an Edit `old_string` taken from that view will not match the file.
 #[must_use]
 pub fn credential_scrub(text: &str) -> String {
-    with_token_shapes(|| replace_spans(text, credential_spans(text)))
+    let spans = credential_spans(text);
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    replace_spans(text, spans)
 }
 
 /// Longest trailing run [`credential_prefix_tail`] looks at.
@@ -2559,7 +2514,7 @@ pub fn credential_prefix_tail(text: &str) -> Option<usize> {
                 .iter()
                 .flat_map(|s| s.openers.iter())
                 .any(|o| o.starts_with(run) || run.starts_with(o))
-            && credential_spans(run).is_empty();
+            && credential_scrub(run) == run;
         if is_opener_front {
             cut = Some(start);
         }
@@ -3316,9 +3271,6 @@ fn password_spans(text: &str, opaque: impl Fn(usize) -> bool) -> (Vec<Span>, usi
 /// the result. Nothing new ever changes the text main's rules read.
 #[must_use]
 pub fn scrub_one_line(text: &str) -> String {
-    if TOKEN_SHAPES.with(std::cell::Cell::get) {
-        return with_token_shapes(|| without_token_shapes(|| scrub_one_line(text)));
-    }
     // Inside an `only_rules(Only::Main, ..)` scope this is main's sink alone: the legacy
     // reference every sink is held to.
     if current_only() == Some(Only::Main) {
@@ -3447,10 +3399,6 @@ const ERROR_MESSAGE_MAX: usize = 300;
 /// `None`: nothing to shorten, the caller shows the line as before.
 #[must_use]
 pub fn error_message_line(redacted: &str, redact: &dyn Fn(&str) -> String) -> Option<String> {
-    if TOKEN_SHAPES.with(std::cell::Cell::get) {
-        let line = without_token_shapes(|| error_message_line(redacted, redact))?;
-        return Some(with_token_shapes(|| line));
-    }
     // Any other error line costs one search here, not a scrub.
     if !redacted.contains(" returned ") {
         return None;
@@ -9009,37 +8957,6 @@ mod tests {
         assert_ne!(seed, 0);
     }
 
-    /// chela#512: a Square access token / OAuth secret and a Docker personal access token,
-    /// alone, glued to a word, as a value or after an author-typed open `[REDACTED:`, in every
-    /// sink; the model-path subset masks them too.
-    #[test]
-    fn p44_square_and_docker_tokens_are_masked_in_every_sink() {
-        let body = "Zq7vK9mP2xT-ab_cdefghijkLMNOPQRSTUVWXYZ01";
-        for (opener, len, label) in [
-            ("sq0atp-", 22, "square-token"),
-            ("sq0csp-", 40, "square-token"),
-            ("dckr_pat_", 27, "docker-token"),
-        ] {
-            let key = format!("{opener}{}", &body[..len]);
-            for text in [
-                format!("key {key} end"),
-                format!("x={key}"),
-                format!("w{key}"),
-                format!(r#"{{"k":"{key}"}}"#),
-                format!("desc [REDACTED: {key} end"),
-            ] {
-                p36_goes(&text, &body[..12], label);
-            }
-            assert_eq!(
-                credential_scrub(&format!("v = {key}\n")),
-                format!("v = [REDACTED:{label}]\n")
-            );
-            // One character below the shape's minimum (22 for Square, 20 for Docker) is not it.
-            let min = if opener == "dckr_pat_" { 20 } else { 22 };
-            p36_stays(&format!("x {}", &key[..key.len() - len + min - 1]));
-        }
-    }
-
     /// PR 567 review (mutant E/MJ): a nested YAML list under a credential key inside a JSON
     /// string (escaped line breaks) is masked like the raw one.
     #[test]
@@ -9116,53 +9033,5 @@ mod tests {
             error_message_line(&line, &none).as_deref(),
             Some("anthropic returned 401: [REDACTED:unaligned]")
         );
-    }
-
-    /// PR #573 review C1 and r573a F2 (the reviewers' strings): a Square or Docker token never
-    /// swallows a glued key or the value main's rules read; its spans only join theirs.
-    #[test]
-    fn p44_square_and_docker_shapes_never_hide_a_key() {
-        for (text, hidden) in [
-            ("7mXasq0csp-98VLKQmJRTRtdT8K\x0capikey=w", "7mXa"),
-            ("token=G|0sjAsq0csp-xZxxuA44ldKv9wPq2RX4\u{85}LK", "0sjA"),
-        ] {
-            let out = scrub_one_line(text);
-            assert!(!out.contains(hidden), "{text:?}: {out:?}");
-        }
-        // On the provider error line the header's value runs on through the token.
-        let none = |t: &str| t.to_string();
-        for text in [
-            "Authorization:V\n6QLVdckr_pat_76JJBKZ3G7ZUa8hrMgqK\u{200d}\u{85}",
-            "Authorization:V\n6QLVsq0atp-76JJBKZ3G7ZUa8hrMgqKxx\u{200d}\u{85}",
-        ] {
-            let out = p40_error_line(text, &none);
-            assert!(!out.contains("6QLV"), "{text:?}: {out:?}");
-        }
-        let known = |t: &str| t.replace("Kv9wPq2RtZ7mXa4L", "[REDACTED:MY_SVC_KEY]");
-        let out = p40_error_line("dckr_pat_Kv9wPq2RtZ7mXa4Ltoken=hunter2xyz", &known);
-        assert!(!out.contains("hunter2xyz"), "{out:?}");
-        // With the producer off, every sink is what it was before it.
-        let text = "w dckr_pat_Zq7vK9mP2xT-ab_cdefghijkLM sq0atp-Zq7vK9mP2xT-ab_cdefghij";
-        assert_eq!(without_token_shapes(|| scrub_one_line(text)), text);
-        assert_eq!(without_token_shapes(|| credential_scrub(text)), text);
-        // Main's own reference (the fold choice and every guard read it) never sees them.
-        assert_eq!(only_rules(Only::Main, || credential_scrub(text)), text);
-        // PR #573 review r573b2 L2: the segment scrub masks them too.
-        let out = credential_scrub_carry(text, &mut PemCarry::Clear);
-        assert!(!out.contains("Zq7vK9"), "{out:?}");
-        // PR #573 review r573a2 N1: inside an author-typed `[REDACTED: …]` wrapper the masks
-        // still land on the one line and the provider error line (added on the finished line).
-        let key = "sq0atp-wSMdbmvIRjs7nuakHqQW4LT8KkPB";
-        for text in [
-            format!("[REDACTED:  {key}]"),
-            format!("[REDACTED:  {key}\x1b[0m]"),
-        ] {
-            for out in [
-                scrub_one_line(&text),
-                p40_error_line(&text, &|t| t.to_string()),
-            ] {
-                assert!(!out.contains("wSMdbmv"), "{text:?}: {out:?}");
-            }
-        }
     }
 }

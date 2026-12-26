@@ -5243,14 +5243,12 @@ mod utf16_scan_tests {
     }
 }
 
-/// chela#440 / #485 / #512 (P44): the fold choice, the PR 567 producers on the staged sinks,
-/// two lone joins, and the Square and Docker token shapes.
+/// chela#440 / #485 (P44): the fold choice, the PR 567 producers on the staged sinks, and
+/// two lone joins.
 #[cfg(test)]
 mod p44_tests {
     use super::*;
-    use chela_transport::scrub::{
-        scrub_one_line, with_token_shapes, without_extras, without_token_shapes,
-    };
+    use chela_transport::scrub::without_extras;
 
     const J18: &str = "JJJJJJJJJJJJJJJJJJ";
     const K20: &str = "KKKKKKKKKKKKKKKKKKKK";
@@ -5440,142 +5438,6 @@ mod p44_tests {
         }
     }
 
-    /// chela#512 (PR #573 review r573b2 N1): the display redactor's sinks add no Square or
-    /// Docker mask, as their output is often read again by a scrub (the provider error line
-    /// reads `redact_for_display`'s). The scrub after it masks the token on its finished line.
-    #[test]
-    fn p44_square_and_docker_tokens_are_masked_after_the_display_redactor() {
-        let r = SecretRedactor::new(&HashMap::new());
-        for key in [
-            "sq0atp-Zq7vK9mP2xT-ab_cdefghij",
-            "sq0csp-Zq7vK9mP2xT-ab_cdefghijkLMNOPQRSTUVWXYZ01234567",
-            "dckr_pat_Zq7vK9mP2xT-ab_cdefghijkLMNOP",
-        ] {
-            for text in [format!("desc [REDACTED: {key} end"), format!("w{key}")] {
-                for sink in Sink::ALL {
-                    let out = r.run(sink, &text);
-                    assert!(!out.contains("-token]"), "{sink:?} {text:?}: {out:?}");
-                    let line = scrub_one_line(&out);
-                    assert!(!line.contains("Zq7vK9"), "{sink:?} {text:?}: {line:?}");
-                }
-            }
-        }
-    }
-
-    /// The provider error line as `render_error` builds it: the display redactor, then the
-    /// error-line scrub (else the one-line scrub) on its output.
-    fn p44_render_error(r: &SecretRedactor, line: &str) -> String {
-        let redact = |text: &str| r.redact_for_display(text);
-        let message = redact(line);
-        chela_transport::scrub::error_message_line(&message, &redact)
-            .unwrap_or_else(|| scrub_one_line(&message))
-    }
-
-    /// PR #573 review r573b2 N1 (the reviewer's strings): a Square or Docker token before a
-    /// key no longer changes what the error-line scrub reads, so the key's value, a Bearer
-    /// value and a registered value split by NUL stay masked, in the shortened line and the
-    /// whole one.
-    #[test]
-    fn p44_render_error_masks_the_value_after_a_square_or_docker_token() {
-        let r = SecretRedactor::new(&HashMap::from([(
-            "DB_PASS".to_string(),
-            "h0rse-Battery9".to_string(),
-        )]));
-        let sq = "sq0csp-SOu1y6QMqRNwXEfJ047Jto\u{85}";
-        for (message, hidden) in [
-            (
-                format!("{sq}api_key: Zq7vK9mP2xTqWW\nsecret:\n"),
-                "Zq7vK9mP2xTqWW",
-            ),
-            (
-                format!("{sq}auth: Bearer h\0rse-Battery9\nsecret:\n"),
-                "rse-Battery9",
-            ),
-            (
-                "dckr_pat_FTp3Ay4tY_3lgR0cjPc6k\u{85}token: Zq7vK9mP2xTqWW\npassword:\n".into(),
-                "Zq7vK9mP2xTqWW",
-            ),
-            (
-                format!("{sq}Authorization:\t\u{1b}PjgNlz\0719vccEflPxq\nsecret:\n"),
-                "719vccEflPxq",
-            ),
-        ] {
-            let message = serde_json::to_string(&message).expect("json");
-            for body in [
-                format!(r#"{{"error":{{"type":"invalid_request","message":{message}}}}}"#),
-                format!(r#"{{"type":"invalid_request","message":{message}}}"#),
-            ] {
-                let line = format!("openai returned 400 Bad Request: {body}");
-                for out in [
-                    p44_render_error(&r, &line),
-                    scrub_one_line(&r.redact_for_display(&line)),
-                ] {
-                    let bare: String = out.chars().filter(|c| !c.is_control()).collect();
-                    assert!(!bare.contains(hidden), "{line:?}: {out:?}");
-                }
-            }
-        }
-    }
-
-    /// PR #573 review r573b2 N1: over seeded provider error lines with Square and Docker
-    /// tokens (keys glued after them, joiners, escapes, a NUL-split registered value), the
-    /// whole `render_error` chain is the chain without the token masks, with those masks
-    /// added on its finished line only: it shows nothing the chain without them hides.
-    #[test]
-    fn p44_render_error_adds_the_token_masks_at_the_end() {
-        let r = SecretRedactor::new(&HashMap::from([(
-            "DB_PASS".to_string(),
-            "h0rse-Battery9".to_string(),
-        )]));
-        let tokens = [
-            "sq0csp-SOu1y6QMqRNwXEfJ047Jto",
-            "sq0atp-Zq7vK9mP2xT-ab_cdefghij",
-            "dckr_pat_FTp3Ay4tY_3lgR0cjPc6k",
-            "sq0atp-short",
-        ];
-        let joins = [
-            "\u{85}", "\n", " ", "", "\u{200d}", "\u{1b}", "\0", "\r", "|",
-        ];
-        let keys = [
-            "api_key: ",
-            "auth: Bearer ",
-            "token=",
-            "Authorization:\t",
-            "password: |\n  ",
-            "private_key:\t",
-            "secret:\n",
-            "x ",
-        ];
-        let values = ["Zq7vK9mP2xTqWW", "h\0rse-Battery9", "h0rse-Battery9", "ok"];
-        let mut seed = 0x5eed_573b_u64;
-        let mut pick = |n: usize| {
-            seed = seed
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            usize::try_from(seed >> 33).expect("31 bits") % n
-        };
-        let mut masked = 0;
-        for _ in 0..400 {
-            let mut message = String::new();
-            for _ in 0..1 + pick(3) {
-                message.push_str(tokens[pick(tokens.len())]);
-                message.push_str(joins[pick(joins.len())]);
-                message.push_str(keys[pick(keys.len())]);
-                message.push_str(values[pick(values.len())]);
-                message.push_str(joins[pick(joins.len())]);
-            }
-            let message = serde_json::to_string(&message).expect("json");
-            let line = format!(
-                r#"openai returned 400 Bad Request: {{"error":{{"type":"invalid_request","message":{message}}}}}"#
-            );
-            let out = p44_render_error(&r, &line);
-            let off = without_token_shapes(|| p44_render_error(&r, &line));
-            assert_eq!(out, with_token_shapes(|| off.clone()), "{line:?}");
-            masked += usize::from(out != off);
-        }
-        assert!(masked > 40, "{masked}");
-    }
-
     /// PR #573 review (r573a Mb/R4, r573b MX4): when the two fold choices differ, the one that
     /// shows nothing the other shows not is kept, else nothing is shown.
     #[test]
@@ -5603,50 +5465,6 @@ mod p44_tests {
             );
             // Neither: nothing.
             assert_eq!(pick("a b", "a c"), "[REDACTED:unaligned]");
-        }
-    }
-
-    /// PR #573 review C1, C2 and r573a F2 (the reviewers' strings): a Square or Docker token
-    /// never changes what main's rules read: a glued key's value stays masked, and a line
-    /// ending in a prefix of their openers (`dc`, `sq`) is not a split token.
-    #[test]
-    fn p44_square_and_docker_shapes_only_add_masks() {
-        let r = SecretRedactor::new(&HashMap::from([(
-            "MY_SVC_KEY".to_string(),
-            "Kv9wPq2RtZ7mXa4L".to_string(),
-        )]));
-        for (text, hidden, sinks) in [
-            (
-                "sq0csp-Kv9wPq\x1bm2RtZ7mXa4Lpassword:hunter2xyz",
-                "hunter2xyz",
-                &P44_STAGED[..],
-            ),
-            (
-                "cdc\nX-Api-Key: live Zq7vK9mP2xTqWW\x1b[0m",
-                "Zq7vK9mP2xTqWW",
-                &Sink::ALL[..],
-            ),
-            (
-                "ok dc\nx-api-key: abc Zq7vK9mP2xTq\x1b[0m",
-                "Zq7vK9mP2xTq",
-                &Sink::ALL[..],
-            ),
-            (
-                "sq\rAuthorization: - Zq7vK9mP2xTq\x1b",
-                "Zq7vK9mP2xTq",
-                &Sink::ALL[..],
-            ),
-            ("sq\n\x1b\\secret:\ncc7V", "cc7V", &Sink::ALL[..]),
-            (
-                "dckr_pat_36JY96YLVdb_password:|\n 7\r\u{ad}0vQM",
-                "0vQM",
-                &P44_STAGED[..],
-            ),
-        ] {
-            for &sink in sinks {
-                let out = r.run(sink, text);
-                assert!(!out.contains(hidden), "{sink:?} {text:?}: {out:?}");
-            }
         }
     }
 }

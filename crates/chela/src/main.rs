@@ -12476,14 +12476,8 @@ fn error_message_shown(
         None => text.to_string(),
     };
     let message = error_wording(&message);
-    // chela#512 (PR #573 review r573b2 N1): this text is read again by a scrub (the
-    // renderer's error line, the event sink), which adds the Square/Docker masks on its
-    // finished line; none is added here, so no later rule reads one.
-    chela_transport::scrub::without_token_shapes(|| {
-        let shown =
-            chela_transport::scrub::error_message_line(&message, &redact).unwrap_or(message);
-        cap_error_text(&shown, &redact)
-    })
+    let shown = chela_transport::scrub::error_message_line(&message, &redact).unwrap_or(message);
+    cap_error_text(&shown, &redact)
 }
 
 /// The most characters an error line shows (chela#541 (11)).
