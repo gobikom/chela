@@ -974,6 +974,7 @@ mod exec_support {
 // SIGTERM; the assertions look at that descendant before anything kills it, and the cleanup
 // guard runs only after them, so a command that leaves it alive fails the test.
 const LEAKY_SERVER: &str = r#"#!/bin/sh
+echo $$ > "$1.leader"
 sh -c 'trap "" TERM; echo $$ > "$0"; while :; do sleep 1; done' "$1" &
 i=0
 while [ ! -s "$1" ] && [ "$i" -lt 400 ]; do sleep 0.025; i=$((i + 1)); done
@@ -996,6 +997,27 @@ exit 0
 "#;
 
 struct Descendant(Option<i32>);
+
+/// The connector leader's group, killed when a signal test ends, so a failing test does not
+/// leave the leader orphaned (r585c6 L4). The leader is the group leader (pgid == pid).
+struct LeaderGroup(Option<i32>);
+
+impl LeaderGroup {
+    fn of(pid_file: &Path) -> Self {
+        let mut leader = pid_file.as_os_str().to_owned();
+        leader.push(".leader");
+        Self(Descendant::read(Path::new(&leader)).filter(|pid| *pid > 1))
+    }
+}
+
+impl Drop for LeaderGroup {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0 {
+            // SAFETY: cleanup of the connector group this test started.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        }
+    }
+}
 
 impl Descendant {
     fn read(pid_file: &Path) -> Option<i32> {
@@ -1104,6 +1126,7 @@ fn signal_sweeps_the_group(sig: i32) {
     let mut chela = start_probe(home);
     let pid = Descendant::wait_started(&pid_file);
     let guard = Descendant(Some(pid));
+    let _leader = LeaderGroup::of(&pid_file);
     // SAFETY: signals the chela child this test started.
     unsafe { libc::kill(chela.id() as i32, sig) };
     let status = chela.wait().unwrap();
@@ -1145,7 +1168,7 @@ fn signal_status_holds_when_the_connector_dies_at_once() {
             let home = dir.path();
             let pid_file = leaky(home, PLAIN_SERVER, "hang", 20);
             let mut chela = start_probe(home);
-            let _guard = Descendant(Some(Descendant::wait_started(&pid_file)));
+            let _leader = LeaderGroup(Some(Descendant::wait_started(&pid_file)));
             // SAFETY: signals the chela child this test started.
             unsafe { libc::kill(chela.id() as i32, sig) };
             let status = chela.wait().unwrap();
