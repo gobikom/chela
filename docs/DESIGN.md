@@ -245,6 +245,15 @@ Each `--json` status command prints one JSON object followed by a newline.
   (`true`, `false`, or `null` for an unreadable credential), and `source`
   (`oauth`, `oauth_expired`, `device_auth`, `device_auth_expired`, `env`, `none`,
   or `unknown`). Claude subscription OAuth is reported under `anthropic`.
+  The last row, `claude_code` (chela#574), is Claude Code's own login: chela runs
+  `claude auth status --json` (the `CLAUDE_BIN` binary, else `claude` on `PATH`; the
+  environment of an `agent/` spawn; 5 s limit) and keeps only its `loggedIn`
+  boolean. `source` is `claude_cli` when it answered; otherwise `signed_in` is
+  `null` and `source` is `claude_missing`, `claude_timeout`, `claude_error` (a
+  non-zero exit with anything but `loggedIn: false`, or a read failure) or
+  `claude_unparsable`. Nothing else it prints (account, e-mail, organisation,
+  plan, tokens) is read into chela's output, logs or stores, and its stdout and
+  stderr are never echoed.
   Empty API-key variables count as unset here; the legacy `/model --list` tags
   are unchanged (including GLM's treatment of an empty key as set).
 - `chela logout <claude|codex|grok> [--json]` (chela#50) removes chela's own stored login

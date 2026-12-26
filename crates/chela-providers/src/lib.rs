@@ -9,6 +9,7 @@
 
 pub mod agent_sdk;
 pub mod anthropic;
+pub mod claude_login;
 pub mod client;
 pub mod codex_auth;
 pub mod codex_auth_store;

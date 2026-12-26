@@ -66,7 +66,10 @@ impl Sandbox {
             .env("HOME", root.join("home"))
             .env("CHELA_HOME", &self.home)
             .env("TMPDIR", root.join("tmp"))
-            .env("CHELA_GROK_CLIENT_VERSION", "1.2.3");
+            .env("CHELA_GROK_CLIENT_VERSION", "1.2.3")
+            // chela#574: `auth status` asks this binary; it is absent unless a test writes a
+            // stub (`claude_stub`), so the real `claude` never runs here.
+            .env("CLAUDE_BIN", root.join("claude"));
         for name in BASE_ENVS {
             cmd.env(name, CLOSED_URL);
         }
@@ -94,6 +97,14 @@ impl Sandbox {
                 "expires_at": expires,
             }),
         );
+    }
+
+    /// A stub `claude` that runs `body` as a shell script.
+    #[cfg(unix)]
+    fn claude_stub(&self, body: &str) {
+        let path = self.home.parent().unwrap().join("claude");
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        set_mode(&path, 0o755);
     }
 
     fn oauth(&self) {
@@ -244,6 +255,11 @@ fn auth_distinguishes_signed_out_expired_and_nonempty_env() {
             })
         })
         .collect();
+    // chela#574: no `claude` binary: unknown, with a fixed reason.
+    let signed_out: Vec<_> = signed_out
+        .into_iter()
+        .chain([json!({"provider":"claude_code", "signed_in":null, "source":"claude_missing"})])
+        .collect();
     assert_eq!(object(&s.run(&args, 0)), json!({"providers":signed_out}));
 
     s.device_auth("codex", 1);
@@ -304,6 +320,68 @@ fn auth_distinguishes_signed_out_expired_and_nonempty_env() {
             anthropic(&expired, Some((name, ""))),
             row(json!(false), "oauth_expired")
         );
+    }
+}
+
+// chela#574: the `claude_code` row is Claude Code's own `loggedIn`, and nothing else of its output.
+#[cfg(unix)]
+#[test]
+fn auth_status_reports_claude_code_login_and_never_its_other_output() {
+    let canaries = [
+        "jane@example.test",
+        "acme-org-canary",
+        "claude-token-canary",
+        "claude-stderr-canary",
+    ];
+    let personal = |logged_in: &str| {
+        format!(
+            r#"echo '{{"loggedIn":{logged_in},"email":"jane@example.test","orgName":"acme-org-canary","accessToken":"claude-token-canary"}}'; echo claude-stderr-canary >&2"#
+        )
+    };
+    let cases = [
+        (personal("true"), json!(true), "claude_cli"),
+        (personal("false"), json!(false), "claude_cli"),
+        (
+            "echo 'claude-token-canary is not json'".to_string(),
+            Value::Null,
+            "claude_unparsable",
+        ),
+        (
+            format!("{}; exit 1", personal("true")),
+            Value::Null,
+            "claude_error",
+        ),
+        (
+            format!("{}; exit 1", personal("false")),
+            json!(false),
+            "claude_cli",
+        ),
+    ];
+    for (body, signed_in, source) in cases {
+        let s = Sandbox::new();
+        s.claude_stub(&body);
+        for args in [&["auth", "status", "--json"][..], &["auth", "status"]] {
+            let out = run(s.command(args), 0);
+            assert_hidden(&out, &s.home, &canaries);
+            if args.contains(&"--json") {
+                assert_eq!(
+                    provider(&object(&out), "claude_code"),
+                    &json!({"provider":"claude_code", "signed_in":signed_in, "source":source})
+                );
+            } else {
+                let status = match signed_in.as_bool() {
+                    Some(true) => "signed in",
+                    Some(false) => "signed out",
+                    None => "unknown",
+                };
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    text.lines()
+                        .any(|line| line == format!("claude_code: {status} ({source})")),
+                    "{text}"
+                );
+            }
+        }
     }
 }
 

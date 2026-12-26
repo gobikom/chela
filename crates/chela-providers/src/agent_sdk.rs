@@ -308,7 +308,7 @@ fn no_result_warning(collected: usize) -> AssistantEvent {
 /// Mirrors the scrub-list in `chela-tools/src/bash.rs` (PR #20 review F5).
 /// Uses a prefix scan for `ANTHROPIC_` and `CHELA_` so that future secrets in
 /// those namespaces are covered automatically.
-fn credential_env_keys_to_scrub() -> Vec<std::ffi::OsString> {
+pub(crate) fn credential_env_keys_to_scrub() -> Vec<std::ffi::OsString> {
     // NODE_OPTIONS / NODE_EXTRA_CA_CERTS: claude is a Node program; NODE_OPTIONS
     // can inject arbitrary JS before argv parsing, defeating all isolation flags.
     // CLAUDE_ prefix: covers all CLAUDE_* vars; CLAUDE_CODE_ENTRYPOINT is set
