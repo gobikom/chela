@@ -5604,11 +5604,16 @@ fn sandbox_reason_words(note: &str) -> Option<&'static str> {
         ("secrets config failed to load", "the secrets config failed to load"),
         ("HOME unset or not absolute", "HOME is unset or not absolute"),
         ("workspace could not be resolved", "the workspace could not be resolved"),
-        ("secret path inside workspace", "a credential or secret path is inside the workspace"),
+        ("secret path inside workspace", "a credential or secret path is inside the workspace; move it out or start chela from another folder"),
         ("secret path could not be resolved", "a credential or secret path could not be resolved"),
     ];
-    let known = WORDS.iter().find(|(marker, _)| note.contains(marker));
-    known.map(|(_, words)| *words)
+    // The earliest marker is the real reason: a path or probe text after it may hold another.
+    let at = |marker: &str| note.find(marker);
+    let known = WORDS
+        .iter()
+        .filter_map(|(m, w)| at(m).map(|i| (i, *w)))
+        .min_by_key(|(i, _)| *i);
+    known.map(|(_, words)| words)
 }
 
 /// chela#462: a policy override (the committed file or `CHELA_POLICY_OVERRIDE`) names the bash deny.
@@ -5652,9 +5657,9 @@ fn bash_fact(
 const BASH_OFF: &str = "commands (bash) are off in this session: credentials are available (on \
     disk or in the environment) and no sandbox is active.";
 const BASH_OVERRIDDEN: &str = "a policy override is set for the rule that turns commands (bash) \
-    off when credentials are available and no sandbox is active: commands run unconfined, except \
-    calls that need approval, calls made while the session is unattended, and calls after the \
-    override expires.";
+    off when credentials are available and no sandbox is active: commands can run unconfined, but \
+    other rules can still refuse a call, such as calls that need approval, calls made while the \
+    session is unattended, and calls after the expiry date of an override file entry.";
 /// chela#1192 K3, chela#462: the one-time startup notice that the policy refuses `bash`
 /// (chela#24). A startup statement, never an input to a decision: it asks the engine this run
 /// selected, on the context this run measured. `chat` is `None` for a one-shot run (no notice
@@ -12248,7 +12253,8 @@ fn turn_error_class(error: &chela_kernel::RuntimeError) -> chela_transport::Erro
 fn interactive_error_advice(code: ExitCode, error: &chela_kernel::RuntimeError) -> String {
     match code {
         ExitCode::PolicyBlock => "This action is denied by policy (terminal). Your conversation \
-            has been saved — resume with `chela --resume`."
+            has been saved. `chela --resume` brings back its history and goal, but the same \
+            policy applies again unless you change the setting that caused the denial."
             .to_string(),
         // chela#512: compaction could not get the session under the window —
         // "re-send" advice would dead-loop (same payload, same 413). The
@@ -14478,9 +14484,10 @@ mod tests {
         }
 
         const LEAD: &str = "a policy override is set for the rule that turns commands (bash) off \
-            when credentials are available and no sandbox is active: commands run unconfined, \
-            except calls that need approval, calls made while the session is unattended, and \
-            calls after the override expires.";
+            when credentials are available and no sandbox is active: commands can run unconfined, \
+            but other rules can still refuse a call, such as calls that need approval, calls made \
+            while the session is unattended, and calls after the expiry date of an override file \
+            entry.";
         /// chela#462 P2: the `--approval-channel` text is unchanged, with an override or without.
         #[test]
         fn approval_channel_notice_text_is_unchanged() {
@@ -14545,7 +14552,7 @@ mod tests {
             let msg = notice(on, Some(note.as_str()));
             assert!(msg.starts_with(start), "{msg}");
             assert!(!msg.contains("Start with"), "{msg}");
-            let words = "a credential or secret path is inside the workspace";
+            let words = "a credential or secret path is inside the workspace; move it out or start chela from another folder";
             assert!(msg.ends_with(&format!("{end}: {words}.")), "{msg}");
             assert!(!msg.contains(workspace.to_str().unwrap()), "{msg}");
             assert!(!msg.contains('/'), "{msg}");
@@ -19373,6 +19380,14 @@ truncated-stream gap"
             )),
             (ExitCode::TaskFailed, "model_unavailable")
         );
+    }
+
+    #[test]
+    fn policy_block_advice_says_what_resume_brings_back() {
+        let advice =
+            super::interactive_error_advice(ExitCode::PolicyBlock, &RuntimeError::new("x"));
+        assert!(advice.contains("history and goal"), "{advice}");
+        assert!(advice.contains("same policy applies again"), "{advice}");
     }
 
     #[test]
@@ -27556,7 +27571,16 @@ mod sandbox_default_465 {
             ),
             (
                 "operator sandbox preset 'workspace-write': secret path inside workspace: /work/.chela",
-                "a credential or secret path is inside the workspace",
+                "a credential or secret path is inside the workspace; move it out or start chela from another folder",
+            ),
+            // A marker inside the path part must not win over the real reason before it.
+            (
+                "operator sandbox preset 'workspace-write': secret path inside workspace: /work/workspace could not be resolved/x",
+                "a credential or secret path is inside the workspace; move it out or start chela from another folder",
+            ),
+            (
+                "operator sandbox preset 'workspace-write': secret path could not be resolved: /work/HOME unset or not absolute",
+                "a credential or secret path could not be resolved",
             ),
             (
                 "operator sandbox preset 'workspace-write': secrets config failed to load",

@@ -696,8 +696,9 @@ about how commands are treated:
   commands off. That rule exists only when credentials are available (on disk or in the
   environment) and no sandbox is active, so the override changes nothing in a session without
   credentials. It matters when `policy` is `headless` and `confinement_active` is `false`:
-  commands then run unconfined, except calls that need approval, calls made while the
-  session is unattended, and calls after the override expires. With `confinement_active:
+  commands can then run unconfined, but other rules can still refuse a call, such as
+  calls that need approval, calls made while the session is unattended, and calls after the
+  expiry date of an override file entry (`CHELA_POLICY_OVERRIDE` has no expiry). With `confinement_active:
   true` commands are confined regardless; with `policy: allow-all` there is no rule to lift.
 
 A key is left out when there is nothing to report or the value is not known. The path and

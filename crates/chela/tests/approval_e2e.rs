@@ -2357,9 +2357,10 @@ fn bash_unavailable_notice_without_the_channel_is_a_startup_statement() {
     let on = "Start with --sandbox workspace-write to turn them on";
     startup_notice("k3nochan", false, &[], &[], &format!("{OFF} {on}."));
     let text = "a policy override is set for the rule that turns commands (bash) off when \
-                credentials are available and no sandbox is active: commands run unconfined, \
-                except calls that need approval, calls made while the session is unattended, and \
-                calls after the override expires. Start with --sandbox workspace-write to run \
+                credentials are available and no sandbox is active: commands can run unconfined, \
+                but other rules can still refuse a call, such as calls that need approval, calls \
+                made while the session is unattended, and calls after the expiry date of an \
+                override file entry. Start with --sandbox workspace-write to run \
                 them confined.";
     startup_notice("k3ovr", false, &TOKEN, &[], text);
     let parent = ["--approval-parent-tools", "bash"];
