@@ -30,7 +30,7 @@ Ready.
   ◂ agent Explore ok · 4s
 ○ idle · 2 agents   turn 0 · $0.00 · events 8
 ┌ work [1 Agents] 2 Skills  3 Tasks  4 MCP ────────────────────────────────────────────────────────────────────────────┐
-│  Explore        other/model  running                                                                                 │
+│  Explore        other/model  running                     0s                                                          │
 │▸ code-reviewer  some/model   running  7 tools · command  12s                                                         │
 │  Explore        some/model   ok                          4s                                                          │
 │  Explore        definition · built-in  Search agent, intended read-only                                              │

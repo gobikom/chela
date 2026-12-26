@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::events::{self, AgentRun, Listed, Live};
 use crate::thai_words::field_display as shown;
 use crate::wrap::wrap;
-use crate::{cells, fit_spans, ledger, slash};
+use crate::{cells, fit_spans, ledger, slash, take_graphemes};
 
 pub const TABS: [&str; 4] = ["Agents", "Skills", "Tasks", "MCP"];
 /// The index of the Skills tab in `TABS`.
@@ -31,6 +31,9 @@ pub struct Panel {
     pub selected: usize,
     pub told: bool,               // the kept-draft notice was written for the last key
     pub confirm: Option<Confirm>, // #470: the action that waits for `y`
+    pub page: usize,              // the list rows of the last frame: what PageUp/PageDown move
+    red: bool,                    // the red row was drawn in the last frame
+    anchor: Option<(usize, usize, String)>, // tab, index and id of the selected row of a list read
 }
 
 /// #470: an action that waits for `y`, for `CONFIRM_FOR` from its key (the last part) at most: which of
@@ -58,10 +61,18 @@ fn row<const N: usize>(texts: [String; N], styles: [Style; N]) -> Row {
     texts.into_iter().zip(styles).collect()
 }
 
-/// Every cell but a row's last padded to the widest of its column (at most `COL_CELLS`),
-/// with two blanks after it. The rows of one table have the same number of cells.
-fn table(mut rows: Vec<Row>) -> Vec<Row> {
+/// Every cell but a row's last padded to the widest of its column (at most `COL_CELLS`), with two
+/// blanks after it; with `cut`, a longer cell is cut to the column with an ellipsis, so it cannot
+/// push the cells after it off the row. The rows of one table have the same number of cells.
+fn table(mut rows: Vec<Row>, cut: bool) -> Vec<Row> {
+    let dots = events::glyph("…", "...");
     for column in 0..rows.first().map_or(0, |row| row.len() - 1) {
+        for row in &mut rows {
+            let text = &mut row[column].0;
+            if cut && cells(text) > COL_CELLS {
+                *text = take_graphemes(text, COL_CELLS - cells(dots)) + dots;
+            }
+        }
         let widest = rows.iter().map(|row| cells(&row[column].0).min(COL_CELLS));
         let widest = widest.max().unwrap_or(0);
         for row in &mut rows {
@@ -79,7 +90,7 @@ fn listed<'a>(defs: impl Iterator<Item = &'a Listed>, label: &str) -> Vec<Row> {
         let source = format!("{label}{}", shown(source));
         row([shown(name), source, shown(line)], styles)
     };
-    table(defs.map(def).collect())
+    table(defs.map(def).collect(), false)
 }
 
 /// Type, model, state, tool count with the kind of the last tool, and seconds.
@@ -90,38 +101,57 @@ fn run_row(run: &AgentRun) -> Row {
         (false, "ok") => dim,
         _ => events::fg(Color::Red),
     };
-    let secs = run.secs.map_or(String::new(), |s| format!("{s:.0}s"));
+    // A running row counts from its start, so it shows a time before the first progress and ticks.
+    let secs = run
+        .since
+        .filter(|_| run.running)
+        .map(|at| at.elapsed().as_secs_f64());
+    let secs = secs
+        .or(run.secs)
+        .map_or(String::new(), |s| format!("{s:.0}s"));
     let [kind, model, at] = [&run.kind, &run.model, &run.state].map(|text| shown(text));
     let styles = [Style::new(), dim, state, dim, dim];
     row([kind, model, at, run.work.clone(), secs], styles)
 }
 
 /// #469: the rows of a Tasks or MCP answer, the id or the name first, without the last `hidden` cells.
-fn work_rows(read: &ledger::Tab, hidden: usize) -> Vec<Row> {
+fn work_rows(read: &ledger::Tab, hidden: usize, cut: bool) -> Vec<Row> {
     let cell =
         |(at, text): (usize, &String)| (shown(text), [Style::new(), events::dim()][at.min(1)]);
     let row = |cells: &[String]| cells.iter().enumerate().map(cell).collect();
     let items = read.got.iter().flat_map(|got| got.1.iter().flatten());
     let items = items.map(|cells| &cells[..cells.len().saturating_sub(hidden)]); // not `ids`
-    table(items.map(row).collect())
+    table(items.map(row).collect(), cut)
 }
 
 /// #469: the row over a Tasks or MCP list: what was read and how long ago, since the list
-/// is a snapshot that only `r` or choosing the tab reads again.
-fn heading(tab: usize, read: &ledger::Tab) -> String {
+/// is a snapshot that only `r` or choosing the tab reads again. The longest form that fits
+/// `width`; the reason of a failed read comes last, so a cut takes it and not the way to read again.
+fn heading(tab: usize, read: &ledger::Tab, width: usize) -> String {
     let what = ["tasks in the work folder", "configured MCP servers"][tab - TASKS];
     let again = ["r reads", "reading"][usize::from(read.reading.is_some())];
     let Some((at, got)) = &read.got else {
         return format!("{again} the {what}");
     };
     let n = match got.as_ref().map(Vec::len) {
-        Err(why) => format!("not read, {why}"),
+        Err(_) => "not read".to_string(),
         Ok(0) => "none".to_string(),
-        Ok(ledger::MAX_ROWS) => format!("the first {} only", ledger::MAX_ROWS),
+        // The read asks for no more than this, so exactly this many cannot be told from more.
+        Ok(ledger::MAX_ROWS) => format!("{}, the most shown", ledger::MAX_ROWS),
         Ok(n) => n.to_string(),
     };
     let (dot, age) = (events::glyph("·", "-"), at.elapsed().as_secs());
-    format!("{what}: {n} {dot} {again} again {dot} as of {age}s ago")
+    let why = got
+        .as_ref()
+        .err()
+        .map_or(String::new(), |why| format!(" {dot} {why}"));
+    let short = format!("{n} {dot} {again} again");
+    let mid = format!("{what}: {short}");
+    let full = format!("{mid} {dot} as of {age}s ago");
+    let fits = [full, mid, short.clone()]
+        .into_iter()
+        .find(|text| cells(text) <= width);
+    fits.unwrap_or(short) + &why
 }
 
 impl Panel {
@@ -132,15 +162,32 @@ impl Panel {
             0 => {
                 let runs = live.agent_runs.iter().rev();
                 let (on, off): (Vec<_>, Vec<_>) = runs.partition(|run| run.running);
-                let mut rows = table(on.into_iter().chain(off).map(run_row).collect());
+                let mut rows = table(on.into_iter().chain(off).map(run_row).collect(), true);
                 let label = format!("definition {} ", events::glyph("·", "-"));
                 rows.extend(listed(live.agent_defs.iter(), &label));
                 rows
             }
             SKILLS => listed(skills(live).into_iter(), ""),
-            tab => work_rows(&live.work.tabs[(tab - TASKS).min(1)], 4 - tab.min(3)),
+            tab => work_rows(
+                &live.work.tabs[(tab - TASKS).min(1)],
+                4 - tab.min(3),
+                tab > TASKS,
+            ),
         };
         self.selected = self.selected.min(rows.len().saturating_sub(1));
+        // #527: the mark stays on the task or server it was on when the list is read again and its
+        // rows move; a key that moved the mark (the index is not the one noted) is what counts.
+        let ids: Vec<_> = read(self.tab, live)
+            .filter_map(|row| row.last().cloned())
+            .collect();
+        if let Some((tab, at, id)) = self.anchor.take() {
+            let moved = ids.iter().position(|now| *now == id);
+            let moved = moved.filter(|_| (tab, at) == (self.tab, self.selected));
+            self.selected = moved.unwrap_or(self.selected);
+        }
+        self.anchor = ids
+            .get(self.selected)
+            .map(|id| (self.tab, self.selected, id.clone()));
         rows
     }
 
@@ -203,7 +250,7 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
     if let Some(read) = live.work.tabs.get(panel.tab.wrapping_sub(TASKS)) {
         let failed = matches!(read.got, Some((_, Err(_))));
         let style = [dim, events::fg(Color::Red)][usize::from(failed)];
-        out.push(fit_spans(vec![(heading(panel.tab, read), style)], width).into());
+        out.push(fit_spans(vec![(heading(panel.tab, read, width), style)], width).into());
     } else if rows.is_empty() {
         let none = ["no sub-agents and no agent definitions", "no skills"][panel.tab];
         out.push(fit_spans(vec![(format!("{none} in this session"), dim)], width).into());
@@ -211,6 +258,8 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
     // #470: the last row is the action in flight, or the one that waits for `y`: the whole command.
     // It can be confirmed only when drawn whole with the footer's `Y_RUNS` (its row: 10 more) whole.
     let high = usize::from(block.inner(area).height);
+    // #556: a red row that came or went is a new frame: a question open over it counts from here.
+    let flipped = std::mem::replace(&mut panel.red, red_row) != red_row;
     let running = |act: &(String, _, _)| (format!("running {}", act.0), dim);
     let mut last: Vec<_> = live.work.acting.as_ref().map(running).into_iter().collect();
     if let Some(asks) = panel.pending(live) {
@@ -225,14 +274,14 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
         match asked.and_then(|a| a.2.as_ref()) {
             _ if asks.0 != 0 => {}
             Some(Ok((rows, _))) if cells(crate::Y_RUNS) + 10 <= width => {
-                // No text of the request starts a row: its next rows are set in by four, and dim.
+                // No text of the request starts a row: its next rows are set in by four.
                 let cut = |s: &str, w| wrap(&[Span::raw(s.to_string())], w as u16).into_iter();
                 let run = cut(&ask.remove(0).0, width).map(|r| (r.to_string(), on));
-                for (n, row) in rows.iter().enumerate() {
+                for row in rows {
                     let head = cut(row, width).next().unwrap_or_default().to_string();
                     let more = cut(&row[head.len()..], width - 4).filter(|r| !r.spans.is_empty());
-                    ask.push((head, [Style::new(), dim][n.min(1)]));
-                    ask.extend(more.map(|r| (format!("    {r}"), dim)));
+                    ask.push((head, Style::new()));
+                    ask.extend(more.map(|r| (format!("    {r}"), Style::new())));
                 }
                 ask.extend(run);
                 why = format!("too long to show here: read it with chela tasks show {id}");
@@ -249,10 +298,19 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
             (title, _) = (mark, out.remove(0));
         }
         let whole = fits(out.len());
-        asks.2 = asks.2.filter(|_| whole).or(whole.then(Instant::now));
+        asks.2 = asks
+            .2
+            .filter(|_| whole && !flipped)
+            .or(whole.then(Instant::now));
         last = if whole { ask } else { vec![(why, tone)] };
     }
+    // #547: a question that takes every row leaves the selected one in place of the row over the list.
+    let heading_row = live.work.tabs.get(panel.tab.wrapping_sub(TASKS)).is_some();
+    if high == out.len() + last.len() && heading_row && !last.is_empty() && !rows.is_empty() {
+        out.pop();
+    }
     let room = high.saturating_sub(out.len() + last.len());
+    panel.page = room;
     out.extend(lines(rows, panel.selected, width, room));
     let fit = |row| Line::from(fit_spans(vec![row], width));
     out.extend(last.into_iter().map(fit));
@@ -283,6 +341,7 @@ mod tests {
             running: state == "running",
             work: work.into(),
             secs,
+            since: None,
         }
     }
 
@@ -372,8 +431,10 @@ mod tests {
         live.agent_defs = listed3(&[("plain", fake, fake)]);
         live.skills = listed3(&[("plain", fake, fake)]);
         let e = "⟨U+25B8⟩ a ⟨U+27E8⟩U+0041⟨U+27E9⟩⟨U+000A⟩b";
+        // The type, model and state of a run are cut to the column, whole escapes up to the cut.
+        let c = "⟨U+25B8⟩ a ⟨U+27E8⟩U+00…";
         let rows = shown_rows(&mut Panel::default(), &live, 400, 6);
-        assert_eq!(rows[0].trim_end(), format!("▸ {e}  {e}  {e}"));
+        assert_eq!(rows[0].trim_end(), format!("▸ {c}  {c}  {c}"));
         assert_eq!(rows[1], format!("  plain  definition · {e}  {e}"));
         let mut panel = Panel {
             tab: SKILLS,
@@ -624,7 +685,8 @@ mod tests {
         );
         panel.tab = TASKS + 1;
         let rows = shown_rows(&mut panel, &live, 400, 6);
-        assert_eq!(rows, [format!("▸ {e}  {e}  enabled  invalid")]);
+        let c = "⟨U+25B8⟩ a ⟨U+27E8⟩U+00…"; // a name and a transport are cut to the column
+        assert_eq!(rows, [format!("▸ {c}  {c}  enabled  invalid")]);
         // Without the break the rest is there, every character named.
         let fake = fake.replace("\\u000b", "");
         let tasks = tasks.replace("\\u000b", "");
@@ -641,7 +703,7 @@ mod tests {
     fn heading_says_what_was_read_how_long_ago_and_how_to_read_again() {
         let _g = events::display_test_lock();
         let mut live = Live::default();
-        let head = |live: &Live, tab: usize| heading(tab, &live.work.tabs[tab - TASKS]);
+        let head = |live: &Live, tab: usize| heading(tab, &live.work.tabs[tab - TASKS], 200);
         assert_eq!(head(&live, TASKS), "r reads the tasks in the work folder");
         assert_eq!(head(&live, 3), "r reads the configured MCP servers");
         let reading = || std::thread::Builder::new().spawn(|| Ok(Vec::new())).ok();
@@ -666,12 +728,12 @@ mod tests {
         answer(&mut live, 0, Err("timed out".into()));
         assert_eq!(
             head(&live, TASKS),
-            "tasks in the work folder: not read, timed out · r reads again · as of 0s ago"
+            "tasks in the work folder: not read · r reads again · as of 0s ago · timed out"
         );
         answer(&mut live, 0, Ok(vec![Vec::new(); ledger::MAX_ROWS - 1]));
         assert!(head(&live, TASKS).starts_with("tasks in the work folder: 499 · "));
         answer(&mut live, 0, Ok(vec![Vec::new(); ledger::MAX_ROWS]));
-        assert!(head(&live, TASKS).starts_with("tasks in the work folder: the first 500 only · "));
+        assert!(head(&live, TASKS).starts_with("tasks in the work folder: 500, the most shown · "));
         // At 80 columns every error still leaves the way to read again on the row.
         let errors = [
             "timed out",
@@ -688,10 +750,25 @@ mod tests {
             .flat_map(|at| errors.map(|why| (at, why)))
         {
             answer(&mut live, at, Err(why.into()));
-            let row = head(&live, TASKS + at);
-            let hint = row.find(" · as of").expect("the age is last");
-            assert!(row[..hint].ends_with("r reads again") && cells(&row[..hint]) <= 78);
+            let row = heading(TASKS + at, &live.work.tabs[at], 78);
+            let hint = row
+                .find("r reads again")
+                .expect("the way to read again is on the row");
+            assert!(
+                row.ends_with(why) && cells(&row[..hint + 13]) <= 78,
+                "{row}"
+            );
         }
+        answer(&mut live, 0, Ok(Vec::new()));
+        // #521: below 80 columns the longest form that fits is drawn, the way to read again kept.
+        let at = |live: &Live, width| heading(TASKS, &live.work.tabs[0], width);
+        assert_eq!(
+            at(&live, 50),
+            "tasks in the work folder: none · r reads again"
+        );
+        assert_eq!(at(&live, 30), "none · r reads again");
+        answer(&mut live, 0, Err("timed out".into()));
+        assert_eq!(at(&live, 40), "not read · r reads again · timed out");
         answer(&mut live, 0, Ok(Vec::new()));
         // The age is the time since the answer came, not since the tab was opened.
         let then = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(75));
@@ -845,5 +922,136 @@ mod tests {
             panel.confirm = Some((at * 3, asked.clone(), None, Instant::now()));
             assert!(panel.pending(&live).is_some(), "{id}");
         }
+    }
+
+    /// #514, #521: a long type, model or server name is cut to its column, so the state, the tools
+    /// and the time, or `enabled` and `valid`, stay on the row at 80 columns.
+    #[test]
+    fn a_long_cell_cannot_push_the_other_cells_off_the_row() {
+        let _g = events::display_test_lock();
+        let long = "x".repeat(64);
+        let mut live = Live::default();
+        live.agent_runs = vec![run("c1", &long, "ok", "2 tools · read", Some(5.0))];
+        live.agent_runs[0].model = long.clone();
+        let mut panel = Panel::default();
+        let rows = shown_rows(&mut panel, &live, 78, 6);
+        let want = format!(
+            "▸ {}…  {}…  ok  2 tools · read  5s",
+            "x".repeat(23),
+            "x".repeat(23)
+        );
+        assert_eq!(rows[0].trim_end(), want);
+        let servers =
+            r#"{"servers":[{"name":"NAME","transport":"stdio","enabled":true,"valid":true}]}"#;
+        answer(
+            &mut live,
+            1,
+            ledger::parse(1, &servers.replace("NAME", &long)),
+        );
+        panel.tab = TASKS + 1;
+        let rows = shown_rows(&mut panel, &live, 78, 6);
+        assert_eq!(
+            rows[0].trim_end(),
+            format!("▸ {}…  stdio  enabled  valid", "x".repeat(23))
+        );
+    }
+
+    /// #514: a running row shows a time from the start, before any progress, and it goes on
+    /// counting; an ended row keeps what chela said.
+    #[test]
+    fn a_running_row_counts_from_its_start() {
+        let _g = events::display_test_lock();
+        let secs = |run: &AgentRun| run_row(run)[4].0.clone();
+        let mut one = run("c1", "k", "running", "", None);
+        assert_eq!(secs(&one), "");
+        one.since = Instant::now().checked_sub(Duration::from_secs(65));
+        assert_eq!(secs(&one), "65s");
+        let mut ended = run("c2", "k", "ok", "", Some(4.2));
+        ended.since = one.since;
+        assert_eq!(secs(&ended), "4s");
+    }
+
+    /// #527: the mark stays on the task it was on when the list is read again and its rows move,
+    /// and it moves only by a key when the index it was noted at is not the selected one.
+    #[test]
+    fn the_mark_follows_its_row_when_the_list_moves() {
+        let _g = events::display_test_lock();
+        let mut live = work_live();
+        let mut panel = Panel {
+            tab: TASKS,
+            selected: 1,
+            ..Default::default()
+        };
+        let at = |panel: &mut Panel, live: &Live| {
+            let rows = panel.rows(live);
+            let selected = read(TASKS, live)
+                .nth(panel.selected)
+                .map(|row| row[0].clone());
+            (rows.len(), selected.unwrap())
+        };
+        assert_eq!(at(&mut panel, &live), (3, "#4".to_string()));
+        let mut rows = ledger::parse(0, ledger::tests::TASKS).unwrap();
+        rows.insert(0, vec!["#9".into(), "queued".into(), "9".into()]);
+        answer(&mut live, 0, Ok(rows.clone()));
+        assert_eq!(at(&mut panel, &live), (4, "#4".to_string()));
+        assert_eq!(panel.selected, 2);
+        // A key moved the mark: the next frame keeps that, not the row it was on.
+        panel.selected = 0;
+        assert_eq!(at(&mut panel, &live), (4, "#9".to_string()));
+        rows.retain(|row| row[0] != "#9");
+        answer(&mut live, 0, Ok(rows));
+        assert_eq!(at(&mut panel, &live).0, 3);
+    }
+
+    /// #556: a red row that appears while a question is open starts its time again.
+    #[test]
+    fn a_red_row_that_appears_restarts_the_time_of_the_question() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let _g = events::display_test_lock();
+        let mut live = work_live();
+        let mut panel = Panel {
+            tab: TASKS,
+            ..Default::default()
+        };
+        let past = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        panel.confirm = Some((1, row_of_id(&live, TASKS, "4"), Some(past), past));
+        let mut terminal = Terminal::new(TestBackend::new(100, 10)).unwrap();
+        let mut frame = |panel: &mut Panel, live: &Live| {
+            let drawn = terminal.draw(|f| {
+                draw(f, panel, live, "", f.area());
+            });
+            drawn.unwrap();
+            panel.confirm.as_ref().unwrap().2.unwrap()
+        };
+        assert_eq!(
+            frame(&mut panel, &live),
+            past,
+            "no red row: the time is kept"
+        );
+        live.unconfined = "unconfined: commands may run, by a policy override";
+        assert!(
+            frame(&mut panel, &live) > past,
+            "the red row came: counted again"
+        );
+        let again = frame(&mut panel, &live);
+        assert_eq!(frame(&mut panel, &live), again, "the same frame: kept");
+    }
+
+    /// #521: the page keys move by the list rows the last frame drew.
+    #[test]
+    fn a_frame_notes_how_many_list_rows_it_drew() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let _g = events::display_test_lock();
+        let live = work_live();
+        let mut panel = Panel {
+            tab: TASKS,
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 10)).unwrap();
+        let drawn = terminal.draw(|f| {
+            draw(f, &mut panel, &live, "", f.area());
+        });
+        drawn.unwrap();
+        assert_eq!(panel.page, 7, "8 inner rows less the row over the list");
     }
 }
