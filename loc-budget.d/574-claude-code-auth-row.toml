@@ -1,4 +1,3 @@
-# chela#574 (loc_bump): chela auth status gains a claude_code row. A new chela-providers module runs claude auth status --json with a short timeout, reads only the loggedIn boolean and maps every failure to a fixed reason code; the CLI appends the row to both output forms. Measured with scripts/loc-gate.sh on this branch over the #553 commit: chela-providers 13088 to 13197, chela 28413 to 28421.
+# chela#574 (loc_bump): chela auth status gains a claude_code row. A new chela-providers module runs claude auth status --json with one deadline for the read and the exit, kills and reaps a child still running at it, reads only the loggedIn boolean and maps every failure to a fixed reason code. Measured with scripts/loc-gate.sh on public/main 7b2c794e plus this change: chela-providers 13142 to 13251. The chela row needs no bump: its measured 28412 fits main's cap of 28418.
 [budgets]
 chela-providers = 109
-chela = 8
