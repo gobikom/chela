@@ -217,6 +217,7 @@ pub struct AgentRun {
     pub running: bool,
     pub work: String,
     pub secs: Option<f64>,
+    pub since: Option<Instant>, // when it started: a running row counts from here
 }
 
 #[cfg(test)]
@@ -341,6 +342,11 @@ fn agent_run_update(live: &mut Live, v: &Value, ended: bool) {
     };
     let secs = ["elapsed_secs", "duration_secs"][usize::from(ended)];
     run.secs = sane(v, secs).or(run.secs);
+    // A running row counts on from what chela last said (`since` is when it would have started).
+    let start = run
+        .secs
+        .and_then(|n| Instant::now().checked_sub(Duration::from_secs_f64(n)));
+    run.since = start.filter(|_| !ended).or(run.since);
     if let Some(n) = sane(v, "tools") {
         let (s, dot) = (if n == 1.0 { "" } else { "s" }, glyph("·", "-"));
         let kind = crate::thai_words::field_display(&cut(row_of(v, "last_tool_kind")));
@@ -1072,6 +1078,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 model: cut(row_of(&v, "model")),
                 state: "running".into(),
                 running: true,
+                since: Some(Instant::now()),
                 ..Default::default()
             }));
             let over = live.agent_runs.len().saturating_sub(200);
