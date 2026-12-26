@@ -14,9 +14,13 @@ use crate::{
     shell_word, PolicyContext, PolicyDecision, PolicyEngine,
 };
 
-/// The policy as it is on origin/main, frozen: the floor of this one (see [`check`]).
+/// The policy before chela#403's reader, frozen: main's own floor (see the main floor).
 #[path = "credential_cmd_legacy.rs"]
 mod legacy;
+/// chela#435: main's credential-command reader, frozen at 8e9f04be: the floor of this one.
+/// What it refuses stays refused, read by its own code (see [`CredentialCommandPolicy`]).
+#[path = "credential_cmd_main_floor.rs"]
+mod main_floor;
 /// The shared linear-time check (chela#164), for the `env` chain scale test.
 #[cfg(test)]
 #[path = "../../chela-transport/src/scale_budget.rs"]
@@ -58,9 +62,6 @@ thread_local! {
     static STRING_SEEN: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// Bytes of pipe literals read by readers in this check (chela#435, [`literal_budget`]).
     static LITERAL_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// chela#435: whether `case .. esac` is a scope. [`head_class`] reads a command with it and,
-    /// when that allows, without it (main's reading): either refuses.
-    static CASE_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// [`ssh_scan`]'s readings in this check.
     static SSH_READS: std::cell::RefCell<std::collections::HashMap<(String, u8), SshRead>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
@@ -90,6 +91,25 @@ struct Cmd {
     /// What this command writes reaches a command that reads the files it names.
     reader_downstream: bool,
     touched: bool,
+}
+
+/// One remote reading of [`ssh_remote`]: its class, or `Err` when it cannot be read.
+type SshRead = Result<Option<&'static str>, ()>;
+
+impl Cmd {
+    /// This command's streams and flags, without its words, redirections or stdin texts.
+    fn clone_streams(&self) -> Cmd {
+        Cmd {
+            piped: self.piped,
+            pipe_from: self.pipe_from,
+            inp: self.inp,
+            out: self.out,
+            in_body: self.in_body,
+            reader_downstream: self.reader_downstream,
+            touched: self.touched,
+            ..Cmd::default()
+        }
+    }
 }
 
 /// An open compound command: `{ }`, `( )`, `if .. fi` or a loop.
@@ -311,18 +331,16 @@ impl<'a> Lexer<'a> {
                 "{" => "}",
                 "if" => "fi",
                 "while" | "until" | "for" | "select" => "done",
-                // chela#435: `case` opens a scope only in the new reading (main's is read too).
-                "case" if CASE_SCOPE.get() => "esac",
+                // chela#435: `case .. esac` is a scope; an `esac` that closes none is a word.
+                "case" => "esac",
                 w @ ("}" | "fi" | "done") => {
                     if self.scopes.last().is_some_and(|s| s.close == w) {
                         ended = self.scopes.pop().map(|s| s.out);
                     }
                     continue;
                 }
-                w @ "esac" if CASE_SCOPE.get() => {
-                    if self.scopes.last().is_some_and(|s| s.close == w) {
-                        ended = self.scopes.pop().map(|s| s.out);
-                    }
+                w @ "esac" if self.scopes.last().is_some_and(|s| s.close == w) => {
+                    ended = self.scopes.pop().map(|s| s.out);
                     continue;
                 }
                 "then" | "do" | "else" | "elif" | "!" => continue,
@@ -1406,6 +1424,9 @@ fn stdin_args(
         run.iter().map(|w| w.matches(r.as_str()).count()).sum()
     });
     let run_bytes: usize = run.iter().map(|w| w.len() + 1).sum();
+    // What each built command is read with: this one's streams, not its heredocs again (one
+    // reading per text of all of them would be quadratic in the number of heredocs).
+    let bare = cmd.clone_streams();
     for t in texts {
         // The text is copied into each use and the run is read again for each text (many
         // heredocs): budgeted like any other reading of it.
@@ -1435,7 +1456,7 @@ fn stdin_args(
         }
         // Appended words are arguments: a path among them is the reader taint's to judge
         // (`xargs git commit -F - <<EOF` with a mention of a credential path).
-        match classify_words(&words, cmd, depth + 1, None)? {
+        match classify_words(&words, &bare, depth + 1, None)? {
             Some(CREDENTIAL_FILE) if replace.is_none() && !no_command => {}
             Some(class) => return Ok(Some(class)),
             None => {}
@@ -1475,7 +1496,7 @@ fn git_config_args(args: &[String]) -> bool {
     while let Some(a) = args.get(k) {
         let (value, step) = match a.as_str() {
             "-c" | "--config-env" => (args.get(k + 1).map(String::as_str), 2),
-            "-C" | "--git-dir" | "--work-tree" | "--namespace" => (None, 2),
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--attr-source" => (None, 2),
             _ if a.starts_with("--config-env=") => (Some(&a["--config-env=".len()..]), 1),
             _ if a.starts_with("-c") => (Some(&a[2..]), 1),
             _ if a.starts_with('-') => (None, 1),
@@ -1798,47 +1819,41 @@ fn launcher_files<'a>(base: &str, args: &'a [String]) -> Vec<&'a str> {
     files
 }
 
-/// `ssh [opts] host cmd..`: the remote command's class, and where the host's words end: main's
-/// reading first (`-o` takes no value), then the one where `-o` and `-P` take one.
-fn ssh_remote(args: &[String], depth: u8) -> Result<(Option<&'static str>, Vec<usize>), LexError> {
-    let mut starts = Vec::new();
+/// `ssh [opts] host cmd..`: the remote command's class, and where the host's words end, with
+/// `-o` and `-P` taking a value (main's reading, where they take none, is the floor's).
+fn ssh_remote(args: &[String], depth: u8) -> Result<(Option<&'static str>, usize), LexError> {
     // chela#435: more than `MAX_CHAIN` options is refused unread; the frozen copy, which
     // takes `-o`'s value for the host, reads the rest as a command in quadratic time.
     if args.iter().filter(|a| a.starts_with('-')).count() > MAX_CHAIN {
         return Err(LexError);
     }
-    // `-p 22 host cmd`: skip to the host, the command is everything after it. chela#435:
-    // `-o OPT` and `-P TAG` take a value too; the reading without them is kept as well.
-    for valued in ["pilFJLRDbceEImOSwWBQ", "pilFJLRDbceEImoOPSwWBQ"] {
-        let mut k = 0;
-        while let Some(a) = args.get(k) {
-            let takes = a.len() == 2 && a.starts_with('-') && valued.contains(&a[1..]);
-            k += if takes {
-                2
-            } else if a.starts_with('-') {
-                1
-            } else {
-                break;
-            };
-        }
-        let start = (k + 1).min(args.len());
-        starts.push(start);
-        if let Some(class) = ssh_scan(&args[start..].join(" "), depth + 1)? {
-            return Ok((Some(class), starts));
-        }
-        // chela#435: a cluster ending in a valued letter takes the next word too (`-4p 22`).
-        let mut k = 0;
-        while let Some(a) = args.get(k).filter(|a| a.starts_with('-')) {
-            let takes = !a.starts_with("--") && a.ends_with(|c: char| valued.contains(c));
-            k += 1 + usize::from(takes);
-        }
-        if let Some(class) = ssh_scan(&args[(k + 1).min(args.len())..].join(" "), depth + 1)? {
-            return Ok((Some(class), starts));
-        }
-    }
-    starts.dedup();
-    // chela#435: ssh reads options after the host too (`ssh h -o X env`), and `--` ends them.
+    // `-p 22 host cmd`: skip to the host, the command is everything after it.
     let valued = "pilFJLRDbceEImoOPSwWBQ";
+    let mut k = 0;
+    while let Some(a) = args.get(k) {
+        let takes = a.len() == 2 && a.starts_with('-') && valued.contains(&a[1..]);
+        k += if takes {
+            2
+        } else if a.starts_with('-') {
+            1
+        } else {
+            break;
+        };
+    }
+    let start = (k + 1).min(args.len());
+    if let Some(class) = ssh_scan(&args[start..].join(" "), depth + 1)? {
+        return Ok((Some(class), start));
+    }
+    // chela#435: a cluster ending in a valued letter takes the next word too (`-4p 22`).
+    let mut k = 0;
+    while let Some(a) = args.get(k).filter(|a| a.starts_with('-')) {
+        let takes = !a.starts_with("--") && a.ends_with(|c: char| valued.contains(c));
+        k += 1 + usize::from(takes);
+    }
+    if let Some(class) = ssh_scan(&args[(k + 1).min(args.len())..].join(" "), depth + 1)? {
+        return Ok((Some(class), start));
+    }
+    // chela#435: ssh reads options after the host too (`ssh h -o X env`), and `--` ends them.
     let (mut k, mut host) = (0, false);
     while let Some(a) = args.get(k) {
         if a == "--" {
@@ -1856,26 +1871,16 @@ fn ssh_remote(args: &[String], depth: u8) -> Result<(Option<&'static str>, Vec<u
         k += 1;
     }
     let remote = args.get(k..).unwrap_or(&[]).join(" ");
-    Ok((ssh_scan(&remote, depth + 1)?, starts))
+    Ok((ssh_scan(&remote, depth + 1)?, start))
 }
 
-/// What one remote reading of [`ssh_remote`] costs the check's counters, and its result.
-type SshRead = (Result<Option<&'static str>, ()>, usize, usize);
-
 /// chela#435: [`scan`] for [`ssh_remote`]'s readings, each distinct (text, depth) read once per
-/// check. ssh re-reads its remote words (main's start and the valued one, simple and cluster,
-/// after the host), and each reading recursed into the next `ssh`: exponential in the nesting.
-/// A repeat replays the first read's charges to the work and literal counters, so the caps
-/// refuse exactly where reading it again would. The distinct texts read are budgeted to
-/// `MAX_LITERAL_BYTES` per check: past it, refused.
+/// check. ssh re-reads its remote words (the simple start, the cluster one, after the host), and each reading recursed into the next `ssh`: exponential in the nesting.
+/// The distinct texts read are budgeted to `MAX_LITERAL_BYTES` per check: past it, refused.
+/// (Main's reading is the floor, run on its own: a repeat only returns the first answer.)
 fn ssh_scan(text: &str, depth: u8) -> Result<Option<&'static str>, LexError> {
     let key = (text.to_string(), depth);
-    if let Some((result, seen, read)) = SSH_READS.with_borrow(|m| m.get(&key).cloned()) {
-        let (active, before) = STRING_SEEN.get();
-        STRING_SEEN.set((active, before + seen));
-        if before + seen > MAX_STRING_LAUNCHERS || !literal_budget(read) {
-            return Err(LexError);
-        }
+    if let Some(result) = SSH_READS.with_borrow(|m| m.get(&key).copied()) {
         return result.map_err(|()| LexError);
     }
     let read_bytes = SSH_READ_BYTES.get().saturating_add(text.len());
@@ -1883,13 +1888,8 @@ fn ssh_scan(text: &str, depth: u8) -> Result<Option<&'static str>, LexError> {
     if read_bytes > MAX_LITERAL_BYTES {
         return Err(LexError);
     }
-    let (seen, read) = (STRING_SEEN.get().1, LITERAL_READ.get());
     let result = scan(text, depth).map_err(|_| ());
-    let charges = (
-        STRING_SEEN.get().1.saturating_sub(seen),
-        LITERAL_READ.get().saturating_sub(read),
-    );
-    SSH_READS.with_borrow_mut(|m| m.insert(key, (result, charges.0, charges.1)));
+    SSH_READS.with_borrow_mut(|m| m.insert(key, result));
     result.map_err(|()| LexError)
 }
 
@@ -1900,21 +1900,15 @@ fn classify_launcher(
     outer: &Cmd,
     depth: u8,
 ) -> Result<Option<&'static str>, LexError> {
-    let mut starts = vec![0];
+    let mut start = 0;
     if base == "ssh" {
         let (class, from) = ssh_remote(args, depth)?;
         if class.is_some() {
             return Ok(class);
         }
-        starts = from;
+        start = from;
     }
-    // chela#435: each reading of where the command starts is walked (main's included).
-    for start in starts {
-        if let Some(class) = launcher_walk(base, args, outer, depth, start)? {
-            return Ok(Some(class));
-        }
-    }
-    Ok(None)
+    launcher_walk(base, args, outer, depth, start)
 }
 
 /// [`classify_launcher`] from the operand `start`.
@@ -2883,8 +2877,7 @@ fn literal_segments(command: &str) -> Option<Vec<Vec<(String, bool)>>> {
 /// `command` lower-cased (ASCII), but for the option letters of words that start with `-`: an
 /// option's case is its meaning (`env -P`, `grep -E`). chela#435: its value is lowered (`su
 /// -c'Env'`, `flock --command=Env`, `env -SEnv`): past a `=`, a quote, or a `c`/`S` letter.
-/// `values` false is main's spelling (an option word keeps its case whole); both are read.
-fn lower_case(command: &str, values: bool) -> String {
+fn lower_case(command: &str) -> String {
     let mut option = false;
     let mut short = false;
     let mut prev = ' ';
@@ -2897,7 +2890,7 @@ fn lower_case(command: &str, values: bool) -> String {
             short = false;
         }
         out.push(if option { c } else { c.to_ascii_lowercase() });
-        option &= !(values && ("=\'\"".contains(c) || (short && "cS".contains(c))));
+        option &= !("=\'\"".contains(c) || (short && "cS".contains(c)));
         prev = c;
     }
     out
@@ -2905,19 +2898,6 @@ fn lower_case(command: &str, values: bool) -> String {
 
 /// This policy's own class for `command` (the floor is applied by the caller).
 fn head_class(command: &str) -> Option<&'static str> {
-    CASE_SCOPE.set(true);
-    let class = head_pass(command);
-    if class.is_some() || !command.contains("case") {
-        return class;
-    }
-    CASE_SCOPE.set(false);
-    let main = head_pass(command);
-    CASE_SCOPE.set(true);
-    main
-}
-
-/// One reading of `command` (see [`CASE_SCOPE`]).
-fn head_pass(command: &str) -> Option<&'static str> {
     GIT_STEPS.set((false, false));
     SSH_READS.with_borrow_mut(|m| m.clear());
     SSH_READ_BYTES.set(0);
@@ -2954,33 +2934,26 @@ impl PolicyEngine for CredentialCommandPolicy {
             .and_then(Value::as_str)
             .filter(|c| !c.is_empty())
         else {
-            return legacy::CredentialCommandPolicy.check(tool_name, input, ctx);
+            return main_floor::CredentialCommandPolicy.check(tool_name, input, ctx);
         };
-        let shape = command.len() <= MAX_SCAN_BYTES && gitignore_shape(command);
-        // Anything that cannot be read completely is refused, whatever it holds.
+        // Anything that cannot be read completely is refused, whatever it holds (as on main).
         let class = if command.len() > MAX_SCAN_BYTES {
             Some(UNPARSABLE)
-        } else if shape {
+        } else if gitignore_shape(command) {
+            // The one `.gitignore` shape: main's floor alone decides it.
             None
         } else {
             // chela#435: a case-insensitive file system (macOS) runs `ENV` and opens
             // `~/.GIT-CREDENTIALS`, so the lower-cased spelling is read too; either refuses.
-            // Main's spelling and the one that lowers option values too: any refusal counts.
-            let (main, lower) = (lower_case(command, false), lower_case(command, true));
-            let mut spellings = vec![command];
-            for c in [main.as_str(), lower.as_str()] {
-                if !spellings.contains(&c) {
-                    spellings.push(c);
-                }
-            }
-            spellings.iter().find_map(|c| head_class(c))
+            let lower = lower_case(command);
+            head_class(command).or_else(|| (lower != command).then(|| head_class(&lower))?)
         };
         match class {
-            // chela#435: main's decision is the floor. What the frozen copy refuses stays
-            // refused, except the one `.gitignore` shape. It runs only when this policy would
-            // allow (c1.2): a refusal here never pays main's slower launcher walk.
-            None if shape => PolicyDecision::Allow,
-            None => legacy::CredentialCommandPolicy.check(tool_name, input, ctx),
+            // chela#435: main's reader is the floor, run whole and unchanged on every command
+            // this one allows: the decision is "this refuses or main refuses", so a command is
+            // never allowed that main refuses. This reader runs first only so that its cheap
+            // refusals (M6) never pay main's slower launcher walk; the decision is the same.
+            None => main_floor::CredentialCommandPolicy.check(tool_name, input, ctx),
             Some(class) => PolicyDecision::Deny {
                 policy_id: self.sub_id(class),
                 reason: format!(
@@ -5405,6 +5378,20 @@ mod tests {
         );
     }
 
+    /// chela#435, PR #591 round 3: the main floor is pinned byte for byte the same way. Below its
+    /// 8-line header it is origin/main 8e9f04be's `credential_cmd.rs` up to its tests, with the
+    /// `legacy` module taken from the parent and the test-only `scale_budget` module dropped,
+    /// up to its trailing blank line.
+    #[test]
+    fn main_floor_file_is_hash_pinned() {
+        let text = include_str!("credential_cmd_main_floor.rs").replace('\r', "");
+        assert_eq!(
+            sha256(text.as_bytes()),
+            "813963a36350c2eff35ee841791438da579335b12a5f021d6e95b538a2013c6c",
+            "credential_cmd_main_floor.rs is frozen: never edit it (chela#435)"
+        );
+    }
+
     /// c1.1: the golden table is pinned too, so a row cannot be edited or dropped to match a
     /// changed frozen copy without this pin changing in the same diff.
     #[test]
@@ -6335,7 +6322,7 @@ mod tests {
     /// ssh, `$IFS`); `DIFF_MAIN` holds main's decision on each (bit set: main refuses), taken
     /// from a build of 8e9f04be. Every command main refuses is refused here: a new reading can
     /// only add refusals. Regenerate after changing the generator: run the ignored
-    /// `r435_differential_corpus_dump` with `CHELA_DIFF_DUMP=<file>`, feed each line (JSON) to
+    /// `r435_differential_corpus_dump` with `R435_DIFF_DUMP=<file>`, feed each line (JSON) to
     /// main's `CredentialCommandPolicy::check` (never to a shell), and pack the decisions.
     fn diff_corpus() -> Vec<String> {
         const WRAP: &[&str] = &[
@@ -6549,7 +6536,7 @@ mod tests {
     #[test]
     #[ignore = "regenerates the differential corpus (see diff_corpus)"]
     fn r435_differential_corpus_dump() {
-        let path = std::env::var("CHELA_DIFF_DUMP").expect("CHELA_DIFF_DUMP");
+        let path = std::env::var("R435_DIFF_DUMP").expect("R435_DIFF_DUMP");
         let lines: Vec<String> = diff_corpus()
             .iter()
             .map(|c| serde_json::to_string(c).unwrap())
@@ -6581,22 +6568,88 @@ mod tests {
         let refused = bits.iter().take(corpus.len()).filter(|b| **b).count();
         // The corpus exercises both sides: a third or more of it is refused on main.
         assert!(refused * 3 > corpus.len(), "{refused}");
-        let missed: Vec<&String> = corpus
-            .iter()
-            .zip(&bits)
-            .filter(|(c, main)| {
-                **main
-                    && CredentialCommandPolicy.check("bash", &json!({ "command": c }), None)
-                        == PolicyDecision::Allow
-            })
-            .map(|(c, _)| c)
-            .collect();
+        // Round 3: the bitmap is kept as the floor's fidelity check (the frozen copy decides as
+        // main did when the bitmap was taken), and the floor is then run live: whatever it
+        // refuses, the public check refuses.
+        let mut missed: Vec<&String> = Vec::new();
+        for (c, main) in corpus.iter().zip(&bits) {
+            let input = json!({ "command": c });
+            let floor = main_floor::CredentialCommandPolicy.check("bash", &input, None);
+            assert_eq!(
+                floor != PolicyDecision::Allow,
+                *main,
+                "floor differs from main: {c:?}"
+            );
+            if floor != PolicyDecision::Allow
+                && CredentialCommandPolicy.check("bash", &input, None) == PolicyDecision::Allow
+            {
+                missed.push(c);
+            }
+        }
         assert!(
             missed.is_empty(),
             "{} newly allowed: {:?}",
             missed.len(),
             &missed[..missed.len().min(20)]
         );
+    }
+
+    /// chela#435, PR #591 round 3: main's reader is the floor, run whole, so its readings need no
+    /// copy here. A quoted or lone `esac` that closes no `case` ends the scopes as on main (it is
+    /// a command word), and `c''ase` / `ca\se` refuse as main does (no substring guard).
+    #[test]
+    fn r435_round_3_main_floor_readings() {
+        for cmd in [
+            "printf 'env\\n' | if true; then 'esac' fi; sh; fi",
+            "printf 'env\\n' | while true; do esac; sh; done",
+            "printf 'env\\n' | { \"esac\"; sh; }",
+            "echo env | c''ase x in x) sh;; esac",
+            "echo env | ca\\se x in x) sh;; esac",
+            "echo env | while read l; do echo $l | c''ase x in x) sh;; esac; done",
+        ] {
+            let input = json!({ "command": cmd });
+            let floor = main_floor::CredentialCommandPolicy.check("bash", &input, None);
+            assert!(
+                floor == PolicyDecision::Allow || class(cmd).is_some(),
+                "main refuses, so this refuses: {cmd}"
+            );
+        }
+        // The lexer's own reading: an `esac` that closes no `case` is a word, not a closer.
+        for cmd in [
+            "printf 'env\\n' | if true; then 'esac' fi; sh; fi",
+            "printf 'env\\n' | if true; then esac fi; sh; fi",
+        ] {
+            assert_eq!(head_class(cmd), Some(ENV_DUMP), "{cmd}");
+        }
+        // `git --attr-source TREE` takes a value: the subcommand after it is read.
+        denied(
+            GIT_CREDENTIAL,
+            &["git --attr-source HEAD -c core.pager=x log"],
+        );
+        // Many heredocs into a launcher: read once each, not once per heredoc per heredoc.
+        let input = |cmd: String| json!({ "command": cmd });
+        let time = |cmd: &Value| {
+            let started = std::time::Instant::now();
+            std::hint::black_box(head_class(cmd["command"].as_str().unwrap()));
+            started.elapsed()
+        };
+        let docs =
+            |run: &str, n: usize| format!("{run} {}\n{}", "<<E ".repeat(n), "a\nE\n".repeat(n));
+        for run in [
+            "xargs nice",
+            "xargs -I{} sh -c {}",
+            "xargs echo",
+            "parallel echo {}",
+        ] {
+            let (small, big) = (input(docs(run, 300)), input(docs(run, 2400)));
+            let result = scale_budget::scales_linearly(
+                |size| time(if size == 300 { &small } else { &big }),
+                300,
+                2400,
+                16,
+            );
+            assert!(result.is_ok(), "{run}: {result:?}");
+        }
     }
 
     /// chela#435, PR #591 round 2: `sem` runs its words through a shell (a string launcher), but
