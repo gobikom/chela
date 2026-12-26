@@ -3926,10 +3926,9 @@ pub struct AnthropicRuntimeClient {
     /// chela#553: this turn's own system sections, as the runtime last announced them
     /// (`set_turn_sections`). The spawn-time system prompt leaves them out.
     turn_sections: Vec<String>,
-    /// chela#553: the turn-sections text the live agent subprocess was last handed, so a
-    /// changed set (a phase-transition recall) is sent again and an unchanged one is not.
-    /// Cleared whenever the subprocess is spawned (a fresh history has none).
-    turn_sections_sent: Option<String>,
+    /// chela#553: whether the live agent subprocess holds a turn-context frame it has not
+    /// yet been told to drop. Cleared whenever the subprocess is spawned.
+    turn_context: TurnContextFrames,
     /// chela#869 R1: sent requests that failed before a response, until the runtime drains them.
     failed_calls: Vec<FailedCall>,
     /// chela#1088: `Some` when the credential came from `--auth subscription`. A reload then
@@ -4130,7 +4129,7 @@ impl AnthropicRuntimeClient {
             skill_delivered: false,
             skill_in_history: false,
             turn_sections: Vec::new(),
-            turn_sections_sent: None,
+            turn_context: TurnContextFrames::default(),
             subscription_oauth: None,
         })
     }
@@ -4489,21 +4488,11 @@ impl ApiClient for AnthropicRuntimeClient {
             }
             // chela#553: this turn's own system sections ride the user frame too, after the
             // replay block and before the skill: the spawn prompt left them out, and the
-            // subprocess reads that prompt once. Sent when they changed since the last frame
-            // it was handed; a compaction summariser request is not a turn frame.
-            if needs_spawn {
-                self.turn_sections_sent = None;
-            }
-            let sections_frame = if is_summariser {
-                None
-            } else {
-                let text = join_system_sections(&self.turn_sections);
-                let frame = agent_turn_sections_frame(text.as_deref(), &self.turn_sections_sent);
-                if frame.is_some() {
-                    self.turn_sections_sent = text;
-                }
-                frame
-            };
+            // subprocess reads that prompt once. A compaction summariser request is not a
+            // turn frame.
+            let sections_frame =
+                self.turn_context
+                    .next(&self.turn_sections, needs_spawn, is_summariser);
             let lead = match (replay.block.as_deref(), sections_frame) {
                 (Some(replay), Some(frame)) => Some(format!("{replay}\n\n{frame}")),
                 (replay, frame) => frame.or_else(|| replay.map(str::to_owned)),
@@ -5072,23 +5061,43 @@ const AGENT_SKILL_SCOPE: &str = "[chela] The skill below applies to this message
 const AGENT_SKILL_END_NOTICE: &str = "[chela] No skill is loaded for this message. \
      Skill instructions from earlier messages no longer apply.";
 
-/// chela#553: the frame that hands an `agent/` subprocess this turn's own system sections.
-/// `text` is their joined text (`None` when there are none), `sent` what the subprocess
-/// last got. Unchanged: no frame. Changed or new: the text, scoped to this message.
-/// Gone since the last frame: a one-line notice, so the old text stops applying.
-fn agent_turn_sections_frame(text: Option<&str>, sent: &Option<String>) -> Option<String> {
-    match (text, sent.as_deref()) {
-        (Some(now), Some(before)) if now == before => None,
-        (Some(now), _) => Some(format!(
-            "[chela] The context below replaces any earlier turn context and applies to this \
-             message only.\n<turn_context>\n{now}\n</turn_context>"
-        )),
-        (None, Some(_)) => Some(
-            "[chela] No turn context is loaded for this message. Turn context from earlier \
-             messages no longer applies."
-                .to_owned(),
-        ),
-        (None, None) => None,
+/// chela#553: what an `agent/` subprocess has been handed of the turn's own system sections.
+/// The frame says the context applies to one message only, so every request that has sections
+/// carries them again; once they are gone a one-line notice retires the last frame.
+#[derive(Debug, Default)]
+struct TurnContextFrames {
+    held: bool,
+}
+
+impl TurnContextFrames {
+    /// The frame for this request, if any. A fresh subprocess (`needs_spawn`) holds nothing;
+    /// a summariser request is not a turn frame and leaves the state alone.
+    fn next(
+        &mut self,
+        sections: &[String],
+        needs_spawn: bool,
+        is_summariser: bool,
+    ) -> Option<String> {
+        if needs_spawn {
+            self.held = false;
+        }
+        if is_summariser {
+            return None;
+        }
+        match join_system_sections(sections) {
+            Some(text) => {
+                self.held = true;
+                Some(format!(
+                    "[chela] The context below replaces any earlier turn context and applies \
+                     to this message only.\n<turn_context>\n{text}\n</turn_context>"
+                ))
+            }
+            None => std::mem::take(&mut self.held).then(|| {
+                "[chela] No turn context is loaded for this message. Turn context from \
+                 earlier messages no longer applies."
+                    .to_owned()
+            }),
+        }
     }
 }
 
@@ -7473,30 +7482,66 @@ mod tests {
         );
     }
 
-    /// chela#553: the turn-context frame goes out when the text is new or changed, not when
-    /// the subprocess already holds it, and a notice retires it once it is gone.
-    /// Mutant: send on every request, or never send the retirement notice.
+    /// chela#553: the frame goes out on EVERY request that has sections (the next turn with
+    /// the same recall, a follow-up request of one turn), is retired once when they are gone,
+    /// and a fresh subprocess or a summariser request is handled as the client does.
+    /// Mutants: send only on change; drop the respawn reset; ignore the summariser flag.
     #[test]
-    fn agent_turn_sections_frame_sends_on_change_and_retires_when_gone() {
-        let sent = |s: &str| Some(s.to_string());
-        let first = super::agent_turn_sections_frame(Some("recall A"), &None).expect("new text");
+    fn turn_context_frames_resend_every_request_and_retire_once() {
+        let recall = vec!["recall A".to_string()];
+        let mut frames = super::TurnContextFrames::default();
+        let first = frames.next(&recall, true, false).expect("first request");
         assert!(
             first.contains("<turn_context>\nrecall A\n</turn_context>"),
             "{first}"
         );
-        assert_eq!(
-            super::agent_turn_sections_frame(Some("recall A"), &sent("recall A")),
-            None
-        );
-        let changed =
-            super::agent_turn_sections_frame(Some("recall B"), &sent("recall A")).expect("changed");
+        // A follow-up request of the same turn and the next turn's same recall both carry it.
+        assert_eq!(frames.next(&recall, false, false), Some(first.clone()));
+        assert_eq!(frames.next(&recall, false, false), Some(first));
+        let changed = frames
+            .next(&["recall B".to_string()], false, false)
+            .expect("changed");
         assert!(
             changed.contains("recall B") && !changed.contains("recall A"),
             "{changed}"
         );
-        let gone = super::agent_turn_sections_frame(None, &sent("recall A")).expect("retired");
+        // Gone: one retirement notice, then silence.
+        let gone = frames.next(&[], false, false).expect("retired");
         assert!(gone.contains("No turn context is loaded"), "{gone}");
-        assert_eq!(super::agent_turn_sections_frame(None, &None), None);
+        assert_eq!(frames.next(&[], false, false), None);
+    }
+
+    /// chela#553: a respawned subprocess holds nothing, so it gets no retirement notice for a
+    /// frame the dead one held (mutant: delete the `needs_spawn` reset).
+    #[test]
+    fn turn_context_frames_forget_the_dead_subprocess_on_respawn() {
+        let mut frames = super::TurnContextFrames::default();
+        assert!(frames.next(&["r".to_string()], true, false).is_some());
+        assert_eq!(frames.next(&[], true, false), None);
+    }
+
+    /// chela#553: a compaction summariser request gets no frame and neither retires nor arms
+    /// the state (mutant: disable the summariser exclusion).
+    #[test]
+    fn turn_context_frames_ignore_a_summariser_request() {
+        let recall = vec!["r".to_string()];
+        let mut frames = super::TurnContextFrames::default();
+        assert_eq!(
+            frames.next(&recall, true, true),
+            None,
+            "no frame, not armed"
+        );
+        assert_eq!(frames.next(&[], false, false), None, "nothing to retire");
+        assert!(frames.next(&recall, false, false).is_some());
+        assert_eq!(
+            frames.next(&[], false, true),
+            None,
+            "no notice for a summariser"
+        );
+        assert!(
+            frames.next(&[], false, false).is_some(),
+            "the notice is still owed"
+        );
     }
 
     /// chela#536 T2/T3: the skill rides the user frame after the replay block, as a scoped,
