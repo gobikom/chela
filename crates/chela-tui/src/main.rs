@@ -472,12 +472,12 @@ fn main() {
 /// #469: the work panel's reads: chela's work folder, and the chela resolved for it at start-up.
 fn work_reads(mode: &Mode, name: &str, path: Option<std::ffi::OsString>) -> ledger::Reads {
     let mut work = ledger::Reads::default();
-    if let Mode::Live(extra) = mode {
-        work.dir = last_value(extra, "--cwd").map(PathBuf::from);
-    }
-    let at = [".".as_ref(), work.dir.as_deref().unwrap_or("".as_ref())];
+    let cwd = match mode {
+        Mode::Live(extra) => last_value(extra, "--cwd").map(PathBuf::from),
+        _ => None,
+    };
+    work.at_start(name, path, cwd);
     work.act_for = ledger::ACT_FOR;
-    work.bin = ledger::found(name, path, at).unwrap_or_default();
     work
 }
 
@@ -635,11 +635,15 @@ fn event_loop(
     let width = terminal.size()?.width;
     exit_drain(app, rx, width);
     flush(terminal, app)?;
-    if app.slash.shown | app.panel.take().is_some() {
-        app.slash.close(); // #467, #468: the last frame keeps no list or panel rows on screen
-        repaint(terminal, app)?;
-    }
-    Ok(())
+    last_frame(terminal, app)
+}
+
+/// #467, #468: the last frame keeps no list or panel rows on screen, and shows the draft as it
+/// is now: a sent `/quit ` has left the box (the frame before the key still had it).
+fn last_frame<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
+    app.panel = None;
+    app.slash.close();
+    repaint(terminal, app)
 }
 
 /// #468 r2: clears the viewport and draws every cell again, as a resize does, and asks the
@@ -744,12 +748,18 @@ fn on_closed(app: &mut App, why: String) {
     app.live.agent_runs.retain(|run| !run.running);
     let rows = app.queue.closed("chela exited", true);
     app.pending.extend(rows);
-    app.pending.push(vec![Span::styled(why, events::dim())]);
+    app.pending.push(events::closing_row(why));
     // #457: what the exit means and the next command, when it is known.
     let (live, boxed) = (&app.live, app.sandboxed || app.live.sandboxed);
-    let hint = events::closing_hint(live.exit_code, &live.last_error_code, &live.model, boxed);
+    let failed = live.sandbox_failed;
+    let hint = events::closing_hint(
+        live.exit_code,
+        &live.last_error_code,
+        &live.model,
+        (boxed, failed),
+    );
     if let Some(hint) = hint {
-        app.pending.push(vec![Span::styled(hint, events::dim())]);
+        app.pending.push(events::closing_row(hint));
     }
 }
 
@@ -818,7 +828,7 @@ fn check_start_wait(app: &mut App, now: Instant) {
 }
 
 /// The terminal rows the transcript paints for `lines` at `width`: display form
-/// (oversized clusters escaped, Thai sara-am display) and then wrapped. Shared by
+/// (oversized clusters escaped, Thai sara-am display), wrapped, then fenced (T13). Shared by
 /// `flush` and the tests, so a test sees exactly the rows the terminal gets.
 fn transcript_rows(
     lines: impl IntoIterator<Item = events::Logical>,
@@ -835,6 +845,7 @@ fn transcript_rows(
                 .collect::<Vec<_>>()
         })
         .flat_map(|l| wrap::wrap(&l, width))
+        .flat_map(|row| events::fence_row(row, width))
         .collect()
 }
 
@@ -924,7 +935,7 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
             app.input.insert("\n")
         }
         KeyCode::Enter => submit(app, stdin)?,
-        KeyCode::Char(c) => app.input.insert(c.encode_utf8(&mut [0; 4])),
+        KeyCode::Char(_) => key_text(&k).iter().for_each(|c| app.input.insert(c)),
         KeyCode::Backspace => app.input.backspace(),
         KeyCode::Left => app.input.left(),
         KeyCode::Right => app.input.right(),
@@ -933,6 +944,21 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
         _ => {}
     }
     Ok(())
+}
+
+/// The text a character key types: none for a ctrl or alt chord (ctrl+u, ctrl+d on a draft,
+/// alt+y), which is no text. AltGr arrives as ctrl+alt and does type, and so does a non-ASCII
+/// character that alt composed.
+fn key_text(k: &KeyEvent) -> Option<String> {
+    let KeyCode::Char(c) = k.code else {
+        return None;
+    };
+    let (ctrl, alt) = (
+        k.modifiers.contains(KeyModifiers::CONTROL),
+        k.modifiers.contains(KeyModifiers::ALT),
+    );
+    let chord = if ctrl { !alt } else { alt && c.is_ascii() };
+    (!chord).then(|| c.to_string())
 }
 
 /// #467: the keys the open slash list takes (`true`: it took this one). Tab completes the
@@ -945,8 +971,8 @@ fn on_slash_key(k: KeyEvent, app: &mut App) -> bool {
         return false;
     };
     match k.code {
-        KeyCode::Up => app.slash.pick(at.saturating_sub(1), true),
-        KeyCode::Down => app.slash.pick((at + 1).min(found.len() - 1), true),
+        KeyCode::Up => app.slash.step(at.saturating_sub(1)),
+        KeyCode::Down => app.slash.step((at + 1).min(found.len() - 1)),
         KeyCode::Esc => app.slash.close(),
         KeyCode::Enter if !k.modifiers.is_empty() || !app.slash.moved => return false,
         KeyCode::Tab | KeyCode::Enter => app.input.set(&format!("/{} ", item.name)),
@@ -978,16 +1004,26 @@ fn on_panel_key(k: KeyEvent, app: &mut App) -> bool {
     if let Some((action, row, shown, _)) = open.confirm.take() {
         let armed = shown.is_some_and(|at| at.elapsed() >= ARM_DELAY) && k.modifiers.is_empty();
         let id = row.last().map_or("", String::as_str);
-        if !(armed && k.code == KeyCode::Char('y') && app.live.work.act(action, id).is_some()) {
+        let yes = k.code == KeyCode::Char('y');
+        if !(armed && yes && app.live.work.act(action, id).is_some()) {
             notice(app, NOT_RUN);
         }
-        return true;
+        if yes {
+            return true;
+        } // any other key ends the question, then does what it does (#547)
     }
+    let Some(open) = app.panel.as_mut() else {
+        return true; // not reached: only a key of this function closes the panel
+    };
     match k.code {
         KeyCode::Esc => app.panel = None,
         KeyCode::Char(c @ '1'..='4') => (open.tab, open.selected) = (c as usize - '1' as usize, 0),
         KeyCode::Up => open.selected = open.selected.saturating_sub(1),
         KeyCode::Down => open.selected = (open.selected + 1).min(last),
+        KeyCode::Home => open.selected = 0,
+        KeyCode::End => open.selected = last,
+        KeyCode::PageUp => open.selected = open.selected.saturating_sub(open.page.max(1)),
+        KeyCode::PageDown => open.selected = (open.selected + open.page.max(1)).min(last),
         KeyCode::Enter if open.tab == panel::SKILLS => {
             let skills = panel::skills(&app.live);
             match skills.get(open.selected).map(|s| s.0.clone()) {
@@ -1012,6 +1048,9 @@ fn on_panel_key(k: KeyEvent, app: &mut App) -> bool {
             let asks = action.zip(row).zip(Some(Instant::now())); // 30 s from this key
             open.confirm = asks.map(|((at, row), now)| (at, row, None, now));
             open.told = action.is_some() && open.confirm.is_none(); // said once, below
+            if open.confirm.is_some() {
+                open.ended = None; // the new question is the one that counts: no "y runs nothing"
+            }
         }
         _ => {}
     }
@@ -1104,7 +1143,7 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
                     app.input.insert(&draft);
                 }
             }
-            KeyCode::Char(c) => app.input.insert(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Char(_) => key_text(&k).iter().for_each(|c| app.input.insert(c)),
             KeyCode::Backspace => app.input.backspace(),
             KeyCode::Left => app.input.left(),
             KeyCode::Right => app.input.right(),
@@ -1167,6 +1206,8 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
         }
         KeyCode::Char('y' | 'a' | 'e') if fits && !armed => notice(app, JUST_APPEARED),
         KeyCode::Esc if closed_panel => notice(app, JUST_APPEARED),
+        // The Esc was for the slash list the card hid, not for the card.
+        KeyCode::Esc if fits && !armed && app.slash.wanted => notice(app, JUST_APPEARED),
         KeyCode::Char('y' | 'a' | 'e') if !fits => {
             // The draw names the cause (#980): too short, or too narrow to read.
             let why = app.refusal.clone().unwrap_or_else(|| {
@@ -1609,10 +1650,23 @@ fn draw(f: &mut Frame, app: &mut App) {
             _ => {}
         }
         hints.push(("esc close", 0));
-        if open.confirm.as_ref().is_some_and(|asks| asks.2.is_some()) {
-            hints = vec![(Y_RUNS, 0), ("any other key: no", 1)];
+        let ended = open.ended.take();
+        match open.confirm.as_ref().map(|asks| asks.2.is_some()) {
+            Some(true) => {
+                // The longest answer that fits whole beside the sentence that must stay whole.
+                let room = usize::from(status.width).saturating_sub(cells("chela-tui "));
+                let fits = |no: &&str| cells(&format!("· {Y_RUNS} · {no}")) <= room;
+                let no = ["any other key: no", "else: no"].into_iter().find(fits);
+                hints = vec![(Y_RUNS, 0), (no.unwrap_or("else: no"), 1)];
+            }
+            Some(false) => hints = vec![("any key closes the row", 0)],
+            None => {}
         }
-        return draw_footer(f, status, hints);
+        draw_footer(f, status, hints);
+        if let Some(why) = ended {
+            notice(app, why); // each frame cleared `last_notice` above: each end is told
+        }
+        return;
     }
     if !found.is_empty() {
         let rows = slash::rows(&found, app.slash.selected, usize::from(list_area.width));
@@ -1653,7 +1707,11 @@ fn draw(f: &mut Frame, app: &mut App) {
             "enter send"
         };
         let tail = [
-            ("esc cancel", 4),
+            // The open list takes the first Esc (it closes), so the footer says so then.
+            (
+                ["esc cancel", "esc close list"][usize::from(app.slash.shown)],
+                4,
+            ),
             ("alt+enter steer", 5),
             ("/help", 7),
             ("ctrl+c×2 quit", 0),
@@ -4208,7 +4266,10 @@ mod queue_tests {
 
     fn pending_text(app: &App) -> Vec<String> {
         let row = |l: &events::Logical| l.iter().map(|s| &*s.content).collect::<String>();
-        app.pending.iter().map(row).collect()
+        // The closing rows' mark is pinned by `closing_rows_carry_the_mark_the_model_cannot_print`.
+        let mark = format!("{} ", events::closing_mark());
+        let plain = |l: &events::Logical| row(l).trim_start_matches(&mark).to_string();
+        app.pending.iter().map(plain).collect()
     }
 
     /// #455 V16: `/help` prints the keys and commands, sends nothing, and still works
@@ -4270,6 +4331,213 @@ mod queue_tests {
         assert_eq!(pending_text(&app), ["+x", "-y"]);
     }
 
+    /// T13: both closing rows start with the mark that model text cannot carry.
+    #[test]
+    fn closing_rows_carry_the_mark_the_model_cannot_print() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        on_line(&mut app, r#"{"type":"process_end","exit_code":2}"#, 80);
+        app.pending.clear();
+        on_closed(&mut app, "gone".into());
+        let mark = events::closing_mark();
+        let rows: Vec<String> = app
+            .pending
+            .iter()
+            .map(|l| l.iter().map(|s| &*s.content).collect())
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(
+            rows.iter().all(|r| r.starts_with(&format!("{mark} "))),
+            "{rows:?}"
+        );
+        assert!(app.pending.iter().all(|l| l[1].style == events::dim()));
+    }
+
+    /// T13: once painted, at any width and in both modes, only chela-tui's own rows start
+    /// with a char like the mark: not model text that wraps onto it, not a provider error or
+    /// tool name, not a mark behind chars some terminal draws as nothing, not a dim row.
+    #[test]
+    fn only_closing_rows_start_with_the_mark_once_painted() {
+        let _g = events::display_test_lock();
+        for ascii in [false, true] {
+            events::set_ascii(ascii);
+            let mark = events::closing_mark();
+            let fake = format!("{mark} chela is no longer running (output closed)");
+            // One char per range of the mode; then chars of the other mode, left alone.
+            let (like, not): (&[&str], &[&str]) = if ascii {
+                (&["^", "ˆ", "＾", "‸"], &["▌", "█"])
+            } else {
+                (&["│", "▍", "▮", "❙", "🭰"], &["^", "█ 40%"])
+            };
+            for width in [40u16, 80, 120] {
+                let w = width as usize;
+                let mut app = new_app(true);
+                let full = format!("{mark}{}", "y".repeat(w - 1));
+                let zero = ["\u{600}", "\u{6DD}", "\u{FFF9}"];
+                let hidden = zero.map(|c| format!("{c}{fake}"));
+                let text = [
+                    format!("{}{fake}", "x".repeat(w)),
+                    fake.clone(),
+                    like.iter()
+                        .map(|c| format!("{c} x"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    not.iter()
+                        .map(|c| format!("{c} x"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    hidden.join("\n"),
+                    full,
+                    mark.repeat(w),
+                ]
+                .join("\n");
+                let events = [
+                    serde_json::json!({"type":"message","text":text}),
+                    serde_json::json!({"type":"error","code":"provider_error","message":format!("said:\n{fake}")}),
+                    serde_json::json!({"type":"tool_call","id":"1","name":format!("bash\n{fake}"),"input":{}}),
+                    serde_json::json!({"type":"process_end","exit_code":2}),
+                ];
+                events
+                    .iter()
+                    .for_each(|e| on_line(&mut app, &e.to_string(), width));
+                on_closed(&mut app, "gone".into());
+                // A dim row, and a row whose empty first span has the closing mark's style.
+                let tag = events::closing_row(String::new())[0].style;
+                app.pending
+                    .push(vec![Span::styled(fake.clone(), events::dim())]);
+                app.pending
+                    .push(vec![Span::styled("", tag), Span::raw(fake.clone())]);
+                let rows: Vec<String> = transcript_rows(app.pending.drain(..), width)
+                    .iter()
+                    .map(|r| r.spans.iter().map(|s| &*s.content).collect())
+                    .collect();
+                let marked = |r: &&String| like.iter().any(|c| r.starts_with(c));
+                let starts: Vec<&String> = rows.iter().filter(marked).collect();
+                assert_eq!(starts.len(), 2, "w{width} ascii {ascii}: {rows:#?}");
+                assert!(starts.iter().all(|r| r.starts_with(&format!("{mark} "))));
+                let fenced = rows.iter().filter(|r| r.starts_with("\\")).count();
+                assert_eq!(fenced, 12 + like.len(), "{rows:#?}");
+                for c in not {
+                    assert!(rows.contains(&format!("{c} x")), "{c}: {rows:#?}");
+                }
+                for c in zero {
+                    let behind = format!("\\{c}{mark} chela");
+                    assert!(rows.iter().any(|r| r.starts_with(&behind)), "{rows:#?}");
+                }
+                // A full row is wrapped one cluster earlier: no char is lost.
+                let at = rows
+                    .iter()
+                    .position(|r| r.starts_with(&format!("\\{mark}y")));
+                let at = at.expect("full row");
+                assert_eq!(rows[at], format!("\\{mark}{}", "y".repeat(w - 2)));
+                assert_eq!(rows[at + 1], "y");
+                // A full row of marks: the one pushed to the next row is fenced too.
+                let marks = format!("\\{}", mark.repeat(w - 1));
+                let at = rows.iter().position(|r| r == &marks).expect("row of marks");
+                assert_eq!(rows[at + 1], format!("\\{mark}"));
+                assert!(rows.iter().all(|r| thai_words::width(r) <= w), "{rows:#?}");
+                // The tag counts only on the row's first drawn span, even unwrapped.
+                for row in [
+                    vec![Span::styled("", tag), Span::raw(fake.clone())],
+                    vec![Span::raw(fake.clone()), Span::styled("x", tag)],
+                ] {
+                    let fenced = events::fence_row(Line::from(row), width);
+                    let first = fenced[0].spans.iter().find(|s| !s.content.is_empty());
+                    assert!(first.is_some_and(|s| s.content.starts_with('\\')));
+                }
+            }
+        }
+        events::set_ascii(false);
+    }
+
+    /// T13: chela-tui's own glyph rows are never fenced: each site of the own-row tag is pinned
+    /// (take the tag off one and its row paints as `\■ blocked …`).
+    #[test]
+    fn own_glyph_rows_are_not_fenced() {
+        let _g = events::display_test_lock();
+        let lines = [
+            (
+                r#"{"type":"policy_block","policy_id":"p","reason":"r"}"#,
+                "blocked",
+            ),
+            (
+                r#"{"type":"compact","before_tokens":10,"after_tokens":5}"#,
+                "compacted",
+            ),
+            (
+                r#"{"type":"compact_notice","code":"compact_noop"}"#,
+                "/compact",
+            ),
+            (r#"{"type":"skill_loaded","name":"review"}"#, "skill review"),
+            (
+                r#"{"type":"turn_end","stop_reason":"context_exhausted"}"#,
+                "context_exhausted",
+            ),
+            (r#"{"type":"task_end","exit_reason":"done"}"#, "task done"),
+            (
+                r#"{"type":"input_rejected","count":1,"bytes":2,"since_seq":3}"#,
+                "input rejected",
+            ),
+            (
+                r#"{"type":"attach_rejected","reason":"stale","count":1,"epoch":2}"#,
+                "reattach rejected",
+            ),
+        ];
+        for ascii in [false, true] {
+            events::set_ascii(ascii);
+            // Wide enough that no own row wraps: a wrapped tail is a separate question.
+            for width in [80u16, 120] {
+                for (line, text) in lines {
+                    let mut app = new_app(true);
+                    on_line(&mut app, line, width);
+                    let rows: Vec<String> = transcript_rows(app.pending.drain(..), width)
+                        .iter()
+                        .map(|r| r.spans.iter().map(|s| &*s.content).collect())
+                        .collect();
+                    let all = rows.join(" ");
+                    assert!(all.contains(text), "{line}: {rows:#?}");
+                    assert!(
+                        !all.contains('\\'),
+                        "w{width} ascii {ascii} {line}: {rows:#?}"
+                    );
+                }
+            }
+        }
+        events::set_ascii(false);
+    }
+
+    /// T13: model text that starts like a closing row (box drawing, block or geometric
+    /// shape) is shown with a leading `\` in Unicode mode, and left alone in ASCII mode.
+    #[test]
+    fn model_rows_that_look_like_ours_get_a_backslash() {
+        let _g = events::display_test_lock();
+        let rows_of = |ascii: bool, text: &str| -> Vec<String> {
+            events::set_ascii(ascii);
+            let mut app = new_app(true);
+            let event = serde_json::json!({"type":"message","text":text});
+            on_line(&mut app, &event.to_string(), 80);
+            transcript_rows(app.pending.drain(..), 80)
+                .iter()
+                .map(|r| r.spans.iter().map(|s| &*s.content).collect::<String>())
+                .filter(|r| !r.is_empty())
+                .collect()
+        };
+        for row in [
+            "├── src",
+            "│ a │ b │",
+            "┌───┐",
+            "───────",
+            "● item",
+            "■ x",
+            "▶ go",
+            "○ todo",
+        ] {
+            assert_eq!(rows_of(false, row), [format!("\\{row}")], "{row}");
+            assert_eq!(rows_of(true, row), [row], "ascii {row}");
+        }
+        events::set_ascii(false);
+    }
+
     /// #457: after the row that says chela stopped, one more says what to run next.
     #[test]
     fn closing_hint_row_follows_the_closed_row() {
@@ -4307,7 +4575,7 @@ mod queue_tests {
             (
                 "p/m-2".to_string(),
                 true,
-                "see /help for the other restart option",
+                "the other restart option is --policy allow-all (see /help)",
             ),
         ] {
             let mut app = new_app(true);
@@ -4340,7 +4608,7 @@ mod queue_tests {
         for (start, want) in [
             (
                 serde_json::json!({"type":"process_start","model":"m","sandbox":"workspace-write","sandbox_default":true}),
-                "denied by policy, although this session ran in a sandbox — see /help for the other restart option",
+                "denied by policy, although this session ran in a sandbox — the other restart option is --policy allow-all (see /help)",
             ),
             (
                 serde_json::json!({"type":"process_start","model":"m"}),
@@ -4367,7 +4635,7 @@ mod queue_tests {
         // restart command (main gave only the /help pointer); `--sandbox workspace-write` gets none.
         for (flag, want) in [
             ("danger-full-access", "denied by policy. Start again with: chela-tui --model m --sandbox workspace-write"),
-            ("workspace-write", "denied by policy, although this session ran in a sandbox — see /help for the other restart option"),
+            ("workspace-write", "denied by policy, although this session ran in a sandbox — the other restart option is --policy allow-all (see /help)"),
         ] {
             let mut app = new_app(true);
             app.sandboxed = start_flags(&Mode::Live(vec!["--sandbox".into(), flag.into()])).1;
@@ -4463,7 +4731,9 @@ mod queue_tests {
     /// The transcript rows written since the last call, as plain text.
     fn drain(app: &mut App) -> Vec<String> {
         let rows = app.pending.drain(..);
-        rows.map(|l| l.iter().map(|s| s.content.as_ref()).collect())
+        let mark = format!("{} ", events::closing_mark());
+        let row = |l: events::Logical| l.iter().map(|s| s.content.as_ref()).collect::<String>();
+        rows.map(|l| row(l).trim_start_matches(&mark).to_string())
             .collect()
     }
 
@@ -4593,7 +4863,7 @@ mod queue_tests {
         .unwrap();
         assert_eq!(drawn.iter().filter(|r| r.starts_with("row ")).count(), 600);
         assert!(drawn.iter().any(|r| r == "row 600"));
-        assert!(drawn.iter().any(|r| r == "x-closed"));
+        assert!(drawn.iter().any(|r| r.ends_with(" x-closed")));
         // Disconnected without `Closed`: once, live mode only.
         let (tx, rx) = mpsc::channel::<Msg>();
         drop(tx);
@@ -5880,6 +6150,11 @@ mod slash_tests {
         viewport(app, 80).iter().any(|r| r.contains("tab complete"))
     }
 
+    fn notices(app: &App) -> Vec<String> {
+        let row = |l: &events::Logical| l.iter().map(|s| &*s.content).collect::<String>();
+        app.pending.iter().map(row).collect()
+    }
+
     /// V6: the list opens on `/`, follows the typed prefix, and closes on a space, a
     /// newline, an empty draft, a prefix nothing matches, and Esc (until the draft changes).
     #[test]
@@ -5992,6 +6267,15 @@ mod slash_tests {
         key(&mut app, KeyCode::Up, &mut w); // stays on the first row
         key(&mut app, KeyCode::Enter, &mut w);
         assert_eq!(app.input.text(), "/compact ");
+        // #507: an Up that moves nothing, or a Down on a lone row, chooses nothing.
+        for (typed, code) in [("/co", KeyCode::Up), ("/comp", KeyCode::Down)] {
+            app.input.set("");
+            type_text(&mut app, typed, &mut w);
+            key(&mut app, code, &mut w);
+            key(&mut app, KeyCode::Enter, &mut w);
+            assert_eq!(String::from_utf8_lossy(&w), format!("{typed}\n"));
+            w.clear();
+        }
         app.input.set("");
         type_text(&mut app, "/co", &mut w);
         key(&mut app, KeyCode::Down, &mut w);
@@ -6030,22 +6314,22 @@ mod slash_tests {
         w.clear();
 
         // With a row chosen, alt+enter still steers and shift+enter is still a newline.
-        app.input.set("/sto");
+        app.input.set("/s");
         assert!(list_open(&mut app));
         key(&mut app, KeyCode::Down, &mut w);
         assert!(app.slash.moved);
         let alt = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
         on_key(alt, &mut app, Some(&mut w)).unwrap();
-        assert_eq!(String::from_utf8_lossy(&w), "/steer /sto\n");
+        assert_eq!(String::from_utf8_lossy(&w), "/steer /s\n");
         w.clear();
         app.live.busy = false;
-        app.input.set("/ste");
+        app.input.set("/s");
         assert!(list_open(&mut app));
         key(&mut app, KeyCode::Down, &mut w);
         assert!(app.slash.moved);
         let shift = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
         on_key(shift, &mut app, Some(&mut w)).unwrap();
-        assert_eq!(app.input.text(), "/ste\n");
+        assert_eq!(app.input.text(), "/s\n");
         assert!(w.is_empty());
         // A paste lands in the draft like typed text and completes or sends nothing.
         app.input.set("");
@@ -6079,14 +6363,148 @@ mod slash_tests {
         assert_eq!(app.input.text(), "/h", "the list completed nothing");
         assert!(w.is_empty());
         assert!(app.live.pending_approval.is_some(), "the card is still up");
-        // Esc goes to the card (it dismisses it), not to the list (which it would close).
+        // #514: an Esc in the first moments is the list's, which the card hid: the card stays.
+        key(&mut app, KeyCode::Esc, &mut w);
+        assert!(app.live.pending_approval.is_some(), "the card is still up");
+        assert_eq!(notices(&app).pop(), Some(format!("  ↳ {JUST_APPEARED}")));
+        // Later, Esc goes to the card (it dismisses it), not to the list (which it would close).
+        let shown = app.card_shown.as_mut().expect("the card was drawn whole");
+        shown.1 = shown.1.checked_sub(ARM_DELAY).expect("the clock allows it");
         key(&mut app, KeyCode::Esc, &mut w);
         assert!(app.live.pending_approval.is_none(), "esc reached the card");
         assert!(list_open(&mut app), "the draft is still a slash word");
-        // The list closed under the card, so the row chosen before it is forgotten.
-        assert_eq!((app.slash.selected, app.slash.moved), (0, false));
+        // #514: the row chosen before the card is still the chosen one: enter completes it.
+        assert_eq!((app.slash.selected, app.slash.moved), (1, true));
         key(&mut app, KeyCode::Enter, &mut w);
-        assert_eq!(String::from_utf8_lossy(&w), "/h\n");
+        assert_eq!(app.input.text(), "/hello ");
+        assert!(w.is_empty());
+    }
+
+    /// #514: a slash word the card did not hide does not make Esc wait; with no list drawn
+    /// for it (a card too small to read) Esc is the card's at once.
+    #[test]
+    fn esc_is_the_cards_at_once_when_the_draft_is_no_slash_word() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        type_text(&mut app, "hello", &mut w);
+        let request = r#"{"type":"approval_request","id":"r1","tool":"bash","action":"ls","action_hash":"h","tier":"require_approval","rule":"r","reason":"why"}"#;
+        on_line(&mut app, request, 200);
+        viewport(&mut app, 80);
+        app.pending.clear();
+        key(&mut app, KeyCode::Esc, &mut w);
+        assert!(
+            app.live.pending_approval.is_none()
+                && !notices(&app).concat().contains("just appeared")
+        );
+    }
+
+    /// #507, #527: a ctrl or alt chord types nothing: ctrl+d on a draft is not a `d`, and ctrl+u,
+    /// ctrl+a, ctrl+y and alt+y are not letters; AltGr (ctrl+alt) and a composed character still type;
+    /// ctrl+d on an empty draft quits.
+    #[test]
+    fn a_chord_types_nothing_but_altgr_and_composed_text_do() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        app.input.set("abc");
+        let (ctrl, alt) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
+        for (c, with) in [
+            ('d', ctrl),
+            ('u', ctrl),
+            ('a', ctrl),
+            ('y', ctrl),
+            ('y', alt),
+        ] {
+            on_key(
+                KeyEvent::new(KeyCode::Char(c), with),
+                &mut app,
+                Some(&mut w),
+            )
+            .unwrap();
+            assert_eq!(app.input.text(), "abc", "{c} {with:?}");
+        }
+        assert!(!app.quit, "ctrl+d on a draft does not quit");
+        for (c, with) in [('q', ctrl | alt), ('é', alt), ('X', KeyModifiers::SHIFT)] {
+            on_key(
+                KeyEvent::new(KeyCode::Char(c), with),
+                &mut app,
+                Some(&mut w),
+            )
+            .unwrap();
+        }
+        assert_eq!(app.input.text(), "abcqéX");
+        app.input.set("");
+        on_key(
+            KeyEvent::new(KeyCode::Char('d'), ctrl),
+            &mut app,
+            Some(&mut w),
+        )
+        .unwrap();
+        assert!(app.quit && w.is_empty());
+    }
+
+    /// #514: opening the work panel over the list and closing it again keeps the chosen row.
+    #[test]
+    fn the_panel_does_not_make_the_list_forget_its_row() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        type_text(&mut app, "/co", &mut w);
+        key(&mut app, KeyCode::Down, &mut w);
+        for _ in 0..2 {
+            let ctrl_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+            on_key(ctrl_t, &mut app, Some(&mut w)).unwrap();
+            viewport(&mut app, 80);
+        }
+        assert!(list_open(&mut app));
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert_eq!(
+            app.input.text(),
+            "/code-review ",
+            "the chosen row, not the first"
+        );
+    }
+
+    /// #507: while the list is open the first Esc closes it, and the footer says so; with no list
+    /// it says `esc cancel`.
+    #[test]
+    fn the_footer_names_what_esc_does() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        app.live.busy = true;
+        let footer = |app: &mut App| {
+            let rows = viewport(app, 120);
+            rows.into_iter()
+                .find(|r| r.starts_with("chela-tui"))
+                .unwrap()
+        };
+        assert!(footer(&mut app).contains("esc cancel"));
+        type_text(&mut app, "/co", &mut w);
+        let footer = footer(&mut app);
+        assert!(
+            footer.contains("esc close list") && !footer.contains("esc cancel"),
+            "{footer}"
+        );
+    }
+
+    /// #507: the last frame shows the box as it is when the loop ends: a `/quit ` that was sent is
+    /// not left in it (the frame before the key still had it, and no list was open to redraw).
+    #[test]
+    fn the_last_frame_does_not_keep_a_sent_quit() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        let mut terminal = Terminal::new(TestBackend::new(60, VIEWPORT_ROWS)).unwrap();
+        type_text(&mut app, "/qu", &mut w);
+        key(&mut app, KeyCode::Tab, &mut w);
+        assert_eq!(app.input.text(), "/quit ");
+        let before = drawn(&mut terminal, &mut app);
+        assert!(before.iter().any(|r| r.contains("/quit ")), "{before:?}");
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert!(app.quit);
+        last_frame(&mut terminal, &mut app).unwrap();
+        let screen = terminal.backend().buffer(); // what is left on screen, with no frame after it
+        let width = usize::from(screen.area.width);
+        let row = |r: &[ratatui::buffer::Cell]| r.iter().map(|c| c.symbol()).collect::<String>();
+        let after: Vec<String> = screen.content.chunks(width).map(row).collect();
+        assert!(!after.iter().any(|r| r.contains("/quit")), "{after:?}");
     }
 
     /// V5: a hostile `process_start`: escape bytes and a credential shape in a description
@@ -6439,7 +6857,7 @@ mod panel_tests {
         r#"{"type":"subagent_start","call_id":"c1","subagent_type":"Explore","model":"some/model"}"#,
         r#"{"type":"subagent_start","call_id":"c2","subagent_type":"code-reviewer","model":"some/model"}"#,
         r#"{"type":"subagent_start","call_id":"c3","subagent_type":"Explore","model":"other/model"}"#,
-        r#"{"type":"subagent_progress","call_id":"c2","state":"running","tools":7,"last_tool_kind":"command","elapsed_secs":12.4}"#,
+        r#"{"type":"subagent_progress","call_id":"c2","state":"running","tools":7,"last_tool_kind":"command","elapsed_secs":12.0}"#,
         r#"{"type":"subagent_end","call_id":"c1","status":"ok","duration_secs":4.2}"#,
     ];
     const APPROVAL: &str = r#"{"type":"approval_request","id":"r1","tool":"bash","action":"ls","action_hash":"h","tier":"require_approval","rule":"network","reason":"network call"}"#;
@@ -6505,7 +6923,7 @@ mod panel_tests {
         );
         assert_eq!(
             rows[2].trim_end_matches('│').trim_end(),
-            "│▸ Explore        other/model  running"
+            "│▸ Explore        other/model  running                     0s"
         );
         assert_eq!(
             rows[3].trim_end_matches('│').trim_end(),
@@ -7301,7 +7719,7 @@ mod panel_tests {
             ledger::tests::wait(&mut app.live.work);
             let mut terminal = Terminal::new(TestBackend::new(100, VIEWPORT_ROWS)).unwrap();
             let rows = drawn(&mut terminal, &mut app);
-            let want = format!("│{what}: not read, could not start chela · r reads again · as of ");
+            let want = format!("│{what}: not read · r reads again · as of ");
             assert!(rows[2].starts_with(&want), "{rows:?}");
             assert!(rows[3].trim_end_matches('│').trim() == "│", "{rows:?}");
             let buffer = terminal.backend().buffer();
@@ -7510,7 +7928,14 @@ mod panel_tests {
             reads.start(2);
             ledger::tests::wait(&mut reads);
             let got = reads.tabs[0].got.as_ref().expect("an answer");
-            assert_eq!(got.1.as_ref().unwrap_err(), "could not start chela");
+            let why = [
+                "chela is under the work folder, so it is not run",
+                "could not start chela",
+            ];
+            assert_eq!(
+                got.1.as_ref().unwrap_err(),
+                why[usize::from(name != "chela")]
+            );
         }
     }
 
@@ -7794,9 +8219,95 @@ else echo "did $2 $3"; fi"#;
         assert_eq!(said[5], "  ↳ ran chela mcp test docs --json: did test docs");
     }
 
-    /// Any key but a late plain `y` is a no, and does nothing else: it chooses no tab, moves
-    /// no selection, reads nothing, closes nothing. ctrl+o, ctrl+c and ctrl+t keep their
-    /// own meaning and are a no as well.
+    /// #547: the key that ends a question is not swallowed: it is a no, and then does its own work
+    /// (Esc closes the panel, a digit chooses its tab, Down moves the mark, `d` asks about its own).
+    #[cfg(unix)]
+    #[test]
+    fn a_key_that_ends_a_question_then_does_its_own_work() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela("then", &mut app);
+        let state = |app: &App| app.panel.as_ref().map(|open| (open.tab, open.selected));
+        for (code, then) in [
+            (KeyCode::Down, Some((panel::TASKS, 2))),
+            (KeyCode::Up, Some((panel::TASKS, 0))),
+            (KeyCode::Char('1'), Some((0, 0))),
+            (KeyCode::Esc, None),
+        ] {
+            on_tasks(&mut app);
+            approve_key(&mut app);
+            drawn_for(&mut app, Some(1));
+            app.pending.clear();
+            key(&mut app, code, &mut Vec::new());
+            assert!(asked(&app).is_none(), "{code:?}");
+            assert_eq!(notices(&app), [NOT_RUN_ROW], "{code:?}");
+            assert_eq!(state(&app), then, "{code:?}");
+            app.panel = None;
+        }
+        on_tasks(&mut app);
+        approve_key(&mut app);
+        drawn_for(&mut app, Some(1));
+        key(&mut app, KeyCode::Char('d'), &mut Vec::new());
+        assert_eq!(asked(&app).map(|a| a.0), Some(1), "d asks its own question");
+        assert!(app.live.work.acting.is_none() && acts(&dir).is_empty());
+    }
+
+    /// A question that ended by itself and a key that asks a new one in the same turn: the screen
+    /// must not say "y runs nothing" beside a footer that says `y runs it`.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_question_does_not_come_with_the_notice_of_the_old_end() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela("newq", &mut app);
+        on_tasks(&mut app);
+        key(&mut app, KeyCode::Char('d'), &mut Vec::new());
+        drawn_for(&mut app, Some(31));
+        key(&mut app, KeyCode::Char('d'), &mut Vec::new());
+        viewport(&mut app, 100);
+        assert_eq!(asked(&app).map(|a| a.0), Some(1), "d asks again");
+        assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+        assert!(acts(&dir).is_empty());
+    }
+
+    /// Two questions that end by time one after the other are each told, though the words are
+    /// the same: the frame clears the last notice, so the dedupe never hides the second.
+    #[cfg(unix)]
+    #[test]
+    fn each_end_by_time_is_told_even_with_the_same_words() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let _dir = acting_chela("twice", &mut app);
+        on_tasks(&mut app);
+        let why = "the question ended after 30 s: y runs nothing";
+        for _ in 0..2 {
+            // As `pending` leaves it when a question ends; no key (which clears the notice) between.
+            app.panel.as_mut().unwrap().ended = Some(why);
+            viewport(&mut app, 100);
+        }
+        let ended = "  ↳ the question ended after 30 s: y runs nothing";
+        let told = notices(&app);
+        assert_eq!(told.iter().filter(|n| *n == ended).count(), 2, "{told:?}");
+    }
+
+    /// `y` only answers: it is no action key, so a `y` after a question asks nothing new.
+    #[cfg(unix)]
+    #[test]
+    fn y_is_never_an_action_key() {
+        assert!(!ledger::KEYS.contains(['y', 'Y']));
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let _dir = acting_chela("yonly", &mut app);
+        on_tasks(&mut app);
+        key(&mut app, KeyCode::Char('d'), &mut Vec::new());
+        drawn_for(&mut app, Some(1));
+        key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+        assert!(asked(&app).is_none());
+    }
+
+    /// Any key but a late plain `y` is a no, and a key that has no use in the panel does nothing
+    /// else: it chooses no tab, moves no selection, reads nothing, closes nothing. ctrl+o, ctrl+c and
+    /// ctrl+t keep their own meaning and are a no as well.
     #[cfg(unix)]
     #[test]
     fn any_other_key_is_a_no_and_does_nothing_else() {
@@ -7806,11 +8317,8 @@ else echo "did $2 $3"; fi"#;
         on_tasks(&mut app);
         let (none, shift, alt) = (KeyModifiers::NONE, KeyModifiers::SHIFT, KeyModifiers::ALT);
         let keys = [
-            (KeyCode::Esc, none),
             (KeyCode::Enter, none),
             (KeyCode::Tab, none),
-            (KeyCode::Up, none),
-            (KeyCode::Down, none),
             (KeyCode::Backspace, none),
             (KeyCode::Char('n'), none),
             (KeyCode::Char(' '), none),
@@ -7820,11 +8328,6 @@ else echo "did $2 $3"; fi"#;
             (KeyCode::Char('y'), alt),
             (KeyCode::Char('y'), shift | alt),
             (KeyCode::Char('ｙ'), none),
-            (KeyCode::Char('r'), none),
-            (KeyCode::Char('1'), none),
-            (KeyCode::Char('4'), none),
-            (KeyCode::Char('a'), none),
-            (KeyCode::Char('d'), none),
         ];
         for (code, with) in keys {
             approve_key(&mut app);
@@ -8070,7 +8573,11 @@ else echo "did $2 $3"; fi"#;
             key(&mut app, KeyCode::Char('y'), &mut Vec::new());
             assert!(asked(&app).is_none() && app.live.work.acting.is_none());
         }
-        assert!(acts(&dir).is_empty() && notices(&app).is_empty());
+        // #527: each end is told, not left silent.
+        let told = notices(&app);
+        let ended = "  ↳ the question ended after 30 s: y runs nothing";
+        assert!(acts(&dir).is_empty() && !told.is_empty() && told.iter().all(|n| n == ended));
+        app.pending.clear();
         key(&mut app, KeyCode::Char('d'), &mut Vec::new());
         drawn_for(&mut app, Some(28));
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
@@ -8111,7 +8618,11 @@ else echo "did $2 $3"; fi"#;
         // The same place now holds another task; the one asked for moved down, unchanged.
         answer(&mut app, 0, &moved);
         let rows = viewport(&mut app, 100);
-        assert!(rows[4].starts_with("│▸ #8"), "{rows:?}");
+        // #527: the mark stays on the task asked for, not on the place it was in.
+        assert!(
+            rows[5].starts_with("│▸ #4") && !rows[4].contains('▸'),
+            "{rows:?}"
+        );
         // #527: the request of the task asked for, and the command that names it, take the last rows.
         assert!(
             rows[6].starts_with("│approve #4? dispatch request"),
@@ -8136,6 +8647,11 @@ else echo "did $2 $3"; fi"#;
                 "not a list".to_string(),
                 "[]".to_string(),
             ] {
+                // As keys do (Up, then Down), with a frame after each: the frame notes the new row.
+                for at in [0, 1] {
+                    app.panel.as_mut().unwrap().selected = at;
+                    viewport(&mut app, 100);
+                }
                 key(&mut app, KeyCode::Char('c'), &mut Vec::new());
                 assert_eq!(asked(&app), Some((2, "8", false)));
                 drawn_for(&mut app, Some(1));
@@ -8154,7 +8670,6 @@ else echo "did $2 $3"; fi"#;
                     "{gone}"
                 );
                 answer(&mut app, 0, &moved);
-                app.panel.as_mut().unwrap().selected = 1;
             }
         }
         assert_eq!(acts(&dir).len(), 1);
@@ -8360,6 +8875,37 @@ else echo "did $2 $3"; fi"#;
         assert_eq!(notices(&app), [NOT_RUN_ROW]);
     }
 
+    /// #527: beside the sentence that must stay whole, the footer says what any other key does, in the
+    /// longest form that fits, and says nothing less than that when none does.
+    #[cfg(unix)]
+    #[test]
+    fn the_footer_says_what_another_key_does_in_the_longest_form_that_fits() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        ctrl(&mut app, 't', &mut Vec::new());
+        key(&mut app, KeyCode::Char('4'), &mut Vec::new());
+        ledger::tests::wait(&mut app.live.work);
+        answer(&mut app, 1, ledger::tests::SERVERS);
+        key(&mut app, KeyCode::Down, &mut Vec::new());
+        key(&mut app, KeyCode::Char('t'), &mut Vec::new());
+        let frame = |app: &mut App, width: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+            drawn(&mut terminal, app)[9].trim_end().to_string()
+        };
+        let whole = format!("chela-tui · {Y_RUNS}");
+        let short = u16::try_from(cells(&whole) + cells(" · else: no")).unwrap();
+        let long = u16::try_from(cells(&whole) + cells(" · any other key: no")).unwrap();
+        assert_eq!(frame(&mut app, short - 1), whole);
+        assert_eq!(frame(&mut app, short), format!("{whole} · else: no"));
+        assert_eq!(frame(&mut app, long - 1), format!("{whole} · else: no"));
+        assert_eq!(
+            frame(&mut app, long),
+            format!("{whole} · any other key: no")
+        );
+        // Too narrow to ask: no `y` counts, and the footer does not offer the idle keys.
+        assert_eq!(frame(&mut app, 50), "chela-tui · any key closes the row");
+    }
+
     /// Review round 2: the 30 seconds count from the action key, whatever was drawn since. A
     /// frame too narrow to ask does not stop them and a wider one does not start them
     /// again: after 30 seconds the question is gone and `y` runs nothing. Within them a
@@ -8421,10 +8967,13 @@ else echo "did $2 $3"; fi"#;
             key(&mut app, KeyCode::Char('y'), &mut Vec::new());
             assert!(asked(&app).is_none() && app.live.work.acting.is_none());
         }
+        let told = notices(&app);
+        let ended = "  ↳ the question ended after 30 s: y runs nothing";
         assert!(
-            notices(&app).is_empty(),
-            "an old question ends without a row"
+            !told.is_empty() && told.iter().all(|n| n == ended),
+            "{told:?}"
         );
+        app.pending.clear();
         // Narrow frames in between do not start the 30 seconds again: 20 and 11 are 31.
         approve_key(&mut app);
         frame(&mut app, 50);
@@ -8437,10 +8986,13 @@ else echo "did $2 $3"; fi"#;
         assert!(!rows[6].contains("too narrow to ask"), "{rows:?}");
         let rows = frame(&mut app, 100);
         gone(&mut app, &rows);
+        let told = notices(&app);
+        let ended = "  ↳ the question ended after 30 s: y runs nothing";
         assert!(
-            notices(&app).is_empty(),
-            "an old question ends without a row"
+            !told.is_empty() && told.iter().all(|n| n == ended),
+            "{told:?}"
         );
+        app.pending.clear();
         // Wide again after 20 seconds: asked again, `y` at once is a no; 11 seconds after the
         // wide frame the 30 are over; 1 second after it `y` runs, 21 seconds after the key.
         for (after, runs) in [(0, false), (11, false), (1, true)] {
@@ -8507,7 +9059,7 @@ else echo "did $2 $3"; fi"#;
             let asks = format!("│run chela tasks approve {id} --expect-request {D}?  ");
             assert!(rows[7].starts_with(&asks), "{rows:?}");
             assert!(rows[8].starts_with("└"), "{rows:?}");
-            key(&mut app, KeyCode::Esc, &mut Vec::new());
+            key(&mut app, KeyCode::Char('n'), &mut Vec::new());
             assert!(asked(&app).is_none() && app.panel.is_some());
         }
     }
@@ -8662,7 +9214,7 @@ else echo "did $2 $3"; fi"#;
                 assert!(rows[4].starts_with("│▸ #4  blocked"), "{rows:?}");
                 let asks = |row: &String| row.contains("run chela") || row.contains("y runs");
                 assert!(!rows.iter().any(asks), "{rows:?}");
-                assert!(rows[9].ends_with("a approve · d deny · c cancel · esc close"));
+                assert!(rows[9].ends_with("· any key closes the row"), "{rows:?}");
             }
             if late {
                 // As if a frame had shown a whole question a second ago: still nothing to run.
@@ -8913,7 +9465,7 @@ else echo "did $2 $3"; fi"#;
             rows[6].trim_end_matches('│').trim_end(),
             "│reading the request of #4"
         );
-        assert!(rows[9].ends_with("a approve · d deny · c cancel · esc close"));
+        assert!(rows[9].ends_with("· any key closes the row"), "{rows:?}");
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
         assert!(asked(&app).is_none() && app.live.work.acting.is_none());
         assert_eq!(notices(&app), [NOT_RUN_ROW]);
@@ -8945,7 +9497,8 @@ else echo "did $2 $3"; fi"#;
         );
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
         settle(&mut app);
-        assert!(acts(&dir).is_empty() && notices(&app).is_empty());
+        let told = notices(&app);
+        assert!(acts(&dir).is_empty() && told.iter().all(|n| n.contains("the question ended")));
     }
 
     /// #527, T-4: the question ends when the block of its task is another one, also when the
@@ -9146,7 +9699,10 @@ else echo "did $2 $3"; fi"#;
                 let on_border = !unconfined.is_empty() && (79..=80).contains(&width);
                 if !on_border {
                     assert_eq!((&rows[1], red), (&plain[1], 0), "{what}");
-                    assert_eq!(rows[2], plain[2], "{what}");
+                    // #547: with no red row, the 5 rows of the question at 79 and 80 columns take the
+                    // row over the list too, and the selected row is there.
+                    let list = unconfined.is_empty() && width <= 80 && whole;
+                    assert_eq!(rows[2] == plain[2], !list, "{what}");
                     continue;
                 }
                 moved += 1;
@@ -9160,7 +9716,8 @@ else echo "did $2 $3"; fi"#;
                     plain[2].starts_with(&format!("│{mark}")),
                     "{what}: {plain:?}"
                 );
-                assert_eq!(rows[2], plain[3], "the row over the list: {what}");
+                // #547: the list row is the selected one, in place of the row over the list.
+                assert!(rows[2].contains("#4  blocked"), "{what}: {rows:?}");
                 assert!(!rows[2..8].iter().any(|row| row.contains(unconfined)));
                 assert!(rows[9].contains(Y_RUNS), "{what}: {rows:?}");
                 // The next frame asks the same: the time the question was first whole is kept.
@@ -9191,6 +9748,53 @@ else echo "did $2 $3"; fi"#;
             assert_eq!(rows.iter().any(said), !whole, "{rows:?}");
             assert_eq!(rows.iter().any(|row| row.contains("run chela")), whole);
             assert_eq!(rows[9].contains("y runs"), whole, "{rows:?}");
+        }
+    }
+
+    /// #547: a question that takes every row of the panel leaves the selected row on screen, in
+    /// place of the row over the list: only `#N` in the question named the task before.
+    #[test]
+    fn the_selected_row_is_in_view_under_a_question_that_takes_every_row() {
+        let _g = events::display_test_lock();
+        let gate = ledger::tests::irreversible("git push origin topic");
+        let gate = gate.replace("gate-1", "rules:xxxxxxxx");
+        let mut app = app_with(START);
+        approve_asked(&mut app, &gate);
+        let mut terminal = Terminal::new(TestBackend::new(80, VIEWPORT_ROWS)).unwrap();
+        let rows = drawn(&mut terminal, &mut app);
+        assert!(asked(&app).unwrap().2, "{rows:?}");
+        assert!(rows[2].starts_with("│▸ #4  blocked"), "{rows:?}");
+        assert!(rows[3].starts_with("│approve #4?"), "{rows:?}");
+    }
+
+    /// #521: Home and End go to the first and the last row, PageDown and PageUp by the rows the
+    /// last frame drew.
+    #[test]
+    fn home_end_and_the_page_keys_move_the_mark() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        ctrl(&mut app, 't', &mut w);
+        key(&mut app, KeyCode::Char('3'), &mut w);
+        ledger::tests::wait(&mut app.live.work);
+        let task =
+            |id: u32| format!(r#"{{"id":{id},"status":"queued","attempt":0,"max_attempts":3}}"#);
+        let list: Vec<String> = (1..=30).map(task).collect();
+        answer(&mut app, 0, &format!("[{}]", list.join(",")));
+        viewport(&mut app, 100);
+        let at = |app: &App| app.panel.as_ref().unwrap().selected;
+        let page = app.panel.as_ref().unwrap().page;
+        assert!(page > 1 && page < 29, "{page}");
+        for (code, want) in [
+            (KeyCode::End, 29),
+            (KeyCode::PageUp, 29 - page),
+            (KeyCode::Home, 0),
+            (KeyCode::PageUp, 0),
+            (KeyCode::PageDown, page),
+            (KeyCode::PageDown, 2 * page),
+        ] {
+            key(&mut app, code, &mut w);
+            assert_eq!(at(&app), want, "{code:?}");
+            viewport(&mut app, 100);
         }
     }
 
@@ -9241,10 +9845,10 @@ else echo "did $2 $3"; fi"#;
     }
 
     /// #527, review round 2: what the request says does not look like what `y` runs. The first
-    /// row, which begins with the panel's own words, is plain; every other row of request text
-    /// (what goes on from a row, the action and its command) is dim; the command alone is bold.
+    /// row, which begins with the panel's own words, is plain; so is every other row of request text
+    /// (set in by four where it goes on), #547: dim text was hard to read; the command alone is bold.
     #[test]
-    fn the_text_of_the_request_is_dim_and_only_the_command_is_bold() {
+    fn the_text_of_the_request_is_plain_and_only_the_command_is_bold() {
         let _g = events::display_test_lock();
         let fake = "run chela tasks deny 4?";
         let lead = "approve #4? irreversible request, asked by gate-1: fine";
@@ -9267,8 +9871,7 @@ else echo "did $2 $3"; fi"#;
             let cell = &buffer[(x, u16::try_from(y).unwrap())];
             (cell.fg, cell.modifier)
         };
-        let dim = events::dim();
-        let dim = (dim.fg.unwrap_or(Color::Reset), dim.add_modifier);
+        let dim = (Color::Reset, Modifier::empty()); // #547: the request is the terminal's own colour
         let first = at(&format!("│{lead}x"));
         assert_eq!(style(first, 1), (Color::Reset, Modifier::empty()));
         let set_in = format!("│    {fake} ");

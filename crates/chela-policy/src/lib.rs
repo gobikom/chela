@@ -1624,6 +1624,7 @@ impl PolicyEngine for SelfTestPolicy {
 }
 
 const BASH_CAPABILITY: &str = "bash-capability";
+pub const BASH_OPT_OUT: &str = "Pass --policy allow-all"; // the binary names its remedy before it
 
 /// chela#610 (R6): tools whose input is an arbitrary shell command — the same
 /// security surface as `bash`, so every name-keyed policy layer must classify them
@@ -1755,7 +1756,7 @@ impl PolicyEngine for HeadlessPolicy {
                 reason: format!(
                     "credentials are present on disk ({} path(s) tracked) and chela's own \
                      filesystem confinement is not active; the `bash` capability is denied \
-                     for the rest of this run (chela#24). Pass --policy allow-all to opt \
+                     for the rest of this run (chela#24). {BASH_OPT_OUT} to opt \
                      out explicitly.",
                     ctx.credential_paths.len()
                 ),
@@ -9066,7 +9067,9 @@ mod tests {
             PolicyDecision::DenyTerminal { policy_id, reason } => {
                 assert_eq!(policy_id, "headless.bash-capability");
                 assert!(reason.contains("chela#24"), "{reason}");
-                assert!(reason.contains("--policy allow-all"), "{reason}");
+                // The binary names its run's remedy before this anchor: it must stay in the text.
+                assert!(reason.contains(crate::BASH_OPT_OUT), "{reason}");
+                assert_eq!(crate::BASH_OPT_OUT, "Pass --policy allow-all");
             }
             other => panic!("expected a terminal denial, got {other:?}"),
         }

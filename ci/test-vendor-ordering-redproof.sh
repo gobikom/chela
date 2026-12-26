@@ -207,8 +207,9 @@ JOB_PIN = {"if": "github.event_name != 'pull_request' || github.event.pull_reque
 
 # #164 r550 M1: fail closed. Only these steps, known not to compile or run PR code, may come before
 # the step; any other step before it (a new one, a moved product test, a `uses:` action) is treated
-# as PR code. An allowlisted step's run: may not invoke cargo (only the exact line `cargo --version`)
-# or a $CARGO variable either: `cargo fmt` is aliasable through a `.cargo/config.toml` (r550 I1).
+# as PR code. An allowlisted step's run: may not invoke a build tool, bare or by path (only the exact
+# lines in TOOL_LINES_OK), or a $CARGO/$RUSTC/$MAKE variable either: `cargo fmt` is aliasable through a
+# `.cargo/config.toml` (r550 I1). Nor may it carry a `uses:` other than the one PRE_VENDOR_USES pins.
 PRE_VENDOR_STEPS = {
     'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
     'provision runner',
@@ -236,7 +237,21 @@ PRE_VENDOR_STEPS = {
     'LOC gate self-test',
     'fetch vendored upstreams at their pins',
 }
-CARGO_WORD = re.compile(r"(?<![\w/.-])cargo(?![\w-])|\$\{?CARGO\b")
+# A build tool, bare or by path (#164 r550 follow-up: `~/.cargo/bin/cargo build`, `$HOME/.cargo/bin/cargo`,
+# `/usr/bin/make`), or a $CARGO/$RUSTC/$MAKE variable. Kept identical to BUILD_TOOL in the runs-on split self-test.
+# A tool name not glued to a word, `.` or `-` before it (so a `/`, a path, still counts) or to a word or `-`
+# after it (so `cargo.exe` counts, as it did before #164 r550).
+BUILD_TOOL = re.compile(r"(?<![\w.-])(?:cargo(?:-[\w-]+)?|rustc|rustdoc|rustup|clippy-driver|g?make)(?![\w-])"
+                        r"|\$\{?(?:CARGO|RUSTC|MAKE)\b")
+# Whole lines, from the toolchain step: built-in version flags no alias can replace, and a string literal.
+TOOL_LINES_OK = {"cargo --version", "got=$(rustc --version)", 'want="rustc $pin "',
+                 '*) echo "::error::rustc reports \'$got\', expected $pin"; exit 1 ;;'}
+# The only `uses:` an allowlisted step may carry, by step label (#164 r550 follow-up): any other action on
+# a step that keeps an allowlisted name would run its own code above the step.
+PRE_VENDOR_USES = {
+    'actions/checkout@11d5960a326750d5838078e36cf38b85af677262': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+    'cargo cache': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
+}
 
 
 def problems(doc):
@@ -290,9 +305,11 @@ def problems(doc):
     for earlier in steps[:steps.index(step)]:
         label = str(earlier.get("name") or earlier.get("uses"))
         cargo = [ln.strip() for ln in str(earlier.get("run", "")).splitlines()
-                 if CARGO_WORD.search(ln) and ln.strip() != "cargo --version"]
+                 if BUILD_TOOL.search(ln) and ln.strip() not in TOOL_LINES_OK]
         if label not in PRE_VENDOR_STEPS:
             offenders.append(f"{label!r} (not a known non-build step)")
+        elif "uses" in earlier and earlier["uses"] != PRE_VENDOR_USES.get(label):
+            offenders.append(f"{label!r} (uses {earlier['uses']!r}, not the action pinned for this step)")
         elif cargo:
             offenders.append(f"{label!r} (runs {cargo[0]!r})")
     if offenders:
@@ -367,7 +384,32 @@ MUTATIONS = (
      d["jobs"][GATES_JOB]["steps"] if s.get("name") == "claim-drift gate"], "'claim-drift gate' (runs '$CARGO -q build')"),
     ("an allowlisted step that runs cargo fmt", lambda d: [s.__setitem__("run", "cargo fmt --all --check") for s in
      d["jobs"][GATES_JOB]["steps"] if s.get("name") == "claim-drift gate"], "'claim-drift gate' (runs 'cargo fmt"),
+) + tuple(  # #164 r550 follow-up: a build tool called by path, or through a variable, in an allowlisted step.
+    (f"an allowlisted step that runs {run!r}", (lambda r: lambda d: [s.__setitem__("run", r) for s in d["jobs"][GATES_JOB]
+     ["steps"] if s.get("name") == "claim-drift gate"])(run), f"'claim-drift gate' (runs {run.splitlines()[-1]!r})")
+    for run in ("~/.cargo/bin/cargo build --locked", "$HOME/.cargo/bin/cargo build", "\"$HOME/.cargo/bin/cargo\" build",
+                "${CARGO_HOME}/bin/cargo build", "./cargo build", "~/.cargo/bin/cargo-clippy", "/usr/bin/make -C crates",
+                "make", "rustc build.rs", "~/.cargo/bin/rustc -vV", "$RUSTC -vV", "${MAKE:-make} all",
+                "x=1; /home/runner/.cargo/bin/cargo build", "true && ~/.cargo/bin/cargo build",
+                "true\n~/.cargo/bin/cargo build", "cargo.exe build")
+) + tuple(  # #164 r550 follow-up: a `uses:` on a step that keeps an allowlisted name.
+    (f"a `uses:` on the allowlisted step {name!r}", (lambda n, u: lambda d: [s.__setitem__("uses", u) for s in
+     d["jobs"][GATES_JOB]["steps"] if str(s.get("name") or s.get("uses")) == n])(name, use), f"{name!r} (uses {use!r}")
+    for name, use in (("claim-drift gate", "actions-rs/cargo@" + "0" * 40),
+                      ("toolchain", "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"),
+                      ("cargo cache", "Swatinem/rust-cache@" + "1" * 40),
+                      ("cargo cache", "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"))
+) + (
+    ("the checkout step's name kept, another action", lambda d: d["jobs"][GATES_JOB]["steps"][0].__setitem__(
+        "name", d["jobs"][GATES_JOB]["steps"][0].pop("uses")) or d["jobs"][GATES_JOB]["steps"][0].__setitem__(
+        "uses", "evil/act@" + "0" * 40), "(uses 'evil/act@"),
 )
+# Look-alikes BUILD_TOOL must not read as a build tool.
+for text in ("ls ~/.cargo/bin", "du -sh \"$CARGO_HOME\"", "cmake --version", "scripts/make-x.sh", "echo makefile",
+             "cat .cargo/config.toml", "rm -rf target/old-cargo", "x=$CARGO_TARGET_DIR", "echo remake"):
+    if BUILD_TOOL.search(text):
+        print(f"RED-PROOF SETUP FAIL: BUILD_TOOL reads the look-alike {text!r} as a build tool", file=sys.stderr)
+        sys.exit(1)
 for label, edit, expect in MUTATIONS:
     mutated = copy.deepcopy(doc)
     edit(mutated)
