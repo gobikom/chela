@@ -1042,7 +1042,7 @@ on stdout in text mode, `[]` with `--json`), 1 for `show`.
 Any other failure (unreadable cwd, half-present ledger, a read or write error) exits non-zero
 with the failing step and its redacted cause on stderr.
 
-`chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256]]` and `chela tasks deny <id> [--reason TEXT]
+`chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256] [--expect-point POINT]]` and `chela tasks deny <id> [--reason TEXT]
 [--actor NAME] [--all-cwd]` open the store read-write (no schema creation) and act on a task
 blocked at a gate point (`awaiting_approval:gate:<point>:<dispatch_id>`, where `<point>`
 is `dispatch`, `accept`, or `irreversible`). They record one human `gate_decision` ledger event
@@ -1084,9 +1084,11 @@ command, or found already recorded) but the task is not re-queued, and the comma
 `approved the named request, but the task had already moved on; nothing was re-queued — read
 it again with chela tasks show <id>` and exits 1: the exit code is the same as the refusal's,
 the line tells them apart. A ledger error at the re-queue (`could not unblock the task: …`, for
-example a live lease) leaves the recorded allow in place as well. The flags do not tell a `dispatch` block from an
-`accept` block with the same dispatch id, they are refused on `deny` and `cancel`, and a value
-of another shape is a usage error. Repeating them after the same request was approved answers
+example a live lease) leaves the recorded allow in place as well. A `dispatch` block and an
+`accept` block can have the same dispatch id: `--expect-point <point>` (`dispatch`, `accept` or
+`irreversible`, the `point` of `gate_request`; only with `--expect-request`) names the point too,
+and a task blocked at another point by then is the same refusal (`the request changed`). The flags
+are refused on `deny` and `cancel`, and a value of another shape is a usage error. Repeating them after the same request was approved answers
 `already re-queued`; there `--expect-sha` is also compared with the digest of the recorded
 allow, and another digest is the refusal.
 
