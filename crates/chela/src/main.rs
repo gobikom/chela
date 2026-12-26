@@ -106,7 +106,7 @@ USAGE:
     chela login grok          # xAI Grok subscription device-code login
     chela logout <claude|codex|grok> [--json]  # Clear chela's stored login for one provider
     chela models [--json]      # Configured models and registry aliases
-    chela auth status [--json] # Local sign-in status; no credential values
+    chela auth status [--json] # Sign-in status incl. Claude Code (asks `claude`); no credential values
     chela usage --json         # Usage status across providers
     chela usage grok [--json]  # Grok subscription credit usage (no account identity)
     chela usage budget        # current host paid-API budget (read-only)
@@ -2847,7 +2847,8 @@ fn provider_auth_rows() -> Vec<AuthRow> {
 }
 
 /// `chela doctor`: where sign-in, model and config stand, and the next step. Read-only like
-/// `auth status` and `models`: no file written, no network, no credential refreshed. The
+/// `models`, and like `auth status` minus its `claude_code` row (that one runs the `claude` CLI,
+/// which doctor does not): no file written, no network, no credential refreshed. The
 /// config error text and every credential value stay out of the report.
 fn run_doctor() -> i32 {
     let rows = provider_auth_rows();
@@ -2890,7 +2891,14 @@ fn run_doctor() -> i32 {
 }
 
 fn run_auth_status(json: bool) -> i32 {
-    let rows = provider_auth_rows();
+    let mut rows = provider_auth_rows();
+    // chela#574: Claude Code keeps its own login; ask it, and keep only its `loggedIn`.
+    let (signed_in, source) = chela_providers::claude_login::claude_login().row();
+    rows.push(AuthRow {
+        provider: "claude_code",
+        signed_in,
+        source,
+    });
     if json {
         let providers: Vec<_> = rows
             .into_iter()
