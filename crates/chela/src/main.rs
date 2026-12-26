@@ -10762,17 +10762,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     // closed (chela#280) with the same stop_reason every
                     // turn error uses.
                     let message = transient_turn_error_message(&error, &secret_redactor);
-                    if output_format == OutputFormat::Text {
-                        if let Some(renderer) = text_renderer.as_ref() {
-                            lock_renderer(renderer).render_shortened_error("turn_error", &message);
-                        }
-                    }
-                    emitter.emit_lossy(&Event::Error {
-                        code: "turn_error".to_string(),
-                        fatal: false,
-                        message,
-                        class: Some(turn_error_class(&error)),
-                    });
+                    let class = Some(turn_error_class(&error));
+                    report_turn_error(&emitter, &text_renderer, "turn_error", message, class);
                     let (turn_usage, cost) = usage_ledger.end_turn();
                     add_error_turn_cost(&text_renderer, cost, turn_usage.as_ref());
                     emitter.emit_lossy(&Event::TurnEnd {
@@ -10803,17 +10794,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 if code == ExitCode::ProviderAuth {
                     auth_unresolved = true;
                     let hint = auth_failure_hint(&error, &model_for_pricing, &secret_redactor);
-                    if output_format == OutputFormat::Text {
-                        if let Some(renderer) = text_renderer.as_ref() {
-                            lock_renderer(renderer).render_shortened_error("turn_error", &hint);
-                        }
-                    }
-                    emitter.emit_lossy(&Event::Error {
-                        code: error_code.to_string(),
-                        fatal: false,
-                        message: hint,
-                        class: Some(turn_error_class(&error)),
-                    });
+                    let class = Some(turn_error_class(&error));
+                    report_turn_error(&emitter, &text_renderer, error_code, hint, class);
                     // TurnEnd closes the turn pair the kernel already opened
                     // with on_turn_start (chela#280) — same shape as the
                     // transient branch above.
@@ -12652,6 +12634,26 @@ fn auth_failure_hint(
     error_message_shown(redactor.redact_for_display(&hint), Some(redactor))
 }
 
+/// A turn error the session survives: the text line (code `turn_error`; a renderer exists in
+/// text mode only) shows the event's already shortened text, not shortened again (chela#541).
+fn report_turn_error(
+    emitter: &StreamEmitter,
+    text_renderer: &Option<Arc<Mutex<TextRenderer>>>,
+    code: &str,
+    message: String,
+    class: Option<chela_transport::ErrorClass>,
+) {
+    if let Some(renderer) = text_renderer {
+        lock_renderer(renderer).render_shortened_error("turn_error", &message);
+    }
+    emitter.emit_lossy(&Event::Error {
+        code: code.to_string(),
+        fatal: false,
+        message,
+        class,
+    });
+}
+
 /// Format-aware error handler: in text mode, renders errors to stdout via `TextRenderer`;
 /// in stream-json mode, emits structured error events via `StreamEmitter` (chela#226).
 /// chela#1299: `class` is the turn-failure class, `None` for a non-turn error.
@@ -12971,8 +12973,9 @@ fn report_interactive_billing_error(
     class: Option<chela_transport::ErrorClass>,
     redactor: &chela_context::redactor::SecretRedactor,
 ) {
-    // chela#541 item 2: both sinks show the same redacted, shortened text.
-    let message = error_message_shown(redactor.redact_for_display(message), Some(redactor));
+    // chela#541: the event's own scrub first (as on main), then both sinks show one text.
+    let scrubbed = chela_transport::scrub::scrub_one_line(message);
+    let message = error_message_shown(redactor.redact_for_display(&scrubbed), Some(redactor));
     if let Some(renderer) = renderer {
         lock_renderer(renderer).render_shortened_error("credits_exhausted", &message);
     }
@@ -29416,23 +29419,49 @@ mod k8_superset_tests {
         )]));
         let error =
             r#"codex returned 400 Bad Request: {"message":"a"} returned 1: {"message":"b"}"#;
+        // Each production sink, driven as it runs: (its text line, its event's text).
+        let run = |report: &dyn Fn(&chela_transport::StreamEmitter, &_)| {
+            let renderer = super::text_renderer_for(super::OutputFormat::Text, None, &redactor)
+                .expect("text mode builds a renderer");
+            renderer.lock().expect("lock").pin_display_for_tests(400);
+            renderer.lock().expect("lock").record_lines();
+            let event = wire_message(|emitter| report(emitter, &renderer));
+            let lines = renderer.lock().expect("lock").recorded_lines().to_vec();
+            (lines.last().cloned().unwrap_or_default(), event)
+        };
+        let twice = r#"a returned 1: {"message":"b"}"#;
         let transient = super::transient_turn_error_message(&error, &redactor);
-        assert!(
-            transient.contains(r#": a returned 1: {"message":"b"}"#),
-            "{transient}"
-        );
-        assert_eq!(text_line(&redactor, "turn_error", &transient), transient);
         let hint = super::auth_failure_hint(&error, "m", &redactor);
-        assert_eq!(text_line(&redactor, "turn_error", &hint), hint);
+        for (code, message) in [("turn_error", transient), ("auth_failed", hint)] {
+            let (line, event) = run(&|emitter, renderer| {
+                let text = Some(std::sync::Arc::clone(renderer));
+                super::report_turn_error(emitter, &text, code, message.clone(), None);
+            });
+            assert!(event.contains(twice), "{event}");
+            assert_eq!(line, format!("✗ [turn_error] {event}"));
+        }
+        let (line, event) = run(&|emitter, renderer| {
+            let (code, spend) = (super::ExitCode::Internal, (None, None));
+            let format = super::OutputFormat::Text;
+            super::fail_aware(
+                emitter,
+                Some(renderer),
+                format,
+                code,
+                "turn_error",
+                error,
+                spend,
+                None,
+                &redactor,
+            );
+        });
+        assert!(event.contains(twice), "{event}");
+        assert_eq!(line, format!("✗ [turn_error] {event}"));
         let message = r#"credits_exhausted: p/m has no credit left (codex returned 402: {"message":"QaSyntheticBlueCedar7174 is empty","n":1})."#;
-        let renderer = super::text_renderer_for(super::OutputFormat::Text, None, &redactor)
-            .expect("text mode builds a renderer");
-        renderer.lock().expect("lock").pin_display_for_tests(400);
-        renderer.lock().expect("lock").record_lines();
-        let event = wire_message(|emitter| {
+        let (line, event) = run(&|emitter, renderer| {
             super::report_interactive_billing_error(
                 emitter,
-                Some(&renderer),
+                Some(renderer),
                 message,
                 None,
                 &redactor,
@@ -29442,13 +29471,27 @@ mod k8_superset_tests {
             event,
             "credits_exhausted: p/m has no credit left (codex returned 402: [REDACTED:MY_KEY] is empty)."
         );
-        let line = renderer
-            .lock()
-            .expect("lock")
-            .recorded_lines()
-            .last()
-            .cloned();
-        assert_eq!(line, Some(format!("✗ [credits_exhausted] {event}")));
+        assert_eq!(line, format!("✗ [credits_exhausted] {event}"));
+        // Review r1 M1: the event's scrub runs before the shortening, as on main: a value it
+        // masks to the end of the line (a quote it reads as unterminated) stays masked. The
+        // body is a generated one the display redaction alone did not mask that far.
+        let body = r#"codex "x" returned 429 Too Many Requests: {"a":"ipsum lorem secretary request request ipsum ipsum request quota lorem error error request request ipsum lorem bXA ipsum request failed token=\"dhkTChR563gJheSi9VjacW4SZP error request 8ZhJ4 see https://docs.example.com error failed quota lorem \\u0041 \u0000 \u2029","detail":"ipsum lorem secretary request request ipsum ipsum request quota lorem error error request request ipsum lorem bXA ipsum request failed token=\"dhkTChR563gJheSi9VjacW4SZP error request 8ZhJ4 see https://docs.example.com error failed quota lorem \\u0041 \u0000 \u2029","detail":"Api-Key: fKSG4LQCJ6tiGFrH3 the xjuwkTHY rate limited the token was rejected lorem request error x9 ghp_g8TtkugTMrnNimnzQsuDgveLypr9uFezBzbF 3HepQXG lorem error ZhMaTLis failed ipsum quota error cPr2 failed lorem"}"#;
+        let message = format!("credits_exhausted: p/m has no credit left ({body}).");
+        let (line, event) = run(&|emitter, renderer| {
+            super::report_interactive_billing_error(
+                emitter,
+                Some(renderer),
+                &message,
+                None,
+                &redactor,
+            );
+        });
+        for shown in [&line, &event] {
+            assert!(
+                !shown.contains("fKSG4") && !shown.contains("dhkTC"),
+                "{shown}"
+            );
+        }
     }
 
     #[test]

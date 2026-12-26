@@ -3385,7 +3385,8 @@ fn new_shape_spans(text: &str) -> Vec<Span> {
         .collect()
 }
 
-/// Where [`error_message_line`] cuts a body's message (past a marker the cut falls in).
+/// Where [`error_message_line`] cuts a body's message (past one marker of a scrub label the
+/// cut falls in, so at most [`ERROR_MESSAGE_MAX`] plus the longest such marker plus ` …`).
 const ERROR_MESSAGE_MAX: usize = 300;
 
 /// chela#464: a provider error line (`<label> returned <status>: <body>`) whose body is a
@@ -3394,8 +3395,8 @@ const ERROR_MESSAGE_MAX: usize = 300;
 /// line here first, so the message is read from the very text the sink showed before, and
 /// it is shown only when it stands in that text character for character: one spelled with
 /// JSON escapes leaves the line as it was. The message is cut at [`ERROR_MESSAGE_MAX`]
-/// characters (never inside a `[REDACTED:…]` marker), and the new line goes through `redact` and the scrub once more, so words
-/// that dropping the rest of the body brought together are masked like any other text.
+/// characters (never inside a marker of a label the scrub writes), and the new line goes
+/// through `redact` and the scrub once more, so words that dropping the rest of the body brought together are masked like any other text.
 /// `None`: nothing to shorten, the caller shows the line as before.
 #[must_use]
 pub fn error_message_line(redacted: &str, redact: &dyn Fn(&str) -> String) -> Option<String> {
@@ -3494,17 +3495,19 @@ fn own_token(body: &str, json: &serde_json::Value, pointer: &str, spelled: &str)
     })
 }
 
-/// The end of the `[REDACTED:…]` marker of `text` that `cut` falls in (its start and end
-/// included).
+/// The end of the `[REDACTED:<label>]` marker of `text` that `cut` falls in (its start and
+/// end included). Only a label the scrub itself writes counts: any other bracketed text (a
+/// provider can echo `[REDACTED:` back) is cut like plain text, so no value can hide in it.
 fn marker_end_around(text: &str, cut: usize) -> Option<usize> {
-    text.match_indices("[REDACTED:").find_map(|(at, open)| {
-        let body = &text[at + open.len()..];
-        let len = body
-            .find(']')
-            .filter(|&len| is_marker_label(&body[..len]))?;
-        let end = at + open.len() + len + 1;
-        (at <= cut && cut <= end).then_some(end)
-    })
+    let real = |label: &str| is_pattern_label(label) || label == "unaligned";
+    (text.match_indices("[REDACTED:"))
+        .take_while(|&(at, _)| at <= cut)
+        .find_map(|(at, open)| {
+            let body = &text[at + open.len()..];
+            let len = body.find(']').filter(|&len| real(&body[..len]))?;
+            let end = at + open.len() + len + 1;
+            (cut <= end).then_some(end)
+        })
 }
 
 /// Whether every char `new` shows outside a marker (a cut's `…` and a joiner aside) is, in
@@ -7937,6 +7940,14 @@ mod tests {
         // The same spelling earlier in the body does not stop its own token being found.
         let line = format!(r#"{HEAD_400}{{"note":"hello","detail":"hello"}}"#);
         assert_eq!(message_line(&line), Some(format!("{HEAD_400}hello")));
+        // Eight spellings are tried: the own token after seven decoys is found, after eight
+        // it is not, and the line is shown whole.
+        for (decoys, found) in [(7, true), (8, false)] {
+            let notes: String = (0..decoys).map(|n| format!(r#""n{n}":"hello","#)).collect();
+            let line = format!(r#"{HEAD_400}{{{notes}"detail":"hello"}}"#);
+            let want = found.then(|| format!("{HEAD_400}hello"));
+            assert_eq!(message_line(&line), want, "{decoys}");
+        }
     }
 
     /// chela#464: a long message is cut at 300 characters (not bytes), with `…` and no space
@@ -7988,6 +7999,33 @@ mod tests {
         // The marker is 15 characters: the cut falls in it, at either end, or on the space
         // after it, 17 times.
         assert_eq!(in_marker, 17);
+        // Review r1 I1: only a marker the scrub writes is kept whole. Bracketed text the
+        // provider wrote is cut like any other, so nothing past the cut shows, and the
+        // message stays within 300 characters plus the longest such marker and ` …`.
+        let longest = PATTERNS.iter().map(|(_, l)| l.len()).max().unwrap() + 11;
+        for lead in 270..=300 {
+            for fake in [
+                "[REDACTED:xxx token: mfyfjR5s8gD6xjFKdTLgCJfcu6E7S] tail".to_string(),
+                "[REDACTED:Zq7vK9mP2xTabcdQQhJ8w] tail".to_string(),
+                format!("[REDACTED:{} tail words]", "lorem ipsum ".repeat(400)),
+                "[REDACTED:google-api-key] more words here".to_string(),
+            ] {
+                let body = serde_json::json!({ "detail": format!("{}{fake}", "b".repeat(lead)) });
+                let line = error_message_line(&format!("{HEAD_400}{body}"), &none).expect("short");
+                let rest = line.strip_prefix(HEAD_400).expect("head");
+                let n = rest.chars().count();
+                assert!(
+                    !rest.contains("6E7S") && !rest.contains("hJ8w"),
+                    "{lead}: {rest}"
+                );
+                // The second redaction may still mask a value cut short (`token: [REDACTED:…]`).
+                let real = fake.starts_with("[REDACTED:g");
+                assert!(
+                    n <= 302 + longest && (real || !rest.contains("tail")),
+                    "{lead}: {n}"
+                );
+            }
+        }
     }
 
     /// chela#464: the order is redact, scrub, read the message, cut, redact, scrub. The
