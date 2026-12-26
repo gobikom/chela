@@ -6443,7 +6443,7 @@ mod panel_tests {
         r#"{"type":"subagent_start","call_id":"c1","subagent_type":"Explore","model":"some/model"}"#,
         r#"{"type":"subagent_start","call_id":"c2","subagent_type":"code-reviewer","model":"some/model"}"#,
         r#"{"type":"subagent_start","call_id":"c3","subagent_type":"Explore","model":"other/model"}"#,
-        r#"{"type":"subagent_progress","call_id":"c2","state":"running","tools":7,"last_tool_kind":"command","elapsed_secs":12.4}"#,
+        r#"{"type":"subagent_progress","call_id":"c2","state":"running","tools":7,"last_tool_kind":"command","elapsed_secs":12.0}"#,
         r#"{"type":"subagent_end","call_id":"c1","status":"ok","duration_secs":4.2}"#,
     ];
     const APPROVAL: &str = r#"{"type":"approval_request","id":"r1","tool":"bash","action":"ls","action_hash":"h","tier":"require_approval","rule":"network","reason":"network call"}"#;

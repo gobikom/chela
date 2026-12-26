@@ -105,10 +105,12 @@ fn run_row(run: &AgentRun) -> Row {
     let secs = run
         .since
         .filter(|_| run.running)
-        .map(|at| at.elapsed().as_secs_f64());
+        .map(|at| at.elapsed().as_secs());
+    // Whole seconds, rounded down: a row reads 0s until a full second has passed.
     let secs = secs
-        .or(run.secs)
-        .map_or(String::new(), |s| format!("{s:.0}s"));
+        .map(|s| format!("{s}s"))
+        .or_else(|| run.secs.map(|s| format!("{s:.0}s")));
+    let secs = secs.unwrap_or_default();
     let [kind, model, at] = [&run.kind, &run.model, &run.state].map(|text| shown(text));
     let styles = [Style::new(), dim, state, dim, dim];
     row([kind, model, at, run.work.clone(), secs], styles)
@@ -126,7 +128,8 @@ fn work_rows(read: &ledger::Tab, hidden: usize, cut: bool) -> Vec<Row> {
 
 /// #469: the row over a Tasks or MCP list: what was read and how long ago, since the list
 /// is a snapshot that only `r` or choosing the tab reads again. The longest form that fits
-/// `width`; the reason of a failed read comes last, so a cut takes it and not the way to read again.
+/// `width` with the reason of a failed read after it (a longer form gives way, so the reason shows first);
+/// the reason comes last, so a cut takes it and not the way to read again.
 fn heading(tab: usize, read: &ledger::Tab, width: usize) -> String {
     let what = ["tasks in the work folder", "configured MCP servers"][tab - TASKS];
     let again = ["r reads", "reading"][usize::from(read.reading.is_some())];
@@ -150,7 +153,7 @@ fn heading(tab: usize, read: &ledger::Tab, width: usize) -> String {
     let full = format!("{mid} {dot} as of {age}s ago");
     let fits = [full, mid, short.clone()]
         .into_iter()
-        .find(|text| cells(text) <= width);
+        .find(|text| cells(text) + cells(&why) <= width);
     fits.unwrap_or(short) + &why
 }
 
@@ -174,6 +177,7 @@ impl Panel {
                 tab > TASKS,
             ),
         };
+        let was = self.selected;
         self.selected = self.selected.min(rows.len().saturating_sub(1));
         // #527: the mark stays on the task or server it was on when the list is read again and its
         // rows move; a key that moved the mark (the index is not the one noted) is what counts.
@@ -182,7 +186,7 @@ impl Panel {
             .collect();
         if let Some((tab, at, id)) = self.anchor.take() {
             let moved = ids.iter().position(|now| *now == id);
-            let moved = moved.filter(|_| (tab, at) == (self.tab, self.selected));
+            let moved = moved.filter(|_| (tab, at) == (self.tab, was));
             self.selected = moved.unwrap_or(self.selected);
         }
         self.anchor = ids
@@ -787,6 +791,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_long_reason_is_shown_before_the_age() {
+        let _g = events::display_test_lock();
+        let mut live = work_live();
+        let why = "chela exited with status 1: no such file or directory";
+        answer(&mut live, 0, Err(why.into()));
+        let row = heading(TASKS, &live.work.tabs[0], 100);
+        assert!(row.ends_with(why) && !row.contains("as of"), "{row}");
+    }
+
     /// #470: the id an action passes is the last cell of a row, which is never drawn; the
     /// other tabs, a list not read and a read that failed have none.
     #[test]
@@ -1001,6 +1015,41 @@ mod tests {
         rows.retain(|row| row[0] != "#9");
         answer(&mut live, 0, Ok(rows));
         assert_eq!(at(&mut panel, &live).0, 3);
+    }
+
+    #[test]
+    fn the_mark_stays_on_its_row_when_the_list_gets_shorter_under_it() {
+        let _g = events::display_test_lock();
+        let mut live = work_live();
+        let task = |id: &str| vec![format!("#{id}"), "queued".into(), id.to_string()];
+        answer(&mut live, 0, Ok(vec![task("4"), task("6"), task("5")]));
+        let mut panel = Panel {
+            tab: TASKS,
+            selected: 2,
+            ..Default::default()
+        };
+        assert_eq!(panel.rows(&live).len(), 3);
+        // A read with the marked row first and one row fewer: the mark goes with #5, not to #6.
+        answer(&mut live, 0, Ok(vec![task("5"), task("6")]));
+        assert_eq!(panel.rows(&live).len(), 2);
+        assert_eq!(panel.selected, 0);
+    }
+
+    #[test]
+    fn a_running_row_reads_whole_seconds_rounded_down() {
+        let _g = events::display_test_lock();
+        let at = |ms| {
+            Instant::now()
+                .checked_sub(Duration::from_millis(ms))
+                .unwrap()
+        };
+        let run = |ms| AgentRun {
+            running: true,
+            since: Some(at(ms)),
+            ..Default::default()
+        };
+        let secs = |ms| run_row(&run(ms)).last().unwrap().0.clone();
+        assert_eq!((secs(900), secs(12_900)), ("0s".into(), "12s".into()));
     }
 
     /// #556: a red row that appears while a question is open starts its time again.
