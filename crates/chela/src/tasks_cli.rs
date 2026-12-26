@@ -1831,6 +1831,9 @@ mod tests {
 
     #[test]
     fn secrets_warning_prefix() {
+        // chela#541 (c): a failed load registers the environment keys; none here.
+        let _lock = crate::tests::test_env_lock();
+        let _env = crate::tests::unset_env_secrets();
         let mut err = Vec::new();
         let tasks = crate::sessions::SecretsUser::Tasks;
         let r = crate::sessions::secrets_or_pattern(

@@ -77,7 +77,7 @@ pub struct LoadedSecrets {
 /// never `*_HOME` or `*_BASE_URL`; names compare upper-cased, as Windows reads them. The value
 /// is trimmed as the provider reads it and needs 20 bytes: a placeholder key for a local or
 /// proxy endpoint is a short ordinary word, a real provider key is longer. Non-UTF-8 is skipped.
-fn redactor_with_env(
+pub fn redactor_with_env(
     file: &HashMap<String, String>,
     env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> SecretRedactor {

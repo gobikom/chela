@@ -1603,3 +1603,176 @@ mod doctor {
         }
     }
 }
+
+// ---- chela#541 (b), (c): provider keys from the environment are known secrets ----
+
+mod env_secrets {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    const LINE: &str = "[chela] secrets from the environment: ";
+
+    /// A value of 20 bytes or more in no shape the pattern scrubbers know.
+    fn key(tag: &str) -> String {
+        format!("zq{tag}{:x}Q7mW3rT9pL2vX8nBk", std::process::id())
+    }
+
+    fn dirs() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        for dir in ["home", "ws", "tmp"] {
+            std::fs::create_dir(path.join(dir)).unwrap();
+        }
+        (root, path)
+    }
+
+    /// `chela` in `root/ws`, its home beside it; the provider is `base`.
+    fn command(root: &Path, args: &[&str], base: &str) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+        cmd.args(args)
+            .current_dir(root.join("ws"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", root.join("home"))
+            .env("CHELA_HOME", root.join("home/.chela"))
+            .env("TMPDIR", root.join("tmp"))
+            .env("CHELA_MODEL", "claude-opus-5")
+            .env("ANTHROPIC_BASE_URL", base);
+        cmd
+    }
+
+    fn both(out: &Output) -> String {
+        let (o, e) = (&out.stdout, &out.stderr);
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(o),
+            String::from_utf8_lossy(e)
+        )
+    }
+
+    /// (b): a text chat names, sorted and once, the variables whose values it registered; a
+    /// short placeholder value is not one. No value is printed.
+    #[cfg(unix)]
+    #[test]
+    fn a_text_chat_names_the_environment_secrets() {
+        let (_root, root) = dirs();
+        let args = ["--interactive", "--output-format", "text"];
+        let (a, b) = (key("a"), key("b"));
+        let mut cmd = command(&root, &args, "http://127.0.0.1:9");
+        cmd.env("OPENAI_API_KEY", &b)
+            .env("ANTHROPIC_API_KEY", &a)
+            .env("DEEPSEEK_API_KEY", "not-needed");
+        let (code, stdout, stderr) = super::with_pty(cmd, false);
+        assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+        let want = format!("{LINE}ANTHROPIC_API_KEY, OPENAI_API_KEY (masked in output)\n");
+        assert_eq!(stderr.matches(LINE).count(), 1, "{stderr}");
+        assert!(stderr.contains(&want), "{stderr}");
+        for value in [&a, &b] {
+            assert!(!stdout.contains(value.as_str()) && !stderr.contains(value.as_str()));
+        }
+        // Nothing registered: no line.
+        let mut cmd = command(&root, &args, "http://127.0.0.1:9");
+        cmd.env("ANTHROPIC_API_KEY", "lm-studio");
+        let (code, stdout, stderr) = super::with_pty(cmd, false);
+        assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+        assert!(!stdout.contains(LINE) && !stderr.contains(LINE), "{stderr}");
+    }
+
+    /// (b): a variable name is printed as one clean line: an ESC, a newline, a CR or a bidi
+    /// override in it never reaches the terminal, and a name that holds another registered
+    /// value shows it masked. A lower-case name is shown as it is set, not as the kernel
+    /// compares it.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_with_a_control_byte_is_cleaned() {
+        let (_root, root) = dirs();
+        let args = ["--interactive", "--output-format", "text"];
+        let mut cmd = command(&root, &args, "http://127.0.0.1:9");
+        let (a, c, f, g, h, i) = (key("a"), key("c"), key("f"), key("g"), key("h"), key("i"));
+        cmd.env("ANTHROPIC_API_KEY", &a)
+            .env("ANTHROPIC_\u{1b}[2J_API_KEY", &c)
+            .env("anthropic_lower_api_key", &f)
+            .env("ANTHROPIC_NL\nBREAK_API_KEY", &g)
+            .env("ANTHROPIC_CR\rOVER_API_KEY", &h)
+            .env("ANTHROPIC_BIDI\u{202e}_API_KEY", &i)
+            .env(format!("ANTHROPIC_{a}_API_KEY"), key("j"));
+        let (code, stdout, stderr) = super::with_pty(cmd, false);
+        assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+        assert_eq!(stderr.matches(LINE).count(), 1, "{stderr:?}");
+        let line = stderr.lines().find(|l| l.starts_with(LINE)).expect(&stderr);
+        for bad in ['\u{1b}', '\r', '\u{202e}'] {
+            assert!(!line.contains(bad), "{line:?}");
+        }
+        assert!(line.contains("_API_KEY, "), "{line:?}");
+        assert!(line.contains("ANTHROPIC_[REDACTED:"), "{line:?}");
+        assert!(
+            !stderr.lines().any(|l| l.starts_with("BREAK_")),
+            "{stderr:?}"
+        );
+        assert!(
+            line.ends_with(", anthropic_lower_api_key (masked in output)"),
+            "{line:?}"
+        );
+        for value in [&a, &c, &f, &g, &h, &i, &key("j")] {
+            assert!(!stderr.contains(value.as_str()), "{stderr:?}");
+        }
+    }
+
+    /// (b): `-p` and a stream-json chat do not print the line.
+    #[test]
+    fn one_shot_and_stream_json_do_not_name_them() {
+        let (_root, root) = dirs();
+        for args in [
+            &["-p", "hi"][..],
+            &["-p", "hi", "--output-format", "stream-json"],
+            &["--interactive", "--output-format", "stream-json"],
+        ] {
+            let mut cmd = command(&root, args, "http://127.0.0.1:9");
+            let out = cmd.env("ANTHROPIC_API_KEY", key("d")).output().unwrap();
+            let text = both(&out);
+            assert!(!text.contains(LINE), "{args:?}: {text}");
+            assert!(!text.contains(&key("d")), "{args:?}: {text}");
+        }
+    }
+
+    /// A provider that answers every request with HTTP 400 whose message quotes `echo`.
+    fn echoing_provider(echo: &str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let message = format!("invalid credential {echo} for this endpoint");
+        let error = serde_json::json!({"type": "invalid_request_error", "message": message});
+        let body = serde_json::json!({"type": "error", "error": error}).to_string();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+                while matches!(stream.read(&mut [0u8; 8192]), Ok(n) if n > 0) {}
+                let head = format!(
+                    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(format!("{head}{body}").as_bytes());
+            }
+        });
+        url
+    }
+
+    /// (c): a `secrets.yaml` that fails to load does not stop the environment key from being
+    /// a known secret: the provider's echo of it is masked.
+    #[test]
+    fn a_broken_secrets_file_still_masks_the_environment_key() {
+        let (_root, root) = dirs();
+        let config = root.join("home/.config/chela");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("secrets.yaml"), "sources: [unsupported\n").unwrap();
+        let secret = key("e");
+        let provider = echoing_provider(&secret);
+        let mut cmd = command(&root, &["-p", "hi"], &provider);
+        let out = cmd.env("ANTHROPIC_API_KEY", &secret).output().unwrap();
+        let text = both(&out);
+        assert!(text.contains("invalid credential "), "{text}");
+        assert!(!text.contains(&secret), "{text}");
+        assert!(text.contains("credential [REDACTED:"), "{text}");
+    }
+}
