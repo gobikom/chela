@@ -1426,16 +1426,14 @@ fn hash_input_with_attachments(input: &str, block: &str, skill: Option<&str>) ->
     }
     let mut mix = |bytes: &[u8]| {
         for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
     mix(block.as_bytes());
     // chela#530: the skill is part of the key, behind a tag so a skill whose text equals an
     // attachment block still hashes differently.
     if let Some(skill) = skill {
-        mix(b"\x00skill\x00");
-        mix(skill.as_bytes());
+        mix(&[b"\x00skill\x00".as_slice(), skill.as_bytes()].concat());
     }
     hash
 }
