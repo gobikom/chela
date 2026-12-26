@@ -1106,33 +1106,44 @@ mod bash_notice {
         assert!(!stdout.contains(&s.key) && !stderr.contains(&s.key));
     }
 
-    /// A-M2: a config `sandbox.tmux` socket that the start-up check refuses (unsupported on
-    /// macOS, missing on Linux) drops the default: today's run, the reason in fixed words.
+    /// Round 4: a tmux socket grant (`--allow-tmux` or config `sandbox.tmux`) is a sandbox
+    /// choice: under a default the socket would run unconfined host commands (`tmux run-shell`).
+    /// No default, no start-up line, bash refused with today's notice. A real socket where the
+    /// path fits, so the Linux start-up check of a confined preset would accept it.
     #[cfg(unix)]
     #[test]
-    fn a_refused_tmux_socket_drops_the_default() {
-        let s = Sandbox::new();
-        let config = s.path("home/.chela");
-        private(&config);
-        let socket = s.path("tmp/no-such-tmux-socket");
-        let body = serde_json::json!({"sandbox": {"tmux": socket}}).to_string();
-        std::fs::write(config.join("config.json"), body).unwrap();
-        let out = s
-            .command(&CHAT_JSON, true)
-            .env(MARKER, "1")
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
-        let events = events(&out);
-        assert!(defaults(&events).is_empty(), "{events:#?}");
-        let start = start(&events);
-        assert!(start.get("sandbox").is_none(), "{start}");
-        assert_eq!(start["confinement_active"], false, "{start}");
-        let found = notices(&events);
-        assert_eq!(found.len(), 1, "{events:#?}");
-        let why = "the tmux socket grant cannot be given here";
-        assert_eq!(found[0]["message"], format!("{OFF} {COULD_NOT}: {why}."));
-        s.assert_no_secret(&out);
+    fn a_granted_tmux_socket_keeps_the_default_off() {
+        for from_config in [false, true] {
+            let s = Sandbox::new();
+            let socket = s.path("tmp/tmux-s");
+            let _listener = std::os::unix::net::UnixListener::bind(&socket);
+            let mut cmd = s.command(&CHAT_JSON, true);
+            if from_config {
+                let config = s.path("home/.chela");
+                private(&config);
+                let body = serde_json::json!({"sandbox": {"tmux": socket}}).to_string();
+                std::fs::write(config.join("config.json"), body).unwrap();
+            } else {
+                cmd.arg("--allow-tmux").arg(&socket);
+            }
+            let out = cmd.env(MARKER, "1").output().unwrap();
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            let all = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!all.contains("runs sandboxed"), "{all}");
+            let events = events(&out);
+            assert!(defaults(&events).is_empty(), "{events:#?}");
+            let start = start(&events);
+            assert!(start.get("sandbox").is_none(), "{start}");
+            assert_eq!(start["bash"], "off", "{start}");
+            let found = notices(&events);
+            assert_eq!(found.len(), 1, "{events:#?}");
+            assert_eq!(found[0]["message"], format!("{OFF} {TURN_ON}"));
+            s.assert_no_secret(&out);
+        }
     }
 
     /// Round 2: a config `sandbox.gh_token_file` is a sandbox choice, so no default is chosen:

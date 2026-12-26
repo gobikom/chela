@@ -5558,7 +5558,7 @@ fn paid_budget_warning(
 }
 
 /// chela#465: the preset of every site: `--sandbox`, config `sandbox.preset`, the chat default
-/// (set once confinement is active, after `resolve_sandbox`: bash checks a tmux socket per call).
+/// (set after `resolve_sandbox`, never with a tmux socket or gh token file granted).
 #[rustfmt::skip] // compact: chela crate LOC budget
 fn sandbox_preset(o: &CommonOptions, config: &chela_kernel::ChelaConfig) -> Option<SandboxPreset> {
     o.sandbox_preset.or(config.sandbox_preset()).or(o.sandbox_default.get())
@@ -5566,13 +5566,14 @@ fn sandbox_preset(o: &CommonOptions, config: &chela_kernel::ChelaConfig) -> Opti
 
 /// chela#465: `workspace-write` for a terminal chat (the plain REPL with a terminal on stdin and
 /// stdout and text output, or a chela-tui child: `CHELA_TERMINAL_CHAT=1`; no framed input, not
-/// unattended) with credentials and no `--sandbox`, `--policy`, `sandbox.preset` or gh token file
-/// (its read fails per call). Like a config preset: `/orchestrate` stays on.
+/// unattended) with credentials and no `--sandbox`, `--policy`, `sandbox.preset`, gh token file
+/// (its read fails per call) or tmux socket (it runs host commands). Like a config preset:
+/// `/orchestrate` stays on. `grants` are the resolved flag-or-config grants.
 #[rustfmt::skip] // compact: chela crate LOC budget
-fn default_sandbox(o: &CommonOptions, interactive: bool, ttys: bool, marker: Option<&str>, has_credentials: bool, config: Option<SandboxPreset>, gh_token_file: bool) -> Option<SandboxPreset> {
+fn default_sandbox(o: &CommonOptions, interactive: bool, ttys: bool, marker: Option<&str>, has_credentials: bool, config: Option<SandboxPreset>, grants: (&SandboxGh, &SandboxTmux)) -> Option<SandboxPreset> {
     let terminal = ttys && o.output_format == OutputFormat::Text;
     let chat = interactive && o.input_format.is_none() && o.unattended_idle_min.is_none() && (terminal || marker == Some("1"));
-    let chosen = o.sandbox_preset.or(config).is_some() || o.policy.is_some() || gh_token_file;
+    let chosen = o.sandbox_preset.or(config).is_some() || o.policy.is_some() || grants.0.token_file.is_some() || grants.1.socket.is_some();
     (chat && has_credentials && !chosen).then_some(SandboxPreset::WorkspaceWrite)
 }
 
@@ -5586,15 +5587,11 @@ fn sandbox_requested(cli: Option<SandboxPreset>, config_preset: Option<SandboxPr
     cli.or(config_preset).is_some()
 }
 
-/// chela#465: the note of a default dropped because `sandbox.tmux` failed the start-up check.
-const TMUX_REFUSED: &str = "sandbox.tmux socket refused";
-
 /// chela#462: why a requested sandbox is not active, in fixed words: the confinement warning
 /// can end with a credential path (sandbox-unavailable, first here, with free probe text).
 fn sandbox_reason_words(note: &str) -> Option<&'static str> {
     #[rustfmt::skip] // one pair a line: chela crate LOC budget
-    const WORDS: [(&str, &str); 7] = [
-        (TMUX_REFUSED, "the tmux socket grant cannot be given here"),
+    const WORDS: [(&str, &str); 6] = [
         ("requires filesystem confinement", "filesystem confinement is not available here"),
         ("secrets config failed to load", "the secrets config failed to load"),
         ("HOME unset or not absolute", "HOME is unset or not absolute"),
@@ -6544,7 +6541,7 @@ fn build_runtime_with_emitter(
 
     let ResolvedSandbox {
         gh: sandbox_gh,
-        tmux: mut sandbox_tmux,
+        tmux: sandbox_tmux,
     } = resolve_sandbox(&options, &config)
         .map_err(|(code, error)| fail(&emitter, ExitCode::Internal, code, &error))?;
 
@@ -6965,21 +6962,7 @@ fn build_runtime_with_emitter(
         }
     };
     #[rustfmt::skip] // compact: chela crate LOC budget
-    let mut default = default_sandbox(&options, interactive, std::io::stdin().is_terminal() && std::io::stdout().is_terminal(), std::env::var("CHELA_TERMINAL_CHAT").ok().as_deref(), has_credentials, config.sandbox_preset(), sandbox_gh.token_file.is_some());
-    // chela#465: the tmux check of an explicit preset (`resolve_sandbox`); a socket it refuses drops the default.
-    let tmux_check = default.and(sandbox_tmux.socket.as_deref()).map(|path| {
-        chela_tools::sandbox::validate_tmux_socket(
-            path,
-            std::env::var("TMUX").ok().as_deref(),
-            &cwd,
-        )
-    });
-    #[rustfmt::skip] // compact: chela crate LOC budget
-    let tmux_note = match tmux_check {
-        Some(Ok(canonical)) => { sandbox_tmux.socket = Some(canonical); None }
-        Some(Err(_)) => { default = None; Some(TMUX_REFUSED) }
-        None => None,
-    };
+    let default = default_sandbox(&options, interactive, std::io::stdin().is_terminal() && std::io::stdout().is_terminal(), std::env::var("CHELA_TERMINAL_CHAT").ok().as_deref(), has_credentials, config.sandbox_preset(), (&sandbox_gh, &sandbox_tmux));
     options.sandbox_default.set(default);
     let mut sandbox_preset = sandbox_preset(&options, &config);
     let mut policy_context = build_policy_context(
@@ -7029,7 +7012,7 @@ fn build_runtime_with_emitter(
     }
     let sandbox_note = match warning.as_ref().or(dropped.as_ref()) {
         Some(Event::Error { message, .. }) => Some(message.clone()),
-        _ => tmux_note.map(String::from),
+        _ => None,
     };
     if options.sandbox_default.get().is_some() {
         let message = sandbox_default_line(cfg!(target_os = "macos"));
@@ -27305,8 +27288,19 @@ mod t1202_tests {
 mod sandbox_default_465 {
     use super::{
         bash_unavailable_notice, default_sandbox, orchestrate_restricted, sandbox_default_line,
-        sandbox_preset, Cli, CommonOptions, InputFormat, PolicyChoice, PolicyContext,
-        SandboxPreset, BASH_OFF,
+        sandbox_preset, Cli, CommonOptions, InputFormat, PolicyChoice, PolicyContext, SandboxGh,
+        SandboxPreset, SandboxTmux, BASH_OFF,
+    };
+
+    const NO_GH: SandboxGh = SandboxGh {
+        enabled: None,
+        token_file: None,
+    };
+    const NO_TMUX: SandboxTmux = SandboxTmux { socket: None };
+    const NONE: (&SandboxGh, &SandboxTmux) = (&NO_GH, &NO_TMUX);
+    const GH: SandboxGh = SandboxGh {
+        enabled: None,
+        token_file: Some(String::new()),
     };
 
     /// Text output unless `flags` name a format (the default follows stdout, a pipe in tests).
@@ -27377,7 +27371,7 @@ mod sandbox_default_465 {
                     if framed {
                         o.input_format = Some(InputFormat::StreamJson);
                     }
-                    let got = default_sandbox(&o, interactive, ttys, marker, creds, config, false);
+                    let got = default_sandbox(&o, interactive, ttys, marker, creds, config, NONE);
                     let want = (chat && creds && chooser == "nothing")
                         .then_some(ww)
                         .flatten();
@@ -27387,88 +27381,78 @@ mod sandbox_default_465 {
         }
         // Pinned rows, so the table above cannot pass by a shared mistake.
         let o = opts(&[]);
-        assert_eq!(default_sandbox(&o, true, true, None, true, None, false), ww);
+        assert_eq!(default_sandbox(&o, true, true, None, true, None, NONE), ww);
         assert_eq!(
-            default_sandbox(&o, true, false, Some("1"), true, None, false),
+            default_sandbox(&o, true, false, Some("1"), true, None, NONE),
             ww
         );
         assert_eq!(
-            default_sandbox(&o, true, false, None, true, None, false),
+            default_sandbox(&o, true, false, None, true, None, NONE),
             None
         );
         assert_eq!(
-            default_sandbox(&o, false, true, Some("1"), true, None, false),
+            default_sandbox(&o, false, true, Some("1"), true, None, NONE),
             None
         );
         assert_eq!(
-            default_sandbox(&o, true, true, None, false, None, false),
+            default_sandbox(&o, true, true, None, false, None, NONE),
             None
         );
         // Round 1: stream-json on a terminal is a terminal chat only through the TUI marker.
         let json = opts(&["--output-format", "stream-json"]);
         assert_eq!(
-            default_sandbox(&json, true, true, None, true, None, false),
+            default_sandbox(&json, true, true, None, true, None, NONE),
             None
         );
         assert_eq!(
-            default_sandbox(&json, true, true, Some("0"), true, None, false),
+            default_sandbox(&json, true, true, Some("0"), true, None, NONE),
             None
         );
         assert_eq!(
-            default_sandbox(&json, true, true, Some("1"), true, None, false),
+            default_sandbox(&json, true, true, Some("1"), true, None, NONE),
             ww
         );
         assert_eq!(
-            default_sandbox(&json, true, false, Some("1"), true, None, false),
+            default_sandbox(&json, true, false, Some("1"), true, None, NONE),
             ww
         );
         // `--proactive --unattended`: nobody watches, so no default (today's run); attended
         // `--proactive` keeps it.
         let unattended = opts(&["--proactive", "--unattended"]);
         assert_eq!(
-            default_sandbox(&unattended, true, true, None, true, None, false),
+            default_sandbox(&unattended, true, true, None, true, None, NONE),
             None
         );
         assert_eq!(
-            default_sandbox(&unattended, true, false, Some("1"), true, None, false),
+            default_sandbox(&unattended, true, false, Some("1"), true, None, NONE),
             None
         );
         // Round 2: a gh token file (config or `--gh-token-file`) is a sandbox choice: no default.
         assert_eq!(
-            default_sandbox(&o, true, true, None, true, None, true),
+            default_sandbox(&o, true, true, None, true, None, (&GH, &NO_TMUX)),
             None
         );
         assert_eq!(
-            default_sandbox(&o, true, false, Some("1"), true, None, true),
+            default_sandbox(&o, true, false, Some("1"), true, None, (&GH, &NO_TMUX)),
             None
         );
+        // Round 4: a tmux socket (`--allow-tmux` or config `sandbox.tmux`) is a sandbox choice:
+        // under a default it would run unconfined host commands. No default.
+        let flag = opts(&["--allow-tmux", "/run/tmux/s"]);
+        let socket = Some("/run/tmux/s".to_string());
+        let tmux_flag = flag.sandbox_tmux.clone().resolve(&NO_TMUX).unwrap();
+        let tmux_config = NO_TMUX.resolve(&SandboxTmux { socket }).unwrap();
+        for (options, tmux) in [(&flag, &tmux_flag), (&o, &tmux_config)] {
+            assert!(tmux.socket.is_some(), "{tmux:?}");
+            for (ttys, marker) in [(true, None), (false, Some("1"))] {
+                let got = default_sandbox(options, true, ttys, marker, true, None, (&NO_GH, tmux));
+                assert_eq!(got, None, "{tmux:?} / {marker:?}");
+            }
+        }
         let attended = opts(&["--proactive"]);
         assert_eq!(
-            default_sandbox(&attended, true, true, None, true, None, false),
+            default_sandbox(&attended, true, true, None, true, None, NONE),
             ww
-        );
-    }
-
-    /// Round 1: a config `sandbox.tmux` socket that fails the start-up check of an explicit preset
-    /// drops the default; the notice names that in fixed words, without the socket path.
-    #[test]
-    fn a_default_dropped_for_the_tmux_socket_says_so_in_fixed_words() {
-        assert_eq!(
-            super::sandbox_reason_words(super::TMUX_REFUSED),
-            Some("the tmux socket grant cannot be given here")
-        );
-        let msg = bash_unavailable_notice(
-            false,
-            Some(false),
-            PolicyChoice::Headless,
-            &ctx(),
-            false,
-            Some(super::TMUX_REFUSED),
-        )
-        .expect("notice");
-        assert_eq!(
-            msg,
-            format!("{BASH_OFF} Could not start the sandbox: the tmux socket grant cannot be given here.")
         );
     }
 
