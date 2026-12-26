@@ -958,12 +958,15 @@ resume(session_id) -> session                           # reattach from SQLite s
     path). A text session prints it as one `chela: …` line on stderr; a plain stream-json
     session emits it before `process_start`, as `policy_waived` already is. A one-shot run gets
     none. It is a startup statement, not a decision: given when the engine the run selected gives
-    `bash` the terminal `headless.bash-capability` deny. That deny's own reason names the same remedy
-    (`--sandbox workspace-write`), with `--policy allow-all` as the explicit opt-out. If a policy override names that rule it
+    `bash` the terminal `headless.bash-capability` deny. In every mode that deny's own reason
+    names the remedy the notice of that mode names (a one-shot run, which has no notice, the
+    interactive one), then `--policy allow-all` as the explicit opt-out. Where the notice adds
+    why a sandbox is not active, the reason points to the startup warning instead, because the
+    reason reaches the model. If a policy override names that rule the notice
     says instead that commands can run unconfined, but other rules can still refuse a call, such
     as calls that need approval, calls made while the session is unattended, and calls after the
-    expiry date of an override file entry. Other layers (tiers, hooks, profiles) can
-    still refuse `bash` without it; no decision or exit code changes. A prompt re-sent
+    expiry date of an override file entry. Other layers (tiers, hooks, profiles) can still
+    refuse `bash` without it; no decision or exit code changes. A prompt re-sent
     inside the 300 s dedup window makes no provider call: its `input_ack` (accepted) is
     followed directly by `turn_end {stop_reason: "duplicate_skipped"}`, with no `turn_start`
     and no `message`; `policy_evaluated {tool_name, verdict, policy_id, reason?, input_summary?}` is emitted for every tool-call policy outcome (allows and denials);

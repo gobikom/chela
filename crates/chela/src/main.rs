@@ -5676,35 +5676,79 @@ fn bash_unavailable_notice(
         return None;
     }
     let refused = bash_refused(policy_choice, ctx);
-    let inactive = "--sandbox was requested but confinement is not active";
-    let ww = "--sandbox workspace-write";
-    let note = sandbox_note.filter(|note| !note.is_empty());
     refused.then(|| {
+        let lifted = chat == Some(true);
+        let (remedy, detail) =
+            bash_remedy(approval_channel, lifted, sandbox_requested, sandbox_note);
+        let remedy = detail.map_or(remedy.clone(), |detail| format!("{remedy}: {detail}"));
         if approval_channel {
-            let remedy = match (sandbox_requested, note) {
-                (true, Some(note)) => format!("{inactive}: {note}"),
-                (true, None) => inactive.to_string(),
-                (false, _) => "Start with --sandbox <preset> to make bash approvable".to_string(),
-            };
             return format!(
                 "credentials are available (on disk or in the environment) and confinement is \
                  off: bash is denied for this run (chela#24) and cannot be approved. {remedy}."
             );
         }
-        let (lead, on, to) = match chat {
-            Some(true) => (BASH_OVERRIDDEN, "run them confined", "run them confined"),
-            _ => (BASH_OFF, "turn them on", "turn commands on"),
-        };
-        let remedy = match (sandbox_requested, note.and_then(sandbox_reason_words)) {
-            (true, Some(words)) => format!("{inactive}: {words}"),
-            (true, None) if note.is_none() => format!("{inactive}: use {ww} or read-only to {to}"),
-            (true, None) => inactive.to_string(),
-            // chela#465: only a dropped chat default has a note it did not request.
-            (false, Some(words)) => format!("Could not start the sandbox: {words}"),
-            (false, None) => format!("Start with {ww} to {on}"),
-        };
+        let lead = if lifted { BASH_OVERRIDDEN } else { BASH_OFF };
         format!("{lead} {remedy}.")
     })
+}
+
+/// The remedy the startup notice of this mode names, and the detail it adds after a colon
+/// (`lifted`: an override names the rule, outside the approval path).
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn bash_remedy(approval_channel: bool, lifted: bool, asked: bool, note: Option<&str>) -> (String, Option<String>) {
+    let (inactive, ww) = ("--sandbox was requested but confinement is not active".to_string(), "--sandbox workspace-write");
+    let (on, to) = if lifted { ("run them confined", "run them confined") } else { ("turn them on", "turn commands on") };
+    let note = note.filter(|note| !note.is_empty());
+    match (approval_channel, asked, note.and_then(sandbox_reason_words)) {
+        (true, true, _) => (inactive, note.map(str::to_string)),
+        (true, false, _) => ("Start with --sandbox <preset> to make bash approvable".into(), None),
+        (false, true, None) if note.is_none() => (format!("{inactive}: use {ww} or read-only to {to}"), None),
+        (false, true, words) => (inactive, words.map(str::to_string)),
+        // chela#465: only a dropped chat default has a note it did not request.
+        (false, false, Some(words)) => ("Could not start the sandbox".into(), Some(words.to_string())),
+        (false, false, None) => (format!("Start with {ww} to {on}"), None),
+    }
+}
+
+/// The later `bash` denial names the notice's remedy ("them" is the notice's commands). Its
+/// reason reaches the model, so the detail (it can quote the sandbox warning) is replaced by
+/// where to find it.
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn bash_denial_remedy(approval_channel: bool, lifted: bool, asked: bool, note: Option<&str>) -> String {
+    let (remedy, detail) = bash_remedy(approval_channel, lifted, asked, note);
+    format!("{}{}", remedy.replace(" them ", " commands "), detail.map_or("", |_| " (the startup warning gives the reason)"))
+}
+
+/// Outermost on the direct path and the agent/ bridge: a measured `headless.bash-capability`
+/// deny names this run's [`bash_denial_remedy`] before the `--policy allow-all` opt-out.
+struct BashRemedy(Box<dyn PolicyEngine>, String);
+
+#[rustfmt::skip] // compact: chela crate LOC budget
+impl BashRemedy {
+    fn name(&self, decision: chela_policy::PolicyDecision, ctx: Option<&PolicyContext>) -> chela_policy::PolicyDecision {
+        use chela_policy::PolicyDecision::DenyTerminal;
+        match decision {
+            DenyTerminal { policy_id, reason } if ctx.is_some() && policy_id == "headless.bash-capability" => {
+                let reason = reason.replacen("Pass --policy allow-all", &format!("{}. Or pass --policy allow-all", self.1), 1);
+                DenyTerminal { policy_id, reason }
+            }
+            other => other,
+        }
+    }
+}
+
+#[rustfmt::skip] // compact: chela crate LOC budget
+impl PolicyEngine for BashRemedy {
+    fn check(&self, tool: &str, input: &serde_json::Value, ctx: Option<&PolicyContext>) -> chela_policy::PolicyDecision {
+        self.name(self.0.check(tool, input, ctx), ctx)
+    }
+    fn policy_id(&self) -> &'static str { self.0.policy_id() }
+    fn check_with_approval(&self, tool: &str, input: &serde_json::Value, ctx: Option<&PolicyContext>) -> chela_policy::Approval {
+        match self.0.check_with_approval(tool, input, ctx) {
+            chela_policy::Approval::Decided(d) => chela_policy::Approval::Decided(self.name(d, ctx)),
+            ask => ask,
+        }
+    }
 }
 
 /// chela#1197: default `require_approval` for command tools under `--approval-channel`,
@@ -5779,6 +5823,22 @@ fn policy_stack(
             Box::new(base)
         };
     Box::new(PhasePolicyLayer::new(with_overrides))
+}
+
+/// Reads the policy overrides once (`load`: file, `CHELA_POLICY_OVERRIDE`) and builds the
+/// direct stack and the agent/ bridge's from that read, so the two cannot see different ones.
+/// Also returns whether they name the bash rule ([`bash_deny_override_named`]).
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn policy_stacks<'a>(
+    load: impl FnOnce() -> (chela_policy::ConfigOverrides, Option<String>),
+    base_for: impl Fn(Box<dyn PolicyEngine>) -> PolicyChain + 'a,
+    primary: Box<dyn PolicyEngine>,
+    choice: PolicyChoice,
+) -> (bool, Box<dyn PolicyEngine>, impl Fn() -> Box<dyn PolicyEngine> + 'a) {
+    let (file, env) = load();
+    let named = bash_deny_override_named(&file, env.as_deref());
+    let direct = policy_stack(base_for(primary), file.clone(), env.clone());
+    (named, direct, move || policy_stack(base_for(selected_policy(choice)), file.clone(), env.clone()))
 }
 
 /// chela#858: decide which executor carries the MCP registry and whether an
@@ -6570,14 +6630,11 @@ fn build_runtime_with_emitter(
     let base_chain_for = |selected: Box<dyn PolicyEngine>| {
         base_policy_chain(&options, &config, approval_tiers.clone(), selected)
     };
-    let chain = base_chain_for(primary_policy);
     // chela#286 Step 6: OverridePolicy, then PhasePolicyLayer (see `policy_stack`).
-    let config_overrides = chela_policy::load_config_overrides(config.home());
-    let human_override = std::env::var("CHELA_POLICY_OVERRIDE").ok();
-    let override_named = bash_deny_override_named(&config_overrides, human_override.as_deref());
-    // Read once: the agent/ bridge reuses these, so both paths run the same overrides.
-    let bridge_overrides = (config_overrides.clone(), human_override.clone());
-    let mut policy_engine = policy_stack(chain, config_overrides, human_override);
+    #[rustfmt::skip] // compact: chela crate LOC budget
+    let load = || (chela_policy::load_config_overrides(config.home()), std::env::var("CHELA_POLICY_OVERRIDE").ok());
+    let (override_named, mut policy_engine, bridge_stack) =
+        policy_stacks(load, &base_chain_for, primary_policy, policy_choice);
     // chela#625: --self-test (hermetic) allows only its `echo test` probe. The gate sits
     // outside the override layer, so no policy override can lift its denial.
     if options.hermetic.is_some() {
@@ -7039,16 +7096,18 @@ fn build_runtime_with_emitter(
     if let Some(warning) = warning {
         emitter.emit_lossy(&warning);
     }
+    // On the approval path no override lifts the refusal (see `bash_fact`).
+    let lifted =
+        override_named && !(options.approval_channel || options.approval_parent_tools.is_some());
+    let asked = sandbox_requested(options.sandbox_preset, config.sandbox_preset());
+    #[rustfmt::skip] // compact: chela crate LOC budget
+    let remedy = bash_denial_remedy(options.approval_channel, lifted, asked, sandbox_note.as_deref());
     if let Some(message) = bash_unavailable_notice(
         options.approval_channel,
-        // On the approval path no override lifts the refusal (see `bash_fact`).
-        interactive.then_some(
-            override_named
-                && !(options.approval_channel || options.approval_parent_tools.is_some()),
-        ),
+        interactive.then_some(lifted),
         policy_choice,
         &policy_context,
-        sandbox_requested(options.sandbox_preset, config.sandbox_preset()),
+        asked,
         sandbox_note.as_deref(),
     ) {
         // chela#462: a text session's emitter writes to the event log only.
@@ -7123,15 +7182,10 @@ fn build_runtime_with_emitter(
             .with_mailbox(mailbox.clone())
     };
     // The bridge's policy chain: the direct path's base chain (GitSafety → Budget →
-    // [profile Tier] → [config Tier] → selected), under overrides and PhasePolicyLayer.
-    let agent_bridge_policy = || -> Box<dyn PolicyEngine> {
-        let bridge_selected = selected_policy(policy_choice);
-        // The same base chain as the direct path, `--profile` tiers included
-        // (PR #990 review: the bridge chain used to omit them).
-        let bridge_chain = base_chain_for(bridge_selected);
-        let (config_overrides, human_override) = bridge_overrides.clone();
-        policy_stack(bridge_chain, config_overrides, human_override)
-    };
+    // [profile Tier] → [config Tier] → selected, PR #990 review), its overrides, PhasePolicyLayer.
+    let bridge_remedy = remedy.clone();
+    let agent_bridge_policy =
+        move || -> Box<dyn PolicyEngine> { Box::new(BashRemedy(bridge_stack(), bridge_remedy)) };
     let (bridge, executor, mcp_runtime) = select_agent_bridge(
         mcp_registry,
         is_agent_model,
@@ -7712,7 +7766,7 @@ fn build_runtime_with_emitter(
         initial_session,
         api_client,
         executor,
-        policy_engine,
+        Box::new(BashRemedy(policy_engine, remedy)) as Box<dyn PolicyEngine>,
         system_prompt,
     )
     .with_policy_context(policy_context)
@@ -14410,28 +14464,56 @@ mod tests {
             assert!(msg.contains("chela#24"), "{msg}");
         }
 
-        /// The interactive startup notice and the later denial of a `bash` call name the
-        /// same remedy, so a user is not told two different things.
+        /// In every mode the later denial of a `bash` call names the remedy that mode's startup
+        /// notice names, never a sandbox warning (its reason reaches the model). The modes:
+        /// interactive, approval channel, a requested sandbox that did not start (both), a
+        /// danger-full-access request, a dropped chat default, an override naming the rule.
         #[test]
-        fn startup_notice_and_later_denial_name_the_same_remedy() {
-            let c = ctx(true, false);
-            let notice = bash_unavailable_notice(
-                false,
-                Some(false),
-                PolicyChoice::Headless,
-                &c,
-                false,
-                None,
-            )
-            .expect("notice");
-            let remedy = "Start with --sandbox workspace-write to turn";
-            assert!(notice.contains(remedy), "{notice}");
-            let decision =
-                crate::selected_policy(PolicyChoice::Headless).check("bash", &ls(), Some(&c));
-            let chela_policy::PolicyDecision::DenyTerminal { reason, .. } = decision else {
-                panic!("expected a terminal denial, got {decision:?}");
+        fn later_denial_names_the_remedy_of_each_modes_notice() {
+            let (c, headless) = (ctx(true, false), PolicyChoice::Headless);
+            let inactive = "--sandbox was requested but confinement is not active";
+            let raw = "/h/.chela/credentials.json requires filesystem confinement";
+            let ww = "Start with --sandbox workspace-write to";
+            #[rustfmt::skip]
+            let modes = [
+                (false, Some(false), false, None, format!("{ww} turn them on")),
+                (true, None, false, None, "Start with --sandbox <preset> to make bash approvable".into()),
+                (false, Some(false), true, Some(raw), inactive.into()),
+                (true, None, true, Some(raw), inactive.into()),
+                (false, Some(false), true, None, format!("{inactive}: use --sandbox workspace-write or read-only")),
+                (false, Some(false), false, Some(raw), "Could not start the sandbox".into()),
+                (false, Some(true), false, None, format!("{ww} run them confined")),
+            ];
+            for (channel, chat, asked, note, remedy) in modes {
+                let notice = bash_unavailable_notice(channel, chat, headless, &c, asked, note);
+                let notice = notice.expect("notice");
+                assert!(notice.contains(&remedy), "{notice}");
+                // The same remedy; "them" (the notice's commands) is named in the denial.
+                let remedy = remedy.replace(" them ", " commands ");
+                let named = crate::bash_denial_remedy(channel, chat == Some(true), asked, note);
+                let engine = crate::BashRemedy(crate::selected_policy(headless), named);
+                let decided = match engine.check_with_approval("bash", &ls(), Some(&c)) {
+                    Approval::Decided(decision) => decision,
+                    ask => panic!("{ask:?}"),
+                };
+                for decision in [engine.check("bash", &ls(), Some(&c)), decided] {
+                    let PolicyDecision::DenyTerminal { reason, .. } = decision else {
+                        panic!("expected a terminal denial, got {decision:?}");
+                    };
+                    assert!(reason.contains(&remedy), "{reason}");
+                    assert!(reason.contains(". Or pass --policy allow-all"), "{reason}");
+                    assert!(!reason.contains('/') && !(asked && reason.contains("Start")));
+                    let pointer = reason.contains("(the startup warning gives the reason)");
+                    assert_eq!(pointer, note.is_some(), "{reason}");
+                }
+            }
+            // An unmeasured run is not given a remedy it may not have.
+            let engine = crate::BashRemedy(crate::selected_policy(headless), "X".into());
+            let PolicyDecision::DenyTerminal { reason, .. } = engine.check("bash", &ls(), None)
+            else {
+                panic!("expected a terminal denial");
             };
-            assert!(reason.contains(remedy), "{reason}");
+            assert!(!reason.contains("X."), "{reason}");
         }
 
         #[test]
@@ -18847,19 +18929,6 @@ mod tests {
     /// Production code in this file ends where the unit-test module begins; a `#[cfg(test)]`
     /// item above it (the legacy argv oracle) is not where production ends.
     const TESTS_MOD: &str = "\n#[cfg(test)]\nmod tests {";
-
-    /// The policy override file and `CHELA_POLICY_OVERRIDE` are read once per run; the
-    /// agent/ bridge reuses that read, so it cannot see a different override than the direct path.
-    #[test]
-    fn policy_overrides_are_read_once_for_direct_and_bridge_paths() {
-        const SRC: &str = include_str!("main.rs");
-        let prod = SRC.split(TESTS_MOD).next().expect("test mod exists");
-        let file = concat!("load_config_overrides", "(");
-        let env = "_POLICY_OVERRIDE\")";
-        assert_eq!(prod.matches(file).count(), 1);
-        assert_eq!(prod.matches(env).count(), 1);
-        assert!(prod.contains("bridge_overrides.clone()"));
-    }
 
     /// chela#1223 M3: the one-shot `--continue` path runs the shared fail-closed HEAD check,
     /// not its own inline `rev-parse` (which skipped the check when the head was unreadable).
@@ -26852,6 +26921,42 @@ mod t1202_tests {
     }
 
     const LS: &str = r#"{"command":"ls"}"#;
+
+    /// The direct stack and every agent/ bridge stack run the overrides of the one read:
+    /// a bridge that dropped them, or read them again (none set here), would deny `bash`.
+    #[test]
+    fn bridge_runs_the_overrides_the_direct_path_read() {
+        let ctx = PolicyContext {
+            has_credentials: true,
+            ..PolicyContext::default()
+        };
+        let base_for = |s| policy_base_chain(None, cfg(&[], ToolTier::AutoAllow), s, None);
+        let id = "headless.bash-capability";
+        let headless = PolicyChoice::Headless;
+        let stacks = |file, env: Option<&str>| {
+            let env = env.map(str::to_string);
+            let load = move || (file, env);
+            policy_stacks(load, base_for, selected_policy(headless), headless)
+        };
+        for (file, env) in [
+            (overrides(id), None),
+            (ConfigOverrides::default(), Some(id)),
+        ] {
+            let (named, direct, bridge) = stacks(file, env);
+            assert!(named);
+            for engine in [direct, bridge(), bridge()] {
+                let d = engine.check("bash", &serde_json::json!({"command": "ls"}), Some(&ctx));
+                assert_eq!(d, PolicyDecision::Allow);
+            }
+        }
+        // Control: without overrides both stacks deny, so the loop above bites.
+        let (named, direct, bridge) = stacks(ConfigOverrides::default(), None);
+        assert!(!named);
+        for engine in [direct, bridge()] {
+            let d = engine.check("bash", &serde_json::json!({"command": "ls"}), Some(&ctx));
+            assert!(denied_by(&d, id), "{d:?}");
+        }
+    }
 
     #[test]
     fn t1202_env_override_cannot_lift_child_approval() {

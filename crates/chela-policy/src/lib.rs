@@ -1755,8 +1755,7 @@ impl PolicyEngine for HeadlessPolicy {
                 reason: format!(
                     "credentials are present on disk ({} path(s) tracked) and chela's own \
                      filesystem confinement is not active; the `bash` capability is denied \
-                     for the rest of this run (chela#24). Start with --sandbox \
-                     workspace-write to turn commands on, or pass --policy allow-all to opt \
+                     for the rest of this run (chela#24). Pass --policy allow-all to opt \
                      out explicitly.",
                     ctx.credential_paths.len()
                 ),
@@ -8437,11 +8436,6 @@ mod tests {
                 assert_eq!(policy_id, "headless.bash-capability");
                 assert!(reason.contains("chela#24"), "{reason}");
                 assert!(reason.contains("--policy allow-all"), "{reason}");
-                // The same remedy the startup notice names, so the two do not disagree.
-                assert!(
-                    reason.contains("Start with --sandbox workspace-write to turn commands on"),
-                    "{reason}"
-                );
             }
             other => panic!("expected a terminal denial, got {other:?}"),
         }
