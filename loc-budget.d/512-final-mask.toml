@@ -7,7 +7,7 @@
 # chela 28480 to 28603, chela-context 13504 to 13585, chela-hooks 776 to 778,
 # chela-kernel 22393 to 22424, chela-orchestrate 2065 to 2080, chela-providers 13251 to 13278,
 # chela-rpc 1509 to 1515, chela-store 597 to 599, chela-tools 27975 to 28023,
-# chela-transport 11848 to 12074.
+# chela-transport 11848 to 12086.
 [budgets]
 chela = 123
 chela-context = 81
@@ -18,4 +18,4 @@ chela-providers = 27
 chela-rpc = 6
 chela-store = 2
 chela-tools = 48
-chela-transport = 226
+chela-transport = 238
