@@ -1,0 +1,12 @@
+# chela#162 / #166 (P52): the startup cwd fails closed (no "" / "/" / "." fallback:
+# main.rs result writers and sandbox socket check, orchestrate, the subagent task id,
+# prompt overrides), the #552 E1 marker fold (full-width ASCII, combining-mark blocks),
+# and the escaped peer reply path in the callback AC.
+# Measured with scripts/loc-gate.sh on base 8e9f04be plus this change: chela-kernel
+# 22368 to 22393, chela-orchestrate 2061 to 2065, chela-tools 27968 to 27975,
+# chela 28469 to 28482.
+[budgets]
+chela-kernel = 25
+chela-orchestrate = 4
+chela-tools = 7
+chela = 13

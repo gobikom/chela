@@ -677,7 +677,7 @@ mod bash_notice {
         let lines: Vec<&str> = stderr.lines().filter(off).collect();
         assert_eq!(lines.len(), 1, "{stderr}");
         let reasons = [
-            "a credential or secret path is inside the workspace",
+            "a credential or secret path is inside the workspace; move it out or start chela from another folder",
             "filesystem confinement is not available here",
         ];
         let expected = reasons.map(|why| format!("chela: {OFF} {NOT_ACTIVE}: {why}."));
@@ -690,7 +690,7 @@ mod bash_notice {
     const MARKER: &str = "CHELA_TERMINAL_CHAT";
     const COULD_NOT: &str = "Could not start the sandbox";
     const REASONS: [&str; 2] = [
-        "a credential or secret path is inside the workspace",
+        "a credential or secret path is inside the workspace; move it out or start chela from another folder",
         "filesystem confinement is not available here",
     ];
 

@@ -488,15 +488,21 @@ pub struct OrchestrateArgs {
 }
 
 pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
-    let task_file = match parse_task_file(&args.tasks_path, &current_dir_string()) {
+    // chela#162 (Q5, fail closed): an unknown cwd writes no DB row, result dir or record.
+    let cwd = match current_dir_string() {
+        Ok(cwd) => cwd,
+        Err(e) => {
+            eprintln!("[orchestrate] ERROR: cannot read the current directory: {e}");
+            return 10;
+        }
+    };
+    let task_file = match parse_task_file(&args.tasks_path, &cwd) {
         Ok(tf) => tf,
         Err(e) => {
             eprintln!("[orchestrate] ERROR: cannot parse task file: {e}");
             return 10;
         }
     };
-
-    let cwd = current_dir_string();
 
     let db = match args.db_path.as_ref() {
         Some(path) => {
@@ -1051,11 +1057,8 @@ fn update_task_file_markers(
     }
 }
 
-fn current_dir_string() -> String {
-    std::env::current_dir()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string()
+fn current_dir_string() -> std::io::Result<String> {
+    std::env::current_dir().map(|dir| dir.to_string_lossy().to_string())
 }
 
 /// Run supervise with an optional wall-clock timeout per task.
@@ -1150,6 +1153,67 @@ mod tests {
             !spawned,
             "the decision subprocess ran although its prompt was never written"
         );
+    }
+
+    /// chela#162 (Q5, fail closed): run in a removed cwd, orchestrate exits 10 with a clear
+    /// error and creates no DB, result dir or worker run. The body runs in a child process
+    /// (it removes its own cwd).
+    #[cfg(unix)]
+    #[test]
+    fn orchestrate_in_an_unknown_cwd_fails_closed() {
+        let root = std::env::temp_dir().join(format!("chela-162-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["unknown_cwd_child", "--ignored", "--nocapture"])
+            .args(["--test-threads=1"])
+            .env("P162_CWD_ROOT", &root)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+        let left: Vec<_> = ["results", "runs.db", "spawned"]
+            .into_iter()
+            .filter(|name| root.join(name).exists())
+            .collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        assert!(
+            text.contains("[orchestrate] ERROR: cannot read the current directory"),
+            "{text}"
+        );
+        assert!(left.is_empty(), "written in an unknown cwd: {left:?}");
+    }
+
+    /// Body of the test above; runs only in its child (the env var is its key).
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "run by orchestrate_in_an_unknown_cwd_fails_closed"]
+    fn unknown_cwd_child() {
+        let Some(root) = std::env::var_os("P162_CWD_ROOT").map(PathBuf::from) else {
+            return;
+        };
+        let fake = root.join("fake-chela");
+        let script = format!("#!/bin/sh\n: > '{}'\n", root.join("spawned").display());
+        crate::test_support::write_executable(&fake, script);
+        let tasks = root.join("tasks.md");
+        std::fs::write(&tasks, "# Tasks\n\n- [ ] do the thing\n").unwrap();
+        let gone = root.join("gone");
+        std::fs::create_dir(&gone).unwrap();
+        std::env::set_current_dir(&gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        assert!(std::env::current_dir().is_err(), "the cwd is unknown");
+        let args = OrchestrateArgs {
+            chela_bin: fake,
+            tasks_path: tasks,
+            result_dir: root.join("results"),
+            passthrough: vec![],
+            max_parallel: 1,
+            db_path: Some(root.join("runs.db")),
+            chela_home: None,
+            timeout_secs: None,
+        };
+        assert_eq!(run_orchestrate(args), 10);
     }
 
     /// Body of the test above; runs only in its `ulimit -f 0` child (the env var is its key).
@@ -1799,7 +1863,7 @@ exit LATER_EXIT
         std::fs::write(&tasks, "# Tasks\n\n- [ ] do the thing\n").unwrap();
         let result_dir = root.join("results");
         // The task directory a previous run would have left behind.
-        let parsed = parse_task_file(&tasks, &current_dir_string()).expect("tasks");
+        let parsed = parse_task_file(&tasks, &current_dir_string().unwrap()).expect("tasks");
         let dedupe = parsed.groups[0].tasks[0].dedupe_id.clone();
         let stale_dir = result_dir.join(&dedupe);
         std::fs::create_dir_all(&stale_dir).unwrap();
@@ -1881,7 +1945,7 @@ exit 1
         )
         .unwrap();
         let result_dir = root.join("results");
-        let parsed = parse_task_file(&tasks, &current_dir_string()).expect("tasks");
+        let parsed = parse_task_file(&tasks, &current_dir_string().unwrap()).expect("tasks");
         let dedupe = parsed.groups[0].tasks[0].dedupe_id.clone();
         let stale_dir = result_dir.join(&dedupe);
         std::fs::create_dir_all(&stale_dir).unwrap();
@@ -2015,7 +2079,7 @@ exit 1
         let tasks = root.join("tasks.md");
         std::fs::write(&tasks, "# Tasks\n\n- [ ] do the thing\n").unwrap();
         let result_dir = root.join("results");
-        let parsed = parse_task_file(&tasks, &current_dir_string()).expect("tasks");
+        let parsed = parse_task_file(&tasks, &current_dir_string().unwrap()).expect("tasks");
         let dedupe = parsed.groups[0].tasks[0].dedupe_id.clone();
         let task_dir = result_dir.join(&dedupe);
         std::fs::create_dir_all(&task_dir).unwrap();
@@ -2089,7 +2153,7 @@ exit 1
         let tasks = root.join("tasks.md");
         std::fs::write(&tasks, "## Parallel\n\n- [ ] do the thing\n").unwrap();
         let result_dir = root.join("results");
-        let parsed = parse_task_file(&tasks, &current_dir_string()).expect("tasks");
+        let parsed = parse_task_file(&tasks, &current_dir_string().unwrap()).expect("tasks");
         let dedupe = parsed.groups[0].tasks[0].dedupe_id.clone();
         let task_dir = result_dir.join(&dedupe);
         std::fs::create_dir_all(&task_dir).unwrap();
@@ -2239,7 +2303,7 @@ exit 0
         )
         .unwrap();
         let result_dir = root.join("results");
-        let parsed = parse_task_file(&tasks, &current_dir_string()).expect("tasks");
+        let parsed = parse_task_file(&tasks, &current_dir_string().unwrap()).expect("tasks");
         let dedupes: Vec<String> = parsed.groups[0]
             .tasks
             .iter()
