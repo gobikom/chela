@@ -9585,7 +9585,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     }
     if let Some(ref renderer) = text_renderer {
         #[rustfmt::skip] // chela#541 (b): name (values never) the env vars that are known secrets
-        let env = Vec::from_iter(std::collections::BTreeSet::from_iter(std::env::vars_os().filter(|(n, v)| !chela_kernel::secrets::redactor_with_env(&<_>::default(), [(n.clone(), v.clone())]).is_empty()).map(|(n, _)| secret_redactor.one_line_safe(&n.to_string_lossy().to_ascii_uppercase())))).join(", ");
+        let env = Vec::from_iter(std::collections::BTreeSet::from_iter(std::env::vars_os().filter(|(n, v)| !chela_kernel::secrets::redactor_with_env(&<_>::default(), [(n.clone(), v.clone())]).is_empty()).map(|(n, _)| secret_redactor.one_line_safe(&n.to_string_lossy())))).join(", ");
         if !env.is_empty() {
             eprintln!("[chela] secrets from the environment: {env} (masked in output)");
         }

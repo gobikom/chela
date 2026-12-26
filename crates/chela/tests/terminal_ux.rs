@@ -1679,7 +1679,7 @@ mod env_secrets {
     }
 
     /// (b): a variable name is printed as one clean line: an ESC in it never reaches the
-    /// terminal.
+    /// terminal. A lower-case name is shown as it is set, not as the kernel compares it.
     #[cfg(unix)]
     #[test]
     fn a_name_with_a_control_byte_is_cleaned() {
@@ -1687,12 +1687,23 @@ mod env_secrets {
         let args = ["--interactive", "--output-format", "text"];
         let mut cmd = command(&root, &args, "http://127.0.0.1:9");
         cmd.env("ANTHROPIC_API_KEY", "lm-studio")
-            .env("ANTHROPIC_\u{1b}[2J_API_KEY", key("c"));
+            .env("ANTHROPIC_\u{1b}[2J_API_KEY", key("c"))
+            .env("anthropic_lower_api_key", key("f"));
         let (code, stdout, stderr) = super::with_pty(cmd, false);
         assert_eq!(code, Some(0), "{stdout}\n{stderr}");
         let line = stderr.lines().find(|l| l.starts_with(LINE)).expect(&stderr);
-        assert!(!line.contains('\u{1b}') && line.ends_with("_API_KEY (masked in output)"));
-        assert!(!stderr.contains(&key("c")), "{stderr}");
+        assert!(
+            !line.contains('\u{1b}') && line.contains("_API_KEY, "),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(", anthropic_lower_api_key (masked in output)"),
+            "{line}"
+        );
+        assert!(
+            !stderr.contains(&key("c")) && !stderr.contains(&key("f")),
+            "{stderr}"
+        );
     }
 
     /// (b): `-p` and a stream-json chat do not print the line.
