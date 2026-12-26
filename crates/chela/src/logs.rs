@@ -10,6 +10,7 @@
 //!
 //! Files are streamed line by line — a large log never loads wholesale.
 
+use chela_transport::scrub::ChildLine;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
@@ -198,7 +199,10 @@ fn scan_file(path: &std::path::Path) -> SessionRow {
     let (mut turns_cost, mut closed, mut any_turn) = (CostTally::default(), false, false);
     for line in reader.lines() {
         let Ok(line) = line else { break };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+        // chela#512: an events log is a final output; every field is read gated.
+        let Some(value) =
+            ChildLine::parse(line.as_bytes(), "child-output").map(ChildLine::into_value)
+        else {
             continue; // corrupt line — skip
         };
         let event_type = value.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -436,7 +440,9 @@ fn show_session(path: &std::path::Path, options: &LogsOptions) -> ExitCode {
         let Ok(line) = line else { break };
         if options.json {
             chela_transport::fprintln!("{line}");
-        } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+        } else if let Some(value) =
+            ChildLine::parse(line.as_bytes(), "child-output").map(ChildLine::into_value)
+        {
             let ts = value.get("ts").and_then(|t| t.as_str()).unwrap_or("?");
             let agent = value.get("agent").and_then(|a| a.as_str()).unwrap_or("?");
             let kind = value.get("type").and_then(|t| t.as_str()).unwrap_or("?");

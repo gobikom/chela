@@ -1683,7 +1683,10 @@ fn replay_and_follow_if(supported: bool, dir: &Path, from_seq: Option<u64>) -> R
             };
             // A full parse is the point: only a valid JSON event reaches the
             // terminal (serde escapes control bytes), never raw spool bytes.
-            let parsed = serde_json::from_str::<serde_json::Value>(&line).ok();
+            // chela#512: the spool is a final output; its fields are read gated (the line
+            // itself is passed through as written).
+            let parsed = chela_transport::scrub::ChildLine::parse(line.as_bytes(), "child-output")
+                .map(chela_transport::scrub::ChildLine::into_value);
             let Some((seq, kind)) = parsed.as_ref().and_then(|v| {
                 Some((
                     v.get("seq")?.as_u64()?,

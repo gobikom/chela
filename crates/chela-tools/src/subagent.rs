@@ -12,7 +12,6 @@
 //! an error. No default wall-clock cap: a child is killed only when its events log shows no
 //! progress for [`STALL`] (heartbeats do not count), or when the caller set `timeout_secs`.
 
-use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -29,7 +28,7 @@ use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::worker::{IrreversibleGrant, IRREVERSIBLE_GRANT_ENV};
 use chela_kernel::{RuntimeError, ToolError};
 use chela_providers::process_group::TrackedGroup;
-use chela_transport::scrub::child_output;
+use chela_transport::scrub::{child_output, ChildLine};
 #[path = "subagent_orphans.rs"]
 mod orphans;
 #[path = "subagent_reap.rs"]
@@ -1031,29 +1030,6 @@ fn read_child_result(path: &Path) -> std::io::Result<String> {
     String::from_utf8(bytes).map_err(|err| Error::new(ErrorKind::InvalidData, err))
 }
 
-/// chela#512: [`child_output`] for every text field the parent reads from a child's result
-/// file; a withheld command is never approvable.
-impl ChildResult {
-    fn gated(mut self) -> Self {
-        let gate = |text: &mut String| {
-            if let Cow::Owned(withheld) = child_output(text, false, "child-output") {
-                *text = withheld;
-            }
-        };
-        gate(&mut self.summary);
-        self.exit_reason.as_mut().map(gate);
-        for request in &mut self.irreversible_requests {
-            let command = request.command.clone();
-            [&mut request.tool, &mut request.action, &mut request.command]
-                .into_iter()
-                .for_each(gate);
-            request.approvable &= request.command == command;
-            request.unapprovable_reason.as_mut().map(gate);
-        }
-        self
-    }
-}
-
 #[derive(Deserialize)]
 struct ChildResult {
     #[serde(default)]
@@ -1325,7 +1301,10 @@ impl Progress {
         let mut progressed = false;
         self.lines
             .scan(&file, end, |line| {
-                let Ok(ev) = serde_json::from_slice::<Ev>(line) else {
+                // chela#512: the child's events log is a final output; read gated.
+                let Some(ev) =
+                    ChildLine::parse(line, "child-output").and_then(ChildLine::typed::<Ev>)
+                else {
                     return;
                 };
                 if ev.agent != self.child_agent_id || ev.pid.is_some_and(|recorded| recorded != pid)
@@ -1336,10 +1315,7 @@ impl Progress {
                 progressed |= matches!(kind, "tool_call" | "tool_result" | "turn_end" | "message");
                 if kind == "tool_call" {
                     self.tools += 1;
-                    let name = ev
-                        .name
-                        .map(|n| child_output(&n, false, "child-output").into_owned());
-                    self.last_tool = name.or(self.last_tool.take());
+                    self.last_tool = ev.name.or(self.last_tool.take());
                 }
             })
             .ok()?;
@@ -2270,7 +2246,7 @@ impl SubagentContext {
         let result_read = read_child_result(&result_path);
         let result: Option<ChildResult> = match &result_read {
             Ok(text) => match serde_json::from_str::<ChildResult>(text) {
-                Ok(result) => Some(result.gated()),
+                Ok(result) => Some(result),
                 Err(err) => {
                     self.background.log(format!(
                         "[agents] child result {} unreadable: {:?} at line {} column {}",
@@ -2544,7 +2520,7 @@ impl SubagentContext {
         // warning unreachable and hides the cause behind one "empty result".
         let result = match result_read {
             Ok(text) => match serde_json::from_str::<ChildResult>(&text) {
-                Ok(r) => r.gated(),
+                Ok(r) => r,
                 Err(e) => {
                     let message = format!(
                         "result.json unparseable at {}: {:?} at line {} column {}",
@@ -2573,8 +2549,7 @@ impl SubagentContext {
             Ok(b) => {
                 full_cut = b.len() > FULL_TEXT_CAP;
                 let text = String::from_utf8_lossy(&b[..b.len().min(FULL_TEXT_CAP)]);
-                Some(child_output(&text, false, "child-output").into_owned())
-                    .filter(|t| !t.trim().is_empty())
+                Some(text.into_owned()).filter(|t| !t.trim().is_empty())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -3130,20 +3105,20 @@ fn fatal_error_with(path: &Path, lookback: Lookback, warn: &dyn Fn(String)) -> C
     let text = String::from_utf8_lossy(&buf);
     let (mut message, mut aligned_stop) = (None, None);
     for line in text.lines() {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        // chela#512: the log is a final output; every field is read gated (fail closed).
+        let Some(value) = ChildLine::parse(line.as_bytes(), "child-fatal") else {
             continue;
         };
+        let value = value.value();
         if aligned_stop != Some("credits_exhausted") {
-            aligned_stop = credit_stop_code(&value).or(aligned_stop);
+            aligned_stop = credit_stop_code(value).or(aligned_stop);
         }
-        if is_fatal_error(&value) {
+        if is_fatal_error(value) {
             if let Some(msg) = value.get("message").and_then(|v| v.as_str()) {
                 message = Some(msg.to_string());
             }
         }
     }
-    // chela#512: the log is a final output; the one child-output gate (fail closed).
-    let message = message.map(|m| child_output(&m, false, "child-fatal").into_owned());
     // The event writer always terminates a line. A cut fatal is checked whether or
     // not that newline (and later short lines) landed inside the window.
     // chela#1263 item 3: the lookback runs after the aligned lines. Its error does not hide
@@ -3168,7 +3143,7 @@ fn fatal_error_with(path: &Path, lookback: Lookback, warn: &dyn Fn(String)) -> C
         if !complete {
             return contains_fatal_mark(line).then_some("child_credit_status_unknown");
         }
-        credit_stop_code(&serde_json::from_slice(line).ok()?)
+        credit_stop_code(ChildLine::parse(line, "child-fatal")?.value())
     });
     // A `credits_exhausted` from either source wins; otherwise the aligned code, then the cut.
     let credit_stop = match cut_stop {
@@ -4921,27 +4896,24 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// chela#512 r592a2 M1: the result file and the full text are plain file writes, never a
+    /// `final_mask` sink, so a report that quotes a marker literal is read as on main.
     #[test]
-    fn p51_result_fields_the_final_write_masked_are_withheld() {
-        let text = serde_json::json!({
-            "summary": "done [REDACTED:docker-token]9LmZ",
-            "exit_reason": "ok",
-            "irreversible_requests": [{
-                "tool": "bash", "action": "push",
-                "command": "git push [REDACTED:square-token]x", "approvable": true
-            }]
-        })
-        .to_string();
-        let got = serde_json::from_str::<ChildResult>(&text)
-            .expect("parse")
-            .gated();
-        assert_eq!(got.summary, "[REDACTED:child-output]");
-        assert_eq!(got.exit_reason.as_deref(), Some("ok"));
-        let request = &got.irreversible_requests[0];
-        assert_eq!(request.command, "[REDACTED:child-output]");
+    fn p51_result_and_full_text_quoting_a_marker_are_read_as_written() {
+        let quote = "see [REDACTED:docker-token] in scrub.rs";
+        let f = Fixture::new("p51-quote", &writes(quote));
+        let out = f.ctx().run_blocking("c", CALL).expect("ok");
+        assert!(out.ends_with(quote), "{out}");
+        let script = format!(
+            "{}
+echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
+            writes("short")
+        );
+        let f = Fixture::new("p51-quote-full", &script);
+        let out = f.ctx().run_blocking("c", CALL).expect("ok");
         assert!(
-            !request.approvable,
-            "a withheld command is never approvable"
+            out.contains("full: [REDACTED:square-token] quoted"),
+            "{out}"
         );
     }
 

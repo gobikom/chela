@@ -147,8 +147,8 @@ pub fn final_mask_marked(text: &str) -> bool {
     FINAL_MARKERS.iter().any(|marker| text.contains(marker))
 }
 
-/// chela#512: the one gate for text read back from another chela process's output (a
-/// child's events log, stderr log, result file or full text). Every such reader calls it.
+/// chela#512: the one gate for text read back from another chela process's final output (a
+/// child's stderr log; a JSON line of an events log or spool goes through [`ChildLine`]).
 /// Text that holds a [`final_mask`] marker is not what main's stages produced, and
 /// scrubbing it again can show bytes main's reader hid, so it is withheld whole as
 /// `[REDACTED:<label>]` (fail closed). `cut`: `text` is the end of a longer file, so a
@@ -165,6 +165,72 @@ pub fn child_output<'a>(text: &'a str, cut: bool, label: &str) -> std::borrow::C
         std::borrow::Cow::Owned(format!("[REDACTED:{label}]"))
     } else {
         std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// chela#512: one JSON line of a file another chela process wrote at its final write (an
+/// events log, a session spool), parsed. Every string in it, object keys included, has been
+/// through [`child_output`] (`cut` false); a reader cannot get the raw text back out, so no
+/// field of the line can skip the gate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChildLine(serde_json::Value);
+
+impl ChildLine {
+    /// The gated line, or `None` when `line` is not JSON. `label` names the withheld text.
+    #[must_use]
+    pub fn parse(line: &[u8], label: &str) -> Option<Self> {
+        let mut value = serde_json::from_slice(line).ok()?;
+        gate_strings(&mut value, label);
+        Some(Self(value))
+    }
+
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&serde_json::Value> {
+        self.0.get(key)
+    }
+
+    #[must_use]
+    pub fn str(&self, key: &str) -> Option<&str> {
+        self.0.get(key)?.as_str()
+    }
+
+    #[must_use]
+    pub fn value(&self) -> &serde_json::Value {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_value(self) -> serde_json::Value {
+        self.0
+    }
+
+    /// The gated line read as `T`.
+    #[must_use]
+    pub fn typed<T: serde::de::DeserializeOwned>(self) -> Option<T> {
+        serde_json::from_value(self.0).ok()
+    }
+}
+
+fn gate_strings(value: &mut serde_json::Value, label: &str) {
+    let gate = |text: &mut String| {
+        if let std::borrow::Cow::Owned(withheld) = child_output(text, false, label) {
+            *text = withheld;
+        }
+    };
+    match value {
+        serde_json::Value::String(text) => gate(text),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| gate_strings(v, label)),
+        serde_json::Value::Object(map) => {
+            *map = std::mem::take(map)
+                .into_iter()
+                .map(|(mut key, mut v)| {
+                    gate(&mut key);
+                    gate_strings(&mut v, label);
+                    (key, v)
+                })
+                .collect();
+        }
+        _ => {}
     }
 }
 
@@ -9347,6 +9413,9 @@ mod p51_final_mask_tests {
             "]\nkey",
             "ED:square-token] z",
             "docker-token]",
+            // r592a2 L1: the window right after `[` (the longest proper suffix).
+            "REDACTED:docker-token]9LmZ",
+            "REDACTED:square-token]x",
         ] {
             assert_eq!(child_output(start, true, "c"), "[REDACTED:c]", "{start}");
             assert_eq!(
@@ -9356,6 +9425,31 @@ mod p51_final_mask_tests {
             );
         }
         assert_eq!(child_output("token: x", true, "c"), "token: x");
+    }
+
+    /// chela#512 r592a2 C1: a parsed line of a child's log has every string gated, so no
+    /// field (a phase label, a nested value, a key) reaches a reader raw.
+    #[test]
+    fn p51_child_line_gates_every_string_of_the_line() {
+        let line = br#"{"type":"phase_change","to":"build","label":"[REDACTED:square-token]SyAb",
+            "deep":{"list":["ok","x [REDACTED:docker-token]"]},"[REDACTED:docker-token]k":1,"n":2}"#;
+        let got = ChildLine::parse(line, "child-output").expect("json");
+        assert_eq!(got.str("type"), Some("phase_change"));
+        assert_eq!(got.str("label"), Some("[REDACTED:child-output]"));
+        assert_eq!(got.value()["deep"]["list"][0], "ok");
+        assert_eq!(got.value()["deep"]["list"][1], "[REDACTED:child-output]");
+        assert_eq!(
+            got.get("[REDACTED:child-output]"),
+            Some(&serde_json::json!(1))
+        );
+        assert_eq!(got.get("n"), Some(&serde_json::json!(2)));
+        #[derive(serde::Deserialize)]
+        struct Phase {
+            label: String,
+        }
+        let typed = got.typed::<Phase>().expect("typed");
+        assert_eq!(typed.label, "[REDACTED:child-output]");
+        assert!(ChildLine::parse(b"not json", "c").is_none());
     }
 
     #[test]
