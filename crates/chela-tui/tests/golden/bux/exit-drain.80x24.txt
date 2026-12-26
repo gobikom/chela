@@ -18,7 +18,7 @@ line 600
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
-chela-tui · live · — · chela exited · /help · ctrl+t work · ctrl+c quit
+chela-tui · chela exited · ctrl+j newline · /help · ctrl+t work · ctrl+c quit
 
 
 

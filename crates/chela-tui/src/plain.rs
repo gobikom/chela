@@ -1,34 +1,39 @@
 //! `--plain` / no-TTY passthrough (AC-651-E): hand the terminal to the installed
 //! `chela --interactive` with the same arguments. Nothing is written before the exec.
 
+/// chela-tui's own options (`--plain` takes no value, the others take one).
+const OWN: [&str; 4] = ["--plain", "--replay", "--delay-ms", "--sara-am"];
+
+/// How many leading arguments chela-tui owns: its own options (and their values) and
+/// `-h`. The first other argument is chela's, and it and everything after it reach
+/// chela unchanged; a leading `--` ends the options and is consumed.
+fn lead(argv: &[String]) -> usize {
+    let mut i = 0;
+    while let Some(a) = argv.get(i) {
+        match a.as_str() {
+            "-h" | "--help" | "--plain" => i += 1,
+            "--replay" | "--delay-ms" | "--sara-am" => i += 2,
+            _ => break,
+        }
+    }
+    i.min(argv.len())
+}
+
 /// Arguments for `chela --interactive` when the plain REPL must run, else `None`.
-/// Invariant: the arguments after the first `--` reach chela verbatim (the `--` itself is
-/// consumed, as in the TUI path); `--plain` is recognised only before it; before it the
-/// TUI-only flags (`--sara-am`, `--delay-ms`, `--replay`, each with its value) are dropped.
-/// Everything else before `--` is forwarded in order.
+/// Invariant: the same rule as the TUI path. chela-tui's own options (`--plain`, `--sara-am`,
+/// `--delay-ms`, `--replay`, each with its value) count only before the first argument that
+/// is chela's, and are dropped; that argument and the rest reach chela verbatim (a leading
+/// `--` is consumed).
 pub fn plain_args(argv: &[String], tty: bool) -> Option<Vec<String>> {
-    let (head, tail) = match argv.iter().position(|a| a == "--") {
-        Some(i) => (&argv[..i], &argv[i + 1..]),
-        None => (argv, &argv[argv.len()..]),
-    };
-    let explicit = head.iter().any(|a| a == "--plain");
+    let n = lead(argv);
+    let (head, rest) = argv.split_at(n);
+    let rest = rest.strip_prefix(&["--".to_string()]).unwrap_or(rest);
     // A replay has no plain equivalent: without --plain it stays in the TUI path.
-    let replay = head.iter().any(|a| a == "--replay");
-    if !explicit && (tty || replay) {
+    if !head.iter().any(|a| a == "--plain") && (tty || head.iter().any(|a| a == "--replay")) {
         return None;
     }
     let mut out = vec!["--interactive".to_string()];
-    let mut it = head.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--plain" => {}
-            "--replay" | "--delay-ms" | "--sara-am" => {
-                it.next();
-            }
-            other => out.push(other.to_string()),
-        }
-    }
-    out.extend(tail.iter().cloned());
+    out.extend(rest.iter().cloned());
     Some(out)
 }
 
@@ -36,29 +41,26 @@ pub fn plain_args(argv: &[String], tty: bool) -> Option<Vec<String>> {
 /// own help wins, on a terminal or not. Past the first argument that is chela's, `-h` is
 /// chela's (the same rule as the pass-through in `parse_args`).
 pub fn wants_help(argv: &[String]) -> bool {
-    let mut it = argv.iter();
-    while let Some(a) = it.next() {
+    let mut i = 0;
+    while let Some(a) = argv.get(i) {
         match a.as_str() {
             "-h" | "--help" => return true,
-            "--plain" => {}
-            "--replay" | "--delay-ms" | "--sara-am" => {
-                it.next();
-            }
+            "--plain" => i += 1,
+            "--replay" | "--delay-ms" | "--sara-am" => i += 2,
             _ => return false,
         }
     }
     false
 }
 
-/// A chela-tui option typed with `=` (`--sara-am=off`), before the first `--`: chela knows
-/// no such option, so it would only end the session. Returns the argument to refuse.
-pub fn mistyped_option(argv: &[String]) -> Option<&str> {
-    let head = argv.iter().take_while(|a| *a != "--");
-    let own = ["--plain", "--replay", "--delay-ms", "--sara-am"];
-    head.map(String::as_str).find(|a| {
-        own.iter()
-            .any(|o| a.strip_prefix(o).is_some_and(|r| r.starts_with('=')))
-    })
+/// The first argument chela is to get, when it is a chela-tui option typed wrongly: with `=`
+/// (`--sara-am=off`) or with letters added (`--sara-amm`). chela knows no such option, so it
+/// would only end the session. Returns that argument and the option it looks like.
+pub fn mistyped_option(argv: &[String]) -> Option<(&str, &'static str)> {
+    let first = argv.get(lead(argv))?.as_str();
+    OWN.iter()
+        .find(|o| first.starts_with(**o))
+        .map(|o| (first, *o))
 }
 
 pub fn chela_bin() -> String {
@@ -122,13 +124,23 @@ mod tests {
     }
 
     #[test]
-    fn tui_only_flags_are_not_forwarded() {
+    fn tui_only_flags_are_dropped_only_before_the_first_chela_argument() {
         let got = plain_args(
             &v(&["--sara-am", "off", "--plain", "--delay-ms", "5"]),
             true,
         )
         .unwrap();
         assert_eq!(got, v(&["--interactive"]));
+        // The TUI path hands everything from the first chela argument to chela, so the
+        // plain path does the same (help says so).
+        let got = plain_args(&v(&["--plain", "--model", "m", "--sara-am", "off"]), true).unwrap();
+        assert_eq!(
+            got,
+            v(&["--interactive", "--model", "m", "--sara-am", "off"])
+        );
+        let got = plain_args(&v(&["--model", "m", "--", "x"]), false).unwrap();
+        assert_eq!(got, v(&["--interactive", "--model", "m", "--", "x"]));
+        assert!(plain_args(&v(&["--model", "m", "--plain"]), true).is_none());
     }
 
     #[test]
@@ -152,17 +164,26 @@ mod tests {
     }
 
     #[test]
-    fn an_option_typed_with_equals_is_named_not_passed_on() {
+    fn a_mistyped_own_option_is_named_not_passed_on() {
+        let bad = |a: &[&str]| mistyped_option(&v(a)).map(|(b, o)| (b.to_string(), o));
+        let some = |b: &str, o| Some((b.to_string(), o));
+        assert_eq!(bad(&["--sara-am=off"]), some("--sara-am=off", "--sara-am"));
+        assert_eq!(bad(&["--sara-amm", "off"]), some("--sara-amm", "--sara-am"));
         assert_eq!(
-            mistyped_option(&v(&["--sara-am=off"])),
-            Some("--sara-am=off")
+            bad(&["--plain", "--replays", "f"]),
+            some("--replays", "--replay")
         );
         assert_eq!(
-            mistyped_option(&v(&["--model", "m", "--replay=f"])),
-            Some("--replay=f")
+            bad(&["--delay-ms", "5", "--plain=1"]),
+            some("--plain=1", "--plain")
         );
-        assert_eq!(mistyped_option(&v(&["--model=m", "--", "--plain=x"])), None);
-        assert_eq!(mistyped_option(&v(&["--plain", "--sara-am", "off"])), None);
+        // Not before the first chela argument, or after `--`: those are chela's.
+        assert_eq!(bad(&["--model", "m", "--replay=f"]), None);
+        assert_eq!(bad(&["--", "--plain=x"]), None);
+        assert_eq!(bad(&["--model=m", "--plain=x"]), None);
+        assert_eq!(bad(&["--plain", "--sara-am", "off", "--model", "m"]), None);
+        assert_eq!(bad(&["--sara-am"]), None);
+        assert_eq!(bad(&[]), None);
     }
 
     #[test]

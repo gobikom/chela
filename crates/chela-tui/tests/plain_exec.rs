@@ -70,10 +70,19 @@ fn a_mistyped_own_option_is_refused_on_the_terminal_not_passed_on() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{err}");
     assert!(
-        err.contains("unknown option `--sara-am=off`") && err.contains("--sara-am <value>"),
+        err.contains("unknown option `--sara-am=off`") && err.contains("did you mean `--sara-am`"),
         "{err}"
     );
     assert!(out.stdout.is_empty());
+    // Letters added to an own name are refused too; past the first chela argument it is chela's.
+    let out = run_with_fake_chela("typo2", &["--plain", "--sara-amm", "off"], 0);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("did you mean `--sara-am`"));
+    let out = run_with_fake_chela("late", &["--model", "m", "--sara-am", "off"], 0);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ARGV:--interactive --model m --sara-am off\n"
+    );
 }
 
 // chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
