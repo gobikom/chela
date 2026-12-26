@@ -2131,13 +2131,21 @@ const TMUX_INJECT: &str = concat!(
 const PANE_TYPERS: &[(&str, &str)] = &[
     ("screen", "stuff"),
     ("screen", "paste"),
+    ("screen", "exec"),
+    ("screen", "source"),
+    ("screen", "process"),
     ("wezterm", "send-text"),
     ("kitten", "send-text"),
     ("kitten", "send-key"),
+    ("kitten", "send_text"),
+    ("kitten", "send_key"),
     ("kitty", "send-text"),
     ("kitty", "send-key"),
+    ("kitty", "send_text"),
+    ("kitty", "send_key"),
     ("zellij", "write-chars"),
     ("zellij", "write"),
+    ("zellij", "paste"),
 ];
 
 // The tmux command a word names: an exact name or alias, else a unique prefix.
@@ -2199,6 +2207,29 @@ fn pane_segments(command: &str) -> Vec<Vec<(String, bool)>> {
     out
 }
 
+// tmux hook options (`set-option` can set them like `set-hook`); `after-*` are matched by prefix.
+const TMUX_HOOKS: &str = concat!(
+    "alert-activity alert-bell alert-silence client-active client-attached client-detached ",
+    "client-focus-in client-focus-out client-resized client-session-changed command-error ",
+    "pane-died pane-exited pane-focus-in pane-focus-out pane-mode-changed pane-set-clipboard ",
+    "pane-title-changed session-closed session-created session-renamed session-window-changed ",
+    "window-layout-changed window-linked window-pane-changed window-renamed window-resized ",
+    "window-unlinked",
+);
+
+// Is `name` an option that runs tmux commands: `command-alias`, or a hook? An abbreviation
+// of either counts (tmux takes a unique prefix), as does a `[index]` suffix.
+fn tmux_scripting_option(name: &str) -> bool {
+    let name = name.split('[').next().unwrap_or("").to_ascii_lowercase();
+    !name.is_empty()
+        && ("command-alias".starts_with(&name)
+            || name.starts_with("after-")
+            || "after-".starts_with(&name)
+            || TMUX_HOOKS
+                .split_ascii_whitespace()
+                .any(|hook| hook.starts_with(&name)))
+}
+
 // Where the scan of one segment is inside a `tmux` command line (chela#28).
 #[derive(Clone, Copy, PartialEq)]
 enum Tmux {
@@ -2206,17 +2237,23 @@ enum Tmux {
     Options,
     OptionArg,
     Command,
+    /// After `set-option`: flags, then the option name.
+    SetName,
+    SetArg,
     Args(&'static str),
 }
 
 // A tmux command word: refused when it injects or cannot be read (`$`).
 fn tmux_command_word(word: &str, dynamic: bool) -> Result<Tmux, ()> {
-    let name = tmux_command(word);
+    // An argument that ends in `;` ends the command: `pasteb\;` is `paste-buffer`.
+    let name = tmux_command(word.trim_end_matches(';'));
     if dynamic || name.is_some_and(|n| TMUX_INJECT.split_ascii_whitespace().any(|i| i == n)) {
         return Err(());
     }
     Ok(if word.ends_with(';') {
         Tmux::Command
+    } else if matches!(name, Some("set-option" | "set-window-option")) {
+        Tmux::SetName
     } else {
         Tmux::Args(name.unwrap_or(""))
     })
@@ -2247,16 +2284,24 @@ fn tmux_step(state: Tmux, word: &str, dynamic: bool) -> Result<Tmux, ()> {
             Ok(Tmux::Options)
         }
         Tmux::Options | Tmux::Command => tmux_command_word(word, dynamic),
+        Tmux::SetArg => Ok(Tmux::SetName),
+        Tmux::SetName if flag => Ok(if word.ends_with('t') {
+            Tmux::SetArg
+        } else {
+            Tmux::SetName
+        }),
+        Tmux::SetName if tmux_scripting_option(word.trim_end_matches(';')) => Err(()),
+        Tmux::SetName => Ok(if word.ends_with(';') {
+            Tmux::Command
+        } else {
+            Tmux::Args("")
+        }),
         Tmux::Args(command) => {
-            let bad = match command {
-                "pipe-pane" => flag && !word.starts_with("-t") && word.contains('I'),
-                "set-option" | "set-window-option" => word.to_ascii_lowercase().starts_with("comm"),
-                _ => false,
-            };
-            if bad {
+            if command == "pipe-pane" && flag && !word.starts_with("-t") && word.contains('I') {
                 return Err(());
             }
-            Ok(if word.ends_with(';') {
+            // An expansion here may be tmux's `;`: the next word is read as a command.
+            Ok(if dynamic || word.ends_with(';') {
                 Tmux::Command
             } else {
                 state
@@ -2289,7 +2334,9 @@ fn pane_injection(command: &str, depth: u8) -> bool {
             }
             let mut typed = false;
             for (k, &(program, sub)) in PANE_TYPERS.iter().enumerate() {
-                typed |= armed[k] && w.split_ascii_whitespace().any(|t| t == sub);
+                typed |= armed[k]
+                    && w.split_ascii_whitespace()
+                        .any(|t| t.trim_end_matches(';') == sub);
                 armed[k] |= named(w, program);
             }
             typed
@@ -5498,6 +5545,26 @@ mod tests {
             "screen -X register . y; screen -X paste .",
             "kitty @ send-key ctrl+c",
             "kitten @ send-key x",
+            "tmux pasteb\\;",
+            "tmux paste-buffer\\;",
+            "tmux send-prefix\\;",
+            "tmux send-keys\\; ls",
+            "tmux selectw -t p:1 \\; pasteb\\;",
+            "tmux ls \\; pasteb\\;",
+            "tmux set -g after-new-window 'send-keys -t 0 y' \\; neww -d",
+            "tmux set-option -g pane-focus-in 'send-keys y'",
+            "tmux set -g after-select-pane[0] 'paste-buffer'",
+            "tmux setw -t 0 window-linked x",
+            "tmux set -g client-attached x",
+            "tmux set -s command-al x",
+            "S=';'; tmux ls $S send-keys -t 0 y",
+            "tmux ls \"$S\" send-keys -t 0 y",
+            "screen -X exec .!. echo y",
+            "screen -X source /tmp/rc",
+            "screen -X register a y; screen -X process a",
+            "kitty @ action send_text all y",
+            "kitten @ action send_key ctrl+c",
+            "zellij action paste y",
             "wezterm cli send-text x",
             "kitty @ send-text x",
             "zellij action write-chars x",
@@ -5526,6 +5593,8 @@ mod tests {
             "tmux x\\; ",
             "kitty @ ",
             "a;tmux ",
+            "tmux ls $S ",
+            "tmux set -g ",
         ];
         for unit in unit_shapes {
             let command = unit.repeat((1 << 20) / unit.len());
@@ -5575,6 +5644,14 @@ mod tests {
             "tmux pipe-pane -t 0 'cat >> log'",
             "tmux pipep",
             "tmux set -s escape-time 0",
+            "tmux set -g status-right 'committed'",
+            "tmux set -g status-left 'commits #{session_name}'",
+            "tmux set -g pane-border-style fg=red",
+            "tmux set -g window-status-format x",
+            "tmux set -g -t 0 mouse on",
+            "tmux show -s command-alias",
+            "tmux ls \\; ls",
+            "tmux display -p \"$X\"",
             "cargo test",
         ];
         let mut failures = Vec::new();

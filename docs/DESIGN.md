@@ -181,13 +181,20 @@ are out of scope (output redaction is chela#404, the ping-reply guard is soul-sk
 **Pane-injection refusal (chela#28).** `GitSafetyPolicy` also refuses, as `git-safety.pane-injection`,
 a model-run `bash` or `monitor_start` command that types into or scripts a terminal pane, whatever
 the target pane: `tmux send-keys` (and `send`, `send-prefix`), `paste-buffer`, `load-buffer`,
-`set-buffer`, and the tmux commands that run a string or file (`run-shell`, `respawn-pane`,
-`if-shell`, `source-file`, `bind-key`, `set-hook`, `command-prompt`, `confirm-before`), plus
-`tmux -C` (control mode reads commands from stdin), `screen -X stuff`, `wezterm cli send-text`,
-`kitty @ send-text` and `zellij action write`. tmux command names resolve as tmux does (alias,
-or unique prefix: `send-k`), after the global options, after `;` chaining, through
-`bash -c`/`ssh`/`env`/`xargs`, and a command word with `$` is refused as unreadable. Reading a
-pane (`capture-pane`, `list-*`, `display-message`) and the host's own tmux helpers stay allowed.
+`set-buffer`, `pipe-pane` with `-I` (it types its command's output into the pane), and the tmux
+commands that run a string or file (`run-shell`, `respawn-pane`, `if-shell`, `source-file`,
+`bind-key`, `set-hook`, `command-prompt`, `confirm-before`). `set-option` is refused for
+`command-alias` and for the hook options (`after-*`, `pane-*`, `client-*`, `session-*` and
+`window-*` hooks, `alert-*`, `command-error`), which run tmux commands later. Also refused:
+`tmux -C` (control mode reads commands from stdin), an expansion (`$S`) in a tmux argument (it
+may be the `;` separator), `screen` `stuff`/`paste`/`exec`/`source`/`process`, `wezterm cli
+send-text`, `kitty @`/`kitten @` `send-text`/`send-key` (and `action send_text`/`send_key`), and
+`zellij action write`/`write-chars`/`paste`. tmux command names resolve as tmux does (alias, or
+unique prefix: `send-k`; a trailing `;` is the separator, so `pasteb\;` is `paste-buffer`),
+after the global options, after `;` chaining, through `bash -c`/`ssh`/`env`/`xargs`, and a
+command word with `$` is refused as unreadable. Reading a pane (`capture-pane`, `list-*`,
+`display-message`) and the host's own tmux helpers stay allowed. The scan is one pass, linear in
+the command length (1 MiB takes well under a second in a release build).
 This is a text-level guardrail, like the rest of git-safety: a command built behind a variable or
 a decoded string is not seen. OS isolation (chela#6) stays the long-term fix.
 
