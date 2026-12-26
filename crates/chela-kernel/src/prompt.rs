@@ -73,17 +73,26 @@ fn load_prompt_with(
     project_root: Option<&Path>,
     emit: &mut dyn FnMut(String),
 ) -> String {
-    let project_dir = project_root.map_or_else(
-        || std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-        Path::to_path_buf,
-    );
-    let project_path = project_dir
-        .join(".chela")
-        .join("prompt")
-        .join(format!("{name}.md"));
-    let shown = format!(".chela/prompt/{name}.md");
-    if let Some(content) = read_override(&project_path, name, &shown, emit) {
-        return content;
+    // chela#162 (Q5, fail closed): an unknown cwd skips the project layer, never `.`.
+    let project_dir = match project_root {
+        Some(root) => Some(root.to_path_buf()),
+        None => std::env::current_dir()
+            .map_err(|e| {
+                emit(format!(
+                    "[prompt] WARNING: cannot read the current directory ({e}) — project override '{name}' skipped"
+                ));
+            })
+            .ok(),
+    };
+    if let Some(project_dir) = project_dir {
+        let project_path = project_dir
+            .join(".chela")
+            .join("prompt")
+            .join(format!("{name}.md"));
+        let shown = format!(".chela/prompt/{name}.md");
+        if let Some(content) = read_override(&project_path, name, &shown, emit) {
+            return content;
+        }
     }
     let home = std::env::var_os(crate::config::CHELA_HOME_ENV)
         .map(PathBuf::from)
@@ -2281,6 +2290,56 @@ mod tests {
         restore_global_claude(orig_claude);
         fs::remove_dir_all(root).expect("cleanup");
         assert_eq!(result, "overridden");
+    }
+
+    /// chela#162 (Q5, fail closed): with no project root and an unknown cwd, the project layer
+    /// is skipped with a warning (never resolved against `.`); the user layer still loads.
+    /// The body runs in a child process (it removes its own cwd).
+    #[test]
+    fn unknown_cwd_skips_the_project_layer_with_a_warning() {
+        let name = "prompt::tests::unknown_cwd_prompt_child";
+        let root = temp_dir();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                name,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("P162_PROMPT_ROOT", &root)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&root);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    /// Body of the test above; a no-op unless the parent set its env.
+    #[test]
+    #[ignore = "run by unknown_cwd_skips_the_project_layer_with_a_warning"]
+    fn unknown_cwd_prompt_child() {
+        let Some(root) = std::env::var_os("P162_PROMPT_ROOT").map(PathBuf::from) else {
+            return;
+        };
+        let home = root.join("home");
+        fs::create_dir_all(home.join("prompt")).unwrap();
+        fs::write(home.join("prompt/p162.md"), "user layer").unwrap();
+        std::env::set_var(crate::config::CHELA_HOME_ENV, &home);
+        let gone = root.join("gone");
+        fs::create_dir_all(&gone).unwrap();
+        std::env::set_current_dir(&gone).unwrap();
+        fs::remove_dir(&gone).unwrap();
+        assert!(std::env::current_dir().is_err(), "the cwd is unknown");
+        let mut lines = Vec::new();
+        let loaded = super::load_prompt_with("p162", "default", None, &mut |l| lines.push(l));
+        assert_eq!(loaded, "user layer");
+        let want = "[prompt] WARNING: cannot read the current directory (";
+        assert!(lines[0].starts_with(want), "{lines:?}");
+        assert!(
+            lines[0].ends_with(") — project override 'p162' skipped"),
+            "{lines:?}"
+        );
     }
 
     /// chela#307 (Low): the override diagnostics name the file as `.chela/prompt/<name>.md`,
