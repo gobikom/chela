@@ -304,6 +304,7 @@ fn real_checks(
         unattended_idle_min: None,
         include_partial_messages: false,
         include_tool_progress: false,
+        sandbox_default: Default::default(),
     };
     // chela#383: the same resolution as a normal run, used for the credential check, the
     // runtime and the report alike, so what is checked is what is run.

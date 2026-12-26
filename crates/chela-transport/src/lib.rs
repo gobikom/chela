@@ -194,6 +194,11 @@ pub struct StartFacts {
     /// engine is given. `false` is written; only "not known" is omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confinement_active: Option<bool>,
+    /// chela#465: the preset commands run under; `sandbox_default`: chela chose it for a chat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<&'static str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_default: bool,
     /// chela#480: a policy override names the rule that turns commands off, so `policy` and
     /// `confinement_active` alone do not say commands are gated. Omitted when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -4951,6 +4956,8 @@ mod subagent_event_tests {
             "agents",
             "policy",
             "confinement_active",
+            "sandbox",
+            "sandbox_default",
             "bash_override",
             "bash",
             "facts",
@@ -4980,6 +4987,8 @@ mod subagent_event_tests {
             ],
             policy: Some("headless"),
             confinement_active: Some(false),
+            sandbox: Some("workspace-write"),
+            sandbox_default: true,
             bash_override: true,
             bash: Some("unconfined"),
         };
@@ -4999,6 +5008,9 @@ mod subagent_event_tests {
         assert_eq!(after["confinement_active"], false);
         assert_eq!(after["bash_override"], true);
         assert_eq!(after["bash"], "unconfined");
+        // chela#465: the preset bash runs under, and whether chela chose it for a chat.
+        assert_eq!(after["sandbox"], "workspace-write");
+        assert_eq!(after["sandbox_default"], true);
         assert!(after.get("facts").is_none(), "{after}");
         // Every key an older reader knows is still there with the same value.
         for (key, value) in before.as_object().expect("object") {
