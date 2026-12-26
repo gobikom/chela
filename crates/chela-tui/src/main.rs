@@ -635,11 +635,15 @@ fn event_loop(
     let width = terminal.size()?.width;
     exit_drain(app, rx, width);
     flush(terminal, app)?;
-    if app.slash.shown | app.panel.take().is_some() {
-        app.slash.close(); // #467, #468: the last frame keeps no list or panel rows on screen
-        repaint(terminal, app)?;
-    }
-    Ok(())
+    last_frame(terminal, app)
+}
+
+/// #467, #468: the last frame keeps no list or panel rows on screen, and shows the draft as it
+/// is now: a sent `/quit ` has left the box (the frame before the key still had it).
+fn last_frame<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
+    app.panel = None;
+    app.slash.close();
+    repaint(terminal, app)
 }
 
 /// #468 r2: clears the viewport and draws every cell again, as a resize does, and asks the
@@ -931,7 +935,7 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
             app.input.insert("\n")
         }
         KeyCode::Enter => submit(app, stdin)?,
-        KeyCode::Char(c) => app.input.insert(c.encode_utf8(&mut [0; 4])),
+        KeyCode::Char(_) => key_text(&k).iter().for_each(|c| app.input.insert(c)),
         KeyCode::Backspace => app.input.backspace(),
         KeyCode::Left => app.input.left(),
         KeyCode::Right => app.input.right(),
@@ -940,6 +944,21 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
         _ => {}
     }
     Ok(())
+}
+
+/// The text a character key types: none for a ctrl or alt chord (ctrl+u, ctrl+d on a draft,
+/// alt+y), which is no text. AltGr arrives as ctrl+alt and does type, and so does a non-ASCII
+/// character that alt composed.
+fn key_text(k: &KeyEvent) -> Option<String> {
+    let KeyCode::Char(c) = k.code else {
+        return None;
+    };
+    let (ctrl, alt) = (
+        k.modifiers.contains(KeyModifiers::CONTROL),
+        k.modifiers.contains(KeyModifiers::ALT),
+    );
+    let chord = if ctrl { !alt } else { alt && c.is_ascii() };
+    (!chord).then(|| c.to_string())
 }
 
 /// #467: the keys the open slash list takes (`true`: it took this one). Tab completes the
@@ -952,8 +971,8 @@ fn on_slash_key(k: KeyEvent, app: &mut App) -> bool {
         return false;
     };
     match k.code {
-        KeyCode::Up => app.slash.pick(at.saturating_sub(1), true),
-        KeyCode::Down => app.slash.pick((at + 1).min(found.len() - 1), true),
+        KeyCode::Up => app.slash.step(at.saturating_sub(1)),
+        KeyCode::Down => app.slash.step((at + 1).min(found.len() - 1)),
         KeyCode::Esc => app.slash.close(),
         KeyCode::Enter if !k.modifiers.is_empty() || !app.slash.moved => return false,
         KeyCode::Tab | KeyCode::Enter => app.input.set(&format!("/{} ", item.name)),
@@ -985,11 +1004,17 @@ fn on_panel_key(k: KeyEvent, app: &mut App) -> bool {
     if let Some((action, row, shown, _)) = open.confirm.take() {
         let armed = shown.is_some_and(|at| at.elapsed() >= ARM_DELAY) && k.modifiers.is_empty();
         let id = row.last().map_or("", String::as_str);
-        if !(armed && k.code == KeyCode::Char('y') && app.live.work.act(action, id).is_some()) {
+        let yes = k.code == KeyCode::Char('y');
+        if !(armed && yes && app.live.work.act(action, id).is_some()) {
             notice(app, NOT_RUN);
         }
-        return true;
+        if yes {
+            return true;
+        } // any other key ends the question, then does what it does (#547)
     }
+    let Some(open) = app.panel.as_mut() else {
+        return true; // not reached: only a key of this function closes the panel
+    };
     match k.code {
         KeyCode::Esc => app.panel = None,
         KeyCode::Char(c @ '1'..='4') => (open.tab, open.selected) = (c as usize - '1' as usize, 0),
@@ -1115,7 +1140,7 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
                     app.input.insert(&draft);
                 }
             }
-            KeyCode::Char(c) => app.input.insert(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Char(_) => key_text(&k).iter().for_each(|c| app.input.insert(c)),
             KeyCode::Backspace => app.input.backspace(),
             KeyCode::Left => app.input.left(),
             KeyCode::Right => app.input.right(),
@@ -1178,6 +1203,8 @@ fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
         }
         KeyCode::Char('y' | 'a' | 'e') if fits && !armed => notice(app, JUST_APPEARED),
         KeyCode::Esc if closed_panel => notice(app, JUST_APPEARED),
+        // The Esc was for the slash list the card hid, not for the card.
+        KeyCode::Esc if fits && !armed && app.slash.wanted => notice(app, JUST_APPEARED),
         KeyCode::Char('y' | 'a' | 'e') if !fits => {
             // The draw names the cause (#980): too short, or too narrow to read.
             let why = app.refusal.clone().unwrap_or_else(|| {
@@ -1620,10 +1647,24 @@ fn draw(f: &mut Frame, app: &mut App) {
             _ => {}
         }
         hints.push(("esc close", 0));
-        if open.confirm.as_ref().is_some_and(|asks| asks.2.is_some()) {
-            hints = vec![(Y_RUNS, 0), ("any other key: no", 1)];
+        let ended = open.ended.take();
+        match open.confirm.as_ref().map(|asks| asks.2.is_some()) {
+            Some(true) => {
+                // The longest answer that fits whole beside the sentence that must stay whole.
+                let room = usize::from(status.width).saturating_sub(cells("chela-tui "));
+                let fits = |no: &&str| cells(&format!("· {Y_RUNS} · {no}")) <= room;
+                let no = ["any other key: no", "else: no"].into_iter().find(fits);
+                hints = vec![(Y_RUNS, 0), (no.unwrap_or("else: no"), 1)];
+            }
+            Some(false) => hints = vec![("any key closes the row", 0)],
+            None => {}
         }
-        return draw_footer(f, status, hints);
+        draw_footer(f, status, hints);
+        if let Some(why) = ended {
+            app.last_notice = None; // each end is told, though the words are the same
+            notice(app, why);
+        }
+        return;
     }
     if !found.is_empty() {
         let rows = slash::rows(&found, app.slash.selected, usize::from(list_area.width));
@@ -1664,7 +1705,11 @@ fn draw(f: &mut Frame, app: &mut App) {
             "enter send"
         };
         let tail = [
-            ("esc cancel", 4),
+            // The open list takes the first Esc (it closes), so the footer says so then.
+            (
+                ["esc cancel", "esc close list"][usize::from(app.slash.shown)],
+                4,
+            ),
             ("alt+enter steer", 5),
             ("/help", 7),
             ("ctrl+c×2 quit", 0),
@@ -6103,6 +6148,11 @@ mod slash_tests {
         viewport(app, 80).iter().any(|r| r.contains("tab complete"))
     }
 
+    fn notices(app: &App) -> Vec<String> {
+        let row = |l: &events::Logical| l.iter().map(|s| &*s.content).collect::<String>();
+        app.pending.iter().map(row).collect()
+    }
+
     /// V6: the list opens on `/`, follows the typed prefix, and closes on a space, a
     /// newline, an empty draft, a prefix nothing matches, and Esc (until the draft changes).
     #[test]
@@ -6215,6 +6265,15 @@ mod slash_tests {
         key(&mut app, KeyCode::Up, &mut w); // stays on the first row
         key(&mut app, KeyCode::Enter, &mut w);
         assert_eq!(app.input.text(), "/compact ");
+        // #507: an Up that moves nothing, or a Down on a lone row, chooses nothing.
+        for (typed, code) in [("/co", KeyCode::Up), ("/comp", KeyCode::Down)] {
+            app.input.set("");
+            type_text(&mut app, typed, &mut w);
+            key(&mut app, code, &mut w);
+            key(&mut app, KeyCode::Enter, &mut w);
+            assert_eq!(String::from_utf8_lossy(&w), format!("{typed}\n"));
+            w.clear();
+        }
         app.input.set("");
         type_text(&mut app, "/co", &mut w);
         key(&mut app, KeyCode::Down, &mut w);
@@ -6253,22 +6312,22 @@ mod slash_tests {
         w.clear();
 
         // With a row chosen, alt+enter still steers and shift+enter is still a newline.
-        app.input.set("/sto");
+        app.input.set("/s");
         assert!(list_open(&mut app));
         key(&mut app, KeyCode::Down, &mut w);
         assert!(app.slash.moved);
         let alt = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
         on_key(alt, &mut app, Some(&mut w)).unwrap();
-        assert_eq!(String::from_utf8_lossy(&w), "/steer /sto\n");
+        assert_eq!(String::from_utf8_lossy(&w), "/steer /s\n");
         w.clear();
         app.live.busy = false;
-        app.input.set("/ste");
+        app.input.set("/s");
         assert!(list_open(&mut app));
         key(&mut app, KeyCode::Down, &mut w);
         assert!(app.slash.moved);
         let shift = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
         on_key(shift, &mut app, Some(&mut w)).unwrap();
-        assert_eq!(app.input.text(), "/ste\n");
+        assert_eq!(app.input.text(), "/s\n");
         assert!(w.is_empty());
         // A paste lands in the draft like typed text and completes or sends nothing.
         app.input.set("");
@@ -6302,14 +6361,145 @@ mod slash_tests {
         assert_eq!(app.input.text(), "/h", "the list completed nothing");
         assert!(w.is_empty());
         assert!(app.live.pending_approval.is_some(), "the card is still up");
-        // Esc goes to the card (it dismisses it), not to the list (which it would close).
+        // #514: an Esc in the first moments is the list's, which the card hid: the card stays.
+        key(&mut app, KeyCode::Esc, &mut w);
+        assert!(app.live.pending_approval.is_some(), "the card is still up");
+        assert_eq!(notices(&app).pop(), Some(format!("  ↳ {JUST_APPEARED}")));
+        // Later, Esc goes to the card (it dismisses it), not to the list (which it would close).
+        let shown = app.card_shown.as_mut().expect("the card was drawn whole");
+        shown.1 = shown.1.checked_sub(ARM_DELAY).expect("the clock allows it");
         key(&mut app, KeyCode::Esc, &mut w);
         assert!(app.live.pending_approval.is_none(), "esc reached the card");
         assert!(list_open(&mut app), "the draft is still a slash word");
-        // The list closed under the card, so the row chosen before it is forgotten.
-        assert_eq!((app.slash.selected, app.slash.moved), (0, false));
+        // #514: the row chosen before the card is still the chosen one: enter completes it.
+        assert_eq!((app.slash.selected, app.slash.moved), (1, true));
         key(&mut app, KeyCode::Enter, &mut w);
-        assert_eq!(String::from_utf8_lossy(&w), "/h\n");
+        assert_eq!(app.input.text(), "/hello ");
+        assert!(w.is_empty());
+    }
+
+    /// #514: a slash word the card did not hide does not make Esc wait; with no list drawn
+    /// for it (a card too small to read) Esc is the card's at once.
+    #[test]
+    fn esc_is_the_cards_at_once_when_the_draft_is_no_slash_word() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        type_text(&mut app, "hello", &mut w);
+        let request = r#"{"type":"approval_request","id":"r1","tool":"bash","action":"ls","action_hash":"h","tier":"require_approval","rule":"r","reason":"why"}"#;
+        on_line(&mut app, request, 200);
+        viewport(&mut app, 80);
+        app.pending.clear();
+        key(&mut app, KeyCode::Esc, &mut w);
+        assert!(
+            app.live.pending_approval.is_none()
+                && !notices(&app).concat().contains("just appeared")
+        );
+    }
+
+    /// #507, #527: a ctrl or alt chord types nothing: ctrl+d on a draft is not a `d`, and ctrl+u,
+    /// ctrl+a, ctrl+y and alt+y are not letters; AltGr (ctrl+alt) and a composed character still type;
+    /// ctrl+d on an empty draft quits.
+    #[test]
+    fn a_chord_types_nothing_but_altgr_and_composed_text_do() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        app.input.set("abc");
+        let (ctrl, alt) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
+        for (c, with) in [
+            ('d', ctrl),
+            ('u', ctrl),
+            ('a', ctrl),
+            ('y', ctrl),
+            ('y', alt),
+        ] {
+            on_key(
+                KeyEvent::new(KeyCode::Char(c), with),
+                &mut app,
+                Some(&mut w),
+            )
+            .unwrap();
+            assert_eq!(app.input.text(), "abc", "{c} {with:?}");
+        }
+        assert!(!app.quit, "ctrl+d on a draft does not quit");
+        for (c, with) in [('q', ctrl | alt), ('é', alt), ('X', KeyModifiers::SHIFT)] {
+            on_key(
+                KeyEvent::new(KeyCode::Char(c), with),
+                &mut app,
+                Some(&mut w),
+            )
+            .unwrap();
+        }
+        assert_eq!(app.input.text(), "abcqéX");
+        app.input.set("");
+        on_key(
+            KeyEvent::new(KeyCode::Char('d'), ctrl),
+            &mut app,
+            Some(&mut w),
+        )
+        .unwrap();
+        assert!(app.quit && w.is_empty());
+    }
+
+    /// #514: opening the work panel over the list and closing it again keeps the chosen row.
+    #[test]
+    fn the_panel_does_not_make_the_list_forget_its_row() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        type_text(&mut app, "/co", &mut w);
+        key(&mut app, KeyCode::Down, &mut w);
+        for _ in 0..2 {
+            let ctrl_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+            on_key(ctrl_t, &mut app, Some(&mut w)).unwrap();
+            viewport(&mut app, 80);
+        }
+        assert!(list_open(&mut app));
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert_eq!(
+            app.input.text(),
+            "/code-review ",
+            "the chosen row, not the first"
+        );
+    }
+
+    /// #507: while the list is open the first Esc closes it, and the footer says so; with no list
+    /// it says `esc cancel`.
+    #[test]
+    fn the_footer_names_what_esc_does() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        app.live.busy = true;
+        let footer = |app: &mut App| {
+            let rows = viewport(app, 120);
+            rows.into_iter()
+                .find(|r| r.starts_with("chela-tui"))
+                .unwrap()
+        };
+        assert!(footer(&mut app).contains("esc cancel"));
+        type_text(&mut app, "/co", &mut w);
+        let footer = footer(&mut app);
+        assert!(
+            footer.contains("esc close list") && !footer.contains("esc cancel"),
+            "{footer}"
+        );
+    }
+
+    /// #507: the last frame shows the box as it is when the loop ends: a `/quit ` that was sent is
+    /// not left in it (the frame before the key still had it, and no list was open to redraw).
+    #[test]
+    fn the_last_frame_does_not_keep_a_sent_quit() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        let mut terminal = Terminal::new(TestBackend::new(60, VIEWPORT_ROWS)).unwrap();
+        type_text(&mut app, "/qu", &mut w);
+        key(&mut app, KeyCode::Tab, &mut w);
+        assert_eq!(app.input.text(), "/quit ");
+        let before = drawn(&mut terminal, &mut app);
+        assert!(before.iter().any(|r| r.contains("/quit ")), "{before:?}");
+        key(&mut app, KeyCode::Enter, &mut w);
+        assert!(app.quit);
+        last_frame(&mut terminal, &mut app).unwrap();
+        let after = drawn(&mut terminal, &mut app);
+        assert!(!after.iter().any(|r| r.contains("/quit")), "{after:?}");
     }
 
     /// V5: a hostile `process_start`: escape bytes and a credential shape in a description
@@ -8024,9 +8214,42 @@ else echo "did $2 $3"; fi"#;
         assert_eq!(said[5], "  ↳ ran chela mcp test docs --json: did test docs");
     }
 
-    /// Any key but a late plain `y` is a no, and does nothing else: it chooses no tab, moves
-    /// no selection, reads nothing, closes nothing. ctrl+o, ctrl+c and ctrl+t keep their
-    /// own meaning and are a no as well.
+    /// #547: the key that ends a question is not swallowed: it is a no, and then does its own work
+    /// (Esc closes the panel, a digit chooses its tab, Down moves the mark, `d` asks about its own).
+    #[cfg(unix)]
+    #[test]
+    fn a_key_that_ends_a_question_then_does_its_own_work() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela("then", &mut app);
+        let state = |app: &App| app.panel.as_ref().map(|open| (open.tab, open.selected));
+        for (code, then) in [
+            (KeyCode::Down, Some((panel::TASKS, 2))),
+            (KeyCode::Up, Some((panel::TASKS, 0))),
+            (KeyCode::Char('1'), Some((0, 0))),
+            (KeyCode::Esc, None),
+        ] {
+            on_tasks(&mut app);
+            approve_key(&mut app);
+            drawn_for(&mut app, Some(1));
+            app.pending.clear();
+            key(&mut app, code, &mut Vec::new());
+            assert!(asked(&app).is_none(), "{code:?}");
+            assert_eq!(notices(&app), [NOT_RUN_ROW], "{code:?}");
+            assert_eq!(state(&app), then, "{code:?}");
+            app.panel = None;
+        }
+        on_tasks(&mut app);
+        approve_key(&mut app);
+        drawn_for(&mut app, Some(1));
+        key(&mut app, KeyCode::Char('d'), &mut Vec::new());
+        assert_eq!(asked(&app).map(|a| a.0), Some(1), "d asks its own question");
+        assert!(app.live.work.acting.is_none() && acts(&dir).is_empty());
+    }
+
+    /// Any key but a late plain `y` is a no, and a key that has no use in the panel does nothing
+    /// else: it chooses no tab, moves no selection, reads nothing, closes nothing. ctrl+o, ctrl+c and
+    /// ctrl+t keep their own meaning and are a no as well.
     #[cfg(unix)]
     #[test]
     fn any_other_key_is_a_no_and_does_nothing_else() {
@@ -8036,11 +8259,8 @@ else echo "did $2 $3"; fi"#;
         on_tasks(&mut app);
         let (none, shift, alt) = (KeyModifiers::NONE, KeyModifiers::SHIFT, KeyModifiers::ALT);
         let keys = [
-            (KeyCode::Esc, none),
             (KeyCode::Enter, none),
             (KeyCode::Tab, none),
-            (KeyCode::Up, none),
-            (KeyCode::Down, none),
             (KeyCode::Backspace, none),
             (KeyCode::Char('n'), none),
             (KeyCode::Char(' '), none),
@@ -8050,11 +8270,6 @@ else echo "did $2 $3"; fi"#;
             (KeyCode::Char('y'), alt),
             (KeyCode::Char('y'), shift | alt),
             (KeyCode::Char('ｙ'), none),
-            (KeyCode::Char('r'), none),
-            (KeyCode::Char('1'), none),
-            (KeyCode::Char('4'), none),
-            (KeyCode::Char('a'), none),
-            (KeyCode::Char('d'), none),
         ];
         for (code, with) in keys {
             approve_key(&mut app);
@@ -8300,7 +8515,11 @@ else echo "did $2 $3"; fi"#;
             key(&mut app, KeyCode::Char('y'), &mut Vec::new());
             assert!(asked(&app).is_none() && app.live.work.acting.is_none());
         }
-        assert!(acts(&dir).is_empty() && notices(&app).is_empty());
+        // #527: each end is told, not left silent.
+        let told = notices(&app);
+        let ended = "  ↳ the question ended after 30 s: y runs nothing";
+        assert!(acts(&dir).is_empty() && !told.is_empty() && told.iter().all(|n| n == ended));
+        app.pending.clear();
         key(&mut app, KeyCode::Char('d'), &mut Vec::new());
         drawn_for(&mut app, Some(28));
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
@@ -8598,6 +8817,37 @@ else echo "did $2 $3"; fi"#;
         assert_eq!(notices(&app), [NOT_RUN_ROW]);
     }
 
+    /// #527: beside the sentence that must stay whole, the footer says what any other key does, in the
+    /// longest form that fits, and says nothing less than that when none does.
+    #[cfg(unix)]
+    #[test]
+    fn the_footer_says_what_another_key_does_in_the_longest_form_that_fits() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        ctrl(&mut app, 't', &mut Vec::new());
+        key(&mut app, KeyCode::Char('4'), &mut Vec::new());
+        ledger::tests::wait(&mut app.live.work);
+        answer(&mut app, 1, ledger::tests::SERVERS);
+        key(&mut app, KeyCode::Down, &mut Vec::new());
+        key(&mut app, KeyCode::Char('t'), &mut Vec::new());
+        let frame = |app: &mut App, width: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+            drawn(&mut terminal, app)[9].trim_end().to_string()
+        };
+        let whole = format!("chela-tui · {Y_RUNS}");
+        let short = u16::try_from(cells(&whole) + cells(" · else: no")).unwrap();
+        let long = u16::try_from(cells(&whole) + cells(" · any other key: no")).unwrap();
+        assert_eq!(frame(&mut app, short - 1), whole);
+        assert_eq!(frame(&mut app, short), format!("{whole} · else: no"));
+        assert_eq!(frame(&mut app, long - 1), format!("{whole} · else: no"));
+        assert_eq!(
+            frame(&mut app, long),
+            format!("{whole} · any other key: no")
+        );
+        // Too narrow to ask: no `y` counts, and the footer does not offer the idle keys.
+        assert_eq!(frame(&mut app, 50), "chela-tui · any key closes the row");
+    }
+
     /// Review round 2: the 30 seconds count from the action key, whatever was drawn since. A
     /// frame too narrow to ask does not stop them and a wider one does not start them
     /// again: after 30 seconds the question is gone and `y` runs nothing. Within them a
@@ -8659,10 +8909,13 @@ else echo "did $2 $3"; fi"#;
             key(&mut app, KeyCode::Char('y'), &mut Vec::new());
             assert!(asked(&app).is_none() && app.live.work.acting.is_none());
         }
+        let told = notices(&app);
+        let ended = "  ↳ the question ended after 30 s: y runs nothing";
         assert!(
-            notices(&app).is_empty(),
-            "an old question ends without a row"
+            !told.is_empty() && told.iter().all(|n| n == ended),
+            "{told:?}"
         );
+        app.pending.clear();
         // Narrow frames in between do not start the 30 seconds again: 20 and 11 are 31.
         approve_key(&mut app);
         frame(&mut app, 50);
@@ -8675,10 +8928,13 @@ else echo "did $2 $3"; fi"#;
         assert!(!rows[6].contains("too narrow to ask"), "{rows:?}");
         let rows = frame(&mut app, 100);
         gone(&mut app, &rows);
+        let told = notices(&app);
+        let ended = "  ↳ the question ended after 30 s: y runs nothing";
         assert!(
-            notices(&app).is_empty(),
-            "an old question ends without a row"
+            !told.is_empty() && told.iter().all(|n| n == ended),
+            "{told:?}"
         );
+        app.pending.clear();
         // Wide again after 20 seconds: asked again, `y` at once is a no; 11 seconds after the
         // wide frame the 30 are over; 1 second after it `y` runs, 21 seconds after the key.
         for (after, runs) in [(0, false), (11, false), (1, true)] {
@@ -8745,7 +9001,7 @@ else echo "did $2 $3"; fi"#;
             let asks = format!("│run chela tasks approve {id} --expect-request {D}?  ");
             assert!(rows[7].starts_with(&asks), "{rows:?}");
             assert!(rows[8].starts_with("└"), "{rows:?}");
-            key(&mut app, KeyCode::Esc, &mut Vec::new());
+            key(&mut app, KeyCode::Char('n'), &mut Vec::new());
             assert!(asked(&app).is_none() && app.panel.is_some());
         }
     }
@@ -8900,7 +9156,7 @@ else echo "did $2 $3"; fi"#;
                 assert!(rows[4].starts_with("│▸ #4  blocked"), "{rows:?}");
                 let asks = |row: &String| row.contains("run chela") || row.contains("y runs");
                 assert!(!rows.iter().any(asks), "{rows:?}");
-                assert!(rows[9].ends_with("a approve · d deny · c cancel · esc close"));
+                assert!(rows[9].ends_with("· any key closes the row"), "{rows:?}");
             }
             if late {
                 // As if a frame had shown a whole question a second ago: still nothing to run.
@@ -9151,7 +9407,7 @@ else echo "did $2 $3"; fi"#;
             rows[6].trim_end_matches('│').trim_end(),
             "│reading the request of #4"
         );
-        assert!(rows[9].ends_with("a approve · d deny · c cancel · esc close"));
+        assert!(rows[9].ends_with("· any key closes the row"), "{rows:?}");
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
         assert!(asked(&app).is_none() && app.live.work.acting.is_none());
         assert_eq!(notices(&app), [NOT_RUN_ROW]);
@@ -9183,7 +9439,8 @@ else echo "did $2 $3"; fi"#;
         );
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
         settle(&mut app);
-        assert!(acts(&dir).is_empty() && notices(&app).is_empty());
+        let told = notices(&app);
+        assert!(acts(&dir).is_empty() && told.iter().all(|n| n.contains("the question ended")));
     }
 
     /// #527, T-4: the question ends when the block of its task is another one, also when the
