@@ -286,7 +286,7 @@ fn log_marker_failure(error: &std::io::Error) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !LOGGED.swap(true, Ordering::Relaxed) {
-        eprintln!(
+        chela_transport::feprintln!(
             "[await_reply] warning: could not write the .consumed marker ({:?})",
             error.kind()
         );

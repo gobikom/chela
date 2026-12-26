@@ -135,9 +135,9 @@ pub(crate) fn run_logout(target: LogoutTarget, json: bool) -> i32 {
         };
     }
     match doc["result"].as_str() {
-        Some("signed_out") => println!("{label}: signed out"),
-        Some("already_signed_out") => println!("{label}: already signed out"),
-        _ => eprintln!(
+        Some("signed_out") => chela_transport::fprintln!("{label}: signed out"),
+        Some("already_signed_out") => chela_transport::fprintln!("{label}: already signed out"),
+        _ => chela_transport::feprintln!(
             "chela: {label}: {}",
             match doc["code"].as_str() {
                 Some("store_locked") =>
@@ -149,7 +149,7 @@ pub(crate) fn run_logout(target: LogoutTarget, json: bool) -> i32 {
         ),
     }
     if code == 0 && state.0 == Some(true) {
-        println!("{label}: still signed in (source: {})", state.1);
+        chela_transport::fprintln!("{label}: still signed in (source: {})", state.1);
     }
     code
 }
@@ -395,7 +395,7 @@ fn store_for(target: LoginTarget) -> chela_providers::codex_auth_store::AuthStor
 
 pub(crate) fn run_login_json(target: LoginTarget) -> i32 {
     use chela_providers::codex_auth_store::save_login_checked;
-    let mut out = std::io::stdout();
+    let mut out = chela_transport::scrub::FinalMaskWriter::new(std::io::stdout());
     let label = target.label();
     if target == LoginTarget::Claude {
         return run_claude_login_json(&mut out);

@@ -446,7 +446,7 @@ pub fn run(args: Args) -> u8 {
     let scratch = match Scratch::new() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("self-test: FAIL startup: cannot create scratch dir: {e}");
+            chela_transport::feprintln!("self-test: FAIL startup: cannot create scratch dir: {e}");
             if let Some(out) = json_out.as_mut() {
                 meta(&shared).reason = Some("scratch");
                 let failed: [Check; 1] = [("startup", Err(String::new()))];
@@ -466,7 +466,10 @@ pub fn run(args: Args) -> u8 {
     let checks = run_with_timeout(TIMEOUT, move |emit| {
         real_checks((dir, args.model), &worker, emit);
     });
-    let code = report(&checks, &mut std::io::stderr());
+    let code = report(
+        &checks,
+        &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+    );
     if let Some(out) = json_out.as_mut() {
         let _ = writeln!(out, "{}", json_line(&checks, &shared));
     }

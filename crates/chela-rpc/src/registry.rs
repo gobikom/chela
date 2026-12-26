@@ -81,13 +81,13 @@ impl McpRegistry {
             match McpClient::connect(name, config).await {
                 Ok(client) => clients.push(client),
                 Err(e) => {
-                    eprintln!("[mcp] server '{name}' failed to start: {e}");
+                    chela_transport::feprintln!("[mcp] server '{name}' failed to start: {e}");
                     failed += 1;
                 }
             }
         }
         if failed > 0 {
-            eprintln!(
+            chela_transport::feprintln!(
                 "[mcp] {}/{total} configured servers failed to start — {} MCP tools available",
                 failed,
                 clients.iter().map(|c| c.tools().len()).sum::<usize>()

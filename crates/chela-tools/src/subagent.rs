@@ -28,6 +28,7 @@ use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::worker::{IrreversibleGrant, IRREVERSIBLE_GRANT_ENV};
 use chela_kernel::{RuntimeError, ToolError};
 use chela_providers::process_group::TrackedGroup;
+use chela_transport::scrub::{child_output, ChildLine};
 #[path = "subagent_orphans.rs"]
 mod orphans;
 #[path = "subagent_reap.rs"]
@@ -82,7 +83,7 @@ fn push_note(notes: &NoteInbox, line: String) {
 }
 
 fn agents_log(line: String) {
-    eprintln!("{line}");
+    chela_transport::feprintln!("{line}");
     #[cfg(test)]
     TEST_LOG
         .lock()
@@ -1117,7 +1118,7 @@ pub fn caller_timeout_floor(raw: Option<&std::ffi::OsStr>) -> Duration {
         if let Some(seconds) = seconds {
             return Duration::from_secs(seconds);
         }
-        eprintln!("[agents] CHELA_AGENT_MIN_TIMEOUT_SECS must be a positive integer; using {AGENT_MIN_TIMEOUT_SECS}");
+        chela_transport::feprintln!("[agents] CHELA_AGENT_MIN_TIMEOUT_SECS must be a positive integer; using {AGENT_MIN_TIMEOUT_SECS}");
     }
     Duration::from_secs(AGENT_MIN_TIMEOUT_SECS)
 }
@@ -1140,7 +1141,7 @@ pub fn background_limits(
         } else {
             "a non-negative"
         };
-        eprintln!("[agents] {name} must be {kind} integer; using {default}");
+        chela_transport::feprintln!("[agents] {name} must be {kind} integer; using {default}");
         default
     };
     (
@@ -1300,7 +1301,10 @@ impl Progress {
         let mut progressed = false;
         self.lines
             .scan(&file, end, |line| {
-                let Ok(ev) = serde_json::from_slice::<Ev>(line) else {
+                // chela#512: the child's events log is a final output; read gated.
+                let Some(ev) =
+                    ChildLine::parse(line, "child-output").and_then(ChildLine::typed::<Ev>)
+                else {
                     return;
                 };
                 if ev.agent != self.child_agent_id || ev.pid.is_some_and(|recorded| recorded != pid)
@@ -2241,7 +2245,7 @@ impl SubagentContext {
         let child_log = find_child_log(&self.logs(), &child_agent_id, pid, spawned_at);
         let result_read = read_child_result(&result_path);
         let result: Option<ChildResult> = match &result_read {
-            Ok(text) => match serde_json::from_str(text) {
+            Ok(text) => match serde_json::from_str::<ChildResult>(text) {
                 Ok(result) => Some(result),
                 Err(err) => {
                     self.background.log(format!(
@@ -2544,8 +2548,8 @@ impl SubagentContext {
         let full = match std::fs::read(&full_text_path) {
             Ok(b) => {
                 full_cut = b.len() > FULL_TEXT_CAP;
-                Some(String::from_utf8_lossy(&b[..b.len().min(FULL_TEXT_CAP)]).into_owned())
-                    .filter(|t| !t.trim().is_empty())
+                let text = String::from_utf8_lossy(&b[..b.len().min(FULL_TEXT_CAP)]);
+                Some(text.into_owned()).filter(|t| !t.trim().is_empty())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -3033,7 +3037,7 @@ pub(crate) fn spawn_with_retry(
 /// The last `STDERR_TAIL` bytes of the child's stderr log. chela#912: an unreadable log is
 /// named, never an empty tail that leaves `child exited 10: ` with no diagnostics.
 fn tail_of(path: &Path) -> String {
-    let read = || -> std::io::Result<Vec<u8>> {
+    let read = || -> std::io::Result<(Vec<u8>, bool)> {
         let mut file = std::fs::File::open(path)?;
         let len = file.metadata()?.len();
         if len > STDERR_TAIL {
@@ -3041,10 +3045,13 @@ fn tail_of(path: &Path) -> String {
         }
         let mut buf = Vec::new();
         file.take(STDERR_TAIL).read_to_end(&mut buf)?;
-        Ok(buf)
+        Ok((buf, len > STDERR_TAIL))
     };
     match read() {
-        Ok(buf) => String::from_utf8_lossy(&buf).trim().to_string(),
+        // chela#512: the child's stderr is a final output; the one child-output gate.
+        Ok((buf, cut)) => child_output(&String::from_utf8_lossy(&buf), cut, "child-stderr")
+            .trim()
+            .to_string(),
         Err(e) => format!("[stderr log unreadable: {e}]"),
     }
 }
@@ -3098,13 +3105,15 @@ fn fatal_error_with(path: &Path, lookback: Lookback, warn: &dyn Fn(String)) -> C
     let text = String::from_utf8_lossy(&buf);
     let (mut message, mut aligned_stop) = (None, None);
     for line in text.lines() {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        // chela#512: the log is a final output; every field is read gated (fail closed).
+        let Some(value) = ChildLine::parse(line.as_bytes(), "child-fatal") else {
             continue;
         };
+        let value = value.value();
         if aligned_stop != Some("credits_exhausted") {
-            aligned_stop = credit_stop_code(&value).or(aligned_stop);
+            aligned_stop = credit_stop_code(value).or(aligned_stop);
         }
-        if is_fatal_error(&value) {
+        if is_fatal_error(value) {
             if let Some(msg) = value.get("message").and_then(|v| v.as_str()) {
                 message = Some(msg.to_string());
             }
@@ -3134,7 +3143,7 @@ fn fatal_error_with(path: &Path, lookback: Lookback, warn: &dyn Fn(String)) -> C
         if !complete {
             return contains_fatal_mark(line).then_some("child_credit_status_unknown");
         }
-        credit_stop_code(&serde_json::from_slice(line).ok()?)
+        credit_stop_code(ChildLine::parse(line, "child-fatal")?.value())
     });
     // A `credits_exhausted` from either source wins; otherwise the aligned code, then the cut.
     let credit_stop = match cut_stop {
@@ -3313,6 +3322,7 @@ fn save_failure_line(path: &Path) -> Result<Option<String>, std::io::Error> {
             .strip_prefix("[chela] WARNING: ")
             .unwrap_or(l.trim())
     });
+    let line = line.map(|l| child_output(l, false, "child-stderr"));
     Ok(line.map(|l| {
         if l.len() <= SAVE_LINE_CAP {
             l.to_string()
@@ -4846,6 +4856,90 @@ pub(crate) mod tests {
         let got = fatal_error_message(&path).expect("read").expect("fatal");
         assert_eq!(got, "m".repeat(511));
         assert!(!got.contains('é') && !got.contains("skip"), "{got}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p51_stderr_tail_the_final_write_masked_is_withheld() {
+        let dir = scratch("p51-tail");
+        let path = dir.join("stderr.log");
+        // A Google key body the child's final write split from its `AIz` (taken into the
+        // Docker run): the parent's own scrub can no longer see the whole key.
+        let leak = "aFJznH5GglOt7NuCGCTr6iWDW-6D29M2q-jY";
+        std::fs::write(
+            &path,
+            format!("[chela] ERROR: [REDACTED:docker-token]\n{leak}\n"),
+        )
+        .expect("write");
+        assert_eq!(tail_of(&path), "[REDACTED:child-stderr]");
+        // The tail window starts inside the marker: still withheld.
+        let cap = usize::try_from(STDERR_TAIL).expect("cap");
+        let start = format!("-token]\n{leak}\n");
+        let window = format!("{start}{}\n", "z".repeat(cap - start.len() - 1));
+        let file = format!("{}[REDACTED:docker{window}", "x".repeat(4096));
+        std::fs::write(&path, file).expect("write");
+        let got = tail_of(&path);
+        assert_eq!(got, "[REDACTED:child-stderr]");
+        // The save-failure line is read through the same gate.
+        std::fs::write(
+            &path,
+            "[chela] WARNING: subagent full-text not saved to [REDACTED:square-token]x: no\n",
+        )
+        .expect("write");
+        assert_eq!(
+            save_failure_line(&path).expect("read").as_deref(),
+            Some("[REDACTED:child-stderr]")
+        );
+        // A tail without a marker is read as before.
+        std::fs::write(&path, "boom\n").expect("write");
+        assert_eq!(tail_of(&path), "boom");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#512 r592a2 M1: the result file and the full text are plain file writes, never a
+    /// `final_mask` sink, so a report that quotes a marker literal is read as on main.
+    #[test]
+    fn p51_result_and_full_text_quoting_a_marker_are_read_as_written() {
+        let quote = "see [REDACTED:docker-token] in scrub.rs";
+        let f = Fixture::new("p51-quote", &writes(quote));
+        let out = f.ctx().run_blocking("c", CALL).expect("ok");
+        assert!(out.ends_with(quote), "{out}");
+        let script = format!(
+            "{}
+echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
+            writes("short")
+        );
+        let f = Fixture::new("p51-quote-full", &script);
+        let out = f.ctx().run_blocking("c", CALL).expect("ok");
+        assert!(
+            out.contains("full: [REDACTED:square-token] quoted"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn p51_fatal_message_the_final_write_masked_is_withheld() {
+        let dir = scratch("p51-withheld");
+        let path = dir.join("events.jsonl");
+        let line = |message: &str| {
+            serde_json::json!({"type": "error", "fatal": true, "message": message}).to_string()
+        };
+        // The child's final write cut a registered value glued to a Docker token: the
+        // parent's own scrub can no longer see the whole value, so nothing of it is shown.
+        std::fs::write(&path, line("[REDACTED:docker-token]9LmZ2vPw\r4N") + "\n").expect("write");
+        let got = fatal_error_message(&path).expect("read").expect("fatal");
+        assert_eq!(got, "[REDACTED:child-fatal]");
+        std::fs::write(
+            &path,
+            line("Basic Z0CkFX8UfUb1v2m [REDACTED:square-token]. ") + "\n",
+        )
+        .expect("write");
+        let got = fatal_error_message(&path).expect("read").expect("fatal");
+        assert!(!got.contains("Z0Ck"), "{got}");
+        // A message without one is read as before.
+        std::fs::write(&path, line("boom [REDACTED:auth]") + "\n").expect("write");
+        let got = fatal_error_message(&path).expect("read").expect("fatal");
+        assert_eq!(got, "boom [REDACTED:auth]");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8651,6 +8745,24 @@ pub(crate) mod tests {
 
     /// B-S3: one write of three `tool_call` lines and a `message` is folded whole (main
     /// stopped at the first line): `(3, last name)`.
+    /// chela#512 r592a2: the progress scan reads the child's events log through `ChildLine`;
+    /// a tool name the final write masked is withheld whole.
+    #[test]
+    fn p51_progress_tool_name_the_final_write_masked_is_withheld() {
+        let dir = std::env::temp_dir().join(format!("chela-p51-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let log = dir.join("events-a-a-20261227T000000-78.jsonl");
+        let line = r#"{"agent":"a","type":"tool_call","name":"[REDACTED:square-token]SyAb"}"#;
+        std::fs::write(&log, format!("{line}\n")).expect("log");
+        let mut progress = Progress::new("a", std::time::SystemTime::now());
+        assert_eq!(
+            progress.advance(&dir, 78),
+            Some((1, Some("[REDACTED:child-output]".to_string())))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn progress_counts_every_tool_call_in_one_chunk() {
         let dir = std::env::temp_dir().join(format!("chela-759-progress-{}", std::process::id()));

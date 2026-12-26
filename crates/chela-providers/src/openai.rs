@@ -693,7 +693,7 @@ fn openai_chunks_to_events(chunks: Vec<OpenAIStreamChunk>) -> (Vec<AssistantEven
                 .and_then(|d| d.cached_tokens);
             let cached = raw.unwrap_or(0).min(u.prompt_tokens);
             if raw.is_some_and(|r| r > u.prompt_tokens) {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[chela] WARNING: provider cached_tokens {raw:?} > prompt_tokens {}; clamped",
                     u.prompt_tokens
                 );

@@ -90,7 +90,7 @@ thread_local! {
 fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
     if !supported {
         let _ = writeln!(
-            std::io::stderr(),
+            chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
             "[chela-supervise] ERROR: refused: process-tree supervision is unsupported on this OS"
         );
         return SuperviseOutcome {
@@ -116,7 +116,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
         .find(|a| RESERVED.contains(&a.as_str()))
     {
         let _ = writeln!(
-            std::io::stderr(),
+            chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
             "[supervise] passthrough may not carry reserved flag {flag}"
         );
         return SuperviseOutcome {
@@ -147,7 +147,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
         RunLog::open(&home.join("runs"), &run_id)
             .map_err(|e| {
                 let _ = writeln!(
-                    std::io::stderr(),
+                    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                     "[chela-supervise] WARNING: could not open run log: {e}"
                 );
             })
@@ -159,7 +159,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
         let conn = rusqlite::Connection::open(path)
             .map_err(|e| {
                 let _ = writeln!(
-                    std::io::stderr(),
+                    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                     "[chela-supervise] WARNING: could not open DB for run tracking: {e}"
                 );
             })
@@ -169,7 +169,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
         // calls init_db. Without this, INSERT INTO runs fails on fresh installs.
         if let Err(e) = chela_context::store::ensure_schema(&conn) {
             let _ = writeln!(
-                std::io::stderr(),
+                chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                 "[chela-supervise] WARNING: could not init DB schema, run tracking is disabled for this run: {e}"
             );
             return None;
@@ -189,7 +189,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
         if let Err(e) = std::fs::remove_file(&result_path) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 let _ = writeln!(
-                    std::io::stderr(),
+                    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                     "[chela-supervise] ERROR: could not clear the previous result {}: {e} — refusing to spawn link {chain_link}",
                     result_path.display()
                 );
@@ -239,7 +239,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
         }
 
         let _ = writeln!(
-            std::io::stderr(),
+            chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
             "[chela-supervise] spawning worker link={chain_link} result={}",
             result_path.display()
         );
@@ -257,7 +257,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
             Ok(s) => s,
             Err(e) => {
                 let _ = writeln!(
-                    std::io::stderr(),
+                    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                     "[chela-supervise] ERROR: failed to spawn worker: {e}"
                 );
                 finalize_run(
@@ -285,14 +285,14 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
                 #[cfg(not(unix))]
                 let sig = -1;
                 let _ = writeln!(
-                    std::io::stderr(),
+                    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                     "[chela-supervise] worker link={chain_link} KILLED BY SIGNAL {sig}"
                 );
                 128 + sig.max(0)
             }
         };
         let _ = writeln!(
-            std::io::stderr(),
+            chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
             "[chela-supervise] worker link={chain_link} exited with code={exit_code}"
         );
 
@@ -309,7 +309,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
             });
             if !result_present && exit_code != 0 {
                 let _ = writeln!(
-                    std::io::stderr(),
+                    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                     "[chela-supervise] ERROR: worker link={chain_link} exit={exit_code} but no result file at {}",
                     result_path.display()
                 );
@@ -327,7 +327,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
             let signal = exit_code - 128;
             if kill_recoveries >= MAX_KILL_RECOVERIES {
                 let _ = writeln!(
-                    std::io::stderr(),
+                    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                     "[chela-supervise] worker killed by signal {signal}, max recoveries ({MAX_KILL_RECOVERIES}) exceeded — aborting"
                 );
                 if let Some(ref mut log) = run_log {
@@ -351,7 +351,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
             }
 
             let _ = writeln!(
-                std::io::stderr(),
+                chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                 "[chela-supervise] worker killed by signal {signal}, attempting recovery ({}/{})",
                 kill_recoveries + 1,
                 MAX_KILL_RECOVERIES
@@ -369,7 +369,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
 
             if let Some(session_id) = recovered_session {
                 let _ = writeln!(
-                    std::io::stderr(),
+                    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                     "[chela-supervise] recovered session {session_id} — spawning --continue"
                 );
                 if let Some(ref mut log) = run_log {
@@ -387,7 +387,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
                         Ok(_) => false,
                         Err(e) => {
                             let _ = writeln!(
-                                std::io::stderr(),
+                                chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                                 "[chela-supervise] ERROR: budget check failed during kill-recovery, aborting (fail-closed): {e}"
                             );
                             true
@@ -413,7 +413,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
             }
 
             let _ = writeln!(
-                std::io::stderr(),
+                chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                 "[chela-supervise] no recoverable session found — aborting"
             );
             if let Some(ref mut log) = run_log {
@@ -461,7 +461,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
                 Ok(_) => false,
                 Err(e) => {
                     let _ = writeln!(
-                        std::io::stderr(),
+                        chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                         "[chela-supervise] ERROR: budget check failed, aborting run (fail-closed): {e}"
                     );
                     true
@@ -472,7 +472,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
         };
         if budget_exhausted {
             let _ = writeln!(
-                std::io::stderr(),
+                chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                 "[chela-supervise] run budget exhausted after link={chain_link}"
             );
             finalize_run(
@@ -492,7 +492,7 @@ fn run_supervise_if(supported: bool, args: SuperviseArgs) -> SuperviseOutcome {
             Some(id) => id,
             None => {
                 let _ = writeln!(
-                    std::io::stderr(),
+                    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                     "[chela-supervise] ERROR: exit=5 but could not read session_id from {}",
                     result_path.display()
                 );
