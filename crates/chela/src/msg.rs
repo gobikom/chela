@@ -136,7 +136,10 @@ impl MsgOptions {
 /// Operator entry: the default store, the canonical cwd (the `chela tasks` rule), the sender
 /// default (`$CHELA_AGENT_ID`, else `operator`), registered secrets when loadable.
 pub fn run(options: MsgOptions) -> ExitCode {
-    let (path, mut err) = (SessionStore::default_path(), std::io::stderr());
+    let (path, mut err) = (
+        SessionStore::default_path(),
+        chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+    );
     let r = crate::sessions::load_session_redactor(crate::sessions::SecretsUser::Msg, &mut err);
     let dir = std::env::current_dir();
     let cwd = match resolve_cwd(dir, &options) {
@@ -148,7 +151,10 @@ pub fn run(options: MsgOptions) -> ExitCode {
     };
     let from = std::env::var("CHELA_AGENT_ID").unwrap_or_default();
     let from = default_sender(&from);
-    let (mut stdin, mut stdout) = (std::io::stdin(), std::io::stdout());
+    let (mut stdin, mut stdout) = (
+        std::io::stdin(),
+        chela_transport::scrub::FinalMaskWriter::new(std::io::stdout()),
+    );
     let io = (&mut stdin as &mut dyn Read, &mut stdout as &mut dyn Write);
     run_with(&options, &path, cwd.as_ref(), from, &r, io, &mut err)
 }

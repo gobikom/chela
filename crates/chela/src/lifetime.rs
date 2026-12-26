@@ -30,7 +30,7 @@ fn forced_sweep() {
 /// Writes `lines` to stderr in one write; a failed write is dropped (never a panic).
 fn write_lines(lines: Vec<String>) {
     let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
-    let _ = io::stderr().write_all(text.as_bytes());
+    let _ = io::stderr().write_all(chela_transport::scrub::final_mask(&text).as_bytes());
 }
 
 /// Runs `write(lines)` on a detached thread and waits at most `wait` for it: at a forced
@@ -106,7 +106,7 @@ impl Lifetime {
             .spawn(move || {
                 if request.recv().is_ok() {
                     let _ = writeln!(
-                        io::stderr(),
+                        chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                         "[proactive] max-wall grace expired; forcing parent exit"
                     );
                     let _ = ack.send(());

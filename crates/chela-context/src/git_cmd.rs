@@ -126,7 +126,7 @@ pub fn attr_source_supported() -> bool {
                 None => "git not found on PATH".to_string(),
                 Some((a, b)) => format!("git {a}.{b} lacks --attr-source (needs 2.40+)"),
             };
-            eprintln!("[git] WARNING: {why}: git status/diff context is DISABLED in agent-writable checkouts rather than run unhardened (chela#418)");
+            chela_transport::feprintln!("[git] WARNING: {why}: git status/diff context is DISABLED in agent-writable checkouts rather than run unhardened (chela#418)");
         }
         ok
     })

@@ -149,9 +149,12 @@ impl McpDiagnostics {
         if best_effort {
             // A drop may run while unwinding: never panic on a write error.
             use std::io::Write as _;
-            let _ = writeln!(std::io::stderr(), "{args}");
+            let _ = writeln!(
+                chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+                "{args}"
+            );
         } else {
-            eprintln!("{args}");
+            chela_transport::feprintln!("{args}");
         }
     }
 }

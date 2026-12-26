@@ -378,7 +378,7 @@ impl WorkerResult {
         // NotFound is the common case: the open itself failed and nothing was ever created.
         let remove_own = |p: &Path| match std::fs::remove_file(p) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[chela] WARNING: leaked tmp result file {}: {e}",
                     p.display()
                 );
