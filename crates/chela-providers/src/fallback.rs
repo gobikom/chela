@@ -89,11 +89,12 @@ fn push_note(notes: &Option<Arc<Mutex<Vec<String>>>>, line: String) {
 
 /// chela#1378 fix r1 (F4): apply the optional registered-secret display redactor to a
 /// retry diagnostic before it reaches stderr (and the test capture).
+/// chela#512: the Square/Docker masks join on the finished line (see [`one_line`]).
 fn apply_redact(redact: &Option<DisplayRedactor>, line: String) -> String {
-    match redact {
+    chela_transport::scrub::with_token_shapes(|| match redact {
         Some(redact) => redact(&line),
         None => line,
-    }
+    })
 }
 
 fn one_line(text: &impl std::fmt::Display) -> String {
@@ -103,6 +104,13 @@ fn one_line(text: &impl std::fmt::Display) -> String {
         "" => "<unprintable error text>".to_string(),
         _ => line,
     }
+}
+
+/// [`one_line`] for a line that a display redactor or a scrub reads again (a retry note, an
+/// error's text): no chela#512 Square/Docker mask, so no later rule reads one; the last
+/// stage adds them on its finished line ([`apply_redact`], the error line).
+fn chained_line(text: &impl std::fmt::Display) -> String {
+    chela_transport::scrub::without_token_shapes(|| one_line(text))
 }
 
 /// Total attempts per model per `stream()` call: 3 attempts = 2 sleeps.
@@ -810,7 +818,7 @@ impl FallbackApiClient {
                         calls,
                         spent.as_secs(),
                         budget.as_secs(),
-                        &one_line($error),
+                        &chained_line($error),
                     ));
                 }
                 self.sleeper.sleep(wait.as_millis() as u64);
@@ -886,7 +894,7 @@ impl FallbackApiClient {
                 Err(error) => error,
             };
             spent += self.clock.now().saturating_duration_since(attempt_started);
-            last_error = Some(one_line(&error));
+            last_error = Some(chained_line(&error));
             if matches!(
                 error.kind(),
                 "paid_budget_exhausted"
@@ -922,7 +930,7 @@ impl FallbackApiClient {
                         format!(
                             "[chela] auth failed on {name} ({}) — retrying same model in {secs}s \
                              ({auth_retry}/{})",
-                            one_line(&error),
+                            chained_line(&error),
                             self.auth_backoff_secs.len()
                         ),
                     ),
@@ -1006,7 +1014,7 @@ impl FallbackApiClient {
                                 "[chela] rate limited on {provider}/{name} ({error}) — retry \
                                  {rate_limit_retries}/{max} in {secs}s ({source})",
                                 provider = provider_name_for_model(&name),
-                                error = one_line(&error),
+                                error = chained_line(&error),
                                 max = self.rate_limit_max_retries,
                                 secs = wait.as_secs(),
                             ),

@@ -374,9 +374,13 @@ impl SyntheticText {
     /// phrase when nothing printable is left — never an empty name.
     fn describe(&self) -> String {
         // Addendum E: scrubbed whole, before the tail cut, so no token prefix survives.
-        let kept: Vec<char> = chela_transport::scrub::scrub_one_line(&self.text)
-            .chars()
-            .collect();
+        // chela#512: this is an error's text, scrubbed again where it is shown; no Square/Docker
+        // mask is added here, so no later rule reads one (the last scrub adds them).
+        let kept: Vec<char> = chela_transport::scrub::without_token_shapes(|| {
+            chela_transport::scrub::scrub_one_line(&self.text)
+        })
+        .chars()
+        .collect();
         let tail: String = kept[kept.len().saturating_sub(SYNTHETIC_TAIL_CHARS)..]
             .iter()
             .collect();

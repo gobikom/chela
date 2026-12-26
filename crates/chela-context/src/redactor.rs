@@ -5258,7 +5258,9 @@ mod utf16_scan_tests {
 #[cfg(test)]
 mod p44_tests {
     use super::*;
-    use chela_transport::scrub::without_extras;
+    use chela_transport::scrub::{
+        scrub_one_line, with_token_shapes, without_extras, without_token_shapes,
+    };
 
     const J18: &str = "JJJJJJJJJJJJJJJJJJ";
     const K20: &str = "KKKKKKKKKKKKKKKKKKKK";
@@ -5448,10 +5450,11 @@ mod p44_tests {
         }
     }
 
-    /// chela#512: a Square or Docker token in a skill description after an author-typed open
-    /// `[REDACTED:` is masked by every display sink.
+    /// chela#512 (PR #573 review r573b2 N1): the display redactor's sinks add no Square or
+    /// Docker mask, as their output is often read again by a scrub (the provider error line
+    /// reads `redact_for_display`'s). The scrub after it masks the token on its finished line.
     #[test]
-    fn p44_square_and_docker_tokens_are_masked_by_every_sink() {
+    fn p44_square_and_docker_tokens_are_masked_after_the_display_redactor() {
         let r = SecretRedactor::new(&HashMap::new());
         for key in [
             "sq0atp-Zq7vK9mP2xT-ab_cdefghij",
@@ -5461,10 +5464,126 @@ mod p44_tests {
             for text in [format!("desc [REDACTED: {key} end"), format!("w{key}")] {
                 for sink in Sink::ALL {
                     let out = r.run(sink, &text);
-                    assert!(!out.contains("Zq7vK9"), "{sink:?} {text:?}: {out:?}");
+                    assert!(!out.contains("-token]"), "{sink:?} {text:?}: {out:?}");
+                    let line = scrub_one_line(&out);
+                    assert!(!line.contains("Zq7vK9"), "{sink:?} {text:?}: {line:?}");
                 }
             }
         }
+    }
+
+    /// The provider error line as `render_error` builds it: the display redactor, then the
+    /// error-line scrub (else the one-line scrub) on its output.
+    fn p44_render_error(r: &SecretRedactor, line: &str) -> String {
+        let redact = |text: &str| r.redact_for_display(text);
+        let message = redact(line);
+        chela_transport::scrub::error_message_line(&message, &redact)
+            .unwrap_or_else(|| scrub_one_line(&message))
+    }
+
+    /// PR #573 review r573b2 N1 (the reviewer's strings): a Square or Docker token before a
+    /// key no longer changes what the error-line scrub reads, so the key's value, a Bearer
+    /// value and a registered value split by NUL stay masked, in the shortened line and the
+    /// whole one.
+    #[test]
+    fn p44_render_error_masks_the_value_after_a_square_or_docker_token() {
+        let r = SecretRedactor::new(&HashMap::from([(
+            "DB_PASS".to_string(),
+            "h0rse-Battery9".to_string(),
+        )]));
+        let sq = "sq0csp-SOu1y6QMqRNwXEfJ047Jto\u{85}";
+        for (message, hidden) in [
+            (
+                format!("{sq}api_key: Zq7vK9mP2xTqWW\nsecret:\n"),
+                "Zq7vK9mP2xTqWW",
+            ),
+            (
+                format!("{sq}auth: Bearer h\0rse-Battery9\nsecret:\n"),
+                "rse-Battery9",
+            ),
+            (
+                "dckr_pat_FTp3Ay4tY_3lgR0cjPc6k\u{85}token: Zq7vK9mP2xTqWW\npassword:\n".into(),
+                "Zq7vK9mP2xTqWW",
+            ),
+            (
+                format!("{sq}Authorization:\t\u{1b}PjgNlz\0719vccEflPxq\nsecret:\n"),
+                "719vccEflPxq",
+            ),
+        ] {
+            let message = serde_json::to_string(&message).expect("json");
+            for body in [
+                format!(r#"{{"error":{{"type":"invalid_request","message":{message}}}}}"#),
+                format!(r#"{{"type":"invalid_request","message":{message}}}"#),
+            ] {
+                let line = format!("openai returned 400 Bad Request: {body}");
+                for out in [
+                    p44_render_error(&r, &line),
+                    scrub_one_line(&r.redact_for_display(&line)),
+                ] {
+                    let bare: String = out.chars().filter(|c| !c.is_control()).collect();
+                    assert!(!bare.contains(hidden), "{line:?}: {out:?}");
+                }
+            }
+        }
+    }
+
+    /// PR #573 review r573b2 N1: over seeded provider error lines with Square and Docker
+    /// tokens (keys glued after them, joiners, escapes, a NUL-split registered value), the
+    /// whole `render_error` chain is the chain without the token masks, with those masks
+    /// added on its finished line only: it shows nothing the chain without them hides.
+    #[test]
+    fn p44_render_error_adds_the_token_masks_at_the_end() {
+        let r = SecretRedactor::new(&HashMap::from([(
+            "DB_PASS".to_string(),
+            "h0rse-Battery9".to_string(),
+        )]));
+        let tokens = [
+            "sq0csp-SOu1y6QMqRNwXEfJ047Jto",
+            "sq0atp-Zq7vK9mP2xT-ab_cdefghij",
+            "dckr_pat_FTp3Ay4tY_3lgR0cjPc6k",
+            "sq0atp-short",
+        ];
+        let joins = [
+            "\u{85}", "\n", " ", "", "\u{200d}", "\u{1b}", "\0", "\r", "|",
+        ];
+        let keys = [
+            "api_key: ",
+            "auth: Bearer ",
+            "token=",
+            "Authorization:\t",
+            "password: |\n  ",
+            "private_key:\t",
+            "secret:\n",
+            "x ",
+        ];
+        let values = ["Zq7vK9mP2xTqWW", "h\0rse-Battery9", "h0rse-Battery9", "ok"];
+        let mut seed = 0x5eed_573b_u64;
+        let mut pick = |n: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).expect("31 bits") % n
+        };
+        let mut masked = 0;
+        for _ in 0..400 {
+            let mut message = String::new();
+            for _ in 0..1 + pick(3) {
+                message.push_str(tokens[pick(tokens.len())]);
+                message.push_str(joins[pick(joins.len())]);
+                message.push_str(keys[pick(keys.len())]);
+                message.push_str(values[pick(values.len())]);
+                message.push_str(joins[pick(joins.len())]);
+            }
+            let message = serde_json::to_string(&message).expect("json");
+            let line = format!(
+                r#"openai returned 400 Bad Request: {{"error":{{"type":"invalid_request","message":{message}}}}}"#
+            );
+            let out = p44_render_error(&r, &line);
+            let off = without_token_shapes(|| p44_render_error(&r, &line));
+            assert_eq!(out, with_token_shapes(|| off.clone()), "{line:?}");
+            masked += usize::from(out != off);
+        }
+        assert!(masked > 40, "{masked}");
     }
 
     /// PR #573 review (r573a Mb/R4, r573b MX4): when the two fold choices differ, the one that
