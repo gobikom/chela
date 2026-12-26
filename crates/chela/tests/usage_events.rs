@@ -2328,9 +2328,6 @@ fn process_start_bash_is_off_for_a_child_of_an_attended_parent_with_an_override(
     }
 }
 
-/// chela#466: text from definition files, on the wire of a one-shot run. A name with a key shape
-/// (the same patterns as for a description) is not listed; a description is one clean line, redacted
-/// and at most 200 characters; no definition file path or body.
 /// chela#45: a name on `disabled_skills` in config.json is gone from the `process_start` skill
 /// list, and the count no longer includes it.
 #[test]
@@ -2376,6 +2373,9 @@ fn process_start_omits_a_disabled_skill() {
     assert_eq!(start["skill_count"], 1, "{wire}");
 }
 
+/// chela#466: text from definition files, on the wire of a one-shot run. A name with a key shape
+/// (the same patterns as for a description) is not listed; a description is one clean line, redacted
+/// and at most 200 characters; no definition file path or body.
 #[test]
 fn process_start_names_and_descriptions_are_redacted_on_the_wire() {
     const KEY_SHAPED: &str = "sk-ant-api03-Q7wZk2LmN8pRt4VxY6bC1dF3gH5jK9sA0eU2iO4";

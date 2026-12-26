@@ -76,12 +76,19 @@ impl SkillRegistry {
     /// parent directories outside the workspace.
     #[must_use]
     pub fn discover(cwd: &Path) -> Self {
+        Self::discover_with(cwd, &mut |line| eprintln!("{line}"))
+    }
+
+    /// [`Self::discover`] with each unreadable-path warning handed to `warn` instead of stderr
+    /// (chela#45: `chela skills` prints no path).
+    #[must_use]
+    pub fn discover_with(cwd: &Path, warn: &mut dyn FnMut(String)) -> Self {
         let mut skills = HashMap::new();
         let root = find_project_root(cwd);
         let mut dir = Some(cwd as &Path);
         let mut depth = 0;
         while let Some(current) = dir {
-            discover_in_dir(current, &mut skills, &root, depth);
+            discover_in_dir(current, &mut skills, &root, depth, warn);
             depth += 1;
             if current == root {
                 break;
@@ -215,6 +222,7 @@ fn discover_in_dir(
     skills: &mut HashMap<String, SkillDef>,
     root: &Path,
     dir_depth: usize,
+    warn: &mut dyn FnMut(String),
 ) {
     // 1. .claude/commands/*.md — flat skills
     let commands_dir = dir.join(".claude").join("commands");
@@ -227,7 +235,7 @@ fn discover_in_dir(
                         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                             let name = stem.to_string();
                             skills.entry(name.clone()).or_insert_with(|| {
-                                let fm = read_frontmatter(&path);
+                                let fm = read_frontmatter(&path, warn);
                                 SkillDef {
                                     name,
                                     description: fm.description,
@@ -257,7 +265,7 @@ fn discover_in_dir(
                                         {
                                             let name = format!("{ns}:{stem}");
                                             skills.entry(name.clone()).or_insert_with(|| {
-                                                let fm = read_frontmatter(&sub_path);
+                                                let fm = read_frontmatter(&sub_path, warn);
                                                 SkillDef {
                                                     name,
                                                     description: fm.description,
@@ -272,14 +280,14 @@ fn discover_in_dir(
                                 }
                             }
                             Err(e) => {
-                                eprintln!("{}", unreadable(&path, &format!(": {e}")));
+                                warn(unreadable(&path, &format!(": {e}")));
                             }
                         }
                     }
                 }
             }
             Err(e) => {
-                eprintln!("{}", unreadable(&commands_dir, &format!(": {e}")));
+                warn(unreadable(&commands_dir, &format!(": {e}")));
             }
         }
     }
@@ -297,7 +305,7 @@ fn discover_in_dir(
                             if let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) {
                                 let name = dir_name.to_string();
                                 skills.entry(name.clone()).or_insert_with(|| {
-                                    let fm = read_frontmatter(&skill_file);
+                                    let fm = read_frontmatter(&skill_file, warn);
                                     SkillDef {
                                         name,
                                         description: fm.description,
@@ -313,7 +321,7 @@ fn discover_in_dir(
                 }
             }
             Err(e) => {
-                eprintln!("{}", unreadable(&skills_dir, &format!(": {e}")));
+                warn(unreadable(&skills_dir, &format!(": {e}")));
             }
         }
     }
@@ -342,14 +350,14 @@ struct SkillFrontmatter {
     argument_hint: Option<String>,
 }
 
-fn read_frontmatter(path: &Path) -> SkillFrontmatter {
+fn read_frontmatter(path: &Path, warn: &mut dyn FnMut(String)) -> SkillFrontmatter {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!(
-                "{}",
-                unreadable(path, &format!(" for description ({e}); using default"))
-            );
+            warn(unreadable(
+                path,
+                &format!(" for description ({e}); using default"),
+            ));
             return SkillFrontmatter {
                 description: "A skill command.".to_string(),
                 argument_hint: None,
@@ -489,6 +497,26 @@ mod tests {
         assert_eq!(registry.skill_names(), ["keep", "near"]);
         assert_eq!(registry.listing().0, 2);
         assert!(registry.summaries().iter().all(|(name, _)| name != "gone"));
+    }
+
+    /// chela#45: `discover_with` hands each unreadable-path warning to the caller, and only there.
+    #[cfg(unix)]
+    #[test]
+    fn discover_with_reports_unreadable_dirs_to_the_callback() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("warn");
+        let commands = dir.join(".claude/commands");
+        fs::create_dir_all(&commands).unwrap();
+        fs::set_permissions(&commands, fs::Permissions::from_mode(0o000)).unwrap();
+        // Running as root reads the directory anyway: nothing to warn about.
+        let readable = fs::read_dir(&commands).is_ok();
+        let mut warnings = Vec::new();
+        let _ = SkillRegistry::discover_with(&dir, &mut |w| warnings.push(w));
+        fs::set_permissions(&commands, fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable {
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].starts_with("[skills] warning: could not read "));
+        }
     }
 
     #[test]

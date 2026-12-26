@@ -1,5 +1,5 @@
-# chela#45 PR1 (Refs #45): `chela skills list|enable|disable --json` and the config.json `disabled_skills` key. chela-kernel: the disabled_skills field, parse and accessor (config.rs), valid_skill_name, SkillDef::dir_depth and SkillRegistry::without/is_disabled (skills.rs). chela-tools: the `skill disabled` refusal before the built-in fallback in prepare_builtin_skill. chela: the new skills_cli.rs, the shared edit_config split out of mcp_cli::edit_in, and the Cli::Skills parse/dispatch/help and resolve_tools wiring in main.rs. Measured with scripts/loc-gate.sh on base a8eb5a94 vs this change: chela-kernel 22393 to 22459, chela-tools 27975 to 27983, chela 28574 to 28820.
+# chela#45 PR1 (Refs #45): `chela skills list|enable|disable --json` and the config.json `disabled_skills` key. chela-kernel: the disabled_skills field, parse and accessor (config.rs), valid_skill_name, SkillDef::dir_depth and SkillRegistry::without/is_disabled (skills.rs). chela-tools: the `skill disabled` refusal before the built-in fallback in prepare_builtin_skill. chela: the new skills_cli.rs, the shared edit_config split out of mcp_cli::edit_in, and the Cli::Skills parse/dispatch/help and resolve_tools wiring in main.rs. Measured with scripts/loc-gate.sh on base a8eb5a94 vs this change: chela-kernel 22393 to 22466, chela-tools 27975 to 27983, chela 28574 to 28822. Review r1: SkillRegistry::discover_with (warnings to a callback), attach_skill_registry (registry always reaches the tool), the built-in enable cleanup and the too_many/usage refusals.
 [budgets]
-chela-kernel = 66
+chela-kernel = 73
 chela-tools = 8
-chela = 246
+chela = 248

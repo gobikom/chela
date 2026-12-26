@@ -2,7 +2,7 @@
 //! `disabled_skills` key of config.json. Skill files are never edited. Every failure is one
 //! fixed stderr line (and `{"ok":false,"error":CODE}` with `--json`): never a path, a
 //! description or skill text.
-use crate::mcp_cli::{edit_config, read_config};
+use crate::mcp_cli::{edit_config, read_config, CHANGED, LOCKED};
 use chela_kernel::config::default_home;
 use chela_kernel::{skills::valid_skill_name, SkillRegistry, BUILTIN_NAMES};
 use serde_json::{json, Value};
@@ -41,40 +41,24 @@ fn command(args: &[&str]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Maps the config editor's failure to a code: a rejected document is `invalid_config`.
+/// Maps the config editor's failure to a code: a rejected document is `invalid_config`; the
+/// mutation's own refusals (code 1) name themselves.
 fn classify((code, message): (u8, String)) -> Failure {
     match (code, message.as_str()) {
+        (1, "not_toggleable") => (1, "not_toggleable"),
+        (1, "too_many") => (1, "too_many"),
         (1, _) => (1, "not_found"),
         (2, _) => (3, "invalid_config"),
-        (_, m) if m.starts_with("config.json is locked") => (3, "config_locked"),
-        (_, m) if m.starts_with("config.json changed during edit") => (3, "config_changed"),
+        (_, LOCKED) => (3, "config_locked"),
+        (_, CHANGED) => (3, "config_changed"),
         _ => (3, "io_error"),
     }
 }
 
 fn discover() -> Result<SkillRegistry, Failure> {
     let cwd = std::env::current_dir().map_err(|_| (3, "cwd_unresolved"))?;
-    // Discovery warns about an unreadable path on stderr; this command never prints a path.
-    // SAFETY: dup/dup2/close on descriptor 2 and descriptors this function opened and closes.
-    let (saved, null) = unsafe {
-        (
-            libc::dup(2),
-            libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY),
-        )
-    };
-    if saved >= 0 && null >= 0 {
-        unsafe { libc::dup2(null, 2) };
-    }
-    let registry = SkillRegistry::discover(&cwd);
-    for fd in [saved, null] {
-        if fd >= 0 {
-            if fd == saved {
-                unsafe { libc::dup2(saved, 2) };
-            }
-            unsafe { libc::close(fd) };
-        }
-    }
-    Ok(registry)
+    // Discovery warns about an unreadable path; this command never prints a path.
+    Ok(SkillRegistry::discover_with(&cwd, &mut |_| {}))
 }
 
 fn list(as_json: bool) -> Result<(), Failure> {
@@ -105,7 +89,10 @@ fn list(as_json: bool) -> Result<(), Failure> {
     let truncated = skills.len() > crate::START_SKILLS_MAX;
     skills.truncate(crate::START_SKILLS_MAX);
     let mut unknown = Vec::new();
-    for name in disabled.iter().filter(|n| registry.get(n).is_none()) {
+    for name in disabled
+        .iter()
+        .filter(|n| registry.get(n).is_none() && !BUILTIN_NAMES.contains(&n.as_str()))
+    {
         if crate::start_name(&redactor, name) {
             unknown.push(name.as_str());
         } else {
@@ -159,14 +146,19 @@ fn redactor() -> chela_context::redactor::SecretRedactor {
 }
 
 fn toggle(name: &str, enable: bool, as_json: bool) -> Result<(), Failure> {
+    if name.starts_with('-') {
+        return Err((2, "usage"));
+    }
     if !valid_skill_name(name) || !crate::start_name(&redactor(), name) {
         return Err((2, "invalid_name"));
     }
-    if BUILTIN_NAMES.contains(&name) {
+    // A built-in is never switched off here; a stale entry for one (a hand edit) can be cleaned.
+    let builtin = BUILTIN_NAMES.contains(&name);
+    if builtin && !enable {
         return Err((1, "not_toggleable"));
     }
     let home = default_home().map_err(|_| (3, "home_unresolved"))?;
-    let found = discover()?.get(name).is_some();
+    let found = !builtin && discover()?.get(name).is_some();
     if !enable && !found {
         return Err((1, "not_found"));
     }
@@ -182,13 +174,15 @@ fn toggle(name: &str, enable: bool, as_json: bool) -> Result<(), Failure> {
         };
         let changed = if enable {
             if !names.remove(name) {
-                return if found {
-                    Ok(false)
-                } else {
-                    Err((1, String::new()))
+                return match (builtin, found) {
+                    (true, _) => Err((1, "not_toggleable".into())),
+                    (_, true) => Ok(false),
+                    _ => Err((1, String::new())),
                 };
             }
             true
+        } else if names.len() >= 256 && !names.contains(name) {
+            return Err((1, "too_many".into()));
         } else {
             names.insert(name.to_owned())
         };
@@ -209,4 +203,38 @@ fn toggle(name: &str, enable: bool, as_json: bool) -> Result<(), Failure> {
         println!("{} {name}", if enable { "enabled" } else { "disabled" });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_failures_map_to_codes() {
+        let failure = |code, message: &str| classify((code, message.to_string()));
+        assert_eq!(failure(3, LOCKED), (3, "config_locked"));
+        assert_eq!(failure(3, CHANGED), (3, "config_changed"));
+        assert_eq!(failure(3, "config.json: cannot sync: x"), (3, "io_error"));
+        assert_eq!(
+            failure(2, "config.json: invalid JSON"),
+            (3, "invalid_config")
+        );
+        assert_eq!(failure(1, ""), (1, "not_found"));
+        assert_eq!(failure(1, "too_many"), (1, "too_many"));
+    }
+
+    /// The real editor's own message for a swap between read and commit reaches `config_changed`.
+    #[test]
+    fn a_config_swapped_during_the_edit_is_config_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, b"{}").unwrap();
+        let swap = || std::fs::write(&path, b"{\"other\":1}").unwrap();
+        let failure = crate::mcp_cli::edit_config_hooked(dir.path(), true, swap, |object| {
+            object.insert("disabled_skills".into(), json!(["a"]));
+            Ok(true)
+        })
+        .unwrap_err();
+        assert_eq!(classify(failure), (3, "config_changed"));
+    }
 }

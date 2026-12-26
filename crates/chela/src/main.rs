@@ -129,7 +129,7 @@ USAGE:
     chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
     chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
     chela --self-test [--model ID] [--json]  # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr; --json adds one JSON line on stdout)
-    chela mcp list|add|remove|check|enable|disable|test\n    chela skills list|enable|disable NAME [--json]  # per-name switch kept in config.json `disabled_skills` (older chela ignores it); skill files are never edited\n    chela help [topic]        # a short page, or one section: commands options auth tools exit-codes login-json all
+    chela mcp list|add|remove|check|enable|disable|test\n    chela skills list|enable|disable NAME [--json]  # per-name switch kept in config.json `disabled_skills` (global; older chela ignores it); skill files are never edited; a skill whose name `list` hides cannot be toggled\n    chela help [topic]        # a short page, or one section: commands options auth tools exit-codes login-json all
     chela doctor              # check sign-in, model and config (read-only; exit 0 = ready, 1 = not ready)
     chela --help | --version
 
@@ -4955,6 +4955,15 @@ struct ResolvedTools {
     allowed: BTreeSet<String>,
 }
 
+/// chela#45: the registry always reaches the tool, even with nothing left in it: its disabled
+/// set is what stops a built-in answering for a disabled name.
+fn attach_skill_registry(
+    executor: chela_tools::ChelaToolExecutor,
+    registry: SkillRegistry,
+) -> chela_tools::ChelaToolExecutor {
+    executor.with_skill_registry(registry)
+}
+
 #[rustfmt::skip] // compact: chela crate LOC budget
 fn resolve_tools(
     options: &CommonOptions,
@@ -7284,12 +7293,9 @@ fn build_runtime_with_emitter(
                 .map(|def| (name.to_string(), def.file_path.clone()))
         })
         .collect();
-    // Attach skill registry to the executor (chela#187).
-    let executor = if !skill_registry.is_empty() {
-        executor.with_skill_registry(skill_registry)
-    } else {
-        executor
-    };
+    // Attach skill registry to the executor (chela#187), always: its disabled set must reach the
+    // tool even when every skill is disabled (chela#45), or a built-in would answer for the name.
+    let executor = attach_skill_registry(executor, skill_registry);
     // chela#309/#310: agent YAML directory for agent_list enrichment and
     // agent_send id→session resolution. CHELA_AGENTS_DIR overrides the
     // soul-orchestra default. A MISSING dir is the safe degradation, not an
@@ -13840,6 +13846,34 @@ mod tests {
             timeout_secs: 5,
             fail_mode: None,
         }
+    }
+
+    /// chela#45: the project's only skill is disabled, so the registry is empty; the skill tool
+    /// must still refuse its name (and its built-in alias) instead of serving the built-in.
+    #[test]
+    fn disabled_only_skill_is_refused_not_served_by_the_builtin() {
+        use chela_kernel::ToolExecutor as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let commands = dir.path().join(".claude/commands/prp-core");
+        std::fs::create_dir_all(&commands).expect("mkdir");
+        std::fs::write(dir.path().join(".git"), "gitdir: x\n").expect("git marker");
+        std::fs::write(commands.join("prp-plan.md"), "FS PLAN").expect("skill");
+        let off = std::collections::BTreeSet::from(["prp-core:prp-plan".to_string()]);
+        let registry = chela_kernel::SkillRegistry::discover(dir.path()).without(&off);
+        assert!(registry.is_empty());
+        let mut executor =
+            super::attach_skill_registry(chela_tools::ChelaToolExecutor::new(), registry);
+        let error = executor
+            .execute_call("c1", "skill", r#"{"skill":"prp-core:prp-plan"}"#)
+            .expect_err("a disabled skill is refused");
+        assert!(
+            error
+                .to_string()
+                .contains("skill disabled: prp-core:prp-plan"),
+            "{error}"
+        );
+        let plan = executor.execute_call("c2", "skill", r#"{"skill":"plan"}"#);
+        assert!(plan.is_ok(), "an enabled built-in still resolves");
     }
 
     #[test]

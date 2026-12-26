@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "Usage: chela mcp list [--json [--show-paths]] | add NAME [options] | remove NAME | check | enable NAME [--json] | disable NAME [--json] | test NAME [--json]\nadd file identity: --auth-token-file-id DEV:INO (with --auth-token-file) and --env-file-id DEV:INO (with --env-file), decimal st_dev:st_ino; every path component is opened without following symlinks and a non-regular file or an identity mismatch is refused (exit 2)";
 type Failure = (u8, String);
+/// The two messages `chela skills` maps to `config_locked` and `config_changed` (chela#45).
+pub(crate) const LOCKED: &str = "config.json is locked";
+pub(crate) const CHANGED: &str = "config.json changed during edit, nothing written";
 
 fn usage(message: &str) -> Failure {
     (2, message.into())
@@ -832,7 +835,7 @@ pub(crate) fn edit_config(
     edit_config_hooked(home, true, || {}, mutate)
 }
 
-fn edit_config_hooked(
+pub(crate) fn edit_config_hooked(
     home: &Path,
     create_home: bool,
     before_compare: impl FnOnce(),
@@ -877,7 +880,7 @@ fn edit_config_hooked(
     before_compare();
     let now = snapshot(&path).map_err(|(_, e)| failed("re-verify before commit", e))?;
     if now.map(|s| s.stamp) != old.map(|s| s.stamp) {
-        return Err((3, "config.json changed during edit, nothing written".into()));
+        return Err((3, CHANGED.into()));
     }
     temp.persist(path)
         .map_err(|e| failed("rename temporary file", e.error))?;
@@ -922,7 +925,7 @@ fn lock(home: &Path) -> Result<File, Failure> {
             Err(std::fs::TryLockError::WouldBlock) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return Err((3, "config.json is locked".into()));
+                    return Err((3, LOCKED.into()));
                 }
                 std::thread::sleep(left.min(Duration::from_millis(25)));
             }
@@ -1052,7 +1055,7 @@ mod tests {
             || {},
         )
         .unwrap_err();
-        assert_eq!(error, (3, "config.json is locked".into()));
+        assert_eq!(error, (3, LOCKED.into()));
         assert!(start.elapsed() >= Duration::from_secs(5));
         assert_eq!(fs::read_dir(home).unwrap().count(), 1);
     }
