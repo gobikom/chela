@@ -408,8 +408,9 @@ AFTER_PR_CODE_OK = {
     "LOC baselines drift check (advisory, chela#574)": "advisory; ci/test-local-gates.sh reads it after the gate-dependency self-test",
 }
 # Kept identical to BUILD_TOOL in ci/test-vendor-ordering-redproof.sh.
-# A tool name not glued to a word, `.` or `-` on either side, so a `/` before it (a path) still counts.
-BUILD_TOOL = re.compile(r"(?<![\w.-])(?:cargo(?:-[\w-]+)?|rustc|rustdoc|rustup|clippy-driver|g?make)(?![\w.-])"
+# A tool name not glued to a word, `.` or `-` before it (so a `/`, a path, still counts) or to a word or `-`
+# after it (so `cargo.exe` counts, as it did before #164 r550).
+BUILD_TOOL = re.compile(r"(?<![\w.-])(?:cargo(?:-[\w-]+)?|rustc|rustdoc|rustup|clippy-driver|g?make)(?![\w-])"
                         r"|\$\{?(?:CARGO|RUSTC|MAKE)\b")
 # Whole lines, from the toolchain step: built-in version flags no alias can replace, and string literals.
 PRE_TOOL_OK = {"cargo --version", "got=$(rustc --version)", 'want="rustc $pin "',
@@ -2544,6 +2545,8 @@ for n, (label, use) in enumerate(((CD, "actions-rs/cargo@" + "0" * 40),
                                   ("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "actions/checkout@" + "2" * 40))):
     mutate(f"M{370 + n} a `uses:` on the PRE_BOUNDARY step {label!r}: {use}", CI, uses_on(label, use),
            f"{G18} {label!r}: uses {use!r} above the boundary")
+mutate("M375 a PRE_BOUNDARY step runs cargo.exe (main's CARGO_WORD read it; keep it read)", CI,
+       gate_step_edit(CD, "run", "cargo.exe build"), f"{G18} {CD!r}: runs cargo above the boundary: 'cargo.exe build'")
 # Look-alikes BUILD_TOOL must not read as a build tool.
 for text in ("ls ~/.cargo/bin", "du -sh \"$CARGO_HOME\"", "cmake --version", "scripts/make-x.sh", "echo makefile",
              "cat .cargo/config.toml", "rm -rf target/old-cargo", "x=$CARGO_TARGET_DIR", "echo remake"):

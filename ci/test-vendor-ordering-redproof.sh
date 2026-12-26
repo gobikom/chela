@@ -238,9 +238,10 @@ PRE_VENDOR_STEPS = {
     'fetch vendored upstreams at their pins',
 }
 # A build tool, bare or by path (#164 r550 follow-up: `~/.cargo/bin/cargo build`, `$HOME/.cargo/bin/cargo`,
-# `/usr/bin/make`), or a $CARGO/$RUSTC/$MAKE variable. Kept identical to BUILD_TOOL in ci/test-runs-on-split.sh.
-# A tool name not glued to a word, `.` or `-` on either side, so a `/` before it (a path) still counts.
-BUILD_TOOL = re.compile(r"(?<![\w.-])(?:cargo(?:-[\w-]+)?|rustc|rustdoc|rustup|clippy-driver|g?make)(?![\w.-])"
+# `/usr/bin/make`), or a $CARGO/$RUSTC/$MAKE variable. Kept identical to BUILD_TOOL in the runs-on split self-test.
+# A tool name not glued to a word, `.` or `-` before it (so a `/`, a path, still counts) or to a word or `-`
+# after it (so `cargo.exe` counts, as it did before #164 r550).
+BUILD_TOOL = re.compile(r"(?<![\w.-])(?:cargo(?:-[\w-]+)?|rustc|rustdoc|rustup|clippy-driver|g?make)(?![\w-])"
                         r"|\$\{?(?:CARGO|RUSTC|MAKE)\b")
 # Whole lines, from the toolchain step: built-in version flags no alias can replace, and a string literal.
 TOOL_LINES_OK = {"cargo --version", "got=$(rustc --version)", 'want="rustc $pin "',
@@ -390,7 +391,7 @@ MUTATIONS = (
                 "${CARGO_HOME}/bin/cargo build", "./cargo build", "~/.cargo/bin/cargo-clippy", "/usr/bin/make -C crates",
                 "make", "rustc build.rs", "~/.cargo/bin/rustc -vV", "$RUSTC -vV", "${MAKE:-make} all",
                 "x=1; /home/runner/.cargo/bin/cargo build", "true && ~/.cargo/bin/cargo build",
-                "scripts/claim-drift-gate.sh\n~/.cargo/bin/cargo build")
+                "true\n~/.cargo/bin/cargo build", "cargo.exe build")
 ) + tuple(  # #164 r550 follow-up: a `uses:` on a step that keeps an allowlisted name.
     (f"a `uses:` on the allowlisted step {name!r}", (lambda n, u: lambda d: [s.__setitem__("uses", u) for s in
      d["jobs"][GATES_JOB]["steps"] if str(s.get("name") or s.get("uses")) == n])(name, use), f"{name!r} (uses {use!r}")
