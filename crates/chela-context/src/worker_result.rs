@@ -279,7 +279,10 @@ impl WorkerResult {
             decisions: vec![],
             irreversible_requests: Vec::new(),
             pending: r.pending,
-            git: git_state_from_cwd(&std::env::current_dir().unwrap_or_default()),
+            // chela#162 (Q5): no git state when the cwd is unknown; never an empty-path guess.
+            git: std::env::current_dir()
+                .ok()
+                .and_then(|cwd| git_state_from_cwd(&cwd)),
             chain_depth: 0,
             context_pct_at_exit: r.ctx_pct,
             cost: r.cost,
