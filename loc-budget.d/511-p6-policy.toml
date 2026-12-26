@@ -1,3 +1,4 @@
-# chela#511 policy (490-15, 490-6): the policy overrides are read once for the direct path and the agent/ bridge, and the later headless bash denial names the remedy of the startup notice of its mode. Owner-approved budget for this PR: chela up to +40; this row is only what was measured with scripts/loc-gate.sh on base 83121a3 plus this change: chela 28486 to 28525.
+# chela#511 policy (490-15, 490-6): the policy overrides are read once for the direct path and the agent/ bridge, and the later headless bash denial names the remedy of the startup notice of its mode. Owner-approved budget for this PR: up to +40 in all; these rows are only what was measured with scripts/loc-gate.sh on base 83121a3 plus this change: chela 28486 to 28525, chela-policy 8087 to 8088 (the shared opt-out anchor).
 [budgets]
 chela = 39
+chela-policy = 1

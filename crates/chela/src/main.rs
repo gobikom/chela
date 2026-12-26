@@ -5729,7 +5729,7 @@ impl BashRemedy {
         use chela_policy::PolicyDecision::DenyTerminal;
         match decision {
             DenyTerminal { policy_id, reason } if ctx.is_some() && policy_id == "headless.bash-capability" => {
-                let reason = reason.replacen("Pass --policy allow-all", &format!("{}. Or pass --policy allow-all", self.1), 1);
+                let reason = reason.replacen(chela_policy::BASH_OPT_OUT, &format!("{}. Or pass --policy allow-all", self.1), 1);
                 DenyTerminal { policy_id, reason }
             }
             other => other,
