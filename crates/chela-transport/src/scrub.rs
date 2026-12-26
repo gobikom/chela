@@ -137,6 +137,15 @@ pub fn final_mask(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// chela#512: whether `text` holds a marker [`final_mask`] writes. A reader of a final
+/// output can then tell it is not the text main's own stages produced.
+#[must_use]
+pub fn final_mask_marked(text: &str) -> bool {
+    ["[REDACTED:square-token]", "[REDACTED:docker-token]"]
+        .iter()
+        .any(|marker| text.contains(marker))
+}
+
 /// chela#512: a writer that applies [`final_mask`] at the final write. A formatted write
 /// (`write!`, one whole line or sequence) is masked and written at once, so a failed write
 /// still fails as a write; raw byte writes are held until `flush` (or drop), so a token
