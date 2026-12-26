@@ -31,17 +31,21 @@ fn with_pty(mut cmd: Command, on_stderr: bool) -> (Option<i32>, String, String) 
 
 #[cfg(unix)]
 fn pty_run(cmd: &mut Command, on_stderr: bool, tty_stdin: bool) -> (Option<i32>, String, String) {
-    pty_run_typed(cmd, on_stderr, tty_stdin, b"")
+    pty_run_typed(cmd, on_stderr, tty_stdin, b"", None)
 }
 
-/// `pty_run`, with `typed` written to the PTY once the child is started (a line the child
-/// reads when its stdin is the PTY).
+/// `pty_run`, with `typed` written to the PTY (a line the child reads when its stdin is the
+/// PTY): at once, or with `after` only once a whole PTY output line holding `after` was read.
+/// chela's stdin thread echoes typed bytes itself, by hand, to the same terminal, from another
+/// thread than the one writing events (`plain_input.rs`: `claim_tty`, `echo_idle`); typed early,
+/// that echo can land inside a long event line written in several `write()` calls.
 #[cfg(unix)]
 fn pty_run_typed(
     cmd: &mut Command,
     on_stderr: bool,
     tty_stdin: bool,
     typed: &[u8],
+    after: Option<&str>,
 ) -> (Option<i32>, String, String) {
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -58,17 +62,6 @@ fn pty_run_typed(
         )
     };
     assert_eq!(rc, 0, "openpty failed");
-    if !typed.is_empty() {
-        // No echo of the typed line: Linux writes a deferred echo into the child's output,
-        // which can split one of its lines (a stream-json event then no longer parses).
-        // SAFETY: `s` is the fresh slave fd; `t` is fully written by tcgetattr before use.
-        unsafe {
-            let mut t: libc::termios = std::mem::zeroed();
-            assert_eq!(libc::tcgetattr(s, &mut t), 0, "tcgetattr");
-            t.c_lflag &= !libc::ECHO;
-            assert_eq!(libc::tcsetattr(s, libc::TCSANOW, &t), 0, "tcsetattr");
-        }
-    }
     for fd in [m, s] {
         // SAFETY: fd is a fresh openpty fd; the child gets only the copy made for it below.
         assert_eq!(
@@ -95,32 +88,52 @@ fn pty_run_typed(
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
         0
     );
-    let child = cmd.spawn().expect("spawn chela");
-    master.write_all(typed).expect("type into the PTY");
+    let mut child = cmd.spawn().expect("spawn chela");
     // Drain the PTY while the child runs: a full PTY buffer would block a chatty child.
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    use std::sync::{atomic::AtomicBool, atomic::Ordering::SeqCst, Arc, Mutex};
+    let done = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Mutex::new(Vec::new()));
     let reader = {
-        let (done, mut master) = (done.clone(), master.try_clone().expect("clone the master"));
+        let (done, seen) = (done.clone(), seen.clone());
+        let mut master = master.try_clone().expect("clone the master");
         std::thread::spawn(move || {
-            let (mut seen, mut chunk) = (Vec::new(), [0u8; 4096]);
+            let mut chunk = [0u8; 4096];
             loop {
                 match master.read(&mut chunk) {
-                    Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+                    Ok(n) if n > 0 => seen.lock().unwrap().extend_from_slice(&chunk[..n]),
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        if done.load(std::sync::atomic::Ordering::SeqCst) {
-                            break seen;
+                        if done.load(SeqCst) {
+                            break;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
-                    _ => break seen,
+                    _ => break,
                 }
             }
         })
     };
+    if let Some(after) = after {
+        // A whole line holding `after` (its newline read too), so no later byte can split it.
+        let complete = |seen: &[u8]| {
+            let text = String::from_utf8_lossy(seen);
+            text.find(after).is_some_and(|at| text[at..].contains('\n'))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !complete(&seen.lock().unwrap()) {
+            let exited = child.try_wait().expect("poll the child").is_some();
+            assert!(
+                !exited && std::time::Instant::now() < deadline,
+                "no line with {after:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    master.write_all(typed).expect("type into the PTY");
     let out = child.wait_with_output().unwrap();
-    done.store(true, std::sync::atomic::Ordering::SeqCst);
-    let seen = reader.join().expect("PTY reader");
+    done.store(true, SeqCst);
+    reader.join().expect("PTY reader");
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
     drop(slave);
     let piped = if on_stderr { out.stdout } else { out.stderr };
     (
@@ -910,7 +923,7 @@ mod bash_notice {
         let s = Sandbox::new();
         let mut cmd = s.command(&[], true);
         cmd.arg("--interactive");
-        let (code, stdout, stderr) = super::pty_run_typed(&mut cmd, false, true, b"/exit\n");
+        let (code, stdout, stderr) = super::pty_run_typed(&mut cmd, false, true, b"/exit\n", None);
         assert_eq!(code, Some(0), "{stdout}\n{stderr}");
         let active = format!("chela: {}", default_line());
         let dropped = format!("chela: {OFF} {COULD_NOT}: ");
@@ -1075,8 +1088,11 @@ mod bash_notice {
         let mut cmd = s.command(&CHAT_JSON, true);
         cmd.env("ANTHROPIC_BASE_URL", &provider)
             .env("CHELA_AUTH_BACKOFF_SECS", "0,0,0");
-        let typed = b"run the check\n/exit\n";
-        let (code, stdout, stderr) = super::pty_run_typed(&mut cmd, false, true, typed);
+        // Typed only once `process_start` is a whole line: chela's own echo of the typed line
+        // can then no longer split it. The denied call ends the run (exit 2): no `/exit`.
+        let after = Some(r#""type":"process_start""#);
+        let (code, stdout, stderr) =
+            super::pty_run_typed(&mut cmd, false, true, b"run the check\n", after);
         let events: Vec<serde_json::Value> = stdout
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())

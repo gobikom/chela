@@ -4363,8 +4363,8 @@ mod queue_tests {
             assert_eq!(rows.len(), 2, "{rows:?}");
             assert_eq!(rows[1].trim(), want, "{rows:?}");
         }
-        // Round 2: `chela-tui --sandbox danger-full-access` (argv, as `run` reads it) keeps the
-        // working advice, as on main; `--sandbox workspace-write` still gets none.
+        // Round 2: `chela-tui --sandbox danger-full-access` (argv, as `run` reads it) now gets the
+        // restart command (main gave only the /help pointer); `--sandbox workspace-write` gets none.
         for (flag, want) in [
             ("danger-full-access", "denied by policy. Start again with: chela-tui --model m --sandbox workspace-write"),
             ("workspace-write", "denied by policy, although this session ran in a sandbox — see /help for the other restart option"),
