@@ -669,10 +669,11 @@ fn summarise<C: ApiClient>(
             // Sanitised: the message can carry a provider response body verbatim
             // (`chela-providers`' `ApiError::Api` formats one when the JSON shape is
             // unexpected), and this goes straight to the operator's terminal.
-            eprintln!(
+            let line = format!(
                 "[compact] summarisation failed, falling back to drop-oldest: {}",
                 sanitise_for_terminal(&error.to_string())
             );
+            eprintln!("{}", chela_transport::scrub::final_mask(&line));
             return Ok((CompactionOutcome::SummariserFailed, String::new(), None));
         }
     };
@@ -834,7 +835,8 @@ static WARNING_DELIVERY_FAILED: std::sync::atomic::AtomicBool =
 /// consumer going away, not a loss (as in the binary's `provider_warning_fallback`); any other
 /// error is recorded in the flag. Never panics, never retries.
 pub fn write_warning_best_effort(out: &mut impl std::io::Write, line: &str) -> bool {
-    match out.write_all(line.as_bytes()) {
+    // chela#512: the final write of every caller's warning line.
+    match out.write_all(chela_transport::scrub::final_mask(line).as_bytes()) {
         Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
             WARNING_DELIVERY_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
             true

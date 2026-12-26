@@ -2470,7 +2470,9 @@ fn run_store(cmd: StoreSubcommand) -> ExitCode {
             match store.load(&ref_id, range.as_ref()) {
                 Ok(data) => {
                     use std::io::Write;
-                    let _ = std::io::stdout().write_all(&data);
+                    // chela#512: stdout is a final write.
+                    let _ = chela_transport::scrub::FinalMaskWriter::new(std::io::stdout())
+                        .write_all(&data);
                     ExitCode::Clean
                 }
                 Err(e) => {
@@ -4199,6 +4201,7 @@ impl TurnObserver for VerboseObserver {
         }
     }
     fn on_verify_skip(&mut self, reason: &str) {
+        let reason = chela_transport::scrub::final_mask(reason);
         eprintln!("{}", self.dim(&format!("[verify:skip] {reason}")));
     }
     fn on_verify_max_attempts(&mut self, current: u32, max: u32) {
@@ -4510,13 +4513,19 @@ impl TurnObserver for TextObserver {
         }
     }
     fn on_verify_skip(&mut self, reason: &str) {
-        eprintln!("[verify] skipped: {reason}");
+        eprintln!(
+            "[verify] skipped: {}",
+            chela_transport::scrub::final_mask(reason)
+        );
     }
     fn on_verify_max_attempts(&mut self, current: u32, max: u32) {
         eprintln!("[verify] max attempts reached ({current}/{max}) — accepting done");
     }
     fn on_verify_command(&mut self, command: &str) {
-        eprintln!("[verify] running: {command}");
+        eprintln!(
+            "[verify] running: {}",
+            chela_transport::scrub::final_mask(command)
+        );
     }
     fn on_turn_retry(&mut self, attempt: u32, max: u32, reason: &str, backoff_secs: f64) {
         let reason = self.redactor.one_line_safe(reason);

@@ -84,7 +84,12 @@ fn push_note(notes: &Option<Arc<Mutex<Vec<String>>>>, line: String) {
     if let Some(notes) = notes {
         notes.lock().expect("notes").push(line.clone());
     }
-    let _ = writeln!(std::io::stderr(), "{line}");
+    let _ = writeln!(stderr(), "{line}");
+}
+
+/// chela#512: stderr is a final write; Square/Docker shapes are masked there.
+fn stderr() -> chela_transport::scrub::FinalMaskWriter<std::io::Stderr> {
+    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr())
 }
 
 /// chela#1378 fix r1 (F4): apply the optional registered-secret display redactor to a
@@ -555,14 +560,14 @@ impl FallbackApiClient {
         match parse_auth_backoff(&raw) {
             Ok(secs) => {
                 let _ = writeln!(
-                    std::io::stderr(),
+                    stderr(),
                     "[chela] NOTE: CHELA_AUTH_BACKOFF_SECS override active: {secs:?}s"
                 );
                 self.with_auth_backoff(secs)
             }
             Err(error) => {
                 let _ = writeln!(
-                    std::io::stderr(),
+                    stderr(),
                     "[chela] WARNING: ignoring CHELA_AUTH_BACKOFF_SECS: {}",
                     one_line(&error)
                 );
@@ -602,7 +607,7 @@ impl FallbackApiClient {
                 if let Err(error) = model.client.reload_credentials() {
                     failed = true;
                     let _ = writeln!(
-                        std::io::stderr(),
+                        stderr(),
                         "[chela] WARNING: fallback credential warmup failed for {}: {}",
                         model.model_name,
                         one_line(&error)
@@ -612,7 +617,7 @@ impl FallbackApiClient {
         }
         if skipped > 0 {
             let _ = writeln!(
-                std::io::stderr(),
+                stderr(),
                 "[chela] WARNING: skipping credential warmup for {skipped} more {label} candidate(s) after the first failure"
             );
         }
@@ -949,7 +954,7 @@ impl FallbackApiClient {
                     // A failed reload keeps the full backoff, even on token_expired (B3).
                     Err(reload) => {
                         let _ = writeln!(
-                            std::io::stderr(),
+                            stderr(),
                             "[chela] WARNING: credential reload failed for {name}: {}",
                             one_line(&reload)
                         );
@@ -1121,14 +1126,14 @@ impl ApiClient for FallbackApiClient {
                         if gi == self.active_group && mi == self.active_model {
                             active_failed = true;
                             let _ = writeln!(
-                                std::io::stderr(),
+                                stderr(),
                                 "[chela] WARNING: credential reload failed for ACTIVE model {}: {}",
                                 model.model_name,
                                 one_line(&error)
                             );
                         } else {
                             let _ = writeln!(
-                                std::io::stderr(),
+                                stderr(),
                                 "[chela] WARNING: credential reload failed for {}: {}",
                                 model.model_name,
                                 one_line(&error)
@@ -1233,7 +1238,7 @@ impl ApiClient for FallbackApiClient {
         // hold a stale token — refresh at switch time, best-effort.
         if let Err(error) = self.groups[group].models[model].client.reload_credentials() {
             let _ = writeln!(
-                std::io::stderr(),
+                stderr(),
                 "[chela] WARNING: credential refresh on switch to {name} failed: {}",
                 one_line(&error)
             );
