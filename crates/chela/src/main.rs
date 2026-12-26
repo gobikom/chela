@@ -157,6 +157,7 @@ OPTIONS:
                           (e.g. grok-sub/grok-4.7) — see AUTH
         --sandbox <preset>    Operator sandbox: read-only | workspace-write | danger-full-access
                           Operator verify commands run outside the sandbox.
+                          A terminal chat with credentials defaults to workspace-write.
         --allow-tmux <socket> Grant confined Bash one named tmux socket (Linux only, off by
                           default). WARNING: a granted socket lets the model run UNCONFINED
                           commands on the host (tmux run-shell/new-window/send-keys) and
@@ -1071,6 +1072,8 @@ struct CommonOptions {
     include_partial_messages: bool,
     /// chela#386: `--include-tool-progress` — emit `tool_progress` for running `bash` calls.
     include_tool_progress: bool,
+    /// chela#465: the terminal-chat default (`default_sandbox`); never parsed, a Cell for the runtime.
+    sandbox_default: std::cell::Cell<Option<chela_kernel::config::SandboxPreset>>,
 }
 
 /// chela#651 P1a: input framing choice. Only `StreamJson` exists today; the
@@ -2282,6 +2285,7 @@ impl Cli {
                 unattended_idle_min: unattended.then(|| idle_min.unwrap_or(10)),
                 include_partial_messages,
                 include_tool_progress,
+                sandbox_default: Default::default(),
             }));
         }
 
@@ -4650,8 +4654,7 @@ fn subagent_ceiling(
         ping_reply_root: (legacy == LegacyRoots::Include)
             .then(|| confinement.mailbox_root().map(std::path::Path::to_path_buf))
             .flatten(),
-        sandbox: (options.sandbox_preset.or(config.sandbox_preset()))
-            .map(|s| s.as_str().to_owned()),
+        sandbox: sandbox_preset(options, config).map(|s| s.as_str().to_owned()),
         gh_flags: gh.flags(),
         tmux_flags: tmux.flags(),
         approval_tools,
@@ -4850,7 +4853,7 @@ fn resolve_sandbox(
     let gh = options.sandbox_gh.clone().resolve(config.sandbox_gh()).map_err(|error| ("sandbox_gh_conflict", error.to_string()))?;
     let mut tmux = options.sandbox_tmux.clone().resolve(config.sandbox_tmux()).map_err(|error| ("sandbox_tmux_invalid", error.to_string()))?;
     tmux.validate().map_err(|error| ("sandbox_tmux_invalid", error.to_string()))?;
-    let confined = matches!(options.sandbox_preset.or(config.sandbox_preset()), Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite));
+    let confined = matches!(sandbox_preset(options, config), Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite));
     if let (Some(path), true) = (&tmux.socket, confined) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
         let canonical = chela_tools::sandbox::validate_tmux_socket(path, std::env::var("TMUX").ok().as_deref(), &cwd)
@@ -5554,6 +5557,31 @@ fn paid_budget_warning(
     (!confined || exposed).then(|| format!("[chela] WARNING: paid budget cap ${:.6}; model-launched processes can modify the policy and ledger", cap as f64 / 1_000_000.0))
 }
 
+/// chela#465: the preset of every site: `--sandbox`, config `sandbox.preset`, the chat default
+/// (set after `resolve_sandbox`, never with a tmux socket or gh token file granted).
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn sandbox_preset(o: &CommonOptions, config: &chela_kernel::ChelaConfig) -> Option<SandboxPreset> {
+    o.sandbox_preset.or(config.sandbox_preset()).or(o.sandbox_default.get())
+}
+
+/// chela#465: `workspace-write` for a terminal chat (the plain REPL with a terminal on stdin and
+/// stdout and text output, or a chela-tui child: `CHELA_TERMINAL_CHAT=1`; no framed input, not
+/// unattended) with credentials and no `--sandbox`, `--policy`, `sandbox.preset`, gh token file
+/// (its read fails per call) or tmux socket (it runs host commands). Like a config preset:
+/// `/orchestrate` stays on. `grants` are the resolved flag-or-config grants.
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn default_sandbox(o: &CommonOptions, interactive: bool, ttys: bool, marker: Option<&str>, has_credentials: bool, config: Option<SandboxPreset>, grants: (&SandboxGh, &SandboxTmux)) -> Option<SandboxPreset> {
+    let terminal = ttys && o.output_format == OutputFormat::Text;
+    let chat = interactive && o.input_format.is_none() && o.unattended_idle_min.is_none() && (terminal || marker == Some("1"));
+    let chosen = o.sandbox_preset.or(config).is_some() || o.policy.is_some() || grants.0.token_file.is_some() || grants.1.socket.is_some();
+    (chat && has_credentials && !chosen).then_some(SandboxPreset::WorkspaceWrite)
+}
+
+fn sandbox_default_line(macos: bool) -> String {
+    let net = if macos { " and have no network" } else { "" };
+    format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder{net}. To opt out, start with --sandbox danger-full-access or --policy allow-all.")
+}
+
 /// True when a sandbox preset was set on the CLI or in config. The notice uses this.
 fn sandbox_requested(cli: Option<SandboxPreset>, config_preset: Option<SandboxPreset>) -> bool {
     cli.or(config_preset).is_some()
@@ -5660,7 +5688,9 @@ fn bash_unavailable_notice(
             (true, Some(words)) => format!("{inactive}: {words}"),
             (true, None) if note.is_none() => format!("{inactive}: use {ww} or read-only to {to}"),
             (true, None) => inactive.to_string(),
-            (false, _) => format!("Start with {ww} to {on}"),
+            // chela#465: only a dropped chat default has a note it did not request.
+            (false, Some(words)) => format!("Could not start the sandbox: {words}"),
+            (false, None) => format!("Start with {ww} to {on}"),
         };
         format!("{lead} {remedy}.")
     })
@@ -6932,7 +6962,10 @@ fn build_runtime_with_emitter(
             None
         }
     };
-    let sandbox_preset = options.sandbox_preset.or(config.sandbox_preset());
+    #[rustfmt::skip] // compact: chela crate LOC budget
+    let default = default_sandbox(&options, interactive, std::io::stdin().is_terminal() && std::io::stdout().is_terminal(), std::env::var("CHELA_TERMINAL_CHAT").ok().as_deref(), has_credentials, config.sandbox_preset(), (&sandbox_gh, &sandbox_tmux));
+    options.sandbox_default.set(default);
+    let mut sandbox_preset = sandbox_preset(&options, &config);
     let mut policy_context = build_policy_context(
         &cwd,
         credential_paths.clone(),
@@ -6953,15 +6986,8 @@ fn build_runtime_with_emitter(
         SecretsState::Unknown
     };
     let user_home = std::env::var_os("HOME");
-    let sandbox_status = chela_tools::bash::preset_sandbox_status(&cwd, sandbox_preset);
-    if let Some(message) = paid_budget_warning(
-        config.paid_budget().period_cap_micros,
-        &confinement,
-        sandbox_status.filesystem_active,
-    ) {
-        eprintln!("{message}");
-    }
-    let (confinement_active, warning) = preset_confinement_active(
+    let mut sandbox_status = chela_tools::bash::preset_sandbox_status(&cwd, sandbox_preset);
+    let (confinement_active, mut warning) = preset_confinement_active(
         &policy_context,
         &cwd.join(config.home()),
         initial_cwd.as_deref(),
@@ -6971,10 +6997,32 @@ fn build_runtime_with_emitter(
         &sandbox_status,
     );
     policy_context.confinement_active = confinement_active;
-    let sandbox_note = match &warning {
+    // chela#465: a default that cannot confine is dropped (today's run); its reason goes to the notice.
+    let dropped = warning.take_if(|_| default.is_some() && !confinement_active);
+    if dropped.is_some() {
+        options.sandbox_default.set(None);
+        sandbox_preset = None;
+        sandbox_status = chela_tools::bash::preset_sandbox_status(&cwd, None);
+    }
+    if let Some(message) = paid_budget_warning(
+        config.paid_budget().period_cap_micros,
+        &confinement,
+        sandbox_status.filesystem_active,
+    ) {
+        eprintln!("{message}");
+    }
+    let sandbox_note = match warning.as_ref().or(dropped.as_ref()) {
         Some(Event::Error { message, .. }) => Some(message.clone()),
         _ => None,
     };
+    if options.sandbox_default.get().is_some() {
+        let message = sandbox_default_line(cfg!(target_os = "macos"));
+        if options.output_format == OutputFormat::Text {
+            elog!("chela: {message}");
+        }
+        #[rustfmt::skip] // compact: chela crate LOC budget
+        emitter.emit_lossy(&Event::Error { code: "sandbox_default".into(), fatal: false, message, class: None });
+    }
     if let Some(warning) = warning {
         emitter.emit_lossy(&warning);
     }
@@ -7117,6 +7165,8 @@ fn build_runtime_with_emitter(
         ),
         policy: Some(policy_flag(policy_choice)),
         confinement_active: Some(policy_context.confinement_active),
+        sandbox: sandbox_preset.map(SandboxPreset::as_str),
+        sandbox_default: options.sandbox_default.get().is_some(),
         bash_override: override_named,
         bash: options.hermetic.is_none().then(|| {
             bash_fact(
@@ -8287,7 +8337,7 @@ fn instruction_scope(hermetic: bool, no_user: bool) -> chela_kernel::Instruction
 /// `chela -p` with no flags (no parsing, no registry lookup).
 #[rustfmt::skip] // one line: chela crate LOC budget
 fn supervisor_default_options() -> CommonOptions {
-    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, intent_nudge: false, approval_parent_tools: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false, include_tool_progress: false }
+    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, intent_nudge: false, approval_parent_tools: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false, include_tool_progress: false, sandbox_default: Default::default() }
 }
 
 /// chela#1202: the one-shot → common options conversion, its own function so a test can pin that
@@ -8335,6 +8385,7 @@ fn one_shot_common(
         unattended_idle_min: None,
         include_partial_messages: false,
         include_tool_progress: false,
+        sandbox_default: Default::default(),
     }
 }
 
@@ -21021,6 +21072,7 @@ truncated-stream gap"
                 unattended_idle_min: None,
                 include_partial_messages: false,
                 include_tool_progress: false,
+                sandbox_default: Default::default(),
             })
         );
     }
@@ -21069,6 +21121,7 @@ truncated-stream gap"
                 unattended_idle_min: None,
                 include_partial_messages: false,
                 include_tool_progress: false,
+                sandbox_default: Default::default(),
             })
         );
     }
@@ -21130,6 +21183,7 @@ truncated-stream gap"
                 unattended_idle_min: None,
                 include_partial_messages: false,
                 include_tool_progress: false,
+                sandbox_default: Default::default(),
             })
         );
     }
@@ -23967,6 +24021,7 @@ truncated-stream gap"
                 unattended_idle_min: None,
                 include_partial_messages: false,
                 include_tool_progress: false,
+                sandbox_default: Default::default(),
             })
         );
     }
@@ -27236,6 +27291,283 @@ mod t1202_tests {
 /// chela#43 P3-b1b (I2): the subagent ceiling built from the parent's effective state renders
 /// what the legacy argv builders did, and only main.rs mints one.
 #[cfg(test)]
+mod sandbox_default_465 {
+    use super::{
+        bash_unavailable_notice, default_sandbox, orchestrate_restricted, sandbox_default_line,
+        sandbox_preset, Cli, CommonOptions, InputFormat, PolicyChoice, PolicyContext, SandboxGh,
+        SandboxPreset, SandboxTmux, BASH_OFF,
+    };
+
+    const NO_GH: SandboxGh = SandboxGh {
+        enabled: None,
+        token_file: None,
+    };
+    const NO_TMUX: SandboxTmux = SandboxTmux { socket: None };
+    const NONE: (&SandboxGh, &SandboxTmux) = (&NO_GH, &NO_TMUX);
+    const GH: SandboxGh = SandboxGh {
+        enabled: None,
+        token_file: Some(String::new()),
+    };
+
+    /// Text output unless `flags` name a format (the default follows stdout, a pipe in tests).
+    fn opts(flags: &[&str]) -> CommonOptions {
+        let text: &[&str] = if flags.contains(&"--output-format") {
+            &[]
+        } else {
+            &["--output-format", "text"]
+        };
+        let argv: Vec<String> = std::iter::once("--interactive")
+            .chain(text.iter().copied())
+            .chain(flags.iter().copied())
+            .map(String::from)
+            .collect();
+        match Cli::parse_with_arm(&argv, &mut None, |_, _| Ok(())) {
+            Ok(Cli::Interactive(o)) => o,
+            other => panic!("{flags:?}: {other:?}"),
+        }
+    }
+
+    /// How the session was entered: `(interactive, stdin and stdout terminals, TUI marker,
+    /// framed input)`. `-p` and orchestrate workers never reach the REPL (`interactive` false).
+    const ENTRIES: [(&str, bool, bool, Option<&str>, bool); 7] = [
+        ("plain REPL on a terminal", true, true, None, false),
+        ("chela-tui child", true, false, Some("1"), false),
+        ("-p on a terminal", false, true, None, false),
+        ("-p with the marker", false, false, Some("1"), false),
+        ("stream-json without the marker", true, false, None, false),
+        ("marker with another value", true, false, Some("0"), false),
+        (
+            "framed session (approval channel, attach)",
+            true,
+            true,
+            Some("1"),
+            true,
+        ),
+    ];
+
+    /// The whole decision table: entry x credentials x what chose a preset.
+    #[test]
+    fn default_resolution_table() {
+        let ww = Some(SandboxPreset::WorkspaceWrite);
+        let choosers: [(&str, &[&str], Option<SandboxPreset>); 6] = [
+            ("nothing", &[], None),
+            (
+                "--sandbox workspace-write",
+                &["--sandbox", "workspace-write"],
+                None,
+            ),
+            (
+                "--sandbox danger-full-access",
+                &["--sandbox", "danger-full-access"],
+                None,
+            ),
+            ("--policy allow-all", &["--policy", "allow-all"], None),
+            ("--policy headless", &["--policy", "headless"], None),
+            (
+                "config sandbox.preset",
+                &[],
+                Some(SandboxPreset::DangerFullAccess),
+            ),
+        ];
+        for (entry, interactive, ttys, marker, framed) in ENTRIES {
+            let chat = interactive && !framed && (ttys || marker == Some("1"));
+            for creds in [true, false] {
+                for (chooser, flags, config) in choosers {
+                    let mut o = opts(flags);
+                    if framed {
+                        o.input_format = Some(InputFormat::StreamJson);
+                    }
+                    let got = default_sandbox(&o, interactive, ttys, marker, creds, config, NONE);
+                    let want = (chat && creds && chooser == "nothing")
+                        .then_some(ww)
+                        .flatten();
+                    assert_eq!(got, want, "{entry} / credentials {creds} / {chooser}");
+                }
+            }
+        }
+        // Pinned rows, so the table above cannot pass by a shared mistake.
+        let o = opts(&[]);
+        assert_eq!(default_sandbox(&o, true, true, None, true, None, NONE), ww);
+        assert_eq!(
+            default_sandbox(&o, true, false, Some("1"), true, None, NONE),
+            ww
+        );
+        assert_eq!(
+            default_sandbox(&o, true, false, None, true, None, NONE),
+            None
+        );
+        assert_eq!(
+            default_sandbox(&o, false, true, Some("1"), true, None, NONE),
+            None
+        );
+        assert_eq!(
+            default_sandbox(&o, true, true, None, false, None, NONE),
+            None
+        );
+        // Round 1: stream-json on a terminal is a terminal chat only through the TUI marker.
+        let json = opts(&["--output-format", "stream-json"]);
+        assert_eq!(
+            default_sandbox(&json, true, true, None, true, None, NONE),
+            None
+        );
+        assert_eq!(
+            default_sandbox(&json, true, true, Some("0"), true, None, NONE),
+            None
+        );
+        assert_eq!(
+            default_sandbox(&json, true, true, Some("1"), true, None, NONE),
+            ww
+        );
+        assert_eq!(
+            default_sandbox(&json, true, false, Some("1"), true, None, NONE),
+            ww
+        );
+        // `--proactive --unattended`: nobody watches, so no default (today's run); attended
+        // `--proactive` keeps it.
+        let unattended = opts(&["--proactive", "--unattended"]);
+        assert_eq!(
+            default_sandbox(&unattended, true, true, None, true, None, NONE),
+            None
+        );
+        assert_eq!(
+            default_sandbox(&unattended, true, false, Some("1"), true, None, NONE),
+            None
+        );
+        // Round 2: a gh token file (config or `--gh-token-file`) is a sandbox choice: no default.
+        assert_eq!(
+            default_sandbox(&o, true, true, None, true, None, (&GH, &NO_TMUX)),
+            None
+        );
+        assert_eq!(
+            default_sandbox(&o, true, false, Some("1"), true, None, (&GH, &NO_TMUX)),
+            None
+        );
+        // Round 4: a tmux socket (`--allow-tmux` or config `sandbox.tmux`) is a sandbox choice:
+        // under a default it would run unconfined host commands. No default.
+        let flag = opts(&["--allow-tmux", "/run/tmux/s"]);
+        let socket = Some("/run/tmux/s".to_string());
+        let tmux_flag = flag.sandbox_tmux.clone().resolve(&NO_TMUX).unwrap();
+        let tmux_config = NO_TMUX.resolve(&SandboxTmux { socket }).unwrap();
+        for (options, tmux) in [(&flag, &tmux_flag), (&o, &tmux_config)] {
+            assert!(tmux.socket.is_some(), "{tmux:?}");
+            for (ttys, marker) in [(true, None), (false, Some("1"))] {
+                let got = default_sandbox(options, true, ttys, marker, true, None, (&NO_GH, tmux));
+                assert_eq!(got, None, "{tmux:?} / {marker:?}");
+            }
+        }
+        let attended = opts(&["--proactive"]);
+        assert_eq!(
+            default_sandbox(&attended, true, true, None, true, None, NONE),
+            ww
+        );
+    }
+
+    /// The default is read like a config preset by every site: after the flag and the config.
+    #[test]
+    fn every_site_reads_the_default_last() {
+        let config = chela_kernel::ChelaConfig::defaults_in("/tmp/chela-config-test");
+        let o = opts(&[]);
+        assert_eq!(sandbox_preset(&o, &config), None);
+        o.sandbox_default.set(Some(SandboxPreset::WorkspaceWrite));
+        assert_eq!(
+            sandbox_preset(&o, &config),
+            Some(SandboxPreset::WorkspaceWrite)
+        );
+        let o = opts(&["--sandbox", "read-only"]);
+        o.sandbox_default.set(Some(SandboxPreset::WorkspaceWrite));
+        assert_eq!(sandbox_preset(&o, &config), Some(SandboxPreset::ReadOnly));
+    }
+
+    /// `/orchestrate` stays on under a defaulted preset; an explicit `--sandbox` still turns it off.
+    #[test]
+    fn orchestrate_is_not_restricted_by_the_default() {
+        let o = opts(&[]);
+        o.sandbox_default.set(Some(SandboxPreset::WorkspaceWrite));
+        assert!(!orchestrate_restricted(&o));
+        assert!(orchestrate_restricted(&opts(&[
+            "--sandbox",
+            "workspace-write"
+        ])));
+    }
+
+    #[test]
+    fn startup_line_is_exact() {
+        let tail = "To opt out, start with --sandbox danger-full-access or --policy allow-all.";
+        assert_eq!(
+            sandbox_default_line(true),
+            format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder and have no network. {tail}")
+        );
+        assert_eq!(
+            sandbox_default_line(false),
+            format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder. {tail}")
+        );
+    }
+
+    fn ctx() -> PolicyContext {
+        PolicyContext {
+            has_credentials: true,
+            cwd: std::path::PathBuf::from("/work"),
+            confinement_active: false,
+            ..PolicyContext::default()
+        }
+    }
+
+    /// A dropped default: not requested, but the note of why it could not start is given; the
+    /// notice names the reason and never advises the `--sandbox workspace-write` that failed.
+    #[test]
+    fn a_dropped_default_names_why_the_sandbox_could_not_start() {
+        let notes = [
+            (
+                "operator sandbox preset 'workspace-write' requires filesystem confinement: no userns",
+                "filesystem confinement is not available here",
+            ),
+            (
+                "operator sandbox preset 'workspace-write': secret path inside workspace: /work/.chela",
+                "a credential or secret path is inside the workspace",
+            ),
+            (
+                "operator sandbox preset 'workspace-write': secrets config failed to load",
+                "the secrets config failed to load",
+            ),
+            (
+                "operator sandbox preset 'workspace-write': HOME unset or not absolute",
+                "HOME is unset or not absolute",
+            ),
+        ];
+        for (note, words) in notes {
+            let msg = bash_unavailable_notice(
+                false,
+                Some(false),
+                PolicyChoice::Headless,
+                &ctx(),
+                false,
+                Some(note),
+            )
+            .expect("notice");
+            assert_eq!(
+                msg,
+                format!("{BASH_OFF} Could not start the sandbox: {words}.")
+            );
+            assert!(!msg.contains("/work"), "{msg}");
+        }
+        // No default, nothing dropped: today's advice, unchanged.
+        let msg = bash_unavailable_notice(
+            false,
+            Some(false),
+            PolicyChoice::Headless,
+            &ctx(),
+            false,
+            None,
+        )
+        .expect("notice");
+        assert_eq!(
+            msg,
+            format!("{BASH_OFF} Start with --sandbox workspace-write to turn them on.")
+        );
+    }
+}
+
+#[cfg(test)]
 #[cfg(unix)]
 mod p3b1b_ceiling_tests {
     use super::*;
@@ -27650,6 +27982,42 @@ mod p3b1b_ceiling_tests {
             .unwrap();
             assert_eq!(rendered(c, &dump_script(&base), None), want);
         }
+    }
+
+    /// chela#465: a sub-agent of a chat that runs under the default gets the same preset, so
+    /// its bash is confined rather than refused; with no default it gets no `--sandbox`.
+    #[test]
+    fn subagent_ceiling_passes_the_defaulted_preset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ts = tmp.path().canonicalize().unwrap();
+        let o = interactive(&[]);
+        let roots = confinement(&ts, &o.trusted_paths);
+        let tools = set(&["bash"]);
+        let ceiling = |o: &CommonOptions| {
+            let c = subagent_ceiling(
+                o,
+                &config(),
+                &tools,
+                PolicyChoice::Headless,
+                &roots,
+                crate::LegacyRoots::Include,
+                &SandboxGh::default(),
+                &SandboxTmux::default(),
+                BTreeSet::new(),
+                None,
+                None,
+            )
+            .unwrap();
+            rendered(c, &dump_script(&ts), None)
+        };
+        assert!(!ceiling(&o).iter().any(|a| a == "--sandbox"));
+        o.sandbox_default.set(Some(SandboxPreset::WorkspaceWrite));
+        let argv = ceiling(&o);
+        let at = argv
+            .iter()
+            .position(|a| a == "--sandbox")
+            .expect("--sandbox");
+        assert_eq!(argv[at + 1], "workspace-write", "{argv:?}");
     }
 
     /// chela#157 item 248: a child's `--tools` carries an MCP tool only from a server with

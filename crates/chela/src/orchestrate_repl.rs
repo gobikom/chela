@@ -128,14 +128,16 @@ mod imp {
     }
 
     /// The child the REPL spawns: the typed argv under `sub` (`orchestrate` or `tasks`), the
-    /// REPL's cwd and env minus the hardening removals (and the TUI-only `CHELA_INPUT_EVENTS`),
+    /// REPL's cwd and env minus the hardening removals (and the TUI-only `CHELA_INPUT_EVENTS`
+    /// and `CHELA_TERMINAL_CHAT`, chela#465: the child is no terminal chat),
     /// in its own session so a terminal signal to the REPL does not reach it. Nothing is added.
     fn build_command(exe: &Path, sub: &str, args: &[String], cwd: &Path) -> Command {
         let mut cmd = Command::new(exe);
         cmd.arg(sub).args(args).current_dir(cwd);
         cmd.stdin(Stdio::null());
         chela_policy::child_env::harden_std(&mut cmd);
-        cmd.env_remove("CHELA_INPUT_EVENTS");
+        cmd.env_remove("CHELA_INPUT_EVENTS")
+            .env_remove("CHELA_TERMINAL_CHAT");
         // SAFETY: `setsid` is async-signal-safe.
         unsafe {
             cmd.pre_exec(|| match libc::setsid() {
@@ -499,6 +501,7 @@ mod imp {
                 .chain([
                     "CHELA_IRREVERSIBLE_GRANT".into(),
                     "CHELA_INPUT_EVENTS".into(),
+                    "CHELA_TERMINAL_CHAT".into(),
                 ])
                 .collect();
             removed.sort();
