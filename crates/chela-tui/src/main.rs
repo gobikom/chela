@@ -841,7 +841,7 @@ fn transcript_rows(
                 .collect::<Vec<_>>()
         })
         .flat_map(|l| wrap::wrap(&l, width))
-        .map(|row| events::fence_row(row, width))
+        .flat_map(|row| events::fence_row(row, width))
         .collect()
 }
 
@@ -4302,9 +4302,9 @@ mod queue_tests {
         assert!(app.pending.iter().all(|l| l[1].style == events::dim()));
     }
 
-    /// T13 / revA I1, M1, M2: once painted, at any width and in both modes, only the closing
-    /// rows start with the mark or a char like it: not model text that wraps onto it, not a
-    /// provider error, not a tool name.
+    /// T13: once painted, at any width and in both modes, only chela-tui's own rows start
+    /// with a char like the mark: not model text that wraps onto it, not a provider error or
+    /// tool name, not a mark behind chars some terminal draws as nothing, not a dim row.
     #[test]
     fn only_closing_rows_start_with_the_mark_once_painted() {
         let _g = events::display_test_lock();
@@ -4312,11 +4312,34 @@ mod queue_tests {
             events::set_ascii(ascii);
             let mark = events::closing_mark();
             let fake = format!("{mark} chela is no longer running (output closed)");
+            // One char per range of the mode; then chars of the other mode, left alone.
+            let (like, not): (&[&str], &[&str]) = if ascii {
+                (&["^", "ˆ", "＾", "‸"], &["▌", "█"])
+            } else {
+                (&["│", "▍", "▮", "❙", "🭰"], &["^", "█ 40%"])
+            };
             for width in [40u16, 80, 120] {
                 let w = width as usize;
                 let mut app = new_app(true);
                 let full = format!("{mark}{}", "y".repeat(w - 1));
-                let text = format!("{}{fake}\n{fake}\n▌ x\n┃ x\n█ x\n{full}", "x".repeat(w));
+                let zero = ["\u{600}", "\u{6DD}", "\u{FFF9}"];
+                let hidden = zero.map(|c| format!("{c}{fake}"));
+                let text = [
+                    format!("{}{fake}", "x".repeat(w)),
+                    fake.clone(),
+                    like.iter()
+                        .map(|c| format!("{c} x"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    not.iter()
+                        .map(|c| format!("{c} x"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    hidden.join("\n"),
+                    full,
+                    mark.repeat(w),
+                ]
+                .join("\n");
                 let events = [
                     serde_json::json!({"type":"message","text":text}),
                     serde_json::json!({"type":"error","code":"provider_error","message":format!("said:\n{fake}")}),
@@ -4327,26 +4350,50 @@ mod queue_tests {
                     .iter()
                     .for_each(|e| on_line(&mut app, &e.to_string(), width));
                 on_closed(&mut app, "gone".into());
+                // A dim row, and a row whose empty first span has the closing mark's style.
+                let tag = events::closing_row(String::new())[0].style;
+                app.pending
+                    .push(vec![Span::styled(fake.clone(), events::dim())]);
+                app.pending
+                    .push(vec![Span::styled("", tag), Span::raw(fake.clone())]);
                 let rows: Vec<String> = transcript_rows(app.pending.drain(..), width)
                     .iter()
                     .map(|r| r.spans.iter().map(|s| &*s.content).collect())
                     .collect();
-                let marked = |r: &&String| r.starts_with(['▍', '▌', '┃', '█', '^']);
+                let marked = |r: &&String| like.iter().any(|c| r.starts_with(c));
                 let starts: Vec<&String> = rows.iter().filter(marked).collect();
                 assert_eq!(starts.len(), 2, "w{width} ascii {ascii}: {rows:#?}");
                 assert!(starts.iter().all(|r| r.starts_with(&format!("{mark} "))));
-                // Wrapped onto, own line, provider error, tool name: each shown, fenced.
                 let fenced = rows.iter().filter(|r| r.starts_with("\\")).count();
-                assert_eq!(fenced, 8, "{rows:#?}");
-                let whole = rows
+                assert_eq!(fenced, 12 + like.len(), "{rows:#?}");
+                for c in not {
+                    assert!(rows.contains(&format!("{c} x")), "{c}: {rows:#?}");
+                }
+                for c in zero {
+                    let behind = format!("\\{c}{mark} chela");
+                    assert!(rows.iter().any(|r| r.starts_with(&behind)), "{rows:#?}");
+                }
+                // A full row is wrapped one cluster earlier: no char is lost.
+                let at = rows
                     .iter()
-                    .filter(|r| r.trim_end() == format!("\\{fake}"))
-                    .count();
-                assert_eq!(whole, if w > 44 { 4 } else { 0 }, "{rows:#?}");
-                assert!(rows
-                    .iter()
-                    .any(|r| r == &format!("\\{}", "y".repeat(w - 1))));
+                    .position(|r| r.starts_with(&format!("\\{mark}y")));
+                let at = at.expect("full row");
+                assert_eq!(rows[at], format!("\\{mark}{}", "y".repeat(w - 2)));
+                assert_eq!(rows[at + 1], "y");
+                // A full row of marks: the one pushed to the next row is fenced too.
+                let marks = format!("\\{}", mark.repeat(w - 1));
+                let at = rows.iter().position(|r| r == &marks).expect("row of marks");
+                assert_eq!(rows[at + 1], format!("\\{mark}"));
                 assert!(rows.iter().all(|r| thai_words::width(r) <= w), "{rows:#?}");
+                // The tag counts only on the row's first drawn span, even unwrapped.
+                for row in [
+                    vec![Span::styled("", tag), Span::raw(fake.clone())],
+                    vec![Span::raw(fake.clone()), Span::styled("x", tag)],
+                ] {
+                    let fenced = events::fence_row(Line::from(row), width);
+                    let first = fenced[0].spans.iter().find(|s| !s.content.is_empty());
+                    assert!(first.is_some_and(|s| s.content.starts_with('\\')));
+                }
             }
         }
         events::set_ascii(false);

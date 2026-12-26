@@ -132,10 +132,16 @@ pub fn closing_mark() -> &'static str {
     glyph("▍", "^")
 }
 
-/// The mark's style: dim, tagged with a removed modifier that draws nothing and that no
-/// text from outside ever gets, so the painter knows the closing rows' own mark.
+/// The tag on a span chela-tui writes itself at the start of a row (the closing mark, a
+/// glyph such as `●`): a removed modifier that draws nothing and that text from outside
+/// never gets. `fence_row` leaves a row that starts with such a span alone.
+fn own(style: Style) -> Style {
+    style.remove_modifier(Modifier::HIDDEN)
+}
+
+/// The closing mark's style: dim, tagged as chela-tui's own.
 fn closing_style() -> Style {
-    dim().remove_modifier(Modifier::HIDDEN)
+    own(dim())
 }
 
 /// A row of the closing report: the mark, then `text` dim.
@@ -146,30 +152,39 @@ pub fn closing_row(text: String) -> Logical {
     ]
 }
 
-/// Chars that look like the closing mark in either mode. `|` and `│` are thin lines, not a
-/// block, and start every table row, so they are left alone.
+/// Chars that may pass for the closing mark, by Unicode range, in the current mode. Unicode:
+/// box drawing, block elements (but the full block `█` of a progress bar), geometric
+/// shapes, the dingbat bars and legacy-computing blocks. ASCII: `^` and its lookalikes.
 fn mark_like(c: char) -> bool {
-    matches!(c, '\u{2588}'..='\u{2590}' | '▕' | '┃' | '^' | 'ˆ' | '＾')
+    if ascii() {
+        matches!(c, '^' | 'ˆ' | '＾' | '‸')
+    } else {
+        matches!(c, '\u{2500}'..='\u{25FF}' | '\u{2758}'..='\u{275A}' | '\u{1FB00}'..='\u{1FBFF}')
+            && c != '█'
+    }
 }
 
-/// T13: a painted row that is not a closing row never starts with the mark or a char like it,
-/// whatever the text and wherever it wrapped. A `\` goes in front, or in place of the char
-/// when the row is full, so the row still fits `width`.
-pub fn fence_row(mut row: Line<'static>, width: u16) -> Line<'static> {
-    let room = row.width() < width as usize;
-    let Some(first) = row.spans.iter_mut().find(|s| !s.content.is_empty()) else {
-        return row;
+/// T13: a painted row that is not chela-tui's own never starts with a char like the mark,
+/// whatever the text and wherever it wrapped. Leading chars that some terminal may draw as
+/// nothing (anything but the approval card's allowlist: format, prepend, marks) are looked
+/// through. A `\` goes in front; a full row is wrapped one cluster earlier.
+pub fn fence_row(mut row: Line<'static>, width: u16) -> Vec<Line<'static>> {
+    let mut chars = row.spans.iter().flat_map(|s| s.content.chars());
+    let drawn = chars.find(|&c| mark_like(c) || crate::thai_words::spacing_char(c));
+    let first = row.spans.iter_mut().find(|s| !s.content.is_empty());
+    let Some(first) = first.filter(|_| drawn.is_some_and(mark_like)) else {
+        return vec![row];
     };
-    let Some(c) = first.content.chars().next().filter(|&c| mark_like(c)) else {
-        return row;
-    };
-    if first.style == closing_style() {
-        return row;
+    if first.style.sub_modifier.contains(Modifier::HIDDEN) {
+        return vec![row];
     }
-    let rest = &first.content[c.len_utf8()..];
-    let keep = if room { first.content.as_ref() } else { rest };
-    first.content = format!("\\{keep}").into();
-    row
+    first.content = format!("\\{}", first.content).into();
+    let mut rows = crate::wrap::wrap(&row.spans, width).into_iter();
+    let head = rows.next().unwrap_or_default();
+    // Only a 2-cell mark on a 2-cell terminal leaves no room after the `\`; no row fits there.
+    let fence = head.width() > 1;
+    let rest = rows.flat_map(|r| if fence { fence_row(r, width) } else { vec![r] });
+    std::iter::once(head).chain(rest).collect()
 }
 
 /// How long with no event but `heartbeat` before AC-649-M's stuck card shows.
@@ -654,7 +669,7 @@ pub(crate) fn approval_transcript_hidden(tool: &str, action: &str, hidden: usize
     let mut out = vec![vec![
         s(
             format!("{} approval requested ", glyph("◆", "*")),
-            fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            own(fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         ),
         s(
             format!(
@@ -827,7 +842,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             let summary = tool_summary(&name, v.get("input"));
             live.called_skill = (name == "skill").then(|| summary.clone());
             vec![vec![
-                s(format!("{} ", glyph("●", "*")), fg(Color::Green)),
+                s(format!("{} ", glyph("●", "*")), own(fg(Color::Green))),
                 s(name, bold()),
                 s(format!(" {summary}"), dim()),
             ]]
@@ -935,7 +950,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             let mut spans = vec![
                 s(
                     format!("{} blocked ", glyph("■", "#")),
-                    fg(Color::Red).add_modifier(Modifier::BOLD),
+                    own(fg(Color::Red).add_modifier(Modifier::BOLD)),
                 ),
                 s(
                     format!(
@@ -1111,7 +1126,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     "──── {} compacted {before} → {after} ({pct:.0}%) ────",
                     glyph("⟲", "~")
                 ),
-                fg(Color::Cyan),
+                own(fg(Color::Cyan)),
             )]]
         }
         // chela#844 W3-2 round 2 (I2): the manual /compact outcomes that emit no
@@ -1143,10 +1158,10 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             } else {
                 format!("{base} — {reason}")
             };
-            vec![vec![s(
-                format!("──── {} /compact: {label} ────", glyph("⟲", "~")),
-                fg(Color::Cyan),
-            )]]
+            vec![vec![
+                s(format!("──── {} ", glyph("⟲", "~")), own(fg(Color::Cyan))),
+                s(format!("/compact: {label} ────"), fg(Color::Cyan)),
+            ]]
         }
         "turn_end" => {
             live.busy = false;
@@ -1172,11 +1187,10 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 "context_exhausted" | "interrupted" => (glyph("▲", "!"), Color::Yellow),
                 _ => (glyph("✗", "X"), Color::Red),
             };
+            let style = fg(color).add_modifier(Modifier::BOLD);
             vec![vec![
-                s(
-                    format!("{gl} {reason}"),
-                    fg(color).add_modifier(Modifier::BOLD),
-                ),
+                s(format!("{gl} "), own(style)),
+                s(reason, style),
                 s(
                     format!("  · turn {} · session {}", live.turn, live.session_cost()),
                     dim(),
@@ -1274,7 +1288,10 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 live.called_skill = None;
                 vec![]
             }
-            name => vec![vec![s(format!("{} skill {name}", glyph("●", "*")), dim())]],
+            name => vec![vec![
+                s(format!("{} skill ", glyph("●", "*")), own(dim())),
+                s(name, dim()),
+            ]],
         },
         "task_end" => {
             let added = close_marks_partial(live, &v, "cost_usd", live.task_counted);
@@ -1301,7 +1318,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             vec![vec![
                 s(
                     format!("══ task {bucket} "),
-                    fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    own(fg(Color::Cyan).add_modifier(Modifier::BOLD)),
                 ),
                 s(
                     format!(
@@ -1347,20 +1364,22 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     "{} input rejected · {count} line(s), {bytes} byte(s) dropped since seq {since_seq}",
                     glyph("■", "#")
                 ),
-                fg(Color::Red),
+                own(fg(Color::Red)),
             )]]
         }
         "attach_rejected" => {
             let count = v.get("count").and_then(Value::as_u64).unwrap_or(0);
             let epoch = v.get("epoch").and_then(Value::as_u64).unwrap_or(0);
-            vec![vec![s(
-                format!(
-                    "{} reattach rejected · {} ({count}x, epoch {epoch})",
-                    glyph("■", "#"),
-                    str_of(&v, "reason")
+            vec![vec![
+                s(format!("{} ", glyph("■", "#")), own(fg(Color::Red))),
+                s(
+                    format!(
+                        "reattach rejected · {} ({count}x, epoch {epoch})",
+                        str_of(&v, "reason")
+                    ),
+                    fg(Color::Red),
                 ),
-                fg(Color::Red),
-            )]]
+            ]]
         }
         other => vec![vec![s(format!("[{}]", first_line(other)), dim())]],
     }
