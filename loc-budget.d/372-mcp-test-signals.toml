@@ -1,0 +1,3 @@
+# chela#372 (loc_bump): chela gains the SIGTERM/SIGINT/SIGHUP sweep and the exit gate for `mcp test`. Measured with scripts/loc-gate.sh, main f942a5a6 to this head: chela 28706 to 28752 (+46); chela-policy unchanged.
+[budgets]
+chela = 46

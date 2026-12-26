@@ -1,4 +1,0 @@
-# chela#28 + chela#372 (loc_bump): chela-policy gains the pane-injection refusal in GitSafetyPolicy (a raw-text rule: tmux command table with aliases and unique prefixes, the injecting word set, two readings of the text, a glob matcher, the brace, brace-range and IFS checks); chela gains the SIGTERM/SIGINT/SIGHUP sweep and the exit gate for `mcp test`. Measured with scripts/loc-gate.sh, main f942a5a6 to this head: chela-policy 8088 to 8432 (+344), chela 28706 to 28752 (+46).
-[budgets]
-chela-policy = 344
-chela = 46
