@@ -953,7 +953,7 @@ fn env_dump(base: &str, args: &[String]) -> bool {
 /// The verb table: commands that only name a path operand (move, link, test, print the name)
 /// and never print the file's content. `git:add` rows are a git subcommand. Any other
 /// command, an unknown one included, reads its path operands.
-const NAMES: &str = "rm rmdir mkdir touch ls stat chmod chown chgrp test [ wc cd pushd \
+const NAMES: &str = "rm rmdir mkdir touch ls stat chmod chown chgrp test [ wc \
     git:add git:rm git:check-ignore";
 /// Whether the command `words` is a verb from [`NAMES`].
 fn names_verb(words: &[String]) -> bool {
@@ -1157,13 +1157,14 @@ fn glob(pat: &[&str], parts: &[&str]) -> bool {
     }
 }
 
-fn path_class(path: &str) -> Option<PathClass> {
+/// The class the rows give `path`: a file row wins over a directory row.
+fn path_class_in(path: &str, rows: &[(PathClass, Anchor, &str)]) -> Option<PathClass> {
     let parts: Vec<&str> = path
         .split('/')
         .filter(|p| !p.is_empty() && *p != ".")
         .collect();
     let mut found = None;
-    for &(class, anchor, pat) in CREDENTIAL_PATHS {
+    for &(class, anchor, pat) in rows {
         let fits = match anchor {
             Anchor::Any => true,
             Anchor::Anchored => anchored(path),
@@ -1181,6 +1182,16 @@ fn path_class(path: &str) -> Option<PathClass> {
 
 /// What credential a word names: the word, an assignment's value, or a `REV:path` tail.
 fn credential_class(word: &str) -> Option<PathClass> {
+    credential_class_in(word, CREDENTIAL_PATHS)
+}
+
+/// chela#435 Q11: `cd ~/.secrets` enters a directory: for `cd`/`pushd` the bare `.secrets` row
+/// is the directory it was before (counted only when a reader is downstream). Every other
+/// credential file stays a file, in any case (`cd ~/.git-Credentials` is read).
+const CD_PATHS: &[(PathClass, Anchor, &str)] = &[(PathClass::Dir, Anchor::Any, "**/.secrets")];
+
+/// [`credential_class`] over `rows`.
+fn credential_class_in(word: &str, rows: &[(PathClass, Anchor, &str)]) -> Option<PathClass> {
     if word.contains(char::is_whitespace) {
         return None;
     }
@@ -1188,7 +1199,10 @@ fn credential_class(word: &str) -> Option<PathClass> {
     forms.extend(word.split_once('=').map(|(_, v)| v));
     forms.extend(word.split_once(':').map(|(_, v)| v));
     forms.extend(word.rsplit_once(':').map(|(_, v)| v));
-    let classes: Vec<PathClass> = forms.into_iter().filter_map(path_class).collect();
+    let classes: Vec<PathClass> = forms
+        .into_iter()
+        .filter_map(|f| path_class_in(f, rows))
+        .collect();
     classes
         .iter()
         .find(|c| **c == PathClass::File)
@@ -1374,15 +1388,21 @@ fn stdin_args(
     let no_command = run
         .iter()
         .all(|w| launches(shell_basename(w)) || w.starts_with('-') || value_like(w));
+    let uses: usize = replace.as_ref().map_or(1, |r| {
+        run.iter().map(|w| w.matches(r.as_str()).count()).sum()
+    });
+    let run_bytes: usize = run.iter().map(|w| w.len() + 1).sum();
     for t in texts {
-        let uses = replace.as_ref().map_or(1, |r| {
-            run.iter().map(|w| w.matches(r.as_str()).count()).sum()
-        });
-        // The text is copied into each use: budgeted like any other reading of it.
-        if git && LITERAL_READ.get() > MAX_LITERAL_BYTES {
+        // The text is copied into each use and the run is read again for each text (many
+        // heredocs): budgeted like any other reading of it.
+        let cost = t
+            .len()
+            .saturating_mul(uses.max(1))
+            .saturating_add(run_bytes);
+        if git && (LITERAL_READ.get() > MAX_LITERAL_BYTES || !literal_budget(cost)) {
             return Ok(None);
         }
-        if !git && !literal_budget(t.len().saturating_mul(uses.max(1))) {
+        if !git && !literal_budget(cost) {
             return Err(LexError);
         }
         let words: Vec<String> = match &replace {
@@ -1766,9 +1786,10 @@ fn launcher_files<'a>(base: &str, args: &'a [String]) -> Vec<&'a str> {
     files
 }
 
-/// `ssh [opts] host cmd..`: the remote command's class, and where the host's words end.
-fn ssh_remote(args: &[String], depth: u8) -> Result<(Option<&'static str>, usize), LexError> {
-    let mut start = 0;
+/// `ssh [opts] host cmd..`: the remote command's class, and where the host's words end: main's
+/// reading first (`-o` takes no value), then the one where `-o` and `-P` take one.
+fn ssh_remote(args: &[String], depth: u8) -> Result<(Option<&'static str>, Vec<usize>), LexError> {
+    let mut starts = Vec::new();
     // chela#435: more than `MAX_CHAIN` options is refused unread; the frozen copy, which
     // takes `-o`'s value for the host, reads the rest as a command in quadratic time.
     if args.iter().filter(|a| a.starts_with('-')).count() > MAX_CHAIN {
@@ -1788,9 +1809,10 @@ fn ssh_remote(args: &[String], depth: u8) -> Result<(Option<&'static str>, usize
                 break;
             };
         }
-        start = (k + 1).min(args.len());
+        let start = (k + 1).min(args.len());
+        starts.push(start);
         if let Some(class) = scan(&args[start..].join(" "), depth + 1)? {
-            return Ok((Some(class), start));
+            return Ok((Some(class), starts));
         }
         // chela#435: a cluster ending in a valued letter takes the next word too (`-4p 22`).
         let mut k = 0;
@@ -1799,9 +1821,10 @@ fn ssh_remote(args: &[String], depth: u8) -> Result<(Option<&'static str>, usize
             k += 1 + usize::from(takes);
         }
         if let Some(class) = scan(&args[(k + 1).min(args.len())..].join(" "), depth + 1)? {
-            return Ok((Some(class), start));
+            return Ok((Some(class), starts));
         }
     }
+    starts.dedup();
     // chela#435: ssh reads options after the host too (`ssh h -o X env`), and `--` ends them.
     let valued = "pilFJLRDbceEImoOPSwWBQ";
     let (mut k, mut host) = (0, false);
@@ -1821,7 +1844,7 @@ fn ssh_remote(args: &[String], depth: u8) -> Result<(Option<&'static str>, usize
         k += 1;
     }
     let remote = args.get(k..).unwrap_or(&[]).join(" ");
-    Ok((scan(&remote, depth + 1)?, start))
+    Ok((scan(&remote, depth + 1)?, starts))
 }
 
 /// Each operand [`launcher_operands`] finds is classified as a command.
@@ -1831,14 +1854,31 @@ fn classify_launcher(
     outer: &Cmd,
     depth: u8,
 ) -> Result<Option<&'static str>, LexError> {
-    let mut start = 0;
+    let mut starts = vec![0];
     if base == "ssh" {
         let (class, from) = ssh_remote(args, depth)?;
         if class.is_some() {
             return Ok(class);
         }
-        start = from;
+        starts = from;
     }
+    // chela#435: each reading of where the command starts is walked (main's included).
+    for start in starts {
+        if let Some(class) = launcher_walk(base, args, outer, depth, start)? {
+            return Ok(Some(class));
+        }
+    }
+    Ok(None)
+}
+
+/// [`classify_launcher`] from the operand `start`.
+fn launcher_walk(
+    base: &str,
+    args: &[String],
+    outer: &Cmd,
+    depth: u8,
+    start: usize,
+) -> Result<Option<&'static str>, LexError> {
     let (ops, unknown) = launcher_operands(base, args, start);
     // Each operand is classified with the words after it: a long chain is quadratic. Past
     // `MAX_CHAIN` operands it is refused unread (main decides it too, as the floor).
@@ -1988,10 +2028,11 @@ fn read_string_launcher(
         }
     }
     // chela#435: `tmux -f F -S S new ..` (global options first), `tmux new \; send-keys ..`
-    // (one command per `;`): each tmux command is read on its own, after the `-c` scripts.
+    // (one command per `;`): each tmux command is read on its own, after the `-c` scripts,
+    // and then the words as one command too (main's reading).
     if base == "tmux" {
         if let Some(commands) = tmux_commands(args) {
-            if let Some(class) = scan_all(&mut scripts.into_iter())? {
+            if let Some(class) = scan_all(&mut scripts.iter().copied())? {
                 return Ok(Some(class));
             }
             for words in commands {
@@ -1999,7 +2040,6 @@ fn read_string_launcher(
                     return Ok(Some(class));
                 }
             }
-            return Ok(None);
         }
     }
     // `watch` and `parallel` split such a word again, read in their joined words.
@@ -2054,7 +2094,7 @@ fn read_string_launcher(
         for &k in firsts.iter().take(reach) {
             joined.push(args[k..].join(" "));
             if base == "parallel" && args[k..].iter().any(|w| w.starts_with(":::")) {
-                joined.push(parallel_run(&args[k..]));
+                joined.push(parallel_run(&args[k..]).ok_or(LexError)?);
             }
         }
     }
@@ -2147,7 +2187,8 @@ fn tmux_commands(args: &[String]) -> Option<Vec<Vec<String>>> {
 
 /// chela#435: what `parallel CMD.. ::: A..` runs: CMD with the `:::` words quoted, in place of
 /// `{}` or appended (one reading for every argument at once).
-fn parallel_run(words: &[String]) -> String {
+/// `None` past the literal budget: `{}` x inputs is copied for each `{}`.
+fn parallel_run(words: &[String]) -> Option<String> {
     let cut = words
         .iter()
         .position(|w| w.starts_with(":::"))
@@ -2159,11 +2200,15 @@ fn parallel_run(words: &[String]) -> String {
         .map(|w| format!("'{}'", w.replace('\'', "'\\''")))
         .collect();
     let inputs = inputs.join(" ");
-    if command.contains("{}") {
+    let uses = command.matches("{}").count().max(1);
+    if !literal_budget(inputs.len().saturating_mul(uses)) {
+        return None;
+    }
+    Some(if command.contains("{}") {
         command.replace("{}", &inputs)
     } else {
         format!("{command} {inputs}")
-    }
+    })
 }
 
 /// chela#435: a word with its escaped line ends (`\n`, `\r`, `\012`, `^M`, `^J`) as new lines
@@ -2406,6 +2451,10 @@ fn classify(
     in_launcher: Option<bool>,
 ) -> Result<Option<&'static str>, LexError> {
     if let Some(words) = ifs_split(&cmd.words) {
+        // The split never holds `$IFS` again; were it to, refused rather than split again.
+        if ifs_split(&words).is_some() {
+            return Err(LexError);
+        }
         let split = Cmd {
             words,
             ..cmd.clone()
@@ -2592,7 +2641,21 @@ fn classify(
     let tainted = cmd.reader_downstream;
     // A credential directory counts under a recursive reader or when a reader is downstream.
     let walks = find_reads || recursive_reader(base, args) || tainted;
+    let enters = matches!(base, "cd" | "pushd");
     let names = |w: &str| match credential_class(w) {
+        // The table without the bare `.secrets` row, plus that row as a directory.
+        Some(PathClass::File) if enters => {
+            let others: Vec<_> = CREDENTIAL_PATHS
+                .iter()
+                .filter(|r| r.2 != "**/.secrets")
+                .copied()
+                .collect();
+            match credential_class_in(w, &others).or_else(|| credential_class_in(w, CD_PATHS)) {
+                Some(PathClass::File) => true,
+                Some(PathClass::Dir) => walks,
+                None => false,
+            }
+        }
         Some(PathClass::File) => true,
         Some(PathClass::Dir) => walks,
         None => false,
@@ -6083,6 +6146,107 @@ mod tests {
                 format!("{}true", "xargs -I{} sh -c ".repeat(n))
             }),
             ("ssh -o", |n| format!("ssh {}h true", "-o X=1 ".repeat(n))),
+        ];
+        for (name, make) in shapes {
+            let n = 250;
+            let (small, big) = (input(make(n)), input(make(n * 8)));
+            let result = scale_budget::scales_linearly(
+                |size| time(if size == n { &small } else { &big }),
+                n,
+                n * 8,
+                16,
+            );
+            assert!(result.is_ok(), "{name}: {result:?}");
+        }
+    }
+
+    /// chela#435, PR #591 round 1: every reading main had is kept (cd/pushd of a credential
+    /// file in any case, ssh where `-o` takes no value, tmux words as one command), and the
+    /// rows the review's surviving mutants showed untested.
+    #[test]
+    fn r435_main_readings_are_kept_and_mutants_pinned() {
+        for cmd in [
+            "cd ~/.git-Credentials",
+            "pushd ~/.GIT-credentials",
+            "sudo cd ~/.git-Credentials",
+            "cd -P ~/.config/GH/hosts.yml",
+            "cd ~/.secrets/.secrets",
+            "cd ~/.SECRETS | xargs cat",
+            "ssh -4 -o u@h -i k ENV",
+            "ssh -o h -- -J j 'ENV'",
+            "ssh -o BatchMode=yes -o u@h Gh Auth Token",
+            "tmux send-keys -t x '' \\; bind x run env",
+            "tmux send -d ';' new-window 'env' C-m",
+            "tmux -f /dev/null send -t x C-c ';' if-shell true 'env'",
+        ] {
+            assert!(class(cmd).is_some(), "{cmd}");
+        }
+        allowed(&["cd ~/.secrets", "cd ~/.SECRETS", "pushd ~/.secrets"]);
+        denied(
+            GIT_CREDENTIAL,
+            &[
+                "git -c core.askpass=x push",
+                "git -c core.gitProxy=x fetch",
+                "git -c uploadpack.packObjectsHook=x fetch",
+                "git -c core.alternateRefsCommand=x fetch",
+                "git -c remote.origin.uploadpack=x fetch",
+                "git -c remote.origin.receivepack=x push",
+                "git -c sendemail.smtpServer=/tmp/x send-email",
+                "git -c mergetool.x.path=/tmp/x mergetool",
+                "git --work-tree /tmp/w -c core.pager=env log",
+                "GIT_CONFIG_KEY_0=CORE.PAGER git log",
+            ],
+        );
+        denied(ENV_DUMP, &["su -cEnv x", "env -SEnv", "script -qcEnv"]);
+        denied(GH_TOKEN, &["screen -S x -X stuff 'gh auth token^M'"]);
+        // `sudo` alone in the M6 count: one more than `MAX_CHAIN` is refused unread.
+        let sudo = |n: usize| format!("{}true", "sudo -s 'x' ".repeat(n));
+        assert_eq!(class(&sudo(MAX_CHAIN + 1)).as_deref(), Some(UNPARSABLE));
+        // The `$IFS` split never holds `$IFS` again (`classify` refuses rather than recurse).
+        for w in [
+            "$$IFS",
+            "$${IFS}IFS",
+            "${IFS}${IFS}",
+            "$I${IFS}FS",
+            "${IFS",
+            "$IFS$IFS",
+        ] {
+            let split = ifs_split(&[format!("a{w}b")]).unwrap_or_default();
+            assert!(ifs_split(&split).is_none(), "{w}");
+        }
+    }
+
+    /// chela#435, PR #591 round 1: `parallel CMD {}x m ::: A x n` copies the inputs into each
+    /// `{}`, and many heredocs on one `xargs` re-read its words for each: both are budgeted,
+    /// refused past the budget, and linear.
+    #[test]
+    fn r435_parallel_and_heredoc_readings_are_bounded() {
+        allowed(&[
+            "parallel echo {} {} ::: a b",
+            "xargs echo b <<E0 <<E1\na\nE0\na\nE1",
+        ]);
+        let input = |cmd: String| json!({ "command": cmd });
+        let time = |cmd: &Value| {
+            let started = std::time::Instant::now();
+            std::hint::black_box(CredentialCommandPolicy.check("bash", cmd, None));
+            started.elapsed()
+        };
+        type Shape = fn(usize) -> String;
+        let shapes: [(&str, Shape); 4] = [
+            ("parallel {} x :::", |n| {
+                format!("parallel echo {}::: {}", "{} ".repeat(n), "a ".repeat(n))
+            }),
+            ("xargs heredocs", |n| {
+                let heads: String = (0..n).map(|i| format!("<<E{i} ")).collect();
+                let bodies: String = (0..n).map(|i| format!("a\nE{i}\n")).collect();
+                format!("xargs echo {}{heads}\n{bodies}", "b ".repeat(n))
+            }),
+            ("xargs git heredocs", |n| {
+                let heads: String = (0..n).map(|i| format!("<<E{i} ")).collect();
+                let bodies: String = (0..n).map(|i| format!("a\nE{i}\n")).collect();
+                format!("xargs git status {}{heads}\n{bodies}", "b ".repeat(n))
+            }),
+            ("sudo -s", |n| format!("{}true", "sudo -s 'x' ".repeat(n))),
         ];
         for (name, make) in shapes {
             let n = 250;
