@@ -18,7 +18,7 @@
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
-chela-tui · live · — · enter send · /help · ctrl+t work · ctrl+c quit
+chela-tui · enter send · ctrl+j newline · /help · ctrl+t work · ctrl+c quit
 
 
 
