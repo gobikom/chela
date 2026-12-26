@@ -5596,7 +5596,7 @@ fn bash_refused(policy_choice: PolicyChoice, ctx: &PolicyContext) -> bool {
 /// client never rebuilds it. On the approval path (`attended`: `--approval-channel`, or the child
 /// of an attended parent, which runs under a gate that refuses) no override lifts the refusal,
 /// the same as `bash_unavailable_notice` says. It is the rule's decision only: another layer (a
-/// hook, a tier, the refusing gate on a confined child) can still refuse or ask for a call.
+/// hook, a tier, the refusing gate on a child of an attended parent) can still refuse or ask for a call.
 fn bash_fact(
     policy_choice: PolicyChoice,
     ctx: &PolicyContext,
