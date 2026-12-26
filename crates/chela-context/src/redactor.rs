@@ -793,13 +793,13 @@ impl SecretRedactor {
             Vec::new()
         };
         if folded.is_empty() {
-            let without = if fold {
-                String::new()
-            } else {
-                replace_spans(&main, spans.clone())
-            };
+            let without = (!fold && !extra.is_empty()).then(|| replace_spans(&main, spans.clone()));
             spans.extend(extra);
-            return (without, replace_spans(&main, spans));
+            let with = replace_spans(&main, spans);
+            return (
+                without.unwrap_or_else(|| if fold { String::new() } else { with.clone() }),
+                with,
+            );
         }
         // chela#436: the folded spans mask the original, and the sink runs on that (`masked`).
         // Kept only when it shows nothing the sink without them shows not (`shows_no_more`);
@@ -809,27 +809,37 @@ impl SecretRedactor {
         let before = replace_spans(&main, spans.clone());
         let (masked, x) = self.staged(sink, &replace_spans(text, folded.clone()), false);
         let main_keeps = self.shows_no_more(&masked, &before);
-        spans.extend(extra);
-        let with_keeps = self.shows_no_more(&x, &replace_spans(&main, spans.clone()));
+        // No producer span on either text: the choice read with them is the same one.
+        let with_keeps = if extra.is_empty() && x == masked {
+            main_keeps
+        } else {
+            spans.extend(extra);
+            self.shows_no_more(&x, &replace_spans(&main, spans.clone()))
+        };
+        if main_keeps && with_keeps {
+            return (String::new(), x);
+        }
         let (placed, more) = spans_by_alignment(text, &main, folded);
         spans.extend(placed.into_iter().chain(more));
         let y = replace_spans(&main, spans);
-        // The same choice read with the producers' spans may differ. Then the result that shows
-        // nothing the other shows not is kept, and when neither is, nothing is shown: the
-        // output hides every byte either choice hides.
         if main_keeps == with_keeps {
-            return (String::new(), if main_keeps { x } else { y });
+            return (String::new(), y);
         }
+        (String::new(), self.fold_pick(main_keeps, x, y))
+    }
+
+    /// chela#485: the fold choice read with the PR 567 producers' spans differs from the one
+    /// read without them (`main_keeps`: the masked re-run `x`, else the placed `y`). The result
+    /// that shows nothing the other shows not is kept, and when neither is, nothing is shown:
+    /// the output hides every byte either choice hides.
+    fn fold_pick(&self, main_keeps: bool, x: String, y: String) -> String {
         let (kept, other) = if main_keeps { (x, y) } else { (y, x) };
         if self.shows_no_more(&other, &kept) {
-            (String::new(), other)
+            other
         } else if self.shows_no_more(&kept, &other) {
-            (String::new(), kept)
+            kept
         } else {
-            (
-                String::new(),
-                format!("{REDACTION_MARKER_PREFIX}unaligned{REDACTION_MARKER_SUFFIX}"),
-            )
+            format!("{REDACTION_MARKER_PREFIX}unaligned{REDACTION_MARKER_SUFFIX}")
         }
     }
 
@@ -5453,6 +5463,80 @@ mod p44_tests {
                     let out = r.run(sink, &text);
                     assert!(!out.contains("Zq7vK9"), "{sink:?} {text:?}: {out:?}");
                 }
+            }
+        }
+    }
+
+    /// PR #573 review (r573a Mb/R4, r573b MX4): when the two fold choices differ, the one that
+    /// shows nothing the other shows not is kept, else nothing is shown.
+    #[test]
+    fn p44_fold_pick_keeps_the_choice_that_hides_more() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let m = "[REDACTED:auth-param]";
+        for main_keeps in [true, false] {
+            let pick = |kept: &str, other: &str| {
+                let (x, y) = if main_keeps {
+                    (kept, other)
+                } else {
+                    (other, kept)
+                };
+                r.fold_pick(main_keeps, x.to_string(), y.to_string())
+            };
+            // The other choice hides all the kept one hides: the other.
+            assert_eq!(
+                pick(&format!("a {m} b"), &format!("a {m}")),
+                format!("a {m}")
+            );
+            // The kept choice hides all the other hides: the kept one, never the other.
+            assert_eq!(
+                pick(&format!("a {m}"), &format!("a {m} b")),
+                format!("a {m}")
+            );
+            // Neither: nothing.
+            assert_eq!(pick("a b", "a c"), "[REDACTED:unaligned]");
+        }
+    }
+
+    /// PR #573 review C1, C2 and r573a F2 (the reviewers' strings): a Square or Docker token
+    /// never changes what main's rules read: a glued key's value stays masked, and a line
+    /// ending in a prefix of their openers (`dc`, `sq`) is not a split token.
+    #[test]
+    fn p44_square_and_docker_shapes_only_add_masks() {
+        let r = SecretRedactor::new(&HashMap::from([(
+            "MY_SVC_KEY".to_string(),
+            "Kv9wPq2RtZ7mXa4L".to_string(),
+        )]));
+        for (text, hidden, sinks) in [
+            (
+                "sq0csp-Kv9wPq\x1bm2RtZ7mXa4Lpassword:hunter2xyz",
+                "hunter2xyz",
+                &P44_STAGED[..],
+            ),
+            (
+                "cdc\nX-Api-Key: live Zq7vK9mP2xTqWW\x1b[0m",
+                "Zq7vK9mP2xTqWW",
+                &Sink::ALL[..],
+            ),
+            (
+                "ok dc\nx-api-key: abc Zq7vK9mP2xTq\x1b[0m",
+                "Zq7vK9mP2xTq",
+                &Sink::ALL[..],
+            ),
+            (
+                "sq\rAuthorization: - Zq7vK9mP2xTq\x1b",
+                "Zq7vK9mP2xTq",
+                &Sink::ALL[..],
+            ),
+            ("sq\n\x1b\\secret:\ncc7V", "cc7V", &Sink::ALL[..]),
+            (
+                "dckr_pat_36JY96YLVdb_password:|\n 7\r\u{ad}0vQM",
+                "0vQM",
+                &P44_STAGED[..],
+            ),
+        ] {
+            for &sink in sinks {
+                let out = r.run(sink, text);
+                assert!(!out.contains(hidden), "{sink:?} {text:?}: {out:?}");
             }
         }
     }

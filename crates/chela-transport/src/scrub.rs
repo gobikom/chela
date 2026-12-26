@@ -18,6 +18,7 @@ thread_local! {
     static MAIN_FLOOR: std::cell::RefCell<Option<(Vec<Span>, Vec<Span>)>> =
         const { std::cell::RefCell::new(None) };
     static EXTRAS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static TOKEN_SHAPES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// The last staged New passes with the PR 567 producers, each keyed by the spans the same
     /// pass gave without them (what the sink got, and hands [`spans_by_alignment`]).
     static EXTRA_PASS: std::cell::RefCell<Vec<ExtraPass>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -62,6 +63,51 @@ pub fn without_extras<R>(f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(EXTRAS.with(|c| c.replace(false)));
     f()
+}
+
+/// Run `f` without the chela#512 token-shape producer ([`token_shape_spans`]) alone: every
+/// sink then gives the output it gave before that producer.
+#[doc(hidden)]
+pub fn without_token_shapes<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TOKEN_SHAPES.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(TOKEN_SHAPES.with(|c| c.replace(false)));
+    f()
+}
+
+/// chela#512: a Square access token or OAuth secret, or a Docker personal access token.
+const TOKEN_SHAPES_RE: &str = r"sq0(?:atp|csp)-[0-9A-Za-z_\-]{22,}|dckr_pat_[0-9A-Za-z_\-]{20,}";
+
+/// chela#512: the Square and Docker token spans of `text`, a span producer of its own like the
+/// PR 567 ones: it is in no rule set and no opener list, so no rule (main's or the new ones)
+/// reads or stops at it, and its spans only join a sink's finished spans (a union). Off inside
+/// a scope that reads one rule set alone, and under [`without_extras`] / [`without_token_shapes`].
+fn token_shape_spans(text: &str) -> Vec<Span> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let on = extras()
+        && TOKEN_SHAPES.with(std::cell::Cell::get)
+        && current_only() != Some(Only::Main)
+        && rule_a_mode().is_none();
+    if !on || !(text.contains("sq0") || text.contains("dckr_pat_")) {
+        return Vec::new();
+    }
+    let re = RE.get_or_init(|| Regex::new(TOKEN_SHAPES_RE).expect("token shapes compile"));
+    re.find_iter(text)
+        .map(|m| Span {
+            range: m.range(),
+            label: if m.as_str().starts_with('s') {
+                "square-token"
+            } else {
+                "docker-token"
+            }
+            .to_string(),
+            known: false,
+        })
+        .collect()
 }
 
 /// chela#44 round 3b: the rule-A mode on this thread: `None` both, `Some(false)` every rule
@@ -212,7 +258,7 @@ macro_rules! auth_header_head {
 /// heuristic is deliberately absent: it matches source code and fixtures far more than
 /// secrets. The GitHub/GitLab/Slack/AWS prefixes are distinctive enough to match mid-word,
 /// so a token glued to the surrounding text does not escape.
-const PATTERNS: [(&str, &str); 25] = [
+const PATTERNS: [(&str, &str); 23] = [
     // `_` in the run (B11 r2, N3): back-to-back tokens become one span.
     (r"gh[pousr]_[A-Za-z0-9_]{20,}", "github-token"),
     (r"github_pat_[A-Za-z0-9_]{20,}", "github-token"),
@@ -320,16 +366,12 @@ const PATTERNS: [(&str, &str); 25] = [
         r"eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]+",
         "jwt",
     ),
-    // chela#512 ([`Rules::New`] only): a Square access token or OAuth secret, and a Docker
-    // personal access token, glued to a word or not.
-    (r"sq0(?:atp|csp)-[0-9A-Za-z_\-]{22,}", "square-token"),
-    (r"dckr_pat_[0-9A-Za-z_\-]{20,}", "docker-token"),
 ];
 
 /// chela#1075: whether `label` is one of the labels [`pattern_spans`] emits.
 #[must_use]
 pub fn is_pattern_label(label: &str) -> bool {
-    PATTERNS.iter().any(|(_, l)| *l == label)
+    PATTERNS.iter().any(|(_, l)| *l == label) || matches!(label, "square-token" | "docker-token")
 }
 
 /// chela#1371: whether `label` is a shape the redactor can write between `[REDACTED:` and
@@ -1562,6 +1604,7 @@ fn pattern_spans_with(text: &str, rules: Rules) -> Vec<Span> {
         let mut spans = with_rule_a(Some(false), || pattern_spans_with(text, rules));
         spans.extend(rule_a_spans(text));
         spans.extend(block_extra_spans(text));
+        spans.extend(token_shape_spans(text));
         return spans;
     }
     let mut tokens = Vec::new();
@@ -2247,7 +2290,7 @@ struct Shape {
     strict: bool,
 }
 
-const SHAPES: [Shape; 8] = [
+const SHAPES: [Shape; 6] = [
     Shape {
         label: "github-token",
         openers: &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"],
@@ -2287,19 +2330,6 @@ const SHAPES: [Shape; 8] = [
         label: "google-api-key",
         openers: &["AIza"],
         body: r"[0-9A-Za-z_\-]{35,}",
-        strict: false,
-    },
-    // chela#512: a Square access token / OAuth secret and a Docker personal access token.
-    Shape {
-        label: "square-token",
-        openers: &["sq0atp-", "sq0csp-"],
-        body: r"[0-9A-Za-z_\-]{22,}",
-        strict: false,
-    },
-    Shape {
-        label: "docker-token",
-        openers: &["dckr_pat_"],
-        body: r"[0-9A-Za-z_\-]{20,}",
         strict: false,
     },
 ];
@@ -2480,7 +2510,8 @@ pub fn credential_scrub_carry(text: &str, state: &mut PemCarry) -> String {
             Some(m) => text = &text[m.end()..],
         }
     }
-    let (spans, next) = credential_spans_open(text, false);
+    let (mut spans, next) = credential_spans_open(text, false);
+    spans.extend(token_shape_spans(text));
     *state = next;
     if spans.is_empty() {
         text.to_string()
@@ -2495,7 +2526,8 @@ pub fn credential_scrub_carry(text: &str, state: &mut PemCarry) -> String {
 /// marker, so an Edit `old_string` taken from that view will not match the file.
 #[must_use]
 pub fn credential_scrub(text: &str) -> String {
-    let spans = credential_spans(text);
+    let mut spans = credential_spans(text);
+    spans.extend(token_shape_spans(text));
     if spans.is_empty() {
         return text.to_string();
     }
@@ -2531,7 +2563,7 @@ pub fn credential_prefix_tail(text: &str) -> Option<usize> {
                 .iter()
                 .flat_map(|s| s.openers.iter())
                 .any(|o| o.starts_with(run) || run.starts_with(o))
-            && credential_scrub(run) == run;
+            && credential_spans(run).is_empty();
         if is_opener_front {
             cut = Some(start);
         }
@@ -3318,7 +3350,11 @@ pub fn scrub_one_line(text: &str) -> String {
         // and (the line keeps ZWNJ/ZWJ: scripts, emoji) the credentials read on the text without
         // its joiners. Each is placed on its own: alignment reads the ends of the spans it
         // places, so one set never moves where another lands.
-        for extra in [block_extra_spans(text), joiner_split_spans(text)] {
+        for extra in [
+            block_extra_spans(text),
+            joiner_split_spans(text),
+            token_shape_spans(text),
+        ] {
             spans.extend(place_by_alignment(text, &floor, extra));
         }
         return replace_spans(&floor, spans);
@@ -6324,9 +6360,6 @@ mod tests {
         v.push(("aws-key-id", format!("AKIA{}", "Q7".repeat(8))));
         v.push(("aws-key-id", format!("ASIA{}", "Q7".repeat(8))));
         v.push(("google-api-key", format!("AIza{}", a(35))));
-        v.push(("square-token", format!("sq0atp-{}", a(22))));
-        v.push(("square-token", format!("sq0csp-{}", a(43))));
-        v.push(("docker-token", format!("dckr_pat_{}", a(27))));
         v
     }
 
@@ -9002,8 +9035,9 @@ mod tests {
                 credential_scrub(&format!("v = {key}\n")),
                 format!("v = [REDACTED:{label}]\n")
             );
-            // 19 characters after the opener (below either minimum) is not the shape.
-            p36_stays(&format!("x {}", &key[..key.len() - len + 19]));
+            // One character below the shape's minimum (22 for Square, 20 for Docker) is not it.
+            let min = if opener == "dckr_pat_" { 20 } else { 22 };
+            p36_stays(&format!("x {}", &key[..key.len() - len + min - 1]));
         }
     }
 
@@ -9083,5 +9117,36 @@ mod tests {
             error_message_line(&line, &none).as_deref(),
             Some("anthropic returned 401: [REDACTED:unaligned]")
         );
+    }
+
+    /// PR #573 review C1 and r573a F2 (the reviewers' strings): a Square or Docker token never
+    /// swallows a glued key or the value main's rules read; its spans only join theirs.
+    #[test]
+    fn p44_square_and_docker_shapes_never_hide_a_key() {
+        for (text, hidden) in [
+            ("7mXasq0csp-98VLKQmJRTRtdT8K\x0capikey=w", "7mXa"),
+            ("token=G|0sjAsq0csp-xZxxuA44ldKv9wPq2RX4\u{85}LK", "0sjA"),
+        ] {
+            let out = scrub_one_line(text);
+            assert!(!out.contains(hidden), "{text:?}: {out:?}");
+        }
+        // On the provider error line the header's value runs on through the token.
+        let none = |t: &str| t.to_string();
+        for text in [
+            "Authorization:V\n6QLVdckr_pat_76JJBKZ3G7ZUa8hrMgqK\u{200d}\u{85}",
+            "Authorization:V\n6QLVsq0atp-76JJBKZ3G7ZUa8hrMgqKxx\u{200d}\u{85}",
+        ] {
+            let out = p40_error_line(text, &none);
+            assert!(!out.contains("6QLV"), "{text:?}: {out:?}");
+        }
+        let known = |t: &str| t.replace("Kv9wPq2RtZ7mXa4L", "[REDACTED:MY_SVC_KEY]");
+        let out = p40_error_line("dckr_pat_Kv9wPq2RtZ7mXa4Ltoken=hunter2xyz", &known);
+        assert!(!out.contains("hunter2xyz"), "{out:?}");
+        // With the producer off, every sink is what it was before it.
+        let text = "w dckr_pat_Zq7vK9mP2xT-ab_cdefghijkLM sq0atp-Zq7vK9mP2xT-ab_cdefghij";
+        assert_eq!(without_token_shapes(|| scrub_one_line(text)), text);
+        assert_eq!(without_token_shapes(|| credential_scrub(text)), text);
+        // Main's own reference (the fold choice and every guard read it) never sees them.
+        assert_eq!(only_rules(Only::Main, || credential_scrub(text)), text);
     }
 }
