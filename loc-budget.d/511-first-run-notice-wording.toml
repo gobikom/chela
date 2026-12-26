@@ -1,0 +1,3 @@
+# chela#511 first-run notice wording (490-1/4/5/16, resume advice): the override notice says commands "can" run and that other rules can still refuse a call, the expiry clause names override-file entries only, the credential-path-in-workspace note names a next step, the reason table picks the earliest marker, and the policy-block advice says what --resume brings back. Text the binary writes to its own terminal at start-up, so it cannot move out of the crate. Owner-approved batch budget (2026-12-26); this row is only what was measured with scripts/loc-gate.sh on base 8e9f04b plus this change: chela 28469 to 28473.
+[budgets]
+chela = 4
