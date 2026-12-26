@@ -98,6 +98,8 @@ pub struct Slash {
     pub moved: bool,
     draft: String, // the draft `selected`, `moved` and `closed` belong to
     closed: bool,  // by Esc, for this draft
+    /// The list would be open, but for `hidden`: the draft is a slash word that matches something.
+    pub wanted: bool,
     /// Set by `draw`: no room for the list (an approval card, a short viewport), and
     /// whether the last frame showed it.
     pub hidden: bool,
@@ -112,7 +114,7 @@ impl Slash {
             self.closed = false;
             self.pick(0, false);
         }
-        let found = match typed(draft).filter(|_| !self.closed && !self.hidden) {
+        let found = match typed(draft).filter(|_| !self.closed) {
             Some(typed) => filter(items(skills), typed),
             None => Vec::new(),
         };
@@ -120,7 +122,18 @@ impl Slash {
             self.pick(0, false);
         }
         self.selected = self.selected.min(found.len().saturating_sub(1));
-        found
+        self.wanted = !found.is_empty();
+        // Hidden (a card, the panel, a short viewport) it takes no key, but keeps its chosen row.
+        if self.hidden {
+            Vec::new()
+        } else {
+            found
+        }
+    }
+
+    /// Up or Down to row `to`: only a move counts as choosing a row.
+    pub fn step(&mut self, to: usize) {
+        self.pick(to, self.moved || to != self.selected);
     }
 
     /// The selected row, and whether Up or Down chose it.
@@ -281,7 +294,18 @@ mod tests {
         assert!(s.open("/st", &[]).is_empty());
         s.hidden = false;
         assert_eq!(s.open("/st", &[]).len(), 3);
-        assert_eq!((s.selected, s.moved), (0, false), "no room forgets the row");
+        assert_eq!(
+            (s.selected, s.moved),
+            (2, true),
+            "no room keeps the chosen row"
+        );
+        s.step(2);
+        assert!(s.moved, "a step that moves nothing keeps what was chosen");
+        s.pick(0, false);
+        s.step(0);
+        assert!(!s.moved, "a step that moves nothing chooses nothing");
+        s.step(1);
+        assert!(s.moved);
         for closed in ["", "hello", "/st op", "/st\n", "/nothing-like-this"] {
             assert!(s.open(closed, &[]).is_empty(), "{closed:?}");
         }
