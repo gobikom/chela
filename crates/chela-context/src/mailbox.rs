@@ -391,7 +391,17 @@ fn writer_dir(path: &Path) -> &Path {
 /// session that already pulled the row may have shown it to its model. No owner check, by
 /// design: it is the operator's escape (R1 §13), open to any writer connection.
 pub fn cancel(db: &mut Connection, id: i64) -> Result<(), MailError> {
+    cancel_in(db, None, id)
+}
+
+/// [`cancel`] of a row [`list`] shows under `cwd` (`None`: any row). The scope check and the
+/// UPDATE share one write transaction (chela#162), so the row checked is the row cancelled; a
+/// hidden id is the absent id's `NotFound` and nothing changes.
+pub fn cancel_in(db: &mut Connection, cwd: Option<&CanonCwd>, id: i64) -> Result<(), MailError> {
     let tx = write_transaction(db)?;
+    if cwd.is_some() && list(&tx, cwd, None, Some(id), 1)?.is_empty() {
+        return Err(MailError::NotFound);
+    }
     let sql = "UPDATE mail_messages SET state='cancelled', terminal_reason='cancelled' \
                WHERE id=?1 AND state='pending'";
     if tx.execute(sql, [id])? == 0 {
@@ -1150,7 +1160,7 @@ fn list_sql(by_id: bool) -> String {
 /// `LIMIT` (B20). A read only.
 pub fn list(
     db: &Connection,
-    cwd: Option<&str>,
+    cwd: Option<&CanonCwd>,
     state: Option<MailState>,
     id: Option<i64>,
     limit: u32,
@@ -3897,15 +3907,54 @@ NN state='bogus'";
         );
         assert!(plan(false).iter().any(|l| l.contains("mail_messages")));
         let own = w();
-        for cwd in [own.as_str(), "/other"] {
+        let other = temp_db("list-other").with_file_name("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let other = crate::ledger::canonical_cwd(&other).unwrap();
+        for cwd in [own.clone(), other] {
             let mut db = sdb();
             let id = send(&mut db, &FakeClock::new(1), &mail("s1", None, "hi"))
                 .unwrap()
                 .id;
-            let got = list(&db, Some(cwd), None, Some(id), 1).unwrap();
-            assert_eq!(got.len(), usize::from(cwd == own.as_str()), "{cwd}");
+            let got = list(&db, Some(&cwd), None, Some(id), 1).unwrap();
+            assert_eq!(got.len(), usize::from(cwd == own), "{cwd:?}");
             assert!(list(&db, None, None, Some(id + 1), 1).unwrap().is_empty());
         }
+    }
+
+    /// chela#162 (P10 review, Medium): the reader's cwd, resolved once, is never canonicalised
+    /// again. When its path is swapped for a symlink to another directory after the resolve,
+    /// the rows of that other directory stay hidden from `list`, and `cancel_in` refuses them
+    /// (`NotFound`, the row still pending), the check and the write in one transaction.
+    #[cfg(unix)]
+    #[test]
+    fn scope_is_never_re_resolved_from_the_resolved_cwd() {
+        let base = temp_db("swap").with_file_name("swap");
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let own = crate::ledger::canonical_cwd(&a).unwrap();
+        let theirs = crate::ledger::canonical_cwd(&b).unwrap();
+        let mut db = sdb();
+        let q = "INSERT INTO sessions (id, created_at, updated_at, model, cwd) \
+                 VALUES ('s3', 't', 't', 'm', ?1)";
+        db.execute(q, [theirs.as_str()]).unwrap();
+        let mut m = mail("s3", None, "theirs");
+        m.cwd = theirs.clone();
+        let id = send(&mut db, &FakeClock::new(1), &m).unwrap().id;
+        assert_eq!(
+            list(&db, Some(&theirs), None, Some(id), 1).unwrap().len(),
+            1
+        );
+        std::fs::rename(&a, base.join("a-old")).unwrap();
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        assert!(list(&db, Some(&own), None, None, 10).unwrap().is_empty());
+        assert!(list(&db, Some(&own), None, Some(id), 1).unwrap().is_empty());
+        let e = cancel_in(&mut db, Some(&own), id).unwrap_err();
+        assert!(matches!(e, MailError::NotFound), "{e:?}");
+        assert_eq!(row(&db, id).state, Pending);
+        cancel_in(&mut db, Some(&theirs), id).unwrap();
+        assert_eq!(row(&db, id).state, Cancelled);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A pending row with `body`, as `send` would store it.
