@@ -27654,7 +27654,8 @@ mod p3b1b_ceiling_tests {
 
     /// chela#157 item 248: a child's `--tools` carries an MCP tool only from a server with
     /// `allow_in_children: true`; any other MCP-shaped name (unknown server, malformed) is
-    /// dropped and built-in tools are kept. Red on base: every `mcp__*` name was granted.
+    /// dropped and built-in tools are kept. Red on base: every `mcp__*` name was granted. A tool
+    /// name holding `__` splits at the first one (`kept`), so an `rsplit_once` fails (chela#157).
     #[test]
     fn f248_child_is_offered_only_allowlisted_mcp_tools() {
         let tmp = tempfile::tempdir().unwrap();
@@ -27675,6 +27676,7 @@ mod p3b1b_ceiling_tests {
             "mcp__codex__codex",
             "mcp__fs__read_file",
             "mcp__kept__search",
+            "mcp__kept__a__b",
             "mcp__kept-two__fetch",
             "mcp__kept",
             "mcp__ghost__x",
@@ -27700,7 +27702,7 @@ mod p3b1b_ceiling_tests {
         let at = argv.iter().position(|a| a == "--tools").expect("--tools");
         assert_eq!(
             argv[at + 1],
-            "bash,mcp__kept-two__fetch,mcp__kept__search,read_file",
+            "bash,mcp__kept-two__fetch,mcp__kept__a__b,mcp__kept__search,read_file",
             "{argv:?}"
         );
     }

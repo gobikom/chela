@@ -15,6 +15,7 @@ use std::time::Duration;
 use chela_providers::process_group::TrackedGroup;
 
 use chela_context::redactor::SecretRedactor;
+use chela_kernel::capability::SUBAGENT_ENV;
 #[cfg(unix)]
 use chela_policy::child_env::clear_signal_mask;
 use serde::{Deserialize, Serialize};
@@ -143,6 +144,11 @@ macro_rules! harden_env {
         let keys = env::vars_os().map(|(key, _)| key).chain(overlay_keys());
         for key in env_keys_to_scrub(keys) {
             $command.env_remove(key);
+        }
+        // chela#157: the `CHELA_` scrub must not turn a chela the command starts into a full
+        // session, so a child process marks its command a child too (the marker only narrows).
+        if child_process() {
+            $command.env(chela_policy::child_env::MCP_CHILD_ENV, "1");
         }
         prepare_sandbox_dirs($cwd, $background);
         $command.env("HOME", $cwd.join(".sandbox-home"));
@@ -2174,10 +2180,26 @@ pub(crate) fn prepare_command(
     prepared
 }
 
+/// chela#157: this process is a supervised child (a sub-agent, a ledger worker or an
+/// orchestrate/supervise worker), the same signals as the chela binary's own child check.
+fn child_process() -> bool {
+    [SUBAGENT_ENV, chela_policy::child_env::MCP_CHILD_ENV]
+        .iter()
+        .any(|key| inherited_var(key).is_some())
+        || parent_call_id().is_some_and(|id| {
+            id.as_encoded_bytes()
+                .starts_with(chela_kernel::LEDGER_CALL_ID_PREFIX.as_bytes())
+        })
+}
+
 // Test-only inherited-env overlay (see `overlay_seam`); release builds read the real process.
 #[cfg(not(test))]
 fn parent_call_id() -> Option<std::ffi::OsString> {
     env::var_os("CHELA_PARENT_CALL_ID")
+}
+#[cfg(not(test))]
+fn inherited_var(key: &str) -> Option<std::ffi::OsString> {
+    env::var_os(key)
 }
 #[cfg(not(test))]
 fn apply_overlay(_: &mut Command) {}
@@ -2186,7 +2208,7 @@ fn overlay_keys() -> Vec<std::ffi::OsString> {
     Vec::new()
 }
 #[cfg(test)]
-use overlay_seam::{apply_overlay, overlay_keys, parent_call_id};
+use overlay_seam::{apply_overlay, inherited_var, overlay_keys, parent_call_id};
 
 #[cfg(test)]
 mod overlay_seam {
@@ -2209,15 +2231,18 @@ mod overlay_seam {
         Guard
     }
     pub(crate) fn parent_call_id() -> Option<std::ffi::OsString> {
+        inherited_var("CHELA_PARENT_CALL_ID")
+    }
+    pub(crate) fn inherited_var(name: &str) -> Option<std::ffi::OsString> {
         OVERLAY
             .with(|o| {
                 o.borrow()
                     .iter()
                     .rev()
-                    .find(|(key, _)| key == "CHELA_PARENT_CALL_ID")
+                    .find(|(key, _)| key == name)
                     .map(|(_, value)| value.clone().map(std::ffi::OsString::from))
             })
-            .unwrap_or_else(|| env::var_os("CHELA_PARENT_CALL_ID"))
+            .unwrap_or_else(|| env::var_os(name))
     }
     pub(crate) fn apply_overlay(command: &mut Command) {
         OVERLAY.with(|o| {
@@ -3089,6 +3114,45 @@ mod tests {
                 lines.len() == 1 && lines[0].contains("is not in"),
                 "{lines:?}"
             );
+        });
+    }
+
+    /// chela#157: the bash scrub drops every `CHELA_` var, so a chela the model starts from a
+    /// child's shell used to see no child marker and run as a full session. Now a sub-agent, an
+    /// orchestrate/supervise worker and a ledger worker each hand the command
+    /// `CHELA_MCP_CHILD=1`, unconfined and (where available) confined; the operator's own
+    /// session does not. Red on base: every row printed `unset`.
+    #[cfg(unix)]
+    #[test]
+    fn c157_chela_started_from_a_child_shell_stays_a_child() {
+        let _guard = crate::test_env_lock();
+        supervised_fixture(|cwd| {
+            let probe = "printf '%s' \"${CHELA_MCP_CHILD-unset}\"";
+            for preset in [None, Some(SandboxPreset::WorkspaceWrite)] {
+                let status = super::preset_sandbox_status(cwd, preset);
+                if preset.is_some() && skip_without_confinement("c157", &status) {
+                    continue;
+                }
+                let run = |inherited: &[(&str, Option<&str>)]| {
+                    let mut notes = Vec::new();
+                    let out = super::prepare_command_with_env(
+                        probe, cwd, &status, true, None, &mut notes, None, None, None, inherited,
+                    )
+                    .output()
+                    .unwrap();
+                    assert!(out.status.success(), "{notes:?}");
+                    String::from_utf8_lossy(&out.stdout).into_owned()
+                };
+                for inherited in [
+                    [("CHELA_SUBAGENT", Some("1")), ORDINARY_FIXTURE],
+                    [("CHELA_MCP_CHILD", Some("1")), ORDINARY_FIXTURE],
+                    [("CHELA_MCP_CHILD", None), LEDGER_FIXTURE],
+                ] {
+                    assert_eq!(run(&inherited), "1", "{preset:?} {inherited:?}");
+                }
+                let operator = [("CHELA_SUBAGENT", None), ("CHELA_MCP_CHILD", None)];
+                assert_eq!(run(&[operator[0], operator[1], ORDINARY_FIXTURE]), "unset");
+            }
         });
     }
 
