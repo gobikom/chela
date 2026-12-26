@@ -15602,6 +15602,12 @@ mod p51_child_log_tests {
             (got.phase.as_str(), got.step, got.total),
             ("build", Some(1), Some(2))
         );
+        // r592b2 L3: the phase is read through the same gate.
+        let line = serde_json::json!({"agent": "a", "type": "phase_change",
+            "to": "[REDACTED:docker-token]9LmZ", "label": "ok"});
+        std::fs::write(&path, format!("{line}\n")).expect("write");
+        let got = last_phase_in(&dir, "a", None).expect("phase");
+        assert_eq!(got.phase, "[REDACTED:child-output]");
         write("step two");
         let got = last_phase_in(&dir, "a", None).expect("phase");
         assert_eq!(got.label.as_deref(), Some("step two"));

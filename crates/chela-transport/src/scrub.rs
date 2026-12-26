@@ -57,10 +57,17 @@ fn final_mask_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
         if !(word_starts(bytes, m.start()) || any && m.start() == from) {
             continue;
         }
-        let (label, min) = match bytes[m.start()] {
-            b's' => ("square-token", 7 + 22),
-            _ => ("docker-token", 9 + 20),
+        let (label, prefix, min) = match bytes[m.start()] {
+            b's' => ("square-token", 7, 7 + 22),
+            _ => ("docker-token", 9, 9 + 20),
         };
+        // r592b2 M1: another credential's prefix inside the match ends it there, so a reader
+        // of the finished output still sees that credential whole; inside the shape's own
+        // minimum, the run is left as written (as main writes it).
+        let other = (prefix..m.len()).find(|&k| credential_prefix(&bytes[m.start() + k..]));
+        if other.is_some_and(|k| k < min) {
+            continue;
+        }
         // The run the key cut reads: the match and at most a key name after it.
         let window = &bytes[m.start()..bytes.len().min(m.end() + 24)];
         let run = window.iter().take_while(|c| token(c)).count();
@@ -71,7 +78,8 @@ fn final_mask_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             let at = &bytes[m.start() + k..];
             at.starts_with(b"sq0atp-") || at.starts_with(b"sq0csp-") || at.starts_with(b"dckr_pat_")
         });
-        from = m.start() + glued_key_cut(window, run, min).min(next.unwrap_or(m.len()));
+        let end = next.unwrap_or(m.len()).min(other.unwrap_or(m.len()));
+        from = m.start() + glued_key_cut(window, run, min).min(end);
         (pos, any) = (from, true);
     }
     if !any {
@@ -79,6 +87,15 @@ fn final_mask_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     }
     out.extend_from_slice(&bytes[from..]);
     std::borrow::Cow::Owned(out)
+}
+
+/// chela#512 r592b2 M1: whether `at` starts with the prefix of a credential main's scrub
+/// reads mid-word (GitHub, GitLab, OpenAI-style, Slack, AWS key id, Google API key).
+fn credential_prefix(at: &[u8]) -> bool {
+    const PREFIXES: [&[u8]; 6] = [b"github_pat_", b"glpat-", b"sk-", b"AKIA", b"ASIA", b"AIza"];
+    PREFIXES.iter().any(|p| at.starts_with(p))
+        || at.len() >= 4 && at.starts_with(b"gh") && b"pousr".contains(&at[2]) && at[3] == b'_'
+        || at.len() >= 5 && at.starts_with(b"xox") && b"abposr".contains(&at[3]) && at[4] == b'-'
 }
 
 /// chela#512: whether a token may start at `at`: not glued to a token byte before it (that
@@ -9425,6 +9442,39 @@ mod p51_final_mask_tests {
             );
         }
         assert_eq!(child_output("token: x", true, "c"), "token: x");
+    }
+
+    /// chela#512 r592b2 M1: a Square/Docker match ends before another credential's prefix
+    /// inside it, so a reader of the finished output (the TUI's own scrub) still sees that
+    /// credential whole; inside the shape's minimum the run is left as written (as on main).
+    #[test]
+    fn p51_final_mask_ends_before_a_glued_credential_prefix() {
+        let docker = "dckr_pat_gEpt-BMODhisOR6eZL8X";
+        for glued in [
+            "ghp_0mICcbOPAboghq7Lx2Rw",
+            "github_pat_11AbCdEf0123456789",
+            "AIzaSyAbCd",
+            "xoxb-12345",
+        ] {
+            let text = format!("{docker}{glued} z");
+            assert_eq!(
+                final_mask(&text),
+                format!("[REDACTED:docker-token]{glued} z"),
+                "{text}"
+            );
+        }
+        // A prefix inside the minimum: the run is not a token of this shape.
+        let square = [
+            "sq0atp",
+            "-abcdefghijklmnopq_AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123456",
+        ]
+        .concat();
+        assert_eq!(final_mask(&square), square);
+        let short = "dckr_pat_abcdghp_efghijklmnopqrstuvwxyz";
+        assert_eq!(final_mask(short), short);
+        // No prefix: as before.
+        let token = ["sq0atp", "-abcdefghijklmnopqrstuv z"].concat();
+        assert_eq!(final_mask(&token), "[REDACTED:square-token] z");
     }
 
     /// chela#512 r592a2 C1: a parsed line of a child's log has every string gated, so no
