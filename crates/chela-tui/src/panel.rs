@@ -32,6 +32,7 @@ pub struct Panel {
     pub told: bool,               // the kept-draft notice was written for the last key
     pub confirm: Option<Confirm>, // #470: the action that waits for `y`
     pub page: usize,              // the list rows of the last frame: what PageUp/PageDown move
+    pub ended: Option<&'static str>, // why a question ended by itself; the frame tells it once
     red: bool,                    // the red row was drawn in the last frame
     anchor: Option<(usize, usize, String)>, // tab, index and id of the selected row of a list read
 }
@@ -202,7 +203,12 @@ impl Panel {
         let came = |c: &Confirm| asked.filter(|_| c.0 == 0).map_or(c.3, |a| a.1.max(c.3));
         let (tab, old) = (self.tab, |c: &Confirm| came(c).elapsed() >= CONFIRM_FOR);
         let gone = |c: &mut Confirm| old(c) || read(tab, live).all(|r| *r != c.1);
-        self.confirm.take_if(gone);
+        if let Some(c) = self.confirm.take_if(gone) {
+            self.ended = Some(match old(&c) {
+                true => "the question ended after 30 s: y runs nothing",
+                false => "the question ended, its row changed: y runs nothing",
+            });
+        }
         self.confirm.as_mut()
     }
 }

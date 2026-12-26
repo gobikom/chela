@@ -1539,6 +1539,13 @@ fn echo_idle(mut tty: impl Write, bytes: &[u8], turn_running: &AtomicBool, queue
     }
 }
 
+/// Whether the reader echoes typed bytes itself. Not when stream-json writes to the same
+/// terminal: the echo comes from this thread, so it can land inside a JSON line that is
+/// written in several pieces. With stdout piped the echo is on its own and stays.
+fn hand_echo(tty_input: bool, json_on_tty: bool) -> bool {
+    tty_input && !json_on_tty
+}
+
 /// A lone Escape mid-turn: cancel, then the note (the note may wait on rendering).
 fn escape_cancel(token: &CancellationToken, turn_running: &AtomicBool, queue: &InputQueue) {
     if turn_running.load(Ordering::SeqCst) {
@@ -1557,6 +1564,7 @@ pub(crate) fn spawn_plain_input_thread(
     ack: bool,
     queue: Arc<InputQueue>,
     events: Option<Arc<InputEvents>>,
+    json_on_tty: bool,
 ) -> Result<(Receiver<PlainInput>, Sender<PlainInput>), String> {
     let (sender, receiver) = mpsc::channel();
     let wake_sender = sender.clone();
@@ -1569,7 +1577,9 @@ pub(crate) fn spawn_plain_input_thread(
             let mut line = String::new();
             let mut assembler = PasteAssembler::new(paste_assembly);
             let mut tty_line = TtyLine::default();
-            let echo_tty = paste_assembly.then(open_echo_tty).flatten();
+            let echo_tty = hand_echo(paste_assembly, json_on_tty)
+                .then(open_echo_tty)
+                .flatten();
             let deliver = |text: &str| -> bool {
                 route_line(
                     text,
@@ -3171,6 +3181,13 @@ mod tests {
             seen,
             ["chela: input discarded (overlong or cancelled paste)"]
         );
+    }
+
+    #[test]
+    fn stream_json_never_hand_echoes_into_its_output() {
+        assert!(hand_echo(true, false));
+        assert!(!hand_echo(true, true));
+        assert!(!hand_echo(false, false));
     }
 
     /// chela#1345 r4: only an echoed newline at the idle prompt marks it left — not a
