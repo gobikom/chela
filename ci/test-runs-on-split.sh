@@ -379,8 +379,10 @@ CARGO_CMD = re.compile(r"\bcargo\s+(fmt|clippy|check|test)\b|\bscripts/ci-test\.
 # tests that `cargo build`, the gate-dependency self-test that runs them, and `cargo fmt`, an
 # external subcommand a `.cargo/config.toml` alias can turn into `cargo run`) or AFTER_PR_CODE_OK
 # (decide no verdict). An unclassified step fails. No PRE_BOUNDARY step may follow a step that is
-# not PRE_BOUNDARY. A PRE_BOUNDARY step's run: may not invoke cargo (only the exact line
-# `cargo --version`), use a $CARGO variable, or name a script a PR_CODE step runs.
+# not PRE_BOUNDARY. A PRE_BOUNDARY step's run: may not invoke a build tool, bare or by path (#164 r550
+# follow-up: `~/.cargo/bin/cargo build`, `/usr/bin/make`; only the exact lines in PRE_TOOL_OK), use a
+# $CARGO/$RUSTC/$MAKE variable, or name a script a PR_CODE step runs; and it may carry no `uses:` but
+# the one PRE_BOUNDARY_USES pins for its label (an action on a step that keeps an allowlisted name).
 PRE_BOUNDARY = {
     "actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "provision runner", "toolchain",
     "ensure cargo target cache dir", "cargo cache", "install gate dependencies", "install tmux for the confined-tmux test",
@@ -405,8 +407,17 @@ AFTER_PR_CODE_OK = {
     "busy-paste repro script (chela#876, self-skipping)": "self-skips in CI (no CHELA_BIN): runs nothing",
     "LOC baselines drift check (advisory, chela#574)": "advisory; ci/test-local-gates.sh reads it after the gate-dependency self-test",
 }
-CARGO_WORD = re.compile(r"(?<![\w/.-])cargo(?![\w-])|\$\{?CARGO\b")
-PRE_CARGO_OK = {"cargo --version"}  # whole lines; a built-in flag no alias can replace
+# Kept identical to BUILD_TOOL in ci/test-vendor-ordering-redproof.sh.
+# A tool name not glued to a word, `.` or `-` on either side, so a `/` before it (a path) still counts.
+BUILD_TOOL = re.compile(r"(?<![\w.-])(?:cargo(?:-[\w-]+)?|rustc|rustdoc|rustup|clippy-driver|g?make)(?![\w.-])"
+                        r"|\$\{?(?:CARGO|RUSTC|MAKE)\b")
+# Whole lines, from the toolchain step: built-in version flags no alias can replace, and string literals.
+PRE_TOOL_OK = {"cargo --version", "got=$(rustc --version)", 'want="rustc $pin "',
+               '*) echo "::error::rustc reports \'$got\', expected $pin"; exit 1 ;;'}
+PRE_BOUNDARY_USES = {  # PRE_BOUNDARY label -> the only `uses:` that step may carry; other labels: none
+    "actions/checkout@11d5960a326750d5838078e36cf38b85af677262": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+    "cargo cache": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+}
 SCRIPT_WORD = re.compile(r"(?:ci|scripts|tools)/[\w./-]+")
 
 # G12 (chela#371, widened in fix round 1): the workflow TEXT of ci.yml is pinned, field by field
@@ -1100,8 +1111,11 @@ def check(docs):
         if i > boundary:
             found.append(f"G18 ci.yml check-gates step {label!r}: a gate below {labels[boundary]!r}, which may run "
                          "PR code that can rewrite what it checks")
+        if "uses" in st and st["uses"] != PRE_BOUNDARY_USES.get(label):
+            found.append(f"G18 ci.yml check-gates step {label!r}: uses {st['uses']!r} above the boundary, not the "
+                         "action pinned for this step")
         run = str(st.get("run", ""))
-        bad = [ln.strip() for ln in run.splitlines() if CARGO_WORD.search(ln) and ln.strip() not in PRE_CARGO_OK]
+        bad = [ln.strip() for ln in run.splitlines() if BUILD_TOOL.search(ln) and ln.strip() not in PRE_TOOL_OK]
         if bad:
             found.append(f"G18 ci.yml check-gates step {label!r}: runs cargo above the boundary: {bad[0]!r}")
         named = sorted(set(SCRIPT_WORD.findall(run)) & build_scripts)
@@ -2505,6 +2519,38 @@ for mid, run, why in (("M348", "cargo -q build --locked && scripts/claim-drift-g
                       ("M353", "cargo fmt --all --check && scripts/claim-drift-gate.sh", "runs cargo above"),
                       ("M354", "cargo fmt --all --check\nscripts/claim-drift-gate.sh\n", "runs cargo above")):
     mutate(f"{mid} a PRE_BOUNDARY step that builds: {run!r}", CI, gate_step_edit(CD, "run", run), f"{G18} {CD!r}: {why}")
+# #164 r550 follow-up: a build tool called by path or through a variable in a PRE_BOUNDARY step, and a
+# `uses:` on a step that keeps a PRE_BOUNDARY name.
+for n, run in enumerate(("~/.cargo/bin/cargo build --locked", "$HOME/.cargo/bin/cargo build", "\"$HOME/.cargo/bin/cargo\" build",
+                         "${CARGO_HOME}/bin/cargo build", "./cargo build", "~/.cargo/bin/cargo-clippy", "/usr/bin/make -C crates",
+                         "make", "rustc build.rs", "~/.cargo/bin/rustc -vV", "$RUSTC -vV", "${MAKE:-make} all",
+                         "x=1; /home/runner/.cargo/bin/cargo build", "true && ~/.cargo/bin/cargo build",
+                         "scripts/claim-drift-gate.sh\n~/.cargo/bin/cargo build")):
+    mutate(f"M{355 + n} a PRE_BOUNDARY step runs a build tool by path or variable: {run!r}", CI,
+           gate_step_edit(CD, "run", run), f"{G18} {CD!r}: runs cargo above the boundary: {run.splitlines()[-1]!r}")
+
+
+def uses_on(label, use):
+    def edit(d):
+        st = next(s for s in d["jobs"][GATES_ID]["steps"] if str(s.get("name") or s.get("uses")) == label)
+        st["name"], st["uses"] = label, use
+    return edit
+
+
+for n, (label, use) in enumerate(((CD, "actions-rs/cargo@" + "0" * 40),
+                                  ("toolchain", "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"),
+                                  ("cargo cache", "Swatinem/rust-cache@" + "1" * 40),
+                                  ("cargo cache", "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"),
+                                  ("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "actions/checkout@" + "2" * 40))):
+    mutate(f"M{370 + n} a `uses:` on the PRE_BOUNDARY step {label!r}: {use}", CI, uses_on(label, use),
+           f"{G18} {label!r}: uses {use!r} above the boundary")
+# Look-alikes BUILD_TOOL must not read as a build tool.
+for text in ("ls ~/.cargo/bin", "du -sh \"$CARGO_HOME\"", "cmake --version", "scripts/make-x.sh", "echo makefile",
+             "cat .cargo/config.toml", "rm -rf target/old-cargo", "x=$CARGO_TARGET_DIR", "echo remake"):
+    if BUILD_TOOL.search(text):
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: BUILD_TOOL reads the look-alike {text!r} as a build tool")
+print("RUNS-ON-SPLIT ok:   BUILD_TOOL leaves the look-alikes alone")
 mutate("M351 the LOC gate directly below the first PR-code step (off-by-one)", CI,
        move_step("LOC gate", "cargo fmt"), f"{G18} 'LOC gate': a gate below")
 mutate("M352 cargo fmt back above the boundary (aliasable, r550 I1)", CI,
