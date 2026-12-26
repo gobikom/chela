@@ -6498,7 +6498,10 @@ mod slash_tests {
         key(&mut app, KeyCode::Enter, &mut w);
         assert!(app.quit);
         last_frame(&mut terminal, &mut app).unwrap();
-        let after = drawn(&mut terminal, &mut app);
+        let screen = terminal.backend().buffer(); // what is left on screen, with no frame after it
+        let width = usize::from(screen.area.width);
+        let row = |r: &[ratatui::buffer::Cell]| r.iter().map(|c| c.symbol()).collect::<String>();
+        let after: Vec<String> = screen.content.chunks(width).map(row).collect();
         assert!(!after.iter().any(|r| r.contains("/quit")), "{after:?}");
     }
 
