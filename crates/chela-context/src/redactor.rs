@@ -6401,6 +6401,51 @@ mod union_spans_tests {
 mod p51_opener_tests {
     use super::*;
 
+    /// r592b L2 (Mb): the opener join is only in the JSON view (the break is an escaped `\\n`
+    /// inside a JSON string); that view's verdict masks the whole text too.
+    #[test]
+    fn p51_opener_join_in_the_json_view_masks_the_text() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let text = r#"{"e":"log gh\nX-Api-Key: live Zq7vK9mP2xTqWW\u001b[0m"}"#;
+        let out = r.redact_for_display_json(text);
+        assert_eq!(out, "[REDACTED:auth]", "{out}");
+    }
+
+    /// chela#485 (r592b I1): one opener join and one ESC make every later credential a kept
+    /// span; checking them against the cover must stay linear. Quadratic work grows 16x from
+    /// N to 4N credentials; linear work about 4x (6x is the bound).
+    #[test]
+    fn p51_opener_kept_spans_scale_linearly() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let text = |n: usize| {
+            let mut t = String::from("log gh\nX \x1b[0m ");
+            for i in 0..n {
+                t.push_str(&format!(
+                    "AKIA{:016X} ",
+                    (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 4
+                ));
+            }
+            t
+        };
+        let best = |t: &str| {
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let out = r.redact_for_display(t);
+                    assert!(!out.contains("AKIA"), "every key is masked");
+                    start.elapsed()
+                })
+                .min()
+                .expect("timed")
+        };
+        let (small, large) = (text(4_000), text(16_000));
+        let (t1, t4) = (best(&small), best(&large));
+        assert!(
+            t4 < t1 * 6 + std::time::Duration::from_millis(50),
+            "4x the credentials took {t4:?} against {t1:?}"
+        );
+    }
+
     /// chela#485: a line that ends in a credential opener (`gh`, `sk`, `AK`, ...) joins the
     /// next line in the folded form; that line's own rules must still mask its credential
     /// (fail closed), on every display sink and on the stream.

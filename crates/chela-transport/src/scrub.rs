@@ -9252,6 +9252,36 @@ mod p51_final_mask_tests {
 
     /// chela#512: each shape from its minimum length up is masked, one below is not; a run
     /// longer than the format and a key name glued to the end stay as written.
+    /// r592b L2 pins: the `\\uXXXX` boundary, the key cut only before a separator, and the
+    /// writer's flush on drop.
+    #[test]
+    fn p51_final_mask_pins_escape_key_cut_and_drop() {
+        let body22 = "Ab1Cd2Ef3Gh4Ij5Kl6Mn7O";
+        assert_eq!(
+            final_mask(&format!("x\\u200bsq0atp-{body22}")),
+            "x\\u200b[REDACTED:square-token]"
+        );
+        let docker = format!("dckr_pat_{body22}token");
+        assert_eq!(
+            final_mask(&format!("{docker}!")),
+            "[REDACTED:docker-token]!"
+        );
+        assert_eq!(
+            final_mask(&format!("{docker}=v")),
+            "[REDACTED:docker-token]token=v"
+        );
+        let mut sink = Vec::new();
+        {
+            let mut w = FinalMaskWriter::new(&mut sink);
+            std::io::Write::write_all(&mut w, format!("k dckr_pat_{body22}\n").as_bytes())
+                .expect("write");
+        }
+        assert_eq!(
+            String::from_utf8(sink).expect("utf-8"),
+            "k [REDACTED:docker-token]\n"
+        );
+    }
+
     #[test]
     fn p51_child_output_withholds_text_the_final_write_masked() {
         use std::borrow::Cow;
