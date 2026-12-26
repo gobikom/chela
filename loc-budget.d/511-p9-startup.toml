@@ -1,0 +1,3 @@
+# chela#511 and chela#545 (chela-tui startup, exit and help): own help and a refused mistyped option before the hand-over to chela, the strip and footer say chela exited and no refused draft is left, the viewport is cleared at exit, the allow-all mark follows process_start, the footer keeps help and newline over a long model name, and the help rows wrap at words and drop the sandbox advice when one is on. Owner-approved budget up to 250 lines for chela-tui; this row is only what was measured with scripts/loc-gate.sh on base a8eb5a9 plus this change: chela-tui 5808 to 5944.
+[budgets]
+chela-tui = 136

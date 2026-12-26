@@ -32,6 +32,35 @@ pub fn plain_args(argv: &[String], tty: bool) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// True when `-h` / `--help` comes before anything chela-tui does not own, so chela-tui's
+/// own help wins, on a terminal or not. Past the first argument that is chela's, `-h` is
+/// chela's (the same rule as the pass-through in `parse_args`).
+pub fn wants_help(argv: &[String]) -> bool {
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-h" | "--help" => return true,
+            "--plain" => {}
+            "--replay" | "--delay-ms" | "--sara-am" => {
+                it.next();
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// A chela-tui option typed with `=` (`--sara-am=off`), before the first `--`: chela knows
+/// no such option, so it would only end the session. Returns the argument to refuse.
+pub fn mistyped_option(argv: &[String]) -> Option<&str> {
+    let head = argv.iter().take_while(|a| *a != "--");
+    let own = ["--plain", "--replay", "--delay-ms", "--sara-am"];
+    head.map(String::as_str).find(|a| {
+        own.iter()
+            .any(|o| a.strip_prefix(o).is_some_and(|r| r.starts_with('=')))
+    })
+}
+
 pub fn chela_bin() -> String {
     std::env::var("CHELA_BIN").unwrap_or_else(|_| "chela".into())
 }
@@ -100,6 +129,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got, v(&["--interactive"]));
+    }
+
+    #[test]
+    fn own_help_wins_before_the_first_chela_argument() {
+        for yes in [
+            &["-h"][..],
+            &["--help"],
+            &["--plain", "-h"],
+            &["--sara-am", "off", "--help"],
+        ] {
+            assert!(wants_help(&v(yes)), "{yes:?}");
+        }
+        for no in [
+            &["--model", "m", "-h"][..],
+            &["--", "-h"],
+            &["--sara-am", "-h"],
+            &[],
+        ] {
+            assert!(!wants_help(&v(no)), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn an_option_typed_with_equals_is_named_not_passed_on() {
+        assert_eq!(
+            mistyped_option(&v(&["--sara-am=off"])),
+            Some("--sara-am=off")
+        );
+        assert_eq!(
+            mistyped_option(&v(&["--model", "m", "--replay=f"])),
+            Some("--replay=f")
+        );
+        assert_eq!(mistyped_option(&v(&["--model=m", "--", "--plain=x"])), None);
+        assert_eq!(mistyped_option(&v(&["--plain", "--sara-am", "off"])), None);
     }
 
     #[test]
