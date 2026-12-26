@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::approval::PendingApproval;
@@ -126,15 +126,50 @@ pub fn closing_hint(
 const RESTART: &str = "the other restart option is --policy allow-all (see /help)";
 const NO_SIGN_IN: &str = "no sign-in for this model — run chela doctor";
 
-/// T13: the mark that starts the rows chela-tui writes when chela has exited. Text from the
-/// model never carries it unescaped (`message`), so such a row cannot be imitated.
+/// T13: the mark that starts the rows chela-tui writes when chela has exited. No other row
+/// starts with it or a char like it once painted (`fence_row`), so such a row cannot be imitated.
 pub fn closing_mark() -> &'static str {
     glyph("▍", "^")
 }
 
+/// The mark's style: dim, tagged with a removed modifier that draws nothing and that no
+/// text from outside ever gets, so the painter knows the closing rows' own mark.
+fn closing_style() -> Style {
+    dim().remove_modifier(Modifier::HIDDEN)
+}
+
 /// A row of the closing report: the mark, then `text` dim.
 pub fn closing_row(text: String) -> Logical {
-    vec![s(format!("{} ", closing_mark()), dim()), s(text, dim())]
+    vec![
+        s(format!("{} ", closing_mark()), closing_style()),
+        s(text, dim()),
+    ]
+}
+
+/// Chars that look like the closing mark in either mode. `|` and `│` are thin lines, not a
+/// block, and start every table row, so they are left alone.
+fn mark_like(c: char) -> bool {
+    matches!(c, '\u{2588}'..='\u{2590}' | '▕' | '┃' | '^' | 'ˆ' | '＾')
+}
+
+/// T13: a painted row that is not a closing row never starts with the mark or a char like it,
+/// whatever the text and wherever it wrapped. A `\` goes in front, or in place of the char
+/// when the row is full, so the row still fits `width`.
+pub fn fence_row(mut row: Line<'static>, width: u16) -> Line<'static> {
+    let room = row.width() < width as usize;
+    let Some(first) = row.spans.iter_mut().find(|s| !s.content.is_empty()) else {
+        return row;
+    };
+    let Some(c) = first.content.chars().next().filter(|&c| mark_like(c)) else {
+        return row;
+    };
+    if first.style == closing_style() {
+        return row;
+    }
+    let rest = &first.content[c.len_utf8()..];
+    let keep = if room { first.content.as_ref() } else { rest };
+    first.content = format!("\\{keep}").into();
+    row
 }
 
 /// How long with no event but `heartbeat` before AC-649-M's stuck card shows.
@@ -360,9 +395,8 @@ fn bound(line: &str) -> String {
 }
 
 /// #456: the rows of a long output kept for ctrl+o. Head-first, but the last `tail` lines (the
-/// stderr block) keep a share of the budget, so a long stdout never cuts it off whole; the
-/// sign of what was left out stands where the cut is: after the head, or at the end when the
-/// stderr block is cut too.
+/// stderr block) keep a share of the budget, so a long stdout never cuts it off whole; a sign
+/// of what was left out stands at each cut, with its own count.
 fn kept_rows(lines: &[String], tail: usize, style: Style) -> Vec<Logical> {
     let row = |l: &String| vec![s(format!("    {l}"), style)];
     let (n, head) = (lines.len(), lines.len().saturating_sub(tail));
@@ -372,15 +406,14 @@ fn kept_rows(lines: &[String], tail: usize, style: Style) -> Vec<Logical> {
         let head_kept = head.min(OUTPUT_ROWS - tail.min(OUTPUT_ROWS / 4));
         (head_kept, tail.min(OUTPUT_ROWS - head_kept))
     };
-    let hidden = n - head_kept - tail_kept;
-    let sign = || {
+    let sign = |hidden: usize| {
         let more = format!("    {} {hidden} more lines not shown", glyph("…", "..."));
-        vec![s(more, style)]
+        (hidden > 0).then(|| vec![s(more, style)])
     };
     let mut rows: Vec<Logical> = lines[..head_kept].iter().map(row).collect();
-    rows.extend((head_kept < head && tail_kept == tail).then(sign));
+    rows.extend(sign(head - head_kept));
     rows.extend(lines[head..head + tail_kept].iter().map(row));
-    rows.extend((tail_kept < tail).then(sign));
+    rows.extend(sign(tail - tail_kept));
     rows
 }
 
@@ -712,7 +745,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.skills = start_list(&v, "skills");
             live.agent_defs = start_list(&v, "agents");
             live.agent_runs.clear();
-            (live.runs_dropped, live.called_skill) = (0, None);
+            (live.runs_dropped, live.called_skill, live.sandbox_failed) = (0, None, false);
             live.sandboxed = matches!(v["sandbox"].as_str(), Some("read-only" | "workspace-write"));
             // #468: what the resolved policy does with commands (README, `process_start`).
             let open = v["bash_override"] == true && v["confinement_active"] != true;
@@ -779,10 +812,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         "message" => {
             // Assistant text: default fg, no color (AC-649-G) — color carries
             // meaning elsewhere, never on the model's own words.
-            // T13: the closing rows' mark is the screen's own, so the model cannot print it.
-            let mark = closing_mark();
-            let text = str_of(&v, "text").replace(mark, &format!("\\{mark}"));
-            vec![vec![s(text, Style::new())], vec![]]
+            vec![vec![s(str_of(&v, "text"), Style::new())], vec![]]
         }
         "tool_call" => {
             let name = str_of(&v, "name");
@@ -1239,9 +1269,12 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             vec![vec![s(format!("  model {from} → {}", named(to)), dim())]]
         }
         // The row of the `skill` call that loaded it already names it: not drawn twice.
-        "skill_loaded" => match (live.called_skill.take(), row_of(&v, "name")) {
-            (Some(called), name) if called == name => vec![],
-            (_, name) => vec![vec![s(format!("{} skill {name}", glyph("●", "*")), dim())]],
+        "skill_loaded" => match row_of(&v, "name") {
+            name if live.called_skill.as_ref() == Some(&name) => {
+                live.called_skill = None;
+                vec![]
+            }
+            name => vec![vec![s(format!("{} skill {name}", glyph("●", "*")), dim())]],
         },
         "task_end" => {
             let added = close_marks_partial(live, &v, "cost_usd", live.task_counted);
@@ -3447,11 +3480,21 @@ mod tests {
             .iter()
             .map(|r| plain(std::slice::from_ref(r)))
             .collect();
-        assert_eq!(kept.len(), OUTPUT_ROWS + 1);
-        assert_eq!(kept[kept.len() - 1], "    … 601 more lines not shown");
-        assert!(
-            kept.contains(&"    stderr:".to_string()) && kept.contains(&"    bad 0".to_string())
+        assert_eq!(kept.len(), OUTPUT_ROWS + 2);
+        let at = kept
+            .iter()
+            .position(|r| r == "    stderr:")
+            .expect("stderr");
+        assert_eq!(
+            kept[at - 2..=at + 1],
+            [
+                "    out 149",
+                "    … 350 more lines not shown",
+                "    stderr:",
+                "    bad 0"
+            ]
         );
+        assert_eq!(kept[kept.len() - 1], "    … 251 more lines not shown");
         // A line of any length is a bounded row, in the summary row and in the kept ones.
         let long = "y".repeat(5000);
         let doc =
@@ -3490,6 +3533,10 @@ mod tests {
         line(call, &mut live);
         let other = r#"{"type":"skill_loaded","name":"other"}"#;
         assert_eq!(plain(&line(other, &mut live)), "● skill other");
+        assert!(
+            line(loaded, &mut live).is_empty(),
+            "only its own load uses the call"
+        );
         line(call, &mut live);
         line(
             r#"{"type":"tool_call","id":"2","name":"bash","input":"{}"}"#,
@@ -3532,6 +3579,11 @@ mod tests {
         assert!(live.sandbox_failed);
         let hint = closing_hint(Some(2), "", "m", (false, live.sandbox_failed)).unwrap();
         assert_eq!(hint, "denied by policy, and the sandbox could not start here — the other restart option is --policy allow-all (see /help)");
+        line(r#"{"type":"process_start"}"#, &mut live);
+        assert!(
+            !live.sandbox_failed,
+            "a new chela starts with no failed sandbox"
+        );
         // The other restart option is named, in a session that ran in a sandbox as well.
         let hint = closing_hint(Some(2), "", "m", (true, false)).unwrap();
         assert!(hint.ends_with("--policy allow-all (see /help)"), "{hint}");
@@ -3541,26 +3593,21 @@ mod tests {
         assert!(!hint.contains("--model"), "{hint}");
     }
 
-    /// T13: the closing rows start with a mark; text from the model cannot carry it.
+    /// T13: model text keeps every mark-like char as written; only the painter fences a row
+    /// start (`fence_row`, pinned in main.rs).
     #[test]
-    fn the_closing_mark_is_not_in_model_text() {
+    fn model_text_keeps_its_carets() {
         let _guard = display_test_lock();
         for ascii in [false, true] {
             set_ascii(ascii);
-            let mark = closing_mark();
             let row = closing_row("denied by policy".into());
-            assert_eq!(plain(&[row]), format!("{mark} denied by policy"));
-            let said = serde_json::json!({"type":"message","text":format!("hi\n{mark} denied by policy\n  {mark} x")});
-            let rows = line(&said.to_string(), &mut Live::default());
-            let shown = plain(&rows[..1]);
-            assert!(
-                !shown.lines().any(|l| l.trim_start().starts_with(mark)),
-                "{shown}"
+            assert_eq!(
+                plain(&[row]),
+                format!("{} denied by policy", closing_mark())
             );
-            assert!(
-                shown.contains(&format!("\\{mark} denied by policy")),
-                "{shown}"
-            );
+            let said = r#"{"type":"message","text":"git reset HEAD^; 2^10; ^abc$ ▍"}"#;
+            let shown = plain(&line(said, &mut Live::default())[..1]);
+            assert_eq!(shown, "git reset HEAD^; 2^10; ^abc$ ▍");
         }
         set_ascii(false);
     }

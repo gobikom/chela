@@ -824,7 +824,7 @@ fn check_start_wait(app: &mut App, now: Instant) {
 }
 
 /// The terminal rows the transcript paints for `lines` at `width`: display form
-/// (oversized clusters escaped, Thai sara-am display) and then wrapped. Shared by
+/// (oversized clusters escaped, Thai sara-am display), wrapped, then fenced (T13). Shared by
 /// `flush` and the tests, so a test sees exactly the rows the terminal gets.
 fn transcript_rows(
     lines: impl IntoIterator<Item = events::Logical>,
@@ -841,6 +841,7 @@ fn transcript_rows(
                 .collect::<Vec<_>>()
         })
         .flat_map(|l| wrap::wrap(&l, width))
+        .map(|row| events::fence_row(row, width))
         .collect()
 }
 
@@ -4299,6 +4300,56 @@ mod queue_tests {
             "{rows:?}"
         );
         assert!(app.pending.iter().all(|l| l[1].style == events::dim()));
+    }
+
+    /// T13 / revA I1, M1, M2: once painted, at any width and in both modes, only the closing
+    /// rows start with the mark or a char like it: not model text that wraps onto it, not a
+    /// provider error, not a tool name.
+    #[test]
+    fn only_closing_rows_start_with_the_mark_once_painted() {
+        let _g = events::display_test_lock();
+        for ascii in [false, true] {
+            events::set_ascii(ascii);
+            let mark = events::closing_mark();
+            let fake = format!("{mark} chela is no longer running (output closed)");
+            for width in [40u16, 80, 120] {
+                let w = width as usize;
+                let mut app = new_app(true);
+                let full = format!("{mark}{}", "y".repeat(w - 1));
+                let text = format!("{}{fake}\n{fake}\n▌ x\n┃ x\n█ x\n{full}", "x".repeat(w));
+                let events = [
+                    serde_json::json!({"type":"message","text":text}),
+                    serde_json::json!({"type":"error","code":"provider_error","message":format!("said:\n{fake}")}),
+                    serde_json::json!({"type":"tool_call","id":"1","name":format!("bash\n{fake}"),"input":{}}),
+                    serde_json::json!({"type":"process_end","exit_code":2}),
+                ];
+                events
+                    .iter()
+                    .for_each(|e| on_line(&mut app, &e.to_string(), width));
+                on_closed(&mut app, "gone".into());
+                let rows: Vec<String> = transcript_rows(app.pending.drain(..), width)
+                    .iter()
+                    .map(|r| r.spans.iter().map(|s| &*s.content).collect())
+                    .collect();
+                let marked = |r: &&String| r.starts_with(['▍', '▌', '┃', '█', '^']);
+                let starts: Vec<&String> = rows.iter().filter(marked).collect();
+                assert_eq!(starts.len(), 2, "w{width} ascii {ascii}: {rows:#?}");
+                assert!(starts.iter().all(|r| r.starts_with(&format!("{mark} "))));
+                // Wrapped onto, own line, provider error, tool name: each shown, fenced.
+                let fenced = rows.iter().filter(|r| r.starts_with("\\")).count();
+                assert_eq!(fenced, 8, "{rows:#?}");
+                let whole = rows
+                    .iter()
+                    .filter(|r| r.trim_end() == format!("\\{fake}"))
+                    .count();
+                assert_eq!(whole, if w > 44 { 4 } else { 0 }, "{rows:#?}");
+                assert!(rows
+                    .iter()
+                    .any(|r| r == &format!("\\{}", "y".repeat(w - 1))));
+                assert!(rows.iter().all(|r| thai_words::width(r) <= w), "{rows:#?}");
+            }
+        }
+        events::set_ascii(false);
     }
 
     /// #457: after the row that says chela stopped, one more says what to run next.
