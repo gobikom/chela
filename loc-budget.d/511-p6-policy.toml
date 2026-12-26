@@ -1,0 +1,4 @@
+# chela#511 policy (490-15, 490-6): the policy overrides are read once for the direct path and the agent/ bridge, and the later headless bash denial names the remedy of the startup notice of its mode. Owner-approved batch budget (2026-12-26). Measured with scripts/loc-gate.sh on origin/main 9b7bfc8 plus this change: chela 28527 to 28574, chela-policy 8087 to 8088 (the shared opt-out anchor).
+[budgets]
+chela = 47
+chela-policy = 1
