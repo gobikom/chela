@@ -3632,8 +3632,7 @@ impl TurnObserver for StreamObserver {
         self.on_task_state(state);
     }
     fn on_context_usage(&mut self, pct: u8) {
-        self.context_gauge
-            .store(pct.saturating_add(1), Ordering::Relaxed);
+        self.context_gauge.store(gauge_raw(pct), Ordering::Relaxed);
     }
     fn on_turn_retry(&mut self, attempt: u32, max: u32, reason: &str, backoff_secs: f64) {
         self.emitter.emit_lossy(&Event::TurnRetry {
@@ -11415,6 +11414,11 @@ struct StatusFacts<'a> {
     mcp_servers: usize,
 }
 
+/// The raw gauge value for a percent: the percent plus one.
+fn gauge_raw(pct: u8) -> u8 {
+    pct.saturating_add(1)
+}
+
 /// The context gauge holds 0 until a turn reports, then the percent plus one, so a true 0%
 /// stays apart from "not reported yet". This is the percent.
 fn gauge_pct(raw: u8) -> u8 {
@@ -15957,6 +15961,26 @@ mod tests {
             !text.contains(&secret) && marked[0].contains("[REDACTED:MY_SECRET]"),
             "{text:?}"
         );
+    }
+
+    /// The gauge writer stores the percent plus one, and the readers give the same percent back.
+    #[test]
+    fn the_context_gauge_round_trips_a_real_percent() {
+        let gauge = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let mut observer = super::StreamObserver {
+            emitter: chela_transport::StreamEmitter::new(Box::new(std::io::sink()), "test-agent"),
+            context_gauge: std::sync::Arc::clone(&gauge),
+            usage: UsageLedger::default(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+            partial: None,
+            wire_emitted: false,
+            tool_status: Default::default(),
+        };
+        for pct in [0u8, 1, 37, 85, 100] {
+            chela_kernel::TurnObserver::on_context_usage(&mut observer, pct);
+            let raw = gauge.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(super::gauge_pct(raw), pct, "gauge round trip for {pct}");
+        }
     }
 
     /// chela#957: StreamObserver emits a provider warning as a non-fatal
