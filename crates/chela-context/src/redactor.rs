@@ -5438,6 +5438,35 @@ mod p44_tests {
         }
     }
 
+    /// PR #573 review r573b3 C3 and r573a3 F1 (the reviewers' strings): the provider error
+    /// line (`render_error`: the display redactor, then #572's scrub, redact, scrub) masks the
+    /// registered value and the Basic credential, as main does.
+    #[test]
+    fn p44_render_error_masks_as_main_does() {
+        let r = SecretRedactor::new(&HashMap::from([(
+            "DB_PASS".to_string(),
+            "h0rse-Battery9".to_string(),
+        )]));
+        for (message, hidden) in [
+            (
+                "HTTP 400: bad sq0csp-J70t6WOqNrUOWBHM8mQmcbW7Cw1mZyxI\x1bh0\u{200d}rse-Battery9 end",
+                "rse-Battery9",
+            ),
+            (
+                "apikey: Basic zn7rfrE\x0bA4NlaI\u{200d}sq0atp-uWH0nNDW55Zdq\u{feff}h52ubHM3mex2",
+                "zn7rfrE",
+            ),
+        ] {
+            let mut renderer = chela_transport::text::TextRenderer::new();
+            renderer.record_lines();
+            let redactor = r.clone();
+            renderer.set_display_redactor(Arc::new(move |t: &str| redactor.redact_for_display(t)));
+            renderer.render_error("provider", message, true);
+            let line = renderer.recorded_lines().join("\n");
+            assert!(!line.contains(hidden), "{message:?}: {line:?}");
+        }
+    }
+
     /// PR #573 review (r573a Mb/R4, r573b MX4): when the two fold choices differ, the one that
     /// shows nothing the other shows not is kept, else nothing is shown.
     #[test]
