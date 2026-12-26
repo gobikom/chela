@@ -196,6 +196,32 @@ fn reqwest_error_kind(error: &reqwest::Error) -> io::ErrorKind {
     }
 }
 
+/// chela#452: `error` with its cause chain (`: ` joined, bounded), so a refused connection, a
+/// DNS failure or a body cut mid-stream says why instead of only "error sending request".
+/// A send error goes through `render_send_error` (the TLS-aware rendering the provider path
+/// uses); every other reqwest error (body, decode) gets the plain chain. Nothing is added
+/// beyond what `error.to_string()` and its `source()` nodes already say: no headers, no
+/// request body, no environment.
+fn render_cause(error: &reqwest::Error) -> String {
+    if error.is_request() {
+        return chela_rpc::tls::render_send_error(error);
+    }
+    let mut text = error.to_string();
+    let mut node = std::error::Error::source(error);
+    while let Some(cause) = node {
+        let part = cause.to_string();
+        if !text.contains(&part) {
+            text.push_str(": ");
+            text.push_str(&part);
+        }
+        node = cause.source();
+    }
+    text.chars().take(RENDER_CAUSE_MAX_CHARS).collect()
+}
+
+/// Bound on [`render_cause`] for a non-send error (the send path has its own bound).
+const RENDER_CAUSE_MAX_CHARS: usize = 512;
+
 /// The v4 rule as one predicate, so the mapped-v6 path applies the SAME rules.
 fn private_v4(v4: std::net::Ipv4Addr) -> bool {
     let octets = v4.octets();
@@ -238,7 +264,7 @@ pub fn http_fetch(input: HttpFetchInput, allow_private: bool) -> io::Result<Http
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| io::Error::other(error.to_string()))?;
+        .map_err(io::Error::other)?;
 
     match path {
         FetchPath::GetOnly => {
@@ -338,7 +364,7 @@ async fn scrape_via_hal(endpoint: &str, url: &str, max_bytes: usize) -> Result<H
         .json(&serde_json::json!({ "url": url }))
         .send()
         .await
-        .map_err(|e| format!("HAL request failed: {e}"))?;
+        .map_err(|e| format!("HAL request failed: {}", render_cause(&e)))?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let body = match read_capped(resp, HAL_ENVELOPE_MAX).await {
@@ -353,7 +379,7 @@ async fn scrape_via_hal(endpoint: &str, url: &str, max_bytes: usize) -> Result<H
     }
     let (bytes, envelope_truncated) = read_capped(resp, HAL_ENVELOPE_MAX)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?; // an `io::Error` from `read_capped`, which keeps the cause
     if envelope_truncated {
         return Err("HAL response exceeds 512KB envelope limit".to_string());
     }
@@ -448,7 +474,7 @@ pub(crate) async fn read_capped(
     let mut bytes: Vec<u8> = Vec::with_capacity(max_bytes.min(65_536));
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| io::Error::other(error.to_string()))?;
+        let chunk = chunk.map_err(|error| io::Error::other(render_cause(&error)))?;
         let remaining = max_bytes.saturating_sub(bytes.len());
         if remaining == 0 {
             break;
@@ -505,11 +531,10 @@ async fn fetch_async(
             ));
         }
         let client = client_for(&current_url, current_pin)?;
-        let response = client
-            .get(&current_url)
-            .send()
-            .await
-            .map_err(|error| io::Error::new(reqwest_error_kind(&error), error.to_string()))?;
+        let response =
+            client.get(&current_url).send().await.map_err(|error| {
+                io::Error::new(reqwest_error_kind(&error), render_cause(&error))
+            })?;
         let status = response.status();
         if status.is_redirection() {
             let location = response
@@ -1140,5 +1165,98 @@ mod tests {
             Some(v) => std::env::set_var("HAL_API_KEY", v),
             None => std::env::remove_var("HAL_API_KEY"),
         }
+    }
+
+    // ---------- chela#452: the error keeps its cause ----------
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    async fn get(url: String) -> Result<reqwest::Response, reqwest::Error> {
+        chela_rpc::tls::client_builder()
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+    }
+
+    /// A port with nothing listening.
+    fn closed_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn send_error_names_its_cause() {
+        let url = format!("http://127.0.0.1:{}/", closed_port());
+        let error = block_on(super::fetch_async(&url, 1000, true, None)).unwrap_err();
+        let text = error.to_string();
+        assert!(text.starts_with("error sending request"), "{text}");
+        assert!(text.contains("): "), "no cause after the head: {text}");
+        assert!(text.to_lowercase().contains("refused"), "{text}");
+    }
+
+    #[test]
+    fn hal_send_error_names_its_cause() {
+        let _guard = crate::test_env_lock();
+        let saved_key = std::env::var("HAL_API_KEY").ok();
+        std::env::set_var("HAL_API_KEY", "k-452");
+        let endpoint = format!("http://127.0.0.1:{}", closed_port());
+        let result = block_on(super::scrape_via_hal(
+            &endpoint,
+            "https://example.com/",
+            1000,
+        ));
+        match saved_key {
+            Some(v) => std::env::set_var("HAL_API_KEY", v),
+            None => std::env::remove_var("HAL_API_KEY"),
+        }
+        let text = result.map(|_| ()).unwrap_err();
+        assert!(text.starts_with("HAL request failed: "), "{text}");
+        assert!(text.to_lowercase().contains("refused"), "{text}");
+        assert!(
+            !text.contains("k-452"),
+            "the API key must not be shown: {text}"
+        );
+    }
+
+    #[test]
+    fn mid_stream_body_error_names_its_cause() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let cut = b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nshort";
+            std::io::Write::write_all(&mut stream, cut).unwrap();
+        });
+        let error = block_on(async {
+            let response = get(format!("http://127.0.0.1:{port}/")).await.unwrap();
+            super::read_capped(response, 1000).await.unwrap_err()
+        });
+        server.join().unwrap();
+        let text = error.to_string();
+        assert!(text.starts_with("error decoding response body"), "{text}");
+        assert!(text.contains(": "), "no cause after the head: {text}");
+    }
+
+    #[test]
+    fn render_cause_adds_no_userinfo_to_the_head() {
+        let url = format!("http://u452:pw452@127.0.0.1:{}/", closed_port());
+        let error = block_on(get(url)).unwrap_err();
+        let head = error.to_string();
+        let shown = super::render_cause(&error);
+        let added = shown.strip_prefix(&head).expect("the head is kept");
+        assert!(
+            !added.contains("pw452") && !added.contains("u452"),
+            "the cause chain added userinfo: {added}"
+        );
     }
 }
