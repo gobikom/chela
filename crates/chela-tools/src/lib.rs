@@ -3923,6 +3923,13 @@ pub struct AnthropicRuntimeClient {
     /// yet been told it no longer applies. Armed when a skill is delivered, cleared when the
     /// end notice is sent and whenever the subprocess is spawned (a fresh history has none).
     skill_in_history: bool,
+    /// chela#553: this turn's own system sections, as the runtime last announced them
+    /// (`set_turn_sections`). The spawn-time system prompt leaves them out.
+    turn_sections: Vec<String>,
+    /// chela#553: the turn-sections text the live agent subprocess was last handed, so a
+    /// changed set (a phase-transition recall) is sent again and an unchanged one is not.
+    /// Cleared whenever the subprocess is spawned (a fresh history has none).
+    turn_sections_sent: Option<String>,
     /// chela#869 R1: sent requests that failed before a response, until the runtime drains them.
     failed_calls: Vec<FailedCall>,
     /// chela#1088: `Some` when the credential came from `--auth subscription`. A reload then
@@ -4122,6 +4129,8 @@ impl AnthropicRuntimeClient {
             seen_through: None,
             skill_delivered: false,
             skill_in_history: false,
+            turn_sections: Vec::new(),
+            turn_sections_sent: None,
             subscription_oauth: None,
         })
     }
@@ -4390,7 +4399,7 @@ impl ApiClient for AnthropicRuntimeClient {
             // chela#560 (C2): strip the internal boundary marker — it is a
             // cache-split signal, not model content.
             // chela#862: agent/ consumes system at subprocess spawn.
-            let system = agent_system_prompt(&request);
+            let system = agent_system_prompt(&request, &self.turn_sections);
 
             let mut bridge = match self.bridge.take() {
                 Some(b) => b,
@@ -4478,7 +4487,28 @@ impl ApiClient for AnthropicRuntimeClient {
             if end_notice || skill.is_some() {
                 self.skill_in_history = skill.is_some();
             }
-            let preamble = agent_turn_preamble(replay.block.as_deref(), skill, end_notice);
+            // chela#553: this turn's own system sections ride the user frame too, after the
+            // replay block and before the skill: the spawn prompt left them out, and the
+            // subprocess reads that prompt once. Sent when they changed since the last frame
+            // it was handed; a compaction summariser request is not a turn frame.
+            if needs_spawn {
+                self.turn_sections_sent = None;
+            }
+            let sections_frame = if is_summariser {
+                None
+            } else {
+                let text = join_system_sections(&self.turn_sections);
+                let frame = agent_turn_sections_frame(text.as_deref(), &self.turn_sections_sent);
+                if frame.is_some() {
+                    self.turn_sections_sent = text;
+                }
+                frame
+            };
+            let lead = match (replay.block.as_deref(), sections_frame) {
+                (Some(replay), Some(frame)) => Some(format!("{replay}\n\n{frame}")),
+                (replay, frame) => frame.or_else(|| replay.map(str::to_owned)),
+            };
+            let preamble = agent_turn_preamble(lead.as_deref(), skill, end_notice);
             let s = session.as_mut().unwrap();
             let turn = block_on_interruptible(
                 &self.runtime,
@@ -4720,6 +4750,10 @@ impl ApiClient for AnthropicRuntimeClient {
         if let Some(ref mut bridge) = self.bridge {
             bridge.set_delegation_info(delegation);
         }
+    }
+
+    fn set_turn_sections(&mut self, sections: Vec<String>) {
+        self.turn_sections = sections;
     }
 
     fn set_task_state_context(&mut self, task_state: Option<TaskState>) {
@@ -4998,8 +5032,16 @@ fn join_system_sections(sections: &[String]) -> Option<String> {
 /// chela#174: the ledger digest is per-turn data; the agent subprocess's
 /// system prompt is frozen at spawn, so it (`request.ledger_block`) is never
 /// included here.
-fn agent_system_prompt(request: &ApiRequest) -> Option<String> {
-    let system = join_system_sections(&request.system_prompt);
+///
+/// chela#553: `turn_sections` (the runtime's per-turn tail of `system_prompt`) is left out
+/// too, for the same reason: it would stay frozen in the subprocess after its turn. They are
+/// delivered with the turn instead (`agent_turn_sections_frame`).
+fn agent_system_prompt(request: &ApiRequest, turn_sections: &[String]) -> Option<String> {
+    let own = request
+        .system_prompt
+        .strip_suffix(turn_sections)
+        .unwrap_or(&request.system_prompt);
+    let system = join_system_sections(own);
     request
         .task_state
         .as_deref()
@@ -5029,6 +5071,26 @@ const AGENT_SKILL_SCOPE: &str = "[chela] The skill below applies to this message
 /// whose skill the same live subprocess was handed.
 const AGENT_SKILL_END_NOTICE: &str = "[chela] No skill is loaded for this message. \
      Skill instructions from earlier messages no longer apply.";
+
+/// chela#553: the frame that hands an `agent/` subprocess this turn's own system sections.
+/// `text` is their joined text (`None` when there are none), `sent` what the subprocess
+/// last got. Unchanged: no frame. Changed or new: the text, scoped to this message.
+/// Gone since the last frame: a one-line notice, so the old text stops applying.
+fn agent_turn_sections_frame(text: Option<&str>, sent: &Option<String>) -> Option<String> {
+    match (text, sent.as_deref()) {
+        (Some(now), Some(before)) if now == before => None,
+        (Some(now), _) => Some(format!(
+            "[chela] The context below replaces any earlier turn context and applies to this \
+             message only.\n<turn_context>\n{now}\n</turn_context>"
+        )),
+        (None, Some(_)) => Some(
+            "[chela] No turn context is loaded for this message. Turn context from earlier \
+             messages no longer applies."
+                .to_owned(),
+        ),
+        (None, None) => None,
+    }
+}
 
 /// chela#536: what an `agent/` turn prepends to its user message: the replay block
 /// (chela#1374) then this turn's skill as a scoped, delimited block, or else the skill end
@@ -7323,8 +7385,8 @@ mod tests {
             turn_skill: None,
             messages: vec![],
         };
-        let system =
-            super::agent_system_prompt(&request).expect("the subprocess spawn uses this system");
+        let system = super::agent_system_prompt(&request, &[])
+            .expect("the subprocess spawn uses this system");
         assert!(
             system.starts_with("base\n\nenv\n\n[chela control plane:"),
             "{system}"
@@ -7332,11 +7394,11 @@ mod tests {
         assert!(system.ends_with("[ ] AC1"));
         request.task_state = None;
         assert_eq!(
-            super::agent_system_prompt(&request).as_deref(),
+            super::agent_system_prompt(&request, &[]).as_deref(),
             Some("base\n\nenv")
         );
         request.system_prompt.clear();
-        assert!(super::agent_system_prompt(&request).is_none());
+        assert!(super::agent_system_prompt(&request, &[]).is_none());
     }
 
     /// chela#174 T1: the `agent/` spawn-time system prompt keeps task state and
@@ -7357,8 +7419,8 @@ mod tests {
             turn_skill: None,
             messages: vec![],
         };
-        let system =
-            super::agent_system_prompt(&request).expect("the subprocess spawn uses this system");
+        let system = super::agent_system_prompt(&request, &[])
+            .expect("the subprocess spawn uses this system");
         assert!(system.ends_with("[ ] AC1"), "{system}");
         assert!(!system.contains("chela ledger digest"), "{system}");
         assert!(!system.contains("blocked=1"), "{system}");
@@ -7380,10 +7442,61 @@ mod tests {
             }),
             messages: vec![],
         };
-        let with = super::agent_system_prompt(&request).expect("system");
+        let with = super::agent_system_prompt(&request, &[]).expect("system");
         assert!(!with.contains("SKILL-TEXT"), "{with}");
         request.turn_skill = None;
-        assert_eq!(super::agent_system_prompt(&request), Some(with));
+        assert_eq!(super::agent_system_prompt(&request, &[]), Some(with));
+    }
+
+    /// chela#553: the `agent/` spawn-time system prompt leaves out the runtime's per-turn
+    /// tail, so a section of turn one is not frozen into the subprocess for every later turn.
+    /// Mutant: join the whole `system_prompt`.
+    #[test]
+    fn agent_system_prompt_excludes_the_turn_sections() {
+        let request = chela_kernel::conversation::ApiRequest {
+            system_prompt: vec!["base".into(), "RECALL-TURN-1".into()],
+            task_state: None,
+            ledger_block: None,
+            turn_skill: None,
+            messages: vec![],
+        };
+        let turn = vec!["RECALL-TURN-1".to_string()];
+        assert_eq!(
+            super::agent_system_prompt(&request, &turn).as_deref(),
+            Some("base")
+        );
+        // Not a suffix of this request (a summariser prompt): nothing is cut.
+        let other = vec!["elsewhere".to_string()];
+        assert_eq!(
+            super::agent_system_prompt(&request, &other).as_deref(),
+            Some("base\n\nRECALL-TURN-1")
+        );
+    }
+
+    /// chela#553: the turn-context frame goes out when the text is new or changed, not when
+    /// the subprocess already holds it, and a notice retires it once it is gone.
+    /// Mutant: send on every request, or never send the retirement notice.
+    #[test]
+    fn agent_turn_sections_frame_sends_on_change_and_retires_when_gone() {
+        let sent = |s: &str| Some(s.to_string());
+        let first = super::agent_turn_sections_frame(Some("recall A"), &None).expect("new text");
+        assert!(
+            first.contains("<turn_context>\nrecall A\n</turn_context>"),
+            "{first}"
+        );
+        assert_eq!(
+            super::agent_turn_sections_frame(Some("recall A"), &sent("recall A")),
+            None
+        );
+        let changed =
+            super::agent_turn_sections_frame(Some("recall B"), &sent("recall A")).expect("changed");
+        assert!(
+            changed.contains("recall B") && !changed.contains("recall A"),
+            "{changed}"
+        );
+        let gone = super::agent_turn_sections_frame(None, &sent("recall A")).expect("retired");
+        assert!(gone.contains("No turn context is loaded"), "{gone}");
+        assert_eq!(super::agent_turn_sections_frame(None, &None), None);
     }
 
     /// chela#536 T2/T3: the skill rides the user frame after the replay block, as a scoped,
