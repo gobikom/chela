@@ -1,0 +1,7 @@
+# chela#541 item 6, chela#512: error_text_line (the non-JSON error line drops ZWNJ/ZWJ after redaction) in chela-transport text.rs, and the attended doc and argument of bash_fact in chela main.rs. Measured with scripts/loc-gate.sh on base b04bef28 plus this change.
+# chela-transport measured 11767 before and 11781 after, so plus 14: the second redaction pass and the joiner drop in error_text_line plus its doc comment.
+# chela measured 28413 before and 28418 after, so plus 5: the attended argument and doc lines on bash_fact and its call site.
+# Total measured 134851 before and 134870 after, caps 134853 before and 134872 after.
+[budgets]
+chela-transport = 14
+chela = 5

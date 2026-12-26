@@ -1624,13 +1624,18 @@ pub fn get(db: &Connection, id: i64) -> Result<Option<TaskRow>, LedgerError> {
     Ok(db.query_row(&sql, [id], task_row).optional()?)
 }
 
-/// Only the `cwd` of task `id`, so a caller can check scope before any other column is
-/// decoded; `Ok(None)` for an unknown id.
-pub fn task_cwd(db: &Connection, id: i64) -> Result<Option<String>, LedgerError> {
+/// Task `id` only when its `cwd` is `scope` (`None`: any cwd). The scope is in the one read's
+/// `WHERE`, so another cwd's row is never decoded and the row returned is the row checked
+/// (chela#158: no second read to re-check); `Ok(None)` for an unknown or out-of-scope id.
+pub fn get_scoped(
+    db: &Connection,
+    id: i64,
+    scope: Option<&str>,
+) -> Result<Option<TaskRow>, LedgerError> {
+    let sql =
+        format!("SELECT {TASK_COLS} FROM ledger_tasks WHERE id=?1 AND (?2 IS NULL OR cwd=?2)");
     Ok(db
-        .query_row("SELECT cwd FROM ledger_tasks WHERE id=?1", [id], |r| {
-            r.get(0)
-        })
+        .query_row(&sql, params![id, scope], task_row)
         .optional()?)
 }
 

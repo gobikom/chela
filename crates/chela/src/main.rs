@@ -5592,18 +5592,19 @@ fn bash_refused(policy_choice: PolicyChoice, ctx: &PolicyContext) -> bool {
 
 /// chela#510: `process_start.bash`: `off` when the policy refuses commands and no override
 /// names that rule, else `confined` or `unconfined` by the same `confinement_active` the policy
-/// was given. Computed from the decision itself, so a client never rebuilds the rule. Under
-/// `--approval-channel` no override lifts the refusal (a denial from any layer stays a denial on
-/// the approval path), the same as `bash_unavailable_notice` says, so the fact and the notice
-/// cannot disagree.
+/// was given. Computed from the decision of the `headless.bash-capability` rule itself, so a
+/// client never rebuilds it. On the approval path (`attended`: `--approval-channel`, or the child
+/// of an attended parent, which runs under a gate that refuses) no override lifts the refusal,
+/// the same as `bash_unavailable_notice` says. It is the rule's decision only: another layer (a
+/// hook, a tier, the refusing gate on a child of an attended parent) can still refuse or ask for a call.
 fn bash_fact(
     policy_choice: PolicyChoice,
     ctx: &PolicyContext,
     override_named: bool,
-    approval_channel: bool,
+    attended: bool,
 ) -> &'static str {
     match (
-        bash_refused(policy_choice, ctx) && !(override_named && !approval_channel),
+        bash_refused(policy_choice, ctx) && !(override_named && !attended),
         ctx.confinement_active,
     ) {
         (true, _) => "off",
@@ -6979,7 +6980,11 @@ fn build_runtime_with_emitter(
     }
     if let Some(message) = bash_unavailable_notice(
         options.approval_channel,
-        interactive.then_some(override_named),
+        // On the approval path no override lifts the refusal (see `bash_fact`).
+        interactive.then_some(
+            override_named
+                && !(options.approval_channel || options.approval_parent_tools.is_some()),
+        ),
         policy_choice,
         &policy_context,
         sandbox_requested(options.sandbox_preset, config.sandbox_preset()),
@@ -7118,7 +7123,7 @@ fn build_runtime_with_emitter(
                 policy_choice,
                 &policy_context,
                 override_named,
-                options.approval_channel,
+                options.approval_channel || options.approval_parent_tools.is_some(),
             )
         }),
     };
@@ -8891,14 +8896,15 @@ fn run_one_shot_with_lifetime(
                 .as_ref()
                 .is_some_and(|r| lock_renderer(r).delivery_failed());
             // chela#166 (155.1): the callback above ran; a clean run whose reply was not
-            // delivered exits `reply-undelivered`, anything else keeps its own code.
+            // delivered exits `reply-undelivered`, anything else keeps its own code. Only a
+            // DONE reply (a run that ended `Done`) can be undelivered, so no other check here.
             let final_code = with_reply_undelivered(
                 final_exit_code(
                     exit_code_for_completed_turn(summary.ended),
                     emitter.delivery_failed() || text_failed,
                     chela_kernel::compact::warning_delivery_failed(),
                 ),
-                reply_undelivered && summary.ended == TurnEnd::Done,
+                reply_undelivered,
             );
 
             // chela#412: migration decision when context is exhausted.
@@ -27648,7 +27654,8 @@ mod p3b1b_ceiling_tests {
 
     /// chela#157 item 248: a child's `--tools` carries an MCP tool only from a server with
     /// `allow_in_children: true`; any other MCP-shaped name (unknown server, malformed) is
-    /// dropped and built-in tools are kept. Red on base: every `mcp__*` name was granted.
+    /// dropped and built-in tools are kept. Red on base: every `mcp__*` name was granted. A tool
+    /// name holding `__` splits at the first one (`kept`), so an `rsplit_once` fails (chela#157).
     #[test]
     fn f248_child_is_offered_only_allowlisted_mcp_tools() {
         let tmp = tempfile::tempdir().unwrap();
@@ -27669,6 +27676,7 @@ mod p3b1b_ceiling_tests {
             "mcp__codex__codex",
             "mcp__fs__read_file",
             "mcp__kept__search",
+            "mcp__kept__a__b",
             "mcp__kept-two__fetch",
             "mcp__kept",
             "mcp__ghost__x",
@@ -27694,7 +27702,7 @@ mod p3b1b_ceiling_tests {
         let at = argv.iter().position(|a| a == "--tools").expect("--tools");
         assert_eq!(
             argv[at + 1],
-            "bash,mcp__kept-two__fetch,mcp__kept__search,read_file",
+            "bash,mcp__kept-two__fetch,mcp__kept__a__b,mcp__kept__search,read_file",
             "{argv:?}"
         );
     }
@@ -28695,8 +28703,13 @@ mod k8_superset_tests {
         out
     }
 
-    /// The bytes of `secret` that lie in a run of five or more of its bytes found in `shown`.
+    /// The bytes of `secret` that lie in a run of five or more of its bytes found in `shown`,
+    /// both read without ZWNJ/ZWJ: the readable error drops them (chela#541 item 6) and they
+    /// show nothing, so a run they break on the old text is the same glyphs on the new one. The
+    /// result is indexed by the bytes of the joiner-free secret.
     fn visible(shown: &str, secret: &str) -> Vec<bool> {
+        let bare = |t: &str| t.replace(['\u{200C}', '\u{200D}'], "");
+        let (shown, secret) = (bare(shown), bare(secret));
         let (s, mut seen) = (secret.as_bytes(), vec![false; secret.len()]);
         let found = |run: &[u8]| shown.as_bytes().windows(run.len()).any(|w| w == run);
         for start in 0..s.len().saturating_sub(4) {
@@ -29070,10 +29083,10 @@ mod k8_superset_tests {
                     let secrets = secrets.filter(|_| sink != "stream-json, no redactor");
                     for secret in secrets.chain(&case.shapes) {
                         let (now, then) = (visible(&new, secret), visible(&before, secret));
-                        let leaked = (0..secret.len()).filter(|&i| now[i] && !then[i]).count();
+                        let leaked = (0..now.len()).filter(|&i| now[i] && !then[i]).count();
                         assert_eq!(leaked, 0, "{secret:?} shows more: {context}");
                         total.0 += leaked;
-                        total.1 += (0..secret.len()).filter(|&i| then[i] && !now[i]).count();
+                        total.1 += (0..now.len()).filter(|&i| then[i] && !now[i]).count();
                     }
                     let entry = families.entry(case.family).or_default();
                     entry.0 += 1;

@@ -70,7 +70,54 @@ async fn within<T>(
 }
 
 /// chela#446: the whole `agent/` init handshake (reads, writes, EOF drain) gets this long.
+///
+/// chela#450: it is ONE fixed budget for the whole handshake, not a timer per read, and it
+/// has no environment override (a decision, not an omission: a new variable would have to
+/// join `INHERITED_CHILD_ENV` and the kernel source scans). A healthy cold start that needs
+/// more than 30 s in total (many MCP servers to connect) fails as a transient startup
+/// error and the next turn spawns afresh; tests shorten it with `with_startup_deadline`.
 const STARTUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// chela#450: how long a child that has closed stdout may take to exit before it is killed
+/// (the one-shot path used to wait for it without a bound).
+const EOF_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// chela#450: the stdout/exit drain `fail_startup` allows a startup that failed without the
+/// child closing stdout (a bad `initialize` response, a read error): the child is most
+/// likely alive, so the full startup budget would only delay the error.
+const FAILED_INIT_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// chela#450: wait for the leader after its stdout closed, at most [`EOF_EXIT_GRACE`]; a
+/// child that outlives it is killed (its group too, when it has one) and reaped.
+async fn wait_after_eof(
+    child: &mut tokio::process::Child,
+    group: Option<&TrackedGroup>,
+) -> Result<std::process::ExitStatus, RuntimeError> {
+    match tokio::time::timeout(EOF_EXIT_GRACE, child.wait()).await {
+        Ok(status) => {
+            status.map_err(|e| RuntimeError::new(format!("agent_sdk: wait after EOF: {e}")))
+        }
+        Err(_) => {
+            kill_tree(child, group).await;
+            Err(RuntimeError::new(
+                "agent_sdk: claude closed stdout but did not exit; killed",
+            ))
+        }
+    }
+}
+
+/// chela#450: kill the child and, when it has its own process group, the whole group, then
+/// reap the leader (bounded).
+async fn kill_tree(child: &mut tokio::process::Child, group: Option<&TrackedGroup>) {
+    #[cfg(unix)]
+    if let Some(group) = group {
+        crate::process_group::signal(group.pgid(), libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = group;
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(crate::process_group::REAP_GRACE, child.wait()).await;
+}
 
 /// chela#1014 addendum E: drain the subprocess's stderr line by line — each line decoded
 /// lossily, so one invalid UTF-8 line neither ends the drain nor drops the next line —
@@ -641,7 +688,9 @@ pub async fn stream(
             .await
             .map_err(|e| RuntimeError::new(format!("agent_sdk: write initialize newline: {e}")))?;
 
-        // Phase 2: wait for control_response (30 s timeout).
+        // Phase 2: wait for control_response (30 s timeout). One-shot, not on a shipped
+        // path: a per-read timer here is accepted (chela#450); only `AgentSession` has the
+        // whole-handshake deadline.
         loop {
             line_buf.clear();
             let n = tokio::time::timeout(
@@ -657,7 +706,7 @@ pub async fn stream(
                 // trigger for an auth failure (bad/expired/revoked token). Wait for
                 // the child to exit (closes stderr pipe), then join the drain task
                 // so the auth flag reflects all lines. Same pattern as Phase 4 EOF.
-                let _ = child.wait().await;
+                let _ = wait_after_eof(&mut child, group.as_ref()).await;
                 if let Some(task) = stderr_task.take() {
                     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), task).await;
                 }
@@ -731,10 +780,7 @@ pub async fn stream(
             if n == 0 {
                 // EOF: check the subprocess exit status. A non-zero exit (auth failure,
                 // crash, bad flag) must surface as an error, not a silent empty response.
-                let status = child
-                    .wait()
-                    .await
-                    .map_err(|e| RuntimeError::new(format!("agent_sdk: wait after EOF: {e}")))?;
+                let status = wait_after_eof(&mut child, group.as_ref()).await?;
                 // Join the stderr drain so the auth flag reflects all lines. The pipe
                 // is closed (process exited), so the drain loop terminates promptly.
                 // Mirrors HeartbeatGuard's join-before-read pattern (chela-transport).
@@ -1619,7 +1665,8 @@ impl AgentSession {
         Ok(())
     }
 
-    /// chela#446: the one place a failed startup ends. Drains what the child still says
+    /// chela#446: where a failed startup ends (chela#450: every startup exit goes through it,
+    /// the bad `initialize` response and the read error included). Drains what the child still says
     /// (stdout to EOF, the exit, the stderr that may carry an auth message), each bounded by
     /// the startup deadline, kills a child that outlives it, and returns `err` — an auth
     /// failure when stderr said so. Used by the EOF, the write-failure and the timeout paths.
@@ -1637,8 +1684,7 @@ impl AgentSession {
             .await
             .is_err()
         {
-            let _ = self.child.start_kill();
-            let _ = tokio::time::timeout(crate::process_group::REAP_GRACE, self.child.wait()).await;
+            kill_tree(&mut self.child, self.group.as_ref()).await;
         }
         if let Some(task) = self.stderr_task.take() {
             match tokio::time::timeout(std::time::Duration::from_millis(500), task).await {
@@ -1704,9 +1750,12 @@ impl AgentSession {
                 )
                 .await;
                 let n = match read {
-                    Ok(r) => r.map_err(|e| {
-                        RuntimeError::new(format!("agent_sdk: read initialize: {e}"))
-                    })?,
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => {
+                        let err = RuntimeError::new(format!("agent_sdk: read initialize: {e}"));
+                        let drain = deadline.min(Instant::now() + FAILED_INIT_DRAIN);
+                        return Err(self.fail_startup(drain, err).await);
+                    }
                     Err(e) => return Err(self.fail_startup(deadline, e).await),
                 };
 
@@ -1744,11 +1793,13 @@ impl AgentSession {
                             .and_then(Value::as_str)
                             .unwrap_or("initialization failed");
                         let full_msg = format!("agent_sdk: claude initialize failed: {err_msg}");
-                        return Err(if is_auth_signal(err_msg) {
+                        let err = if is_auth_signal(err_msg) {
                             RuntimeError::auth(full_msg)
                         } else {
                             RuntimeError::new(full_msg)
-                        });
+                        };
+                        let drain = deadline.min(Instant::now() + FAILED_INIT_DRAIN);
+                        return Err(self.fail_startup(drain, err).await);
                     }
                     break;
                 }
@@ -1801,10 +1852,7 @@ impl AgentSession {
             .map_err(|e| RuntimeError::new(format!("agent_sdk: read stdout: {e}")))?;
 
             if n == 0 {
-                let status =
-                    self.child.wait().await.map_err(|e| {
-                        RuntimeError::new(format!("agent_sdk: wait after EOF: {e}"))
-                    })?;
+                let status = wait_after_eof(&mut self.child, self.group.as_ref()).await?;
                 if let Some(task) = self.stderr_task.take() {
                     match tokio::time::timeout(std::time::Duration::from_millis(500), task).await {
                         Ok(Err(e)) => {

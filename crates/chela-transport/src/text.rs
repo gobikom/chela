@@ -1661,7 +1661,7 @@ impl TextRenderer {
             None => text.to_string(),
         };
         let message = crate::scrub::error_message_line(&message, &redact)
-            .unwrap_or_else(|| crate::scrub::scrub_one_line(&message));
+            .unwrap_or_else(|| error_text_line(&message, &redact));
         let line = format!("✗ [{}] {message}", crate::scrub::scrub_one_line(&code));
         self.write_line(&self.fmt_color("31", &line));
     }
@@ -4071,6 +4071,21 @@ pub fn separator_forms(text: &str) -> SeparatorForms {
     }
 }
 
+/// chela#541 item 6: the error line of a body that is not a JSON message. `redacted` is the
+/// text after the caller's redaction; it is scrubbed to one line (the scrub also masks a key or
+/// value a ZWNJ/ZWJ splits), and only then are the joiners dropped from what shows. Dropping
+/// them can bring a known value together (`s3cr<ZWNJ>et`), so the joined line goes through
+/// `redact` and the scrub once more, which only adds masks.
+fn error_text_line(redacted: &str, redact: &dyn Fn(&str) -> String) -> String {
+    let line = crate::scrub::scrub_one_line(redacted);
+    let is_joiner = |c: char| matches!(c, '\u{200C}' | '\u{200D}');
+    if !line.contains(is_joiner) {
+        return line;
+    }
+    let joined: String = line.chars().filter(|c| !is_joiner(*c)).collect();
+    crate::scrub::scrub_one_line(&redact(&joined))
+}
+
 /// chela#1259 / #1261: each [`is_token_separator`] becomes one space (`a<TAB>b` displays as `a b`).
 fn strip_hidden(text: &str) -> String {
     separator_forms(text).spaced
@@ -5248,6 +5263,31 @@ second line",
             renderer.recorded_lines(),
             ["✗ [provider] HTTP 400: invalid key [REDACTED:MY_KEY]"]
         );
+    }
+
+    /// chela#541 item 6: the non-JSON error line shows no ZWNJ/ZWJ, dropped after the
+    /// redaction; a key and a known value they split stay masked.
+    #[test]
+    fn render_error_non_json_line_drops_joiners_after_redaction() {
+        for z in ['\u{200C}', '\u{200D}'] {
+            let mut renderer = TextRenderer::with_settings(false, 200);
+            renderer.record_lines();
+            renderer.set_display_redactor(Arc::new(|text: &str| {
+                text.replace("QaSyntheticBlueCedar7174", "[REDACTED:MY_KEY]")
+            }));
+            let tok = format!("ghp_{}{z}{}", "R".repeat(18), "R".repeat(18));
+            renderer.render_error(
+                "provider",
+                &format!("HTTP 400: bad a{z}b {tok} QaSynthetic{z}BlueCedar7174 end"),
+                true,
+            );
+            let line = renderer.recorded_lines().last().unwrap().clone();
+            assert!(!line.contains(['\u{200C}', '\u{200D}']), "{line:?}");
+            assert!(line.contains("bad ab "), "{line:?}");
+            assert!(!line.contains("RRRR"), "{line:?}");
+            assert!(!line.contains("BlueCedar"), "{line:?}");
+            assert!(line.ends_with(" end"), "{line:?}");
+        }
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! chela#893: the one shared hardening step for every child chela spawns to run a
 //! user- or config-provided command (bash, the sh fallback, monitor, hooks, MCP stdio and
-//! the verify command); the git and tmux children use `scrub_grant_std` alone (chela#294).
+//! the verify command). The git and tmux children run no user command and use
+//! [`scrub_inert_child_std`] instead (chela#294, chela#389); the foreign `claude -p` child loses
+//! [`foreign_claude_scrub_keys`].
 //!
 //! Two inherited states can hijack or deafen such a child. A shell reads startup-injection
 //! variables before it runs anything: `BASH_ENV` (sourced by non-interactive bash), `ENV`
@@ -18,8 +20,9 @@ pub const STARTUP_INJECTION_KEYS: [&str; 5] = ["BASH_ENV", "ENV", "SHELLOPTS", "
 /// the Claude CLI's own. One list for `bash` children, the verify command, the agent-sdk
 /// subprocess (chela#1288 F6), hook children (B49) and MCP stdio children (chela#1300). `ANTHROPIC_` is in
 /// [`CREDENTIAL_ENV_PREFIXES`]; `CHELA_` stays with the callers that strip it (bash, agent-sdk).
-/// The [`CREDENTIAL_ENV_SUFFIXES`] families apply to MCP stdio children only: hooks, verify
-/// and bash keep them, since a user command may legitimately need its own `*_TOKEN`.
+/// The [`CREDENTIAL_ENV_SUFFIXES`] families apply to MCP stdio children, the inert git and tmux
+/// children and the foreign `claude -p` child; hooks, verify and bash keep them, since a user
+/// command may legitimately need its own `*_TOKEN`.
 pub const CREDENTIAL_ENV_KEYS: [&str; 11] = [
     "CLAUDE_CONFIG_HOME",
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -39,8 +42,10 @@ pub const CREDENTIAL_ENV_KEYS: [&str; 11] = [
 /// configuration rather than a credential; callers that want it add it themselves.)
 pub const CREDENTIAL_ENV_PREFIXES: [&str; 1] = ["ANTHROPIC_"];
 
-/// chela#1300: credential variable families removed by upper-case suffix, so a provider key
-/// missing from [`CREDENTIAL_ENV_KEYS`] (`ZAI_API_KEY`) does not reach an MCP stdio child.
+/// chela#1300: credential variable families removed by suffix, so a provider key missing from
+/// [`CREDENTIAL_ENV_KEYS`] (`ZAI_API_KEY`) does not reach an MCP stdio child. The suffix matches
+/// in any ASCII case (chela#451): Windows names are case-insensitive, and a lower-case
+/// `zai_api_key` is a secret too.
 pub const CREDENTIAL_ENV_SUFFIXES: [&str; 4] =
     ["_API_KEY", "_ACCESS_TOKEN", "_AUTH_TOKEN", "_SECRET_KEY"];
 
@@ -49,9 +54,11 @@ pub fn credential_family_keys(keys: impl IntoIterator<Item = OsString>) -> Vec<O
     keys.into_iter()
         .filter(|key| {
             let name = key.to_string_lossy();
-            CREDENTIAL_ENV_SUFFIXES
-                .iter()
-                .any(|suffix| name.len() > suffix.len() && name.ends_with(suffix))
+            CREDENTIAL_ENV_SUFFIXES.iter().any(|suffix| {
+                name.len() > suffix.len()
+                    && name.as_bytes()[name.len() - suffix.len()..]
+                        .eq_ignore_ascii_case(suffix.as_bytes())
+            })
         })
         .collect()
 }
@@ -87,12 +94,17 @@ pub fn scrub_inert_child_std(command: &mut std::process::Command) {
     scrub_credential_families_std(command);
 }
 
-/// The two names the foreign `claude -p` child consumes itself.
+/// The two credential names the foreign `claude -p` child consumes itself. Operator decision
+/// (chela#451 Q8): only these two; any other `ANTHROPIC_*` family name (a Foundry key, say) is
+/// dropped, fail closed.
 const FOREIGN_CLAUDE_OWN_KEYS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 
-/// chela#389: what a foreign `claude -p` child loses from `keys`: every non-Anthropic provider
-/// key (exact names and credential families), never the `CLAUDE_*` or the two `ANTHROPIC_` names
-/// claude reads itself.
+/// chela#389: what a foreign `claude -p` child loses from `keys`: the [`CREDENTIAL_ENV_KEYS`]
+/// that do not start with `CLAUDE_` (claude reads `CLAUDE_CONFIG_HOME` and
+/// `CLAUDE_CODE_OAUTH_TOKEN` itself) and every [`CREDENTIAL_ENV_SUFFIXES`] family member except
+/// the two names in `FOREIGN_CLAUDE_OWN_KEYS`. A family name is dropped whatever its prefix,
+/// `CLAUDE_` and `ANTHROPIC_` included; a non-family `ANTHROPIC_*` name (`ANTHROPIC_BASE_URL`)
+/// is kept.
 pub fn foreign_claude_scrub_keys(keys: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     let exact = CREDENTIAL_ENV_KEYS
         .iter()
@@ -210,6 +222,7 @@ mod tests {
     /// chela#240: a hook / verify / MCP child never inherits the supervisor's one-shot grant.
     #[test]
     fn harden_std_removes_the_irreversible_grant() {
+        let _lock = crate::test_env_lock(); // reads the process env
         let mut command = std::process::Command::new("true");
         super::harden_std(&mut command);
         assert!(command
@@ -222,6 +235,7 @@ mod tests {
     /// checked through a real child in the kernel's verify test).
     #[test]
     fn scrub_credentials_std_removes_every_listed_key() {
+        let _lock = crate::test_env_lock(); // reads the process env
         let mut command = std::process::Command::new("true");
         super::scrub_credentials_std(&mut command);
         let removed: Vec<String> = command
@@ -234,11 +248,11 @@ mod tests {
         }
     }
 
-    /// chela#1300: any upper-case `_API_KEY`/`_ACCESS_TOKEN`/`_AUTH_TOKEN`/`_SECRET_KEY` name
-    /// is a credential family member; a lower-case name, the bare suffix and a longer suffix
-    /// are not.
+    /// chela#1300: any `_API_KEY`/`_ACCESS_TOKEN`/`_AUTH_TOKEN`/`_SECRET_KEY` name is a
+    /// credential family member, in any ASCII case (chela#451); the bare suffix and a longer
+    /// suffix are not.
     #[test]
-    fn credential_family_keys_match_upper_case_suffixes() {
+    fn credential_family_keys_match_suffixes_in_any_case() {
         let keys = [
             "ZAI_API_KEY",
             "FOO_API_KEY",
@@ -246,7 +260,9 @@ mod tests {
             "X_AUTH_TOKEN",
             "AWS_SECRET_KEY",
             "zai_api_key",
+            "Gh_Access_Token",
             "_API_KEY",
+            "_api_key",
             "FOO_API_KEYS",
             "PATH",
         ]
@@ -262,7 +278,9 @@ mod tests {
                 "FOO_API_KEY",
                 "GH_ACCESS_TOKEN",
                 "X_AUTH_TOKEN",
-                "AWS_SECRET_KEY"
+                "AWS_SECRET_KEY",
+                "zai_api_key",
+                "Gh_Access_Token"
             ]
         );
     }
@@ -279,6 +297,7 @@ mod tests {
     /// and the suffix families of a planted ambient variable, and spares a control.
     #[test]
     fn scrub_inert_child_std_removes_grant_keys_and_families() {
+        let _lock = crate::test_env_lock();
         std::env::set_var("ZAI_B389_API_KEY", "sk-test-dummy");
         std::env::set_var("ANTHROPIC_B389_PROBE", "sk-test-dummy");
         std::env::set_var("B389_CONTROL", "kept");
@@ -309,6 +328,9 @@ mod tests {
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
             "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_FOUNDRY_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_X_API_KEY",
             "PATH",
         ]
         .map(std::ffi::OsString::from);
@@ -321,6 +343,9 @@ mod tests {
             "ZAI_API_KEY",
             "CHATGPT_CODEX_TOKEN",
             "GROK_SUB_TOKEN",
+            // chela#451 Q8: only the two names claude reads survive, fail closed.
+            "ANTHROPIC_FOUNDRY_API_KEY",
+            "CLAUDE_X_API_KEY",
         ] {
             assert!(found.iter().any(|f| f == key), "{key} kept");
         }
@@ -329,6 +354,7 @@ mod tests {
             "ANTHROPIC_AUTH_TOKEN",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "CLAUDE_CONFIG_HOME",
+            "ANTHROPIC_BASE_URL",
             "PATH",
         ] {
             assert!(!found.iter().any(|f| f == key), "{key} wrongly scrubbed");
@@ -339,6 +365,7 @@ mod tests {
     /// this process (one that spawns bash, say) ever inherits a malformed `BASH_FUNC_cd%%`.
     #[test]
     fn startup_injection_keys_matches_prefix_and_exact() {
+        let _lock = crate::test_env_lock(); // reads the process env
         let planted = [
             "BASH_FUNC_cd%%",
             "BASH_ENV",
