@@ -472,12 +472,12 @@ fn main() {
 /// #469: the work panel's reads: chela's work folder, and the chela resolved for it at start-up.
 fn work_reads(mode: &Mode, name: &str, path: Option<std::ffi::OsString>) -> ledger::Reads {
     let mut work = ledger::Reads::default();
-    if let Mode::Live(extra) = mode {
-        work.dir = last_value(extra, "--cwd").map(PathBuf::from);
-    }
-    let at = [".".as_ref(), work.dir.as_deref().unwrap_or("".as_ref())];
+    let cwd = match mode {
+        Mode::Live(extra) => last_value(extra, "--cwd").map(PathBuf::from),
+        _ => None,
+    };
+    work.at_start(name, path, cwd);
     work.act_for = ledger::ACT_FOR;
-    work.bin = ledger::found(name, path, at).unwrap_or_default();
     work
 }
 
@@ -7510,7 +7510,14 @@ mod panel_tests {
             reads.start(2);
             ledger::tests::wait(&mut reads);
             let got = reads.tabs[0].got.as_ref().expect("an answer");
-            assert_eq!(got.1.as_ref().unwrap_err(), "could not start chela");
+            let why = [
+                "chela is under the work folder, so it is not run",
+                "could not start chela",
+            ];
+            assert_eq!(
+                got.1.as_ref().unwrap_err(),
+                why[usize::from(name != "chela")]
+            );
         }
     }
 

@@ -84,7 +84,12 @@ pub fn request(id: &str, json: &str) -> Request {
     let bad = || [UNREAD, FREE][usize::from(here && g.is_null())].to_string();
     let raw = |key: &str| g[key].as_str().ok_or_else(bad);
     let text = |key: &str| raw(key).map(field_display);
-    let (point, of, why) = (raw("point")?, raw("dispatch_id")?, text("reason")?);
+    // A key that is there as `null` says none was given; a key that is not there is not read.
+    let said = |key: &str| match g.get(key) {
+        Some(Value::Null) => Ok("no reason given".to_string()),
+        _ => text(key),
+    };
+    let (point, of, why) = (raw("point")?, raw("dispatch_id")?, said("reason")?);
     let by = [text("by"), Ok("no gate".into())][usize::from(g["by"].is_null())].clone()?;
     let known = here && ["dispatch", "accept", "irreversible"].contains(&point) && is_hex(of, 32);
     let repeat = g["repeat"].as_bool().filter(|_| known).ok_or_else(bad)?;
@@ -92,15 +97,31 @@ pub fn request(id: &str, json: &str) -> Request {
     let first = first.split_whitespace().collect::<Vec<_>>().join(" "); // no padding of theirs
     let (mut rows, mut sha) = (vec![first], None);
     if point == "irreversible" {
-        rows.push(format!("  {}: {}", text("action")?, text("command")?));
+        // The action is a name: no blank of it is drawn (a leading one would read as a continuation).
+        let action = text("action")?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        rows.push(format!("  {action}: {}", text("command")?));
         if !g["approvable"].as_bool().ok_or_else(bad)? {
-            return Err(format!("not approvable: {}", text("unapprovable_reason")?));
+            return Err(format!(
+                "not approvable: {}",
+                refusal(&said("unapprovable_reason")?)
+            ));
         }
         sha = Some(raw("command_sha256")?.to_string()).filter(|sha| is_hex(sha, 64));
         sha.as_ref().ok_or_else(bad)?;
     }
     let repeats = "repeat request: approve it from a shell with --repeat";
     [Ok((rows, (of.to_string(), sha))), Err(repeats.into())][usize::from(repeat)].clone()
+}
+
+/// #547: the reason a request is not approvable, as one row: its blanks as one, and not at all if it
+/// quotes the footer's `y runs` (no question is open then, and `y` runs nothing).
+fn refusal(reason: &str) -> String {
+    let one = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let quotes = one.to_lowercase().contains("y runs");
+    [one, "the reason cannot be shown here".into()][usize::from(quotes)].clone()
 }
 
 /// #527: why a chela failed: `: ` and the first line with text in `out` (what it printed, a line
@@ -194,20 +215,99 @@ pub fn parse(at: usize, json: &str) -> Answer {
     Ok(rows)
 }
 
+/// Why no chela runs: none was found, it is under the work folder, it has other links, or it is not
+/// where it was at start-up. Each is what a read or an action says in place of a result.
+pub const NONE: &str = "could not start chela";
+const UNDER: &str = "chela is under the work folder, so it is not run";
+const LINKED: &str = "chela has other links to it, so it is not run";
+const MOVED: &str = "chela is not where it was at start-up, so it is not run";
+
+/// The file name to look for: on Windows a name with no extension is `name.exe`.
+fn file_name(name: &str, windows: bool) -> String {
+    let bare = windows && !name.is_empty() && Path::new(name).extension().is_none();
+    [name.to_string(), format!("{name}.exe")][usize::from(bare)].clone()
+}
+
 /// The chela of every read, resolved once at start-up as the session's chela is found: a
 /// path as it is, a bare `name` in the folders of `path`, seen from the start folder `at[0]`.
-/// Canonical, and never under the work folder `at[1]`, where the session can write: `None`.
-pub fn found(name: &str, path: Option<std::ffi::OsString>, at: [&Path; 2]) -> Option<PathBuf> {
-    let dirs = match Path::new(name).components().nth(1) {
-        Some(_) => vec![PathBuf::new()],
-        None => std::env::split_paths(&path?).collect(),
+/// Canonical, and never under the work folder `at[1]`, where the session can write, nor a file with
+/// another link (one could be a file in it): `Err` says which.
+pub fn locate(
+    name: &str,
+    path: Option<std::ffi::OsString>,
+    at: [&Path; 2],
+) -> Result<PathBuf, &'static str> {
+    // A name with a separator is a path, a trailing one too (`chela/` is no bare name).
+    let sep = ['/', std::path::MAIN_SEPARATOR];
+    let dirs = match name.contains(sep) {
+        true => vec![PathBuf::new()],
+        false => std::env::split_paths(&path.ok_or(NONE)?).collect(),
     };
-    let files = dirs.iter().map(|d| at[0].join(d).join(name));
+    let name = file_name(name, cfg!(windows)).to_string();
+    if name.ends_with(sep) {
+        return Err(NONE); // a folder, as it is written
+    }
+    let files = dirs.iter().map(|d| at[0].join(d).join(&name));
     let files = files.filter_map(|f| f.canonicalize().ok().filter(|f| f.is_file()));
     #[cfg(unix)]
     let files = files.filter(|f| f.metadata().is_ok_and(|m| m.mode() & 0o111 != 0));
-    let work = at[0].join(at[1]).canonicalize();
-    (files.take(1).last()).filter(|f| work.is_ok_and(|work| !f.starts_with(work)))
+    let work = at[0].join(at[1]).canonicalize().map_err(|_| NONE)?;
+    let file = files.take(1).last().ok_or(NONE)?;
+    #[cfg(unix)]
+    if file.metadata().is_ok_and(|m| m.nlink() > 1) {
+        return Err(LINKED);
+    }
+    (!file.starts_with(work)).then_some(file).ok_or(UNDER)
+}
+
+/// `locate`, with no word on why not.
+#[cfg(test)]
+pub fn found(name: &str, path: Option<std::ffi::OsString>, at: [&Path; 2]) -> Option<PathBuf> {
+    locate(name, path, at).ok()
+}
+
+/// What a child of a read or an action may inherit of the UI's environment: where chela keeps its
+/// store and its home, the language and the time zone, and what a program needs to start. Every other
+/// name (a key, a token, a proxy with a password) is left out.
+const ENV: [&str; 25] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "TZ",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "CHELA_HOME",
+    "CHELA_STORE_DIR",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "HOMEDRIVE",
+];
+
+/// The variables of `vars` a child may have: the names of `ENV` (on Windows, in any case) and `LC_*`.
+pub fn child_env(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let ok = |name: &std::ffi::OsStr| {
+        let name = name
+            .to_str()
+            .map(|n| [n.to_string(), n.to_ascii_uppercase()][usize::from(cfg!(windows))].clone());
+        name.is_some_and(|n| ENV.contains(&n.as_str()) || n.starts_with("LC_"))
+    };
+    vars.filter(|(name, _)| ok(name)).collect()
 }
 
 /// One tab: the read in flight, and the last answer with the time it came.
@@ -224,6 +324,10 @@ pub struct Reads {
     pub tabs: [Tab; 2],
     pub bin: PathBuf,
     pub dir: Option<PathBuf>,
+    /// #545: the work folder as it was at start-up, canonical (empty: not set), and why no chela
+    /// was resolved (empty: one was, or none is asked for): the text of every run, in place of a result.
+    pub work: PathBuf,
+    pub why: &'static str,
     /// #470: the one action in flight: its command line as it is shown, its tab, its thread.
     pub acting: Option<(String, usize, JoinHandle<Ran>)>,
     pub act_for: (Duration, Duration), // `ACT_FOR`, from `work_reads`
@@ -234,22 +338,64 @@ pub struct Reads {
 }
 
 impl Reads {
+    /// #545: the reads of a start: the work folder `cwd` (as given, or here) resolved once to the
+    /// folder itself, so a symlink repointed later changes nothing, and the chela `locate` finds for it.
+    pub fn at_start(&mut self, name: &str, path: Option<std::ffi::OsString>, cwd: Option<PathBuf>) {
+        let canon = |d: &Path| Path::new(".").join(d).canonicalize().ok();
+        self.dir = cwd.map(|d| canon(&d).unwrap_or(d));
+        self.work = canon(self.dir.as_deref().unwrap_or(Path::new(""))).unwrap_or_default();
+        let at = [".".as_ref(), self.dir.as_deref().unwrap_or("".as_ref())];
+        (self.bin, self.why) = match locate(name, path, at) {
+            Ok(bin) => (bin, ""),
+            Err(why) => (PathBuf::new(), why),
+        };
+    }
+
+    /// #545: why nothing is run now, if so: no chela was resolved, or the file is no longer the one
+    /// found at start-up (the folder holding it is a link now, or leads into the work folder).
+    fn blocked(&self) -> Option<&'static str> {
+        let now = self
+            .bin
+            .canonicalize()
+            .ok()
+            .filter(|_| self.bin.is_absolute());
+        let moved = now.is_some_and(|now| {
+            now != self.bin || (!self.work.as_os_str().is_empty() && now.starts_with(&self.work))
+        });
+        Some(self.why)
+            .filter(|why| !why.is_empty())
+            .or(moved.then_some(MOVED))
+    }
+
     /// Starts the read of the panel's `tab` if it is Tasks or MCP with none in flight.
     pub fn start(&mut self, tab: usize) {
         let at = tab.wrapping_sub(crate::panel::TASKS);
         if self.tabs.get(at).is_none_or(|tab| tab.reading.is_some()) {
             return;
         }
-        let (cmd, stop) = (self.chela(ARGV[at].split(' ')), self.stop.clone());
-        let read = move || run(cmd, LIMITS, &stop).and_then(|json| parse(at, &json));
+        let job = self.job(ARGV[at].split(' '), LIMITS);
+        let read = move || job().and_then(|json| parse(at, &json));
         self.tabs[at].reading = Builder::new().spawn(read).ok();
     }
 
     /// The chela of the start with `args`, in the work folder: what every read and action runs.
+    /// #545: with `child_env` only, never the whole environment of the UI.
     fn chela<'a>(&self, args: impl Iterator<Item = &'a str>) -> Command {
         let (mut cmd, dir) = (Command::new(&self.bin), self.dir.clone());
         cmd.args(args).current_dir(dir.unwrap_or(".".into()));
+        cmd.env_clear().envs(child_env(std::env::vars_os()));
         cmd
+    }
+
+    /// #545: the run of `chela(args)` within `max`, to be done on a thread: it says why not
+    /// (`blocked`, checked now, as the command is made) in place of a result.
+    fn job<'a>(
+        &self,
+        args: impl Iterator<Item = &'a str>,
+        max: (usize, Duration),
+    ) -> impl FnOnce() -> Ran + Send + 'static {
+        let (cmd, stop, no) = (self.chela(args), self.stop.clone(), self.blocked());
+        move || no.map_or_else(|| run(cmd, max, &stop), |why| Err(why.into()))
     }
 
     /// #527: starts the read of the request task `id` waits on, as a read is started, and forgets
@@ -257,9 +403,8 @@ impl Reads {
     pub fn ask(&mut self, id: &str) -> Option<()> {
         let args = Some(["tasks", "show", id, "--json"]);
         let args = args.filter(|_| is_safe_id(id) && self.asking.is_none())?;
-        let (cmd, stop) = (self.chela(args.into_iter()), self.stop.clone());
-        let of = id.to_string();
-        let read = move || request(&of, &run(cmd, LIMITS, &stop).unwrap_or_default());
+        let (job, of) = (self.job(args.into_iter(), LIMITS), id.to_string());
+        let read = move || request(&of, &job().unwrap_or_default());
         self.asking = Some(Builder::new().spawn(read).ok()?);
         self.asked = Some((id.to_string(), Instant::now(), None));
         Some(())
@@ -281,10 +426,10 @@ impl Reads {
     /// unless one is in flight or `argv` refuses the id; `None`: nothing was started.
     pub fn act(&mut self, at: usize, id: &str) -> Option<()> {
         let argv = self.words(at, id).filter(|_| self.acting.is_none())?;
-        let (cmd, stop) = (self.chela(argv.iter().copied()), self.stop.clone());
         let wait = [self.act_for.0, self.act_for.1][at / 5];
-        let run = move || run(cmd, (LIMITS.0, wait), &stop);
-        let thread = Builder::new().spawn(run).ok()?;
+        let thread = Builder::new()
+            .spawn(self.job(argv.iter().copied(), (LIMITS.0, wait)))
+            .ok()?;
         self.acting = Some((format!("chela {}", argv.join(" ")), at / 3, thread));
         Some(())
     }
@@ -1936,7 +2081,6 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
             whole.replace("\"dispatch\"", "\"dispatch \""),
             whole.replace("\"dispatch\"", "7"),
             whole.replace("\"point\"", "\"points\""),
-            whole.replace("\"needs a person\"", "null"),
             whole.replace("\"needs a person\"", "[\"needs a person\"]"),
             whole.replace("\"reason\"", "\"reasons\""),
             whole.replace("\"gate-1\"", "7"),
@@ -2256,5 +2400,226 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
         assert_eq!(a[5].chars().count(), 64);
         assert_eq!((a[6].as_str(), a[7].as_str()), (why.as_str(), "4"));
         assert_ne!(a, b);
+    }
+
+    /// #547: `reason: null` says none was given; the key missing is still not a request. The action
+    /// has no blank drawn, and a reason that quotes the footer or pads itself is one plain row.
+    #[test]
+    fn a_null_reason_is_said_and_an_action_or_a_refusal_is_one_plain_row() {
+        let _g = crate::events::display_test_lock();
+        let null = gate("dispatch").replace("\"needs a person\"", "null");
+        let got = request("4", &show("4", &null)).unwrap();
+        assert_eq!(
+            got.0,
+            ["approve #4? dispatch request, asked by gate-1: no reason given"]
+        );
+        let gone = null.replace("\"reason\":null,", "");
+        assert_eq!(request("4", &show("4", &gone)), Err(UNREAD.into()));
+        let padded = irreversible("git push").replace("git_push", "  git \\t  push  ");
+        let got = request("4", &show("4", &padded)).unwrap();
+        assert_eq!(got.0[1], "  git ⟨U+0009⟩ push: git push");
+        let no = irreversible("git push").replace("true", "false");
+        let with = |reason: &str| {
+            let reason = format!(
+                "\"unapprovable_reason\":{}",
+                serde_json::to_string(reason).unwrap()
+            );
+            let no = no.replace(&format!("\"command_sha256\":\"{SHA}\""), &reason);
+            request("4", &show("4", &no))
+        };
+        let said = |why: &str| Err(format!("not approvable: {why}"));
+        assert_eq!(with("a   b  c "), said("a b c"));
+        for quote in [crate::Y_RUNS, "Y   RUNS it", "see: y runs"] {
+            let row = with(&format!("no. {quote}")).unwrap_err();
+            assert_eq!(
+                row, "not approvable: the reason cannot be shown here",
+                "{quote}"
+            );
+        }
+        let null = no.replace(
+            &format!("\"command_sha256\":\"{SHA}\""),
+            "\"unapprovable_reason\":null",
+        );
+        assert_eq!(request("4", &show("4", &null)), said("no reason given"));
+    }
+
+    /// #545 (521-1, 13, 15): the refusals of `locate` each have their own text; a hard link to the
+    /// file is refused, and so is a name that ends in a separator, as a path to no file.
+    #[cfg(unix)]
+    #[test]
+    fn a_chela_that_is_refused_says_why() {
+        let name = "chela-545";
+        let [(work, _), (out, _)] = ["wk", "ot"].map(|tag| fake(tag, ""));
+        let (inner, outer) = (work.join(name), out.join(name));
+        exec_support::write_executable(&inner, LIST);
+        exec_support::write_executable(&outer, LIST);
+        let path = || Some(OsString::from(out.to_str().unwrap()));
+        let at = [work.as_path(), Path::new("")];
+        assert_eq!(locate(name, path(), at), Ok(outer.clone()));
+        let given = outer.to_str().unwrap();
+        assert_eq!(
+            locate(given, None, [&work, Path::new("")]),
+            Ok(outer.clone())
+        );
+        assert_eq!(locate(inner.to_str().unwrap(), None, at), Err(UNDER));
+        assert_eq!(locate(name, None, at), Err(NONE));
+        assert_eq!(
+            locate(name, path(), [&out, Path::new("nowhere")]),
+            Err(NONE)
+        );
+        // A hard link from outside to a file inside is the same file: refused, with its own text.
+        let link = out.join("linked");
+        std::fs::hard_link(&inner, &link).unwrap();
+        assert_eq!(
+            locate(link.to_str().unwrap(), None, [&out, Path::new("")]),
+            Err(LINKED)
+        );
+        // 521-15: a trailing separator is a path, not a bare name looked up on `PATH`.
+        for given in [
+            format!("{name}/"),
+            format!("{name}//"),
+            "./".to_string(),
+            "bin/".to_string(),
+        ] {
+            assert_eq!(locate(&given, path(), at), Err(NONE), "{given}");
+        }
+        // The reads say it, not the generic text, also for the action and the request.
+        let mut reads = Reads::default();
+        reads.why = UNDER;
+        reads.start(2);
+        wait(&mut reads);
+        assert_eq!(reads.tabs[0].got.as_ref().unwrap().1, Err(UNDER.into()));
+    }
+
+    /// #545 (521-6): on Windows a name with no extension is looked up as `name.exe`.
+    #[test]
+    fn a_bare_name_is_looked_up_with_exe_on_windows() {
+        assert_eq!(file_name("chela", true), "chela.exe");
+        assert_eq!(file_name("sub/chela", true), "sub/chela.exe");
+        for same in ["chela.exe", "chela.cmd", ""] {
+            assert_eq!(file_name(same, true), same);
+        }
+        assert_eq!(file_name("chela", false), "chela");
+    }
+
+    /// #545 (521-19, 521-20): the work folder is resolved at start-up, and a chela that is not the
+    /// file found then (a folder swapped for a link into the work folder) is not run.
+    #[cfg(unix)]
+    #[test]
+    fn a_work_folder_or_a_chela_that_moved_after_start_is_not_followed() {
+        let [(base, _), (other, _)] = ["mv", "mo"].map(|tag| fake(tag, ""));
+        let (real, sub) = (base.join("real"), base.join("real/bin"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let (aim, bin) = (base.join("aim"), sub.join("chela"));
+        std::os::unix::fs::symlink(&real, &aim).unwrap();
+        exec_support::write_executable(&bin, LIST);
+        let (outer, _) = fake("mo2", "");
+        let mut reads = Reads::default();
+        let path = Some(OsString::from(outer.to_str().unwrap()));
+        std::fs::create_dir(outer.join("bin")).unwrap();
+        exec_support::write_executable(&outer.join("bin/chela"), LIST);
+        let path = Some(OsString::from(outer.join("bin").to_str().unwrap())).or(path);
+        reads.at_start("chela", path, Some(aim.clone()));
+        // 521-19: the folder is the one the link led to, not the link.
+        assert_eq!(reads.dir, Some(real.canonicalize().unwrap()));
+        assert_eq!(reads.bin, outer.join("bin/chela"));
+        assert_eq!(reads.blocked(), None);
+        // 521-20: the folder that holds chela becomes a link into the work folder.
+        let work = reads.dir.clone().unwrap();
+        std::fs::write(work.join("chela"), LIST).unwrap();
+        std::fs::rename(outer.join("bin"), outer.join("bin-old")).unwrap();
+        std::os::unix::fs::symlink(&work, outer.join("bin")).unwrap();
+        assert_eq!(reads.blocked(), Some(MOVED));
+        reads.start(2);
+        wait(&mut reads);
+        assert_eq!(reads.tabs[0].got.as_ref().unwrap().1, Err(MOVED.into()));
+        assert!(reads.ask("4").is_some());
+        assert!(
+            !work.join("chela.ran").exists(),
+            "the planted chela did not run"
+        );
+        let _ = other;
+    }
+
+    /// #545 (521-16): a child gets the names of `ENV` and `LC_*` and no other, whatever else the UI
+    /// has: a random mix of names (seed 545), none of the secret ones passes.
+    #[test]
+    fn a_child_of_a_read_has_only_the_names_it_needs() {
+        let mut seed = 545u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        let secrets = [
+            "TOKEN",
+            "KEY",
+            "SECRET",
+            "PASSWORD",
+            "AUTH",
+            "PROXY",
+            "CREDENTIALS",
+        ];
+        let mut vars = Vec::new();
+        let mut secret_names = 0;
+        for n in 0..300 {
+            let word = secrets[next() as usize % secrets.len()];
+            let name = format!(
+                "{}{n}_{word}",
+                ["ANTHROPIC_", "AWS_", "CHELA_", "GH_", "HTTPS_", ""][next() as usize % 6]
+            );
+            secret_names += 1;
+            vars.push((OsString::from(name), OsString::from("canary")));
+        }
+        for name in [
+            "PATH",
+            "HOME",
+            "LC_ALL",
+            "LC_TIME",
+            "CHELA_HOME",
+            "CHELA_STORE_DIR",
+            "XDG_DATA_HOME",
+        ] {
+            vars.push((name.into(), "kept".into()));
+        }
+        for name in [
+            "path",
+            "LCALL",
+            "CHELA_HOME2",
+            "CHELA_API_KEY",
+            "HOMEx",
+            "ANTHROPIC_API_KEY",
+            "LC",
+            "XDG_RUNTIME_DIR",
+        ] {
+            vars.push((name.into(), "canary".into()));
+        }
+        let kept = child_env(vars.into_iter());
+        assert_eq!(secret_names, 300);
+        assert!(kept.iter().all(|(_, v)| v == "kept"), "{kept:?}");
+        assert_eq!(kept.len(), 7);
+        // A real read gets none of what its UI has but not on the list.
+        let (dir, bin) = fake("env", "env");
+        let reads = reads_of(bin, Some(dir));
+        let mut cmd = reads.chela(["x"].into_iter());
+        cmd.stdout(Stdio::piped());
+        let out = run(cmd, LIMITS, &AtomicBool::new(false)).unwrap();
+        let names: Vec<&str> = out.lines().filter_map(|l| l.split('=').next()).collect();
+        assert!(names.contains(&"PATH"), "{names:?}");
+        let (dir, now) = (
+            std::env::var_os("CARGO_MANIFEST_DIR"),
+            names.contains(&"CARGO_MANIFEST_DIR"),
+        );
+        assert!(dir.is_none() || !now, "{names:?}");
+        assert!(
+            names.iter().all(|n| ENV.contains(n)
+                || n.starts_with("LC_")
+                || *n == "PWD"
+                || *n == "SHLVL"
+                || *n == "_"
+                || *n == "OLDPWD"),
+            "{names:?}"
+        );
     }
 }
