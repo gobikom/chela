@@ -1,0 +1,3 @@
+# chela#580 (loc_bump): one frame-marker stripper for prior_conversation, turn_context and skill_context, applied to replayed history and to the per-turn sections before they are framed on the agent path. Measured with scripts/loc-gate.sh on this branch over the #574 commits: chela-tools 27965 to 27968, +3.
+[budgets]
+chela-tools = 3
