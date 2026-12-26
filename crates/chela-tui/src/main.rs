@@ -35,7 +35,7 @@ use ratatui::crossterm::event::{
     PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::{execute, terminal};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
@@ -49,7 +49,8 @@ usage: chela-tui [OPTIONS] [<chela options>]
   --plain              exec `chela --interactive` with the remaining arguments (no TUI);
                        the same happens when stdin or stdout is not a terminal
   --sara-am on|off     display-only U+0E33 -> U+0E4D U+0E32 (default on; Terminal.app fix)
-  <chela options>      anything else goes to chela unchanged (for example --model X); -- also works
+  <chela options>      anything else goes to chela unchanged (for example --model X); -- also works.
+                       The first one starts the pass-through: put chela-tui's own options before it.
 env:
   CHELA_BIN            chela binary (default: chela on PATH)
   CHELA_TUI_SARA_AM    on|off, same as --sara-am (the flag wins)
@@ -82,6 +83,31 @@ const HELP_ROWS: &[&str] = &[
     "approvals:",
     "  this screen cannot answer approvals yet. Restart with --sandbox workspace-write, or with --policy allow-all.",
 ];
+/// What the approvals row advises, and the same without `--sandbox` once a sandbox is on.
+const APPROVALS_OPEN: &str = "Restart with --sandbox workspace-write, or with --policy allow-all.";
+const APPROVALS_BOXED: &str = "Restart with --policy allow-all.";
+
+/// What `/help` prints, as rows of at most `width` cells that break at spaces (the key
+/// column hangs), with the approvals row not advising `--sandbox` when one is already on.
+fn help_rows(boxed: bool, width: u16) -> Vec<String> {
+    HELP_ROWS
+        .iter()
+        .flat_map(|row| {
+            let row = if boxed {
+                row.replace(APPROVALS_OPEN, APPROVALS_BOXED)
+            } else {
+                row.to_string()
+            };
+            // A row with a key column hangs under its text; one without hangs under its own indent.
+            let lead = row.len() - row.trim_start().len();
+            let gap = row.trim_start().find("  ").map(|i| lead + i);
+            let hang = gap.map_or(lead, |i| i + row[i..].len() - row[i..].trim_start().len());
+            let hang = if hang <= 27 { hang } else { lead };
+            wrap::wrap_words(&row, usize::from(width), hang)
+        })
+        .collect()
+}
+
 /// A second ctrl+c within this window quits (chela's `DOUBLE_SIGNAL_WINDOW`).
 const CTRL_C_WINDOW: Duration = Duration::from_secs(2);
 /// BUX-2 r1 (#1013 startup race): how long a submit waits for `process_start` to say
@@ -433,11 +459,28 @@ struct App {
     overlay: [bool; 3], // #468 r1: the card, panel and slash list of the last frame
     panel_closed: Option<Instant>, // when a card closed the panel: Esc waits `ARM_DELAY`
     short_told: bool,   // the too-short notice is written, and nothing changed since
+    width: u16,         // the terminal's columns at the last loop turn, for /help
 }
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if plain::wants_help(&argv) {
+        println!("{HELP}"); // chela-tui's own help, also when stdout is a pipe
+        return;
+    }
+    if let Some((bad, own, late)) = plain::mistyped_option(&argv) {
+        let why = if late {
+            format!("`{own}` is a chela-tui option: put it before chela's options (or give chela's options after `--`)")
+        } else {
+            format!("did you mean `{own}`? chela-tui's own options take their value after a space")
+        };
+        eprintln!(
+            "error: unknown option `{}`: {why}\n\n{HELP}",
+            stderr_safe(bad)
+        );
+        std::process::exit(2);
+    }
     if let Some(plain_args) = plain::plain_args(&argv, tty) {
         let err = plain::exec_chela(&plain_args);
         eprintln!("chela-tui: cannot run {}: {err}", plain::chela_bin());
@@ -526,10 +569,14 @@ fn run(mode: Mode) -> std::io::Result<()> {
         overlay: [false; 3],
         panel_closed: None,
         short_told: false,
+        width: 80,
     };
     app.live.work = work;
     let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
     let result = guarded(|| event_loop(&mut terminal, &mut app, &rx, stdin));
+    if result.is_err() {
+        let _ = clear_viewport(&mut terminal); // no last frame was left: the prompt must not land in the box
+    }
     drop(guard); // terminal restored before anything is printed below
     if result.is_err() {
         let mut err = std::io::stderr().lock();
@@ -608,6 +655,7 @@ fn event_loop(
     let mut last_tick = Instant::now();
     while !app.quit {
         let width = terminal.size()?.width;
+        app.width = width;
         drain(app, rx, width, Some(500));
         flush(terminal, app)?;
         if last_tick.elapsed() >= Duration::from_millis(100) {
@@ -640,19 +688,40 @@ fn event_loop(
 
 /// #467, #468: the last frame keeps no list or panel rows on screen, and shows the draft as it
 /// is now: a sent `/quit ` has left the box (the frame before the key still had it).
+/// Then the screen is left for the shell (`leave_screen`).
 fn last_frame<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
     app.panel = None;
     app.slash.close();
-    repaint(terminal, app)
+    repaint(terminal, app)?;
+    leave_screen(terminal, app.input.is_empty())
+}
+
+/// What the shell finds at exit. No draft: the box is blanked and the cursor is on its first
+/// row, so the prompt starts where the box was. An unsent draft: the last frame stays as
+/// drawn (the draft is kept for the user to read or copy) and the prompt starts below it.
+fn leave_screen<B: Backend>(terminal: &mut Terminal<B>, no_draft: bool) -> Result<(), B::Error> {
+    if no_draft {
+        return clear_viewport(terminal);
+    }
+    let area = terminal.get_frame().area();
+    let screen = terminal.backend_mut();
+    screen.set_cursor_position(Position::new(0, area.bottom().saturating_sub(1)))?;
+    screen.append_lines(1)
+}
+
+/// Blanks the inline viewport and puts the cursor on its first row, so what the shell
+/// prints next starts where the box was, with no box left around the prompt.
+fn clear_viewport<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+    let top = terminal.get_frame().area().as_position();
+    let screen = terminal.backend_mut();
+    screen.set_cursor_position(top)?;
+    screen.clear_region(ClearType::AfterCursor)
 }
 
 /// #468 r2: clears the viewport and draws every cell again, as a resize does, and asks the
 /// terminal nothing: `Terminal::clear` waits for the cursor position, and fails without it.
 fn repaint<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
-    let top = terminal.get_frame().area().as_position();
-    let screen = terminal.backend_mut();
-    screen.set_cursor_position(top)?;
-    screen.clear_region(ClearType::AfterCursor)?;
+    clear_viewport(terminal)?;
     terminal.swap_buffers();
     terminal.draw(|f| draw(f, app)).map(|_| ())
 }
@@ -1298,8 +1367,13 @@ fn send_approval_answer(app: &mut App, decision: &str, edited_command: Option<&s
         });
         app.pending.push(vec![Span::styled(
             format!(
-                "  ↳ {} {decision} — not sent: this screen cannot answer approvals yet. Restart with --sandbox workspace-write, or with --policy allow-all.",
-                thai_words::field_display(&appr.tool)
+                "  ↳ {} {decision} — not sent: this screen cannot answer approvals yet. {}",
+                thai_words::field_display(&appr.tool),
+                if app.sandboxed || app.live.sandboxed {
+                    APPROVALS_BOXED
+                } else {
+                    APPROVALS_OPEN
+                }
             ),
             events::dim(),
         )]);
@@ -1385,7 +1459,7 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
         },
         None => "replay: prompt not sent".to_string(),
     };
-    let tail = if app.live.input_events || app.awaiting_start.is_some() {
+    let tail = if app.live.input_events || app.awaiting_start.is_some() || app.closed {
         format!(": {}", queue::preview(line))
     } else {
         String::new()
@@ -1407,9 +1481,10 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
         return Ok(());
     }
     if is_local_help(&text) {
-        let rows = HELP_ROWS
-            .iter()
-            .map(|r| vec![Span::styled(*r, events::dim())]);
+        let boxed = app.sandboxed || app.live.sandboxed;
+        let rows = help_rows(boxed, app.width)
+            .into_iter()
+            .map(|r| vec![Span::styled(r, events::dim())]);
         app.pending.extend(rows);
         return Ok(());
     }
@@ -1429,7 +1504,7 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
             app.live.busy = false;
         }
         app.pending.push(vec![]);
-    } else if !sent {
+    } else if !sent && !app.closed {
         app.input.insert(&text); // nothing echoed it: keep the draft (B16)
     } else if waiting {
         app.deferred.extend([queue::echo_row(&text), vec![]]);
@@ -1532,6 +1607,10 @@ fn draw(f: &mut Frame, app: &mut App) {
             format!("{} working", spinner_frame(app.tick)),
             Style::new().fg(Color::Cyan),
         )],
+        (None, false) if app.closed => vec![Span::styled(
+            format!("{} chela exited", events::glyph("■", "x")),
+            Style::new().fg(Color::Yellow),
+        )],
         (None, false) => vec![Span::styled(
             format!("{} idle", events::glyph("○", "o")),
             dim,
@@ -1545,7 +1624,8 @@ fn draw(f: &mut Frame, app: &mut App) {
             dim,
         )),
     }
-    if app.allow_all {
+    // The resolved policy `process_start` reports, else (no policy field yet) what the arguments said.
+    if app.live.policy_allow_all.unwrap_or(app.allow_all) {
         strip_line.push(Span::styled(" · policy allow-all", events::fg(Color::Red)));
     }
     // BUX-3 #1351: while chela has not started, lines sent so far are said to wait.
@@ -1699,6 +1779,9 @@ fn draw(f: &mut Frame, app: &mut App) {
         app.live.model.as_str()
     };
     let mode = if app.live_mode { "live" } else { "replay" };
+    // Idle, the model name gives way first, then the mode word, so `/help` and `ctrl+j
+    // newline` stay at 80 columns for any name; wider rows keep both (hints drop only to fit).
+    let (mode_rank, model_rank) = if app.live.busy { (1, 2) } else { (7, 8) };
     // BUX-1 P1: (hint, drop rank) in display order; 0 = always kept.
     let mut hints: Vec<(&str, u8)> = if app.live.busy {
         let enter = if app.live.input_events {
@@ -1716,13 +1799,18 @@ fn draw(f: &mut Frame, app: &mut App) {
             ("/help", 7),
             ("ctrl+c×2 quit", 0),
         ];
-        [(mode, 1), (model, 2), (enter, 3)]
+        [(mode, mode_rank), (model, model_rank), (enter, 3)]
             .into_iter()
             .chain(tail)
             .collect()
     } else {
         let tail = [("ctrl+j newline", 6), ("/help", 5), ("ctrl+c quit", 0)];
-        [(mode, 1), (model, 2), ("enter send", 3)]
+        let enter = if app.closed {
+            "chela exited"
+        } else {
+            "enter send"
+        };
+        [(mode, mode_rank), (model, model_rank), (enter, 3)]
             .into_iter()
             .chain(tail)
             .collect()
@@ -2346,6 +2434,7 @@ mod approval_card_tests {
             overlay: [false; 3],
             panel_closed: None,
             short_told: false,
+            width: 80,
             card_shown: Some((
                 key,
                 Instant::now()
@@ -4284,7 +4373,10 @@ mod queue_tests {
             send(&mut app, " /help ", &mut w);
             assert!(w.is_empty(), "sent {:?}", String::from_utf8_lossy(&w));
             assert!(app.input.is_empty() && !app.live.busy && !app.quit);
+            app.width = 250; // wide: no row breaks, so the rows are the table itself
+            send(&mut app, " /help ", &mut Vec::new());
             let rows = pending_text(&app);
+            let rows = &rows[rows.len() - HELP_ROWS.len()..];
             assert_eq!(rows, HELP_ROWS);
             for needle in [
                 "ctrl+o",
@@ -4298,11 +4390,13 @@ mod queue_tests {
         }
         let mut app = new_app(true);
         let footer = |app: &mut App, w| approval_card_tests::row_containing(app, w, "chela-tui");
-        // #468 r1: idle, `ctrl+j newline` is the first hint to go, then `/help`, then the panel's.
+        // Idle, the model and mode words go first, then `ctrl+j newline`, then `/help`, then the panel's.
         assert!(footer(&mut app, 100).ends_with("· /help · ctrl+t work · ctrl+c quit"));
-        // Review r1 L6: 80 columns, the default, still name the way to the panel.
-        assert!(footer(&mut app, 80).ends_with("· enter send · /help · ctrl+t work · ctrl+c quit"));
-        assert!(footer(&mut app, 66).ends_with("· enter send · ctrl+t work · ctrl+c quit"));
+        // 80 columns, the default, keep newline, help and the way to the panel.
+        assert!(footer(&mut app, 80)
+            .ends_with("· enter send · ctrl+j newline · /help · ctrl+t work · ctrl+c quit"));
+        assert!(footer(&mut app, 66).ends_with("· enter send · /help · ctrl+t work · ctrl+c quit"));
+        assert!(footer(&mut app, 56).ends_with("· enter send · ctrl+t work · ctrl+c quit"));
     }
 
     /// #456: ctrl+o appends the kept tool output once; with nothing kept it does nothing.
@@ -10005,5 +10099,274 @@ else echo "did $2 $3"; fi"#;
                 &screen(&mut app, w, h),
             );
         }
+    }
+}
+
+/// tux6 P9: startup, exit and help.
+#[cfg(test)]
+mod startup_tests {
+    use super::queue_tests::{new_app, send};
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn strip(app: &mut App) -> String {
+        approval_card_tests::row_containing(app, 100, "turn 0")
+    }
+
+    fn start(app: &mut App, json: &str) {
+        on_line(app, json, 200);
+        app.pending.clear();
+    }
+
+    /// T10: once chela exited the strip and footer say so, and a refused draft is not
+    /// left in the box for the next line to be appended to.
+    #[test]
+    fn after_chela_exits_the_strip_says_so_and_no_draft_is_left() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        on_closed(&mut app, "gone".into());
+        app.pending.clear();
+        assert!(
+            strip(&mut app).starts_with("■ chela exited"),
+            "{}",
+            strip(&mut app)
+        );
+        let foot = approval_card_tests::row_containing(&mut app, 100, "chela-tui");
+        assert!(
+            foot.contains("chela exited") && !foot.contains("enter send"),
+            "{foot}"
+        );
+        send(&mut app, "hello", &mut Vec::new());
+        assert!(app.input.is_empty(), "{:?}", app.input.text());
+        assert!(pending_rows(&app)
+            .iter()
+            .any(|r| r.contains("not running") && r.contains("hello")));
+    }
+
+    /// T10 with a chela that reports no input events: the refused text still shows in the dim
+    /// row (nothing else echoes it), and the box is empty.
+    #[test]
+    fn a_refused_draft_is_named_once_chela_exited_without_input_events() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(false);
+        assert!(!app.live.input_events);
+        on_closed(&mut app, "gone".into());
+        app.pending.clear();
+        send(&mut app, "hello", &mut Vec::new());
+        assert!(app.input.is_empty(), "{:?}", app.input.text());
+        let rows = pending_rows(&app);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("not running") && r.contains(": hello")),
+            "{rows:?}"
+        );
+    }
+
+    fn pending_rows(app: &App) -> Vec<String> {
+        app.pending
+            .iter()
+            .map(|l| l.iter().map(|s| &*s.content).collect())
+            .collect()
+    }
+
+    fn screen_text(t: &Terminal<TestBackend>) -> String {
+        t.backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    /// T11: after the last frame the viewport is blank and the cursor is on its first row.
+    #[test]
+    fn the_last_frame_leaves_no_box_and_the_cursor_on_top() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        let mut terminal = Terminal::new(TestBackend::new(40, VIEWPORT_ROWS)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen_text(&terminal).contains("chela-tui"));
+        last_frame(&mut terminal, &mut app).unwrap();
+        assert!(
+            screen_text(&terminal).trim().is_empty(),
+            "{:?}",
+            screen_text(&terminal)
+        );
+        terminal.backend_mut().assert_cursor_position((0, 0));
+    }
+
+    /// T11 with an unsent draft: the last frame is not erased (the draft stays to read or
+    /// copy) and the cursor is on the last row of the box or below, so the prompt starts below it.
+    #[test]
+    fn an_unsent_draft_stays_on_screen_at_exit() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        app.input.insert("unsent draft");
+        let mut terminal = Terminal::new(TestBackend::new(40, VIEWPORT_ROWS)).unwrap();
+        last_frame(&mut terminal, &mut app).unwrap();
+        assert!(screen_text(&terminal).contains("unsent draft"));
+        let at = terminal.backend_mut().get_cursor_position().unwrap();
+        assert!(at.y >= VIEWPORT_ROWS - 1, "{at:?}");
+    }
+
+    /// T16: the strip mark follows the policy `process_start` reports; the arguments count
+    /// only while it names none.
+    #[test]
+    fn strip_marks_allow_all_from_process_start() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        assert!(!app.allow_all && !strip(&mut app).contains("allow-all"));
+        start(
+            &mut app,
+            r#"{"type":"process_start","input_events":true,"policy":"allow-all"}"#,
+        );
+        assert!(
+            strip(&mut app).contains("policy allow-all"),
+            "{}",
+            strip(&mut app)
+        );
+        start(
+            &mut app,
+            r#"{"type":"process_start","input_events":true,"policy":"headless"}"#,
+        );
+        assert!(!strip(&mut app).contains("allow-all"));
+        // `--policy allow-all` in the arguments: shown until chela reports another policy;
+        // a chela that names no policy leaves the arguments to decide.
+        let mut app = new_app(true);
+        app.allow_all = true;
+        assert!(strip(&mut app).contains("policy allow-all"));
+        start(
+            &mut app,
+            r#"{"type":"process_start","input_events":true,"policy":"headless"}"#,
+        );
+        assert!(
+            !strip(&mut app).contains("allow-all"),
+            "{}",
+            strip(&mut app)
+        );
+        let mut app = new_app(true);
+        app.allow_all = true;
+        start(&mut app, r#"{"type":"process_start","input_events":true}"#);
+        assert!(strip(&mut app).contains("policy allow-all"));
+    }
+
+    /// T12: at 80 columns, idle, `/help` and `ctrl+j newline` stay for any model name, the
+    /// name itself gives way first; wider rows keep it. Busy keeps its own order.
+    #[test]
+    fn the_model_name_gives_way_before_help_and_newline() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        for model in [
+            "ab",
+            "gpt-5.2-codex",
+            "claude-opus-5-5",
+            "claude-haiku-5-5",
+            "deepseek-v4.1-flash",
+            "provider/some-very-long-model-name-20260101-preview",
+        ] {
+            app.live.model = model.into();
+            for width in [80u16, 100, 120] {
+                let foot = approval_card_tests::row_containing(&mut app, width, "chela-tui");
+                assert!(foot.contains("· /help"), "{width} {model}: {foot}");
+                assert!(foot.contains("ctrl+j newline"), "{width} {model}: {foot}");
+                assert!(foot.ends_with("ctrl+c quit"), "{width} {model}: {foot}");
+            }
+            let wide = approval_card_tests::row_containing(&mut app, 140, "chela-tui");
+            assert!(wide.contains(model) || model.len() > 30, "{model}: {wide}");
+        }
+        app.live.model = "claude-opus-5-5".into();
+        app.live.busy = true;
+        let busy = approval_card_tests::row_containing(&mut app, 80, "chela-tui");
+        assert!(
+            busy.contains("claude-opus-5-5") && busy.contains("live"),
+            "{busy}"
+        );
+    }
+
+    /// 571-b: the row for an approval this screen cannot answer does not advise `--sandbox`
+    /// when a sandbox is already on (from `process_start`, or from the arguments).
+    #[test]
+    fn a_refused_approval_advises_the_restart_that_fits_the_sandbox() {
+        let _g = events::display_test_lock();
+        let row = |sandboxed: bool, from_start: bool| {
+            let mut app = approval_card_tests::app_with_pending("ls");
+            app.live.sandboxed = from_start;
+            app.sandboxed = sandboxed;
+            send_approval_answer(&mut app, "allow", None);
+            pending_rows(&app).join(" ")
+        };
+        let open = row(false, false);
+        assert!(
+            open.contains("--sandbox workspace-write") && open.contains("--policy allow-all"),
+            "{open}"
+        );
+        for boxed in [row(true, false), row(false, true)] {
+            assert!(
+                boxed.contains("not sent") && !boxed.contains("--sandbox"),
+                "{boxed}"
+            );
+            assert!(
+                boxed.contains("Restart with --policy allow-all."),
+                "{boxed}"
+            );
+        }
+    }
+
+    /// 521-21 and 571-b: `/help` rows break at spaces at 80, 100 and 120 columns, and
+    /// do not advise `--sandbox` when a sandbox is already on.
+    #[test]
+    fn help_rows_wrap_at_words_and_follow_the_sandbox() {
+        for width in [80u16, 100, 120] {
+            let rows = help_rows(false, width);
+            assert!(
+                rows.iter().all(|r| cells(r) <= usize::from(width)),
+                "{width}"
+            );
+            let words = |rows: &[String]| -> Vec<String> {
+                rows.iter()
+                    .flat_map(|r| r.split_whitespace().map(str::to_string))
+                    .collect()
+            };
+            let table: Vec<String> = HELP_ROWS.iter().map(|r| r.to_string()).collect();
+            assert_eq!(words(&rows), words(&table), "{width}: a word was cut");
+            assert!(rows.len() > HELP_ROWS.len(), "{width}: long rows must wrap");
+            // A row that continues starts indented (no row falls back to column 0), and the
+            // continuation of the key-less ctrl+t row hangs under the key column's text.
+            let heads = ["keys:", "commands:", "approvals:"];
+            assert!(
+                rows.iter()
+                    .all(|r| heads.contains(&r.as_str()) || r.starts_with("  ")),
+                "{width}: {rows:?}"
+            );
+            let at = rows.iter().position(|r| r.contains("on a task:")).unwrap();
+            let next = rows.iter().position(|r| r.starts_with("  /  ")).unwrap();
+            assert!(
+                rows[at..next]
+                    .iter()
+                    .all(|r| r.starts_with(&" ".repeat(23))),
+                "{width}: {rows:?}"
+            );
+            let ap = rows.iter().position(|r| r == "approvals:").unwrap();
+            assert!(
+                rows[ap + 1..].iter().all(|r| r.starts_with("  ")),
+                "{width}: {rows:?}"
+            );
+        }
+        assert!(help_rows(false, 120)
+            .join(" ")
+            .contains("--sandbox workspace-write"));
+        let boxed = help_rows(true, 120).join(" ");
+        assert!(
+            !boxed.contains("--sandbox") && boxed.contains("--policy allow-all"),
+            "{boxed}"
+        );
+        assert!(HELP_ROWS.last().unwrap().ends_with(APPROVALS_OPEN));
+        let mut app = new_app(true);
+        start(
+            &mut app,
+            r#"{"type":"process_start","input_events":true,"sandbox":"workspace-write"}"#,
+        );
+        send(&mut app, "/help", &mut Vec::new());
+        assert!(!pending_rows(&app).join(" ").contains("--sandbox"));
     }
 }
