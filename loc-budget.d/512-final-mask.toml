@@ -1,11 +1,21 @@
 # chela#512 + chela#485 (P51): the Square/Docker masks at the final write of every sink (one
-# final_mask in scrub.rs, the emitter's encode, the text renderer's terminal writer, the stderr
-# lines), the opener-join fail-closed mask in the redactor, and the parent's fail-closed read of
-# a child's fatal message the final write masked (subagent.rs). Measured with
-# scripts/loc-gate.sh on base 8e9f04be plus this change: chela-context 13501 to 13568,
-# chela-transport 11848 to 12019, chela 28467 to 28494, chela-tools 27968 to 27980.
+# final_mask in scrub.rs; the emitter's encode; the text renderer's terminal writer; the
+# feprintln!/fprintln! macros and FinalMaskWriter at every dynamic stdout/stderr write), the
+# one child-output gate for every read of a child's output (subagent.rs), the opener-join
+# fail-closed mask and the linear opener_hid in the redactor. Measured with
+# scripts/loc-gate.sh on main a890bbaa and on this change (crate: main to head):
+# chela 28480 to 28603, chela-context 13504 to 13585, chela-hooks 776 to 778,
+# chela-kernel 22393 to 22424, chela-orchestrate 2065 to 2080, chela-providers 13251 to 13278,
+# chela-rpc 1509 to 1515, chela-store 597 to 599, chela-tools 27975 to 28023,
+# chela-transport 11848 to 12074.
 [budgets]
-chela-context = 67
-chela-transport = 171
-chela = 27
-chela-tools = 12
+chela = 123
+chela-context = 81
+chela-hooks = 2
+chela-kernel = 31
+chela-orchestrate = 15
+chela-providers = 27
+chela-rpc = 6
+chela-store = 2
+chela-tools = 48
+chela-transport = 226
