@@ -204,6 +204,14 @@ pub trait ApiClient {
     /// task-state tool mutation.
     fn set_task_state_context(&mut self, _task_state: Option<TaskState>) {}
 
+    /// chela#553: the tail of the next request's `system_prompt` that belongs to this turn
+    /// alone (turn-start recall, retry hints, the attachment note); the sections before it
+    /// are the session's own. A client whose system prompt is read once, at spawn (`agent/`),
+    /// uses it to keep the turn's sections out of that frozen prompt and to deliver them with
+    /// the turn instead. Called before every request; direct-API clients ignore it. A
+    /// wrapper MUST forward this method.
+    fn set_turn_sections(&mut self, _sections: Vec<String>) {}
+
     /// Return a task-state mutation performed inside a client-owned tool
     /// bridge, if any. `None` means no bridge mutation happened this turn.
     fn take_task_state_update(&mut self) -> Option<TaskState> {
@@ -400,6 +408,10 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn set_task_state_context(&mut self, task_state: Option<TaskState>) {
         (**self).set_task_state_context(task_state);
+    }
+
+    fn set_turn_sections(&mut self, sections: Vec<String>) {
+        (**self).set_turn_sections(sections);
     }
 
     fn take_task_state_update(&mut self) -> Option<TaskState> {
@@ -1404,15 +1416,24 @@ fn hash_input_body(input: &str) -> u64 {
 /// chela#75: the dedup key of a prompt with an attachment block. The prompt keeps
 /// its 200-char key; the block adds an FNV-1a digest of ALL its bytes, so the same
 /// long prompt with a different or new attachment is not a duplicate. An empty
-/// block leaves the key exactly as without attachments.
-fn hash_input_with_attachments(input: &str, block: &str) -> u64 {
+/// block leaves the key exactly as without attachments. chela#530: the turn's skill, when
+/// there is one, is part of the key too: the same input under another skill (or with
+/// none) is a different request.
+fn hash_input_with_attachments(input: &str, block: &str, skill: Option<&str>) -> u64 {
     let mut hash = hash_input_body(input);
-    if block.is_empty() {
+    if block.is_empty() && skill.is_none() {
         return hash;
     }
-    for byte in block.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    let mut mix = |bytes: &[u8]| {
+        for byte in bytes {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(block.as_bytes());
+    // chela#530: the skill is part of the key, behind a tag so a skill whose text equals an
+    // attachment block still hashes differently.
+    if let Some(skill) = skill {
+        mix(&[b"\x00skill\x00".as_slice(), skill.as_bytes()].concat());
     }
     hash
 }
@@ -6523,7 +6544,11 @@ where
         // body 7 times, each processed as a fresh instruction. A duplicate
         // is skipped ENTIRELY — no recall, no session push (an orphan user
         // role with no assistant reply is a provider 400), no provider call.
-        let input_hash = hash_input_with_attachments(&input_str, &self.turn_attachment_block);
+        let input_hash = hash_input_with_attachments(
+            &input_str,
+            &self.turn_attachment_block,
+            self.turn_skill.as_deref(),
+        );
         let now = std::time::Instant::now();
         while let Some((_, at)) = self.seen_user_inputs.front() {
             if now.duration_since(*at).as_secs() >= INPUT_DEDUP_WINDOW_SECS {
@@ -7204,8 +7229,13 @@ where
                 text,
                 first_request: !std::mem::replace(&mut self.turn_skill_sent, true),
             });
+            let system_prompt = self.request_system_prompt();
+            // chela#553: what follows the session's own sections is this turn's.
+            self.api_client.set_turn_sections(
+                system_prompt[self.turn_base_len.min(system_prompt.len())..].to_vec(),
+            );
             let request = ApiRequest {
-                system_prompt: self.request_system_prompt(),
+                system_prompt,
                 task_state: self.request_tail(),
                 ledger_block: self.ledger_block.clone(),
                 turn_skill,
@@ -19567,6 +19597,115 @@ for line in sys.stdin:
         assert!(
             !retried.iter().any(|s| s.contains("SKILL-A")),
             "{retried:?}"
+        );
+    }
+
+    /// chela#530: the dedup key carries the turn's skill. The same input under another skill,
+    /// or with none, runs; the same input under the same skill is still a duplicate.
+    /// Mutant: leave the skill out of the hash.
+    #[test]
+    fn same_input_under_a_different_skill_is_not_a_duplicate() {
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            RecordingClient(requests.clone()),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["sys".to_string()],
+        );
+        let ended = |runtime: &mut ConversationRuntime<_, _>, skill: Option<&str>| {
+            match skill {
+                Some(skill) => runtime.run_turn_with_skill("same", skill),
+                None => runtime.run_turn("same"),
+            }
+            .expect("turn")
+            .ended
+        };
+        assert_ne!(
+            ended(&mut runtime, Some("SKILL-A")),
+            TurnEnd::DuplicateSkipped
+        );
+        assert_ne!(
+            ended(&mut runtime, Some("SKILL-B")),
+            TurnEnd::DuplicateSkipped,
+            "another skill on the same input runs"
+        );
+        assert_ne!(
+            ended(&mut runtime, None),
+            TurnEnd::DuplicateSkipped,
+            "no skill on the same input runs"
+        );
+        assert_eq!(
+            ended(&mut runtime, None),
+            TurnEnd::DuplicateSkipped,
+            "the same input and skill is still a duplicate"
+        );
+        assert_eq!(
+            requests.borrow().len(),
+            3,
+            "the duplicate never reached the provider"
+        );
+    }
+
+    /// chela#553: before every request the runtime tells the client which tail of the system
+    /// prompt is this turn's own: empty on a plain request, the retry hint after a retry,
+    /// empty again on the next turn.
+    /// Mutant: never call `set_turn_sections`, or pass the whole prompt.
+    #[test]
+    fn runtime_announces_the_turn_sections_before_each_request() {
+        type Seen = Rc<RefCell<Vec<(Vec<String>, Vec<String>)>>>;
+        struct Announce {
+            seen: Seen,
+            pending: Vec<String>,
+        }
+        impl ApiClient for Announce {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                let call = {
+                    let mut seen = self.seen.borrow_mut();
+                    seen.push((self.pending.clone(), request.system_prompt));
+                    seen.len()
+                };
+                if call == 1 {
+                    return Err(RuntimeError::transient("blip"));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+            fn set_turn_sections(&mut self, sections: Vec<String>) {
+                self.pending = sections;
+            }
+        }
+        let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Announce {
+                seen: seen.clone(),
+                pending: Vec::new(),
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["base".to_string()],
+        )
+        .with_max_retries(1)
+        .with_retry_backoff_base(0.0);
+        runtime.run_turn("one").expect("the retry succeeds");
+        runtime.run_turn("two").expect("plain turn");
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].0.is_empty(), "{:?}", seen[0]);
+        assert_eq!(seen[1].0.len(), 1, "{:?}", seen[1]);
+        assert!(seen[1].0[0].starts_with("[chela] This turn is being retried"));
+        assert_eq!(
+            seen[1].1[1..],
+            seen[1].0[..],
+            "the tail of the request's prompt"
+        );
+        assert!(
+            seen[2].0.is_empty(),
+            "the next turn starts clean: {:?}",
+            seen[2]
         );
     }
 
