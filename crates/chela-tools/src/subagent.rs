@@ -923,12 +923,12 @@ fn child_cost_summary(cost: Option<&ChildCost>) -> CostSummary {
 }
 
 /// The `task_id` the child's own `--result` writer computes for this prompt in the current
-/// directory (`task_id_for(prompt, cwd)`).
-fn worker_task_id(prompt: &str) -> String {
-    let cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    task_id_for(prompt, &cwd)
+/// directory (`task_id_for(prompt, cwd)`). chela#162 (Q5): an unknown cwd is an error, as in
+/// the child, which then writes no record; never the id of an empty cwd.
+fn worker_task_id(prompt: &str) -> Result<String, String> {
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+    Ok(task_id_for(prompt, &cwd.to_string_lossy()))
 }
 
 /// The typed `Ran` result for one in-process child (`run_granted`): `summary` is capped at
@@ -1984,6 +1984,11 @@ impl SubagentContext {
                 ProactiveBudget::limit_error(&reason)
             ));
         }
+        // The id the child's writer computes, read before the spawn: an unknown cwd starts none.
+        let task_id = match worker_task_id(&input.prompt) {
+            Ok(id) => id,
+            Err(error) => return self.refused_logged(format!("{error}{charged}")),
+        };
         let def = match self.definition(&input.subagent_type) {
             Ok(def) => def,
             Err(error) => return self.refused_logged(format!("{error}{charged}")),
@@ -2195,7 +2200,7 @@ impl SubagentContext {
                 return RunOut::ran(
                     Err(ToolError::new(message)),
                     ran_result(
-                        worker_task_id(&input.prompt),
+                        task_id,
                         WorkerStatus::Stopped,
                         "shutdown".to_owned(),
                         -1,
@@ -2275,7 +2280,6 @@ impl SubagentContext {
         // The typed `Ran` result's shared parts: the task id the child's own writer would
         // compute, its cost report (unknown when it did not exit by itself: a forged
         // report never flows upward, chela#1059 L3) and the wall time.
-        let task_id = worker_task_id(&input.prompt);
         let typed_cost = if exited_itself {
             child_cost_summary(result.as_ref().and_then(|r| r.cost.as_ref()))
         } else {
@@ -2643,7 +2647,10 @@ impl SubagentContext {
         irreversible_grant: Option<&IrreversibleGrant>,
     ) -> InprocOutcome {
         let began = Instant::now();
-        let task_id = worker_task_id(&input.prompt);
+        let task_id = match worker_task_id(&input.prompt) {
+            Ok(id) => id,
+            Err(error) => return self.refused_logged(error).inproc,
+        };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let invalid = |error: ToolError| {
                 InprocOutcome::Refused(
@@ -3644,6 +3651,28 @@ pub(crate) mod tests {
             "{text}\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// chela#162 (Q5, fail closed): in a removed cwd the parent refuses before the spawn, so
+    /// no child runs and no task id of an empty cwd is made (the child would write no record).
+    #[test]
+    fn unknown_cwd_refuses_before_the_spawn() {
+        isolated("unknown_cwd_refuses_before_the_spawn", || {
+            let f = Fixture::new("cwd-162", "exit 0");
+            let ctx = f.ctx();
+            let gone = f.dir.join("gone");
+            std::fs::create_dir(&gone).unwrap();
+            std::env::set_current_dir(&gone).unwrap();
+            std::fs::remove_dir(&gone).unwrap();
+            assert!(std::env::current_dir().is_err(), "the cwd is unknown");
+            let (error, lines) = refusal_with_log(&ctx, || run_err(&ctx, CALL));
+            assert!(
+                error.starts_with("cannot read the current directory: No such file or directory"),
+                "{error}"
+            );
+            logged_once(&error, &lines);
+            assert!(!f.dir.join("argv").exists(), "the child ran");
+        });
     }
 
     /// chela#157 (140.5 + 138.5): the shutdown refusal keeps the charge note, and is logged.
