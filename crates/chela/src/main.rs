@@ -10226,6 +10226,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                             text_renderer.as_ref(),
                             &error.to_string(),
                             None,
+                            &secret_redactor,
                         );
                         if delivery_failed_any(&emitter, text_renderer.as_ref()) {
                             final_code = ExitCode::Internal;
@@ -10763,7 +10764,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     let message = transient_turn_error_message(&error, &secret_redactor);
                     if output_format == OutputFormat::Text {
                         if let Some(renderer) = text_renderer.as_ref() {
-                            lock_renderer(renderer).render_error("turn_error", &message, true);
+                            lock_renderer(renderer).render_shortened_error("turn_error", &message);
                         }
                     }
                     emitter.emit_lossy(&Event::Error {
@@ -10804,7 +10805,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     let hint = auth_failure_hint(&error, &model_for_pricing, &secret_redactor);
                     if output_format == OutputFormat::Text {
                         if let Some(renderer) = text_renderer.as_ref() {
-                            lock_renderer(renderer).render_error("turn_error", &hint, true);
+                            lock_renderer(renderer).render_shortened_error("turn_error", &hint);
                         }
                     }
                     emitter.emit_lossy(&Event::Error {
@@ -10876,6 +10877,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         text_renderer.as_ref(),
                         &error_message,
                         Some(turn_error_class(&error)),
+                        &secret_redactor,
                     );
                     emit_failed_turn_end(&emitter, turn_spend);
                     code
@@ -12669,7 +12671,7 @@ fn fail_aware(
         if let Some(renderer) = text_renderer {
             // chela#541: the same words and cap as the event sinks.
             let shown = error_message_shown(redactor.redact_for_display(message), Some(redactor));
-            lock_renderer(renderer).render_error(error_code, &shown, true);
+            lock_renderer(renderer).render_shortened_error(error_code, &shown);
         } else {
             // TextRenderer not yet built (early error) — fall back to stderr
             eprintln!("{}", fail_aware_stderr_line(error_code, message, redactor));
@@ -12967,14 +12969,17 @@ fn report_interactive_billing_error(
     renderer: Option<&Arc<Mutex<TextRenderer>>>,
     message: &str,
     class: Option<chela_transport::ErrorClass>,
+    redactor: &chela_context::redactor::SecretRedactor,
 ) {
+    // chela#541 item 2: both sinks show the same redacted, shortened text.
+    let message = error_message_shown(redactor.redact_for_display(message), Some(redactor));
     if let Some(renderer) = renderer {
-        lock_renderer(renderer).render_error("credits_exhausted", message, true);
+        lock_renderer(renderer).render_shortened_error("credits_exhausted", &message);
     }
     emitter.emit_lossy(&Event::Error {
         code: "credits_exhausted".to_string(),
         fatal: false,
-        message: message.to_string(),
+        message,
         class,
     });
 }
@@ -29196,7 +29201,8 @@ mod k8_superset_tests {
         let mut renderer = renderer.lock().expect("lock");
         renderer.pin_display_for_tests(120);
         renderer.record_lines();
-        renderer.render_error(code, message, true);
+        // As the turn-error sinks hand it over: shortened once, by `error_message_shown`.
+        renderer.render_shortened_error(code, message);
         let line = renderer
             .recorded_lines()
             .last()
@@ -29399,6 +29405,52 @@ mod k8_superset_tests {
         }
     }
 
+    /// chela#541 item 2: a text error line shows the error event's text. The turn-error
+    /// lines are shortened once (a body whose message reads like another error line), and a
+    /// credit refusal is redacted and shortened on both sinks.
+    #[test]
+    fn text_error_lines_show_the_event_text() {
+        let redactor = SecretRedactor::new(&std::collections::HashMap::from([(
+            "MY_KEY".to_string(),
+            "QaSyntheticBlueCedar7174".to_string(),
+        )]));
+        let error =
+            r#"codex returned 400 Bad Request: {"message":"a"} returned 1: {"message":"b"}"#;
+        let transient = super::transient_turn_error_message(&error, &redactor);
+        assert!(
+            transient.contains(r#": a returned 1: {"message":"b"}"#),
+            "{transient}"
+        );
+        assert_eq!(text_line(&redactor, "turn_error", &transient), transient);
+        let hint = super::auth_failure_hint(&error, "m", &redactor);
+        assert_eq!(text_line(&redactor, "turn_error", &hint), hint);
+        let message = r#"credits_exhausted: p/m has no credit left (codex returned 402: {"message":"QaSyntheticBlueCedar7174 is empty","n":1})."#;
+        let renderer = super::text_renderer_for(super::OutputFormat::Text, None, &redactor)
+            .expect("text mode builds a renderer");
+        renderer.lock().expect("lock").pin_display_for_tests(400);
+        renderer.lock().expect("lock").record_lines();
+        let event = wire_message(|emitter| {
+            super::report_interactive_billing_error(
+                emitter,
+                Some(&renderer),
+                message,
+                None,
+                &redactor,
+            );
+        });
+        assert_eq!(
+            event,
+            "credits_exhausted: p/m has no credit left (codex returned 402: [REDACTED:MY_KEY] is empty)."
+        );
+        let line = renderer
+            .lock()
+            .expect("lock")
+            .recorded_lines()
+            .last()
+            .cloned();
+        assert_eq!(line, Some(format!("✗ [credits_exhausted] {event}")));
+    }
+
     #[test]
     fn a_readable_error_never_shows_a_credential_byte_the_old_text_masked() {
         let mut total = (0usize, 0usize, 0usize); // leaked, newly masked, shortened
@@ -29495,6 +29547,15 @@ mod k8_superset_tests {
                         non_fatal(super::auth_failure_hint(&error, "m", &redactor)),
                         old(&hint),
                     ),
+                    (
+                        "text auth hint",
+                        text_line(
+                            &redactor,
+                            "turn_error",
+                            &super::auth_failure_hint(&error, "m", &redactor),
+                        ),
+                        old(&hint),
+                    ),
                 ];
                 for (sink, new, before) in sinks {
                     outputs += 1;
@@ -29535,7 +29596,7 @@ mod k8_superset_tests {
             total.0, total.1, total.2
         );
         // Every sink takes the readable path, so every sink is held to the rule.
-        assert_eq!(by_sink.len(), 6, "{by_sink:?}");
+        assert_eq!(by_sink.len(), 7, "{by_sink:?}");
         assert!(by_sink.values().all(|n| *n > 300), "{by_sink:?}");
         assert_eq!(total.0, 0);
         // The generator reaches the readable path and the unchanged one in every family

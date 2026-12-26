@@ -3385,7 +3385,7 @@ fn new_shape_spans(text: &str) -> Vec<Span> {
         .collect()
 }
 
-/// The most characters of a body's message that [`error_message_line`] keeps.
+/// Where [`error_message_line`] cuts a body's message (past a marker the cut falls in).
 const ERROR_MESSAGE_MAX: usize = 300;
 
 /// chela#464: a provider error line (`<label> returned <status>: <body>`) whose body is a
@@ -3394,7 +3394,7 @@ const ERROR_MESSAGE_MAX: usize = 300;
 /// line here first, so the message is read from the very text the sink showed before, and
 /// it is shown only when it stands in that text character for character: one spelled with
 /// JSON escapes leaves the line as it was. The message is cut at [`ERROR_MESSAGE_MAX`]
-/// characters, and the new line goes through `redact` and the scrub once more, so words
+/// characters (never inside a `[REDACTED:…]` marker), and the new line goes through `redact` and the scrub once more, so words
 /// that dropping the rest of the body brought together are masked like any other text.
 /// `None`: nothing to shorten, the caller shows the line as before.
 #[must_use]
@@ -3454,22 +3454,57 @@ fn error_message_parts(line: &str) -> Option<(usize, usize, String)> {
     let mut values = serde_json::Deserializer::from_str(&line[open..]).into_iter();
     let json: serde_json::Value = values.next()?.ok()?;
     let close = open + values.byte_offset();
-    let fields = [
-        json.pointer("/error/message"),
-        json.get("detail"),
-        json.get("message"),
-    ];
-    let spelled = (fields.into_iter().flatten())
-        .find_map(|value| value.as_str().filter(|text| !text.trim().is_empty()))?;
-    if !line[open..close].contains(&format!("\"{spelled}\"")) {
+    let (pointer, spelled) = ["/error/message", "/detail", "/message"]
+        .into_iter()
+        .find_map(|at| {
+            let text = json.pointer(at)?.as_str()?;
+            (!text.trim().is_empty()).then_some((at, text))
+        })?;
+    if !own_token(&line[open..close], &json, pointer, spelled) {
         return None;
     }
     let message = spelled.trim();
     let shown = match message.char_indices().nth(ERROR_MESSAGE_MAX) {
-        Some((cut, _)) => format!("{}…", message[..cut].trim_end()),
+        // chela#541 item 3: a marker is never cut, and a `…` glued to one would be read as
+        // more of its value: the whole marker stays, then ` …`.
+        Some((cut, _)) => {
+            let kept = message[..cut].trim_end();
+            match marker_end_around(message, kept.len()) {
+                Some(end) => format!("{} …", &message[..end]),
+                None => format!("{kept}…"),
+            }
+        }
         None => message.to_string(),
     };
     Some((open, close, shown))
+}
+
+/// chela#541 item 1: whether `"{spelled}"` stands in `body` as the very string token at
+/// `pointer`, not across other tokens: that spelling swapped for `null` must give `json`
+/// with only that value `null`. A few spellings are tried; past them the answer is no.
+fn own_token(body: &str, json: &serde_json::Value, pointer: &str, spelled: &str) -> bool {
+    let mut want = json.clone();
+    if let Some(value) = want.pointer_mut(pointer) {
+        *value = serde_json::Value::Null;
+    }
+    let token = format!("\"{spelled}\"");
+    body.match_indices(&token).take(8).any(|(at, _)| {
+        let swapped = format!("{}null{}", &body[..at], &body[at + token.len()..]);
+        serde_json::from_str::<serde_json::Value>(&swapped).is_ok_and(|value| value == want)
+    })
+}
+
+/// The end of the `[REDACTED:…]` marker of `text` that `cut` falls in (its start and end
+/// included).
+fn marker_end_around(text: &str, cut: usize) -> Option<usize> {
+    text.match_indices("[REDACTED:").find_map(|(at, open)| {
+        let body = &text[at + open.len()..];
+        let len = body
+            .find(']')
+            .filter(|&len| is_marker_label(&body[..len]))?;
+        let end = at + open.len() + len + 1;
+        (at <= cut && cut <= end).then_some(end)
+    })
 }
 
 /// Whether every char `new` shows outside a marker (a cut's `…` and a joiner aside) is, in
@@ -7890,6 +7925,18 @@ mod tests {
         // spelling: the whole string token must be there, quotes included.
         let body = r#"{"detail":"\u0061b cd","note":"xab cdy"}"#;
         assert_eq!(message_line(&format!("{HEAD_400}{body}")), None);
+        // chela#541 item 1: only the message's own token counts — not the same spelling
+        // standing across two other tokens, as another token, or outside the body.
+        for line in [
+            format!(r#"{HEAD_400}{{"a":"x","b":"y","detail":"x\",\"b"}}"#),
+            format!(r#"{HEAD_400}{{"other":"hello","error":{{"message":"hell\u006f"}}}}"#),
+            r#"codex "hello" returned 400 Bad Request: {"detail":"hell\u006f"}"#.to_string(),
+        ] {
+            assert_eq!(message_line(&line), None, "{line}");
+        }
+        // The same spelling earlier in the body does not stop its own token being found.
+        let line = format!(r#"{HEAD_400}{{"note":"hello","detail":"hello"}}"#);
+        assert_eq!(message_line(&line), Some(format!("{HEAD_400}hello")));
     }
 
     /// chela#464: a long message is cut at 300 characters (not bytes), with `…` and no space
@@ -7916,6 +7963,33 @@ mod tests {
         assert_eq!(shown(&"é".repeat(2000)), format!("{}…", "é".repeat(300)));
     }
 
+    /// chela#541 item 3: a cut that falls in a marker (or at either end of one) keeps the
+    /// whole marker and still ends in `…`, which a space keeps from being read as its value.
+    #[test]
+    fn error_message_line_never_cuts_a_marker() {
+        let none = |t: &str| t.to_string();
+        let mut in_marker = 0;
+        for lead in 270..=300 {
+            let message = format!("{} token=Zq7vK9mP2xTabcdQQ rest of it", "a".repeat(lead));
+            let body = serde_json::json!({ "detail": message }).to_string();
+            let line = error_message_line(&format!("{HEAD_400}{body}"), &none).expect("short");
+            let rest = line.strip_prefix(HEAD_400).expect("head");
+            assert!(
+                rest.ends_with('…') && !rest.contains("Zq7vK9"),
+                "{lead}: {rest}"
+            );
+            if rest.ends_with("token=[REDACTED:auth] …") {
+                in_marker += 1;
+            } else {
+                let whole = rest.contains("token=[REDACTED:auth] r");
+                assert!(whole || !rest.contains("[REDACTED:"), "{lead}: {rest}");
+            }
+        }
+        // The marker is 15 characters: the cut falls in it, at either end, or on the space
+        // after it, 17 times.
+        assert_eq!(in_marker, 17);
+    }
+
     /// chela#464: the order is redact, scrub, read the message, cut, redact, scrub. The
     /// message comes out of the scrubbed line (a key in it is already a marker, wherever the
     /// cut falls), and the shortened line is redacted again: a value that only exists once
@@ -7931,8 +8005,10 @@ mod tests {
                 !line.contains("sk-ant") && !line.contains("AbCd"),
                 "{lead}: {line}"
             );
+            // chela#541 item 3: a cut in the key's marker keeps the whole marker, then ` …`.
+            let marker = "[REDACTED:api-key] ".len();
             assert!(
-                line.chars().count() <= HEAD_400.len() + 301,
+                line.chars().count() <= HEAD_400.len() + 301 + marker,
                 "{lead}: {line}"
             );
         }

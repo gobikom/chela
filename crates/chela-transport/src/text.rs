@@ -1645,6 +1645,17 @@ impl TextRenderer {
     /// `error_type`, `message` and raw body — so it passes through
     /// [`sanitize_one_line`] before it reaches the terminal.
     pub fn render_error(&mut self, code: &str, message: &str, _fatal: bool) {
+        self.render_error_line(code, message, true);
+    }
+
+    /// [`Self::render_error`] for a `message` the caller already shortened with
+    /// [`crate::scrub::error_message_line`] (the text the error event carries): redacted and
+    /// scrubbed the same way, but not shortened a second time (chela#541 item 2).
+    pub fn render_shortened_error(&mut self, code: &str, message: &str) {
+        self.render_error_line(code, message, false);
+    }
+
+    fn render_error_line(&mut self, code: &str, message: &str, shorten: bool) {
         self.stop_spinner();
         // chela#1011 UX2 v2: the open run's summary comes before the error line.
         self.flush_run();
@@ -1660,7 +1671,8 @@ impl TextRenderer {
             Some(redact) => redact(text),
             None => text.to_string(),
         };
-        let message = crate::scrub::error_message_line(&message, &redact)
+        let message = (shorten.then(|| crate::scrub::error_message_line(&message, &redact)))
+            .flatten()
             .unwrap_or_else(|| error_text_line(&message, &redact));
         let line = format!("✗ [{}] {message}", crate::scrub::scrub_one_line(&code));
         self.write_line(&self.fmt_color("31", &line));
@@ -5288,6 +5300,30 @@ second line",
             assert!(!line.contains("BlueCedar"), "{line:?}");
             assert!(line.ends_with(" end"), "{line:?}");
         }
+    }
+
+    /// chela#541 item 2: a line the caller already shortened is not shortened again (a body
+    /// whose message reads like another error line), but is still redacted and scrubbed.
+    #[test]
+    fn render_shortened_error_does_not_shorten_twice() {
+        let once = r#"codex returned 400: a returned 1: {"message":"b"} (retryable)"#;
+        let mut renderer = TextRenderer::with_settings(false, 200);
+        renderer.record_lines();
+        renderer.set_display_redactor(Arc::new(|text: &str| text.replace("s3cret", "[K]")));
+        renderer.render_error("e", once, true);
+        let twice = "✗ [e] codex returned 400: a returned 1: b (retryable)";
+        assert_eq!(renderer.recorded_lines().last().unwrap(), twice);
+        renderer.render_shortened_error("e", once);
+        assert_eq!(
+            renderer.recorded_lines().last().unwrap(),
+            &format!("✗ [e] {once}")
+        );
+        let tok = format!("ghp_{}", "R".repeat(36));
+        renderer.render_shortened_error("e\x1b", &format!("x {tok} s3cret\x1b[2J z\u{200C}"));
+        assert_eq!(
+            renderer.recorded_lines().last().unwrap(),
+            "✗ [e] x [REDACTED:github-token] [K][2J z"
+        );
     }
 
     #[test]
