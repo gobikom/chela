@@ -1023,16 +1023,18 @@ impl SecretRedactor {
             Some(found) => cover.extend(found.iter().map(|s| s.range.clone())),
             None => cover.extend(self.display_spans(text).into_iter().map(|s| s.range)),
         }
+        // Merged once, then one binary search per kept span: linear-log, not K x C.
         cover.sort_by_key(|r| r.start);
-        kept.iter().any(|k| {
-            let mut at = k.range.start;
-            for c in &cover {
-                if c.start > at {
-                    break;
-                }
-                at = at.max(c.end);
+        let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(cover.len());
+        for c in cover {
+            match merged.last_mut() {
+                Some(m) if c.start <= m.end => m.end = m.end.max(c.end),
+                _ => merged.push(c),
             }
-            at < k.range.end
+        }
+        kept.iter().any(|k| {
+            let i = merged.partition_point(|m| m.start <= k.range.start);
+            k.range.start < k.range.end && (i == 0 || merged[i - 1].end < k.range.end)
         })
     }
 
