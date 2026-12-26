@@ -1042,7 +1042,7 @@ on stdout in text mode, `[]` with `--json`), 1 for `show`.
 Any other failure (unreadable cwd, half-present ledger, a read or write error) exits non-zero
 with the failing step and its redacted cause on stderr.
 
-`chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256]]` and `chela tasks deny <id> [--reason TEXT]
+`chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256] [--expect-point POINT]]` and `chela tasks deny <id> [--reason TEXT]
 [--actor NAME] [--all-cwd]` open the store read-write (no schema creation) and act on a task
 blocked at a gate point (`awaiting_approval:gate:<point>:<dispatch_id>`, where `<point>`
 is `dispatch`, `accept`, or `irreversible`). They record one human `gate_decision` ledger event
@@ -1084,9 +1084,11 @@ command, or found already recorded) but the task is not re-queued, and the comma
 `approved the named request, but the task had already moved on; nothing was re-queued — read
 it again with chela tasks show <id>` and exits 1: the exit code is the same as the refusal's,
 the line tells them apart. A ledger error at the re-queue (`could not unblock the task: …`, for
-example a live lease) leaves the recorded allow in place as well. The flags do not tell a `dispatch` block from an
-`accept` block with the same dispatch id, they are refused on `deny` and `cancel`, and a value
-of another shape is a usage error. Repeating them after the same request was approved answers
+example a live lease) leaves the recorded allow in place as well. A `dispatch` block and an
+`accept` block can have the same dispatch id: `--expect-point <point>` (`dispatch`, `accept` or
+`irreversible`, the `point` of `gate_request`; only with `--expect-request`) names the point too,
+and a task blocked at another point by then is the same refusal (`the request changed`). The flags
+are refused on `deny` and `cancel`, and a value of another shape is a usage error. Repeating them after the same request was approved answers
 `already re-queued`; there `--expect-sha` is also compared with the digest of the recorded
 allow, and another digest is the refusal.
 
@@ -1267,7 +1269,7 @@ Replies go to stderr in the plain REPL. In `--output-format stream-json` (how `c
 the session) each reply is one `command_reply` event (`command`, redacted `lines`), which
 `chela-tui` shows as dim transcript lines. `/status`, `/bg`, `/skills [prefix]` and `/model`
 reply the same way there (`command` is `status`, `bg`, `skills` or `model`), so every stdout
-line of such a session is JSON; in the plain REPL they are drawn as before. The `status` reply
+line of such a session is JSON; in the plain REPL they are drawn as before. In the `chela-tui` transcript, a row of model text that starts with a box-drawing or block character (or `●` `■` `▶` `○`) is shown with a leading backslash, so it cannot pass for chela-tui's own rows (in ASCII mode only `^` and its lookalikes are treated so). The `status` reply
 has the model, auth, policy, cost, context, skill and MCP rows (the turn count and the elapsed
 time are in the turn events), a `skills` reply lists at most 200 skills and then counts the
 rest, and a `/model <name>` switch is still its own `model_switch` event, followed by the one

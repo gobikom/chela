@@ -15,9 +15,9 @@
 //! transaction; P5-c1 r2): `unblock` itself is guarded on `blocked`, and the supervisor
 //! applies human verdicts only to the latest applicable block; a Dispatch block does not
 //! invalidate an approval for the latest irreversible block.
-//! `approve --expect-request <dispatch id> [--expect-sha <digest>]` (chela#527) closes that
-//! gap for the caller that names the request it read: the names are compared with the values
-//! the human event is then written from, and both writes go through
+//! `approve --expect-request <dispatch id> [--expect-sha <digest>] [--expect-point <point>]`
+//! (chela#527) closes that gap for the caller that names the request it read: the names are
+//! compared with the values the human event is then written from, and both writes go through
 //! `Ledger::while_blocked_on`, so each happens only while the row is still blocked with the
 //! reason that was read, checked under the write lock. A mismatch writes nothing (`the request
 //! changed`); a task that moves on after the allow was recorded is not re-queued and gets
@@ -63,6 +63,8 @@ enum Command {
         repeat: bool,
         /// `--expect-request` and, with it, `--expect-sha`.
         expect: Option<(String, Option<String>)>,
+        /// `--expect-point`: the gate point named with `--expect-request`.
+        expect_point: Option<String>,
     },
     Deny {
         id: i64,
@@ -106,7 +108,7 @@ impl TasksOptions {
         let (mut id, mut all_cwd, mut json, mut actor, mut reason) =
             (None, false, false, None, None);
         let (mut repeat, mut force) = (false, false);
-        let (mut expect_request, mut expect_sha) = (None, None);
+        let (mut expect_request, mut expect_sha, mut expect_point) = (None, None, None);
         let mut seen: Vec<&str> = Vec::new();
         let mut rest = args[1..].iter();
         while let Some(arg) = rest.next() {
@@ -124,7 +126,10 @@ impl TasksOptions {
             let takes_value = match mode {
                 Mode::List => matches!(flag, "--status" | "--batch" | "--queue" | "--limit"),
                 Mode::Show => false,
-                Mode::Approve => matches!(flag, "--actor" | "--expect-request" | "--expect-sha"),
+                Mode::Approve => matches!(
+                    flag,
+                    "--actor" | "--expect-request" | "--expect-sha" | "--expect-point"
+                ),
                 Mode::Deny | Mode::Cancel => matches!(flag, "--actor" | "--reason"),
             };
             let bool_ok = flag == "--all-cwd"
@@ -175,6 +180,14 @@ impl TasksOptions {
                             }
                             expect_sha = Some(value.clone());
                         }
+                        "--expect-point" => {
+                            if !["dispatch", "accept", "irreversible"].contains(&value.as_str()) {
+                                return Err(format!(
+                                    "{flag} must be dispatch, accept or irreversible"
+                                ));
+                            }
+                            expect_point = Some(value.clone());
+                        }
                         _ => reason = Some(value.clone()),
                     }
                 }
@@ -192,10 +205,16 @@ impl TasksOptions {
                 id: id.ok_or("approve requires a task id")?,
                 actor,
                 repeat,
-                expect: match (expect_request, expect_sha) {
-                    (None, Some(_)) => return Err("--expect-sha requires --expect-request".into()),
-                    (request, sha) => request.map(|request| (request, sha)),
+                expect: match (&expect_request, expect_sha, &expect_point) {
+                    (None, Some(_), _) => {
+                        return Err("--expect-sha requires --expect-request".into())
+                    }
+                    (None, _, Some(_)) => {
+                        return Err("--expect-point requires --expect-request".into())
+                    }
+                    (request, sha, _) => request.clone().map(|request| (request, sha)),
                 },
+                expect_point,
             },
             Mode::Deny => Command::Deny {
                 id: id.ok_or("deny requires a task id")?,
@@ -540,16 +559,25 @@ fn run_decision(
     let Some(mut db) = open_ledger_rw(db_path, redactor, err) else {
         return ExitCode::TaskFailed;
     };
-    let (id, allow, actor_arg, reason_arg, repeat, expect) = match &options.command {
+    let (id, allow, actor_arg, reason_arg, repeat, expect, expect_point) = match &options.command {
         Command::Approve {
             id,
             actor,
             repeat,
             expect,
-        } => (*id, true, actor.as_deref(), None, *repeat, expect.as_ref()),
+            expect_point,
+        } => (
+            *id,
+            true,
+            actor.as_deref(),
+            None,
+            *repeat,
+            expect.as_ref(),
+            expect_point.as_deref(),
+        ),
         Command::Deny { id, actor, reason } => {
             let reason = Some(reason.as_str());
-            (*id, false, actor.as_deref(), reason, false, None)
+            (*id, false, actor.as_deref(), reason, false, None, None)
         }
         _ => return ExitCode::Internal,
     };
@@ -616,9 +644,11 @@ fn run_decision(
             return ExitCode::TaskFailed;
         }
     };
-    // chela#527: the names the caller read. They are compared with `dispatch_id` and (below)
-    // `asked`, the values the human event is written from.
-    if expect.is_some_and(|(request, _)| dispatch_id != request) {
+    // chela#527: the names the caller read. They are compared with `dispatch_id`, `point` and
+    // (below) `asked`, the values the human event is written from.
+    if expect.is_some_and(|(request, _)| dispatch_id != request)
+        || expect_point.is_some_and(|named| named != point)
+    {
         say(err, &changed);
         return ExitCode::TaskFailed;
     }
@@ -3993,6 +4023,87 @@ mod tests {
             assert_eq!(written(&db, id).0.status, TaskStatus::Blocked);
             let _ = fs::remove_dir_all(&home);
         }
+    }
+
+    /// A `dispatch` and an `accept` block of the same dispatch id differ only in their point:
+    /// `--expect-point` names it, another point is a changed request with no write, and the
+    /// point that was read is approved (for each block kind).
+    #[test]
+    fn expect_point_pins_the_gate_point() {
+        for (point, extra, flags) in kinds() {
+            let (home, db, id) = asked_task(&format!("f547-pt-{point}"), point, &extra);
+            for other in ["dispatch", "accept", "irreversible"]
+                .into_iter()
+                .filter(|p| *p != point)
+            {
+                refused_as_changed(
+                    &db,
+                    id,
+                    &format!("approve {id} {flags} --expect-point {other}"),
+                );
+            }
+            assert_eq!(written(&db, id).0.status, TaskStatus::Blocked);
+            let line = format!("approve {id} --expect-point {point} {flags}");
+            let (code, out, err) = run_args(&db, &a(), &line);
+            assert_eq!(code, ExitCode::Clean, "{point}: {err}");
+            assert_eq!(out, format!("approved task {id} ({point}) — re-queued\n"));
+            let _ = fs::remove_dir_all(&home);
+        }
+        let cases = [
+            (
+                "approve 1 --expect-point dispatch".to_string(),
+                "--expect-point requires --expect-request",
+            ),
+            (
+                format!("approve 1 --expect-request {D1} --expect-point Dispatch"),
+                "--expect-point must be dispatch, accept or irreversible",
+            ),
+            (
+                format!("approve 1 --expect-request {D1} --expect-point gate"),
+                "--expect-point must be dispatch, accept or irreversible",
+            ),
+            (
+                format!("approve 1 --expect-request {D1} --expect-point"),
+                "--expect-point requires a value",
+            ),
+            (
+                format!(
+                    "approve 1 --expect-request {D1} --expect-point accept --expect-point accept"
+                ),
+                "duplicate flag --expect-point",
+            ),
+            (
+                "deny 1 --expect-point accept".to_string(),
+                "unknown tasks flag",
+            ),
+            (
+                "cancel 1 --expect-point accept".to_string(),
+                "unknown tasks flag",
+            ),
+        ];
+        for (line, want) in &cases {
+            assert_eq!(parse(line).unwrap_err(), *want, "{line}");
+        }
+        // A point that only looks like one is refused like any other.
+        for odd in [
+            "\u{200b}",
+            "\u{202e}",
+            "\u{ad}",
+            "\0",
+            "\u{e0061}",
+            "\u{600}",
+        ] {
+            let line = format!("approve 1 --expect-request {D1} --expect-point accept{odd}");
+            let want = "--expect-point must be dispatch, accept or irreversible";
+            assert_eq!(parse(&line).unwrap_err(), want, "{odd:?}");
+        }
+        let named = parse(&format!(
+            "approve 1 --expect-point accept --expect-request {D1}"
+        ));
+        assert!(matches!(
+            named.unwrap().command,
+            Command::Approve { expect_point: Some(p), .. } if p == "accept"
+        ));
     }
 
     #[test]

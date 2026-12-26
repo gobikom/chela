@@ -115,7 +115,7 @@ USAGE:
     chela sessions show <id> [--all-cwd] [--full]
     chela tasks list [--status S] [--batch B] [--queue Q] [--limit N] [--all-cwd] [--json]
     chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
-    chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256]]  # approve a gate-blocked task (re-queues it); --expect-* refuse when the request is not the one named
+    chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256] [--expect-point POINT]]  # approve a gate-blocked task (re-queues it); --expect-* refuse when the request is not the one named
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
     chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]  # cancel a stuck task (live lease needs --force)
     chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--quiet]
@@ -5658,12 +5658,10 @@ fn sandbox_reason_words(note: &str) -> Option<&'static str> {
         ("secret path could not be resolved", "a credential or secret path could not be resolved"),
     ];
     // The earliest marker is the real reason: a path or probe text after it may hold another.
-    let at = |marker: &str| note.find(marker);
     let known = WORDS
         .iter()
-        .filter_map(|(m, w)| at(m).map(|i| (i, *w)))
-        .min_by_key(|(i, _)| *i);
-    known.map(|(_, words)| words)
+        .filter_map(|(m, w)| note.find(m).map(|i| (i, *w)));
+    known.min_by_key(|(i, _)| *i).map(|(_, words)| words)
 }
 
 /// chela#462: a policy override (the committed file or `CHELA_POLICY_OVERRIDE`) names the bash deny.
