@@ -2386,14 +2386,20 @@ fn approval_channel_notice_is_unchanged_by_an_override() {
 
 /// The `process_start` and the `policy_block` reason of the one bash call of a framed session;
 /// `prepare` runs on the sandbox root before chela starts. The prompt is sent once the clock has
-/// passed `after` (seconds since the epoch).
-fn bash_denial(tag: &str, args: &[&str], prepare: impl Fn(&Path), after: u64) -> (Value, String) {
+/// passed `after` (seconds since the epoch; `prepare` may set it, so that an expiry is measured
+/// from the moment just before the start, not from when the test began).
+fn bash_denial(
+    tag: &str,
+    args: &[&str],
+    prepare: impl Fn(&Path),
+    after: &std::cell::Cell<u64>,
+) -> (Value, String) {
     let first = |root: &Path| {
         prepare(root);
         bash_call_sse("true")
     };
     let mut session = Session::start_full(tag, first, false, &[], args, "{}");
-    while std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs() <= after {
+    while std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs() <= after.get() {
         std::thread::sleep(Duration::from_millis(200));
     }
     session.send(json!({"type": "prompt", "id": "p1", "text": "hi"}));
@@ -2445,22 +2451,27 @@ fn commit_bash_override(root: &Path, expires: u64) {
 /// file entry that named the rule at startup and has expired by the call.
 #[test]
 fn bash_denial_names_the_remedy_of_its_sessions_notice() {
-    let (_, reason) = bash_denial("k3remedy", &[], |_| {}, 0);
+    let (_, reason) = bash_denial("k3remedy", &[], |_| {}, &std::cell::Cell::new(0));
     let on = "Start with --sandbox workspace-write to turn commands on. Or pass --policy allow-all";
     assert!(reason.contains(on), "{reason}");
     assert!(!reason.contains("startup warning"), "{reason}");
 
     let sandbox = ["--sandbox", "workspace-write"];
-    let (_, reason) = bash_denial("k3remedyask", &sandbox, |_| {}, 0);
+    let (_, reason) = bash_denial("k3remedyask", &sandbox, |_| {}, &std::cell::Cell::new(0));
     let inactive = "--sandbox was requested but confinement is not active";
     assert!(reason.contains(inactive), "{reason}");
     assert!(reason.contains(". Or pass --policy allow-all"), "{reason}");
     assert!(!reason.contains("turn commands on"), "{reason}");
 
-    // Long enough for the startup to see the entry before it expires.
-    let expires = std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs() + 8;
-    let commit = |root: &Path| commit_bash_override(root, expires);
-    let (start, reason) = bash_denial("k3remedyovr", &[], commit, expires);
+    // The expiry is set just before chela starts, with a window long enough for a loaded host
+    // to start and see the entry before it expires.
+    let expires = std::cell::Cell::new(0);
+    let commit = |root: &Path| {
+        let at = std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs() + 20;
+        expires.set(at);
+        commit_bash_override(root, at);
+    };
+    let (start, reason) = bash_denial("k3remedyovr", &[], commit, &expires);
     assert_eq!(start["bash_override"], true, "{start}");
     let confined =
         "Start with --sandbox workspace-write to run commands confined. Or pass --policy allow-all";

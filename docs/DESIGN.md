@@ -961,8 +961,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     `bash` the terminal `headless.bash-capability` deny. In every mode that deny's own reason
     names the remedy the notice of that mode names (a one-shot run, which has no notice, the
     one an interactive session would name with the same override state: with an override that
-    names the rule, "run commands confined"), then `--policy allow-all` as the explicit opt-out. Where the notice adds
-    why a sandbox is not active, the reason points to the startup warning instead, because the
+    names the rule, "run commands confined"), then `--policy allow-all` as the explicit
+    opt-out. Where the notice adds why a sandbox is not active, the reason points to the startup warning instead, because the
     reason reaches the model. If a policy override names that rule the notice
     says instead that commands can run unconfined, but other rules can still refuse a call, such
     as calls that need approval, calls made while the session is unattended, and calls after the
