@@ -1673,7 +1673,13 @@ fn read_last_phase_from_log(
                         continue;
                     };
                     return Some(PhaseInfo {
-                        phase: phase_str.to_string(),
+                        // chela#512: a child's events log is a final output.
+                        phase: chela_transport::scrub::child_output(
+                            phase_str,
+                            false,
+                            "child-output",
+                        )
+                        .into_owned(),
                         step: val
                             .get("step")
                             .and_then(Value::as_u64)

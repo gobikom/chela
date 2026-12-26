@@ -12,6 +12,7 @@
 //! an error. No default wall-clock cap: a child is killed only when its events log shows no
 //! progress for [`STALL`] (heartbeats do not count), or when the caller set `timeout_secs`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,7 @@ use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::worker::{IrreversibleGrant, IRREVERSIBLE_GRANT_ENV};
 use chela_kernel::{RuntimeError, ToolError};
 use chela_providers::process_group::TrackedGroup;
+use chela_transport::scrub::child_output;
 #[path = "subagent_orphans.rs"]
 mod orphans;
 #[path = "subagent_reap.rs"]
@@ -1029,6 +1031,29 @@ fn read_child_result(path: &Path) -> std::io::Result<String> {
     String::from_utf8(bytes).map_err(|err| Error::new(ErrorKind::InvalidData, err))
 }
 
+/// chela#512: [`child_output`] for every text field the parent reads from a child's result
+/// file; a withheld command is never approvable.
+impl ChildResult {
+    fn gated(mut self) -> Self {
+        let gate = |text: &mut String| {
+            if let Cow::Owned(withheld) = child_output(text, false, "child-output") {
+                *text = withheld;
+            }
+        };
+        gate(&mut self.summary);
+        self.exit_reason.as_mut().map(gate);
+        for request in &mut self.irreversible_requests {
+            let command = request.command.clone();
+            [&mut request.tool, &mut request.action, &mut request.command]
+                .into_iter()
+                .for_each(gate);
+            request.approvable &= request.command == command;
+            request.unapprovable_reason.as_mut().map(gate);
+        }
+        self
+    }
+}
+
 #[derive(Deserialize)]
 struct ChildResult {
     #[serde(default)]
@@ -1311,7 +1336,10 @@ impl Progress {
                 progressed |= matches!(kind, "tool_call" | "tool_result" | "turn_end" | "message");
                 if kind == "tool_call" {
                     self.tools += 1;
-                    self.last_tool = ev.name.or(self.last_tool.take());
+                    let name = ev
+                        .name
+                        .map(|n| child_output(&n, false, "child-output").into_owned());
+                    self.last_tool = name.or(self.last_tool.take());
                 }
             })
             .ok()?;
@@ -2241,8 +2269,8 @@ impl SubagentContext {
         let child_log = find_child_log(&self.logs(), &child_agent_id, pid, spawned_at);
         let result_read = read_child_result(&result_path);
         let result: Option<ChildResult> = match &result_read {
-            Ok(text) => match serde_json::from_str(text) {
-                Ok(result) => Some(result),
+            Ok(text) => match serde_json::from_str::<ChildResult>(text) {
+                Ok(result) => Some(result.gated()),
                 Err(err) => {
                     self.background.log(format!(
                         "[agents] child result {} unreadable: {:?} at line {} column {}",
@@ -2516,7 +2544,7 @@ impl SubagentContext {
         // warning unreachable and hides the cause behind one "empty result".
         let result = match result_read {
             Ok(text) => match serde_json::from_str::<ChildResult>(&text) {
-                Ok(r) => r,
+                Ok(r) => r.gated(),
                 Err(e) => {
                     let message = format!(
                         "result.json unparseable at {}: {:?} at line {} column {}",
@@ -2544,7 +2572,8 @@ impl SubagentContext {
         let full = match std::fs::read(&full_text_path) {
             Ok(b) => {
                 full_cut = b.len() > FULL_TEXT_CAP;
-                Some(String::from_utf8_lossy(&b[..b.len().min(FULL_TEXT_CAP)]).into_owned())
+                let text = String::from_utf8_lossy(&b[..b.len().min(FULL_TEXT_CAP)]);
+                Some(child_output(&text, false, "child-output").into_owned())
                     .filter(|t| !t.trim().is_empty())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -3033,7 +3062,7 @@ pub(crate) fn spawn_with_retry(
 /// The last `STDERR_TAIL` bytes of the child's stderr log. chela#912: an unreadable log is
 /// named, never an empty tail that leaves `child exited 10: ` with no diagnostics.
 fn tail_of(path: &Path) -> String {
-    let read = || -> std::io::Result<Vec<u8>> {
+    let read = || -> std::io::Result<(Vec<u8>, bool)> {
         let mut file = std::fs::File::open(path)?;
         let len = file.metadata()?.len();
         if len > STDERR_TAIL {
@@ -3041,10 +3070,13 @@ fn tail_of(path: &Path) -> String {
         }
         let mut buf = Vec::new();
         file.take(STDERR_TAIL).read_to_end(&mut buf)?;
-        Ok(buf)
+        Ok((buf, len > STDERR_TAIL))
     };
     match read() {
-        Ok(buf) => String::from_utf8_lossy(&buf).trim().to_string(),
+        // chela#512: the child's stderr is a final output; the one child-output gate.
+        Ok((buf, cut)) => child_output(&String::from_utf8_lossy(&buf), cut, "child-stderr")
+            .trim()
+            .to_string(),
         Err(e) => format!("[stderr log unreadable: {e}]"),
     }
 }
@@ -3089,10 +3121,6 @@ fn fatal_error(path: &Path, warn: &dyn Fn(String)) -> ChildFatal {
 /// Reads the cut line back from the file (`read_cut_line`); injectable so tests can fail it.
 type Lookback = fn(&Path, u64, &[u8]) -> std::io::Result<(Vec<u8>, bool)>;
 
-/// chela#512: what the parent reads for a fatal message the child's final write masked (a
-/// marker: the message is withheld whole, and the child's events log still holds it).
-const FATAL_WITHHELD: &str = "[REDACTED:child-fatal]";
-
 fn fatal_error_with(path: &Path, lookback: Lookback, warn: &dyn Fn(String)) -> ChildFatal {
     const CAP: usize = 512;
     let unreadable = |e| format!("[events log unreadable: {e}]");
@@ -3114,15 +3142,8 @@ fn fatal_error_with(path: &Path, lookback: Lookback, warn: &dyn Fn(String)) -> C
             }
         }
     }
-    // chela#512: the log is a final output, so a message the final write masked is not the
-    // text main's pipeline produced; scrubbing it again can show bytes main's parent hid.
-    // No unmasked copy exists on this path, so the message is withheld (fail closed).
-    if message
-        .as_deref()
-        .is_some_and(chela_transport::scrub::final_mask_marked)
-    {
-        message = Some(FATAL_WITHHELD.to_string());
-    }
+    // chela#512: the log is a final output; the one child-output gate (fail closed).
+    let message = message.map(|m| child_output(&m, false, "child-fatal").into_owned());
     // The event writer always terminates a line. A cut fatal is checked whether or
     // not that newline (and later short lines) landed inside the window.
     // chela#1263 item 3: the lookback runs after the aligned lines. Its error does not hide
@@ -3326,6 +3347,7 @@ fn save_failure_line(path: &Path) -> Result<Option<String>, std::io::Error> {
             .strip_prefix("[chela] WARNING: ")
             .unwrap_or(l.trim())
     });
+    let line = line.map(|l| child_output(l, false, "child-stderr"));
     Ok(line.map(|l| {
         if l.len() <= SAVE_LINE_CAP {
             l.to_string()
@@ -4860,6 +4882,67 @@ pub(crate) mod tests {
         assert_eq!(got, "m".repeat(511));
         assert!(!got.contains('é') && !got.contains("skip"), "{got}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p51_stderr_tail_the_final_write_masked_is_withheld() {
+        let dir = scratch("p51-tail");
+        let path = dir.join("stderr.log");
+        // A Google key body the child's final write split from its `AIz` (taken into the
+        // Docker run): the parent's own scrub can no longer see the whole key.
+        let leak = "aFJznH5GglOt7NuCGCTr6iWDW-6D29M2q-jY";
+        std::fs::write(
+            &path,
+            format!("[chela] ERROR: [REDACTED:docker-token]\n{leak}\n"),
+        )
+        .expect("write");
+        assert_eq!(tail_of(&path), "[REDACTED:child-stderr]");
+        // The tail window starts inside the marker: still withheld.
+        let cap = usize::try_from(STDERR_TAIL).expect("cap");
+        let start = format!("-token]\n{leak}\n");
+        let window = format!("{start}{}\n", "z".repeat(cap - start.len() - 1));
+        let file = format!("{}[REDACTED:docker{window}", "x".repeat(4096));
+        std::fs::write(&path, file).expect("write");
+        let got = tail_of(&path);
+        assert_eq!(got, "[REDACTED:child-stderr]");
+        // The save-failure line is read through the same gate.
+        std::fs::write(
+            &path,
+            "[chela] WARNING: subagent full-text not saved to [REDACTED:square-token]x: no\n",
+        )
+        .expect("write");
+        assert_eq!(
+            save_failure_line(&path).expect("read").as_deref(),
+            Some("[REDACTED:child-stderr]")
+        );
+        // A tail without a marker is read as before.
+        std::fs::write(&path, "boom\n").expect("write");
+        assert_eq!(tail_of(&path), "boom");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p51_result_fields_the_final_write_masked_are_withheld() {
+        let text = serde_json::json!({
+            "summary": "done [REDACTED:docker-token]9LmZ",
+            "exit_reason": "ok",
+            "irreversible_requests": [{
+                "tool": "bash", "action": "push",
+                "command": "git push [REDACTED:square-token]x", "approvable": true
+            }]
+        })
+        .to_string();
+        let got = serde_json::from_str::<ChildResult>(&text)
+            .expect("parse")
+            .gated();
+        assert_eq!(got.summary, "[REDACTED:child-output]");
+        assert_eq!(got.exit_reason.as_deref(), Some("ok"));
+        let request = &got.irreversible_requests[0];
+        assert_eq!(request.command, "[REDACTED:child-output]");
+        assert!(
+            !request.approvable,
+            "a withheld command is never approvable"
+        );
     }
 
     #[test]

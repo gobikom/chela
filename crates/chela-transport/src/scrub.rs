@@ -137,13 +137,35 @@ pub fn final_mask(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The markers [`final_mask`] writes.
+const FINAL_MARKERS: [&str; 2] = ["[REDACTED:square-token]", "[REDACTED:docker-token]"];
+
 /// chela#512: whether `text` holds a marker [`final_mask`] writes. A reader of a final
 /// output can then tell it is not the text main's own stages produced.
 #[must_use]
 pub fn final_mask_marked(text: &str) -> bool {
-    ["[REDACTED:square-token]", "[REDACTED:docker-token]"]
-        .iter()
-        .any(|marker| text.contains(marker))
+    FINAL_MARKERS.iter().any(|marker| text.contains(marker))
+}
+
+/// chela#512: the one gate for text read back from another chela process's output (a
+/// child's events log, stderr log, result file or full text). Every such reader calls it.
+/// Text that holds a [`final_mask`] marker is not what main's stages produced, and
+/// scrubbing it again can show bytes main's reader hid, so it is withheld whole as
+/// `[REDACTED:<label>]` (fail closed). `cut`: `text` is the end of a longer file, so a
+/// window that starts inside a marker (any non-empty proper suffix of one) is withheld too.
+/// Text without either is returned unchanged.
+#[must_use]
+pub fn child_output<'a>(text: &'a str, cut: bool, label: &str) -> std::borrow::Cow<'a, str> {
+    let starts_inside = || {
+        FINAL_MARKERS
+            .iter()
+            .any(|marker| (1..marker.len()).any(|i| text.starts_with(&marker[i..])))
+    };
+    if final_mask_marked(text) || (cut && starts_inside()) {
+        std::borrow::Cow::Owned(format!("[REDACTED:{label}]"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
 }
 
 /// chela#512: a writer that applies [`final_mask`] at the final write. A formatted write
@@ -9230,6 +9252,38 @@ mod p51_final_mask_tests {
 
     /// chela#512: each shape from its minimum length up is masked, one below is not; a run
     /// longer than the format and a key name glued to the end stay as written.
+    #[test]
+    fn p51_child_output_withholds_text_the_final_write_masked() {
+        use std::borrow::Cow;
+        assert!(matches!(
+            child_output("boom", true, "x"),
+            Cow::Borrowed("boom")
+        ));
+        assert_eq!(
+            child_output("a [REDACTED:docker-token]b", false, "child-fatal"),
+            "[REDACTED:child-fatal]"
+        );
+        assert_eq!(
+            child_output("[REDACTED:square-token]", false, "c"),
+            "[REDACTED:c]"
+        );
+        // A window cut inside a marker: any non-empty proper suffix at its start.
+        for start in [
+            "-token]\nAIzaSy",
+            "]\nkey",
+            "ED:square-token] z",
+            "docker-token]",
+        ] {
+            assert_eq!(child_output(start, true, "c"), "[REDACTED:c]", "{start}");
+            assert_eq!(
+                child_output(start, false, "c"),
+                start,
+                "whole text: {start}"
+            );
+        }
+        assert_eq!(child_output("token: x", true, "c"), "token: x");
+    }
+
     #[test]
     fn p51_final_mask_masks_each_shape_from_its_minimum() {
         for (token, label) in [
