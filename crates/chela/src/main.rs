@@ -70,6 +70,7 @@ mod orchestrate_issues;
 mod orchestrate_repl;
 mod outcome;
 mod sessions;
+mod skills_cli;
 mod supervisor_cli;
 mod supervisor_pool;
 mod tasks_cli;
@@ -128,7 +129,7 @@ USAGE:
     chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
     chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
     chela --self-test [--model ID] [--json]  # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr; --json adds one JSON line on stdout)
-    chela mcp list|add|remove|check|enable|disable|test\n    chela help [topic]        # a short page, or one section: commands options auth tools exit-codes login-json all
+    chela mcp list|add|remove|check|enable|disable|test\n    chela skills list|enable|disable NAME [--json]  # per-name switch kept in config.json `disabled_skills` (older chela ignores it); skill files are never edited\n    chela help [topic]        # a short page, or one section: commands options auth tools exit-codes login-json all
     chela doctor              # check sign-in, model and config (read-only; exit 0 = ready, 1 = not ready)
     chela --help | --version
 
@@ -603,6 +604,11 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         // flock; it refuses off unix rather than editing a config without them.
         #[cfg(not(unix))]
         Ok(Cli::Mcp(_)) => refuse_unsupported_mode("mcp"),
+        #[cfg(unix)]
+        Ok(Cli::Skills(args)) => ProcessExitCode::from(skills_cli::run(&args)),
+        // chela#45: `chela skills` edits config.json with the same unix-only editor as `mcp`.
+        #[cfg(not(unix))]
+        Ok(Cli::Skills(_)) => refuse_unsupported_mode("skills"),
         Ok(Cli::OneShot(options)) => {
             let code = run_one_shot_bounded(options, recovery);
             // chela#1008: Linux takes a still-running background subagent down with
@@ -1194,6 +1200,7 @@ enum Cli {
     Msg(msg::MsgOptions),
     Store(StoreSubcommand),
     Mcp(Vec<String>),
+    Skills(Vec<String>),
     OneShot(OneShotOptions),
     Interactive(CommonOptions),
     Supervise(SuperviseCliOptions),
@@ -1252,6 +1259,9 @@ impl Cli {
         }
         if args[0] == "mcp" {
             return Ok(Self::Mcp(args[1..].to_vec()));
+        }
+        if args[0] == "skills" {
+            return Ok(Self::Skills(args[1..].to_vec()));
         }
         if args.iter().any(|a| a == "-h" || a == "--help") {
             if args[0] == "doctor" && args.len() == 2 {
@@ -4951,9 +4961,10 @@ fn resolve_tools(
     cwd: &std::path::Path,
     is_agent_model: bool,
     redactor: &chela_context::redactor::SecretRedactor,
+    disabled_skills: &BTreeSet<String>,
 ) -> ResolvedTools {
     let hermetic = options.hermetic.is_some();
-    let skill_registry = if hermetic { Default::default() } else { SkillRegistry::discover(cwd) };
+    let skill_registry = if hermetic { Default::default() } else { SkillRegistry::discover(cwd).without(disabled_skills) };
     let skill_spec = if is_agent_model || hermetic { None } else { chela_tools::skill_tool_spec(Some(&skill_registry), chela_kernel::builtin_skills::has_builtins()) };
     let grok_loaded = if is_agent_model || hermetic { Ok(None) } else { chela_providers::codex_auth_store::load_in(chela_providers::codex_auth_store::AuthStore::Grok, "default") };
     let (x_search_spec, x_search_note) = chela_tools::x_search::x_search_enabled(is_agent_model, hermetic, grok_loaded);
@@ -4993,7 +5004,7 @@ fn supervisor_subagent_context(
     let legacy = LegacyRoots::Exclude;
     let ResolvedConfinement { confinement, .. } = resolve_startup_confinement(&options, &config, legacy, secret_redactor)?;
     let (model, is_agent_model) = resolve_model_and_mode(&options, &config);
-    let ResolvedTools { agent_registry, allowed, .. } = resolve_tools(&options, cwd, is_agent_model, secret_redactor);
+    let ResolvedTools { agent_registry, allowed, .. } = resolve_tools(&options, cwd, is_agent_model, secret_redactor, &BTreeSet::new());
     let approval_tiers = approval_tiers_for(options.approval_parent_tools.as_ref(), options.approval_channel, config.tool_tiers());
     let chain = base_policy_chain(&options, &config, approval_tiers, selected_policy(policy_choice));
     let approval_tools = spawn_approval_tools(&allowed, &chain);
@@ -5375,7 +5386,7 @@ fn policy_flag(p: PolicyChoice) -> &'static str {
 /// the cut split (a `[REDACTED:label]` of the whole line whose `]` falls past the cut) is
 /// dropped, at any length; an author-typed `[REDACTED:` that never closes is the author's text
 /// and stays (chela#512).
-fn start_line(redactor: &chela_context::redactor::SecretRedactor, text: &str) -> String {
+pub(crate) fn start_line(redactor: &chela_context::redactor::SecretRedactor, text: &str) -> String {
     let safe = redactor.one_line_safe(text.lines().next().unwrap_or(""));
     let mut line: String = safe.chars().take(200).collect();
     let markers = safe.match_indices("[REDACTED:");
@@ -5428,11 +5439,11 @@ fn drop_zero_width(text: &str) -> String {
 /// (chela#512). Redaction is linear and runs on the WHOLE line (never a cut text), so the cost is
 /// bounded by skipping a description that no longer fits, not by cutting it first: measured in a
 /// release build, 40 lines of 50,000 characters (2 MB) take 0.67 s, against 6.9 s for 350.
-const START_TEXT_BUDGET: usize = 2_000_000;
+pub(crate) const START_TEXT_BUDGET: usize = 2_000_000;
 
 /// [`start_line`] against what is left of [`START_TEXT_BUDGET`]: a description whose first line
 /// no longer fits is left out (the name is still listed).
-fn start_line_within(
+pub(crate) fn start_line_within(
     redactor: &chela_context::redactor::SecretRedactor,
     text: &str,
     left: &mut usize,
@@ -5447,7 +5458,7 @@ fn start_line_within(
 
 /// The most skills `process_start` lists, and the most names the `[skills]` stderr line shows;
 /// `skill_count` is the whole count (chela#512).
-const START_SKILLS_MAX: usize = 200;
+pub(crate) const START_SKILLS_MAX: usize = 200;
 const SKILLS_STDERR_MAX: usize = 30;
 
 /// chela#466: a name `process_start` may carry. A HEURISTIC, fail-closed: a plain shape, no run
@@ -5456,7 +5467,7 @@ const SKILLS_STDERR_MAX: usize = 30;
 /// hold a digit or a mixed-case run: `sq0atp-`, `dckr_pat_` and key-shaped names with `-` or `_`
 /// break up their runs), and redaction leaves it as it is. Any other name is not listed at all;
 /// the skill or agent itself still works (chela#512).
-fn start_name(redactor: &chela_context::redactor::SecretRedactor, name: &str) -> bool {
+pub(crate) fn start_name(redactor: &chela_context::redactor::SecretRedactor, name: &str) -> bool {
     let mut bytes = name.bytes();
     let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.');
     let runs = || name.split(|c: char| !c.is_ascii_alphanumeric());
@@ -6876,7 +6887,13 @@ fn build_runtime_with_emitter(
         agent_registry,
         agent_spec,
         mut allowed,
-    } = resolve_tools(&options, &cwd, is_agent_model, &secret_redactor);
+    } = resolve_tools(
+        &options,
+        &cwd,
+        is_agent_model,
+        &secret_redactor,
+        config.disabled_skills(),
+    );
     // chela#347 (AC11) / chela#625: see resolve_tools.
     if !is_agent_model && !skill_registry.is_empty() {
         let names = skill_registry.skill_names().join(", ");

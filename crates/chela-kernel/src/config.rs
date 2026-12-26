@@ -9,7 +9,7 @@
 //! Precedence, lowest to highest: built-in defaults → `$CHELA_HOME/config.json`
 //! → environment variables.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Display, Formatter};
 use std::path::{Path, PathBuf};
 
@@ -479,6 +479,8 @@ pub struct ChelaConfig {
     loop_config: LoopConfig,
     oauth: Option<OAuthConfig>,
     mcp_servers: HashMap<String, McpServerEntry>,
+    /// chela#45: skill names switched off by `chela skills disable` (global, by name).
+    disabled_skills: BTreeSet<String>,
     /// chela#290: operator-only carve-out letting `http_fetch` reach
     /// private/loopback addresses. Never exposed as a tool argument — the model
     /// cannot vote itself past the SSRF policy. Defaults to `false`.
@@ -1103,6 +1105,7 @@ impl ChelaConfig {
             loop_config: LoopConfig::default(),
             oauth: None,
             mcp_servers: HashMap::new(),
+            disabled_skills: BTreeSet::new(),
             allow_private_fetch: false,
             milestones: false,
             agent_progress: false,
@@ -1297,6 +1300,9 @@ impl ChelaConfig {
         }
         if let Some(mcp) = object.get("mcp_servers") {
             self.mcp_servers = parse_mcp_servers(mcp)?;
+        }
+        if let Some(names) = object.get("disabled_skills") {
+            self.disabled_skills = parse_disabled_skills(names)?;
         }
         if let Some(allow) = object.get("allow_private_fetch") {
             self.allow_private_fetch = allow.as_bool().ok_or_else(|| ConfigError::Field {
@@ -1650,6 +1656,12 @@ impl ChelaConfig {
         &self.mcp_servers
     }
 
+    /// chela#45: skill names the operator disabled; an older chela ignores the key.
+    #[must_use]
+    pub fn disabled_skills(&self) -> &BTreeSet<String> {
+        &self.disabled_skills
+    }
+
     #[must_use]
     pub fn sandbox_preset(&self) -> Option<SandboxPreset> {
         self.sandbox_preset
@@ -1932,6 +1944,29 @@ pub fn event_log_config_if_enabled(unix_secs: u64) -> Result<Option<EventLogConf
         agent_id,
         log_prompts,
     }))
+}
+
+/// chela#45: at most 256 names, each a valid skill name; the message never echoes a value.
+fn parse_disabled_skills(value: &Value) -> Result<BTreeSet<String>, ConfigError> {
+    let invalid = |message: &str| ConfigError::Field {
+        key: "disabled_skills",
+        message: message.to_string(),
+    };
+    let array = value
+        .as_array()
+        .ok_or_else(|| invalid("expected an array of skill names"))?;
+    if array.len() > 256 {
+        return Err(invalid("at most 256 names"));
+    }
+    let mut names = BTreeSet::new();
+    for item in array {
+        let name = item
+            .as_str()
+            .filter(|name| crate::skills::valid_skill_name(name))
+            .ok_or_else(|| invalid("every entry must be a valid skill name"))?;
+        names.insert(name.to_string());
+    }
+    Ok(names)
 }
 
 fn parse_mcp_servers(value: &Value) -> Result<HashMap<String, McpServerEntry>, ConfigError> {
@@ -4035,6 +4070,49 @@ mod tests {
         assert!(ck.env.is_empty());
         assert!(ck.cwd.is_none());
         assert!(ck.timeout_secs.is_none());
+    }
+
+    #[test]
+    fn disabled_skills_parse_good_and_reject_bad() {
+        let apply = |value: serde_json::Value| {
+            let mut config = ChelaConfig::defaults_in(nowhere());
+            config
+                .apply_file(&json!({"disabled_skills": value}), &PathBuf::from("c.json"))
+                .map(|()| config)
+        };
+        assert!(ChelaConfig::defaults_in(nowhere())
+            .disabled_skills()
+            .is_empty());
+        let config = apply(json!(["recap", "prp-core:prp-plan", "recap"])).unwrap();
+        let names: Vec<_> = config
+            .disabled_skills()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(names, ["prp-core:prp-plan", "recap"]);
+        assert!(apply(json!([])).unwrap().disabled_skills().is_empty());
+        let too_many: Vec<String> = (0..257).map(|n| format!("s{n}")).collect();
+        for bad in [
+            json!("recap"),
+            json!({"recap": true}),
+            json!([1]),
+            json!(["Recap"]),
+            json!(["-x"]),
+            json!(["a/b"]),
+            json!([""]),
+            json!(["a".repeat(65)]),
+            json!(too_many),
+        ] {
+            match apply(bad) {
+                Err(ConfigError::Field { key, message }) => {
+                    assert_eq!(key, "disabled_skills");
+                    assert!(!message.contains("Recap"), "{message}");
+                }
+                other => panic!("expected a field error, got {:?}", other.map(|_| ())),
+            }
+        }
+        let max: Vec<String> = (0..256).map(|n| format!("s{n}")).collect();
+        assert_eq!(apply(json!(max)).unwrap().disabled_skills().len(), 256);
     }
 
     #[test]
