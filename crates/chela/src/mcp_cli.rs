@@ -640,7 +640,45 @@ fn list(home: &Path, as_json: bool, show_paths: bool) -> Result<(), Failure> {
     Ok(())
 }
 
+/// chela#372: a SIGTERM, SIGINT or SIGHUP during `mcp test` must not leave the connector's
+/// process group running. The three are blocked here, before the probe starts any thread
+/// (every later thread inherits the mask, and a child's mask is cleared at spawn), and one
+/// thread takes them with `sigwait`: it sweeps every tracked group (TERM, a grace, KILL) and
+/// leaves with the shell's `128 + signal` status. A signal that arrives while the probe is
+/// finishing therefore ends the process too, so it never reads as `ok`.
+fn sweep_on_signal() {
+    // SAFETY: plain libc signal-set calls on a local set; the mask is changed before the
+    // thread below exists, so it is inherited by it and by every thread started later.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    let spawned = std::thread::Builder::new()
+        .name("mcp-test-signals".into())
+        .spawn(move || {
+            let mut sig = 0;
+            // SAFETY: `set` is the blocked set above; `sigwait` only reads it.
+            if unsafe { libc::sigwait(&set, &mut sig) } == 0 {
+                let failures = chela_policy::process_registry::terminate_all(SIGNAL_GRACE);
+                chela_policy::process_registry::report_sweep_failures(&failures);
+                // SAFETY: leaves at once, after the sweep, without running destructors.
+                unsafe { libc::_exit(128 + sig) }
+            }
+        });
+    if spawned.is_err() {
+        eprintln!("mcp test: cannot watch for signals; a signal may leave the connector running");
+    }
+}
+
+const SIGNAL_GRACE: Duration = Duration::from_secs(2);
+
 fn test_server(name: &str, as_json: bool) -> u8 {
+    sweep_on_signal();
     let start = Instant::now();
     let result = probe(name);
     let status = result.as_ref().map_or_else(|status| *status, |_| "ok");

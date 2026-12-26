@@ -2077,12 +2077,176 @@ impl PolicyEngine for GitSafetyPolicy {
             };
         }
 
+        if pane_injection(command, 0) {
+            return PolicyDecision::Deny {
+                policy_id: self.sub_id("pane-injection"),
+                reason: "blocked: model-run bash cannot type into or script a terminal pane \
+                         (tmux send-keys / paste-buffer / load-buffer, screen stuff). \
+                         Recovery: ask the human, or use the host's own message tools"
+                    .to_string(),
+            };
+        }
+
         PolicyDecision::Allow
     }
 
     fn policy_id(&self) -> &'static str {
         "git-safety"
     }
+}
+
+// chela#28: every tmux command as `name` or `name:alias`. TMUX_INJECT lists the ones that
+// type into a pane, paste into it, or run commands from a string or file. The whole list is
+// kept so an abbreviation resolves as tmux does: an exact name or alias first, else a unique
+// prefix.
+const TMUX_COMMANDS: &str = concat!(
+    "attach-session:attach bind-key:bind break-pane:breakp capture-pane:capturep ",
+    "choose-buffer choose-client choose-tree clear-history:clearhist ",
+    "clear-prompt-history:clearphist clock-mode command-prompt confirm-before:confirm ",
+    "copy-mode customize-mode delete-buffer:deleteb detach-client:detach display-menu:menu ",
+    "display-message:display display-panes:displayp display-popup:popup find-window:findw ",
+    "has-session:has if-shell:if join-pane:joinp kill-pane:killp kill-server kill-session ",
+    "kill-window:killw link-window:linkw list-buffers:lsb list-clients:lsc ",
+    "list-commands:lscm list-keys:lsk list-panes:lsp list-sessions:ls list-windows:lsw ",
+    "load-buffer:loadb lock-client:lockc lock-server:lock lock-session:locks move-pane:movep ",
+    "move-window:movew new-session:new new-window:neww next-layout:nextl next-window:next ",
+    "paste-buffer:pasteb pipe-pane:pipep previous-layout:prevl previous-window:prev ",
+    "refresh-client:refresh rename-session:rename rename-window:renamew resize-pane:resizep ",
+    "resize-window:resizew respawn-pane:respawnp respawn-window:respawnw ",
+    "rotate-window:rotatew run-shell:run save-buffer:saveb select-layout:selectl ",
+    "select-pane:selectp select-window:selectw send-keys:send send-prefix server-access ",
+    "set-buffer:setb set-environment:setenv set-hook set-option:set set-window-option:setw ",
+    "show-buffer:showb show-environment:showenv show-hooks show-messages:showmsgs ",
+    "show-options:show show-prompt-history:showphist show-window-options:showw ",
+    "source-file:source split-window:splitw start-server:start suspend-client:suspendc ",
+    "swap-pane:swapp swap-window:swapw switch-client:switchc unbind-key:unbind ",
+    "unlink-window:unlinkw wait-for:wait ",
+);
+const TMUX_INJECT: &str = concat!(
+    "send-keys send-prefix paste-buffer load-buffer set-buffer run-shell respawn-pane ",
+    "respawn-window if-shell source-file bind-key set-hook command-prompt confirm-before ",
+);
+// (program, word after it) pairs of other multiplexers and terminals that type into a pane.
+const PANE_TYPERS: &[(&str, &str)] = &[
+    ("screen", "stuff"),
+    ("wezterm", "send-text"),
+    ("kitten", "send-text"),
+    ("kitty", "send-text"),
+    ("zellij", "write-chars"),
+    ("zellij", "write"),
+];
+
+fn tmux_injects(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    let table = || {
+        TMUX_COMMANDS
+            .split_ascii_whitespace()
+            .map(|entry| entry.split_once(':').unwrap_or((entry, "")))
+    };
+    let name = table()
+        .find(|&(name, alias)| name == word || (!alias.is_empty() && alias == word))
+        .map(|(name, _)| name)
+        .or_else(|| {
+            let mut hits = table().filter(|(name, _)| name.starts_with(&word));
+            hits.next()
+                .filter(|_| hits.next().is_none())
+                .map(|(name, _)| name)
+        });
+    name.is_some_and(|name| TMUX_INJECT.split_ascii_whitespace().any(|n| n == name))
+}
+
+// Words of each shell command segment, quotes and backslashes stripped (`\;` stays a word
+// character, as tmux wants it); a word with a `$` outside single quotes is flagged dynamic.
+fn pane_segments(command: &str) -> Vec<Vec<(String, bool)>> {
+    let (mut out, mut seg) = (Vec::new(), Vec::new());
+    let (mut word, mut dynamic, mut quote) = (None::<String>, false, None::<char>);
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        let text = word.get_or_insert_default();
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('\''), c) => text.push(c),
+            (_, '\\') => text.extend(chars.next().filter(|&n| n != '\n')),
+            (Some(_), c) => {
+                dynamic |= matches!(c, '$' | '`');
+                text.push(c);
+            }
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '$') => {
+                dynamic = true;
+                text.push(c);
+            }
+            (None, c) if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`') => {
+                if let Some(done) = word.take().filter(|w| !w.is_empty()) {
+                    seg.push((done, std::mem::take(&mut dynamic)));
+                }
+                dynamic = false;
+                if c != ' ' && c != '\t' && !seg.is_empty() {
+                    out.push(std::mem::take(&mut seg));
+                }
+            }
+            (None, c) => text.push(c),
+        }
+    }
+    if let Some(done) = word.filter(|w| !w.is_empty()) {
+        seg.push((done, dynamic));
+    }
+    out.push(seg);
+    out
+}
+
+// Do the words after a `tmux` word name an injecting command: the first non-option word, and
+// the one after each `;`? The control-mode flag (`-C`) reads commands from stdin, and a
+// command word with a `$` cannot be read, so both count.
+fn tmux_injection(rest: &[(String, bool)]) -> bool {
+    let mut i = 0;
+    while let Some((flag, _)) = rest
+        .get(i)
+        .filter(|(w, _)| w.len() > 1 && w.starts_with('-'))
+    {
+        i += 1;
+        for (at, f) in flag.char_indices().skip(1) {
+            if f == 'C' {
+                return true;
+            }
+            if "cfLST".contains(f) {
+                i += usize::from(at + 1 == flag.len());
+                break;
+            }
+        }
+    }
+    let mut command = true;
+    for (word, dynamic) in rest.iter().skip(i) {
+        if command && (*dynamic || tmux_injects(word)) {
+            return true;
+        }
+        command = word.ends_with(';');
+    }
+    false
+}
+
+// Does the command type into, or script, a terminal pane? Best effort on the text: a command
+// built behind a variable or a decoded string is not seen (see `GitSafetyPolicy`).
+fn pane_injection(command: &str, depth: u8) -> bool {
+    pane_segments(command).iter().any(|seg| {
+        let named = |w: &str, name: &str| shell_basename(w).eq_ignore_ascii_case(name);
+        let runs_text = seg.iter().any(|(w, _)| {
+            shell_word(w)
+                || agent_launcher(shell_basename(w))
+                || ["ssh", "eval", "su", "watch"].iter().any(|n| named(w, n))
+        });
+        (0..seg.len()).any(|i| {
+            let (w, _) = &seg[i];
+            (named(w, "tmux") && tmux_injection(&seg[i + 1..]))
+                || PANE_TYPERS
+                    .iter()
+                    .any(|&(p, sub)| named(w, p) && seg[i + 1..].iter().any(|(s, _)| s == sub))
+                || (runs_text
+                    && depth < 4
+                    && w.contains(char::is_whitespace)
+                    && pane_injection(w, depth + 1))
+        })
+    })
 }
 
 #[derive(Default)]
@@ -5221,6 +5385,118 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    fn pane_verdict(command: &str, tool: &str) -> Option<String> {
+        match GitSafetyPolicy.check(tool, &serde_json::json!({ "command": command }), None) {
+            PolicyDecision::Allow => None,
+            PolicyDecision::Deny { policy_id, .. } => Some(policy_id),
+            other => panic!("{command:?}: unexpected {other:?}"),
+        }
+    }
+
+    /// chela#28: model-run bash cannot type into or script a pane, whatever the target.
+    #[test]
+    fn pane_injection_shapes_are_refused() {
+        let refused = [
+            "tmux send-keys -t 0 'ls' Enter",
+            "tmux send-keys -t other:1.2 x",
+            "tmux send ls Enter",
+            "tmux send-k -t %3 x",
+            "/usr/bin/tmux send-keys x",
+            "TMUX_TMPDIR=/x tmux -L sock send-keys x",
+            "tmux -2 -S /tmp/s send-keys x",
+            "tmux -f/dev/null send-keys x",
+            "tmux 'send-keys' x",
+            "tmux \"send-keys\" x",
+            "env FOO=1 tmux send-keys x",
+            "cd /tmp && tmux send-keys x",
+            "echo hi | tmux load-buffer - && tmux paste-buffer -t 0",
+            "tmux loadb f",
+            "tmux pasteb -t 0",
+            "tmux set-buffer 'rm -rf x'; tmux paste-buffer",
+            "tmux setb x",
+            "tmux new-window \\; send-keys x",
+            "tmux new-window ';' send-keys x",
+            "tmux send-prefix",
+            "tmux run-shell 'tmux send-keys x'",
+            "tmux respawn-pane -k 'cmd'",
+            "tmux if-shell true 'send-keys x'",
+            "tmux source-file /tmp/x.conf",
+            "tmux bind-key x send-keys y",
+            "tmux -C attach",
+            "tmux -CC attach",
+            "tmux $SUB -t 0 x",
+            "bash -c 'tmux send-keys x'",
+            "sh -c \"tmux paste-buffer\"",
+            "ssh host 'tmux send-keys x'",
+            "echo $(tmux send-keys x)",
+            "xargs -n1 tmux send-keys",
+            "screen -S s -X stuff 'ls'",
+            "wezterm cli send-text x",
+            "kitty @ send-text x",
+            "zellij action write-chars x",
+        ];
+        let mut failures = Vec::new();
+        for tool in super::COMMAND_TOOLS {
+            for command in refused {
+                if pane_verdict(command, tool).as_deref() != Some("git-safety.pane-injection") {
+                    failures.push(format!("{tool} {command:?} was not refused"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn pane_reads_and_other_tmux_use_stay_allowed() {
+        let allowed = [
+            "tmux",
+            "tmux attach",
+            "tmux ls",
+            "tmux list-sessions",
+            "tmux capture-pane -p -t 0",
+            "tmux capture-pane -p -t send-keys",
+            "tmux display-message -p '#{pane_id}'",
+            "tmux rename-window send",
+            "tmux set -g mouse on",
+            "tmux set-option -g status off",
+            "tmux new-session -d -s work",
+            "tmux select-pane -t 1",
+            "tmux kill-session -t work",
+            "tmux -V",
+            "tmux b x", // ambiguous prefix (bind-key, break-pane): tmux itself refuses it
+            "tmux -L \"$SOCK\" ls",
+            "command -v tmux",
+            "which tmux",
+            "git commit -m 'document tmux send-keys policy'",
+            "grep -rn 'tmux send-keys' docs/",
+            "echo send-keys | tee notes.txt",
+            "bash -c 'git commit -m \"tmux send-keys\"'",
+            "screen -ls",
+            "cargo test",
+        ];
+        let mut failures = Vec::new();
+        for tool in super::COMMAND_TOOLS {
+            for command in allowed {
+                if let Some(id) = pane_verdict(command, tool) {
+                    failures.push(format!("{tool} {command:?} refused as {id}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn pane_refusal_names_a_recovery_and_not_the_command() {
+        let command = "tmux send-keys -t 0 'SECRET_PAYLOAD_XYZ' Enter";
+        let PolicyDecision::Deny { reason, .. } =
+            GitSafetyPolicy.check("bash", &serde_json::json!({ "command": command }), None)
+        else {
+            panic!("not refused");
+        };
+        assert!(reason.contains("Recovery"), "{reason}");
+        assert!(!reason.contains("SECRET_PAYLOAD_XYZ"), "{reason}");
     }
 
     #[test]
