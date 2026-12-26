@@ -117,7 +117,7 @@ pub fn session_cache_key_for(label: &str) -> &'static str {
         Ok(key) => key,
         Err(e) => {
             let _ = writeln!(
-                std::io::stderr(),
+                chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                 "[{label}] warning: /dev/urandom unavailable ({e}); \
                  prompt cache key uses a weaker fallback"
             );
@@ -368,7 +368,11 @@ impl ResponsesApiClient {
         use futures_util::StreamExt;
         while let Some(result) = stream.next().await {
             let bytes = result.map_err(|error| {
-                report_dropped_warnings_for(&events, &mut std::io::stderr(), self.flavor.label());
+                report_dropped_warnings_for(
+                    &events,
+                    &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+                    self.flavor.label(),
+                );
                 ApiError::Http(error)
             })?;
             buffer.extend_from_slice(&bytes);
@@ -399,7 +403,11 @@ impl ResponsesApiClient {
         events.push(AssistantEvent::MessageStop);
 
         if let Some(reason) = stream_error {
-            report_dropped_warnings_for(&events, &mut std::io::stderr(), self.flavor.label());
+            report_dropped_warnings_for(
+                &events,
+                &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+                self.flavor.label(),
+            );
             return Err(ApiError::Api {
                 status: reqwest::StatusCode::BAD_GATEWAY,
                 error_type: Some("responses_stream_error".to_string()),
@@ -783,7 +791,7 @@ fn parse_sse_frame_for(
         tool_calls,
         completed,
         stream_error,
-        &mut std::io::stderr(),
+        &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
         label,
     );
 }

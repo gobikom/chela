@@ -51,7 +51,8 @@ use sha2::{Digest, Sha256};
 macro_rules! elog {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), $($arg)*);
+        let _ = writeln!(
+    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()), $($arg)*);
     }};
 }
 
@@ -316,7 +317,7 @@ fn select_mcp_servers(
     if let Some(list) = allowlist {
         for name in list {
             if !all.contains_key(name) {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[chela] WARNING: --mcp names '{name}' but no server with that name is configured"
                 );
             }
@@ -333,7 +334,7 @@ fn select_mcp_servers(
             .collect();
         skipped.sort_unstable();
         if !skipped.is_empty() {
-            eprintln!("[mcp] skipped (autoload=false): {}", skipped.join(", "));
+            chela_transport::feprintln!("[mcp] skipped (autoload=false): {}", skipped.join(", "));
         }
         all.iter()
             .filter(|(_, entry)| entry.autoload)
@@ -363,7 +364,7 @@ fn process_mcp_servers(
     skipped.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     if !skipped.is_empty() {
         let names: Vec<&str> = skipped.iter().map(|(name, _)| name.as_str()).collect();
-        eprintln!(
+        chela_transport::feprintln!(
             "[mcp] child: skipped (no allow_in_children): {}",
             names.join(", ")
         );
@@ -386,7 +387,7 @@ fn close_inherited_fds() {
             // chela#832 review (Important, silent-failure-hunter): this is the
             // ONLY signal an operator gets that AC-B4 did not run — a process
             // started with every fd it inherited still open.
-            eprintln!("chela: close_inherited_fds: /proc/self/fd unreadable ({error}); inherited fds are NOT closed");
+            chela_transport::feprintln!("chela: close_inherited_fds: /proc/self/fd unreadable ({error}); inherited fds are NOT closed");
             return;
         }
     };
@@ -478,13 +479,15 @@ fn run_main() -> ProcessExitCode {
     close_inherited_fds();
     #[cfg(target_os = "macos")]
     if let Err(error) = close_inherited_fds() {
-        eprintln!("chela: cannot list open fds ({error}); refusing to run with inherited fds open");
+        chela_transport::feprintln!(
+            "chela: cannot list open fds ({error}); refusing to run with inherited fds open"
+        );
         return exit(ExitCode::Internal);
     }
     // chela#1008: a macOS subagent dies with its parent (no PR_SET_PDEATHSIG there).
     #[cfg(target_os = "macos")]
     if let Err(message) = chela_tools::subagent::watch_parent_from_env() {
-        eprintln!("chela: subagent parent watch: {message}");
+        chela_transport::feprintln!("chela: subagent parent watch: {message}");
         return exit(ExitCode::Internal);
     }
     let args = terminal_ux::launch_args();
@@ -534,27 +537,27 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         Ok(Cli::Help) => {
             // Append only to explicit help so legacy parse-error stderr stays byte-identical.
             if std::io::stdout().is_terminal() {
-                print!("{}", terminal_ux::short_help());
+                chela_transport::fprint!("{}", terminal_ux::short_help());
             } else {
-                print!("{}", terminal_ux::full_help(USAGE, LOGIN_JSON_HELP));
+                chela_transport::fprint!("{}", terminal_ux::full_help(USAGE, LOGIN_JSON_HELP));
             }
             ProcessExitCode::SUCCESS
         }
         Ok(Cli::HelpTopic(topic)) => {
             match terminal_ux::help_topic(topic.as_deref(), USAGE, LOGIN_JSON_HELP) {
                 Ok(text) => {
-                    print!("{text}");
+                    chela_transport::fprint!("{text}");
                     ProcessExitCode::SUCCESS
                 }
                 Err(line) => {
-                    eprintln!("chela: {line}");
+                    chela_transport::feprintln!("chela: {line}");
                     exit(ExitCode::PolicyBlock)
                 }
             }
         }
         Ok(Cli::Doctor) => status_exit(run_doctor()),
         Ok(Cli::Version) => {
-            println!("chela {}", chela_policy::BUILD_VERSION);
+            chela_transport::fprintln!("chela {}", chela_policy::BUILD_VERSION);
             ProcessExitCode::SUCCESS
         }
         Ok(Cli::Login) => match run_login_command() {
@@ -697,14 +700,14 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                     .strip_prefix("chela orchestrate: ")
                     .is_some_and(|rest| rest.starts_with(supervisor_cli::BIN_REFUSED))
             {
-                eprintln!("chela: {}", bin_refusal(&message));
+                chela_transport::feprintln!("chela: {}", bin_refusal(&message));
                 return exit(ExitCode::PolicyBlock);
             }
             if args.first().is_some_and(|arg| arg == "orchestrate")
                 || (args.first().is_some_and(|arg| arg == "supervisor")
                     && message.starts_with("chela supervisor: queue prefix "))
             {
-                eprintln!("{}", bin_refusal(&message));
+                chela_transport::feprintln!("{}", bin_refusal(&message));
                 return exit(ExitCode::PolicyBlock);
             }
             if args.first().is_some_and(|arg| arg == "supervisor")
@@ -720,7 +723,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 ) || message.starts_with(supervisor_cli::BIN_REFUSED))
             {
                 // Fixed text per reason; the trust refusals carry the operator-given path.
-                eprintln!(
+                chela_transport::feprintln!(
                     "chela supervisor: exec-claude refused: {}",
                     bin_refusal(&message)
                 );
@@ -736,7 +739,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                     && args.iter().any(|arg| arg == "--json"))
             {
                 // Status parsing never starts a session or opens an event log.
-                eprintln!("chela: {message}");
+                chela_transport::feprintln!("chela: {message}");
                 return exit(ExitCode::PolicyBlock);
             }
             if let Some((life, format)) = recovery.armed.get() {
@@ -762,10 +765,10 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 // logs/ under CHELA_EVENT_LOG=1. The secrets warning names this command (#158 87.L2).
                 let mut note = Vec::new();
                 let redactor = sessions::load_session_redactor(user, &mut note);
-                eprint!("{}", String::from_utf8_lossy(&note));
+                chela_transport::feprint!("{}", String::from_utf8_lossy(&note));
                 let message = redactor.one_line_safe(&message);
-                eprintln!("chela: {message}\n");
-                eprint!("{USAGE}");
+                eprintln!("chela: {}\n", chela_transport::scrub::final_mask(&message));
+                chela_transport::feprint!("{USAGE}");
                 // chela#43 P4-w (plan b8): a bad supervisor flag is a usage error, exit 2.
                 let code = if user == sessions::SecretsUser::Supervisor {
                     ExitCode::PolicyBlock
@@ -805,13 +808,13 @@ fn unsupported_mode_message(mode: &str) -> String {
 /// work done. Never an emulation (chela#1178 T4).
 #[cfg(not(unix))]
 fn refuse_unsupported_mode(mode: &str) -> ProcessExitCode {
-    eprintln!("chela: {}", unsupported_mode_message(mode));
+    chela_transport::feprintln!("chela: {}", unsupported_mode_message(mode));
     exit(ExitCode::PolicyBlock)
 }
 
 fn usage_failure(message: &str, stream_json: bool) -> ProcessExitCode {
     // A terminal gets the reason, a suggestion and a pointer; a pipe gets the full help.
-    eprint!(
+    chela_transport::feprint!(
         "{}",
         terminal_ux::usage_report(message, USAGE, std::io::stderr().is_terminal())
     );
@@ -878,7 +881,10 @@ fn non_empty_env(key: &str) -> Option<String> {
 }
 
 fn warn_model_registry(message: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr(), "[chela] {message}");
+    let _ = writeln!(
+        chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+        "[chela] {message}"
+    );
 }
 
 /// `CHELA_MODEL_REGISTRY`, trimmed and non-empty (a test thread can pin it away, see `tests`).
@@ -2438,22 +2444,22 @@ fn run_store(cmd: StoreSubcommand) -> ExitCode {
             };
             match store.put_file(std::path::Path::new(&file), &opts) {
                 Ok(manifest) => {
-                    println!("{manifest}");
+                    chela_transport::fprintln!("{manifest}");
                     ExitCode::Clean
                 }
                 Err(e) => {
-                    eprintln!("chela store put: {e}");
+                    chela_transport::feprintln!("chela store put: {e}");
                     ExitCode::Internal
                 }
             }
         }
         StoreSubcommand::Peek { ref_id } => match store.peek(&ref_id) {
             Ok(manifest) => {
-                println!("{manifest}");
+                chela_transport::fprintln!("{manifest}");
                 ExitCode::Clean
             }
             Err(e) => {
-                eprintln!("chela store peek: {e}");
+                chela_transport::feprintln!("chela store peek: {e}");
                 ExitCode::Internal
             }
         },
@@ -2480,11 +2486,13 @@ fn run_store(cmd: StoreSubcommand) -> ExitCode {
             match store.load(&ref_id, range.as_ref()) {
                 Ok(data) => {
                     use std::io::Write;
-                    let _ = std::io::stdout().write_all(&data);
+                    // chela#512: stdout is a final write.
+                    let _ = chela_transport::scrub::FinalMaskWriter::new(std::io::stdout())
+                        .write_all(&data);
                     ExitCode::Clean
                 }
                 Err(e) => {
-                    eprintln!("chela store get: {e}");
+                    chela_transport::feprintln!("chela store get: {e}");
                     ExitCode::Internal
                 }
             }
@@ -2498,7 +2506,7 @@ fn run_store(cmd: StoreSubcommand) -> ExitCode {
             match store.list(&filter) {
                 Ok(manifests) => {
                     for m in &manifests {
-                        println!("{m}\n");
+                        chela_transport::fprintln!("{m}\n");
                     }
                     if manifests.is_empty() {
                         println!("(no refs)");
@@ -2506,7 +2514,7 @@ fn run_store(cmd: StoreSubcommand) -> ExitCode {
                     ExitCode::Clean
                 }
                 Err(e) => {
-                    eprintln!("chela store list: {e}");
+                    chela_transport::feprintln!("chela store list: {e}");
                     ExitCode::Internal
                 }
             }
@@ -2515,25 +2523,27 @@ fn run_store(cmd: StoreSubcommand) -> ExitCode {
             store.last_gc_force();
             match store.gc() {
                 Ok(stats) => {
-                    println!(
+                    chela_transport::fprintln!(
                         "GC: {} refs expired, {} blobs removed, {} bytes freed",
-                        stats.refs_expired, stats.blobs_removed, stats.bytes_freed
+                        stats.refs_expired,
+                        stats.blobs_removed,
+                        stats.bytes_freed
                     );
                     ExitCode::Clean
                 }
                 Err(e) => {
-                    eprintln!("chela store gc: {e}");
+                    chela_transport::feprintln!("chela store gc: {e}");
                     ExitCode::Internal
                 }
             }
         }
         StoreSubcommand::Delete { ref_id } => match store.delete_ref(&ref_id) {
             Ok(()) => {
-                println!("deleted ref {ref_id}");
+                chela_transport::fprintln!("deleted ref {ref_id}");
                 ExitCode::Clean
             }
             Err(e) => {
-                eprintln!("chela store delete: {e}");
+                chela_transport::feprintln!("chela store delete: {e}");
                 ExitCode::Internal
             }
         },
@@ -2542,7 +2552,7 @@ fn run_store(cmd: StoreSubcommand) -> ExitCode {
 
 fn run_login_command() -> Result<(), ExitCode> {
     let config = ChelaConfig::load().map_err(|error| {
-        eprintln!("chela: {error}");
+        chela_transport::feprintln!("chela: {error}");
         ExitCode::Internal
     })?;
     chela_providers::run_login(config.oauth()).map_err(|error| {
@@ -2554,7 +2564,7 @@ fn run_login_command() -> Result<(), ExitCode> {
         // `LoginError::Exchange` carries `ApiError`'s Display, which renders the raw response
         // body, and it was printed verbatim. Sanitising the rendered string here makes the
         // property hold for every variant, including any added later.
-        eprintln!(
+        chela_transport::feprintln!(
             "chela: login failed: {}",
             chela_providers::sanitize_for_terminal(&error.to_string())
         );
@@ -2570,27 +2580,27 @@ fn run_login_command() -> Result<(), ExitCode> {
 /// Codex CLI's store is never written.
 fn run_login_codex_command() -> Result<(), ExitCode> {
     let runtime = tokio::runtime::Runtime::new().map_err(|error| {
-        eprintln!("chela: {error}");
+        chela_transport::feprintln!("chela: {error}");
         ExitCode::Internal
     })?;
 
     let (info, poll) = match runtime.block_on(chela_providers::login_codex::start_device_flow()) {
         Ok(pair) => pair,
         Err(error) => {
-            eprintln!(
+            chela_transport::feprintln!(
                 "chela: login codex failed: {}",
                 chela_providers::sanitize_for_terminal(&error.to_string())
             );
             return Err(ExitCode::ProviderAuth);
         }
     };
-    println!("Enter code {} at {}", info.user_code, info.verification_uri);
+    chela_transport::fprintln!("Enter code {} at {}", info.user_code, info.verification_uri);
     println!("Waiting for authorization...");
 
     let auth = match runtime.block_on(poll) {
         Ok(auth) => auth,
         Err(error) => {
-            eprintln!(
+            chela_transport::feprintln!(
                 "chela: login codex failed: {}",
                 chela_providers::sanitize_for_terminal(&error.to_string())
             );
@@ -2603,7 +2613,7 @@ fn run_login_codex_command() -> Result<(), ExitCode> {
     chela_providers::codex_auth::flush_pending_warnings_to_stderr();
     chela_providers::codex_auth_store::save_login_for_profile("default", &auth).map_err(
         |error| {
-            eprintln!("chela: could not save codex auth: {error}");
+            chela_transport::feprintln!("chela: could not save codex auth: {error}");
             ExitCode::Internal
         },
     )?;
@@ -2616,11 +2626,11 @@ fn run_login_codex_command() -> Result<(), ExitCode> {
 /// saved under `$CHELA_HOME/grok-auth/default.json`.
 fn run_login_grok_command() -> Result<(), ExitCode> {
     let runtime = tokio::runtime::Runtime::new().map_err(|error| {
-        eprintln!("chela: {error}");
+        chela_transport::feprintln!("chela: {error}");
         ExitCode::Internal
     })?;
     let failed = |error: chela_providers::ApiError| {
-        eprintln!(
+        chela_transport::feprintln!(
             "chela: login grok failed: {}",
             chela_providers::sanitize_for_terminal(&error.to_string())
         );
@@ -2637,7 +2647,7 @@ fn run_login_grok_command() -> Result<(), ExitCode> {
         );
         return Err(ExitCode::ProviderAuth);
     };
-    println!("{}", grok_device_prompt(&info.user_code, &uri));
+    chela_transport::fprintln!("{}", grok_device_prompt(&info.user_code, &uri));
     println!("Waiting for authorization...");
     let auth = runtime.block_on(poll).map_err(failed)?;
 
@@ -2649,7 +2659,7 @@ fn run_login_grok_command() -> Result<(), ExitCode> {
         &auth,
     )
     .map_err(|error| {
-        eprintln!(
+        chela_transport::feprintln!(
             "chela: Grok login succeeded but the token was not stored: {} — fix the $CHELA_HOME \
              directory permissions and run `chela login grok` again",
             chela_providers::sanitize_for_terminal(&error.to_string())
@@ -2701,7 +2711,7 @@ fn status_exit(code: i32) -> ProcessExitCode {
 
 fn write_status_json(value: &serde_json::Value) -> i32 {
     use std::io::Write as _;
-    let mut out = std::io::stdout().lock();
+    let mut out = chela_transport::scrub::FinalMaskWriter::new(std::io::stdout().lock());
     if serde_json::to_writer(&mut out, value).is_err()
         || writeln!(out).is_err()
         || out.flush().is_err()
@@ -2767,10 +2777,10 @@ fn run_models_status(json: bool, model: Option<String>, fallbacks: Vec<String>) 
                 .collect();
             groups.push(serde_json::json!({"provider": label, "models": rows}));
         } else {
-            println!("{label}:");
+            chela_transport::fprintln!("{label}:");
             for id in items {
                 let tag = if *id == active { " [active]" } else { "" };
-                println!("  {}{tag}", chela_transport::scrub::scrub_one_line(id));
+                chela_transport::fprintln!("  {}{tag}", chela_transport::scrub::scrub_one_line(id));
             }
         }
     }
@@ -2896,7 +2906,7 @@ fn run_doctor() -> i32 {
         provider,
         terminal_ux::sibling_tui().is_some(),
     );
-    print!("{text}");
+    chela_transport::fprint!("{text}");
     i32::from(!ready)
 }
 
@@ -2926,7 +2936,7 @@ fn run_auth_status(json: bool) -> i32 {
             Some(false) => "signed out",
             None => "unknown",
         };
-        println!("{}: {} ({})", row.provider, status, row.source);
+        chela_transport::fprintln!("{}: {} ({})", row.provider, status, row.source);
     }
     0
 }
@@ -2985,7 +2995,7 @@ fn run_usage_grok_command() -> Result<(), ExitCode> {
         .enable_all()
         .build()
         .map_err(|error| {
-            eprintln!("chela: {error}");
+            chela_transport::feprintln!("chela: {error}");
             ExitCode::Internal
         })?;
     usage_grok_exit(runtime.block_on(chela_providers::grok_usage::fetch_report()))
@@ -2994,10 +3004,10 @@ fn run_usage_grok_command() -> Result<(), ExitCode> {
 #[rustfmt::skip] // one line: LOC budget
 fn usage_grok_exit(result: Result<String, chela_providers::grok_usage::GrokUsageError>) -> Result<(), ExitCode> {
     match result {
-        Ok(text) => { println!("{text}"); Ok(()) }
+        Ok(text) => { chela_transport::fprintln!("{text}"); Ok(()) }
         // No usable fields stays that sentence, on stdout, with a failed status.
-        Err(error) if error.to_string() == chela_providers::grok_usage::EMPTY_REPORT => { println!("{error}"); Err(ExitCode::TaskFailed) }
-        Err(error) => { eprintln!("chela: {error}"); Err(match error { chela_providers::grok_usage::GrokUsageError::Auth(_) => ExitCode::ProviderAuth, chela_providers::grok_usage::GrokUsageError::Failed(_) | chela_providers::grok_usage::GrokUsageError::Parse(_) => ExitCode::TaskFailed }) }
+        Err(error) if error.to_string() == chela_providers::grok_usage::EMPTY_REPORT => { chela_transport::fprintln!("{error}"); Err(ExitCode::TaskFailed) }
+        Err(error) => { chela_transport::feprintln!("chela: {error}"); Err(match error { chela_providers::grok_usage::GrokUsageError::Auth(_) => ExitCode::ProviderAuth, chela_providers::grok_usage::GrokUsageError::Failed(_) | chela_providers::grok_usage::GrokUsageError::Parse(_) => ExitCode::TaskFailed }) }
     }
 }
 
@@ -3006,7 +3016,7 @@ fn run_usage_budget_command() -> Result<(), ExitCode> {
     let Some(ledger) = ChelaConfig::load()
         .and_then(|config| config.paid_budget_ledger())
         .map_err(|error| {
-            eprintln!("chela: {error}");
+            chela_transport::feprintln!("chela: {error}");
             ExitCode::TaskFailed
         })?
     else {
@@ -3023,7 +3033,7 @@ fn run_usage_budget_command() -> Result<(), ExitCode> {
             ExitCode::TaskFailed
         })?;
     let snapshot = ledger.snapshot(now).map_err(|error| {
-        eprintln!(
+        chela_transport::feprintln!(
             "chela: could not read paid budget ledger {}: {error}",
             chela_providers::sanitize_for_terminal(&path.display().to_string())
         );
@@ -3033,12 +3043,12 @@ fn run_usage_budget_command() -> Result<(), ExitCode> {
         println!("no paid budget ledger yet");
         return Ok(());
     };
-    println!("period: {}", snapshot.period);
-    println!("cap: {}", format_usd(snapshot.cap.into()));
-    println!("settled: {}", format_usd(snapshot.settled));
-    println!("reserved_live: {}", format_usd(snapshot.reserved_live));
-    println!("remaining: {}", format_usd(snapshot.remaining.into()));
-    println!("warnings_emitted: {:?}", snapshot.warnings_emitted);
+    chela_transport::fprintln!("period: {}", snapshot.period);
+    chela_transport::fprintln!("cap: {}", format_usd(snapshot.cap.into()));
+    chela_transport::fprintln!("settled: {}", format_usd(snapshot.settled));
+    chela_transport::fprintln!("reserved_live: {}", format_usd(snapshot.reserved_live));
+    chela_transport::fprintln!("remaining: {}", format_usd(snapshot.remaining.into()));
+    chela_transport::fprintln!("warnings_emitted: {:?}", snapshot.warnings_emitted);
     Ok(())
 }
 
@@ -3470,6 +3480,7 @@ impl StreamObserver {
     fn warn_to(&mut self, out: &mut impl std::io::Write, message: &str) {
         let redacted = redacted_warning(&self.redactor, message);
         for line in provider_warning_fallback(&self.emitter, redacted) {
+            let line = chela_transport::scrub::final_mask(&line);
             if chela_kernel::compact::write_warning_best_effort(out, &format!("{line}\n")) {
                 self.emitter.note_delivery_failure();
             }
@@ -3686,12 +3697,15 @@ impl TurnObserver for StreamObserver {
             (_, _, Some(l)) => format!("═══ PHASE: {to} ({l}) ═══"),
             _ => format!("═══ PHASE: {to} ═══"),
         };
-        eprintln!("{banner}");
+        chela_transport::feprintln!("{banner}");
     }
     /// chela#957: a non-fatal provider diagnostic becomes a structured,
     /// non-fatal `error` event (stream-json NDJSON, or the log in text mode).
     fn on_provider_warning(&mut self, message: &str) {
-        self.warn_to(&mut std::io::stderr(), message);
+        self.warn_to(
+            &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+            message,
+        );
     }
     /// chela#1192 K4: a kernel advisory note is its own non-fatal `error` event, not tool output.
     fn on_kernel_note(&mut self, code: &str, message: &str) {
@@ -3744,7 +3758,7 @@ macro_rules! call_b_safe {
                 .copied()
                 .or_else(|| e.downcast_ref::<String>().map(String::as_str))
                 .unwrap_or("unknown panic");
-            eprintln!("[verbose] observer panicked: {msg}");
+            chela_transport::feprintln!("[verbose] observer panicked: {msg}");
         }
     }};
 }
@@ -4132,23 +4146,35 @@ impl TurnObserver for VerboseObserver {
     fn on_provider_warning(&mut self, _message: &str) {}
 
     fn on_turn_start(&mut self, turn: u32) {
-        eprintln!("{}", self.dim(&format!("[turn {turn}]")));
+        chela_transport::feprintln!("{}", self.dim(&format!("[turn {turn}]")));
     }
 
     fn on_assistant_text(&mut self, text: &str) {
         if let Some((prefix, body)) = self.text_line(text) {
-            eprintln!("{}{body}", self.dim(prefix));
+            eprintln!(
+                "{}{}",
+                self.dim(prefix),
+                chela_transport::scrub::final_mask(&body)
+            );
         }
     }
 
     fn on_tool_call(&mut self, _id: &str, name: &str, input: &str) {
         let (prefix, body) = self.tool_line(name, input);
-        eprintln!("{}{body}", self.dim(&prefix));
+        eprintln!(
+            "{}{}",
+            self.dim(&prefix),
+            chela_transport::scrub::final_mask(&body)
+        );
     }
 
     fn on_tool_result(&mut self, _id: &str, output: &str, is_error: bool) {
         let (tag, body) = self.result_line(output, is_error);
-        let line = format!("{}{body}", self.dim(tag));
+        let line = format!(
+            "{}{}",
+            self.dim(tag),
+            chela_transport::scrub::final_mask(&body)
+        );
         let mut out = self
             .out
             .lock()
@@ -4158,7 +4184,11 @@ impl TurnObserver for VerboseObserver {
 
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
         let (prefix, body) = self.blocked_line(policy_id, reason);
-        eprintln!("{}{body}", self.dim(&prefix));
+        eprintln!(
+            "{}{}",
+            self.dim(&prefix),
+            chela_transport::scrub::final_mask(&body)
+        );
     }
 
     fn on_policy_evaluated(
@@ -4170,32 +4200,33 @@ impl TurnObserver for VerboseObserver {
         _input_summary: Option<&str>,
     ) {
         let prefix = self.policy_evaluated_line(tool_name, verdict, policy_id);
-        eprintln!("{}", self.dim(&prefix));
+        chela_transport::feprintln!("{}", self.dim(&prefix));
     }
     fn on_compact(&mut self, before: usize, after: usize) {
-        eprintln!(
+        chela_transport::feprintln!(
             "{}",
             self.dim(&format!("[compact] {before} → {after} tokens"))
         );
     }
     fn on_verify_started(&mut self, attempt: u32) {
-        eprintln!("{}", self.dim(&format!("[verify] attempt {attempt}")));
+        chela_transport::feprintln!("{}", self.dim(&format!("[verify] attempt {attempt}")));
     }
     fn on_verify_result(&mut self, passed: bool, failures: &[String]) {
         if passed {
-            eprintln!("{}", self.dim("[verify] all checks passed"));
+            chela_transport::feprintln!("{}", self.dim("[verify] all checks passed"));
         } else {
-            eprintln!(
+            chela_transport::feprintln!(
                 "{}",
                 self.dim(&format!("[verify] {} check(s) failed", failures.len()))
             );
         }
     }
     fn on_verify_skip(&mut self, reason: &str) {
-        eprintln!("{}", self.dim(&format!("[verify:skip] {reason}")));
+        let reason = chela_transport::scrub::final_mask(reason);
+        chela_transport::feprintln!("{}", self.dim(&format!("[verify:skip] {reason}")));
     }
     fn on_verify_max_attempts(&mut self, current: u32, max: u32) {
-        eprintln!(
+        chela_transport::feprintln!(
             "{}",
             self.dim(&format!(
                 "[verify] max attempts reached ({current}/{max}) — accepting done"
@@ -4204,7 +4235,11 @@ impl TurnObserver for VerboseObserver {
     }
     fn on_verify_command(&mut self, command: &str) {
         let (prefix, display) = self.verify_command_line(command);
-        eprintln!("{}{display}", self.dim(prefix));
+        eprintln!(
+            "{}{}",
+            self.dim(prefix),
+            chela_transport::scrub::final_mask(&display)
+        );
     }
 }
 
@@ -4354,6 +4389,7 @@ impl TextObserver {
     /// delivery failure on the renderer, not silence.
     fn warn_to(&mut self, out: &mut impl std::io::Write, message: &str) {
         let line = format!("{}\n", self.provider_warning_text(message));
+        let line = chela_transport::scrub::final_mask(&line);
         if chela_kernel::compact::write_warning_best_effort(out, &line) {
             lock_renderer(&self.renderer).note_delivery_failure();
         }
@@ -4485,26 +4521,37 @@ impl TurnObserver for TextObserver {
     /// chela#957: text mode's emitter is log-only, so the warning also gets
     /// a best-effort stderr line here.
     fn on_provider_warning(&mut self, message: &str) {
-        self.warn_to(&mut std::io::stderr(), message);
+        self.warn_to(
+            &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+            message,
+        );
     }
     fn on_verify_started(&mut self, attempt: u32) {
-        eprintln!("[verify] starting verification (attempt {attempt})");
+        chela_transport::feprintln!("[verify] starting verification (attempt {attempt})");
     }
     fn on_verify_result(&mut self, passed: bool, failures: &[String]) {
         if passed {
             eprintln!("[verify] all checks passed");
         } else {
-            eprintln!("[verify] {} check(s) failed", failures.len());
+            chela_transport::feprintln!("[verify] {} check(s) failed", failures.len());
         }
     }
     fn on_verify_skip(&mut self, reason: &str) {
-        eprintln!("[verify] skipped: {reason}");
+        eprintln!(
+            "[verify] skipped: {}",
+            chela_transport::scrub::final_mask(reason)
+        );
     }
     fn on_verify_max_attempts(&mut self, current: u32, max: u32) {
-        eprintln!("[verify] max attempts reached ({current}/{max}) — accepting done");
+        chela_transport::feprintln!(
+            "[verify] max attempts reached ({current}/{max}) — accepting done"
+        );
     }
     fn on_verify_command(&mut self, command: &str) {
-        eprintln!("[verify] running: {command}");
+        eprintln!(
+            "[verify] running: {}",
+            chela_transport::scrub::final_mask(command)
+        );
     }
     fn on_turn_retry(&mut self, attempt: u32, max: u32, reason: &str, backoff_secs: f64) {
         let reason = self.redactor.one_line_safe(reason);
@@ -4800,7 +4847,7 @@ fn build_subagent_context(
     let ceiling = match ceiling.admit(&chela_kernel::capability::Request::default()) {
         Ok(_) => ceiling,
         Err(v @ (V::BudgetExhausted | V::Budget(_))) => {
-            eprintln!("[agents] note: {v} at startup (raise task_budget_usd or end the task); the agent tool stays available");
+            chela_transport::feprintln!("[agents] note: {v} at startup (raise task_budget_usd or end the task); the agent tool stays available");
             ceiling
         }
         Err(v) => return Err(SubagentContextError::Refused(v)),
@@ -4893,7 +4940,10 @@ struct ResolvedConfinement {
 }
 
 fn startup_warning(redactor: &chela_context::redactor::SecretRedactor, warning: &str) {
-    eprintln!("{}", redactor.one_line_safe(warning));
+    eprintln!(
+        "{}",
+        chela_transport::scrub::final_mask(&redactor.one_line_safe(warning))
+    );
 }
 
 #[rustfmt::skip] // compact: chela crate LOC budget
@@ -5087,7 +5137,7 @@ fn task_budget_warning_once(
 fn warn_task_budget_unenforced(config: &chela_kernel::ChelaConfig, has_guard: bool) {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if let Some(line) = task_budget_warning_once(config, has_guard, &WARNED) {
-        eprintln!("{line}");
+        chela_transport::feprintln!("{line}");
     }
 }
 
@@ -6761,7 +6811,7 @@ fn build_runtime_with_emitter(
                 if let Some(warning) =
                     chela_tools::fallback_client::subscription_token_warning(&auth)
                 {
-                    eprintln!("{warning}");
+                    chela_transport::feprintln!("{warning}");
                 }
                 auth
             }
@@ -6780,7 +6830,7 @@ fn build_runtime_with_emitter(
         }
     } else {
         if options.auth == Some(AuthChoice::Subscription) {
-            eprintln!(
+            chela_transport::feprintln!(
                 "[auth] --auth subscription applies to Anthropic models only — {model} keeps its own \
                  credential; Anthropic --fallback candidates still use the stored token (chela#473)"
             );
@@ -6811,9 +6861,13 @@ fn build_runtime_with_emitter(
         match SessionStore::list(&store_path, Some(&cwd.to_string_lossy())) {
             Ok(rows) => {
                 for row in rows {
-                    println!(
+                    chela_transport::fprintln!(
                         "{}	{}	{}	{}	tasks={}",
-                        row.id, row.updated_at, row.model, row.status, row.task_count
+                        row.id,
+                        row.updated_at,
+                        row.model,
+                        row.status,
+                        row.task_count
                     );
                 }
                 return Err(ExitCode::Clean);
@@ -6906,7 +6960,7 @@ fn build_runtime_with_emitter(
     // chela#347 (AC11) / chela#625: see resolve_tools.
     if !is_agent_model && !skill_registry.is_empty() {
         let names = skill_registry.skill_names().join(", ");
-        eprintln!(
+        chela_transport::feprintln!(
             "{}",
             skills_stderr_line(&secret_redactor, &skill_registry.skill_names())
         );
@@ -6917,7 +6971,7 @@ fn build_runtime_with_emitter(
         ));
     } else if !is_agent_model {
         // chela#347: nothing on disk — the built-ins are the whole surface.
-        eprintln!(
+        chela_transport::feprintln!(
             "[skills] no filesystem skills; built-in fallback active: {}",
             chela_kernel::BUILTIN_NAMES.join(", ")
         );
@@ -6939,10 +6993,10 @@ fn build_runtime_with_emitter(
     let (sections, notice) = with_spawn_policy(system_prompt, agent_tool_offered);
     system_prompt = sections;
     if let Some(notice) = notice {
-        eprintln!("{notice}");
+        chela_transport::feprintln!("{notice}");
     }
     for (path, why) in agent_registry.errors() {
-        eprintln!("[agents] {} did not load: {why}", path.display());
+        chela_transport::feprintln!("[agents] {} did not load: {why}", path.display());
     }
     allowed.extend(proactive_tool_names(options.proactive));
     // chela#43 P2-c2b (I5-child-mail): a child launched with its parent's session mails it.
@@ -6965,7 +7019,7 @@ fn build_runtime_with_emitter(
                 // chela#162 (r544 L3): the tool exists; this process just has no route.
                 // A child's stderr is not shown, so only a non-subagent launch says so.
                 if !subagent {
-                    eprintln!(
+                    chela_transport::feprintln!(
                         "[policy] WARNING: tool_tiers lists `{MSG_SEND_TOOL}` but this process \
                          has no mail route (only a parent offering `agent` or a subagent \
                          granted `{MSG_SEND_TOOL}` uses it); the tier is unused here."
@@ -6973,7 +7027,7 @@ fn build_runtime_with_emitter(
                 }
                 continue;
             }
-            eprintln!(
+            chela_transport::feprintln!(
                 "[policy] WARNING: tool_tiers lists `{tool_name}` but no built-in tool \
                  with that name exists — the tier will never match. Check for typos."
             );
@@ -6982,7 +7036,7 @@ fn build_runtime_with_emitter(
 
     let mail_tier = config.tool_tiers().get(MSG_SEND_TOOL).copied();
     if let Some(w) = msg_send_tier_warning(agent_tool_offered, mail_tier, config.default_tier()) {
-        eprintln!("{w}");
+        chela_transport::feprintln!("{w}");
     }
 
     // MCP server startup
@@ -7011,7 +7065,7 @@ fn build_runtime_with_emitter(
                     allowed.insert(def.name.clone());
                 }
                 let mode = if is_agent_model { "bridge" } else { "direct" };
-                eprintln!(
+                chela_transport::feprintln!(
                     "[mcp] connected to {n_servers} servers, {n_tools} tools discovered (mode: {mode})"
                 );
                 (Some((registry, rt)), tools)
@@ -7034,7 +7088,7 @@ fn build_runtime_with_emitter(
     // (else they would leak into a restricted child). `agent` is never kept.
     if let Some(wanted) = &options.tools {
         narrow_child_tools(&mut allowed, wanted);
-        eprintln!(
+        chela_transport::feprintln!(
             "[tools] restricted to: {}",
             allowed.iter().cloned().collect::<Vec<_>>().join(", ")
         );
@@ -7042,10 +7096,10 @@ fn build_runtime_with_emitter(
     let loaded_secrets = match loaded_secrets_result {
         Ok(loaded) => {
             for warning in &loaded.warnings {
-                eprintln!("[chela] {warning}");
+                chela_transport::feprintln!("[chela] {warning}");
             }
             if !loaded.env_vars.is_empty() {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[chela] secret isolation active: {} env var(s) loaded, {} secret dir(s)",
                     loaded.env_vars.len(),
                     loaded.secret_dirs.len(),
@@ -7054,7 +7108,7 @@ fn build_runtime_with_emitter(
             Some(loaded)
         }
         Err(e) => {
-            eprintln!("{}", secret_config_warning(&e));
+            chela_transport::feprintln!("{}", secret_config_warning(&e));
             None
         }
     };
@@ -7105,7 +7159,7 @@ fn build_runtime_with_emitter(
         &confinement,
         sandbox_status.filesystem_active,
     ) {
-        eprintln!("{message}");
+        chela_transport::feprintln!("{message}");
     }
     let sandbox_note = match warning.as_ref().or(dropped.as_ref()) {
         Some(Event::Error { message, .. }) => Some(message.clone()),
@@ -7657,7 +7711,7 @@ fn build_runtime_with_emitter(
                 "--continue"
             };
             let msg = format!("{site} (session {}): {e} — aborting", store.session_id());
-            eprintln!("[chela] ERROR: {msg}");
+            chela_transport::feprintln!("[chela] ERROR: {msg}");
             return Err(fail(
                 &emitter,
                 ExitCode::PolicyBlock,
@@ -7680,7 +7734,7 @@ fn build_runtime_with_emitter(
         if resumed_session_store {
             match store.load_runtime_state() {
                 Ok(state) => {
-                    eprintln!(
+                    chela_transport::feprintln!(
                         "[chela] NOTE: resumed {} completed task(s); next task #{}",
                         state.completed_tasks.len(),
                         state.next_task_number
@@ -7709,7 +7763,7 @@ fn build_runtime_with_emitter(
                             ));
                         }
                     }
-                    eprintln!("[chela] WARNING: session load failed: {error} — starting fresh session (old session preserved on disk)");
+                    chela_transport::feprintln!("[chela] WARNING: session load failed: {error} — starting fresh session (old session preserved on disk)");
                     session_store = open_fresh_session_store(
                         &store_path,
                         &model_for_pricing,
@@ -7764,7 +7818,7 @@ fn build_runtime_with_emitter(
                 Ok(ctx) => executor.with_subagents(ctx),
                 Err(why) => {
                     if matches!(&why, SubagentContextError::OwnPath(_)) {
-                        eprintln!(
+                        chela_transport::feprintln!(
                             "[agents] agent tool unavailable: {}",
                             secret_redactor.one_line_safe(&why.to_string())
                         );
@@ -7774,7 +7828,7 @@ fn build_runtime_with_emitter(
                         } else {
                             "(fix the trusted paths, profile or sandbox and restart chela)"
                         };
-                        eprintln!("[agents] WARNING: agent tool unavailable, every spawn would be refused: {} {hint}", secret_redactor.one_line_safe(&why.to_string()));
+                        chela_transport::feprintln!("[agents] WARNING: agent tool unavailable, every spawn would be refused: {} {hint}", secret_redactor.one_line_safe(&why.to_string()));
                     }
                     // chela#512: no agent can be spawned, so none is listed.
                     start_facts.agents.clear();
@@ -7804,7 +7858,7 @@ fn build_runtime_with_emitter(
     .with_ledger_digest(effective_ledger_digest(
         config.ledger_digest(),
         hermetic,
-        &mut std::io::stderr(),
+        &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
     ))
     .with_max_iterations(config.loop_config().max_iterations)
     .with_max_retries(config.loop_config().max_retries)
@@ -7820,8 +7874,11 @@ fn build_runtime_with_emitter(
     .with_model_table(model_table.clone());
 
     // chela#43 P6-d d2: the ledger watch switch this run may use (hermetic forces it off).
-    let ledger_watch_mode =
-        effective_ledger_watch(config.ledger_watch(), hermetic, &mut std::io::stderr());
+    let ledger_watch_mode = effective_ledger_watch(
+        config.ledger_watch(),
+        hermetic,
+        &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+    );
 
     // chela#412 Phase 4: apply --recall override BEFORE memory connection.
     let effective_memory = if let Some(ref recall_name) = options.recall_server {
@@ -7832,7 +7889,9 @@ fn build_runtime_with_emitter(
             mc.servers.retain(|s| s.server == *recall_name);
             mc
         } else {
-            eprintln!("[chela] recall=skipped: '{recall_name}' not in memory_servers config");
+            chela_transport::feprintln!(
+                "[chela] recall=skipped: '{recall_name}' not in memory_servers config"
+            );
             config.memory().clone()
         }
     } else {
@@ -7874,7 +7933,7 @@ fn build_runtime_with_emitter(
             .copied()
             .collect();
         if !skipped_memory.is_empty() {
-            eprintln!(
+            chela_transport::feprintln!(
                 "[memory] skipped (autoload=false): {}",
                 skipped_memory.join(", ")
             );
@@ -7887,9 +7946,11 @@ fn build_runtime_with_emitter(
             for name in &admitted_names {
                 if !all_mcp_servers.contains_key(*name) {
                     if options.recall_server.as_deref() == Some(*name) {
-                        eprintln!("[chela] recall=skipped: '{name}' has no mcp_servers entry");
+                        chela_transport::feprintln!(
+                            "[chela] recall=skipped: '{name}' has no mcp_servers entry"
+                        );
                     } else {
-                        eprintln!(
+                        chela_transport::feprintln!(
                             "[memory] WARNING: memory server '{name}' not found in mcp_servers — \
                              check config.json for typos"
                         );
@@ -7916,14 +7977,16 @@ fn build_runtime_with_emitter(
             )) {
                 Ok(registry) => {
                     let n = registry.server_count();
-                    eprintln!("[memory] connected to {n} memory server(s)");
+                    chela_transport::feprintln!("[memory] connected to {n} memory server(s)");
                     runtime = runtime
                         .with_memory_mcp(registry)
                         .with_memory_runtime(memory_rt);
                 }
                 Err(e) => {
                     if options.recall_server.is_some() {
-                        eprintln!("[chela] recall=skipped: memory MCP failed to initialize: {e}");
+                        chela_transport::feprintln!(
+                            "[chela] recall=skipped: memory MCP failed to initialize: {e}"
+                        );
                     }
                     emitter.emit_lossy(&Event::Error {
                         code: "memory_mcp_init_failed".to_string(),
@@ -7983,7 +8046,9 @@ fn build_runtime_with_emitter(
         stream_observer,
         options.verbose,
         &secret_redactor,
-        Arc::new(Mutex::new(std::io::stderr())),
+        Arc::new(Mutex::new(chela_transport::scrub::FinalMaskWriter::new(
+            std::io::stderr(),
+        ))),
     );
     runtime = runtime.with_observer(observer);
     runtime = runtime.with_context_window(model_context_window);
@@ -8173,7 +8238,9 @@ fn validate_result_path(
                     "--result: parent directory changed between validation and pin: {e}"
                 ));
             }
-            eprintln!("[chela] WARNING: could not pin parent dir for TOCTOU guard: {e}");
+            chela_transport::feprintln!(
+                "[chela] WARNING: could not pin parent dir for TOCTOU guard: {e}"
+            );
             None
         }
     };
@@ -8214,12 +8281,12 @@ fn write_result_or_fail(
     #[cfg(unix)]
     if let Some(ref guard) = validated.parent_guard {
         if let Err(e) = guard.verify() {
-            eprintln!("[chela] ERROR: {e}");
+            chela_transport::feprintln!("[chela] ERROR: {e}");
             return Some(ExitCode::Internal);
         }
     }
     if let Err(e) = result.write_atomic(&validated.path) {
-        eprintln!(
+        chela_transport::feprintln!(
             "[chela] ERROR: could not write --result {}: {e}",
             validated.path.display()
         );
@@ -8243,7 +8310,7 @@ fn error_result(
     prompt: &str,
 ) -> Option<ExitCode> {
     use chela_context::worker_result::{NewResult, WorkerResult};
-    let Ok(cwd) = current_cwd_string().map_err(|line| eprintln!("{line}")) else {
+    let Ok(cwd) = current_cwd_string().map_err(|line| chela_transport::feprintln!("{line}")) else {
         return Some(ExitCode::Internal);
     };
     let r = WorkerResult::new_capped(NewResult {
@@ -8346,7 +8413,11 @@ fn diagnose_one_shot(kind: &str, error: &std::io::Error) {
 /// P-FINALIZE-NO-PANIC (A6.32): `eprintln!` panics when stderr is broken, so every
 /// proactive diagnostic writes through here and ignores the result.
 fn stderr_line(kind: &str, detail: &str) {
-    let _ = writeln!(std::io::stderr(), "{}", stderr_error_line(kind, detail));
+    let _ = writeln!(
+        chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+        "{}",
+        stderr_error_line(kind, detail)
+    );
 }
 
 /// P-ONE-SHOT-PANIC-BOUNDARY (A6.33, A6.34): `main`'s boundary covers this whole call.
@@ -8704,7 +8775,7 @@ fn run_one_shot_with_lifetime(
                     if let Some(ref expected_sha) = ctx.handoff_commit_sha {
                         if let Err(e) = handoff_head_check(expected_sha, std::env::current_dir()) {
                             let msg = format!("--continue {prior_id}: {e} — aborting");
-                            eprintln!("[chela] ERROR: {msg}");
+                            chela_transport::feprintln!("[chela] ERROR: {msg}");
                             return refuse(ExitCode::PolicyBlock, "head-check-failed", &msg);
                         }
                     }
@@ -8715,7 +8786,7 @@ fn run_one_shot_with_lifetime(
                         if let Err(m) = chain_depth_fresh_allowed(ctx.goal.is_some()) {
                             return refuse(ExitCode::PolicyBlock, "session-select-failed", &m);
                         }
-                        eprintln!(
+                        chela_transport::feprintln!(
                             "[chela] WARNING: chain depth {new_depth} exceeds max {} — running fresh",
                             migrate_config.max_chain_depth
                         );
@@ -8727,7 +8798,7 @@ fn run_one_shot_with_lifetime(
                             runtime.session_store_id().unwrap_or("unknown").to_string();
                         if let Err(e) = store.update_chain_info(&current_sid, prior_id, chain_depth)
                         {
-                            eprintln!(
+                            chela_transport::feprintln!(
                                 "[chela] WARNING: update_chain_info failed: {e} — chain depth not persisted"
                             );
                         }
@@ -8758,7 +8829,7 @@ fn run_one_shot_with_lifetime(
                                 return refuse(ExitCode::PolicyBlock, "goal-load-failed", &msg);
                             }
                         }
-                        eprintln!(
+                        chela_transport::feprintln!(
                             "[chela] continued from session {prior_id} (chain depth {chain_depth})"
                         );
                     }
@@ -8768,7 +8839,7 @@ fn run_one_shot_with_lifetime(
                     if let Err(m) = fresh_allowed("--continue <id>", proof) {
                         return refuse(ExitCode::PolicyBlock, "session-select-failed", &m);
                     }
-                    eprintln!(
+                    chela_transport::feprintln!(
                         "[chela] WARNING: could not load session {prior_id}: {e} — running fresh"
                     );
                 }
@@ -9085,17 +9156,21 @@ fn run_one_shot_with_lifetime(
                                 &summary_text,
                                 wip.sha.as_deref(),
                             ) {
-                                eprintln!("[chela] WARNING: mark_migrated failed: {e}");
+                                chela_transport::feprintln!(
+                                    "[chela] WARNING: mark_migrated failed: {e}"
+                                );
                             }
                         } else {
                             eprintln!("[chela] WARNING: migration decided but no session store — continuation will fail downstream");
                         }
                         if !chela_policy::process_registry::process_tree_supervision_supported() {
                             if let Some(e) = &wip.error {
-                                eprintln!("[chela] WARNING: no WIP checkpoint: {e}");
+                                chela_transport::feprintln!(
+                                    "[chela] WARNING: no WIP checkpoint: {e}"
+                                );
                             }
                         }
-                        eprintln!(
+                        chela_transport::feprintln!(
                                 "[chela] context exhausted — migrating (chain depth {chain_depth}, wip_sha={:?})",
                                 wip.sha
                             );
@@ -9112,7 +9187,7 @@ fn run_one_shot_with_lifetime(
                         )
                     }
                     chela_orchestrate::migrate::MigrateDecision::DepthExceeded => {
-                        eprintln!(
+                        chela_transport::feprintln!(
                                 "[chela] context exhausted — chain depth exceeded (depth {chain_depth})"
                             );
                         let code = if emitter.delivery_failed() || text_failed {
@@ -9123,7 +9198,9 @@ fn run_one_shot_with_lifetime(
                         (code, status_for(summary.ended), stop_reason, code.code())
                     }
                     chela_orchestrate::migrate::MigrateDecision::Blocked(reason) => {
-                        eprintln!("[chela] context exhausted — blocked: {reason}");
+                        chela_transport::feprintln!(
+                            "[chela] context exhausted — blocked: {reason}"
+                        );
                         let code = if emitter.delivery_failed() || text_failed {
                             ExitCode::Internal
                         } else {
@@ -9203,14 +9280,16 @@ fn run_one_shot_with_lifetime(
                 if let Some(path) = std::env::var_os("CHELA_SUBAGENT_FULL_TEXT") {
                     if let Some(text) = &report {
                         if let Err(e) = std::fs::write(&path, text) {
-                            eprintln!(
+                            chela_transport::feprintln!(
                                 "[chela] WARNING: subagent full-text not saved to {}: {e}",
                                 path.display()
                             );
                         }
                     }
                 }
-                let Ok(cwd_now) = current_cwd_string().map_err(|line| eprintln!("{line}")) else {
+                let Ok(cwd_now) =
+                    current_cwd_string().map_err(|line| chela_transport::feprintln!("{line}"))
+                else {
                     return ExitCode::Internal;
                 };
                 let mut result = WorkerResult::new_capped(NewResult {
@@ -9221,7 +9300,7 @@ fn run_one_shot_with_lifetime(
                         .done_summary()
                         .or_else(|| summary.last_assistant_text(SUMMARY_MAX))
                         .unwrap_or_else(|| {
-                            eprintln!(
+                            chela_transport::feprintln!(
                                 "[chela] WARNING: no summary extractable from turn (ended={:?})",
                                 summary.ended
                             );
@@ -9246,13 +9325,13 @@ fn run_one_shot_with_lifetime(
                 let json = match result.to_json_string() {
                     Ok(j) => j,
                     Err(e) => {
-                        eprintln!("[chela] ERROR: result serialization: {e}");
+                        chela_transport::feprintln!("[chela] ERROR: result serialization: {e}");
                         return ExitCode::Internal;
                     }
                 };
                 let save = runtime.save_current_task_result_json(&json);
                 if let Err(e) = &save {
-                    eprintln!("[chela] WARNING: result not saved: {e}");
+                    chela_transport::feprintln!("[chela] WARNING: result not saved: {e}");
                 } else if matches!(save, Ok(false)) && runtime.session_store_id().is_some() {
                     eprintln!("[chela] WARNING: no task row for result");
                 }
@@ -9394,7 +9473,7 @@ fn warn_on_binary_version_mismatch() {
         &disk_version,
         &exe.display().to_string(),
     ) {
-        eprintln!("{warning}");
+        chela_transport::feprintln!("{warning}");
     }
 }
 
@@ -9435,7 +9514,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // emitted (same reasoning as `on_signal_thread_dead` below): no task has
     // started yet, so pairing with one would be premature.
     let fail_startup = |error_code: &str, message: String| -> ExitCode {
-        eprintln!("chela: {message}");
+        chela_transport::feprintln!("chela: {message}");
         let EmitterConfig { emitter, .. } = build_emitter(output_format);
         emitter.emit_lossy(&Event::Error {
             code: error_code.to_string(),
@@ -9457,7 +9536,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let interrupt_token = chela_kernel::interrupt::CancellationToken::new();
     if !chela_kernel::interrupt::install_session_token(&interrupt_token) {
         let message = "interrupt pre-emption unavailable (another token is installed)";
-        eprintln!("chela: {message}");
+        chela_transport::feprintln!("chela: {message}");
         let EmitterConfig { emitter, .. } = build_emitter(output_format);
         emitter.emit_lossy(&Event::Error {
             code: "interrupt_token_unavailable".to_string(),
@@ -9575,7 +9654,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // Not fatal: AC-B3's coverage degrades (a dead pty mid-turn won't be
         // noticed until the turn ends on its own), but the REPL still works.
         let message = format!("delivery watchdog not started: {error}");
-        eprintln!("chela: {message}");
+        chela_transport::feprintln!("chela: {message}");
         emitter.emit_lossy(&Event::Error {
             code: "delivery_watchdog_spawn_failed".to_string(),
             fatal: false,
@@ -9681,7 +9760,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         #[rustfmt::skip] // chela#541 (b): name (values never) the env vars that are known secrets
         let env = Vec::from_iter(std::collections::BTreeSet::from_iter(std::env::vars_os().filter(|(n, v)| !chela_kernel::secrets::redactor_with_env(&<_>::default(), [(n.clone(), v.clone())]).is_empty()).map(|(n, _)| secret_redactor.one_line_safe(&n.to_string_lossy())))).join(", ");
         if !env.is_empty() {
-            eprintln!("[chela] secrets from the environment: {env} (masked in output)");
+            chela_transport::feprintln!(
+                "[chela] secrets from the environment: {env} (masked in output)"
+            );
         }
         let mut r = lock_renderer(renderer);
         r.set_interactive(true);
@@ -9905,7 +9986,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             if let Some(renderer) = text_renderer {
                 lock_renderer(renderer).render_error("signal_thread_dead", message, true);
             } else {
-                eprintln!("chela: {message}");
+                chela_transport::feprintln!("chela: {message}");
             }
         }
         emitter.emit_lossy(&Event::Error {
@@ -9998,7 +10079,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     {
                         let event = proactive::stop_event(stop, path.as_deref(), &interrupt_token);
                         if let Event::ProactiveStop { hard, path } = &event {
-                            eprintln!("{}", proactive::latched_line(*hard, path));
+                            chela_transport::feprintln!("{}", proactive::latched_line(*hard, path));
                         }
                         emitter.emit_lossy(&event);
                     }
@@ -10027,7 +10108,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     proactive::AfterWake::Held(reason) => {
                         p.goal_held.store(true, Ordering::SeqCst);
                         if proactive::held_changed(Some(&reason), &mut held_reported) {
-                            eprintln!("[proactive] wakes held: {reason}");
+                            chela_transport::feprintln!("[proactive] wakes held: {reason}");
                             emitter.emit_lossy(&Event::GoalHeld { reason });
                         }
                     }
@@ -10036,7 +10117,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         if !wake_gate(p.budget.as_deref(), &p.hub, &emitter) {
                             continue;
                         }
-                        eprintln!("{}", proactive::announce(&event));
+                        chela_transport::feprintln!("{}", proactive::announce(&event));
                         wake_source = Some(chela_kernel::wake::source_tag(&event));
                         break Ok(plain_input::PlainInput::Line(
                             chela_kernel::wake::render_with(&event, true),
@@ -10253,7 +10334,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             LineAction::Goal(arg) => {
                 // chela#888 P3a: show / set / clear the durable goal, between turns — no task
                 // boundary, no turn events.
-                eprintln!(
+                chela_transport::feprintln!(
                     "{}",
                     handle_goal_command(arg.as_deref(), &mut runtime, &secret_redactor)
                 );
@@ -10327,7 +10408,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             let now = std::time::Instant::now();
             proactive::repl_command(arg, proactive.as_ref(), halt_control.as_ref(), now)
         }) {
-            eprintln!("{reply}");
+            chela_transport::feprintln!("{reply}");
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_prompt_block();
             }
@@ -10339,7 +10420,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 proposals::Unattended::replay(&mut runtime, id, tool, input)
             };
             let redact = |t: &str| secret_redactor.redact(t);
-            eprintln!("{}", proposals::command(arg, u, run, redact));
+            chela_transport::feprintln!("{}", proposals::command(arg, u, run, redact));
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_prompt_block();
             }
@@ -11181,7 +11262,7 @@ fn report_manual_compact(
     // land under it and the next re-pin would erase a line); raw with no renderer.
     let say = |line: &str| match text_renderer {
         Some(renderer) => lock_renderer(renderer).write_note(line),
-        None => eprintln!("{line}"),
+        None => chela_transport::feprintln!("{line}"),
     };
     // chela#844 W3-3: a PreCompact hook already printed its own reason
     // (`[chela] PreCompact blocked: {reason}`) at the point of decision —
@@ -12220,14 +12301,14 @@ fn report_callback_result(
             chela_kernel::CallbackWriteOutcome::Wrote
             | chela_kernel::CallbackWriteOutcome::TmuxOnly,
         ) => {
-            eprintln!("[chela] auto-callback sent to {caller} [{outcome_word}]");
+            chela_transport::feprintln!("[chela] auto-callback sent to {caller} [{outcome_word}]");
             CallbackEffect {
                 mark_passed: true,
                 undelivered: false,
             }
         }
         Ok(chela_kernel::CallbackWriteOutcome::PreservedExisting) => {
-            eprintln!(
+            chela_transport::feprintln!(
                 "[chela] auto-callback skipped for {caller} — existing reply preserved (first-writer-wins)"
             );
             CallbackEffect {
@@ -12240,11 +12321,11 @@ fn report_callback_result(
         // chela#166 (155.1): but the reply never arrived, and that is its own exit status
         // (`reply-undelivered`), not a plain success.
         Ok(chela_kernel::CallbackWriteOutcome::FileSkipped(reason)) => {
-            eprintln!(
+            chela_transport::feprintln!(
                 "[chela] auto-callback: inject delivered to {caller} [{outcome_word}], reply file NOT \
                  written: {reason}"
             );
-            eprintln!(
+            chela_transport::feprintln!(
                 "[chela] reply-undelivered: the reply for {caller} [{outcome_word}] was not \
                  written{exit_note}"
             );
@@ -12256,7 +12337,9 @@ fn report_callback_result(
         Err(callback_error) => {
             // No channel reached the caller at all: the reply is undelivered too. The AC stays
             // open so a later attempt may still send it.
-            eprintln!("[chela] auto-callback failed: {callback_error}{exit_note}");
+            chela_transport::feprintln!(
+                "[chela] auto-callback failed: {callback_error}{exit_note}"
+            );
             CallbackEffect {
                 mark_passed: false,
                 undelivered: done,
@@ -12279,12 +12362,16 @@ fn make_panic_delegation_callback(
         let detail = "PANIC — turn panicked before completion";
         let root = stored_mailbox_root();
         match chela_kernel::send_delegation_callback(&delegation, root, "BLOCKED", detail) {
-            Ok(chela_kernel::CallbackWriteOutcome::FileSkipped(reason)) => eprintln!(
-                "[chela] panic-path auto-callback: inject delivered to {caller} [BLOCKED], \
+            Ok(chela_kernel::CallbackWriteOutcome::FileSkipped(reason)) => {
+                chela_transport::feprintln!(
+                    "[chela] panic-path auto-callback: inject delivered to {caller} [BLOCKED], \
                  reply file NOT written: {reason}"
+                )
+            }
+            Ok(_) => chela_transport::feprintln!(
+                "[chela] panic-path auto-callback sent to {caller} [BLOCKED]"
             ),
-            Ok(_) => eprintln!("[chela] panic-path auto-callback sent to {caller} [BLOCKED]"),
-            Err(e) => eprintln!("[chela] panic-path auto-callback failed: {e}"),
+            Err(e) => chela_transport::feprintln!("[chela] panic-path auto-callback failed: {e}"),
         }
     }))
 }
@@ -12493,14 +12580,14 @@ fn call_cost_usd(
     };
     let Some((cost, source)) = chela_context::call_cost_usd(usage, model, table) else {
         if let Some(warning) = unpriced_model_warning(&mut seen(), model) {
-            eprintln!("{warning}");
+            chela_transport::feprintln!("{warning}");
         }
         return None;
     };
     if source == chela_context::PricingSource::Registry
         && seen().insert(format!("registry:{model}"))
     {
-        eprintln!("[cost] model={model} pricing_source={}", source.as_str());
+        chela_transport::feprintln!("[cost] model={model} pricing_source={}", source.as_str());
     }
     Some(cost)
 }
@@ -12521,7 +12608,7 @@ fn task_cost_label(cost: Option<f64>, usage: Option<&UsageTotals>) -> String {
 /// compaction side-calls), not per-turn deltas.
 fn log_cache_hit_rate(usage: &chela_context::TokenUsage, model: &str) {
     if let Some(line) = cache_hit_line(usage, model) {
-        eprintln!("{line}");
+        chela_transport::feprintln!("{line}");
     }
 }
 
@@ -12602,11 +12689,13 @@ pub(crate) fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static s
 /// one-line, control-free rendering `TextRenderer::render_error` uses, since
 /// `message` can carry a provider's raw error body.
 fn stderr_error_line(error_code: &str, message: &str) -> String {
-    format!(
+    let line = format!(
         "❌ [{}] {}",
         chela_transport::scrub::scrub_one_line(error_code),
         chela_transport::scrub::scrub_one_line(message)
-    )
+    );
+    // chela#512: only ever printed, so this is its final write.
+    chela_transport::scrub::final_mask(&line).into_owned()
 }
 
 /// chela#1378 fix r2 (S3): [`fail_aware`]'s early stderr fallback — registered secret
@@ -12760,7 +12849,10 @@ fn fail_aware(
             lock_renderer(renderer).render_error(error_code, &shown, true);
         } else {
             // TextRenderer not yet built (early error) — fall back to stderr
-            eprintln!("{}", fail_aware_stderr_line(error_code, message, redactor));
+            chela_transport::feprintln!(
+                "{}",
+                fail_aware_stderr_line(error_code, message, redactor)
+            );
         }
     }
     // Delivery outranks the reported outcome — same check as run_one_shot / run_interactive.
@@ -12944,7 +13036,9 @@ fn open_fresh_session_store(
     SessionStore::open_or_create(path, model, cwd)
         .map(Some)
         .unwrap_or_else(|error| {
-            eprintln!("[chela] WARNING: session persistence unavailable: {error}");
+            chela_transport::feprintln!(
+                "[chela] WARNING: session persistence unavailable: {error}"
+            );
             // chela#1074 M5: a stream consumer can mark the run unpersisted without scraping stderr.
             let errno = match &error {
                 chela_context::StoreError::Io(e) => e.raw_os_error().unwrap_or(0),
@@ -13182,7 +13276,7 @@ fn build_emitter(format: OutputFormat) -> EmitterConfig {
     let (agent_id, log_prompts) = chela_kernel::agent_config();
     let now = chela_transport::unix_now();
     let config = chela_kernel::event_log_config_if_enabled(now).unwrap_or_else(|error| {
-        eprintln!("chela: bad CHELA_EVENT_LOG path ({error}); stdout only");
+        chela_transport::feprintln!("chela: bad CHELA_EVENT_LOG path ({error}); stdout only");
         None
     });
     let path = config.as_ref().map(|c| c.path.as_path());
@@ -24640,6 +24734,42 @@ truncated-stream gap"
             super::stderr_error_line("e", &format!("bad {tok}")),
             "❌ [e] bad [REDACTED:github-token]"
         );
+    }
+
+    /// chela#512: the stderr error line and the verbose tool-result line are final writes;
+    /// a Square or Docker token is masked there.
+    #[test]
+    fn p51_square_and_docker_tokens_are_masked_on_stderr_lines() {
+        let square = format!("sq0{}-{}", "atp", "Zq7vK9mP2xT-ab_cdefghi");
+        let docker = format!("dckr_{}_{}", "pat", "Kv9wPq2RtZ7mXa4L_x-yz");
+        let line = super::stderr_error_line("e", &format!("bad {square} {docker}"));
+        assert_eq!(
+            line,
+            "❌ [e] bad [REDACTED:square-token] [REDACTED:docker-token]"
+        );
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct Tap(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Tap {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut observer = super::VerboseObserver {
+            out: std::sync::Arc::new(std::sync::Mutex::new(Tap(buf.clone()))),
+            use_color: false,
+            max_width: 200,
+            redactor: chela_context::redactor::SecretRedactor::new(
+                &std::collections::HashMap::new(),
+            ),
+        };
+        super::TurnObserver::on_tool_result(&mut observer, "t1", &square, true);
+        let shown = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(!shown.contains(&square), "{shown}");
+        assert!(shown.contains("[REDACTED:square-token]"), "{shown}");
     }
 
     #[test]

@@ -116,7 +116,10 @@ pub(crate) fn flush_queue_to(queue: &WarnQueue, out: &mut impl std::io::Write) {
 /// Best-effort stderr fallback for callers with no event path: the login command (success
 /// and failure), a stream that fails, and the process exit.
 pub fn flush_pending_warnings_to_stderr() {
-    flush_queue_to(&PENDING_WARNINGS, &mut std::io::stderr());
+    flush_queue_to(
+        &PENDING_WARNINGS,
+        &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+    );
 }
 
 /// Test hook: empties the process-wide queue.

@@ -12,13 +12,13 @@ line 599
 line 600
 
 ▍ chela is no longer running (output closed)
-○ idle   turn 0 · $0.00 · events 601
+■ chela exited   turn 0 · $0.00 · events 601
 ┌ ❯ ───────────────────────────────────────────────────────────────────────────┐
 │                                                                              │
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
-chela-tui · live · — · enter send · /help · ctrl+t work · ctrl+c quit
+chela-tui · chela exited · ctrl+j newline · /help · ctrl+t work · ctrl+c quit
 
 
 

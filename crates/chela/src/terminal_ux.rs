@@ -263,7 +263,7 @@ pub fn launch_args() -> Vec<String> {
         Launch::Args(args) => args,
         Launch::Tui(path, args) => {
             let error = start_tui(&path, &args);
-            eprintln!(
+            chela_transport::feprintln!(
                 "chela: could not start chela-tui ({}); using the plain prompt",
                 error.kind()
             );

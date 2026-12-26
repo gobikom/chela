@@ -1087,7 +1087,7 @@ fn load_warning(message: String) {
         }
         None => Some(message),
     }) {
-        eprintln!("{message}");
+        chela_transport::feprintln!("{message}");
     }
 }
 

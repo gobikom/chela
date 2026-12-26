@@ -270,6 +270,9 @@ pub struct Live {
     /// The skill the last `tool_call` named, for `skill_loaded` to not repeat its row.
     called_skill: Option<String>,
     pub unconfined: &'static str,
+    /// `process_start.policy` said whether the resolved policy is allow-all; `None` while no
+    /// `process_start` has come, or when it names no policy (an older chela).
+    pub policy_allow_all: Option<bool>,
     /// chela#465: `process_start.sandbox` names a confining preset (given, configured or chela's
     /// terminal-chat default), so the closing hint must not suggest `--sandbox`.
     pub sandboxed: bool,
@@ -768,6 +771,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.agent_runs.clear();
             (live.runs_dropped, live.called_skill, live.sandbox_failed) = (0, None, false);
             live.sandboxed = matches!(v["sandbox"].as_str(), Some("read-only" | "workspace-write"));
+            live.policy_allow_all = v["policy"].as_str().map(|p| p == "allow-all");
             // #468: what the resolved policy does with commands (README, `process_start`).
             let open = v["bash_override"] == true && v["confinement_active"] != true;
             live.unconfined = match (v["policy"] == "allow-all", open) {

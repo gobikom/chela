@@ -16,6 +16,38 @@ pub mod plan_snapshot;
 #[cfg(test)]
 mod scale_budget;
 pub mod scrub;
+
+/// chela#512: `eprintln!` with [`scrub::final_mask`] at the write (a process's final output).
+#[macro_export]
+macro_rules! feprintln {
+    ($($arg:tt)*) => {
+        ::std::eprintln!("{}", $crate::scrub::final_mask(&::std::format!($($arg)*)))
+    };
+}
+
+/// chela#512: `println!` with [`scrub::final_mask`] at the write.
+#[macro_export]
+macro_rules! fprintln {
+    ($($arg:tt)*) => {
+        ::std::println!("{}", $crate::scrub::final_mask(&::std::format!($($arg)*)))
+    };
+}
+
+/// chela#512: `eprint!` with [`scrub::final_mask`] at the write.
+#[macro_export]
+macro_rules! feprint {
+    ($($arg:tt)*) => {
+        ::std::eprint!("{}", $crate::scrub::final_mask(&::std::format!($($arg)*)))
+    };
+}
+
+/// chela#512: `print!` with [`scrub::final_mask`] at the write.
+#[macro_export]
+macro_rules! fprint {
+    ($($arg:tt)*) => {
+        ::std::print!("{}", $crate::scrub::final_mask(&::std::format!($($arg)*)))
+    };
+}
 pub mod session_spool;
 pub mod text;
 
@@ -1171,7 +1203,8 @@ pub fn last_fatal_error() -> Option<String> {
 pub fn startup_failed(code: ExitCode, text_mode: bool) -> ExitCode {
     if text_mode && code != ExitCode::Clean {
         let cause = last_fatal_error().unwrap_or_else(|| "no error event was recorded".into());
-        eprintln!("❌ startup failed (exit code {}): {cause}", code.code());
+        let cause = scrub::final_mask(&cause);
+        crate::feprintln!("❌ startup failed (exit code {}): {cause}", code.code());
     }
     code
 }
@@ -1360,7 +1393,7 @@ impl StreamEmitter {
         let log_file = path.and_then(|p| {
             if let Some(parent) = p.parent() {
                 if let Err(e) = create_log_dir(parent) {
-                    eprintln!(
+                    crate::feprintln!(
                         "chela: could not create event log dir {}: {e}; log disabled",
                         parent.display()
                     );
@@ -1370,7 +1403,7 @@ impl StreamEmitter {
             match create_log_file(p) {
                 Ok(file) => Some(BufWriter::new(file)),
                 Err(e) => {
-                    eprintln!(
+                    crate::feprintln!(
                         "chela: could not open event log {}: {e}; log disabled",
                         p.display()
                     );
@@ -1407,7 +1440,7 @@ impl StreamEmitter {
             return Self::stdout(agent_id);
         };
         Self::with_log_file(path, agent_id).unwrap_or_else(|error| {
-            eprintln!(
+            crate::feprintln!(
                 "chela: could not open event log {}: {error}; continuing with stdout only",
                 path.display()
             );
@@ -1651,7 +1684,7 @@ impl StreamEmitter {
                 self.spool_failed.store(true, Ordering::SeqCst);
                 spool.notify_failure();
                 let _ = writeln!(
-                    io::stderr(),
+                    crate::scrub::FinalMaskWriter::new(std::io::stderr()),
                     "chela: event spool write failed: {error} — session is fail-closed"
                 );
                 return Err(error);
@@ -1685,6 +1718,11 @@ impl StreamEmitter {
             event,
         })
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        // chela#512: the one final write of every event (stdout, spool, log, strict, terminal).
+        // A token is the same byte run in the JSON as in the text (no token byte is escaped).
+        if let std::borrow::Cow::Owned(masked) = scrub::final_mask(&line) {
+            line = masked;
+        }
         line.push('\n');
         self.last_seq.store(seq, Ordering::Relaxed);
         Ok(line)
@@ -1716,6 +1754,7 @@ impl StreamEmitter {
             .map(|event| self.encode(&mut inner, event))
             .collect::<io::Result<_>>()?;
         if let Some(line) = text_line {
+            let line = scrub::final_mask(line);
             Self::strict_write(&mut io::stderr().lock(), line.as_bytes()).map_err(|(_, e)| e)?;
         } else {
             for line in &lines {
@@ -1743,7 +1782,8 @@ impl StreamEmitter {
                 .and_then(|()| log_file.flush())
             {
                 self.log_failed.store(true, Ordering::Relaxed);
-                let _ = writeln!(io::stderr(), "chela: event log write failed ({}): {error} — log disabled for remainder of session", event.type_name());
+                let _ = writeln!(
+                crate::scrub::FinalMaskWriter::new(std::io::stderr()), "chela: event log write failed ({}): {error} — log disabled for remainder of session", event.type_name());
                 return Err(error);
             }
         }
@@ -1765,7 +1805,10 @@ impl StreamEmitter {
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
             Err(error) => {
                 self.delivery_failed.store(true, Ordering::Relaxed);
-                let _ = writeln!(io::stderr(), "chela: failed to emit event: {error}");
+                let _ = writeln!(
+                    crate::scrub::FinalMaskWriter::new(std::io::stderr()),
+                    "chela: failed to emit event: {error}"
+                );
             }
         }
     }
@@ -1915,7 +1958,7 @@ impl Drop for HeartbeatGuard {
             if handle.join().is_err() {
                 self.emitter.note_delivery_failure();
                 let _ = writeln!(
-                    io::stderr(),
+                    crate::scrub::FinalMaskWriter::new(std::io::stderr()),
                     "chela: the heartbeat thread panicked; the stream may be incomplete"
                 );
             }
@@ -1944,7 +1987,7 @@ pub fn iso8601_now() -> String {
             static WARNED: AtomicBool = AtomicBool::new(false);
             if !WARNED.swap(true, Ordering::Relaxed) {
                 let _ = std::io::Write::write_all(
-                    &mut std::io::stderr(),
+                    &mut crate::scrub::FinalMaskWriter::new(std::io::stderr()),
                     b"chela: system clock before Unix epoch - timestamps will read 1970-01-01T00:00:00.000Z\n",
                 );
             }
@@ -2280,6 +2323,30 @@ mod tests {
             StreamEmitter::new(Box::new(recorder.clone()), "test-agent"),
             recorder,
         )
+    }
+
+    /// chela#512: a Square or Docker token is masked at the one final write of every event,
+    /// in any field (built at runtime, never a literal token).
+    #[test]
+    fn p51_square_and_docker_tokens_are_masked_on_the_wire() {
+        let square = format!("sq0{}-{}", "atp", "Zq7vK9mP2xT-ab_cdefghi");
+        let docker = format!("dckr_{}_{}", "pat", "Kv9wPq2RtZ7mXa4L_x-yz");
+        let (emitter, out) = emitter();
+        let output = format!("key {square}\n{docker}.end");
+        emitter
+            .emit(&Event::ToolResult {
+                id: "t1".to_string(),
+                output,
+                is_error: false,
+                status: None,
+            })
+            .expect("emit");
+        let wire = out.text();
+        assert!(!wire.contains(&square) && !wire.contains(&docker), "{wire}");
+        assert!(
+            wire.contains(r#""output":"key [REDACTED:square-token]\n[REDACTED:docker-token].end""#),
+            "{wire}"
+        );
     }
 
     // chela#651 P1a: every stream-json line carries a monotone `seq`, assigned

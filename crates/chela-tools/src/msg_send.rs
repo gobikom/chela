@@ -197,7 +197,11 @@ impl MailboxSender {
             "[mail] {what} (parent session {s}, sender {}, call {c})",
             self.sender
         );
-        writeln!(std::io::stderr(), "{line}").is_ok()
+        writeln!(
+            chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+            "{line}"
+        )
+        .is_ok()
     }
 }
 

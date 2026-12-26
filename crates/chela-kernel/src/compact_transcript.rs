@@ -64,7 +64,7 @@ impl Drop for SnapshotGuard {
     fn drop(&mut self) {
         if let Err(e) = std::fs::remove_file(&self.path) {
             if e.kind() != std::io::ErrorKind::NotFound {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[chela] WARNING: could not remove compact transcript {}: {e}",
                     self.path
                 );
@@ -183,7 +183,7 @@ fn sweep_stale(dir: &Path) {
             .is_some_and(|age| age.as_secs() > STALE_SECS);
         if meta.is_file() && old {
             if let Err(e) = std::fs::remove_file(&path) {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[chela] WARNING: could not sweep stale compact transcript {}: {e}",
                     path.display()
                 );

@@ -218,7 +218,10 @@ fn stdout_progress(lines: &mut subagent::ProgressLines, stdout: &std::fs::File) 
     }
     let mut progressed = false;
     let _ = lines.advance(stdout, |line| {
-        progressed |= !serde_json::from_slice::<Event>(line).is_ok_and(|e| e.r#type == "heartbeat");
+        // chela#512: the child's stdout is a final output; read through the one gated parse.
+        progressed |= !chela_transport::scrub::ChildLine::parse(line, "child-output")
+            .and_then(chela_transport::scrub::ChildLine::typed::<Event>)
+            .is_some_and(|e| e.r#type == "heartbeat");
     });
     progressed
 }

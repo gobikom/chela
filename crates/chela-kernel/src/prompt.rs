@@ -61,7 +61,9 @@ pub mod defaults {
 const MAX_OVERRIDE_BYTES: u64 = 65_536;
 
 fn load_prompt(name: &str, default: &str, project_root: Option<&Path>) -> String {
-    load_prompt_with(name, default, project_root, &mut |line| eprintln!("{line}"))
+    load_prompt_with(name, default, project_root, &mut |line| {
+        chela_transport::feprintln!("{line}")
+    })
 }
 
 /// [`load_prompt`] with the diagnostics handed to `emit`. chela#307: a diagnostic names an
@@ -678,7 +680,7 @@ fn discover_instruction_files(
                     use std::io::Write as _;
                     layer.read_failed = true;
                     let _ = writeln!(
-                        std::io::stderr().lock(),
+                        chela_transport::scrub::FinalMaskWriter::new(std::io::stderr().lock()),
                         "[prompt] WARNING: skipping unreadable {} global instructions",
                         kind.as_str()
                     );
@@ -766,7 +768,10 @@ fn read_context_file(path: PathBuf, regular_only: bool) -> std::io::Result<Optio
     match content {
         Ok(Some(content)) if !content.trim().is_empty() => {
             if is_oversized_instruction(&content) {
-                eprintln!("{}", oversized_warning(&path, content.chars().count()));
+                chela_transport::feprintln!(
+                    "{}",
+                    oversized_warning(&path, content.chars().count())
+                );
             }
             Ok(Some(ContextFile { path, content }))
         }
@@ -1048,14 +1053,14 @@ pub fn load_system_prompt_with_layers(
     let effective = strip_boundary_marker(&sections);
     let effective_chars: usize = effective.iter().map(|s| s.len()).sum();
     let est_tokens = effective_chars / 4;
-    eprintln!(
+    chela_transport::feprintln!(
         "[prompt] system prompt: {effective_chars} chars (~{est_tokens} tokens, {} sections)",
         effective.len()
     );
     if std::env::var_os("CHELA_PROMPT_DEBUG").is_some() {
         for (i, section) in sections.iter().enumerate() {
             let label = section.lines().next().unwrap_or("(empty)");
-            eprintln!(
+            chela_transport::feprintln!(
                 "[prompt]   section {i}: {} chars — {}",
                 section.len(),
                 label.chars().take(60).collect::<String>()

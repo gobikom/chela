@@ -749,7 +749,7 @@ fn no_canary_the_final_document_masks_reaches_a_chunk() {
         total.stopped += tally.stopped;
         leaks.extend(found);
     }
-    eprintln!(
+    chela_transport::feprintln!(
         "superset: {} seeds x {runs} runs = {} runs; canary windows {}, masked in the final {}, \
          chunks {}, runs that stopped progress {}, LEAKED windows {}",
         seeds.len(),

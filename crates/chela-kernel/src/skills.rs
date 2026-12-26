@@ -76,7 +76,7 @@ impl SkillRegistry {
     /// parent directories outside the workspace.
     #[must_use]
     pub fn discover(cwd: &Path) -> Self {
-        Self::discover_with(cwd, &mut |line| eprintln!("{line}"))
+        Self::discover_with(cwd, &mut |line| chela_transport::feprintln!("{line}"))
     }
 
     /// [`Self::discover`] with each unreadable-path warning handed to `warn` instead of stderr

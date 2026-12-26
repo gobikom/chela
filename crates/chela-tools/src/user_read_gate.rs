@@ -531,7 +531,10 @@ fn not_admitted(requested: &str, why: &str) -> UserReadRefusal {
 
 /// One kernel.log line (stderr when detached); a closed stderr must not panic.
 fn log(line: &str) {
-    let _logged = writeln!(std::io::stderr(), "{line}");
+    let _logged = writeln!(
+        chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+        "{line}"
+    );
     #[cfg(test)]
     #[cfg(unix)]
     tests::LOGGED.with(|l| l.borrow_mut().push(line.to_string()));

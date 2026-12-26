@@ -130,7 +130,11 @@ fn parse_show(args: &[String]) -> Result<SessionsOptions, String> {
 
 /// Operator entry. Loads registered secrets when that is a read, else pattern-only.
 pub fn run(options: SessionsOptions) -> ExitCode {
-    run_io(&options, &mut std::io::stdout(), &mut std::io::stderr())
+    run_io(
+        &options,
+        &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stdout()),
+        &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+    )
 }
 
 /// [`run`] with its writers. The ONE place the user's own cwd is obtained (Invariant

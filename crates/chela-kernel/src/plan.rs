@@ -149,7 +149,7 @@ pub fn render_notes(notes: &[PlanNote]) -> Option<String> {
     for (plan, count) in over {
         lines.push(format!("[plan] {plan}: {count} further step decisions are not listed; call plan_step only for steps you still intend to run."));
         let _ = writeln!(
-            std::io::stderr(),
+            chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
             "chela: {count} plan note(s) of {plan} over the cap of {MAX_NOTES}"
         );
     }

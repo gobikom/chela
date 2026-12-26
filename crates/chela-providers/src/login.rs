@@ -219,7 +219,7 @@ fn progress_text(progress: &LoginProgress<'_>) -> String {
 /// succeeds, so a failed login leaves the previous state intact.
 pub fn run_login(config: Option<&OAuthConfig>) -> Result<(), LoginError> {
     run_login_with(config, |progress| {
-        eprint!("{}", progress_text(&progress));
+        chela_transport::feprint!("{}", progress_text(&progress));
         ControlFlow::Continue(())
     })
 }
@@ -440,7 +440,7 @@ fn bind_loopback_listeners(port: u16) -> io::Result<Vec<TcpListener>> {
             listeners.push(secondary);
         }
         Err(error) => {
-            eprintln!(
+            chela_transport::feprintln!(
                 "chela: could not bind [::1]:{port} ({error}); continuing on 127.0.0.1 only. \
                  If this host has IPv6, another process may hold that address and could \
                  receive the redirect instead of chela."
@@ -499,14 +499,16 @@ fn wait_for_verified_callback_until(
                     }
                     rejected += 1;
                     // No values echoed: one is our secret, the other is attacker-controlled.
-                    eprintln!(
+                    chela_transport::feprintln!(
                         "chela: ignoring a callback with a missing or mismatched state \
                          (ignored so far: {rejected}) — still waiting for the real redirect"
                     );
                 }
                 Err(error) => {
                     rejected += 1;
-                    eprintln!("chela: ignoring an unparseable callback ({error})");
+                    chela_transport::feprintln!(
+                        "chela: ignoring an unparseable callback ({error})"
+                    );
                 }
             }
         }
@@ -621,7 +623,7 @@ fn env_var_display(name: &str) -> Option<String> {
         Ok(value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
         Err(std::env::VarError::NotUnicode(_)) => {
-            eprintln!(
+            chela_transport::feprintln!(
                 "chela: {name} is set but is not valid UTF-8; treating it as having no display"
             );
             None
