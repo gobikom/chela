@@ -11,7 +11,7 @@ line 599
 
 line 600
 
-chela is no longer running (output closed)
+▍ chela is no longer running (output closed)
 ○ idle   turn 0 · $0.00 · events 601
 ┌ ❯ ───────────────────────────────────────────────────────────────────────────┐
 │                                                                              │

@@ -115,7 +115,7 @@ fn paints_whole(g: &str) -> bool {
 /// shown only after a consonant (`shown_as_is`). On its own it has no base, and
 /// `thai::display` paints it as U+0E4D U+0E32, whose ring the painter drops, so a lone
 /// sara am would show as sara aa (#969).
-fn spacing_char(c: char) -> bool {
+pub(crate) fn spacing_char(c: char) -> bool {
     matches!(c, ' '..='~' | '\u{E01}'..='\u{E30}' | '\u{E32}' | '\u{E3F}'..='\u{E46}' | '\u{E4F}'..='\u{E5B}')
 }
 

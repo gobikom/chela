@@ -744,12 +744,18 @@ fn on_closed(app: &mut App, why: String) {
     app.live.agent_runs.retain(|run| !run.running);
     let rows = app.queue.closed("chela exited", true);
     app.pending.extend(rows);
-    app.pending.push(vec![Span::styled(why, events::dim())]);
+    app.pending.push(events::closing_row(why));
     // #457: what the exit means and the next command, when it is known.
     let (live, boxed) = (&app.live, app.sandboxed || app.live.sandboxed);
-    let hint = events::closing_hint(live.exit_code, &live.last_error_code, &live.model, boxed);
+    let failed = live.sandbox_failed;
+    let hint = events::closing_hint(
+        live.exit_code,
+        &live.last_error_code,
+        &live.model,
+        (boxed, failed),
+    );
     if let Some(hint) = hint {
-        app.pending.push(vec![Span::styled(hint, events::dim())]);
+        app.pending.push(events::closing_row(hint));
     }
 }
 
@@ -818,7 +824,7 @@ fn check_start_wait(app: &mut App, now: Instant) {
 }
 
 /// The terminal rows the transcript paints for `lines` at `width`: display form
-/// (oversized clusters escaped, Thai sara-am display) and then wrapped. Shared by
+/// (oversized clusters escaped, Thai sara-am display), wrapped, then fenced (T13). Shared by
 /// `flush` and the tests, so a test sees exactly the rows the terminal gets.
 fn transcript_rows(
     lines: impl IntoIterator<Item = events::Logical>,
@@ -835,6 +841,7 @@ fn transcript_rows(
                 .collect::<Vec<_>>()
         })
         .flat_map(|l| wrap::wrap(&l, width))
+        .flat_map(|row| events::fence_row(row, width))
         .collect()
 }
 
@@ -4212,7 +4219,10 @@ mod queue_tests {
 
     fn pending_text(app: &App) -> Vec<String> {
         let row = |l: &events::Logical| l.iter().map(|s| &*s.content).collect::<String>();
-        app.pending.iter().map(row).collect()
+        // The closing rows' mark is pinned by `closing_rows_carry_the_mark_the_model_cannot_print`.
+        let mark = format!("{} ", events::closing_mark());
+        let plain = |l: &events::Logical| row(l).trim_start_matches(&mark).to_string();
+        app.pending.iter().map(plain).collect()
     }
 
     /// #455 V16: `/help` prints the keys and commands, sends nothing, and still works
@@ -4274,6 +4284,213 @@ mod queue_tests {
         assert_eq!(pending_text(&app), ["+x", "-y"]);
     }
 
+    /// T13: both closing rows start with the mark that model text cannot carry.
+    #[test]
+    fn closing_rows_carry_the_mark_the_model_cannot_print() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        on_line(&mut app, r#"{"type":"process_end","exit_code":2}"#, 80);
+        app.pending.clear();
+        on_closed(&mut app, "gone".into());
+        let mark = events::closing_mark();
+        let rows: Vec<String> = app
+            .pending
+            .iter()
+            .map(|l| l.iter().map(|s| &*s.content).collect())
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(
+            rows.iter().all(|r| r.starts_with(&format!("{mark} "))),
+            "{rows:?}"
+        );
+        assert!(app.pending.iter().all(|l| l[1].style == events::dim()));
+    }
+
+    /// T13: once painted, at any width and in both modes, only chela-tui's own rows start
+    /// with a char like the mark: not model text that wraps onto it, not a provider error or
+    /// tool name, not a mark behind chars some terminal draws as nothing, not a dim row.
+    #[test]
+    fn only_closing_rows_start_with_the_mark_once_painted() {
+        let _g = events::display_test_lock();
+        for ascii in [false, true] {
+            events::set_ascii(ascii);
+            let mark = events::closing_mark();
+            let fake = format!("{mark} chela is no longer running (output closed)");
+            // One char per range of the mode; then chars of the other mode, left alone.
+            let (like, not): (&[&str], &[&str]) = if ascii {
+                (&["^", "ˆ", "＾", "‸"], &["▌", "█"])
+            } else {
+                (&["│", "▍", "▮", "❙", "🭰"], &["^", "█ 40%"])
+            };
+            for width in [40u16, 80, 120] {
+                let w = width as usize;
+                let mut app = new_app(true);
+                let full = format!("{mark}{}", "y".repeat(w - 1));
+                let zero = ["\u{600}", "\u{6DD}", "\u{FFF9}"];
+                let hidden = zero.map(|c| format!("{c}{fake}"));
+                let text = [
+                    format!("{}{fake}", "x".repeat(w)),
+                    fake.clone(),
+                    like.iter()
+                        .map(|c| format!("{c} x"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    not.iter()
+                        .map(|c| format!("{c} x"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    hidden.join("\n"),
+                    full,
+                    mark.repeat(w),
+                ]
+                .join("\n");
+                let events = [
+                    serde_json::json!({"type":"message","text":text}),
+                    serde_json::json!({"type":"error","code":"provider_error","message":format!("said:\n{fake}")}),
+                    serde_json::json!({"type":"tool_call","id":"1","name":format!("bash\n{fake}"),"input":{}}),
+                    serde_json::json!({"type":"process_end","exit_code":2}),
+                ];
+                events
+                    .iter()
+                    .for_each(|e| on_line(&mut app, &e.to_string(), width));
+                on_closed(&mut app, "gone".into());
+                // A dim row, and a row whose empty first span has the closing mark's style.
+                let tag = events::closing_row(String::new())[0].style;
+                app.pending
+                    .push(vec![Span::styled(fake.clone(), events::dim())]);
+                app.pending
+                    .push(vec![Span::styled("", tag), Span::raw(fake.clone())]);
+                let rows: Vec<String> = transcript_rows(app.pending.drain(..), width)
+                    .iter()
+                    .map(|r| r.spans.iter().map(|s| &*s.content).collect())
+                    .collect();
+                let marked = |r: &&String| like.iter().any(|c| r.starts_with(c));
+                let starts: Vec<&String> = rows.iter().filter(marked).collect();
+                assert_eq!(starts.len(), 2, "w{width} ascii {ascii}: {rows:#?}");
+                assert!(starts.iter().all(|r| r.starts_with(&format!("{mark} "))));
+                let fenced = rows.iter().filter(|r| r.starts_with("\\")).count();
+                assert_eq!(fenced, 12 + like.len(), "{rows:#?}");
+                for c in not {
+                    assert!(rows.contains(&format!("{c} x")), "{c}: {rows:#?}");
+                }
+                for c in zero {
+                    let behind = format!("\\{c}{mark} chela");
+                    assert!(rows.iter().any(|r| r.starts_with(&behind)), "{rows:#?}");
+                }
+                // A full row is wrapped one cluster earlier: no char is lost.
+                let at = rows
+                    .iter()
+                    .position(|r| r.starts_with(&format!("\\{mark}y")));
+                let at = at.expect("full row");
+                assert_eq!(rows[at], format!("\\{mark}{}", "y".repeat(w - 2)));
+                assert_eq!(rows[at + 1], "y");
+                // A full row of marks: the one pushed to the next row is fenced too.
+                let marks = format!("\\{}", mark.repeat(w - 1));
+                let at = rows.iter().position(|r| r == &marks).expect("row of marks");
+                assert_eq!(rows[at + 1], format!("\\{mark}"));
+                assert!(rows.iter().all(|r| thai_words::width(r) <= w), "{rows:#?}");
+                // The tag counts only on the row's first drawn span, even unwrapped.
+                for row in [
+                    vec![Span::styled("", tag), Span::raw(fake.clone())],
+                    vec![Span::raw(fake.clone()), Span::styled("x", tag)],
+                ] {
+                    let fenced = events::fence_row(Line::from(row), width);
+                    let first = fenced[0].spans.iter().find(|s| !s.content.is_empty());
+                    assert!(first.is_some_and(|s| s.content.starts_with('\\')));
+                }
+            }
+        }
+        events::set_ascii(false);
+    }
+
+    /// T13: chela-tui's own glyph rows are never fenced: each site of the own-row tag is pinned
+    /// (take the tag off one and its row paints as `\■ blocked …`).
+    #[test]
+    fn own_glyph_rows_are_not_fenced() {
+        let _g = events::display_test_lock();
+        let lines = [
+            (
+                r#"{"type":"policy_block","policy_id":"p","reason":"r"}"#,
+                "blocked",
+            ),
+            (
+                r#"{"type":"compact","before_tokens":10,"after_tokens":5}"#,
+                "compacted",
+            ),
+            (
+                r#"{"type":"compact_notice","code":"compact_noop"}"#,
+                "/compact",
+            ),
+            (r#"{"type":"skill_loaded","name":"review"}"#, "skill review"),
+            (
+                r#"{"type":"turn_end","stop_reason":"context_exhausted"}"#,
+                "context_exhausted",
+            ),
+            (r#"{"type":"task_end","exit_reason":"done"}"#, "task done"),
+            (
+                r#"{"type":"input_rejected","count":1,"bytes":2,"since_seq":3}"#,
+                "input rejected",
+            ),
+            (
+                r#"{"type":"attach_rejected","reason":"stale","count":1,"epoch":2}"#,
+                "reattach rejected",
+            ),
+        ];
+        for ascii in [false, true] {
+            events::set_ascii(ascii);
+            // Wide enough that no own row wraps: a wrapped tail is a separate question.
+            for width in [80u16, 120] {
+                for (line, text) in lines {
+                    let mut app = new_app(true);
+                    on_line(&mut app, line, width);
+                    let rows: Vec<String> = transcript_rows(app.pending.drain(..), width)
+                        .iter()
+                        .map(|r| r.spans.iter().map(|s| &*s.content).collect())
+                        .collect();
+                    let all = rows.join(" ");
+                    assert!(all.contains(text), "{line}: {rows:#?}");
+                    assert!(
+                        !all.contains('\\'),
+                        "w{width} ascii {ascii} {line}: {rows:#?}"
+                    );
+                }
+            }
+        }
+        events::set_ascii(false);
+    }
+
+    /// T13: model text that starts like a closing row (box drawing, block or geometric
+    /// shape) is shown with a leading `\` in Unicode mode, and left alone in ASCII mode.
+    #[test]
+    fn model_rows_that_look_like_ours_get_a_backslash() {
+        let _g = events::display_test_lock();
+        let rows_of = |ascii: bool, text: &str| -> Vec<String> {
+            events::set_ascii(ascii);
+            let mut app = new_app(true);
+            let event = serde_json::json!({"type":"message","text":text});
+            on_line(&mut app, &event.to_string(), 80);
+            transcript_rows(app.pending.drain(..), 80)
+                .iter()
+                .map(|r| r.spans.iter().map(|s| &*s.content).collect::<String>())
+                .filter(|r| !r.is_empty())
+                .collect()
+        };
+        for row in [
+            "├── src",
+            "│ a │ b │",
+            "┌───┐",
+            "───────",
+            "● item",
+            "■ x",
+            "▶ go",
+            "○ todo",
+        ] {
+            assert_eq!(rows_of(false, row), [format!("\\{row}")], "{row}");
+            assert_eq!(rows_of(true, row), [row], "ascii {row}");
+        }
+        events::set_ascii(false);
+    }
+
     /// #457: after the row that says chela stopped, one more says what to run next.
     #[test]
     fn closing_hint_row_follows_the_closed_row() {
@@ -4311,7 +4528,7 @@ mod queue_tests {
             (
                 "p/m-2".to_string(),
                 true,
-                "see /help for the other restart option",
+                "the other restart option is --policy allow-all (see /help)",
             ),
         ] {
             let mut app = new_app(true);
@@ -4344,7 +4561,7 @@ mod queue_tests {
         for (start, want) in [
             (
                 serde_json::json!({"type":"process_start","model":"m","sandbox":"workspace-write","sandbox_default":true}),
-                "denied by policy, although this session ran in a sandbox — see /help for the other restart option",
+                "denied by policy, although this session ran in a sandbox — the other restart option is --policy allow-all (see /help)",
             ),
             (
                 serde_json::json!({"type":"process_start","model":"m"}),
@@ -4371,7 +4588,7 @@ mod queue_tests {
         // restart command (main gave only the /help pointer); `--sandbox workspace-write` gets none.
         for (flag, want) in [
             ("danger-full-access", "denied by policy. Start again with: chela-tui --model m --sandbox workspace-write"),
-            ("workspace-write", "denied by policy, although this session ran in a sandbox — see /help for the other restart option"),
+            ("workspace-write", "denied by policy, although this session ran in a sandbox — the other restart option is --policy allow-all (see /help)"),
         ] {
             let mut app = new_app(true);
             app.sandboxed = start_flags(&Mode::Live(vec!["--sandbox".into(), flag.into()])).1;
@@ -4467,7 +4684,9 @@ mod queue_tests {
     /// The transcript rows written since the last call, as plain text.
     fn drain(app: &mut App) -> Vec<String> {
         let rows = app.pending.drain(..);
-        rows.map(|l| l.iter().map(|s| s.content.as_ref()).collect())
+        let mark = format!("{} ", events::closing_mark());
+        let row = |l: events::Logical| l.iter().map(|s| s.content.as_ref()).collect::<String>();
+        rows.map(|l| row(l).trim_start_matches(&mark).to_string())
             .collect()
     }
 
@@ -4597,7 +4816,7 @@ mod queue_tests {
         .unwrap();
         assert_eq!(drawn.iter().filter(|r| r.starts_with("row ")).count(), 600);
         assert!(drawn.iter().any(|r| r == "row 600"));
-        assert!(drawn.iter().any(|r| r == "x-closed"));
+        assert!(drawn.iter().any(|r| r.ends_with(" x-closed")));
         // Disconnected without `Closed`: once, live mode only.
         let (tx, rx) = mpsc::channel::<Msg>();
         drop(tx);

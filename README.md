@@ -1267,7 +1267,7 @@ Replies go to stderr in the plain REPL. In `--output-format stream-json` (how `c
 the session) each reply is one `command_reply` event (`command`, redacted `lines`), which
 `chela-tui` shows as dim transcript lines. `/status`, `/bg`, `/skills [prefix]` and `/model`
 reply the same way there (`command` is `status`, `bg`, `skills` or `model`), so every stdout
-line of such a session is JSON; in the plain REPL they are drawn as before. The `status` reply
+line of such a session is JSON; in the plain REPL they are drawn as before. In the `chela-tui` transcript, a row of model text that starts with a box-drawing or block character (or `●` `■` `▶` `○`) is shown with a leading backslash, so it cannot pass for chela-tui's own rows (in ASCII mode only `^` and its lookalikes are treated so). The `status` reply
 has the model, auth, policy, cost, context, skill and MCP rows (the turn count and the elapsed
 time are in the turn events), a `skills` reply lists at most 200 skills and then counts the
 rest, and a `/model <name>` switch is still its own `model_switch` event, followed by the one
