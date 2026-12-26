@@ -183,11 +183,14 @@ a model-run `bash` or `monitor_start` command that types into or scripts a termi
 the target pane: `tmux send-keys` (and `send`, `send-prefix`), `paste-buffer`, `load-buffer`,
 `set-buffer`, `pipe-pane` with `-I` (it types its command's output into the pane), and the tmux
 commands that run a string or file (`run-shell`, `respawn-pane`, `if-shell`, `source-file`,
-`bind-key`, `set-hook`, `command-prompt`, `confirm-before`). `set-option` is refused for
-`command-alias` and for the hook options (`after-*`, `pane-*`, `client-*`, `session-*` and
-`window-*` hooks, `alert-*`, `command-error`), which run tmux commands later. Also refused:
-`tmux -C` (control mode reads commands from stdin), an expansion (`$S`) in a tmux argument (it
-may be the `;` separator), `screen` `stuff`/`paste`/`exec`/`source`/`process`, `wezterm cli
+`bind-key`, `set-hook`, `command-prompt`, `confirm-before`). `set-option`, `set-window-option` and
+`setw` are refused by rule, not by hook name: the value (every word after the option name, flags
+skipped) is read as a tmux command line, split on `;`, and refused when any of its commands would
+be refused as a command, so every hook and `command-alias`, present or future, is covered. The
+`command-alias` and hook option names (`after-*` and the listed hooks) are refused as an extra
+layer. An unquoted expansion is lifted out of the command and read on its own, so `$(..)`,
+`${..}` and backticks (nested too) cannot hide a `;` or a command; in a tmux argument any
+expansion may be tmux's `;` separator, so the next word is read as a command. Also refused: `tmux -C` (control mode reads commands from stdin), `screen` `stuff`/`paste`/`exec`/`source`/`process`, `wezterm cli
 send-text`, `kitty @`/`kitten @` `send-text`/`send-key` (and `action send_text`/`send_key`), and
 `zellij action write`/`write-chars`/`paste`. tmux command names resolve as tmux does (alias, or
 unique prefix: `send-k`; a trailing `;` is the separator, so `pasteb\;` is `paste-buffer`),
