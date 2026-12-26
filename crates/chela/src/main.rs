@@ -8169,12 +8169,8 @@ fn error_result(
     prompt: &str,
 ) -> Option<ExitCode> {
     use chela_context::worker_result::{NewResult, WorkerResult};
-    let cwd = match current_cwd_string() {
-        Ok(cwd) => cwd,
-        Err(line) => {
-            eprintln!("{line}");
-            return Some(ExitCode::Internal);
-        }
+    let Ok(cwd) = current_cwd_string().map_err(|line| eprintln!("{line}")) else {
+        return Some(ExitCode::Internal);
     };
     let r = WorkerResult::new_capped(NewResult {
         status: chela_context::WorkerStatus::Error,
@@ -9140,12 +9136,8 @@ fn run_one_shot_with_lifetime(
                         }
                     }
                 }
-                let cwd_now = match current_cwd_string() {
-                    Ok(cwd) => cwd,
-                    Err(line) => {
-                        eprintln!("{line}");
-                        return ExitCode::Internal;
-                    }
+                let Ok(cwd_now) = current_cwd_string().map_err(|line| eprintln!("{line}")) else {
+                    return ExitCode::Internal;
                 };
                 let mut result = WorkerResult::new_capped(NewResult {
                     status: result_status,
