@@ -5608,12 +5608,10 @@ fn sandbox_reason_words(note: &str) -> Option<&'static str> {
         ("secret path could not be resolved", "a credential or secret path could not be resolved"),
     ];
     // The earliest marker is the real reason: a path or probe text after it may hold another.
-    let at = |marker: &str| note.find(marker);
     let known = WORDS
         .iter()
-        .filter_map(|(m, w)| at(m).map(|i| (i, *w)))
-        .min_by_key(|(i, _)| *i);
-    known.map(|(_, words)| words)
+        .filter_map(|(m, w)| note.find(m).map(|i| (i, *w)));
+    known.min_by_key(|(i, _)| *i).map(|(_, words)| words)
 }
 
 /// chela#462: a policy override (the committed file or `CHELA_POLICY_OVERRIDE`) names the bash deny.
@@ -8169,12 +8167,8 @@ fn error_result(
     prompt: &str,
 ) -> Option<ExitCode> {
     use chela_context::worker_result::{NewResult, WorkerResult};
-    let cwd = match current_cwd_string() {
-        Ok(cwd) => cwd,
-        Err(line) => {
-            eprintln!("{line}");
-            return Some(ExitCode::Internal);
-        }
+    let Ok(cwd) = current_cwd_string().map_err(|line| eprintln!("{line}")) else {
+        return Some(ExitCode::Internal);
     };
     let r = WorkerResult::new_capped(NewResult {
         status: chela_context::WorkerStatus::Error,
@@ -9140,12 +9134,8 @@ fn run_one_shot_with_lifetime(
                         }
                     }
                 }
-                let cwd_now = match current_cwd_string() {
-                    Ok(cwd) => cwd,
-                    Err(line) => {
-                        eprintln!("{line}");
-                        return ExitCode::Internal;
-                    }
+                let Ok(cwd_now) = current_cwd_string().map_err(|line| eprintln!("{line}")) else {
+                    return ExitCode::Internal;
                 };
                 let mut result = WorkerResult::new_capped(NewResult {
                     status: result_status,
