@@ -239,10 +239,12 @@ fn unreadable_skill_dir_prints_nothing_to_stderr() {
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("SKILL.md"), "---\ndescription: d\n---\n").unwrap();
     let dir = f.project.join(".claude/commands");
+    // exec-ok: a directory made unreadable, never executed.
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
     let readable = fs::read_dir(&dir).is_ok(); // root reads it anyway
     let (list, stderr) = run(&f, &f.project, &["list", "--json"], 0);
     let (_, toggle_stderr) = run(&f, &f.project, &["disable", "ok", "--json"], 0);
+    // exec-ok: the same directory made readable again.
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
         stderr.is_empty() && toggle_stderr.is_empty(),
