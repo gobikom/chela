@@ -3789,11 +3789,13 @@ fn truncate_at_word(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }
-    let truncated = &text[..text.floor_char_boundary(max)];
-    match truncated.rfind(' ') {
-        Some(pos) if pos > max / 2 => format!("{}…", &truncated[..pos]),
-        _ => format!("{truncated}…"),
-    }
+    // chela#485 (436-L2): neither cut splits a `[REDACTED:…]` marker.
+    let cut = marker_safe_cut(text, text.floor_char_boundary(max));
+    let cut = match text[..cut].rfind(' ') {
+        Some(pos) if pos > max / 2 => marker_safe_cut(text, pos),
+        _ => cut,
+    };
+    format!("{}…", &text[..cut])
 }
 
 /// chela#936: colour + text for a compaction notice. The reason comes from a
@@ -4653,6 +4655,56 @@ mod status_line_tests {
         assert!(!lines[0].contains("\x1b"), "no raw ESC in label");
         assert!(!lines[1].contains("second"), "desc keeps first line only");
         assert!(!lines[1].contains("\x1b"), "no raw ESC in desc");
+    }
+
+    /// chela#485 (436-L2): the goal (50) and AC (40) width cuts never split a marker: it is
+    /// shown whole or not at all, at the character cut and at the word cut.
+    #[test]
+    fn goal_and_ac_cuts_keep_markers_whole() {
+        let marker = "[REDACTED:github-token]";
+        for lead in 0..60 {
+            for space in [false, true] {
+                let mut text = "a".repeat(lead);
+                if space && lead > 2 {
+                    text.replace_range(lead - 2..lead - 1, " ");
+                }
+                text.push_str(marker);
+                text.push_str(" tail tail tail tail tail tail tail");
+                for max in [40, 50] {
+                    let cut = truncate_at_word(&text, max);
+                    let shown = cut.strip_suffix('…').unwrap_or(&cut);
+                    assert!(text.starts_with(shown), "{text:?} -> {cut:?}");
+                    if let Some(at) = shown.find("[REDACTED") {
+                        assert!(shown[at..].starts_with(marker), "{text:?} -> {cut:?}");
+                    }
+                }
+            }
+        }
+        // A label with a space: the word cut is moved back too.
+        let spaced = format!("{}[REDACTED:my key]{}", "a".repeat(22), "b".repeat(30));
+        assert_eq!(
+            truncate_at_word(&spaced, 40),
+            format!("{}…", "a".repeat(22))
+        );
+        let s = TaskStatus {
+            label: format!("{}{marker} more words", "g".repeat(40)),
+            phase: "executing".to_string(),
+            phase_step: None,
+            phase_total: None,
+            acs: vec![(
+                "AC1".to_string(),
+                format!("check {}{marker} x", "d".repeat(25)),
+                AcMark::Pending,
+            )],
+        };
+        let lines = renderer().build_task_status_lines(&s);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for line in &lines {
+            assert!(
+                !line.contains("[REDACTED") || line.contains(marker),
+                "{line:?}"
+            );
+        }
     }
 
     #[test]
