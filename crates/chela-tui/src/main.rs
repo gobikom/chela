@@ -4399,6 +4399,94 @@ mod queue_tests {
         events::set_ascii(false);
     }
 
+    /// T13: chela-tui's own glyph rows are never fenced: each site of the own-row tag is pinned
+    /// (take the tag off one and its row paints as `\■ blocked …`).
+    #[test]
+    fn own_glyph_rows_are_not_fenced() {
+        let _g = events::display_test_lock();
+        let lines = [
+            (
+                r#"{"type":"policy_block","policy_id":"p","reason":"r"}"#,
+                "blocked",
+            ),
+            (
+                r#"{"type":"compact","before_tokens":10,"after_tokens":5}"#,
+                "compacted",
+            ),
+            (
+                r#"{"type":"compact_notice","code":"compact_noop"}"#,
+                "/compact",
+            ),
+            (r#"{"type":"skill_loaded","name":"review"}"#, "skill review"),
+            (
+                r#"{"type":"turn_end","stop_reason":"context_exhausted"}"#,
+                "context_exhausted",
+            ),
+            (r#"{"type":"task_end","exit_reason":"done"}"#, "task done"),
+            (
+                r#"{"type":"input_rejected","count":1,"bytes":2,"since_seq":3}"#,
+                "input rejected",
+            ),
+            (
+                r#"{"type":"attach_rejected","reason":"stale","count":1,"epoch":2}"#,
+                "reattach rejected",
+            ),
+        ];
+        for ascii in [false, true] {
+            events::set_ascii(ascii);
+            // Wide enough that no own row wraps: a wrapped tail is a separate question.
+            for width in [80u16, 120] {
+                for (line, text) in lines {
+                    let mut app = new_app(true);
+                    on_line(&mut app, line, width);
+                    let rows: Vec<String> = transcript_rows(app.pending.drain(..), width)
+                        .iter()
+                        .map(|r| r.spans.iter().map(|s| &*s.content).collect())
+                        .collect();
+                    let all = rows.join(" ");
+                    assert!(all.contains(text), "{line}: {rows:#?}");
+                    assert!(
+                        !all.contains('\\'),
+                        "w{width} ascii {ascii} {line}: {rows:#?}"
+                    );
+                }
+            }
+        }
+        events::set_ascii(false);
+    }
+
+    /// T13: model text that starts like a closing row (box drawing, block or geometric
+    /// shape) is shown with a leading `\` in Unicode mode, and left alone in ASCII mode.
+    #[test]
+    fn model_rows_that_look_like_ours_get_a_backslash() {
+        let _g = events::display_test_lock();
+        let rows_of = |ascii: bool, text: &str| -> Vec<String> {
+            events::set_ascii(ascii);
+            let mut app = new_app(true);
+            let event = serde_json::json!({"type":"message","text":text});
+            on_line(&mut app, &event.to_string(), 80);
+            transcript_rows(app.pending.drain(..), 80)
+                .iter()
+                .map(|r| r.spans.iter().map(|s| &*s.content).collect::<String>())
+                .filter(|r| !r.is_empty())
+                .collect()
+        };
+        for row in [
+            "├── src",
+            "│ a │ b │",
+            "┌───┐",
+            "───────",
+            "● item",
+            "■ x",
+            "▶ go",
+            "○ todo",
+        ] {
+            assert_eq!(rows_of(false, row), [format!("\\{row}")], "{row}");
+            assert_eq!(rows_of(true, row), [row], "ascii {row}");
+        }
+        events::set_ascii(false);
+    }
+
     /// #457: after the row that says chela stopped, one more says what to run next.
     #[test]
     fn closing_hint_row_follows_the_closed_row() {
