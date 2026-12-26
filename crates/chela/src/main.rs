@@ -758,7 +758,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 let redactor = sessions::load_session_redactor(user, &mut note);
                 eprint!("{}", String::from_utf8_lossy(&note));
                 let message = redactor.one_line_safe(&message);
-                eprintln!("chela: {message}\n");
+                eprintln!("chela: {}\n", chela_transport::scrub::final_mask(&message));
                 eprint!("{USAGE}");
                 // chela#43 P4-w (plan b8): a bad supervisor flag is a usage error, exit 2.
                 let code = if user == sessions::SecretsUser::Supervisor {
@@ -3460,6 +3460,7 @@ impl StreamObserver {
     fn warn_to(&mut self, out: &mut impl std::io::Write, message: &str) {
         let redacted = redacted_warning(&self.redactor, message);
         for line in provider_warning_fallback(&self.emitter, redacted) {
+            let line = chela_transport::scrub::final_mask(&line);
             if chela_kernel::compact::write_warning_best_effort(out, &format!("{line}\n")) {
                 self.emitter.note_delivery_failure();
             }
@@ -4127,18 +4128,30 @@ impl TurnObserver for VerboseObserver {
 
     fn on_assistant_text(&mut self, text: &str) {
         if let Some((prefix, body)) = self.text_line(text) {
-            eprintln!("{}{body}", self.dim(prefix));
+            eprintln!(
+                "{}{}",
+                self.dim(prefix),
+                chela_transport::scrub::final_mask(&body)
+            );
         }
     }
 
     fn on_tool_call(&mut self, _id: &str, name: &str, input: &str) {
         let (prefix, body) = self.tool_line(name, input);
-        eprintln!("{}{body}", self.dim(&prefix));
+        eprintln!(
+            "{}{}",
+            self.dim(&prefix),
+            chela_transport::scrub::final_mask(&body)
+        );
     }
 
     fn on_tool_result(&mut self, _id: &str, output: &str, is_error: bool) {
         let (tag, body) = self.result_line(output, is_error);
-        let line = format!("{}{body}", self.dim(tag));
+        let line = format!(
+            "{}{}",
+            self.dim(tag),
+            chela_transport::scrub::final_mask(&body)
+        );
         let mut out = self
             .out
             .lock()
@@ -4148,7 +4161,11 @@ impl TurnObserver for VerboseObserver {
 
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
         let (prefix, body) = self.blocked_line(policy_id, reason);
-        eprintln!("{}{body}", self.dim(&prefix));
+        eprintln!(
+            "{}{}",
+            self.dim(&prefix),
+            chela_transport::scrub::final_mask(&body)
+        );
     }
 
     fn on_policy_evaluated(
@@ -4194,7 +4211,11 @@ impl TurnObserver for VerboseObserver {
     }
     fn on_verify_command(&mut self, command: &str) {
         let (prefix, display) = self.verify_command_line(command);
-        eprintln!("{}{display}", self.dim(prefix));
+        eprintln!(
+            "{}{}",
+            self.dim(prefix),
+            chela_transport::scrub::final_mask(&display)
+        );
     }
 }
 
@@ -4344,6 +4365,7 @@ impl TextObserver {
     /// delivery failure on the renderer, not silence.
     fn warn_to(&mut self, out: &mut impl std::io::Write, message: &str) {
         let line = format!("{}\n", self.provider_warning_text(message));
+        let line = chela_transport::scrub::final_mask(&line);
         if chela_kernel::compact::write_warning_best_effort(out, &line) {
             lock_renderer(&self.renderer).note_delivery_failure();
         }
@@ -4883,7 +4905,10 @@ struct ResolvedConfinement {
 }
 
 fn startup_warning(redactor: &chela_context::redactor::SecretRedactor, warning: &str) {
-    eprintln!("{}", redactor.one_line_safe(warning));
+    eprintln!(
+        "{}",
+        chela_transport::scrub::final_mask(&redactor.one_line_safe(warning))
+    );
 }
 
 #[rustfmt::skip] // compact: chela crate LOC budget
@@ -12524,11 +12549,13 @@ pub(crate) fn stop_reason_for(summary: &chela_kernel::TurnSummary) -> &'static s
 /// one-line, control-free rendering `TextRenderer::render_error` uses, since
 /// `message` can carry a provider's raw error body.
 fn stderr_error_line(error_code: &str, message: &str) -> String {
-    format!(
+    let line = format!(
         "❌ [{}] {}",
         chela_transport::scrub::scrub_one_line(error_code),
         chela_transport::scrub::scrub_one_line(message)
-    )
+    );
+    // chela#512: only ever printed, so this is its final write.
+    chela_transport::scrub::final_mask(&line).into_owned()
 }
 
 /// chela#1378 fix r2 (S3): [`fail_aware`]'s early stderr fallback — registered secret
@@ -24462,6 +24489,42 @@ truncated-stream gap"
             super::stderr_error_line("e", &format!("bad {tok}")),
             "❌ [e] bad [REDACTED:github-token]"
         );
+    }
+
+    /// chela#512: the stderr error line and the verbose tool-result line are final writes;
+    /// a Square or Docker token is masked there.
+    #[test]
+    fn p51_square_and_docker_tokens_are_masked_on_stderr_lines() {
+        let square = format!("sq0{}-{}", "atp", "Zq7vK9mP2xT-ab_cdefghi");
+        let docker = format!("dckr_{}_{}", "pat", "Kv9wPq2RtZ7mXa4L_x-yz");
+        let line = super::stderr_error_line("e", &format!("bad {square} {docker}"));
+        assert_eq!(
+            line,
+            "❌ [e] bad [REDACTED:square-token] [REDACTED:docker-token]"
+        );
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct Tap(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Tap {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut observer = super::VerboseObserver {
+            out: std::sync::Arc::new(std::sync::Mutex::new(Tap(buf.clone()))),
+            use_color: false,
+            max_width: 200,
+            redactor: chela_context::redactor::SecretRedactor::new(
+                &std::collections::HashMap::new(),
+            ),
+        };
+        super::TurnObserver::on_tool_result(&mut observer, "t1", &square, true);
+        let shown = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(!shown.contains(&square), "{shown}");
+        assert!(shown.contains("[REDACTED:square-token]"), "{shown}");
     }
 
     #[test]

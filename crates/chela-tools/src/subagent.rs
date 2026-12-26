@@ -3089,6 +3089,10 @@ fn fatal_error(path: &Path, warn: &dyn Fn(String)) -> ChildFatal {
 /// Reads the cut line back from the file (`read_cut_line`); injectable so tests can fail it.
 type Lookback = fn(&Path, u64, &[u8]) -> std::io::Result<(Vec<u8>, bool)>;
 
+/// chela#512: what the parent reads for a fatal message the child's final write masked (a
+/// marker: the message is withheld whole, and the child's events log still holds it).
+const FATAL_WITHHELD: &str = "[REDACTED:child-fatal]";
+
 fn fatal_error_with(path: &Path, lookback: Lookback, warn: &dyn Fn(String)) -> ChildFatal {
     const CAP: usize = 512;
     let unreadable = |e| format!("[events log unreadable: {e}]");
@@ -3109,6 +3113,15 @@ fn fatal_error_with(path: &Path, lookback: Lookback, warn: &dyn Fn(String)) -> C
                 message = Some(msg.to_string());
             }
         }
+    }
+    // chela#512: the log is a final output, so a message the final write masked is not the
+    // text main's pipeline produced; scrubbing it again can show bytes main's parent hid.
+    // No unmasked copy exists on this path, so the message is withheld (fail closed).
+    if message
+        .as_deref()
+        .is_some_and(chela_transport::scrub::final_mask_marked)
+    {
+        message = Some(FATAL_WITHHELD.to_string());
     }
     // The event writer always terminates a line. A cut fatal is checked whether or
     // not that newline (and later short lines) landed inside the window.
@@ -4846,6 +4859,32 @@ pub(crate) mod tests {
         let got = fatal_error_message(&path).expect("read").expect("fatal");
         assert_eq!(got, "m".repeat(511));
         assert!(!got.contains('é') && !got.contains("skip"), "{got}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p51_fatal_message_the_final_write_masked_is_withheld() {
+        let dir = scratch("p51-withheld");
+        let path = dir.join("events.jsonl");
+        let line = |message: &str| {
+            serde_json::json!({"type": "error", "fatal": true, "message": message}).to_string()
+        };
+        // The child's final write cut a registered value glued to a Docker token: the
+        // parent's own scrub can no longer see the whole value, so nothing of it is shown.
+        std::fs::write(&path, line("[REDACTED:docker-token]9LmZ2vPw\r4N") + "\n").expect("write");
+        let got = fatal_error_message(&path).expect("read").expect("fatal");
+        assert_eq!(got, "[REDACTED:child-fatal]");
+        std::fs::write(
+            &path,
+            line("Basic Z0CkFX8UfUb1v2m [REDACTED:square-token]. ") + "\n",
+        )
+        .expect("write");
+        let got = fatal_error_message(&path).expect("read").expect("fatal");
+        assert!(!got.contains("Z0Ck"), "{got}");
+        // A message without one is read as before.
+        std::fs::write(&path, line("boom [REDACTED:auth]") + "\n").expect("write");
+        let got = fatal_error_message(&path).expect("read").expect("fatal");
+        assert_eq!(got, "boom [REDACTED:auth]");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

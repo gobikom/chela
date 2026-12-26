@@ -483,6 +483,8 @@ struct Folded {
     joints: Vec<usize>,
     /// Whether a break followed a one-char opener ([`lone_opener`]; deleted with `lone`).
     lone_joins: bool,
+    /// chela#485: whether a break was deleted after an incomplete credential.
+    opener_joins: bool,
 }
 
 /// chela#436: a [`folded_form`] scan that can resume (a [`StreamingRedactor`] folds each
@@ -501,6 +503,8 @@ struct FoldScan {
     bel: bool,
     /// A break after a one-char opener is deleted too ([`lone_opener`]).
     lone: bool,
+    /// chela#485: no break is deleted (`all_breaks` aside).
+    keep_breaks: bool,
 }
 
 /// An unfinished sequence with more than this many bytes after it is read as finished.
@@ -544,13 +548,14 @@ impl FoldScan {
                 }
                 None if is_break(c) => {
                     let joins = all_breaks
-                        || {
+                        || !self.keep_breaks && {
                             let n = f.text.len();
                             let start = match open {
                                 Some((at, start)) if at == n => start,
                                 _ => open_credential_start(&f.text),
                             };
                             open = Some((n, start));
+                            f.opener_joins |= start.is_some();
                             start.is_some()
                         }
                         || {
@@ -613,9 +618,21 @@ impl FoldScan {
 /// [`joined_keeps`] drops are deleted; a line break ([`is_break`]) is deleted when
 /// `all_breaks`, else only while the text before it ends in an incomplete credential.
 fn folded_form(text: &str, all_breaks: bool, bel: bool, lone: bool) -> Folded {
+    folded_form_with(text, all_breaks, bel, lone, false)
+}
+
+/// [`folded_form`]; with `keep_breaks`, no line break is deleted (chela#485).
+fn folded_form_with(
+    text: &str,
+    all_breaks: bool,
+    bel: bool,
+    lone: bool,
+    keep_breaks: bool,
+) -> Folded {
     let mut scan = FoldScan {
         bel,
         lone,
+        keep_breaks,
         ..FoldScan::default()
     };
     scan.f.text.reserve(text.len());
@@ -938,11 +955,12 @@ impl SecretRedactor {
         if current_only() == Some(Only::Main) {
             return Vec::new();
         }
-        let mut spans = self.fold_spans_on(text, found);
+        let (mut spans, mut hid) = self.fold_spans_on(text, found);
         if let Some((view, at)) = json.then(|| json_unescaped(text)).flatten() {
+            let (more, more_hid) = self.fold_spans_on(&view, None);
+            hid |= more_hid;
             spans.extend(
-                self.fold_spans_on(&view, None)
-                    .into_iter()
+                more.into_iter()
                     .map(|span| Span {
                         range: at[span.range.start]..at[span.range.end],
                         ..span
@@ -951,6 +969,16 @@ impl SecretRedactor {
             );
         }
         cover_swallowed_strings(text, &mut spans);
+        if hid {
+            // chela#485: an opener join hid a credential. The whole text is masked (fail
+            // closed): any mask that ends inside it changes what a later stage of a sink or
+            // chain reads around it, and can let that stage show what it hid before.
+            spans.push(Span {
+                range: 0..text.len(),
+                label: "auth".to_string(),
+                known: false,
+            });
+        }
         spans
     }
 
@@ -960,12 +988,15 @@ impl SecretRedactor {
     /// differ, and either reading alone shows what the other hides.
     /// A break after a one-char opener (`g` + `\n` + `hp_…`) is deleted in one more form,
     /// whose shapes are added to the others' (joining can also break a match up).
-    fn fold_spans_on(&self, text: &str, found: Option<&[Span]>) -> Vec<Span> {
-        let (mut spans, lone) = self.fold_spans_read(text, found, false, false);
+    /// chela#485: and whether the form that keeps every break found a credential no other
+    /// form nor the text as written covers (an opener join hid it).
+    fn fold_spans_on(&self, text: &str, found: Option<&[Span]>) -> (Vec<Span>, bool) {
+        let (mut spans, lone, mut kept) = self.fold_spans_read(text, found, false, false);
         let mut lone_bel = false;
         if bel_after_string_introducer(text) {
-            let (more, seen) = self.fold_spans_read(text, found, true, false);
+            let (more, seen, more_kept) = self.fold_spans_read(text, found, true, false);
             spans.extend(more);
+            kept.extend(more_kept);
             lone_bel = seen;
         }
         for (bel, seen) in [(false, lone), (true, lone_bel)] {
@@ -973,7 +1004,36 @@ impl SecretRedactor {
                 spans.extend(self.fold_spans_read(text, found, bel, true).0);
             }
         }
-        spans
+        let hid = !kept.is_empty() && self.opener_hid(text, found, &spans, &kept);
+        (spans, hid)
+    }
+
+    /// chela#485: whether a span of the form that keeps every break (`kept`) is not covered
+    /// by the other forms' spans nor by the spans on the text as written.
+    fn opener_hid(
+        &self,
+        text: &str,
+        found: Option<&[Span]>,
+        spans: &[Span],
+        kept: &[Span],
+    ) -> bool {
+        let mut cover: Vec<std::ops::Range<usize>> =
+            spans.iter().map(|s| s.range.clone()).collect();
+        match found {
+            Some(found) => cover.extend(found.iter().map(|s| s.range.clone())),
+            None => cover.extend(self.display_spans(text).into_iter().map(|s| s.range)),
+        }
+        cover.sort_by_key(|r| r.start);
+        kept.iter().any(|k| {
+            let mut at = k.range.start;
+            for c in &cover {
+                if c.start > at {
+                    break;
+                }
+                at = at.max(c.end);
+            }
+            at < k.range.end
+        })
     }
 
     /// [`Self::fold_spans_on`] for one reading of BEL in a string sequence (`bel`), or the
@@ -985,7 +1045,7 @@ impl SecretRedactor {
         found: Option<&[Span]>,
         bel: bool,
         lone: bool,
-    ) -> (Vec<Span>, bool) {
+    ) -> (Vec<Span>, bool, Vec<Span>) {
         let back = |at: &[usize], span: Span| Span {
             range: at[span.range.start]..at[span.range.end - 1] + 1,
             ..span
@@ -993,38 +1053,47 @@ impl SecretRedactor {
         let mut spans = Vec::new();
         let f = folded_form(text, false, bel, lone);
         let lone_seen = f.lone_joins;
-        if f.text.len() != text.len() {
-            // A span stops at a deleted control, format or zero-width char where the same
-            // rule already matches whole on the text as written (main shows the word after
-            // `ghp_<36>\0`): `token: ghp_<16>` + ZWSP cuts the `token:` match there, never the
-            // token's own shape. Found once on `text`, so the cut is one lookup a joint.
-            let mut whole: Option<Vec<(usize, String)>> = None;
-            for mut span in pattern_spans(&f.text) {
-                let lo = f.joints.partition_point(|j| *j <= span.range.start);
-                let hi = f.joints.partition_point(|j| *j < span.range.end);
-                if lo < hi {
-                    let whole = whole.get_or_insert_with(|| {
-                        let found = match found {
-                            Some(found) => found.to_vec(),
-                            None => pattern_spans(text),
-                        };
-                        let mut ends: Vec<_> =
-                            found.into_iter().map(|s| (s.range.end, s.label)).collect();
-                        ends.sort_unstable();
-                        ends
-                    });
-                    let cut = f.joints[lo..hi].iter().copied().find(|&joint| {
-                        let at = f.at[joint - 1] + 1;
-                        let from = whole.partition_point(|(end, _)| *end < at);
-                        whole[from..]
-                            .iter()
-                            .take_while(|(end, _)| *end == at)
-                            .any(|(_, label)| *label == span.label)
-                    });
-                    span.range.end = cut.unwrap_or(span.range.end);
-                }
-                if !span.range.is_empty() {
-                    spans.push(back(&f.at, span));
+        // chela#485: a break deleted after an incomplete credential (`gh` + `\n`) glues the
+        // next line to it, and that line's own key rule then no longer matches. The form
+        // that keeps every break is read too, and its shapes are added (fail closed).
+        let kept =
+            (!lone && f.opener_joins).then(|| folded_form_with(text, false, bel, false, true));
+        let mut whole: Option<Vec<(usize, String)>> = None;
+        let mut kept_spans = Vec::new();
+        for (f, spans) in [(Some(&f), &mut spans), (kept.as_ref(), &mut kept_spans)] {
+            let Some(f) = f else { continue };
+            if f.text.len() != text.len() {
+                // A span stops at a deleted control, format or zero-width char where the same
+                // rule already matches whole on the text as written (main shows the word after
+                // `ghp_<36>\0`): `token: ghp_<16>` + ZWSP cuts the `token:` match there, never the
+                // token's own shape. Found once on `text`, so the cut is one lookup a joint.
+                for mut span in pattern_spans(&f.text) {
+                    let lo = f.joints.partition_point(|j| *j <= span.range.start);
+                    let hi = f.joints.partition_point(|j| *j < span.range.end);
+                    if lo < hi {
+                        let whole = whole.get_or_insert_with(|| {
+                            let found = match found {
+                                Some(found) => found.to_vec(),
+                                None => pattern_spans(text),
+                            };
+                            let mut ends: Vec<_> =
+                                found.into_iter().map(|s| (s.range.end, s.label)).collect();
+                            ends.sort_unstable();
+                            ends
+                        });
+                        let cut = f.joints[lo..hi].iter().copied().find(|&joint| {
+                            let at = f.at[joint - 1] + 1;
+                            let from = whole.partition_point(|(end, _)| *end < at);
+                            whole[from..]
+                                .iter()
+                                .take_while(|(end, _)| *end == at)
+                                .any(|(_, label)| *label == span.label)
+                        });
+                        span.range.end = cut.unwrap_or(span.range.end);
+                    }
+                    if !span.range.is_empty() {
+                        spans.push(back(&f.at, span));
+                    }
                 }
             }
         }
@@ -1035,7 +1104,7 @@ impl SecretRedactor {
                 spans.extend(self.known_on_fold(&f.text, &f.at, keeps));
             }
         }
-        (spans, lone_seen)
+        (spans, lone_seen, kept_spans)
     }
 
     /// The known-value half of [`Self::display_spans`]; `exempt`: not inside a genuine marker.
@@ -6323,5 +6392,50 @@ mod union_spans_tests {
             r.redact_with_incomplete_guard("a s3cretvalue b", true),
             "a [REDACTED:K] b"
         );
+    }
+}
+
+#[cfg(test)]
+mod p51_opener_tests {
+    use super::*;
+
+    /// chela#485: a line that ends in a credential opener (`gh`, `sk`, `AK`, ...) joins the
+    /// next line in the folded form; that line's own rules must still mask its credential
+    /// (fail closed), on every display sink and on the stream.
+    #[test]
+    fn p51_opener_at_line_end_never_hides_the_next_lines_credential() {
+        let r = SecretRedactor::new(&HashMap::from([(
+            "DB_PASS".to_string(),
+            "h0rse-Battery9".to_string(),
+        )]));
+        let value = "Zq7vK9mP2xTqWW";
+        for opener in ["gh", "sk", "AK", "gl", "AI"] {
+            for text in [
+                format!("log {opener}\nX-Api-Key: live {value}\x1b[0m"),
+                format!("log {opener}\r\nX-Api-Key: live {value}\x1b[0m tail"),
+            ] {
+                let sinks = [
+                    r.redact_for_display(&text),
+                    r.redact_for_display_json(&text),
+                    r.display_safe(&text),
+                ];
+                for out in sinks {
+                    assert!(!out.contains(value), "{text:?} -> {out:?}");
+                }
+                // The whole text: a mask that ends inside it would change what a later stage
+                // (the error line's scrub, a display chain) reads after it.
+                assert_eq!(r.redact_for_display(&text), "[REDACTED:auth]");
+                for n in [1, 3, 7] {
+                    let mut s = StreamingRedactor::new(r.clone());
+                    let mut out = String::new();
+                    let chars: Vec<char> = text.chars().collect();
+                    for c in chars.chunks(n) {
+                        out.extend(s.push(&c.iter().collect::<String>()));
+                    }
+                    out.extend(s.finish());
+                    assert!(!out.contains(value), "{text:?} by {n} -> {out:?}");
+                }
+            }
+        }
     }
 }
