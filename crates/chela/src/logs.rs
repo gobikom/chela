@@ -587,6 +587,20 @@ mod tests {
         assert_eq!(civil_from_days(20_679), (2026, 8, 14));
     }
 
+    /// chela#512 r592a2: an events log is a final output; its fields are read through
+    /// `ChildLine`, so a value the final write masked is withheld whole.
+    #[test]
+    fn p51_scan_file_reads_the_log_gated() {
+        let dir = std::env::temp_dir().join(format!("chela-logs-p51-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("events-a-chela-20261227T000000-7.jsonl");
+        let line = r#"{"ts":"t","agent":"a [REDACTED:docker-token]9LmZ","type":"process_start"}"#;
+        std::fs::write(&path, format!("{line}\n")).expect("write");
+        assert_eq!(scan_file(&path).agent, "[REDACTED:child-output]");
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir(&dir).ok();
+    }
+
     #[test]
     fn scan_file_parses_lifecycle_events() {
         let dir = std::env::temp_dir().join(format!("chela-logs-test-{}", std::process::id()));

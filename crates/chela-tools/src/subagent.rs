@@ -8745,6 +8745,24 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
 
     /// B-S3: one write of three `tool_call` lines and a `message` is folded whole (main
     /// stopped at the first line): `(3, last name)`.
+    /// chela#512 r592a2: the progress scan reads the child's events log through `ChildLine`;
+    /// a tool name the final write masked is withheld whole.
+    #[test]
+    fn p51_progress_tool_name_the_final_write_masked_is_withheld() {
+        let dir = std::env::temp_dir().join(format!("chela-p51-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let log = dir.join("events-a-a-20261227T000000-78.jsonl");
+        let line = r#"{"agent":"a","type":"tool_call","name":"[REDACTED:square-token]SyAb"}"#;
+        std::fs::write(&log, format!("{line}\n")).expect("log");
+        let mut progress = Progress::new("a", std::time::SystemTime::now());
+        assert_eq!(
+            progress.advance(&dir, 78),
+            Some((1, Some("[REDACTED:child-output]".to_string())))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn progress_counts_every_tool_call_in_one_chunk() {
         let dir = std::env::temp_dir().join(format!("chela-759-progress-{}", std::process::id()));
