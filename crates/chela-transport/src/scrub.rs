@@ -170,8 +170,9 @@ pub fn child_output<'a>(text: &'a str, cut: bool, label: &str) -> std::borrow::C
 
 /// chela#512: a writer that applies [`final_mask`] at the final write. A formatted write
 /// (`write!`, one whole line or sequence) is masked and written at once, so a failed write
-/// still fails as a write; raw byte writes are held until `flush` (or drop), so a token
-/// split over several of them is still one run.
+/// still fails as a write; raw byte writes go out a whole line at a time (a partial last line
+/// is held until more bytes, `flush` or drop), so a token split over several writes is still
+/// one run.
 pub struct FinalMaskWriter<W: std::io::Write> {
     inner: W,
     held: Vec<u8>,
@@ -197,6 +198,13 @@ impl<W: std::io::Write> FinalMaskWriter<W> {
 impl<W: std::io::Write> std::io::Write for FinalMaskWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.held.extend_from_slice(buf);
+        // Whole lines go out now (no token holds a line break): only a partial last line is
+        // held, so output is not delayed to exit (a stalled stderr must not block teardown).
+        if let Some(end) = self.held.iter().rposition(|&b| b == b'\n') {
+            let rest = self.held.split_off(end + 1);
+            let lines = std::mem::replace(&mut self.held, rest);
+            self.inner.write_all(&final_mask_bytes(&lines))?;
+        }
         Ok(buf.len())
     }
 
@@ -213,8 +221,12 @@ impl<W: std::io::Write> std::io::Write for FinalMaskWriter<W> {
 }
 
 impl<W: std::io::Write> Drop for FinalMaskWriter<W> {
+    /// Only held bytes are written and flushed: a drop with nothing held touches nothing (a
+    /// stderr another thread holds while a stalled write blocks must not block teardown).
     fn drop(&mut self) {
-        let _ = std::io::Write::flush(self);
+        if !self.held.is_empty() {
+            let _ = std::io::Write::flush(self);
+        }
     }
 }
 
@@ -9254,6 +9266,38 @@ mod p51_final_mask_tests {
     /// longer than the format and a key name glued to the end stay as written.
     /// r592b L2 pins: the `\\uXXXX` boundary, the key cut only before a separator, and the
     /// writer's flush on drop.
+    /// Raw writes go out a whole line at a time, and a drop with nothing held does not touch
+    /// the inner writer (a stalled stderr another thread holds must not block teardown).
+    #[test]
+    fn p51_final_mask_writer_lines_out_now_and_idle_drop_is_silent() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        #[derive(Clone, Default)]
+        struct Shared(Rc<RefCell<(Vec<u8>, usize)>>);
+        impl std::io::Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().0.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.borrow_mut().1 += 1;
+                Ok(())
+            }
+        }
+        let shared = Shared::default();
+        let mut w = FinalMaskWriter::new(shared.clone());
+        std::io::Write::write_all(&mut w, b"one\nhalf").expect("write");
+        assert_eq!(
+            shared.0.borrow().0,
+            b"one\n",
+            "a whole line goes out at once"
+        );
+        drop(w);
+        assert_eq!(*shared.0.borrow(), (b"one\nhalf".to_vec(), 1));
+        drop(FinalMaskWriter::new(shared.clone()));
+        assert_eq!(shared.0.borrow().1, 1, "an idle drop does not flush");
+    }
+
     #[test]
     fn p51_final_mask_pins_escape_key_cut_and_drop() {
         let body22 = "Ab1Cd2Ef3Gh4Ij5Kl6Mn7O";
@@ -9273,12 +9317,12 @@ mod p51_final_mask_tests {
         let mut sink = Vec::new();
         {
             let mut w = FinalMaskWriter::new(&mut sink);
-            std::io::Write::write_all(&mut w, format!("k dckr_pat_{body22}\n").as_bytes())
+            std::io::Write::write_all(&mut w, format!("k dckr_pat_{body22}").as_bytes())
                 .expect("write");
         }
         assert_eq!(
             String::from_utf8(sink).expect("utf-8"),
-            "k [REDACTED:docker-token]\n"
+            "k [REDACTED:docker-token]"
         );
     }
 
