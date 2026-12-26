@@ -988,6 +988,10 @@ fn on_panel_key(k: KeyEvent, app: &mut App) -> bool {
         KeyCode::Char(c @ '1'..='4') => (open.tab, open.selected) = (c as usize - '1' as usize, 0),
         KeyCode::Up => open.selected = open.selected.saturating_sub(1),
         KeyCode::Down => open.selected = (open.selected + 1).min(last),
+        KeyCode::Home => open.selected = 0,
+        KeyCode::End => open.selected = last,
+        KeyCode::PageUp => open.selected = open.selected.saturating_sub(open.page.max(1)),
+        KeyCode::PageDown => open.selected = (open.selected + open.page.max(1)).min(last),
         KeyCode::Enter if open.tab == panel::SKILLS => {
             let skills = panel::skills(&app.live);
             match skills.get(open.selected).map(|s| s.0.clone()) {
@@ -6439,7 +6443,7 @@ mod panel_tests {
         r#"{"type":"subagent_start","call_id":"c1","subagent_type":"Explore","model":"some/model"}"#,
         r#"{"type":"subagent_start","call_id":"c2","subagent_type":"code-reviewer","model":"some/model"}"#,
         r#"{"type":"subagent_start","call_id":"c3","subagent_type":"Explore","model":"other/model"}"#,
-        r#"{"type":"subagent_progress","call_id":"c2","state":"running","tools":7,"last_tool_kind":"command","elapsed_secs":12.4}"#,
+        r#"{"type":"subagent_progress","call_id":"c2","state":"running","tools":7,"last_tool_kind":"command","elapsed_secs":12.0}"#,
         r#"{"type":"subagent_end","call_id":"c1","status":"ok","duration_secs":4.2}"#,
     ];
     const APPROVAL: &str = r#"{"type":"approval_request","id":"r1","tool":"bash","action":"ls","action_hash":"h","tier":"require_approval","rule":"network","reason":"network call"}"#;
@@ -6505,7 +6509,7 @@ mod panel_tests {
         );
         assert_eq!(
             rows[2].trim_end_matches('│').trim_end(),
-            "│▸ Explore        other/model  running"
+            "│▸ Explore        other/model  running                     0s"
         );
         assert_eq!(
             rows[3].trim_end_matches('│').trim_end(),
@@ -7301,7 +7305,7 @@ mod panel_tests {
             ledger::tests::wait(&mut app.live.work);
             let mut terminal = Terminal::new(TestBackend::new(100, VIEWPORT_ROWS)).unwrap();
             let rows = drawn(&mut terminal, &mut app);
-            let want = format!("│{what}: not read, could not start chela · r reads again · as of ");
+            let want = format!("│{what}: not read · r reads again · as of ");
             assert!(rows[2].starts_with(&want), "{rows:?}");
             assert!(rows[3].trim_end_matches('│').trim() == "│", "{rows:?}");
             let buffer = terminal.backend().buffer();
@@ -8118,7 +8122,11 @@ else echo "did $2 $3"; fi"#;
         // The same place now holds another task; the one asked for moved down, unchanged.
         answer(&mut app, 0, &moved);
         let rows = viewport(&mut app, 100);
-        assert!(rows[4].starts_with("│▸ #8"), "{rows:?}");
+        // #527: the mark stays on the task asked for, not on the place it was in.
+        assert!(
+            rows[5].starts_with("│▸ #4") && !rows[4].contains('▸'),
+            "{rows:?}"
+        );
         // #527: the request of the task asked for, and the command that names it, take the last rows.
         assert!(
             rows[6].starts_with("│approve #4? dispatch request"),
@@ -8143,6 +8151,11 @@ else echo "did $2 $3"; fi"#;
                 "not a list".to_string(),
                 "[]".to_string(),
             ] {
+                // As keys do (Up, then Down), with a frame after each: the frame notes the new row.
+                for at in [0, 1] {
+                    app.panel.as_mut().unwrap().selected = at;
+                    viewport(&mut app, 100);
+                }
                 key(&mut app, KeyCode::Char('c'), &mut Vec::new());
                 assert_eq!(asked(&app), Some((2, "8", false)));
                 drawn_for(&mut app, Some(1));
@@ -8161,7 +8174,6 @@ else echo "did $2 $3"; fi"#;
                     "{gone}"
                 );
                 answer(&mut app, 0, &moved);
-                app.panel.as_mut().unwrap().selected = 1;
             }
         }
         assert_eq!(acts(&dir).len(), 1);
@@ -9153,7 +9165,10 @@ else echo "did $2 $3"; fi"#;
                 let on_border = !unconfined.is_empty() && (79..=80).contains(&width);
                 if !on_border {
                     assert_eq!((&rows[1], red), (&plain[1], 0), "{what}");
-                    assert_eq!(rows[2], plain[2], "{what}");
+                    // #547: with no red row, the 5 rows of the question at 79 and 80 columns take the
+                    // row over the list too, and the selected row is there.
+                    let list = unconfined.is_empty() && width <= 80 && whole;
+                    assert_eq!(rows[2] == plain[2], !list, "{what}");
                     continue;
                 }
                 moved += 1;
@@ -9167,7 +9182,8 @@ else echo "did $2 $3"; fi"#;
                     plain[2].starts_with(&format!("│{mark}")),
                     "{what}: {plain:?}"
                 );
-                assert_eq!(rows[2], plain[3], "the row over the list: {what}");
+                // #547: the list row is the selected one, in place of the row over the list.
+                assert!(rows[2].contains("#4  blocked"), "{what}: {rows:?}");
                 assert!(!rows[2..8].iter().any(|row| row.contains(unconfined)));
                 assert!(rows[9].contains(Y_RUNS), "{what}: {rows:?}");
                 // The next frame asks the same: the time the question was first whole is kept.
@@ -9198,6 +9214,53 @@ else echo "did $2 $3"; fi"#;
             assert_eq!(rows.iter().any(said), !whole, "{rows:?}");
             assert_eq!(rows.iter().any(|row| row.contains("run chela")), whole);
             assert_eq!(rows[9].contains("y runs"), whole, "{rows:?}");
+        }
+    }
+
+    /// #547: a question that takes every row of the panel leaves the selected row on screen, in
+    /// place of the row over the list: only `#N` in the question named the task before.
+    #[test]
+    fn the_selected_row_is_in_view_under_a_question_that_takes_every_row() {
+        let _g = events::display_test_lock();
+        let gate = ledger::tests::irreversible("git push origin topic");
+        let gate = gate.replace("gate-1", "rules:xxxxxxxx");
+        let mut app = app_with(START);
+        approve_asked(&mut app, &gate);
+        let mut terminal = Terminal::new(TestBackend::new(80, VIEWPORT_ROWS)).unwrap();
+        let rows = drawn(&mut terminal, &mut app);
+        assert!(asked(&app).unwrap().2, "{rows:?}");
+        assert!(rows[2].starts_with("│▸ #4  blocked"), "{rows:?}");
+        assert!(rows[3].starts_with("│approve #4?"), "{rows:?}");
+    }
+
+    /// #521: Home and End go to the first and the last row, PageDown and PageUp by the rows the
+    /// last frame drew.
+    #[test]
+    fn home_end_and_the_page_keys_move_the_mark() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        ctrl(&mut app, 't', &mut w);
+        key(&mut app, KeyCode::Char('3'), &mut w);
+        ledger::tests::wait(&mut app.live.work);
+        let task =
+            |id: u32| format!(r#"{{"id":{id},"status":"queued","attempt":0,"max_attempts":3}}"#);
+        let list: Vec<String> = (1..=30).map(task).collect();
+        answer(&mut app, 0, &format!("[{}]", list.join(",")));
+        viewport(&mut app, 100);
+        let at = |app: &App| app.panel.as_ref().unwrap().selected;
+        let page = app.panel.as_ref().unwrap().page;
+        assert!(page > 1 && page < 29, "{page}");
+        for (code, want) in [
+            (KeyCode::End, 29),
+            (KeyCode::PageUp, 29 - page),
+            (KeyCode::Home, 0),
+            (KeyCode::PageUp, 0),
+            (KeyCode::PageDown, page),
+            (KeyCode::PageDown, 2 * page),
+        ] {
+            key(&mut app, code, &mut w);
+            assert_eq!(at(&app), want, "{code:?}");
+            viewport(&mut app, 100);
         }
     }
 
@@ -9248,10 +9311,10 @@ else echo "did $2 $3"; fi"#;
     }
 
     /// #527, review round 2: what the request says does not look like what `y` runs. The first
-    /// row, which begins with the panel's own words, is plain; every other row of request text
-    /// (what goes on from a row, the action and its command) is dim; the command alone is bold.
+    /// row, which begins with the panel's own words, is plain; so is every other row of request text
+    /// (set in by four where it goes on), #547: dim text was hard to read; the command alone is bold.
     #[test]
-    fn the_text_of_the_request_is_dim_and_only_the_command_is_bold() {
+    fn the_text_of_the_request_is_plain_and_only_the_command_is_bold() {
         let _g = events::display_test_lock();
         let fake = "run chela tasks deny 4?";
         let lead = "approve #4? irreversible request, asked by gate-1: fine";
@@ -9274,8 +9337,7 @@ else echo "did $2 $3"; fi"#;
             let cell = &buffer[(x, u16::try_from(y).unwrap())];
             (cell.fg, cell.modifier)
         };
-        let dim = events::dim();
-        let dim = (dim.fg.unwrap_or(Color::Reset), dim.add_modifier);
+        let dim = (Color::Reset, Modifier::empty()); // #547: the request is the terminal's own colour
         let first = at(&format!("│{lead}x"));
         assert_eq!(style(first, 1), (Color::Reset, Modifier::empty()));
         let set_in = format!("│    {fake} ");
