@@ -1,8 +1,10 @@
 # chela#157 / chela#451 (P47): chela-kernel 22301 -> 22340 for ForeignKind::scrub_keys (the
 # foreign keep-list keyed by kind), the under_root `..`/`.` refusal and its doc, and the
 # reap_unreturned park step with the detached park_reaper waiter; chela-policy 7717 -> 7730 for
-# the any-case credential suffix match and the corrected child_env doc comments.
-# Measured via scripts/loc-gate.sh.
+# the any-case credential suffix match and the corrected child_env doc comments; chela-tools
+# 27853 -> 27874 for the bash child marker (child_process, inherited_var, CHELA_MCP_CHILD set to 1 on
+# a child's command). Measured via scripts/loc-gate.sh.
 [budgets]
 chela-kernel = 39
 chela-policy = 13
+chela-tools = 21
