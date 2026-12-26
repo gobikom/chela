@@ -851,10 +851,16 @@ fn http_post_error(url: &str, error: reqwest::Error) -> McpError {
     } else if error.is_connect() {
         McpError::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
-            format!("POST {url} failed: {error}"),
+            format!(
+                "POST {url} failed: {}",
+                crate::tls::render_send_error(&error)
+            ),
         ))
     } else {
-        McpError::Protocol(format!("POST {url} failed: {error}"))
+        McpError::Protocol(format!(
+            "POST {url} failed: {}",
+            crate::tls::render_send_error(&error)
+        ))
     }
 }
 
@@ -1779,6 +1785,20 @@ for line in sys.stdin:
         };
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
         assert!(err.to_string().starts_with(&format!("POST {url} failed: ")));
+    }
+
+    /// chela#452: the refusal names its cause, not only "error sending request".
+    #[tokio::test]
+    async fn http_transport_post_error_keeps_its_cause() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let config = http_config(format!("http://{addr}/"));
+        let Err(McpError::Io(err)) = McpClient::connect("http-cause", &config).await else {
+            panic!("connection refused must fail connect with an I/O error");
+        };
+        let text = err.to_string().to_lowercase();
+        assert!(text.contains("refused"), "no cause in: {text}");
     }
 
     #[tokio::test]

@@ -5165,11 +5165,20 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
         .all(|(have, want)| have == want)
 }
 
+/// chela#451: serialises this crate's tests that set, remove or read process env vars.
+#[cfg(test)]
+pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     /// chela#294: the policy-crate git twin drops the supervisor's one-shot grant.
     #[test]
     fn twin_hardened_git_drops_the_grant() {
+        let _lock = crate::test_env_lock(); // reads the process env
         let cmd = super::hardened_git(std::path::Path::new("/"));
         assert!(cmd
             .get_envs()
@@ -5179,6 +5188,7 @@ mod tests {
     /// chela#389: the git twin drops provider keys like `chela_context::hardened_git`.
     #[test]
     fn twin_hardened_git_drops_provider_keys() {
+        let _lock = crate::test_env_lock();
         std::env::set_var("ZAI_B389_TWIN_API_KEY", "sk-test-dummy");
         std::env::set_var("B389_TWIN_CONTROL", "kept");
         let cmd = super::hardened_git(std::path::Path::new("/"));

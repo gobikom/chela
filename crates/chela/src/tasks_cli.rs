@@ -257,6 +257,9 @@ fn scope_cwd(
     }
 }
 
+/// An unknown id and another cwd's id read the same (no row of another cwd is confirmed).
+const NO_SUCH_TASK: &str = "chela tasks: no such task in this cwd (use --all-cwd)";
+
 fn say(r: &SecretRedactor, err: &mut dyn Write, msg: &str) {
     let _ = writeln!(err, "{}", r.one_line_safe(msg));
 }
@@ -542,10 +545,11 @@ fn run_decision(
     };
     let changed =
         format!("chela tasks: the request changed; read it again with chela tasks show {id}");
-    let row = match ledger::get(&db, id) {
+    // chela#158: the scope is in the read, so another cwd's row is never decoded.
+    let row = match ledger::get_scoped(&db, id, (!options.all_cwd).then_some(cwd)) {
         Ok(Some(row)) => row,
         Ok(None) => {
-            say(err, "chela tasks: no such task in this cwd (use --all-cwd)");
+            say(err, NO_SUCH_TASK);
             return ExitCode::TaskFailed;
         }
         Err(e) => {
@@ -556,10 +560,6 @@ fn run_decision(
             return ExitCode::TaskFailed;
         }
     };
-    if !options.all_cwd && row.cwd != cwd {
-        say(err, "chela tasks: no such task in this cwd (use --all-cwd)");
-        return ExitCode::TaskFailed;
-    }
     let was_blocked = row.status == TaskStatus::Blocked;
     if !was_blocked && row.status != TaskStatus::Queued {
         say(
@@ -834,11 +834,13 @@ fn run_cancel(
     let Some(mut db) = open_ledger_rw(db_path, redactor, err) else {
         return ExitCode::TaskFailed;
     };
-    let read = |db: &rusqlite::Connection| ledger::get(db, *id);
+    // chela#158: the scope is in the read, so another cwd's row is never decoded.
+    let read =
+        |db: &rusqlite::Connection| ledger::get_scoped(db, *id, (!options.all_cwd).then_some(cwd));
     let row = match read(&db) {
-        Ok(Some(row)) if options.all_cwd || row.cwd == cwd => row,
-        Ok(_) => {
-            say(err, "chela tasks: no such task in this cwd (use --all-cwd)");
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            say(err, NO_SUCH_TASK);
             return ExitCode::TaskFailed;
         }
         Err(e) => {
@@ -1035,21 +1037,12 @@ pub fn run_with(
                 };
                 list_text(&db, &filter, options, redactor, now)
             }
-            Command::Show(id) => match ledger::task_cwd(&db, *id) {
-                // Scope first: another cwd's row is never decoded (a corrupt column in it
-                // must read as "no such task", not leak a decode error).
-                Ok(Some(c)) if scope.as_ref().is_none_or(|s| *s == c) => {
-                    match ledger::get(&db, *id) {
-                        Ok(Some(row)) => show_text(&db, &row, options.json, redactor, now),
-                        Ok(None) => {
-                            say(err, "chela tasks: no such task in this cwd (use --all-cwd)");
-                            return ExitCode::TaskFailed;
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                Ok(_) => {
-                    say(err, "chela tasks: no such task in this cwd (use --all-cwd)");
+            // Scope in the read: another cwd's row is never decoded (a corrupt column in it
+            // must read as "no such task", not leak a decode error).
+            Command::Show(id) => match ledger::get_scoped(&db, *id, scope.as_deref()) {
+                Ok(Some(row)) => show_text(&db, &row, options.json, redactor, now),
+                Ok(None) => {
+                    say(err, NO_SUCH_TASK);
                     return ExitCode::TaskFailed;
                 }
                 Err(e) => Err(e),
@@ -1632,6 +1625,44 @@ mod tests {
         let (code, out, err) = run_args(&s.1, &a(), &format!("show {other} --all-cwd"));
         assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""));
         assert!(!err.contains("no such task"), "{err}");
+        let _ = fs::remove_dir_all(&s.0);
+    }
+
+    /// chela#158 (#489 review): approve, deny and cancel check the scope in the read too, so a
+    /// corrupt column in another cwd's row reads as "no such task" (exit 1, nothing written),
+    /// never as a decode error; only --all-cwd reaches the decode error.
+    #[test]
+    fn decisions_check_scope_before_decoding_the_row() {
+        let s = seed("decidedecode");
+        let other = s.2[4];
+        let conn = rusqlite::Connection::open(&s.1).unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        conn.execute(
+            "UPDATE ledger_tasks SET status='bogus' WHERE id=?1",
+            [other],
+        )
+        .unwrap();
+        drop(conn);
+        let before = fs::read(&s.1).unwrap();
+        let none = (
+            ExitCode::TaskFailed,
+            String::new(),
+            format!("{NO_SUCH_TASK}\n"),
+        );
+        for verb in ["approve", "deny", "cancel"] {
+            let line = format!("{verb} {other} --reason r");
+            let line = if verb == "approve" {
+                format!("approve {other}")
+            } else {
+                line
+            };
+            assert_eq!(run_args(&s.1, &a(), &line), none, "{line}");
+            let (code, out, err) = run_args(&s.1, &a(), &format!("{line} --all-cwd"));
+            assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""), "{line}");
+            assert!(!err.contains("no such task"), "{line}: {err}");
+        }
+        assert_eq!(fs::read(&s.1).unwrap(), before, "nothing written");
         let _ = fs::remove_dir_all(&s.0);
     }
 

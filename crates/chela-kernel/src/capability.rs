@@ -523,6 +523,14 @@ impl ForeignKind {
             Self::ClaudePrint => &["-p", "--output-format", "stream-json", "--verbose"],
         }
     }
+
+    /// chela#451: the inherited names this kind's child loses, keyed by kind so a future kind
+    /// gets its own keep-list instead of Claude's.
+    fn scrub_keys(self, keys: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+        match self {
+            Self::ClaudePrint => chela_policy::child_env::foreign_claude_scrub_keys(keys),
+        }
+    }
 }
 
 /// Why a foreign render was refused (chela#43 P4-c1): static tokens only, never a value.
@@ -969,9 +977,16 @@ fn stored_root(root: &str) -> Result<String, CeilingViolation> {
 
 /// `path` is `root` or under it, both canonical: the one root-prefix match of `admit` and
 /// `spawn_with` (chela#105). Windows: the verbatim `\\?\` form and the drive-letter case do
-/// not decide (`windows_root_key`); every other component compares exactly, so a case-only
-/// difference refuses (fail closed, never wider), and a path that is not Unicode never matches.
+/// not decide (`windows_root_key`); dropping `\\?\` is sound only because both sides are
+/// canonical (no `..`, `.` or `/` to reinterpret). Every other component compares exactly, so a
+/// case-only difference refuses (fail closed, never wider), and a path that is not Unicode never
+/// matches. A `path` with a `..` or leading `.` component (never canonical) refuses
+/// (chela#157): `/a/../b` is not under `/a`. A root holding one could only prefix such a path.
 fn under_root(path: &Path, root: &Path) -> bool {
+    use std::path::Component::{CurDir, ParentDir};
+    if path.components().any(|c| matches!(c, ParentDir | CurDir)) {
+        return false;
+    }
     #[cfg(windows)]
     {
         let key = |p: &Path| p.to_str().map(windows_root_key).map(PathBuf::from);
@@ -1893,10 +1908,15 @@ impl Drop for Spawner {
                 0 => Ok(()),
                 _ => Err(std::io::Error::last_os_error()),
             };
-            if let Err((step, e)) = reap_unreturned(wait, kill) {
+            if let Err((step, e, parked)) = reap_unreturned(wait, kill, || park_reaper(pid)) {
                 use std::io::Write as _;
-                let line =
-                    format!("[agents] WARNING: unreturned child {pid} not reaped ({step}: {e})");
+                let after = match parked {
+                    Ok(()) => "left to a background reaper".to_owned(),
+                    Err(why) => format!("no background reaper: {why}"),
+                };
+                let line = format!(
+                    "[agents] WARNING: unreturned child {pid} not reaped ({step}: {e}); {after}"
+                );
                 let _ = writeln!(std::io::stderr(), "{line}");
             }
         }
@@ -1906,12 +1926,15 @@ impl Drop for Spawner {
 /// Kill and reap a child `spawn_with` did not return (chela#106): `WNOHANG` first, so a pid
 /// already reaped (which the OS may reuse) is never signalled (`ECHILD`: reaped elsewhere);
 /// `ESRCH` from the kill means it exited in between and is still reaped; every `waitpid` is
-/// retried on `EINTR`. The error names the failed step (`kill` refused: not waited for).
+/// retried on `EINTR`. The error names the failed step (`kill` refused: not waited for here)
+/// and carries `park`'s result: on any failure the child may still be unreaped, so `park` hands
+/// it to a waiter that does not block the caller (chela#157: never a zombie).
 #[cfg(unix)]
-fn reap_unreturned(
+fn reap_unreturned<P>(
     mut wait: impl FnMut(bool) -> std::io::Result<libc::pid_t>,
     kill: impl FnOnce() -> std::io::Result<()>,
-) -> Result<(), (&'static str, std::io::Error)> {
+    park: impl FnOnce() -> Result<(), P>,
+) -> Result<(), (&'static str, std::io::Error, Result<(), P>)> {
     let mut wait = |nohang| loop {
         match wait(nohang) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -1919,14 +1942,36 @@ fn reap_unreturned(
             other => return other.map_err(|e| ("waitpid", e)),
         }
     };
-    if wait(true)? != 0 {
-        return Ok(());
-    }
-    match kill() {
-        Err(e) if e.raw_os_error() != Some(libc::ESRCH) => return Err(("kill", e)),
-        _ => {}
-    }
-    wait(false).map(drop)
+    let reaped = (|| {
+        if wait(true)? != 0 {
+            return Ok(());
+        }
+        match kill() {
+            Err(e) if e.raw_os_error() != Some(libc::ESRCH) => return Err(("kill", e)),
+            _ => {}
+        }
+        wait(false).map(drop)
+    })();
+    reaped.map_err(|(step, e)| (step, e, park()))
+}
+
+/// chela#157: wait for `pid` (our own child, still unreaped) on a detached thread, so it never
+/// stays a zombie and the caller never blocks on it. `EINTR` is retried; any other end stops.
+#[cfg(unix)]
+fn park_reaper(pid: libc::pid_t) -> Result<(), String> {
+    let reaper = move || loop {
+        let mut status = 0;
+        // SAFETY: a blocking waitpid on our own child, still unreaped.
+        if unsafe { libc::waitpid(pid, &mut status, 0) } != -1
+            || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+        {
+            break;
+        }
+    };
+    let spawned = std::thread::Builder::new()
+        .name("chela-reap".into())
+        .spawn(reaper);
+    spawned.map(drop).map_err(|e| e.to_string())
 }
 
 impl PreparedSpawn {
@@ -2050,12 +2095,10 @@ impl PreparedSpawn {
         for (key, value) in &self.env_set {
             cmd.env(key, value);
         }
-        if foreign {
-            // chela#389: no non-Anthropic provider key reaches `claude -p`; it keeps the
-            // Anthropic credentials and `CLAUDE_*` it reads itself.
-            for key in chela_policy::child_env::foreign_claude_scrub_keys(
-                std::env::vars_os().map(|(k, _)| k),
-            ) {
+        if let Some(kind) = self.foreign {
+            // chela#389: no non-Anthropic provider key reaches `claude -p`; it keeps the two
+            // Anthropic credentials and the exact `CLAUDE_*` keys it reads itself.
+            for key in kind.scrub_keys(std::env::vars_os().map(|(k, _)| k)) {
                 cmd.env_remove(key);
             }
             // Never pin or set a chela capability env for a foreign child: the scrub above
@@ -3213,7 +3256,7 @@ mod tests {
         CHELA_MAX_VERIFY_ATTEMPTS CHELA_MCP_CHILD CHELA_MEMORY_LEARN CHELA_MEMORY_RECALL \
         CHELA_MILESTONES CHELA_MODEL CHELA_MODEL_REGISTRY \
         CHELA_NEWLINE_IN_MOUNTPOINT CHELA_PROMPT_DEBUG CHELA_RECALL_MAX_CHARS CHELA_RO_PREFIX \
-        CHELA_SCHEMA_PROJECT CHELA_TASK_TIMEOUT CHELA_BUILD_SHA CHELA_TOOL \
+        CHELA_SCHEMA_PROJECT CHELA_TASK_TIMEOUT CHELA_TERMINAL_CHAT CHELA_BUILD_SHA CHELA_TOOL \
         CHELA_TUI_SARA_AM CHELA_VERBOSE CHELA_VERIFY_BEFORE_DONE CHELA_X_SEARCH_MODEL";
 
     /// `TestOnly`: set or read only by tests and test hooks; inherited, as a test run sets them
@@ -7037,7 +7080,11 @@ mod tests {
             calls.borrow_mut().push('k');
             kill
         };
-        let result = reap_unreturned(wait, kill).map_err(|(step, _)| step);
+        let park = || {
+            calls.borrow_mut().push('p');
+            Ok::<(), ()>(())
+        };
+        let result = reap_unreturned(wait, kill, park).map_err(|(step, _, _)| step);
         (calls.into_inner(), result)
     }
 
@@ -7057,14 +7104,42 @@ mod tests {
         // Exited between the two calls (ESRCH): still reaped.
         let r = reap_script(vec![Ok(0), Ok(9)], Err(os(esrch)));
         assert_eq!(r, ("wkW".into(), Ok(())));
-        // A refused kill is reported and not waited for (it could block for ever).
+        // A refused kill is reported and not waited for here (it could block for ever); the
+        // child is parked with a background waiter, so it is never left a zombie (chela#157).
         let r = reap_script(vec![Ok(0)], Err(os(libc::EPERM)));
-        assert_eq!(r, ("wk".into(), Err("kill")));
-        // A failed wait is reported, either one.
+        assert_eq!(r, ("wkp".into(), Err("kill")));
+        // A failed wait is reported and parked, either one.
         let r = reap_script(vec![Err(os(libc::EINVAL))], Ok(()));
-        assert_eq!(r, ("w".into(), Err("waitpid")));
+        assert_eq!(r, ("wp".into(), Err("waitpid")));
         let r = reap_script(vec![Ok(0), Err(os(libc::EINVAL))], Ok(()));
-        assert_eq!(r, ("wkW".into(), Err("waitpid")));
+        assert_eq!(r, ("wkWp".into(), Err("waitpid")));
+    }
+
+    /// chela#157: a parked child is reaped by the background waiter once it exits, so it does
+    /// not stay a zombie: a zombie still answers `kill(pid, 0)`, a reaped pid does not (ESRCH).
+    /// The probe never waits, so only the parked waiter can reap it.
+    #[cfg(unix)]
+    #[test]
+    fn park_reaper_reaps_the_child_when_it_exits() {
+        let child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200)); // a zombie by now
+        assert_eq!(park_reaper(pid), Ok(()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        // SAFETY: signal 0 only probes whether the pid still exists (a zombie does).
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child {pid} never reaped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let esrch = std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        assert!(esrch, "the pid is gone, not refused");
+        drop(child);
     }
 
     /// chela#136: one typed helper renders and verifies ROOT_IDS. The count is checked:
@@ -7147,6 +7222,9 @@ mod tests {
         let u = |p: &str, r: &str| under_root(Path::new(p), Path::new(r));
         assert!(u("/a/b", "/a") && u("/a", "/a") && u("/a/b/c", "/a/b"));
         assert!(!u("/ab", "/a") && !u("/a", "/a/b") && !u("/b", "/a"));
+        // chela#157: a `..` or leading `.` component (never canonical) refuses, on either side.
+        assert!(!u("/a/../b", "/a") && !u("/a/..", "/a") && !u("/a/../b", "/a/.."));
+        assert!(!u("./a", "./a") && !u("./a/b", "."));
     }
 
     /// R4's exact-case rule, on every platform (chela#157 PR #525 review round 1): a case-only
