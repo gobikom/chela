@@ -1,4 +1,5 @@
-# Wave 4 P50 (Refs #450 #452): chela-providers/src/agent_sdk.rs (the startup deadline documented, kill_tree and wait_after_eof helpers, the two startup exits routed through fail_startup, the bounded wait after EOF on the one-shot path) and chela-tools/src/http.rs (render_cause keeps the cause chain of a send, HAL and body error). Measured with scripts/loc-gate.sh on origin/main b04bef28 plus this change: chela-providers 13088 to 13135, chela-tools 27853 to 27876.
+# Wave 4 P50 (Refs #450 #452): chela-providers/src/agent_sdk.rs (the startup deadline documented, kill_tree and wait_after_eof helpers, the two startup exits routed through fail_startup, the bounded wait after EOF on the one-shot path) and chela-tools/src/http.rs (render_cause keeps the cause chain of a send, HAL and body error). Measured with scripts/loc-gate.sh on origin/main b04bef28 plus this change: chela-tools 27853 to 27876; the session send_turn EOF wait bounded (chela-providers 13088 to 13132) and chela-rpc/src/mcp.rs http_post_error keeps the cause (1503 to 1509).
 [budgets]
-chela-providers = 47
+chela-providers = 44
+chela-rpc = 6
 chela-tools = 23

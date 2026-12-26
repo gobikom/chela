@@ -1852,10 +1852,7 @@ impl AgentSession {
             .map_err(|e| RuntimeError::new(format!("agent_sdk: read stdout: {e}")))?;
 
             if n == 0 {
-                let status =
-                    self.child.wait().await.map_err(|e| {
-                        RuntimeError::new(format!("agent_sdk: wait after EOF: {e}"))
-                    })?;
+                let status = wait_after_eof(&mut self.child, self.group.as_ref()).await?;
                 if let Some(task) = self.stderr_task.take() {
                     match tokio::time::timeout(std::time::Duration::from_millis(500), task).await {
                         Ok(Err(e)) => {

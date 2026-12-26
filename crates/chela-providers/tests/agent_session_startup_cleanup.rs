@@ -186,6 +186,28 @@ async fn one_shot_stream_bounds_the_wait_after_eof() {
     assert!(!survived, "the stuck child's group must be killed");
 }
 
+/// The session turn loop: stdout closes after the turn was sent, the process lives on. The
+/// wait is bounded and the child's group (a grandchild too) is killed.
+#[tokio::test]
+async fn session_turn_bounds_the_wait_after_eof() {
+    let bin = fake(
+        "sessioneof",
+        &format!(
+            "IFS= read -r init\nprintf '%s\\n' '{GOOD_INIT}'\nIFS= read -r user\n\
+             sleep 60 >/dev/null 2>&1 &\necho $! > $DIR/pid\nexec >&-\nwait\n"
+        ),
+    );
+    let dir = bin.parent().unwrap().to_path_buf();
+    let (result, elapsed) = turn(&bin, Duration::from_secs(20)).await;
+    std::thread::sleep(Duration::from_millis(300));
+    let survived = dir.join("pid").exists() && alive(&dir.join("pid"));
+    forget(&dir.join("pid"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(result.is_err(), "a child that never exits is an error");
+    assert!(elapsed < Duration::from_secs(12), "{elapsed:?}");
+    assert!(!survived, "the stuck child's group must be killed");
+}
+
 // chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
 #[allow(dead_code)]
 mod exec_support {
