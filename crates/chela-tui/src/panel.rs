@@ -4,14 +4,15 @@
 
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::events::{self, AgentRun, Listed, Live};
-use crate::thai_words::field_display as shown;
-use crate::wrap::wrap;
+use crate::thai_words::{self, field_display as shown};
 use crate::{cells, fit_spans, ledger, slash, take_graphemes};
 
 pub const TABS: [&str; 4] = ["Agents", "Skills", "Tasks", "MCP"];
@@ -35,7 +36,12 @@ pub struct Panel {
     pub ended: Option<&'static str>, // why a question ended by itself; the frame tells it once
     red: bool,                    // the red row was drawn in the last frame
     anchor: Option<(usize, usize, String)>, // tab, index and id of the selected row of a list read
+    made: Option<(Made, Rc<Vec<Row>>)>, // #521: the rows of a list read, made once for each read
 }
+
+/// #521: what the rows of a Tasks or MCP list are made from: the tab, which answer (how many came,
+/// when the last came), how many rows it has, and the display modes (ASCII, the dim style).
+type Made = (usize, u64, Option<Instant>, usize, bool, Style);
 
 /// #470: an action that waits for `y`, for `CONFIRM_FOR` from its key (the last part) at most: which of
 /// `ledger::ACTIONS`, the row then selected (its last cell: the id passed), since when it is drawn whole.
@@ -158,10 +164,73 @@ fn heading(tab: usize, read: &ledger::Tab, width: usize) -> String {
     fits.unwrap_or(short) + &why
 }
 
+/// #547: the escaped char at the start of `s`, as `field_display` writes it in the display mode in
+/// use (`⟨U+0007⟩`, `⟨U+FF9E×100⟩`; ASCII `<U+0007>`, `<U+FF9E x100>`): its length. Only text
+/// byte for byte the same as such an escape counts; a typed `<U+`, `>` or `⟨` is plain text.
+fn escaped(s: &str) -> Option<usize> {
+    let (open, times, close) = match events::ascii() {
+        true => ("<U+", " x", '>'),
+        false => ("⟨U+", "×", '⟩'),
+    };
+    let body = s.strip_prefix(open)?;
+    let body = &body[..body.find(close)?];
+    let (code, n) = body
+        .split_once(times)
+        .map_or((body, None), |(c, n)| (c, Some(n)));
+    let code = char::from_u32(u32::from_str_radix(code, 16).ok()?)? as u32;
+    let n = n
+        .map(str::parse::<usize>)
+        .transpose()
+        .ok()?
+        .filter(|n| *n > 1);
+    let n = n.map_or(String::new(), |n| format!("{times}{n}"));
+    let made = format!("{open}{code:04X}{n}{close}");
+    s.starts_with(&made).then_some(made.len())
+}
+
+/// #547: `text` in rows of at most `first` cells, then of `rest`, each filled as `wrap` fills it:
+/// a Thai word is one unit, any other char is one, and so is an escaped char (`escaped`), which
+/// is never split over two rows. A unit wider than a next row is cut by its chars, the one case
+/// where it cannot be kept whole (on a row that has room for it whole, that cuts nothing). The
+/// rows hold the whole text, in order.
+fn fold(text: &str, first: usize, rest: usize) -> Vec<String> {
+    let open = ["⟨U+", "<U+"][usize::from(events::ascii())];
+    let (mut units, mut left, mut from) = (Vec::new(), text, 0);
+    while let Some(at) = left[from..].find(open).map(|at| from + at) {
+        let Some(len) = escaped(&left[at..]) else {
+            from = at + open.len();
+            continue;
+        };
+        units.extend(thai_words::segment(&left[..at]));
+        units.push(left[at..at + len].to_string());
+        (left, from) = (&left[at + len..], 0);
+    }
+    units.extend(thai_words::segment(left));
+    let (mut rows, mut room, mut used, rest) = (vec![String::new()], first.max(2), 0, rest.max(2));
+    for unit in units {
+        let parts: Vec<String> = match thai_words::width(&unit) > rest {
+            true => unit.graphemes(true).map(str::to_string).collect(),
+            false => vec![unit],
+        };
+        for part in parts {
+            let w = thai_words::width(&part);
+            // A part is at most `rest` wide, so the next row holds it; only a short first row is
+            // ever left empty, never a text cut at the edge.
+            if used + w > room {
+                (room, used) = (rest, 0);
+                rows.push(String::new());
+            }
+            rows.last_mut().expect("a row").push_str(&part);
+            used += w;
+        }
+    }
+    rows
+}
+
 impl Panel {
     /// The rows of the open tab; the selection never passes the last one. Agents: the
     /// running sub-agents, newest first, then the ended ones, then the definitions.
-    pub fn rows(&mut self, live: &Live) -> Vec<Row> {
+    pub fn rows(&mut self, live: &Live) -> Rc<Vec<Row>> {
         let rows = match self.tab {
             0 => {
                 let runs = live.agent_runs.iter().rev();
@@ -169,29 +238,44 @@ impl Panel {
                 let mut rows = table(on.into_iter().chain(off).map(run_row).collect(), true);
                 let label = format!("definition {} ", events::glyph("·", "-"));
                 rows.extend(listed(live.agent_defs.iter(), &label));
+                Rc::new(rows)
+            }
+            SKILLS => Rc::new(listed(skills(live).into_iter(), "")),
+            tab => {
+                // #521: up to 500 rows, made again only when a read came or a display mode changed.
+                let read = &live.work.tabs[(tab - TASKS).min(1)];
+                let got = read.got.as_ref();
+                let n = got.map_or(0, |got| got.1.as_ref().map_or(0, Vec::len));
+                let made = (
+                    tab,
+                    read.reads,
+                    got.map(|got| got.0),
+                    n,
+                    events::ascii(),
+                    events::dim(),
+                );
+                let kept = self.made.take().filter(|kept| kept.0 == made);
+                let rows = kept.map_or_else(
+                    || Rc::new(work_rows(read, 4 - tab.min(3), tab > TASKS)),
+                    |kept| kept.1,
+                );
+                self.made = Some((made, rows.clone()));
                 rows
             }
-            SKILLS => listed(skills(live).into_iter(), ""),
-            tab => work_rows(
-                &live.work.tabs[(tab - TASKS).min(1)],
-                4 - tab.min(3),
-                tab > TASKS,
-            ),
         };
         let was = self.selected;
         self.selected = self.selected.min(rows.len().saturating_sub(1));
         // #527: the mark stays on the task or server it was on when the list is read again and its
         // rows move; a key that moved the mark (the index is not the one noted) is what counts.
-        let ids: Vec<_> = read(self.tab, live)
-            .filter_map(|row| row.last().cloned())
-            .collect();
+        let tab = self.tab;
+        let ids = || read(tab, live).filter_map(|row| row.last());
         if let Some((tab, at, id)) = self.anchor.take() {
-            let moved = ids.iter().position(|now| *now == id);
+            let moved = ids().position(|now| *now == id);
             let moved = moved.filter(|_| (tab, at) == (self.tab, was));
             self.selected = moved.unwrap_or(self.selected);
         }
-        self.anchor = ids
-            .get(self.selected)
+        self.anchor = ids()
+            .nth(self.selected)
             .map(|id| (self.tab, self.selected, id.clone()));
         rows
     }
@@ -215,14 +299,14 @@ impl Panel {
 
 /// At most `height` rows with the selected one in view and marked, each through the
 /// approval card's painter (`fit_spans`): cut to `width` cells, a cut ends in an ellipsis.
-fn lines(rows: Vec<Row>, selected: usize, width: usize, height: usize) -> Vec<Line<'static>> {
+fn lines(rows: &[Row], selected: usize, width: usize, height: usize) -> Vec<Line<'static>> {
     let on = events::fg(Color::Cyan).add_modifier(Modifier::BOLD);
     let first = (selected + 1).saturating_sub(height);
-    let window = rows.into_iter().enumerate().skip(first).take(height);
-    let line = |(at, mut row): (usize, Row)| {
+    let window = rows.iter().enumerate().skip(first).take(height);
+    let line = |(at, row): (usize, &Row)| {
         let mark = [events::glyph("▸ ", "> "), "  "][usize::from(at != selected)];
-        row.insert(0, (mark.to_string(), on));
-        fit_spans(row, width).into()
+        let row = std::iter::once((mark.to_string(), on)).chain(row.iter().cloned());
+        fit_spans(row.collect(), width).into()
     };
     window.map(line).collect()
 }
@@ -285,13 +369,13 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
             _ if asks.0 != 0 => {}
             Some(Ok((rows, _))) if cells(crate::Y_RUNS) + 10 <= width => {
                 // No text of the request starts a row: its next rows are set in by four.
-                let cut = |s: &str, w| wrap(&[Span::raw(s.to_string())], w as u16).into_iter();
-                let run = cut(&ask.remove(0).0, width).map(|r| (r.to_string(), on));
+                let run = fold(&ask.remove(0).0, width, width)
+                    .into_iter()
+                    .map(|r| (r, on));
                 for row in rows {
-                    let head = cut(row, width).next().unwrap_or_default().to_string();
-                    let more = cut(&row[head.len()..], width - 4).filter(|r| !r.spans.is_empty());
-                    ask.push((head, Style::new()));
-                    ask.extend(more.map(|r| (format!("    {r}"), Style::new())));
+                    let mut rows = fold(row, width, width - 4).into_iter();
+                    ask.push((rows.next().unwrap_or_default(), Style::new()));
+                    ask.extend(rows.map(|r| (format!("    {r}"), Style::new())));
                 }
                 ask.extend(run);
                 why = format!("too long to show here: read it with chela tasks show {id}");
@@ -321,7 +405,7 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
     }
     let room = high.saturating_sub(out.len() + last.len());
     panel.page = room;
-    out.extend(lines(rows, panel.selected, width, room));
+    out.extend(lines(&rows, panel.selected, width, room));
     let fit = |row| Line::from(fit_spans(vec![row], width));
     out.extend(last.into_iter().map(fit));
     let block = block.title(Line::from(fit_spans(title, width)));
@@ -357,7 +441,7 @@ mod tests {
 
     fn shown_rows(panel: &mut Panel, live: &Live, width: usize, height: usize) -> Vec<String> {
         let rows = panel.rows(live);
-        let lines = lines(rows, panel.selected, width, height);
+        let lines = lines(&rows, panel.selected, width, height);
         lines.iter().map(text).collect()
     }
 
@@ -424,7 +508,7 @@ mod tests {
         let mut panel = Panel::default();
         let rows = panel.rows(&live());
         let on = events::fg(Color::Cyan).add_modifier(Modifier::BOLD);
-        for line in lines(rows, 1, 80, 3) {
+        for line in lines(&rows, 1, 80, 3) {
             assert_eq!(line.spans[0].style, on, "{line:?}");
         }
     }
@@ -566,7 +650,7 @@ mod tests {
                             ..Default::default()
                         };
                         let rows = panel.rows(&live);
-                        for row in lines(rows, panel.selected, width, 6) {
+                        for row in lines(&rows, panel.selected, width, 6) {
                             let row = text(&row);
                             assert!(cells(&row) <= width, "{width}: {row:?}");
                             assert!(!row.contains('\u{E33}') && !row.contains('\u{FE0F}'));
@@ -648,7 +732,7 @@ mod tests {
         );
         for tab in [TASKS, TASKS + 1] {
             panel.tab = tab;
-            for row in panel.rows(&live) {
+            for row in panel.rows(&live).iter() {
                 assert_eq!(row[0].1, Style::new(), "{row:?}");
                 assert!(
                     row[1..].iter().all(|cell| cell.1 == events::dim()),
@@ -1108,5 +1192,213 @@ mod tests {
         });
         drawn.unwrap();
         assert_eq!(panel.page, 7, "8 inner rows less the row over the list");
+    }
+
+    /// #547: an escaped char of the request (`⟨U+0007⟩`) is never split over two rows of the
+    /// question, at any width that asks, in both display modes; the rows still hold the whole text.
+    #[test]
+    fn an_escaped_char_of_the_request_is_never_split_over_two_rows() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let _g = events::display_test_lock();
+        let (mut asked, mut seen) = (0, 0);
+        for ascii in [false, true] {
+            events::set_ascii(ascii);
+            let (open, close) = [('⟨', '⟩'), ('<', '>')][usize::from(ascii)];
+            let mut live = work_live();
+            let reason = "\u{7}x\u{7}\u{7}y\u{202e}\u{200b}\u{ad}\0\u{e0001}\u{600}".repeat(3)
+                + "\u{7}  \u{7}";
+            let gate = serde_json::json!({ "point": "dispatch", "dispatch_id": ledger::tests::D,
+                "reason": reason, "by": "g\u{7}", "repeat": false });
+            let request = ledger::request("4", &ledger::tests::show("4", &gate.to_string()));
+            let made = request.as_ref().expect("read").0.clone();
+            live.work.asked = Some(("4".into(), Instant::now(), Some(request)));
+            for width in 50..=140u16 {
+                let mut panel = Panel {
+                    tab: TASKS,
+                    ..Default::default()
+                };
+                let now = Instant::now();
+                panel.confirm = Some((0, row_of_id(&live, TASKS, "4"), None, now));
+                let mut terminal = Terminal::new(TestBackend::new(width, 14)).unwrap();
+                let drawn = terminal.draw(|f| {
+                    draw(f, &mut panel, &live, "", f.area());
+                });
+                drawn.unwrap();
+                let buffer = terminal.backend().buffer();
+                let row = |y: u16| (1..width - 1).map(|x| buffer[(x, y)].symbol()).collect();
+                let rows: Vec<String> = (1..13).map(row).collect();
+                let Some(first) = rows.iter().position(|row| row.starts_with("approve #4?")) else {
+                    continue;
+                };
+                asked += 1;
+                let theirs = rows[first..]
+                    .iter()
+                    .take_while(|row| !row.starts_with("run chela"));
+                let theirs: Vec<&String> = theirs.collect();
+                for row in &theirs {
+                    let n = |c: char| row.matches(c).count();
+                    assert_eq!(n(open), n(close), "width {width}: {rows:#?}");
+                    seen += n(open);
+                }
+                // What is painted is `fold`'s rows, blanks and all (the frame pads a row, so its
+                // last blanks are the frame's); `fold` keeps the text exactly (the test below).
+                let inner = usize::from(width - 2);
+                let folded = made.iter().flat_map(|row| {
+                    let rows = fold(row, inner, inner - 4).into_iter().enumerate();
+                    rows.map(|(at, r)| [r.clone(), format!("    {r}")][usize::from(at > 0)].clone())
+                });
+                let folded: Vec<String> = folded.collect();
+                let theirs: Vec<&str> = theirs.iter().map(|row| row.trim_end()).collect();
+                let folded: Vec<&str> = folded.iter().map(|row| row.trim_end()).collect();
+                assert_eq!(theirs, folded, "width {width}");
+            }
+        }
+        events::set_ascii(false);
+        assert!(asked > 100 && seen > 1000, "{asked} {seen}");
+    }
+
+    /// The escaped chars of `text` as `field_display` writes them, told apart without `escaped`: in
+    /// the mode in use, its opener (`⟨`, or `<U+`: a typed one is escaped) to the first closer.
+    fn escapes(text: &str) -> Vec<std::ops::Range<usize>> {
+        let (open, close) = [("⟨", '⟩'), ("<U+", '>')][usize::from(events::ascii())];
+        let starts = text.match_indices(open).map(|(at, _)| at);
+        let end = |at: usize| at + text[at..].find(close).expect("closed") + close.len_utf8();
+        starts.map(|at| at..end(at)).collect()
+    }
+
+    /// #547: whatever an agent types (a `<U+`, `>`, `⟨` or `⟩` of its own, wide chars, Thai,
+    /// combining marks, long words), `fold` keeps each escaped char on one row, no row is wider
+    /// than its room, and the rows joined are the text exactly, blanks included; both modes.
+    #[test]
+    fn fold_keeps_every_escaped_char_whole_and_the_text_exact() {
+        let _g = events::display_test_lock();
+        let pieces =
+            "a|b| |  |\t|\n|\u{7}|\u{202e}|\0|\u{ad}|\u{200b}|\u{e0001}|\u{600}|中|日本語|ก|น้ำ|\
+            ผู้ใหญ่ที่|กํา|e\u{301}|👨‍👩‍👧|ﾞﾞﾞﾞﾞ|<U+|<U+aa|<U+0041>|<U+0041 x2>|>|⟨|⟩|⟨U+0041⟩|U+|×| x3|x|/a/b|=";
+        let pieces: Vec<&str> = pieces.split('|').collect();
+        let long = "w".repeat(150);
+        let (mut seed, mut cases, mut tokens, mut cuts) = (0x05ee_d547_u64, 0, 0, 0);
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % n as u64).unwrap()
+        };
+        for _ in 0..400 {
+            let raw: String = (0..1 + next(30))
+                .map(|_| match next(60) {
+                    0 => long.as_str(),
+                    i => pieces[i % pieces.len()],
+                })
+                .collect();
+            for ascii in [false, true] {
+                events::set_ascii(ascii);
+                let text = shown(&raw);
+                let escapes = escapes(&text);
+                for first in [6_usize, 9, 20, 33, 47, 60, 80, 119, 200] {
+                    for rest in [first, first.saturating_sub(4).max(6)] {
+                        let rows = fold(&text, first, rest);
+                        assert_eq!(rows.concat(), text, "{first}/{rest}: {rows:?}");
+                        let mut at = 0;
+                        for (i, row) in rows.iter().enumerate() {
+                            let room = [first, rest][usize::from(i > 0)];
+                            assert!(thai_words::width(row) <= room, "{room}: {row:?}");
+                            at += row.len();
+                            let cut = escapes.iter().find(|e| e.start < at && at < e.end);
+                            let wide =
+                                cut.filter(|e| thai_words::width(&text[(*e).clone()]) > rest);
+                            assert!(cut.is_none() || wide.is_some(), "{ascii}: {rows:?}");
+                            cuts += usize::from(i + 1 < rows.len());
+                        }
+                        (cases, tokens) = (cases + 1, tokens + escapes.len());
+                    }
+                }
+            }
+        }
+        events::set_ascii(false);
+        assert!(
+            cases == 14_400 && tokens > 150_000 && cuts > 100_000,
+            "{cases} {tokens} {cuts}"
+        );
+    }
+
+    /// #547: an escaped char too wide for every row is cut by its chars, nothing lost; one too wide
+    /// for a short first row only goes whole to the next row, which leaves the first row empty;
+    /// one that fits the first row stays there whole; a typed `<U+` is plain text.
+    #[test]
+    fn fold_cuts_only_a_unit_no_row_holds() {
+        let _g = events::display_test_lock();
+        events::set_ascii(false);
+        let bell = "⟨U+0007⟩";
+        assert_eq!(fold(bell, 6, 6), ["⟨U+000", "7⟩"]);
+        assert_eq!(fold(&format!("ab{bell}"), 4, 10), ["ab", bell]);
+        assert_eq!(fold(bell, 4, 10), ["", bell]);
+        assert_eq!(
+            fold(&format!("{bell}abc"), 10, 4),
+            [format!("{bell}ab"), "c".into()]
+        );
+        events::set_ascii(true);
+        assert_eq!(fold("ab<U+aa>", 5, 6), ["ab<U+", "aa>"]);
+        assert_eq!(fold("ab⟨U+0041⟩", 5, 9), ["ab⟨U+", "0041⟩"]);
+        assert_eq!(fold("<U+0041 x1>", 6, 6), ["<U+004", "1 x1>"]);
+        events::set_ascii(false);
+    }
+
+    /// #521: the rows of a list read are made once for each read, not again in every frame; a new
+    /// read, another tab or another display mode makes them again.
+    #[test]
+    fn the_rows_of_a_list_read_are_made_once_for_each_read() {
+        let _g = events::display_test_lock();
+        let mut live = work_live();
+        let mut panel = Panel {
+            tab: TASKS,
+            ..Default::default()
+        };
+        let first = panel.rows(&live);
+        assert!(
+            Rc::ptr_eq(&first, &panel.rows(&live)),
+            "the same read: kept"
+        );
+        panel.tab = TASKS + 1;
+        let mcp = panel.rows(&live);
+        assert!(!Rc::ptr_eq(&first, &mcp) && Rc::ptr_eq(&mcp, &panel.rows(&live)));
+        panel.tab = TASKS;
+        let again = panel.rows(&live);
+        assert!(
+            !Rc::ptr_eq(&first, &again) && *first == *again,
+            "made again, the same"
+        );
+        answer(&mut live, 0, ledger::parse(0, ledger::tests::TASKS));
+        let read = panel.rows(&live);
+        assert!(!Rc::ptr_eq(&again, &read), "a new read: made again");
+        // Another answer with the same stamp (a clock that did not move) is made again too.
+        let stamp = live.work.tabs[0].got.as_ref().expect("an answer").0;
+        let other = ledger::tests::TASKS.replace("\"failed\"", "\"queued\"");
+        live.work.tabs[0].got = Some((stamp, ledger::parse(0, &other)));
+        assert!(Rc::ptr_eq(&read, &panel.rows(&live)), "no answer counted");
+        live.work.tabs[0].reads += 1;
+        let queued = panel.rows(&live);
+        assert!(queued.len() == read.len() && *queued != *read, "{queued:?}");
+        live.work.tabs[0].got = Some((stamp, ledger::parse(0, ledger::tests::TASKS)));
+        live.work.tabs[0].reads += 1;
+        let read = panel.rows(&live);
+        assert!(!Rc::ptr_eq(&queued, &read) && *read == *again);
+        events::set_ascii(true);
+        let ascii = panel.rows(&live);
+        events::set_ascii(false);
+        assert!(
+            !Rc::ptr_eq(&read, &ascii),
+            "another display mode: made again"
+        );
+        let read = panel.rows(&live);
+        events::set_no_color(true);
+        let plain = panel.rows(&live);
+        events::set_no_color(false);
+        assert!(!Rc::ptr_eq(&read, &plain), "no color: made again");
+        panel.tab = 0;
+        assert!(
+            !Rc::ptr_eq(&panel.rows(&live), &panel.rows(&live)),
+            "agents tick"
+        );
     }
 }

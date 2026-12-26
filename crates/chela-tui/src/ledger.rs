@@ -334,6 +334,8 @@ pub fn child_env(
 pub struct Tab {
     pub reading: Option<JoinHandle<Answer>>,
     pub got: Option<(Instant, Answer)>,
+    /// How many answers came: what is drawn from `got` is made again when it moves.
+    pub reads: u64,
 }
 
 /// The reads of both tabs: at most one in flight for a tab, so the UI thread never waits;
@@ -472,6 +474,7 @@ impl Reads {
                 let got = tab.reading.take().and_then(|thread| thread.join().ok());
                 let got = got.unwrap_or(Err("the read broke off".into()));
                 tab.got = Some((Instant::now(), got));
+                tab.reads += 1;
             }
         }
         if self.asking.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -943,6 +946,8 @@ echo "$(pwd -P)|$*" >> "$0.log"; cat "$0.$1""#;
                 .len(),
             3
         );
+        let counts = reads.tabs.iter().map(|tab| tab.reads);
+        assert_eq!(counts.collect::<Vec<_>>(), [2, 1], "each answer is counted");
         let _ = std::fs::remove_dir_all(dir);
     }
 
