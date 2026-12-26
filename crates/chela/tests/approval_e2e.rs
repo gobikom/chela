@@ -2384,6 +2384,100 @@ fn approval_channel_notice_is_unchanged_by_an_override() {
     startup_notice("k3ovrchan", true, &TOKEN, &[], text);
 }
 
+/// The `process_start` and the `policy_block` reason of the one bash call of a framed session;
+/// `prepare` runs on the sandbox root before chela starts. The prompt is sent once the clock has
+/// passed `after` (seconds since the epoch; `prepare` may set it, so that an expiry is measured
+/// from the moment just before the start, not from when the test began).
+fn bash_denial(
+    tag: &str,
+    args: &[&str],
+    prepare: impl Fn(&Path),
+    after: &std::cell::Cell<u64>,
+) -> (Value, String) {
+    let first = |root: &Path| {
+        prepare(root);
+        bash_call_sse("true")
+    };
+    let mut session = Session::start_full(tag, first, false, &[], args, "{}");
+    while std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs() <= after.get() {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    session.send(json!({"type": "prompt", "id": "p1", "text": "hi"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let (events, _, root) = session.finish();
+    let _ = std::fs::remove_dir_all(root);
+    let start = events
+        .iter()
+        .find(|e| e["type"] == "process_start")
+        .cloned();
+    let block = events.iter().find(|e| e["type"] == "policy_block");
+    let block = block.unwrap_or_else(|| panic!("no policy_block: {events:#?}"));
+    assert_eq!(block["policy_id"], "headless.bash-capability", "{block}");
+    let reason = block["reason"].as_str().expect("reason").to_string();
+    (start.expect("process_start"), reason)
+}
+
+/// A committed override file in the chela home whose one entry names the bash rule and
+/// expires at `expires` (seconds since the epoch).
+fn commit_bash_override(root: &Path, expires: u64) {
+    let home = root.join("chela-home");
+    let entry = json!({"overrides": [{"policy_id": "headless.bash-capability",
+        "reason": "test", "expires": expires}]});
+    std::fs::write(home.join("policy-overrides.json"), entry.to_string()).expect("overrides");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(&home)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "policy-overrides.json", "config.json"]);
+    git(&["commit", "-qm", "overrides"]);
+}
+
+/// The later bash denial, through the runtime the binary builds, names the remedy of the startup
+/// notice of its session: no sandbox; `--sandbox` requested but not active (the chela home is
+/// inside the work folder, a protected path, so confinement is active on no host); an override
+/// file entry that named the rule at startup and has expired by the call.
+#[test]
+fn bash_denial_names_the_remedy_of_its_sessions_notice() {
+    let (_, reason) = bash_denial("k3remedy", &[], |_| {}, &std::cell::Cell::new(0));
+    let on = "Start with --sandbox workspace-write to turn commands on. Or pass --policy allow-all";
+    assert!(reason.contains(on), "{reason}");
+    assert!(!reason.contains("startup warning"), "{reason}");
+
+    let sandbox = ["--sandbox", "workspace-write"];
+    let (_, reason) = bash_denial("k3remedyask", &sandbox, |_| {}, &std::cell::Cell::new(0));
+    let inactive = "--sandbox was requested but confinement is not active";
+    assert!(reason.contains(inactive), "{reason}");
+    assert!(reason.contains(". Or pass --policy allow-all"), "{reason}");
+    assert!(!reason.contains("turn commands on"), "{reason}");
+
+    // The expiry is set just before chela starts, with a window long enough for a loaded host
+    // to start and see the entry before it expires.
+    let expires = std::cell::Cell::new(0);
+    let commit = |root: &Path| {
+        let at = std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs() + 20;
+        expires.set(at);
+        commit_bash_override(root, at);
+    };
+    let (start, reason) = bash_denial("k3remedyovr", &[], commit, &expires);
+    assert_eq!(start["bash_override"], true, "{start}");
+    let confined =
+        "Start with --sandbox workspace-write to run commands confined. Or pass --policy allow-all";
+    assert!(reason.contains(confined), "{reason}");
+}
+
 /// K2 (B16): a prompt re-sent inside the dedup window makes no provider call and is
 /// answered on the wire with `input_ack` (accepted) → `turn_end{duplicate_skipped}`,
 /// with no `turn_start` and no message in between. Pinned because UI clients key on
