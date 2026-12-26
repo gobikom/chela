@@ -2350,7 +2350,8 @@ fn startup_notice(tag: &str, channel: bool, env: &[(&str, &str)], args: &[&str],
 }
 
 /// chela#462 (P1, P6; was K3 AC3 "no notice without the channel"): a startup statement. With an
-/// override it says where calls run: `k3ovr` runs its call, a parent's approval path blocks it.
+/// override it says where calls run: `k3ovr` runs its call; a parent's approval path blocks it
+/// and the notice says commands are off.
 #[test]
 fn bash_unavailable_notice_without_the_channel_is_a_startup_statement() {
     let on = "Start with --sandbox workspace-write to turn them on";
@@ -2362,7 +2363,14 @@ fn bash_unavailable_notice_without_the_channel_is_a_startup_statement() {
                 them confined.";
     startup_notice("k3ovr", false, &TOKEN, &[], text);
     let parent = ["--approval-parent-tools", "bash"];
-    startup_notice("k3ovrparent", false, &TOKEN, &parent, text);
+    // chela#512: on a parent's approval path no override applies, so the notice says commands are off.
+    startup_notice(
+        "k3ovrparent",
+        false,
+        &TOKEN,
+        &parent,
+        &format!("{OFF} {on}."),
+    );
 }
 
 /// chela#462: under `--approval-channel` no override applies: text unchanged, call blocked.
