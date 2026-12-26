@@ -436,7 +436,7 @@ pub fn deliver_notes(renderer: Option<&Mutex<TextRenderer>>, inbox: &Mutex<Vec<S
         }
         None => {
             let notes = std::mem::take(&mut *inbox.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut err = io::stderr();
+            let mut err = crate::scrub::FinalMaskWriter::new(io::stderr());
             for note in notes {
                 let _ = writeln!(err, "{note}");
             }
@@ -1997,22 +1997,25 @@ impl TextRenderer {
             return self.term(true);
         }
         match out {
-            Some(writer) => writer,
+            Some(writer) => Box::new(crate::scrub::FinalMaskWriter::new(writer)),
             None => self.term(true),
         }
     }
 
     /// The terminal: stdout, or stderr for notes; in tests the fake one when installed.
+    /// chela#512: every renderer write goes through here, so this is its final write.
     fn term(&self, stderr: bool) -> Box<dyn Write> {
-        #[cfg(test)]
-        if let Some(tty) = &self.tty {
-            return Box::new(TtyTap(Arc::clone(tty), self.block_writes));
-        }
-        if stderr {
+        let out: Box<dyn Write> = if stderr {
             Box::new(io::stderr())
         } else {
             Box::new(io::stdout())
-        }
+        };
+        #[cfg(test)]
+        let out: Box<dyn Write> = match &self.tty {
+            Some(tty) => Box::new(TtyTap(Arc::clone(tty), self.block_writes)),
+            None => out,
+        };
+        Box::new(crate::scrub::FinalMaskWriter::new(out))
     }
 
     /// Visual rows `lines` occupy (chela#554: a wrapped line takes several rows).
@@ -2327,7 +2330,7 @@ impl TextRenderer {
     pub fn write_line(&mut self, line: &str) {
         self.prompt_rendered = false;
         if let Some(rec) = &mut self.recorded {
-            rec.push(line.to_string());
+            rec.push(crate::scrub::final_mask(line).into_owned());
         }
         // chela#1345 r4: below a line echoed at the idle prompt the block is pinned anew.
         let left = self.take_prompt_left();
@@ -2470,6 +2473,8 @@ impl TextRenderer {
                     time_str: &time_str,
                 };
                 let (text, ctx_segment) = line.fit(pending, wait.as_deref(), ctx, compact_at, cols);
+                // chela#512: the spinner's own final write (each char is coloured below).
+                let text = crate::scrub::final_mask(&text).into_owned();
 
                 let rendered = if use_color {
                     let spinner_color = match (tick / 3) % 4 {
@@ -9657,6 +9662,30 @@ mod bux4_tests {
             r.set_agent_handle(Arc::new(move || views.clone()));
         }
         (r, tty)
+    }
+
+    /// chela#512: every renderer write is its final write, and a Square or Docker token
+    /// is masked there (stdout lines and the notes on stderr alike).
+    #[test]
+    fn p51_square_and_docker_tokens_are_masked_on_the_terminal() {
+        let square = format!("sq0{}-{}", "csp", "Zq7vK9mP2xT-ab_cdefghijKLMN");
+        let docker = format!("dckr_{}_{}", "pat", "Kv9wPq2RtZ7mXa4L_x-yz");
+        let (mut r, tty) = tty_renderer(None);
+        r.record_lines();
+        r.write_line(&format!("[result] {square} ok"));
+        r.write_notes(&[format!("note {docker}")]);
+        let shown = String::from_utf8(tty.lock().unwrap().clone()).unwrap();
+        assert!(
+            !shown.contains(&square) && !shown.contains(&docker),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("[result] [REDACTED:square-token] ok"),
+            "{shown}"
+        );
+        assert!(shown.contains("note [REDACTED:docker-token]"), "{shown}");
+        // The copy kept for an embedder is what reached the pane.
+        assert_eq!(r.recorded_lines(), ["[result] [REDACTED:square-token] ok"]);
     }
 
     #[test]

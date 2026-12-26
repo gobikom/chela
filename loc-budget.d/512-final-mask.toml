@@ -1,0 +1,9 @@
+# chela#512 + chela#485 (P51): the Square/Docker masks at the final write of every sink (one
+# final_mask in scrub.rs, the emitter's encode, the text renderer's terminal writer, the stderr
+# lines), and the opener-join fail-closed mask in the redactor. Measured with
+# scripts/loc-gate.sh on base 8e9f04be plus this change: chela-context 13501 to 13568,
+# chela-transport 11848 to 12011, chela 28467 to 28494.
+[budgets]
+chela-context = 67
+chela-transport = 163
+chela = 27

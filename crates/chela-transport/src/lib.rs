@@ -1171,6 +1171,7 @@ pub fn last_fatal_error() -> Option<String> {
 pub fn startup_failed(code: ExitCode, text_mode: bool) -> ExitCode {
     if text_mode && code != ExitCode::Clean {
         let cause = last_fatal_error().unwrap_or_else(|| "no error event was recorded".into());
+        let cause = scrub::final_mask(&cause);
         eprintln!("❌ startup failed (exit code {}): {cause}", code.code());
     }
     code
@@ -1679,6 +1680,11 @@ impl StreamEmitter {
             event,
         })
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        // chela#512: the one final write of every event (stdout, spool, log, strict, terminal).
+        // A token is the same byte run in the JSON as in the text (no token byte is escaped).
+        if let std::borrow::Cow::Owned(masked) = scrub::final_mask(&line) {
+            line = masked;
+        }
         line.push('\n');
         self.last_seq.store(seq, Ordering::Relaxed);
         Ok(line)
@@ -1710,6 +1716,7 @@ impl StreamEmitter {
             .map(|event| self.encode(&mut inner, event))
             .collect::<io::Result<_>>()?;
         if let Some(line) = text_line {
+            let line = scrub::final_mask(line);
             Self::strict_write(&mut io::stderr().lock(), line.as_bytes()).map_err(|(_, e)| e)?;
         } else {
             for line in &lines {
@@ -2267,6 +2274,30 @@ mod tests {
             StreamEmitter::new(Box::new(recorder.clone()), "test-agent"),
             recorder,
         )
+    }
+
+    /// chela#512: a Square or Docker token is masked at the one final write of every event,
+    /// in any field (built at runtime, never a literal token).
+    #[test]
+    fn p51_square_and_docker_tokens_are_masked_on_the_wire() {
+        let square = format!("sq0{}-{}", "atp", "Zq7vK9mP2xT-ab_cdefghi");
+        let docker = format!("dckr_{}_{}", "pat", "Kv9wPq2RtZ7mXa4L_x-yz");
+        let (emitter, out) = emitter();
+        let output = format!("key {square}\n{docker}.end");
+        emitter
+            .emit(&Event::ToolResult {
+                id: "t1".to_string(),
+                output,
+                is_error: false,
+                status: None,
+            })
+            .expect("emit");
+        let wire = out.text();
+        assert!(!wire.contains(&square) && !wire.contains(&docker), "{wire}");
+        assert!(
+            wire.contains(r#""output":"key [REDACTED:square-token]\n[REDACTED:docker-token].end""#),
+            "{wire}"
+        );
     }
 
     // chela#651 P1a: every stream-json line carries a monotone `seq`, assigned

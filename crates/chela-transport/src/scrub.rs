@@ -23,6 +23,170 @@ thread_local! {
     static EXTRA_PASS: std::cell::RefCell<Vec<ExtraPass>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// chela#512: a Square access token or OAuth secret, or a Docker personal access token. The
+/// formats are fixed-length (22, 43 and 27 bytes after the prefix); the minimums are 22, 22
+/// and 20. A match is at most that long, so a run that holds several costs one pass.
+const FINAL_SHAPES: &str =
+    r"sq0atp-[0-9A-Za-z_\-]{22}|sq0csp-[0-9A-Za-z_\-]{22,43}|dckr_pat_[0-9A-Za-z_\-]{20,27}";
+
+fn final_shapes() -> &'static regex::bytes::Regex {
+    static RE: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::bytes::Regex::new(FINAL_SHAPES).expect("final shapes compile"))
+}
+
+/// chela#512: `bytes` with each Square/Docker token in it replaced by its marker. It reads
+/// only finished output, at the write where text leaves the process (the stream-json and
+/// JSONL line, a terminal write, a stderr line), after every scrub and redactor stage ran;
+/// nothing in this process reads its result and scrubs it again. It only adds spans: a
+/// token's own bytes are replaced and nothing else changes (a marker holds no token, so a
+/// marker is never touched and a second call is a no-op). A token glued to a word before it
+/// is part of that word; what a run holds past the format's length, or a key name glued to
+/// the token's end, is left as written, so a reader of the finished output (a consumer's
+/// own scrub) still reads the text around a token as main wrote it.
+fn final_mask_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    if !(has(b"sq0") || has(b"dckr_pat_")) {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let token = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-');
+    let mut out = Vec::with_capacity(bytes.len());
+    let (mut from, mut any, mut pos) = (0, false, 0);
+    while let Some(m) = final_shapes().find_at(bytes, pos) {
+        pos = m.end();
+        // Right after a token masked here is a start too (tokens written back to back).
+        if !(word_starts(bytes, m.start()) || any && m.start() == from) {
+            continue;
+        }
+        let (label, min) = match bytes[m.start()] {
+            b's' => ("square-token", 7 + 22),
+            _ => ("docker-token", 9 + 20),
+        };
+        // The run the key cut reads: the match and at most a key name after it.
+        let window = &bytes[m.start()..bytes.len().min(m.end() + 24)];
+        let run = window.iter().take_while(|c| token(c)).count();
+        out.extend_from_slice(&bytes[from..m.start()]);
+        out.extend_from_slice(format!("[REDACTED:{label}]").as_bytes());
+        // A next token's prefix inside the match starts that token (written back to back).
+        let next = (min..m.len()).find(|&k| {
+            let at = &bytes[m.start() + k..];
+            at.starts_with(b"sq0atp-") || at.starts_with(b"sq0csp-") || at.starts_with(b"dckr_pat_")
+        });
+        from = m.start() + glued_key_cut(window, run, min).min(next.unwrap_or(m.len()));
+        (pos, any) = (from, true);
+    }
+    if !any {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    out.extend_from_slice(&bytes[from..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// chela#512: whether a token may start at `at`: not glued to a token byte before it (that
+/// is part of another word or value, whose own rule reads it), but a JSON escape before it
+/// (`\n`, `\"`, `\u200b`, escaped once or more) is a boundary, as the text it encodes is.
+fn word_starts(b: &[u8], at: usize) -> bool {
+    let token = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-');
+    let escape = |k: usize| k > 0 && b[k - 1] == b'\\';
+    at == 0
+        || !token(b[at - 1])
+        || escape(at - 1) && matches!(b[at - 1], b'n' | b'r' | b't' | b'b' | b'f')
+        || at >= 6
+            && escape(at - 5)
+            && b[at - 5] == b'u'
+            && b[at - 4..at].iter().all(u8::is_ascii_hexdigit)
+}
+
+/// chela#512: where a token match of `len` bytes at the start of `rest` ends when a key
+/// name is glued to its end (`dckr_pat_<27>_password=`, `sq0atp-<22>Proxy-Authorization:`):
+/// before that name (and its `_`/`-`/`.`), if the token still has its `min` bytes, so the key
+/// stays readable to a reader of the finished output (a consumer's own scrub, a person).
+/// A name counts only where a key separator follows the match; else the whole match.
+fn glued_key_cut(rest: &[u8], len: usize, min: usize) -> usize {
+    const KEYS: &str = "proxy-authorization authorization x-api-key private-token password passwd \
+        passphrase client_secret access_token refresh_token oauth_token oauth_signature credential \
+        signature secret api_key apikey token";
+    let separated = matches!(
+        rest.get(len),
+        Some(b'=' | b':' | b'"' | b'\'' | b'\\' | b' ' | b'\t')
+    );
+    if !separated {
+        return len;
+    }
+    let token = rest[..len].to_ascii_lowercase();
+    KEYS.split_whitespace()
+        .filter(|k| token.ends_with(k.as_bytes()))
+        .map(|k| {
+            let mut cut = len - k.len();
+            while cut > min && matches!(rest[cut - 1], b'_' | b'-' | b'.') {
+                cut -= 1;
+            }
+            cut
+        })
+        .filter(|&cut| cut >= min)
+        .min()
+        .unwrap_or(len)
+}
+
+/// chela#512: [`final_mask_bytes`] for a finished text. Call it once, at the final write.
+#[must_use]
+pub fn final_mask(text: &str) -> std::borrow::Cow<'_, str> {
+    match final_mask_bytes(text.as_bytes()) {
+        std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(text),
+        // Only whole ASCII token runs were replaced by ASCII markers.
+        std::borrow::Cow::Owned(v) => std::borrow::Cow::Owned(String::from_utf8(v).expect("utf-8")),
+    }
+}
+
+/// chela#512: a writer that applies [`final_mask`] at the final write. A formatted write
+/// (`write!`, one whole line or sequence) is masked and written at once, so a failed write
+/// still fails as a write; raw byte writes are held until `flush` (or drop), so a token
+/// split over several of them is still one run.
+pub struct FinalMaskWriter<W: std::io::Write> {
+    inner: W,
+    held: Vec<u8>,
+}
+
+impl<W: std::io::Write> FinalMaskWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            held: Vec::new(),
+        }
+    }
+
+    fn release(&mut self) -> std::io::Result<()> {
+        if self.held.is_empty() {
+            return Ok(());
+        }
+        let held = std::mem::take(&mut self.held);
+        self.inner.write_all(&final_mask_bytes(&held))
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for FinalMaskWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.held.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn write_fmt(&mut self, args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+        let text = std::fmt::format(args);
+        self.held.extend_from_slice(text.as_bytes());
+        self.release()
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.release()?;
+        self.inner.flush()
+    }
+}
+
+impl<W: std::io::Write> Drop for FinalMaskWriter<W> {
+    fn drop(&mut self) {
+        let _ = std::io::Write::flush(self);
+    }
+}
+
 /// A staged pass's spans without the PR 567 producers, and the pass with them.
 type ExtraPass = (Vec<Span>, (Vec<Span>, Vec<Span>));
 
@@ -9033,5 +9197,123 @@ mod tests {
             error_message_line(&line, &none).as_deref(),
             Some("anthropic returned 401: [REDACTED:unaligned]")
         );
+    }
+}
+
+#[cfg(test)]
+mod p51_final_mask_tests {
+    use super::*;
+
+    fn square(kind: &str, body: usize) -> String {
+        format!(
+            "sq0{kind}-{}",
+            &"Zq7vK9mP2xT-ab_cdefghijKLMNopqrstuvwxyz0123"[..body]
+        )
+    }
+
+    fn docker(body: usize) -> String {
+        format!(
+            "dckr_{}_{}",
+            "pat",
+            &"Kv9wPq2RtZ7mXa4L_x-yzABCDEFGH"[..body]
+        )
+    }
+
+    /// chela#512: each shape from its minimum length up is masked, one below is not; a run
+    /// longer than the format and a key name glued to the end stay as written.
+    #[test]
+    fn p51_final_mask_masks_each_shape_from_its_minimum() {
+        for (token, label) in [
+            (square("atp", 22), "square-token"),
+            (square("csp", 22), "square-token"),
+            (square("csp", 43), "square-token"),
+            (docker(20), "docker-token"),
+            (docker(27), "docker-token"),
+        ] {
+            let m = format!("[REDACTED:{label}]");
+            assert_eq!(final_mask(&format!("a {token}.b")), format!("a {m}.b"));
+            // After a JSON escape too; glued to a word on the left it is part of that word.
+            let json = format!("\\n{token}\\u200b\\\"{token}");
+            assert_eq!(final_mask(&json), format!("\\n{m}\\u200b\\\"{m}"));
+            assert_eq!(final_mask(&format!("x{token}")), format!("x{token}"));
+            // A key glued to its end stays readable where a key separator follows.
+            let glued = format!("{token}_password=v {token}Proxy-Authorization: v");
+            assert_eq!(
+                final_mask(&glued),
+                format!("{m}_password=v {m}Proxy-Authorization: v")
+            );
+            // Back to back, both are masked.
+            assert_eq!(
+                final_mask(&format!("{token}{token}")).matches(&m).count(),
+                2
+            );
+        }
+        // Past the format's length a run is glued text.
+        assert_eq!(
+            final_mask(&format!("{}XYZ", square("atp", 22))),
+            "[REDACTED:square-token]XYZ"
+        );
+        assert_eq!(
+            final_mask(&format!("{}XY", docker(27))),
+            "[REDACTED:docker-token]XY"
+        );
+        for short in [square("atp", 21), square("csp", 21), docker(19)] {
+            assert_eq!(final_mask(&short), short);
+        }
+    }
+
+    /// chela#512: no false positive on plain text, a marker is never touched, and a second
+    /// call changes nothing (so a final write can never feed itself).
+    #[test]
+    fn p51_final_mask_only_replaces_token_bytes() {
+        for plain in [
+            "plain text, sq0 and dckr_pat_ and sq0atp- alone",
+            "[REDACTED:auth] [REDACTED:github-token] [REDACTED:DB_PASS] ไทย 👨‍💻",
+            "sq0atpZq7vK9mP2xTabcdefghijklmnop dckr-pat-Kv9wPq2RtZ7mXa4Lxyz",
+        ] {
+            assert!(
+                matches!(final_mask(plain), std::borrow::Cow::Borrowed(_)),
+                "{plain}"
+            );
+        }
+        let text = format!("[REDACTED:auth]{} [REDACTED:x]", square("atp", 22));
+        let once = final_mask(&text).into_owned();
+        assert_eq!(once, "[REDACTED:auth][REDACTED:square-token] [REDACTED:x]");
+        assert_eq!(final_mask(&once), once);
+    }
+
+    /// chela#512: the writer masks a formatted write at once and joins raw writes until flush.
+    #[test]
+    fn p51_final_mask_writer_joins_split_raw_writes() {
+        use std::io::Write;
+        let token = docker(24);
+        let mut out = FinalMaskWriter::new(Vec::new());
+        let (a, b) = token.split_at(9);
+        out.write_all(a.as_bytes()).unwrap();
+        out.write_all(b.as_bytes()).unwrap();
+        out.flush().unwrap();
+        writeln!(out, " {token}").unwrap();
+        assert_eq!(
+            String::from_utf8(out.inner.clone()).unwrap(),
+            "[REDACTED:docker-token] [REDACTED:docker-token]\n"
+        );
+    }
+
+    /// chela#512: linear: 1 MiB of near-misses and of tokens in a few ms each.
+    #[test]
+    fn p51_final_mask_is_linear() {
+        let miss = "sq0atp-short dckr_pat_x ".repeat(1 << 15);
+        let hit = format!("{} ", square("atp", 30)).repeat(1 << 15);
+        let run = format!("x{}", docker(27).repeat(1 << 15));
+        let glued = docker(27).repeat(1 << 15);
+        for text in [miss, hit, run, glued] {
+            let t0 = std::time::Instant::now();
+            std::hint::black_box(final_mask(&text));
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(2),
+                "{:?}",
+                t0.elapsed()
+            );
+        }
     }
 }
