@@ -50,6 +50,60 @@ fn missing_binary_names_it_and_exits_127() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("/nonexistent/chela-651"));
 }
 
+#[test]
+fn own_help_wins_even_when_stdout_is_a_pipe() {
+    let out = run_with_fake_chela("help", &["-h"], 0);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with("usage: chela-tui"), "{text}");
+    assert!(!text.contains("ARGV:") && out.status.success());
+    // After a chela option, -h is chela's.
+    let out = run_with_fake_chela("help2", &["--model", "m", "-h"], 0);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ARGV:--interactive --model m -h\n"
+    );
+}
+
+#[test]
+fn a_mistyped_own_option_is_refused_on_the_terminal_not_passed_on() {
+    let out = run_with_fake_chela("typo", &["--sara-am=off", "--model", "m"], 0);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("unknown option `--sara-am=off`") && err.contains("did you mean `--sara-am`"),
+        "{err}"
+    );
+    assert!(out.stdout.is_empty());
+    // Letters added to an own name are refused too; past the first chela argument it is chela's.
+    let out = run_with_fake_chela("typo2", &["--plain", "--sara-amm", "off"], 0);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("did you mean `--sara-am`"));
+    // chela's own value that merely looks like an own name is still chela's after `--`.
+    let out = run_with_fake_chela("late", &["--", "--model", "m", "--plain"], 0);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ARGV:--interactive --model m --plain\n"
+    );
+}
+
+#[test]
+fn an_own_option_after_a_chela_option_is_refused_with_where_to_put_it() {
+    // Piped (no tty): both repros, plus the `=` form.
+    for args in [
+        &["--model", "m", "--plain"][..],
+        &["--model", "m", "--sara-am", "off"],
+        &["--model", "m", "--sara-am=off"],
+    ] {
+        let out = run_with_fake_chela("later", args, 0);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?} {err}");
+        assert!(
+            err.contains("put it before chela's options") && out.stdout.is_empty(),
+            "{err}"
+        );
+    }
+}
+
 // chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
 #[allow(dead_code)]
 mod exec_support {
