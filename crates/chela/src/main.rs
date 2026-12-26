@@ -5592,11 +5592,11 @@ fn bash_refused(policy_choice: PolicyChoice, ctx: &PolicyContext) -> bool {
 
 /// chela#510: `process_start.bash`: `off` when the policy refuses commands and no override
 /// names that rule, else `confined` or `unconfined` by the same `confinement_active` the policy
-/// was given. Computed from the decision itself, so a client never rebuilds the rule. On the
-/// approval path (`attended`: `--approval-channel`, or the child of an attended parent, which
-/// runs under a gate that refuses) no override lifts the refusal (a denial from any layer stays
-/// a denial there), the same as `bash_unavailable_notice` says, so the fact and the notice
-/// cannot disagree, and the fact is the decision the child's command gate takes.
+/// was given. Computed from the decision of the `headless.bash-capability` rule itself, so a
+/// client never rebuilds it. On the approval path (`attended`: `--approval-channel`, or the child
+/// of an attended parent, which runs under a gate that refuses) no override lifts the refusal,
+/// the same as `bash_unavailable_notice` says. It is the rule's decision only: another layer (a
+/// hook, a tier, the refusing gate on a confined child) can still refuse or ask for a call.
 fn bash_fact(
     policy_choice: PolicyChoice,
     ctx: &PolicyContext,
@@ -6980,7 +6980,11 @@ fn build_runtime_with_emitter(
     }
     if let Some(message) = bash_unavailable_notice(
         options.approval_channel,
-        interactive.then_some(override_named),
+        // On the approval path no override lifts the refusal (see `bash_fact`).
+        interactive.then_some(
+            override_named
+                && !(options.approval_channel || options.approval_parent_tools.is_some()),
+        ),
         policy_choice,
         &policy_context,
         sandbox_requested(options.sandbox_preset, config.sandbox_preset()),
@@ -28696,8 +28700,13 @@ mod k8_superset_tests {
         out
     }
 
-    /// The bytes of `secret` that lie in a run of five or more of its bytes found in `shown`.
+    /// The bytes of `secret` that lie in a run of five or more of its bytes found in `shown`,
+    /// both read without ZWNJ/ZWJ: the readable error drops them (chela#541 item 6) and they
+    /// show nothing, so a run they break on the old text is the same glyphs on the new one. The
+    /// result is indexed by the bytes of the joiner-free secret.
     fn visible(shown: &str, secret: &str) -> Vec<bool> {
+        let bare = |t: &str| t.replace(['\u{200C}', '\u{200D}'], "");
+        let (shown, secret) = (bare(shown), bare(secret));
         let (s, mut seen) = (secret.as_bytes(), vec![false; secret.len()]);
         let found = |run: &[u8]| shown.as_bytes().windows(run.len()).any(|w| w == run);
         for start in 0..s.len().saturating_sub(4) {
@@ -29071,10 +29080,10 @@ mod k8_superset_tests {
                     let secrets = secrets.filter(|_| sink != "stream-json, no redactor");
                     for secret in secrets.chain(&case.shapes) {
                         let (now, then) = (visible(&new, secret), visible(&before, secret));
-                        let leaked = (0..secret.len()).filter(|&i| now[i] && !then[i]).count();
+                        let leaked = (0..now.len()).filter(|&i| now[i] && !then[i]).count();
                         assert_eq!(leaked, 0, "{secret:?} shows more: {context}");
                         total.0 += leaked;
-                        total.1 += (0..secret.len()).filter(|&i| then[i] && !now[i]).count();
+                        total.1 += (0..now.len()).filter(|&i| then[i] && !now[i]).count();
                     }
                     let entry = families.entry(case.family).or_default();
                     entry.0 += 1;

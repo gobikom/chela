@@ -2319,6 +2319,13 @@ fn process_start_bash_is_off_for_a_child_of_an_attended_parent_with_an_override(
     );
     let start = start_of(&events);
     assert_eq!(start["bash"], "off", "{start}");
+    // The startup notice takes the same decision: it never says commands run unconfined.
+    for event in &events {
+        if event["code"] == "bash_unavailable" {
+            let message = event["message"].as_str().unwrap_or("");
+            assert!(!message.contains("run unconfined"), "{message}");
+        }
+    }
 }
 
 /// chela#466: text from definition files, on the wire of a one-shot run. A name with a key shape
