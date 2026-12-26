@@ -1917,7 +1917,10 @@ impl Drop for Spawner {
                 let line = format!(
                     "[agents] WARNING: unreturned child {pid} not reaped ({step}: {e}); {after}"
                 );
-                let _ = writeln!(std::io::stderr(), "{line}");
+                let _ = writeln!(
+                    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+                    "{line}"
+                );
             }
         }
     }

@@ -434,7 +434,7 @@ pub fn load_oauth_credentials() -> io::Result<Option<OAuthTokenSet>> {
     // output, which is how #38 hid for two milestones — but a line on every ordinary run is
     // noise. Prints a path and a key name, never a secret.
     if source.store == CredentialStore::ClaudeCode {
-        eprintln!("chela: {}", source.describe());
+        chela_transport::feprintln!("chela: {}", source.describe());
     }
     Ok(Some(token_set))
 }

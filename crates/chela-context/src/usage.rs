@@ -503,7 +503,7 @@ fn warn_unknown_grok_window(model: &str) {
     }
     #[cfg(test)]
     UNKNOWN_GROK_WINDOW_WARNS.fetch_add(1, Ordering::Relaxed);
-    eprintln!("{}", unknown_grok_window_message(model));
+    chela_transport::feprintln!("{}", unknown_grok_window_message(model));
 }
 
 /// Context window size for a known model, falling back to [`DEFAULT_CONTEXT_WINDOW`].

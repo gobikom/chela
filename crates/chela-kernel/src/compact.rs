@@ -102,7 +102,7 @@ pub(crate) fn sanitize_manual_compact_instructions(raw: &str) -> String {
     let stripped: String = strip_terminal_unsafe(raw).collect();
     let char_count = stripped.chars().count();
     if char_count > MANUAL_COMPACT_INSTRUCTION_MAX_CHARS {
-        eprintln!(
+        chela_transport::feprintln!(
             "[compact] manual instructions capped at \
              {MANUAL_COMPACT_INSTRUCTION_MAX_CHARS} characters ({char_count} given)"
         );
@@ -507,7 +507,7 @@ pub fn compact_session<C: ApiClient>(
     // different kinds of loss and the token delta alone cannot tell them apart.
     let after_rescue = compaction::estimate_messages_tokens(&messages, echo);
     if after_rescue < before_rescue {
-        eprintln!(
+        chela_transport::feprintln!(
             "[compact] truncated content in place to fit: {before_rescue} -> {after_rescue} \
              est. tokens over {} message(s) in the compacted session",
             messages.len()
@@ -523,7 +523,7 @@ pub fn compact_session<C: ApiClient>(
         // On a session this loop built, this firing means `first_paired_index` mis-cut —
         // a bug in the pairing rule, not routine housekeeping. Say so rather than letting
         // it show up only as an unexplained drop in the token count.
-        eprintln!(
+        chela_transport::feprintln!(
             "[compact] dropped {repaired} orphaned tool_result block(s) — expected only for a \
              session this loop did not build; on one it did, this is a pairing bug"
         );
@@ -567,7 +567,7 @@ fn strip_forged_prefix(summary: &str) -> String {
         // or was told to by content it was asked to summarise — and the second is a
         // prompt injection that reached the summariser. Absorbing it silently means the
         // only trace is a substring in a session file nobody is watching.
-        eprintln!(
+        chela_transport::feprintln!(
             "[compact] the summariser emitted the summary marker inside its own text; \
              stripped {} occurrence(s) — this can mean injected content reached it",
             summary.matches(compaction::SUMMARY_PREFIX).count()
@@ -615,7 +615,7 @@ fn summarise<C: ApiClient>(
     let bounded_tokens = compaction::estimate_messages_tokens(&bounded, echo);
     let covered_everything = bounded_tokens == compaction::estimate_messages_tokens(messages, echo);
     if !covered_everything {
-        eprintln!(
+        chela_transport::feprintln!(
             "[compact] history reduced from {} messages / {} est. tokens to {} / {} before \
              summarising — the summary covers only part of it",
             messages.len(),
@@ -669,10 +669,11 @@ fn summarise<C: ApiClient>(
             // Sanitised: the message can carry a provider response body verbatim
             // (`chela-providers`' `ApiError::Api` formats one when the JSON shape is
             // unexpected), and this goes straight to the operator's terminal.
-            eprintln!(
+            let line = format!(
                 "[compact] summarisation failed, falling back to drop-oldest: {}",
                 sanitise_for_terminal(&error.to_string())
             );
+            eprintln!("{}", chela_transport::scrub::final_mask(&line));
             return Ok((CompactionOutcome::SummariserFailed, String::new(), None));
         }
     };
@@ -732,7 +733,7 @@ fn summarise<C: ApiClient>(
             // a stderr that cannot be written must not panic a compaction).
             AssistantEvent::ProviderWarning(message) => {
                 let _lost = write_warning_best_effort(
-                    &mut std::io::stderr(),
+                    &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                     &provider_warning_line(&message),
                 );
             }
@@ -750,7 +751,7 @@ fn summarise<C: ApiClient>(
         ));
     }
     if text.trim().is_empty() {
-        eprintln!(
+        chela_transport::feprintln!(
             "[compact] summariser returned no usable text ({}), falling back to drop-oldest",
             if asked_for_a_tool {
                 "it asked for a tool instead"
@@ -834,7 +835,8 @@ static WARNING_DELIVERY_FAILED: std::sync::atomic::AtomicBool =
 /// consumer going away, not a loss (as in the binary's `provider_warning_fallback`); any other
 /// error is recorded in the flag. Never panics, never retries.
 pub fn write_warning_best_effort(out: &mut impl std::io::Write, line: &str) -> bool {
-    match out.write_all(line.as_bytes()) {
+    // chela#512: the final write of every caller's warning line.
+    match out.write_all(chela_transport::scrub::final_mask(line).as_bytes()) {
         Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
             WARNING_DELIVERY_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
             true

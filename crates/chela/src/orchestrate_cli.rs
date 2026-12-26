@@ -1066,8 +1066,8 @@ fn usd(n: Option<f64>) -> String {
 }
 
 pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
-    let mut err = std::io::stderr();
-    let mut out = std::io::stdout().lock();
+    let mut err = chela_transport::scrub::FinalMaskWriter::new(std::io::stderr());
+    let mut out = chela_transport::scrub::FinalMaskWriter::new(std::io::stdout().lock());
     let pattern = chela_kernel::secrets::redactor_with_env(&HashMap::new(), std::env::vars_os());
     let (report, exit, redactor, json) = match options {
         OrchestrateOptions::Batch {

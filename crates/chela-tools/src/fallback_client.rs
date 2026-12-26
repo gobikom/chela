@@ -74,7 +74,7 @@ pub fn subscription_bearer_auth(
         Ok(Some(tokens)) if !oauth_token_is_expired(&tokens) => {
             let auth = AuthSource::BearerToken(Credential::new(tokens.access_token));
             if let Some(warning) = subscription_token_warning(&auth) {
-                eprintln!("{warning}");
+                chela_transport::feprintln!("{warning}");
             }
             Ok(auth)
         }
@@ -394,7 +394,7 @@ fn build_fallback_client(
         )
     });
     if added == 0 && !fallback_models.is_empty() {
-        eprintln!(
+        chela_transport::feprintln!(
             "[fallback] WARNING: none of the {} --fallback model(s) could be built — \
              /model can still build them on demand. See warnings above.",
             fallback_models.len()
@@ -462,7 +462,7 @@ fn fold_fallback_groups(
                     added += 1;
                 }
                 Err(warning) => {
-                    eprintln!(
+                    chela_transport::feprintln!(
                         "[fallback] skipping {fb_model}: {}",
                         chela_transport::scrub::scrub_one_line(&warning.to_string())
                     );

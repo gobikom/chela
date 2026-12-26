@@ -514,7 +514,7 @@ impl HookEngine {
                     } else {
                         output.lines().next().unwrap_or("denied").to_string()
                     };
-                    eprintln!(
+                    chela_transport::feprintln!(
                         "[chela] HOOK-DENIED: tool={} hook={} reason={}",
                         tool_name,
                         hook.command.first().map_or("?", String::as_str),
@@ -525,7 +525,9 @@ impl HookEngine {
                 Err(err) => match fail_mode {
                     FailMode::Closed => return Err(format!("hook error (fail-closed): {err}")),
                     FailMode::Open => {
-                        eprintln!("[chela] WARNING: PreToolUse hook failed (fail-open): {err}");
+                        chela_transport::feprintln!(
+                            "[chela] WARNING: PreToolUse hook failed (fail-open): {err}"
+                        );
                     }
                 },
             }
@@ -552,7 +554,7 @@ impl HookEngine {
                 &payload,
                 self.max_output,
             ) {
-                eprintln!("[chela] WARNING: PostToolUse hook failed: {err}");
+                chela_transport::feprintln!("[chela] WARNING: PostToolUse hook failed: {err}");
             }
         }
     }
@@ -736,7 +738,7 @@ fn run_hook_command(
             })
         }
         Ok(None) => {
-            eprintln!(
+            chela_transport::feprintln!(
                 "[chela] HOOK-TIMEOUT: tool={} hook={} timeout={}s",
                 tool_name,
                 command.first().map_or("?", String::as_str),

@@ -12,6 +12,9 @@ chela-context = { workspace = true }
 chela-hooks = { workspace = true }
 chela-policy = { workspace = true }
 chela-rpc = { workspace = true }
+# chela#512: `scrub::final_mask` at the kernel's own stderr writes (a workspace edge already
+# reached through chela-context, no new package).
+chela-transport = { workspace = true }
 getrandom = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
