@@ -469,9 +469,14 @@ fn main() {
         println!("{HELP}"); // chela-tui's own help, also when stdout is a pipe
         return;
     }
-    if let Some((bad, own)) = plain::mistyped_option(&argv) {
+    if let Some((bad, own, late)) = plain::mistyped_option(&argv) {
+        let why = if late {
+            format!("`{own}` is a chela-tui option: put it before chela's options (or give chela's options after `--`)")
+        } else {
+            format!("did you mean `{own}`? chela-tui's own options take their value after a space")
+        };
         eprintln!(
-            "error: unknown option `{}`: did you mean `{own}`? chela-tui's own options take their value after a space\n\n{HELP}",
+            "error: unknown option `{}`: {why}\n\n{HELP}",
             stderr_safe(bad)
         );
         std::process::exit(2);

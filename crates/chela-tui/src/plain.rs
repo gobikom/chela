@@ -53,14 +53,25 @@ pub fn wants_help(argv: &[String]) -> bool {
     false
 }
 
-/// The first argument chela is to get, when it is a chela-tui option typed wrongly: with `=`
-/// (`--sara-am=off`) or with letters added (`--sara-amm`). chela knows no such option, so it
-/// would only end the session. Returns that argument and the option it looks like.
-pub fn mistyped_option(argv: &[String]) -> Option<(&str, &'static str)> {
-    let first = argv.get(lead(argv))?.as_str();
-    OWN.iter()
-        .find(|o| first.starts_with(**o))
-        .map(|o| (first, *o))
+/// An argument that chela-tui must refuse rather than pass to chela (chela would only end the
+/// session with `unrecognised argument`): the first one chela is to get when it is a
+/// mistyped own option (`--sara-am=off`, `--sara-amm`), or an exact own option written after
+/// a chela option (`--model m --plain`), up to a literal `--` (past it everything is chela's).
+/// Returns that argument, the own option it names, and whether it came too late.
+pub fn mistyped_option(argv: &[String]) -> Option<(&str, &'static str, bool)> {
+    let n = lead(argv);
+    let first = argv.get(n)?.as_str();
+    if let Some(o) = OWN.iter().find(|o| first.starts_with(**o)) {
+        return Some((first, *o, false));
+    }
+    let tail = &argv[n..];
+    let tail = &tail[..tail.iter().position(|a| a == "--").unwrap_or(tail.len())];
+    tail.iter().find_map(|a| {
+        let own = OWN
+            .iter()
+            .find(|o| a == **o || a.strip_prefix(**o).is_some_and(|r| r.starts_with('=')))?;
+        Some((a.as_str(), *own, true))
+    })
 }
 
 pub fn chela_bin() -> String {
@@ -165,7 +176,11 @@ mod tests {
 
     #[test]
     fn a_mistyped_own_option_is_named_not_passed_on() {
-        let bad = |a: &[&str]| mistyped_option(&v(a)).map(|(b, o)| (b.to_string(), o));
+        let bad = |a: &[&str]| {
+            mistyped_option(&v(a))
+                .filter(|t| !t.2)
+                .map(|(b, o, _)| (b.to_string(), o))
+        };
         let some = |b: &str, o| Some((b.to_string(), o));
         assert_eq!(bad(&["--sara-am=off"]), some("--sara-am=off", "--sara-am"));
         assert_eq!(bad(&["--sara-amm", "off"]), some("--sara-amm", "--sara-am"));
@@ -177,13 +192,37 @@ mod tests {
             bad(&["--delay-ms", "5", "--plain=1"]),
             some("--plain=1", "--plain")
         );
-        // Not before the first chela argument, or after `--`: those are chela's.
-        assert_eq!(bad(&["--model", "m", "--replay=f"]), None);
+        // A typo past the first chela argument is not a typo of the first kind.
+        assert_eq!(bad(&["--model", "m", "--replays", "f"]), None);
         assert_eq!(bad(&["--", "--plain=x"]), None);
-        assert_eq!(bad(&["--model=m", "--plain=x"]), None);
         assert_eq!(bad(&["--plain", "--sara-am", "off", "--model", "m"]), None);
         assert_eq!(bad(&["--sara-am"]), None);
         assert_eq!(bad(&[]), None);
+    }
+
+    #[test]
+    fn an_exact_own_option_after_a_chela_option_is_refused_unless_past_the_separator() {
+        let late = |a: &[&str]| mistyped_option(&v(a)).map(|(b, o, l)| (b.to_string(), o, l));
+        let some = |b: &str, o| Some((b.to_string(), o, true));
+        assert_eq!(
+            late(&["--model", "m", "--plain"]),
+            some("--plain", "--plain")
+        );
+        assert_eq!(
+            late(&["--model", "m", "--sara-am", "off"]),
+            some("--sara-am", "--sara-am")
+        );
+        assert_eq!(
+            late(&["--model=m", "--plain=x"]),
+            some("--plain=x", "--plain")
+        );
+        assert_eq!(
+            late(&["--model", "m", "--replay=f"]),
+            some("--replay=f", "--replay")
+        );
+        assert_eq!(late(&["--model", "m", "--", "--plain"]), None);
+        assert_eq!(late(&["--", "--model", "m", "--plain"]), None);
+        assert_eq!(late(&["--plain", "--model", "m", "-h"]), None);
     }
 
     #[test]

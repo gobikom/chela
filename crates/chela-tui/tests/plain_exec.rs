@@ -78,11 +78,30 @@ fn a_mistyped_own_option_is_refused_on_the_terminal_not_passed_on() {
     let out = run_with_fake_chela("typo2", &["--plain", "--sara-amm", "off"], 0);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("did you mean `--sara-am`"));
-    let out = run_with_fake_chela("late", &["--model", "m", "--sara-am", "off"], 0);
+    // chela's own value that merely looks like an own name is still chela's after `--`.
+    let out = run_with_fake_chela("late", &["--", "--model", "m", "--plain"], 0);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "ARGV:--interactive --model m --sara-am off\n"
+        "ARGV:--interactive --model m --plain\n"
     );
+}
+
+#[test]
+fn an_own_option_after_a_chela_option_is_refused_with_where_to_put_it() {
+    // Piped (no tty): both repros, plus the `=` form.
+    for args in [
+        &["--model", "m", "--plain"][..],
+        &["--model", "m", "--sara-am", "off"],
+        &["--model", "m", "--sara-am=off"],
+    ] {
+        let out = run_with_fake_chela("later", args, 0);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?} {err}");
+        assert!(
+            err.contains("put it before chela's options") && out.stdout.is_empty(),
+            "{err}"
+        );
+    }
 }
 
 // chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
