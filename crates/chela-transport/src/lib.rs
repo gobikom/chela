@@ -1871,7 +1871,8 @@ impl StreamEmitter {
                 if waited >= HEARTBEAT_INTERVAL {
                     waited = Duration::ZERO;
                     let raw = gauge.load(Ordering::Relaxed);
-                    let context_pct = if raw == 0 { None } else { Some(raw) };
+                    // The gauge holds the percent plus one; 0 means no turn has reported yet.
+                    let context_pct = raw.checked_sub(1);
                     emitter.emit_lossy(&Event::Heartbeat {
                         heartbeat_unix_secs: unix_now(),
                         context_pct,

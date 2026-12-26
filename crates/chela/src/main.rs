@@ -3632,7 +3632,8 @@ impl TurnObserver for StreamObserver {
         self.on_task_state(state);
     }
     fn on_context_usage(&mut self, pct: u8) {
-        self.context_gauge.store(pct.max(1), Ordering::Relaxed);
+        self.context_gauge
+            .store(pct.saturating_add(1), Ordering::Relaxed);
     }
     fn on_turn_retry(&mut self, attempt: u32, max: u32, reason: &str, backoff_secs: f64) {
         self.emitter.emit_lossy(&Event::TurnRetry {
@@ -8981,7 +8982,7 @@ fn run_one_shot_with_lifetime(
                 .ended
                 == TurnEnd::ContextExhausted
             {
-                let ctx_pct = context_gauge.load(std::sync::atomic::Ordering::Relaxed);
+                let ctx_pct = gauge_pct(context_gauge.load(std::sync::atomic::Ordering::Relaxed));
                 let migrate_config = chela_orchestrate::migrate::MigrateConfig::default();
                 match chela_orchestrate::migrate::should_migrate(
                     ctx_pct,
@@ -9153,7 +9154,7 @@ fn run_one_shot_with_lifetime(
                         }),
                     session_id: runtime.session_store_id().map(str::to_string),
                     pending,
-                    ctx_pct: context_gauge.load(std::sync::atomic::Ordering::Relaxed),
+                    ctx_pct: gauge_pct(context_gauge.load(std::sync::atomic::Ordering::Relaxed)),
                     cost: worker_cost,
                     duration_secs: process_start_for_result.elapsed().as_secs_f64(),
                     prompt: &prompt_for_result,
@@ -9236,7 +9237,7 @@ fn run_one_shot_with_lifetime(
                     returned,
                     t.to_string(),
                     runtime.session_store_id().map(str::to_string),
-                    context_gauge.load(std::sync::atomic::Ordering::Relaxed),
+                    gauge_pct(context_gauge.load(std::sync::atomic::Ordering::Relaxed)),
                     worker_cost,
                     process_start_for_result,
                     &prompt_for_result,
@@ -9649,6 +9650,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         steering_ack,
         Arc::clone(&input_queue),
         input_events.clone(),
+        output_format == OutputFormat::StreamJson && std::io::stdout().is_terminal(),
     ) {
         Ok(pair) => pair,
         Err(error) => return fail_startup("stdin_thread_spawn_failed", error),
@@ -11407,10 +11409,16 @@ struct StatusFacts<'a> {
     /// The policy engine the run resolved, as `process_start` reports it.
     policy: Option<&'a str>,
     cost: String,
-    /// 0 while no turn has reported its context use.
+    /// The raw gauge: 0 while no turn has reported its context use, else the percent plus one.
     context_pct: u8,
     skills: usize,
     mcp_servers: usize,
+}
+
+/// The context gauge holds 0 until a turn reports, then the percent plus one, so a true 0%
+/// stays apart from "not reported yet". This is the percent.
+fn gauge_pct(raw: u8) -> u8 {
+    raw.saturating_sub(1)
 }
 
 fn status_reply(facts: &StatusFacts<'_>) -> String {
@@ -11421,7 +11429,7 @@ fn status_reply(facts: &StatusFacts<'_>) -> String {
     };
     let context = match facts.context_pct {
         0 => "?".to_string(),
-        pct => format!("{pct}%"),
+        raw => format!("{}%", gauge_pct(raw)),
     };
     let mut lines = vec![
         "Status".to_string(),
@@ -26389,7 +26397,7 @@ mod repl_reply_tests {
         let other = StatusFacts {
             subscription: true,
             policy: None,
-            context_pct: 42,
+            context_pct: 43,
             ..facts("$0.25")
         };
         assert_eq!(
@@ -26398,6 +26406,18 @@ mod repl_reply_tests {
              Cost       $0.25\n  Context    42% used\n  Skills     3 discovered\n  \
              MCP        2 servers"
         );
+    }
+
+    /// A turn that used under 1% of the context reads `0%`, not `?` and not `1%`.
+    #[test]
+    fn status_reply_shows_a_true_zero_percent_once_a_turn_reported() {
+        let reported = StatusFacts {
+            context_pct: 1,
+            ..facts("n/a")
+        };
+        assert!(status_reply(&reported).contains("Context    0% used"));
+        assert_eq!(super::gauge_pct(1), 0);
+        assert_eq!(super::gauge_pct(0), 0);
     }
 
     /// The same words as the text renderer's `/status` cost (chela#869, chela#870 R17).

@@ -1,0 +1,4 @@
+# Context gauge keeps a true 0 percent apart from not reported yet, and the terminal reader no longer hand-echoes into stream-json output on the same terminal. Measured with scripts/loc-gate.sh on origin/main plus this change.
+[budgets]
+chela = 8
+chela-transport = 1
