@@ -1455,7 +1455,7 @@ impl TextRenderer {
         if let Err((kind, error)) = Self::write_and_flush(&mut out, format_args!("{seq}")) {
             self.record_text_failure(kind, &error);
             if self.strict.is_none() && error.kind() != io::ErrorKind::BrokenPipe {
-                eprintln!("chela: text render write failed: {error}");
+                crate::feprintln!("chela: text render write failed: {error}");
             }
         }
         if self.strict.is_none() {
@@ -1795,7 +1795,7 @@ impl TextRenderer {
                 |_| {
                     if !self.hint_panic_logged.swap(true, Ordering::SeqCst) {
                         let _ = writeln!(
-                            io::stderr(),
+                            crate::scrub::FinalMaskWriter::new(std::io::stderr()),
                             "chela: input hint unavailable (its handle panicked)"
                         );
                     }
@@ -1815,7 +1815,7 @@ impl TextRenderer {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle())).map_err(|_| {
             if !self.bg_panic_logged.swap(true, Ordering::SeqCst) {
                 let _ = writeln!(
-                    io::stderr(),
+                    crate::scrub::FinalMaskWriter::new(std::io::stderr()),
                     "chela: background state unavailable (its snapshot panicked)"
                 );
             }
@@ -2311,7 +2311,7 @@ impl TextRenderer {
             // write above.
             self.record_text_failure(kind, &e);
             if e.kind() != io::ErrorKind::BrokenPipe {
-                eprintln!("chela: text render write failed: {e}");
+                crate::feprintln!("chela: text render write failed: {e}");
             }
         }
     }
@@ -2385,7 +2385,7 @@ impl TextRenderer {
             // write above.
             self.record_text_failure(kind, &e);
             if e.kind() != io::ErrorKind::BrokenPipe {
-                eprintln!("chela: text render write failed: {e}");
+                crate::feprintln!("chela: text render write failed: {e}");
             }
         }
     }
@@ -2524,7 +2524,7 @@ impl TextRenderer {
                         delivery_failed.store(true, Ordering::Relaxed);
                     }
                     if e.kind() != io::ErrorKind::BrokenPipe {
-                        eprintln!("chela: text render write failed: {e}");
+                        crate::feprintln!("chela: text render write failed: {e}");
                     }
                     break;
                 }
@@ -2555,7 +2555,10 @@ impl TextRenderer {
                     recorder.record(DeliveryFailure::SpinnerCleanup);
                 }
                 // A6.33: also runs from Drop during an unwind, where a second panic aborts.
-                let _ = writeln!(io::stderr(), "chela: spinner thread panicked");
+                let _ = writeln!(
+                    crate::scrub::FinalMaskWriter::new(std::io::stderr()),
+                    "chela: spinner thread panicked"
+                );
                 if self.strict.is_none() {
                     self.delivery_failed.store(true, Ordering::Relaxed);
                 }

@@ -16,6 +16,38 @@ pub mod plan_snapshot;
 #[cfg(test)]
 mod scale_budget;
 pub mod scrub;
+
+/// chela#512: `eprintln!` with [`scrub::final_mask`] at the write (a process's final output).
+#[macro_export]
+macro_rules! feprintln {
+    ($($arg:tt)*) => {
+        ::std::eprintln!("{}", $crate::scrub::final_mask(&::std::format!($($arg)*)))
+    };
+}
+
+/// chela#512: `println!` with [`scrub::final_mask`] at the write.
+#[macro_export]
+macro_rules! fprintln {
+    ($($arg:tt)*) => {
+        ::std::println!("{}", $crate::scrub::final_mask(&::std::format!($($arg)*)))
+    };
+}
+
+/// chela#512: `eprint!` with [`scrub::final_mask`] at the write.
+#[macro_export]
+macro_rules! feprint {
+    ($($arg:tt)*) => {
+        ::std::eprint!("{}", $crate::scrub::final_mask(&::std::format!($($arg)*)))
+    };
+}
+
+/// chela#512: `print!` with [`scrub::final_mask`] at the write.
+#[macro_export]
+macro_rules! fprint {
+    ($($arg:tt)*) => {
+        ::std::print!("{}", $crate::scrub::final_mask(&::std::format!($($arg)*)))
+    };
+}
 pub mod session_spool;
 pub mod text;
 
@@ -1172,7 +1204,7 @@ pub fn startup_failed(code: ExitCode, text_mode: bool) -> ExitCode {
     if text_mode && code != ExitCode::Clean {
         let cause = last_fatal_error().unwrap_or_else(|| "no error event was recorded".into());
         let cause = scrub::final_mask(&cause);
-        eprintln!("❌ startup failed (exit code {}): {cause}", code.code());
+        crate::feprintln!("❌ startup failed (exit code {}): {cause}", code.code());
     }
     code
 }
@@ -1355,7 +1387,7 @@ impl StreamEmitter {
         let log_file = path.and_then(|p| {
             if let Some(parent) = p.parent() {
                 if let Err(e) = create_log_dir(parent) {
-                    eprintln!(
+                    crate::feprintln!(
                         "chela: could not create event log dir {}: {e}; log disabled",
                         parent.display()
                     );
@@ -1365,7 +1397,7 @@ impl StreamEmitter {
             match create_log_file(p) {
                 Ok(file) => Some(BufWriter::new(file)),
                 Err(e) => {
-                    eprintln!(
+                    crate::feprintln!(
                         "chela: could not open event log {}: {e}; log disabled",
                         p.display()
                     );
@@ -1402,7 +1434,7 @@ impl StreamEmitter {
             return Self::stdout(agent_id);
         };
         Self::with_log_file(path, agent_id).unwrap_or_else(|error| {
-            eprintln!(
+            crate::feprintln!(
                 "chela: could not open event log {}: {error}; continuing with stdout only",
                 path.display()
             );
@@ -1646,7 +1678,7 @@ impl StreamEmitter {
                 self.spool_failed.store(true, Ordering::SeqCst);
                 spool.notify_failure();
                 let _ = writeln!(
-                    io::stderr(),
+                    crate::scrub::FinalMaskWriter::new(std::io::stderr()),
                     "chela: event spool write failed: {error} — session is fail-closed"
                 );
                 return Err(error);
@@ -1744,7 +1776,8 @@ impl StreamEmitter {
                 .and_then(|()| log_file.flush())
             {
                 self.log_failed.store(true, Ordering::Relaxed);
-                let _ = writeln!(io::stderr(), "chela: event log write failed ({}): {error} — log disabled for remainder of session", event.type_name());
+                let _ = writeln!(
+                crate::scrub::FinalMaskWriter::new(std::io::stderr()), "chela: event log write failed ({}): {error} — log disabled for remainder of session", event.type_name());
                 return Err(error);
             }
         }
@@ -1766,7 +1799,10 @@ impl StreamEmitter {
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
             Err(error) => {
                 self.delivery_failed.store(true, Ordering::Relaxed);
-                let _ = writeln!(io::stderr(), "chela: failed to emit event: {error}");
+                let _ = writeln!(
+                    crate::scrub::FinalMaskWriter::new(std::io::stderr()),
+                    "chela: failed to emit event: {error}"
+                );
             }
         }
     }
@@ -1916,7 +1952,7 @@ impl Drop for HeartbeatGuard {
             if handle.join().is_err() {
                 self.emitter.note_delivery_failure();
                 let _ = writeln!(
-                    io::stderr(),
+                    crate::scrub::FinalMaskWriter::new(std::io::stderr()),
                     "chela: the heartbeat thread panicked; the stream may be incomplete"
                 );
             }
@@ -1945,7 +1981,7 @@ pub fn iso8601_now() -> String {
             static WARNED: AtomicBool = AtomicBool::new(false);
             if !WARNED.swap(true, Ordering::Relaxed) {
                 let _ = std::io::Write::write_all(
-                    &mut std::io::stderr(),
+                    &mut crate::scrub::FinalMaskWriter::new(std::io::stderr()),
                     b"chela: system clock before Unix epoch - timestamps will read 1970-01-01T00:00:00.000Z\n",
                 );
             }

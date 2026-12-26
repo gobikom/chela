@@ -140,14 +140,14 @@ async fn drain_stderr(stderr: impl tokio::io::AsyncRead + Unpin, flag: Arc<Atomi
                     // A checked write: `eprint!` panics on EPIPE/ENOSPC, which would end this
                     // task and let the child block on a full pipe. Keep draining either way.
                     let _lost = chela_kernel::compact::write_warning_best_effort(
-                        &mut std::io::stderr(),
+                        &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                         &out,
                     );
                 }
             }
             Err(e) => {
                 let _lost = chela_kernel::compact::write_warning_best_effort(
-                    &mut std::io::stderr(),
+                    &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                     &format!("[agent_sdk] stderr drain error: {e}\n"),
                 );
                 break;
@@ -155,7 +155,10 @@ async fn drain_stderr(stderr: impl tokio::io::AsyncRead + Unpin, flag: Arc<Atomi
         }
     }
     if let Some(out) = lines.finish() {
-        let _lost = chela_kernel::compact::write_warning_best_effort(&mut std::io::stderr(), &out);
+        let _lost = chela_kernel::compact::write_warning_best_effort(
+            &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+            &out,
+        );
     }
 }
 
@@ -722,7 +725,7 @@ pub async fn stream(
                 continue;
             }
             let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[agent_sdk] skipping non-JSON line during initialize: {}",
                     sanitize_diag(trimmed)
                 );
@@ -805,7 +808,7 @@ pub async fn stream(
                 continue;
             }
             let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[agent_sdk] skipping non-JSON line from claude: {}",
                     sanitize_diag(trimmed)
                 );
@@ -1441,7 +1444,7 @@ impl AgentSession {
             Ok(None) => true,
             Ok(Some(_)) => false,
             Err(e) => {
-                eprintln!("[agent_sdk] warning: try_wait failed: {e}");
+                chela_transport::feprintln!("[agent_sdk] warning: try_wait failed: {e}");
                 false
             }
         }
@@ -1590,14 +1593,14 @@ impl AgentSession {
                             if let Err(e) =
                                 self.stdin.write_all(response.to_string().as_bytes()).await
                             {
-                                eprintln!(
+                                chela_transport::feprintln!(
                                     "[agent_sdk] warning: could not send terminal-deny \
                                      response to subprocess: {e}"
                                 );
                             }
                             let _ = self.stdin.write_all(b"\n").await;
                             if let Err(e) = self.child.start_kill() {
-                                eprintln!(
+                                chela_transport::feprintln!(
                                     "[agent_sdk] warning: start_kill failed after \
                                      terminal policy denial: {e}"
                                 );
@@ -1640,7 +1643,7 @@ impl AgentSession {
             })
             .await??;
         } else {
-            eprintln!("{}", unsupported_subtype_line(subtype));
+            chela_transport::feprintln!("{}", unsupported_subtype_line(subtype));
             let error_response = json!({
                 "type": "control_response",
                 "response": {
@@ -1688,7 +1691,9 @@ impl AgentSession {
         }
         if let Some(task) = self.stderr_task.take() {
             match tokio::time::timeout(std::time::Duration::from_millis(500), task).await {
-                Ok(Err(e)) => eprintln!("[agent_sdk] warning: stderr drain task panicked: {e}"),
+                Ok(Err(e)) => chela_transport::feprintln!(
+                    "[agent_sdk] warning: stderr drain task panicked: {e}"
+                ),
                 Err(_) => {
                     eprintln!("[agent_sdk] warning: stderr drain did not finish within 500ms")
                 }
@@ -1769,7 +1774,7 @@ impl AgentSession {
                     continue;
                 }
                 let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                    eprintln!(
+                    chela_transport::feprintln!(
                         "[agent_sdk] skipping non-JSON line during initialize: {}",
                         sanitize_diag(trimmed)
                     );
@@ -1856,7 +1861,9 @@ impl AgentSession {
                 if let Some(task) = self.stderr_task.take() {
                     match tokio::time::timeout(std::time::Duration::from_millis(500), task).await {
                         Ok(Err(e)) => {
-                            eprintln!("[agent_sdk] warning: stderr drain task panicked: {e}")
+                            chela_transport::feprintln!(
+                                "[agent_sdk] warning: stderr drain task panicked: {e}"
+                            )
                         }
                         Err(_) => eprintln!(
                             "[agent_sdk] warning: stderr drain did not finish within 500ms"
@@ -1882,7 +1889,7 @@ impl AgentSession {
                 continue;
             }
             let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[agent_sdk] skipping non-JSON line from claude: {}",
                     sanitize_diag(trimmed)
                 );

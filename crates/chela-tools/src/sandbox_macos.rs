@@ -124,7 +124,7 @@ pub(super) fn probe_at(
     if let Err(error) = std::fs::remove_dir_all(&root) {
         // write_fmt, not eprintln!: a closed stderr must not panic inside the probe guard.
         let _ = std::io::Write::write_fmt(
-            &mut std::io::stderr(),
+            &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
             format_args!("{}\n", probe_cleanup_message(&root, &error)),
         );
     }

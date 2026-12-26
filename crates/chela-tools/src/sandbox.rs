@@ -755,7 +755,7 @@ pub(crate) fn warn_unconfined(reason: &str) {
     *seen = Some(reason.to_string());
     UNCONFINED_WARN_COUNT.fetch_add(1, Ordering::SeqCst);
     let _ = std::io::Write::write_fmt(
-        &mut std::io::stderr(),
+        &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
         format_args!(
             "chela: WARNING tool call running WITHOUT filesystem confinement: {reason} \
              (set CHELA_REQUIRE_CONFINEMENT to 1, true, yes or on to refuse instead)\n"
@@ -1318,7 +1318,7 @@ fn reap_bounded(reap: &mut impl Reap, deadline: Duration) -> bool {
                 // Non-panicking write: a broken stderr must not turn a log line into a
                 // panic on exactly the degraded-host paths this code exists for.
                 let _ = std::io::Write::write_fmt(
-                    &mut std::io::stderr(),
+                    &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                     format_args!(
                         "chela: WARNING probe reap poll errored ({error}); \
                          the detached reaper takes the child"
@@ -1355,7 +1355,7 @@ fn kill_probe_group(mut child: std::process::Child) -> (String, String) {
             let _ = child.wait();
         });
         let _ = std::io::Write::write_fmt(
-            &mut std::io::stderr(),
+            &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
             format_args!(
                 "chela: WARNING probe child {pid} was not reaped within {PROBE_REAP_DEADLINE:?}; \
                  a detached reaper thread will collect it"

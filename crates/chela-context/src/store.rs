@@ -1,7 +1,12 @@
 use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use std::fs;
-use std::io::{stderr, Write};
+use std::io::Write;
+
+/// chela#512: stderr is a final write.
+fn stderr() -> chela_transport::scrub::FinalMaskWriter<std::io::Stderr> {
+    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr())
+}
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

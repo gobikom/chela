@@ -1588,7 +1588,7 @@ struct AgentStatusInput {
 fn emit_tool_path_note(background: Option<&subagent::Background>, line: String) {
     match background {
         Some(background) => background.log(line),
-        None => eprintln!("{line}"),
+        None => chela_transport::feprintln!("{line}"),
     }
 }
 
@@ -2558,7 +2558,7 @@ impl Drop for ChelaToolExecutor {
         if stats.hits + stats.misses == 0 {
             return;
         }
-        eprintln!(
+        chela_transport::feprintln!(
             "[tool-cache] {} hits / {} lookups ({:.0}% hit rate), {} invalidations",
             stats.hits,
             stats.hits + stats.misses,
@@ -3575,10 +3575,11 @@ impl PolicyAwareBridge {
             for def in registry.tool_defs() {
                 let bridge_name = Self::flatten_mcp_name(&def.name);
                 if let Some(existing) = seen.get(&bridge_name) {
-                    eprintln!(
+                    chela_transport::feprintln!(
                         "[bridge] WARNING: bridge_name collision — \"{bridge_name}\" maps to \
                          both \"{}\" and \"{}\"; skipping the latter",
-                        existing, def.name
+                        existing,
+                        def.name
                     );
                     continue;
                 }
@@ -3812,7 +3813,7 @@ fn assemble_tool_definitions(
         Ok(ref v) if v == "0" => false,
         Ok(ref v) if v.is_empty() => true,
         Ok(v) => {
-            eprintln!(
+            chela_transport::feprintln!(
                 "[tools] CHELA_SCHEMA_PROJECT={v:?} not recognized as disable value \"0\"; \
                  projection remains ON"
             );
@@ -3841,7 +3842,7 @@ fn assemble_tool_definitions(
         let raw = match serde_json::to_string(&tools) {
             Ok(s) => Some(s.len()),
             Err(e) => {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[tools] failed to measure unprojected size for {} tools: {e}",
                     tools.len()
                 );
@@ -3869,7 +3870,7 @@ fn log_tool_array_once(
         let tools_json = match serde_json::to_string(tools) {
             Ok(json) => json,
             Err(e) => {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[tools] failed to serialize {} tools for logging: {e}",
                     tools.len()
                 );
@@ -3891,7 +3892,7 @@ fn log_tool_array_once(
             }
             None => String::new(),
         };
-        eprintln!(
+        chela_transport::feprintln!(
             "[tools] {} total ({} builtin + {} mcp), {} bytes, hash={:016x}{}",
             tools.len(),
             builtin_count,
@@ -4463,7 +4464,7 @@ impl ApiClient for AnthropicRuntimeClient {
             // lives in the `chela` crate (a cycle from here), and `LiveSink::warn` /
             // `ProviderWarning` would relabel this as a provider warning event.
             if let Some(line) = agent_replay_cut_warning(&self.model, replay.cut) {
-                eprintln!("{line}");
+                chela_transport::feprintln!("{line}");
             }
 
             // chela#536: this turn's skill rides the user frame, after the replay block. The
@@ -5395,7 +5396,7 @@ fn warn_if_only_dropped(events: &[AssistantEvent], dropped: u32) {
             || matches!(event, AssistantEvent::ToolUse { .. })
     });
     if dropped > 0 && !visible {
-        eprintln!(
+        chela_transport::feprintln!(
             "[chela] turn carried only {dropped} thinking/unknown content block(s) and no text or tool_use — \
              the kernel will report it as an empty turn (chela#475)"
         );

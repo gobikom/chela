@@ -194,7 +194,7 @@ fn strip_breakout(s: &str, task_id: &str) -> String {
         }
     }
     if stripped {
-        eprintln!(
+        chela_transport::feprintln!(
             "[orchestrate] WARNING: stripped worker-result tag break-out from task {task_id}"
         );
     }
@@ -320,7 +320,7 @@ fn llm_decide_if(
         make_nonce()
     ));
     if let Err(e) = create_private_dir(&result_dir) {
-        eprintln!(
+        chela_transport::feprintln!(
             "[orchestrate] ERROR: could not create decision result dir {}: {e} — defaulting to ABORT for task {}",
             result_dir.display(),
             task.dedupe_id,
@@ -345,18 +345,20 @@ fn llm_decide_if(
 
     // The exit code doesn't matter — the result file is parsed below.
     let decision = if let Err(e) = wrote {
-        eprintln!("[orchestrate] ERROR: could not write the decision prompt: {e} — ABORT");
+        chela_transport::feprintln!(
+            "[orchestrate] ERROR: could not write the decision prompt: {e} — ABORT"
+        );
         Decision::Abort
     } else {
         #[cfg(test)]
         LLM_SPAWNS.with(|n| n.set(n.get() + 1));
         match cmd.status() {
             Err(e) => {
-                eprintln!("[orchestrate] ERROR: LLM decision subprocess failed to spawn: {e}");
+                chela_transport::feprintln!("[orchestrate] ERROR: LLM decision subprocess failed to spawn: {e}");
                 Decision::Abort
             }
             Ok(_) => parse_decision(&result_path, &nonce).unwrap_or_else(|e| {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[orchestrate] ERROR: defaulting to ABORT — could not read decision result for task {}: {e}",
                     task.dedupe_id,
                 );
@@ -366,7 +368,7 @@ fn llm_decide_if(
     };
     // The dir holds the prompt (nonce + untrusted output): a failed removal must be seen.
     if let Err(e) = std::fs::remove_dir_all(&result_dir) {
-        eprintln!(
+        chela_transport::feprintln!(
             "[orchestrate] WARN: could not remove {}: {e}",
             result_dir.display()
         );
@@ -492,14 +494,16 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
     let cwd = match current_dir_string() {
         Ok(cwd) => cwd,
         Err(e) => {
-            eprintln!("[orchestrate] ERROR: cannot read the current directory: {e}");
+            chela_transport::feprintln!(
+                "[orchestrate] ERROR: cannot read the current directory: {e}"
+            );
             return 10;
         }
     };
     let task_file = match parse_task_file(&args.tasks_path, &cwd) {
         Ok(tf) => tf,
         Err(e) => {
-            eprintln!("[orchestrate] ERROR: cannot parse task file: {e}");
+            chela_transport::feprintln!("[orchestrate] ERROR: cannot parse task file: {e}");
             return 10;
         }
     };
@@ -514,7 +518,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                 #[cfg(unix)]
                 std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
                 if let Err(e) = builder.create(parent) {
-                    eprintln!(
+                    chela_transport::feprintln!(
                         "[orchestrate] ERROR: could not create DB dir {}: {e}",
                         parent.display()
                     );
@@ -524,7 +528,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
             let conn = match rusqlite::Connection::open(path) {
                 Ok(c) => c,
                 Err(e) => {
-                    eprintln!(
+                    chela_transport::feprintln!(
                         "[orchestrate] ERROR: could not open DB {}: {e}",
                         path.display()
                     );
@@ -532,7 +536,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                 }
             };
             if let Err(e) = chela_context::store::ensure_schema(&conn) {
-                eprintln!("[orchestrate] ERROR: could not init DB schema: {e}");
+                chela_transport::feprintln!("[orchestrate] ERROR: could not init DB schema: {e}");
                 return 10;
             }
             Some(conn)
@@ -550,14 +554,16 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
 
     if let Some(ref db) = db {
         if let Err(e) = chela_context::store::create_run(db, &run_id, None) {
-            eprintln!("[orchestrate] ERROR: could not create run record run_id={run_id}: {e}");
+            chela_transport::feprintln!(
+                "[orchestrate] ERROR: could not create run record run_id={run_id}: {e}"
+            );
         }
     }
 
     let mut run_log = args.chela_home.as_ref().and_then(|home| {
         RunLog::open(&home.join("runs"), &run_id)
             .map_err(|e| {
-                eprintln!("[orchestrate] WARNING: could not open run log: {e}");
+                chela_transport::feprintln!("[orchestrate] WARNING: could not open run log: {e}");
             })
             .ok()
     });
@@ -570,7 +576,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
     }
 
     if let Err(e) = std::fs::create_dir_all(&args.result_dir) {
-        eprintln!(
+        chela_transport::feprintln!(
             "[orchestrate] ERROR: could not create result dir {}: {e}",
             args.result_dir.display(),
         );
@@ -596,7 +602,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                             }
                             Ok(false) => {}
                             Err(e) => {
-                                eprintln!(
+                                chela_transport::feprintln!(
                                     "[orchestrate] ERROR: DB read failed for dedupe_id={}: {e} — aborting (fail-closed)",
                                     task.dedupe_id
                                 );
@@ -612,7 +618,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                     ) {
                         Ok(d) => d,
                         Err(e) => {
-                            eprintln!(
+                            chela_transport::feprintln!(
                                 "[orchestrate] ERROR: could not create task result dir under {}: {e} — aborting (fail-closed)",
                                 args.result_dir.display(),
                             );
@@ -621,7 +627,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                         }
                     };
 
-                    eprintln!(
+                    chela_transport::feprintln!(
                         "[orchestrate] running task dedupe={} prompt={:?}",
                         task.dedupe_id,
                         truncate_prompt(&task.prompt, 60),
@@ -649,7 +655,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                             exit,
                             task_result_dir.to_str(),
                         ) {
-                            eprintln!(
+                            chela_transport::feprintln!(
                                 "[orchestrate] ERROR: failed to record task completion dedupe_id={} run_id={}: {e}",
                                 task.dedupe_id, run_id
                             );
@@ -664,11 +670,14 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                     let result = outcome.result_path.as_deref().and_then(read_result_file);
                     match llm_decide(&args.chela_bin, result.as_ref(), task, &args.passthrough) {
                         Decision::Skip => {
-                            eprintln!("[orchestrate] LLM decided SKIP for task {}", task.dedupe_id);
+                            chela_transport::feprintln!(
+                                "[orchestrate] LLM decided SKIP for task {}",
+                                task.dedupe_id
+                            );
                             continue;
                         }
                         Decision::Abort => {
-                            eprintln!(
+                            chela_transport::feprintln!(
                                 "[orchestrate] LLM decided ABORT for task {}",
                                 task.dedupe_id
                             );
@@ -683,7 +692,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                     {
                                         Ok(claimed) => claimed,
                                         Err(e) => {
-                                            eprintln!(
+                                            chela_transport::feprintln!(
                                                 "[orchestrate] ERROR: claim_retry DB failure for {}: {e} — skipping (fail-closed)",
                                                 task.dedupe_id
                                             );
@@ -694,7 +703,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                 None => false,
                             };
                             if !can_retry {
-                                eprintln!(
+                                chela_transport::feprintln!(
                                     "[orchestrate] retry limit reached for task {} — skipping",
                                     task.dedupe_id
                                 );
@@ -708,7 +717,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                 .filter(|s| !s.is_empty());
                             match session_id {
                                 Some(sid) => {
-                                    eprintln!(
+                                    chela_transport::feprintln!(
                                         "[orchestrate] LLM decided RETRY for task {} — re-spawning with --continue {sid}",
                                         task.dedupe_id
                                     );
@@ -716,7 +725,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                     // retry writes into its own retry-1/ subdirectory.
                                     let retry_result_dir = task_result_dir.join("retry-1");
                                     if let Err(e) = std::fs::create_dir_all(&retry_result_dir) {
-                                        eprintln!(
+                                        chela_transport::feprintln!(
                                             "[orchestrate] ERROR: could not create retry result dir {}: {e} — skipping retry for {}",
                                             retry_result_dir.display(),
                                             task.dedupe_id,
@@ -745,7 +754,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                             retry_exit,
                                             retry_result_dir.to_str(),
                                         ) {
-                                            eprintln!(
+                                            chela_transport::feprintln!(
                                                 "[orchestrate] ERROR: failed to record retry completion: {e}"
                                             );
                                         }
@@ -753,14 +762,14 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                     if retry_exit == 0 {
                                         completed_ids.insert(task.dedupe_id.clone());
                                     } else {
-                                        eprintln!(
+                                        chela_transport::feprintln!(
                                             "[orchestrate] retry also failed for task {} (exit {retry_exit}) — skipping",
                                             task.dedupe_id
                                         );
                                     }
                                 }
                                 None => {
-                                    eprintln!(
+                                    chela_transport::feprintln!(
                                         "[orchestrate] no session_id in worker result — cannot retry task {}",
                                         task.dedupe_id
                                     );
@@ -793,7 +802,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                             Ok(true) => continue,
                             Ok(false) => {}
                             Err(e) => {
-                                eprintln!(
+                                chela_transport::feprintln!(
                                     "[orchestrate] ERROR: DB read failed for dedupe_id={}: {e} — aborting (fail-closed)",
                                     t.dedupe_id
                                 );
@@ -831,7 +840,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                             ) {
                                                 Ok(d) => d,
                                                 Err(e) => {
-                                                    eprintln!(
+                                                    chela_transport::feprintln!(
                                                         "[orchestrate] ERROR: could not create parallel task result dir under {}: {e} — aborting task {}",
                                                         result_base.display(),
                                                         task.dedupe_id,
@@ -846,7 +855,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                                 }
                                             };
 
-                                            eprintln!(
+                                            chela_transport::feprintln!(
                                                 "[orchestrate] running parallel task dedupe={} prompt={:?}",
                                                 task.dedupe_id,
                                                 truncate_prompt(&task.prompt, 60),
@@ -876,7 +885,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                     match inner {
                                         Ok(result) => result,
                                         Err(_) => {
-                                            eprintln!(
+                                            chela_transport::feprintln!(
                                                 "[orchestrate] ERROR: parallel worker panicked for dedupe_id={did}"
                                             );
                                             let fallback_dir = result_base.join(&did);
@@ -902,7 +911,7 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                 *exit,
                                 result_dir_path.to_str(),
                             ) {
-                                eprintln!(
+                                chela_transport::feprintln!(
                                     "[orchestrate] ERROR: failed to record task completion dedupe_id={did} run_id={run_id}: {e}"
                                 );
                             }
@@ -925,17 +934,21 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
                                 &args.passthrough,
                             ) {
                                 Decision::Skip => {
-                                    eprintln!("[orchestrate] LLM decided SKIP for task {did}");
+                                    chela_transport::feprintln!(
+                                        "[orchestrate] LLM decided SKIP for task {did}"
+                                    );
                                 }
                                 Decision::Abort => {
-                                    eprintln!("[orchestrate] LLM decided ABORT for task {did}");
+                                    chela_transport::feprintln!(
+                                        "[orchestrate] LLM decided ABORT for task {did}"
+                                    );
                                     final_exit = *exit;
                                     break;
                                 }
                                 Decision::Retry => {
                                     // Parallel tasks run read-only profiles;
                                     // retry is not meaningful — treat as skip.
-                                    eprintln!(
+                                    chela_transport::feprintln!(
                                         "[orchestrate] LLM decided RETRY for parallel task {did} — treating as SKIP"
                                     );
                                 }
@@ -968,7 +981,9 @@ pub fn run_orchestrate(args: OrchestrateArgs) -> i32 {
             "failed"
         };
         if let Err(e) = chela_context::store::end_run(db, &run_id, status) {
-            eprintln!("[orchestrate] ERROR: could not finalize run record run_id={run_id}: {e}");
+            chela_transport::feprintln!(
+                "[orchestrate] ERROR: could not finalize run record run_id={run_id}: {e}"
+            );
         }
     }
 
@@ -994,7 +1009,7 @@ fn update_task_file_markers(
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!(
+            chela_transport::feprintln!(
                 "[orchestrate] WARNING: could not read task file {} for marker update: {e}",
                 path.display()
             );
@@ -1041,7 +1056,7 @@ fn update_task_file_markers(
     match std::fs::write(&tmp, &final_content) {
         Ok(()) => {
             if let Err(e) = std::fs::rename(&tmp, path) {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[orchestrate] WARNING: could not rename {} → {}: {e}",
                     tmp.display(),
                     path.display()
@@ -1049,7 +1064,7 @@ fn update_task_file_markers(
             }
         }
         Err(e) => {
-            eprintln!(
+            chela_transport::feprintln!(
                 "[orchestrate] WARNING: could not write task file {}: {e}",
                 tmp.display()
             );
@@ -1069,7 +1084,7 @@ fn run_with_timeout(args: SuperviseArgs, timeout_secs: Option<u64>) -> Supervise
     let outcome = run_supervise_outcome(args);
     if let Some(secs) = timeout_secs {
         if secs > 0 && start.elapsed().as_secs() > secs {
-            eprintln!(
+            chela_transport::feprintln!(
                 "[orchestrate] task timed out after {}s (limit={}s) — exit overridden to 3",
                 start.elapsed().as_secs(),
                 secs

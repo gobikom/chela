@@ -612,14 +612,20 @@ impl MailTrigger {
         match eligible(&status.excluded.iter().copied().collect()) {
             Err(error) => {
                 if !std::mem::replace(&mut self.probe_failing, true) {
-                    let _ = writeln!(std::io::stderr(), "[chela] mail probe failing: {error}");
+                    let _ = writeln!(
+                        chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+                        "[chela] mail probe failing: {error}"
+                    );
                 }
                 self.next_check = Some(now + MAIL_BACKOFF_MAX);
                 return false;
             }
             Ok(eligible) => {
                 if std::mem::take(&mut self.probe_failing) {
-                    let _ = writeln!(std::io::stderr(), "[chela] mail probe recovered");
+                    let _ = writeln!(
+                        chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+                        "[chela] mail probe recovered"
+                    );
                 }
                 if !eligible {
                     return false;
@@ -726,7 +732,7 @@ impl LedgerTrigger {
             Err(error) => {
                 if !std::mem::replace(&mut self.probe_failing, true) {
                     let _ = writeln!(
-                        std::io::stderr(),
+                        chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                         "[chela] ledger watch probe failing: {error}"
                     );
                 }
@@ -735,7 +741,10 @@ impl LedgerTrigger {
             }
             Ok(digest) => {
                 if std::mem::take(&mut self.probe_failing) {
-                    let _ = writeln!(std::io::stderr(), "[chela] ledger watch probe recovered");
+                    let _ = writeln!(
+                        chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+                        "[chela] ledger watch probe recovered"
+                    );
                 }
                 self.backoff_until = None;
                 let sweep = digest.truncated()

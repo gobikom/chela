@@ -152,7 +152,7 @@ fn wip_commit_if(supported: bool, cwd: &Path, session_id: &str) -> WipCommitResu
     {
         Ok(o) if !o.status.success() => {
             let stderr = String::from_utf8_lossy(&o.stderr);
-            eprintln!("[chela] WARNING: git add -A failed: {stderr}");
+            chela_transport::feprintln!("[chela] WARNING: git add -A failed: {stderr}");
             return WipCommitResult {
                 sha: run(&["rev-parse", "HEAD"]),
                 committed: false,
@@ -160,7 +160,7 @@ fn wip_commit_if(supported: bool, cwd: &Path, session_id: &str) -> WipCommitResu
             };
         }
         Err(e) => {
-            eprintln!("[chela] WARNING: git add -A spawn failed: {e}");
+            chela_transport::feprintln!("[chela] WARNING: git add -A spawn failed: {e}");
             return WipCommitResult {
                 sha: run(&["rev-parse", "HEAD"]),
                 committed: false,
@@ -187,7 +187,7 @@ fn wip_commit_if(supported: bool, cwd: &Path, session_id: &str) -> WipCommitResu
         {
             Ok(o) if !o.status.success() => {
                 let stderr = String::from_utf8_lossy(&o.stderr);
-                eprintln!("[chela] WARNING: git commit failed: {stderr}");
+                chela_transport::feprintln!("[chela] WARNING: git commit failed: {stderr}");
                 return WipCommitResult {
                     sha: run(&["rev-parse", "HEAD"]),
                     committed: false,
@@ -195,7 +195,7 @@ fn wip_commit_if(supported: bool, cwd: &Path, session_id: &str) -> WipCommitResu
                 };
             }
             Err(e) => {
-                eprintln!("[chela] WARNING: git commit spawn failed: {e}");
+                chela_transport::feprintln!("[chela] WARNING: git commit spawn failed: {e}");
                 return WipCommitResult {
                     sha: run(&["rev-parse", "HEAD"]),
                     committed: false,

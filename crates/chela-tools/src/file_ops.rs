@@ -1692,7 +1692,7 @@ fn warn_temp_left(error: &io::Error) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
-        eprintln!(
+        chela_transport::feprintln!(
             "[await_reply] warning: could not remove a temp marker file ({:?})",
             error.kind()
         );

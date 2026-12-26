@@ -84,7 +84,7 @@ fn push_note(notes: &NoteInbox, line: String) {
 }
 
 fn agents_log(line: String) {
-    eprintln!("{line}");
+    chela_transport::feprintln!("{line}");
     #[cfg(test)]
     TEST_LOG
         .lock()
@@ -1142,7 +1142,7 @@ pub fn caller_timeout_floor(raw: Option<&std::ffi::OsStr>) -> Duration {
         if let Some(seconds) = seconds {
             return Duration::from_secs(seconds);
         }
-        eprintln!("[agents] CHELA_AGENT_MIN_TIMEOUT_SECS must be a positive integer; using {AGENT_MIN_TIMEOUT_SECS}");
+        chela_transport::feprintln!("[agents] CHELA_AGENT_MIN_TIMEOUT_SECS must be a positive integer; using {AGENT_MIN_TIMEOUT_SECS}");
     }
     Duration::from_secs(AGENT_MIN_TIMEOUT_SECS)
 }
@@ -1165,7 +1165,7 @@ pub fn background_limits(
         } else {
             "a non-negative"
         };
-        eprintln!("[agents] {name} must be {kind} integer; using {default}");
+        chela_transport::feprintln!("[agents] {name} must be {kind} integer; using {default}");
         default
     };
     (

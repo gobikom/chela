@@ -62,7 +62,7 @@ impl PaidGuard {
     }
 
     fn warn(&self, code: &'static str, line: &str) {
-        eprintln!("{line}");
+        chela_transport::feprintln!("{line}");
         self.0.warning(code, line);
     }
 }

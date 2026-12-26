@@ -43,7 +43,8 @@ use crate::{build_runtime_with_emitter, AttachOptions, CommonOptions, OutputForm
 /// disk a panicking `eprintln!` would turn a fail-closed exit 10 into 101.
 macro_rules! elog {
     ($($arg:tt)*) => {{
-        let _ = writeln!(std::io::stderr(), $($arg)*);
+        let _ = writeln!(
+    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()), $($arg)*);
     }};
 }
 
@@ -508,7 +509,7 @@ fn detach_bootstrap(
         drop(write_end);
         let outcome = await_readiness(read_end);
         if outcome == "ok" {
-            println!("{{\"type\":\"detached\",\"pid\":{pid}}}");
+            chela_transport::fprintln!("{{\"type\":\"detached\",\"pid\":{pid}}}");
             return ExitCode::Clean;
         }
         elog!(
@@ -872,7 +873,10 @@ fn run_framed_loop(
     let demux = Arc::new(Demux::default());
     let approvals = Arc::new(Approvals::default());
     let plans = Arc::new(Plans::new(emitter.plan_event_sink(Box::new(|line| {
-        let _ = writeln!(std::io::stderr(), "{line}");
+        let _ = writeln!(
+            chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
+            "{line}"
+        );
     }))));
     let sink = Arc::new(EmitterSink {
         emitter: emitter.clone(),

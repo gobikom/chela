@@ -49,7 +49,7 @@ pub(super) fn run(args: &[String]) -> u8 {
     match run_command(args) {
         Ok(code) => code,
         Err((code, message)) => {
-            eprintln!("chela mcp: {message}");
+            chela_transport::feprintln!("chela mcp: {message}");
             code
         }
     }
@@ -62,7 +62,7 @@ fn run_command(args: &[String]) -> Result<u8, Failure> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["--help" | "-h"] => println!("{USAGE}"),
+        ["--help" | "-h"] => chela_transport::fprintln!("{USAGE}"),
         ["list", flags @ ..] => {
             let (as_json, show_paths) = parse_list(flags)?;
             list(&config_home()?, as_json, show_paths)?
@@ -449,9 +449,9 @@ fn check(home: &Path) -> Result<u8, Failure> {
             None => Err("url is not http(s)".into()),
         };
         match result {
-            Ok(()) => println!("{name}: ok"),
+            Ok(()) => chela_transport::fprintln!("{name}: ok"),
             Err(reason) => {
-                println!("{name}: error: {reason}");
+                chela_transport::fprintln!("{name}: error: {reason}");
                 failed = true;
             }
         }
@@ -592,7 +592,7 @@ fn list(home: &Path, as_json: bool, show_paths: bool) -> Result<(), Failure> {
         }
     });
     if as_json {
-        println!("{}", json!({"servers": rows.collect::<Vec<_>>() }));
+        chela_transport::fprintln!("{}", json!({"servers": rows.collect::<Vec<_>>() }));
     } else {
         let mut rows = rows.peekable();
         if rows.peek().is_none() {
@@ -607,7 +607,7 @@ fn list(home: &Path, as_json: bool, show_paths: bool) -> Result<(), Failure> {
                 "<invalid URL>"
             });
             if transport == "http" && row.target.is_none() {
-                eprintln!(
+                chela_transport::feprintln!(
                     "warning: server {name}: url is not http(s); review its config.json entry"
                 );
             }
@@ -634,7 +634,7 @@ fn list(home: &Path, as_json: bool, show_paths: bool) -> Result<(), Failure> {
             } else {
                 format!(" (+{} invalid)", row.invalid_env_keys)
             };
-            println!("{name} {transport} {target}{args} autoload={} timeout_secs={timeout}{token}{env}{invalid}", row.enabled);
+            chela_transport::fprintln!("{name} {transport} {target}{args} autoload={} timeout_secs={timeout}{token}{env}{invalid}", row.enabled);
         }
     }
     Ok(())
@@ -647,14 +647,14 @@ fn test_server(name: &str, as_json: bool) -> u8 {
     let tool_count = result.ok();
     let elapsed_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     if as_json {
-        println!(
+        chela_transport::fprintln!(
             "{}",
             json!({"name": name, "status": status, "tool_count": tool_count, "elapsed_ms": elapsed_ms})
         );
     } else if let Some(count) = tool_count {
-        println!("{name}: ok ({count} tools)");
+        chela_transport::fprintln!("{name}: ok ({count} tools)");
     } else {
-        println!("{name}: {status}");
+        chela_transport::fprintln!("{name}: {status}");
     }
     u8::from(tool_count.is_none())
 }
@@ -737,12 +737,12 @@ enum Edit {
 fn toggle(name: &str, enabled: bool, as_json: bool) -> Result<(), Failure> {
     let changed = edit_in(&config_home()?, name, Edit::Toggle(enabled), || {})?;
     if as_json {
-        println!(
+        chela_transport::fprintln!(
             "{}",
             json!({"name": name, "enabled": enabled, "changed": changed})
         );
     } else {
-        println!("{} {name}", if enabled { "enabled" } else { "disabled" });
+        chela_transport::fprintln!("{} {name}", if enabled { "enabled" } else { "disabled" });
     }
     Ok(())
 }
@@ -757,7 +757,7 @@ fn edit(name: &str, entry: Option<Value>, replace: bool) -> Result<(), Failure> 
         || {},
     )?;
     if env_import {
-        println!("added {name}");
+        chela_transport::fprintln!("added {name}");
     } else {
         println!("applies to sessions started after this change; running sessions are unaffected");
     }
@@ -933,7 +933,7 @@ fn backup(home: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
             Ok(mut file) => {
                 if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
                     if let Err(cleanup) = fs::remove_file(&path) {
-                        eprintln!(
+                        chela_transport::feprintln!(
                             "chela mcp: cannot remove incomplete backup {}: {}",
                             path.display(),
                             cause(&cleanup)
