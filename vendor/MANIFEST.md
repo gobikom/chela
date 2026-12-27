@@ -206,6 +206,7 @@ traceability.
 | crates/chela-policy/src/credential_cmd_main_floor.rs | Frozen copy of the CredentialCommandPolicy reader as it is on main at 8e9f04be (chela#435, PR #591); the policy's floor: run whole on every command the new reader allows, so what main refuses stays refused. Written fresh. No claw-code counterpart |
 | crates/chela-policy/src/child_env.rs | Child-process hardening shared by bash, monitor, hooks, MCP stdio and the verify command (chela#893): startup-injection env scrub (BASH_ENV, ENV, BASH_FUNC_*, SHELLOPTS, BASHOPTS, PS4) and the empty signal mask (`clear_signal_mask`, moved from chela-tools). Written fresh. No claw-code counterpart |
 | crates/chela-policy/src/windows_job.rs | Windows process-tree supervision (chela#1178 T4 PR-3): a kill-on-close job object, the suspended-child assign-then-resume and the thread walk. Written fresh. No claw-code counterpart |
+| crates/chela-policy/src/group_liveness.rs | Zombie-aware process-group liveness for the raw group sweeps (chela#372): `kill(-pgid, 0)` success or EPERM settled by the member list (Linux /proc scan, macOS proc_listpgrppids + proc_pidinfo); an unreadable list keeps the group live. Written fresh. No claw-code counterpart |
 | crates/chela-rpc/src/lib.rs | v1 script-RPC — placeholder |
 | crates/chela/src/main.rs | CLI arg parsing — M2 |
 | crates/chela/src/logs.rs | `chela logs` CLI subcommand — JSONL session query, agent filter, summary stats (#280). No claw-code counterpart |
