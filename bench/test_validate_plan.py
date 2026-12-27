@@ -121,3 +121,45 @@ def test_plan_step_status_fields_and_closed_sets():
     assert any("missing required field 'id'" in e for e in errors), errors
     errors, _ = check(mutated("plan_step_events.jsonl", 12, extra=1))
     assert any("unexpected field 'extra'" in e for e in errors), errors
+
+
+def test_unhashable_plan_values_are_diagnostics_not_exceptions():
+    """A list or dict where a string belongs (from malformed JSON) is reported, never raised."""
+    cases = [
+        (3, lambda e: e["steps"][0].__setitem__("status", [])),
+        (3, lambda e: e["steps"][0].__setitem__("status", {})),
+        (3, lambda e: e["steps"][0].__setitem__("id", [])),
+        (12, lambda e: e.__setitem__("status", [])),
+        (12, lambda e: e.__setitem__("source", {})),
+        (12, lambda e: e.__setitem__("id", [])),
+    ]
+    for index, mutate in cases:
+        events = copy.deepcopy(load("plan_step_events.jsonl"))
+        mutate(events[index])
+        errors, _ = check(events)
+        assert errors, (index, events[index])
+
+
+def test_unhashable_values_at_turn_end_and_in_the_step_id_set():
+    # A malformed status in the plan the turn_end is judged against (membership test), and a
+    # malformed id in the plan a tool_call's step_id is resolved against (set construction).
+    events = copy.deepcopy(load("plan_step_events.jsonl"))
+    events[-2]["steps"][2]["status"] = []
+    errors, _ = check(events)
+    assert any("plan.steps[2].status" in e for e in errors), errors
+    events = copy.deepcopy(load("plan_step_events.jsonl"))
+    events[3]["steps"][2]["id"] = []
+    errors, _ = check(events)
+    assert any("plan.steps[2].id is not a string" in e for e in errors), errors
+    assert any("tool_call.step_id" in e or "line" in e for e in errors)
+
+
+def test_step_id_without_a_plan_is_rejected_and_without_a_step_id_is_accepted():
+    call = {"type": "tool_call", "id": "c", "name": "bash", "input": "{}"}
+    result = {"type": "tool_result", "id": "c", "output": "ok", "is_error": False}
+    stream = [{"type": "turn_start", "turn": 1}, call, result,
+              {"type": "turn_end", "stop_reason": "done"}]
+    assert check(stream)[0] == []
+    stream[1] = {**call, "step_id": "s1"}
+    errors, _ = check(stream)
+    assert any("no plan was emitted before it" in e for e in errors), errors

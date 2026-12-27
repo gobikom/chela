@@ -241,6 +241,12 @@ def _expects_number(expected):
     return any(candidate in (int, float) for candidate in candidates)
 
 
+def _member(value, allowed):
+    """`value in allowed` for a set of strings, False for any non-string (never raises:
+    a list or dict from malformed JSON is unhashable)."""
+    return isinstance(value, str) and value in allowed
+
+
 def _plan_problems(event):
     """chela#34: problems in the `steps` of a `plan` event (shape, closed status set)."""
     problems = []
@@ -263,7 +269,7 @@ def _plan_problems(event):
             if step["id"] in seen:
                 problems.append(f"plan.steps[{index}].id {step['id']!r} is repeated")
             seen.add(step["id"])
-        if "status" in step and step["status"] not in _STEP_STATUSES:
+        if "status" in step and not _member(step["status"], _STEP_STATUSES):
             problems.append(
                 f"plan.steps[{index}].status {step['status']!r} is not in the closed set"
             )
@@ -316,7 +322,7 @@ def validate(stream):
             open_ids = [
                 step.get("id")
                 for step in (plan or {}).get("steps", [])
-                if isinstance(step, dict) and step.get("status") in _OPEN_STEP_STATUSES
+                if isinstance(step, dict) and _member(step.get("status"), _OPEN_STEP_STATUSES)
             ]
             if open_ids:
                 errors.append(
@@ -371,19 +377,30 @@ def validate(stream):
             if isinstance(event.get("steps"), list):
                 plan = event
         if kind == "plan_step_status":
-            if "status" in event and event["status"] not in _STEP_STATUSES:
+            if "status" in event and not _member(event["status"], _STEP_STATUSES):
                 errors.append(
                     f"line {lineno}: plan_step_status.status {event['status']!r} is not in "
                     "the closed set"
                 )
-            if "source" in event and event["source"] not in _STEP_SOURCES:
+            if "source" in event and not _member(event["source"], _STEP_SOURCES):
                 errors.append(
                     f"line {lineno}: plan_step_status.source {event['source']!r} is not in "
                     "the documented set"
                 )
-        if kind == "tool_call" and isinstance(event.get("step_id"), str) and plan is not None:
-            ids = {s.get("id") for s in plan.get("steps", []) if isinstance(s, dict)}
-            if event["step_id"] not in ids:
+        if kind == "tool_call" and isinstance(event.get("step_id"), str):
+            # Only string ids of the latest plan can be referenced; a malformed id was
+            # already reported on its own `plan` line.
+            ids = {
+                s["id"]
+                for s in (plan or {}).get("steps", [])
+                if isinstance(s, dict) and isinstance(s.get("id"), str)
+            }
+            if plan is None:
+                errors.append(
+                    f"line {lineno}: tool_call.step_id {event['step_id']!r} but no plan was "
+                    "emitted before it"
+                )
+            elif event["step_id"] not in ids:
                 errors.append(
                     f"line {lineno}: tool_call.step_id {event['step_id']!r} is not a step of "
                     "the latest plan"
