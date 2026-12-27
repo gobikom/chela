@@ -3204,7 +3204,8 @@ NN state='bogus'";
         ("chela/src/proactive.rs", "proactive"),
     ];
 
-    /// chela#162: the word list cannot drift from what chela renders. Every rendered marker is
+    /// chela#162: the word list cannot drift from the markers in the scanned files; a marker that
+    /// chela renders from any other file is not seen here. Every marker of the table is
     /// still spelled that way in its source and its opener is escaped in mail; and every string
     /// literal that starts a line with `[word` in the scanned files is escaped or listed above, so
     /// a new marker there must be classified.

@@ -4,9 +4,11 @@
 //! element is a flat object with exactly these keys: `id`, `updated_at` (UTC, RFC 3339), `cwd`,
 //! `model` and `status` (strings), `dir_missing` (bool: the directory no longer exists),
 //! `task_count` (integer or null) and `first_prompt` (string or null: the start of the first
-//! message the user wrote, at most 240 bytes). Every string is redacted and holds no control
-//! character. Newest first, at most 50. Notes (the list was cut, rows were hidden or skipped)
-//! go to stderr, never into the array. New keys may be added; these keep their name and type.
+//! message stored as the user's, at most 240 bytes; after a compaction this can be the summary or
+//! the notice chela put at the head; a fixed text stands for a long prompt that cannot be shown
+//! safely). Every string is redacted and holds no control character. Newest first, at most 50.
+//! Notes (the list was cut, rows were hidden or skipped) go to stderr, never into the array. New
+//! keys may be added; these keep their name and type.
 //!
 //! SEARCH-SCOPE / CLEAN-PARSE / NO-NEW-EXPOSURE: this cwd only unless `--all-cwd`, every
 //! term quoted unless `--raw`, and the store is never created or written.
@@ -20,10 +22,12 @@ use chela_context::{
     open_read_only, search, session_messages, CanonicalCwd, OwnCwdError, ReadOnlyDb, SearchError,
     SessionMessagesError, SessionStore, SkippedHits, StoreError,
 };
+use chela_transport::text::joined_keeps;
 use chela_transport::ExitCode;
 
-/// A cut first prompt is previewed only when this much redacted text follows the preview: a
-/// secret split by the cut sits at the end, so it stays out of sight (chela#32).
+/// THE CUT RULE (chela#32): nothing within this many [`solid_bytes`] of a real cut is ever shown.
+/// The redactor cannot know a secret whose end was cut off, and what is left of it reaches to the
+/// cut; so the start of a secret of up to this size stays out of sight.
 const CUT_GUARD: usize = 16 * 1024;
 const SHOW_BYTES: usize = 2048;
 /// A search line, including the id and the snippet, never exceeds this.
@@ -376,13 +380,34 @@ fn run_list(
     ExitCode::Clean
 }
 
-/// The start of the first prompt, redacted before it is cut to a line; `None` without one.
+/// The start of the first prompt; `None` without one.
 fn prompt_preview(session: &ListedSession, redactor: &SecretRedactor) -> Option<String> {
-    let safe = redactor.one_line_safe(session.first_prompt.as_deref()?);
-    if session.prompt_cut && safe.len() < LINE_CAP + CUT_GUARD {
-        return Some("(prompt too long to preview)".to_string());
+    let text = session.first_prompt.as_deref()?;
+    Some(preview_of(text, session.prompt_cut, CUT_GUARD, redactor))
+}
+
+/// `text` redacted, then cut to a line. When `text` was itself cut, the cut rule ([`CUT_GUARD`])
+/// holds with `guard`: a line shows at most [`LINE_CAP`] bytes, the rest must cover the guard.
+fn preview_of(text: &str, cut: bool, guard: usize, redactor: &SecretRedactor) -> String {
+    let safe = redactor.one_line_safe(text);
+    if cut && solid_bytes(&safe) < LINE_CAP + guard {
+        return "(prompt too long to preview)".to_string();
     }
-    Some(cap_line(safe.trim()))
+    cap_line(safe.trim())
+}
+
+/// The bytes of `text` that can be part of a secret. The redactor finds a secret across blanks,
+/// characters its joined form drops and written escapes (a backslash and up to 5 characters), so
+/// any number of those may sit inside one: they are no distance from a cut.
+fn solid_bytes(text: &str) -> usize {
+    let mut escape = 0u8;
+    let solid = |c: &char| {
+        escape = if *c == '\\' { 6 } else { escape };
+        let counts = escape == 0 && !c.is_whitespace() && joined_keeps(*c);
+        escape = escape.saturating_sub(1);
+        counts
+    };
+    text.chars().filter(solid).map(char::len_utf8).sum()
 }
 
 /// What a view left out, on stderr: `what` whose stored directory could not be read, then
@@ -2474,25 +2499,160 @@ mod tests {
         let _ = fs::remove_dir_all(&seeded.home);
     }
 
-    /// chela#32: a huge first prompt is cut before it is redacted, so a secret on the cut edge
-    /// must never be shown in part, even when redaction shrinks everything before it.
+    /// A fake registered value and a fake token. No filler below holds a `Q` or `ghp`.
+    const CUT_VALUE: &str = "Qz7-hunter-Wx9-value";
+    const CUT_TOKEN: &str = "ghp_Ab3dE6gH9jKl2nOp5qRs8tUv1wXy4zAb3dE6";
+
+    fn cut_redactor() -> SecretRedactor {
+        let value = |name: &str, value: &str| (name.to_string(), value.to_string());
+        SecretRedactor::new(&HashMap::from([
+            value("K", CUT_VALUE),
+            value("S", "short-one"),
+        ]))
+    }
+
+    fn shows_a_secret(shown: &str) -> bool {
+        shown.contains('Q') || shown.contains("ghp")
+    }
+
+    /// chela#32, the cut rule in both forms, at the real sizes: a first prompt with a NUL, and
+    /// long ones whose secret the cut splits, behind or around text that is dropped, trimmed or
+    /// skipped by the redactor. One row is a blob, which SQL counts in bytes.
     #[test]
     fn list_never_shows_a_secret_cut_in_half() {
-        let secret = "k".repeat(64);
-        let long = format!("{} {}", "\u{200b}".repeat(65_536 - 33), secret);
-        let plain = format!("start here {}", "word ".repeat(40_000));
-        let seeded = seed("list-cut", &[("/cwd-a", &[&long]), ("/cwd-a", &[&plain])]);
-        let cwd_a = &seeded.sessions[0].0;
-        let secrets = HashMap::from([("K".to_string(), secret)]);
-        let redactor = SecretRedactor::new(&secrets);
+        let cap = 64 * 1024;
+        let (value, token) = (CUT_VALUE.split_at(11), CUT_TOKEN.split_at(24));
+        let nul = format!("do {}\0{} now", value.0, value.1);
+        let nul_long = format!("{nul} {}", "word ".repeat(20_000));
+        let edge = |unit: &str, secret: &str, shown: usize| {
+            let blanks = (cap - shown) % unit.len();
+            let lead = " ".repeat(blanks) + &unit.repeat((cap - shown) / unit.len());
+            format!("{lead}{secret} and more")
+        };
+        let across = |unit: &str, (head, tail): (&str, &str)| {
+            format!("do {head}{}{tail} now", unit.repeat(cap / unit.len()))
+        };
+        let blob = edge("\u{200b}", CUT_VALUE, 9);
+        let prompts = [
+            nul.clone(),
+            nul_long,
+            edge(" ", CUT_TOKEN, 6),
+            edge(" ", CUT_TOKEN, 24),
+            edge("\n", CUT_VALUE, 16),
+            across("\u{200d}", value),
+            across("\u{301}", token),
+            across("\\u200b", value),
+            blob.clone(),
+            format!("start here {}", "word ".repeat(40_000)),
+        ];
+        let texts: Vec<[&str; 1]> = prompts.iter().map(|p| [p.as_str()]).collect();
+        let rows: Vec<(&str, &[&str])> = texts.iter().map(|t| ("/cwd-a", &t[..])).collect();
+        let seeded = seed("list-cut", &rows);
+        let conn = rusqlite::Connection::open(&seeded.db).unwrap();
+        let sql = "UPDATE messages SET plain_text=CAST(plain_text AS BLOB) WHERE plain_text=?1";
+        assert_eq!(conn.execute(sql, [&blob]).unwrap(), 1);
+        drop(conn);
         for args in [&["list"][..], &["list", "--json"]] {
-            let (code, out, _) = run_args(&seeded.db, cwd_a, args, &redactor);
+            let (code, out, _) = run_args(&seeded.db, &seeded.sessions[0].0, args, &cut_redactor());
             assert_eq!(code, ExitCode::Clean);
-            assert!(!out.contains("kkkk"), "{out}");
-            assert!(out.contains("(prompt too long to preview)"), "{out}");
+            assert!(!shows_a_secret(&out), "{out}");
+            assert_eq!(out.matches("do [REDACTED:K] now").count(), 2, "{out}");
+            assert_eq!(
+                out.matches("(prompt too long to preview)").count(),
+                7,
+                "{out}"
+            );
             assert!(out.contains("start here word"), "{out}");
         }
         let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#32, the cut rule over generated prompts, with a small cap and guard: a secret at
+    /// every offset around the cut behind each filler, and a secret split at every place by a run
+    /// that reaches over the cut. Not one byte of its start may show, in either form.
+    #[test]
+    fn the_cut_rule_holds_for_a_secret_at_every_offset() {
+        const CAP: usize = 900;
+        const GUARD: usize = 128;
+        let redactor = cut_redactor();
+        let (mut shown, mut held) = (0, 0);
+        let mut check = |prompt: &str| {
+            let (text, cut) = chela_context::store::text_start(prompt.as_bytes(), CAP);
+            assert_eq!(cut, prompt.len() > CAP);
+            let preview = preview_of(&text, cut, GUARD, &redactor);
+            let json = serde_json::json!({ "first_prompt": preview }).to_string();
+            assert!(
+                !shows_a_secret(&preview) && !shows_a_secret(&json),
+                "{prompt:?}: {json}"
+            );
+            let withheld = preview.starts_with("(prompt too long");
+            *if withheld { &mut held } else { &mut shown } += 1;
+        };
+        let fillers = [
+            "word ",
+            " ",
+            "\n",
+            "\0",
+            "\u{200b}",
+            "\u{200d}",
+            "\u{301}",
+            "\u{3164}",
+            "\u{e01}",
+            "\u{1f600}",
+            "\\u200b",
+            "\\n",
+            "short-one ",
+        ];
+        for secret in [CUT_VALUE, CUT_TOKEN] {
+            for unit in fillers {
+                for inside in 0..=secret.len() + 1 {
+                    let fill = CAP - inside;
+                    let lead = unit.repeat(fill / unit.len()) + &" ".repeat(fill % unit.len());
+                    check(&format!("{lead}{secret} and more"));
+                }
+            }
+        }
+        for unit in [
+            "\0", "\u{200b}", "\u{200d}", "\u{301}", "\u{fe0f}", "\u{3164}", "\\u200b",
+        ] {
+            for at in 1..CUT_VALUE.len() {
+                let run = unit.repeat(CAP / unit.len());
+                check(&format!("{}{run}{}", &CUT_VALUE[..at], &CUT_VALUE[at..]));
+                check(&format!(
+                    "  {}{run}{} word",
+                    &CUT_VALUE[..at],
+                    &CUT_VALUE[at..]
+                ));
+            }
+        }
+        assert!(shown > 100 && held > 400, "shown {shown}, withheld {held}");
+    }
+
+    /// chela#32: whatever the redactor finds a secret across is no distance from a cut, and what
+    /// it does not skip is.
+    #[test]
+    fn solid_bytes_leaves_out_what_a_secret_can_hide_behind() {
+        let redactor = cut_redactor();
+        let (head, tail) = CUT_VALUE.split_at(11);
+        let ranges = [
+            0..0x700,
+            0x0e00..0x0e80,
+            0x1160..0x1170,
+            0x2000..0x2100,
+            0xfe00..0xfe10,
+        ];
+        let mut joined = 0;
+        for c in ranges.into_iter().flatten().filter_map(char::from_u32) {
+            if !redactor
+                .one_line_safe(&format!("{head}{c}{tail}"))
+                .contains(head)
+            {
+                joined += 1;
+                assert_eq!(solid_bytes(&c.to_string()), 0, "{c:?}");
+            }
+        }
+        assert!(joined > 200, "{joined}");
+        assert_eq!(solid_bytes("a\u{e01} \u{301}\u{200d}\\u200b\\\\u200bb"), 5);
     }
 
     /// chela#32: the first prompt is the user's: injected text, an assistant message and a

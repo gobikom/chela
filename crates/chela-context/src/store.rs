@@ -1850,15 +1850,26 @@ pub struct ListedSession {
     pub task_count: Option<i64>,
     /// As [`SessionHit::dir_missing`].
     pub dir_missing: bool,
-    /// The first non-blank message the user wrote (never injected text), at most
-    /// [`FIRST_PROMPT_CHARS`] characters of it; `None` when there is none.
+    /// The first non-blank message stored as the user's (never injected text), at most
+    /// [`FIRST_PROMPT_BYTES`] of it; `None` when there is none. After a compaction it can be the
+    /// summary or the notice chela put at the head, which are stored as the user's too.
     pub first_prompt: Option<String>,
-    /// `first_prompt` holds only the start of the message.
+    /// `first_prompt` holds only the start of the message ([`text_start`]).
     pub prompt_cut: bool,
 }
 
-/// How much of a first prompt [`list_sessions`] reads (chela#32).
-pub const FIRST_PROMPT_CHARS: usize = 64 * 1024;
+/// How much of a first prompt [`list_sessions`] takes (chela#32).
+pub const FIRST_PROMPT_BYTES: usize = 64 * 1024;
+
+/// At most `cap` bytes of a stored text, and whether anything was left out. It works on the
+/// bytes: SQL `substr` ends a text at a NUL and counts a blob in other units, so a cut could go
+/// unseen. What is not UTF-8, as a character split by the cut, becomes a replacement character.
+#[must_use]
+pub fn text_start(stored: &[u8], cap: usize) -> (String, bool) {
+    let start = &stored[..stored.len().min(cap)];
+    let text = String::from_utf8_lossy(start).into_owned();
+    (text, start.len() < stored.len())
+}
 
 /// chela#32: the sessions of `cwd` (`None`: every directory), newest first, at most
 /// [`SESSION_LIST_LIMIT`], from a read-only handle. The scope and what is left out follow
@@ -1875,7 +1886,7 @@ pub fn list_sessions(
     )?;
     // A damaged `message_json` is no prompt; the CASE keeps the JSON functions off it.
     let mut prompt = db.prepare(
-        "SELECT substr(plain_text, 1, ?2) FROM messages \
+        "SELECT plain_text FROM messages \
          WHERE session_id=(SELECT id FROM sessions WHERE rowid=?1) \
          AND CASE WHEN json_valid(message_json) THEN \
            json_extract(message_json, '$.role')='user' \
@@ -1915,16 +1926,15 @@ pub fn list_sessions(
             skipped.limit_reached = true;
             break;
         }
-        // One character past the cap tells a cut prompt from one that just fits.
-        let bind = params![row.get::<_, i64>(0)?, FIRST_PROMPT_CHARS + 1];
-        let mut first_prompt = prompt.query_row(bind, |r| lossy(r, 0)).optional()?;
-        let mut prompt_cut = false;
-        if let Some(text) = &mut first_prompt {
-            if let Some((end, _)) = text.char_indices().nth(FIRST_PROMPT_CHARS) {
-                text.truncate(end);
-                prompt_cut = true;
-            }
-        }
+        let start = |r: &rusqlite::Row<'_>| {
+            let stored = r.get_ref(0)?.as_bytes().unwrap_or_default();
+            Ok(text_start(stored, FIRST_PROMPT_BYTES))
+        };
+        let first = prompt
+            .query_row([row.get::<_, i64>(0)?], start)
+            .optional()?;
+        let prompt_cut = first.as_ref().is_some_and(|(_, cut)| *cut);
+        let first_prompt = first.map(|(text, _)| text);
         listed.push(ListedSession {
             id,
             updated_at: lossy(row, 2)?,
