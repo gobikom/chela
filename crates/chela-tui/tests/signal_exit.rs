@@ -47,6 +47,12 @@ struct Tui {
 impl Tui {
     /// chela-tui over a fake chela that neither reads its input nor ends by itself.
     fn start(tag: &str, ignore_hup: bool) -> Self {
+        Self::start_with(tag, ignore_hup, &[])
+    }
+
+    /// With `args`. The fake that has the approval channel is `wired`, and refuses it when the
+    /// arguments say `refuse`.
+    fn start_with(tag: &str, ignore_hup: bool, args: &[&str]) -> Self {
         let dir = std::env::temp_dir().join(format!("chela-tui-sig-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("work")).unwrap();
@@ -58,6 +64,7 @@ impl Tui {
             &fake,
             format!(
                 "#!/bin/sh\ntrap '' HUP\nrole=session\n[ \"$1\" = tasks ] && role=panel\n\
+                 case \"$*\" in *--approval-channel*refuse) exit 10;; *--approval-channel*) role=wired;; esac\n\
                  echo $$ > '{at}'/$role.new\nmv '{at}'/$role.new '{at}'/$role.pid\n\
                  exec sleep 60\n"
             ),
@@ -66,7 +73,8 @@ impl Tui {
         let (master, slave) = pty();
         let end = || Stdio::from(slave.try_clone().unwrap());
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela-tui"));
-        cmd.current_dir(dir.join("work"))
+        cmd.args(args)
+            .current_dir(dir.join("work"))
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &dir)
@@ -213,7 +221,7 @@ impl Drop for Tui {
         if running {
             let _ = self.child.wait();
         }
-        for role in ["session", "panel"] {
+        for role in ["session", "panel", "wired"] {
             let pid = std::fs::read_to_string(self.dir.join(format!("{role}.pid")));
             if let Some(pid) = pid.ok().and_then(|pid| pid.trim().parse().ok()) {
                 if alive(pid) {
@@ -355,6 +363,22 @@ fn an_ignored_hang_up_stays_ignored() {
     tui.signal(libc::SIGTERM);
     assert_eq!(tui.exit().signal(), Some(libc::SIGTERM));
     assert_gone(&[session]);
+}
+
+/// chela#471: the chela with the approval channel ends as the other does, and so does the one
+/// that is started when chela refused the channel.
+#[cfg(target_os = "linux")]
+#[test]
+fn term_ends_the_chela_with_the_approval_channel_and_the_one_after_it() {
+    for (role, model) in [("wired", "m"), ("session", "refuse")] {
+        let args = ["--answer-approvals", "--model", model];
+        let mut tui = Tui::start_with(role, false, &args);
+        let pid = tui.pid(role);
+        tui.signal(libc::SIGTERM);
+        assert_eq!(tui.exit().signal(), Some(libc::SIGTERM), "{role}");
+        assert_gone(&[pid]);
+        tui.assert_restored();
+    }
 }
 
 mod exec_support {

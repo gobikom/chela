@@ -1209,6 +1209,14 @@ resume(session_id) -> session                           # reattach from SQLite s
     uncapped — chela#827 PR-C). A
     second terminal signal exits the process at once with `128 + signal`. Tier 3 (chela-tui) remains
     an add-on client per §5, on P1b–P1d plumbing.
+    With `chela-tui --answer-approvals` (chela#471, opt-in, Linux only) it writes the framed input
+    itself (`crates/chela-tui/src/wire.rs`): the `auth_init` line first, then one signed frame per
+    user input, with ids `t<n>`. It sends `prompt`, `set_model`, `interrupt`, `approval_answer`
+    and `plan_decision` (a plan whole: every step approved, or `cancel`) and refuses the other slash
+    commands locally. A card takes a key only 750 ms after both its first draw and the last key or
+    paste, and never a ctrl or alt chord. An edit starts from the `command` of the action, and the
+    answer carries the text of the edit box as it is. When the channel cannot be opened, or chela ends
+    before `process_start`, it says why and starts chela again without the channel.
   - `turn_end.stop_reason` reports **how the turn ended** and nothing else: `done`,
     `done_failure`, `assistant_stopped`, `context_exhausted`, `error`, `panic`, or
     `interrupted` (framed sessions, chela#651 P1a — the session stays alive). `done_failure` is a

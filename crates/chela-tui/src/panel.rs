@@ -887,6 +887,7 @@ mod tests {
 
     /// The row over the list tells what the list is: of this folder or of the chela config,
     /// how many, how old, that `r` reads it again; or that it was not read, and why.
+    #[cfg(unix)] // it needs the MCP tab, which off unix is not read and says so
     #[test]
     fn heading_says_what_was_read_how_long_ago_and_how_to_read_again() {
         let _g = events::display_test_lock();
