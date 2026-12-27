@@ -107,9 +107,11 @@ pub fn request(id: &str, json: &str) -> Request {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let plus = action.starts_with('+') && ascii();
         let action = action.replacen(':', &named(':', 1), usize::MAX);
-        let action = [action.clone(), named('+', 1) + &action[1..]][usize::from(plus)].clone();
+        let action = match action.strip_prefix('+').filter(|_| ascii()) {
+            Some(rest) => named('+', 1) + rest,
+            None => action,
+        };
         // #547: row 1 of a request is its command, as it runs: no run of blanks goes unnamed.
         rows.push(format!("  {action}: {}", blanks(&text("command")?)));
         if !g["approvable"].as_bool().ok_or_else(bad)? {
@@ -2190,6 +2192,23 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
         let got = request("4", &show("4", &odd)).unwrap();
         crate::events::set_ascii(false);
         assert_eq!(got.0[1], "  <U+002B> x: true");
+        // Any action draws the approval row, never "could not read the request": empty, blank, and
+        // led by a char of more than one byte, a `:` or a `+`.
+        for ascii in [false, true] {
+            crate::events::set_ascii(ascii);
+            for action in ["", "   ", "ข้อมูล x", "é", ":x", "+x", "+"] {
+                let odd = irreversible("true").replace("git_push", action);
+                let got = request("4", &show("4", &odd));
+                let rows = got
+                    .unwrap_or_else(|why| panic!("{action:?} ascii {ascii}: {why}"))
+                    .0;
+                assert!(
+                    rows[1].starts_with("  ") && rows[1].ends_with(": true"),
+                    "{rows:?}"
+                );
+            }
+        }
+        crate::events::set_ascii(false);
         // No gate named: said so, the request is still whole.
         let none = gate("accept").replace(r#""gate-1""#, "null");
         let got = request("4", &show("4", &none)).unwrap();
