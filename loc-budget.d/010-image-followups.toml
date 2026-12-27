@@ -1,0 +1,8 @@
+# chela#10 follow-ups (loc_bump): an image counts in the context estimate, a session holds a bounded number of
+# image bytes (oldest dropped with a note the model reads), and a request refused for its images is retried once
+# without them so the session is not stuck. The estimate and the bound belong to the session and compaction code,
+# and the retry to the provider that builds the request, so none of it can move to an MCP server.
+# Measured with scripts/loc-gate.sh on main 6a3ea96d plus this change: chela-context 13873 to 13969, chela-providers 13528 to 13621, total 143427 to 143616.
+[budgets]
+chela-context = 96
+chela-providers = 93
