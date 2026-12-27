@@ -1,0 +1,3 @@
+# chela#45 PR2 (Refs #45): `chela skills import` in the new crates/chela/src/skills_cli/import.rs, plus the #604 follow-up that a refused `enable` is decided before the config lock is taken (skills_cli.rs). Measured with scripts/loc-gate.sh on base c87370f2 vs this change: chela 29126 to 29460 (+334); no other crate changes. Tests (tests/skills_cli.rs, the new tests/skills_disabled_e2e.rs) are not counted.
+[budgets]
+chela = 334

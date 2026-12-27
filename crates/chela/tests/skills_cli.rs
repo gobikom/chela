@@ -362,3 +362,398 @@ fn a_missing_name_is_usage_and_the_257th_is_too_many() {
         false
     );
 }
+
+/// A skill source outside the project, under the fixture root.
+fn source(f: &Fixture, name: &str) -> std::path::PathBuf {
+    let path = f.project.parent().unwrap().join("src").join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    path
+}
+
+const SKILL_MD: &str = "---\ndescription: Imported one\n---\nbody\n";
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn refused(f: &Fixture, args: &[&str], code: i32, error: &str) {
+    let (stdout, stderr) = run(f, &f.project, args, code);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap(),
+        json!({"ok": false, "error": error}),
+        "{args:?}"
+    );
+    assert!(
+        stderr.starts_with(&format!("chela skills: {error}\n")),
+        "{stderr}"
+    );
+}
+
+/// Nothing is left behind by a refused import: no skill, no staging directory, no moved-aside copy.
+fn assert_untouched(f: &Fixture) {
+    for dir in [".claude/skills", ".claude"] {
+        let left: Vec<_> = fs::read_dir(f.project.join(dir))
+            .map(|d| d.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert!(
+            left.iter()
+                .all(|n| !n.to_string_lossy().starts_with(".chela-import")),
+            "{left:?}"
+        );
+    }
+}
+
+#[test]
+fn import_a_file_and_a_directory_then_list_them() {
+    let f = fixture();
+    let file = source(&f, "one.md");
+    fs::write(&file, SKILL_MD).unwrap();
+    let out = json_out(
+        &f,
+        &f.project,
+        &["import", "--json", file.to_str().unwrap()],
+        0,
+    );
+    assert_eq!(
+        out,
+        json!({"name": "one", "location": "cwd", "files": 1, "replaced": false, "enabled": true})
+    );
+    let dir = source(&f, "pack");
+    fs::create_dir_all(dir.join("docs/deep")).unwrap();
+    fs::create_dir_all(dir.join("empty")).unwrap();
+    fs::write(dir.join("SKILL.md"), SKILL_MD).unwrap();
+    fs::write(dir.join("docs/deep/a.txt"), "a").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let exec = fs::Permissions::from_mode(
+            // exec-ok: a source file given the exec bit to prove the copy drops it; never run.
+            0o755,
+        );
+        fs::set_permissions(dir.join("docs/deep/a.txt"), exec).unwrap();
+    }
+    let sub = f.project.join("sub");
+    let out = json_out(&f, &sub, &["import", dir.to_str().unwrap(), "--json"], 0);
+    assert_eq!(out["files"], 2);
+    // Imported from `sub`, it lands in sub's project folder (cwd), not the repository root.
+    let skills = sub.join(".claude/skills");
+    assert_eq!(
+        fs::read_to_string(skills.join("pack/SKILL.md")).unwrap(),
+        SKILL_MD
+    );
+    assert_eq!(mode(&skills.join("pack/docs/deep/a.txt")), 0o644);
+    assert_eq!(mode(&skills.join("pack/SKILL.md")), 0o644);
+    assert_eq!(mode(&skills.join("pack/docs")), 0o755);
+    assert_eq!(mode(&skills.join("pack")), 0o755);
+    assert!(skills.join("pack/empty").is_dir());
+    let list = json_out(&f, &sub, &["list", "--json"], 0);
+    assert_eq!(row(&list, "pack")["description"], "Imported one");
+    assert_eq!(row(&list, "pack")["location"], "cwd");
+    assert_eq!(row(&list, "one")["location"], "parent");
+    // `--name` renames; the human output names the skill and nothing else.
+    let (text, _) = run(
+        &f,
+        &f.project,
+        &["import", dir.to_str().unwrap(), "--name", "other"],
+        0,
+    );
+    assert_eq!(text, "imported other\n");
+    assert_untouched(&f);
+    assert!(!f.home.join("config.json").exists());
+}
+
+#[test]
+fn replace_swaps_the_whole_skill_and_exists_is_refused_without_it() {
+    let f = fixture();
+    let dir = source(&f, "pack");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("SKILL.md"), SKILL_MD).unwrap();
+    fs::write(dir.join("old.txt"), "old").unwrap();
+    let path = dir.to_str().unwrap();
+    json_out(&f, &f.project, &["import", path, "--json"], 0);
+    fs::remove_file(dir.join("old.txt")).unwrap();
+    fs::write(dir.join("SKILL.md"), "---\ndescription: v2\n---\n").unwrap();
+    refused(&f, &["import", path, "--json"], 1, "exists");
+    assert!(f.project.join(".claude/skills/pack/old.txt").exists());
+    let out = json_out(&f, &f.project, &["import", path, "--replace", "--json"], 0);
+    assert_eq!(
+        (out["replaced"].as_bool(), out["files"].as_u64()),
+        (Some(true), Some(1))
+    );
+    assert!(!f.project.join(".claude/skills/pack/old.txt").exists());
+    let list = json_out(&f, &f.project, &["list", "--json"], 0);
+    assert_eq!(row(&list, "pack")["description"], "v2");
+    // A replace whose new copy is refused keeps the old skill.
+    fs::write(dir.join("SKILL.md"), [0xff, 0xfe]).unwrap();
+    refused(
+        &f,
+        &["import", path, "--replace", "--json"],
+        1,
+        "invalid_skill",
+    );
+    assert_eq!(
+        json_out(&f, &f.project, &["list", "--json"], 0)["skills"][0]["description"],
+        "v2"
+    );
+    assert_untouched(&f);
+}
+
+#[test]
+fn a_command_of_the_same_name_at_this_level_is_exists() {
+    let f = fixture();
+    skill(&f.project, "recap", "d");
+    let file = source(&f, "recap.md");
+    fs::write(&file, SKILL_MD).unwrap();
+    for extra in [&[][..], &["--replace"]] {
+        let mut args = vec!["import", file.to_str().unwrap(), "--json"];
+        args.extend_from_slice(extra);
+        refused(&f, &args, 1, "exists");
+    }
+    assert!(!f.project.join(".claude/skills").exists());
+}
+
+#[test]
+fn import_reports_a_disabled_name_and_leaves_the_config_alone() {
+    let f = fixture();
+    let before = json!({"disabled_skills": ["one"], "keep": 1}).to_string();
+    fs::write(f.home.join("config.json"), &before).unwrap();
+    let file = source(&f, "one.md");
+    fs::write(&file, SKILL_MD).unwrap();
+    let out = json_out(
+        &f,
+        &f.project,
+        &["import", file.to_str().unwrap(), "--json"],
+        0,
+    );
+    assert_eq!(out["enabled"], false);
+    assert_eq!(
+        fs::read_to_string(f.home.join("config.json")).unwrap(),
+        before
+    );
+    let (text, _) = run(
+        &f,
+        &f.project,
+        &["import", file.to_str().unwrap(), "--replace"],
+        0,
+    );
+    assert_eq!(
+        text,
+        "replaced one\none is disabled; chela skills enable one turns it on\n"
+    );
+}
+
+#[test]
+fn import_failures_are_coded_and_leave_nothing() {
+    let f = fixture();
+    let (md, pack) = (source(&f, "ok.md"), source(&f, "pack"));
+    fs::write(&md, SKILL_MD).unwrap();
+    fs::create_dir_all(&pack).unwrap();
+    fs::write(pack.join("SKILL.md"), SKILL_MD).unwrap();
+    let (md, pack) = (md.to_str().unwrap(), pack.to_str().unwrap());
+    let missing = source(&f, "missing.md");
+    let text = source(&f, "notes.txt");
+    fs::write(&text, "x").unwrap();
+    let bare = source(&f, "bare");
+    fs::create_dir_all(&bare).unwrap();
+    let bad_utf8 = source(&f, "bad.md");
+    fs::write(&bad_utf8, [0xc3, 0x28]).unwrap();
+    let upper = source(&f, "Upper.md");
+    fs::write(&upper, SKILL_MD).unwrap();
+    let plan = source(&f, "plan.md");
+    fs::write(&plan, SKILL_MD).unwrap();
+    let key = source(&f, &format!("{}.md", CANARY.to_lowercase()));
+    fs::write(&key, SKILL_MD).unwrap();
+    let cases: [(Vec<&str>, i32, &str); 14] = [
+        (vec!["import"], 2, "usage"),
+        (vec!["import", md, pack], 2, "usage"),
+        (vec!["import", md, "--name"], 2, "usage"),
+        (vec!["import", md, "--bogus"], 2, "usage"),
+        (vec!["import", md, "--replace", "--replace"], 2, "usage"),
+        (vec!["import", upper.to_str().unwrap()], 2, "invalid_name"),
+        (vec!["import", key.to_str().unwrap()], 2, "invalid_name"),
+        (vec!["import", md, "--name", "Bad Name"], 2, "invalid_name"),
+        (vec!["import", plan.to_str().unwrap()], 1, "reserved"),
+        (vec!["import", missing.to_str().unwrap()], 1, "not_found"),
+        (vec!["import", text.to_str().unwrap()], 1, "invalid_skill"),
+        (vec!["import", bare.to_str().unwrap()], 1, "invalid_skill"),
+        (
+            vec!["import", bad_utf8.to_str().unwrap()],
+            1,
+            "invalid_skill",
+        ),
+        (vec!["import", md, "--name", "plan"], 1, "reserved"),
+    ];
+    for (mut args, code, error) in cases {
+        args.push("--json");
+        refused(&f, &args, code, error);
+    }
+    let (stdout, stderr) = run(&f, &f.project, &["import", "--bogus"], 2);
+    assert!(
+        stdout.is_empty() && stderr.starts_with("chela skills: usage\nUsage: "),
+        "{stderr}"
+    );
+    assert!(
+        !f.project.join(".claude/skills").exists()
+            || fs::read_dir(f.project.join(".claude/skills"))
+                .unwrap()
+                .next()
+                .is_none()
+    );
+    assert_untouched(&f);
+}
+
+#[test]
+fn import_limits_refuse_instead_of_skipping() {
+    let f = fixture();
+    let make = |name: &str, files: &[(&str, usize)]| {
+        let dir = source(&f, name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), SKILL_MD).unwrap();
+        for (rel, size) in files {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![b'x'; *size]).unwrap();
+        }
+        dir
+    };
+    let many: Vec<(String, usize)> = (0..64).map(|n| (format!("f{n}"), 1)).collect();
+    let many: Vec<(&str, usize)> = many.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+    let cases = [
+        ("big", make("big", &[("blob", (1 << 20) + 1)])),
+        ("many", make("many", &many)),
+        ("deep", make("deep", &[("a/b/c/d/e.txt", 1)])),
+    ];
+    for (name, dir) in &cases {
+        refused(
+            &f,
+            &["import", dir.to_str().unwrap(), "--json"],
+            1,
+            "too_large",
+        );
+        assert!(!f.project.join(".claude/skills").join(name).exists());
+    }
+    // The edges still import: 4 components deep, and exactly 1 MiB with SKILL.md counted.
+    let edge = make("edge", &[("a/b/c/d.txt", 1)]);
+    json_out(
+        &f,
+        &f.project,
+        &["import", edge.to_str().unwrap(), "--json"],
+        0,
+    );
+    let sized = make("sized", &[("blob", (1 << 20) - SKILL_MD.len())]);
+    json_out(
+        &f,
+        &f.project,
+        &["import", sized.to_str().unwrap(), "--json"],
+        0,
+    );
+    assert_untouched(&f);
+}
+
+#[test]
+fn import_never_follows_a_symlink() {
+    use std::os::unix::fs::symlink;
+    let f = fixture();
+    let outside = source(&f, "outside.txt");
+    fs::write(&outside, "secret").unwrap();
+    let real = source(&f, "real.md");
+    fs::write(&real, SKILL_MD).unwrap();
+    let link = source(&f, "link.md");
+    symlink(&real, &link).unwrap();
+    refused(
+        &f,
+        &["import", link.to_str().unwrap(), "--json"],
+        1,
+        "symlink",
+    );
+    // A symlinked directory, with and without a trailing slash.
+    let pack = source(&f, "pack");
+    fs::create_dir_all(&pack).unwrap();
+    fs::write(pack.join("SKILL.md"), SKILL_MD).unwrap();
+    let dirlink = source(&f, "dirlink");
+    symlink(&pack, &dirlink).unwrap();
+    for arg in [
+        dirlink.to_str().unwrap().to_owned(),
+        format!("{}/", dirlink.display()),
+    ] {
+        refused(&f, &["import", &arg, "--json"], 1, "symlink");
+    }
+    // A symlink inside the source, even a dangling one.
+    for target in [outside.as_path(), Path::new("/nonexistent-chela-target")] {
+        let inner = source(&f, "inner");
+        let _ = fs::remove_dir_all(&inner);
+        fs::create_dir_all(inner.join("sub")).unwrap();
+        fs::write(inner.join("SKILL.md"), SKILL_MD).unwrap();
+        symlink(target, inner.join("sub/x")).unwrap();
+        refused(
+            &f,
+            &["import", inner.to_str().unwrap(), "--json"],
+            1,
+            "symlink",
+        );
+    }
+    // The target's parents: `.claude/skills` and `.claude` as links, and the skill itself.
+    let elsewhere = source(&f, "elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::create_dir_all(f.project.join(".claude")).unwrap();
+    symlink(&elsewhere, f.project.join(".claude/skills")).unwrap();
+    refused(
+        &f,
+        &["import", real.to_str().unwrap(), "--json"],
+        1,
+        "symlink",
+    );
+    fs::remove_file(f.project.join(".claude/skills")).unwrap();
+    fs::create_dir(f.project.join(".claude/skills")).unwrap();
+    symlink(&elsewhere, f.project.join(".claude/skills/real")).unwrap();
+    refused(
+        &f,
+        &["import", real.to_str().unwrap(), "--replace", "--json"],
+        1,
+        "symlink",
+    );
+    fs::remove_file(f.project.join(".claude/skills/real")).unwrap();
+    fs::remove_dir(f.project.join(".claude/skills")).unwrap();
+    fs::remove_dir(f.project.join(".claude")).unwrap();
+    symlink(&elsewhere, f.project.join(".claude")).unwrap();
+    refused(
+        &f,
+        &["import", real.to_str().unwrap(), "--json"],
+        1,
+        "symlink",
+    );
+    assert_eq!(
+        fs::read_dir(&elsewhere).unwrap().count(),
+        0,
+        "written through a link"
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+}
+
+#[test]
+fn a_refused_enable_takes_no_lock_and_creates_nothing() {
+    let f = fixture();
+    // No CHELA_HOME at all: a refusal must not create it.
+    fs::remove_dir(&f.home).unwrap();
+    for (name, error) in [("plan", "not_toggleable"), ("nope", "not_found")] {
+        refused(&f, &["enable", name, "--json"], 1, error);
+        assert!(!f.home.exists(), "{name} created CHELA_HOME");
+    }
+    // With the home present: no lock file and no config.json either.
+    fs::create_dir(&f.home).unwrap();
+    refused(&f, &["enable", "plan", "--json"], 1, "not_toggleable");
+    assert_eq!(fs::read_dir(&f.home).unwrap().count(), 0);
+    // A name on the list still enables (the editor takes its lock then).
+    fs::write(
+        f.home.join("config.json"),
+        json!({"disabled_skills": ["old"]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        json_out(&f, &f.project, &["enable", "old", "--json"], 0)["changed"],
+        true
+    );
+    // A bad document is still reported, not mistaken for a refusal.
+    fs::write(f.home.join("config.json"), "{").unwrap();
+    refused(&f, &["enable", "plan", "--json"], 3, "invalid_config");
+}
