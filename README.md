@@ -1370,13 +1370,12 @@ such JSON (plain text, HTML, a body cut short at 64 KiB) or when the message's o
 spelled with JSON escapes (`\"`, `\n`, `\u…`). The line is masked once for the credential scrub,
 the registered-secret redaction and the JSON-escaped spelling (`sk\u002dant…`, a key split by an
 escaped zero-width space, a registered value written as `\u…` escapes), and the terminal line
-shows the same text as the `error` event. The early stderr line (before the terminal is set
-up) and a credit refusal's `error` event are not shortened, as before; the credit event now
-masks registered secrets too. Each of these texts is checked against the text the release
-before this one showed on the same output: when the new one would show any run of characters
-the old one did not, that output shows the old text, with the JSON-escaped spellings masked on
-it (its whole text masked as `[REDACTED:unaligned]` after its prefix when a piece would still
-show). The text that retry and compaction
+shows the same text as the `error` event. Both are checked against the text the release before
+this one showed: when either would show any run of characters the old one did not, both show the
+old text, with the JSON-escaped spellings masked on it (the whole text masked as
+`[REDACTED:unaligned]` when a piece would still show). The early stderr line (before the terminal
+is set up) and a credit refusal are not part of this: they show what they showed before, so a
+credential spelled with JSON escapes can still be read there. The text that retry and compaction
 decisions read is the whole body in every case. A line longer than 4,000 characters (a very
 large body) is cut after redaction to its first 3,500 characters, a count of what was left out
 and its last 500 characters, and a provider status with no name (`529`) or an empty body reads

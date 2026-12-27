@@ -10400,7 +10400,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                             text_renderer.as_ref(),
                             &error.to_string(),
                             None,
-                            &secret_redactor,
                         );
                         if delivery_failed_any(&emitter, text_renderer.as_ref()) {
                             final_code = ExitCode::Internal;
@@ -10935,7 +10934,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     // policy_waived). The TurnEnd keeps the lifecycle pair
                     // closed (chela#280) with the same stop_reason every
                     // turn error uses.
-                    let [message, line, _] = transient_turn_error_message(&error, &secret_redactor);
+                    let [message, line] = transient_turn_error_message(&error, &secret_redactor);
                     if output_format == OutputFormat::Text {
                         if let Some(renderer) = text_renderer.as_ref() {
                             lock_renderer(renderer).render_error_line(&line);
@@ -10976,7 +10975,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // policy-first precedence lives in exit_outcome_for_turn_error.
                 if code == ExitCode::ProviderAuth {
                     auth_unresolved = true;
-                    let [hint, line, _] =
+                    let [hint, line] =
                         auth_failure_hint(&error, &model_for_pricing, &secret_redactor);
                     if output_format == OutputFormat::Text {
                         if let Some(renderer) = text_renderer.as_ref() {
@@ -11052,7 +11051,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         text_renderer.as_ref(),
                         &error_message,
                         Some(turn_error_class(&error)),
-                        &secret_redactor,
                     );
                     emit_failed_turn_end(&emitter, turn_spend);
                     code
@@ -12717,18 +12715,28 @@ fn stderr_error_line(error_code: &str, message: &str) -> String {
     chela_transport::scrub::final_mask(&line).into_owned()
 }
 
+/// chela#1378 fix r2 (S3): [`fail_aware`]'s early stderr fallback — registered secret
+/// values redacted first, then the credential-pattern scrub of [`stderr_error_line`].
+fn fail_aware_stderr_line(
+    error_code: &str,
+    message: &str,
+    redactor: &chela_context::redactor::SecretRedactor,
+) -> String {
+    stderr_error_line(error_code, &redactor.redact_for_display(message))
+}
+
 /// chela#1378 fix r2: the interactive transient turn-error message (render and the
 /// non-fatal `Event::Error`), with a provider-echoed registered secret value redacted
 /// for stream-json stdout and the JSONL event log.
 fn transient_turn_error_message(
     error: &impl std::fmt::Display,
     redactor: &Redactor,
-) -> [String; 3] {
+) -> [String; 2] {
     let raw = format!(
         "{error} (retryable — your context is preserved; \
          re-send your message to try again)"
     );
-    error_texts(&raw, "turn_error", false, Some(redactor))
+    error_texts(&raw, "turn_error", Some(redactor))
 }
 
 /// chela#464: `message`, already redacted, with a provider's JSON error body replaced by
@@ -12749,14 +12757,13 @@ fn error_message_shown(
 
 type Redactor = chela_context::redactor::SecretRedactor;
 
-/// chela#541, #601: one error's `[event message, text line, early stderr line]`; `code` is the
-/// line's, `credit` picks main's credit sinks. `raw` masked once for the scrub, the display
-/// redaction and the JSON-escaped view; the event and line share it shortened
-/// ([`masked_message_line`]) else whole, capped, masked again; sinks main never shortened
-/// (stderr, credit event) take it whole. A sink whose final text shows a run main's does not
-/// ([`shows_no_more_runs`]) shows main's text with each span main's redaction lacks masked by
-/// its text (`unaligned` when only pieces of that text show).
-fn error_texts(raw: &str, code: &str, credit: bool, redactor: Option<&Redactor>) -> [String; 3] {
+/// chela#541, #601: one error's `[event message, text line]`; `code` is the line's. `raw`
+/// masked once for the scrub, the display redaction and the JSON-escaped view; both share it
+/// shortened ([`masked_message_line`]) else whole, capped, masked again. When either final text
+/// shows a run main's does not ([`shows_no_more_runs`]), both show main's text with each span
+/// main's redaction lacks masked by its text, else (only pieces of that text show) `unaligned`.
+/// The credit sinks and early stderr do not come here: they keep main's own code (PR #618).
+fn error_texts(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2] {
     use chela_transport::scrub::{final_mask, scrub_one_line as s};
     use chela_transport::scrub::{genuine_marker_len, scrub_one_line_union as union};
     let redact = |t: &str| redactor.map_or_else(|| t.to_string(), |r| r.redact_for_display(t));
@@ -12771,43 +12778,40 @@ fn error_texts(raw: &str, code: &str, credit: bool, redactor: Option<&Redactor>)
     let marked = |t: &str| genuine_marker_len(t, &known);
     let masked = mask(&full);
     let short = masked_message_line(&masked, &marked);
-    let texts = [short.as_deref(), Some(&masked)]
-        .map(|t| t.map(|t| mask(&cap_error_text(t, &|t| t.into()))));
-    // Main's own text per sink, with the fixed words of `error_wording` on every one.
-    let event = match credit {
-        true => full.clone(),
-        false => error_message_shown(redact(raw), redactor),
-    };
+    let mut texts = [short.as_deref(), Some(&masked)].into_iter().flatten();
+    // Main's own text per sink: `error_wording`'s fixed words go in after its masking.
+    let event = error_message_shown(redact(raw), redactor);
     let line = chela_transport::text::error_line(code, &event, &redact);
-    let old = [event, line, stderr_error_line(code, &redact(&full))];
-    // What each sink writes: the event's message is scrubbed again, every sink final-masked.
+    let old = [event, line];
+    // What each sink writes: the event's message is scrubbed again, both are final-masked.
     let last = |i, t: &str| final_mask(&if i == 0 { s(t) } else { t.into() }).into_owned();
     let fits = |i: usize, t: &String| shows_no_more_runs(&last(i, t), &last(i, &old[i]), &marked);
     let line_of = |t: &String| format!("✗ [{}] {t}", s(code));
-    let t = (texts.iter().flatten()).find(|t| (credit || fits(0, t)) && fits(1, &line_of(t)));
-    let main_spans = redactor.map_or_else(Vec::new, |r| r.display_spans(&full));
-    let extra = spans
-        .iter()
-        .filter(|s| !main_spans.iter().any(|m| m.range == s.range));
-    let values = extra.map(|s| (full.get(s.range.clone()).unwrap_or(&full), s.label.as_str()));
-    let place = |t: &String| chela_transport::scrub::mask_verbatim(t, values.clone().collect());
-    let mark = "[REDACTED:unaligned]".to_string();
-    // PR #618 round 2: the first step whose every sink fits main's final text (one decision):
-    // the new text, main's with registered values masked (credit), main's, `unaligned`.
-    let new = credit.then(|| masked.clone()).or(t.cloned());
-    let new = [new, t.map(line_of), Some(stderr_error_line(code, &masked))];
-    let held = match credit {
-        true => redact(&full),
-        false => old[0].clone(),
-    };
-    let held = [held, old[1].clone(), old[2].clone()].map(|t| place(&t));
-    let gone = [mark.clone(), line_of(&mark), stderr_error_line(code, &mark)].map(Some);
-    let steps = [new, held, old.clone().map(|t| place(&t)), gone];
-    let fit = |s: &[Option<String>; 3]| (0..3).all(|i| s[i].as_ref().is_some_and(|t| fits(i, t)));
-    let step = steps.iter().position(fit).unwrap_or(3);
+    // PR #618 round 2: the first whose both sinks fit main's final text (one decision): the new
+    // text (short, then whole), main's, `unaligned`; each is built only when it is reached.
+    let new = texts.find_map(|t| {
+        let t = mask(&cap_error_text(t, &|t| t.into()));
+        let line = line_of(&t);
+        (fits(0, &t) && fits(1, &line)).then_some([t, line])
+    });
     #[cfg(test)]
-    k8_superset_tests::GUARD.with(|n| n.set((n.get().0 + 1, n.get().1 + usize::from(step > 0))));
-    steps[step].clone().map(Option::unwrap_or_default)
+    k8_superset_tests::GUARD
+        .with(|n| n.set((n.get().0 + 1, n.get().1 + usize::from(new.is_none()))));
+    new.unwrap_or_else(|| {
+        let main_spans = redactor.map_or_else(Vec::new, |r| r.display_spans(&full));
+        let extra = spans
+            .iter()
+            .filter(|s| !main_spans.iter().any(|m| m.range == s.range));
+        let values = extra.map(|s| (full.get(s.range.clone()).unwrap_or(&full), s.label.as_str()));
+        let place = |t: &String| chela_transport::scrub::mask_verbatim(t, values.clone().collect());
+        match [place(&old[0]), place(&old[1])] {
+            [Some(event), Some(line)] if fits(0, &event) && fits(1, &line) => [event, line],
+            _ => {
+                let mark = "[REDACTED:unaligned]".to_string();
+                [mark.clone(), line_of(&mark)]
+            }
+        }
+    })
 }
 
 /// chela#541: `masked` with its JSON body replaced by the message (`error_message_line`'s
@@ -12957,7 +12961,7 @@ fn auth_failure_hint(
     error: &impl std::fmt::Display,
     model: &str,
     redactor: &Redactor,
-) -> [String; 3] {
+) -> [String; 2] {
     // chela#541 (13): a 403 is a refusal, not always a credential problem.
     let what = if error.to_string().contains(" returned 403") {
         "access was refused (the credential, its permissions or your region may be the cause)"
@@ -12970,7 +12974,7 @@ fn auth_failure_hint(
          is preserved. If the credential expired, run `chela login` in \
          another terminal."
     );
-    error_texts(&hint, "turn_error", false, Some(redactor))
+    error_texts(&hint, "turn_error", Some(redactor))
 }
 
 /// Format-aware error handler: in text mode, renders errors to stdout via `TextRenderer`;
@@ -12989,13 +12993,16 @@ fn fail_aware(
     redactor: &chela_context::redactor::SecretRedactor,
 ) -> ExitCode {
     if output_format == OutputFormat::Text {
-        // chela#541: the text the event carries (see `fail_turn`).
-        let [_, line, stderr] = error_texts(message, error_code, false, Some(redactor));
         if let Some(renderer) = text_renderer {
+            // chela#541: the text the event carries (see `fail_turn`).
+            let [_, line] = error_texts(message, error_code, Some(redactor));
             lock_renderer(renderer).render_error_line(&line);
         } else {
             // TextRenderer not yet built (early error) — fall back to stderr
-            chela_transport::feprintln!("{stderr}");
+            chela_transport::feprintln!(
+                "{}",
+                fail_aware_stderr_line(error_code, message, redactor)
+            );
         }
     }
     // Delivery outranks the reported outcome — same check as run_one_shot / run_interactive.
@@ -13307,17 +13314,14 @@ fn report_interactive_billing_error(
     renderer: Option<&Arc<Mutex<TextRenderer>>>,
     message: &str,
     class: Option<chela_transport::ErrorClass>,
-    redactor: &Redactor,
 ) {
-    // chela#541: one text for both sinks, registered values masked on the event too.
-    let [message, line, _] = error_texts(message, "credits_exhausted", true, Some(redactor));
     if let Some(renderer) = renderer {
-        lock_renderer(renderer).render_error_line(&line);
+        lock_renderer(renderer).render_error("credits_exhausted", message, true);
     }
     emitter.emit_lossy(&Event::Error {
         code: "credits_exhausted".to_string(),
         fatal: false,
-        message,
+        message: message.to_string(),
         class,
     });
 }
@@ -13343,7 +13347,7 @@ fn fail_turn(
     // chela#1378 fix r1 (F2): a provider HTTP-error body can echo a registered secret
     // value. Redact the emitted message so stream-json stdout and the JSONL event log
     // (both formats) never carry it. `None` for early setup paths with no secrets.
-    let [message, ..] = error_texts(message, error_code, false, redactor);
+    let [message, _] = error_texts(message, error_code, redactor);
     emitter.emit_lossy(&Event::Error {
         code: error_code.to_string(),
         fatal: true,
@@ -27855,16 +27859,19 @@ mod t1202_tests {
                 "MY_KEY".to_string(),
                 "QaSyntheticBlueCedar7174".to_string(),
             )]));
-        let stderr = |message: &str| {
-            let [_, _, line] =
-                super::error_texts(message, "provider_error", false, Some(&redactor));
-            line
-        };
-        let line = stderr("HTTP 400 echo: QaSyntheticBlueCedar7174");
+        let line = super::fail_aware_stderr_line(
+            "provider_error",
+            "HTTP 400 echo: QaSyntheticBlueCedar7174",
+            &redactor,
+        );
         assert!(line.contains("[REDACTED:MY_KEY]"), "{line}");
         assert!(!line.contains("QaSyntheticBlueCedar7174"), "{line}");
         assert_eq!(
-            stderr("HTTP 400 echo: QaOrdinaryBlueMaple7174"),
+            super::fail_aware_stderr_line(
+                "provider_error",
+                "HTTP 400 echo: QaOrdinaryBlueMaple7174",
+                &redactor,
+            ),
             "❌ [provider_error] HTTP 400 echo: QaOrdinaryBlueMaple7174"
         );
     }
@@ -30031,11 +30038,7 @@ mod k8_superset_tests {
                 );
                 let transient = super::transient_turn_error_message(&error, &redactor);
                 let auth = super::auth_failure_hint(&error, "m", &redactor);
-                let fatal_line =
-                    super::error_texts(&display, "turn_failed", false, Some(&redactor));
-                let credit = format!("credits_exhausted: p/m has no credit left ({display}).");
-                let credit_texts =
-                    super::error_texts(&credit, "credits_exhausted", true, Some(&redactor));
+                let fatal_line = super::error_texts(&display, "turn_failed", Some(&redactor));
                 let fatal = |redactor: Option<&SecretRedactor>| {
                     wire_message(|emitter| {
                         super::fail_turn(
@@ -30067,11 +30070,6 @@ mod k8_superset_tests {
                         text_line(&redactor, "turn_failed", &fatal_line[1]),
                         old(&display),
                     ),
-                    (
-                        "early stderr",
-                        fatal_line[2].replacen("❌ [turn_failed] ", "", 1),
-                        old(&display),
-                    ),
                     ("stream-json fatal", fatal(Some(&redactor)), old(&display)),
                     (
                         "stream-json, no redactor",
@@ -30098,17 +30096,6 @@ mod k8_superset_tests {
                         "text auth hint",
                         text_line(&redactor, "turn_error", &auth[1]),
                         old(&hint),
-                    ),
-                    // chela#541 item 2: the credit sinks, registered values masked on both.
-                    (
-                        "stream-json credit",
-                        non_fatal(credit_texts[0].clone()),
-                        old(&credit),
-                    ),
-                    (
-                        "text credit",
-                        text_line(&redactor, "credits_exhausted", &credit_texts[1]),
-                        old(&credit),
                     ),
                 ];
                 for (sink, new, before) in sinks {
@@ -30150,7 +30137,7 @@ mod k8_superset_tests {
             total.0, total.1, total.2
         );
         // Every sink takes the readable path, so every sink is held to the rule.
-        assert_eq!(by_sink.len(), 10, "{by_sink:?}");
+        assert_eq!(by_sink.len(), 7, "{by_sink:?}");
         assert!(by_sink.values().all(|n| *n > 300), "{by_sink:?}");
         assert_eq!(total.0, 0);
         // The generator reaches the readable path and the unchanged one in every family
@@ -30430,13 +30417,12 @@ mod k8_superset_tests {
 
     /// One seed of the generator: every sink's real final text on this code against main's
     /// own text for that sink (kept in-tree: `error_message_shown`, `render_error`,
-    /// `stderr_error_line`), judged by K8's five-byte run check, not by the guard's own rule.
+    /// `error_line`), judged by K8's five-byte run check, not by the guard's own rule.
     /// `dump`: each case and this code's sink texts as one JSON line, for a comparison against a
     /// build of an older commit run outside this tree.
     fn p11_seed(seed: u64, cases: usize, mut dump: Option<&mut Vec<String>>) -> P11Totals {
         use super::{
-            auth_failure_hint, error_message_shown, error_texts, fail, fail_aware,
-            report_interactive_billing_error, stderr_error_line, transient_turn_error_message,
+            auth_failure_hint, error_message_shown, fail, fail_aware, transient_turn_error_message,
             ExitCode, OutputFormat,
         };
         let mut t = P11Totals::default();
@@ -30457,8 +30443,7 @@ mod k8_superset_tests {
             let rd = |text: &str| r.redact_for_display(text);
             let shown = |raw: &str| error_message_shown(rd(raw), Some(&r));
             let before = GUARD.with(std::cell::Cell::get);
-            let kind = rng.below(5);
-            let mut credit = String::new();
+            let kind = rng.below(4);
             // (sink, this code's final text, main's final text).
             let sinks: Vec<(&str, String, String)> = match kind {
                 0 => {
@@ -30475,16 +30460,10 @@ mod k8_superset_tests {
                             &r,
                         );
                     });
-                    let [_, _, stderr] = error_texts(&error, "turn_failed", false, Some(&r));
                     let old = shown(&error);
                     vec![
                         ("fatal event", event, main_event(&old)),
                         ("fatal line", line, main_line(&r, "turn_failed", &old)),
-                        (
-                            "early stderr",
-                            stderr,
-                            stderr_error_line("turn_failed", &rd(&error)),
-                        ),
                     ]
                 }
                 1 => {
@@ -30495,7 +30474,7 @@ mod k8_superset_tests {
                     vec![("fatal event, no redactor", event, old)]
                 }
                 2 => {
-                    let [message, line, _] = transient_turn_error_message(&error, &r);
+                    let [message, line] = transient_turn_error_message(&error, &r);
                     let (event, line) = capture(&r, |emitter, renderer| {
                         renderer.lock().expect("lock").render_error_line(&line);
                         emitter.emit_lossy(&chela_transport::Event::Error {
@@ -30511,8 +30490,8 @@ mod k8_superset_tests {
                         ("transient line", line, main_line(&r, "turn_error", &old)),
                     ]
                 }
-                3 => {
-                    let [message, line, _] = auth_failure_hint(&error, "m", &r);
+                _ => {
+                    let [message, line] = auth_failure_hint(&error, "m", &r);
                     let (event, line) = capture(&r, |emitter, renderer| {
                         renderer.lock().expect("lock").render_error_line(&line);
                         emitter.emit_lossy(&chela_transport::Event::Error {
@@ -30538,32 +30517,6 @@ mod k8_superset_tests {
                         ("auth line", line, main_line(&r, "turn_error", &old)),
                     ]
                 }
-                _ => {
-                    // Every `compact_manual` error and a turn's credit refusal reach these.
-                    let message = match rng.below(3) {
-                        0 => format!("credits_exhausted: p/m has no credit left ({error})."),
-                        1 => format!("compaction failed: {error}"),
-                        _ => error.clone(),
-                    };
-                    credit.clone_from(&message);
-                    let (event, line) = capture(&r, |emitter, renderer| {
-                        report_interactive_billing_error(
-                            emitter,
-                            Some(renderer),
-                            &message,
-                            None,
-                            &r,
-                        );
-                    });
-                    vec![
-                        ("credit event", event, main_event(&message)),
-                        (
-                            "credit line",
-                            line,
-                            main_line(&r, "credits_exhausted", &message),
-                        ),
-                    ]
-                }
             };
             let after = GUARD.with(std::cell::Cell::get);
             let fell_back = after.1 > before.1;
@@ -30574,9 +30527,8 @@ mod k8_superset_tests {
             t.unknown_fell_back += usize::from(unknown && fell_back);
             let entry = t.by_family.entry(case.family).or_default();
             (entry.0, entry.1) = (entry.0 + 1, entry.1 + usize::from(fell_back));
-            // Review I2: an accepted text is the same on the event and the line (a credit
-            // event stays whole, as main never shortened it).
-            if !fell_back && sinks.len() > 1 && kind != 4 {
+            // Review I2: an accepted text is the same on the event and the line.
+            if !fell_back && sinks.len() > 1 {
                 let event = &sinks[0].1;
                 let line = sinks[1].1.split_once("] ").map_or("", |(_, rest)| rest);
                 assert_eq!(line, event, "seed {seed:#x} #{n} [{}]", case.family);
@@ -30584,7 +30536,7 @@ mod k8_superset_tests {
             }
             if let Some(dump) = dump.as_deref_mut() {
                 let new: Vec<_> = sinks.iter().map(|(sink, new, _)| (sink, new)).collect();
-                let line = serde_json::json!({"kind": kind, "error": error, "credit": credit,
+                let line = serde_json::json!({"kind": kind, "error": error,
                     "registered": case.registered, "shapes": case.shapes, "new": new});
                 dump.push(line.to_string());
             }
@@ -30613,8 +30565,13 @@ mod k8_superset_tests {
         t
     }
 
+    /// Cases per seed in the suite. CI runs it four times per PR: 2,000 took the crate's tests
+    /// from 132 s to 528 s there. `P11_CASES=2000 cargo test -p chela p11_every_sink` is the full run.
+    const P11_CASES: usize = 300;
+
     fn p11_run(seed: u64) {
-        let t = p11_seed(seed, 2000, None);
+        let cases = std::env::var("P11_CASES").ok().and_then(|n| n.parse().ok());
+        let t = p11_seed(seed, cases.unwrap_or(P11_CASES), None);
         let known = t.cases - t.unknown_cases;
         let rate = (t.fell_back - t.unknown_fell_back) as f64 / known as f64;
         eprintln!(
@@ -30637,7 +30594,7 @@ mod k8_superset_tests {
     }
 
     /// chela#541, #601: every sink shows no more than main's own text for it, over three
-    /// seeds of 2,000 generated errors (one per test, so they run side by side).
+    /// seeds of [`P11_CASES`] generated errors (one per test, so they run side by side).
     #[test]
     fn p11_every_sink_shows_no_more_than_main_seed_1() {
         p11_run(0x0541_0601_5EED_0001);
@@ -30712,7 +30669,7 @@ mod k8_superset_tests {
         // Main read the first case's spelling as the message: the guard keeps main's text
         // there (it shows no more), so the user sees what main showed, never the whole body.
         let raw = format!(r#"{HEAD_400}{{"a":"x","b":"y","detail":"x\",\"b"}}"#);
-        let [event, line, _] = super::error_texts(&raw, "turn_error", false, Some(&keyed("zzzz")));
+        let [event, line] = super::error_texts(&raw, "turn_error", Some(&keyed("zzzz")));
         assert_eq!(event, format!(r#"{HEAD_400}x","b"#));
         assert_eq!(line, format!(r#"✗ [turn_error] {HEAD_400}x","b"#));
     }
@@ -30726,7 +30683,7 @@ mod k8_superset_tests {
         for lead in 270..=300 {
             let message = format!("{} token=Zq7vK9mP2xTabcdQQ rest of it", "a".repeat(lead));
             let raw = format!("{HEAD_400}{}", serde_json::json!({ "detail": message }));
-            let [event, line, _] = super::error_texts(&raw, "turn_error", false, Some(&redactor));
+            let [event, line] = super::error_texts(&raw, "turn_error", Some(&redactor));
             assert!(
                 event.ends_with('…') && !event.contains("Zq7vK9"),
                 "{lead}: {event}"
@@ -30737,32 +30694,12 @@ mod k8_superset_tests {
         assert!(in_mark >= 10, "{in_mark}");
     }
 
-    /// chela#541 item 2: the credit event masks a registered value (main sent it as it
-    /// came). The turn sinks' line is the event's text.
+    /// chela#541 item 2: the turn sinks' line is the event's text.
     #[test]
-    fn p11_credit_event_masks_and_turn_lines_show_the_event_text() {
+    fn p11_turn_lines_show_the_event_text() {
         let redactor = keyed("QaSyntheticBlueCedar7174");
-        let message = r#"credits_exhausted: p/m has no credit left (codex returned 402: {"message":"QaSyntheticBlueCedar7174 is empty","n":1})."#;
-        let (event, line) = capture(&redactor, |emitter, renderer| {
-            super::report_interactive_billing_error(
-                emitter,
-                Some(renderer),
-                message,
-                None,
-                &redactor,
-            );
-        });
-        // Main never shortened the credit event: it stays whole, now with the value masked.
-        assert_eq!(
-            event,
-            r#"credits_exhausted: p/m has no credit left (codex returned 402: {"message":"[REDACTED:P11_KEY] is empty","n":1})."#
-        );
-        assert_eq!(
-            line,
-            "✗ [credits_exhausted] credits_exhausted: p/m has no credit left (codex returned 402: [REDACTED:P11_KEY] is empty)."
-        );
         let error = format!(r#"{HEAD_400}{{"message":"QaSyntheticBlueCedar7174 was refused"}}"#);
-        for [event, line, _] in [
+        for [event, line] in [
             super::transient_turn_error_message(&error, &redactor),
             super::auth_failure_hint(&error, "m", &redactor),
         ] {
@@ -30772,9 +30709,45 @@ mod k8_superset_tests {
         }
     }
 
+    /// PR #618 round 2 C1: the fixed words of `error_wording` drop the `:` after `password`, so
+    /// main's credit and early stderr text is masked before (and never takes) them. A key a
+    /// joiner splits stays masked on the credit event too (delta review A).
+    #[test]
+    fn p11_the_credit_and_early_stderr_sinks_keep_mains_masking() {
+        let redactor = keyed("unrelated-value-zz");
+        let tail = "q4_CeNwpcJYss9nP6r1LwdF6iDAYBdPfMGbJHB6anJUGH7PV1eGDU8EEHLEW2Z";
+        let split = format!(
+            "codex returned 402: bad github_pat_LdzwZKhu6ffqo05NOpOH\u{200d}{tail} ab\u{200d}cdefghij"
+        );
+        for (message, part) in [
+            (
+                "x returned 402 password: — Zq7vK9mP2xTabcdQQhJ8wRtY5nB",
+                "Zq7vK9",
+            ),
+            (split.as_str(), "q4_CeNwpcJYss9"),
+        ] {
+            let (event, _) = capture(&redactor, |emitter, renderer| {
+                super::report_interactive_billing_error(emitter, Some(renderer), message, None);
+            });
+            assert!(
+                event.contains("[REDACTED:") && !event.contains(part),
+                "{event}"
+            );
+        }
+        let message = "x returned 402 password: — Zq7vK9mP2xTabcdQQhJ8wRtY5nB";
+        let stderr = super::fail_aware_stderr_line("turn_failed", message, &redactor);
+        assert_eq!(
+            stderr,
+            "❌ [turn_failed] x returned 402 password: [REDACTED:auth-param]"
+        );
+        for shown in super::error_texts(message, "turn_failed", Some(&redactor)) {
+            assert!(!shown.contains("Zq7vK9"), "{shown}");
+        }
+    }
+
     /// chela#601: a credential spelled with JSON escapes (`\u002d` in a key, a key split by
     /// an escaped zero-width space, a registered value written as `\uXXXX`) is masked on
-    /// every sink; main showed all three.
+    /// the event and the text line; main showed all three.
     #[test]
     fn p11_json_escaped_credentials_are_masked() {
         let key = format!("sk-ant-api03-{}", "Zq7vK9mP2xTabcdQQhJ8wRtY5nBc");
@@ -30793,9 +30766,7 @@ mod k8_superset_tests {
             (escaped, "\\u0051\\u0061"),
         ] {
             let raw = format!(r#"{HEAD_400}{{"error":{{"message":"bad {spelled} here"}}}}"#);
-            let [event, line, stderr] =
-                super::error_texts(&raw, "turn_failed", false, Some(&redactor));
-            for shown in [&event, &line, &stderr] {
+            for shown in &super::error_texts(&raw, "turn_failed", Some(&redactor)) {
                 assert!(shown.contains("[REDACTED:"), "{shown}");
                 assert!(!shown.contains(part), "{shown}");
             }
@@ -30814,7 +30785,7 @@ mod k8_superset_tests {
         let redactor = keyed("unrelated-value-zz");
         let raw = r#"codex returned 400 Bad Request: {"message":"a"} returned 1: {"message":"b"}"#;
         let before = GUARD.with(std::cell::Cell::get);
-        let [event, line, _] = super::error_texts(raw, "turn_error", false, Some(&redactor));
+        let [event, line] = super::error_texts(raw, "turn_error", Some(&redactor));
         assert_eq!(GUARD.with(std::cell::Cell::get).1, before.1 + 1);
         let old = super::error_message_shown(redactor.redact_for_display(raw), Some(&redactor));
         assert_eq!(event, old);
@@ -30832,7 +30803,7 @@ mod k8_superset_tests {
         let key = "sk\\u002dant-api03-Zq7vK9mP2xTabcdQQhJ8wRtY5nBc";
         let raw = format!(r#"{HEAD_400}{{"message":"a"}} returned 1: {{"message":"b"}} key {key}"#);
         let before = GUARD.with(std::cell::Cell::get);
-        let texts = super::error_texts(&raw, "turn_error", false, Some(&redactor));
+        let texts = super::error_texts(&raw, "turn_error", Some(&redactor));
         assert_eq!(GUARD.with(std::cell::Cell::get).1, before.1 + 1);
         let old = super::error_message_shown(redactor.redact_for_display(&raw), Some(&redactor));
         assert!(old.contains("Zq7vK9"), "{old}");
@@ -30843,30 +30814,6 @@ mod k8_superset_tests {
                 !shown.contains("Zq7vK9") && shown.contains("[REDACTED:"),
                 "{shown}"
             );
-        }
-    }
-
-    /// PR #618 review A I1: the credit event masks a registered value on every path, also
-    /// when a joiner in the body makes it fall back and inside a mark the provider wrote.
-    #[test]
-    fn p11_the_credit_event_masks_registered_values_on_a_fallback() {
-        let redactor = keyed("QaSyntheticBlueCedar7174");
-        for message in [
-            "credits_exhausted: p/m has no credit left (codex returned 402: {\"message\":\"key QaSyntheticBlueCedar7174 is out of credit\u{200d}\"}).",
-            "credits_exhausted: p/m has no credit left (codex returned 402: bad QaSyntheticBlueCedar7174 and [REDACTED:QaSyntheticBlueCedar7174] here).",
-        ] {
-            let (event, line) = capture(&redactor, |emitter, renderer| {
-                super::report_interactive_billing_error(
-                    emitter,
-                    Some(renderer),
-                    message,
-                    None,
-                    &redactor,
-                );
-            });
-            for shown in [&event, &line] {
-                assert!(!shown.contains("QaSynthetic"), "{shown}");
-            }
         }
     }
 
@@ -30894,7 +30841,7 @@ mod k8_superset_tests {
         let redactor = keyed("QaSyntheticBlueCedar7174");
         let raw = escaped_copies(440, false);
         let before = GUARD.with(std::cell::Cell::get);
-        let texts = super::error_texts(&raw, "turn_failed", false, Some(&redactor));
+        let texts = super::error_texts(&raw, "turn_failed", Some(&redactor));
         assert_eq!(GUARD.with(std::cell::Cell::get).1, before.1 + 1);
         let escaped: String = "QaSyntheticBlueCedar7174"
             .encode_utf16()
@@ -30906,51 +30853,25 @@ mod k8_superset_tests {
         }
     }
 
-    /// PR #618 delta review A C1: a key a joiner splits, on the credit event that falls
-    /// back (a second joiner): main's scrub masked the whole key, so the event must too.
-    #[test]
-    fn p11_a_joiner_split_key_stays_masked_on_the_credit_event() {
-        let redactor = keyed("unrelated-value-zz");
-        let tail = "q4_CeNwpcJYss9nP6r1LwdF6iDAYBdPfMGbJHB6anJUGH7PV1eGDU8EEHLEW2Z";
-        let message = format!(
-            "credits_exhausted: p/m has no credit left (codex returned 402: bad key \
-             github_pat_LdzwZKhu6ffqo05NOpOH\u{200d}{tail} note ab\u{200d}cdefghij)."
-        );
-        let (event, line) = capture(&redactor, |emitter, renderer| {
-            super::report_interactive_billing_error(
-                emitter,
-                Some(renderer),
-                &message,
-                None,
-                &redactor,
-            );
-        });
-        assert!(!event.contains("q4_CeNwpcJYss9"), "{event}");
-        // The line is main's own (its redaction masks the part before the joiner only).
-        assert_eq!(line, main_line(&redactor, "credits_exhausted", &message));
-    }
-
     /// PR #618 delta review A L1 and L2: interleaved repeats count once, and past 64
     /// distinct values (no cut, every one shown whole) a fallback masks the whole text.
     #[test]
     fn p11_a_fallback_counts_distinct_values_and_caps_them() {
         let key = |i: usize| format!("sk\\u002dant-api03-{i:02}Zq7vK9mP2xTabcdQQhJ8wRtY5nB");
-        // A joiner the new text drops: the credit event falls back to main's text.
+        // A body main's line shortened twice: both sinks fall back to main's text.
         let raw = |keys: Vec<String>| {
-            format!(
-                "credits_exhausted: {HEAD_400}ab\u{200d}cdefghij {}",
-                keys.join(" ")
-            )
+            let twice = r#"{"message":"a"} returned 1: {"message":"b"}"#;
+            format!("{HEAD_400}{twice} {}", keys.join(" "))
         };
         let redactor = keyed("unrelated-value-zz");
-        let texts = |raw: &str| super::error_texts(raw, "credits_exhausted", true, Some(&redactor));
+        let texts = |raw: &str| super::error_texts(raw, "turn_error", Some(&redactor));
         let many = raw((0..65).map(key).collect());
         assert!(many.chars().count() < 4000);
-        let [event, line, _] = texts(&many);
+        let [event, line] = texts(&many);
         assert_eq!(event, "[REDACTED:unaligned]");
-        assert_eq!(line, "✗ [credits_exhausted] [REDACTED:unaligned]");
+        assert_eq!(line, "✗ [turn_error] [REDACTED:unaligned]");
         let [event, ..] = texts(&raw((0..60).map(|i| key(i % 2)).collect()));
-        assert!(event.contains(" returned 400 Bad Request: ab"), "{event}");
+        assert!(event.contains(" returned 400 Bad Request: a"), "{event}");
         assert!(!event.contains("Zq7vK9"), "{event}");
     }
 
@@ -30962,7 +30883,7 @@ mod k8_superset_tests {
         let raw = escaped_copies(240, true);
         assert!(raw.len() > 64 * 1024, "{}", raw.len());
         let started = std::time::Instant::now();
-        let [event, line, stderr] = super::error_texts(&raw, "turn_failed", false, Some(&redactor));
+        let [event, line] = super::error_texts(&raw, "turn_failed", Some(&redactor));
         assert!(
             started.elapsed() < std::time::Duration::from_secs(20),
             "{:?}",
@@ -30970,7 +30891,6 @@ mod k8_superset_tests {
         );
         assert_eq!(event, "[REDACTED:unaligned]");
         assert_eq!(line, "✗ [turn_failed] [REDACTED:unaligned]");
-        assert_eq!(stderr, "❌ [turn_failed] [REDACTED:unaligned]");
     }
 }
 
