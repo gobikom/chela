@@ -205,10 +205,14 @@ impl StreamEmitter {
         if state.closed {
             return;
         }
-        let turn = state.turn;
+        let (turn, task) = (state.turn, state.task);
         let Some(latest) = state.latest.as_mut() else {
             return;
         };
+        // The latest plan of an earlier task is history: a report never changes it.
+        if latest.task != task {
+            return;
+        }
         // A title the snapshot repeats names no one step: the status stays inferred.
         if latest.steps.iter().filter(|s| s.title == title).count() != 1 {
             return;
@@ -244,6 +248,9 @@ impl StreamEmitter {
     fn plan_current_step(&self) -> Option<String> {
         let state = self.plan_state();
         let latest = state.latest.as_ref()?;
+        if latest.task != state.task {
+            return None;
+        }
         let step = latest
             .steps
             .iter()
@@ -1206,6 +1213,47 @@ mod tests {
             sink.plans().pop().unwrap()["steps"][1]["status"],
             "in_progress"
         );
+    }
+
+    /// I4: a plan-mode proposal and report in a new task, before that task has a plan of its
+    /// own, change nothing: the latest plan is the previous task's, so no snapshot, no
+    /// `plan_step_status`, and no `step_id` is taken from it.
+    #[test]
+    fn a_report_never_touches_the_previous_tasks_plan() {
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[("A", InProgress), ("B", Pending)]));
+        emitter.emit_lossy(&turn_end("done"));
+        task_start(&emitter, 2);
+        emitter.emit_lossy(&Event::TurnStart { turn: 1 });
+        let (plans, before) = (sink.plans().len(), sink.events().len());
+        proposed(&emitter, "p2", &[("x", "A"), ("y", "B")]);
+        progress(&emitter, "p2", Some("y"), "done");
+        progress(&emitter, "p2", Some("x"), "started");
+        emitter.emit_lossy(&tool_call("c1"));
+        assert_eq!(sink.plans().len(), plans, "no snapshot of task 1 again");
+        assert!(statuses(&sink).is_empty());
+        assert!(calls(&sink)[0].get("step_id").is_none());
+        assert_eq!(
+            sink.events().len(),
+            before + 4,
+            "only the four events themselves"
+        );
+        // A step still in progress when the next task starts (no close between) is not the
+        // new task's step either.
+        let (emitter2, sink2) = live();
+        emitter2.plan_snapshot(items(&[("A", InProgress)]));
+        task_start(&emitter2, 2);
+        emitter2.emit_lossy(&tool_call("c9"));
+        assert!(calls(&sink2)[0].get("step_id").is_none());
+        // Once task 2 has its own plan, reports apply to it.
+        emitter.plan_snapshot(items(&[("A", Pending), ("B", Pending)]));
+        progress(&emitter, "p2", Some("y"), "done");
+        let last = sink.plans().pop().unwrap();
+        assert_eq!(
+            (last["task"].as_u64(), last["steps"][1]["status"].as_str()),
+            (Some(2), Some("done"))
+        );
+        assert_eq!(statuses(&sink)[0]["task"], 2);
     }
 
     /// M1: an open report ends with the turn's close and does not return next turn; a

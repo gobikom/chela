@@ -1,4 +1,4 @@
-# chela#34 tool_call.step_id and explicit step status (Refs #34): chela-transport 12165 -> 12329 for ToolCall.step_id, the plan_step_status event, the emitter stamp, the plan_progress to step mapping and the explicit-status overlay in plan_snapshot.rs; chela 29024 -> 29025 for the one-line step_id: None at the ToolCall constructor. Measured via scripts/loc-gate.sh.
+# chela#34 tool_call.step_id and explicit step status (Refs #34): chela-transport 12165 -> 12336 for ToolCall.step_id, the plan_step_status event, the emitter stamp, the plan_progress to step mapping and the explicit-status overlay in plan_snapshot.rs; chela 29024 -> 29025 for the one-line step_id: None at the ToolCall constructor. Measured via scripts/loc-gate.sh from the merge-base db4aa3c6 to the head.
 [budgets]
-chela-transport = 164
+chela-transport = 171
 chela = 1
