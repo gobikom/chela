@@ -20,6 +20,10 @@ unicode-width = { workspace = true }
 # A Thai consonant + vowel + tone mark is ONE cursor step.
 unicode-segmentation = "1"
 
+[target.'cfg(unix)'.dependencies]
+# #619: sigaction for TERM and HUP (src/signals.rs), and the pty of tests/signal_exit.rs.
+libc = { workspace = true }
+
 [target.'cfg(unix)'.dev-dependencies]
 # chela#849 round 5 (I3): chela-tui has no dependency on chela-transport at
 # runtime (it parses raw NDJSON `serde_json::Value`s directly) — this is

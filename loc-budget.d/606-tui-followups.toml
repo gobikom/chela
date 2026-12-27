@@ -1,0 +1,8 @@
+# chela#606 and chela#619 (chela-tui follow-ups, loc_bump): signals.rs is new and handles TERM and HUP so that the
+# child chela a panel read is waiting on is killed and reaped and the terminal is put back; the panel's approve
+# carries the gate point that was read and marks two batches that draw alike; flush draws a viewport that fills the
+# screen without a one row scroll region; the busy footer keeps the help hint. All of it is the terminal client's
+# own process and screen handling, so it cannot move to an MCP server.
+# Measured with scripts/loc-gate.sh on main 633ad66c plus this change: chela-tui 6298 to 6515, total 142732 to 142949.
+[budgets]
+chela-tui = 217

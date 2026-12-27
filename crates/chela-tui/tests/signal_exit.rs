@@ -1,0 +1,362 @@
+//! #619: TERM or HUP to chela-tui kills and reaps its children (the session's chela and the one
+//! the work panel reads from) and puts the terminal back. chela-tui runs on a pty of its own with
+//! a fake `chela`; only that process and the fakes it started are ever signalled.
+#![cfg(unix)]
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Far longer than any wait here takes; reached only when something is wrong.
+const LIMIT: Duration = Duration::from_secs(20);
+
+/// One pty and its spawn at a time, so no other test's child is born holding a master.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + LIMIT;
+    while !done() {
+        assert!(Instant::now() < end, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 sends nothing.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+struct Tui {
+    child: Child,
+    dir: PathBuf,
+    master: Option<OwnedFd>,
+    slave: OwnedFd,
+    /// Everything chela-tui wrote, and when it last did.
+    seen: Arc<Mutex<(Vec<u8>, Instant)>>,
+    stop: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl Tui {
+    /// chela-tui over a fake chela that neither reads its input nor ends by itself.
+    fn start(tag: &str, ignore_hup: bool) -> Self {
+        let dir = std::env::temp_dir().join(format!("chela-tui-sig-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let fake = dir.join("chela");
+        let at = dir.display();
+        // `exec`: the pid written is the process that stays. HUP is ignored by the fake, so
+        // only chela-tui can end it when the terminal goes.
+        exec_support::write_executable(
+            &fake,
+            format!(
+                "#!/bin/sh\ntrap '' HUP\nrole=session\n[ \"$1\" = tasks ] && role=panel\n\
+                 echo $$ > '{at}'/$role.new\nmv '{at}'/$role.new '{at}'/$role.pid\n\
+                 exec sleep 60\n"
+            ),
+        );
+        let _one = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let (master, slave) = pty();
+        let end = || Stdio::from(slave.try_clone().unwrap());
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela-tui"));
+        cmd.current_dir(dir.join("work"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &dir)
+            .env("CHELA_HOME", dir.join("home"))
+            .env("CHELA_BIN", &fake)
+            .env("TERM", "xterm-256color")
+            .env("LANG", "en_US.UTF-8")
+            .stdin(end())
+            .stdout(end())
+            .stderr(end());
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if ignore_hup {
+                    libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                }
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().unwrap();
+        let seen = Arc::new(Mutex::new((Vec::new(), Instant::now())));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (fd, into, stopped) = (master.as_raw_fd(), seen.clone(), stop.clone());
+        let reader = std::thread::spawn(move || answer(fd, &into, &stopped));
+        let tui = Tui {
+            child,
+            dir,
+            master: Some(master),
+            slave,
+            seen,
+            stop,
+            reader: Some(reader),
+        };
+        until("the first frame", || tui.wrote("ctrl+c"));
+        tui
+    }
+
+    fn wrote(&self, text: &str) -> bool {
+        let seen = self.seen.lock().unwrap();
+        String::from_utf8_lossy(&seen.0).contains(text)
+    }
+
+    fn send(&self, bytes: &[u8]) {
+        let fd = self.master.as_ref().unwrap().as_raw_fd();
+        let mut at = 0;
+        while at < bytes.len() {
+            // SAFETY: the slice is live for the call.
+            let n = unsafe { libc::write(fd, bytes[at..].as_ptr().cast(), bytes.len() - at) };
+            assert!(n > 0, "write to the pty");
+            at += n as usize;
+        }
+    }
+
+    fn pid(&self, role: &str) -> i32 {
+        let path = self.dir.join(format!("{role}.pid"));
+        until(role, || path.exists());
+        std::fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// Opens the work panel on the Tasks tab and gives the pid of the chela it reads from.
+    fn read_tasks(&self) -> i32 {
+        self.send(b"\x14");
+        until("the panel", || self.wrote("Agents"));
+        self.send(b"3");
+        self.pid("panel")
+    }
+
+    fn signal(&self, signal: i32) {
+        // SAFETY: the pid is of our own child, not yet waited for.
+        assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
+    }
+
+    fn stop_reading(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.reader.take().map(JoinHandle::join);
+    }
+
+    fn read_again(&mut self) {
+        self.stop.store(false, Ordering::Relaxed);
+        let fd = self.master.as_ref().unwrap().as_raw_fd();
+        let (into, stop) = (self.seen.clone(), self.stop.clone());
+        self.reader = Some(std::thread::spawn(move || answer(fd, &into, &stop)));
+    }
+
+    fn takes_output(&self) -> bool {
+        let mut slave = libc::pollfd {
+            fd: self.slave.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: one live pollfd.
+        unsafe { libc::poll(&mut slave, 1, 0) == 1 }
+    }
+
+    /// The terminal goes away: the reader stops and the only master is closed.
+    fn hang_up(&mut self) {
+        self.stop_reading();
+        self.master = None;
+    }
+
+    fn exit(&mut self) -> ExitStatus {
+        let mut status = None;
+        until("chela-tui to exit", || {
+            status = self.child.try_wait().unwrap();
+            status.is_some()
+        });
+        status.unwrap()
+    }
+
+    fn assert_line_mode(&self) {
+        // SAFETY: a zeroed termios is filled by the call.
+        let mut now: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(self.master.as_ref().unwrap().as_raw_fd(), &mut now) },
+            0
+        );
+        let line = libc::ICANON | libc::ECHO;
+        assert_eq!(now.c_lflag & line, line, "raw mode was left on");
+    }
+
+    /// The terminal is as it was: line mode and echo, and what was switched on is off.
+    fn assert_restored(&self) {
+        self.assert_line_mode();
+        for off in ["\x1b[?2004l", "\x1b[<1u"] {
+            until(off, || self.wrote(off));
+        }
+    }
+}
+
+impl Drop for Tui {
+    fn drop(&mut self) {
+        let running = matches!(self.child.try_wait(), Ok(None));
+        if running {
+            let _ = self.child.kill();
+        }
+        self.hang_up(); // first: a process may not end while its terminal holds output
+        if running {
+            let _ = self.child.wait();
+        }
+        for role in ["session", "panel"] {
+            let pid = std::fs::read_to_string(self.dir.join(format!("{role}.pid")));
+            if let Some(pid) = pid.ok().and_then(|pid| pid.trim().parse().ok()) {
+                if alive(pid) {
+                    // SAFETY: a fake this test started through chela-tui.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn pty() -> (OwnedFd, OwnedFd) {
+    let (mut master, mut slave) = (0, 0);
+    let mut size = libc::winsize {
+        ws_row: 30,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: the two fds are written by the call and owned from here.
+    unsafe {
+        let none = std::ptr::null_mut();
+        let made = libc::openpty(&mut master, &mut slave, none, none.cast(), &raw mut size);
+        assert_eq!(made, 0, "openpty");
+        libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    }
+}
+
+/// Reads what chela-tui writes and answers what it asks of a terminal.
+fn answer(fd: i32, seen: &Mutex<(Vec<u8>, Instant)>, stop: &AtomicBool) {
+    // SAFETY: the fd stays open until this thread was joined; `ManuallyDrop` leaves it open.
+    let mut pty = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+    let mut buf = [0u8; 4096];
+    let mut tail = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        let mut ready = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one live pollfd.
+        if unsafe { libc::poll(&mut ready, 1, 20) } <= 0 {
+            continue;
+        }
+        let Ok(n @ 1..) = pty.read(&mut buf) else {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        {
+            let mut seen = seen.lock().unwrap();
+            seen.0.extend_from_slice(&buf[..n]);
+            seen.1 = Instant::now();
+        }
+        tail.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&tail).into_owned();
+        for (ask, reply) in [("\x1b[6n", "\x1b[1;1R"), ("\x1b[c", "\x1b[?1u\x1b[?1;2c")] {
+            for _ in text.matches(ask) {
+                let _ = pty.write_all(reply.as_bytes());
+            }
+        }
+        // Keep what may be the start of an ask cut by the read.
+        let keep = text.rfind('\x1b').filter(|at| text.len() - at < 4);
+        tail = keep.map_or_else(Vec::new, |at| text.as_bytes()[at..].to_vec());
+    }
+}
+
+fn assert_gone(pids: &[i32]) {
+    for &pid in pids {
+        let end = Instant::now() + Duration::from_secs(3);
+        while alive(pid) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!alive(pid), "chela {pid} was left running");
+    }
+}
+
+#[test]
+fn term_during_a_panel_read_ends_both_children_and_restores_the_terminal() {
+    let mut tui = Tui::start("term", false);
+    let pids = [tui.pid("session"), tui.read_tasks()];
+    tui.signal(libc::SIGTERM);
+    assert_eq!(tui.exit().signal(), Some(libc::SIGTERM));
+    assert_gone(&pids);
+    tui.assert_restored();
+    // It left as a quit does, which removes the empty stderr log; the watchdog does not.
+    let left: Vec<_> = std::fs::read_dir(tui.dir.join("home"))
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("tui-stderr-"))
+        .collect();
+    assert!(left.is_empty(), "the watchdog ended it: {left:?}");
+}
+
+#[test]
+fn a_hang_up_during_a_panel_read_ends_both_children() {
+    let mut tui = Tui::start("hup", false);
+    let pids = [tui.pid("session"), tui.read_tasks()];
+    tui.hang_up();
+    assert_eq!(tui.exit().signal(), Some(libc::SIGHUP));
+    assert_gone(&pids);
+}
+
+/// The terminal takes no more output, so the main thread stands in a write and cannot leave the
+/// loop: the backstop ends the children and the program.
+#[test]
+fn term_ends_a_blocked_chela_tui_and_both_children() {
+    let mut tui = Tui::start("blocked", false);
+    let session = tui.pid("session");
+    let panel = tui.read_tasks();
+    tui.stop_reading();
+    // Every frame writes the cursor, so the pty soon takes no more. Full for a while: the
+    // loop, which draws every 15 ms, stands in its write.
+    let mut since = Instant::now();
+    until("the terminal to fill", || {
+        if tui.takes_output() {
+            since = Instant::now();
+        }
+        since.elapsed() > Duration::from_millis(300)
+    });
+    tui.signal(libc::SIGTERM);
+    // Well inside the five seconds after which the read would end by itself.
+    assert_gone(&[session, panel]);
+    tui.read_again(); // a process may not end while its terminal holds output
+    assert_eq!(tui.exit().signal(), Some(libc::SIGTERM));
+    tui.assert_line_mode();
+}
+
+/// A HUP ignored at start (nohup) stays ignored; TERM still ends it cleanly.
+#[test]
+fn an_ignored_hang_up_stays_ignored() {
+    let mut tui = Tui::start("nohup", true);
+    let session = tui.pid("session");
+    tui.signal(libc::SIGHUP);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(tui.child.try_wait().unwrap().is_none(), "HUP ended it");
+    tui.signal(libc::SIGTERM);
+    assert_eq!(tui.exit().signal(), Some(libc::SIGTERM));
+    assert_gone(&[session]);
+}
+
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
+}

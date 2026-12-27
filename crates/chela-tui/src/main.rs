@@ -16,6 +16,7 @@ mod queue;
 #[path = "../../chela-transport/src/scale_budget.rs"]
 mod scale_budget;
 mod scrub;
+mod signals;
 mod slash;
 mod thai;
 mod thai_words;
@@ -402,7 +403,10 @@ impl Drop for TermGuard {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
         }
         let _ = execute!(out, DisableBracketedPaste);
-        ratatui::restore();
+        // Not `restore()`: its `eprintln` panics when the terminal hung up (#619).
+        if let Err(e) = ratatui::try_restore() {
+            let _ = writeln!(std::io::stderr(), "failed to restore the terminal: {e}");
+        }
     }
 }
 
@@ -568,7 +572,11 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
 fn run(mode: Mode) -> std::io::Result<()> {
     let (tx, rx) = mpsc::channel();
     let work = work_reads(&mode, &plain::chela_bin(), std::env::var_os("PATH"));
+    signals::install(); // before there is a child to leave behind
     let mut child = spawn_source(&mode, tx)?;
+    if let Some((child, ..)) = &child {
+        signals::session(child.id());
+    }
     let mut terminal = ratatui::init_with_options(TerminalOptions {
         viewport: Viewport::Inline(VIEWPORT_ROWS),
     });
@@ -601,6 +609,11 @@ fn run(mode: Mode) -> std::io::Result<()> {
     let mut died = None;
     if let Some((mut c, stdin, log)) = child {
         drop(stdin);
+        if signals::claim_session().is_none() {
+            loop {
+                std::thread::park(); // the watchdog has the child, and ends the process
+            }
+        }
         if let Ok(Some(status)) = c.try_wait() {
             if !status.success() {
                 died = Some(format!(
@@ -617,6 +630,11 @@ fn run(mode: Mode) -> std::io::Result<()> {
         {
             let _ = std::fs::remove_file(&log);
         }
+    }
+    if let Some(signal) = signals::pending() {
+        drop(app); // the panel's reads kill and reap their children
+        let _ = terminal.show_cursor();
+        signals::die(signal); // `terminal` is not dropped: it prints, and may have hung up
     }
     exit_error(result, died)
 }
@@ -682,7 +700,10 @@ fn event_loop(
         }
         terminal.draw(|f| draw(f, app))?;
         after_frame(terminal, app)?;
-        if event::poll(Duration::from_millis(15))? {
+        let ready = event::poll(Duration::from_millis(15));
+        if signals::pending().is_some() {
+            quit(app); // #619: TERM or HUP leaves as a quit does; the signal cut `ready` short
+        } else if ready? {
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => {
                     on_key(k, app, stdin.as_deref_mut().map(|w| w as &mut dyn Write))?
@@ -990,15 +1011,16 @@ fn flush<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B:
     let width = terminal.size()?.width;
     let mut redraw = false;
     flush_with(app, width, |chunk| {
-        // A terminal takes a scroll region of one row for the whole screen, so with one row above
-        // a viewport that sits at the bottom `insert_before` shifts the viewport and leaves
-        // part of its old row under the new one. That row is written by hand: the screen scrolls
-        // once (the old row goes to the scrollback), the row is blanked and drawn, and the
-        // viewport is drawn again (`redraw`). Near the top the rows go one at a time.
+        // A terminal takes a scroll region of one row for the whole screen, so `insert_before`
+        // shifts a viewport that sits at the bottom when it has one row above it, or none (#606:
+        // at `VIEWPORT_ROWS` rows or fewer it is the whole screen). Those rows are written by
+        // hand, one at a time, and the viewport is drawn again (`redraw`). With one row above,
+        // the screen scrolls once (the old row goes to the scrollback) and the row is drawn over
+        // row 0; with none, the row is drawn first and the scroll takes it to the scrollback.
         let one_at_a_time = terminal.get_frame().area().y <= 1;
         for rows in chunk.chunks(if one_at_a_time { 1 } else { chunk.len() }) {
             let (area, height) = (terminal.get_frame().area(), terminal.size()?.height);
-            if area.y != 1 || area.bottom() < height {
+            if area.y > 1 || area.bottom() < height {
                 terminal.insert_before(rows.len() as u16, |buf| {
                     for (i, row) in rows.iter().enumerate() {
                         buf.set_line(0, i as u16, row, buf.area.width);
@@ -1010,11 +1032,19 @@ fn flush<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B:
             let mut line = blank.clone();
             line.set_line(0, 0, &rows[0], width);
             let screen = terminal.backend_mut();
-            screen.set_cursor_position((0, height - 1))?;
-            screen.append_lines(1)?;
+            let scroll = |screen: &mut B| {
+                screen.set_cursor_position((0, height - 1))?;
+                screen.append_lines(1)
+            };
+            if area.y == 1 {
+                scroll(screen)?;
+            }
             screen.set_cursor_position((0, 0))?;
             screen.clear_region(ClearType::CurrentLine)?;
             screen.draw(blank.diff_iter(&line))?;
+            if area.y == 0 {
+                scroll(screen)?;
+            }
             screen.flush()?;
             redraw = true;
         }
@@ -1896,9 +1926,10 @@ fn draw(f: &mut Frame, app: &mut App) {
         app.live.model.as_str()
     };
     let mode = if app.live_mode { "live" } else { "replay" };
-    // Idle, the model name gives way first, then the mode word, so `/help` and `ctrl+j
-    // newline` stay at 80 columns for any name; wider rows keep both (hints drop only to fit).
-    let (mode_rank, model_rank) = if app.live.busy { (1, 2) } else { (7, 8) };
+    // The model name gives way first, then the mode word, so `/help` (and idle, `ctrl+j
+    // newline`) stays at 80 columns for any name; wider rows keep both (hints drop only to fit).
+    // Busy, `ctrl+t work` gives way before `/help` too (#606).
+    let (mode_rank, model_rank) = if app.live.busy { (8, 9) } else { (7, 8) };
     // BUX-1 P1: (hint, drop rank) in display order; 0 = always kept.
     let mut hints: Vec<(&str, u8)> = if app.live.busy {
         let enter = if app.live.input_events {
@@ -1913,7 +1944,7 @@ fn draw(f: &mut Frame, app: &mut App) {
                 4,
             ),
             ("alt+enter steer", 5),
-            ("/help", 7),
+            ("/help", 6),
             ("ctrl+c×2 quit", 0),
         ];
         [(mode, mode_rank), (model, model_rank), (enter, 3)]
@@ -1935,7 +1966,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     // #468 r1: idle, it stays at 80 columns (newline and /help go first); busy, steer outlasts it.
     hints.insert(
         hints.len() - 1,
-        ("ctrl+t work", 4 + 2 * u8::from(app.live.busy)),
+        ("ctrl+t work", 4 + 3 * u8::from(app.live.busy)),
     );
     draw_footer(f, status, hints);
 }
@@ -7609,6 +7640,7 @@ mod panel_tests {
         at: (u16, u16),
         fail_query: bool,
         clears: usize,
+        off: Vec<String>,
     }
 
     impl Probe {
@@ -7620,6 +7652,7 @@ mod panel_tests {
                 at: (0, row),
                 fail_query: false,
                 clears: 0,
+                off: Vec::new(),
             }
         }
 
@@ -7647,7 +7680,10 @@ mod panel_tests {
                 let blank = vec![" ".to_string(); self.grid[0].len()];
                 match up {
                     true => {
-                        self.grid.remove(from);
+                        let gone = self.grid.remove(from);
+                        if from == 0 {
+                            self.off.push(gone.concat()); // a terminal keeps it in its scrollback
+                        }
                         self.grid.insert(to - 1, blank);
                     }
                     false => {
@@ -7871,6 +7907,81 @@ mod panel_tests {
         let mut fresh = inline(Probe::new(60, rows, row));
         fresh.draw(|f| draw(f, app)).unwrap();
         screen_of(&fresh)
+    }
+
+    /// #606: at any height, and at 10 rows where the viewport is the whole screen in particular,
+    /// rows written out after many turns leave the viewport as a fresh frame draws it (the input
+    /// box whole), and every row is on screen above it or in the scrollback, once and in order.
+    #[test]
+    fn rows_written_at_any_height_leave_the_input_box_whole() {
+        let _g = events::display_test_lock();
+        for rows in 7..=16u16 {
+            for width in [40u16, 60, 80, 120] {
+                for start in [0, rows - 1] {
+                    let mut app = app_with(START);
+                    let mut terminal = inline(Probe::new(width, rows, start));
+                    terminal.draw(|f| draw(f, &mut app)).unwrap();
+                    after_frame(&mut terminal, &mut app).unwrap();
+                    let mut want = Vec::new();
+                    for turn in 0..6 {
+                        for n in 0..=turn % 3 {
+                            let row = format!("turn {turn} row {n}");
+                            app.pending.push(vec![Span::raw(row.clone())]);
+                            want.push(row);
+                        }
+                        flush(&mut terminal, &mut app).unwrap();
+                        terminal.draw(|f| draw(f, &mut app)).unwrap();
+                        after_frame(&mut terminal, &mut app).unwrap();
+                    }
+                    let mut fresh = inline(Probe::new(width, rows, start));
+                    fresh.draw(|f| draw(f, &mut app)).unwrap();
+                    let at = fresh.get_frame().area().y;
+                    let screen = screen_of(&terminal);
+                    let top = usize::from(terminal.get_frame().area().y);
+                    let case = format!("{width}x{rows} from {start}: {screen:?}");
+                    let high = usize::from(rows.min(VIEWPORT_ROWS));
+                    let frame = &screen_of(&fresh)[usize::from(at)..][..high];
+                    assert_eq!(&screen[top..top + frame.len()], frame, "{case}");
+                    let off = terminal.backend().off.iter();
+                    let got: Vec<&str> = off
+                        .chain(&screen[..top])
+                        .map(|row| row.trim_end())
+                        .filter(|row| !row.is_empty())
+                        .collect();
+                    assert_eq!(got, want, "{case}");
+                }
+            }
+        }
+    }
+
+    /// #606: while a turn runs, no model name pushes the `/help` hint off an 80 column row.
+    #[test]
+    fn the_busy_footer_keeps_help_for_any_model_name() {
+        let _g = events::display_test_lock();
+        for len in [0, 1, 7, 14, 20, 31, 51, 200] {
+            for input_events in [true, false] {
+                let mut app = queue_tests::new_app(input_events);
+                app.live.model = "m".repeat(len);
+                app.live.busy = true;
+                for width in [80, 90, 100, 120] {
+                    let row = approval_card_tests::row_containing(&mut app, width, "chela-tui");
+                    for hint in ["· esc cancel ·", "· alt+enter steer ·", "· /help ·"] {
+                        assert!(row.contains(hint), "{len} at {width}: {row}");
+                    }
+                    assert!(row.ends_with("· ctrl+c×2 quit"), "{len} at {width}: {row}");
+                }
+            }
+        }
+        // The mode word gives way after the model name and before `ctrl+t work`.
+        let mut app = queue_tests::new_app(true);
+        app.live.model = "m".repeat(200);
+        app.live.busy = true;
+        let row = approval_card_tests::row_containing(&mut app, 96, "chela-tui");
+        assert!(row.contains("· ctrl+t work ·"), "{row}");
+        assert!(
+            !row.contains("· live ") && !row.contains("· replay "),
+            "{row}"
+        );
     }
 
     /// 514-16: at 11 rows the viewport has one row above it. A terminal takes the scroll region
@@ -8922,7 +9033,7 @@ else echo "did $2 $3"; fi"#;
         on_tasks(&mut app);
         let list = "[tasks][list][--json][--limit][500]".to_string();
         let show = "[tasks][show][4][--json]".to_string();
-        let approve = format!("chela tasks approve 4 --expect-request {D}");
+        let approve = format!("chela tasks approve 4 --expect-request {D} --expect-point dispatch");
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
         assert!(asked(&app).is_none() && notices(&app).is_empty());
         approve_key(&mut app);
@@ -8938,11 +9049,12 @@ else echo "did $2 $3"; fi"#;
         // #527: the request it read, then the command that names that request.
         let row = |at: usize| rows[at].trim_end_matches('│').trim_end().to_string();
         assert_eq!(
-            row(6),
+            row(5),
             "│approve #4? dispatch request, asked by gate-1: needs a person",
             "{rows:?}"
         );
-        assert_eq!(row(7), format!("│run {approve}?"), "{rows:?}");
+        let run = format!("run {approve}?").replace(' ', "");
+        assert_eq!(inner(&rows, 6..8), run, "{rows:?}");
         assert_eq!(
             rows[9],
             "chela-tui · y runs it as you, outside the session's sandbox · any other key: no"
@@ -8973,7 +9085,7 @@ else echo "did $2 $3"; fi"#;
         let rows = viewport(&mut app, 100);
         assert_eq!(
             rows[6].trim_end_matches('│').trim_end(),
-            format!("│running {approve}")
+            format!("│running {}…", &approve[..approve.len() - "spatch".len()])
         );
         // While it runs: no other action is asked for, and `y` runs nothing more.
         for c in ['y', 'a', 'd', 'c', 'y'] {
@@ -8984,7 +9096,7 @@ else echo "did $2 $3"; fi"#;
         app.pending.clear();
         std::fs::remove_file(dir.join("chela.hold")).unwrap();
         settle(&mut app);
-        let ran = format!("[tasks][approve][4][--expect-request][{D}]");
+        let ran = format!("[tasks][approve][4][--expect-request][{D}][--expect-point][dispatch]");
         assert_eq!(
             runs(&dir)[3..],
             [show, ran, list],
@@ -9011,7 +9123,7 @@ else echo "did $2 $3"; fi"#;
                 '3',
                 0,
                 'a',
-                format!("[tasks][approve][6][--expect-request][{D}]"),
+                format!("[tasks][approve][6][--expect-request][{D}][--expect-point][dispatch]"),
             ),
             ('3', 1, 'd', format!("[tasks][deny][4]{deny}")),
             ('3', 2, 'c', format!("[tasks][cancel][5]{cancel}")),
@@ -9444,23 +9556,26 @@ else echo "did $2 $3"; fi"#;
         let rows = viewport(&mut app, 100);
         // #527: the mark stays on the task asked for, not on the place it was in.
         assert!(
-            rows[5].starts_with("│▸ #4") && !rows[4].contains('▸'),
+            rows[4].starts_with("│▸ #4") && !rows[3].contains('▸'),
             "{rows:?}"
         );
         // #527: the request of the task asked for, and the command that names it, take the last rows.
         assert!(
-            rows[6].starts_with("│approve #4? dispatch request"),
+            rows[5].starts_with("│approve #4? dispatch request"),
             "{rows:?}"
         );
-        let asks = format!("│run chela tasks approve 4 --expect-request {D}?  ");
-        assert!(rows[7].starts_with(&asks), "{rows:?}");
+        let asks =
+            format!("run chela tasks approve 4 --expect-request {D} --expect-point dispatch?");
+        assert_eq!(inner(&rows, 6..8), asks.replace(' ', ""), "{rows:?}");
         assert_eq!(asked(&app), Some((0, "4", true)));
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
         std::fs::write(dir.join("chela.tasks"), &moved).unwrap();
         settle(&mut app);
         assert_eq!(
             acts(&dir),
-            [format!("[tasks][approve][4][--expect-request][{D}]")]
+            [format!(
+                "[tasks][approve][4][--expect-request][{D}][--expect-point][dispatch]"
+            )]
         );
         // The row is gone or is not the same, with a frame in between and without one.
         for frame in [true, false] {
@@ -9826,9 +9941,10 @@ else echo "did $2 $3"; fi"#;
             earlier(&mut app, 20);
             let rows = frame(&mut app, 100);
             assert_eq!(asked(&app), Some((0, "4", true)), "{rows:?}");
-            assert!(rows[6].contains("approve #4? dispatch request"), "{rows:?}");
-            let asks = format!("run chela tasks approve 4 --expect-request {D}?");
-            assert!(rows[7].contains(&asks), "{rows:?}");
+            assert!(rows[5].contains("approve #4? dispatch request"), "{rows:?}");
+            let asks =
+                format!("run chela tasks approve 4 --expect-request {D} --expect-point dispatch?");
+            assert_eq!(inner(&rows, 6..8), asks.replace(' ', ""), "{rows:?}");
             earlier(&mut app, after);
             key(&mut app, KeyCode::Char('y'), &mut Vec::new());
             assert_eq!(app.live.work.acting.is_some(), runs, "{after}");
@@ -9837,7 +9953,9 @@ else echo "did $2 $3"; fi"#;
         settle(&mut app);
         assert_eq!(
             acts(&dir),
-            [format!("[tasks][approve][4][--expect-request][{D}]")]
+            [format!(
+                "[tasks][approve][4][--expect-request][{D}][--expect-point][dispatch]"
+            )]
         );
     }
 
@@ -9875,13 +9993,15 @@ else echo "did $2 $3"; fi"#;
             let marked: Vec<_> = rows.iter().filter(|row| row.starts_with("│▸")).collect();
             assert_eq!(marked.len(), 1, "{rows:?}");
             assert!(marked[0].starts_with(&format!("│▸ #{id} ")), "{rows:?}");
-            // #527: the request and the command that names it take two rows of the list.
-            assert_eq!(listed(&rows), 3, "{rows:?}");
+            // #527: the request and the command that names it take three rows of the list.
+            assert_eq!(listed(&rows), 2, "{rows:?}");
             let asks =
                 format!("│approve #{id}? dispatch request, asked by gate-1: needs a person  ");
-            assert!(rows[6].starts_with(&asks), "{rows:?}");
-            let asks = format!("│run chela tasks approve {id} --expect-request {D}?  ");
-            assert!(rows[7].starts_with(&asks), "{rows:?}");
+            assert!(rows[5].starts_with(&asks), "{rows:?}");
+            let asks = format!(
+                "run chela tasks approve {id} --expect-request {D} --expect-point dispatch?"
+            );
+            assert_eq!(inner(&rows, 6..8), asks.replace(' ', ""), "{rows:?}");
             assert!(rows[8].starts_with("└"), "{rows:?}");
             key(&mut app, KeyCode::Char('n'), &mut Vec::new());
             assert!(asked(&app).is_none() && app.panel.is_some());
@@ -9922,8 +10042,8 @@ else echo "did $2 $3"; fi"#;
         let ran = acts(&dir);
         assert!(!ran.is_empty() && ran.len() <= 4 - judged, "{ran:?}");
         assert!(
-            ran.iter()
-                .all(|run| *run == format!("[tasks][approve][4][--expect-request][{D}]")),
+            ran.iter().all(|run| *run
+                == format!("[tasks][approve][4][--expect-request][{D}][--expect-point][dispatch]")),
             "{ran:?}"
         );
     }
@@ -10216,6 +10336,8 @@ else echo "did $2 $3"; fi"#;
                     }
                     gate["approvable"] = true.into();
                     argv = format!("{argv} --expect-sha {}", ledger::tests::SHA);
+                } else {
+                    argv = format!("{argv} --expect-point dispatch");
                 }
                 let mut app = app_with(START);
                 approve_asked(&mut app, &gate.to_string());
@@ -10617,7 +10739,8 @@ else echo "did $2 $3"; fi"#;
             "by": "gate-1", "repeat": false })
         .to_string();
         let text = format!("{head}{reason}");
-        let run = format!("run chela tasks approve 4 --expect-request {D}?");
+        let run =
+            format!("run chela tasks approve 4 --expect-request {D} --expect-point dispatch?");
         let mut app = app_with(START);
         approve_asked(&mut app, &gate);
         let rows = viewport(&mut app, 60);
@@ -11131,7 +11254,7 @@ mod startup_tests {
     }
 
     /// T12: at 80 columns, idle, `/help` and `ctrl+j newline` stay for any model name, the
-    /// name itself gives way first; wider rows keep it. Busy keeps its own order.
+    /// name itself gives way first; wider rows keep it.
     #[test]
     fn the_model_name_gives_way_before_help_and_newline() {
         let _g = events::display_test_lock();
@@ -11154,9 +11277,10 @@ mod startup_tests {
             let wide = approval_card_tests::row_containing(&mut app, 140, "chela-tui");
             assert!(wide.contains(model) || model.len() > 30, "{model}: {wide}");
         }
+        // #606: busy, a wide row keeps both too; at 80 columns they give way before `/help`.
         app.live.model = "claude-opus-5-5".into();
         app.live.busy = true;
-        let busy = approval_card_tests::row_containing(&mut app, 80, "chela-tui");
+        let busy = approval_card_tests::row_containing(&mut app, 140, "chela-tui");
         assert!(
             busy.contains("claude-opus-5-5") && busy.contains("live"),
             "{busy}"
