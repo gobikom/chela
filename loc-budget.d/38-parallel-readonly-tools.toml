@@ -7,9 +7,9 @@
 # MAX_PARALLEL_READS, run_capped (capped scoped threads, one catch_unwind per read), read_batch
 # (O(n) repeat set, budget cut and display built on the worker, complete output dropped there),
 # display_for and finish_call (shared with execute). Measured with scripts/loc-gate.sh on main
-# db4aa3c6 plus this change: chela-kernel 22494 to 22645, chela-context 13591 to 13612,
+# db4aa3c6 plus this change: chela-kernel 22494 to 22645, chela-context 13585 to 13612 (base cap 13591),
 # chela-tools 28012 to 28217.
 [budgets]
 chela-kernel = 151
-chela-context = 21
+chela-context = 27
 chela-tools = 205
