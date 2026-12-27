@@ -46,6 +46,13 @@ const MAX_STRING_LAUNCHERS: usize = 16;
 const MAX_FRAMES: u16 = 24;
 /// The most pipe-literal bytes the readers of one check lex: past it, refused unread.
 const MAX_LITERAL_BYTES: usize = 4 * MAX_SCAN_BYTES;
+/// chela#435: the one work authority. Every reading of a text or a command, nested or
+/// alternative (a git call's possible subcommands, the second reading, the lower-cased spelling,
+/// text on stdin), pays for its bytes from this one budget of the whole check ([`spend`]). Per
+/// level it would be spent again at each: readings multiply with the depth.
+const MAX_WORK: usize = 80 * MAX_SCAN_BYTES;
+/// What one reading costs besides its bytes.
+const WORK_STEP: usize = 64;
 
 const GH_TOKEN: &str = "gh-token";
 const GIT_CREDENTIAL: &str = "git-credential";
@@ -76,6 +83,8 @@ thread_local! {
     static SSH_READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The nested [`Frame`]s held now (see [`MAX_FRAMES`]).
     static FRAMES: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+    /// The work done in this check (see [`MAX_WORK`]).
+    static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// A table launcher has a multi-byte option letter: main's frozen reader slices inside it
     /// and panics, so such a command is refused before that reader runs (chela#435).
     static WIDE_OPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -92,6 +101,33 @@ fn second_reading() -> bool {
     let (second, _) = READING.get();
     READING.set((second, true));
     second
+}
+
+/// Pays for a reading of `bytes`. Past [`MAX_WORK`] every further reading fails, and the check
+/// refuses whatever else it found ([`read_once`]).
+fn spend(bytes: usize) -> Result<(), LexError> {
+    WORK.set(WORK.get().saturating_add(bytes + WORK_STEP));
+    if WORK.get() > MAX_WORK {
+        return Err(LexError);
+    }
+    Ok(())
+}
+
+/// The work of the oldest frozen reader over a launcher's `args`, which it does after this one
+/// allowed the command: it reads the rest of the words again at each option, value and launcher,
+/// up to the first other word (the second, after an `ssh` host or a `flock` file).
+fn frozen_walk(args: &[String]) -> usize {
+    let (mut flag, mut others) = (false, 0);
+    let walked = args.iter().take_while(|a| {
+        let on = std::mem::replace(&mut flag, a.starts_with('-')) || flag;
+        let value = a.starts_with(|c: char| c.is_ascii_digit()) || shell_assignment(a).is_some();
+        others += usize::from(!(on || value || agent_launcher(shell_basename(a))));
+        others < 2
+    });
+    let walked = walked.count().saturating_mul(args.len());
+    // Splitting at `$IFS` copies every word once more, each time.
+    let split = args.iter().any(|a| a.contains("IFS"));
+    walked.saturating_mul(if split { 16 } else { 1 })
 }
 
 /// Whether `word` is `NAME=VALUE`, or `NAME+=VALUE` (in the [`second_reading`]).
@@ -241,6 +277,7 @@ fn lex(c: &[char], depth: u8) -> Result<Vec<Cmd>, LexError> {
 /// [`lex`], plus whether the script's own stdin reaches a command that reads the files it names.
 fn lex_stdin(c: &[char], depth: u8) -> Result<(Vec<Cmd>, bool), LexError> {
     let _frame = Frame::enter()?;
+    spend(c.len())?;
     if depth > MAX_DEPTH {
         return Err(LexError);
     }
@@ -3016,6 +3053,10 @@ fn classify(
     in_launcher: Option<bool>,
 ) -> Result<Option<&'static str>, LexError> {
     let _frame = Frame::enter()?;
+    // A word is copied several times over, however short it is.
+    let words = cmd.words.iter().map(|w| w.len() + 16).sum::<usize>();
+    let texts = cmd.stdin.iter().chain(&cmd.herestrings);
+    spend(words + texts.map(String::len).sum::<usize>())?;
     if let Some(words) = ifs_split(&cmd.words) {
         // The split never holds `$IFS` again; were it to, refused rather than split again.
         if ifs_split(&words).is_some() {
@@ -3188,6 +3229,7 @@ fn classify(
             i += 1;
         }
     } else if in_launcher.is_none() && launcher {
+        spend(frozen_walk(args))?;
         if let Some(class) = classify_launcher(base, args, cmd, depth)? {
             return Ok(Some(class));
         }
@@ -3437,9 +3479,18 @@ fn lower_case(command: &str) -> String {
     out
 }
 
-/// This policy's own class for `command` (the floor is applied by the caller): of main's
-/// reading, else of the [`second_reading`] when a word asked for one.
+/// This policy's own class for `command` (the floor is applied by the caller).
 fn head_class(command: &str) -> Option<&'static str> {
+    WORK.set(0);
+    // chela#435: a case-insensitive file system (macOS) runs `ENV` and opens
+    // `~/.GIT-CREDENTIALS`, so the lower-cased spelling is read too; either refuses.
+    let lower = lower_case(command);
+    spelling_class(command).or_else(|| (lower != command).then(|| spelling_class(&lower))?)
+}
+
+/// The class of one spelling: of main's reading, else of the [`second_reading`] when a word
+/// asked for one.
+fn spelling_class(command: &str) -> Option<&'static str> {
     READING.set((false, false));
     read_once(command).or_else(|| {
         let (_, asked) = READING.replace((true, false));
@@ -3461,7 +3512,7 @@ fn read_once(command: &str) -> Option<&'static str> {
     // git diff --cached`), in any order and at any depth of the one command.
     class
         .or((GIT_STEPS.get() == (true, true)).then_some(CREDENTIAL_FILE))
-        .or(WIDE_OPTION.get().then_some(UNPARSABLE))
+        .or((WIDE_OPTION.get() || WORK.get() > MAX_WORK).then_some(UNPARSABLE))
 }
 
 fn reason(class: &str) -> &'static str {
@@ -3538,10 +3589,7 @@ impl CredentialCommandPolicy {
             // The one `.gitignore` shape: main's floor alone decides it.
             None
         } else {
-            // chela#435: a case-insensitive file system (macOS) runs `ENV` and opens
-            // `~/.GIT-CREDENTIALS`, so the lower-cased spelling is read too; either refuses.
-            let lower = lower_case(command);
-            head_class(command).or_else(|| (lower != command).then(|| head_class(&lower))?)
+            head_class(command)
         };
         match class {
             // chela#435: the frozen copy of main's reader is the floor, run whole on every
@@ -8471,5 +8519,131 @@ mod tests {
         }
         // The command's own options are not the launcher's.
         allowed(&[&format!("sudo cc {}x.c", "-Ia ".repeat(200))]);
+    }
+
+    /// The class of `command` and the work its check was charged for.
+    fn work(command: &str) -> (Option<String>, usize) {
+        let class = class(command);
+        (class, WORK.get())
+    }
+
+    /// Past the budget nothing more is read, so the count stops just above it; and the command is
+    /// refused.
+    fn assert_bounded(what: &str, command: &str) {
+        let (class, work) = work(command);
+        assert!(work <= MAX_WORK + MAX_WORK / 4, "{what}: work {work}");
+        assert!(work <= MAX_WORK || class.is_some(), "{what}: allowed");
+    }
+
+    fn quoted(text: &str) -> String {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+
+    /// `wraps` in turn around as many `ls;` as fit in `size` bytes.
+    fn nest(size: usize, wraps: &[&dyn Fn(&str) -> String]) -> String {
+        let mut fill = size;
+        loop {
+            let core = "ls;".repeat(fill / 3 + 1);
+            let command = wraps.iter().fold(core, |text, wrap| wrap(&text));
+            if command.len() <= size {
+                return command;
+            }
+            assert!(fill > 3, "the wrappers alone are over {size} bytes");
+            fill = fill * 9 / 10;
+        }
+    }
+
+    /// chela#435: a git call has up to 8 possible subcommands, each read over the same nested
+    /// text. The work is one budget of the check, so four levels cost no more than one.
+    #[test]
+    fn r435_nested_git_candidates_share_one_budget() {
+        for size in [10_000, 40_000] {
+            for candidates in [2, 5, 8] {
+                let places = "--x rebase ".repeat(candidates - 1);
+                let wrap: &dyn Fn(&str) -> String =
+                    &|text| format!("git {places}-x {}", quoted(text));
+                let command = nest(size, &[wrap; 4]);
+                let what = format!("{candidates} candidates, {size} bytes");
+                assert_bounded(&what, &command);
+                // Two places stay far below; five are past the budget: refused.
+                let class = class(&command);
+                let expected = (candidates > 2).then_some(UNPARSABLE);
+                assert_eq!(class.as_deref(), expected, "{what}");
+            }
+        }
+    }
+
+    /// The families of this change nested in each other, in every rotation.
+    #[test]
+    fn r435_nested_families_share_one_budget() {
+        let families: [&dyn Fn(&str) -> String; 8] = [
+            &|t| format!("git --x rebase --x rebase -x {}", quoted(t)),
+            &|t| format!("xcrun A+=1 sh -c {}", quoted(t)),
+            &|t| format!("PAGER={} git log", quoted(t)),
+            &|t| format!("{{ sh; Sh; }} <<E\n{t}\nE\n"),
+            &|t| format!("git --x submodule foreach {}", quoted(t)),
+            &|t| format!("env a.b=c sh -c {} <<< ls", quoted(t)),
+            &|t| format!("xargs -I@ sh -c @ <<E\n{t}\nE\n"),
+            &|t| format!("git --x config --x config core.pager {}", quoted(t)),
+        ];
+        for first in 0..families.len() {
+            let mut wraps = families;
+            wraps.rotate_left(first);
+            for (size, depth) in [(10_000, 4), (40_000, 2)] {
+                let what = format!("family {first}, depth {depth}, {size} bytes");
+                assert_bounded(&what, &nest(size, &wraps[..depth]));
+            }
+        }
+    }
+
+    /// The second reading and the lower-cased spelling pay from the same budget.
+    #[test]
+    fn r435_every_reading_of_a_check_is_counted() {
+        let once = work("ls x; ls y").1;
+        assert!(once > 0);
+        assert_eq!(work("LS x; ls y").1, 2 * once);
+        let plain = work("A=1 ls x").1;
+        let (class, both) = work("A+=1 ls x");
+        assert_eq!(class, None);
+        assert!(both > 2 * plain, "{both} {plain}");
+        // Text that is no word of a command is paid for by the reader of the text.
+        let comment = format!("ls x; ls y # {}", "a".repeat(1_000));
+        assert!(work(&comment).1 > once + 1_000);
+        // A new check starts at nothing.
+        assert_eq!(work("ls x; ls y").1, once);
+    }
+
+    #[test]
+    fn r435_everyday_commands_stay_far_below_the_budget() {
+        let largest = GIT_EVERYDAY.iter().map(|c| (work(c).1, c)).max().unwrap();
+        println!("largest everyday work: {largest:?} of {MAX_WORK}");
+        assert!(largest.0 < MAX_WORK / 100, "{largest:?}");
+    }
+
+    /// The oldest frozen reader reads a launcher's words again at each option and value.
+    #[test]
+    fn r435_the_frozen_walk_is_paid_for() {
+        let words = |text: &str| text.split(' ').map(String::from).collect::<Vec<_>>();
+        for (args, walked) in [
+            ("rm a b c", 1),
+            ("-x ls -y ls a b c", 5),
+            ("-x 1 A=1 nice ls a b", 5),
+            ("h -x ls a b", 3),
+        ] {
+            let args = words(args);
+            assert_eq!(frozen_walk(&args), walked * args.len(), "{args:?}");
+        }
+        assert_eq!(frozen_walk(&words("A=$IFS ls")), 2 * 2 * 16);
+        denied(
+            UNPARSABLE,
+            &[
+                &format!("xargs {}a", "A=1 ".repeat(8_000)),
+                &format!("xargs {}a", "A=$IFS ".repeat(2_000)),
+            ],
+        );
+        allowed(&[
+            &format!("sudo rm {}", "src/a/file.rs ".repeat(4_000)),
+            &format!("xargs {}a", "A=1 ".repeat(1_000)),
+        ]);
     }
 }
