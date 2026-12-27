@@ -1,0 +1,7 @@
+# chela#266 (loc_bump): chela supervisor run gains --mail-to, which chela orchestrate already has. The flag is parsed by the
+# same validator, and a loop hook checks the addressee before any lease and calls the shared MailBridge after a completion
+# commits. A refused mail is one stderr line. The fence, the read cap and the text cap stay in one place, in the mailbox
+# and the bridge. The hook runs inside the supervisor loop on its ledger, so it cannot move to an MCP server.
+# Measured with scripts/loc-gate.sh on main a9e8a66c plus this change: chela 29613 to 29660, total 143256 to 143303.
+[budgets]
+chela = 47
