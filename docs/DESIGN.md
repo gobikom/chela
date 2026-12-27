@@ -956,8 +956,13 @@ resume(session_id) -> session                           # reattach from SQLite s
     `queue_full`, `not_delivered`, `no_turn_running`, `unsupported_in_this_phase`,
     `no_human_channel` (P1b: `user_shell`, `plan_decision` and `approval_answer`, and with P1c
     `read_file`, `share` and `external_edit`, carry the user's authority and are refused unless the kernel started with `--approval-channel`,
-    which requires framed input, makes the kernel non-dumpable and refuses to start unless
-    `kernel.yama.ptrace_scope` ≥ 1), `unknown_request`, `action_mismatch` and `invalid_transition` (below), and `not_permitted` (chela#51: a `set_model` frame on a session started without `--approval-channel`);
+    which requires framed input and a protected kernel process, or refuses to start: on Linux it
+    makes the kernel non-dumpable and needs `kernel.yama.ptrace_scope` ≥ 1; on macOS (chela#609)
+    the running chela must be signed with hardened runtime and no entitlements, with a valid,
+    never-debugged signature (`csops` on itself, before any thread, child or key), and it then
+    sets `PT_DENY_ATTACH` and a zero core limit; `chela doctor --json` reports
+    `approval_channel {available, reason}`. Binary replacement, SIP off and root are outside
+    it, and under `--policy allow-all` the channel is not a security boundary), `unknown_request`, `action_mismatch` and `invalid_transition` (below), and `not_permitted` (chela#51: a `set_model` frame on a session started without `--approval-channel`);
     **interactive approval** (P1b, `--approval-channel` only): when the tier rule's
     `require_approval` is the only thing between a tool call and running it, the kernel emits
     `approval_request {id, tool, action, action_hash, tier, rule, reason, session_scope, action_display?, reason_display?, hidden_parts?}` (the optional `*_display` fields are masked copies for the operator-visible prompt, with `hidden_parts` counting what they hide; `action` and `action_hash` stay as hashed; one channel for the direct tool loop, skill bash steps and the `agent/` bridge) and waits (bounded:
@@ -983,7 +988,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     operator's `tool_tiers` names no command tool (`bash`, `monitor_start`), those tools default
     to `require_approval`, so a UI gets an `approval_request` without configuring a tier; an
     explicit tier on either (`auto_allow`, `forbidden`, `require_approval`) wins, and without
-    the flag nothing changes. This only adds an Ask: when credentials are on disk and no
+    the flag nothing changes. `--approval-commands auto` (chela#609; default `ask`, refused
+    without the channel) leaves out this default tier only: explicit tiers and every deny stay,
+    and the set frozen for sub-agents still names the command tools, so a child is refused them
+    as under `ask`. This only adds an Ask: when credentials are on disk and no
     `--sandbox` confinement is active, headless denies `bash` terminally (chela#24) and that
     deny is never turned into a request. chela says so once at startup as
     `error {code: "bash_unavailable", fatal: false}` (held after `process_start` like

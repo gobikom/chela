@@ -22,6 +22,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[allow(dead_code)]
+mod common;
+
 use chela_transport::session_spool::input::{parse_auth_init_line, sign_frame, SessionKey};
 use serde_json::{json, Value};
 
@@ -712,7 +715,7 @@ impl Session {
         std::fs::write(root.join("chela-home/config.json"), config).expect("config");
         let bodies = Arc::default();
         let url = mock_provider_with(first(&root), Arc::clone(&bodies));
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+        let mut cmd = Command::new(common::chela_bin(approval_channel));
         cmd.args(["--interactive", "--input-format", "stream-json"]);
         let root_str = root.to_str().expect("utf8 root");
         cmd.args(extra_args.iter().map(|a| a.replace("{root}", root_str)));
@@ -1003,8 +1006,7 @@ fn answer(request: &Value, id: &str, decision: &str) -> Value {
 
 /// Verified by: a forged answer (signed with another key) and a mismatched one
 /// (wrong action_hash) act on nothing; the signed, matching allow runs the call once.
-// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn only_a_signed_matching_answer_approves_and_the_call_runs_once() {
     let mut session = Session::start("allow", "echo approved-ran >> {root}/ran.log", true);
@@ -1156,8 +1158,7 @@ fn an_event_read_past_by_one_wait_is_returned_to_the_next() {
 }
 
 /// A denied call never runs, and its result says so.
-// Linux-only (chela#1008): uses --approval-channel, which is refused off Linux (needs Yama + PR_SET_DUMPABLE).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_denied_call_never_runs() {
     let mut session = Session::start("deny", "touch {root}/ran.marker", true);
@@ -2222,7 +2223,7 @@ fn a_reattach_mid_execution_rebuilds_the_plan_and_takes_new_epoch_decisions() {
 /// The kernel's `--cwd` for a session started with tag `tag`: the `ws` dir inside its
 /// scratch root, i.e. a workspace that does NOT contain the scratch HOME (so the
 /// `--sandbox` preset really confines, instead of downgrading on a secret inside it).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ws_of(tag: &str) -> String {
     std::env::temp_dir()
         .join(format!("chela-651-e2e-{tag}-{}/ws", std::process::id()))
@@ -2233,8 +2234,7 @@ fn ws_of(tag: &str) -> String {
 
 /// K3 (AC1/B4): `--approval-channel`, no `tool_tiers`, confinement on (credentials present
 /// via the env key) → bash asks; an `allow` runs it exactly once.
-// Linux-only (chela#1008): --approval-channel and --sandbox need Linux.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn confined_bash_without_tool_tiers_asks_and_allow_runs_it() {
     let ws = ws_of("k3ask");
@@ -2561,7 +2561,7 @@ fn t1202_child_flag_denies_bash_e2e() {
 /// chela#1202 B13: an ATTENDED parent spawns a child whose definition allows bash. The child
 /// cannot run it (the parent would have asked a human), the parent is never asked on the
 /// child's behalf, and the model in the child is told no human is attached.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn t1202_attended_parent_child_cannot_run_bash_e2e() {
     let ws = ws_of("k1202a");
@@ -2624,7 +2624,7 @@ fn t1202_attended_parent_child_cannot_run_bash_e2e() {
 
 /// A session on the default model (`claude-opus-5`) whose mock answers every request
 /// with plain text, started with the human channel.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn model_session(tag: &str, env: &[(&str, &str)]) -> Session {
     Session::start_env(tag, |_| text_sse(), true, env)
 }
@@ -2678,8 +2678,7 @@ fn set_model_without_the_channel_is_not_permitted() {
 /// A same-provider switch applies to the NEXT prompt: request 1 names A, request 2
 /// names B and still carries turn 1's text (history kept); the audit `model_switch`
 /// precedes the result, and the result follows turn 1's `turn_end`.
-// Linux-only (chela#1008): uses --approval-channel.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn set_model_same_provider_applies_to_next_prompt() {
     let mut session = model_session("sm-same", &[]);
@@ -2984,4 +2983,259 @@ fn set_model_build_failed_never_echoes_the_requested_name() {
 #[allow(dead_code)]
 mod exec_support {
     include!("../../../test-support/write_executable.rs");
+}
+
+// ---- chela#609: `--approval-commands` -----------------------------------------------
+
+/// Runs one confined bash call with `--approval-commands <mode>` to `turn_end`, approving
+/// whatever is asked. Returns the events and whether the command ran.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn commands_run(tag: &str, mode: &str, command: &str, config: &str) -> (Vec<Value>, bool) {
+    let ws = ws_of(tag);
+    let mut session = Session::start_full(
+        tag,
+        |_| bash_call_sse(command),
+        true,
+        &[],
+        &[
+            "--policy",
+            "allow-all",
+            "--approval-commands",
+            mode,
+            "--sandbox",
+            "workspace-write",
+            "--cwd",
+            &ws,
+        ],
+        config,
+    );
+    session.send(json!({"type": "prompt", "id": "p1", "text": "run it"}));
+    let next = session.wait_for("approval_request or tool_result", |e| {
+        e["type"] == "approval_request" || e["type"] == "tool_result"
+    });
+    if next["type"] == "approval_request" {
+        session.send(answer(&next, "a1", "allow"));
+    }
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let (mut events, _, root) = session.finish();
+    events.push(next);
+    let ran = Path::new(&ws).join("ran.log").exists();
+    let _ = std::fs::remove_dir_all(root);
+    (events, ran)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn asked(events: &[Value]) -> bool {
+    events.iter().any(|e| e["type"] == "approval_request")
+}
+
+/// `ask` (the default) asks; `auto` runs the same command unasked; an explicit
+/// `tool_tiers` entry still asks under `auto`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn approval_commands_auto_skips_only_the_default_ask() {
+    let run = "echo ran >> ran.log";
+    let (events, ran) = commands_run("c609ask", "ask", run, "{}");
+    assert!(asked(&events) && ran, "{events:#?}");
+    let (events, ran) = commands_run("c609auto", "auto", run, "{}");
+    assert!(!asked(&events) && ran, "{events:#?}");
+    let tiers = r#"{"tool_tiers":{"bash":"require_approval"}}"#;
+    let (events, ran) = commands_run("c609tier", "auto", run, tiers);
+    assert!(asked(&events) && ran, "{events:#?}");
+}
+
+/// `--policy allow-all` with `auto` asks nothing, and git safety and the credential-command
+/// rule still refuse.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn approval_commands_auto_keeps_the_other_denials() {
+    for (tag, command, rule) in [
+        (
+            "c609git",
+            "echo ran >> ran.log; git push origin main",
+            "git-safety",
+        ),
+        (
+            "c609cred",
+            "echo ran >> ran.log; gh auth token",
+            "credential-command",
+        ),
+    ] {
+        let (events, ran) = commands_run(tag, "auto", command, "{}");
+        assert!(!asked(&events) && !ran, "{command}: {events:#?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "policy_block" && e.to_string().contains(rule)),
+            "{command}: no {rule} block in {events:#?}"
+        );
+    }
+}
+
+/// `auto` does not reach sub-agents: the frozen parent set still names the command tools, and
+/// a child has no human to ask, so its bash is refused as under `ask` (never looser).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn approval_commands_auto_does_not_loosen_a_sub_agent() {
+    let tag = "c609sub";
+    let ws = ws_of(tag);
+    let spawn = tool_call_sse(
+        "agent",
+        &json!({"subagent_type": "rev", "description": "run", "prompt": "run it"}),
+    );
+    let first = format!(
+        "\u{1f}{spawn}\u{1f}{}",
+        bash_call_sse("echo ran >> ran.log")
+    );
+    let mut session = Session::start_full(
+        tag,
+        move |root| {
+            for base in [root.to_path_buf(), root.join("ws")] {
+                let agents = base.join(".claude/agents");
+                std::fs::create_dir_all(&agents).expect("agents dir");
+                std::fs::write(
+                    agents.join("rev.md"),
+                    "---\nname: rev\ndescription: runs shell\ntools: Bash\nmodel: sonnet\n---\nYou run commands.",
+                )
+                .expect("definition");
+            }
+            first.clone()
+        },
+        true,
+        &[],
+        &[
+            "--policy",
+            "allow-all",
+            "--approval-commands",
+            "auto",
+            "--sandbox",
+            "workspace-write",
+            "--cwd",
+            &ws,
+        ],
+        "{}",
+    );
+    session.send(json!({"type": "prompt", "id": "p1", "text": "delegate"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let bodies = session.bodies.lock().expect("bodies").clone();
+    let (events, _, root) = session.finish();
+    assert!(!asked(&events), "{tag}: {events:#?}");
+    assert!(
+        !Path::new(&ws).join("ran.log").exists(),
+        "the child ran bash: {events:#?}"
+    );
+    assert!(
+        bodies.iter().any(|b| b.contains("no human is attached")),
+        "the child's model was not told why: {bodies:#?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `--policy allow-all` with `auto`: `set_model` still switches.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn approval_commands_auto_keeps_set_model() {
+    let mut session = Session::start_full(
+        "c609sm",
+        |_| text_sse(),
+        true,
+        &[],
+        &["--policy", "allow-all", "--approval-commands", "auto"],
+        "{}",
+    );
+    set_model(&mut session, "s1", "claude-sonnet-5");
+    assert_eq!(session.ack("s1")["status"], "accepted");
+    assert_eq!(switch_result(&mut session, "s1")["code"], "switched");
+    let (_, _, root) = session.finish();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// ---- chela#609: what macOS offers the channel to ------------------------------------
+
+/// Runs `binary` with a temporary `CHELA_HOME`, sending only the `auth_init` line.
+#[cfg(target_os = "macos")]
+fn run_once(binary: &Path, root: &Path, args: &[&str]) -> std::process::Output {
+    let mut child = Command::new(binary)
+        .args(args)
+        .current_dir(root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root)
+        .env("CHELA_HOME", root)
+        .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn chela");
+    let mut stdin = child.stdin.take().expect("stdin");
+    // A refused start may exit before reading it.
+    let _ = writeln!(stdin, r#"{{"type":"auth_init","key":"{KEY_B64}"}}"#);
+    drop(stdin);
+    child.wait_with_output().expect("run chela")
+}
+
+/// The unsigned build, and a hardened build that carries an entitlement, refuse the channel;
+/// the signed one does not. Without the channel the unsigned build starts as before.
+/// `doctor --json` reports the same answer.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_offers_the_channel_only_to_a_hardened_build_without_entitlements() {
+    let root = std::env::temp_dir().join(format!("chela-609-sign-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("root");
+    let plain = common::chela_bin(false);
+    let signed = common::chela_bin(true);
+    let entitled = root.join("chela");
+    std::fs::copy(&plain, &entitled).expect("copy");
+    let plist = root.join("e.plist");
+    // A harmless entitlement: any entitlements at all are refused.
+    std::fs::write(
+        &plist,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+         <key>com.apple.security.cs.allow-jit</key><true/></dict></plist>",
+    )
+    .expect("plist");
+    let status = Command::new("codesign")
+        .args(["-f", "-s", "-", "-o", "runtime", "--entitlements"])
+        .arg(&plist)
+        .arg(&entitled)
+        .status()
+        .expect("codesign");
+    assert!(status.success());
+
+    let session = ["--interactive", "--input-format", "stream-json"];
+    let channel = [
+        "--interactive",
+        "--input-format",
+        "stream-json",
+        "--approval-channel",
+    ];
+    for (binary, why) in [
+        (&plain, "not signed with hardened runtime"),
+        (&entitled, "signed with entitlements"),
+    ] {
+        let out = run_once(binary, &root, &channel);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(10), "{stdout}");
+        assert!(stdout.contains(why), "{stdout}");
+        assert!(!stdout.contains("process_start"), "no session may start");
+        let out = run_once(binary, &root, &["doctor", "--json"]);
+        let report: Value = serde_json::from_slice(&out.stdout).expect("doctor json");
+        assert_eq!(report["approval_channel"]["available"], false, "{report}");
+    }
+    // The same start without the channel works on the unsigned build.
+    let out = run_once(&plain, &root, &session);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("process_start"), "{stdout}");
+    let out = run_once(&signed, &root, &["doctor", "--json"]);
+    let report: Value = serde_json::from_slice(&out.stdout).expect("doctor json");
+    assert_eq!(report["approval_channel"]["available"], true, "{report}");
+    assert_eq!(
+        report["approval_channel"]["reason"],
+        Value::Null,
+        "{report}"
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

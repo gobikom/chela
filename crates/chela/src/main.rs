@@ -211,10 +211,17 @@ OPTIONS:
         --approval-channel    With --input-format stream-json: a human answers on this
                           authenticated channel (user_shell, plan_decision and
                           approval_answer frames are refused without it). The kernel
-                          makes itself non-dumpable and refuses to start unless
-                          kernel.yama.ptrace_scope is at least 1. It also offers the
+                          makes itself non-dumpable and, on Linux, refuses to start
+                          unless kernel.yama.ptrace_scope is at least 1. It also offers the
                           advisory propose_plan tool: skip, cancel and decline never
                           block a tool, and plan approval is not a permission boundary.
+                          macOS: chela must be signed with hardened runtime
+                          (scripts/sign-macos.sh) instead. With --policy allow-all a
+                          command has your full access, so the channel is not a
+                          security boundary.
+        --approval-commands <ask|auto>  With --approval-channel. ask (default): each
+                          command waits for approval. auto: commands run unasked unless
+                          tool_tiers in the config says otherwise; every refusal stays.
         --attach <dir>        Rejoin a session dir: replay events.ndjson then follow it
                           live; stdin lines (already-signed frames) are appended
                           verbatim to the input spool.
@@ -556,7 +563,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 }
             }
         }
-        Ok(Cli::Doctor) => status_exit(run_doctor()),
+        Ok(Cli::Doctor { json }) => status_exit(run_doctor(json)),
         Ok(Cli::Version) => {
             chela_transport::fprintln!("chela {}", chela_policy::BUILD_VERSION);
             ProcessExitCode::SUCCESS
@@ -1066,6 +1073,8 @@ struct CommonOptions {
     /// chela#651 P1b: `--approval-channel` — a human answers on the framed,
     /// authenticated channel. Requires framed input; hardened at startup.
     approval_channel: bool,
+    /// chela#609: `--approval-commands auto` — no default `require_approval` for command tools.
+    approval_commands_auto: bool,
     /// chela#1011 UX5b: append the intent-line nudge to the system prompt. Set only for
     /// plain-line `--interactive` text sessions (see `intent_nudge`); `false` everywhere else.
     intent_nudge: bool,
@@ -1165,7 +1174,9 @@ enum Cli {
     /// chela#424: `chela help [topic]`.
     HelpTopic(Option<String>),
     /// chela#425: `chela doctor`, a read-only setup check.
-    Doctor,
+    Doctor {
+        json: bool,
+    },
     Version,
     Login,
     LoginCodex,
@@ -1326,8 +1337,9 @@ impl Cli {
         }
         if args[0] == "doctor" {
             return match &args[1..] {
-                [] => Ok(Self::Doctor),
-                _ => Err("supported: `doctor`".into()),
+                [] => Ok(Self::Doctor { json: false }),
+                [flag] if flag == "--json" => Ok(Self::Doctor { json: true }),
+                _ => Err("supported: `doctor [--json]`".into()),
             };
         }
         if args[0] == "models" {
@@ -1440,6 +1452,7 @@ impl Cli {
         let mut session_dir: Option<std::path::PathBuf> = None;
         let mut detach = false;
         let mut approval_channel = false;
+        let mut approval_commands = None;
         let mut approval_parent_tools: Option<std::collections::BTreeSet<String>> = None;
         let mut proactive = false;
         let mut wall = None;
@@ -1723,6 +1736,18 @@ impl Cli {
                 "--approval-channel" => {
                     approval_channel = true;
                     index += 1;
+                }
+                "--approval-commands" => {
+                    approval_commands = Some(match value("--approval-commands")?.as_str() {
+                        "ask" => false,
+                        "auto" => true,
+                        other => {
+                            return Err(format!(
+                                "--approval-commands must be ask or auto, got {other:?}"
+                            ))
+                        }
+                    });
+                    index += 2;
                 }
                 "--no-user-instructions" => {
                     no_user_instructions = true;
@@ -2218,6 +2243,9 @@ impl Cli {
         if input_format.is_some() && !interactive {
             return Err("--input-format requires --interactive".to_string());
         }
+        if approval_commands.is_some() && !approval_channel {
+            return Err("--approval-commands needs --approval-channel".to_string());
+        }
         if approval_channel && approval_parent_tools.is_some() {
             return Err(
                 "--approval-parent-tools is internal and cannot be combined with --approval-channel"
@@ -2298,6 +2326,7 @@ impl Cli {
                 session_dir,
                 detach,
                 approval_channel,
+                approval_commands_auto: approval_commands == Some(true),
                 approval_parent_tools: approval_parent_tools.clone(),
                 proactive,
                 proactive_limits,
@@ -2874,7 +2903,7 @@ fn provider_auth_rows() -> Vec<AuthRow> {
 /// `models`, and like `auth status` minus its `claude_code` row (that one runs the `claude` CLI,
 /// which doctor does not): no file written, no network, no credential refreshed. The
 /// config error text and every credential value stay out of the report.
-fn run_doctor() -> i32 {
+fn run_doctor(json: bool) -> i32 {
     let rows = provider_auth_rows();
     let rows: Vec<_> = rows
         .iter()
@@ -2910,6 +2939,24 @@ fn run_doctor() -> i32 {
         provider,
         terminal_ux::sibling_tui().is_some(),
     );
+    if json {
+        // chela#609: how a client learns, before it starts a session, whether this binary
+        // can offer the channel. The exit code means what it means without `--json`.
+        #[cfg(unix)]
+        let refused = session_mode::approval_channel_available().err();
+        #[cfg(not(unix))]
+        let refused = Some("--approval-channel needs Linux or macOS".to_string());
+        let written = write_status_json(&serde_json::json!({
+            "version": chela_policy::BUILD_VERSION,
+            "ready": ready,
+            "approval_channel": {"available": refused.is_none(), "reason": refused},
+        }));
+        return if written == 0 {
+            i32::from(!ready)
+        } else {
+            written
+        };
+    }
     chela_transport::fprint!("{text}");
     i32::from(!ready)
 }
@@ -6698,7 +6745,7 @@ fn build_runtime_with_emitter(
     // Share the same approval layer between direct and agent/ bridge paths.
     let approval_tiers = approval_tiers_for(
         options.approval_parent_tools.as_ref(),
-        options.approval_channel,
+        options.approval_channel && !options.approval_commands_auto,
         config.tool_tiers(),
     );
     // One builder for the direct path and the agent/ bridge, so `forced` cannot drift apart.
@@ -8515,7 +8562,7 @@ fn instruction_scope(hermetic: bool, no_user: bool) -> chela_kernel::Instruction
 /// `chela -p` with no flags (no parsing, no registry lookup).
 #[rustfmt::skip] // one line: chela crate LOC budget
 fn supervisor_default_options() -> CommonOptions {
-    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, continue_id: None, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, intent_nudge: false, approval_parent_tools: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false, include_tool_progress: false, sandbox_default: Default::default() }
+    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, continue_id: None, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, approval_commands_auto: false, intent_nudge: false, approval_parent_tools: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false, include_tool_progress: false, sandbox_default: Default::default() }
 }
 
 /// chela#1202: the one-shot → common options conversion, its own function so a test can pin that
@@ -8556,6 +8603,7 @@ fn one_shot_common(
         session_dir: None,
         detach: false,
         approval_channel: false,
+        approval_commands_auto: false,
         intent_nudge: false,
         approval_parent_tools: options.approval_parent_tools,
         proactive: has_lifetime,
@@ -21563,6 +21611,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
                 proactive: false,
@@ -21613,6 +21662,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
                 proactive: false,
@@ -21676,6 +21726,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
                 proactive: false,
@@ -24543,6 +24594,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
                 proactive: false,
