@@ -2406,7 +2406,7 @@ mod tests {
         assert!(!Path::new(&relative).is_absolute());
         let empty = root.join("project");
         fs::create_dir_all(&empty).unwrap();
-        let mut load = |home: &str| {
+        let load = |home: &str| {
             std::env::set_var("CHELA_HOME", home);
             super::load_prompt_with("p157", "default", Some(&empty), &mut |_| {})
         };
