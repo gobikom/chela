@@ -209,9 +209,9 @@ impl MailboxSender {
 /// OS string. Only a missing store reads as the parent being unreachable.
 ///
 /// Both matches are exhaustive (chela#162 144.L2): a new `MailError` variant or store kind
-/// must be routed here. `Clock` (either layer) is transient, so [`MailboxSender::fault`]
-/// answers it with the retry hint before this runs; it keeps its own text all the same.
-/// `Locked` is reachable: a busy `Open` or `WalSwitch` is not transient.
+/// must be routed here. `Clock` (either layer) and `Locked` (a busy open or WAL switch too,
+/// chela#162) are transient, so [`MailboxSender::fault`] answers them with the retry hint before
+/// this runs; they keep their own text all the same.
 fn permanent_fault_text(e: &MailError) -> &'static str {
     use chela_context::store::StoreErrorKind as K;
     let kind = match e {
@@ -555,8 +555,8 @@ mod tests {
     /// chela#162 items 144.5e / 144.L2: both matches name every `MailError` variant (no
     /// wildcard, so a new variant must be routed); a rule that is not a store fault reads as
     /// the generic write failure if it reaches `fault`, and only the four model rules reach
-    /// the model. `Clock` never reaches the per-kind text through `fault` (it is transient),
-    /// while `Locked` does: a busy `Open` or WAL switch is not transient.
+    /// the model. Neither `Clock` nor `Locked` reaches the per-kind text through `fault`: both
+    /// are transient, a busy `Open` or WAL switch included, and answer with the retry hint.
     #[test]
     fn non_store_errors_take_the_generic_text_and_only_model_rules_reach_the_model() {
         let dir = tempfile::tempdir().unwrap();
@@ -589,7 +589,7 @@ mod tests {
             },
         ] {
             let text = s.fault(&MailError::Store(e), true).to_string();
-            assert_eq!(text, "msg_send: the mailbox store is locked");
+            assert_eq!(text, TRANSIENT);
         }
         assert!(model_error(&MailError::InvalidMessage("body")).is_some());
         assert!(model_error(&MailError::RateLimited { retry_after_ms: 1 }).is_some());

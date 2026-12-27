@@ -251,8 +251,22 @@ pub enum Selected {
     Refused(String),
 }
 
-/// Where [`SessionStore::default_path`] points when `CHELA_HOME` is refused (chela#157).
-pub const REFUSED_HOME: &str = "/dev/null/chela-home-refused";
+/// Where [`SessionStore::default_path`] points when `CHELA_HOME` is refused (chela#157). The name
+/// says why, for a caller that prints the path itself.
+pub const REFUSED_HOME: &str = "/dev/null/CHELA_HOME-must-be-an-absolute-path";
+
+/// chela#157: why no store can be opened at `path` when it is under [`REFUSED_HOME`]; `None` for
+/// any other path. The user never typed that path, so a message shows this text instead.
+#[must_use]
+pub fn refused_home(path: &Path) -> Option<std::io::Error> {
+    path.starts_with(REFUSED_HOME).then(|| {
+        let why = "CHELA_HOME must be an absolute path";
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, why)
+    })
+}
+
+/// The most sessions [`SessionStore::list`] and [`list_sessions`] return.
+pub const SESSION_LIST_LIMIT: usize = 50;
 
 pub struct SessionStore {
     db: Connection,
@@ -417,12 +431,12 @@ impl SessionStore {
         ensure_private_parent(path)?;
         let db = Connection::open(path)?;
         init_db(&db)?;
-        let (sql, bind): (&str, Vec<String>) = if let Some(cwd) = cwd {
-            ("SELECT id, updated_at, model, cwd, status, task_count FROM sessions WHERE cwd=?1 ORDER BY updated_at DESC LIMIT 50", vec![cwd.to_string()])
+        let (scope, bind): (&str, Vec<String>) = if let Some(cwd) = cwd {
+            ("WHERE cwd=?1", vec![cwd.to_string()])
         } else {
-            ("SELECT id, updated_at, model, cwd, status, task_count FROM sessions ORDER BY updated_at DESC LIMIT 50", vec![])
+            ("", vec![])
         };
-        let mut stmt = db.prepare(sql)?;
+        let mut stmt = db.prepare(&format!("SELECT id, updated_at, model, cwd, status, task_count FROM sessions {scope} ORDER BY updated_at DESC LIMIT {SESSION_LIST_LIMIT}"))?;
         let rows = if bind.is_empty() {
             stmt.query_map([], row_to_summary)?
         } else {
@@ -1401,6 +1415,9 @@ fn process_is_alive(pid: i32) -> bool {
 /// SQLite's read does not create `-shm` beside the operator's database. No WAL bytes
 /// stays `immutable=1`.
 pub fn open_read_only(path: &Path) -> Result<ReadOnlyDb> {
+    if let Some(refused) = refused_home(path) {
+        return Err(refused.into());
+    }
     if wal_has_bytes(path) && !sidecar_exists(path, "-shm") {
         return open_wal_copy(path);
     }
@@ -1765,21 +1782,29 @@ pub fn search(
         .map_err(store)?;
     let mut rows = stmt
         .query_map(params![match_expr], |row| {
-            Ok(SessionHit {
+            let cwd = text_cell(row, 1)?;
+            let readable = cwd.is_some();
+            let hit = SessionHit {
                 session_id: row.get(0)?,
-                cwd: row.get(1)?,
+                cwd: cwd.unwrap_or_default(),
                 message_id: row.get(2)?,
                 turn_number: row.get(3)?,
                 created_at: row.get(4)?,
                 snippet: row.get(5)?,
                 dir_missing: false,
-            })
+            };
+            Ok((hit, readable))
         })
         .map_err(store)?;
     let mut hits = Vec::new();
     let mut skipped = SkippedHits::default();
     while let Some(row) = rows.next() {
-        let mut hit = row.map_err(|error| row_error(db, error))?;
+        let (mut hit, readable) = row.map_err(|error| row_error(db, error))?;
+        if !readable {
+            // chela#162: a stored cwd that is not UTF-8 text costs its own hit, not the search.
+            skipped.kinds.push(std::io::ErrorKind::InvalidData);
+            continue;
+        }
         hit.dir_missing = match cwd {
             Some(own) => match stored_dir(&hit.cwd, own) {
                 Ok(StoredDir::Same) => false,
@@ -1805,6 +1830,113 @@ pub fn search(
         }
     }
     Ok((hits, skipped))
+}
+
+/// A text cell, or `None` when it does not hold UTF-8 text.
+fn text_cell(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<String>> {
+    Ok(row.get_ref(index)?.as_str().ok().map(String::from))
+}
+
+/// One session of [`list_sessions`], as stored: nothing here is redacted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedSession {
+    pub id: String,
+    pub updated_at: String,
+    pub model: String,
+    pub cwd: String,
+    pub status: String,
+    /// `None` when the store holds no integer there.
+    pub task_count: Option<i64>,
+    /// As [`SessionHit::dir_missing`].
+    pub dir_missing: bool,
+    /// The first non-blank message the user wrote (never injected text), at most
+    /// [`FIRST_PROMPT_CHARS`] characters of it; `None` when there is none.
+    pub first_prompt: Option<String>,
+    /// `first_prompt` holds only the start of the message.
+    pub prompt_cut: bool,
+}
+
+/// How much of a first prompt [`list_sessions`] reads (chela#32).
+pub const FIRST_PROMPT_CHARS: usize = 64 * 1024;
+
+/// chela#32: the sessions of `cwd` (`None`: every directory), newest first, at most
+/// [`SESSION_LIST_LIMIT`], from a read-only handle. The scope and what is left out follow
+/// [`search`]: a gone directory is hidden and counted when scoped and marked when not; a stored
+/// cwd that cannot be read is skipped with its kind. [`SkippedHits::limit_reached`] is set only
+/// when a further session of this view exists; the two counts are then lower bounds.
+pub fn list_sessions(
+    db: &Connection,
+    cwd: Option<&CanonicalCwd>,
+) -> Result<(Vec<ListedSession>, SkippedHits)> {
+    let mut stmt = db.prepare(
+        "SELECT rowid, id, updated_at, model, cwd, status, task_count FROM sessions \
+         ORDER BY updated_at DESC, rowid DESC",
+    )?;
+    // A damaged `message_json` is no prompt; the CASE keeps the JSON functions off it.
+    let mut prompt = db.prepare(
+        "SELECT substr(plain_text, 1, ?2) FROM messages \
+         WHERE session_id=(SELECT id FROM sessions WHERE rowid=?1) \
+         AND CASE WHEN json_valid(message_json) THEN \
+           json_extract(message_json, '$.role')='user' \
+           AND json_extract(message_json, '$.origin') IS NULL ELSE 0 END \
+         AND trim(plain_text, char(9, 10, 13, 32))<>'' ORDER BY message_id LIMIT 1",
+    )?;
+    // A display field that is not UTF-8 is shown with replacement characters, never fatal.
+    let lossy = |row: &rusqlite::Row<'_>, index: usize| -> rusqlite::Result<String> {
+        use rusqlite::types::ValueRef::{Blob, Text};
+        Ok(match row.get_ref(index)? {
+            Text(bytes) | Blob(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            _ => String::new(),
+        })
+    };
+    let (mut listed, mut skipped) = (Vec::new(), SkippedHits::default());
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id = lossy(row, 1)?;
+        let Some(stored) = text_cell(row, 4)? else {
+            skipped.kinds.push(std::io::ErrorKind::InvalidData);
+            continue;
+        };
+        let missing = match cwd.map(|own| stored_dir(&stored, own)) {
+            None => dir_missing(&stored),
+            Some(Ok(StoredDir::Same)) => false,
+            Some(Ok(StoredDir::Other)) => continue,
+            Some(Ok(StoredDir::Missing)) => {
+                skipped.hidden_missing.push(id);
+                continue;
+            }
+            Some(Err(error)) => {
+                skipped.kinds.push(error.kind());
+                continue;
+            }
+        };
+        if listed.len() == SESSION_LIST_LIMIT {
+            skipped.limit_reached = true;
+            break;
+        }
+        // One character past the cap tells a cut prompt from one that just fits.
+        let bind = params![row.get::<_, i64>(0)?, FIRST_PROMPT_CHARS + 1];
+        let mut first_prompt = prompt.query_row(bind, |r| lossy(r, 0)).optional()?;
+        let mut prompt_cut = false;
+        if let Some(text) = &mut first_prompt {
+            if let Some((end, _)) = text.char_indices().nth(FIRST_PROMPT_CHARS) {
+                text.truncate(end);
+                prompt_cut = true;
+            }
+        }
+        listed.push(ListedSession {
+            id,
+            updated_at: lossy(row, 2)?,
+            model: lossy(row, 3)?,
+            cwd: stored,
+            status: lossy(row, 5)?,
+            task_count: row.get_ref(6)?.as_i64().ok(),
+            dir_missing: missing,
+            first_prompt,
+            prompt_cut,
+        });
+    }
+    Ok((listed, skipped))
 }
 
 /// A stored session cwd against the sender's own cwd, which the sender resolved ONCE before
@@ -1886,30 +2018,38 @@ fn canonical_cwd(path: &str) -> std::io::Result<Option<std::path::PathBuf>> {
 
 /// Messages of `session_id` in order. `Some(cwd)` refuses a session from elsewhere: a gone
 /// stored directory is [`SessionMessagesError::DirMissing`]. `None` returns it, marked
-/// (chela#162 154.2).
+/// (chela#162 154.2). A stored cwd that is not UTF-8 text is an unreadable one when scoped and
+/// does not matter when not.
 pub fn session_messages(
     db: &Connection,
     session_id: &str,
     cwd: Option<&CanonicalCwd>,
 ) -> std::result::Result<SessionTranscript, SessionMessagesError> {
-    let stored: Option<String> = db
+    let stored: Option<Option<String>> = db
         .query_row(
             "SELECT cwd FROM sessions WHERE id=?1",
             [session_id],
-            |row| row.get(0),
+            |row| text_cell(row, 0),
         )
         .optional()
         .map_err(|error| SessionMessagesError::Store(error.into()))?;
     let Some(stored) = stored else {
         return Err(SessionMessagesError::NoSuchSession);
     };
-    let dir_missing = match cwd {
-        Some(own) => match stored_dir(&stored, own).map_err(SessionMessagesError::Cwd)? {
-            StoredDir::Same => false,
-            StoredDir::Missing => return Err(SessionMessagesError::DirMissing),
-            StoredDir::Other => return Err(SessionMessagesError::OtherCwd),
-        },
-        None => dir_missing(&stored),
+    let dir_missing = match (cwd, stored) {
+        (Some(own), Some(stored)) => {
+            match stored_dir(&stored, own).map_err(SessionMessagesError::Cwd)? {
+                StoredDir::Same => false,
+                StoredDir::Missing => return Err(SessionMessagesError::DirMissing),
+                StoredDir::Other => return Err(SessionMessagesError::OtherCwd),
+            }
+        }
+        (Some(_), None) => {
+            let kind = std::io::ErrorKind::InvalidData;
+            return Err(SessionMessagesError::Cwd(kind.into()));
+        }
+        (None, Some(stored)) => dir_missing(&stored),
+        (None, None) => false,
     };
     let mut stmt = db
         .prepare(
@@ -2398,6 +2538,9 @@ impl Drop for UmaskGuard {
 }
 
 fn ensure_private_parent(path: &Path) -> Result<()> {
+    if let Some(refused) = refused_home(path) {
+        return Err(refused.into());
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         #[cfg(unix)]
@@ -5507,6 +5650,72 @@ mod tests {
         );
     }
 
+    /// chela#162: one stored cwd that is not UTF-8 text costs only its own hit, scoped or not:
+    /// it is counted as `InvalidData` and the rest is returned. By id, `show` names the cause
+    /// when scoped and still reads the transcript when not.
+    #[cfg(unix)]
+    #[test]
+    fn a_stored_cwd_that_is_not_utf8_costs_only_its_own_row() {
+        let path = temp_db("search-bad-utf8");
+        let real = path.parent().unwrap().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let own = own_cwd(&real);
+        let real = real.to_string_lossy().into_owned();
+        for (cwd, text) in [
+            ("/bad-text", "alpha text"),
+            ("/bad-blob", "alpha blob"),
+            (real.as_str(), "alpha keep"),
+        ] {
+            seed_hit(&path, cwd, text);
+        }
+        let rw = Connection::open(&path).unwrap();
+        rw.execute_batch(
+            "UPDATE sessions SET cwd=CAST(x'2FFF' AS TEXT) WHERE cwd='/bad-text';
+             UPDATE sessions SET cwd=x'2FFF' WHERE cwd='/bad-blob';",
+        )
+        .unwrap();
+        drop(rw);
+        let db = super::open_read_only(&path).unwrap();
+        for scope in [Some(&own), None] {
+            let (hits, skipped) = super::search(&db, "alpha", scope, false, 20).unwrap();
+            let kept: Vec<&str> = hits.iter().map(|h| h.snippet.as_str()).collect();
+            assert_eq!(kept, ["alpha keep"]);
+            assert_eq!(skipped.kinds(), [std::io::ErrorKind::InvalidData; 2]);
+        }
+        let ids: Vec<String> = db
+            .prepare("SELECT id FROM sessions WHERE CAST(cwd AS BLOB)=x'2FFF'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|id| id.unwrap())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        for id in &ids {
+            let scoped = super::session_messages(&db, id, Some(&own));
+            assert!(
+                matches!(&scoped, Err(super::SessionMessagesError::Cwd(e))
+                    if e.kind() == std::io::ErrorKind::InvalidData),
+                "{scoped:?}"
+            );
+            let all = super::session_messages(&db, id, None).unwrap();
+            assert_eq!((all.messages.len(), all.dir_missing), (1, false));
+        }
+    }
+
+    /// chela#157: every open of the refused home says what is wrong with `CHELA_HOME`, not a
+    /// path the user never typed.
+    #[test]
+    fn opening_the_refused_home_names_chela_home() {
+        let path = Path::new(super::REFUSED_HOME).join("sessions.db");
+        let texts = [
+            SessionStore::open_or_create(&path, "m", "/w").err(),
+            SessionStore::list(&path, None).err(),
+            super::open_read_only(&path).err(),
+        ]
+        .map(|e| e.unwrap().to_string());
+        assert_eq!(texts, ["CHELA_HOME must be an absolute path"; 3]);
+    }
+
     /// The own cwd of a test, resolved like the CLI entry resolves it.
     #[cfg(unix)]
     fn own_cwd(dir: &std::path::Path) -> super::CanonicalCwd {
@@ -6015,7 +6224,11 @@ mod tests {
         let var = |k: &str| PathBuf::from(std::env::var_os(k).unwrap());
         match case.as_str() {
             "relative" => {
-                assert_eq!(path, Path::new("/dev/null/chela-home-refused/sessions.db"));
+                assert_eq!(path, Path::new(super::REFUSED_HOME).join("sessions.db"));
+                assert!(
+                    path.starts_with("/dev/null"),
+                    "no path a store could be made at"
+                );
                 assert!(SessionStore::open_or_create(&path, "m", "/w").is_err());
             }
             "empty" => assert_eq!(path, var("XDG_DATA_HOME").join("chela/sessions.db")),

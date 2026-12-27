@@ -1,4 +1,12 @@
-//! `chela sessions` — read-only search and replay over the FTS5 session index (#996).
+//! `chela sessions` — read-only list, search and replay over the session store (#996, #32).
+//!
+//! `list --json` prints one JSON array on stdout, `[]` when there is nothing to list. Each
+//! element is a flat object with exactly these keys: `id`, `updated_at` (UTC, RFC 3339), `cwd`,
+//! `model` and `status` (strings), `dir_missing` (bool: the directory no longer exists),
+//! `task_count` (integer or null) and `first_prompt` (string or null: the start of the first
+//! message the user wrote, at most 240 bytes). Every string is redacted and holds no control
+//! character. Newest first, at most 50. Notes (the list was cut, rows were hidden or skipped)
+//! go to stderr, never into the array. New keys may be added; these keep their name and type.
 //!
 //! SEARCH-SCOPE / CLEAN-PARSE / NO-NEW-EXPOSURE: this cwd only unless `--all-cwd`, every
 //! term quoted unless `--raw`, and the store is never created or written.
@@ -7,12 +15,16 @@ use std::io::Write;
 use std::path::Path;
 
 use chela_context::redactor::SecretRedactor;
+use chela_context::store::{list_sessions, refused_home, ListedSession, SESSION_LIST_LIMIT};
 use chela_context::{
     open_read_only, search, session_messages, CanonicalCwd, OwnCwdError, ReadOnlyDb, SearchError,
-    SessionMessagesError, SessionStore, StoreError,
+    SessionMessagesError, SessionStore, SkippedHits, StoreError,
 };
 use chela_transport::ExitCode;
 
+/// A cut first prompt is previewed only when this much redacted text follows the preview: a
+/// secret split by the cut sits at the end, so it stays out of sight (chela#32).
+const CUT_GUARD: usize = 16 * 1024;
 const SHOW_BYTES: usize = 2048;
 /// A search line, including the id and the snippet, never exceeds this.
 const LINE_CAP: usize = 240;
@@ -28,6 +40,10 @@ pub struct SessionsOptions {
 
 #[derive(Debug, PartialEq)]
 enum Command {
+    List {
+        all_cwd: bool,
+        json: bool,
+    },
     Search {
         query: String,
         all_cwd: bool,
@@ -45,12 +61,31 @@ impl SessionsOptions {
     /// Parse argv after the literal `sessions`.
     pub fn parse(args: &[String]) -> Result<Self, String> {
         match args.first().map(String::as_str) {
+            Some("list") => parse_list(&args[1..]),
             Some("search") => parse_search(&args[1..]),
             Some("show") => parse_show(&args[1..]),
-            Some(_) => Err("unknown sessions command".to_string()),
-            None => Err("sessions requires `search <query>` or `show <id>`".to_string()),
+            Some(_) => Err(
+                "unknown sessions command (expected `list`, `search <query>` or `show <id>`)"
+                    .to_string(),
+            ),
+            None => Err("sessions requires `list`, `search <query>` or `show <id>`".to_string()),
         }
     }
+}
+
+fn parse_list(args: &[String]) -> Result<SessionsOptions, String> {
+    let (mut all_cwd, mut json) = (false, false);
+    for arg in args {
+        match arg.as_str() {
+            "--all-cwd" => all_cwd = true,
+            "--json" => json = true,
+            other if other.starts_with('-') => return Err("unknown sessions flag".to_string()),
+            _ => return Err("unexpected argument".to_string()),
+        }
+    }
+    Ok(SessionsOptions {
+        command: Command::List { all_cwd, json },
+    })
 }
 
 fn parse_search(args: &[String]) -> Result<SessionsOptions, String> {
@@ -216,7 +251,9 @@ fn run_resolved(
     err: &mut dyn Write,
 ) -> ExitCode {
     let all_cwd = match &options.command {
-        Command::Search { all_cwd, .. } | Command::Show { all_cwd, .. } => *all_cwd,
+        Command::List { all_cwd, .. }
+        | Command::Search { all_cwd, .. }
+        | Command::Show { all_cwd, .. } => *all_cwd,
     };
     let scope = match own {
         _ if all_cwd => None,
@@ -232,6 +269,7 @@ fn run_resolved(
     };
     let scope = scope.as_ref();
     match &options.command {
+        Command::List { json, .. } => run_list(&db, scope, *json, redactor, out, err),
         Command::Search {
             query, raw, limit, ..
         } => run_search(&db, query, scope, *raw, *limit, redactor, out, err),
@@ -244,6 +282,11 @@ fn open_store(
     redactor: &SecretRedactor,
     err: &mut dyn Write,
 ) -> Result<ReadOnlyDb, ExitCode> {
+    if let Some(refused) = refused_home(path) {
+        // chela#157: the user never typed this path.
+        scrubbed(redactor, err, &format!("chela sessions: {refused}"));
+        return Err(ExitCode::TaskFailed);
+    }
     if !path.is_file() {
         scrubbed(
             redactor,
@@ -258,6 +301,129 @@ fn open_store(
             scrubbed(redactor, err, &format!("chela sessions: {error}"));
             Err(ExitCode::TaskFailed)
         }
+    }
+}
+
+/// chela#32: the sessions of this view, newest first: one line each, or the JSON array the
+/// module doc describes. Every note goes to stderr, so stdout holds only the list.
+fn run_list(
+    db: &rusqlite::Connection,
+    scope: Option<&CanonicalCwd>,
+    json: bool,
+    redactor: &SecretRedactor,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    let (listed, skipped) = match list_sessions(db, scope) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            store_fault(redactor, err, "could not read the session store", &error);
+            return ExitCode::TaskFailed;
+        }
+    };
+    report_left_out(&skipped, "session(s)", redactor, err);
+    if skipped.limit_reached() {
+        let line = format!(
+            "chela sessions: showing the newest {SESSION_LIST_LIMIT} sessions; older ones are \
+             not listed"
+        );
+        scrubbed(redactor, err, &line);
+    }
+    let safe = |text: &str| redactor.one_line_safe(text);
+    let text = if json {
+        let rows: Vec<serde_json::Value> = listed
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "id": safe(&s.id),
+                    "updated_at": safe(&s.updated_at),
+                    "cwd": safe(&s.cwd),
+                    "dir_missing": s.dir_missing,
+                    "model": safe(&s.model),
+                    "status": safe(&s.status),
+                    "task_count": s.task_count,
+                    "first_prompt": prompt_preview(s, redactor),
+                })
+            })
+            .collect();
+        format!("{}\n", serde_json::Value::Array(rows))
+    } else if listed.is_empty() && skipped.count() == 0 {
+        match scope {
+            Some(_) => "no sessions in this directory; use --all-cwd to list every directory\n",
+            None => "no sessions yet\n",
+        }
+        .to_string()
+    } else {
+        let line = |s: &ListedSession| {
+            let mark = if s.dir_missing {
+                format!(" {DIR_MISSING}")
+            } else {
+                String::new()
+            };
+            let prompt = prompt_preview(s, redactor).unwrap_or_else(|| "(no prompt)".into());
+            let (id, at, cwd) = (safe(&s.id), safe(&s.updated_at), safe(&s.cwd));
+            cap_line(&format!("{id}{mark}  {at}  {cwd}  {prompt}")) + "\n"
+        };
+        listed.iter().map(line).collect()
+    };
+    if out.write_all(text.as_bytes()).is_err() {
+        return ExitCode::Internal;
+    }
+    // As for `search`: a view with every row unreadable is a failure, not an empty success.
+    if listed.is_empty() && skipped.count() > 0 {
+        return ExitCode::TaskFailed;
+    }
+    ExitCode::Clean
+}
+
+/// The start of the first prompt, redacted before it is cut to a line; `None` without one.
+fn prompt_preview(session: &ListedSession, redactor: &SecretRedactor) -> Option<String> {
+    let safe = redactor.one_line_safe(session.first_prompt.as_deref()?);
+    if session.prompt_cut && safe.len() < LINE_CAP + CUT_GUARD {
+        return Some("(prompt too long to preview)".to_string());
+    }
+    Some(cap_line(safe.trim()))
+}
+
+/// What a view left out, on stderr: `what` whose stored directory could not be read, then
+/// sessions hidden because their directory is gone.
+fn report_left_out(
+    skipped: &SkippedHits,
+    what: &str,
+    redactor: &SecretRedactor,
+    err: &mut dyn Write,
+) {
+    // A2-B4: a lower bound only when rows were left unexamined past the result limit.
+    let at_least = if skipped.limit_reached() {
+        "at least "
+    } else {
+        ""
+    };
+    if skipped.count() > 0 {
+        // chela#129: an unreadable stored cwd skips that hit and is counted once here, with
+        // the distinct causes (never a path). #144 items 2 and 3.
+        let kinds: Vec<String> = skipped
+            .distinct_kinds()
+            .into_iter()
+            .map(|kind| format!("{kind:?}"))
+            .collect();
+        let line = format!(
+            "chela sessions: skipped {at_least}{} {what} whose stored directory could not be \
+             read ({})",
+            skipped.count(),
+            kinds.join(", ")
+        );
+        scrubbed(redactor, err, &line);
+    }
+    if skipped.hidden_missing() > 0 {
+        // chela#162 154.2: a gone stored directory is never this cwd, so a scoped view does
+        // not list it; it says how many it hid and how to see them.
+        let line = format!(
+            "chela sessions: {at_least}{} session(s) with a missing directory are hidden from \
+             this view; use --all-cwd to see them",
+            skipped.hidden_missing()
+        );
+        scrubbed(redactor, err, &line);
     }
 }
 
@@ -293,38 +459,12 @@ fn run_search(
             return ExitCode::TaskFailed;
         }
     };
-    // A2-B4: a lower bound only when rows were left unexamined past the result limit.
+    report_left_out(&skipped, "hit(s)", redactor, err);
     let at_least = if skipped.limit_reached() {
         "at least "
     } else {
         ""
     };
-    if skipped.count() > 0 {
-        // chela#129: an unreadable stored cwd skips that hit and is counted once here, with
-        // the distinct causes (never a path). #144 items 2 and 3.
-        let kinds: Vec<String> = skipped
-            .distinct_kinds()
-            .into_iter()
-            .map(|kind| format!("{kind:?}"))
-            .collect();
-        let line = format!(
-            "chela sessions: skipped {at_least}{} hit(s) whose stored directory could not be \
-             read ({})",
-            skipped.count(),
-            kinds.join(", ")
-        );
-        scrubbed(redactor, err, &line);
-    }
-    if skipped.hidden_missing() > 0 {
-        // chela#162 154.2: a gone stored directory is never this cwd, so a scoped view does
-        // not list it; it says how many it hid and how to see them.
-        let line = format!(
-            "chela sessions: {at_least}{} session(s) with a missing directory are hidden from \
-             this view; use --all-cwd to see them",
-            skipped.hidden_missing()
-        );
-        scrubbed(redactor, err, &line);
-    }
     for hit in &hits {
         let id = redactor.one_line_safe(&hit.session_id);
         // chela#162 154.2: `--all-cwd` lists a session whose stored directory is gone, marked.
@@ -2194,5 +2334,343 @@ mod tests {
             (ExitCode::Clean, "--- msg 1 (turn 1) ---\nalpha here\n")
         );
         let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// Set a session's last update, so the newest-first order is fixed.
+    fn touch(db: &Path, id: &str, at: &str) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let sql = "UPDATE sessions SET updated_at=?1 WHERE id=?2";
+        assert_eq!(conn.execute(sql, [at, id]).unwrap(), 1);
+    }
+
+    /// chela#32: one line per session, newest first: id, last update, cwd, first prompt. Scoped
+    /// to this cwd unless `--all-cwd`; a session without a prompt says so.
+    #[test]
+    fn list_prints_one_line_per_session_newest_first() {
+        let seeded = seed(
+            "list",
+            &[
+                ("/cwd-a", &["first a\nmore", "second a"]),
+                ("/cwd-b", &["only b"]),
+                ("/cwd-a", &[]),
+            ],
+        );
+        let [(cwd_a, old, _), (cwd_b, other, _), (_, new, _)] = &seeded.sessions[..] else {
+            panic!("three sessions")
+        };
+        touch(&seeded.db, old, "2026-01-01T00:00:00Z");
+        touch(&seeded.db, other, "2026-01-02T00:00:00Z");
+        touch(&seeded.db, new, "2026-01-03T00:00:00Z");
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["list"], &empty_redactor());
+        assert_eq!((code, err.as_str()), (ExitCode::Clean, ""), "{out}");
+        let new_line = format!("{new}  2026-01-03T00:00:00Z  {cwd_a}  (no prompt)\n");
+        let old_line = format!("{old}  2026-01-01T00:00:00Z  {cwd_a}  first a more\n");
+        assert_eq!(out, format!("{new_line}{old_line}"));
+        let all = ["list", "--all-cwd"];
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &all, &empty_redactor());
+        assert_eq!((code, err.as_str()), (ExitCode::Clean, ""), "{out}");
+        let b_line = format!("{other}  2026-01-02T00:00:00Z  {cwd_b}  only b\n");
+        assert_eq!(out, format!("{new_line}{b_line}{old_line}"));
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#32: the JSON shape is a contract (chela-app reads it): a bare array of flat objects
+    /// with exactly these keys and types; `first_prompt` is null when there is none.
+    #[test]
+    fn list_json_shape_is_stable() {
+        let seeded = seed("list-json", &[("/cwd-a", &["hello"]), ("/cwd-a", &[])]);
+        let (cwd_a, first, _) = &seeded.sessions[0];
+        let second = &seeded.sessions[1].1;
+        touch(&seeded.db, first, "2026-01-02T00:00:00Z");
+        touch(&seeded.db, second, "2026-01-01T00:00:00Z");
+        let args = ["list", "--json"];
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &args, &empty_redactor());
+        assert_eq!((code, err.as_str()), (ExitCode::Clean, ""), "{out}");
+        let got: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let row = |id: &str, at: &str, prompt: serde_json::Value| {
+            serde_json::json!({
+                "id": id, "updated_at": at, "cwd": cwd_a, "dir_missing": false, "model": "m",
+                "status": "completed", "task_count": 0, "first_prompt": prompt,
+            })
+        };
+        let want = serde_json::json!([
+            row(first, "2026-01-02T00:00:00Z", "hello".into()),
+            row(second, "2026-01-01T00:00:00Z", serde_json::Value::Null),
+        ]);
+        assert_eq!(got, want);
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#32: an empty view exits 0 with a clear line, or `[]`; a store that does not exist
+    /// is an error, as for `search`, and is never created. Listing writes nothing.
+    #[test]
+    fn list_of_nothing_is_clean_and_never_creates_a_store() {
+        let seeded = seed("list-empty", &[("/cwd-a", &["hello"])]);
+        let before = (fs::read(&seeded.db).unwrap(), files_of(&seeded.home));
+        let listed = |db: &Path, args: &[&str]| run_args(db, "/cwd-z", args, &empty_redactor());
+        let none = "no sessions in this directory; use --all-cwd to list every directory\n";
+        assert_eq!(
+            listed(&seeded.db, &["list"]),
+            (ExitCode::Clean, none.into(), String::new())
+        );
+        assert_eq!(
+            listed(&seeded.db, &["list", "--json"]),
+            (ExitCode::Clean, "[]\n".into(), String::new())
+        );
+        let _ = listed(&seeded.db, &["list", "--all-cwd"]);
+        let mut names = files_of(&seeded.home);
+        names.retain(|name| name != "cwd-z");
+        assert_eq!((fs::read(&seeded.db).unwrap(), names), before);
+
+        let conn = rusqlite::Connection::open(&seeded.db).unwrap();
+        conn.execute_batch("DELETE FROM messages; DELETE FROM sessions")
+            .unwrap();
+        drop(conn);
+        assert_eq!(
+            listed(&seeded.db, &["list", "--all-cwd"]),
+            (ExitCode::Clean, "no sessions yet\n".into(), String::new())
+        );
+
+        let absent = seeded.home.join("cwd-z/none/sessions.db");
+        fs::create_dir_all(absent.parent().unwrap()).unwrap();
+        for args in [&["list"][..], &["list", "--json"]] {
+            let (code, out, err) = listed(&absent, args);
+            assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""));
+            assert!(err.contains("no session store at"), "{err}");
+            assert_eq!(files_of(absent.parent().unwrap()), ["cwd-z"]);
+        }
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#32: terminal controls are stripped and registered secrets redacted in every
+    /// field, in both forms; a line stays one line and within the line cap.
+    #[test]
+    fn list_redacts_and_strips_controls_in_both_forms() {
+        let secret = "hunter2-very-secret-value";
+        let prompt = format!(
+            "\u{1b}[2Jdo {secret} \u{202e}now\r\nnext {}",
+            "x ".repeat(400)
+        );
+        let seeded = seed("list-safe", &[("/cwd-a", &[prompt.as_str()])]);
+        let (cwd_a, id, _) = &seeded.sessions[0];
+        let conn = rusqlite::Connection::open(&seeded.db).unwrap();
+        let dirty = format!("m\u{1b}]0;{secret}\u{7}\n");
+        conn.execute("UPDATE sessions SET model=?1, status=?1", [&dirty])
+            .unwrap();
+        drop(conn);
+        let secrets = HashMap::from([("K".to_string(), secret.to_string())]);
+        let redactor = SecretRedactor::new(&secrets);
+        for args in [&["list"][..], &["list", "--json"]] {
+            let (code, out, err) = run_args(&seeded.db, cwd_a, args, &redactor);
+            assert_eq!((code, err.as_str()), (ExitCode::Clean, ""));
+            assert!(out.contains(id.as_str()) && out.contains("do "), "{out}");
+            assert!(!out.contains(secret) && !out.contains("hunter2"), "{out}");
+            let body = out.trim_end_matches('\n');
+            assert!(!body.contains(['\u{1b}', '\u{202e}', '\r', '\u{7}', '\n']));
+            assert!(!body.contains("\\u001b") && !body.contains("\\n"), "{out}");
+            assert!(body.len() < 700, "{}", body.len());
+            assert_eq!(args.len() == 1, body.len() <= LINE_CAP, "{}", body.len());
+        }
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#32: a huge first prompt is cut before it is redacted, so a secret on the cut edge
+    /// must never be shown in part, even when redaction shrinks everything before it.
+    #[test]
+    fn list_never_shows_a_secret_cut_in_half() {
+        let secret = "k".repeat(64);
+        let long = format!("{} {}", "\u{200b}".repeat(65_536 - 33), secret);
+        let plain = format!("start here {}", "word ".repeat(40_000));
+        let seeded = seed("list-cut", &[("/cwd-a", &[&long]), ("/cwd-a", &[&plain])]);
+        let cwd_a = &seeded.sessions[0].0;
+        let secrets = HashMap::from([("K".to_string(), secret)]);
+        let redactor = SecretRedactor::new(&secrets);
+        for args in [&["list"][..], &["list", "--json"]] {
+            let (code, out, _) = run_args(&seeded.db, cwd_a, args, &redactor);
+            assert_eq!(code, ExitCode::Clean);
+            assert!(!out.contains("kkkk"), "{out}");
+            assert!(out.contains("(prompt too long to preview)"), "{out}");
+            assert!(out.contains("start here word"), "{out}");
+        }
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#32: the first prompt is the user's: injected text, an assistant message and a
+    /// damaged row are passed over.
+    #[test]
+    fn list_takes_the_first_prompt_the_user_wrote() {
+        let seeded = seed("list-first", &[("/cwd-a", &["broken", "real ask"])]);
+        let (cwd_a, id, _) = &seeded.sessions[0];
+        let mut session = Session::new();
+        session.push(ConversationMessage::injected_text("harness note"));
+        session.push(ConversationMessage::system_text("system note"));
+        session.push(ConversationMessage::user_text("  \n"));
+        session.push(ConversationMessage::user_text("broken"));
+        session.push(ConversationMessage::user_text("real ask"));
+        let mut store = SessionStore::open_or_create(&seeded.db, "m", cwd_a).unwrap();
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(&seeded.db).unwrap();
+        conn.execute(
+            "UPDATE messages SET message_json='{nope' WHERE plain_text='broken'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["list"], &empty_redactor());
+        assert_eq!((code, err.as_str()), (ExitCode::Clean, ""), "{out}");
+        assert!(out.contains(id.as_str()));
+        assert_eq!(out.matches("  real ask\n").count(), 2, "{out}");
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#32: the list stops at the store's limit of 50 and says so, in both forms, only when
+    /// a further session of this view exists.
+    #[test]
+    fn list_says_when_it_is_cut_at_the_limit() {
+        let seeded = seed("list-limit", &[("/cwd-a", &["x"]), ("/cwd-b", &["x"])]);
+        let cwd_a = seeded.sessions[0].0.as_str();
+        let conn = rusqlite::Connection::open(&seeded.db).unwrap();
+        let add = |n: usize| {
+            let sql = "INSERT INTO sessions (id, created_at, updated_at, model, cwd) \
+                       VALUES (?1, 't', '2020-01-01T00:00:00Z', 'm', ?2)";
+            conn.execute(sql, [format!("extra-{n}").as_str(), cwd_a])
+                .unwrap();
+        };
+        (0..49).for_each(add);
+        let count = |args: &[&str]| {
+            let (code, out, err) = run_args(&seeded.db, cwd_a, args, &empty_redactor());
+            assert_eq!(code, ExitCode::Clean);
+            let rows = out.lines().filter(|l| l.contains("  (no prompt)")).count();
+            (rows, err)
+        };
+        assert_eq!(count(&["list"]), (49, String::new()), "50 rows: not cut");
+        add(49);
+        let cut = "chela sessions: showing the newest 50 sessions; older ones are not listed\n";
+        assert_eq!(count(&["list"]), (49, cut.to_string()));
+        let args = ["list", "--json"];
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &args, &empty_redactor());
+        assert_eq!((code, err.as_str()), (ExitCode::Clean, cut));
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        assert_eq!(rows.len(), 50);
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#32 / #162: a gone directory is hidden and counted in a scoped list and marked with
+    /// `--all-cwd`; a stored cwd that is not UTF-8 is skipped and counted, the rest listed.
+    #[test]
+    fn list_counts_hidden_and_unreadable_rows() {
+        let seeded = seed("list-rows", &[("/cwd-a", &["here"]), ("/cwd-b", &["bad"])]);
+        let (cwd_a, id_a, _) = &seeded.sessions[0];
+        let gone = seeded.home.join("gone").to_string_lossy().into_owned();
+        let gone_id = seed_session(&seeded.db, &gone, "lost");
+        let conn = rusqlite::Connection::open(&seeded.db).unwrap();
+        let sql = "UPDATE sessions SET cwd=CAST(x'2FFF' AS TEXT) WHERE id=?1";
+        conn.execute(sql, [&seeded.sessions[1].1]).unwrap();
+        drop(conn);
+        let bad = "chela sessions: skipped 1 session(s) whose stored directory could not be \
+                   read (InvalidData)\n";
+        let hid = "chela sessions: 1 session(s) with a missing directory are hidden from this \
+                   view; use --all-cwd to see them\n";
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["list"], &empty_redactor());
+        assert_eq!((code, err), (ExitCode::Clean, format!("{bad}{hid}")));
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(out.starts_with(id_a.as_str()), "{out}");
+        let all = ["list", "--all-cwd"];
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &all, &empty_redactor());
+        assert_eq!((code, err.as_str()), (ExitCode::Clean, bad));
+        assert_eq!(out.lines().count(), 2, "{out}");
+        assert!(out.contains(&format!("{gone_id} (dir missing)  ")), "{out}");
+        let all = ["list", "--all-cwd", "--json"];
+        let (_, out, _) = run_args(&seeded.db, cwd_a, &all, &empty_redactor());
+        assert_eq!(out.matches("\"dir_missing\":true").count(), 1, "{out}");
+        // Every row unreadable is a failure, as for `search`.
+        let conn = rusqlite::Connection::open(&seeded.db).unwrap();
+        conn.execute("UPDATE sessions SET cwd=x'FF'", []).unwrap();
+        drop(conn);
+        let (code, out, _) = run_args(&seeded.db, cwd_a, &["list", "--json"], &empty_redactor());
+        assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, "[]\n"));
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#162: `search` over a store with one cwd that is not UTF-8 returns the rest and says
+    /// what it skipped.
+    #[test]
+    fn search_reports_a_cwd_that_is_not_utf8() {
+        let seeded = seed(
+            "bad-cwd",
+            &[("/cwd-a", &["alpha a"]), ("/cwd-b", &["alpha b"])],
+        );
+        let conn = rusqlite::Connection::open(&seeded.db).unwrap();
+        let sql = "UPDATE sessions SET cwd=CAST(x'2FFF' AS TEXT) WHERE id=?1";
+        conn.execute(sql, [&seeded.sessions[1].1]).unwrap();
+        drop(conn);
+        let cwd_a = &seeded.sessions[0].0;
+        let (code, out, err) = run_args(&seeded.db, cwd_a, &["search", "alpha"], &empty_redactor());
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert!(out.ends_with("1 hits (1 skipped)\n"), "{out}");
+        assert_eq!(
+            err,
+            "chela sessions: skipped 1 hit(s) whose stored directory could not be read \
+             (InvalidData)\n"
+        );
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    /// chela#157: a refused relative `CHELA_HOME` is explained; the internal path is not shown.
+    #[test]
+    fn refused_chela_home_is_named_not_its_path() {
+        let refused = Path::new(chela_context::store::REFUSED_HOME).join("sessions.db");
+        let own = || CanonicalCwd::resolve(&std::env::temp_dir());
+        for args in [&["list"][..], &["search", "x"], &["show", "x"]] {
+            assert_eq!(
+                run_with_own(&refused, own(), args),
+                (
+                    ExitCode::TaskFailed,
+                    String::new(),
+                    "chela sessions: CHELA_HOME must be an absolute path\n".into()
+                )
+            );
+        }
+    }
+
+    /// chela#32: `list` takes only its two flags, the usage errors name it, and no argument list
+    /// panics the parser on a 256 KiB stack.
+    #[test]
+    fn list_arguments_are_checked_on_a_small_stack() {
+        let run = || {
+            let parse = |args: &[&str]| {
+                let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+                SessionsOptions::parse(&owned).map(|o| o.command)
+            };
+            for args in [&[][..], &["nope"]] {
+                assert!(parse(args).unwrap_err().contains("`list`"), "{args:?}");
+            }
+            assert_eq!(
+                parse(&["list", "--raw"]).unwrap_err(),
+                "unknown sessions flag"
+            );
+            assert_eq!(parse(&["list", "x"]).unwrap_err(), "unexpected argument");
+            assert!(parse(&["list", "--json", "--all-cwd", "--json"]).is_ok());
+            let deep = "-".repeat(100_000);
+            let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+            for _ in 0..2_000 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let text: String = (0..seed % 12)
+                    .map(|i| {
+                        let code = u32::try_from((seed >> i) % 0x11_0000).unwrap_or(0);
+                        char::from_u32(code).unwrap_or('-')
+                    })
+                    .collect();
+                for verb in ["list", "search", "show", text.as_str()] {
+                    let _ = parse(&[verb, &text]);
+                    let _ = parse(&[verb, "--limit", &text, &deep]);
+                }
+            }
+        };
+        let small = std::thread::Builder::new().stack_size(256 * 1024);
+        small.spawn(run).unwrap().join().unwrap();
     }
 }
