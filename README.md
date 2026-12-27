@@ -881,14 +881,16 @@ Running sessions are unaffected.
 `chela skills import <dir|file.md> [--name NAME] [--replace] [--json]` copies one skill into the
 current folder's project as `.claude/skills/NAME/SKILL.md` (skills are per project; there is no global
 skills directory). A `file.md` becomes `SKILL.md`; a directory must hold a `SKILL.md`, and every regular
-file under it is copied with its relative path. The name is `--name`, else the directory name or file
+file under it is copied with its relative path, except `.DS_Store` (macOS Finder metadata): a regular file of
+that exact name with no other hard link is skipped at any depth, and is neither counted in `files` nor in the
+limits below. The name is `--name`, else the directory name or file
 stem; it must be a plain skill name (`invalid_name` otherwise) and not one of the built-in skills
 (`reserved`). Nothing is executed. A symlink anywhere in the source, or in `.claude` or
 `.claude/skills` of the target, is refused (`symlink`), never followed; a directory or file swapped for a link while the copy runs is refused too (every file is opened without following links or blocking, and must still be the same file and directory it was when listed). A source file with more than one hard link is refused (`hardlink`). Limits: at most 4 path
 components below the source directory, 64 entries (files and directories) and 1 MiB of file bytes
 (`too_large`). A source that holds a file that is not a regular file or a directory, a name that is not
 printable UTF-8, a `file.md` that does not end in `.md`, or a `SKILL.md` that is not UTF-8 is
-`invalid_skill`; nothing is skipped silently. Copied files are mode 0644 and directories 0755.
+`invalid_skill`; apart from `.DS_Store`, nothing is skipped silently. Copied files are mode 0644 and directories 0755.
 
 If the name is taken (a package of that name, or a `.claude/commands` skill of that name at this
 level, which would hide the package) the import is refused with `exists`. `--replace` swaps a package

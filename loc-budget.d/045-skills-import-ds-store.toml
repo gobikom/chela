@@ -1,0 +1,3 @@
+# chela#45 follow-up (Refs #45): `chela skills import` skips `.DS_Store` files (skills_cli/import.rs). Measured with scripts/loc-gate.sh on base 3577c98c vs this change: chela 29613 to 29618 (+5: the skip and two comment lines). Tests are not counted.
+[budgets]
+chela = 5

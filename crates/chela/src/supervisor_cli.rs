@@ -31,6 +31,8 @@ use chela_tools::worker_exec::ExecWorker;
 use chela_tools::worker_inproc::InProcessWorker;
 use chela_transport::ExitCode;
 
+use crate::orchestrate_cli::{parse_mail_to, MailBridge};
+
 /// `--queue` default.
 const DEFAULT_QUEUE: &str = "default";
 /// `--poll-ms` default.
@@ -77,7 +79,7 @@ pub(crate) enum WorkerChoice {
 /// The parsed `chela supervisor run` flags.
 #[derive(Debug, PartialEq, Clone)]
 #[rustfmt::skip] // compact: chela crate LOC budget
-pub(crate) struct SupervisorCliOptions { cwd: Option<String>, queue: String, worker: WorkerChoice, claude_bin: Option<PathBuf>, once: bool, max_tasks: Option<u32>, idle_exit_secs: Option<u64>, pub(crate) poll_ms: u64, pub(crate) nudge_after_secs: Option<u64>, pub(crate) nudge_max: Option<u32>, pub(crate) gate: Option<chela_kernel::gate_rules::RuleGate>, parallel: u8 }
+pub(crate) struct SupervisorCliOptions { cwd: Option<String>, queue: String, worker: WorkerChoice, claude_bin: Option<PathBuf>, once: bool, max_tasks: Option<u32>, idle_exit_secs: Option<u64>, pub(crate) poll_ms: u64, pub(crate) nudge_after_secs: Option<u64>, pub(crate) nudge_max: Option<u32>, pub(crate) gate: Option<chela_kernel::gate_rules::RuleGate>, parallel: u8, mail_to: Option<Box<str>> }
 
 #[rustfmt::skip] // compact: chela crate LOC budget
 impl SupervisorCliOptions {
@@ -92,12 +94,13 @@ impl SupervisorCliOptions {
         let (mut max_tasks, mut idle_exit_secs) = (None, None);
         let (mut nudge_after_secs, mut nudge_max) = (None, None);
         let (mut worker, mut claude_bin) = (WorkerChoice::InProcess, None::<PathBuf>);
+        let mut mail_to = None;
         let mut seen: Vec<&str> = Vec::new();
         let mut rest = args[1..].iter();
         while let Some(arg) = rest.next() {
             let flag = arg.as_str();
             if !flag.starts_with('-') { return Err("unexpected argument".to_string()); }
-            let takes_value = matches!(flag, "--cwd" | "--queue" | "--worker" | "--claude-bin" | "--max-tasks" | "--idle-exit-secs" | "--poll-ms" | "--nudge-after-secs" | "--nudge-max");
+            let takes_value = matches!(flag, "--cwd" | "--queue" | "--worker" | "--claude-bin" | "--max-tasks" | "--idle-exit-secs" | "--poll-ms" | "--nudge-after-secs" | "--nudge-max" | "--mail-to");
             if !takes_value && flag != "--once" { return Err("unknown supervisor flag".to_string()); }
             if seen.contains(&flag) { return Err(format!("duplicate flag {flag}")); }
             seen.push(flag);
@@ -111,6 +114,7 @@ impl SupervisorCliOptions {
                 "--poll-ms" => { poll_ms = value.parse::<u64>().ok().filter(|n| (50..=60_000).contains(n)).ok_or("poll-ms must be an integer 50..=60000")?; }
                 "--nudge-after-secs" => { nudge_after_secs = Some(value.parse::<u64>().ok().filter(|n| (1..=86_400).contains(n)).ok_or("nudge-after-secs must be an integer 1..=86400")?); }
                 "--nudge-max" => { nudge_max = Some(value.parse::<u32>().ok().filter(|n| (1..=100).contains(n)).ok_or("nudge-max must be an integer 1..=100")?); }
+                "--mail-to" => mail_to = Some(parse_mail_to(value)?),
                 "--worker" => worker = WorkerChoice::from_name(value),
                 "--claude-bin" => claude_bin = Some(WorkerChoice::parse_bin(value)?),
                 _ => unreachable!(),
@@ -119,7 +123,7 @@ impl SupervisorCliOptions {
         if nudge_after_secs.is_some() != nudge_max.is_some() { return Err("--nudge-after-secs and --nudge-max must be given together".to_string()); }
         if queue.starts_with(ORCHESTRATE_PREFIX) { return Err("chela supervisor: queue prefix orchestrate: is reserved for chela orchestrate".into()); }
         worker.validate_bin(claude_bin.is_some())?;
-        Ok(Self { cwd, queue, worker, claude_bin, once, max_tasks, idle_exit_secs, poll_ms, nudge_after_secs, nudge_max, gate: None, parallel: 1 })
+        Ok(Self { cwd, queue, worker, claude_bin, once, max_tasks, idle_exit_secs, poll_ms, nudge_after_secs, nudge_max, gate: None, parallel: 1, mail_to })
     }
 
     pub(crate) fn with_gate(mut self, rules: chela_kernel::gate_rules::RuleGate) -> Self { self.gate = Some(rules); self }
@@ -128,7 +132,7 @@ impl SupervisorCliOptions {
     pub(crate) fn with_parallel(mut self, parallel: u8) -> Self { self.parallel = parallel; self }
 
     pub(crate) fn for_batch(id: &str, worker: WorkerChoice, claude_bin: Option<PathBuf>) -> Self {
-        Self { cwd: None, queue: format!("{ORCHESTRATE_PREFIX}{id}"), worker, claude_bin, once: false, max_tasks: None, idle_exit_secs: None, poll_ms: DEFAULT_POLL_MS, nudge_after_secs: None, nudge_max: None, gate: None, parallel: 1 }
+        Self { cwd: None, queue: format!("{ORCHESTRATE_PREFIX}{id}"), worker, claude_bin, once: false, max_tasks: None, idle_exit_secs: None, poll_ms: DEFAULT_POLL_MS, nudge_after_secs: None, nudge_max: None, gate: None, parallel: 1, mail_to: None }
     }
 }
 
@@ -305,8 +309,11 @@ fn terminate(stderr: &mut dyn Write, redactor: &SecretRedactor, code: ExitCode, 
 /// Operator entry: the default store, the config-resolved subagent context (the same
 /// ceiling the interactive/one-shot path computes), `InProcessWorker`, and the loop.
 #[rustfmt::skip] // compact: chela crate LOC budget
-pub(crate) fn run(options: SupervisorCliOptions) -> SupervisorExit {
-    run_hooked(options, &mut NoHooks)
+pub(crate) fn run(mut options: SupervisorCliOptions) -> SupervisorExit {
+    match options.mail_to.take() {
+        None => run_hooked(options, &mut NoHooks),
+        Some(to) => run_hooked(options, &mut MailHook { bridge: MailBridge::new(to), store: None, redactor: None }),
+    }
 }
 
 pub(crate) trait LoopHooks {
@@ -327,6 +334,41 @@ pub(crate) trait LoopHooks {
 
 struct NoHooks;
 impl LoopHooks for NoHooks {}
+
+/// chela#266 `--mail-to`: the `chela orchestrate` bridge on the plain supervisor loop.
+/// - The addressee is checked before any lease; a bad one refuses the run (exit 2).
+/// - A result is mailed after its completion commits, at most once: a done task is terminal, so
+///   no restart completes it again, and the mail row is deduped by dispatch id. A crash between
+///   the commit and the mail, or a refused mail, is not retried; the result stays in the ledger.
+/// - A refused mail is one fixed-token stderr line and never ends the loop.
+struct MailHook {
+    bridge: MailBridge,
+    /// The ledger's own database, set by `before_loop`: a read-only handle and its path.
+    store: Option<(rusqlite::Connection, PathBuf)>,
+    redactor: Option<SecretRedactor>,
+}
+
+#[rustfmt::skip] // compact: chela crate LOC budget
+impl LoopHooks for MailHook {
+    fn before_loop(&mut self, writer: &mut rusqlite::Connection, cwd: &str, _: &str, r: &SecretRedactor, err: &mut dyn Write) -> Result<(), SupervisorExit> {
+        self.bridge.check(writer, cwd).map_err(|e| terminate(err, r, ExitCode::PolicyBlock, format!("chela supervisor: {e}")))?;
+        // The writer's own path, so status reads and mail use the database that holds the ledger.
+        let path = writer.path().filter(|p| !p.is_empty()).map_or_else(SessionStore::default_path, PathBuf::from);
+        let db = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| terminate(err, r, ExitCode::TaskFailed, format!("chela supervisor: --mail-to: {e}")))?;
+        self.store = Some((db, path));
+        self.redactor = Some(r.clone());
+        Ok(())
+    }
+
+    fn after_tick(&mut self, outcome: &TickOutcome, err: &mut dyn Write) -> Option<SupervisorExit> {
+        let (TickOutcome::Completed(task), Some((db, path)), Some(r)) = (outcome, &self.store, &self.redactor) else { return None };
+        if let Err(token) = self.bridge.on_completed(db, path, *task) {
+            say(err, r, &format!("[chela] supervisor: task {task} output not mailed ({token})"));
+        }
+        None
+    }
+}
 
 #[rustfmt::skip]
 pub(crate) fn run_hooked(mut options: SupervisorCliOptions, hooks: &mut dyn LoopHooks) -> SupervisorExit {
@@ -1165,6 +1207,103 @@ mod tests {
         (exit, err)
     }
 
+    // ---- chela#266 --mail-to ----
+
+    #[test]
+    fn mail_to_parses_one_session_id() {
+        let to = |line: &str| parse_line(line).map(|o| o.mail_to);
+        assert_eq!(to("run"), Ok(None));
+        assert_eq!(to("run --mail-to s-1:a.b_C"), Ok(Some("s-1:a.b_C".into())));
+        let long = "a".repeat(128);
+        assert_eq!(to(&format!("run --mail-to {long}")), Ok(Some(long.into())));
+        for (line, want) in [
+            ("run --mail-to", "--mail-to requires a value"),
+            ("run --mail-to --once", "--mail-to requires a value"),
+            ("run --mail-to a --mail-to b", "duplicate flag --mail-to"),
+            (
+                "run --mail-to a/b",
+                "--mail-to must match [A-Za-z0-9._:-]{1,128}",
+            ),
+        ] {
+            assert_eq!(to(line).unwrap_err(), want, "{line}");
+        }
+        assert!(to(&format!("run --mail-to {}", "a".repeat(129))).is_err());
+    }
+
+    /// The parser takes any argument, and the hook any stored result, on a 256 KiB stack: deep,
+    /// short and random UTF-8 text neither panics nor ends the loop.
+    #[test]
+    fn mail_to_never_panics_on_a_small_stack() {
+        let run = || {
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let mut texts = vec![
+                String::new(),
+                "{".into(),
+                "[".repeat(100_000),
+                r#"{"summary":"#.repeat(20_000),
+                format!(
+                    r#"{{"summary":"ok","x":{}1{}}}"#,
+                    "[".repeat(50_000),
+                    "]".repeat(50_000)
+                ),
+            ];
+            let pick = b"{}[]\":,\\ summary-";
+            for _ in 0..60 {
+                let len = next() % 64;
+                let text = (0..len).map(|_| match next() % 3 {
+                    0 => char::from_u32((next() % 0x11_0000) as u32).unwrap_or('x'),
+                    _ => char::from(pick[next() as usize % pick.len()]),
+                });
+                texts.push(text.collect());
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let (path, cwd) = (db_path(&dir, "small"), cwd_for(&dir));
+            let mut db = open(&path);
+            let q = "INSERT INTO sessions (id, created_at, updated_at, model, cwd) \
+                     VALUES ('parent', 't', 't', 'm', ?1)";
+            db.execute(q, [&cwd]).unwrap();
+            let mut hook = MailHook {
+                bridge: MailBridge::new("parent".into()),
+                store: None,
+                redactor: None,
+            };
+            let mut err = Vec::new();
+            hook.before_loop(&mut db, &cwd, "w", &no_secrets(), &mut err)
+                .unwrap();
+            for (n, text) in texts.iter().enumerate() {
+                let args = ["run", "--mail-to", text].map(String::from);
+                let _ = SupervisorCliOptions::parse(&args);
+                let q = "INSERT INTO ledger_tasks (cwd, queue, spec_json, status, created_ms, \
+                         updated_ms) VALUES (?1, 'q', '{}', 'queued', 1, 1)";
+                db.execute(q, [&cwd]).unwrap();
+                let id = db.last_insert_rowid();
+                let q = "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, \
+                         actor, at_ms, kind, dispatch_id, idempotency_key) VALUES (?1, 'queued', \
+                         'queued', 0, 's', 1, 'dispatch_started', ?2, ?2)";
+                db.execute(q, rusqlite::params![id, format!("d-{n}")])
+                    .unwrap();
+                let q = "UPDATE ledger_tasks SET status='done', attempt=1, result_json=?2 \
+                         WHERE id=?1";
+                db.execute(q, rusqlite::params![id, text]).unwrap();
+                assert_eq!(hook.after_tick(&TickOutcome::Completed(id), &mut err), None);
+            }
+            let count = |db: &Connection| -> usize {
+                let q = "SELECT COUNT(*) FROM mail_messages";
+                db.query_row(q, [], |r| r.get::<_, i64>(0)).unwrap() as usize
+            };
+            assert_eq!(count(&db), texts.len());
+            assert_eq!(String::from_utf8(err).unwrap(), "");
+        };
+        let thread = std::thread::Builder::new().stack_size(256 * 1024);
+        thread.spawn(run).unwrap().join().unwrap();
+    }
+
     // ---- T1 ----
 
     #[test]
@@ -1185,6 +1324,7 @@ mod tests {
                 nudge_max: None,
                 gate: None,
                 parallel: 1,
+                mail_to: None,
             }
         );
         let o = parse_line(
@@ -1206,6 +1346,7 @@ mod tests {
                 nudge_max: None,
                 gate: None,
                 parallel: 1,
+                mail_to: None,
             }
         );
         assert_eq!(parse_line("run --queue q1").unwrap().queue, "q1");
