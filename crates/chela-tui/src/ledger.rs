@@ -194,12 +194,15 @@ pub fn reason(out: &[u8]) -> String {
 }
 
 /// Runs `cmd` and returns what it printed, or why it failed (`reason`): no shell, no input, and its
-/// error output read here. It is killed at a limit (`max`: bytes, time) or when `stop` is set.
-pub fn run(mut cmd: Command, max: (usize, Duration), stop: &AtomicBool) -> Ran {
+/// error output read here. It is killed at a limit (`max`: bytes, time), or when `stop` is set or the
+/// UI got a signal: `None` then (#527), as what it did is not known.
+pub fn run(mut cmd: Command, max: (usize, Duration), stop: &AtomicBool) -> Option<Ran> {
     cmd.stdin(Stdio::null()).stderr(Stdio::piped());
     let whole = Path::new(cmd.get_program()).is_absolute(); // else nothing is searched for
     let spawned = whole.then(|| cmd.stdout(Stdio::piped()).spawn().ok());
-    let mut child = spawned.flatten().ok_or("could not start chela")?;
+    let Some(mut child) = spawned.flatten() else {
+        return Some(Err(NONE.into()));
+    };
     let _counted = signals::PanelChild::new(); // #619: until it is reaped, below
     let pipe = child.stdout.take().expect("piped");
     let mut out = pipe.take(max.0 as u64 + 1);
@@ -235,12 +238,13 @@ pub fn run(mut cmd: Command, max: (usize, Duration), stop: &AtomicBool) -> Ran {
         std::thread::sleep(POLL * u32::from(status.is_none()));
     }
     let _ = (child.kill(), child.wait());
-    match (bytes, status) {
+    Some(match (bytes, status) {
         (Some(_), _) if !small => Err("too much output".into()),
+        (_, None) if stopped() => return None,
         (Some(bytes), Some(s)) if s.success() => Ok(String::from_utf8_lossy(&bytes).into_owned()),
         (Some(out), Some(s)) => Err(format!("chela {s}{}", reason(&[out, err()].join(&b'\n')))),
         _ => Err("timed out".into()),
-    }
+    })
 }
 
 /// The rows of an answer (`at`: 0 tasks, 1 servers), at most `MAX_ROWS`; anything but the
@@ -421,7 +425,7 @@ pub fn child_env(
 /// One tab: the read in flight, and the last answer with the time it came.
 #[derive(Default)]
 pub struct Tab {
-    pub reading: Option<JoinHandle<Answer>>,
+    pub reading: Option<JoinHandle<Option<Answer>>>,
     pub got: Option<(Instant, Answer)>,
     /// #521: when and what the last good read gave, while the latest read failed (and it gave rows):
     /// shown, with its age, never acted on.
@@ -441,7 +445,7 @@ pub struct Reads {
     /// run, in place of a result.
     pub why: &'static str,
     /// #470: the one action in flight: its command line as it is shown, its tab, its thread.
-    pub acting: Option<(String, usize, JoinHandle<Ran>)>,
+    pub acting: Option<(String, usize, JoinHandle<Option<Ran>>)>,
     pub act_for: (Duration, Duration), // `ACT_FOR`, from `work_reads`
     /// #561: a row for each new failure of a read: the one above the list cuts a long reason.
     pub failed: Vec<String>,
@@ -497,14 +501,15 @@ impl Reads {
             return;
         }
         let job = self.job(ARGV[at].split(' '), LIMITS);
-        let read = move || job().and_then(|json| parse(at, &json));
+        let read = move || Some(job()?.and_then(|json| parse(at, &json)));
         self.tabs[at].reading = Builder::new().spawn(read).ok();
     }
 
     /// The chela of the start with `args`, in the work folder: what every read and action runs.
-    /// #545: with `child_env` only, never the whole environment of the UI. `mcp test` runs in `/`,
-    /// which only root writes: it starts the server from its own folder, and in the work folder a
-    /// relative name would be a file the session can write. chela reads no config from that folder.
+    /// #545: with `child_env` only, never the whole environment of the UI. `mcp test` runs in `/`
+    /// (on unix only root writes it; off unix that tab is never read): it starts the server from its
+    /// own folder, and a relative name in the work folder is a file the session can write. An entry's
+    /// own `cwd` still wins. chela reads no config from the folder it runs in.
     fn chela<'a>(&self, args: impl Iterator<Item = &'a str>) -> Command {
         let (mut cmd, dir) = (Command::new(&self.bin), self.dir.clone());
         let test = cmd.args(args).get_args().take(2).eq(["mcp", "test"]);
@@ -520,9 +525,9 @@ impl Reads {
         &self,
         args: impl Iterator<Item = &'a str>,
         max: (usize, Duration),
-    ) -> impl FnOnce() -> Ran + Send + 'static {
+    ) -> impl FnOnce() -> Option<Ran> + Send + 'static {
         let (cmd, stop, no) = (self.chela(args), self.stop.clone(), self.blocked());
-        move || no.map_or_else(|| run(cmd, max, &stop), |why| Err(why.into()))
+        move || no.map_or_else(|| run(cmd, max, &stop), |why| Some(Err(why.into())))
     }
 
     /// #527: starts the read of the request task `id` waits on, as a read is started, and forgets
@@ -538,7 +543,7 @@ impl Reads {
         // #545: a refused chela says why here too; a run that failed is a request not read.
         let read = move || match no {
             Some(why) => Err(why.into()),
-            None => request(&of, &job().unwrap_or_default()),
+            None => request(&of, &job().and_then(Result::ok).unwrap_or_default()),
         };
         self.asking = Some(Builder::new().spawn(read).ok()?);
         self.asked = Some((id.to_string(), Instant::now(), None));
@@ -576,7 +581,8 @@ impl Reads {
         for (tab, what) in self.tabs.iter_mut().zip(["tasks", "MCP servers"]) {
             if tab.reading.as_ref().is_some_and(JoinHandle::is_finished) {
                 let got = tab.reading.take().and_then(|thread| thread.join().ok());
-                let got = got.unwrap_or(Err("the read broke off".into()));
+                let got = got.unwrap_or(Some(Err("the read broke off".into())));
+                let Some(got) = got else { continue }; // stopped: the UI ends
                 let was = tab.got.as_ref().and_then(|got| got.1.as_ref().err());
                 let new = got.as_ref().err().filter(|why| was != Some(*why));
                 self.failed
@@ -596,26 +602,31 @@ impl Reads {
             self.asked = self.asked.take().map(|a| (a.0, Instant::now(), said));
         }
         let free = |at: usize| self.tabs[at].reading.is_none();
-        let ended = |act: &&(String, usize, JoinHandle<Ran>)| act.2.is_finished() && free(act.1);
+        let ended =
+            |act: &&(String, usize, JoinHandle<Option<Ran>>)| act.2.is_finished() && free(act.1);
         let at = self.acting.as_ref().filter(ended)?.1;
         let row = self.left();
         self.start(at + crate::panel::TASKS);
         row
     }
 
-    /// #527: the row of the action in flight: its end if it came (at exit also while its tab is
-    /// read), else that its result is unknown; it stays then, and the drop ends and reaps it.
+    /// #527: the row of the action in flight, given once: its end if it came (at exit also while
+    /// its tab is read), else, or if it was stopped, that its result is unknown. One that still
+    /// runs stays, with no name: the drop ends and reaps it.
     pub fn left(&mut self) -> Option<String> {
-        let Some((what, _, thread)) = self.acting.take_if(|act| act.2.is_finished()) else {
-            let what = &self.acting.as_ref()?.0;
-            return Some(format!("quit while running {what}: its result is unknown"));
-        };
-        let said = thread.join().unwrap_or(Err("the action broke off".into()));
+        let what = std::mem::take(&mut self.acting.as_mut()?.0);
+        let ended = self.acting.take_if(|act| act.2.is_finished());
+        let broke = |_| Some(Err("the action broke off".into()));
+        let said = ended.and_then(|act| act.2.join().unwrap_or_else(broke));
         let line = |out| field_display(&cut(own_dash(&what, out)));
         // #527: a failed approve may mean another request by now, so its row says what to do next.
         let again = ["", AGAIN][usize::from(what.starts_with("chela tasks approve "))];
-        let said = said.map_or_else(|why| format!("failed, {why}{again}"), line);
-        Some(format!("ran {what}: {said}"))
+        let row = match said {
+            None => format!("quit while running {what}: its result is unknown"),
+            Some(Ok(out)) => format!("ran {what}: {}", line(out)),
+            Some(Err(why)) => format!("ran {what}: failed, {why}{again}"),
+        };
+        (!what.is_empty()).then_some(row)
     }
 }
 
@@ -746,7 +757,7 @@ pub(crate) mod tests {
         let mut reads = Reads::default();
         reads.tabs[0].got = Some((Instant::now(), parse(0, TASKS)));
         let mut come = |answer: Answer| {
-            reads.tabs[0].reading = Builder::new().spawn(move || answer).ok();
+            reads.tabs[0].reading = Builder::new().spawn(move || Some(answer)).ok();
             wait(&mut reads);
             (
                 reads.tabs[0].kept.as_ref().map(|kept| kept.1.len()),
@@ -900,7 +911,7 @@ pub(crate) mod tests {
         for bin in ["/nonexistent/chela-469", "", "sh", "./sh", "bin/sh", &sh] {
             let mut cmd = Command::new(bin);
             cmd.args(["-c", "echo '[]'"]);
-            let got = run(cmd, LIMITS, &AtomicBool::new(false));
+            let got = run(cmd, LIMITS, &AtomicBool::new(false)).unwrap();
             assert_eq!(got.unwrap_err(), "could not start chela", "{bin}");
         }
         // So is no chela found at start-up (no file is named): nothing is searched for then.
@@ -989,7 +1000,7 @@ pub(crate) mod tests {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", script]);
         let at = Instant::now();
-        let got = run(cmd, max, &AtomicBool::new(false));
+        let got = run(cmd, max, &AtomicBool::new(false)).unwrap();
         (got, at.elapsed())
     }
 
@@ -1069,7 +1080,7 @@ pub(crate) mod tests {
         cmd.args(["-c", &format!("{noted}exec sleep 30")]);
         let at = Instant::now();
         let got = run(cmd, LIMITS, &AtomicBool::new(true));
-        assert_eq!(got.unwrap_err(), "timed out");
+        assert_eq!(got, None, "#527: not a limit, and not its end");
         assert!(at.elapsed() < Duration::from_secs(2) && !alive(&pid));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1817,7 +1828,7 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         let row = |what: &str, out: &str| {
             let out = out.to_string();
             let mut reads = Reads::default();
-            let thread = Builder::new().spawn(move || Ok(out)).unwrap();
+            let thread = Builder::new().spawn(move || Some(Ok(out))).unwrap();
             reads.acting = Some((what.into(), 0, thread));
             while !reads.acting.as_ref().unwrap().2.is_finished() {
                 std::thread::sleep(POLL);
@@ -1857,7 +1868,7 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         let mut reads = Reads::default();
         let mut come = |at: usize, answer: Result<(), &str>| {
             let answer = answer.map(|()| Vec::new()).map_err(str::to_string);
-            reads.tabs[at].reading = Builder::new().spawn(move || answer).ok();
+            reads.tabs[at].reading = Builder::new().spawn(move || Some(answer)).ok();
             wait(&mut reads);
             std::mem::take(&mut reads.failed)
         };
@@ -1869,6 +1880,27 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         assert_eq!(come(0, Ok(())), none);
         assert_eq!(come(0, Err("other")), ["could not read the tasks: other"]);
         assert_eq!(come(1, Err("why")), none);
+    }
+
+    /// #527: a chela the UI stopped, as TERM and HUP do, was not at its limit: the action it ran has
+    /// the unknown row, once, and its read has no row and changes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_chela_has_an_unknown_result_and_no_failed_read() {
+        let (_dir, bin) = fake("stopped", "exec sleep 30");
+        let mut reads = reads_of(bin, None);
+        reads.start(crate::panel::TASKS);
+        assert_eq!(reads.act(1, "4"), Some(()));
+        reads.stop.store(true, Ordering::Relaxed);
+        let row = acted(&mut reads);
+        let deny = "chela tasks deny 4 --reason denied from the terminal UI";
+        assert_eq!(
+            row,
+            format!("quit while running {deny}: its result is unknown")
+        );
+        wait(&mut reads);
+        assert!(reads.failed.is_empty() && reads.tabs[0].got.is_none());
+        assert_eq!((reads.left(), reads.poll()), (None, None), "once");
     }
 
     /// What an action printed is untrusted text: one line, cleaned, masked, cut and escaped.
@@ -3184,7 +3216,7 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
         let reads = reads_of(bin, Some(dir));
         let mut cmd = reads.chela(["x"].into_iter());
         cmd.stdout(Stdio::piped());
-        let out = run(cmd, LIMITS, &AtomicBool::new(false)).unwrap();
+        let out = run(cmd, LIMITS, &AtomicBool::new(false)).unwrap().unwrap();
         let names: Vec<&str> = out.lines().filter_map(|l| l.split('=').next()).collect();
         assert!(names.contains(&"PATH"), "{names:?}");
         let (dir, now) = (

@@ -9336,11 +9336,15 @@ else echo "did $2 $3"; fi"#;
         let mut app = app_with(START);
         let _dir = run(&mut app, "quit-b");
         assert_eq!(error_exit_rows(&mut app, &rx), [unknown]);
+        // The terminal may fail after a quit wrote the row: the rows of that error have it no more.
+        app.last_notice = None; // as the last frame leaves it
+        assert!(error_exit_rows(&mut app, &rx).is_empty(), "given twice");
+        assert!(app.live.work.acting.is_some(), "the drop ends and reaps it");
         // It ended while a read of its tab is in flight, where `poll` leaves it.
         let mut app = app_with(START);
         let dir = run(&mut app, "quit-c");
         let bad = "ok \u{1b}[31m\u{202e}Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345";
-        let ended = std::thread::spawn(move || Ok(bad.to_string()));
+        let ended = std::thread::spawn(move || Some(Ok(bad.to_string())));
         while !ended.is_finished() {
             std::thread::sleep(Duration::from_millis(1));
         }
