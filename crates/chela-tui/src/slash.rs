@@ -4,7 +4,7 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 
-use crate::{events, fit_spans, thai_words};
+use crate::{events, fit_spans, thai_words, wire};
 
 /// Item rows the list shows, and its height with the hint row that follows them.
 pub const ITEM_ROWS: usize = 3;
@@ -107,17 +107,18 @@ pub struct Slash {
 }
 
 impl Slash {
-    /// The items matching `draft`, none when closed; then, and on a new draft, no row is chosen.
-    pub fn open(&mut self, draft: &str, skills: &[events::Listed]) -> Vec<Item> {
+    /// The items matching `draft` that work when `wired`. None, or a new draft: no row is chosen.
+    pub fn open(&mut self, draft: &str, skills: &[events::Listed], wired: bool) -> Vec<Item> {
         if draft != self.draft {
             self.draft = draft.to_string();
             self.closed = false;
             self.pick(0, false);
         }
-        let found = match typed(draft).filter(|_| !self.closed) {
+        let mut found = match typed(draft).filter(|_| !self.closed) {
             Some(typed) => filter(items(skills), typed),
             None => Vec::new(),
         };
+        found.retain(|item| !wired || wire::offered(&item.name));
         if found.is_empty() {
             self.pick(0, false);
         }
@@ -273,27 +274,27 @@ mod tests {
     #[test]
     fn open_follows_the_draft() {
         let mut s = Slash::default();
-        assert_eq!(s.open("/", &[]).len(), COMMANDS.len());
+        assert_eq!(s.open("/", &[], false).len(), COMMANDS.len());
         s.pick(4, true);
-        assert_eq!(s.open("/", &[]).len(), COMMANDS.len());
+        assert_eq!(s.open("/", &[], false).len(), COMMANDS.len());
         assert_eq!((s.selected, s.moved), (4, true));
         assert_eq!(
-            names(&s.open("/s", &[])),
+            names(&s.open("/s", &[], false)),
             ["skills", "status", "steer", "stop"]
         );
         assert_eq!((s.selected, s.moved), (0, false));
         s.pick(99, true);
-        s.open("/s", &[]);
+        s.open("/s", &[], false);
         assert_eq!(s.selected, 3, "the selection never passes the last row");
         s.close();
-        assert!(s.open("/s", &[]).is_empty());
+        assert!(s.open("/s", &[], false).is_empty());
         assert_eq!((s.selected, s.moved), (0, false), "esc forgets the row");
-        assert_eq!(s.open("/st", &[]).len(), 3);
+        assert_eq!(s.open("/st", &[], false).len(), 3);
         s.pick(2, true);
         s.hidden = true;
-        assert!(s.open("/st", &[]).is_empty());
+        assert!(s.open("/st", &[], false).is_empty());
         s.hidden = false;
-        assert_eq!(s.open("/st", &[]).len(), 3);
+        assert_eq!(s.open("/st", &[], false).len(), 3);
         assert_eq!(
             (s.selected, s.moved),
             (2, true),
@@ -307,7 +308,7 @@ mod tests {
         s.step(1);
         assert!(s.moved);
         for closed in ["", "hello", "/st op", "/st\n", "/nothing-like-this"] {
-            assert!(s.open(closed, &[]).is_empty(), "{closed:?}");
+            assert!(s.open(closed, &[], false).is_empty(), "{closed:?}");
         }
     }
 
