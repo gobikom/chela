@@ -1,0 +1,8 @@
+# chela#609 (approval channel on macOS): the macOS self-check of the running process (System
+# Integrity Protection, csops flags and entitlements, PT_DENY_ATTACH, core limit) as a pure function
+# plus its calls, the --approval-commands flag and doctor --json. It guards this process before the
+# session key is read, so it cannot move to an MCP server. Measured with scripts/loc-gate.sh on main
+# 7dcc0f16 plus this change:
+# chela 29790 to 29962, total 143474 to 143646.
+[budgets]
+chela = 172

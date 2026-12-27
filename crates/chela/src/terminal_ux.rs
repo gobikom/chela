@@ -356,6 +356,7 @@ Prints the config in use, the model and its provider, whether chela-tui is insta
 sign-in state of each provider, and the next step. It only reads: no file is written, no
 network is used, no key or token is shown.
 Exit 0: ready. Exit 1: not ready. Exit 2: bad arguments.
+`--json` prints version, ready, and whether --approval-channel is available (and why not).
 ";
 
 /// Where the config file lives, by name: never the path, so no home directory or user name

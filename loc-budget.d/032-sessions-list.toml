@@ -1,0 +1,9 @@
+# chela#32, chela#162 and chela#157 (sessions list and store follow-ups, loc_bump): the CLI gains a list of stored
+# sessions, newest first, redacted and with controls stripped; one stored cwd that is not UTF-8 costs only its own
+# row; a busy store at open or at the WAL switch is transient mail trouble; the forged marker check knows more
+# of the markers chela renders; a refused CHELA_HOME is named; a long first prompt is shown only when nothing near
+# its cut is. The store, the mail fence and the CLI own these paths, so none of it can move to an MCP server.
+# Measured with scripts/loc-gate.sh on main 2b685dc4 plus this change: chela-context 13969 to 14186, chela 29790 to 29949, total 144098 to 144474.
+[budgets]
+chela-context = 217
+chela = 159

@@ -2,8 +2,9 @@
 //! `prompt` frames carry `attachments`, against a loopback Anthropic mock that
 //! records every request body.
 //!
-//! Attachments need the human channel (`--approval-channel`), which is Linux-only,
-//! so the tests that run a turn with attachments are Linux-only too.
+//! Attachments need the human channel (`--approval-channel`), offered on Linux and on a
+//! hardened-runtime macOS build, so most tests that run a turn with attachments are
+//! Linux-only.
 //!
 //! Invariants checked against the shipped binary:
 //! - A readable text attachment reaches the provider inline, with its header.
@@ -23,6 +24,9 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[allow(dead_code)]
+mod common;
 
 use chela_transport::session_spool::input::{parse_auth_init_line, sign_frame, SessionKey};
 use serde_json::{json, Value};
@@ -127,6 +131,16 @@ impl Session {
         secret_env: Option<&str>,
         committed: &[(&str, &[u8])],
     ) -> Self {
+        Self::start_args(tag, channel, secret_env, committed, &[])
+    }
+
+    fn start_args(
+        tag: &str,
+        channel: bool,
+        secret_env: Option<&str>,
+        committed: &[(&str, &[u8])],
+        extra_args: &[&str],
+    ) -> Self {
         let root =
             std::env::temp_dir().join(format!("chela-1330-e2e-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -176,10 +190,11 @@ impl Session {
         }
         let bodies = Arc::default();
         let url = mock_provider(Arc::clone(&bodies));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
+        let mut child = Command::new(common::chela_bin(channel))
             .args(["--interactive", "--input-format", "stream-json"])
             .args(["--policy", "allow-all"])
             .args(channel.then_some("--approval-channel"))
+            .args(extra_args)
             .current_dir(&root)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -319,14 +334,16 @@ fn a_prompt_without_attachments_is_unchanged() {
 
 /// Invariant (B1 end to end): a text attachment is inlined in the provider
 /// request, under its header, and the turn completes.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_text_attachment_reaches_the_provider() {
-    let mut session = Session::start_with(
+    // chela#609: `--approval-commands auto` changes nothing about attachments.
+    let mut session = Session::start_args(
         "inline",
         true,
         None,
         &[("notes.md", b"line one\nline two\n")],
+        &["--approval-commands", "auto"],
     );
     session.send(json!({
         "type": "prompt", "id": "p1", "text": "summarise",
