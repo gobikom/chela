@@ -1,0 +1,3 @@
+# chela#601 and chela#541 rows 1, 3, 4 and part of 2, crates/chela/src/main.rs: one error text for the fatal, transient and sign-in errors (event and text line) masked once for the scrub, the registered-secret redaction and the JSON-escaped view, shortened on the masked text with the own-token check and a cut that keeps a mark whole, and a runtime guard that keeps main's own text when the new one would show a run main's did not. The credit sinks and early stderr keep main's code. Measured with scripts/loc-gate.sh: chela 29613 -> 29738 on origin/main a9e8a66.
+[budgets]
+chela = 125

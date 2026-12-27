@@ -894,11 +894,7 @@ impl SecretRedactor {
                 spans.extend(self.fold_spans(text, false, Some(&spans)));
                 replace_spans(text, spans)
             }
-            Sink::DisplayJson => {
-                let mut spans = self.display_json_spans(text);
-                spans.extend(self.fold_spans(text, true, Some(&spans)));
-                replace_spans(text, spans)
-            }
+            Sink::DisplayJson => replace_spans(text, self.display_json_sink_spans(text)),
             Sink::DisplaySafe => self.display_safe_stages(text),
             Sink::OneLineSafe => self.one_line_safe_stages(text),
             Sink::Separated => self.separated_stages(text),
@@ -1286,6 +1282,14 @@ impl SecretRedactor {
     #[must_use]
     pub fn redact_for_display_json(&self, text: &str) -> String {
         self.run(Sink::DisplayJson, text)
+    }
+
+    /// chela#601: every span [`Self::redact_for_display_json`] masks in `text` (ranges of it).
+    #[must_use]
+    pub fn display_json_sink_spans(&self, text: &str) -> Vec<Span> {
+        let mut spans = self.display_json_spans(text);
+        spans.extend(self.fold_spans(text, true, Some(&spans)));
+        spans
     }
 
     /// The spans [`Self::redact_for_display_json`] replaces.
