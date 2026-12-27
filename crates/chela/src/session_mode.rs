@@ -447,17 +447,35 @@ pub(crate) fn approval_channel_available() -> Result<(), String> {
     // the call fails with ERANGE.
     let mut blob = [0u8; 8];
     let no_entitlements = read(CS_OPS_ENTITLEMENTS_BLOB, &mut blob) && blob == [0u8; 8];
-    approval_channel_code_signing(flags, no_entitlements)
+    // xnu `bsd/sys/csr.h`: the System Integrity Protection relaxations in effect.
+    // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/csr.h
+    extern "C" {
+        fn csr_get_active_config(config: *mut u32) -> libc::c_int;
+    }
+    let mut sip = 0;
+    // SAFETY: the call writes one u32 to `sip`.
+    let sip = (unsafe { csr_get_active_config(&mut sip) } == 0).then_some(sip);
+    approval_channel_code_signing(sip, flags, no_entitlements)
 }
 
-/// The decision half of the macOS check, over what `csops` returned (`None` = the status
-/// could not be read), so every case is testable on any host. Any entitlement refuses:
+/// The decision half of the macOS check, over what `csr_get_active_config` and `csops`
+/// returned (`None` = could not be read), so every case is testable on any host.
+///
+/// Only a SIP configuration of zero is accepted. `CSR_ALLOW_TASK_FOR_PID` (1 << 2) lets
+/// a same-user process take the task port; the kernel-debugger, unrestricted-DTrace,
+/// untrusted-kext, NVRAM (AMFI boot arguments), Apple-internal, executable-policy and
+/// unauthenticated-root bits each open another way around the signature. No bit is
+/// needed for normal use, so every one, known or not, refuses. Any entitlement refuses:
 /// `scripts/sign-macos.sh` adds none, and several (`get-task-allow`,
 /// `allow-dyld-environment-variables`, `disable-library-validation`, `cs.debugger`)
 /// weaken hardened runtime.
 // Off macOS only its tests call it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn approval_channel_code_signing(flags: Option<u32>, no_entitlements: bool) -> Result<(), String> {
+fn approval_channel_code_signing(
+    sip: Option<u32>,
+    flags: Option<u32>,
+    no_entitlements: bool,
+) -> Result<(), String> {
     // Flag values from Apple's `kern/cs_blobs.h` (Kernel.framework headers).
     const CS_VALID: u32 = 0x0000_0001;
     const CS_GET_TASK_ALLOW: u32 = 0x0000_0004;
@@ -465,6 +483,15 @@ fn approval_channel_code_signing(flags: Option<u32>, no_entitlements: bool) -> R
     const CS_DEBUGGED: u32 = 0x1000_0000;
     const SIGN: &str = "sign it with `codesign -f -s - -o runtime <path to chela>` \
          (scripts/sign-macos.sh in the source tree) and start again";
+    if sip != Some(0) {
+        let state = sip.map_or("could not be read".to_string(), |bits| {
+            format!("is relaxed (configuration {bits:#x})")
+        });
+        return Err(format!(
+            "--approval-channel refused: System Integrity Protection {state}; enable it fully \
+             (`csrutil enable` in macOS Recovery) and start again."
+        ));
+    }
     let why = match flags {
         None => "the code-signing status of this process could not be read",
         Some(f) if f & CS_DEBUGGED != 0 => "this process has been debugged",
@@ -2091,9 +2118,9 @@ mod tests {
     fn approval_channel_code_signing_boundaries() {
         const GOOD: u32 = 0x0001_0001; // CS_RUNTIME | CS_VALID
         let check = super::approval_channel_code_signing;
-        assert_eq!(check(Some(GOOD), true), Ok(()));
+        assert_eq!(check(Some(0), Some(GOOD), true), Ok(()));
         assert_eq!(
-            check(Some(GOOD | 0x2000_0002), true),
+            check(Some(0), Some(GOOD | 0x2000_0002), true),
             Ok(()),
             "signed, ad hoc"
         );
@@ -2106,10 +2133,28 @@ mod tests {
             (Some(GOOD | 0x1000_0000), true, "has been debugged"),
             (Some(GOOD), false, "signed with entitlements"),
         ] {
-            let error = check(flags, no_entitlements).expect_err(why);
+            let error = check(Some(0), flags, no_entitlements).expect_err(why);
             assert!(error.starts_with("--approval-channel refused:"), "{error}");
             assert!(error.contains(why), "{flags:?}: {error}");
             assert!(error.contains("codesign -f -s - -o runtime"), "{error}");
+        }
+    }
+
+    /// chela#609: System Integrity Protection must be read and fully on, whatever the
+    /// signature says.
+    #[test]
+    fn approval_channel_needs_full_system_integrity_protection() {
+        let check = |sip| super::approval_channel_code_signing(sip, Some(0x0001_0001), true);
+        assert_eq!(check(Some(0)), Ok(()));
+        let error = check(None).expect_err("unreadable");
+        assert!(error.contains("could not be read"), "{error}");
+        // Each defined bit (task_for_pid is 1 << 2), a future one, and all of them.
+        for bits in (0..=12).map(|n| 1 << n).chain([1 << 31, u32::MAX]) {
+            let error = check(Some(bits)).expect_err("relaxed");
+            assert!(
+                error.starts_with("--approval-channel refused: System Integrity Protection"),
+                "{bits:#x}: {error}"
+            );
         }
     }
 

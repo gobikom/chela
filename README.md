@@ -76,7 +76,7 @@ scripts/sign-macos.sh ~/.cargo/bin/chela
 
 The script is in this repository; without a checkout, run `codesign -f -s - -o runtime <path to chela>`. Sign again after every install or update. A client asks `chela doctor --json` and reads `approval_channel.available`.
 
-What this protects is the session key in chela's memory. Commands confined by `--sandbox` cannot reach it. Hooks, MCP servers and verification commands run outside that sandbox, as your user, and with developer access to other processes granted on the machine such a process can read the memory of an unhardened program (denying the debugger to attach, which chela also does, does not stop it; hardened runtime does). Not covered: replacing or re-signing the chela binary on disk, a machine with System Integrity Protection turned off, and root.
+What this protects is the session key in chela's memory. Commands confined by `--sandbox` cannot reach it. Hooks, MCP servers and verification commands run outside that sandbox, as your user, and with developer access to other processes granted on the machine such a process can read the memory of an unhardened program (denying the debugger to attach, which chela also does, does not stop it; hardened runtime does). chela also refuses the channel unless System Integrity Protection is fully enabled: any relaxation, or a state it cannot read, refuses. Not covered: replacing or re-signing the chela binary on disk, and root.
 
 Under `--policy allow-all` commands run on your account without the sandbox unless you ask for one, so **the approval channel is not a security boundary there**: what runs unasked can change anything you can, chela's own binary included.
 

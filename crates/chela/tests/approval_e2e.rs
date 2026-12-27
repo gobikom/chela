@@ -2988,9 +2988,14 @@ mod exec_support {
 // ---- chela#609: `--approval-commands` -----------------------------------------------
 
 /// Runs one confined bash call with `--approval-commands <mode>` to `turn_end`, approving
-/// whatever is asked. Returns the events and whether the command ran.
+/// whatever is asked. Returns the events and what the command left in `ran.log`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn commands_run(tag: &str, mode: &str, command: &str, config: &str) -> (Vec<Value>, bool) {
+fn commands_run(
+    tag: &str,
+    mode: &str,
+    command: &str,
+    config: &str,
+) -> (Vec<Value>, Option<String>) {
     let ws = ws_of(tag);
     let mut session = Session::start_full(
         tag,
@@ -3019,7 +3024,7 @@ fn commands_run(tag: &str, mode: &str, command: &str, config: &str) -> (Vec<Valu
     session.wait_for("turn_end", |e| e["type"] == "turn_end");
     let (mut events, _, root) = session.finish();
     events.push(next);
-    let ran = Path::new(&ws).join("ran.log").exists();
+    let ran = std::fs::read_to_string(Path::new(&ws).join("ran.log")).ok();
     let _ = std::fs::remove_dir_all(root);
     (events, ran)
 }
@@ -3036,12 +3041,12 @@ fn asked(events: &[Value]) -> bool {
 fn approval_commands_auto_skips_only_the_default_ask() {
     let run = "echo ran >> ran.log";
     let (events, ran) = commands_run("c609ask", "ask", run, "{}");
-    assert!(asked(&events) && ran, "{events:#?}");
+    assert!(asked(&events) && ran.is_some(), "{events:#?}");
     let (events, ran) = commands_run("c609auto", "auto", run, "{}");
-    assert!(!asked(&events) && ran, "{events:#?}");
+    assert!(!asked(&events) && ran.is_some(), "{events:#?}");
     let tiers = r#"{"tool_tiers":{"bash":"require_approval"}}"#;
     let (events, ran) = commands_run("c609tier", "auto", run, tiers);
-    assert!(asked(&events) && ran, "{events:#?}");
+    assert!(asked(&events) && ran.is_some(), "{events:#?}");
 }
 
 /// `--policy allow-all` with `auto` asks nothing, and git safety and the credential-command
@@ -3062,7 +3067,7 @@ fn approval_commands_auto_keeps_the_other_denials() {
         ),
     ] {
         let (events, ran) = commands_run(tag, "auto", command, "{}");
-        assert!(!asked(&events) && !ran, "{command}: {events:#?}");
+        assert!(!asked(&events) && ran.is_none(), "{command}: {events:#?}");
         assert!(
             events
                 .iter()
@@ -3238,4 +3243,67 @@ fn macos_offers_the_channel_only_to_a_hardened_build_without_entitlements() {
         "{report}"
     );
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// The macOS hardening is in effect in a started channel session: a command it runs
+/// inherits a zero hard core limit, set after `PT_DENY_ATTACH` succeeded (either failing
+/// refuses the start). `PT_DENY_ATTACH` itself cannot be observed without attaching.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_channel_session_commands_cannot_dump_core() {
+    let (events, ran) = commands_run("c609core", "auto", "ulimit -Hc >> ran.log", "{}");
+    assert_eq!(ran.as_deref(), Some("0\n"), "{events:#?}");
+}
+
+/// The check runs before the session key is read: a refused start exits while its stdin
+/// is still open and nothing has been sent on it.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_refusal_comes_before_the_key_is_read() {
+    let root = std::env::temp_dir().join(format!("chela-609-order-{}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("root");
+    let mut child = Command::new(common::chela_bin(false))
+        .args(["--interactive", "--input-format", "stream-json"])
+        .arg("--approval-channel")
+        .current_dir(&root)
+        .env_clear()
+        .env("HOME", &root)
+        .env("CHELA_HOME", &root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn chela");
+    let stderr = Stderr::drain(&mut child);
+    // `child` keeps the write end, so a kernel that read first would block here.
+    wait_exit(&mut child, &stderr, EVENT_WAIT);
+    assert_eq!(child.wait().expect("wait").code(), Some(10));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `scripts/sign-macos.sh` refuses a file that is not a program and leaves it untouched.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_sign_script_refuses_a_non_mach_o_file() {
+    let file = std::env::temp_dir().join(format!("chela-609-script-{}", std::process::id()));
+    std::fs::write(&file, "#!/bin/sh\n").expect("write");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/sign-macos.sh");
+    let out = Command::new(script)
+        .arg(&file)
+        .output()
+        .expect("run script");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("not a Mach-O executable"), "{stderr}");
+    assert_eq!(std::fs::read(&file).expect("read"), b"#!/bin/sh\n");
+    // Signing a plain file stores its signature in extended attributes.
+    let attrs = Command::new("/usr/bin/xattr")
+        .arg(&file)
+        .output()
+        .expect("xattr");
+    assert!(
+        !String::from_utf8_lossy(&attrs.stdout).contains("com.apple.cs."),
+        "the file was signed"
+    );
+    let _ = std::fs::remove_file(file);
 }

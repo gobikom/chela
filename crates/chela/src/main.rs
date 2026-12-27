@@ -1937,6 +1937,10 @@ impl Cli {
             || from_seq.is_some()
             || steal
             || approval_channel;
+        // chela#609: up here so no early return drops it silently.
+        if approval_commands.is_some() && !approval_channel {
+            return Err("--approval-commands needs --approval-channel".to_string());
+        }
         if budget_flag && !proactive {
             return Err("--proactive-max-* needs --proactive".to_string());
         }
@@ -2242,9 +2246,6 @@ impl Cli {
         }
         if input_format.is_some() && !interactive {
             return Err("--input-format requires --interactive".to_string());
-        }
-        if approval_commands.is_some() && !approval_channel {
-            return Err("--approval-commands needs --approval-channel".to_string());
         }
         if approval_channel && approval_parent_tools.is_some() {
             return Err(
@@ -19063,6 +19064,43 @@ mod tests {
                 "{argv:?}"
             );
         }
+    }
+
+    /// chela#609: `--approval-commands` means something only on a channel session, so
+    /// every other mode refuses it instead of dropping it.
+    #[test]
+    fn approval_commands_is_refused_wherever_it_has_no_meaning() {
+        let modes: [&[&str]; 6] = [
+            &["--interactive"],
+            &["--interactive", "--input-format", "stream-json"],
+            &["-p", "x"],
+            &["--attach", "/tmp/x"],
+            &["--orchestrate", "--tasks", "t.json"],
+            &["--supervise", "-p", "x"],
+        ];
+        for mode in modes {
+            for value in ["ask", "auto"] {
+                let mut argv = mode.to_vec();
+                argv.extend(["--approval-commands", value]);
+                let parsed = Cli::parse(&args(&argv));
+                assert!(
+                    matches!(&parsed, Err(m) if m == "--approval-commands needs --approval-channel"),
+                    "{argv:?}: {:?}",
+                    parsed.err()
+                );
+                // With the channel, those modes refuse the channel itself.
+                if mode[0] != "--interactive" {
+                    argv.push("--approval-channel");
+                    let parsed = Cli::parse(&args(&argv));
+                    assert!(
+                        matches!(&parsed, Err(m) if m.contains("--approval-channel")),
+                        "{argv:?}"
+                    );
+                }
+            }
+        }
+        let bad = Cli::parse(&args(&["--approval-commands", "yes"]));
+        assert!(matches!(&bad, Err(m) if m.contains("must be ask or auto")));
     }
 
     /// Flag form only. The guard rejects `--model-registry` before any lookup and

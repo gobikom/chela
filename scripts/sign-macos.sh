@@ -14,6 +14,8 @@ fail() {
 bin=$1
 case $bin in -*) bin=./$bin ;; esac
 [ -f "$bin" ] || fail "no such file: $bin"
+# codesign signs any file; only an executable program gets a runtime flag that means something.
+/usr/bin/file -bL "$bin" | grep -q '^Mach-O .*executable' || fail "not a Mach-O executable: $bin"
 
 /usr/bin/codesign --force --sign - --options runtime "$bin" || fail "codesign failed: $bin"
 /usr/bin/codesign --verify --strict "$bin" || fail "the signature does not verify: $bin"

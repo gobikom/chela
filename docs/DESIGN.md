@@ -959,9 +959,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     which requires framed input and a protected kernel process, or refuses to start: on Linux it
     makes the kernel non-dumpable and needs `kernel.yama.ptrace_scope` ≥ 1; on macOS (chela#609)
     the running chela must be signed with hardened runtime and no entitlements, with a valid,
-    never-debugged signature (`csops` on itself, before any thread, child or key), and it then
+    never-debugged signature (`csops` on itself, before any thread, child or key) on a machine
+    whose System Integrity Protection configuration reads as zero (`csr_get_active_config`;
+    any relaxation bit or a failed read refuses), and it then
     sets `PT_DENY_ATTACH` and a zero core limit; `chela doctor --json` reports
-    `approval_channel {available, reason}`. Binary replacement, SIP off and root are outside
+    `approval_channel {available, reason}`. Binary replacement and root are outside
     it, and under `--policy allow-all` the channel is not a security boundary), `unknown_request`, `action_mismatch` and `invalid_transition` (below), and `not_permitted` (chela#51: a `set_model` frame on a session started without `--approval-channel`);
     **interactive approval** (P1b, `--approval-channel` only): when the tier rule's
     `require_approval` is the only thing between a tool call and running it, the kernel emits
